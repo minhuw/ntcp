@@ -31,6 +31,7 @@ unsafe extern "C" {
         segments: *const SharedSegment,
         count: u16,
         release: unsafe extern "C" fn(*mut c_void),
+        out: *mut c_void,
     ) -> i32;
 }
 
@@ -206,7 +207,11 @@ impl Dpdk {
         self.lease_zero_copy.as_ref()
     }
     pub(super) fn reclaim_shared(&mut self, budget: usize) -> io::Result<usize> {
-        if budget == 0 || self.shared_limit.is_none() {
+        // Reclaim is for external buffers an idle queue would hold until its
+        // ring wraps. Copied mbufs the PMD frees as it reuses their
+        // descriptors, within the pool's reserve for the ring
+        // (PortConfig::mbufs_per_queue).
+        if budget == 0 || self.shared_limit.is_none() || self.tx_out() == 0 {
             return Ok(0);
         }
         // SAFETY: exclusive live borrowed queue. Never pass DPDK's zero/unlimited
@@ -296,6 +301,7 @@ impl Dpdk {
                 segments.as_ptr(),
                 segments.len() as u16,
                 release,
+                self.tx_out.as_ptr().cast(),
             )
         };
         match result {
@@ -374,10 +380,10 @@ pub(super) fn ring_test(io: &mut Dpdk) {
     // Public opt-in continues to require actual PMD configuration evidence.
     io.shared_limit = Some(8);
     assert_eq!(io.reclaim_transmit(0).unwrap(), 0);
-    assert_eq!(
-        io.reclaim_transmit(1).unwrap_err().kind(),
-        io::ErrorKind::Unsupported
-    );
+    // Nothing sent by reference: reclaim stays out of the PMD, whose
+    // missing tx_done_cleanup (the ethdev dummy) would fail it.
+    assert_eq!(io.tx_out(), 0);
+    assert_eq!(io.reclaim_transmit(1).unwrap(), 0);
     let mut storage = unsafe { DpdkBuffer::allocate(4096) }.unwrap();
     storage.as_mut_slice().fill(0x53);
     let original = storage.as_ref().as_ptr();
@@ -405,12 +411,20 @@ pub(super) fn ring_test(io: &mut Dpdk) {
             assert_eq!(io.device_counters().tx_nombuf, before + 1);
             unsafe { ntcp_test_release() };
         }
-        for _ in 0..7 {
+        // A lease freed on failure is not out.
+        assert_eq!(io.tx_out(), 0);
+        for i in 0..7 {
             assert_eq!(
                 io.transmit_zero_copy(&packet).unwrap(),
                 TxOutcome::Submitted
             );
+            assert_eq!(io.tx_out(), i + 1);
         }
+        // Leases are out: reclaim reaches the PMD.
+        assert_eq!(
+            io.reclaim_transmit(1).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
         let available = unsafe { ntcp_test_available() };
         let before = io.device_counters().tx_nombuf;
         assert_eq!(
@@ -434,8 +448,10 @@ pub(super) fn ring_test(io: &mut Dpdk) {
                 )
             };
             assert_eq!(count.load(Ordering::SeqCst), prior + usize::from(i == 6));
+            assert_eq!(io.tx_out(), 6 - i);
         }
         assert_eq!(unsafe { ntcp_test_available() }, 1023);
+        assert_eq!(io.reclaim_transmit(1).unwrap(), 0);
     }
     assert_eq!(count.load(Ordering::SeqCst), 2);
     assert_eq!(base.as_slice().as_ptr(), original);
@@ -451,20 +467,20 @@ pub(super) fn ring_test(io: &mut Dpdk) {
         io.transmit_zero_copy(&packet).unwrap(),
         TxOutcome::Submitted
     );
+    assert_eq!(io.tx_out(), 2); // One per lease mbuf.
     drop(packet);
     drop(lease);
     assert_eq!(count.load(Ordering::SeqCst), 2);
     unsafe { ntcp_test_check_shared(original.add(3), 13, original.add(100), 7, 34, 54) };
     assert_eq!(count.load(Ordering::SeqCst), 3);
+    assert_eq!(io.tx_out(), 0);
     assert_eq!(unsafe { ntcp_test_available() }, 1023);
-    // LaterBurst, injected as the limit is: reclaim is the probe (one call,
-    // the dummy's ENOTSUP here), and leases are refused, never taken.
+    // LaterBurst, injected as the limit is: reclaim, the probe, is skipped
+    // with nothing out (later_burst_ring_test calls it), and leases are
+    // refused, never taken.
     io.tx_release = TxRelease::LaterBurst;
     assert_eq!(io.reclaim_transmit(0).unwrap(), 0);
-    assert_eq!(
-        io.reclaim_transmit(1).unwrap_err().kind(),
-        io::ErrorKind::Unsupported
-    );
+    assert_eq!(io.reclaim_transmit(1).unwrap(), 0);
     assert_eq!(io.zero_copy_capabilities(), None);
     let packet = OwnedPacket {
         header: vec![0x42; 34],

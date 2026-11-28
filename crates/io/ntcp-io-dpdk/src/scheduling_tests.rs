@@ -1119,6 +1119,13 @@ unsafe fn chunk_and_transmit_packet_ring_test(io: &mut Dpdk) {
         assert_eq!(io.tx_external(), external + 1);
         // Owner ref (1) + attached extbuf mbuf (1) = 2.
         assert_eq!(chunk::chunk_refcnt(&c), 2);
+        // The chunk is out: reclaim reaches the PMD, whose tx_done_cleanup
+        // is the ethdev dummy.
+        assert_eq!(io.tx_out(), 1);
+        assert_eq!(
+            io.reclaim_transmit(64).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
         let mut info = TestTxInfo::default();
         let mut segs = [TestTxSeg::default(); 8];
         let mbuf = unsafe { ntcp_test_tx_dequeue(&mut info, segs.as_mut_ptr(), 8) };
@@ -1134,6 +1141,7 @@ unsafe fn chunk_and_transmit_packet_ring_test(io: &mut Dpdk) {
         // Drop TxChunk while the mbuf is still held (simulating in-flight DMA).
         drop(c);
         assert_eq!(src.cached_count(), 0); // Must stay pinned until mbuf frees!
+        assert_eq!(io.tx_out(), 1);
         let mut wire = vec![0u8; info.pkt_len as usize];
         assert_eq!(
             unsafe { ntcp_test_tx_read(mbuf, wire.as_mut_ptr(), wire.len() as u32) },
@@ -1145,6 +1153,8 @@ unsafe fn chunk_and_transmit_packet_ring_test(io: &mut Dpdk) {
         // Freeing the mbuf drops refcnt 1 -> 0 and recycles the chunk!
         unsafe { ntcp_test_tx_free(mbuf) };
         assert_eq!(src.cached_count(), 1);
+        assert_eq!(io.tx_out(), 0);
+        assert_eq!(io.reclaim_transmit(64).unwrap(), 0);
         let reused = src.allocate().unwrap();
         assert_eq!(reused.as_ptr(), chunk_base);
         assert_eq!(chunk::chunk_refcnt(&reused), 1);
@@ -1172,7 +1182,9 @@ unsafe fn chunk_and_transmit_packet_ring_test(io: &mut Dpdk) {
             info.pkt_len
         );
         assert_eq!(&wire2[54..], &payload_bytes[..600]);
+        assert_eq!(io.tx_out(), 1);
         unsafe { ntcp_test_tx_free(mbuf2) };
+        assert_eq!(io.tx_out(), 0);
         assert_eq!(unsafe { ntcp_test_available() }, 1023);
     }
 
@@ -1210,6 +1222,10 @@ unsafe fn chunk_and_transmit_packet_ring_test(io: &mut Dpdk) {
         assert_eq!(&wire[..54], &header);
         assert_eq!(&wire[54..], &data[..64]);
         unsafe { ntcp_test_tx_free(m) };
+
+        // Only copied mbufs went out: reclaim stays out of the PMD.
+        assert_eq!(io.tx_out(), 0);
+        assert_eq!(io.reclaim_transmit(64).unwrap(), 0);
 
         // Exact boundary payload == DEFAULT_TX_COPYBREAK (512): still copy path!
         let external = io.tx_external();
@@ -2016,9 +2032,18 @@ unsafe fn later_burst_ring_test(io: &mut Dpdk) {
     );
     assert_eq!(io.tx_external(), external + 1);
     assert_eq!(chunk::chunk_refcnt(&c), 2);
+    // A chunk is out: the completion poll runs (the ethdev dummy's
+    // tx_descriptor_status here).
+    assert_eq!(io.tx_out(), 1);
+    assert_eq!(
+        io.reclaim_transmit(1).unwrap_err().kind(),
+        io::ErrorKind::Unsupported
+    );
     let m = unsafe { ntcp_test_tx_dequeue(&mut info, segs.as_mut_ptr(), 16) };
     assert_eq!((info.nb_segs, segs[1].external), (2, 1));
     unsafe { ntcp_test_tx_free(m) };
+    // Counted until recycled: the owner still holds it.
+    assert_eq!(io.tx_out(), 1);
 
     let mut buffer = unsafe { DpdkBuffer::allocate(1024) }.unwrap();
     buffer.as_mut_slice().fill(0x6d);
@@ -2056,9 +2081,11 @@ unsafe fn later_burst_ring_test(io: &mut Dpdk) {
     assert_eq!(&wire[454..], &[0x6d; 600]);
     unsafe { ntcp_test_tx_free(m) };
 
+    drop((c, src));
+    assert_eq!(io.tx_out(), 0);
+    assert_eq!(io.reclaim_transmit(1).unwrap(), 0);
     io.tx_release = TxRelease::Cleanup;
     io.shared_limit = None;
-    drop((c, src));
     assert_eq!(unsafe { ntcp_test_available() }, 1023);
     assert_eq!(chunk::live_dpdk_chunks(), 0);
 }

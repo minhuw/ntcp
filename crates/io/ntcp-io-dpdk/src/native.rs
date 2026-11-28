@@ -273,7 +273,10 @@ unsafe extern "C" {
         count: u16,
         shared_release: unsafe extern "C" fn(*mut c_void),
         offload: *const TxOffload,
+        out: *mut c_void,
     ) -> i32;
+    fn ntcp_dpdk_tx_out_new() -> *mut c_void;
+    fn ntcp_dpdk_tx_out_leave(out: *mut c_void);
     fn ntcp_dpdk_packet_transmit_copy(
         port: u16,
         queue: u16,
@@ -384,6 +387,9 @@ pub struct Dpdk {
     tx_nombuf: u64,
     // Packets `transmit_packet` submitted with external payload buffers.
     tx_external: u64,
+    // External buffers the device may still hold, the count first in shim.c's
+    // struct ntcp_tx_out; it outlives the adapter while nonzero.
+    tx_out: NonNull<u64>,
     // Mbufs handed over by reference (`receive_frame`): how many, and
     // their returns, which the adapter's block counts (`MBUF_FRAME`).
     frames_taken: u64,
@@ -521,6 +527,9 @@ impl Dpdk {
         let (element, _, _) = unsafe { pool_geometry(pool.as_ptr()) };
         // SAFETY: the caller guarantees a live pktmbuf pool.
         let pool_room = unsafe { ntcp_dpdk_pool_room(pool.as_ptr()) };
+        // SAFETY: plain heap allocation; freed by ntcp_dpdk_tx_out_leave.
+        let tx_out = NonNull::new(unsafe { ntcp_dpdk_tx_out_new() }.cast::<u64>())
+            .ok_or(io::ErrorKind::OutOfMemory)?;
         Ok(Self {
             port,
             rx_queue,
@@ -541,6 +550,7 @@ impl Dpdk {
             tx_checksum: false,
             tx_nombuf: 0,
             tx_external: 0,
+            tx_out,
             frames_taken: 0,
             frames: NonNull::from(Box::leak(Box::new(RxFrameCount::new()))),
             frame_truesize: element,
@@ -555,6 +565,12 @@ impl Dpdk {
     /// buffers (zero-copy) rather than copied; the device accepted each.
     pub fn tx_external(&self) -> u64 {
         self.tx_external
+    }
+
+    // External buffers the device may still hold (shim.c struct ntcp_tx_out).
+    fn tx_out(&self) -> u64 {
+        // SAFETY: live until Drop; changed only on this thread, in shim calls.
+        unsafe { *self.tx_out.as_ptr() }
     }
 
     /// Payload-length threshold at or below which `transmit_packet` copies
@@ -925,6 +941,7 @@ impl Dpdk {
                 ext_slice.len() as u16,
                 shared::release,
                 offload,
+                self.tx_out.as_ptr().cast(),
             )
         })
     }
@@ -992,6 +1009,8 @@ impl Drop for Dpdk {
         if unsafe { self.frames.as_ref() }.leave(self.frames_taken) {
             drop(unsafe { Box::from_raw(self.frames.as_ptr()) });
         }
+        // SAFETY: once; the last free callback frees it if buffers are out.
+        unsafe { ntcp_dpdk_tx_out_leave(self.tx_out.as_ptr().cast()) };
     }
 }
 

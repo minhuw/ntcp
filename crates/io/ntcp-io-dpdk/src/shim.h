@@ -67,13 +67,16 @@ void *ntcp_dpdk_payload_alloc(size_t length, uint64_t *iova);
 void ntcp_dpdk_payload_free(void *address);
 int ntcp_dpdk_reclaim(uint16_t port, uint16_t queue, uint32_t budget);
 int ntcp_dpdk_reclaim_later_burst(uint16_t port, uint16_t queue);
+// A TX queue's count of external buffers out (shim.c struct ntcp_tx_out).
+void *ntcp_dpdk_tx_out_new(void);
+void ntcp_dpdk_tx_out_leave(void *out);
 int ntcp_dpdk_shared_check(uint16_t port, uint16_t queue, void *pool, int later_burst,
                            uint16_t *limit, int *stage);
 // Takes every lease, including on rejection or allocation failure.
 int ntcp_dpdk_shared_transmit(uint16_t port, uint16_t queue, void *pool,
     const uint8_t *header, uint16_t header_length,
     const struct ntcp_shared_segment *segments, uint16_t count,
-    ntcp_release_fn release);
+    ntcp_release_fn release, void *out);
 
 typedef void (*ntcp_chunk_free_fn)(void *chunk, void *recycler);
 void *ntcp_dpdk_chunk_alloc(size_t capacity, void *recycler,
@@ -118,7 +121,7 @@ int ntcp_dpdk_packet_transmit_ext(uint16_t port, uint16_t queue, void *pool,
     const uint8_t *header, uint16_t header_length,
     const struct ntcp_ext_part *parts, uint16_t count,
     ntcp_release_fn shared_release,
-    const struct ntcp_tx_offload *offload);
+    const struct ntcp_tx_offload *offload, void *out);
 
 int ntcp_dpdk_packet_transmit_copy(uint16_t port, uint16_t queue, void *pool,
     const uint8_t *header, size_t header_length,
