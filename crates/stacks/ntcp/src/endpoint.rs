@@ -170,6 +170,7 @@ impl StreamIo<'_> {
         let slot = endpoint.slots[self.id.slot].as_mut().unwrap();
         let connection = &mut slot.connection;
         let same_clock = connection.at_time(endpoint.now);
+        let quiet_clock = same_clock || connection.quiet_advance(endpoint.now);
         if self.reserved {
             connection.forget_reserved_undo();
         } else if !same_clock {
@@ -185,9 +186,11 @@ impl StreamIo<'_> {
             !self.reserved && connection.awaiting_stream_data(connection.open_readable_bytes());
         let charge = connection.settle_receive_charge();
         // A stream read can newly arm a window update or free a drained
-        // deque. At the same clock it otherwise changes no timer, event
-        // or managed progress. Keep the scheduler's live output hint.
-        let settled = same_clock
+        // deque. At the same clock, or after a clock advance that reviews
+        // no timestamp and moves no deadline, it otherwise changes no
+        // timer, event or managed progress. Keep the scheduler's live
+        // output hint.
+        let settled = quiet_clock
             && !update
             && !self.reserved
             && slot.steady()
@@ -15196,6 +15199,70 @@ mod deferred_timer_model_tests {
         assert_eq!(client.state(cid).unwrap(), State::Established);
         assert_eq!(server.state(sid).unwrap(), State::Established);
         (cid, sid)
+    }
+
+    // A read at a later clock than its connection's, after another
+    // connection's push, ends as it does when the read refreshes the slot.
+    #[test]
+    fn read_after_quiet_clock_advance_matches_full_refresh() {
+        let run = |refresh: bool| {
+            let mut now = 1_000u64;
+            let mut client = make_endpoint(1, now, 40_000);
+            let mut server = make_endpoint(2, now, 40_000);
+            let listener = server.listen(addr(2, 80), 8).unwrap();
+            let (c1, s1) = open_pair(&mut client, &mut server, listener, 40001, &mut now);
+            let (c2, s2) = open_pair(&mut client, &mut server, listener, 40002, &mut now);
+            while server.next_event().is_some() {}
+            client.write(c1, b"request-1").unwrap();
+            client.write(c2, b"request-2").unwrap();
+            let requests = drain_tx(&mut client, now);
+            now += 10;
+            deliver(&mut server, now, &requests);
+            let mut first = [0u8; 64];
+            let first = server
+                .stream_io(s1)
+                .unwrap()
+                .read_with_wait(&mut first)
+                .unwrap();
+            server.write(s1, b"response-1").unwrap();
+            now += 5;
+            let pushed = drain_tx(&mut server, now);
+            assert!(!pushed.is_empty());
+            let connection = &server.slots[s2.slot].as_ref().unwrap().connection;
+            assert!(!connection.at_time(server.now));
+            assert!(connection.quiet_advance(server.now));
+            let mut bytes = [0u8; 64];
+            let (count, waiting) = server
+                .stream_io(s2)
+                .unwrap()
+                .read_with_wait(&mut bytes)
+                .unwrap();
+            // The read took the fast path: it deferred no deadline.
+            assert_ne!(server.deferred_deadline, s2.slot);
+            if refresh {
+                server.refresh(s2.slot);
+            }
+            assert_timer_oracle(&server, "after read");
+            let deadline = server.next_deadline();
+            let events: Vec<_> = core::iter::from_fn(|| server.next_event()).collect();
+            let due = deadline.unwrap();
+            server.on_timeout(due, 8).unwrap();
+            let later = drain_tx(&mut server, due);
+            assert_timer_oracle(&server, "after timeout");
+            (
+                first,
+                pushed,
+                bytes[..count].to_vec(),
+                waiting,
+                deadline,
+                events,
+                later,
+                server.next_deadline(),
+            )
+        };
+        let fast = run(false);
+        assert_eq!(fast.2, b"request-2");
+        assert_eq!(fast, run(true));
     }
 
     #[test]

@@ -7692,6 +7692,12 @@ impl Connection {
         self.now == now
     }
 
+    // Advancing to `now` changes only the chronographs and the clock: no
+    // timestamp review runs, and no deadline is relative to the clock.
+    pub(crate) fn quiet_advance(&self, now: Instant) -> bool {
+        now < self.sample_review && !self.deadline_uses_clock()
+    }
+
     pub(crate) fn awaiting_stream_data(&self, available: usize) -> bool {
         available == 0
             && self.state == State::Established
