@@ -31,6 +31,8 @@ pub(crate) const RX_BURST_LEN: usize = 32;
 
 // NTCP_DPDK_NOMBUF: a transmit call found the pool empty and kept nothing.
 const NOMBUF: i32 = 2;
+// NTCP_TX_STAGE: the packets one TX burst takes.
+const TX_STAGE_LEN: usize = 32;
 // NTCP_DPDK_COPY: ntcp_dpdk_receive_meta leaves an mbuf to be copied.
 const COPY: i32 = 2;
 
@@ -49,6 +51,16 @@ pub(crate) struct TsoConfig {
     mtu: u16,
     room: u16,
     max_descriptors: u16,
+}
+
+// shim.h's struct ntcp_tx_stage: what transmit calls prepared and the PMD
+// has not taken yet, oldest first, and the bursts that went to it.
+#[repr(C)]
+struct TxStage {
+    count: u16,
+    mbufs: [*mut c_void; TX_STAGE_LEN],
+    bursts: u64,
+    packets: u64,
 }
 
 #[repr(C)]
@@ -216,6 +228,7 @@ unsafe extern "C" {
     fn ntcp_dpdk_tso_transmit(
         port: u16,
         queue: u16,
+        stage: *mut TxStage,
         pool: *mut c_void,
         packet: *const u8,
         len: usize,
@@ -266,6 +279,7 @@ unsafe extern "C" {
     fn ntcp_dpdk_packet_transmit_ext(
         port: u16,
         queue: u16,
+        stage: *mut TxStage,
         pool: *mut c_void,
         header: *const u8,
         header_length: u16,
@@ -280,6 +294,7 @@ unsafe extern "C" {
     fn ntcp_dpdk_packet_transmit_copy(
         port: u16,
         queue: u16,
+        stage: *mut TxStage,
         pool: *mut c_void,
         header: *const u8,
         header_length: usize,
@@ -300,9 +315,12 @@ unsafe extern "C" {
         l4_checksum: i32,
         l4_status: *mut i32,
     ) -> i32;
+    fn ntcp_dpdk_tx_flush(port: u16, queue: u16, stage: *mut TxStage) -> u16;
+    fn ntcp_dpdk_tx_stage_free(stage: *mut TxStage);
     fn ntcp_dpdk_transmit(
         port: u16,
         queue: u16,
+        stage: *mut TxStage,
         pool: *mut c_void,
         packet: *const u8,
         len: usize,
@@ -355,7 +373,9 @@ unsafe fn release_mbuf(context: *mut (), token: usize) {
 
 /// Borrows an already started Ethernet port and its queues. Owns no EAL,
 /// devices, pools, or threads. Each operation returns or submits at most one frame;
-/// RX retains prefetched mbufs until delivery or drop. Explicit zero-copy submission
+/// RX retains prefetched mbufs until delivery or drop. TX stages what it
+/// submits and gives the PMD up to 32 frames in one burst, when the stage
+/// fills or at `flush_transmit`. Explicit zero-copy submission
 /// retains external payload leases until reclaim.
 /// Not Send/Sync: the host must enforce DPDK lcore and queue scheduling rules.
 pub struct Dpdk {
@@ -367,6 +387,8 @@ pub struct Dpdk {
     rx_views: Option<[RxView; RX_BURST_LEN]>,
     rx_next: usize,
     rx_count: usize,
+    // Submitted frames the PMD has not taken yet (`flush_transmit`).
+    tx_stage: TxStage,
     tso: Option<TsoConfig>,
     // The driver keeps PSH and FIN on an aggregate's last segment only
     // (segmentation::psh_on_last_segment), read with `tso`.
@@ -539,6 +561,12 @@ impl Dpdk {
             rx_views: None,
             rx_next: 0,
             rx_count: 0,
+            tx_stage: TxStage {
+                count: 0,
+                mbufs: [ptr::null_mut(); TX_STAGE_LEN],
+                bursts: 0,
+                packets: 0,
+            },
             tso: None,
             tso_psh: false,
             shared_limit: None,
@@ -571,6 +599,24 @@ impl Dpdk {
     fn tx_out(&self) -> u64 {
         // SAFETY: live until Drop; changed only on this thread, in shim calls.
         unsafe { *self.tx_out.as_ptr() }
+    }
+
+    /// rte_eth_tx_burst calls this adapter made, each one doorbell at most;
+    /// `tx_burst_packets` over this is the mean burst.
+    pub fn tx_bursts(&self) -> u64 {
+        self.tx_stage.bursts
+    }
+
+    /// Packets the PMD took in `tx_bursts`.
+    pub fn tx_burst_packets(&self) -> u64 {
+        self.tx_stage.packets
+    }
+
+    /// Submitted packets the PMD has not taken yet: what its TX ring had no
+    /// room for at the last flush, or, before one, what transmit calls
+    /// staged since.
+    pub fn tx_staged(&self) -> usize {
+        usize::from(self.tx_stage.count)
     }
 
     /// Payload-length threshold at or below which `transmit_packet` copies
@@ -771,6 +817,7 @@ impl Dpdk {
             ntcp_dpdk_transmit(
                 self.port,
                 self.tx_queue,
+                &mut self.tx_stage,
                 self.pool.as_ptr(),
                 packet.as_ptr(),
                 packet.len(),
@@ -800,7 +847,7 @@ impl Dpdk {
     // The copy path packs spans into mbufs by byte count. Only external
     // buffers use a descriptor per span and need to coalesce chunk ranges.
     fn transmit_copied_packet(
-        &self,
+        &mut self,
         packet: &TxPacket<'_>,
         offload: &TxOffload,
         max_descriptors: u16,
@@ -812,6 +859,7 @@ impl Dpdk {
                 ntcp_dpdk_packet_transmit_copy(
                     self.port,
                     self.tx_queue,
+                    &mut self.tx_stage,
                     self.pool.as_ptr(),
                     packet.header.as_ptr(),
                     packet.header.len(),
@@ -826,7 +874,7 @@ impl Dpdk {
     }
 
     fn transmit_external_packet(
-        &self,
+        &mut self,
         packet: &TxPacket<'_>,
         total_len: usize,
         offload: &TxOffload,
@@ -934,6 +982,7 @@ impl Dpdk {
             ntcp_dpdk_packet_transmit_ext(
                 self.port,
                 self.tx_queue,
+                &mut self.tx_stage,
                 self.pool.as_ptr(),
                 packet.header.as_ptr(),
                 packet.header.len() as u16,
@@ -998,6 +1047,16 @@ impl Dpdk {
 
 impl Drop for Dpdk {
     fn drop(&mut self) {
+        if self.tx_stage.count != 0 {
+            // SAFETY: the host keeps the port, its queue and the pool live
+            // until the adapter has been dropped; staged mbufs are ours.
+            // What the TX ring has no room for now is freed, as the frames
+            // on the ring are when the host stops the port.
+            unsafe {
+                ntcp_dpdk_tx_flush(self.port, self.tx_queue, &mut self.tx_stage);
+                ntcp_dpdk_tx_stage_free(&mut self.tx_stage);
+            }
+        }
         for &packet in &self.rx_packets[self.rx_next..self.rx_count] {
             // SAFETY: unread burst entries are owned mbuf chains. The host
             // keeps EAL and the pool live until the adapter has been dropped.
@@ -1028,6 +1087,16 @@ pub(crate) unsafe fn pool_geometry(pool: *const c_void) -> (u32, u32, u32) {
 impl PacketIo for Dpdk {
     fn reclaim_transmit(&mut self, budget: usize) -> io::Result<usize> {
         self.reclaim_shared(budget)
+    }
+    fn flush_transmit(&mut self) -> io::Result<usize> {
+        if self.tx_stage.count == 0 {
+            return Ok(0);
+        }
+        // SAFETY: the live queue is exclusively borrowed; the stage holds
+        // prepared mbufs this adapter owns, which the PMD takes in order.
+        Ok(usize::from(unsafe {
+            ntcp_dpdk_tx_flush(self.port, self.tx_queue, &mut self.tx_stage)
+        }))
     }
     fn zero_copy_capabilities(&self) -> Option<ntcp_io::ZeroCopyCapabilities> {
         self.shared_capabilities()
@@ -1094,6 +1163,7 @@ impl PacketIo for Dpdk {
             ntcp_dpdk_tso_transmit(
                 self.port,
                 self.tx_queue,
+                &mut self.tx_stage,
                 self.pool.as_ptr(),
                 packet.as_ptr(),
                 packet.len(),

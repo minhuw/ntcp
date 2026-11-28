@@ -312,7 +312,9 @@ impl<P: PacketIo> Network<P> {
         let mut report = DriveReport::default();
         let result = match self.autocork(id, core) {
             Ok(Some(held)) => return Ok(held),
-            Ok(None) => self.push_inner(core, now, self.host.output_changes_pending(), &mut report),
+            Ok(None) => self
+                .push_inner(core, now, self.host.output_changes_pending(), &mut report)
+                .and_then(|more| self.flush_transmit().map(|()| more)),
             Err(error) => Err(error),
         };
         self.wake_members_for_memory();
@@ -331,7 +333,7 @@ impl<P: PacketIo> Network<P> {
             transmitted: report.transmitted,
             tx_blocked: report.tx_blocked || self.tx_pending != 0,
             more,
-            more_work: more || self.tx_pending != 0,
+            more_work: more || self.tx_pending != 0 || self.tx_staged != 0,
         })
     }
     /// The instant by which the network next has work for a drive, for an
@@ -378,6 +380,7 @@ impl<P: PacketIo> Network<P> {
     // the resolution's wake, not a poll), or retained input to replay.
     fn work_pending(&self) -> bool {
         !self.retained.is_empty()
+            || self.tx_staged != 0
             || if self.tx_held == 0 {
                 self.endpoint.has_pending_output()
             } else {
@@ -392,6 +395,14 @@ impl<P: PacketIo> Network<P> {
             ntcp_io::TxCompletion::Counter => self.tx_submitted,
             _ => self.tx_epoch,
         }
+    }
+    // The end of a drive's or a push's egress: what the backend staged goes
+    // to the device now, one burst, so no frame waits past the call that
+    // sent it (`PacketIo::flush_transmit`). What the device has no room for
+    // stays staged, and the call reports more work for it.
+    fn flush_transmit(&mut self) -> Result<()> {
+        self.tx_staged = self.io.flush_transmit().map_err(Error::Backend)?;
+        Ok(())
     }
     // A data frame of `owner` was submitted: it is in the device until the
     // device completes it.
@@ -757,6 +768,7 @@ impl<P: PacketIo> Network<P> {
         if !quiet {
             self.drive_egress(now, budget.transmit, report)?;
         }
+        self.flush_transmit()?;
         if budget.reclaim != 0 {
             report.reclaimed = self
                 .io
@@ -783,11 +795,13 @@ impl<P: PacketIo> Network<P> {
         );
         report.tx_blocked |= self.tx_pending != 0;
         // A held frame's reservation waits for its wake, not for a poll.
-        if if self.tx_held == 0 {
-            self.endpoint.has_pending_output()
-        } else {
-            self.tx_pending != 0 || self.endpoint.has_queued_output()
-        } {
+        if self.tx_staged != 0
+            || if self.tx_held == 0 {
+                self.endpoint.has_pending_output()
+            } else {
+                self.tx_pending != 0 || self.endpoint.has_queued_output()
+            }
+        {
             report.more_work = true;
         }
         // `next_deadline` is the deadline drives reported until it was

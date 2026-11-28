@@ -323,9 +323,11 @@ pub struct PushReport {
     /// selectable: push again, or drive.
     pub more: bool,
     /// Drive before sleeping, as for `DriveReport::more_work`: `more`, a
-    /// frame waiting for backend room, or output autocorking held, which
-    /// the next drive sends (`Network::push`). Otherwise sleep no later
-    /// than `Network::next_deadline`, asked after the push.
+    /// frame waiting for backend room (in the network, or submitted and
+    /// staged in the backend, `PacketIo::flush_transmit`), or output
+    /// autocorking held, which the next drive sends (`Network::push`).
+    /// Otherwise sleep no later than `Network::next_deadline`, asked after
+    /// the push.
     pub more_work: bool,
 }
 

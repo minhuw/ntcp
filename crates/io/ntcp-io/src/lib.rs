@@ -373,7 +373,8 @@ pub struct TimestampCapabilities {
 // owns its buffers: receive copies into out, transmit retains no borrow.
 // Ordinary transmit transfers a copy; explicit transmit_zero_copy instead
 // retains owning immutable leases until reclamation. Submitted implies neither
-// wire delivery nor a TCP acknowledgement. DMA buffers are reclaimed internally.
+// wire delivery nor a TCP acknowledgement, nor that the device has the frame
+// yet (flush_transmit). DMA buffers are reclaimed internally.
 // None/WouldBlock leaves the caller free to retry. Errors never report a
 // truncated packet as valid. Drivers, threads and scheduling belong to callers.
 pub trait PacketIo {
@@ -386,6 +387,19 @@ pub trait PacketIo {
     // service work, not proof of wire delivery or a TCP acknowledgement. An
     // asynchronous shared backend must also make progress when TX is idle.
     fn reclaim_transmit(&mut self, _budget: usize) -> io::Result<usize> {
+        Ok(0)
+    }
+    // Hand the device what this backend staged. A backend may keep frames
+    // its transmit calls reported Submitted, and give them to the device
+    // together, ringing its doorbell once (Linux's xmit_more), here or when
+    // its stage fills. Every owner calls this at the end of each egress
+    // pass: a staged frame waits for nothing else. What the device has no
+    // room for stays staged, in order, for the next flush, and transmit
+    // calls return WouldBlock while the stage is full. Returns how many
+    // frames stay staged: nonzero is backpressure, which the owner's next
+    // pass retries as it retries a WouldBlock frame. The default: a backend
+    // that hands every frame to the device in its transmit call.
+    fn flush_transmit(&mut self) -> io::Result<usize> {
         Ok(0)
     }
     // Storage registration/mapping is backend-specific. A positive result must
@@ -752,6 +766,7 @@ mod tests {
         let io: &mut dyn PacketIo = &mut mock;
         assert_eq!(io.reclaim_transmit(0).unwrap(), 0);
         assert_eq!(io.reclaim_transmit(1).unwrap(), 0);
+        assert_eq!(io.flush_transmit().unwrap(), 0);
         assert_eq!(io.local_ip_mtu().unwrap(), None);
         assert_eq!(io.max_packet_len(), None);
         assert_eq!(io.tcp_segmentation_capabilities(), None);

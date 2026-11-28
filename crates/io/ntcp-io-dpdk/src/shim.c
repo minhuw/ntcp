@@ -307,17 +307,54 @@ static inline size_t copy_segment(struct rte_mbuf *m, const uint8_t *packet, siz
     return count;
 }
 
+uint16_t ntcp_dpdk_tx_flush(uint16_t port, uint16_t queue, struct ntcp_tx_stage *stage) {
+    uint16_t sent = rte_eth_tx_burst(port, queue, (struct rte_mbuf **)stage->mbufs,
+                                     stage->count);
+    stage->bursts++;
+    stage->packets += sent;
+    stage->count -= sent;
+    if (stage->count && sent)
+        memmove(stage->mbufs, stage->mbufs + sent, stage->count * sizeof(*stage->mbufs));
+    return stage->count;
+}
+
+// Staged mbufs that never reached the PMD, freed with the adapter.
+void ntcp_dpdk_tx_stage_free(struct ntcp_tx_stage *stage) {
+    for (uint16_t i = 0; i < stage->count; ++i)
+        rte_pktmbuf_free(stage->mbufs[i]);
+    stage->count = 0;
+}
+
+// Whether the stage takes one more packet. A full one is the rest of a
+// burst the PMD took only part of, offered to it again first; checked
+// before a packet is built, so a full TX ring costs no copy.
+static inline int stage_room(uint16_t port, uint16_t queue, struct ntcp_tx_stage *stage) {
+    return stage->count < NTCP_TX_STAGE ||
+           ntcp_dpdk_tx_flush(port, queue, stage) < NTCP_TX_STAGE;
+}
+
+// `head` joins the stage, which stage_room found room in; the PMD owns it
+// from here, and a stage it fills goes to the PMD at once.
+static inline void stage_put(uint16_t port, uint16_t queue, struct ntcp_tx_stage *stage,
+                             struct rte_mbuf *head) {
+    stage->mbufs[stage->count++] = head;
+    if (stage->count == NTCP_TX_STAGE)
+        ntcp_dpdk_tx_flush(port, queue, stage);
+}
+
 // `l3`: nonzero for a TCP segment over IPv4 (its header length) or IPv6
 // (40) whose checksum field holds the pseudo-header sum, which the device
 // completes (RTE_MBUF_F_TX_TCP_CKSUM, as Linux hands a device a
 // CHECKSUM_PARTIAL skb). Rust checked the frame.
-int ntcp_dpdk_transmit(uint16_t port, uint16_t queue, void *pool,
+int ntcp_dpdk_transmit(uint16_t port, uint16_t queue, struct ntcp_tx_stage *stage, void *pool,
                        const uint8_t *packet, size_t length, int timestamp_offset,
                        uint64_t timestamp_flag, uint64_t timestamp, uint16_t l3) {
     if (!length)
         return -EINVAL;
     if (length > NTCP_DPDK_MAX_PACKET_LEN)
         return -EMSGSIZE;
+    if (!stage_room(port, queue, stage))
+        return 0;
     struct rte_mbuf *head = rte_pktmbuf_alloc(pool);
     if (!head)
         return NTCP_DPDK_NOMBUF;
@@ -362,10 +399,8 @@ int ntcp_dpdk_transmit(uint16_t port, uint16_t queue, void *pool,
             return error;
         }
     }
-    if (rte_eth_tx_burst(port, queue, &head, 1) == 1)
-        return 1; // Driver owns it; never free a submitted mbuf here.
-    rte_pktmbuf_free(head);
-    return 0;
+    stage_put(port, queue, stage, head);
+    return 1;
 }
 
 #include <rte_ip.h>
@@ -411,7 +446,7 @@ int ntcp_dpdk_tso_check(uint16_t port, uint16_t queue, void *pool,
     return 0;
 }
 
-int ntcp_dpdk_tso_transmit(uint16_t port, uint16_t queue, void *pool,
+int ntcp_dpdk_tso_transmit(uint16_t port, uint16_t queue, struct ntcp_tx_stage *stage, void *pool,
     const uint8_t *packet, size_t length, uint16_t l3, uint16_t mss,
     const struct ntcp_tso_config *config) {
     // Rust validates bytes before this internal ABI. Recheck allocation geometry
@@ -424,6 +459,8 @@ int ntcp_dpdk_tso_transmit(uint16_t port, uint16_t queue, void *pool,
     if (l4 < 20 || length <= 14u + l3 + l4 || config->room < 14u + l3 + l4 ||
         (length + config->room - 1) / config->room > config->max_descriptors)
         return -EINVAL;
+    if (!stage_room(port, queue, stage))
+        return 0;
     struct rte_mbuf *head = NULL, *tail = NULL;
     size_t offset = 0;
     while (offset < length) {
@@ -461,9 +498,8 @@ int ntcp_dpdk_tso_transmit(uint16_t port, uint16_t queue, void *pool,
         rte_pktmbuf_free(head);
         return error;
     }
-    if (rte_eth_tx_burst(port, queue, &head, 1) == 1) return 1;
-    rte_pktmbuf_free(head);
-    return 0;
+    stage_put(port, queue, stage, head);
+    return 1;
 }
 
 #include <stdlib.h>
@@ -604,8 +640,8 @@ static void external_free(void *address, void *opaque) {
     tx_out_put(e->out);
     free(e);
 }
-int ntcp_dpdk_shared_transmit(uint16_t port, uint16_t queue, void *pool,
-    const uint8_t *header, uint16_t header_length,
+int ntcp_dpdk_shared_transmit(uint16_t port, uint16_t queue, struct ntcp_tx_stage *stage,
+    void *pool, const uint8_t *header, uint16_t header_length,
     const struct ntcp_shared_segment *segments, uint16_t count,
     ntcp_release_fn release, void *out) {
     struct rte_mbuf *head = NULL;
@@ -619,6 +655,8 @@ int ntcp_dpdk_shared_transmit(uint16_t port, uint16_t queue, void *pool,
         total += segments[i].length;
     }
     if (total > NTCP_DPDK_MAX_PACKET_LEN) { result = -EMSGSIZE; goto done; }
+    result = 0;
+    if (!stage_room(port, queue, stage)) goto done;
     result = NTCP_DPDK_NOMBUF;
     head = rte_pktmbuf_alloc(pool);
     if (!head) goto done;
@@ -659,11 +697,9 @@ int ntcp_dpdk_shared_transmit(uint16_t port, uint16_t queue, void *pool,
         memset(dst, 0, 60 - total);
         if (rte_pktmbuf_chain(head, pad)) { rte_pktmbuf_free(pad); result = -EINVAL; goto done; }
     }
-    result = 0;
-    if (rte_eth_tx_burst(port, queue, &head, 1) == 1) {
-        head = NULL;
-        result = 1;
-    }
+    stage_put(port, queue, stage, head);
+    head = NULL;
+    result = 1;
 done:
     rte_pktmbuf_free(head);
     for (; consumed < count; ++consumed) release(segments[consumed].lease);
@@ -757,10 +793,12 @@ uint16_t ntcp_dpdk_chunk_refcnt(const void *chunk) {
 }
 
 // Apply TX scheduling, TSO, or TCP checksum offload metadata to `head`, run
-// rte_eth_tx_prepare when an offload is requested, and submit via tx_burst.
-// Always consumes `head` (either handed to the PMD on 1, or freed on 0/error).
-static int prepare_and_send(uint16_t port, uint16_t queue, struct rte_mbuf *head,
-                            const struct ntcp_tx_offload *offload) {
+// rte_eth_tx_prepare when an offload is requested, and stage it, which the
+// caller found room in. Always consumes `head` (staged on 1, or freed on
+// error). tx_prepare runs per packet, so that its refusal stays a typed
+// rejection before submission.
+static int prepare_and_stage(uint16_t port, uint16_t queue, struct ntcp_tx_stage *stage,
+                             struct rte_mbuf *head, const struct ntcp_tx_offload *offload) {
     if (offload->timestamp_offset >= 0) {
         *RTE_MBUF_DYNFIELD(head, offload->timestamp_offset, rte_mbuf_timestamp_t *) =
             offload->timestamp;
@@ -811,13 +849,12 @@ static int prepare_and_send(uint16_t port, uint16_t queue, struct rte_mbuf *head
             return error;
         }
     }
-    if (rte_eth_tx_burst(port, queue, &head, 1) == 1)
-        return 1;
-    rte_pktmbuf_free(head);
-    return 0;
+    stage_put(port, queue, stage, head);
+    return 1;
 }
 
-int ntcp_dpdk_packet_transmit_ext(uint16_t port, uint16_t queue, void *pool,
+int ntcp_dpdk_packet_transmit_ext(uint16_t port, uint16_t queue, struct ntcp_tx_stage *stage,
+    void *pool,
     const uint8_t *header, uint16_t header_length,
     const struct ntcp_ext_part *parts, uint16_t count,
     ntcp_release_fn shared_release,
@@ -849,6 +886,8 @@ int ntcp_dpdk_packet_transmit_ext(uint16_t port, uint16_t queue, void *pool,
             total <= 14u + offload->l3 + offload->l4)
             goto done;
     }
+    result = 0;
+    if (!stage_room(port, queue, stage)) goto done;
     result = NTCP_DPDK_NOMBUF;
     head = rte_pktmbuf_alloc(pool);
     if (!head) goto done;
@@ -928,7 +967,7 @@ int ntcp_dpdk_packet_transmit_ext(uint16_t port, uint16_t queue, void *pool,
         head->pkt_len += pad->data_len;
         tail = pad;
     }
-    result = prepare_and_send(port, queue, head, offload);
+    result = prepare_and_stage(port, queue, stage, head, offload);
     head = NULL;
 done:
     rte_pktmbuf_free(head);
@@ -979,7 +1018,8 @@ static int copy_bytes_into_chain(void *pool, struct rte_mbuf *head,
     return 0;
 }
 
-int ntcp_dpdk_packet_transmit_copy(uint16_t port, uint16_t queue, void *pool,
+int ntcp_dpdk_packet_transmit_copy(uint16_t port, uint16_t queue, struct ntcp_tx_stage *stage,
+    void *pool,
     const uint8_t *header, size_t header_length,
     const struct ntcp_copy_part *parts, size_t count,
     const struct ntcp_tx_offload *offload,
@@ -999,6 +1039,7 @@ int ntcp_dpdk_packet_transmit_copy(uint16_t port, uint16_t queue, void *pool,
             total <= 14u + offload->l3 + offload->l4)
             return -EINVAL;
     }
+    if (!stage_room(port, queue, stage)) return 0;
     struct rte_mbuf *head = rte_pktmbuf_alloc(pool);
     if (!head) return NTCP_DPDK_NOMBUF;
     size_t room = rte_pktmbuf_tailroom(head);
@@ -1031,7 +1072,7 @@ int ntcp_dpdk_packet_transmit_copy(uint16_t port, uint16_t queue, void *pool,
         if (total < wire_len) memset(dst, 0, wire_len - total);
         head->data_len = (uint16_t)wire_len;
         head->pkt_len = (uint32_t)wire_len;
-        return prepare_and_send(port, queue, head, offload);
+        return prepare_and_stage(port, queue, stage, head, offload);
     }
     struct rte_mbuf *cur = head;
     uint8_t *dst = rte_pktmbuf_mtod(head, uint8_t *);
@@ -1061,7 +1102,7 @@ int ntcp_dpdk_packet_transmit_copy(uint16_t port, uint16_t queue, void *pool,
             return status;
         }
     }
-    return prepare_and_send(port, queue, head, offload);
+    return prepare_and_stage(port, queue, stage, head, offload);
 }
 
 // Host setup. Unlike everything above, these functions own EAL, ports, pools

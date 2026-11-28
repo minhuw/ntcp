@@ -29,6 +29,39 @@ unsafe extern "C" {
     fn ntcp_test_tx_free(mbuf: *mut c_void);
 }
 
+// The ring port's TX ring takes 7 frames.
+const RING_SLOTS: usize = 7;
+
+// Fills the ring port's TX ring and, behind it, the adapter's stage, which
+// the full ring leaves staged, with `send`; the next `send` is refused
+// before anything is built for it. The frames sent, for `drain_ring`.
+pub(super) unsafe fn fill_ring(
+    io: &mut Dpdk,
+    mut send: impl FnMut(&mut Dpdk) -> TxOutcome,
+) -> usize {
+    let frames = RING_SLOTS + TX_STAGE_LEN;
+    for _ in 0..frames {
+        assert_eq!(send(io), TxOutcome::Submitted);
+    }
+    assert_eq!(io.flush_transmit().unwrap(), TX_STAGE_LEN);
+    let available = unsafe { ntcp_test_available() };
+    assert_eq!(send(io), TxOutcome::WouldBlock);
+    assert_eq!(unsafe { ntcp_test_available() }, available);
+    frames
+}
+
+// Hands `check` each of `frames` frames, oldest first, as the ring gives
+// them, flushing the stage into the ring whenever it is empty.
+pub(super) unsafe fn drain_ring(io: &mut Dpdk, frames: usize, mut check: impl FnMut(usize)) {
+    for i in 0..frames {
+        if unsafe { ntcp_test_tx_count() } == 0 {
+            io.flush_transmit().unwrap();
+        }
+        check(i);
+    }
+    assert_eq!(io.tx_staged(), 0);
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct TestTxSeg {
@@ -265,21 +298,12 @@ fn scheduled_mbuf_encoding_and_rejection_not_live_launch() {
             packet[14 + l3 + 12] = (l4 as u8 / 4) << 4;
             packet[14 + l3 + 13] = 0x10;
             packet[14 + l3 + 20..14 + l3 + l4].fill(1); // NOP padding
-            for _ in 0..7 {
-                assert_eq!(
-                    io.transmit_segmented(&packet, request).unwrap(),
-                    TxOutcome::Submitted
-                );
-            }
-            let available = ntcp_test_available();
-            assert_eq!(
-                io.transmit_segmented(&packet, request).unwrap(),
-                TxOutcome::WouldBlock
-            );
-            assert_eq!(ntcp_test_available(), available);
-            for _ in 0..7 {
-                ntcp_test_check_tso(l3 as u32, l4 as u32, 100, packet.len() as u32);
-            }
+            let frames = fill_ring(&mut io, |io| {
+                io.transmit_segmented(&packet, request).unwrap()
+            });
+            drain_ring(&mut io, frames, |_| {
+                ntcp_test_check_tso(l3 as u32, l4 as u32, 100, packet.len() as u32)
+            });
             assert_eq!(ntcp_test_available(), 1023);
             let full = io.device_counters().tx_nombuf;
             for leave in [0, 1, 2] {
@@ -323,6 +347,7 @@ fn scheduled_mbuf_encoding_and_rejection_not_live_launch() {
                 TxOutcome::Submitted
             );
             let (mut frame, mut mss) = (vec![0; packet.len()], 0);
+            io.flush_transmit().unwrap();
             let len = ntcp_test_take(frame.as_mut_ptr(), frame.len() as u32, &mut mss);
             assert_eq!((len as usize, mss), (packet.len(), 100));
             assert_eq!(frame[14 + l3 + 13], 0x19);
@@ -446,25 +471,15 @@ fn scheduled_mbuf_encoding_and_rejection_not_live_launch() {
                         .unwrap(),
                     TxOutcome::Submitted
                 );
+                io.flush_transmit().unwrap();
                 ntcp_test_check_scheduled(value, length as u32);
                 assert_eq!(ntcp_test_available(), 1023);
             }
         }
-        for _ in 0..7 {
-            assert_eq!(
-                io.transmit_at(&[7; 64], when, None).unwrap(),
-                TxOutcome::Submitted
-            );
-        }
-        let available = ntcp_test_available();
-        assert_eq!(
-            io.transmit_at(&[7; 129], when, None).unwrap(),
-            TxOutcome::WouldBlock
-        );
-        assert_eq!(ntcp_test_available(), available);
-        for _ in 0..7 {
-            ntcp_test_check_scheduled(when.value, 64);
-        }
+        let frames = fill_ring(&mut io, |io| io.transmit_at(&[7; 64], when, None).unwrap());
+        drain_ring(&mut io, frames, |_| {
+            ntcp_test_check_scheduled(when.value, 64)
+        });
         let full = io.device_counters().tx_nombuf;
         for leave in [0, 1] {
             ntcp_test_hold(leave);
@@ -478,6 +493,7 @@ fn scheduled_mbuf_encoding_and_rejection_not_live_launch() {
         assert_eq!(io.device_counters().tx_nombuf, full + 2);
         // Recycled mbufs do not retain the launch flag for ordinary transmit.
         assert_eq!(io.transmit(&[7; 64]).unwrap(), TxOutcome::Submitted);
+        io.flush_transmit().unwrap();
         ntcp_test_loopback(); // Asserts every segment has zero offload flags.
         assert_eq!(io.receive(&mut [0; 64]).unwrap(), Some(64));
         assert_eq!(ntcp_test_available(), 1023);
@@ -506,6 +522,9 @@ fn scheduled_mbuf_encoding_and_rejection_not_live_launch() {
         }
         let io = Dpdk::from_borrowed(port as u16, 0, 0, ntcp_test_pool()).unwrap();
         pool_exhausted_network(io);
+        assert_eq!(ntcp_test_available(), 1023);
+        let io = Dpdk::from_borrowed(port as u16, 0, 0, ntcp_test_pool()).unwrap();
+        burst_network(io);
         assert_eq!(ntcp_test_available(), 1023);
     }
 }
@@ -854,6 +873,136 @@ unsafe fn checksummed_network(mut io: Dpdk, offload: bool) {
     drop(a);
 }
 
+// ntcp-native over the ring port: what one push or drive sends leaves in
+// one TX burst as the call ends, and nothing stays staged after it while the
+// ring has room. What the ring (7 slots) has no room for stays staged, is
+// more work, and leaves in the next drives, in order.
+unsafe fn burst_network(io: Dpdk) {
+    use ntcp_native::{EthernetNextHop, Link, Network, NetworkConfig, WorkBudget, WriteOptions};
+    let config = |address: &str, side: u8| {
+        let mut config = NetworkConfig::new(address.parse().unwrap(), 1500);
+        config.tcp.max_connections = 2;
+        config.link = Link::Ethernet {
+            local_mac: [2, 0, 0, 0, 0, side],
+            next_hop: EthernetNextHop::Fixed([2, 0, 0, 0, 0, 3 - side]),
+        };
+        config
+    };
+    let incoming = Rc::new(RefCell::new(VecDeque::new()));
+    let outgoing = Rc::new(RefCell::new(VecDeque::new()));
+    let peer = Peer {
+        incoming: incoming.clone(),
+        outgoing: outgoing.clone(),
+    };
+    let mut a = Network::new(config("10.76.0.1", 1), io, [1; 32], 0).unwrap();
+    let mut b = Network::new(config("10.76.0.2", 2), peer, [2; 32], 0).unwrap();
+    let listener = b.listen(9000, 1).unwrap();
+    let client = a.connect("10.76.0.2:9000".parse().unwrap()).unwrap();
+    let budget = WorkBudget::new(64, 64, 64, 64);
+    let mut frame = vec![0; MAX_PACKET_LEN];
+    // The TCP sequence numbers of the frames on the ring, which go to b.
+    let mut take = |incoming: &RefCell<VecDeque<Vec<u8>>>| {
+        let mut sequences = Vec::new();
+        loop {
+            let mut mss = 0;
+            let len = unsafe { ntcp_test_take(frame.as_mut_ptr(), frame.len() as u32, &mut mss) };
+            if len == 0 {
+                return sequences;
+            }
+            let frame = &frame[..len as usize];
+            sequences.push(u32::from_be_bytes(frame[38..42].try_into().unwrap()));
+            incoming.borrow_mut().push_back(frame.to_vec());
+        }
+    };
+    // b's frames back to a.
+    let inject = |outgoing: &RefCell<VecDeque<Vec<u8>>>| {
+        for frame in outgoing.borrow_mut().drain(..) {
+            assert_eq!(
+                unsafe { ntcp_test_inject(frame.as_ptr(), frame.len() as u32) },
+                0
+            );
+        }
+    };
+    let mut now = 0;
+    let mut server = None;
+    for _ in 0..20 {
+        now += 50_000_000;
+        a.drive(now, budget).unwrap();
+        take(&incoming);
+        b.drive(now, budget).unwrap();
+        inject(&outgoing);
+        server = server.or_else(|| b.accept(listener).ok());
+    }
+    assert!(server.is_some());
+    let bursts = |a: &Network<Dpdk>| (a.backend().tx_bursts(), a.backend().tx_burst_packets());
+
+    // A push's segments: staged as it sends them, one burst as it returns.
+    let data = vec![7; 4 * 1448];
+    let receipt = a.try_write(client, &data, WriteOptions::default()).unwrap();
+    assert_eq!(receipt.accepted, data.len());
+    assert_eq!(unsafe { ntcp_test_tx_count() }, 0);
+    let (before, packets) = bursts(&a);
+    let report = a.push(client, now).unwrap();
+    assert!(report.transmitted >= 4, "{report:?}");
+    assert!(!report.more_work, "{report:?}");
+    assert_eq!(a.backend().tx_staged(), 0);
+    assert_eq!(unsafe { ntcp_test_tx_count() } as usize, report.transmitted);
+    assert_eq!(
+        bursts(&a),
+        (before + 1, packets + report.transmitted as u64)
+    );
+    for _ in 0..4 {
+        now += 50_000_000;
+        take(&incoming);
+        b.drive(now, budget).unwrap();
+        inject(&outgoing);
+        a.drive(now, budget).unwrap();
+    }
+    take(&incoming);
+
+    // A drive sending more than the ring takes: its first burst fills the
+    // ring, the rest stays staged, the drive reports more work, and later
+    // drives send it, in order.
+    let data = vec![9; 64 * 1448];
+    let receipt = a.try_write(client, &data, WriteOptions::default()).unwrap();
+    assert!(receipt.accepted > 8 * 1448);
+    let (before, packets) = bursts(&a);
+    let report = a.drive(now, budget).unwrap();
+    let sent = report.transmitted;
+    assert!(sent > RING_SLOTS, "{report:?}");
+    assert_eq!(unsafe { ntcp_test_tx_count() } as usize, RING_SLOTS);
+    assert_eq!(a.backend().tx_staged(), sent - RING_SLOTS);
+    assert_eq!(bursts(&a), (before + 1, packets + RING_SLOTS as u64));
+    assert!(report.more_work);
+    assert_eq!(a.next_deadline(), Some(now));
+    let mut sequences = Vec::new();
+    let mut drives = 0;
+    while a.backend().tx_staged() != 0 {
+        sequences.extend(take(&RefCell::default()));
+        let report = a.drive(now, budget).unwrap();
+        assert_eq!(report.transmitted, 0);
+        drives += 1;
+    }
+    sequences.extend(take(&RefCell::default()));
+    assert_eq!(drives, (sent - RING_SLOTS).div_ceil(RING_SLOTS));
+    assert_eq!(sequences.len(), sent);
+    assert!(sequences.is_sorted_by(|a, b| a < b), "{sequences:?}");
+    assert_eq!(
+        bursts(&a),
+        (before + 1 + drives as u64, packets + sent as u64)
+    );
+    // Nothing staged: a drive with nothing to send makes no burst.
+    let report = a.drive(now, budget).unwrap();
+    assert_eq!(report.transmitted, 0);
+    assert_eq!(bursts(&a).0, before + 1 + drives as u64);
+    // What is left on the rings goes back to the pool.
+    for step in 0..4 {
+        a.drive(30_000_000_000 + step, budget).unwrap();
+        take(&RefCell::default());
+    }
+    drop(a);
+}
+
 // ntcp-native over the ring port while its pool is empty: every frame the
 // Network tries to send finds no mbuf. The attempt is backpressure, as a
 // full TX ring is (TxOutcome::WouldBlock): the frame stays in its slot, is
@@ -1128,6 +1277,7 @@ unsafe fn chunk_and_transmit_packet_ring_test(io: &mut Dpdk) {
         );
         let mut info = TestTxInfo::default();
         let mut segs = [TestTxSeg::default(); 8];
+        io.flush_transmit().unwrap();
         let mbuf = unsafe { ntcp_test_tx_dequeue(&mut info, segs.as_mut_ptr(), 8) };
         assert!(!mbuf.is_null());
         assert_eq!(info.nb_segs, 2);
@@ -1172,6 +1322,7 @@ unsafe fn chunk_and_transmit_packet_ring_test(io: &mut Dpdk) {
             io.transmit_packet(&pkt2, TransmitRequest::default()).unwrap(),
             TxOutcome::Submitted
         );
+        io.flush_transmit().unwrap();
         let mbuf2 = unsafe { ntcp_test_tx_dequeue(&mut info, segs.as_mut_ptr(), 8) };
         assert!(!mbuf2.is_null());
         drop(c2);
@@ -1213,6 +1364,7 @@ unsafe fn chunk_and_transmit_packet_ring_test(io: &mut Dpdk) {
         assert_eq!(chunk::chunk_refcnt(&c), 1);
         let mut info = TestTxInfo::default();
         let mut segs = [TestTxSeg::default(); 8];
+        io.flush_transmit().unwrap();
         let m = unsafe { ntcp_test_tx_dequeue(&mut info, segs.as_mut_ptr(), 8) };
         assert_eq!(info.nb_segs, 1);
         assert_eq!(segs[0].external, 0);
@@ -1243,6 +1395,7 @@ unsafe fn chunk_and_transmit_packet_ring_test(io: &mut Dpdk) {
         );
         assert_eq!(chunk::chunk_refcnt(&c), 1);
         assert_eq!(io.tx_external(), external);
+        io.flush_transmit().unwrap();
         let m = unsafe { ntcp_test_tx_dequeue(&mut info, segs.as_mut_ptr(), 8) };
         assert_eq!(info.pkt_len, 54 + 512);
         for seg in &segs[..info.nb_segs as usize] {
@@ -1265,6 +1418,7 @@ unsafe fn chunk_and_transmit_packet_ring_test(io: &mut Dpdk) {
         );
         assert_eq!(chunk::chunk_refcnt(&c), 2);
         assert_eq!(io.tx_external(), external + 1);
+        io.flush_transmit().unwrap();
         let m = unsafe { ntcp_test_tx_dequeue(&mut info, segs.as_mut_ptr(), 8) };
         assert_eq!(info.nb_segs, 2);
         assert_eq!(segs[1].external, 1);
@@ -1288,6 +1442,7 @@ unsafe fn chunk_and_transmit_packet_ring_test(io: &mut Dpdk) {
             TxOutcome::Submitted
         );
         assert_eq!(chunk::chunk_refcnt(&c), 1);
+        io.flush_transmit().unwrap();
         let m = unsafe { ntcp_test_tx_dequeue(&mut info, segs.as_mut_ptr(), 8) };
         for seg in &segs[..info.nb_segs as usize] {
             assert_eq!(seg.external, 0);
@@ -1309,6 +1464,7 @@ unsafe fn chunk_and_transmit_packet_ring_test(io: &mut Dpdk) {
             .unwrap(),
             TxOutcome::Submitted
         );
+        io.flush_transmit().unwrap();
         let m = unsafe { ntcp_test_tx_dequeue(&mut info, segs.as_mut_ptr(), 8) };
         assert_eq!(info.nb_segs, 1);
         assert_eq!(info.pkt_len, 60);
@@ -1332,6 +1488,7 @@ unsafe fn chunk_and_transmit_packet_ring_test(io: &mut Dpdk) {
             .unwrap(),
             TxOutcome::Submitted
         );
+        io.flush_transmit().unwrap();
         let m = unsafe { ntcp_test_tx_dequeue(&mut info, segs.as_mut_ptr(), 8) };
         assert_eq!(info.nb_segs, 1);
         assert_eq!(info.pkt_len, 60);
@@ -1356,6 +1513,7 @@ unsafe fn chunk_and_transmit_packet_ring_test(io: &mut Dpdk) {
             .unwrap(),
             TxOutcome::Submitted
         );
+        io.flush_transmit().unwrap();
         let m = unsafe { ntcp_test_tx_dequeue(&mut info, segs.as_mut_ptr(), 8) };
         assert_eq!(info.nb_segs, 3); // head (34) + ext (10) + zero pad (16) = 60
         assert_eq!(info.pkt_len, 60);
@@ -1389,6 +1547,7 @@ unsafe fn chunk_and_transmit_packet_ring_test(io: &mut Dpdk) {
             TxOutcome::Submitted
         );
         assert_eq!(chunk::chunk_refcnt(&c), 3); // owner + 2 extbufs (NOT 3!)
+        io.flush_transmit().unwrap();
         let m = unsafe { ntcp_test_tx_dequeue(&mut info, segs.as_mut_ptr(), 8) };
         assert_eq!(info.nb_segs, 3);
         assert_eq!(segs[1].external, 1);
@@ -1432,6 +1591,7 @@ unsafe fn chunk_and_transmit_packet_ring_test(io: &mut Dpdk) {
         );
         drop(sub_payload); // Lease still held by TX mbuf!
         assert_eq!(released.load(Ordering::SeqCst), 0);
+        io.flush_transmit().unwrap();
         let m = unsafe { ntcp_test_tx_dequeue(&mut info, segs.as_mut_ptr(), 8) };
         assert_eq!(info.nb_segs, 3);
         assert_eq!(segs[1].external, 1);
@@ -1461,6 +1621,7 @@ unsafe fn chunk_and_transmit_packet_ring_test(io: &mut Dpdk) {
             TxOutcome::Submitted
         );
         assert_eq!(chunk::chunk_refcnt(&c), 1);
+        io.flush_transmit().unwrap();
         let m = unsafe { ntcp_test_tx_dequeue(&mut info, segs.as_mut_ptr(), 8) };
         assert_eq!(info.pkt_len, 54 + 300);
         for seg in &segs[..info.nb_segs as usize] {
@@ -1638,6 +1799,7 @@ unsafe fn chunk_and_transmit_packet_ring_test(io: &mut Dpdk) {
                 );
                 let mut info = TestTxInfo::default();
                 let mut segs = [TestTxSeg::default(); 8];
+                io.flush_transmit().unwrap();
                 let m = unsafe { ntcp_test_tx_dequeue(&mut info, segs.as_mut_ptr(), 8) };
                 assert!(!m.is_null());
                 unsafe {
@@ -1715,6 +1877,7 @@ unsafe fn chunk_and_transmit_packet_ring_test(io: &mut Dpdk) {
                 );
                 let mut info = TestTxInfo::default();
                 let mut segs = [TestTxSeg::default(); 8];
+                io.flush_transmit().unwrap();
                 let m = unsafe { ntcp_test_tx_dequeue(&mut info, segs.as_mut_ptr(), 8) };
                 assert!(!m.is_null());
                 if expect_ext {
@@ -1793,6 +1956,7 @@ unsafe fn chunk_and_transmit_packet_ring_test(io: &mut Dpdk) {
             );
             let mut info = TestTxInfo::default();
             let mut segs = [TestTxSeg::default(); 8];
+            io.flush_transmit().unwrap();
             let m = unsafe { ntcp_test_tx_dequeue(&mut info, segs.as_mut_ptr(), 8) };
             assert!(!m.is_null());
             assert_eq!(info.has_timestamp, 1);
@@ -2039,6 +2203,7 @@ unsafe fn later_burst_ring_test(io: &mut Dpdk) {
         io.reclaim_transmit(1).unwrap_err().kind(),
         io::ErrorKind::Unsupported
     );
+    io.flush_transmit().unwrap();
     let m = unsafe { ntcp_test_tx_dequeue(&mut info, segs.as_mut_ptr(), 16) };
     assert_eq!((info.nb_segs, segs[1].external), (2, 1));
     unsafe { ntcp_test_tx_free(m) };
@@ -2070,6 +2235,7 @@ unsafe fn later_burst_ring_test(io: &mut Dpdk) {
     // The mbuf the device still holds keeps no reference to the lease.
     drop(lease);
     assert_eq!(released.load(Ordering::SeqCst), 1);
+    io.flush_transmit().unwrap();
     let m = unsafe { ntcp_test_tx_dequeue(&mut info, segs.as_mut_ptr(), 16) };
     assert_eq!(info.pkt_len, 54 + 1000);
     for seg in &segs[..usize::from(info.nb_segs)] {

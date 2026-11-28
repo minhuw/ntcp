@@ -1488,6 +1488,9 @@ impl PacketIo for HostedQueue {
     fn reclaim_transmit(&mut self, budget: usize) -> io::Result<usize> {
         self.io.reclaim_transmit(budget)
     }
+    fn flush_transmit(&mut self) -> io::Result<usize> {
+        self.io.flush_transmit()
+    }
     fn zero_copy_payload_supported(&self, payload: &Payload) -> bool {
         self.io.zero_copy_payload_supported(payload)
     }

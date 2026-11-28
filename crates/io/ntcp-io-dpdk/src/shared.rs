@@ -25,6 +25,7 @@ unsafe extern "C" {
     fn ntcp_dpdk_shared_transmit(
         port: u16,
         queue: u16,
+        stage: *mut TxStage,
         pool: *mut c_void,
         header: *const u8,
         header_length: u16,
@@ -295,6 +296,7 @@ impl Dpdk {
             ntcp_dpdk_shared_transmit(
                 self.port,
                 self.tx_queue,
+                &mut self.tx_stage,
                 self.pool.as_ptr(),
                 packet.header.as_ptr(),
                 packet.header.len() as u16,
@@ -413,31 +415,22 @@ pub(super) fn ring_test(io: &mut Dpdk) {
         }
         // A lease freed on failure is not out.
         assert_eq!(io.tx_out(), 0);
-        for i in 0..7 {
-            assert_eq!(
-                io.transmit_zero_copy(&packet).unwrap(),
-                TxOutcome::Submitted
-            );
-            assert_eq!(io.tx_out(), i + 1);
-        }
-        // Leases are out: reclaim reaches the PMD.
+        let before = io.device_counters().tx_nombuf;
+        let frames = unsafe {
+            super::scheduling_tests::fill_ring(io, |io| io.transmit_zero_copy(&packet).unwrap())
+        };
+        assert_eq!(io.device_counters().tx_nombuf, before); // The ring was full.
+        // One per lease mbuf, staged or in the ring: reclaim reaches the PMD.
+        assert_eq!(io.tx_out(), frames as u64);
         assert_eq!(
             io.reclaim_transmit(1).unwrap_err().kind(),
             io::ErrorKind::Unsupported
         );
-        let available = unsafe { ntcp_test_available() };
-        let before = io.device_counters().tx_nombuf;
-        assert_eq!(
-            io.transmit_zero_copy(&packet).unwrap(),
-            TxOutcome::WouldBlock
-        );
-        assert_eq!(unsafe { ntcp_test_available() }, available);
-        assert_eq!(io.device_counters().tx_nombuf, before); // The ring was full.
         let prior = count.load(Ordering::SeqCst);
         drop(packet); // all remaining per-send leases now belong to real mbufs.
-        for i in 0..7 {
-            assert_eq!(count.load(Ordering::SeqCst), prior);
-            unsafe {
+        unsafe {
+            super::scheduling_tests::drain_ring(io, frames, |i| {
+                assert_eq!(count.load(Ordering::SeqCst), prior);
                 ntcp_test_check_shared(
                     original.add(start),
                     (end - start) as u32,
@@ -445,11 +438,14 @@ pub(super) fn ring_test(io: &mut Dpdk) {
                     0,
                     34,
                     (34 + end - start) as u32,
-                )
-            };
-            assert_eq!(count.load(Ordering::SeqCst), prior + usize::from(i == 6));
-            assert_eq!(io.tx_out(), 6 - i);
-        }
+                );
+                assert_eq!(
+                    count.load(Ordering::SeqCst),
+                    prior + usize::from(i == frames - 1)
+                );
+            })
+        };
+        assert_eq!(io.tx_out(), 0);
         assert_eq!(unsafe { ntcp_test_available() }, 1023);
         assert_eq!(io.reclaim_transmit(1).unwrap(), 0);
     }
@@ -471,6 +467,7 @@ pub(super) fn ring_test(io: &mut Dpdk) {
     drop(packet);
     drop(lease);
     assert_eq!(count.load(Ordering::SeqCst), 2);
+    io.flush_transmit().unwrap();
     unsafe { ntcp_test_check_shared(original.add(3), 13, original.add(100), 7, 34, 54) };
     assert_eq!(count.load(Ordering::SeqCst), 3);
     assert_eq!(io.tx_out(), 0);

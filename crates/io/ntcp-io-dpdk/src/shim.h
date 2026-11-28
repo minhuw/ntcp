@@ -3,11 +3,25 @@
 #include <stddef.h>
 #include <stdint.h>
 #define NTCP_DPDK_MAX_PACKET_LEN 65535u
-// The transmit calls return 1 when the PMD took the packet, 0 when its TX
-// ring did not (or, shared, a heap allocation failed), NTCP_DPDK_NOMBUF when
-// the pool had no mbuf for it, and a negative errno when the packet was
-// refused. Nothing is kept on 0 or NTCP_DPDK_NOMBUF: the caller may retry.
+// The transmit calls return 1 when the packet was staged for the PMD, 0
+// when the stage was full and the PMD took none of it (or, shared, a heap
+// allocation failed), NTCP_DPDK_NOMBUF when the pool had no mbuf for it,
+// and a negative errno when the packet was refused. Nothing is kept on 0
+// or NTCP_DPDK_NOMBUF: the caller may retry.
 #define NTCP_DPDK_NOMBUF 2
+// Prepared mbufs of one TX queue, oldest first, that go to the PMD in one
+// rte_eth_tx_burst when the stage fills or at ntcp_dpdk_tx_flush: one
+// doorbell for a burst, as Linux's xmit_more. What the PMD does not take
+// stays staged, in order, for the next flush.
+#define NTCP_TX_STAGE 32
+struct ntcp_tx_stage {
+    uint16_t count;
+    void *mbufs[NTCP_TX_STAGE];
+    // rte_eth_tx_burst calls, and the packets they handed the PMD.
+    uint64_t bursts, packets;
+};
+uint16_t ntcp_dpdk_tx_flush(uint16_t port, uint16_t queue, struct ntcp_tx_stage *stage);
+void ntcp_dpdk_tx_stage_free(struct ntcp_tx_stage *stage);
 // ntcp_dpdk_receive_meta: the mbuf is to be copied, not held.
 #define NTCP_DPDK_COPY 2
 int ntcp_dpdk_get_mtu(uint16_t port, uint16_t *mtu);
@@ -47,12 +61,12 @@ void ntcp_dpdk_pool_geometry(const void *pool, uint32_t *element, uint32_t *cach
                              uint32_t *size);
 uint16_t ntcp_dpdk_pool_room(const void *pool);
 int ntcp_dpdk_tx_checksum_check(uint16_t port, uint16_t queue);
-int ntcp_dpdk_transmit(uint16_t port, uint16_t queue, void *pool,
+int ntcp_dpdk_transmit(uint16_t port, uint16_t queue, struct ntcp_tx_stage *stage, void *pool,
                        const uint8_t *packet, size_t length, int timestamp_offset,
                        uint64_t timestamp_flag, uint64_t timestamp, uint16_t l3);
 struct ntcp_tso_config { uint16_t mtu, room, max_descriptors; };
 int ntcp_dpdk_tso_check(uint16_t port, uint16_t queue, void *pool, struct ntcp_tso_config *config);
-int ntcp_dpdk_tso_transmit(uint16_t port, uint16_t queue, void *pool,
+int ntcp_dpdk_tso_transmit(uint16_t port, uint16_t queue, struct ntcp_tx_stage *stage, void *pool,
     const uint8_t *packet, size_t length, uint16_t l3, uint16_t mss,
     const struct ntcp_tso_config *config);
 
@@ -73,7 +87,8 @@ void ntcp_dpdk_tx_out_leave(void *out);
 int ntcp_dpdk_shared_check(uint16_t port, uint16_t queue, void *pool, int later_burst,
                            uint16_t *limit, int *stage);
 // Takes every lease, including on rejection or allocation failure.
-int ntcp_dpdk_shared_transmit(uint16_t port, uint16_t queue, void *pool,
+int ntcp_dpdk_shared_transmit(uint16_t port, uint16_t queue, struct ntcp_tx_stage *stage,
+    void *pool,
     const uint8_t *header, uint16_t header_length,
     const struct ntcp_shared_segment *segments, uint16_t count,
     ntcp_release_fn release, void *out);
@@ -117,13 +132,15 @@ struct ntcp_copy_part {
 // Takes every NTCP_EXT_SHARED lease, including on rejection or allocation
 // failure. NTCP_EXT_CHUNK entries bump the chunk's embedded extbuf refcnt
 // without per-packet heap allocation.
-int ntcp_dpdk_packet_transmit_ext(uint16_t port, uint16_t queue, void *pool,
+int ntcp_dpdk_packet_transmit_ext(uint16_t port, uint16_t queue, struct ntcp_tx_stage *stage,
+    void *pool,
     const uint8_t *header, uint16_t header_length,
     const struct ntcp_ext_part *parts, uint16_t count,
     ntcp_release_fn shared_release,
     const struct ntcp_tx_offload *offload, void *out);
 
-int ntcp_dpdk_packet_transmit_copy(uint16_t port, uint16_t queue, void *pool,
+int ntcp_dpdk_packet_transmit_copy(uint16_t port, uint16_t queue, struct ntcp_tx_stage *stage,
+    void *pool,
     const uint8_t *header, size_t header_length,
     const struct ntcp_copy_part *parts, size_t count,
     const struct ntcp_tx_offload *offload,

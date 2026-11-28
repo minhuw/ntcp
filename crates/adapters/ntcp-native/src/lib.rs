@@ -268,6 +268,9 @@ pub struct Network<P: PacketIo> {
     tx_pending: usize,
     // Slots in `tx` holding a frame whose next hop ARP is resolving.
     tx_held: usize,
+    // Submitted frames the backend still kept after the last egress pass's
+    // flush, for want of device room (`PacketIo::flush_transmit`).
+    tx_staged: usize,
     // Slots in `tx` holding a frame, held or not, ascending.
     tx_frames: Vec<usize>,
     // An ARP packet was taken in since held output was last released: a
@@ -1115,6 +1118,7 @@ impl<P: PacketIo> Network<P> {
             tx,
             tx_pending: 0,
             tx_held: 0,
+            tx_staged: 0,
             tx_frames,
             arp_input: false,
             shared_neighbors,

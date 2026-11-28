@@ -2014,6 +2014,15 @@ impl Owner {
             // stays reachable while output is held (a restriction may be
             // what releases it).
             self.service_control();
+            // The pass's output that backends staged goes to their devices
+            // before the owner waits (`PacketIo::flush_transmit`).
+            if self.ports.iter_mut().any(|port| {
+                port.ethernet
+                    .as_mut()
+                    .is_some_and(|b| b.io.flush_transmit().is_err())
+            }) {
+                break 'run;
+            }
             // Bounded owner work and a 1ms ceiling also cover shared wakefd consumers.
             let wait = self.output_wait();
             // Keep admission open while teardown has room; packet capture must

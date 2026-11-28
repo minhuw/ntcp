@@ -212,6 +212,7 @@ fn real_ring_pmd_copy_and_ownership() {
                 assert_eq!(io.transmit(&packet).unwrap(), TxOutcome::Submitted);
                 packet.fill(0); // Submitted retained no caller borrow.
                 assert!(ntcp_test_available() < 1023); // Not freed while queued.
+                io.flush_transmit().unwrap();
                 let segments = ntcp_test_loopback();
                 assert_eq!(segments as usize, length.div_ceil(128));
                 assert_eq!(io.receive(&mut out).unwrap(), Some(length));
@@ -239,6 +240,7 @@ fn real_ring_pmd_copy_and_ownership() {
                 packet.extend_from_slice(&[0x08, 0x00]);
                 packet.resize(64, 0x22);
                 assert_eq!(io.transmit(&packet).unwrap(), TxOutcome::Submitted);
+                io.flush_transmit().unwrap();
                 ntcp_test_loopback();
                 assert_eq!(io.receive(&mut out).unwrap(), Some(packet.len()));
                 assert_eq!(&out[..packet.len()], packet.as_slice());
@@ -246,6 +248,7 @@ fn real_ring_pmd_copy_and_ownership() {
             }
 
             assert_eq!(io.transmit(&[7; 129]).unwrap(), TxOutcome::Submitted);
+            io.flush_transmit().unwrap();
             ntcp_test_loopback();
             let mut short = [0xa5; 128];
             assert!(io.receive(&mut short).is_err());
@@ -255,18 +258,52 @@ fn real_ring_pmd_copy_and_ownership() {
             assert!(io.receive(&mut out).is_err());
             assert_eq!(ntcp_test_available(), 1023);
 
+            // Transmits stage; the flush hands the ring all of them in one
+            // burst.
+            let (bursts, packets) = (io.tx_bursts(), io.tx_burst_packets());
             for _ in 0..7 {
                 assert_eq!(io.transmit(&[8; 64]).unwrap(), TxOutcome::Submitted);
             }
+            assert_eq!((ntcp_test_tx_count(), io.tx_staged()), (0, 7));
+            assert_eq!(io.flush_transmit().unwrap(), 0);
+            assert_eq!((ntcp_test_tx_count(), io.tx_staged()), (7, 0));
+            assert_eq!(
+                (io.tx_bursts(), io.tx_burst_packets()),
+                (bursts + 1, packets + 7)
+            );
+            assert_eq!(io.flush_transmit().unwrap(), 0);
+            assert_eq!(io.tx_bursts(), bursts + 1); // Nothing staged, no burst.
+            // The ring (7 slots) is full: what follows stays staged, the
+            // stage's 32 submitted, and the next frame is refused before
+            // anything is built for it.
+            for i in 0..32 {
+                assert_eq!(io.transmit(&[10 + i; 64]).unwrap(), TxOutcome::Submitted);
+            }
+            assert_eq!(io.flush_transmit().unwrap(), 32);
+            assert_eq!(io.tx_burst_packets(), packets + 7);
             let available = ntcp_test_available();
             assert_eq!(io.transmit(&[9; 129]).unwrap(), TxOutcome::WouldBlock);
-            assert_eq!(ntcp_test_available(), available); // Whole unsent chain freed.
+            assert_eq!(ntcp_test_available(), available);
             // A full TX ring is not a pool shortage.
             assert_eq!(io.device_counters(), DeviceCounters::default());
             for _ in 0..7 {
+                io.flush_transmit().unwrap();
                 ntcp_test_loopback();
                 assert_eq!(io.receive(&mut out).unwrap(), Some(64));
+                assert_eq!(out[..64], [8; 64]);
             }
+            // Each flush, the ring takes the oldest it has room for, and
+            // the rest stays staged, in order.
+            for (sent, left) in [(0, 25), (7, 18), (14, 11), (21, 4), (28, 0)] {
+                assert_eq!(io.flush_transmit().unwrap(), left);
+                for i in sent..32 - left {
+                    io.flush_transmit().unwrap();
+                    ntcp_test_loopback();
+                    assert_eq!(io.receive(&mut out).unwrap(), Some(64));
+                    assert_eq!(out[..64], [10 + i as u8; 64]);
+                }
+            }
+            assert_eq!(io.tx_burst_packets(), packets + 39);
             assert_eq!(ntcp_test_available(), 1023);
             for leave in [0, 1] {
                 ntcp_test_hold(leave);
@@ -294,6 +331,7 @@ fn real_ring_pmd_copy_and_ownership() {
         transmit_rewrite_and_midchain_nombuf(port as u16, pool);
         let mut again = Dpdk::from_borrowed(port as u16, 0, 0, pool).unwrap();
         assert_eq!(again.transmit(&[1; 64]).unwrap(), TxOutcome::Submitted);
+        again.flush_transmit().unwrap();
         ntcp_test_loopback();
         assert_eq!(again.receive(&mut out).unwrap(), Some(64));
     }
@@ -308,6 +346,7 @@ unsafe fn buffered_receive_ownership(port: u16, pool: *mut c_void) {
             let mut io = Dpdk::from_borrowed(port, 0, 0, pool).unwrap();
             for sequence in 0..12u8 {
                 assert_eq!(io.transmit(&[sequence; 64]).unwrap(), TxOutcome::Submitted);
+                io.flush_transmit().unwrap();
                 ntcp_test_loopback();
             }
             assert_eq!(ntcp_test_available(), 1023 - 12);
@@ -320,6 +359,7 @@ unsafe fn buffered_receive_ownership(port: u16, pool: *mut c_void) {
             assert_eq!(ntcp_test_available(), 1023 - 11);
             // A new arrival must follow the already prefetched packets.
             assert_eq!(io.transmit(&[12; 64]).unwrap(), TxOutcome::Submitted);
+            io.flush_transmit().unwrap();
             ntcp_test_loopback();
             for sequence in 1..=12u8 {
                 assert_eq!(io.receive(&mut out).unwrap(), Some(64));
@@ -353,6 +393,7 @@ unsafe fn buffered_receive_ownership(port: u16, pool: *mut c_void) {
             assert_eq!(ntcp_test_available(), 1023);
 
             assert_eq!(io.transmit(&[0x11; 64]).unwrap(), TxOutcome::Submitted);
+            io.flush_transmit().unwrap();
             ntcp_test_loopback();
             ntcp_test_transformed(0);
             ntcp_test_corrupt();
@@ -361,6 +402,7 @@ unsafe fn buffered_receive_ownership(port: u16, pool: *mut c_void) {
                     io.transmit(&vec![value; length]).unwrap(),
                     TxOutcome::Submitted
                 );
+                io.flush_transmit().unwrap();
                 ntcp_test_loopback();
             }
             assert_eq!(io.receive(&mut out).unwrap(), Some(64));
@@ -391,6 +433,7 @@ unsafe fn buffered_receive_ownership(port: u16, pool: *mut c_void) {
             let mut io = Dpdk::from_borrowed(port, 0, 0, pool).unwrap();
             for value in 0..3u8 {
                 assert_eq!(io.transmit(&[value; 129]).unwrap(), TxOutcome::Submitted);
+                io.flush_transmit().unwrap();
                 assert_eq!(ntcp_test_loopback(), 2);
             }
             assert_eq!(io.receive(&mut out).unwrap(), Some(129));
@@ -406,6 +449,7 @@ unsafe fn buffered_receive_ownership(port: u16, pool: *mut c_void) {
             let mut io = Dpdk::from_borrowed(port, 0, 0, pool).unwrap();
             for sequence in 0..40u8 {
                 assert_eq!(io.transmit(&[sequence; 64]).unwrap(), TxOutcome::Submitted);
+                io.flush_transmit().unwrap();
                 ntcp_test_loopback();
             }
             assert_eq!(io.receive(&mut out).unwrap(), Some(64));
@@ -447,6 +491,7 @@ unsafe fn frames_by_reference(port: u16, pool: *mut c_void) {
         let packet: Vec<u8> = (0..100u8).collect();
         for _ in 0..2 {
             assert_eq!(io.transmit(&packet).unwrap(), TxOutcome::Submitted);
+            io.flush_transmit().unwrap();
             ntcp_test_loopback();
         }
         let copied = io.receive_with_metadata(&mut out).unwrap().unwrap();
@@ -478,6 +523,7 @@ unsafe fn frames_by_reference(port: u16, pool: *mut c_void) {
         let mut frames = Vec::new();
         for value in 0..4u8 {
             assert_eq!(io.transmit(&[value; 64]).unwrap(), TxOutcome::Submitted);
+            io.flush_transmit().unwrap();
             ntcp_test_loopback();
             frames.push(io.receive_whole(&mut scratch).unwrap().unwrap().frame);
         }
@@ -497,6 +543,7 @@ unsafe fn frames_by_reference(port: u16, pool: *mut c_void) {
         // A scatter chain (129 octets in 128-octet mbufs) and an
         // extbuf-attached mbuf are copied into heap frames.
         assert_eq!(io.transmit(&[0x33; 129]).unwrap(), TxOutcome::Submitted);
+        io.flush_transmit().unwrap();
         assert_eq!(ntcp_test_loopback(), 2);
         let chain = io.receive_whole(&mut scratch).unwrap().unwrap();
         assert!(chain.frame.is_heap());
@@ -960,6 +1007,7 @@ unsafe fn transmit_rewrite_and_midchain_nombuf(port: u16, pool: *mut c_void) {
         for length in [1usize, 64, 127, 128, 129, 255, 256, 257, 384, 385] {
             let packet = make_pattern_packet((length % 251) as u8, length);
             assert_eq!(io.transmit(&packet).unwrap(), TxOutcome::Submitted);
+            io.flush_transmit().unwrap();
             assert_eq!(ntcp_test_loopback() as usize, length.div_ceil(128));
             assert_eq!(io.receive(&mut out).unwrap(), Some(length));
             assert_eq!(&out[..length], packet.as_slice());
@@ -983,6 +1031,7 @@ unsafe fn transmit_rewrite_and_midchain_nombuf(port: u16, pool: *mut c_void) {
         ntcp_test_hold(3);
         assert_eq!(io.transmit(&three_seg).unwrap(), TxOutcome::Submitted);
         assert_eq!(ntcp_test_available(), 0);
+        io.flush_transmit().unwrap();
         assert_eq!(ntcp_test_loopback(), 3);
         assert_eq!(io.receive(&mut out).unwrap(), Some(257));
         assert_eq!(&out[..257], three_seg.as_slice());

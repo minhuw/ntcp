@@ -238,12 +238,14 @@ fn port_lifecycle(eal: &'static Eal) {
         for len in [64, 1514, 3000] {
             let sent = frame(len as u8, len);
             assert_eq!(one.transmit(&sent).unwrap(), TxOutcome::Submitted);
+            one.flush_transmit().unwrap();
             assert_eq!(two.receive(&mut out).unwrap(), None);
             assert_eq!(one.receive(&mut out).unwrap(), Some(len));
             assert_eq!(&out[..len], sent.as_slice());
         }
         let sent = frame(2, 128);
         assert_eq!(two.transmit(&sent).unwrap(), TxOutcome::Submitted);
+        two.flush_transmit().unwrap();
         let packet = two.receive_with_metadata(&mut out).unwrap().unwrap();
         assert_eq!(&out[..packet.len], sent.as_slice());
         assert_eq!(packet.timestamps.hardware, None);
@@ -262,6 +264,7 @@ fn port_lifecycle(eal: &'static Eal) {
     let mut out = vec![0; 2048];
     let sent = frame(9, 60);
     assert_eq!(main.transmit(&sent).unwrap(), TxOutcome::Submitted);
+    main.flush_transmit().unwrap();
     assert_eq!(main.receive(&mut out).unwrap(), Some(60));
     assert_eq!(&out[..60], sent.as_slice());
     // The hosted queue forwards the frame path to its adapter. Four queues'
@@ -275,6 +278,7 @@ fn port_lifecycle(eal: &'static Eal) {
     );
     let sent = frame(4, 200);
     assert_eq!(main.transmit(&sent).unwrap(), TxOutcome::Submitted);
+    main.flush_transmit().unwrap();
     let received = main.receive_whole(&mut out).unwrap().unwrap();
     assert_eq!(received.frame.as_slice(), sent.as_slice());
     assert_eq!(received.metadata.len, 200);
@@ -294,6 +298,7 @@ fn port_lifecycle(eal: &'static Eal) {
     );
     let sent = frame(3, 100);
     assert_eq!(last.transmit(&sent).unwrap(), TxOutcome::Submitted);
+    last.flush_transmit().unwrap();
     assert_eq!(last.receive(&mut out).unwrap(), Some(100));
     assert_eq!(pools(), (4, 4));
     drop(last);
@@ -405,6 +410,7 @@ fn mac_addresses(eal: &'static Eal) {
             .unwrap(),
         TxOutcome::Submitted
     );
+    queue.flush_transmit().unwrap();
     assert_eq!(queue.mac_address().unwrap(), drawn);
     let chosen = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
     // SAFETY: EAL is initialized; the address has six octets.
@@ -574,6 +580,7 @@ fn segmentation_not_offered(eal: &'static Eal) {
     assert_eq!(queue.tcp_segmentation_capabilities(), None);
     let (sent, mut out) = (frame(4, 3000), vec![0; 4096]);
     assert_eq!(queue.transmit(&sent).unwrap(), TxOutcome::Submitted);
+    queue.flush_transmit().unwrap();
     assert_eq!(queue.receive(&mut out).unwrap(), Some(sent.len()));
     assert_eq!(&out[..sent.len()], sent.as_slice());
     drop((port, queue));
@@ -689,6 +696,7 @@ fn held_frames(eal: &'static Eal) {
     let mut by_view = Vec::new();
     for sent in &burst {
         assert_eq!(queue.transmit(sent).unwrap(), TxOutcome::Submitted);
+        queue.flush_transmit().unwrap();
     }
     let mut held_burst = Vec::new();
     for _ in 0..burst.len() {
@@ -706,6 +714,7 @@ fn held_frames(eal: &'static Eal) {
     let mut by_copy = Vec::new();
     for sent in &burst {
         assert_eq!(queue.transmit(sent).unwrap(), TxOutcome::Submitted);
+        queue.flush_transmit().unwrap();
     }
     for _ in 0..burst.len() {
         let meta = queue.receive_with_metadata(&mut scratch).unwrap().unwrap();
@@ -718,6 +727,7 @@ fn held_frames(eal: &'static Eal) {
     for len in [60, 1514] {
         let sent = frame(len as u8, len);
         assert_eq!(queue.transmit(&sent).unwrap(), TxOutcome::Submitted);
+        queue.flush_transmit().unwrap();
         let received = queue.receive_whole(&mut scratch).unwrap().unwrap();
         assert_eq!(received.frame.as_slice(), sent.as_slice());
         assert_eq!(received.frame.truesize(), 2368);
@@ -789,6 +799,9 @@ fn hosted_network_e2e(eal: &'static Eal) {
         }
         fn transmit(&mut self, packet: &[u8]) -> std::io::Result<TxOutcome> {
             self.tx.borrow_mut().transmit(packet)
+        }
+        fn flush_transmit(&mut self) -> std::io::Result<usize> {
+            self.tx.borrow_mut().flush_transmit()
         }
         fn transmit_packet(
             &mut self,
@@ -963,6 +976,7 @@ fn outstanding_mbufs_retain_pool(eal: &'static Eal) {
     let port = Port::start(eal, PortConfig::new("net_ring9")).unwrap();
     let mut queue = port.take_queue(0).unwrap().attach().unwrap();
     assert_eq!(queue.transmit(&frame(1, 64)).unwrap(), TxOutcome::Submitted);
+    queue.flush_transmit().unwrap();
     drop(port);
     drop(queue); // Ring close frees the ring with the mbuf still in it.
     assert_eq!(port_named("net_ring9"), None);
