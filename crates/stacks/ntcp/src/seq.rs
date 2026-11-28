@@ -23,15 +23,12 @@ impl Seq {
 
     // False at a distance of exactly 2^31, where the order is undefined.
     pub(crate) fn after(self, other: Self) -> bool {
-        self.serial_cmp(other) == Some(Ordering::Greater)
+        self.distance_from(other).wrapping_sub(1) < 0x7fff_ffff
     }
 
     // False at a distance of exactly 2^31, where the order is undefined.
     pub(crate) fn at_or_after(self, other: Self) -> bool {
-        matches!(
-            self.serial_cmp(other),
-            Some(Ordering::Equal | Ordering::Greater)
-        )
+        self.distance_from(other) < 0x8000_0000
     }
 
     pub(crate) fn wrapping_add(self, amount: u32) -> Self {
@@ -107,6 +104,40 @@ mod tests {
         assert!(!Seq(u32::MAX).at_or_after(Seq(0)));
         assert!(Seq(5).after(Seq(u32::MAX - 5)));
         assert!(!Seq(u32::MAX - 5).at_or_after(Seq(5)));
+    }
+
+    #[test]
+    fn closed_forms_match_serial_cmp() {
+        let check = |a: Seq, b: Seq| {
+            let order = a.serial_cmp(b);
+            assert_eq!(a.after(b), order == Some(Ordering::Greater), "{a:?} {b:?}");
+            assert_eq!(
+                a.at_or_after(b),
+                matches!(order, Some(Ordering::Equal | Ordering::Greater)),
+                "{a:?} {b:?}"
+            );
+        };
+        let bases = [0, 1, 42, 0x7fff_ffff, 0x8000_0000, u32::MAX - 1, u32::MAX];
+        for center in [0, 0x7fff_ffff, 0x8000_0000, 0x8000_0001, u32::MAX] {
+            for offset in 0..=512u32 {
+                for distance in [center.wrapping_add(offset), center.wrapping_sub(offset)] {
+                    for base in bases {
+                        check(Seq(base).wrapping_add(distance), Seq(base));
+                    }
+                }
+            }
+        }
+        // xorshift32 sweep over arbitrary pairs.
+        let mut state = 0x9e37_79b9u32;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state
+        };
+        for _ in 0..1_000_000 {
+            check(Seq(next()), Seq(next()));
+        }
     }
 
     #[test]
