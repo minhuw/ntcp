@@ -1151,8 +1151,9 @@ impl TupleEntries {
 struct TupleTable {
     entries: TupleEntries,
     // Two remembered buckets per port-indexed set. A pair of flows
-    // hashing to one set can both use the checked table entries.
-    hints: [Cell<[u16; 2]>; 32],
+    // hashing to one set can both use the checked table entries. One set
+    // per bucket (at most one per port value), allocated with the table.
+    hints: Vec<Cell<[u16; 2]>>,
 }
 impl TupleTable {
     fn new(capacity: usize) -> Result<Self, EndpointError> {
@@ -1160,13 +1161,18 @@ impl TupleTable {
             .checked_mul(2)
             .and_then(usize::checked_next_power_of_two)
             .ok_or(EndpointError::LimitReached)?;
+        let sets = count.min(1 << 16);
+        let mut hints = Vec::new();
+        hints.try_reserve_exact(sets).map_err(|_| Error::NoMemory)?;
+        hints.resize(sets, Cell::new([0; 2]));
         Ok(Self {
             entries: TupleEntries::new(count)?,
-            hints: [const { Cell::new([0; 2]) }; 32],
+            hints,
         })
     }
     fn port_hint(&self, local: u16, remote: u16) -> &Cell<[u16; 2]> {
-        &self.hints[usize::from(local ^ remote) % self.hints.len()]
+        // A power of two, like the bucket count.
+        &self.hints[usize::from(local ^ remote) & (self.hints.len() - 1)]
     }
     fn hint(&self, tuple: ScopedTuple) -> &Cell<[u16; 2]> {
         self.port_hint(tuple.tuple.local.port(), tuple.tuple.remote.port())
@@ -16034,5 +16040,105 @@ mod deferred_timer_model_tests {
         // Dropping Endpoint while a reservation holds dup'd ChunkRefs must release
         // every ChunkRef cleanly (Endpoint::drop debug_assert_eq!(live(), 0)).
         drop(a);
+    }
+}
+
+#[cfg(test)]
+mod tuple_hint_tests {
+    use super::*;
+    use core::net::Ipv4Addr;
+
+    const LOCAL: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 2);
+
+    fn flow(remote: u8, remote_port: u16) -> ScopedTuple {
+        ScopedTuple::unscoped(Tuple {
+            local: SocketAddr::new(IpAddr::V4(LOCAL), 80),
+            remote: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, remote)), remote_port),
+        })
+    }
+
+    fn predicted(table: &TupleTable, tuple: ScopedTuple) -> Option<usize> {
+        let (SocketAddr::V4(local), SocketAddr::V4(remote)) =
+            (tuple.tuple.local, tuple.tuple.remote)
+        else {
+            unreachable!()
+        };
+        let by_ports = table.predicted_ipv4(*local.ip(), *remote.ip(), local.port(), remote.port());
+        assert_eq!(by_ports, table.predicted(tuple, &[]));
+        by_ports
+    }
+
+    #[test]
+    fn hint_sets_follow_the_table_size() {
+        assert_eq!(TupleTable::new(16).unwrap().hints.len(), 32);
+        assert_eq!(TupleTable::new(256).unwrap().hints.len(), 512);
+        assert_eq!(TupleTable::new(1 << 20).unwrap().hints.len(), 1 << 16);
+    }
+
+    #[test]
+    fn found_flow_is_predicted_and_unknown_flow_misses() {
+        let mut table = TupleTable::new(256).unwrap();
+        let a = flow(1, 40000);
+        table.insert(7, a, 3).unwrap();
+        // Untouched hints point at bucket 0, which holds no flow.
+        assert_eq!(predicted(&table, a), None);
+        assert_eq!(table.find(7, a, &[]), Some(3));
+        assert_eq!(predicted(&table, a), Some(3));
+        // Same ports, another peer address: the hinted bucket does not match.
+        assert_eq!(predicted(&table, flow(9, 40000)), None);
+        assert_eq!(predicted(&table, flow(1, 40001)), None);
+    }
+
+    #[test]
+    fn flows_on_one_set_share_two_hints() {
+        let mut table = TupleTable::new(256).unwrap();
+        let sets = table.hints.len() as u16;
+        let flows = [40000, 40000 + sets, 40000 + 2 * sets].map(|port| flow(1, port));
+        for (slot, tuple) in flows.iter().enumerate() {
+            table.insert(slot * 5 + 1, *tuple, slot).unwrap();
+        }
+        assert_eq!(table.find(1, flows[0], &[]), Some(0));
+        assert_eq!(table.find(6, flows[1], &[]), Some(1));
+        assert_eq!(predicted(&table, flows[0]), Some(0));
+        assert_eq!(predicted(&table, flows[1]), Some(1));
+        // A third flow on the set displaces the older hint.
+        assert_eq!(table.find(11, flows[2], &[]), Some(2));
+        assert_eq!(predicted(&table, flows[2]), Some(2));
+        assert_eq!(predicted(&table, flows[1]), Some(1));
+        assert_eq!(predicted(&table, flows[0]), None);
+        assert_eq!(table.find(1, flows[0], &[]), Some(0));
+        assert_eq!(predicted(&table, flows[0]), Some(0));
+    }
+
+    #[test]
+    fn ports_32_apart_use_separate_sets() {
+        let mut table = TupleTable::new(256).unwrap();
+        let flows = [40000, 40032, 40064].map(|port| flow(1, port));
+        for (slot, tuple) in flows.iter().enumerate() {
+            table.insert(slot * 5 + 1, *tuple, slot).unwrap();
+            assert_eq!(table.find(slot * 5 + 1, *tuple, &[]), Some(slot));
+        }
+        for (slot, tuple) in flows.iter().enumerate() {
+            assert_eq!(predicted(&table, *tuple), Some(slot));
+        }
+    }
+
+    #[test]
+    fn recycled_slot_is_verified_against_the_new_tuple() {
+        let mut table = TupleTable::new(16).unwrap();
+        let old = flow(1, 40000);
+        table.insert(4, old, 2).unwrap();
+        assert_eq!(table.find(4, old, &[]), Some(2));
+        assert_eq!(predicted(&table, old), Some(2));
+        table.remove(4, old, 2);
+        assert_eq!(predicted(&table, old), None);
+        assert_eq!(table.find(4, old, &[]), None);
+        // The recycled slot takes the same bucket for another peer with the
+        // same ports: the stale hint now leads only to the new tuple.
+        let new = flow(7, 40000);
+        table.insert(4, new, 2).unwrap();
+        assert_eq!(predicted(&table, new), Some(2));
+        assert_eq!(predicted(&table, old), None);
+        assert_eq!(table.find(4, old, &[]), None);
     }
 }
