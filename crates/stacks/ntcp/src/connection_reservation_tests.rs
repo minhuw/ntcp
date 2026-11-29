@@ -1484,6 +1484,7 @@ fn gso_after_an_expired_ecn_pause() {
     for c in [&mut a, &mut scalar] {
         c.write(&[1; 450]).unwrap();
         c.ecn_pause = Some(40);
+        c.rare_timers.set(true);
     }
     let mut payload = [0; 1000];
     assert_eq!(gso_select(&mut a, 39, &mut payload, &mut [0; 2048]), None);

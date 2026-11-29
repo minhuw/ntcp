@@ -1345,6 +1345,11 @@ pub(crate) struct Connection {
     retransmit_burst: Option<(Seq, u32)>,
     keepalive_deadline: Option<Instant>,
     keepalive_probes: u32,
+    // Set when pacing, an ECN pause, the cork timer, TIME-WAIT, keepalive
+    // or a local resource retry is armed; cleared only by a deadline
+    // computation that finds none of them. While clear, the next deadline
+    // is that of the loss, ACK, SWS and user timers (`next_deadline`).
+    rare_timers: core::cell::Cell<bool>,
 }
 
 #[cfg(test)]
@@ -1810,6 +1815,7 @@ impl Connection {
             retransmit_burst: None,
             keepalive_deadline: None,
             keepalive_probes: 0,
+            rare_timers: core::cell::Cell::new(false),
         };
         let mut connection = Box::write(storage, connection);
         connection.refresh_send_space();
@@ -3553,6 +3559,7 @@ impl Connection {
             } else {
                 None
             };
+        self.rare_timers.set(true);
         self.arm_work();
         Ok(())
     }
@@ -4248,6 +4255,7 @@ impl Connection {
                     self.pacer.sent(now, count, interval);
                 }
                 self.pacing_deadline = self.general_pacing_deadline(now);
+                self.rare_timers.set(true);
             } else if let Some((rtt, cwnd)) = d.legacy_rate {
                 let spacing = (count as u128 * rtt as u128)
                     .div_ceil(cwnd as u128)
@@ -4259,6 +4267,7 @@ impl Connection {
                         .max(now)
                         .saturating_add(spacing),
                 );
+                self.rare_timers.set(true);
             }
         }
         if fin && finished {
@@ -4342,6 +4351,7 @@ impl Connection {
                 .config
                 .keepalive
                 .map(|k| now.saturating_add(self.config.timebase.ticks_from_us(k.interval_us)));
+            self.rare_timers.set(true);
             d.keepalive = false;
         }
         if ORIGINAL {
@@ -5925,6 +5935,7 @@ impl Connection {
             self.now
                 .saturating_add(self.config.timebase.ticks_from_us(self.config.time_wait_us)),
         );
+        self.rare_timers.set(true);
     }
 
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.3
@@ -6151,6 +6162,7 @@ impl Connection {
                     self.now
                         .saturating_add(self.config.timebase.ticks_from_us(200_000)),
                 );
+                self.rare_timers.set(true);
             }
         } else {
             self.cork_deadline = None;
@@ -6295,6 +6307,7 @@ impl Connection {
                 self.last_received
                     .saturating_add(self.config.timebase.ticks_from_us(keepalive.idle_us)),
             );
+            self.rare_timers.set(true);
         }
     }
 
@@ -8956,6 +8969,7 @@ impl Connection {
             self.time_wait_deadline = Some(
                 now.saturating_add(self.config.timebase.ticks_from_us(self.config.time_wait_us)),
             );
+            self.rare_timers.set(true);
             return Ok(());
         }
         let len = segment.payload.len() as u64
@@ -9795,6 +9809,7 @@ impl Connection {
                 .min(self.config.timebase.ticks_from_us(60_000_000));
             self.ecn_backoff = Some((self.snd_nxt, interval));
             self.ecn_pause = Some(now.saturating_add(interval));
+            self.rare_timers.set(true);
             // PTO must not clock out another packet during the ECN pause.
             self.reset_tlp();
         }
@@ -14438,6 +14453,7 @@ impl Connection {
                 .config
                 .keepalive
                 .map(|k| now.saturating_add(self.config.timebase.ticks_from_us(k.interval_us)));
+            self.rare_timers.set(true);
         }
         if count != 0 && !keepalive {
             if !STREAM && self.limited_pending && !retransmit && !probe {
@@ -14498,6 +14514,7 @@ impl Connection {
                     self.pacer.sent(now, count, interval);
                 }
                 self.pacing_deadline = self.general_pacing_deadline(now);
+                self.rare_timers.set(true);
             }
         } else if !OFFERED && count != 0 && !syn && !keepalive && self.pacing_enabled() {
             // Commit after encode and congestion/idle accounting. Schedule from
@@ -14510,6 +14527,7 @@ impl Connection {
                 departure.legacy_rate = Some((rtt, self.congestion.cwnd().max(1)));
             } else {
                 self.pacing_deadline = Some(now.saturating_add(spacing));
+                self.rare_timers.set(true);
             }
         }
         Ok(Some(selected))
@@ -14739,7 +14757,40 @@ impl Connection {
         Some(first)
     }
 
+    // Without a rare timer, discovery, an application timeout or a timer
+    // that moves with the clock, only the loss, ACK, SWS (armed by every
+    // write that leaves data unsent) and user timers can be armed.
     pub(crate) fn next_deadline(&self) -> Option<Instant> {
+        if !self.rare_timers.get()
+            && self.pmtud.is_none()
+            && self.application_timeout_us.is_none()
+            && !self.deadline_uses_clock()
+        {
+            let mut earliest = self.loss_timer.map(|(_, at)| at);
+            let mut include = |timer| {
+                if let Some(at) = timer {
+                    earliest = Some(earliest.map_or(at, |first: Instant| first.min(at)));
+                }
+            };
+            include(self.ack_deadline);
+            include(self.sws_deadline);
+            include(self.user_deadline());
+            debug_assert_eq!(earliest, self.every_deadline());
+            return earliest;
+        }
+        if self.pacing_deadline.is_none()
+            && self.ecn_pause.is_none()
+            && self.cork_deadline.is_none()
+            && self.time_wait_deadline.is_none()
+            && self.keepalive_deadline.is_none()
+            && self.local_resource.is_none()
+        {
+            self.rare_timers.set(false);
+        }
+        self.every_deadline()
+    }
+
+    fn every_deadline(&self) -> Option<Instant> {
         // A successfully filled tick can leave stream/control output queued.
         // Derive its wakeup from committed credit: failed encodes do not arm a
         // timer, and timeout advancing to the next tick removes this deadline.
@@ -16038,11 +16089,13 @@ mod fast_path_differential_tests {
         assert_eq!(c.flight(), 0);
         assert_eq!(c.submitted_stream_deadline(), c.next_deadline());
         c.ecn_pause = Some(c.now + 5_000);
+        c.rare_timers.set(true);
         assert_eq!(c.submitted_stream_deadline(), c.next_deadline());
         c.local_resource = Some(LocalResource {
             retry_at: Some(c.now + 2_000),
             epoch: Some(c.now),
         });
+        c.rare_timers.set(true);
         assert_eq!(c.submitted_stream_deadline(), c.next_deadline());
         c.local_resource = None;
         c.ecn_pause = None;
@@ -16070,6 +16123,7 @@ mod fast_path_differential_tests {
 
         // ECN pause earlier still.
         c.ecn_pause = Some(c.now + 1_000);
+        c.rare_timers.set(true);
         assert_eq!(c.submitted_stream_deadline(), c.next_deadline());
         c.ecn_pause = None;
 

@@ -2906,6 +2906,8 @@ fn newreno_partial_zero_full_ece_restarts_after_ecn_pause() {
             a.write(b"live").unwrap();
             let now = if ece {
                 let pause = a.ecn_pause.unwrap();
+                let (deadline, steady) = steady_deadline(&a);
+                assert!(!steady && deadline <= Some(pause));
                 assert_eq!(a.transmit(pause - 1, &mut [0; 128]), Ok(None));
                 assert_eq!(a.congestion.cwnd(), 8);
                 a.timeout(pause).unwrap();
@@ -20713,4 +20715,191 @@ fn window_bound(b: &Connection, clamp: usize) -> Seq {
         .next()
         .wrapping_add(held.wrapping_neg())
         .wrapping_add(clamp as u32)
+}
+
+// The connection's deadline, checked against every timer, and whether it
+// came from the steady form (loss, ACK, SWS and user timers only).
+fn steady_deadline(c: &Connection) -> (Option<Instant>, bool) {
+    let steady = !c.rare_timers.get()
+        && c.pmtud.is_none()
+        && c.application_timeout_us.is_none()
+        && !c.deadline_uses_clock();
+    let deadline = c.next_deadline();
+    assert_eq!(deadline, c.every_deadline());
+    (deadline, steady)
+}
+
+// The earliest of the steady set's timers.
+fn steady_timers(c: &Connection) -> Option<Instant> {
+    [
+        c.loss_timer.map(|(_, at)| at),
+        c.ack_deadline,
+        c.sws_deadline,
+        c.user_deadline(),
+    ]
+    .into_iter()
+    .flatten()
+    .min()
+}
+
+// Delivers every packet each side has, delayed ACKs included, until both
+// are quiet.
+fn settle(a: &mut Connection, b: &mut Connection, now: Instant) {
+    let mut bytes = [0; 2048];
+    loop {
+        for c in [&mut *a, &mut *b] {
+            if c.ack_deadline.is_some() {
+                c.immediate_ack();
+            }
+        }
+        let mut quiet = true;
+        while let Some(n) = a.transmit(now, &mut bytes).unwrap() {
+            b.input(now, &wire::parse(ip(a.tuple), &bytes[..n]).unwrap())
+                .unwrap();
+            quiet = false;
+        }
+        while let Some(n) = b.transmit(now, &mut bytes).unwrap() {
+            a.input(now, &wire::parse(ip(b.tuple), &bytes[..n]).unwrap())
+                .unwrap();
+            quiet = false;
+        }
+        if quiet {
+            return;
+        }
+    }
+}
+
+#[test]
+fn steady_deadline_tracks_loss_ack_sws_and_user_timers() {
+    for iss in [100, u32::MAX - 20] {
+        let (mut a, mut b) = pair(config(4096, 100), iss);
+        let mut now = 100;
+        let (mut acks, mut user) = (0, 0);
+        for round in 0..4 {
+            if round == 2 {
+                // A user timeout below the RTO bounds the next flight.
+                a.set_user_timeout(1_000).unwrap();
+            }
+            // A write leaves unsent data under the SWS timer.
+            a.write(&[1; 30]).unwrap();
+            assert!(a.sws_deadline.is_some());
+            assert_eq!(steady_deadline(&a), (steady_timers(&a), true));
+            // The request is in flight under the loss timer.
+            deliver(&mut a, &mut b, now);
+            assert!(a.loss_timer.is_some());
+            assert_eq!(steady_deadline(&a), (steady_timers(&a), true));
+            if a.user_deadline() < a.loss_timer.map(|(_, at)| at) {
+                assert_eq!(steady_deadline(&a).0, a.user_deadline());
+                user += 1;
+            }
+            // The response acknowledges it and leaves a delayed ACK.
+            b.write(&[2; 50]).unwrap();
+            deliver(&mut b, &mut a, now + 1);
+            assert_eq!(a.flight(), 0);
+            if a.ack_deadline.is_some() {
+                assert_eq!(steady_deadline(&a), (a.ack_deadline, true));
+                acks += 1;
+            }
+            let mut sink = [0; 64];
+            assert_eq!(a.read(&mut sink).unwrap(), 50);
+            assert_eq!(steady_deadline(&a), (steady_timers(&a), true));
+            if round == 2 {
+                a.set_user_timeout(300_000_000).unwrap();
+            }
+            now += 1_000;
+        }
+        assert!(acks != 0 && user != 0);
+    }
+}
+
+#[test]
+fn rare_timers_leave_the_steady_deadline_until_disarmed() {
+    // Each arms a timer outside the steady set; once it is disarmed one
+    // full computation clears the mark and the steady form returns.
+    let disarmed = |a: &Connection| {
+        let (deadline, steady) = steady_deadline(a);
+        assert!(!steady);
+        assert_eq!(steady_deadline(a), (deadline, true));
+    };
+    let (mut a, mut b) = pair(config(4096, 100), 100);
+    assert_eq!(steady_deadline(&a), (steady_timers(&a), true));
+
+    a.set_cork(true);
+    a.write(b"x").unwrap();
+    assert!(a.cork_deadline.is_some());
+    assert!(!steady_deadline(&a).1);
+    assert!(steady_deadline(&a).0 <= a.cork_deadline);
+    a.set_cork(false);
+    settle(&mut a, &mut b, 50);
+    assert!(a.cork_deadline.is_none());
+    disarmed(&a);
+
+    a.set_keepalive(Some(crate::KeepaliveConfig {
+        idle_us: 30_000_000,
+        interval_us: 5_000_000,
+        probes: 3,
+        ..crate::KeepaliveConfig::default()
+    }))
+    .unwrap();
+    assert!(a.keepalive_deadline.is_some());
+    assert!(!steady_deadline(&a).1);
+    assert!(steady_deadline(&a).0 <= a.keepalive_deadline);
+    a.set_keepalive(None).unwrap();
+    disarmed(&a);
+
+    let mut bytes = [0; 2048];
+    a.local_refusals = true;
+    a.write(&[7; 50]).unwrap();
+    a.transmit_selected(60, &mut bytes, true).unwrap().unwrap();
+    assert!(a.cancel_reserved_resource(70).unwrap());
+    let retry = a.local_resource.and_then(|r| r.retry_at);
+    assert!(retry.is_some());
+    assert!(!steady_deadline(&a).1);
+    assert!(steady_deadline(&a).0 <= retry);
+    a.local_refusals = false;
+    let mut now = retry.unwrap();
+    a.timeout(now).unwrap();
+    settle(&mut a, &mut b, now);
+    assert!(a.local_resource.is_none());
+    disarmed(&a);
+
+    // Discovery, an application timeout and clock-moved timers take the
+    // full form without a mark.
+    a.set_application_timeout(Some(3_000_000)).unwrap();
+    assert!(!steady_deadline(&a).1);
+    a.set_application_timeout(None).unwrap();
+    assert!(steady_deadline(&a).1);
+    let (paced, _) = pair(
+        ConnectionConfig {
+            pacing: Some(crate::PacingConfig::default()),
+            ..config(4096, 100)
+        },
+        100,
+    );
+    assert!(!steady_deadline(&paced).1);
+    let (discovery, _) = pair(
+        ConnectionConfig {
+            pmtud: Some(crate::PmtudConfig::new(1500)),
+            ..config(4096, 100)
+        },
+        100,
+    );
+    assert!(!steady_deadline(&discovery).1);
+
+    // TIME-WAIT keeps its timer until the connection ends.
+    let (mut a, mut b) = pair(
+        ConnectionConfig {
+            time_wait_us: 60_000_000,
+            ..config(4096, 100)
+        },
+        100,
+    );
+    now += 10;
+    a.close().unwrap();
+    settle(&mut a, &mut b, now);
+    b.close().unwrap();
+    settle(&mut a, &mut b, now);
+    assert_eq!(a.state, State::TimeWait);
+    assert!(a.time_wait_deadline.is_some());
+    assert_eq!(steady_deadline(&a), (a.time_wait_deadline, false));
 }

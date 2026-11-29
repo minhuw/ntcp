@@ -368,6 +368,7 @@ fn timer_repair_is_one_packet_over_pipe_respects_pacing_and_cannot_repeat_on_act
     let mut a = timer_sender(1, 0);
     a.config.prr_pacing = true;
     a.pacing_deadline = Some(226_000);
+    a.rare_timers.set(true);
     assert_eq!(a.transmit(225_000, &mut [0; 1500]), Ok(None));
     assert_eq!(a.prr.unwrap().counters(), (9, 0, 0));
     assert_eq!(a.prr.unwrap().credit(), 1);

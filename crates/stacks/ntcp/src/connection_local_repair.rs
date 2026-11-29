@@ -263,6 +263,7 @@ impl Connection {
             retry_at: Some(retry_at),
             epoch,
         });
+        self.rare_timers.set(true);
         self.select_loss_timer();
         Ok(true)
     }
@@ -358,6 +359,7 @@ impl Connection {
             retry_at: Some(retry_at),
             epoch,
         });
+        self.rare_timers.set(true);
         self.select_loss_timer();
     }
 

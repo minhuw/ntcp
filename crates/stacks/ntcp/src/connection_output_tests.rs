@@ -781,6 +781,7 @@ fn pacing_selection_gates_protocol_probes_and_widened_rate() {
         }
         let expiry = a.loss_timer.unwrap().1;
         a.pacing_deadline = Some(expiry + 1_000_000);
+        a.rare_timers.set(true);
         a.timeout(expiry).unwrap();
         assert!(if probe {
             a.probe_pending
