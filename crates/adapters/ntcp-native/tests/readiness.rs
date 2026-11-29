@@ -242,10 +242,12 @@ fn read_all_until_eof(network: &mut Network<Wire>, id: ConnId) -> usize {
     }
 }
 
-// A partial write that fills the send buffer arms nothing; a readiness
-// that finds it full arms Writable, as a refused write does.
+// A partial write that fills the send buffer arms Writable, as a refused
+// write does and as Linux's tcp_sendmsg sets SOCK_NOSPACE before it
+// returns a short count; so does a readiness that finds it full. Nothing
+// writes again: Writable comes once the peer's ACKs drain it.
 #[test]
-fn a_full_send_buffer_found_by_readiness_raises_writable_when_it_drains() {
+fn a_full_send_buffer_raises_writable_when_it_drains() {
     for ask in [false, true] {
         let mut pair = Pair::new();
         let (client, server) = pair.connected();
@@ -261,7 +263,7 @@ fn a_full_send_buffer_found_by_readiness_raises_writable_when_it_drains() {
             read_all(&mut pair.server, server);
             writable |= drain(&mut pair.client).contains(&Event::Writable(client));
         }
-        assert_eq!(writable, ask, "asked {ask}");
+        assert!(writable, "asked {ask}");
         assert!(pair.client.readiness(client).unwrap().writable);
     }
 }

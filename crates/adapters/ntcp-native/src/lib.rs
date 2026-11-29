@@ -1930,7 +1930,9 @@ impl<P: PacketIo> Network<P> {
     }
     /// Queues `data` on connection `id`, PUSH on its last byte; it is sent
     /// by the next `push(id, now)`, where Linux's sendmsg ends, or else by
-    /// the next drive.
+    /// the next drive. A write the send buffer takes only part of makes the
+    /// connection Writable as a refused one does, as Linux's tcp_sendmsg
+    /// sets SOCK_NOSPACE before it returns a short count.
     pub fn try_write(
         &mut self,
         id: ConnId,
@@ -1990,6 +1992,9 @@ impl<P: PacketIo> Network<P> {
         if phases != 0 {
             self.conn_mut(id)?.trace_count += phases;
         }
+        if accepted < data.len() {
+            self.conn_mut(id)?.write_waiting = Some(options.timestamps);
+        }
         Ok(WriteReceipt {
             accepted,
             range: TxStreamRange {
@@ -2013,8 +2018,9 @@ impl<P: PacketIo> Network<P> {
     /// are `try_write`'s, given only when nothing was taken: a refusal for
     /// room is `WouldBlock` (the connection becomes Writable as `Writable`
     /// tells); once some bytes are taken, a later refusal or error ends the
-    /// write with them, and the next call reports it, as sendmsg returns
-    /// what it copied. No TX timestamps are requested. One write call is
+    /// write with them, as sendmsg returns what it copied, and a write that
+    /// takes less than offered makes the connection Writable as a refusal
+    /// does. No TX timestamps are requested. One write call is
     /// this and one `push(id, now)`, which sends it as Linux's sendmsg does.
     pub fn try_write_vectored(
         &mut self,
@@ -2043,7 +2049,10 @@ impl<P: PacketIo> Network<P> {
             );
             let taken = match result {
                 Ok(n) => n,
-                Err(_) if accepted != 0 => break,
+                Err(_) if accepted != 0 => {
+                    self.conn_mut(id)?.write_waiting = Some(TxTimestampRequest::default());
+                    break;
+                }
                 Err(EndpointError::Connection(ntcp::Error::WouldBlock)) => {
                     self.conn_mut(id)?.write_waiting = Some(TxTimestampRequest::default());
                     return Err(Error::WouldBlock(BlockReason::SendBuffer));
@@ -2053,6 +2062,7 @@ impl<P: PacketIo> Network<P> {
             accepted += taken;
             unpushed = more;
             if taken < buf.len() {
+                self.conn_mut(id)?.write_waiting = Some(TxTimestampRequest::default());
                 break;
             }
         }

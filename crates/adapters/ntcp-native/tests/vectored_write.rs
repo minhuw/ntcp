@@ -343,6 +343,42 @@ fn a_vectored_write_takes_a_prefix_and_pushes_its_last_byte() {
     ));
 }
 
+// A vectored write the send buffer takes only a prefix of makes the
+// connection Writable once the peer's ACK frees room, with no write after
+// it: as a refused one does, and as Linux's tcp_sendmsg sets SOCK_NOSPACE
+// before it returns a short count.
+#[test]
+fn a_vectored_write_taking_a_prefix_raises_writable_when_room_returns() {
+    let mut pair = Pair::new();
+    let id = pair.id;
+    pair.server.set_send_buffer(id, 4096).unwrap();
+    let slices: Vec<Vec<u8>> = (1..=6).map(|n| vec![n; 1000]).collect();
+    let bufs: Vec<IoSlice<'_>> = slices.iter().map(|s| IoSlice::new(s)).collect();
+    let taken = pair.server.try_write_vectored(id, &bufs).unwrap().accepted;
+    assert!(taken > 0 && taken < 6000, "{taken}");
+    pair.flush();
+    assert_eq!(pair.read().len(), taken);
+    let mut writable = false;
+    let mut out = [Event::NetworkStopped; 8];
+    for _ in 0..100 {
+        pair.now += 1000;
+        pair.server.drive(pair.now, BUDGET).unwrap();
+        loop {
+            let report = pair.server.drain_events(&mut out);
+            writable |= out[..report.written].contains(&Event::Writable(id));
+            if !report.more {
+                break;
+            }
+        }
+        if writable {
+            break;
+        }
+        pair.read();
+    }
+    assert!(writable, "no Writable after the ACK");
+    assert!(pair.server.try_write_vectored(id, &bufs).unwrap().accepted > 0);
+}
+
 #[test]
 fn an_empty_vectored_write_takes_nothing() {
     let mut pair = Pair::new();
