@@ -2976,6 +2976,7 @@ impl<P: PacketIo> Network<P> {
                     Ok(()) | Err(EndpointError::Connection(ntcp::Error::InvalidState)) => {}
                     Err(e) => return Err(e.into()),
                 }
+                self.refresh_connection(index);
                 self.ready.push(index);
                 continue;
             }
@@ -3055,7 +3056,8 @@ impl<P: PacketIo> Network<P> {
             }
             // Release reads the state its Closed event was derived from:
             // every change to Closed or TIME-WAIT raises an event, whose
-            // drain refreshes the connection and queues it here again.
+            // collection refreshes the connection and whose drain queues it
+            // here again.
             let c = self.connections[index].value.as_mut().unwrap();
             if matches!(c.state, State::Closed | State::TimeWait)
                 && c.pending_events & (CONNECTED | CLOSED) == 0

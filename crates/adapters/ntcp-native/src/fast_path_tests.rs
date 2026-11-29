@@ -369,18 +369,18 @@ impl XorShift64 {
 fn check_slot_queue_invariants(q: &SlotQueue, oracle: &VecDeque<usize>) {
     assert_eq!(q.len(), oracle.len());
     assert_eq!(q.is_empty(), oracle.is_empty());
-    if oracle.is_empty() {
-        assert_eq!(q.first, usize::MAX);
-        assert!(q.rest.is_empty());
-        assert!(q.queued.iter().all(|&b| !b));
-    } else {
-        assert_eq!(q.first, oracle[0]);
-        assert!(!q.queued[q.first]);
-        assert!(q.rest.iter().copied().eq(oracle.iter().skip(1).copied()));
-        for (slot, &flag) in q.queued.iter().enumerate() {
-            let expected = oracle.iter().skip(1).any(|&s| s == slot);
-            assert_eq!(flag, expected, "queued bit mismatch for slot {slot}");
-        }
+    // The list from `head` is the oracle's order, ending at `tail`; every
+    // other slot is idle.
+    let mut listed = Vec::new();
+    let mut at = q.head;
+    while at != END {
+        listed.push(at);
+        at = q.next[at];
+    }
+    assert!(listed.iter().copied().eq(oracle.iter().copied()));
+    assert_eq!(q.tail, oracle.back().copied().unwrap_or(END));
+    for (slot, &next) in q.next.iter().enumerate() {
+        assert_eq!(next == IDLE, !oracle.contains(&slot), "idle mismatch for slot {slot}");
     }
 }
 
@@ -1325,19 +1325,16 @@ impl<P: PacketIo> Network<P> {
     // state, `read_available`, `peek_timestamps` and the read, each its own
     // call.
     fn reference_try_read(&mut self, id: ConnId, out: &mut [u8]) -> Result<ReadOutcome> {
-        let mut drained = false;
         let result = if self.empty_reader == Some(id) && !out.is_empty() {
             let c = self.connections[id.slot].value.as_mut().unwrap();
             c.pending_events &= !READABLE;
             c.read_waiting = true;
-            drained = true;
             Err(Error::WouldBlock(BlockReason::Receive))
         } else {
-            self.reference_read_once(id, out, &mut drained)
+            self.reference_read_once(id, out)
         };
-        if drained && self.unchanged_by_read(id.slot) {
-            self.connections[id.slot].value.as_mut().unwrap().arrived = false;
-        } else if self.conn(id).is_ok() {
+        // The refresh that every read once ended with.
+        if self.conn(id).is_ok() {
             self.refresh_connection(id.slot);
             if self.connection_has_event(id.slot) {
                 self.ready.push(id.slot);
@@ -1349,7 +1346,6 @@ impl<P: PacketIo> Network<P> {
         &mut self,
         id: ConnId,
         out: &mut [u8],
-        drained: &mut bool,
     ) -> Result<ReadOutcome> {
         self.running()?;
         let c = id.connection_mut(self.instance, &mut self.connections)?;
@@ -1372,7 +1368,6 @@ impl<P: PacketIo> Network<P> {
         let terminal = state == State::Closed;
         let Some(available) = reader.read_available() else {
             self.empty_reader = Some(id);
-            *drained = true;
             return Err(Error::WouldBlock(BlockReason::Receive));
         };
         let reason = stream.close_reason();
@@ -1390,7 +1385,6 @@ impl<P: PacketIo> Network<P> {
         let (len, waiting) = match result {
             Ok(n) => n,
             Err(EndpointError::Connection(ntcp::Error::WouldBlock)) => {
-                *drained = state == State::Established && available == 0;
                 return Err(Error::WouldBlock(BlockReason::Receive));
             }
             Err(EndpointError::Connection(ntcp::Error::InvalidState))
@@ -1410,7 +1404,6 @@ impl<P: PacketIo> Network<P> {
             return Ok(ReadOutcome::Eof);
         }
         c.read_cursor += len as u64;
-        *drained = state == State::Established && len == available;
         Ok(ReadOutcome::Data {
             len,
             range: TxStreamRange {
@@ -1446,7 +1439,6 @@ fn read_step(
             c.reason,
             c.pending_events,
             c.read_waiting,
-            c.arrived,
             c.read_cursor,
             c.write_waiting.is_some(),
         )

@@ -98,10 +98,6 @@ struct Connection {
     trace_count: usize,
     pending_events: u8,
     read_waiting: bool,
-    // Data or the peer's FIN arrived since the connection was last
-    // refreshed: it raises Readable whether or not a read is armed, as
-    // Linux wakes a socket for every segment it queues (sk_data_ready).
-    arrived: bool,
     write_waiting: Option<TxTimestampRequest>,
     // Autocorking (`Network::push`): the transmit position
     // (`Network::tx_position`) of the connection's last data frame
@@ -127,6 +123,32 @@ struct Raised {
     // nothing arrived.
     readable: Option<bool>,
 }
+// What a refresh takes from the core's stream.
+#[derive(Clone, Copy)]
+struct Seen {
+    state: State,
+    reason: Option<CloseReason>,
+    // Bytes to read (`StreamState::readable_bytes`).
+    unread: bool,
+}
+impl Seen {
+    #[inline]
+    fn of(stream: ntcp::StreamState<'_>) -> Self {
+        Seen {
+            state: stream.state(),
+            reason: stream.close_reason(),
+            unread: stream.readable_bytes() != 0,
+        }
+    }
+}
+// The peer finished sending, or the connection ended: a read gives the end
+// of the stream or of the connection.
+fn read_closed(state: State) -> bool {
+    matches!(
+        state,
+        State::CloseWait | State::Closing | State::LastAck | State::TimeWait | State::Closed
+    )
+}
 impl Connection {
     fn writable_event(
         &self,
@@ -142,27 +164,40 @@ impl Connection {
         })
     }
 
-    // What a refresh of this connection raises, the core's state now
-    // `state`. Shared by the refresh and its debug-build cross-check.
-    fn raised(&self, stream: ntcp::StreamState<'_>) -> Raised {
-        let state = stream.state();
-        let readable = (self.read_waiting || self.arrived).then(|| {
-            stream.readable_bytes() != 0
-                || matches!(
-                    state,
-                    State::CloseWait
-                        | State::Closing
-                        | State::LastAck
-                        | State::TimeWait
-                        | State::Closed
-                )
-        });
+    // What a refresh of this connection raises, the core's stream now
+    // `seen`, `arrived` when data or the peer's FIN arrived since the last:
+    // that raises Readable whether or not a read is armed, as Linux wakes a
+    // socket for every segment it queues (sk_data_ready). Shared by the
+    // refresh and its debug-build cross-check.
+    #[inline]
+    fn raised(&self, seen: Seen, arrived: bool) -> Raised {
+        let state = seen.state;
+        let readable =
+            (self.read_waiting || arrived).then(|| seen.unread || read_closed(state));
         Raised {
             connected: matches!(state, State::Established | State::CloseWait)
                 && matches!(self.state, State::SynSent | State::SynReceived),
             closed: matches!(state, State::Closed | State::TimeWait)
                 && !matches!(self.state, State::Closed | State::TimeWait),
             readable,
+        }
+    }
+    // Takes what the core's stream now is, `seen`, into the connection:
+    // its state and readiness, and the events the change raises.
+    #[inline]
+    fn refresh(&mut self, seen: Seen, arrived: bool) {
+        let raised = self.raised(seen, arrived);
+        if raised.connected {
+            self.pending_events |= CONNECTED;
+        }
+        if raised.closed {
+            self.pending_events |= CLOSED;
+        }
+        self.state = seen.state;
+        self.reason = seen.reason;
+        if let Some(readable) = raised.readable {
+            self.pending_events =
+                (self.pending_events & !READABLE) | (u8::from(readable) * READABLE);
         }
     }
 }
@@ -499,55 +534,65 @@ fn displaced_slot(
 }
 
 // Slots a change may have given work, oldest first, each queued at most
-// once, as on epoll's ready list. A consumer checks again each slot it
+// once, as on epoll's ready list: a list threaded through the slots, as
+// epoll links each item it queues. A consumer checks again each slot it
 // takes, so a change that left nothing to do costs one check, and a slot
 // freed or reused while queued needs no removal.
 struct SlotQueue {
-    // Allocated slot indexes are always smaller than usize::MAX.
-    first: usize,
-    rest: VecDeque<usize>,
-    queued: Vec<bool>,
+    // The oldest and the newest slot queued, END when none is.
+    head: usize,
+    tail: usize,
+    len: usize,
+    // Per slot, the slot queued after it: END for the newest, IDLE for a
+    // slot not queued. Allocated slot indexes are smaller than both.
+    next: Vec<usize>,
 }
+const END: usize = usize::MAX;
+const IDLE: usize = usize::MAX - 1;
 impl SlotQueue {
     fn new(slots: usize) -> Result<Self> {
-        let mut rest = VecDeque::new();
-        rest.try_reserve_exact(slots.saturating_sub(1))
-            .map_err(|_| Error::Capacity)?;
-        let mut queued = Vec::new();
-        queued
-            .try_reserve_exact(slots)
-            .map_err(|_| Error::Capacity)?;
-        queued.resize(slots, false);
+        let mut next = Vec::new();
+        next.try_reserve_exact(slots).map_err(|_| Error::Capacity)?;
+        next.resize(slots, IDLE);
         Ok(Self {
-            first: usize::MAX,
-            rest,
-            queued,
+            head: END,
+            tail: END,
+            len: 0,
+            next,
         })
     }
+    #[inline]
     fn push(&mut self, slot: usize) {
-        debug_assert!(slot < self.queued.len());
-        if self.first == usize::MAX {
-            self.first = slot;
-        } else if self.first != slot && !std::mem::replace(&mut self.queued[slot], true) {
-            self.rest.push_back(slot);
+        if self.next[slot] != IDLE {
+            return;
         }
+        self.next[slot] = END;
+        if self.tail == END {
+            self.head = slot;
+        } else {
+            self.next[self.tail] = slot;
+        }
+        self.tail = slot;
+        self.len += 1;
     }
+    #[inline]
     fn pop(&mut self) -> Option<usize> {
-        let slot = self.first;
-        if slot == usize::MAX {
+        let slot = self.head;
+        if slot == END {
             return None;
         }
-        self.first = self.rest.pop_front().map_or(usize::MAX, |next| {
-            self.queued[next] = false;
-            next
-        });
+        self.head = std::mem::replace(&mut self.next[slot], IDLE);
+        if self.head == END {
+            self.tail = END;
+        }
+        self.len -= 1;
         Some(slot)
     }
     fn len(&self) -> usize {
-        usize::from(self.first != usize::MAX) + self.rest.len()
+        self.len
     }
     fn is_empty(&self) -> bool {
-        self.first == usize::MAX
+        self.head == END
     }
 }
 // How a slot came by its local port, as Linux's bind bucket tells the
@@ -1492,7 +1537,6 @@ impl<P: PacketIo> Network<P> {
             trace_count: 0,
             pending_events: if state == State::Established { CONNECTED } else { 0 },
             read_waiting: true,
-            arrived: false,
             write_waiting: None,
             tx_mark: 0,
             nodelay_push: false,
@@ -1514,8 +1558,10 @@ impl<P: PacketIo> Network<P> {
         Ok(self.conn_id(slot))
     }
     // A change to connection `slot` that drain_events, and a close or abort
-    // in progress, must look at again.
+    // in progress, must look at again: the connection is refreshed now, as
+    // the drain takes the events it holds.
     fn touch(&mut self, slot: usize) {
+        self.refresh_connection(slot);
         self.ready.push(slot);
         if self.connections[slot]
             .value
@@ -1798,9 +1844,7 @@ impl<P: PacketIo> Network<P> {
         if acceptable {
             self.ready.push(self.connections.len() + listener.slot);
         }
-        let id = self.install(slot, core, Binding::Bound)?;
-        self.refresh_connection(slot);
-        Ok(id)
+        self.install(slot, core, Binding::Bound)
     }
     pub fn close_listener(&mut self, listener: ListenerId) -> Result<()> {
         self.running()?;
@@ -1855,16 +1899,13 @@ impl<P: PacketIo> Network<P> {
         let core = c.core;
         let stream = self.endpoint.stream_state(core)?;
         let state = stream.state();
-        let read_closed = matches!(
-            state,
-            State::CloseWait | State::Closing | State::LastAck | State::TimeWait | State::Closed
-        );
+        let read_closed = read_closed(state);
         let closed = matches!(
             state,
             State::Closing | State::LastAck | State::TimeWait | State::Closed
         );
-        // As refresh_connection raises Readable, and next_connection_event
-        // Writable.
+        // As `Connection::refresh` raises Readable, and
+        // next_connection_event Writable.
         let readable = read_closed || stream.readable_bytes() != 0;
         let open = matches!(state, State::Established | State::CloseWait);
         let writable = open && stream.writable(None, TxTimestampRequest::default());
@@ -2098,10 +2139,10 @@ impl<P: PacketIo> Network<P> {
     /// queued stays readable and the rules above hold unchanged; only the
     /// ACK and window update the read gives wait for the backend.
     pub fn try_read(&mut self, id: ConnId, out: &mut [u8]) -> Result<ReadOutcome> {
-        let mut drained = false;
-        let result = if self.empty_reader == Some(id) && !out.is_empty() {
+        if self.empty_reader == Some(id) && !out.is_empty() {
             // The last read held this live stream at the current clock.
-            // Input, output, closure and recycling all invalidate the hint.
+            // Input, output, closure and recycling all invalidate the hint,
+            // so the connection is as that read left it, nothing to read.
             let c = self.connections[id.slot].value.as_mut().unwrap();
             debug_assert!(!self.stopped && !c.close_requested && !c.abort_requested && !c.released);
             debug_assert!(
@@ -2111,127 +2152,132 @@ impl<P: PacketIo> Network<P> {
             );
             c.pending_events &= !READABLE;
             c.read_waiting = true;
-            drained = true;
-            Err(Error::WouldBlock(BlockReason::Receive))
-        } else {
-            // `drained`: the read took everything readable in ESTABLISHED.
-            'read: {
-                if let Err(e) = self.running() {
-                    break 'read Err(e);
-                }
-                let c = match id.connection_mut(self.instance, &mut self.connections) {
-                    Ok(c) => c,
-                    Err(e) => break 'read Err(e),
-                };
-                if c.close_requested || c.abort_requested || c.released {
-                    break 'read Err(Error::InvalidHandle);
-                }
-                if out.is_empty() {
-                    break 'read Ok(ReadOutcome::EmptyBuffer);
-                }
-                let start = c.read_cursor;
-                let reader = match self.endpoint.stream_io(c.core) {
-                    Ok(reader) => reader,
-                    Err(e) => break 'read Err(e.into()),
-                };
-                // Without RX timestamp ranges no connection records any (its
-                // capacity is the configuration's), so there is nothing to report.
-                let stamped = self.config.rx_timestamp_ranges != 0;
-                let mut metadata = None;
-                let read = reader.read_with_state(out, stamped.then_some(&mut metadata));
-                if !matches!(read, Ok(StreamRead::Connecting)) {
-                    c.pending_events &= !READABLE;
-                    c.read_waiting = true;
-                }
-                let (state, available, reason, result) = match read {
-                    Ok(StreamRead::Connecting) => {
-                        break 'read Err(Error::WouldBlock(BlockReason::Connecting));
-                    }
-                    Ok(StreamRead::Read {
-                        state,
-                        available,
-                        reason,
-                        result,
-                    }) => (state, available, reason, result),
-                    Ok(StreamRead::Empty) => {
-                        self.empty_reader = Some(id);
-                        drained = true;
-                        break 'read Err(Error::WouldBlock(BlockReason::Receive));
-                    }
-                    Err(e) => break 'read Err(e.into()),
-                };
-                let terminal = state == State::Closed;
-                let count = out.len().min(available);
-                let (len, waiting) = match result {
-                    Ok(n) => n,
-                    Err(EndpointError::Connection(ntcp::Error::WouldBlock)) => {
-                        drained = state == State::Established && available == 0;
-                        break 'read Err(Error::WouldBlock(BlockReason::Receive));
-                    }
-                    Err(EndpointError::Connection(ntcp::Error::InvalidState))
-                        if terminal && count == 0 && reason == Some(CloseReason::Normal) =>
-                    {
-                        (0, false)
-                    }
-                    Err(e) => break 'read Err(e.into()),
-                };
-                if waiting {
-                    self.empty_reader = Some(id);
-                }
-                if len == 0 {
-                    if terminal && reason != Some(CloseReason::Normal) {
-                        break 'read Err(Error::ConnectionClosed(reason));
-                    }
-                    break 'read Ok(ReadOutcome::Eof);
-                }
-                c.read_cursor += len as u64;
-                drained = state == State::Established && len == available;
-                Ok(ReadOutcome::Data {
-                    len,
-                    range: TxStreamRange {
-                        start,
-                        end: start + len as u64,
-                    },
-                    last_byte_timestamps: metadata,
-                })
+            return Err(Error::WouldBlock(BlockReason::Receive));
+        }
+        // What the read found of the stream and left to read, for the
+        // connection's refresh; `refresh`: the read failed, and the
+        // connection is refreshed from the endpoint.
+        let mut seen = None;
+        let mut refresh = false;
+        let result = 'read: {
+            if let Err(e) = self.running() {
+                break 'read Err(e);
             }
+            let c = match id.connection_mut(self.instance, &mut self.connections) {
+                Ok(c) => c,
+                Err(e) => break 'read Err(e),
+            };
+            if c.close_requested || c.abort_requested || c.released {
+                break 'read Err(Error::InvalidHandle);
+            }
+            if out.is_empty() {
+                break 'read Ok(ReadOutcome::EmptyBuffer);
+            }
+            let start = c.read_cursor;
+            let reader = match self.endpoint.stream_io(c.core) {
+                Ok(reader) => reader,
+                Err(e) => {
+                    refresh = true;
+                    break 'read Err(e.into());
+                }
+            };
+            // Without RX timestamp ranges no connection records any (its
+            // capacity is the configuration's), so there is nothing to report.
+            let stamped = self.config.rx_timestamp_ranges != 0;
+            let mut metadata = None;
+            let read = reader.read_with_state(out, stamped.then_some(&mut metadata));
+            if !matches!(read, Ok(StreamRead::Connecting)) {
+                c.pending_events &= !READABLE;
+                c.read_waiting = true;
+            }
+            let (state, available, reason, result) = match read {
+                Ok(StreamRead::Connecting) => {
+                    break 'read Err(Error::WouldBlock(BlockReason::Connecting));
+                }
+                Ok(StreamRead::Read {
+                    state,
+                    available,
+                    reason,
+                    result,
+                }) => (state, available, reason, result),
+                Ok(StreamRead::Empty) => {
+                    self.empty_reader = Some(id);
+                    break 'read Err(Error::WouldBlock(BlockReason::Receive));
+                }
+                Err(e) => {
+                    refresh = true;
+                    break 'read Err(e.into());
+                }
+            };
+            let terminal = state == State::Closed;
+            let count = out.len().min(available);
+            let mut found = Seen {
+                state,
+                reason,
+                unread: available != 0,
+            };
+            let (len, waiting) = match result {
+                Ok(n) => n,
+                Err(EndpointError::Connection(ntcp::Error::WouldBlock)) => {
+                    seen = Some(found);
+                    break 'read Err(Error::WouldBlock(BlockReason::Receive));
+                }
+                Err(EndpointError::Connection(ntcp::Error::InvalidState))
+                    if terminal && count == 0 && reason == Some(CloseReason::Normal) =>
+                {
+                    (0, false)
+                }
+                Err(e) => {
+                    refresh = true;
+                    break 'read Err(e.into());
+                }
+            };
+            found.unread = len < available;
+            seen = Some(found);
+            if waiting {
+                self.empty_reader = Some(id);
+            }
+            if len == 0 {
+                if terminal && reason != Some(CloseReason::Normal) {
+                    break 'read Err(Error::ConnectionClosed(reason));
+                }
+                break 'read Ok(ReadOutcome::Eof);
+            }
+            c.read_cursor += len as u64;
+            Ok(ReadOutcome::Data {
+                len,
+                range: TxStreamRange {
+                    start,
+                    end: start + len as u64,
+                },
+                last_byte_timestamps: metadata,
+            })
         };
         // What the read left to read, or the end of the stream, is queued
         // now, in the order it became ready again. A read that left nothing
         // is queued by the change that next gives it something.
-        if drained && self.unchanged_by_read(id.slot) {
-            // Nothing is left to read in ESTABLISHED, as the last refresh
-            // found it, and no event is raised: a refresh would find that
-            // again and only clear `arrived`.
-            self.connections[id.slot].value.as_mut().unwrap().arrived = false;
-        } else if self.conn(id).is_ok() {
+        if let Some(seen) = seen {
+            let c = self.connections[id.slot].value.as_mut().unwrap();
+            if seen.state == c.state && seen.reason == c.reason {
+                // No transition to raise; the read armed Readable, which
+                // is queued if and only if the stream is still readable.
+                let readable = seen.unread || read_closed(seen.state);
+                c.pending_events =
+                    (c.pending_events & !READABLE) | (u8::from(readable) * READABLE);
+            } else {
+                c.refresh(seen, false);
+            }
+            // A writer is queued for the drain to ask.
+            if c.pending_events != 0 || c.write_waiting.is_some() {
+                self.ready.push(id.slot);
+            }
+        } else if refresh {
             self.refresh_connection(id.slot);
             if self.connection_has_event(id.slot) {
                 self.ready.push(id.slot);
             }
         }
         result
-    }
-    // A connection a read that took everything readable in ESTABLISHED
-    // (`try_read`'s `drained`) left as its refresh would: still
-    // ESTABLISHED to the last refresh, with no event raised and no write
-    // waiting. Debug builds check what a refresh would find.
-    fn unchanged_by_read(&self, slot: usize) -> bool {
-        let c = self.connections[slot].value.as_ref().unwrap();
-        let unchanged = c.state == State::Established
-            && c.pending_events == 0
-            && c.read_waiting
-            && c.write_waiting.is_none();
-        debug_assert!(
-            !unchanged
-                || !self.stopped
-                    && !c.released
-                    && self.endpoint.state(c.core) == Ok(State::Established)
-                    && self.endpoint.close_reason(c.core) == Ok(c.reason)
-                    && self.endpoint.readable_bytes(c.core) == Ok(0)
-                    && self.endpoint.terminal_readable_bytes(c.core) == Ok(0)
-        );
-        unchanged
     }
     // Shared admission retains immutable storage in TCP. The packet backend
     // may still copy it; the remaining suffix stays in the caller's Payload.
@@ -2418,7 +2464,6 @@ impl<P: PacketIo> Network<P> {
         c.close_requested = true;
         c.pending_events &= !READABLE;
         c.read_waiting = false;
-        c.arrived = false;
         c.write_waiting = None;
         self.clear_empty_reader(id);
         self.touch(id.slot);
@@ -2430,7 +2475,6 @@ impl<P: PacketIo> Network<P> {
         c.abort_requested = true;
         c.pending_events &= !READABLE;
         c.read_waiting = false;
-        c.arrived = false;
         c.write_waiting = None;
         self.clear_empty_reader(id);
         self.touch(id.slot);
@@ -2448,20 +2492,7 @@ impl<P: PacketIo> Network<P> {
             return;
         }
         if let Ok(stream) = self.endpoint.stream_state(c.core) {
-            let raised = c.raised(stream);
-            let state = stream.state();
-            if raised.connected {
-                c.pending_events |= CONNECTED;
-            }
-            if raised.closed {
-                c.pending_events |= CLOSED;
-            }
-            c.state = state;
-            c.reason = stream.close_reason();
-            if let Some(readable) = raised.readable {
-                c.arrived = false;
-                c.pending_events = (c.pending_events & !READABLE) | (u8::from(readable) * READABLE);
-            }
+            c.refresh(Seen::of(stream), false);
         }
     }
     // The endpoint's events into the network's queues. An endpoint without
@@ -2476,31 +2507,26 @@ impl<P: PacketIo> Network<P> {
     fn collect_events_pass(&mut self) {
         while self.events.len() < self.event_capacity {
             match self.endpoint.next_event_with_state(|e, stream| {
-                let arrived = e.readable || e.half_closed;
-                let idle_reader = !arrived
-                    && stream.state() == State::Established
-                    && stream.readable_bytes() == 0;
-                (arrived, idle_reader, e.tx_timestamps)
+                (e.readable || e.half_closed, Seen::of(stream), e.tx_timestamps)
             }) {
-                Some(ntcp::Event::Connection(core, (arrived, idle_reader, timestamps))) => {
+                Some(ntcp::Event::Connection(core, (arrived, seen, timestamps))) => {
                     if let Some(slot) = self.connection_slot(core) {
                         let Some(c) = self.connections[slot].value.as_mut() else {
                             continue;
                         };
                         let closing = c.close_requested || c.abort_requested;
-                        if arrived && !closing && !c.released {
-                            c.arrived = true;
+                        // The connection takes the change the event tells
+                        // of now, with the stream in hand, and is queued
+                        // only for an event to give: an ACK of sent bytes
+                        // raises core signals that, with no waiting writer
+                        // and nothing to read, are no native wake.
+                        if !c.released && !self.stopped {
+                            c.refresh(seen, arrived && !closing);
                         }
-                        // An ACK of sent bytes can raise core writable and
-                        // acknowledged signals while both streams have the
-                        // same established state. With no waiting writer or
-                        // readable bytes there is no native wake to deliver.
-                        if !idle_reader
-                            || c.state != State::Established
+                        if c.pending_events != 0
+                            || c.write_waiting.is_some()
                             || closing
                             || c.released
-                            || c.write_waiting.is_some()
-                            || c.pending_events != 0
                         {
                             self.ready.push(slot);
                         }
@@ -2547,8 +2573,9 @@ impl<P: PacketIo> Network<P> {
             }
         }
     }
+    // The connection's next event, from what the change that queued it
+    // left: every change that queues a connection refreshed it.
     fn next_connection_event(&mut self, slot: usize) -> Option<Event> {
-        self.refresh_connection(slot);
         let id = self.conn_id(slot);
         let c = self.connections[slot].value.as_mut()?;
         let event = if c.pending_events != 0 {
@@ -2702,7 +2729,7 @@ impl<P: PacketIo> Network<P> {
         let Ok(stream) = self.endpoint.stream_state(c.core) else {
             return false;
         };
-        let raised = c.raised(stream);
+        let raised = c.raised(Seen::of(stream), false);
         raised.connected
             || raised.closed
             || raised.readable == Some(true)
