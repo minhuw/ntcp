@@ -600,53 +600,66 @@ impl FreshTransmit<'_> {
         f(&packet)
     }
 
-    fn submitted(
-        &mut self,
-        now: Instant,
-        receipt: crate::PhysicalReceipt,
-        departure: Option<crate::output_reservation::Departure>,
-        finish_owner: bool,
-    ) -> bool {
+    // The live scalar owner of a submitted offer, which `complete` now
+    // keeps from capturing a reservation on drop.
+    fn submitted_owner(&mut self) -> Option<(&mut Endpoint, usize)> {
         self.complete = true;
-        let endpoint = &mut self.endpoint;
         let index = self.owner.slot;
-        let Some(slot) = endpoint.slots.get_mut(index).and_then(Option::as_mut) else {
-            debug_assert!(false, "live scalar transmit owner");
-            return false;
-        };
-        let connection = &mut slot.connection;
-        // The offer held this steady socket through submission. A data
-        // packet or ACK leaves the send head and ACK as its only possible
-        // output, with the owner still in the scheduler.
-        let drained = if let Some(record) = self.record.take() {
-            connection.submit_immediate_stream_in(now, record);
-            let drained = finish_owner && connection.stream_queue_drained();
-            debug_assert_eq!(drained, finish_owner && connection.output_idle());
-            debug_assert!(!connection.refresh_work());
-            Some(drained)
-        } else if let Some(d) = departure {
-            connection.submit_immediate_departure_in(&mut endpoint.tx_pool, now, d, receipt);
-            None
+        if self.endpoint.slots.get(index).is_some_and(Option::is_some) {
+            Some((&mut *self.endpoint, index))
         } else {
-            debug_assert!(false, "preflighted immediate submission missing selection");
+            debug_assert!(false, "live scalar transmit owner");
+            None
+        }
+    }
+
+    // The backend took the offered stream segment (`record`). The offer
+    // held this steady socket through submission. A data packet or ACK
+    // leaves the send head and ACK as its only possible output, with the
+    // owner still in the scheduler. True when the owner is drained.
+    fn submitted_stream(&mut self, now: Instant, finish_owner: bool) -> bool {
+        let record = self.record.take().unwrap();
+        let owner = self.owner;
+        let Some((endpoint, index)) = self.submitted_owner() else {
             return false;
         };
+        let connection = &mut endpoint.slots[index].as_mut().unwrap().connection;
+        connection.submit_immediate_stream_in(now, record);
+        let drained = finish_owner && connection.stream_queue_drained();
+        debug_assert_eq!(drained, finish_owner && connection.output_idle());
+        debug_assert!(!connection.refresh_work());
         if let Some((old, new)) = connection.settle_send_entries_charge() {
             endpoint.recharge(old, new);
         }
         endpoint.preflighted.set(None);
-        let Some(drained) = drained else {
-            endpoint.refresh(index);
-            return false;
-        };
         debug_assert!(endpoint.slots[index].as_ref().unwrap().steady());
-        debug_assert!(!endpoint.is_output_reserved(self.owner));
+        debug_assert!(!endpoint.is_output_reserved(owner));
         debug_assert!(endpoint.output.contains(index));
         endpoint.refresh_steady::<true>(index);
         if drained {
             endpoint.output.remove(index);
         }
         drained
+    }
+
+    // The backend took the preflighted departure `d` of a selection other
+    // than a stream segment.
+    fn submitted_departure(
+        &mut self,
+        now: Instant,
+        receipt: crate::PhysicalReceipt,
+        d: crate::output_reservation::Departure,
+    ) {
+        let Some((endpoint, index)) = self.submitted_owner() else {
+            return;
+        };
+        let connection = &mut endpoint.slots[index].as_mut().unwrap().connection;
+        connection.submit_immediate_departure_in(&mut endpoint.tx_pool, now, d, receipt);
+        if let Some((old, new)) = connection.settle_send_entries_charge() {
+            endpoint.recharge(old, new);
+        }
+        endpoint.preflighted.set(None);
+        endpoint.refresh(index);
     }
 }
 
@@ -8910,14 +8923,14 @@ impl Endpoint {
         // The selection kept its owner queued.
         debug_assert!(self.has_pending_output());
         let more_work = true;
-        let immediate = if !immediate {
-            None
-        } else if record.is_some() {
-            Some(None)
-        } else {
+        // Any other selection submits with its preflighted departure.
+        let departure = if immediate && record.is_none() {
             let slot = self.slots[id.slot].as_ref().unwrap();
-            slot.connection.can_submit_immediate(now).map(Some)
+            slot.connection.can_submit_immediate(now)
+        } else {
+            None
         };
+        let immediate = immediate && (record.is_some() || departure.is_some());
         let mut selected = FreshTransmit {
             len: selected.total_len,
             header_len: selected.written_len,
@@ -8933,10 +8946,13 @@ impl Endpoint {
             record,
             complete: false,
         };
-        if let Some(departure) = immediate
-            && let Some(receipt) = submit(&mut selected)
-        {
-            let owner_drained = selected.submitted(now, receipt, departure, finish_owner);
+        if immediate && let Some(receipt) = submit(&mut selected) {
+            let owner_drained = if let Some(d) = departure {
+                selected.submitted_departure(now, receipt, d);
+                false
+            } else {
+                selected.submitted_stream(now, finish_owner)
+            };
             Ok(FreshPoll::Submitted {
                 more_work,
                 owner_drained,

@@ -11961,18 +11961,8 @@ impl Connection {
     /// downward PMTU probes so no TSO-eligible connection takes the scalar
     /// `offer_fresh_transmit` path.
     pub(crate) fn may_segment_gso(&self) -> bool {
-        if self.pending_rst.is_some()
-            || self.challenge_ack_pending
-            || self.syn_pending
-            || self.retx_pending
-            || self.tlp_pending
-            || self.probe_pending
-            || self.limited_pending
-            || self.pacing_enabled()
-            || !self.rack.valid()
-        {
-            return false;
-        }
+        // Two segments need more than the smallest of them unsent; that
+        // fails most often, so it goes before the output kinds below.
         let offset = self.snd_nxt.distance_from(self.send_base) as usize;
         let unsent = self.send.len().saturating_sub(offset);
         if unsent == 0 {
@@ -11988,15 +11978,26 @@ impl Connection {
         // A managed MSS already fits the path budget with the option-free or
         // timestamp-only header (select_output asserts it), so without SACK
         // blocks or a PMTU probe the smallest segment is the MSS itself.
-        if sack_max == 0
+        let fits = if sack_max == 0
             && self.managed_path.is_some()
             && self.mss > 1
             && self.pmtud.as_ref().is_none_or(|p| p.probe.is_none())
         {
             debug_assert_eq!(self.mss, self.gso_min_wire_mss(ts_len, sack_max));
-            return unsent > self.mss;
-        }
-        unsent > self.gso_min_wire_mss(ts_len, sack_max)
+            unsent <= self.mss
+        } else {
+            unsent <= self.gso_min_wire_mss(ts_len, sack_max)
+        };
+        !(fits
+            || self.pending_rst.is_some()
+            || self.challenge_ack_pending
+            || self.syn_pending
+            || self.retx_pending
+            || self.tlp_pending
+            || self.probe_pending
+            || self.limited_pending
+            || self.pacing_enabled()
+            || !self.rack.valid())
     }
 
     // The smallest payload a fresh stream segment can carry: the MSS less
@@ -12086,6 +12087,7 @@ impl Connection {
                 shared,
                 offered,
                 plan,
+                true,
             );
         }
         let plan = self.plan_output::<STREAM, OFFERED, ACK_ONLY>(
@@ -12106,6 +12108,7 @@ impl Connection {
             shared,
             offered,
             plan,
+            false,
         )
     }
 
@@ -12189,7 +12192,9 @@ impl Connection {
         let usable = (window.saturating_sub(flight) as usize)
             .min(allowance)
             .min(self.fresh_entry_room());
-        if unsent > wire_mss.min(timestamp_limit)
+        // Within the path's payload budget, which a managed MSS need not
+        // be: commit_output need not check the fit again.
+        if unsent > payload_mss.min(timestamp_limit)
             || unsent > usable
             || self.send.record_len_within(offset, unsent) != unsent
         {
@@ -13686,6 +13691,8 @@ impl Connection {
         mut shared: Option<&mut Vec<crate::Payload>>,
         offered: Option<&mut Option<StreamRecord>>,
         plan: OutputPlan,
+        // The planner bounded the segment by the path's payload budget.
+        path_fits: bool,
     ) -> Result<Option<SelectedOutput>, Error> {
         let OutputPlan {
             mut segmentation,
@@ -13792,7 +13799,8 @@ impl Connection {
         {
             return Ok(None);
         }
-        if self.state == State::Closed && reset.is_none() {
+        // Stream output is selected in ESTABLISHED alone.
+        if !STREAM && self.state == State::Closed && reset.is_none() {
             return Ok(None);
         }
         let mut urgent_pointer = 0;
@@ -14051,13 +14059,17 @@ impl Connection {
         //# may be unable to change the size of messages it sends, resulting in datagram sizes
         //# that exceed the Path MTU.
 
-        let path_limit = pmtu_probe.map_or(self.path_payload_limit(), |(size, _, _)| {
-            size.saturating_sub(u32::from(self.ip_header_len)) as usize
-        });
         let wire_count = segmentation.map_or(count, |s| s.segment_payload_len);
-        if 20 + option_len + wire_count > path_limit {
-            return Err(Error::InvalidArgument);
+        debug_assert!(!path_fits || pmtu_probe.is_none());
+        if !path_fits {
+            let path_limit = pmtu_probe.map_or(self.path_payload_limit(), |(size, _, _)| {
+                size.saturating_sub(u32::from(self.ip_header_len)) as usize
+            });
+            if 20 + option_len + wire_count > path_limit {
+                return Err(Error::InvalidArgument);
+            }
         }
+        debug_assert!(!path_fits || 20 + option_len + wire_count <= self.path_payload_limit());
         let timestamp_cost =
             count as u32 + u32::from(flags & SYN != 0) + u32::from(flags & FIN != 0);
         if timestamp_cost > timestamp_credit {
