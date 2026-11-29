@@ -936,6 +936,48 @@ pub(crate) struct SelectedOutput {
     pub keepalive_garbage: bool,
 }
 
+// One output as selection planned it, before it is encoded: the segment's
+// sequence, payload and flags, its options and timestamp credit, and the
+// output obligations and recovery choices its commit settles.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct OutputPlan {
+    segmentation: Option<crate::TransmitSegmentation>,
+    keepalive_garbage: bool,
+    idle_before_send: bool,
+    startup_room: u32,
+    reset: Option<(Seq, bool)>,
+    challenge: bool,
+    syn: bool,
+    retransmit: bool,
+    probe: bool,
+    urgent_probe: bool,
+    tlp: bool,
+    keepalive: bool,
+    tick: u64,
+    options: wire::Options,
+    option_len: usize,
+    sack_offer: bool,
+    timestamp: Option<(u32, u32)>,
+    response_syn: bool,
+    fast_open_option: Option<wire::FastOpenCookie>,
+    sack_option_len: usize,
+    sack_first: Option<(u32, u32)>,
+    sack_limited: bool,
+    tick_bytes: u32,
+    timestamp_credit: u32,
+    wire_mss: usize,
+    repair_packet_mss: usize,
+    burst_push: bool,
+    sack_segment: Option<(Seq, Seq, bool, bool)>,
+    seq: Seq,
+    flags: u8,
+    count: usize,
+    pmtu_probe: Option<(u32, usize, usize)>,
+    new_fin: bool,
+    retransmitted: bool,
+    ptb_repair: bool,
+}
+
 pub(crate) struct StreamRecord {
     start: Seq,
     end: Seq,
@@ -12014,13 +12056,46 @@ impl Connection {
         gather: bool,
         reserve: bool,
         gso: Option<crate::GsoLimits>,
-        mut shared: Option<&mut Vec<crate::Payload>>,
+        shared: Option<&mut Vec<crate::Payload>>,
         offered: Option<&mut Option<StreamRecord>>,
     ) -> Result<Option<SelectedOutput>, Error> {
         self.check_time(now)?;
         if self.local_resource.is_some_and(|r| r.retry_at.is_some()) || self.timestamp_ambiguous {
             return Ok(None); // Owner must service the timer first.
         }
+        let plan = self.plan_output::<STREAM, OFFERED, ACK_ONLY>(
+            now,
+            out.len(),
+            packet_limit,
+            reserve,
+            gso,
+            shared.is_some(),
+        );
+        self.commit_output::<STREAM, OFFERED, ACK_ONLY>(
+            pool,
+            now,
+            out,
+            packet_limit,
+            gather,
+            reserve,
+            shared,
+            offered,
+            plan,
+        )
+    }
+
+    // Chooses everything the next output will be; commit_output encodes it
+    // and commits its effects.
+    #[inline(always)]
+    fn plan_output<const STREAM: bool, const OFFERED: bool, const ACK_ONLY: bool>(
+        &mut self,
+        now: Instant,
+        out_len: usize,
+        packet_limit: usize,
+        reserve: bool,
+        gso: Option<crate::GsoLimits>,
+        shared: bool,
+    ) -> OutputPlan {
         let mut segmentation = None;
         let mut keepalive_garbage = false;
         let mut idle_before_send = false;
@@ -12378,8 +12453,8 @@ impl Connection {
         // Shared output writes only headers, but the caller's complete-packet
         // capacity still bounds the selected wire span. No header-only encoder
         // error may silently bypass a backend's packet-size bound.
-        let output_limit = if shared.is_some() {
-            out.len().min(packet_limit)
+        let output_limit = if shared {
+            out_len.min(packet_limit)
         } else {
             usize::MAX
         };
@@ -13403,6 +13478,98 @@ impl Connection {
                 new_fin = true;
             }
         }
+        OutputPlan {
+            segmentation,
+            keepalive_garbage,
+            idle_before_send,
+            startup_room,
+            reset,
+            challenge,
+            syn,
+            retransmit,
+            probe,
+            urgent_probe,
+            tlp,
+            keepalive,
+            tick,
+            options,
+            option_len,
+            sack_offer,
+            timestamp,
+            response_syn,
+            fast_open_option,
+            sack_option_len,
+            sack_first,
+            sack_limited,
+            tick_bytes,
+            timestamp_credit,
+            wire_mss,
+            repair_packet_mss,
+            burst_push,
+            sack_segment,
+            seq,
+            flags,
+            count,
+            pmtu_probe,
+            new_fin,
+            retransmitted,
+            ptb_repair,
+        }
+    }
+
+    // Encodes a planned output and, once it is encoded, commits it: the
+    // one commit every selection shares.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn commit_output<const STREAM: bool, const OFFERED: bool, const ACK_ONLY: bool>(
+        &mut self,
+        pool: &mut TxPool,
+        now: Instant,
+        out: &mut [u8],
+        packet_limit: usize,
+        gather: bool,
+        reserve: bool,
+        mut shared: Option<&mut Vec<crate::Payload>>,
+        offered: Option<&mut Option<StreamRecord>>,
+        plan: OutputPlan,
+    ) -> Result<Option<SelectedOutput>, Error> {
+        let OutputPlan {
+            mut segmentation,
+            keepalive_garbage,
+            idle_before_send,
+            startup_room,
+            reset,
+            challenge,
+            syn,
+            retransmit,
+            probe,
+            urgent_probe,
+            tlp,
+            keepalive,
+            tick,
+            mut options,
+            mut option_len,
+            sack_offer,
+            timestamp,
+            response_syn,
+            fast_open_option,
+            mut sack_option_len,
+            mut sack_first,
+            mut sack_limited,
+            tick_bytes,
+            timestamp_credit,
+            wire_mss,
+            repair_packet_mss,
+            mut burst_push,
+            sack_segment,
+            seq,
+            mut flags,
+            count,
+            pmtu_probe,
+            mut new_fin,
+            retransmitted,
+            ptb_repair,
+        } = plan;
         // A data turn blocked by cwnd/window/SWS is still a full-report ACK,
         // never a budget-reduced empty packet that can perpetuate ACK work.
         if count == 0 && sack_limited && self.ack_pending {
