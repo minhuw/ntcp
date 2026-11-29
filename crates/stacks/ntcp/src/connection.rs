@@ -4050,37 +4050,52 @@ impl Connection {
     // selected at `now` with the owner held exclusively.
     #[cfg(test)]
     pub(crate) fn submit_immediate_stream(&mut self, now: Instant, r: StreamRecord) {
-        self.with_local_tx(|c, pool| c.submit_immediate_stream_in(pool, now, r));
+        self.submit_immediate_stream_in(now, r);
     }
 
-    pub(crate) fn submit_immediate_stream_in(
-        &mut self,
-        pool: &mut TxPool,
-        now: Instant,
-        r: StreamRecord,
-    ) {
+    // Linux's tcp_event_new_data_sent for the original selection just
+    // encoded at `now` and taken by the backend: what the offer's staged
+    // commit left to submission, in one pass. The owner was held
+    // exclusively since selection, which left the RTO, the head, the undo
+    // records and the RACK ledger untouched.
+    pub(crate) fn submit_immediate_stream_in(&mut self, now: Instant, r: StreamRecord) {
+        debug_assert!(self.now == now && self.pmtud.is_none());
         if !r.has_data() {
             // Selection settled the advertised window and idle timers.
             // This ACK consumes no send sequence space or RACK entry.
-            debug_assert!(self.now == now && self.pmtud.is_none());
             self.ack_departed(r.data_ack, false, r.received_syn_data_acked);
             return;
         }
-        // Selection held the owner exclusively and left the RTO and head
-        // untouched. Read their prior state before settling that selection.
-        let mut d = r.departure(self, now);
-        self.settle_offered_stream(&r);
-        let count = d.payload;
-        debug_assert!(d.fresh_data && !d.fin && !d.ptb_repair && self.now == now);
-        self.rack
-            .record_submitted_original(r.start, r.end, now, true);
+        debug_assert!(self.repair_undo.is_none() && self.reserved_retransmit_counts.is_none());
         // The backend already owns this packet. No reservation can
         // present its token to validate or commit it a second time.
         debug_assert!(self.reserved_ledger.is_none());
-        debug_assert!(self.pmtud.is_none());
-        let withdrawn =
-            self.accept_departed_output_checked::<true>(pool, now, &mut d, 0, count, true, false);
-        debug_assert!(!withdrawn);
+        if self.rto_deadline.is_none() {
+            // A non-head departure keeps the oldest outstanding packet's
+            // timer (`prior_rto_deadline`).
+            let rto = self.rto();
+            let head = if r.start == self.snd_una {
+                None
+            } else {
+                self.rack.head_transmission(self.snd_una)
+            };
+            self.rto_deadline = Some(head.map_or(now, |(_, sent)| sent).saturating_add(rto));
+        }
+        self.commit_ack_window(r.window, false, false);
+        self.account_data_flight::<true>(now);
+        self.congestion.on_startup_sent(self.snd_nxt, false);
+        self.rack
+            .record_submitted_original(r.start, r.end, now, true);
+        if let Some(resource) = self.local_resource.take() {
+            self.application_progress_at = resource.epoch.unwrap_or(now);
+        }
+        self.ack_departed(r.data_ack, true, r.received_syn_data_acked);
+        // The submitted original is sampled by its RACK interval.
+        if self.sample.is_some_and(|(edge, _)| edge == r.end) {
+            self.sample = None;
+        }
+        self.last_sent = now;
+        self.arm_submitted_stream();
     }
 
     // Structurally infallible synchronous departure commit for a preflighted
@@ -4139,7 +4154,7 @@ impl Connection {
         } else {
             false
         };
-        self.accept_departed_output_checked::<false>(
+        self.accept_departed_output_checked(
             pool,
             now,
             d,
@@ -4189,7 +4204,7 @@ impl Connection {
             // The group preflight covers every segment, and nothing else
             // runs between these acceptances.
             let withdrawn = if whole {
-                self.accept_departed_output_checked::<false>(pool, now, d, at, count, last, false)
+                self.accept_departed_output_checked(pool, now, d, at, count, last, false)
             } else {
                 self.accept_validated_output_in(pool, now, d, at, count, last)
             };
@@ -4200,7 +4215,7 @@ impl Connection {
 
     // The rest of `accept_reserved_output`, once RACK has the departure and
     // `check_time(now)` has already been proven. Structurally infallible.
-    fn accept_departed_output_checked<const ORIGINAL: bool>(
+    fn accept_departed_output_checked(
         &mut self,
         pool: &mut TxPool,
         now: Instant,
@@ -4210,31 +4225,9 @@ impl Connection {
         finished: bool,
         same_probe: bool,
     ) -> bool {
-        // The direct submission owns the same selected stream and clock as
-        // the encoder. Such an original has no control or loss-repair work.
-        debug_assert!(
-            !ORIGINAL
-                || (d.fresh_data
-                    && d.stream
-                    && count == d.payload
-                    && count != 0
-                    && offset == 0
-                    && finished
-                    && now == self.now
-                    && !d.syn
-                    && !d.fin
-                    && !d.ptb_repair
-                    && !d.retransmission
-                    && !d.loss_probe
-                    && !d.shrink
-                    && !d.persist
-                    && !d.keepalive
-                    && self.prr.is_none()
-                    && self.pmtud.is_none())
-        );
-        let data = ORIGINAL || count != 0;
-        let syn = !ORIGINAL && d.syn;
-        let fin = !ORIGINAL && d.fin;
+        let data = count != 0;
+        let syn = d.syn;
+        let fin = d.fin;
         let selected_rto = self.rto_deadline;
         if data || matches!(self.repair_undo, Some(ReservationUndo::Control(_))) {
             self.repair_undo = None;
@@ -4254,8 +4247,7 @@ impl Connection {
             self.large_send_ring = self.send.entries_storage_bytes() > SEND_RING_RESERVE;
             d.defer_push = false;
         }
-        if !ORIGINAL
-            && data
+        if data
             && (d.segmentation.is_some() || d.deferred_fresh)
             && let Some(p) = &mut self.pmtud
         {
@@ -4277,17 +4269,14 @@ impl Connection {
                 p.defer_proof_latest();
             }
         }
-        if !ORIGINAL && d.deferred_fresh && data && !finished {
+        if d.deferred_fresh && data && !finished {
             // The unsubmitted suffix is reserved sequence space, not another
             // physical packet. Keep partial-acceptance diagnostics truthful.
             self.reserved_retransmit_counts = Some(self.rack.diagnostic_packet_counts());
         }
-        if !ORIGINAL {
-            debug_assert!(self.check_time(now).is_ok());
-            self.commit_checked_time(now);
-        }
-        if !ORIGINAL
-            && d.stream
+        debug_assert!(self.check_time(now).is_ok());
+        self.commit_checked_time(now);
+        if d.stream
             && !d.ptb_repair
             && let Some(prr) = &mut self.prr
             && prr.timer_repair()
@@ -4299,7 +4288,7 @@ impl Connection {
         }
         self.ack_departed(
             d.data_ack,
-            ORIGINAL || (d.fresh_data && data && !syn),
+            d.fresh_data && data && !syn,
             d.received_syn_data_acked,
         );
         d.data_ack = false; // One logical ACK, including SACK-only repair fragments.
@@ -4326,17 +4315,17 @@ impl Connection {
                 Seq(d.start).wrapping_add(1 + count as u32),
             );
         }
-        if (ORIGINAL || d.payload != 0 || syn || fin)
+        if (d.payload != 0 || syn || fin)
             && self.sample.is_some_and(|(edge, _)| edge == end)
         {
-            if ORIGINAL || (d.payload != 0 && !syn) {
+            if d.payload != 0 && !syn {
                 self.sample = None;
             } else if syn || (fin && finished) {
                 self.sample_departure = Some(now);
             }
         }
         let sequence = data || syn || (fin && finished);
-        if ORIGINAL || (d.stream && data) {
+        if d.stream && data {
             self.last_sent = now;
             if let Some(interval) = d.interval {
                 if d.initial_burst {
@@ -4368,12 +4357,12 @@ impl Connection {
         // Accepted PTB repair coverage consumes the Restart allowance. In
         // Restart a split repair ends at its first accepted fragment.
         let mut withdrawn = false;
-        if !ORIGINAL && d.ptb_repair && (data || fin && finished) {
+        if d.ptb_repair && (data || fin && finished) {
             withdrawn = !finished && self.ptb_in_restart();
             self.ptb_repair_committed();
         }
         // Only this accepted coverage became a (possibly) submitted copy.
-        if !ORIGINAL && d.retransmission {
+        if d.retransmission {
             self.record_retransmission(
                 Seq(d.start).wrapping_add(u32::from(syn) + offset as u32),
                 if d.stream { count } else { 0 },
@@ -4385,12 +4374,12 @@ impl Connection {
             }
         }
         // The probe's first accepted sequence-bearing segment sends it.
-        if !ORIGINAL && sequence && d.loss_probe {
+        if sequence && d.loss_probe {
             self.loss_events.loss_probes += 1;
             self.refresh_work = true;
             d.loss_probe = false;
         }
-        if !ORIGINAL && d.ptb_repair {
+        if d.ptb_repair {
             self.commit_ptb_copy(
                 now,
                 d.selected_at,
@@ -4400,7 +4389,7 @@ impl Connection {
                 finished || withdrawn,
             );
         }
-        if sequence && d.rto && !(ORIGINAL && d.rto_head) {
+        if sequence && d.rto {
             // A non-head retry cannot replace an ACK-restarted timer with
             // head.sent + RTO (nor defer an already overdue older flight).
             self.rto_deadline = if d.rto_head {
@@ -4415,11 +4404,11 @@ impl Connection {
             // later siblings must not defer that prefix's RTO.
             d.rto = false;
         }
-        if !ORIGINAL && sequence && d.shrink {
+        if sequence && d.shrink {
             self.shrink_unanswered_since = Some(now);
             d.shrink = false;
         }
-        if !ORIGINAL && d.persist && (sequence || finished) {
+        if d.persist && (sequence || finished) {
             if self.snd_wnd == 0 {
                 if d.unanswered {
                     self.persist_unanswered_since = Some(now);
@@ -4437,17 +4426,13 @@ impl Connection {
             d.unanswered = false;
             d.persist = false;
         }
-        if !ORIGINAL && d.keepalive {
+        if d.keepalive {
             self.keepalive_deadline = self
                 .config
                 .keepalive
                 .map(|k| now.saturating_add(self.config.timebase.ticks_from_us(k.interval_us)));
             self.rare_timers.set(true);
             d.keepalive = false;
-        }
-        if ORIGINAL {
-            self.arm_submitted_stream();
-            return false;
         }
         if sequence && d.tlp {
             if self.rto_deadline.is_some_and(|deadline| deadline <= now) {

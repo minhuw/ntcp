@@ -615,41 +615,38 @@ impl FreshTransmit<'_> {
             return false;
         };
         let connection = &mut slot.connection;
-        let stream = if let Some(record) = self.record.take() {
-            connection.submit_immediate_stream_in(&mut endpoint.tx_pool, now, record);
-            true
+        // The offer held this steady socket through submission. A data
+        // packet or ACK leaves the send head and ACK as its only possible
+        // output, with the owner still in the scheduler.
+        let drained = if let Some(record) = self.record.take() {
+            connection.submit_immediate_stream_in(now, record);
+            let drained = finish_owner && connection.stream_queue_drained();
+            debug_assert_eq!(drained, finish_owner && connection.output_idle());
+            debug_assert!(!connection.refresh_work());
+            Some(drained)
         } else if let Some(d) = departure {
             connection.submit_immediate_departure_in(&mut endpoint.tx_pool, now, d, receipt);
-            false
+            None
         } else {
             debug_assert!(false, "preflighted immediate submission missing selection");
             return false;
         };
-        let entries_delta = connection.settle_send_entries_charge();
-        if let Some((old, new)) = entries_delta {
+        if let Some((old, new)) = connection.settle_send_entries_charge() {
             endpoint.recharge(old, new);
         }
         endpoint.preflighted.set(None);
-        if stream {
-            // The offer held this steady socket through submission. A data
-            // packet or ACK leaves the send head and ACK as its only
-            // possible output, with the owner still in the scheduler.
-            let connection = &endpoint.slots[index].as_ref().unwrap().connection;
-            let drained = finish_owner && connection.stream_queue_drained();
-            debug_assert_eq!(drained, finish_owner && connection.output_idle());
-            debug_assert!(!connection.refresh_work());
-            debug_assert!(endpoint.slots[index].as_ref().unwrap().steady());
-            debug_assert!(!endpoint.is_output_reserved(self.owner));
-            debug_assert!(endpoint.output.contains(index));
-            endpoint.refresh_steady::<true>(index);
-            if drained {
-                endpoint.output.remove(index);
-            }
-            drained
-        } else {
+        let Some(drained) = drained else {
             endpoint.refresh(index);
-            false
+            return false;
+        };
+        debug_assert!(endpoint.slots[index].as_ref().unwrap().steady());
+        debug_assert!(!endpoint.is_output_reserved(self.owner));
+        debug_assert!(endpoint.output.contains(index));
+        endpoint.refresh_steady::<true>(index);
+        if drained {
+            endpoint.output.remove(index);
         }
+        drained
     }
 }
 
@@ -8891,31 +8888,35 @@ impl Endpoint {
                 None,
                 None,
                 Some(&mut record),
-                |_, _, selected| selected,
+                // A held steady socket only publishes delivery progress and
+                // masks its timer. The offer cannot service either one while
+                // its caller owns the endpoint. A completed scalar send
+                // preserves the delivery cursor and publications for
+                // refresh, and installs the final timer.
+                |slot, _, selected| {
+                    let c = &slot.connection;
+                    let immediate = slot.steady() && !c.refresh_work() && c.last_discovery.is_none();
+                    (selected, immediate)
+                },
             )?
         } else {
             None
         };
-        let more_work = self.has_pending_output();
-        let Some(selected) = selected else {
-            return Ok(FreshPoll::Empty { more_work });
+        let Some((selected, immediate)) = selected else {
+            return Ok(FreshPoll::Empty {
+                more_work: self.has_pending_output(),
+            });
         };
-        // A held steady socket only publishes delivery progress and masks
-        // its timer. The offer cannot service either one while its caller
-        // owns the endpoint. A completed scalar send preserves the delivery
-        // cursor and publications for refresh, and installs the final timer.
-        let slot = self.slots[id.slot].as_ref().unwrap();
-        let immediate = if slot.steady()
-            && !slot.connection.refresh_work()
-            && slot.connection.last_discovery.is_none()
-        {
-            if record.is_some() {
-                Some(None)
-            } else {
-                slot.connection.can_submit_immediate(now).map(Some)
-            }
-        } else {
+        // The selection kept its owner queued.
+        debug_assert!(self.has_pending_output());
+        let more_work = true;
+        let immediate = if !immediate {
             None
+        } else if record.is_some() {
+            Some(None)
+        } else {
+            let slot = self.slots[id.slot].as_ref().unwrap();
+            slot.connection.can_submit_immediate(now).map(Some)
         };
         let mut selected = FreshTransmit {
             len: selected.total_len,
