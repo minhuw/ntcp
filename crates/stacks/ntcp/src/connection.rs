@@ -1059,6 +1059,10 @@ pub(crate) struct Connection {
     send_ptb_charged: usize,
     #[cfg(test)]
     local_tx: Option<TxPool>,
+    // Sends every offered stream segment through the general planner, so a
+    // test can compare a twin connection that takes the single-segment one.
+    #[cfg(test)]
+    general_plan_only: bool,
     receive: RxQueue,
     // The receive queue's storage as last settled with the Endpoint's
     // budget (`settle_receive_charge`), the part of buffer_charge it holds.
@@ -1653,6 +1657,8 @@ impl Connection {
             send_ptb_charged: 0,
             #[cfg(test)]
             local_tx: with_local_tx.then(TxPool::heap_default),
+            #[cfg(test)]
+            general_plan_only: false,
             receive: RxQueue::new(Seq(0)),
             receive_charged: 0,
             receive_forward: 0,
@@ -12063,6 +12069,40 @@ impl Connection {
         if self.local_resource.is_some_and(|r| r.retry_at.is_some()) || self.timestamp_ambiguous {
             return Ok(None); // Owner must service the timer first.
         }
+        if STREAM
+            && OFFERED
+            && !ACK_ONLY
+            && self.single_segment_enabled()
+            && let Some(plan) = self.single_segment_plan(now)
+        {
+            // With STREAM the general planner changes nothing: its PTB
+            // repair and PMTU deferral never plan stream output.
+            debug_assert_eq!(
+                plan,
+                self.plan_output::<STREAM, OFFERED, ACK_ONLY>(
+                    now,
+                    out.len(),
+                    packet_limit,
+                    reserve,
+                    gso,
+                    shared.is_some(),
+                ),
+                "the single-segment plan differs from the general one"
+            );
+            // Committed at a call of its own, which the compiler
+            // specializes for this plan's constant fields.
+            return self.commit_output::<STREAM, OFFERED, ACK_ONLY>(
+                pool,
+                now,
+                out,
+                packet_limit,
+                gather,
+                reserve,
+                shared,
+                offered,
+                plan,
+            );
+        }
         let plan = self.plan_output::<STREAM, OFFERED, ACK_ONLY>(
             now,
             out.len(),
@@ -12082,6 +12122,135 @@ impl Connection {
             offered,
             plan,
         )
+    }
+
+    #[cfg(test)]
+    fn single_segment_enabled(&self) -> bool {
+        !self.general_plan_only
+    }
+
+    #[cfg(not(test))]
+    #[inline(always)]
+    fn single_segment_enabled(&self) -> bool {
+        true
+    }
+
+    // The common offered stream segment, as Linux's tcp_write_xmit sends one
+    // from tcp_push_one: the established connection's whole unsent tail,
+    // one segment long, which both windows, the send space and a RACK entry
+    // admit and which no Nagle, CORK, urgent, ECN or record hold keeps back.
+    // It is the send head with the timestamp option alone, as plan_output
+    // plans it there; anything else is left to plan_output. The offered
+    // path already excludes control, repair, probe, recovery, SACK, PMTU,
+    // pacing and shutdown work.
+    #[inline(always)]
+    fn single_segment_plan(&self, now: Instant) -> Option<OutputPlan> {
+        let offset = self.snd_nxt.distance_from(self.send_base) as usize;
+        let unsent = self.send.len().saturating_sub(offset);
+        let flight = self.flight();
+        // More than an MSS (bulk output) leaves at once; then Linux's
+        // tcp_nagle_test and tcp_cwnd_restart cases, CORK and an urgent or
+        // ECN hold; without a PUSH past the head, aggregation.
+        if unsent == 0
+            || unsent > self.mss
+            || self.cork | self.more
+            || self.config.nagle && self.minshall_check()
+            || !self.send.push_after(offset)
+            || self.snd_up.is_some()
+            || self.ecn_pause.is_some_and(|deadline| now < deadline)
+            || flight == 0 && now.saturating_sub(self.last_sent) >= self.rto()
+        {
+            return None;
+        }
+        let tick = self
+            .config
+            .timestamp_granularity
+            .tick_in(now, self.config.timebase);
+        let timestamp = self
+            .timestamps
+            .then(|| (self.timestamp_value_at(tick), self.ts_recent));
+        let option_len = if timestamp.is_some() { 12 } else { 0 };
+        let tick_bytes = if tick == self.timestamp_tick {
+            self.timestamp_bytes
+        } else {
+            0
+        };
+        let timestamp_credit = if timestamp.is_some() {
+            self.config
+                .timestamp_bytes_per_tick
+                .saturating_sub(tick_bytes)
+        } else {
+            u32::MAX
+        };
+        let timestamp_limit = if timestamp_credit == 0 {
+            usize::MAX
+        } else {
+            timestamp_credit as usize
+        };
+        let payload_mss = self
+            .mss
+            .min(self.path_payload_limit().saturating_sub(20 + option_len));
+        let wire_mss = if self.managed_path.is_some() && self.mss > 1 {
+            self.mss
+        } else {
+            payload_mss
+        };
+        let window = self.snd_wnd.min(self.congestion.cwnd());
+        let allowance = if self.managed_path.is_some() {
+            self.send_space().saturating_sub(offset)
+        } else {
+            self.fresh_send_allowance()
+        };
+        let usable = (window.saturating_sub(flight) as usize)
+            .min(allowance)
+            .min(self.fresh_entry_room());
+        if unsent > wire_mss.min(timestamp_limit)
+            || unsent > usable
+            || self.send.record_len_within(offset, unsent) != unsent
+        {
+            return None;
+        }
+        Some(OutputPlan {
+            segmentation: None,
+            keepalive_garbage: false,
+            idle_before_send: false,
+            startup_room: 0,
+            reset: None,
+            challenge: false,
+            syn: false,
+            retransmit: false,
+            probe: false,
+            urgent_probe: false,
+            tlp: false,
+            keepalive: false,
+            tick,
+            options: wire::Options {
+                timestamps: timestamp,
+                ..wire::Options::default()
+            },
+            option_len,
+            sack_offer: false,
+            timestamp,
+            response_syn: false,
+            fast_open_option: None,
+            sack_option_len: 0,
+            sack_first: None,
+            sack_limited: false,
+            tick_bytes,
+            timestamp_credit,
+            wire_mss,
+            repair_packet_mss: payload_mss.min(timestamp_limit),
+            // The segment that fills the window takes PSH.
+            burst_push: flight.saturating_add(unsent as u32) == window,
+            sack_segment: None,
+            seq: self.snd_nxt,
+            flags: ACK,
+            count: unsent,
+            pmtu_probe: None,
+            new_fin: false,
+            retransmitted: false,
+            ptb_repair: false,
+        })
     }
 
     // Chooses everything the next output will be; commit_output encodes it
@@ -15435,6 +15604,10 @@ pub(crate) struct ReceiveModelView {
 #[cfg(test)]
 #[path = "connection_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "connection_single_segment_tests.rs"]
+mod single_segment_tests;
 
 #[cfg(test)]
 mod fast_path_differential_tests {
