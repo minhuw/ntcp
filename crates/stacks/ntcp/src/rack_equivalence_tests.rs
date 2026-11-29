@@ -65,6 +65,14 @@ struct Model {
     trace: Vec<String>,
 }
 
+// A copy holding the single interval in the ledger, as the walking
+// implementations do.
+fn settled(r: &Rack) -> Rack {
+    let mut r = r.clone();
+    r.settle();
+    r
+}
+
 fn snapshot_rack(r: &Rack) -> String {
     format!(
         "{:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
@@ -777,7 +785,10 @@ fn submitting_an_original_directly_matches_record_then_commit() {
                 submitted.record_submitted_original(start, end, now, in_window),
                 whole
             );
-            assert_eq!(format!("{submitted:?}"), format!("{recorded:?}"));
+            assert_eq!(
+                format!("{:?}", settled(&submitted)),
+                format!("{recorded:?}")
+            );
             start = end;
         }
     }
@@ -836,8 +847,8 @@ fn fast_commit_record_and_remove_prefix_match_slow_path() {
                     }
                     if use_direct {
                         if fast.fallback.is_none()
-                            && fast.intervals.len() < fast.intervals.capacity()
-                            && fast.intervals.originals == fast.intervals.len()
+                            && settled(&fast).intervals.len() < settled(&fast).intervals.capacity()
+                            && settled(&fast).intervals.originals == settled(&fast).intervals.len()
                         {
                             fast_record_hits += 1;
                         }
@@ -851,7 +862,9 @@ fn fast_commit_record_and_remove_prefix_match_slow_path() {
                         fast.record_transmission(start, end, now, false, in_window);
                         slow.record_transmission(start, end, now, false, in_window);
                         if let Some(sel) = fast.departure_selection() {
-                            if fast.intervals.originals + 1 == fast.intervals.len() {
+                            if settled(&fast).intervals.originals + 1
+                                == settled(&fast).intervals.len()
+                            {
                                 fast_commit_hits += 1;
                             }
                             let got = fast.commit_new_packet(sel);
@@ -927,7 +940,7 @@ fn fast_commit_record_and_remove_prefix_match_slow_path() {
                 }
                 // Cumulative ACK (optionally with SACK blocks) driving remove_prefix.
                 _ if nxt.after(una) => {
-                    let edges: Vec<Seq> = fast.intervals.iter().map(|r| r.end).collect();
+                    let edges: Vec<Seq> = settled(&fast).intervals.iter().map(|r| r.end).collect();
                     let ack = if !edges.is_empty() && rng.chance(70) {
                         edges[rng.below(edges.len() as u64) as usize]
                     } else if rng.chance(50) {
@@ -948,13 +961,14 @@ fn fast_commit_record_and_remove_prefix_match_slow_path() {
                         }
                     }
                     // Track remove_prefix fast-path and same_packet(count - 1, count) boundary hits.
-                    if fast.valid() && !fast.intervals.is_empty() {
-                        let count = fast.locate(ack);
-                        let len = fast.intervals.len();
+                    let view = settled(&fast);
+                    if view.valid() && !view.intervals.is_empty() {
+                        let count = view.locate(ack);
+                        let len = view.intervals.len();
                         if count > 0 && count < len {
-                            if fast.same_packet(count - 1, count) {
+                            if view.same_packet(count - 1, count) {
                                 same_packet_boundary_hits += 1;
-                            } else if fast.intervals.originals >= count {
+                            } else if view.intervals.originals >= count {
                                 if count == 1 {
                                     fast_remove_prefix_single += 1;
                                 } else {
@@ -1013,7 +1027,7 @@ fn fast_commit_record_and_remove_prefix_match_slow_path() {
             }
 
             assert_eq!(
-                format!("{fast:?}"),
+                format!("{:?}", settled(&fast)),
                 format!("{slow:?}"),
                 "seed {seed}: fast vs slow Rack Debug mismatch"
             );
@@ -1027,7 +1041,7 @@ fn fast_commit_record_and_remove_prefix_match_slow_path() {
                 format!("{:?}", slow.diagnostic_packet_counts())
             );
             if ref_valid && fast.split_refusals == 0 {
-                let a: Vec<Interval> = fast.intervals.iter().copied().collect();
+                let a: Vec<Interval> = settled(&fast).intervals.iter().copied().collect();
                 let b: Vec<Interval> = reference.intervals.iter().copied().collect();
                 assert_eq!(a, b, "seed {seed}: fast vs reference intervals mismatch");
                 assert_eq!(
@@ -1061,7 +1075,7 @@ fn fast_commit_record_and_remove_prefix_match_slow_path() {
                 slow.commit_validated_departure(sel, start, end, u64::from(i + 1))
             });
             assert_eq!(got, expected);
-            assert_eq!(format!("{fast:?}"), format!("{slow:?}"));
+            assert_eq!(format!("{:?}", settled(&fast)), format!("{slow:?}"));
         }
         assert!(!fast.valid());
         assert_eq!(fast.fallback, Some(Seq(700)));
@@ -1124,7 +1138,7 @@ fn in_order_ack_matches_general_acknowledge_across_loss_free_and_sack_mixed_runs
             let op = rng.below(100);
             if op < 48 || (una == nxt && op < 80) {
                 // Send a fresh original packet.
-                if fast.intervals.len() + 8 < cap {
+                if settled(&fast).intervals.len() + 8 < cap {
                     let len = 1 + rng.below(u64::from(mss)) as u32;
                     let (start, end) = (nxt, nxt.wrapping_add(len));
                     let in_window = rng.chance(50);
@@ -1140,10 +1154,17 @@ fn in_order_ack_matches_general_acknowledge_across_loss_free_and_sack_mixed_runs
                     }
                     nxt = end;
                 }
-            } else if sack_mixed && op < 62 && nxt.after(una) && fast.intervals.len() + 8 < cap {
+            } else if sack_mixed
+                && op < 62
+                && nxt.after(una)
+                && settled(&fast).intervals.len() + 8 < cap
+            {
                 // Retransmit an existing interval to mix non-originals with originals.
-                let idx = rng.below(fast.intervals.len() as u64) as usize;
-                let (start, end) = (fast.intervals[idx].start, fast.intervals[idx].end);
+                let idx = rng.below(settled(&fast).intervals.len() as u64) as usize;
+                let (start, end) = (
+                    settled(&fast).intervals[idx].start,
+                    settled(&fast).intervals[idx].end,
+                );
                 fast.transmit(start, end, now, true);
                 general.transmit(start, end, now, true);
                 reference.transmit(start, end, now, true);
@@ -1154,7 +1175,7 @@ fn in_order_ack_matches_general_acknowledge_across_loss_free_and_sack_mixed_runs
                 }
             } else {
                 // Incoming ACK (either pure in-order or with SACK blocks in sack_mixed runs).
-                let edges: Vec<Seq> = fast.intervals.iter().map(|r| r.end).collect();
+                let edges: Vec<Seq> = settled(&fast).intervals.iter().map(|r| r.end).collect();
                 let ack = if edges.is_empty() || rng.chance(20) {
                     una
                 } else if rng.chance(40) {
@@ -1165,7 +1186,10 @@ fn in_order_ack_matches_general_acknowledge_across_loss_free_and_sack_mixed_runs
                 let advancing = ack.after(una);
                 let carries_data = rng.chance(50);
                 let mut blocks = [None; 4];
-                if sack_mixed && rng.chance(30) && nxt.after(ack) && fast.intervals.len() + 8 < cap
+                if sack_mixed
+                    && rng.chance(30)
+                    && nxt.after(ack)
+                    && settled(&fast).intervals.len() + 8 < cap
                 {
                     let rem = nxt.distance_from(ack);
                     let a = ack.wrapping_add(1 + rng.below(u64::from(rem)) as u32);
@@ -1205,13 +1229,13 @@ fn in_order_ack_matches_general_acknowledge_across_loss_free_and_sack_mixed_runs
                         let d_fast = if advancing {
                             if ack == nxt {
                                 drained_fast_hits += 1;
-                                if count > fast.intervals.originals {
+                                if count > settled(&fast).intervals.originals {
                                     drained_non_originals_hits += 1;
                                 }
                             } else {
                                 partial_fast_hits += 1;
                             }
-                            if count > 0 && count <= fast.intervals.originals {
+                            if count > 0 && count <= settled(&fast).intervals.originals {
                                 prefix_originals_fast_hits += 1;
                             }
                             fast.acknowledge_in_order(
@@ -1287,12 +1311,12 @@ fn in_order_ack_matches_general_acknowledge_across_loss_free_and_sack_mixed_runs
             }
 
             assert_eq!(
-                format!("{fast:?}"),
+                format!("{:?}", settled(&fast)),
                 format!("{general:?}"),
                 "seed {seed}: fast vs general Rack mismatch"
             );
             assert_eq!(sb_fast.ranges(), sb_general.ranges());
-            let a: Vec<Interval> = fast.intervals.iter().copied().collect();
+            let a: Vec<Interval> = settled(&fast).intervals.iter().copied().collect();
             let b: Vec<Interval> = reference.intervals.iter().copied().collect();
             assert_eq!(a, b, "seed {seed}: fast vs reference intervals");
             assert_eq!(

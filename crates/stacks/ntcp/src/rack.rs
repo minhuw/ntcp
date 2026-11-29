@@ -296,10 +296,16 @@ struct AckWalk {
 }
 
 #[derive(Debug)]
+#[cfg_attr(test, derive(Clone))]
 pub(crate) struct Rack {
     // No Clone/snapshot on packet paths: split copies one Interval and all
     // pushes/inserts stay inside the entries allocated at write.
     intervals: storage::Intervals,
+    // The one committed original in flight while the ledger is otherwise
+    // empty, as a request/response connection mostly has: recorded and
+    // retired without the ledger, and moved into it (settle) before any
+    // other change. Counted in the tally and in len.
+    single: Option<Single>,
     capacity: usize,
     // SACK splits refused at the SplitBound (Linux's TCPWqueueTooBig), for
     // the connection to take.
@@ -347,6 +353,52 @@ pub(crate) struct Rack {
     ptb_some_all: bool,
 }
 
+// An original submitted at selection, never split, SACKed, lost or
+// retransmitted: its interval is `Interval::original` of these fields.
+#[derive(Clone, Copy, Debug)]
+struct Single {
+    start: Seq,
+    end: Seq,
+    sent: u64,
+    originally_in_window: bool,
+}
+
+impl Interval {
+    fn original(
+        start: Seq,
+        end: Seq,
+        now: u64,
+        originally_in_window: bool,
+        committed: bool,
+    ) -> Self {
+        Self {
+            start,
+            end,
+            original_start: start,
+            original_end: end,
+            original_wire_start: start,
+            original_wire_end: end,
+            original_sent: now,
+            originally_in_window,
+            successful_retries: 0,
+            transmission_start: start,
+            transmission_end: end,
+            sent: now,
+            timestamp_eligible: true,
+            retransmitted: false,
+            departure_committed: committed,
+            original_retransmitted: false,
+            delivered: false,
+            stats_flags: if committed { DELIVERY_END } else { 0 },
+            sacked: false,
+            original_lost: false,
+            needs_retransmit: false,
+            loss_response_pending: false,
+            ptb: Ptb::None,
+        }
+    }
+}
+
 fn sent_after(a: (u64, Seq), b: (u64, Seq)) -> bool {
     a.0 > b.0 || a.0 == b.0 && a.1.after(b.1)
 }
@@ -370,7 +422,7 @@ impl Rack {
     // Entries held now: what SplitBound charges ENTRY_BYTES for, and send
     // usage for those beyond full-size segments.
     pub(crate) fn len(&self) -> usize {
-        self.intervals.len()
+        self.intervals.len() + usize::from(self.single.is_some())
     }
 
     // Entries allocated.
@@ -381,7 +433,7 @@ impl Rack {
     // Frees every entry of an empty ledger, as Linux frees the skbs of an
     // emptied retransmission queue; the next write allocates again.
     pub(crate) fn release(&mut self) {
-        debug_assert!(self.intervals.is_empty());
+        debug_assert!(self.intervals.is_empty() && self.single.is_none());
         self.intervals.release();
         self.capacity = 0;
     }
@@ -393,8 +445,36 @@ impl Rack {
             return usize::MAX;
         }
         self.capacity
-            .saturating_sub(self.intervals.len())
+            .saturating_sub(self.len())
             .saturating_sub(SPARE)
+    }
+
+    // Moves the single interval into the ledger, for the general code.
+    #[inline]
+    fn settle(&mut self) {
+        if self.single.is_some() {
+            self.settle_single();
+        }
+    }
+
+    // What record's committed push does for the original: the tally and
+    // the dirty ranges already hold it.
+    #[cold]
+    #[inline(never)]
+    fn settle_single(&mut self) {
+        let Some(s) = self.single.take() else {
+            return;
+        };
+        debug_assert!(self.intervals.is_empty() && self.valid());
+        self.intervals.push(Interval::original(
+            s.start,
+            s.end,
+            s.sent,
+            s.originally_in_window,
+            true,
+        ));
+        self.intervals.originals = 1;
+        self.verify();
     }
 
     #[cfg(test)]
@@ -436,6 +516,7 @@ impl Rack {
         let intervals = storage::Intervals::new(capacity)?;
         Ok(Self {
             intervals,
+            single: None,
             capacity,
             split_refusals: 0,
             selection_generation: 0,
@@ -482,6 +563,19 @@ impl Rack {
         if !self.valid() || !proposed_end.after(seq) {
             return None;
         }
+        if let Some(s) = self.single {
+            return (!s.start.after(seq) && s.end.after(seq)).then(|| OriginalRetrySpan {
+                original_start: s.start,
+                original_end: s.end,
+                originally_in_window: s.originally_in_window,
+                successful_retries: 0,
+                retry_end: if s.end.after(proposed_end) {
+                    proposed_end
+                } else {
+                    s.end
+                },
+            });
+        }
         let index = self.locate(seq);
         if index == self.intervals.len() || self.intervals[index].start.after(seq) {
             return None;
@@ -514,6 +608,7 @@ impl Rack {
     // validity belongs to the complete original, not its surviving ACK suffix.
     #[cfg(test)]
     pub(crate) fn commit_original_window(&mut self, start: Seq, end: Seq, in_window: bool) {
+        self.settle();
         // Pieces of an original never leave its own sequence range.
         let (first, last) = self.overlapping(start, end);
         for r in self.intervals.range_mut(first, last) {
@@ -524,6 +619,7 @@ impl Rack {
     }
 
     pub(crate) fn commit_retry_span(&mut self, start: Seq, end: Seq) {
+        self.settle();
         if !end.after(start) || !self.valid() {
             return;
         }
@@ -543,6 +639,9 @@ impl Rack {
 
     // Preserve the last successful wire packet boundary, including partial ACKs.
     pub(crate) fn head_transmission(&self, start: Seq) -> Option<(Seq, u64)> {
+        if let Some(s) = self.single {
+            return (!s.start.after(start) && s.end.after(start)).then_some((s.end, s.sent));
+        }
         let first = self.locate(start);
         if first == self.intervals.len() || self.intervals[first].start.after(start) {
             return None;
@@ -653,6 +752,9 @@ impl Rack {
     // Reclaim cumulative bytes without consulting SACK advice or creating
     // delivery/RTT evidence. Trim in place: a full ledger needs no split slot.
     pub(crate) fn trim_cumulative(&mut self, ack: Seq) {
+        if self.single.is_some_and(|s| ack.after(s.start)) {
+            self.settle();
+        }
         // Usually the ACK's acknowledge_within emptied the ledger already.
         if self.intervals.first().is_some_and(|r| ack.after(r.start)) {
             let count = self.locate(ack);
@@ -684,6 +786,7 @@ impl Rack {
     // acknowledged again. The connection's statistics and the ledger's
     // validity stay, for what TCP_INFO reports of the closed connection.
     pub(crate) fn purge(&mut self) {
+        self.single = None;
         self.intervals.clear();
         self.tally = Tally::default();
         self.dirty_len = 0;
@@ -695,6 +798,7 @@ impl Rack {
     }
 
     pub(crate) fn abandon(&mut self, boundary: Seq) {
+        self.single = None;
         self.intervals.clear();
         self.tally = Tally::default();
         self.dirty_len = 0;
@@ -1088,6 +1192,7 @@ impl Rack {
     // For tests that edit intervals directly.
     #[cfg(test)]
     pub(crate) fn recount(&mut self) {
+        self.settle();
         let len = self.intervals.len();
         self.tally = self.contribution(Hull {
             items: (0, len),
@@ -1098,6 +1203,15 @@ impl Rack {
 
     #[cfg(debug_assertions)]
     fn verify(&self) {
+        if let Some(s) = self.single {
+            debug_assert!(self.intervals.is_empty() && self.valid() && s.end.after(s.start));
+            let r = Interval::original(s.start, s.end, s.sent, s.originally_in_window, true);
+            let mut tally = self.item(&r);
+            Run::EMPTY.packet(&r).add_to(&mut tally.packets);
+            Run::EMPTY.unit(&r).add_to(&mut tally.units);
+            debug_assert_eq!(self.tally, tally);
+            return;
+        }
         let len = self.intervals.len();
         let all = Hull {
             items: (0, len),
@@ -1169,6 +1283,7 @@ impl Rack {
     }
 
     pub(crate) fn cancel_retry(&mut self, selection: DepartureSelection, undo: RetryUndo) -> bool {
+        self.settle();
         let (first, last) = self.overlapping(undo.start, undo.end);
         if self.departure_selection != Some(selection)
             || !self.valid()
@@ -1652,6 +1767,7 @@ impl Rack {
         retransmit: bool,
         originally_in_window: bool,
     ) -> bool {
+        self.settle();
         self.departure_selection = self.selection_generation.checked_add(1).map(|generation| {
             self.selection_generation = generation;
             DepartureSelection {
@@ -1716,43 +1832,41 @@ impl Rack {
                 && self.departure_selection.is_some()
                 && self.intervals.originals == self.intervals.len()
                 && previous.is_none_or(|r| r.end == start && r.sent <= now);
-            let interval = Interval {
-                start,
-                end,
-                original_start: start,
-                original_end: end,
-                original_wire_start: start,
-                original_wire_end: end,
-                original_sent: now,
-                originally_in_window,
-                successful_retries: 0,
-                transmission_start: start,
-                transmission_end: end,
-                sent: now,
-                timestamp_eligible: true,
-                retransmitted: false,
-                departure_committed: committed,
-                original_retransmitted: false,
-                delivered: false,
-                stats_flags: if committed { DELIVERY_END } else { 0 },
-                sacked: false,
-                original_lost: false,
-                needs_retransmit: false,
-                loss_response_pending: false,
-                ptb: Ptb::None,
-            };
             if committed {
-                let from = previous.map_or(start, |r| r.start);
                 let bytes = end.distance_from(start);
                 self.tally.pipe += bytes;
                 self.tally.short += u32::from(bytes < self.short_mss);
                 self.tally.packets.unacked += 1;
                 self.tally.units.unacked += 1;
-                self.intervals.push(interval);
+                let Some(previous) = previous else {
+                    self.single = Some(Single {
+                        start,
+                        end,
+                        sent: now,
+                        originally_in_window,
+                    });
+                    self.mark_dirty(start, end);
+                    self.verify();
+                    return true;
+                };
+                let from = previous.start;
+                self.intervals.push(Interval::original(
+                    start,
+                    end,
+                    now,
+                    originally_in_window,
+                    true,
+                ));
                 self.intervals.originals = self.intervals.len();
                 self.mark_dirty(from, end);
             } else {
-                self.push(interval);
+                self.push(Interval::original(
+                    start,
+                    end,
+                    now,
+                    originally_in_window,
+                    false,
+                ));
                 if SUBMITTED && let Some(selection) = self.departure_selection() {
                     return self.commit_new_packet(selection);
                 }
@@ -1767,6 +1881,7 @@ impl Rack {
     // Returns whether an already-delivered data-only unit cannot also supply
     // the new FIN's delivery credit. Keep that control credit in Connection.
     pub(crate) fn record_fin_payload(&mut self, start: Seq, end: Seq) -> bool {
+        self.settle();
         let mut all_credited = true;
         let mut fin_credited = false;
         let (first, last) = self.overlapping(start, end);
@@ -1848,6 +1963,7 @@ impl Rack {
     // SYN and its payload share one wire packet, counted by Connection when
     // the SYN is acknowledged. A subsequent data repair is a distinct packet.
     pub(crate) fn record_syn_payload(&mut self, start: Seq, end: Seq) {
+        self.settle();
         let (first, last) = self.overlapping(start, end);
         for r in self.intervals.range_mut(first, last) {
             if !start.after(r.start) && !r.end.after(end) {
@@ -1947,6 +2063,7 @@ impl Rack {
         dsack: bool,
         bound: SplitBound,
     ) -> u32 {
+        self.settle();
         // With no SACK ranges, only the cumulative prefix can supply
         // delivery evidence. Whole intervals can be retired directly,
         // including when more packets follow them in the flight.
@@ -2075,6 +2192,9 @@ impl Rack {
     }
 
     fn covered_by(&self, ack: Seq) -> bool {
+        if let Some(s) = self.single {
+            return !s.end.after(ack);
+        }
         self.intervals
             .last()
             .map_or_else(|| self.valid(), |r| !r.end.after(ack))
@@ -2094,7 +2214,7 @@ impl Rack {
     ) -> Option<usize> {
         if ack == high {
             return if advancing {
-                self.covered_by(ack).then_some(self.intervals.len())
+                self.covered_by(ack).then_some(self.len())
             } else {
                 (ack == low && self.empty_valid()).then_some(0)
             };
@@ -2108,6 +2228,16 @@ impl Rack {
 
     #[inline(never)]
     fn in_order_prefix(&self, low: Seq, ack: Seq, high: Seq) -> Option<usize> {
+        if let Some(s) = self.single {
+            // Only a nonadvancing ACK leaves the whole interval in flight.
+            return (s.start == low
+                && s.end == high
+                && ack == low
+                && self.latest.is_none_or(|(sent, edge)| {
+                    sent < s.sent || sent == s.sent && s.end.at_or_after(edge)
+                }))
+            .then_some(0);
+        }
         let len = self.intervals.len();
         if len == 0 || self.intervals.originals != len || self.intervals[0].start != low {
             return None;
@@ -2130,7 +2260,7 @@ impl Rack {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[inline]
+    #[inline(always)]
     pub(crate) fn acknowledge_in_order(
         &mut self,
         count: usize,
@@ -2143,13 +2273,55 @@ impl Rack {
         mss: u32,
         dsack: bool,
     ) -> u32 {
-        debug_assert!(count <= self.intervals.len());
+        debug_assert!(count <= self.len());
+        if count != 0
+            && let Some(s) = self.single
+            && self
+                .fack
+                .is_none_or(|fack| s.start == fack || s.start.after(fack) && s.end.after(fack))
+        {
+            // acknowledge_prefix of one committed original.
+            debug_assert!(count == 1 && !s.end.after(ack));
+            self.begin_in_order_ack(scoreboard);
+            self.single = None;
+            self.tally = Tally::default();
+            self.fack = Some(s.end);
+            if self.delivered_segments_valid {
+                self.delivered_segments = self.delivered_segments.saturating_add(1);
+            }
+            if s.sent >= self.sample_floor {
+                self.record_delivery(s.sent, s.end, now.saturating_sub(s.sent), now, false);
+            }
+            self.finish_dsack_round(ack, high, dsack);
+            self.verify();
+            return s.end.distance_from(s.start);
+        }
+        self.acknowledge_in_order_ledger(
+            count, ack, high, scoreboard, now, echo, timestamps, mss, dsack,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn acknowledge_in_order_ledger(
+        &mut self,
+        count: usize,
+        ack: Seq,
+        high: Seq,
+        scoreboard: &mut Scoreboard,
+        now: u64,
+        echo: Option<u32>,
+        timestamps: Option<TimestampGranularity>,
+        mss: u32,
+        dsack: bool,
+    ) -> u32 {
         self.begin_in_order_ack(scoreboard);
         if count == 0 {
             self.finish_dsack_round(ack, high, dsack);
             self.verify();
             return 0;
         }
+        self.settle();
         self.acknowledge_prefix(
             count, ack, high, scoreboard, now, echo, timestamps, mss, dsack,
         )
@@ -2504,6 +2676,17 @@ impl Rack {
     //# Return timeout
     pub(crate) fn detect(&mut self, now: u64, recovery: bool, srtt: Option<u64>) -> bool {
         self.deadline = None;
+        if let Some(s) = self.single {
+            // The walk below passes over an interval sent after the
+            // latest delivery.
+            if self
+                .latest
+                .is_none_or(|latest| !sent_after(latest, (s.sent, s.end)))
+            {
+                return false;
+            }
+            self.settle();
+        }
         // Nothing outstanding can be lost (tcp_identify_packet_loss returns
         // on an empty retransmission queue).
         if self.intervals.is_empty() {
@@ -2552,6 +2735,7 @@ impl Rack {
     //# segment was transmitted is at least the sum of the recent RTT and the
     //# reordering window.
     pub(crate) fn rto(&mut self, now: u64, ack: Seq, srtt: Option<u64>) {
+        self.settle();
         let window = self.reo_window(true, srtt);
         self.deadline = None;
         for r in self.intervals.iter_mut() {
@@ -2578,6 +2762,7 @@ impl Rack {
     // Ordinary fast retransmit / NewReno partial ACK marks the missing head.
     // Retain the original packet edge across short retries and ledger splits.
     pub(crate) fn mark_head_lost(&mut self) {
+        self.settle();
         if let Some(end) = self.intervals.first().map(|r| r.original_wire_end) {
             let count = self
                 .intervals
@@ -2598,6 +2783,7 @@ impl Rack {
     }
 
     pub(crate) fn mark_scoreboard_losses(&mut self, scoreboard: &Scoreboard, mss: u32) -> bool {
+        self.settle();
         let mut newly_lost = false;
         for i in 0..self.intervals.len() {
             let r = &self.intervals[i];
@@ -2625,6 +2811,10 @@ impl Rack {
     pub(crate) fn tail_segment(&self, mss: u32) -> Option<(Seq, Seq)> {
         if !self.valid() {
             return None;
+        }
+        if let Some(s) = self.single {
+            let size = s.end.distance_from(s.start).min(mss);
+            return Some((s.end.wrapping_add(0u32.wrapping_sub(size)), s.end));
         }
         let tail = self.intervals.last()?;
         let first = self
@@ -2727,6 +2917,7 @@ impl Rack {
         if !end.after(start) {
             return;
         }
+        self.settle();
         let (first, last) = self.overlapping(start, end);
         for i in first..last {
             self.restate_one(i, &mut count);
@@ -2760,6 +2951,7 @@ impl Rack {
     // Restate the Some intervals, so that the noted ranges hold only those
     // still partly carrying PTB work.
     pub(crate) fn settle_ptb(&mut self, mut count: impl FnMut(Seq, Seq) -> u32) {
+        self.settle();
         let (mut spans, mut len) = (self.ptb_some, self.ptb_some_len);
         if self.ptb_some_all {
             len = 0;
@@ -2818,7 +3010,10 @@ impl Rack {
                 .intervals
                 .iter()
                 .filter(|r| r.transmission_end.distance_from(r.transmission_start) < mss)
-                .count() as u32;
+                .count() as u32
+                + self
+                    .single
+                    .map_or(0, |s| u32::from(s.end.distance_from(s.start) < mss));
         }
         self.tally.short != 0
     }
@@ -2832,18 +3027,22 @@ impl Rack {
             self.intervals
                 .iter()
                 .any(|r| r.transmission_end.distance_from(r.transmission_start) < mss)
+                || self
+                    .single
+                    .is_some_and(|s| s.end.distance_from(s.start) < mss)
         }
     }
 
     // Diagnostic/accounting identity remains the logical selection, not local
     // repair packetization (which must not manufacture new loss/retry counts).
     pub(crate) fn empty_valid(&self) -> bool {
-        self.valid() && self.intervals.is_empty()
+        self.valid() && self.intervals.is_empty() && self.single.is_none()
     }
 
     // Only a whole fresh selection with no physical acceptance or feedback.
     // Generations never roll back, so a cancelled token cannot be replayed.
     pub(crate) fn cancel_unsubmitted_fresh(&mut self, selection: DepartureSelection) -> bool {
+        self.settle();
         if !self.valid()
             || self.departure_selection != Some(selection)
             || selection.retransmit
@@ -2887,7 +3086,10 @@ impl Rack {
     }
 
     fn count_by_original(&self, physical: bool) -> Counts {
-        let mut counts = Counts::default();
+        let mut counts = Counts {
+            unacked: u32::from(self.single.is_some()),
+            ..Counts::default()
+        };
         let mut intervals = self.intervals.iter().peekable();
         while let Some(first) = intervals.next() {
             let mut sacked = first.sacked;

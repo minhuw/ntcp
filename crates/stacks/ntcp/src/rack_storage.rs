@@ -14,7 +14,7 @@ const BLOCK: usize = 64 * 1024 / size_of::<Interval>();
 // the live intervals back to slot 0, so with far fewer intervals than slots
 // that copy is rare. Slots below the blocks' lengths are initialized; the
 // rest are reserved but untouched.
-#[derive(Debug)]
+#[cfg_attr(test, derive(Clone))]
 pub(super) struct Intervals {
     blocks: Blocks,
     head: usize,
@@ -28,6 +28,27 @@ pub(super) struct Intervals {
     allocation: usize,
 }
 
+// The live intervals only: slots outside them hold nothing.
+impl core::fmt::Debug for Intervals {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Intervals")
+            .field("live", &DebugList(self))
+            .field("head", &self.head)
+            .field("originals", &self.originals)
+            .field("capacity", &self.capacity)
+            .field("allocation", &self.allocation)
+            .finish()
+    }
+}
+
+struct DebugList<'a>(&'a Intervals);
+
+impl core::fmt::Debug for DebugList<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_list().entries(self.0.iter()).finish()
+    }
+}
+
 pub(crate) struct Growth {
     blocks: Blocks,
     capacity: usize,
@@ -35,6 +56,7 @@ pub(crate) struct Growth {
 // A small ledger needs just its interval allocation. Give it a block table
 // when it outgrows one block, preserving initialized blocks across growth.
 #[derive(Debug)]
+#[cfg_attr(test, derive(Clone))]
 enum Blocks {
     Single(Vec<Interval>),
     Multiple(Vec<Vec<Interval>>),
