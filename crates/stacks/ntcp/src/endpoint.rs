@@ -664,45 +664,55 @@ impl FreshTransmit<'_> {
 }
 
 impl Drop for FreshTransmit<'_> {
+    #[inline]
     fn drop(&mut self) {
         if !self.complete {
-            let Some(slot) = self
-                .endpoint
-                .slots
-                .get_mut(self.owner.slot)
-                .and_then(Option::as_mut)
-            else {
-                debug_assert!(false, "live scalar transmit owner");
-                return;
-            };
-            let packet = *self
-                .packet
-                .get_or_init(|| slot.transmit(self.owner, self.len));
-            if let Some(record) = self.record.take() {
-                slot.connection.finish_offered_record(record);
-            }
-            let Some(tcp) = self.bytes.get(self.offset..self.offset + self.header_len) else {
-                debug_assert!(false, "valid headroom offset in FreshTransmit");
-                return;
-            };
-            let selected = SelectedOutput {
-                total_len: self.len,
-                written_len: self.header_len,
-                payload_offset: self.payload_offset,
-                payload_len: self.payload_len,
-                keepalive_garbage: self.keepalive_garbage,
-            };
-            if let Err(_error) = self.endpoint.capture_selection(
-                self.attempt.reservation,
-                self.attempt,
-                &packet,
-                tcp,
-                selected,
-                None,
-                None,
-            ) {
-                debug_assert!(false, "live scalar transmit owner: {_error:?}");
-            }
+            self.capture_unsubmitted();
+        }
+    }
+}
+
+impl FreshTransmit<'_> {
+    // The backend took no receipt: the selection becomes an ordinary,
+    // fully captured reservation.
+    #[cold]
+    fn capture_unsubmitted(&mut self) {
+        let Some(slot) = self
+            .endpoint
+            .slots
+            .get_mut(self.owner.slot)
+            .and_then(Option::as_mut)
+        else {
+            debug_assert!(false, "live scalar transmit owner");
+            return;
+        };
+        let packet = *self
+            .packet
+            .get_or_init(|| slot.transmit(self.owner, self.len));
+        if let Some(record) = self.record.take() {
+            slot.connection.finish_offered_record(record);
+        }
+        let Some(tcp) = self.bytes.get(self.offset..self.offset + self.header_len) else {
+            debug_assert!(false, "valid headroom offset in FreshTransmit");
+            return;
+        };
+        let selected = SelectedOutput {
+            total_len: self.len,
+            written_len: self.header_len,
+            payload_offset: self.payload_offset,
+            payload_len: self.payload_len,
+            keepalive_garbage: self.keepalive_garbage,
+        };
+        if let Err(_error) = self.endpoint.capture_selection(
+            self.attempt.reservation,
+            self.attempt,
+            &packet,
+            tcp,
+            selected,
+            None,
+            None,
+        ) {
+            debug_assert!(false, "live scalar transmit owner: {_error:?}");
         }
     }
 }
@@ -8888,7 +8898,10 @@ impl Endpoint {
         let out = bytes.get_mut(headroom..).ok_or(Error::InvalidArgument)?;
         let packet_limit = reservation.packet_bytes;
         let attempt = reservation.token()?;
-        self.clock(now)?;
+        // The driver advanced the clock to the time it offers at.
+        if now != self.now {
+            self.clock(now)?;
+        }
         let mut record = None;
         let selected = if self.output.contains(id.slot) {
             self.poll_connection(
