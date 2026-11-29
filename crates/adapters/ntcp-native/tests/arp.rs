@@ -604,17 +604,37 @@ fn idle_entries_are_validated_by_probe_unless_tcp_confirms_them() {
     let mut now = 0;
     let server = established(&mut a, &mut b, &mut now, listener);
     run(&mut a, &mut b, &mut now, 10, 100_000);
-    // Idle beyond any ReachableTime (at most 1.5 times 30 s): nothing is
-    // sent while the entries go STALE.
+    // Idle beyond any ReachableTime (at most 1.5 times 30 s): no segment is
+    // sent while the entries go STALE. B, whose SYN-ACK began DELAY on the
+    // entry it learned from A's request and which sent nothing after the
+    // handshake's acknowledgment, probes A once by unicast, as a Linux
+    // server does: the acknowledgment's progress waits for a transmission
+    // to confirm (sk_dst_pending_confirm). A answers.
     let (from_a, from_b) = run(&mut a, &mut b, &mut now, 50, SECOND);
-    assert!(from_a.is_empty() && from_b.is_empty());
-    // Used again with forward progress: the acknowledgments confirm the
-    // entry, so DELAY ends REACHABLE and no probe follows.
+    assert!(ipv4(&from_a).is_empty() && ipv4(&from_b).is_empty());
+    assert_eq!(
+        arps(&from_b),
+        [(MAC_A, request((MAC_B, IP_B), IP_A))],
+        "{:?}",
+        arps(&from_b)
+    );
+    assert!(
+        arps(&from_a)
+            .iter()
+            .all(|(_, arp)| arp.operation == ntcp_arp::Operation::Reply)
+    );
+    // Used again with forward progress: the next segment after the
+    // acknowledgment confirms the entry (Linux's sk_dst_pending_confirm),
+    // so DELAY ends REACHABLE and no probe follows.
     a.network
         .try_write(client, b"progress", WriteOptions::default())
         .unwrap();
-    let (from_a, _) = run(&mut a, &mut b, &mut now, 100, 100_000);
-    assert_eq!(read_all(&mut b, server), b"progress");
+    let (mut from_a, _) = run(&mut a, &mut b, &mut now, 10, 100_000);
+    a.network
+        .try_write(client, b" more", WriteOptions::default())
+        .unwrap();
+    from_a.extend(run(&mut a, &mut b, &mut now, 90, 100_000).0);
+    assert_eq!(read_all(&mut b, server), b"progress more");
     // (B, which only acknowledges, gets no confirmation and probes A,
     // which answers.)
     assert!(
@@ -623,6 +643,13 @@ fn idle_entries_are_validated_by_probe_unless_tcp_confirms_them() {
             .all(|(_, arp)| arp.operation == ntcp_arp::Operation::Reply)
     );
     assert!(!ipv4(&from_a).is_empty());
+    // A's acknowledgment of B's reply is its last transmission, and carries
+    // the confirmation its last forward progress left pending.
+    b.network
+        .try_write(server, b"reply", WriteOptions::default())
+        .unwrap();
+    run(&mut a, &mut b, &mut now, 10, 100_000);
+    assert_eq!(read_all(&mut a, client), b"reply");
     // Idle again, then used without progress (B's frames are lost): after
     // DELAY_FIRST_PROBE_TIME the entry is probed by unicast.
     run(&mut a, &mut b, &mut now, 50, SECOND);
@@ -654,6 +681,89 @@ fn idle_entries_are_validated_by_probe_unless_tcp_confirms_them() {
         assert_eq!(sent, at + index as u64 * SECOND);
     }
     assert_eq!(a.network.counters().resolution_failures, 1);
+}
+
+// Forward progress confirms the neighbor at the connection's next
+// transmission, as Linux's tcp_ack only marks the socket
+// (sk_dst_pending_confirm) for its next packet to confirm: an
+// acknowledgment no segment follows confirms nothing, so DELAY probes the
+// entry by unicast after DELAY_FIRST_PROBE_TIME, and the answer keeps it.
+#[test]
+fn forward_progress_without_a_later_transmission_leaves_the_entry_to_its_probe() {
+    let mut a = Station::new(config(IP_A, MAC_A, None));
+    let mut b = Station::new(config(IP_B, MAC_B, None));
+    let listener = b.network.listen(80, 2).unwrap();
+    let client = a.network.connect(SocketAddr::new(IP_B.into(), 80)).unwrap();
+    let mut now = 0;
+    let server = established(&mut a, &mut b, &mut now, listener);
+    run(&mut a, &mut b, &mut now, 10, 100_000);
+    // Idle beyond any ReachableTime: STALE.
+    run(&mut a, &mut b, &mut now, 50, SECOND);
+    let start = now;
+    a.network
+        .try_write(client, b"once", WriteOptions::default())
+        .unwrap();
+    let mut requests = Vec::new();
+    for _ in 0..80 {
+        let (from_a, _) = run(&mut a, &mut b, &mut now, 1, 100_000);
+        requests.extend(
+            arps(&from_a)
+                .into_iter()
+                .filter(|(_, arp)| arp.operation == ntcp_arp::Operation::Request)
+                .map(|p| (now, p)),
+        );
+    }
+    assert_eq!(read_all(&mut b, server), b"once");
+    // One unicast probe, DELAY_FIRST_PROBE_TIME after the segment that
+    // began DELAY, answered: the entry is kept.
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    let (at, (destination, probe)) = requests[0];
+    assert_eq!(destination, MAC_B);
+    assert_eq!(probe, request((MAC_A, IP_A), IP_B));
+    assert!(
+        at >= start + 5 * SECOND && at <= start + 5 * SECOND + 200_000,
+        "{at} {start}"
+    );
+    assert_eq!(a.network.counters().resolution_failures, 0);
+}
+
+// A confirmation pending when the connection goes idle is carried by its
+// next transmission, however much later, as Linux's sk_dst_pending_confirm
+// is: the STALE entry that segment uses is REACHABLE again, and the
+// segment's loss leads to no probe within DELAY_FIRST_PROBE_TIME.
+#[test]
+fn a_confirmation_pending_across_idle_is_carried_by_the_next_transmission() {
+    let mut a = Station::new(config(IP_A, MAC_A, None));
+    let mut b = Station::new(config(IP_B, MAC_B, None));
+    let listener = b.network.listen(80, 2).unwrap();
+    let client = a.network.connect(SocketAddr::new(IP_B.into(), 80)).unwrap();
+    let mut now = 0;
+    let server = established(&mut a, &mut b, &mut now, listener);
+    a.network
+        .try_write(client, b"acked", WriteOptions::default())
+        .unwrap();
+    run(&mut a, &mut b, &mut now, 10, 100_000);
+    assert_eq!(read_all(&mut b, server), b"acked");
+    // Idle beyond any ReachableTime with the acknowledgment's confirmation
+    // pending.
+    run(&mut a, &mut b, &mut now, 50, SECOND);
+    a.network
+        .try_write(client, b"lost", WriteOptions::default())
+        .unwrap();
+    let mut requests = 0;
+    for _ in 0..100 {
+        now += 100_000;
+        a.drive(now);
+        let sent = a.sent();
+        requests += arps(&sent)
+            .iter()
+            .filter(|(_, arp)| arp.operation == ntcp_arp::Operation::Request)
+            .count();
+        b.deliver(&sent);
+        b.drive(now);
+        b.sent();
+    }
+    assert_eq!(requests, 0);
 }
 
 // Frames given up while their next hop resolves leave their held records

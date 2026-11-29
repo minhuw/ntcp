@@ -787,14 +787,16 @@ impl Ipv4NeighborTable for Member {
         }
         deadline
     }
-    // TCP forward progress through a mapping this member resolved, REACHABLE
-    // for longer than DELAY_FIRST_PROBE_TIME, changes nothing the table
-    // keeps: the entry stays REACHABLE without it, and a lock per
-    // acknowledgment would serialize the members. A confirmation is applied
-    // under the lock when the entry is being validated (DELAY or PROBE), or
-    // REACHABLE ends within DELAY_FIRST_PROBE_TIME, the window in which
-    // validation waits for a confirmation before it probes: a connection
-    // that makes progress at least that often keeps its entry REACHABLE,
+    // TCP forward progress through a mapping this member resolved, carried
+    // by the connection's next transmission (Linux's
+    // sk_dst_pending_confirm), REACHABLE for longer than
+    // DELAY_FIRST_PROBE_TIME, changes nothing the table keeps: the entry
+    // stays REACHABLE without it, and a lock per confirming transmission
+    // would serialize the members. A confirmation is applied under the lock
+    // when the entry is being validated (DELAY or PROBE), or REACHABLE ends
+    // within DELAY_FIRST_PROBE_TIME, the window in which validation waits
+    // for a confirmation before it probes: a connection that makes progress
+    // and transmits after it at least that often keeps its entry REACHABLE,
     // at one lock per ReachableTime, and never probes.
     fn confirm(
         &mut self,

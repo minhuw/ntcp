@@ -372,11 +372,6 @@ impl StreamIo<'_> {
             && !slot.connection.managed_results.unpublished()
         {
             debug_assert!(!slot.connection.output_idle());
-            debug_assert!(
-                endpoint.managed_context.is_none()
-                    || slot.connection.unacknowledged() == endpoint.progress_una[index]
-                    || endpoint.progress.contains(index)
-            );
             if slot.listener.is_none() && !slot.released && slot.connection.events_pending() {
                 endpoint.events.push(index);
             }
@@ -471,6 +466,12 @@ impl FreshTransmit<'_> {
     }
     pub fn managed_context(&self) -> Option<ntcp_path::ContextId> {
         self.endpoint.managed_context()
+    }
+    /// The neighbour confirmation this segment's transmission carries
+    /// (`Endpoint::take_neighbor_confirmation`).
+    #[inline]
+    pub fn take_neighbor_confirmation(&mut self) -> Option<Instant> {
+        self.endpoint.take_neighbor_confirmation(self.owner)
     }
     /// The IP/transport metadata and the disjoint, writable prefix.
     pub fn encapsulation(&mut self) -> (&Transmit, &mut [u8]) {
@@ -1598,9 +1599,12 @@ pub struct Endpoint {
     events: ReadyQueue,
     advice: ReadyQueue,
     cleanup: ReadyQueue,
-    // Managed connections whose SND.UNA moved from `progress_una`, or that
-    // hold results to publish, since `next_progress` last gave them.
+    // Managed connections that hold results to publish, since
+    // `next_progress` last gave them.
     progress: ReadyQueue,
+    // Each slot's SND.UNA when its transmission last took a neighbour
+    // confirmation: one is pending while SND.UNA differs, Linux's
+    // sk_dst_pending_confirm (`take_neighbor_confirmation`).
     progress_una: Vec<u32>,
     // Connections whose write found its storage growth refused for memory,
     // oldest first, each once: memory coming back wakes them in this order
@@ -4476,7 +4480,7 @@ impl Endpoint {
 
     // A connection in a steady state (`Slot::steady`) with no rare work
     // pending (`Connection::refresh_work`) needs only its timer, events,
-    // output and managed progress: the walk would find nothing else to do,
+    // output and managed results: the walk would find nothing else to do,
     // as Linux does that work where it arises, not on every pass.
     fn refresh(&mut self, index: usize) {
         if let Some(slot) = self.slots[index].as_ref()
@@ -4499,20 +4503,18 @@ impl Endpoint {
         if !OFFERED
             && self.managed_context.is_some()
             && let Some(slot) = &self.slots[index]
-            && (slot.connection.unacknowledged() != self.progress_una[index]
-                || slot.connection.managed_results.unpublished())
+            && slot.connection.managed_results.unpublished()
         {
             self.progress.push(index);
         }
-        // A submitted original cannot move SND.UNA or publish a PMTU result.
+        // A submitted original cannot publish a PMTU result.
         debug_assert!(
             !OFFERED
                 || self.managed_context.is_none()
                 || self.progress.contains(index)
-                || self.slots[index].as_ref().is_some_and(|slot| {
-                    slot.connection.unacknowledged() == self.progress_una[index]
-                        && !slot.connection.managed_results.unpublished()
-                })
+                || self.slots[index]
+                    .as_ref()
+                    .is_some_and(|slot| !slot.connection.managed_results.unpublished())
         );
         // This is the live socket slot. A held reservation owns this slot
         // until it is released, including for a closed connection's reset.
@@ -4709,12 +4711,11 @@ impl Endpoint {
                 slot.fast_open_owner = None;
             }
         }
-        // Reserved connections too: the provider's evidence and results do
-        // not wait for the reservation.
+        // Reserved connections too: the provider's results do not wait for
+        // the reservation.
         if self.managed_context.is_some()
             && let Some(slot) = &self.slots[index]
-            && (slot.connection.unacknowledged() != self.progress_una[index]
-                || slot.connection.managed_results.unpublished())
+            && slot.connection.managed_results.unpublished()
         {
             self.progress.push(index);
         }

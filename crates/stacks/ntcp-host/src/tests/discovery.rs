@@ -621,9 +621,10 @@ fn on_link_route_resolves_by_neighbor_discovery_and_keeps_pmtud() {
         ResolvedNextHop::Address(ScopedAddress::new(remote.ip(), None).unwrap())
     );
     // ReachableTime (30 s with this entropy) after the handshake's own
-    // confirmation passes: STALE. A new
-    // cumulative acknowledgment of the definitely submitted data segment on
-    // the still-authoritative path confirms the neighbor that carried it.
+    // confirmation passes: STALE. A new cumulative acknowledgment of the
+    // definitely submitted data segment on the still-authoritative path
+    // confirms the neighbor that carried it, at the connection's next
+    // transmission through it (Linux's sk_dst_pending_confirm).
     let later = now + 30 * SECOND;
     a.0.service_neighbors(later);
     assert_eq!(
@@ -652,6 +653,13 @@ fn on_link_route_resolves_by_neighbor_discovery_and_keeps_pmtud() {
     )
     .unwrap();
     a.0.collect(&a.1).unwrap();
+    assert_eq!(
+        a.0.neighbor(link, target).map(|n| n.0),
+        Some(NeighborState::Stale)
+    );
+    a.1.write(id, &[8]).unwrap();
+    let (mac, _) = emit_resolved(&mut a, later + 3, &mut held).expect("the next segment");
+    assert_eq!(mac, PEER);
     assert_eq!(
         a.0.neighbor(link, target).map(|n| n.0),
         Some(NeighborState::Reachable)
@@ -1351,12 +1359,14 @@ fn service_changes_runs_progress_only_pass_and_skips_idle_pass() {
     assert!(!a.0.output_changes_pending());
     assert!(a.1.progress_pending());
 
-    // Progress-only pass: confirms the neighbor and publishes the probe raise.
+    // Progress-only pass: publishes the probe raise. The acknowledgment's
+    // forward progress waits for the connection's next transmission to
+    // confirm the neighbor (Linux's sk_dst_pending_confirm).
     let report = a.0.service_changes(&mut a.1, now + 4).unwrap();
     assert_eq!((report.raised, report.failed), (1, 0));
     assert_eq!(
         a.0.neighbor(link, target).map(|n| n.0),
-        Some(NeighborState::Reachable)
+        Some(NeighborState::Delay)
     );
     let raised =
         a.0.paths()
@@ -1378,10 +1388,18 @@ fn service_changes_runs_progress_only_pass_and_skips_idle_pass() {
     assert_eq!(idle, ServiceReport::default());
     assert_eq!(
         a.0.neighbor(link, target).map(|n| n.0),
-        Some(NeighborState::Reachable)
+        Some(NeighborState::Delay)
     );
     assert_eq!(
         a.0.paths().path_snapshot(path).unwrap().learned_mtu(),
         Some(raised)
+    );
+
+    // The next segment of the write confirms the neighbor it leaves by.
+    let (mac, _) = emit_resolved(&mut a, now + 7, &mut held).expect("next segment");
+    assert_eq!(mac, PEER);
+    assert_eq!(
+        a.0.neighbor(link, target).map(|n| n.0),
+        Some(NeighborState::Reachable)
     );
 }

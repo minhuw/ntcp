@@ -870,3 +870,99 @@ fn a_member_woken_by_another_member_has_its_wake_descriptor_written() {
         Err(Error::Unsupported(_))
     ));
 }
+
+// `steps` steps of `step` from `now`, as `exchange`; the ARP requests the
+// members sent, with when.
+fn run_counting(
+    members: &mut [Station],
+    peer: &mut Station,
+    now: &mut u64,
+    steps: usize,
+    step: u64,
+) -> Vec<(u64, ([u8; 6], ntcp_arp::Arp))> {
+    let mut requests = Vec::new();
+    for _ in 0..steps {
+        *now += step;
+        for member in members.iter_mut() {
+            member.drive(*now);
+            let sent = member.sent();
+            requests.extend(
+                arps(&sent)
+                    .into_iter()
+                    .filter(|(_, arp)| arp.operation == ntcp_arp::Operation::Request)
+                    .map(|r| (*now, r)),
+            );
+            peer.deliver(&sent);
+        }
+        peer.drive(*now);
+        steer(peer.sent(), &queues(members), 0);
+    }
+    requests
+}
+
+// A member's forward progress confirms the shared entry at that member's
+// next transmission through it, as Linux's tcp_ack only marks the socket
+// (sk_dst_pending_confirm): an acknowledgment no segment follows leaves
+// the entry DELAY to its unicast probe, which the answer settles, and one a
+// segment follows makes it REACHABLE for every member, so none probes.
+#[test]
+fn a_members_forward_progress_confirms_the_shared_entry_at_its_next_transmission() {
+    let shared = table(2);
+    let mut members: Vec<_> = (0..2).map(|k| Station::member(&shared, k)).collect();
+    let mut peer = Station::peer();
+    let listener = peer.network.listen(80, 4).unwrap();
+    let clients: Vec<_> = members
+        .iter_mut()
+        .map(|m| m.network.connect(SocketAddr::new(PEER.into(), 80)).unwrap())
+        .collect();
+    let mut now = 0;
+    let mut servers = Vec::new();
+    while servers.len() < 2 && now < SECOND {
+        now += 1000;
+        exchange(&mut members, &mut peer, now, 0);
+        while let Ok(server) = peer.network.accept(listener) {
+            servers.push(server);
+        }
+    }
+    assert_eq!(servers.len(), 2);
+    let write = |member: &mut Station, client: ConnId, data: &[u8]| {
+        member
+            .network
+            .try_write(client, data, WriteOptions::default())
+            .unwrap();
+    };
+    // Idle beyond any ReachableTime: the entry goes STALE unprobed, each
+    // handshake's progress having been confirmed by its final ACK.
+    let idle = run_counting(&mut members, &mut peer, &mut now, 50, SECOND);
+    assert!(idle.is_empty(), "{idle:?}");
+
+    // Member 0's segment begins DELAY; its acknowledgment is followed by
+    // no segment: one unicast probe after DELAY_FIRST_PROBE_TIME.
+    let start = now;
+    write(&mut members[0], clients[0], b"once");
+    let probes = run_counting(&mut members, &mut peer, &mut now, 80, 100_000);
+    assert_eq!(probes.len(), 1, "{probes:?}");
+    let (at, (destination, probe)) = probes[0];
+    assert_eq!(destination, PEER_MAC);
+    assert_eq!(probe, request((PORT_MAC, member_ip(0)), PEER));
+    assert!(
+        at >= start + 5 * SECOND && at <= start + 5 * SECOND + 200_000,
+        "{at} {start}"
+    );
+
+    // Idle again (member 0's confirmation stays pending; member 0 sends
+    // nothing more). Member 1's acknowledged segment is followed by
+    // another within DELAY_FIRST_PROBE_TIME, which confirms the entry.
+    run_counting(&mut members, &mut peer, &mut now, 50, SECOND);
+    write(&mut members[1], clients[1], b"first");
+    let mut requests = run_counting(&mut members, &mut peer, &mut now, 10, 100_000);
+    write(&mut members[1], clients[1], b" second");
+    requests.extend(run_counting(&mut members, &mut peer, &mut now, 70, 100_000));
+    assert!(requests.is_empty(), "{requests:?}");
+    assert_eq!(
+        read_all(&mut peer.network, servers[0]).len()
+            + read_all(&mut peer.network, servers[1]).len(),
+        16
+    );
+    assert_eq!(shared.counters().resolution_failures, 0);
+}

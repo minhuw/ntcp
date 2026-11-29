@@ -2129,10 +2129,10 @@ impl Host {
         self.ledger.expire(self.now);
     }
 
-    // What the endpoint reports of its connections since last asked: newly
-    // acknowledged data confirms its neighbor at once, as Linux confirms a
-    // route's neighbor in tcp_ack, and results wait for the next service
-    // pass.
+    // What the endpoint reports of its connections since last asked: their
+    // results wait for the next service pass. Forward progress confirms
+    // the neighbor at the connection's next transmission
+    // (`confirm_neighbor`).
     #[inline]
     fn take_progress(&mut self, endpoint: &mut Endpoint) {
         if endpoint.progress_pending() {
@@ -2145,19 +2145,21 @@ impl Host {
             let Some(index) = self.binding_index(progress.owner) else {
                 continue;
             };
-            if let Some(sent) = progress.delivered {
-                self.confirm_progress(index, sent);
-            }
             if progress.unpublished && !self.unpublished.contains(index) {
                 self.unpublished.insert(index);
             }
         }
     }
-    // RFC 4861 section 7.3.1 forward progress: the peer acknowledged data
-    // its owner last sent at `sent`, through the binding's neighbor if the
-    // binding had not moved since. The neighbor table refuses data sent
-    // before its current mapping (`confirm`).
-    fn confirm_progress(&mut self, index: usize, sent: Instant) {
+    // RFC 4861 section 7.3.1 forward progress, applied as the connection
+    // transmits through its binding's neighbor, as Linux's
+    // sock_confirm_neigh confirms the neighbor a socket's packet leaves
+    // through when tcp_ack marked it (`take_neighbor_confirmation`): the
+    // peer acknowledged data its owner last sent at `sent`, through that
+    // neighbor if the binding had not moved since (Linux clears the mark
+    // when it changes the socket's dst). The neighbor table refuses data
+    // sent before its current mapping (`confirm`).
+    fn confirm_neighbor(&mut self, index: usize, sent: Instant, now: Instant) {
+        let now = self.now.max(now);
         let binding = self.bindings[index].as_ref().unwrap();
         let snapshot = &binding.prepared.snapshot;
         if binding.moved.is_some_and(|moved| sent <= moved)
@@ -2173,13 +2175,13 @@ impl Host {
         let _ = match next_hop {
             IpAddr::V6(next_hop) => {
                 self.neighbors
-                    .confirm(link, next_hop, sent, self.now, self.entropy.as_mut())
+                    .confirm(link, next_hop, sent, now, self.entropy.as_mut())
             }
             IpAddr::V4(next_hop) => self.ipv4_neighbors.table_mut().confirm(
                 link,
                 next_hop,
                 sent,
-                self.now,
+                now,
                 self.entropy.as_mut(),
             ),
         };
@@ -3118,6 +3120,9 @@ impl Host {
             ),
             Ok(())
         );
+        if resolve && let Some(sent) = endpoint.take_neighbor_confirmation(owner) {
+            self.confirm_neighbor(binding, sent, now);
+        }
         let context =
             EgressContext::for_path(attempt, &self.bindings[binding].as_ref().unwrap().prepared);
         let Some(permit) = endpoint.prepare_transmit_submission(now, attempt)? else {
@@ -3216,6 +3221,9 @@ impl Host {
                     && (!ipv4 || !snapshot.clears_dont_fragment())
             },
         )?;
+        if resolve && let Some(sent) = selected.take_neighbor_confirmation() {
+            self.confirm_neighbor(index, sent, now);
+        }
         #[cfg(debug_assertions)]
         {
             let frame = &selected.header_frame()[link_header..];
@@ -3363,6 +3371,13 @@ impl Host {
         let context = EgressContext::for_path(attempt, binding);
         if owner.is_none() {
             self.reserve_attempt(endpoint, Owner::Stateless, attempt)?;
+        }
+        // The connection's packet is about to leave through its neighbor,
+        // selected no earlier than the endpoint's latest clock.
+        if let (Some(owner), Some(index)) = (owner, index)
+            && let Some(sent) = endpoint.take_neighbor_confirmation(owner)
+        {
+            self.confirm_neighbor(index, sent, endpoint.latest_clock());
         }
         Ok((context, index))
     }

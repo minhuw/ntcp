@@ -29,7 +29,6 @@ impl Slot {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ManagedProgress {
     pub owner: ConnectionId,
-    pub delivered: Option<Instant>,
     pub unpublished: bool,
 }
 
@@ -308,35 +307,53 @@ impl Endpoint {
         !self.progress.is_empty()
     }
 
-    /// The next live connection whose SND.UNA moved, or that came to hold
-    /// a result to take, since this last gave it: what a provider learns
-    /// from acknowledgments and results without polling every owner. When
-    /// its SND.UNA moved, with the latest transmission time among the data
-    /// the peer acknowledged (RFC 8985 RACK.xmit_ts), if any qualified: the
-    /// forward progress RFC 4861 section 7.3.1 confirms a neighbor by. A
-    /// connection is given once per change, however many came before the
-    /// call.
-    pub fn next_progress(&mut self) -> Option<(ConnectionId, Option<Instant>)> {
-        self.next_managed_progress().map(|p| (p.owner, p.delivered))
+    /// The next live connection that came to hold a result to take since
+    /// this last gave it: what a provider learns of results without polling
+    /// every owner. A connection is given once per change, however many
+    /// came before the call. Forward progress is not reported here: the
+    /// connection's next transmission takes it
+    /// (`take_neighbor_confirmation`).
+    pub fn next_progress(&mut self) -> Option<ConnectionId> {
+        self.next_managed_progress().map(|p| p.owner)
     }
 
     #[inline]
     pub fn next_managed_progress(&mut self) -> Option<ManagedProgress> {
         let index = self.progress.pop()?;
         let slot = self.slots[index].as_ref().unwrap();
-        let connection = &slot.connection;
-        let una = connection.unacknowledged();
-        let delivered = if una != self.progress_una[index] {
-            connection.delivered_sent_at()
-        } else {
-            None
-        };
-        self.progress_una[index] = una;
         Some(ManagedProgress {
             owner: self.id(index),
-            delivered,
-            unpublished: !slot.released && connection.managed_results.unpublished(),
+            unpublished: !slot.released && slot.connection.managed_results.unpublished(),
         })
+    }
+
+    /// The latest clock sample the endpoint took: no earlier than the
+    /// selection of any attempt it holds.
+    #[inline]
+    pub fn latest_clock(&self) -> Instant {
+        self.now
+    }
+
+    /// The neighbour confirmation `owner`'s transmission now carries, as
+    /// Linux's tcp_ack only marks the socket (sk_dst_confirm sets
+    /// sk_dst_pending_confirm) and the next packet it sends confirms the
+    /// neighbour it leaves through (sock_confirm_neigh in
+    /// ip_finish_output2 and ip6_finish_output2), clearing the mark: when
+    /// SND.UNA moved since this last gave the connection's, the latest
+    /// transmission time among the data the peer acknowledged (RFC 8985
+    /// RACK.xmit_ts), if any qualified, the forward progress RFC 4861
+    /// section 7.3.1 confirms a neighbor by. Taken, it is given once.
+    #[inline]
+    pub fn take_neighbor_confirmation(&mut self, owner: ConnectionId) -> Option<Instant> {
+        // A released connection still sends what it owes.
+        let slot = self.retained_slot(owner).ok()?;
+        let una = slot.connection.unacknowledged();
+        if una == self.progress_una[owner.slot] {
+            return None;
+        }
+        let delivered = slot.connection.delivered_sent_at();
+        self.progress_una[owner.slot] = una;
+        delivered
     }
 
     /// The live connection an ICMP error quoting `tuple` is about, as RFC
@@ -1979,14 +1996,17 @@ mod commit7_managed_ingress_tests {
             .expect("received IPv4 options must be saved");
         assert!(!saved.is_empty());
 
-        // Also check managed_route_matches and next_managed_progress.
+        // Also check managed_route_matches, next_managed_progress and
+        // take_neighbor_confirmation.
         let route = b2.managed_route(server2).unwrap();
         assert!(b2.managed_route_matches(server2, &route));
         let mut wrong_route = route;
         wrong_route.dscp = route.dscp.wrapping_add(1);
         assert!(!b2.managed_route_matches(server2, &wrong_route));
 
-        // Deliver an ACK to client2 so next_managed_progress reports owner + delivered timestamp.
+        // Deliver an ACK to client2: its forward progress waits for its next
+        // transmission (take_neighbor_confirmation, once, with the
+        // acknowledged data's send time), not the results queue.
         let ack_b2 = drain(&mut b2, 410);
         let mut pa2_tmp = SimpleProvider::new(1, a_ip);
         let _ = a2.input_with_path_provider(
@@ -2000,10 +2020,8 @@ mod commit7_managed_ingress_tests {
             0,
             &mut pa2_tmp,
         );
-        let prog = a2.next_managed_progress();
-        assert!(prog.is_some());
-        let prog = prog.unwrap();
-        assert_eq!(prog.owner, client2);
-        assert!(!prog.unpublished);
+        assert_eq!(a2.next_managed_progress(), None);
+        assert_eq!(a2.take_neighbor_confirmation(client2), Some(400));
+        assert_eq!(a2.take_neighbor_confirmation(client2), None);
     }
 }
