@@ -437,10 +437,15 @@ impl Host {
 
     // The neighbour-state generation of `next_hop`'s family, None for an
     // IPv4 table that keeps none.
-    fn neighbor_generation(&self, next_hop: IpAddr) -> Option<u64> {
-        match next_hop {
-            IpAddr::V6(_) => Some(self.neighbors.generation()),
-            IpAddr::V4(_) => self.ipv4_neighbors.table().generation(),
+    pub(super) fn neighbor_generation(&self, next_hop: IpAddr) -> Option<u64> {
+        self.family_generation(next_hop.is_ipv6())
+    }
+    #[inline]
+    pub(super) fn family_generation(&self, ipv6: bool) -> Option<u64> {
+        if ipv6 {
+            Some(self.neighbors.generation())
+        } else {
+            self.ipv4_neighbors.table().generation()
         }
     }
     // The link-layer address resolution returns for `next_hop` on `link`

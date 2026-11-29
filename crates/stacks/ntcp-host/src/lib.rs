@@ -780,6 +780,8 @@ struct Binding {
     // The next hop's link-layer address `resolve_neighbor` last found
     // connected.
     neighbor: Option<NeighborDst>,
+    // What `connected_frame` last checked in full for `dst`.
+    egress: Option<Egress>,
 }
 impl Binding {
     fn rebind(&mut self, prepared: PreparedPath, now: Instant) {
@@ -789,7 +791,33 @@ impl Binding {
         self.prepared = prepared;
         self.dst = None;
         self.neighbor = None;
+        self.egress = None;
     }
+}
+// A connection's egress result, as Linux's ip_queue_xmit sends on a
+// socket's cached route without looking it up again while its cookie
+// holds and neigh_output sends to a connected entry's cached header:
+// `connected_frame` found the binding's held decision (`Dst`) current for
+// the connection's route at path revision `revision`, and, with
+// `neighbor`, the next hop's address `mac` connected at neighbour-state
+// generation `generation` (of IPv6 Neighbor Discovery when `ipv6`, else of
+// the IPv4 table; `NeighborDst`). While the revision holds no route,
+// source, link, path state, PMTU or Redirect changed, and the binding
+// clears it whenever it is rebound or its decision is checked again; the
+// connection's own route inputs change only with a rebind or with IP
+// options, which keep its output off this path. Each packet's size and
+// retained metadata are still checked. Debug builds repeat the full checks
+// on every use.
+#[derive(Clone, Copy)]
+struct Egress {
+    revision: u64,
+    neighbor: Option<EgressNeighbor>,
+}
+#[derive(Clone, Copy)]
+struct EgressNeighbor {
+    generation: u64,
+    ipv6: bool,
+    mac: [u8; 6],
 }
 // A connection's resolved next hop, as Linux's neigh_output sends to a
 // NUD_CONNECTED entry through its cached header (neigh_hh_output) with no
@@ -1592,11 +1620,13 @@ impl Host {
         if let Some(port) = self.current_checks(endpoint, owner, &binding.prepared, &current)? {
             let stamp = binding.prepared.snapshot.stamp();
             self.paths.acknowledge(client, stamp)?;
-            self.bindings[index].as_mut().unwrap().dst = Some(Dst {
+            let binding = self.bindings[index].as_mut().unwrap();
+            binding.dst = Some(Dst {
                 revision: self.paths.revision(),
                 route: current,
                 port,
             });
+            binding.egress = None;
             return Ok(());
         }
         let via = scoped(current.forwarding_destination, current.zone)?;
@@ -1683,6 +1713,26 @@ impl Host {
             .as_ref()
             .unwrap();
         self.held_dst(endpoint, owner, binding).is_some()
+    }
+    // Whether `connected_frame` of `owner` would take its kept egress
+    // result now, and the next hop's address kept with it.
+    #[cfg(test)]
+    fn egress_kept(&self, owner: ConnectionId) -> (bool, Option<[u8; 6]>) {
+        let binding = self.bindings[self.binding_index(owner).unwrap()]
+            .as_ref()
+            .unwrap();
+        binding
+            .egress
+            .filter(|egress| egress.revision == self.paths.revision())
+            .map_or((false, None), |egress| {
+                (
+                    true,
+                    egress
+                        .neighbor
+                        .filter(|n| self.family_generation(n.ipv6) == Some(n.generation))
+                        .map(|n| n.mac),
+                )
+            })
     }
 
     // The checks `refresh` makes of a binding `prepared` whose observation
@@ -3141,8 +3191,9 @@ impl Host {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[inline]
     fn connected_frame<const LIVE: bool>(
-        &self,
+        &mut self,
         owner: ConnectionId,
         ip: &IpMetadata,
         dscp: u8,
@@ -3152,6 +3203,78 @@ impl Host {
         fits: impl FnOnce(&PathSnapshot) -> bool,
     ) -> Option<(usize, Option<[u8; 6]>)> {
         let index = self.binding_index(owner)?;
+        let binding = self.bindings[index].as_ref().unwrap();
+        let Some(egress) = binding
+            .egress
+            .filter(|egress| egress.revision == self.paths.revision())
+        else {
+            return self.checked_frame::<LIVE>(index, ip, dscp, resolve, now, matches, fits);
+        };
+        let dst = binding.dst.as_ref().unwrap();
+        let snapshot = &binding.prepared.snapshot;
+        #[cfg(debug_assertions)]
+        {
+            let held = self.held_matching_dst(binding, matches);
+            debug_assert!(held.is_some_and(|held| held.route == dst.route));
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = matches;
+        let on_route = || {
+            ip.destination == dst.route.forwarding_destination
+                && packet_on_path(snapshot, *ip, dscp)
+        };
+        debug_assert!(!LIVE || on_route());
+        if (!LIVE && !on_route()) || !fits(snapshot) {
+            return None;
+        }
+        if !resolve {
+            return Some((index, None));
+        }
+        if let Some(n) = egress.neighbor
+            && self.family_generation(n.ipv6) == Some(n.generation)
+        {
+            debug_assert!(snapshot.neighbor().is_some_and(|(link, via)| {
+                via.is_ipv6() == n.ipv6
+                    && self.egress_address(link, via, snapshot.stamp(), binding.neighbor, now)
+                        == Some(n.mac)
+            }));
+            return Some((index, Some(n.mac)));
+        }
+        Some((index, Some(self.connected_address(index, now)?)))
+    }
+    // The next hop's address for binding `index`'s held decision, kept in
+    // its `Egress` while the mapping is connected (`NeighborDst`).
+    fn connected_address(&mut self, index: usize, now: Instant) -> Option<[u8; 6]> {
+        let binding = self.bindings[index].as_ref().unwrap();
+        let snapshot = &binding.prepared.snapshot;
+        let (link, via) = snapshot.neighbor()?;
+        let stamp = snapshot.stamp();
+        let Some(mac) = self.connected_mapping(binding.neighbor, link, via, stamp) else {
+            return self.egress_address(link, via, stamp, binding.neighbor, now);
+        };
+        let generation = self.neighbor_generation(via);
+        if let Some(egress) = &mut self.bindings[index].as_mut().unwrap().egress {
+            egress.neighbor = generation.map(|generation| EgressNeighbor {
+                generation,
+                ipv6: via.is_ipv6(),
+                mac,
+            });
+        }
+        Some(mac)
+    }
+    // `connected_frame` in full, keeping what it found (`Egress`).
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn checked_frame<const LIVE: bool>(
+        &mut self,
+        index: usize,
+        ip: &IpMetadata,
+        dscp: u8,
+        resolve: bool,
+        now: Instant,
+        matches: impl FnOnce(&ManagedRoute) -> bool,
+        fits: impl FnOnce(&PathSnapshot) -> bool,
+    ) -> Option<(usize, Option<[u8; 6]>)> {
         let binding = self.bindings[index].as_ref().unwrap();
         let dst = self.held_matching_dst(binding, matches)?;
         let prepared = &binding.prepared;
@@ -3168,13 +3291,17 @@ impl Host {
         if (!LIVE && !on_route()) || !fits(snapshot) {
             return None;
         }
-        let address = if resolve {
-            let (link, via) = snapshot.neighbor()?;
-            Some(self.egress_address(link, via, snapshot.stamp(), binding.neighbor, now)?)
-        } else {
-            None
-        };
-        Some((index, address))
+        // The held decision is current for the connection's route: kept
+        // until the path revision moves, with the next hop's address while
+        // its mapping stays connected.
+        self.bindings[index].as_mut().unwrap().egress = Some(Egress {
+            revision: self.paths.revision(),
+            neighbor: None,
+        });
+        if !resolve {
+            return Some((index, None));
+        }
+        Some((index, Some(self.connected_address(index, now)?)))
     }
 
     /// Encapsulate and offer a preflighted TCP segment on a live connected
@@ -4384,6 +4511,7 @@ impl PathProvider for Host {
             prepared,
             dst: None,
             neighbor: None,
+            egress: None,
             registration: plan.map(|plan| Registration {
                 plan,
                 authorized: snapshot.key(),
@@ -4481,6 +4609,20 @@ mod commit7_cache_tests {
     }
 
     fn make_host(local: Ipv4Addr, id: u64) -> (Host, Endpoint, IngressContext) {
+        make_host_with(
+            local,
+            id,
+            Forwarding::Forwarder(ForwarderId(9)),
+            path::NextHop::Forwarder(ForwarderId(9)),
+        )
+    }
+
+    fn make_host_with(
+        local: Ipv4Addr,
+        id: u64,
+        forwarding: Forwarding,
+        next_hop: path::NextHop,
+    ) -> (Host, Endpoint, IngressContext) {
         let cfg = EndpointConfig {
             max_connections: 4,
             max_listeners: 2,
@@ -4510,21 +4652,19 @@ mod commit7_cache_tests {
         )
         .unwrap();
         let link = host
-            .register_link(
-                path::InterfaceKey(id),
-                1500,
-                plain_recv_caps(),
-                Forwarding::Forwarder(ForwarderId(9)),
-            )
+            .register_link(path::InterfaceKey(id), 1500, plain_recv_caps(), forwarding)
             .unwrap();
-        host.register_source(ScopedAddress::new(IpAddr::V4(local), None).unwrap(), link.link())
-            .unwrap();
+        host.register_source(
+            ScopedAddress::new(IpAddr::V4(local), None).unwrap(),
+            link.link(),
+        )
+        .unwrap();
         host.add_route(path::Route {
             destination: path::IpPrefix::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0).unwrap(),
             source: None,
             dscp: None,
             link: link.link(),
-            next_hop: path::NextHop::Forwarder(ForwarderId(9)),
+            next_hop,
             metric: 0,
         })
         .unwrap();
@@ -4564,12 +4704,15 @@ mod commit7_cache_tests {
     type Side = (Host, Endpoint, IngressContext);
 
     fn connect_pair() -> (Side, Side, ConnectionId, ConnectionId) {
-        let mut a = make_host(A_IP, 1);
-        let mut b = make_host(B_IP, 2);
-        let listener = b.1.listen(SocketAddr::new(IpAddr::V4(B_IP), 80), 4).unwrap();
-        let c = a
-            .1
-            .connect_with_path_provider(
+        connect(make_host(A_IP, 1), make_host(B_IP, 2))
+    }
+
+    fn connect(mut a: Side, mut b: Side) -> (Side, Side, ConnectionId, ConnectionId) {
+        let listener =
+            b.1.listen(SocketAddr::new(IpAddr::V4(B_IP), 80), 4)
+                .unwrap();
+        let c =
+            a.1.connect_with_path_provider(
                 0,
                 SocketAddr::new(IpAddr::V4(A_IP), 40001),
                 SocketAddr::new(IpAddr::V4(B_IP), 80),
@@ -5706,5 +5849,311 @@ mod commit7_cache_tests {
             .expect("resolve=false should succeed even with expired ARP");
         prepared.submitted();
         assert!(!arp_ep.is_output_reserved(conn));
+    }
+
+    // The neighbor mapping a test changes under a connection: its address,
+    // generation and expiry.
+    #[derive(Clone, Copy)]
+    struct Mapping {
+        mac: [u8; 6],
+        generation: u64,
+        expires_at: Instant,
+    }
+    #[derive(Default)]
+    struct MappingCell([core::sync::atomic::AtomicU64; 3]);
+    impl MappingCell {
+        fn get(&self) -> Mapping {
+            use core::sync::atomic::Ordering::Relaxed;
+            let mac = self.0[0].load(Relaxed).to_be_bytes();
+            Mapping {
+                mac: mac[2..].try_into().unwrap(),
+                generation: self.0[1].load(Relaxed),
+                expires_at: self.0[2].load(Relaxed),
+            }
+        }
+        fn set(&self, m: Mapping) {
+            use core::sync::atomic::Ordering::Relaxed;
+            let mut mac = [0; 8];
+            mac[2..].copy_from_slice(&m.mac);
+            self.0[0].store(u64::from_be_bytes(mac), Relaxed);
+            self.0[1].store(m.generation, Relaxed);
+            self.0[2].store(m.expires_at, Relaxed);
+        }
+    }
+    struct SharedArp {
+        link: LinkId,
+        target: Ipv4Addr,
+        mapping: alloc::sync::Arc<MappingCell>,
+    }
+    impl SharedArp {
+        fn current(&self, link: LinkId, address: Ipv4Addr, now: Instant) -> Option<[u8; 6]> {
+            let m = self.mapping.get();
+            (link == self.link && address == self.target && now < m.expires_at).then_some(m.mac)
+        }
+    }
+    impl Ipv4NeighborTable for SharedArp {
+        fn add_link(
+            &mut self,
+            _: LinkId,
+            _: [u8; 6],
+            _: Option<&mut Entropy>,
+        ) -> Result<(), Error> {
+            Ok(())
+        }
+        fn remove_link(&mut self, _: LinkId) {}
+        fn add_local(&mut self, _: LinkId, _: Ipv4Addr) -> Result<(), Error> {
+            Ok(())
+        }
+        fn remove_local(&mut self, _: LinkId, _: Ipv4Addr) {}
+        fn add_permanent(
+            &mut self,
+            _: LinkId,
+            _: Ipv4Addr,
+            _: [u8; 6],
+            _: Instant,
+        ) -> Result<(), Error> {
+            Ok(())
+        }
+        fn has_link(&self, link: LinkId) -> bool {
+            link == self.link
+        }
+        fn resolve(
+            &mut self,
+            link: LinkId,
+            address: Ipv4Addr,
+            now: Instant,
+            _: NeighborHold,
+        ) -> Result<Option<[u8; 6]>, Error> {
+            Ok(self.current(link, address, now))
+        }
+        fn next_wake(&mut self, _: &dyn Fn(&NeighborHold) -> bool) -> Option<(NeighborHold, bool)> {
+            None
+        }
+        fn cached_resolution(
+            &self,
+            link: LinkId,
+            address: Ipv4Addr,
+            now: Instant,
+        ) -> Option<[u8; 6]> {
+            self.current(link, address, now)
+        }
+        fn receive(
+            &mut self,
+            _: LinkId,
+            _: &Arp,
+            _: Instant,
+            _: Option<&mut Entropy>,
+        ) -> Result<(), Error> {
+            Ok(())
+        }
+        fn output(
+            &mut self,
+            _: LinkId,
+            _: Instant,
+            _: &mut [u8],
+        ) -> Result<Option<([u8; 6], usize, ControlToken)>, Error> {
+            Ok(None)
+        }
+        fn complete(&mut self, _: ControlToken, _: ControlOutcome, _: Instant) {}
+        fn service(&mut self, _: Instant, _: &mut dyn FnMut(LinkId, Ipv4Addr)) {}
+        fn next_deadline(&self) -> Option<Instant> {
+            None
+        }
+        fn confirm(
+            &mut self,
+            _: LinkId,
+            _: Ipv4Addr,
+            _: Instant,
+            _: Instant,
+            _: Option<&mut Entropy>,
+        ) -> Result<bool, Error> {
+            Ok(false)
+        }
+        fn counters(&self) -> ArpCounters {
+            ArpCounters::default()
+        }
+        // Connected until it expires; the generation moves when it stops
+        // being connected or changes its address.
+        fn connected(&self, link: LinkId, address: Ipv4Addr) -> Option<[u8; 6]> {
+            let m = self.mapping.get();
+            (link == self.link && address == self.target && m.expires_at != 0).then_some(m.mac)
+        }
+        fn generation(&self) -> Option<u64> {
+            Some(self.mapping.get().generation)
+        }
+    }
+
+    // A connection's fresh segment through `submit_fresh_tcp` with
+    // resolution: the destination address it was sent to, or None when the
+    // fast path declined it (the general path then sends it, when it can).
+    fn fresh_segment(side: &mut Side, c: ConnectionId, now: Instant) -> Option<[u8; 6]> {
+        side.1.write(c, b"segment").unwrap();
+        let mut buf = [0u8; 2048];
+        let mut sent = None;
+        let (host, ep) = (&mut side.0, &mut side.1);
+        let poll = ep
+            .offer_fresh_transmit(now, c, &mut buf, 34, false, |selected| {
+                match host.submit_fresh_tcp(selected, now, 14, 0, true, |packet| {
+                    sent = Some(<[u8; 6]>::try_from(&packet.header[..6]).unwrap());
+                    BackendOutcome::Submitted
+                })? {
+                    FreshSubmission::Submitted(receipt) => Some(receipt),
+                    FreshSubmission::Retained { .. } => panic!("submitted"),
+                }
+            })
+            .unwrap();
+        match poll {
+            ntcp::FreshPoll::Submitted { .. } => sent,
+            ntcp::FreshPoll::Reserved { attempt, .. } => {
+                assert!(sent.is_none());
+                let pkt = side.1.transmit_attempt_packet(attempt).unwrap();
+                let resident = side.1.transmit_attempt_resident_len(attempt).unwrap();
+                let mut ip = vec![0u8; 20 + resident];
+                ip[20..].copy_from_slice(&buf[34..34 + resident]);
+                let n = ntcp_ip::encode_shared_header(&mut ip, pkt, 0, resident).unwrap();
+                ip.truncate(n);
+                if let Ok(ctx) = side.0.egress_context(&mut side.1, attempt) {
+                    let ticket = side.0.submission_ticket(&mut side.1, ctx).unwrap();
+                    let shared = pkt.len - resident;
+                    assert_eq!(
+                        side.0
+                            .submit_parts(&mut side.1, now, ticket, ctx, &ip, shared, |_, _| {
+                                BackendOutcome::Submitted
+                            })
+                            .unwrap(),
+                        Submission::Submitted
+                    );
+                }
+                None
+            }
+            ntcp::FreshPoll::Empty { .. } | ntcp::FreshPoll::Unavailable => panic!("no segment"),
+        }
+    }
+
+    // The connection's binding keeps its checked egress result, and the
+    // next hop's connected address with it, until something it depends on
+    // changes: a neighbor remap or expiry (the neighbor part alone), a route
+    // replacement, a PMTU decrease or the removal of the source address
+    // (the whole result). Debug builds check every reuse in full.
+    #[test]
+    fn connected_frame_keeps_its_egress_result_until_a_change_it_depends_on() {
+        const MAC1: [u8; 6] = [0x02, 0, 0, 0, 0, 0x11];
+        const MAC2: [u8; 6] = [0x02, 0, 0, 0, 0, 0x22];
+        let mapping = alloc::sync::Arc::new(MappingCell::default());
+        mapping.set(Mapping {
+            mac: MAC1,
+            generation: 1,
+            expires_at: 1_000_000,
+        });
+        // `a` resolves its on-link next hop through the table above.
+        let mut a = make_host_with(A_IP, 1, Forwarding::IpNextHop, path::NextHop::OnLink);
+        let link = a.2.link();
+        a.0.ipv4_neighbors.install(Box::new(SharedArp {
+            link,
+            target: B_IP,
+            mapping: mapping.clone(),
+        }));
+        let (mut a, _b, c, _s) = connect(a, make_host(B_IP, 2));
+        let mut now = 1_000;
+        a.0.refresh(&mut a.1, c).unwrap();
+        // The general path records the connected address (`resolve_neighbor`).
+        a.1.write(c, b"general").unwrap();
+        let mut tcp = [0u8; 2048];
+        let (poll, attempt) = a.1.poll_reserved_transmit_for(now, c, &mut tcp, 1).unwrap();
+        let pkt = poll.packet.unwrap();
+        let attempt = attempt.unwrap();
+        let ctx = a.0.egress_context(&mut a.1, attempt).unwrap();
+        assert_eq!(
+            a.0.resolve_neighbor(ctx, Owner::Tcp(c), now).unwrap(),
+            NeighborHop::Resolved(MAC1)
+        );
+        let mut ip = vec![0u8; 20 + pkt.len];
+        ip[20..].copy_from_slice(&tcp[..pkt.len]);
+        let n = ntcp_ip::encode(&mut ip, pkt, 0).unwrap();
+        ip.truncate(n);
+        let ticket = a.0.submission_ticket(&mut a.1, ctx).unwrap();
+        assert_eq!(
+            a.0.submit(&mut a.1, now, ticket, ctx, &ip, 0, |_| {
+                BackendOutcome::Submitted
+            })
+            .unwrap(),
+            Submission::Submitted
+        );
+        assert_eq!(a.0.egress_kept(c), (false, None));
+
+        // Checked in full once, then reused with its address.
+        now += 1;
+        assert_eq!(fresh_segment(&mut a, c, now), Some(MAC1));
+        assert_eq!(a.0.egress_kept(c), (true, Some(MAC1)));
+        now += 1;
+        assert_eq!(fresh_segment(&mut a, c, now), Some(MAC1));
+        assert_eq!(a.0.egress_kept(c), (true, Some(MAC1)));
+
+        // The neighbor moves to another address: the route part holds, the
+        // address is looked up again.
+        mapping.set(Mapping {
+            mac: MAC2,
+            generation: 2,
+            ..mapping.get()
+        });
+        assert_eq!(a.0.egress_kept(c), (true, None));
+        now += 1;
+        assert_eq!(fresh_segment(&mut a, c, now), Some(MAC2));
+
+        // The mapping expires: nothing is sent to it.
+        mapping.set(Mapping {
+            generation: 3,
+            expires_at: 0,
+            ..mapping.get()
+        });
+        now += 1;
+        assert_eq!(fresh_segment(&mut a, c, now), None);
+        assert_eq!(a.0.egress_kept(c), (true, None));
+        mapping.set(Mapping {
+            mac: MAC1,
+            generation: 4,
+            expires_at: 1_000_000,
+        });
+        now += 1;
+        assert_eq!(fresh_segment(&mut a, c, now), Some(MAC1));
+
+        // A more specific route replaces the path: the result is checked
+        // again after the binding follows it.
+        a.0.add_route(path::Route {
+            destination: path::IpPrefix::new(IpAddr::V4(B_IP), 32).unwrap(),
+            source: None,
+            dscp: None,
+            link,
+            next_hop: path::NextHop::OnLink,
+            metric: 0,
+        })
+        .unwrap();
+        assert!(!a.0.egress_kept(c).0);
+        now += 1;
+        assert_eq!(fresh_segment(&mut a, c, now), None);
+        a.0.refresh(&mut a.1, c).unwrap();
+        a.0.refresh(&mut a.1, c).unwrap();
+        now += 1;
+        assert_eq!(fresh_segment(&mut a, c, now), Some(MAC1));
+        assert!(a.0.egress_kept(c).0);
+
+        // A PMTU decrease: the first segment after it takes the general
+        // path, which checks the binding's decision again.
+        let path = a.0.binding(c).unwrap().snapshot.path();
+        a.0.trusted_decrease(now, path, 1280).unwrap();
+        assert!(!a.0.egress_kept(c).0);
+        a.0.service_changes(&mut a.1, now).unwrap();
+        now += 1;
+        assert_eq!(fresh_segment(&mut a, c, now), None);
+        now += 1;
+        assert_eq!(fresh_segment(&mut a, c, now), Some(MAC1));
+        assert!(a.0.egress_kept(c).0);
+
+        // The source address is removed: nothing more leaves on the path.
+        let source = a.0.source(IpAddr::V4(A_IP), None).unwrap();
+        a.0.remove_source_owner(source, link).unwrap();
+        assert!(!a.0.egress_kept(c).0);
+        now += 1;
+        assert_eq!(fresh_segment(&mut a, c, now), None);
     }
 }
