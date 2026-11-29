@@ -295,12 +295,19 @@ struct AckWalk {
     cumulative_reordered: bool,
 }
 
+// What in-order sends and ACKs read first (`Connection`'s layout).
 #[derive(Debug)]
 #[cfg_attr(test, derive(Clone))]
+#[repr(C)]
 pub(crate) struct Rack {
+    min_rtt: Option<u64>,
+    pub(crate) deadline: Option<u64>,
+    pub(crate) ack_sample: Option<u64>,
+    departure_selection: Option<DepartureSelection>,
     // No Clone/snapshot on packet paths: split copies one Interval and all
     // pushes/inserts stay inside the entries allocated at write.
     intervals: storage::Intervals,
+    latest: Option<(u64, Seq)>,
     // The one committed original in flight while the ledger is otherwise
     // empty, as a request/response connection mostly has: recorded and
     // retired without the ledger, and moved into it (settle) before any
@@ -311,15 +318,8 @@ pub(crate) struct Rack {
     // the connection to take.
     pub(crate) split_refusals: u64,
     selection_generation: u64,
-    departure_selection: Option<DepartureSelection>,
-    timebase: CallerTimebase,
     // Transmissions before this tick give no RTT sample.
     sample_floor: u64,
-    fallback: Option<Seq>,
-    latest: Option<(u64, Seq)>,
-    fack: Option<Seq>,
-    min_rtt: Option<u64>,
-    min_rtt_buckets: [Option<(u64, u64)>; 4],
     min_rtt_epoch: u64,
     // A sample within these endpoints that cannot improve the current
     // bucket leaves all four bucket minima and the aggregate unchanged.
@@ -327,30 +327,33 @@ pub(crate) struct Rack {
     current_bucket_last: u64,
     current_bucket_min: u64,
     rtt: u64,
-    reordering_seen: bool,
-    pub(crate) reordering: u32,
-    pub(crate) reordering_events: u64,
-    multiplier: u128,
-    persist: u8,
-    pub(crate) reo_grew: bool,
-    dsack_round: Option<Seq>,
-    pub(crate) deadline: Option<u64>,
-    pub(crate) ack_sample: Option<u64>,
     pub(crate) delivered_segments: u64,
-    pub(crate) delivered_segments_valid: bool,
+    dirty_len: usize,
     tally: Tally,
+    fallback: Option<Seq>,
+    fack: Option<Seq>,
+    dsack_round: Option<Seq>,
     short_mss: u32,
+    pub(crate) reo_grew: bool,
+    pub(crate) delivered_segments_valid: bool,
+    rescan: bool,
+    min_rtt_buckets: [Option<(u64, u64)>; 4],
     // Every interval the scoreboard covers is marked SACKed, except in
     // these ranges (or anywhere, with rescan): ACKs visit only them, their
     // cumulative prefix and the scoreboard's fresh ranges.
     dirty: [(Seq, Seq); DIRTY],
-    dirty_len: usize,
-    rescan: bool,
+    // Cold on in-order ACKs: reordering, PTB marks and the timebase.
+    multiplier: u128,
+    timebase: CallerTimebase,
+    pub(crate) reordering_events: u64,
+    ptb_some_len: usize,
     // Every Ptb::Some interval lies in one of these disjoint ranges, or
     // anywhere with ptb_some_all.
     ptb_some: [(Seq, Seq); PTB_SOME_SPANS],
-    ptb_some_len: usize,
+    pub(crate) reordering: u32,
+    reordering_seen: bool,
     ptb_some_all: bool,
+    persist: u8,
 }
 
 // An original submitted at selection, never split, SACKed, lost or

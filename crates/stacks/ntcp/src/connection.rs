@@ -165,7 +165,9 @@ impl Default for PacingConfig {
     }
 }
 
+// What a connection reads on every segment first (`Connection`'s layout).
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct ConnectionConfig {
     // The initial send limit and receive window, Linux's tcp_wmem[1] and
     // tcp_rmem[1].
@@ -194,6 +196,59 @@ pub struct ConnectionConfig {
     // offered never moves left.
     pub send_capacity: usize,
     pub receive_capacity: usize,
+    pub timebase: CallerTimebase,
+    // Peer delayed-ACK budget, independent of our receive ACK policy. Default
+    // covers RFC 9293's <500ms bound; tune only with knowledge of the peer.
+    pub peer_max_ack_delay_us: u64,
+    pub delayed_ack_us: u64,
+    pub user_timeout_us: u64,
+    // Successful sequence-space bytes (including copies and SYN/FIN) per local timestamp tick; <2^31.
+    pub timestamp_bytes_per_tick: u32,
+    // Maximum TCP segment bytes after IP headers/extensions are subtracted from
+    // the transmission bound; must fit SYN with MSS/WS: 28 bytes, 32 with
+    // SACK alone, or 40 with timestamps (with or without SACK).
+    pub send_ip_payload_limit: u16,
+    pub nagle: bool,
+    //= https://www.rfc-editor.org/rfc/rfc6928#section-1
+    //= reason=Settable Rfc5681/Iw10 selection with default-disabled IW10; deployment monitoring/application interactions remain enabling-actor obligations explicitly excluded from this implementation audit, not satisfied. No evidence for IW>10 is claimed.
+    //# We recommend that all TCP implementations have a settable TCP IW parameter, as long as there is a reasonable effort to monitor for possible interactions with other Internet applications and services as described in Section 12. Furthermore, Section 10 details why 10 segments may be an appropriate value, and while that value may continue to rise in the future, this document does not include any supporting evidence for values of IW larger than 10.
+    pub initial_window: InitialWindow,
+    pub timestamp_granularity: TimestampGranularity,
+    // Opt-in RFC 8985 time-based loss detection (requires negotiated SACK).
+    // Physical clock precision is a caller precondition, not a runtime gate.
+    pub rack: bool,
+    // Opt-in PRR byte-credit control for SACK or non-SACK loss recovery.
+    pub prr: bool,
+    // RFC9937 data pacing, effective only with prr=true.
+    // With pacing=None, false is a nonpaced override for equation tests or
+    // caller-managed pacing; it does not implement RFC9937 section 6.4.
+    // Ignored by the independent Some(PacingConfig) policy.
+    pub prr_pacing: bool,
+    // Opt-in RFC 8985 tail loss probes; requires rack and sack configuration
+    // and negotiated SACK. At most one probe per outstanding flight.
+    pub tlp: bool,
+    // Opt-in receive-spacing policy; delayed_ack_us is its positive maximum.
+    pub adaptive_ack: bool,
+    // Default Linux-style standalone read updates: double the remaining
+    // receive window. Ordinary ACKs and zero/sub-scale reopening retain
+    // receiver SWS selection. False opts into eager one-MSS read updates.
+    // Boolean policy has no invalid values; existing capacity/MSS validation applies.
+    pub coalesce_read_window_updates: bool,
+    // The embedding hands every TCP segment to a device that computes its
+    // checksum, as Linux leaves a CHECKSUM_PARTIAL skb to a device with
+    // NETIF_F_IP_CSUM or NETIF_F_IPV6_CSUM: segments leave with the
+    // pseudo-header sum in their checksum field, for the device to
+    // complete, and their bytes are not summed. ntcp-native sets it from
+    // its backend (`PacketIo::tcp_checksum_offload`); a segment sent any
+    // other way leaves with a wrong checksum.
+    pub tcp_checksum_offload: bool,
+    // None preserves legacy PRR-only pacing, including its one-tick minimum.
+    // Some enables fractional bounded-burst pacing independently of PRR/CC.
+    pub pacing: Option<PacingConfig>,
+    pub keepalive: Option<KeepaliveConfig>,
+    // Cold: read at setup, by PMTUD, autotuning, or by timers that do not
+    // run on an established in-order exchange.
+    pub pmtud: Option<crate::PmtudConfig>,
     // Each direction's floor and ceiling, Linux's tcp_wmem[0]/tcp_wmem[2]
     // and tcp_rmem[0]/tcp_rmem[2] (`send_buffer`, `receive_buffer`). A
     // direction is tuned while its max exceeds its initial size and no
@@ -210,13 +265,34 @@ pub struct ConnectionConfig {
     pub send_capacity_max: usize,
     pub receive_capacity_min: usize,
     pub receive_capacity_max: usize,
-    pub mss: u16,
+    // Extra scheduling/granularity allowance for sampled multi-packet PTOs.
+    // Default 2ms reduces spurious probes on very low-RTT paths; 0 selects
+    // the RFC8985 section7.2 baseline. Always capped by the existing RTO.
+    // Single-packet peer ACK budgets and the no-SRTT fallback are independent.
+    pub tlp_timer_margin_us: u64,
+    // RTT-derived RTO floor, 1..=60_000_000 us. Values below one second are an
+    // explicit deviation from RFC 6298 section 2.4's SHOULD floor. Initial
+    // RTO remains one second; the post-SYN-timeout three-second guard remains.
+    pub rto_min_us: u64,
+    pub challenge_ack_interval_us: u64,
+    // TIME-WAIT duration after an active close, and the tuple reservation
+    // after a locally generated reset. The 120 s default lingers 2xMSL only
+    // for a 60 s MSL, not RFC 9293's 2 minutes; Linux fixes 60 s
+    // (TCP_TIMEWAIT_LEN), which ntcp-native's Linux defaults and the
+    // packetdrill upstream profile configure. Any positive value the
+    // owner's timer wheel reaches may be configured (`EndpointConfig::
+    // timer_wheel`), a shorter one for example for benchmarks. RFC 6191
+    // timestamp-based reuse applies within whatever duration is configured.
+    pub time_wait_us: u64,
+    // Per-connection fixed-window challenge budget, in microseconds.
+    // ponytail: permits boundary bursts; use sliding windows if a rolling cap is needed.
+    pub challenge_ack_limit: u32,
     // Application maximum segment size; independent of path MTU and storage ceiling.
     pub user_mss: Option<u16>,
     // Receive-only MSS offer cap. Does not constrain outgoing data/probes or
     // reduce actual receive/storage capacity. None retains the normal offer.
     pub advertised_mss: Option<u16>,
-    pub pmtud: Option<crate::PmtudConfig>,
+    pub mss: u16,
     // Maximum TCP segment bytes after IP headers/extensions are subtracted from
     // the reassembly bound; use the smallest bound if it varies.
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.7.3
@@ -225,11 +301,6 @@ pub struct ConnectionConfig {
     //# the interface to calculate the value to advertise in the MSS Option
     //# (SHLD-6).
     pub receive_ip_payload_limit: u16,
-    // Maximum TCP segment bytes after IP headers/extensions are subtracted from
-    // the transmission bound; must fit SYN with MSS/WS: 28 bytes, 32 with
-    // SACK alone, or 40 with timestamps (with or without SACK).
-    pub send_ip_payload_limit: u16,
-    pub nagle: bool,
     pub ecn: bool,
     // With ecn: an active open sends an ECN-setup SYN. False only answers a
     // peer's ECN-setup SYN, as Linux does by default (tcp_ecn=2); without
@@ -243,10 +314,6 @@ pub struct ConnectionConfig {
     pub cubic_hystart: bool,
     // Disable for a known single-flow path without competing traffic (RFC 9438).
     pub cubic_fast_convergence: bool,
-    //= https://www.rfc-editor.org/rfc/rfc6928#section-1
-    //= reason=Settable Rfc5681/Iw10 selection with default-disabled IW10; deployment monitoring/application interactions remain enabling-actor obligations explicitly excluded from this implementation audit, not satisfied. No evidence for IW>10 is claimed.
-    //# We recommend that all TCP implementations have a settable TCP IW parameter, as long as there is a reasonable effort to monitor for possible interactions with other Internet applications and services as described in Section 12. Furthermore, Section 10 details why 10 segments may be an appropriate value, and while that value may continue to rise in the future, this document does not include any supporting evidence for values of IW larger than 10.
-    pub initial_window: InitialWindow,
     // Opt-in RST|ACK for local abort after a completed, synchronized handshake.
     // Default retains the bare RST illustrated by RFC 9293 section 3.10.5.
     // Linux tcp_send_active_reset uses RST|ACK; only the flag policy is matched:
@@ -264,71 +331,8 @@ pub struct ConnectionConfig {
     // that use segmentation solely as an encoding optimization.
     pub output_group_flush: bool,
     pub timestamps: bool,
-    pub timestamp_granularity: TimestampGranularity,
-    pub timebase: CallerTimebase,
-    // Successful sequence-space bytes (including copies and SYN/FIN) per local timestamp tick; <2^31.
-    pub timestamp_bytes_per_tick: u32,
     pub sack: bool,
-    // Opt-in RFC 8985 time-based loss detection (requires negotiated SACK).
-    // Physical clock precision is a caller precondition, not a runtime gate.
-    pub rack: bool,
-    // Opt-in PRR byte-credit control for SACK or non-SACK loss recovery.
-    pub prr: bool,
-    // RFC9937 data pacing, effective only with prr=true.
-    // With pacing=None, false is a nonpaced override for equation tests or
-    // caller-managed pacing; it does not implement RFC9937 section 6.4.
-    // Ignored by the independent Some(PacingConfig) policy.
-    pub prr_pacing: bool,
-    // None preserves legacy PRR-only pacing, including its one-tick minimum.
-    // Some enables fractional bounded-burst pacing independently of PRR/CC.
-    pub pacing: Option<PacingConfig>,
-    // Opt-in RFC 8985 tail loss probes; requires rack and sack configuration
-    // and negotiated SACK. At most one probe per outstanding flight.
-    pub tlp: bool,
-    // Extra scheduling/granularity allowance for sampled multi-packet PTOs.
-    // Default 2ms reduces spurious probes on very low-RTT paths; 0 selects
-    // the RFC8985 section7.2 baseline. Always capped by the existing RTO.
-    // Single-packet peer ACK budgets and the no-SRTT fallback are independent.
-    pub tlp_timer_margin_us: u64,
-    // Peer delayed-ACK budget, independent of our receive ACK policy. Default
-    // covers RFC 9293's <500ms bound; tune only with knowledge of the peer.
-    pub peer_max_ack_delay_us: u64,
-    // RTT-derived RTO floor, 1..=60_000_000 us. Values below one second are an
-    // explicit deviation from RFC 6298 section 2.4's SHOULD floor. Initial
-    // RTO remains one second; the post-SYN-timeout three-second guard remains.
-    pub rto_min_us: u64,
     pub retransmit_beyond_window: bool,
-    pub delayed_ack_us: u64,
-    // Opt-in receive-spacing policy; delayed_ack_us is its positive maximum.
-    pub adaptive_ack: bool,
-    // Default Linux-style standalone read updates: double the remaining
-    // receive window. Ordinary ACKs and zero/sub-scale reopening retain
-    // receiver SWS selection. False opts into eager one-MSS read updates.
-    // Boolean policy has no invalid values; existing capacity/MSS validation applies.
-    pub coalesce_read_window_updates: bool,
-    // Per-connection fixed-window challenge budget, in microseconds.
-    // ponytail: permits boundary bursts; use sliding windows if a rolling cap is needed.
-    pub challenge_ack_limit: u32,
-    pub challenge_ack_interval_us: u64,
-    pub user_timeout_us: u64,
-    // TIME-WAIT duration after an active close, and the tuple reservation
-    // after a locally generated reset. The 120 s default lingers 2xMSL only
-    // for a 60 s MSL, not RFC 9293's 2 minutes; Linux fixes 60 s
-    // (TCP_TIMEWAIT_LEN), which ntcp-native's Linux defaults and the
-    // packetdrill upstream profile configure. Any positive value the
-    // owner's timer wheel reaches may be configured (`EndpointConfig::
-    // timer_wheel`), a shorter one for example for benchmarks. RFC 6191
-    // timestamp-based reuse applies within whatever duration is configured.
-    pub time_wait_us: u64,
-    pub keepalive: Option<KeepaliveConfig>,
-    // The embedding hands every TCP segment to a device that computes its
-    // checksum, as Linux leaves a CHECKSUM_PARTIAL skb to a device with
-    // NETIF_F_IP_CSUM or NETIF_F_IPV6_CSUM: segments leave with the
-    // pseudo-header sum in their checksum field, for the device to
-    // complete, and their bytes are not summed. ntcp-native sets it from
-    // its backend (`PacketIo::tcp_checksum_offload`); a segment sent any
-    // other way leaves with a wrong checksum.
-    pub tcp_checksum_offload: bool,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -1031,39 +1035,70 @@ pub(crate) enum SendWriteKind {
     Shared { new_entries: usize },
 }
 
+// Laid out as Linux groups tcp_sock into cache-line groups: the fields an
+// established connection reads to take one in-order segment and send one
+// come first, by alignment, then the members of which it reads only a part
+// (that part first: `Rack`, `SendBuffer`, `ConnectionConfig`, `PtbRepair`),
+// then the cold state. At 256 connections a connection's lines no longer
+// stay cached between its requests, so every line this path touches is a
+// miss; place a new field by whether that path reads it.
+#[repr(C, align(64))]
 pub(crate) struct Connection {
-    pub(crate) managed_path: Option<crate::PreparedPath>,
-    // The immutable snapshot's packet budget, updated on a path rebind.
-    managed_packet_budget: u32,
+    pub(crate) last_departure: Option<Departure>,
+    rack: Rack,
+    congestion: Congestion,
+    send: SendBuffer,
+    tlp_deadline: Option<Instant>,
+    // Legacy eligibility time, or latest general-pacer wakeup. Fractional
+    // general-pacing debt lives separately and survives servicing this timer.
+    pacing_deadline: Option<Instant>,
+    last_timestamp_sent_at: Option<Instant>,
+    ecn_pause: Option<Instant>,
+    // Reserved control RTT uses physical departure; sample's time still names
+    // the immutable wire TSval for ordinary RTTM echo validation.
+    sample_departure: Option<Instant>,
+    rtt_sample_after: Option<Instant>,
+    // When the SYN last left: the departure its acknowledgment delivers,
+    // which RACK, tracking payload only, does not record.
+    syn_sent_at: Option<Instant>,
+    // Unarmed RFC 6298 reference expiration, retained for PTO cap/fallback.
+    rto_deadline: Option<Instant>,
+    ack_deadline: Option<Instant>,
+    persist_deadline: Option<Instant>,
+    persist_unanswered_since: Option<Instant>,
+    shrink_unanswered_since: Option<Instant>,
+    sws_deadline: Option<Instant>,
+    cork_deadline: Option<Instant>,
+    time_wait_deadline: Option<Instant>,
+    application_timeout_us: Option<u64>,
+    rcv_rtt_time: Option<Instant>,
+    keepalive_deadline: Option<Instant>,
+    local_resource: Option<LocalResource>,
+    // The boolean distinguishes the establishment seed from the first data sample.
+    ack_receive: Option<(Instant, bool)>,
+    // Optional timing evidence, separate from the retained output obligation.
+    reserved_ledger: Option<crate::rack::DepartureSelection>,
+    loss_timer: Option<(LossTimer, Instant)>,
+    events: PendingEvents,
+    // Loss events the endpoint has not yet taken into its LossCounters, at
+    // the connection's refresh or reclaim.
+    pub(crate) loss_events: crate::LossCounters,
+    prr: Option<Prr>,
+    pub(crate) last_output_range: Option<TxStreamRange>,
+    rtt: RttEstimator,
+    sample: Option<(Seq, Instant)>,
     // The usable space rounds the send limit down to a whole send quantum.
     // Both can change independently (autotuning, negotiation and path MTU).
     send_space: usize,
     pub(crate) managed_results: crate::endpoint::ManagedResults,
-    tuple: Tuple,
-    // Source and destination are fixed for the life of the connection.
-    pub(crate) ip: IpMetadata,
-    pseudo_header: wire::PseudoHeader,
-    wire_ports: u32,
     // The link scoping `tuple`; set by the Endpoint before insertion.
     zone: Option<ntcp_path::LinkId>,
-    config: ConnectionConfig,
-    state: State,
-    reason: Option<CloseReason>,
-    events: PendingEvents,
     now: Instant,
     // First clock instant at which an RTT or timestamp sample can have
     // aged by a serial half-range. New samples can only move it later.
     sample_review: Instant,
-    send: SendBuffer,
     send_entries_charged: usize,
     send_ptb_charged: usize,
-    #[cfg(test)]
-    local_tx: Option<TxPool>,
-    // Sends every offered stream segment through the general planner, so a
-    // test can compare a twin connection that takes the single-segment one.
-    #[cfg(test)]
-    general_plan_only: bool,
-    receive: RxQueue,
     // The receive queue's storage as last settled with the Endpoint's
     // budget (`settle_receive_charge`), the part of buffer_charge it holds.
     receive_charged: usize,
@@ -1071,32 +1106,69 @@ pub(crate) struct Connection {
     // what the queue released, kept for its next growth up to
     // RECEIVE_FORWARD, also part of buffer_charge.
     receive_forward: usize,
-    iss: Seq,
-    irs: Option<Seq>,
-    passive_open: bool,
-    fast_open: Option<wire::FastOpenCookie>,
-    // A crossing SYN's locally issued response never replaces our peer cookie.
-    fast_open_response: Option<wire::FastOpenCookie>,
-    fast_open_response_committed: bool,
-    fast_open_client_policy: crate::FastOpenClientPolicy,
-    // Physical option provenance is independent of early-send authorization.
-    fast_open_option_sent: bool,
-    fast_open_initial: usize,
-    // Physical SYN acceptance, separate from attempted/queued Fast Open data.
-    syn_payload_sent: usize,
-    syn_data_acked: bool,
-    syn_data_fully_acked: bool,
+    timestamp_tick: u64,
+    receive_used: usize,
+    ts_recent_at: Instant, // Last R3/handshake refresh; pending ACKs do not extend PAWS age.
+    mss: usize,
+    //= https://www.rfc-editor.org/rfc/rfc4821#section-5.2
+    //= reason=Pmtud is stored on the individual Connection, not indexed by remote network or subnet number. A paired connection test leaves the peer PMTUD-disabled while updating only the sender; no route-mask representation is used.
+    //# Network or subnet numbers MUST NOT be used as representations of a path, because
+    //# there is not a general mechanism to determine the network mask at the remote host.
+    pmtud: Option<crate::pmtud::Pmtud>,
+    acknowledged: u64,
+    received_read: u64,
+    received_total: u64,
+    ack_ato: u64,
+    // Set by the Endpoint for each input: the budget's room for this
+    // connection's receive memory (Linux's sk_rmem_schedule ->
+    // __sk_mem_raise_allocated for SK_MEM_RECV), and whether the budget is
+    // below its low threshold (sk_memory_allocated < tcp_mem[0],
+    // `receive_memory_low`).
+    pub(crate) receive_room: usize,
+    persist_interval: u64,
+    progress_at: Instant,
+    application_progress_at: Instant,
+    last_received: Instant,
+    last_data_received: Instant,
+    // Linux's tcp_rmem[0]: receive memory always granted under pressure.
+    receive_min: usize,
+    // Successful data output only; ACKs and keepalives do not restart data-idle time.
+    last_sent: Instant,
     // First actually stored authenticated SYN byte, independent of reads and
     // active/passive open role. Its exclusive ACK is sufficient departure proof.
     received_syn_data_start: Option<Seq>,
-    syn_delivered: bool,
-    fin_delivered: bool,
-    fin_needs_separate_credit: bool,
-    deferred_tfo_push: bool,
+    sack_guard: Option<Seq>,
+    sack_fallback: Option<Seq>,
+    tlp_flight: Option<Seq>,
+    snd_up: Option<Seq>,
+    advertised_snd_up: Option<Seq>,
+    fin_sequence: Option<Seq>,
+    limited_end: Option<Seq>,
+    // Explicit flush covers only bytes already queued, not future corked writes.
+    cork_flush: Option<Seq>,
+    iw_epoch: Option<IwEpoch>,
+    pending_rst: Option<(Seq, bool)>,
+    pseudo_header: wire::PseudoHeader,
+    // Linux's scaling_ratio, as an exact ratio (payload, truesize) of the
+    // last in-order segment that changed the receive MSS estimate
+    // (tcp_measure_rcv_mss): how much window the receive memory backs.
+    // 1:1 until then (Linux starts at 1:2, TCP_DEFAULT_SCALING_RATIO: n0bw
+    // decision Q2, as buffer sizes are configured in window bytes, D2).
+    rcv_scaling: (u32, u32),
     fast_open_retry: Option<(Seq, Seq)>,
-    pub(crate) fast_open_early: bool,
-    pub(crate) fast_open_peer_reset: bool,
-    pub(crate) fast_open_learned: Option<(Option<wire::FastOpenCookie>, Option<u16>)>,
+    // Retransmitted prefix and fixed data boundary at the most recent timeout.
+    // Without SACK recovery the prefix is a go-back-N frontier: the timed-out
+    // flight is resent in order under slow start (RFC 6582 section 4).
+    sack_post_rto: Option<(Seq, Seq)>,
+    last_pmtu_output: Option<(Seq, Seq)>,
+    retransmit_burst: Option<(Seq, u32)>,
+    // Retain a retransmitted probe at equality until DSACK/duplicate ACK or
+    // an ACK beyond its end resolves the RFC 8985 section 7.4.2 ambiguity.
+    tlp_end: Option<(Seq, Seq, bool)>,
+    // The immutable snapshot's packet budget, updated on a path rebind.
+    managed_packet_budget: u32,
+    wire_ports: u32,
+    iss: Seq,
     snd_una: Seq,
     snd_nxt: Seq,
     // End of the last new-data segment sent shorter than the MSS (Linux's
@@ -1112,115 +1184,68 @@ pub(crate) struct Connection {
     max_snd_wnd: u32,
     wl1: Seq,
     wl2: Seq,
-    local_scale: u8,
-    peer_scale: u8,
-    scaling: bool,
-    timestamps: bool,
     timestamp_offset: u32,
-    // Inclusive wire TSval bounds from accepted active-open SYNs, not selection.
-    syn_timestamp_range: Option<(u32, u32)>,
-    timestamp_tick: u64,
     timestamp_bytes: u32,
-    invalid_scale_reported: bool,
-    iw_epoch: Option<IwEpoch>,
-    iw_started: bool,
-    iw_fallback: bool,
-    iw_setup_loss: bool,
-    syn_loss_detected: bool,
-    syn_retransmissions: u32,
-    handshake_retransmission_limit: Option<NonZeroU8>,
-    committed_syn_retransmissions: u8,
-    // Segments sent carrying retransmitted sequence space, over the
-    // connection's life (`TransportInfo::total_retrans`).
-    total_retrans: u64,
-    // Loss events the endpoint has not yet taken into its LossCounters, at
-    // the connection's refresh or reclaim.
-    pub(crate) loss_events: crate::LossCounters,
-    syn_committed: bool,
-    sack_send: bool,
-    sack_receive: bool,
-    sack_recovery: Option<SackRecovery>,
-    sack_guard: Option<Seq>,
-    // Retransmitted prefix and fixed data boundary at the most recent timeout.
-    // Without SACK recovery the prefix is a go-back-N frontier: the timed-out
-    // flight is resent in order under slow start (RFC 6582 section 4).
-    sack_post_rto: Option<(Seq, Seq)>,
-    sack_fallback: Option<Seq>,
-    scoreboard: Scoreboard,
-    rack: Rack,
-    tlp_deadline: Option<Instant>,
-    // Retain a retransmitted probe at equality until DSACK/duplicate ACK or
-    // an ACK beyond its end resolves the RFC 8985 section 7.4.2 ambiguity.
-    tlp_end: Option<(Seq, Seq, bool)>,
-    tlp_flight: Option<Seq>,
-    tlp_fresh_rtt: bool,
-    prr: Option<Prr>,
-    // Legacy eligibility time, or latest general-pacer wakeup. Fractional
-    // general-pacing debt lives separately and survives servicing this timer.
-    pacing_deadline: Option<Instant>,
-    pacer: Pacer,
-    initial_pacing_open: bool,
-    receive_used: usize,
-    deferred_syn: Option<DeferredSyn>,
-    sack_omit: bool,
-    sack_data_turn: bool,
     ts_recent: u32,
     ts_latest: u32,
-    ts_recent_at: Instant, // Last R3/handshake refresh; pending ACKs do not extend PAWS age.
     last_ack_sent: Seq,
-    reset_echo: Option<u32>,
-    reset_reply: bool,
-    last_timestamp_sent_at: Option<Instant>,
+    advertised_edge: Seq,
+    resource_probes: u32,
+    // Validated, immutable delayed-ACK bounds in the socket's caller clock.
+    // Both are below half a second, even in nanosecond units.
+    ack_floor: u32,
+    ack_max: u32,
+    limited_sent: u32,
+    // Earlier no-SACK delivery estimates, consumed only by real data ACKs.
+    // Independent of Limited Transmit grants and recovery's PRR counters.
+    growth_dupack_bytes: u32,
+    consecutive_timeouts: u32,
+    unacked_bytes: u32,
+    // The receiver's RTT estimate, Linux's rcv_rtt_est: eight times the
+    // smoothed microseconds, 0 before the first sample; the sequence that
+    // ends the window being timed and when its timing began
+    // (`rcv_rtt_time`); the last TSecr seen (rcv_rtt_last_tsecr).
+    rcv_rtt_us8: u32,
+    rcv_rtt_seq: Seq,
+    rcv_rtt_last_tsecr: u32,
+    // Linux's rcv_ssthresh: the most window a tuned receive direction
+    // offers from RCV.NXT while it learns what the connection needs. It
+    // starts at the initial size and rises with the data received
+    // (`grow_window`) toward window_clamp, the limit DRS raises: here
+    // config.receive_capacity. u32::MAX for a fixed or locked direction.
+    rcv_ssthresh: u32,
+    keepalive_probes: u32,
+    received_mss: crate::receive_metadata::ReceiveMss,
+    receive_mss_offer: u16,
+    send_mss_limit: u16,
+    ip_header_len: u16,
+    input_segment_size: Option<core::num::NonZeroU16>,
+    // Source and destination are fixed for the life of the connection.
+    pub(crate) ip: IpMetadata,
+    passive_open: bool,
+    syn_data_acked: bool,
+    syn_data_fully_acked: bool,
+    syn_delivered: bool,
+    fin_needs_separate_credit: bool,
+    pub(crate) fast_open_early: bool,
+    pub(crate) fast_open_peer_reset: bool,
+    scaling: bool,
+    timestamps: bool,
+    iw_started: bool,
+    iw_setup_loss: bool,
+    sack_send: bool,
+    sack_receive: bool,
+    tlp_fresh_rtt: bool,
+    initial_pacing_open: bool,
+    sack_omit: bool,
+    sack_data_turn: bool,
     // A substantiated suspend left the next TSval older than what the peer
     // may hold: no further output, and the next timeout service ends this.
     timestamp_ambiguous: bool,
-    mss: usize,
-    peer_mss: u16,
-    receive_mss_offer: u16,
-    // Managed only: the MSS of the Host's receive capability derived when
-    // this connection was constructed, kept so that a user MSS set before
-    // the SYN commits composes with it.
-    receive_capability: Option<u16>,
-    send_mss_limit: u16,
-    ip_header_len: u16,
-    //= https://www.rfc-editor.org/rfc/rfc4821#section-5.2
-    //= reason=Pmtud is stored on the individual Connection, not indexed by remote network or subnet number. A paired connection test leaves the peer PMTUD-disabled while updating only the sender; no route-mask representation is used.
-    //# Network or subnet numbers MUST NOT be used as representations of a path, because
-    //# there is not a general mechanism to determine the network mask at the remote host.
-    pmtud: Option<crate::pmtud::Pmtud>,
-    advertised_edge: Seq,
-    syn_window: u16,
-    acknowledged: u64,
-    pub(crate) tx_timestamps: TxTimestamps,
-    pub(crate) last_output_range: Option<TxStreamRange>,
-    pub(crate) last_departure: Option<Departure>,
-    // The intent of the PLPMTUD probe `last_departure` sends, if it is one.
-    pub(crate) last_discovery: Option<crate::DiscoveryIntent>,
-    // Optional timing evidence, separate from the retained output obligation.
-    reserved_ledger: Option<crate::rack::DepartureSelection>,
-    repair_undo: Option<ReservationUndo>,
-    ptb: PtbRepair,
-    local_resource: Option<LocalResource>,
-    resource_probes: u32,
-    reserved_retransmit_counts: Option<crate::rack::Counts>,
-    last_pmtu_output: Option<(Seq, Seq)>,
-    pub(crate) rx_timestamps: RxTimestamps,
-    input_timestamps: RxPacketTimestamps,
-    input_segment_size: Option<core::num::NonZeroU16>,
-    received_mss: crate::receive_metadata::ReceiveMss,
-    received_read: u64,
-    received_total: u64,
-    snd_up: Option<Seq>,
-    advertised_snd_up: Option<Seq>,
-    rcv_up: Option<u64>,
     handshake_complete: bool,
     send_issued: bool,
     shutdown: bool,
     read_closed: bool,
-    fin_sequence: Option<Seq>,
-    fin_sent_at: Option<Instant>,
-    // Distinguish standalone FIN from data+FIN even at the same caller instant.
-    fin_standalone: bool,
     // Flags that select a control packet instead of ordinary stream output.
     syn_pending: bool,
     challenge_ack_pending: bool,
@@ -1229,41 +1254,16 @@ pub(crate) struct Connection {
     keepalive_pending: bool,
     tlp_pending: bool,
     ack_pending: bool,
-    ack_ato: u64,
-    // Validated, immutable delayed-ACK bounds in the socket's caller clock.
-    // Both are below half a second, even in nanosecond units.
-    ack_floor: u32,
-    ack_max: u32,
-    // The boolean distinguishes the establishment seed from the first data sample.
-    ack_receive: Option<(Instant, bool)>,
     // A waiting Fast Open writer can initialize ATO without stream receive history.
     ack_engine_initialized: bool,
-    fast_open_write_pending: bool,
-    ack_quick: u8,
     ack_interactive: bool,
-    challenge_ack_start: Option<Instant>,
-    challenge_ack_sent: u32,
-    pending_rst: Option<(Seq, bool)>,
-    duplicate_acks: u8,
     limited_pending: bool,
-    limited_sent: u32,
-    limited_end: Option<Seq>,
-    // Earlier no-SACK delivery estimates, consumed only by real data ACKs.
-    // Independent of Limited Transmit grants and recovery's PRR counters.
-    growth_dupack_bytes: u32,
-    rtt: RttEstimator,
-    congestion: Congestion,
     ecn_sent_setup: bool,
     ecn_sent_plain: bool,
     ecn_peer_setup: bool,
     ecn_peer_plain: bool,
     ecn_echo: bool,
-    ecn_ce_end: Option<Seq>,
     ecn_cwr_pending: bool,
-    ecn_pause: Option<Instant>,
-    // Independent of RTT sampling and loss RTO backoff: (flight end, interval).
-    ecn_backoff: Option<(Seq, u64)>,
-    last_output_ecn: u8,
     pub(crate) accepted_metadata: bool,
     // Set by the Endpoint for the input of an unaccepted passive child whose
     // listener's accept queue is full: the ACK that would complete the
@@ -1273,59 +1273,18 @@ pub(crate) struct Connection {
     // Set by the Endpoint for each input: whether its memory is in
     // pressure (tcp_under_memory_pressure), which stops rcv_ssthresh growth.
     pub(crate) memory_pressure: bool,
-    // Set by the Endpoint for each input: the budget's room for this
-    // connection's receive memory (Linux's sk_rmem_schedule ->
-    // __sk_mem_raise_allocated for SK_MEM_RECV), and whether the budget is
-    // below its low threshold (sk_memory_allocated < tcp_mem[0]).
-    pub(crate) receive_room: usize,
     pub(crate) receive_memory_low: bool,
-    // What the receive memory rules did, for the Endpoint to take.
-    pub(crate) receive_events: crate::memory::ReceiveMemoryEvents,
     // A segment refused for memory: the next segment sent advertises a zero
     // window, which moves no edge (Linux's ICSK_ACK_NOMEM, tcp_select_window).
     ack_nomem: bool,
-    // Why the segment input last took was discarded, for the Endpoint to
-    // take and record: Linux's tcp_rcv_state_process returns its reason.
-    pub(crate) dropped: Option<crate::DropReason>,
     // `Endpoint::set_local_transmit_refusals`: fresh selections keep what a
     // synchronous refusal must undo.
     pub(crate) local_refusals: bool,
-    sample: Option<(Seq, Instant)>,
-    // Reserved control RTT uses physical departure; sample's time still names
-    // the immutable wire TSval for ordinary RTTM echo validation.
-    sample_departure: Option<Instant>,
-    rtt_sample_after: Option<Instant>,
-    // When the SYN last left: the departure its acknowledgment delivers,
-    // which RACK, tracking payload only, does not record.
-    syn_sent_at: Option<Instant>,
     syn_timed_out: bool,
-    consecutive_timeouts: u32,
     route_advice_pending: bool,
-    // Unarmed RFC 6298 reference expiration, retained for PTO cap/fallback.
-    rto_deadline: Option<Instant>,
-    loss_timer: Option<(LossTimer, Instant)>,
-    ack_deadline: Option<Instant>,
-    unacked_segments: u8,
-    unacked_bytes: u32,
-    persist_deadline: Option<Instant>,
-    persist_interval: u64,
-    persist_unanswered_since: Option<Instant>,
-    shrink_unanswered_since: Option<Instant>,
-    sws_deadline: Option<Instant>,
     sws_override: bool,
     cork: bool,
     more: bool,
-    cork_deadline: Option<Instant>,
-    // Explicit flush covers only bytes already queued, not future corked writes.
-    cork_flush: Option<Seq>,
-    time_wait_deadline: Option<Instant>,
-    progress_at: Instant,
-    application_timeout_us: Option<u64>,
-    application_progress_at: Instant,
-    last_received: Instant,
-    last_data_received: Instant,
-    // Caller ticks retain sub-microsecond fractions across state transitions.
-    transport_ticks: [u64; 3],
     send_backpressured: bool,
     // Whether a write's storage growth was refused by the buffer budget or
     // the allocator, as Linux's tcp_sendmsg finds sk_wmem_schedule fail and
@@ -1336,13 +1295,11 @@ pub(crate) struct Connection {
     send_memory_waiting: bool,
     // Whether memory pressure applies to the send direction
     // (`ConnectionConfig::send_capacity_max`), and the floor it moderates
-    // the send limit to.
+    // the send limit to (`send_min`).
     send_tuned: bool,
-    send_min: usize,
-    // The ceiling autotuning raises the send limit to, and an ACK that
-    // freed send space for a blocked writer, whose limit the endpoint may
-    // now raise (Linux's tcp_check_space with SOCK_NOSPACE set).
-    send_max: usize,
+    // An ACK that freed send space for a blocked writer, whose limit
+    // (`send_max`) the endpoint may now raise (Linux's tcp_check_space
+    // with SOCK_NOSPACE set).
     send_expand_pending: bool,
     // Set wherever this connection leaves work for Endpoint::refresh to
     // take: the flags and counters `refresh_work_held` reads. The refresh
@@ -1358,60 +1315,120 @@ pub(crate) struct Connection {
     // needs the owner's TxPool.
     send_purge_pending: bool,
     // The receive direction's limits, as the send direction's: whether it
-    // is tuned and the window_clamp DRS may raise it to (tcp_rmem[2]).
+    // is tuned and the window_clamp DRS may raise it to (tcp_rmem[2],
+    // `receive_max`).
     receive_tuned: bool,
-    receive_max: usize,
-    // Linux's tcp_rmem[0]: receive memory always granted under pressure.
-    receive_min: usize,
-    // The receiver's RTT estimate, Linux's rcv_rtt_est: eight times the
-    // smoothed microseconds, 0 before the first sample; the sequence that
-    // ends the window being timed and when its timing began; the last
-    // TSecr seen (rcv_rtt_last_tsecr).
-    rcv_rtt_us8: u32,
-    rcv_rtt_seq: Seq,
-    rcv_rtt_time: Option<Instant>,
-    rcv_rtt_last_tsecr: u32,
-    // Dynamic right-sizing, Linux's rcvq_space: the most the application
-    // read in one receiver RTT, and where (in bytes read) and when the
-    // current measure began.
-    rcvq_space: usize,
-    rcvq_seq: u64,
-    rcvq_time: Instant,
-    // Linux's rcv_ssthresh: the most window a tuned receive direction
-    // offers from RCV.NXT while it learns what the connection needs. It
-    // starts at the initial size and rises with the data received
-    // (`grow_window`) toward window_clamp, the limit DRS raises: here
-    // config.receive_capacity. u32::MAX for a fixed or locked direction.
-    rcv_ssthresh: u32,
-    // Linux's scaling_ratio, as an exact ratio (payload, truesize) of the
-    // last in-order segment that changed the receive MSS estimate
-    // (tcp_measure_rcv_mss): how much window the receive memory backs.
-    // 1:1 until then (Linux starts at 1:2, TCP_DEFAULT_SCALING_RATIO: n0bw
-    // decision Q2, as buffer sizes are configured in window bytes, D2).
-    rcv_scaling: (u32, u32),
-    // The ratio that turns window_clamp into the receive memory limit
-    // (Linux's sk_rcvbuf, `receive_limit`): Linux's 1:2 until the same
-    // measurement sets it to `rcv_scaling` (n0bw decision Q2), so the
-    // frames of a window offered before then have room for their overhead.
-    rcv_limit_scaling: (u32, u32),
-    // Window clamp and corresponding byte limit at the measured scaling.
-    rcv_memory_limit: core::cell::Cell<(usize, usize)>,
-    // Successful data output only; ACKs and keepalives do not restart data-idle time.
-    last_sent: Instant,
-    retransmit_burst: Option<(Seq, u32)>,
-    keepalive_deadline: Option<Instant>,
-    keepalive_probes: u32,
-    // Set when pacing, an ECN pause, the cork timer, TIME-WAIT, keepalive
-    // or a local resource retry is armed; cleared only by a deadline
-    // computation that finds none of them. While clear, the next deadline
-    // is that of the loss, ACK, SWS and user timers (`next_deadline`).
-    rare_timers: core::cell::Cell<bool>,
     // Set where any connection state that keeps an ACK off process_ack's
     // in-order path can begin (`in_order_state`: our FIN, SACK ranges,
     // recovery, PRR, ECN response, a loss probe); cleared only by the
     // in-order gate once none holds. While clear, the gate tests only the
     // segment's own terms and the RACK ledger.
     slow_path: bool,
+    reason: Option<CloseReason>,
+    state: State,
+    // Why the segment input last took was discarded, for the Endpoint to
+    // take and record: Linux's tcp_rcv_state_process returns its reason.
+    pub(crate) dropped: Option<crate::DropReason>,
+    local_scale: u8,
+    peer_scale: u8,
+    ack_quick: u8,
+    duplicate_acks: u8,
+    last_output_ecn: u8,
+    unacked_segments: u8,
+    // Set when pacing, an ECN pause, the cork timer, TIME-WAIT, keepalive
+    // or a local resource retry is armed; cleared only by a deadline
+    // computation that finds none of them. While clear, the next deadline
+    // is that of the loss, ACK, SWS and user timers (`next_deadline`).
+    rare_timers: core::cell::Cell<bool>,
+    ptb: PtbRepair,
+    pub(crate) tx_timestamps: TxTimestamps,
+    pub(crate) rx_timestamps: RxTimestamps,
+    // Independent of RTT sampling and loss RTO backoff: (flight end, interval).
+    ecn_backoff: Option<(Seq, u64)>,
+    // Caller ticks retain sub-microsecond fractions across state transitions.
+    transport_ticks: [u64; 3],
+    pub(crate) fast_open_learned: Option<(Option<wire::FastOpenCookie>, Option<u16>)>,
+    receive: RxQueue,
+    scoreboard: Scoreboard,
+    tuple: Tuple,
+    config: ConnectionConfig,
+    reserved_retransmit_counts: Option<crate::rack::Counts>,
+    sack_recovery: Option<SackRecovery>,
+    // What the receive memory rules did, for the Endpoint to take.
+    pub(crate) receive_events: crate::memory::ReceiveMemoryEvents,
+    // The intent of the PLPMTUD probe `last_departure` sends, if it is one.
+    pub(crate) last_discovery: Option<crate::DiscoveryIntent>,
+    pub(crate) managed_path: Option<crate::PreparedPath>,
+    repair_undo: Option<ReservationUndo>,
+    // Cold: handshake, Fast Open, urgent, receive autotuning and the rest
+    // of what an established in-order exchange leaves alone.
+    pacer: Pacer,
+    rcv_up: Option<u64>,
+    fin_sent_at: Option<Instant>,
+    challenge_ack_start: Option<Instant>,
+    input_timestamps: RxPacketTimestamps,
+    // Window clamp and corresponding byte limit at the measured scaling.
+    rcv_memory_limit: core::cell::Cell<(usize, usize)>,
+    deferred_syn: Option<DeferredSyn>,
+    fast_open_initial: usize,
+    // Physical SYN acceptance, separate from attempted/queued Fast Open data.
+    syn_payload_sent: usize,
+    // Segments sent carrying retransmitted sequence space, over the
+    // connection's life (`TransportInfo::total_retrans`).
+    total_retrans: u64,
+    send_min: usize,
+    // The ceiling autotuning raises the send limit to.
+    send_max: usize,
+    receive_max: usize,
+    // Dynamic right-sizing, Linux's rcvq_space: the most the application
+    // read in one receiver RTT, and where (in bytes read) and when the
+    // current measure began.
+    rcvq_space: usize,
+    rcvq_seq: u64,
+    rcvq_time: Instant,
+    irs: Option<Seq>,
+    reset_echo: Option<u32>,
+    ecn_ce_end: Option<Seq>,
+    // The ratio that turns window_clamp into the receive memory limit
+    // (Linux's sk_rcvbuf, `receive_limit`): Linux's 1:2 until the same
+    // measurement sets it to `rcv_scaling` (n0bw decision Q2), so the
+    // frames of a window offered before then have room for their overhead.
+    rcv_limit_scaling: (u32, u32),
+    // Inclusive wire TSval bounds from accepted active-open SYNs, not selection.
+    syn_timestamp_range: Option<(u32, u32)>,
+    syn_retransmissions: u32,
+    challenge_ack_sent: u32,
+    // Managed only: the MSS of the Host's receive capability derived when
+    // this connection was constructed, kept so that a user MSS set before
+    // the SYN commits composes with it.
+    receive_capability: Option<u16>,
+    peer_mss: u16,
+    syn_window: u16,
+    fast_open: Option<wire::FastOpenCookie>,
+    // A crossing SYN's locally issued response never replaces our peer cookie.
+    fast_open_response: Option<wire::FastOpenCookie>,
+    fast_open_response_committed: bool,
+    fast_open_client_policy: crate::FastOpenClientPolicy,
+    // Physical option provenance is independent of early-send authorization.
+    fast_open_option_sent: bool,
+    fin_delivered: bool,
+    deferred_tfo_push: bool,
+    invalid_scale_reported: bool,
+    iw_fallback: bool,
+    syn_loss_detected: bool,
+    syn_committed: bool,
+    reset_reply: bool,
+    // Distinguish standalone FIN from data+FIN even at the same caller instant.
+    fin_standalone: bool,
+    fast_open_write_pending: bool,
+    handshake_retransmission_limit: Option<NonZeroU8>,
+    committed_syn_retransmissions: u8,
+    #[cfg(test)]
+    local_tx: Option<TxPool>,
+    // Sends every offered stream segment through the general planner, so a
+    // test can compare a twin connection that takes the single-segment one.
+    #[cfg(test)]
+    general_plan_only: bool,
 }
 
 #[cfg(test)]

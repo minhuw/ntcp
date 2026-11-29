@@ -71,29 +71,32 @@ impl TxSeg {
 #[inline(never)]
 fn drop_payload_cold(_: Payload) {}
 
+// What in-order sends and ACKs read first (`Connection`'s layout).
 #[derive(Debug)]
+#[repr(C)]
 pub(crate) struct SendBuffer {
     entries: VecDeque<TxSeg>,
     len: usize,
     chunk_bytes: usize,
-    capacity: usize,
-    head: u32,
     shared_entries: usize,
     // Discontiguous shared Payload spans (Shared entries without
     // `FLAG_CONTIGUOUS_SHARED`), bounded by `MAX_SHARED_SEGMENTS`.
     shared_spans: usize,
-    shared_output: Option<usize>,
     // Queue offsets immediately after the last PUSH and EOR, zero if absent.
     // A prefix ACK subtracts its byte count from both boundaries.
     push_end: usize,
     // Bytes ending at push_end known to carry only that final PUSH.
     single_push_len: usize,
     eor_end: usize,
+    head: u32,
     // True once any PTB or retransmission mark has been inserted into `ptb`
     // since the last clear; keeps the common non-PTB ACK/clear path off the
     // 120-byte `PtbMarks` storage.
     has_ptb: bool,
     ptb: PtbMarks,
+    // Cold: shared output and storage growth.
+    shared_output: Option<usize>,
+    capacity: usize,
 }
 
 impl SendBuffer {

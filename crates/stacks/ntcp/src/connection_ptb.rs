@@ -10,7 +10,9 @@
 // No packet-path allocation.
 use super::*;
 
+// What every ACK and send reads first (`Connection`'s layout).
 #[derive(Clone, Copy, Debug, Default)]
+#[repr(C)]
 pub(super) struct PtbRepair {
     // Send-buffer bytes currently carrying PTB work.
     pub(super) pending: usize,
@@ -19,19 +21,17 @@ pub(super) struct PtbRepair {
     // term does not count it: the SACK pipe adds them until delivery,
     // abandonment or HighRxt passing them, and NextSeg never selects them.
     pub(super) copies: usize,
-    // Every byte carrying PTB work or an outstanding PTB copy lies in this
-    // range: delivery, abandonment and estimator work stay inside it.
-    span: Option<(Seq, Seq)>,
     // No pending byte lies below this selection hint. Selection moves it past
     // bytes that left the pending set, so its scan is amortized over them.
     next: Option<Seq>,
-    // The quote covered the outstanding, never-retransmitted FIN.
-    pub(super) fin_pending: bool,
-    // FIN was (possibly) submitted again after its original transmission.
-    fin_retransmitted: bool,
     // End of the flight outstanding at the latest RTO. Until a cumulative
     // ACK passes it, that flight belongs to ordinary timeout recovery.
     pub(super) rto_flight_end: Option<Seq>,
+    // Every byte carrying PTB work or an outstanding PTB copy lies in this
+    // range: delivery, abandonment and estimator work stay inside it.
+    span: Option<(Seq, Seq)>,
+    // The quote covered the outstanding, never-retransmitted FIN.
+    pub(super) fin_pending: bool,
     // RFC 1191 section 6.4 slow-start trigger: a notification that added new
     // work admits one accepted physical repair packet until useful ACK
     // progress (cumulative advance or newly SACKed bytes).
@@ -41,6 +41,9 @@ pub(super) struct PtbRepair {
     // Scoreboard::lost_edge: an edge and the pending bytes below it, kept by
     // every change of the marks and moved before output reads it.
     lost_edge: Option<(Seq, usize)>,
+    // Cold on an in-order exchange.
+    // FIN was (possibly) submitted again after its original transmission.
+    fin_retransmitted: bool,
     // Tests: estimate and select by scanning the marks, as before the kept
     // counts, to compare every emitted segment with them.
     #[cfg(test)]
