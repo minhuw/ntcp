@@ -2603,7 +2603,8 @@ impl<P: PacketIo> Network<P> {
         // Leave other events for the next drain. Close maintenance checks
         // the socket again after its pending notifications have been taken.
         if c.pending_events != 0
-            || c.writable_event(&self.endpoint, self.stopped, self.config.tx_timestamp_phases)
+            || c.write_waiting.is_some()
+                && c.writable_event(&self.endpoint, self.stopped, self.config.tx_timestamp_phases)
         {
             self.ready.push(slot);
         }
