@@ -20,7 +20,7 @@ pub use ntcp_host::{IcmpOutputCounters, IcmpRateLimits, ReassemblyCounters};
 pub use shared::{SharedNeighborLimits, SharedNeighbors};
 pub use types::*;
 
-use ntcp::{Endpoint, EndpointError, Tuple};
+use ntcp::{Endpoint, EndpointError, StreamRead, Tuple};
 use ntcp_host::{Host, IngressContext, path};
 use ntcp_io::PacketIo;
 use std::{
@@ -2104,7 +2104,87 @@ impl<P: PacketIo> Network<P> {
             drained = true;
             Err(Error::WouldBlock(BlockReason::Receive))
         } else {
-            self.read_once(id, out, &mut drained)
+            // `drained`: the read took everything readable in ESTABLISHED.
+            'read: {
+                if let Err(e) = self.running() {
+                    break 'read Err(e);
+                }
+                let c = match id.connection_mut(self.instance, &mut self.connections) {
+                    Ok(c) => c,
+                    Err(e) => break 'read Err(e),
+                };
+                if c.close_requested || c.abort_requested || c.released {
+                    break 'read Err(Error::InvalidHandle);
+                }
+                if out.is_empty() {
+                    break 'read Ok(ReadOutcome::EmptyBuffer);
+                }
+                let start = c.read_cursor;
+                let reader = match self.endpoint.stream_io(c.core) {
+                    Ok(reader) => reader,
+                    Err(e) => break 'read Err(e.into()),
+                };
+                // Without RX timestamp ranges no connection records any (its
+                // capacity is the configuration's), so there is nothing to report.
+                let stamped = self.config.rx_timestamp_ranges != 0;
+                let mut metadata = None;
+                let read = reader.read_with_state(out, stamped.then_some(&mut metadata));
+                if !matches!(read, Ok(StreamRead::Connecting)) {
+                    c.pending_events &= !READABLE;
+                    c.read_waiting = true;
+                }
+                let (state, available, reason, result) = match read {
+                    Ok(StreamRead::Connecting) => {
+                        break 'read Err(Error::WouldBlock(BlockReason::Connecting));
+                    }
+                    Ok(StreamRead::Read {
+                        state,
+                        available,
+                        reason,
+                        result,
+                    }) => (state, available, reason, result),
+                    Ok(StreamRead::Empty) => {
+                        self.empty_reader = Some(id);
+                        drained = true;
+                        break 'read Err(Error::WouldBlock(BlockReason::Receive));
+                    }
+                    Err(e) => break 'read Err(e.into()),
+                };
+                let terminal = state == State::Closed;
+                let count = out.len().min(available);
+                let (len, waiting) = match result {
+                    Ok(n) => n,
+                    Err(EndpointError::Connection(ntcp::Error::WouldBlock)) => {
+                        drained = state == State::Established && available == 0;
+                        break 'read Err(Error::WouldBlock(BlockReason::Receive));
+                    }
+                    Err(EndpointError::Connection(ntcp::Error::InvalidState))
+                        if terminal && count == 0 && reason == Some(CloseReason::Normal) =>
+                    {
+                        (0, false)
+                    }
+                    Err(e) => break 'read Err(e.into()),
+                };
+                if waiting {
+                    self.empty_reader = Some(id);
+                }
+                if len == 0 {
+                    if terminal && reason != Some(CloseReason::Normal) {
+                        break 'read Err(Error::ConnectionClosed(reason));
+                    }
+                    break 'read Ok(ReadOutcome::Eof);
+                }
+                c.read_cursor += len as u64;
+                drained = state == State::Established && len == available;
+                Ok(ReadOutcome::Data {
+                    len,
+                    range: TxStreamRange {
+                        start,
+                        end: start + len as u64,
+                    },
+                    last_byte_timestamps: metadata,
+                })
+            }
         };
         // What the read left to read, or the end of the stream, is queued
         // now, in the order it became ready again. A read that left nothing
@@ -2123,7 +2203,7 @@ impl<P: PacketIo> Network<P> {
         result
     }
     // A connection a read that took everything readable in ESTABLISHED
-    // (`read_once`'s `drained`) left as its refresh would: still
+    // (`try_read`'s `drained`) left as its refresh would: still
     // ESTABLISHED to the last refresh, with no event raised and no write
     // waiting. Debug builds check what a refresh would find.
     fn unchanged_by_read(&self, slot: usize) -> bool {
@@ -2142,79 +2222,6 @@ impl<P: PacketIo> Network<P> {
                     && self.endpoint.terminal_readable_bytes(c.core) == Ok(0)
         );
         unchanged
-    }
-    // `drained`: the read took everything readable in ESTABLISHED.
-    fn read_once(&mut self, id: ConnId, out: &mut [u8], drained: &mut bool) -> Result<ReadOutcome> {
-        self.running()?;
-        let c = id.connection_mut(self.instance, &mut self.connections)?;
-        if c.close_requested || c.abort_requested || c.released {
-            return Err(Error::InvalidHandle);
-        }
-        if out.is_empty() {
-            return Ok(ReadOutcome::EmptyBuffer);
-        }
-        let core = c.core;
-        let start = c.read_cursor;
-        let reader = self.endpoint.stream_io(core)?;
-        let stream = reader.state();
-        let state = stream.state();
-        if matches!(state, State::SynSent | State::SynReceived) {
-            return Err(Error::WouldBlock(BlockReason::Connecting));
-        }
-        c.pending_events &= !READABLE;
-        c.read_waiting = true;
-        let terminal = state == State::Closed;
-        let Some(available) = reader.read_available() else {
-            self.empty_reader = Some(id);
-            *drained = true;
-            return Err(Error::WouldBlock(BlockReason::Receive));
-        };
-        let reason = stream.close_reason();
-        let count = out.len().min(available);
-        // Without RX timestamp ranges no connection records any (its
-        // capacity is the configuration's), so there is nothing to report.
-        let metadata = if count != 0 && self.config.rx_timestamp_ranges != 0 {
-            reader.peek_timestamps(count)?
-        } else {
-            None
-        };
-        let result = if terminal {
-            reader.read_terminal(out).map(|len| (len, false))
-        } else {
-            reader.read_with_wait(out)
-        };
-        let (len, waiting) = match result {
-            Ok(n) => n,
-            Err(EndpointError::Connection(ntcp::Error::WouldBlock)) => {
-                *drained = state == State::Established && available == 0;
-                return Err(Error::WouldBlock(BlockReason::Receive));
-            }
-            Err(EndpointError::Connection(ntcp::Error::InvalidState))
-                if terminal && count == 0 && reason == Some(CloseReason::Normal) =>
-            {
-                (0, false)
-            }
-            Err(e) => return Err(e.into()),
-        };
-        if waiting {
-            self.empty_reader = Some(id);
-        }
-        if len == 0 {
-            if terminal && reason != Some(CloseReason::Normal) {
-                return Err(Error::ConnectionClosed(reason));
-            }
-            return Ok(ReadOutcome::Eof);
-        }
-        c.read_cursor += len as u64;
-        *drained = state == State::Established && len == available;
-        Ok(ReadOutcome::Data {
-            len,
-            range: TxStreamRange {
-                start,
-                end: start + len as u64,
-            },
-            last_byte_timestamps: metadata,
-        })
     }
     // Shared admission retains immutable storage in TCP. The packet backend
     // may still copy it; the remaining suffix stays in the caller's Payload.

@@ -120,6 +120,23 @@ impl StreamState<'_> {
     }
 }
 
+/// What `StreamIo::read_with_state` found and did.
+pub enum StreamRead {
+    /// SYN-SENT or SYN-RECEIVED: nothing was read.
+    Connecting,
+    /// Nothing to read, and a nonempty read at this clock would report
+    /// WouldBlock (`read_available` None): nothing was read.
+    Empty,
+    /// The read ran, in `state`, with `available` bytes to read before it
+    /// and the close reason `reason`; `result` is the read's.
+    Read {
+        state: State,
+        available: usize,
+        reason: Option<crate::CloseReason>,
+        result: Result<(usize, bool), EndpointError>,
+    },
+}
+
 /// Exclusive access to a live stream. Its owner and reservation cannot change
 /// between checking the cursor or timestamps and transferring the bytes.
 pub struct StreamIo<'a> {
@@ -129,6 +146,7 @@ pub struct StreamIo<'a> {
 }
 
 impl StreamIo<'_> {
+    #[inline]
     pub fn state(&self) -> StreamState<'_> {
         StreamState(
             &self.endpoint.slots[self.id.slot]
@@ -144,18 +162,63 @@ impl StreamIo<'_> {
     pub fn read_available(&self) -> Option<usize> {
         let stream = self.state();
         let available = stream.readable_bytes();
-        if stream.0.awaiting_stream_data(available)
-            && !self.reserved
-            && stream.0.at_time(self.endpoint.now)
-        {
+        if self.would_wait(stream, available) {
             None
         } else {
             Some(available)
         }
     }
 
+    fn would_wait(&self, stream: StreamState<'_>, available: usize) -> bool {
+        stream.0.awaiting_stream_data(available)
+            && !self.reserved
+            && stream.0.at_time(self.endpoint.now)
+    }
+
     pub fn peek_timestamps(&self, count: usize) -> Result<Option<RxReadTimestamps>, EndpointError> {
         Ok(self.state().0.peek_rx_timestamps(count)?)
+    }
+
+    /// A nonempty read in one pass: the stream's state, the bytes
+    /// `read_available` gives, and the read, by `read_terminal` once CLOSED
+    /// and `read_with_wait` before. With `timestamps`, what
+    /// `peek_timestamps` gives for the bytes `out` takes is stored there
+    /// first. Nothing is read while the handshake is under way, or when
+    /// `read_available` would be None. The error is the timestamp peek's,
+    /// which reads nothing.
+    #[inline]
+    pub fn read_with_state(
+        self,
+        out: &mut [u8],
+        timestamps: Option<&mut Option<RxReadTimestamps>>,
+    ) -> Result<StreamRead, EndpointError> {
+        let stream = self.state();
+        let state = stream.state();
+        if matches!(state, State::SynSent | State::SynReceived) {
+            return Ok(StreamRead::Connecting);
+        }
+        let available = stream.readable_bytes();
+        if self.would_wait(stream, available) {
+            return Ok(StreamRead::Empty);
+        }
+        let reason = stream.close_reason();
+        let count = out.len().min(available);
+        if let Some(timestamps) = timestamps
+            && count != 0
+        {
+            *timestamps = stream.0.peek_rx_timestamps(count)?;
+        }
+        let result = if state == State::Closed {
+            self.read_terminal(out).map(|len| (len, false))
+        } else {
+            self.read_with_wait(out)
+        };
+        Ok(StreamRead::Read {
+            state,
+            available,
+            reason,
+            result,
+        })
     }
 
     pub fn read(self, out: &mut [u8]) -> Result<usize, EndpointError> {

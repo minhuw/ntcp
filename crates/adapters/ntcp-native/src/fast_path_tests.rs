@@ -212,6 +212,7 @@ struct Pair {
     server: Network<MockIo>,
     listener: ListenerId,
     client_blocked: Rc<Cell<bool>>,
+    server_blocked: Rc<Cell<bool>>,
     to_server: Queue,
     peer_addr: SocketAddr,
     now: u64,
@@ -253,6 +254,17 @@ impl Pair {
         arp: bool,
         add_ipv4_nop_options: bool,
     ) -> Self {
+        Self::build_with(layer, client_ip, server_ip, arp, add_ipv4_nop_options, 0)
+    }
+
+    fn build_with(
+        layer: PacketLayer,
+        client_ip: IpAddr,
+        server_ip: IpAddr,
+        arp: bool,
+        add_ipv4_nop_options: bool,
+        rx_timestamp_ranges: usize,
+    ) -> Self {
         let to_client = Queue::default();
         let to_server = Queue::default();
 
@@ -262,6 +274,7 @@ impl Pair {
             cfg.tcp.max_listeners = 2;
             cfg.tcp.connection.send_capacity = 4096;
             cfg.tcp.connection.send_capacity_max = 0;
+            cfg.rx_timestamp_ranges = rx_timestamp_ranges;
             if layer == PacketLayer::Ethernet {
                 cfg.link = Link::Ethernet {
                     local_mac,
@@ -284,6 +297,7 @@ impl Pair {
 
         let server_io = MockIo::new(layer, &to_server, &to_client);
         server_io.add_ipv4_nop_options.set(add_ipv4_nop_options);
+        let server_blocked = server_io.blocked.clone();
 
         let client = Network::new(
             make_cfg(client_ip, CLIENT_MAC, SERVER_MAC),
@@ -305,6 +319,7 @@ impl Pair {
             server,
             listener,
             client_blocked,
+            server_blocked,
             to_server,
             peer_addr: SocketAddr::new(server_ip, PORT),
             now: 0,
@@ -1129,6 +1144,7 @@ fn tso_enabled_network_uses_offer_fresh_for_single_segment_and_tso_for_multi_seg
         let client_aggregates = client_io.aggregates.clone();
 
         let server_io = MockIo::new(PacketLayer::Ethernet, &to_server, &to_client);
+        let server_blocked = server_io.blocked.clone();
 
         let client = Network::new(
             make_cfg(v4_addr(1), CLIENT_MAC, SERVER_MAC),
@@ -1152,6 +1168,7 @@ fn tso_enabled_network_uses_offer_fresh_for_single_segment_and_tso_for_multi_seg
                 server,
                 listener,
                 client_blocked,
+                server_blocked,
                 to_server,
                 peer_addr: SocketAddr::new(v4_addr(2), PORT),
                 now: 0,
@@ -1295,5 +1312,293 @@ fn tso_enabled_network_uses_offer_fresh_for_single_segment_and_tso_for_multi_seg
         assert_eq!(read_all(&mut pair, s, large.len()), large);
         assert!(aggregates.get() >= 1);
         assert!(pair.client.counters().segmented >= 1);
+    }
+}
+
+// =========================================================================
+// 5. Single-pass read differential test (try_read vs the multi-pass read
+//    it replaced, kept here as the reference)
+// =========================================================================
+
+impl<P: PacketIo> Network<P> {
+    // `try_read` as it read before `StreamIo::read_with_state`: the stream's
+    // state, `read_available`, `peek_timestamps` and the read, each its own
+    // call.
+    fn reference_try_read(&mut self, id: ConnId, out: &mut [u8]) -> Result<ReadOutcome> {
+        let mut drained = false;
+        let result = if self.empty_reader == Some(id) && !out.is_empty() {
+            let c = self.connections[id.slot].value.as_mut().unwrap();
+            c.pending_events &= !READABLE;
+            c.read_waiting = true;
+            drained = true;
+            Err(Error::WouldBlock(BlockReason::Receive))
+        } else {
+            self.reference_read_once(id, out, &mut drained)
+        };
+        if drained && self.unchanged_by_read(id.slot) {
+            self.connections[id.slot].value.as_mut().unwrap().arrived = false;
+        } else if self.conn(id).is_ok() {
+            self.refresh_connection(id.slot);
+            if self.connection_has_event(id.slot) {
+                self.ready.push(id.slot);
+            }
+        }
+        result
+    }
+    fn reference_read_once(
+        &mut self,
+        id: ConnId,
+        out: &mut [u8],
+        drained: &mut bool,
+    ) -> Result<ReadOutcome> {
+        self.running()?;
+        let c = id.connection_mut(self.instance, &mut self.connections)?;
+        if c.close_requested || c.abort_requested || c.released {
+            return Err(Error::InvalidHandle);
+        }
+        if out.is_empty() {
+            return Ok(ReadOutcome::EmptyBuffer);
+        }
+        let core = c.core;
+        let start = c.read_cursor;
+        let reader = self.endpoint.stream_io(core)?;
+        let stream = reader.state();
+        let state = stream.state();
+        if matches!(state, State::SynSent | State::SynReceived) {
+            return Err(Error::WouldBlock(BlockReason::Connecting));
+        }
+        c.pending_events &= !READABLE;
+        c.read_waiting = true;
+        let terminal = state == State::Closed;
+        let Some(available) = reader.read_available() else {
+            self.empty_reader = Some(id);
+            *drained = true;
+            return Err(Error::WouldBlock(BlockReason::Receive));
+        };
+        let reason = stream.close_reason();
+        let count = out.len().min(available);
+        let metadata = if count != 0 && self.config.rx_timestamp_ranges != 0 {
+            reader.peek_timestamps(count)?
+        } else {
+            None
+        };
+        let result = if terminal {
+            reader.read_terminal(out).map(|len| (len, false))
+        } else {
+            reader.read_with_wait(out)
+        };
+        let (len, waiting) = match result {
+            Ok(n) => n,
+            Err(EndpointError::Connection(ntcp::Error::WouldBlock)) => {
+                *drained = state == State::Established && available == 0;
+                return Err(Error::WouldBlock(BlockReason::Receive));
+            }
+            Err(EndpointError::Connection(ntcp::Error::InvalidState))
+                if terminal && count == 0 && reason == Some(CloseReason::Normal) =>
+            {
+                (0, false)
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if waiting {
+            self.empty_reader = Some(id);
+        }
+        if len == 0 {
+            if terminal && reason != Some(CloseReason::Normal) {
+                return Err(Error::ConnectionClosed(reason));
+            }
+            return Ok(ReadOutcome::Eof);
+        }
+        c.read_cursor += len as u64;
+        *drained = state == State::Established && len == available;
+        Ok(ReadOutcome::Data {
+            len,
+            range: TxStreamRange {
+                start,
+                end: start + len as u64,
+            },
+            last_byte_timestamps: metadata,
+        })
+    }
+}
+
+type Reader = fn(&mut Network<MockIo>, ConnId, &mut [u8]) -> Result<ReadOutcome>;
+
+// What a read gave and left: its outcome and bytes, the read hint, the
+// native connection's event state, the core's, and the events a drain then
+// gives. Handles print without their network's instance.
+fn read_step(
+    trace: &mut Vec<String>,
+    net: &mut Network<MockIo>,
+    reader: Reader,
+    id: ConnId,
+    len: usize,
+) {
+    let mut buf = vec![0u8; len];
+    let outcome = reader(net, id, &mut buf);
+    let bytes = match &outcome {
+        Ok(ReadOutcome::Data { len, .. }) => buf[..*len].to_vec(),
+        _ => Vec::new(),
+    };
+    let native = net.connections[id.slot].value.as_ref().map(|c| {
+        (
+            c.state,
+            c.reason,
+            c.pending_events,
+            c.read_waiting,
+            c.arrived,
+            c.read_cursor,
+            c.write_waiting.is_some(),
+        )
+    });
+    let core = net.connections[id.slot].value.as_ref().map(|c| {
+        (
+            net.endpoint.state(c.core),
+            net.endpoint.readable_bytes(c.core),
+        )
+    });
+    let hint = net.empty_reader.map(|r| r.slot);
+    let events = drain_all(net);
+    let instance = format!("instance: {}, ", net.instance);
+    trace.push(
+        format!("{outcome:?} {bytes:?} {hint:?} {native:?} {core:?} {events:?}")
+            .replace(&instance, ""),
+    );
+}
+
+fn read_scenarios(reader: Reader, rx_timestamp_ranges: usize) -> Vec<String> {
+    let mut trace = Vec::new();
+    let mut pair = Pair::build_with(
+        PacketLayer::Ip,
+        v4_addr(1),
+        v4_addr(2),
+        false,
+        false,
+        rx_timestamp_ranges,
+    );
+    // Connecting (SYN-SENT), and an empty buffer.
+    let early = pair.client.connect(pair.peer_addr).unwrap();
+    read_step(&mut trace, &mut pair.client, reader, early, 16);
+    read_step(&mut trace, &mut pair.client, reader, early, 0);
+    for _ in 0..4 {
+        pair.step();
+    }
+    let early_server = pair.server.accept(pair.listener).unwrap();
+    pair.step();
+    drain_all(&mut pair.client);
+    drain_all(&mut pair.server);
+    // Nothing to read: the would-wait answer, then the hint's.
+    read_step(&mut trace, &mut pair.server, reader, early_server, 16);
+    read_step(&mut trace, &mut pair.server, reader, early_server, 16);
+    read_step(&mut trace, &mut pair.server, reader, early_server, 0);
+    // A clock advance without a drive: the reader is entered for no bytes.
+    pair.now += 1_000;
+    pair.server.advance_time(pair.now).unwrap();
+    read_step(&mut trace, &mut pair.server, reader, early_server, 16);
+
+    // Data: partial reads, the one that drains, then nothing.
+    let (c, s) = (early, early_server);
+    pair.client
+        .try_write(c, &[7u8; 100], WriteOptions::default())
+        .unwrap();
+    pair.client.push(c, pair.now).unwrap();
+    pair.server.drive(pair.now, BUDGET).unwrap();
+    read_step(&mut trace, &mut pair.server, reader, s, 30);
+    read_step(&mut trace, &mut pair.server, reader, s, 30);
+    read_step(&mut trace, &mut pair.server, reader, s, 100);
+    read_step(&mut trace, &mut pair.server, reader, s, 100);
+    // Data read while the reader's output is reserved.
+    pair.server_blocked.set(true);
+    pair.client
+        .try_write(c, &[8u8; 40], WriteOptions::default())
+        .unwrap();
+    pair.client.push(c, pair.now).unwrap();
+    pair.step();
+    let core = pair.server.conn(s).unwrap().core;
+    assert!(pair.server.endpoint.is_output_reserved(core));
+    read_step(&mut trace, &mut pair.server, reader, s, 10);
+    read_step(&mut trace, &mut pair.server, reader, s, 100);
+    read_step(&mut trace, &mut pair.server, reader, s, 100);
+    pair.server_blocked.set(false);
+    pair.step();
+    read_step(&mut trace, &mut pair.server, reader, s, 100);
+    // Data then the peer's FIN (CLOSE-WAIT), partly read.
+    pair.client
+        .try_write(c, &[9u8; 20], WriteOptions::default())
+        .unwrap();
+    pair.client.shutdown_write(c).unwrap();
+    pair.step();
+    read_step(&mut trace, &mut pair.server, reader, s, 8);
+    // The passive close ends normally with data unread: terminal reads,
+    // then EOF.
+    pair.server.shutdown_write(s).unwrap();
+    for _ in 0..4 {
+        pair.step();
+    }
+    let core = pair.server.conn(s).unwrap().core;
+    assert_eq!(pair.server.endpoint.state(core), Ok(State::Closed));
+    read_step(&mut trace, &mut pair.server, reader, s, 5);
+    read_step(&mut trace, &mut pair.server, reader, s, 100);
+    read_step(&mut trace, &mut pair.server, reader, s, 100);
+    read_step(&mut trace, &mut pair.server, reader, s, 100);
+    // The active closer, in TIME-WAIT: EOF.
+    read_step(&mut trace, &mut pair.client, reader, c, 100);
+
+    // A reset with data unread: terminal reads, then the reason.
+    let (c2, s2) = pair.connected();
+    pair.client
+        .try_write(c2, &[5u8; 50], WriteOptions::default())
+        .unwrap();
+    pair.client.push(c2, pair.now).unwrap();
+    pair.server.drive(pair.now, BUDGET).unwrap();
+    pair.client.abort(c2).unwrap();
+    pair.step();
+    read_step(&mut trace, &mut pair.server, reader, s2, 20);
+    read_step(&mut trace, &mut pair.server, reader, s2, 100);
+    read_step(&mut trace, &mut pair.server, reader, s2, 100);
+    read_step(&mut trace, &mut pair.server, reader, s2, 100);
+    // The aborted side: no longer a handle to read.
+    read_step(&mut trace, &mut pair.client, reader, c2, 100);
+    // A stopped network.
+    pair.server.stop();
+    read_step(&mut trace, &mut pair.server, reader, s, 100);
+    trace
+}
+
+#[test]
+fn single_pass_read_matches_reference_read() {
+    for rx_timestamp_ranges in [0, 4] {
+        let new = read_scenarios(Network::try_read, rx_timestamp_ranges);
+        let old = read_scenarios(Network::reference_try_read, rx_timestamp_ranges);
+        for (step, (new, old)) in new.iter().zip(&old).enumerate() {
+            assert_eq!(
+                new, old,
+                "step {step}, rx_timestamp_ranges {rx_timestamp_ranges}"
+            );
+        }
+        assert_eq!(new.len(), old.len());
+        // Every outcome kind was reached.
+        for expected in [
+            "Err(WouldBlock(Connecting))",
+            "Ok(EmptyBuffer)",
+            "Err(WouldBlock(Receive))",
+            "Ok(Data { len: 30,",
+            "Ok(Data { len: 10,",
+            "Ok(Eof)",
+            "Err(ConnectionClosed(Some(Reset)))",
+            "Err(InvalidHandle)",
+            "Err(Stopped)",
+            "Ok(Data { len: 5,",
+            "Some((Ok(Closed), Ok(7)))",
+        ] {
+            assert!(
+                new.iter().any(|step| step.contains(expected)),
+                "no step gave {expected}: {new:#?}"
+            );
+        }
+        let stamped = new
+            .iter()
+            .any(|step| step.contains("last_byte_timestamps: Some("));
+        assert_eq!(stamped, rx_timestamp_ranges != 0);
     }
 }
