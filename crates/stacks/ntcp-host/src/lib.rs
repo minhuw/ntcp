@@ -764,22 +764,26 @@ struct LocalDestination<A = IpAddr> {
     address: A,
     revision: u64,
 }
+// A connected send reads the end of `dst` and most of what follows it, six
+// cache lines of a line-aligned binding; `registration` and `ports` are
+// cold.
 #[derive(Clone, Copy)]
+#[repr(C, align(64))]
 struct Binding {
-    owner: Option<ConnectionId>,
-    prepared: PreparedPath,
     registration: Option<Registration>,
-    // When the binding last moved to another path incarnation: data its
-    // owner sent until then left on another path.
-    moved: Option<Instant>,
     // The connection's local and remote ports, which with its path's
     // addresses name it in a quote (`redirected_path`).
     ports: (u16, u16),
     // The egress decision `refresh` last checked in full for `prepared`.
     dst: Option<Dst>,
+    owner: Option<ConnectionId>,
     // The next hop's link-layer address `resolve_neighbor` last found
     // connected.
     neighbor: Option<NeighborDst>,
+    prepared: PreparedPath,
+    // When the binding last moved to another path incarnation: data its
+    // owner sent until then left on another path.
+    moved: Option<Instant>,
     // What `connected_frame` last checked in full for `dst`.
     egress: Option<Egress>,
 }

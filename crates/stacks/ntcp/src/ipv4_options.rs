@@ -104,10 +104,13 @@ pub struct OutgoingIpv4Options {
     pub timestamp: Option<TimestampRequest>,
 }
 
+// `len` first: an empty check of an `Option<Ipv4Options>` reads its first
+// two bytes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(C)]
 pub struct Ipv4Options {
-    bytes: [u8; 40],
     len: u8,
+    bytes: [u8; 40],
 }
 impl Default for Ipv4Options {
     fn default() -> Self {

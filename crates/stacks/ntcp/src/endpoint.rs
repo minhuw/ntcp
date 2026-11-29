@@ -1362,21 +1362,30 @@ impl TupleTable {
     }
 }
 
+// What a connection's segment and refresh read come first, `Connection`'s
+// rule; at 224 bytes and 32-byte alignment, a slot's first 154 take three
+// cache lines wherever it starts.
+#[repr(C, align(32))]
 struct Slot {
-    generation: u64,
-    // Boxed, so a table of `max_connections` slots holds pointers rather
-    // than ~10 KB connections, and a connection moves into and out of its
-    // slot by pointer.
-    connection: Box<Connection>,
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.5
     //# Note that a TCP implementation MUST keep track of whether a
     //# connection has reached SYN-RECEIVED state as the result of a passive
     //# OPEN or an active OPEN (MUST-11).
     listener: Option<ListenerId>,
-    accepted_ready: bool,
     // Independent of accept-queue ownership: early accept must not free quota.
     fast_open_owner: Option<ListenerId>,
-    receive_authority: Option<ListenerId>,
+    // While the connection waits for memory (`memory_waiters`), when it
+    // looks again whether its growth fits (`memory_throttled`).
+    memory_retry: Option<Instant>,
+    // Boxed, so a table of `max_connections` slots holds pointers rather
+    // than ~10 KB connections, and a connection moves into and out of its
+    // slot by pointer.
+    connection: Box<Connection>,
+    generation: u64,
+    mark: u32,
+    received_dscp: Option<u8>,
+    ipv4_options: OutgoingIpv4Options,
+    accepted_ready: bool,
     released: bool,
     closed_output_drained: bool,
     // The last refresh either found no output or queued the owner. A
@@ -1384,21 +1393,17 @@ struct Slot {
     // (including a read) asks the scheduler to try again.
     output_checked: bool,
     mapped: bool,
-    // While the connection waits for memory (`memory_waiters`), when it
-    // looks again whether its growth fits (`memory_throttled`).
-    memory_retry: Option<Instant>,
     // The connection's state was TIME-WAIT at its last refresh: counted in
     // `time_wait_connections`.
     time_wait: bool,
     hop_limit: u8,
     dscp: u8,
-    mark: u32,
+    received_ipv4_options: Option<Ipv4Options>,
+    // Cold: read at TIME-WAIT, route setup and listener admission.
     // The application's SO_REUSEADDR, which its TIME-WAIT record keeps.
     reuse_address: bool,
-    received_dscp: Option<u8>,
-    ipv4_options: OutgoingIpv4Options,
     explicit_route: bool,
-    received_ipv4_options: Option<Ipv4Options>,
+    receive_authority: Option<ListenerId>,
 }
 
 impl Slot {
