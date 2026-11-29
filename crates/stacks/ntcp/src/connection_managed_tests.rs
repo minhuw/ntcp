@@ -1026,3 +1026,135 @@ fn pmtud_no_probe_room_under_loss_recovery_preserves_admin_deferral() {
         assert!(a.pmtud.as_ref().unwrap().probe.is_none());
     }
 }
+
+// may_segment_gso without its managed shortcut: the same gates, then the
+// unsent octets against the full smallest-segment arithmetic.
+fn full_may_segment_gso(a: &Connection) -> bool {
+    if a.pending_rst.is_some()
+        || a.challenge_ack_pending
+        || a.syn_pending
+        || a.retx_pending
+        || a.tlp_pending
+        || a.probe_pending
+        || a.limited_pending
+        || a.pacing_enabled()
+        || !a.rack.valid()
+    {
+        return false;
+    }
+    let unsent = a
+        .send
+        .len()
+        .saturating_sub(a.snd_nxt.distance_from(a.send_base) as usize);
+    let ts_len = if a.timestamps { 12 } else { 0 };
+    let sack_max = if a.sack_send && !a.sack_omit && a.receive.has_sack_blocks() {
+        4 + (40 - ts_len - 4) / 8 * 8
+    } else {
+        0
+    };
+    unsent != 0 && unsent > a.gso_min_wire_mss(ts_len, sack_max)
+}
+
+#[derive(Default)]
+struct GsoCases {
+    shortcut: usize,
+    sack: usize,
+    probe: usize,
+    raw: usize,
+}
+
+fn check_gso(a: &Connection, cases: &mut GsoCases) {
+    assert_eq!(a.may_segment_gso(), full_may_segment_gso(a));
+    if a.managed_path.is_none() {
+        cases.raw += 1;
+    } else if a.receive.has_sack_blocks() && a.sack_send {
+        cases.sack += 1;
+    } else if a.pmtud.as_ref().is_some_and(|p| p.probe.is_some()) {
+        cases.probe += 1;
+    } else {
+        cases.shortcut += 1;
+    }
+}
+
+// Writes many segments (a fresh managed path probes within them), then
+// octets around one MSS, sending one packet at a time and checking the GSO
+// decision after every change.
+fn exercise_gso(a: &mut Connection, b: &mut Connection, now: &mut Instant, cases: &mut GsoCases) {
+    for size in [20 * a.mss, a.mss - 1, 1, a.mss + 1, 3 * a.mss] {
+        a.write(&vec![3; size]).unwrap();
+        check_gso(a, cases);
+        let mut out = vec![0; 65535];
+        while let Some(n) = a.transmit(*now, &mut out).unwrap() {
+            check_gso(a, cases);
+            b.input(*now, &wire::parse(ip(a.tuple), &out[..n]).unwrap())
+                .unwrap();
+            while let Some(m) = b.transmit(*now, &mut out).unwrap() {
+                a.input(*now, &wire::parse(ip(b.tuple), &out[..m]).unwrap())
+                    .unwrap();
+                check_gso(a, cases);
+            }
+            *now += 1;
+        }
+        let mut sink = vec![0; 1 << 20];
+        while b.read(&mut sink).is_ok_and(|n| n != 0) {}
+    }
+}
+
+#[test]
+fn managed_gso_shortcut_matches_full_segment_arithmetic() {
+    let mut total = GsoCases::default();
+    for ipv4 in [true, false] {
+        for timestamps in [false, true] {
+            for sack in [false, true] {
+                for discovery in [false, true] {
+                    let configure = |cfg: &mut ConnectionConfig| {
+                        cfg.timestamps = timestamps;
+                        cfg.sack = sack;
+                        cfg.rack = sack;
+                        if !discovery {
+                            cfg.pmtud = None;
+                        }
+                    };
+                    let (mut a, mut b, _service, _route) =
+                        managed_pair_configured(ipv4, 1_000_000, configure);
+                    let mut cases = GsoCases::default();
+                    let mut now = 10;
+                    exercise_gso(&mut a, &mut b, &mut now, &mut cases);
+                    if sack {
+                        // Out-of-order data from the peer leaves SACK blocks to report.
+                        b.write(&vec![5; 3 * b.mss]).unwrap();
+                        let flight: Vec<_> = (0..3).map(|_| packet(&mut b, now)).collect();
+                        for bytes in &flight[1..] {
+                            a.input(now, &wire::parse(ip(b.tuple), bytes).unwrap())
+                                .unwrap();
+                        }
+                        assert!(a.receive.has_sack_blocks());
+                        a.write(&vec![4; 4 * a.mss]).unwrap();
+                        check_gso(&a, &mut cases);
+                        assert!(cases.sack > 0);
+                    }
+                    assert!(cases.shortcut > 0);
+                    if discovery {
+                        assert!(
+                            cases.probe > 0,
+                            "ipv4={ipv4} timestamps={timestamps} sack={sack}"
+                        );
+                    }
+                    let mut cfg = ConnectionConfig {
+                        initial_window: InitialWindow::Iw10,
+                        nagle: false,
+                        delayed_ack_us: 0,
+                        ..config(65536, 1460)
+                    };
+                    configure(&mut cfg);
+                    let (mut a, mut b) = pair(cfg, 100);
+                    exercise_gso(&mut a, &mut b, &mut now, &mut cases);
+                    assert!(cases.raw > 0);
+                    total.shortcut += cases.shortcut;
+                    total.probe += cases.probe;
+                }
+            }
+        }
+    }
+    assert!(total.shortcut > 0 && total.probe > 0);
+}

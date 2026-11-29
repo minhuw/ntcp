@@ -11894,6 +11894,23 @@ impl Connection {
         } else {
             0
         };
+        // A managed MSS already fits the path budget with the option-free or
+        // timestamp-only header (select_output asserts it), so without SACK
+        // blocks or a PMTU probe the smallest segment is the MSS itself.
+        if sack_max == 0
+            && self.managed_path.is_some()
+            && self.mss > 1
+            && self.pmtud.as_ref().is_none_or(|p| p.probe.is_none())
+        {
+            debug_assert_eq!(self.mss, self.gso_min_wire_mss(ts_len, sack_max));
+            return unsent > self.mss;
+        }
+        unsent > self.gso_min_wire_mss(ts_len, sack_max)
+    }
+
+    // The smallest payload a fresh stream segment can carry: the MSS less
+    // the largest SACK option and any downward PMTU probe's lower bound.
+    fn gso_min_wire_mss(&self, ts_len: usize, sack_max: usize) -> usize {
         let option_len = ts_len + sack_max;
         let ordinary_mss = if let Some(p) = self.pmtud.as_ref().filter(|p| {
             p.probe
@@ -11908,10 +11925,9 @@ impl Connection {
         } else {
             self.mss
         };
-        let min_wire_mss = ordinary_mss
+        ordinary_mss
             .saturating_sub(sack_max)
-            .min(self.path_payload_limit().saturating_sub(20 + option_len));
-        unsent > min_wire_mss
+            .min(self.path_payload_limit().saturating_sub(20 + option_len))
     }
 
     // Control packets, probes and repairs all precede ordinary stream output.
