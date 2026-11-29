@@ -6,7 +6,7 @@ pub(crate) mod mac_cost_tests;
 
 use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
 use core::{
-    cell::{Cell, OnceCell},
+    cell::{Cell, OnceCell, RefCell},
     net::{IpAddr, SocketAddr},
     num::NonZeroU8,
 };
@@ -1622,13 +1622,10 @@ pub struct Endpoint {
     // their refresh and reclaim.
     ledger_split_refusals: u64,
     deadlines: SocketTimers,
-    // At most one steady connection defers sampling its next deadline until
-    // a timer query or another owner's deadline update. `usize::MAX` means none.
-    deferred_deadline: usize,
-    sampled_deadline: Cell<Option<Option<Instant>>>,
+    // Steady connections whose `deadlines` entry is stale: touched since
+    // they last settled, each resolved once when a timer query comes.
+    stale_deadlines: RefCell<ReadyQueue>,
     socket_poll_at: Instant,
-    #[cfg(debug_assertions)]
-    expected_deadline: Cell<Option<Instant>>,
     // The owner's timer wheel geometry: how far ahead a timer may be set.
     timer_wheel: crate::TimerWheelGeometry,
     // The owner's timer wheel: TIME-WAIT records' timers.
@@ -1941,11 +1938,10 @@ impl Endpoint {
                 una
             },
             deadlines: SocketTimers::new(count).map_err(|_| Error::NoMemory)?,
-            deferred_deadline: usize::MAX,
-            sampled_deadline: Cell::new(None),
+            stale_deadlines: RefCell::new(
+                ReadyQueue::new(count).map_err(|_| Error::NoMemory)?,
+            ),
             socket_poll_at: 0,
-            #[cfg(debug_assertions)]
-            expected_deadline: Cell::new(None),
             timer_wheel: config.timer_wheel_geometry()?,
             wheel: {
                 let mut wheel = crate::wheel::Wheel::new(config.timer_wheel_geometry()?)
@@ -7749,9 +7745,12 @@ impl Endpoint {
         self.timer_wheel.lateness_bound(duration)
     }
 
-    // Input, reads, writes and output selection can all refresh one owner
-    // between timer queries. Resolve its deadline just once when the caller
-    // looks at the timer queue or before another owner takes its place.
+    // Input, reads, writes and output selection can each refresh an owner
+    // several times before anything looks at the timer queue, and a drive's
+    // input reaches many owners before the application answers any. Leave
+    // the deadline stale until a timer query, or until a submitted
+    // transmission settles it, as Linux arms a socket's timer at the end of
+    // tcp_ack and tcp_write_xmit and reads the wheel only as it runs.
     fn defer_deadline<const SUBMITTED: bool>(&mut self, index: usize) {
         // Returning socket memory can refresh a waiting writer from inside
         // another connection's operation, before its own refresh completes.
@@ -7761,49 +7760,28 @@ impl Endpoint {
             self.set_deadline(index, deadline);
             return;
         }
-        if self.deferred_deadline != index {
-            self.flush_deadline();
-            self.deadlines.set(index, None);
-            self.deferred_deadline = index;
-        }
-        let sampled = if SUBMITTED {
-            let slot = self.slots[index].as_ref().unwrap();
+        let stale = self.stale_deadlines.get_mut();
+        if SUBMITTED {
             debug_assert!(slot.memory_retry.is_none());
             let next = slot.connection.submitted_stream_deadline();
-            self.socket_poll_at = self
-                .deadlines
-                .earliest_possible()
-                .min(next.unwrap_or(Instant::MAX));
-            Some(next)
+            stale.remove(index);
+            let settled = stale.is_empty();
+            self.deadlines.set(index, next);
+            // `earliest_possible` bounds every settled entry, this one too.
+            if settled {
+                self.socket_poll_at = self.deadlines.earliest_possible();
+            }
         } else {
+            stale.push(index);
             self.socket_poll_at = 0;
-            None
-        };
-        self.sampled_deadline.set(sampled);
-        #[cfg(debug_assertions)]
-        self.expected_deadline
-            .set(self.slots[index].as_ref().unwrap().deadline());
-    }
-
-    fn sample_deadline(&self, index: usize) -> Option<Instant> {
-        if let Some(deadline) = self.sampled_deadline.get() {
-            return deadline;
         }
-        let deadline = self.slots[index].as_ref().unwrap().deadline();
-        #[cfg(debug_assertions)]
-        debug_assert_eq!(
-            deadline,
-            self.expected_deadline.get(),
-            "unscheduled change of deadline"
-        );
-        self.sampled_deadline.set(Some(deadline));
-        deadline
     }
 
-    fn flush_deadline(&mut self) {
-        let index = core::mem::replace(&mut self.deferred_deadline, usize::MAX);
-        if index != usize::MAX {
-            let deadline = self.sample_deadline(index);
+    // Resolve every stale deadline, each from its connection's timers now.
+    fn settle_deadlines(&self) {
+        let mut stale = self.stale_deadlines.borrow_mut();
+        while let Some(index) = stale.pop() {
+            let deadline = self.slots[index].as_ref().unwrap().deadline();
             self.deadlines.set(index, deadline);
         }
     }
@@ -7812,28 +7790,13 @@ impl Endpoint {
         if let Some(at) = deadline {
             self.socket_poll_at = self.socket_poll_at.min(at);
         }
-        if self.deferred_deadline == index {
-            self.deferred_deadline = usize::MAX;
-        } else {
-            self.flush_deadline();
-        }
+        self.stale_deadlines.get_mut().remove(index);
         self.deadlines.set(index, deadline);
     }
 
-    fn deferred_timer(&self) -> Option<(Instant, usize)> {
-        let index = self.deferred_deadline;
-        if index == usize::MAX {
-            return None;
-        }
-        self.sample_deadline(index).map(|at| (at, index))
-    }
-
     fn first_connection_deadline(&self) -> Option<(Instant, usize)> {
-        let first = self.deadlines.first();
-        if let Some(pending) = self.deferred_timer() {
-            return Some(first.map_or(pending, |other| other.min(pending)));
-        }
-        first
+        self.settle_deadlines();
+        self.deadlines.first()
     }
 
     pub fn next_deadline(&self) -> Option<Instant> {
@@ -8002,15 +7965,12 @@ impl Endpoint {
         if now < self.socket_poll_at {
             return false;
         }
+        self.settle_deadlines();
         if self.deadlines.due(now) {
             return true;
         }
-        let deferred = self.deferred_timer().map(|(at, _)| at);
-        self.socket_poll_at = self
-            .deadlines
-            .earliest_possible()
-            .min(deferred.unwrap_or(Instant::MAX));
-        deferred.is_some_and(|at| at <= now)
+        self.socket_poll_at = self.deadlines.earliest_possible();
+        false
     }
 
     #[inline]
@@ -15181,15 +15141,18 @@ mod deferred_timer_model_tests {
             .min()
     }
 
+    fn stale(ep: &Endpoint, index: usize) -> bool {
+        ep.stale_deadlines.borrow().contains(index)
+    }
+
     fn assert_timer_oracle(ep: &Endpoint, label: &str) {
         let brute = brute_force_connection_deadline(ep);
 
-        // Check live deferred slot invariant before touching any lazy state.
-        if ep.deferred_deadline != usize::MAX {
+        // Check the stale set's invariant before touching any lazy state.
+        for index in ep.stale_deadlines.borrow().iter() {
             assert!(
-                ep.slots[ep.deferred_deadline].is_some(),
-                "{label}: deferred_deadline points to empty slot {}",
-                ep.deferred_deadline
+                ep.slots[index].is_some(),
+                "{label}: stale deadline of empty slot {index}"
             );
         }
 
@@ -15201,13 +15164,11 @@ mod deferred_timer_model_tests {
             ep.socket_poll_at
         );
 
-        // Lazy SocketTimers earliest_possible must NEVER exceed any non-deferred slot.
+        // Lazy SocketTimers earliest_possible must NEVER exceed any settled slot.
         let min_indexed = ep
             .occupied
             .iter()
-            .filter(|&index| {
-                index != ep.deferred_deadline && !ep.is_output_reserved(ep.id(index))
-            })
+            .filter(|&index| !stale(ep, index) && !ep.is_output_reserved(ep.id(index)))
             .filter_map(|index| ep.slots[index].as_ref()?.deadline())
             .min()
             .unwrap_or(Instant::MAX);
@@ -15319,6 +15280,9 @@ mod deferred_timer_model_tests {
             let connection = &server.slots[s2.slot].as_ref().unwrap().connection;
             assert!(!connection.at_time(server.now));
             assert!(connection.quiet_advance(server.now));
+            // The query settles s2's deadline, stale since its input.
+            server.next_deadline();
+            assert!(!stale(&server, s2.slot));
             let mut bytes = [0u8; 64];
             let (count, waiting) = server
                 .stream_io(s2)
@@ -15326,7 +15290,7 @@ mod deferred_timer_model_tests {
                 .read_with_wait(&mut bytes)
                 .unwrap();
             // The read took the fast path: it deferred no deadline.
-            assert_ne!(server.deferred_deadline, s2.slot);
+            assert!(!stale(&server, s2.slot));
             if refresh {
                 server.refresh(s2.slot);
             }
@@ -15371,19 +15335,19 @@ mod deferred_timer_model_tests {
         client.set_keepalive(c1, ka).unwrap();
         client.set_keepalive(c2, ka).unwrap();
 
-        // 1) Defer-then-next_deadline: c2 is deferred after set_keepalive.
-        assert_eq!(client.deferred_deadline, c2.slot);
-        assert!(client.sampled_deadline.get().is_none());
+        // 1) Defer-then-next_deadline: c2 is stale after set_keepalive, and
+        // the query settles it.
+        assert!(stale(&client, c2.slot));
         let d = client.next_deadline();
         assert!(d.is_some());
-        assert!(client.sampled_deadline.get().is_some());
+        assert!(!stale(&client, c2.slot));
         assert_timer_oracle(&client, "defer_then_next_deadline");
 
         // 2) Defer-then-on_timeout at same clock (not due) populates socket_poll_at,
         // and repeated same-clock call hits the socket_poll_at fast gate.
         client.advance_clock(now).unwrap();
         client.write(c1, b"hello").unwrap();
-        assert_eq!(client.deferred_deadline, c1.slot);
+        assert!(stale(&client, c1.slot));
         assert_eq!(client.socket_poll_at, 0);
         assert!(!client.on_timeout(now, 8).unwrap());
         assert!(client.socket_poll_at > now);
@@ -15394,11 +15358,11 @@ mod deferred_timer_model_tests {
         let data = drain_tx(&mut client, now);
         now += 10;
         deliver(&mut server, now, &data);
-        assert_eq!(server.deferred_deadline, s1.slot);
+        assert!(stale(&server, s1.slot));
         let due = server.next_deadline().unwrap();
         server.advance_clock(due).unwrap();
-        // Re-defer s1 via settled read at same clock? First verify due fires on_timeout.
-        assert_eq!(server.deferred_deadline, s1.slot);
+        // The query settled s1; its timer still fires at the due clock.
+        assert!(!stale(&server, s1.slot));
         assert!(!server.on_timeout(due, 8).unwrap());
         assert_timer_oracle(&server, "defer_then_due_on_timeout");
         let acks = drain_tx(&mut server, due);
@@ -15408,7 +15372,7 @@ mod deferred_timer_model_tests {
 
         // 4) Defer-then-abort & reclaim: leave c1 deferred, abort + drain RST + release -> reclaim.
         client.write(c1, b"x").unwrap();
-        assert_eq!(client.deferred_deadline, c1.slot);
+        assert!(stale(&client, c1.slot));
         client.abort(c1).unwrap();
         assert_timer_oracle(&client, "defer_then_abort");
         let rsts = drain_tx(&mut client, now);
@@ -15422,13 +15386,13 @@ mod deferred_timer_model_tests {
         now += 10;
         let (c3, s3) = open_pair(&mut client, &mut server, listener, 40003, &mut now);
         client.write(c3, b"keep-c3-deferred").unwrap();
-        assert_eq!(client.deferred_deadline, c3.slot);
+        assert!(stale(&client, c3.slot));
         // Close c2 while c3 is deferred -> must flush c3 cleanly.
         client.close(c2).unwrap();
         assert_timer_oracle(&client, "close_other_while_c3_deferred");
         // Now leave c2 deferred via write? c2 is closing; defer c3, then abort+release c2.
         client.write(c3, b"again").unwrap();
-        assert_eq!(client.deferred_deadline, c3.slot);
+        assert!(stale(&client, c3.slot));
         client.abort(c2).unwrap();
         let pkts = drain_tx(&mut client, now);
         client.release(c2).unwrap();

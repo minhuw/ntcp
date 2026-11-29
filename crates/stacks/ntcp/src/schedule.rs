@@ -285,7 +285,7 @@ const NO_TIMER: (u64, usize) = (u64::MAX, END);
 pub(crate) struct SocketTimers {
     index: RefCell<ConnectionTimers>,
     minima: Vec<Cell<(u64, usize)>>,
-    deadlines: Vec<Option<u64>>,
+    deadlines: Vec<Cell<Option<u64>>>,
     earliest: Cell<u64>,
 }
 
@@ -297,7 +297,7 @@ impl SocketTimers {
         minima.resize(groups, Cell::new(NO_TIMER));
         let mut deadlines = Vec::new();
         deadlines.try_reserve_exact(capacity).map_err(|_| ())?;
-        deadlines.resize(capacity, None);
+        deadlines.resize(capacity, Cell::new(None));
         Ok(Self {
             index: RefCell::new(ConnectionTimers::new(groups)?),
             earliest: Cell::new(u64::MAX),
@@ -306,16 +306,18 @@ impl SocketTimers {
         })
     }
 
+    // Shared, so that a timer query can settle what touched connections
+    // left stale (`Endpoint::settle_deadlines`).
     #[inline]
-    pub(crate) fn set(&mut self, slot: usize, deadline: Option<u64>) {
-        self.deadlines[slot] = deadline;
+    pub(crate) fn set(&self, slot: usize, deadline: Option<u64>) {
+        self.deadlines[slot].set(deadline);
         if let Some(at) = deadline {
             let group = slot / TIMERS_PER_GROUP;
             let key = (at, slot);
             if key < self.minima[group].get() {
                 self.minima[group].set(key);
                 self.earliest.set(self.earliest.get().min(at));
-                self.index.get_mut().set(group, Some(at));
+                self.index.borrow_mut().set(group, Some(at));
             }
         }
     }
@@ -333,7 +335,7 @@ impl SocketTimers {
             }
             let key = self.minima[group].get();
             debug_assert_eq!(at, key.0);
-            if self.deadlines[key.1] == Some(at) {
+            if self.deadlines[key.1].get() == Some(at) {
                 return Some(key);
             }
             let begin = group * TIMERS_PER_GROUP;
@@ -341,7 +343,7 @@ impl SocketTimers {
             let next = self.deadlines[begin..end]
                 .iter()
                 .enumerate()
-                .filter_map(|(i, &deadline)| deadline.map(|time| (time, begin + i)))
+                .filter_map(|(i, deadline)| deadline.get().map(|time| (time, begin + i)))
                 .min();
             self.minima[group].set(next.unwrap_or(NO_TIMER));
             index.set(group, next.map(|(time, _)| time));
@@ -749,7 +751,7 @@ mod tests {
     fn socket_timers_differential_model_against_oracle() {
         // Edge cases: empty, full, equal timestamps, u64::MAX / 0 boundaries,
         // postponing, moving earlier, clearing, and reusing slots.
-        let mut st = SocketTimers::new(4).unwrap();
+        let st = SocketTimers::new(4).unwrap();
         assert_eq!(st.earliest_possible(), u64::MAX);
         assert!(!st.due(0));
         assert!(!st.due(u64::MAX));
@@ -786,7 +788,7 @@ mod tests {
 
         // Randomized model test across capacities 1, 2, 3, 7, 19.
         for cap in [1usize, 2, 3, 7, 19] {
-            let mut timers = SocketTimers::new(cap).unwrap();
+            let timers = SocketTimers::new(cap).unwrap();
             let mut oracle: Vec<Option<u64>> = alloc::vec![None; cap];
             let mut seed = 0x50c4_e771_dead_beefu64 ^ (cap as u64);
             let mut next = || {
