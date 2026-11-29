@@ -381,6 +381,7 @@ impl Connection {
         self.syn_retransmissions = undo.syn_retransmissions;
         self.syn_loss_detected = undo.syn_loss_detected;
         self.sack_receive = undo.sack_receive;
+        self.slow_path = true;
         self.ecn_sent_setup = undo.ecn_sent_setup;
         self.ecn_sent_plain = undo.ecn_sent_plain;
         self.ecn_cwr_pending = undo.ecn_cwr_pending;
@@ -439,6 +440,7 @@ impl Connection {
         // next refresh.
         self.refresh_work |= self.receive.restore_output(undo.receive);
         self.congestion = undo.congestion;
+        self.slow_path = true;
         self.prr = undo.prr;
         self.sack_recovery = undo.sack_recovery;
         // An older selection-time sample can precede the last time the

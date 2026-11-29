@@ -1406,6 +1406,12 @@ pub(crate) struct Connection {
     // computation that finds none of them. While clear, the next deadline
     // is that of the loss, ACK, SWS and user timers (`next_deadline`).
     rare_timers: core::cell::Cell<bool>,
+    // Set where any connection state that keeps an ACK off process_ack's
+    // in-order path can begin (`in_order_state`: our FIN, SACK ranges,
+    // recovery, PRR, ECN response, a loss probe); cleared only by the
+    // in-order gate once none holds. While clear, the gate tests only the
+    // segment's own terms and the RACK ledger.
+    slow_path: bool,
 }
 
 #[cfg(test)]
@@ -1875,6 +1881,7 @@ impl Connection {
             keepalive_deadline: None,
             keepalive_probes: 0,
             rare_timers: core::cell::Cell::new(false),
+            slow_path: true,
         };
         let mut connection = Box::write(storage, connection);
         connection.refresh_send_space();
@@ -2902,13 +2909,15 @@ impl Connection {
             && self.consecutive_timeouts == 0
             && (STREAM || !self.retx_pending)
             && self.rack.deadline.is_none()
-            && (STREAM || self.sack_post_rto.is_none())
-            && !self.congestion.in_recovery()
-            && self.ecn_pause.is_none_or(|deadline| self.now >= deadline)
+            // A clear slow_path leaves only the ledger's validity of these.
+            && (!self.slow_path && self.rack.valid()
+                || (STREAM || self.sack_post_rto.is_none())
+                    && !self.congestion.in_recovery()
+                    && self.ecn_pause.is_none_or(|deadline| self.now >= deadline)
+                    && self.rack_enabled())
             // A loss probe must not bypass the PTB Restart allowance or
             // ordinary admission of known-dropped ranges.
             && (STREAM || self.ptb_idle())
-            && self.rack_enabled()
             && (STREAM || self.synchronized()))
         {
             return None;
@@ -3286,6 +3295,7 @@ impl Connection {
         {
             return false;
         }
+        self.slow_path = true;
         self.loss_events.sack_recoveries += 1;
         self.refresh_work = true;
         self.note_iw_loss(self.snd_una);
@@ -9535,19 +9545,8 @@ impl Connection {
         // A nonadvancing ACK carrying data supplies no duplicate-ACK signal.
         let drained = ack == self.snd_nxt;
         if (IN_ORDER || self.state == State::Established && !response_handshake && !ece)
-            && self.fin_sequence.is_none()
-            && self.rack_enabled()
-            && self.scoreboard.is_empty()
             && !segment.carries_sack()
-            && self.sack_recovery.is_none()
-            && self.sack_post_rto.is_none()
-            && self.prr.is_none()
-            && !self.congestion.in_recovery()
-            && self.congestion.ecn_prr_end().is_none()
-            && self.ecn_backoff.is_none()
-            && self.ecn_pause.is_none()
-            && self.tlp_flight.is_none()
-            && self.tlp_end.is_none()
+            && (!self.slow_path || self.leave_slow_path())
             && let Some(count) = self.rack.in_order_ack(
                 self.snd_una,
                 ack,
@@ -9556,8 +9555,9 @@ impl Connection {
                 !segment.payload.is_empty(),
             )
         {
+            // An invalid ledger holds no entry, so in_order_ack refuses it.
+            debug_assert!(self.in_order_state());
             self.scoreboard.acknowledge_empty(ack);
-            self.refresh_work |= self.rack.split_refusals != 0;
             if advancing {
                 let echo = segment.options.timestamps.map(|ts| ts.1);
                 self.rack.acknowledge_in_order(
@@ -9604,6 +9604,37 @@ impl Connection {
         )
     }
 
+    // Whether no connection state keeps an ACK off the in-order path. The
+    // sack flags only ever turn on; the rest begin only where slow_path
+    // is set.
+    fn in_order_state(&self) -> bool {
+        self.fin_sequence.is_none()
+            && self.rack_enabled()
+            && self.scoreboard.is_empty()
+            && self.sack_recovery.is_none()
+            && self.sack_post_rto.is_none()
+            && self.prr.is_none()
+            && !self.congestion.in_recovery()
+            && self.congestion.ecn_prr_end().is_none()
+            && self.ecn_backoff.is_none()
+            && self.ecn_pause.is_none()
+            && self.tlp_flight.is_none()
+            && self.tlp_end.is_none()
+    }
+
+    // Clears slow_path once in_order_state holds. SACK splits, refused
+    // only on the slow path, are counted for the refresh here.
+    #[cold]
+    #[inline(never)]
+    fn leave_slow_path(&mut self) -> bool {
+        if !self.in_order_state() {
+            return false;
+        }
+        self.slow_path = false;
+        self.refresh_work |= self.rack.split_refusals != 0;
+        true
+    }
+
     #[inline(never)]
     fn process_recovery_ack(
         &mut self,
@@ -9614,6 +9645,7 @@ impl Connection {
         advancing: bool,
         window: AckWindow,
     ) -> bool {
+        self.slow_path = true;
         let h = segment.header;
         let now = self.now;
         let seq = Seq(h.sequence);
@@ -14756,6 +14788,7 @@ impl Connection {
             // duplicate-ACK credit nor be excluded from congestion FlightSize.
             self.limited_pending = false;
             self.tlp_pending = false;
+            self.slow_path = true;
             self.tlp_end = Some((seq, seq.wrapping_add(length), retransmitted));
             self.tlp_flight = Some(self.snd_nxt);
             self.tlp_fresh_rtt = false;
@@ -14772,6 +14805,7 @@ impl Connection {
             self.fin_sent_at = Some(now);
         }
         if new_fin {
+            self.slow_path = true;
             self.fin_standalone = count == 0;
             self.fin_sequence = Some(seq.wrapping_add(count as u32));
             self.state = if self.state == State::CloseWait {
@@ -15460,6 +15494,7 @@ impl Connection {
                 self.scoreboard.clear();
                 self.sack_recovery = None;
                 self.sack_guard = Some(self.data_high());
+                self.slow_path = true;
                 self.sack_post_rto = Some((self.snd_una, self.data_high()));
                 self.congestion.cancel_sack_recovery();
             } else if !early_response && !self.handshake_pending() {
@@ -15469,6 +15504,7 @@ impl Connection {
                 // the timeout's data boundary instead of waiting for another
                 // backed-off RTO. recover = highest sent keeps the resulting
                 // duplicate ACKs from starting fast retransmit.
+                self.slow_path = true;
                 self.sack_post_rto = Some((self.snd_una, self.data_high()));
             }
             self.reset_limited_transmit();
