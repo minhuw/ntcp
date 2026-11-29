@@ -5110,6 +5110,9 @@ fn opens_are_charged_as_they_happen_and_reclaims_return_everything() {
     }
     a.write(replacement, b"new").unwrap();
     pump(&mut a, &mut b, 2 * time_wait + 1);
+    // The unread frame and its in-order deque.
+    let held = b.buffer_bytes() - charge;
+    assert!(held != 0);
     let mut out = [0xaa; 16];
     assert_eq!(b.read(server, &mut out), Ok(3));
     assert_eq!(&out[..3], b"new");
@@ -5118,9 +5121,11 @@ fn opens_are_charged_as_they_happen_and_reclaims_return_everything() {
     let later = 2 * time_wait + 1_000_001;
     b.on_timeout(later, 64).unwrap();
     packets(&mut b, later);
-    // The read released the frame: the server holds its open charge, and
-    // the sender's idle TxPool chunk was reclaimed under the tight cap (or
-    // stays at most first_write_charge when below memory.low).
+    // The read released the frame: the server holds its open charge and,
+    // as its receive forward allocation, what the frame and the deque
+    // held, and the sender's idle TxPool chunk was reclaimed under the
+    // tight cap (or stays at most first_write_charge when below memory.low).
+    let forward = held.min(crate::connection::RECEIVE_FORWARD);
     let sender_expected = charge + first_write_charge(&cfg, 3) - a.tx_pool_bytes();
     assert_eq!(
         (a.buffer_bytes(), b.buffer_bytes()),
@@ -5135,7 +5140,7 @@ fn opens_are_charged_as_they_happen_and_reclaims_return_everything() {
             } else {
                 sender_expected + a.tx_pool_bytes()
             },
-            charge
+            charge + forward
         )
     );
 }

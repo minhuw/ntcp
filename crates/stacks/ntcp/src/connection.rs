@@ -774,7 +774,8 @@ pub struct TransportInfo {
     pub receive_used: usize,
     pub receive_capacity: usize,
     // This connection's share of Endpoint::buffer_bytes: what its buffers
-    // and records hold allocated now.
+    // and records hold allocated now, and the receive memory it keeps
+    // charged for its next data (at most RECEIVE_FORWARD).
     pub buffer_charge: usize,
 }
 
@@ -869,6 +870,11 @@ pub(crate) const LEDGER_RESERVE: usize = 4096;
 // a mark byte per queued byte, so this is 2048 queued bytes: a
 // request/response connection's 600-byte responses reallocate nothing.
 pub(crate) const SEND_RING_RESERVE: usize = 4096;
+
+// The most receive memory a connection keeps charged beyond its receive
+// queue's storage (`settle_receive_charge`): Linux's SK_MEM_QUANTUM, one
+// page. It holds the next request's frame of a request/response stream.
+pub(crate) const RECEIVE_FORWARD: usize = 4096;
 
 // Minimum number of segments used when sizing a send ledger.
 const LEDGER_INITIAL_SEGMENTS: usize = 10;
@@ -1015,6 +1021,10 @@ pub(crate) struct Connection {
     // The receive queue's storage as last settled with the Endpoint's
     // budget (`settle_receive_charge`), the part of buffer_charge it holds.
     receive_charged: usize,
+    // Receive memory charged beyond that storage, Linux's sk_forward_alloc:
+    // what the queue released, kept for its next growth up to
+    // RECEIVE_FORWARD, also part of buffer_charge.
+    receive_forward: usize,
     iss: Seq,
     irs: Option<Seq>,
     passive_open: bool,
@@ -1603,6 +1613,7 @@ impl Connection {
             local_tx: with_local_tx.then(TxPool::heap_default),
             receive: RxQueue::new(Seq(0)),
             receive_charged: 0,
+            receive_forward: 0,
             iss: Seq(iss),
             irs: None,
             passive_open: false,
@@ -2032,6 +2043,7 @@ impl Connection {
         self.send_entries_charged
             + self.send_ptb_charged
             + self.receive_charged
+            + self.receive_forward
             + self.scoreboard.storage_bytes()
             + self.rack.allocation_bytes()
             + self.tx_timestamps.storage_bytes()
@@ -2159,14 +2171,41 @@ impl Connection {
         self.send.dup_tx_parts(pool, offset, count, out)
     }
 
-    // The receive queue's storage now and as charged, when they differ:
-    // the charge becomes the storage, and the Endpoint moves its budget by
-    // the difference. Input and reads settle at once; any other change of
-    // the queue (a clear, SACK output's anchors) leaves refresh work.
+    // The receive queue's storage as charged becomes its storage now. As
+    // Linux's sk_mem_charge and sk_mem_uncharge move sk_forward_alloc, the
+    // forward allocation takes a growth it covers and keeps what the queue
+    // releases: up to RECEIVE_FORWARD, as sk_mem_reclaim keeps less than a
+    // page, and none once the connection has ended, so that its memory
+    // returns with its send storage (`purge_send_queue`). Otherwise the
+    // connection's receive charge moves from the first to the second
+    // value, and the Endpoint's budget with it: by exactly the growth the
+    // forward allocation does not cover, so the budget is charged what it
+    // admitted. Input and reads settle at once; any other change of the
+    // queue (a clear, SACK output's anchors) leaves refresh work.
     pub(crate) fn settle_receive_charge(&mut self) -> Option<(usize, usize)> {
         let storage = self.receive.storage();
         let old = core::mem::replace(&mut self.receive_charged, storage);
-        (old != storage).then_some((old, storage))
+        if storage > old {
+            let growth = storage - old;
+            if growth <= self.receive_forward {
+                self.receive_forward -= growth;
+                return None;
+            }
+            let forward = core::mem::take(&mut self.receive_forward);
+            return Some((old + forward, storage));
+        }
+        let forward = self.receive_forward + (old - storage);
+        let keep = if self.state == State::Closed {
+            0
+        } else {
+            RECEIVE_FORWARD
+        };
+        if forward <= keep {
+            self.receive_forward = forward;
+            return None;
+        }
+        self.receive_forward = keep;
+        Some((storage + forward, storage + keep))
     }
 
     // General input can consume or clear a frame in several phases. Keep
@@ -2203,6 +2242,10 @@ impl Connection {
     pub(crate) fn receive_charge_settled(&self) -> bool {
         self.receive.debug_check();
         self.receive_charged == self.receive.storage()
+    }
+
+    pub(crate) fn receive_forward(&self) -> usize {
+        self.receive_forward
     }
 
     pub(crate) fn buffer_capacities(&self) -> (usize, usize) {

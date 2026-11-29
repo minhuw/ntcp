@@ -6099,7 +6099,12 @@ impl Endpoint {
                 };
             }
         }
-        (room, allocated < memory.low)
+        // Its forward allocation is charged already: sk_rmem_schedule takes
+        // what sk_forward_alloc covers before __sk_mem_schedule.
+        (
+            room.saturating_add(connection.receive_forward()),
+            allocated < memory.low,
+        )
     }
 
     // Counts what a connection's receive memory rules did, and records the
@@ -12616,10 +12621,29 @@ mod memory_wait_tests {
         assert!(!group.waiting(0));
         assert!(!a.poll_shared_memory());
         exchange(&mut a, &mut b, 1);
-        // The server reads what it received, which the group charged.
+        // The server reads what it received, which the group charged, and
+        // keeps it charged as its receive forward allocation: the writer
+        // takes only what the group's room still holds.
         while b.read(server, &mut [0; 1024]).is_ok() {}
+        let forward = b.slot(server).unwrap().connection.receive_forward();
+        assert!(forward != 0 && forward <= crate::connection::RECEIVE_FORWARD);
         assert!(writable(&mut a, writer));
-        assert_eq!(a.write(writer, &data[room..]), Ok(data.len() - room));
+        let wrote = a.write(writer, &data[room..]).unwrap();
+        assert!(wrote < data.len() - room);
+        assert!(group.waiting(0));
+        // The server's end returns its forward allocation, which wakes the
+        // writer for the rest.
+        let before = group.buffer_bytes();
+        b.abort(server).unwrap();
+        assert_eq!(b.slot(server).unwrap().connection.receive_forward(), 0);
+        assert!(group.buffer_bytes() <= before - forward);
+        assert!(b.take_memory_returned());
+        assert!(a.poll_shared_memory());
+        assert!(writable(&mut a, writer));
+        assert_eq!(
+            a.write(writer, &data[room + wrote..]),
+            Ok(data.len() - room - wrote)
+        );
     }
 
     // A waiting writer whose own write finds memory another member returned,
@@ -16207,5 +16231,236 @@ mod tuple_hint_tests {
         assert_eq!(predicted(&table, new), Some(2));
         assert_eq!(predicted(&table, old), None);
         assert_eq!(table.find(4, old, &[]), None);
+    }
+}
+
+// A connection keeps the receive memory its reads release charged, up to
+// RECEIVE_FORWARD, for its next data, as Linux's sk_forward_alloc: the
+// budget moves only by the growth that allocation does not cover, which
+// the cap admitted, and all of it returns when the connection ends or is
+// reclaimed.
+#[cfg(test)]
+mod receive_forward_tests {
+    use super::*;
+    use crate::connection::RECEIVE_FORWARD;
+
+    fn config(max_buffer_bytes: usize) -> EndpointConfig {
+        EndpointConfig {
+            max_connections: 16,
+            max_buffer_bytes,
+            connection: ConnectionConfig {
+                send_capacity: 65536,
+                receive_capacity: 65536,
+                nagle: false,
+                delayed_ack_us: 0,
+                ..ConnectionConfig::default()
+            },
+            ..EndpointConfig::default()
+        }
+    }
+
+    fn flush(from: &mut Endpoint, to: &mut Endpoint, now: u64) -> bool {
+        let mut moved = false;
+        loop {
+            let mut bytes = [0; 2048];
+            let output = from.poll_transmit(now, &mut bytes, 16).unwrap();
+            if let Some(packet) = output.packet {
+                to.input(now, packet.ip, &bytes[..packet.len]).unwrap();
+                moved = true;
+            }
+            if !output.more_work {
+                return moved;
+            }
+        }
+    }
+
+    fn exchange(a: &mut Endpoint, b: &mut Endpoint, now: u64) {
+        for _ in 0..256 {
+            if !(flush(a, b, now) | flush(b, a, now)) {
+                return;
+            }
+        }
+        panic!("the endpoints did not settle");
+    }
+
+    const REMOTE: &str = "192.0.2.2:8080";
+
+    // The server's pressure begins only at its cap, so that only the cap
+    // limits it.
+    fn endpoints(max_buffer_bytes: usize) -> (Endpoint, Endpoint, ListenerId) {
+        let a = Endpoint::new(config(256 << 20), [1; 32], 0, |_| true).unwrap();
+        let server = EndpointConfig {
+            buffer_pressure_bytes: Some(max_buffer_bytes),
+            ..config(max_buffer_bytes)
+        };
+        let mut b = Endpoint::new(server, [2; 32], 0, |_| true).unwrap();
+        let listener = b.listen(REMOTE.parse().unwrap(), 16).unwrap();
+        (a, b, listener)
+    }
+
+    fn connect(
+        a: &mut Endpoint,
+        b: &mut Endpoint,
+        listener: ListenerId,
+        port: u16,
+    ) -> (ConnectionId, ConnectionId) {
+        let local = SocketAddr::new("192.0.2.1".parse().unwrap(), port);
+        let client = a.connect(0, local, REMOTE.parse().unwrap()).unwrap();
+        exchange(a, b, 0);
+        (client, b.accept(listener).unwrap())
+    }
+
+    fn forward(e: &Endpoint, id: ConnectionId) -> usize {
+        e.slot(id).unwrap().connection.receive_forward()
+    }
+
+    fn storage(e: &Endpoint, id: ConnectionId) -> usize {
+        e.slot(id).unwrap().connection.receive_queue().storage()
+    }
+
+    // The budget is what every connection is charged, each forward
+    // allocation within its bound, and the TxPool.
+    fn balanced(e: &Endpoint) {
+        let slots = e.slots.iter().flatten();
+        let charged: usize = slots.clone().map(|s| s.connection.buffer_charge()).sum();
+        assert!(
+            slots
+                .clone()
+                .all(|s| s.connection.receive_forward() <= RECEIVE_FORWARD)
+        );
+        assert_eq!(e.buffer_bytes(), charged + e.tx_pool_bytes());
+    }
+
+    fn read_all(e: &mut Endpoint, id: ConnectionId) -> usize {
+        let mut total = 0;
+        let mut out = [0; 4096];
+        while let Ok(n) = e.read(id, &mut out) {
+            if n == 0 {
+                break;
+            }
+            total += n;
+        }
+        total
+    }
+
+    // One request the server reads: the bytes the server's budget moved.
+    fn request(
+        a: &mut Endpoint,
+        b: &mut Endpoint,
+        ids: (ConnectionId, ConnectionId),
+        len: usize,
+    ) -> isize {
+        let before = b.buffer_bytes();
+        assert_eq!(a.write(ids.0, &alloc::vec![1; len]), Ok(len));
+        exchange(a, b, 0);
+        balanced(b);
+        assert_eq!(read_all(b, ids.1), len);
+        exchange(a, b, 0);
+        balanced(b);
+        b.buffer_bytes() as isize - before as isize
+    }
+
+    #[test]
+    fn requests_move_the_budget_only_past_the_forward_allocation() {
+        let (mut a, mut b, listener) = endpoints(256 << 20);
+        let ids = connect(&mut a, &mut b, listener, 40000);
+        let open = b.buffer_bytes();
+        // The first request's frame is charged; its read keeps it as the
+        // forward allocation, which every later one of its size fits.
+        assert!(request(&mut a, &mut b, ids, 100) > 0);
+        assert_eq!(b.buffer_bytes(), open + forward(&b, ids.1));
+        assert!(forward(&b, ids.1) != 0);
+        for _ in 0..8 {
+            assert_eq!(request(&mut a, &mut b, ids, 100), 0);
+        }
+        // Unread bulk data grows the queue past it: the budget takes
+        // exactly the growth it does not cover.
+        let (held, kept, before) = (storage(&b, ids.1), forward(&b, ids.1), b.buffer_bytes());
+        assert_eq!(a.write(ids.0, &[2; 30000]), Ok(30000));
+        exchange(&mut a, &mut b, 0);
+        balanced(&b);
+        let grown = storage(&b, ids.1) - held;
+        assert!(grown > kept + RECEIVE_FORWARD);
+        assert_eq!(forward(&b, ids.1), 0);
+        assert_eq!(b.buffer_bytes(), before + grown - kept);
+        // Reading it returns all but one forward allocation.
+        assert_eq!(read_all(&mut b, ids.1), 30000);
+        exchange(&mut a, &mut b, 0);
+        balanced(&b);
+        assert_eq!(forward(&b, ids.1), RECEIVE_FORWARD);
+        assert_eq!(
+            b.buffer_bytes(),
+            open + storage(&b, ids.1) + RECEIVE_FORWARD
+        );
+    }
+
+    #[test]
+    fn the_forward_allocation_is_room_and_the_cap_still_holds() {
+        // Below either connection's receive memory limit.
+        let cap = 16 << 10;
+        let (mut a, mut b, listener) = endpoints(cap);
+        let x = connect(&mut a, &mut b, listener, 40000);
+        let y = connect(&mut a, &mut b, listener, 40001);
+        request(&mut a, &mut b, x, 100);
+        let kept = forward(&b, x.1);
+        assert!(kept != 0);
+        // Unread segments on y fill the budget until one is refused; the
+        // budget never passes the cap.
+        let drops = b.memory_counters().rcv_queue_drops;
+        while b.memory_counters().rcv_queue_drops == drops {
+            assert_eq!(a.write(y.0, &[5; 100]), Ok(100));
+            exchange(&mut a, &mut b, 0);
+            balanced(&b);
+            assert!(b.buffer_bytes() <= cap);
+        }
+        // The room that refused y's segment does not change, and x's
+        // segment of the same size is admitted by its forward allocation,
+        // not forced in by a prune (tcp_try_rmem_schedule's slow path).
+        let (room, prunes) = (b.buffer_room(), b.memory_counters().prune_called);
+        assert_eq!(request(&mut a, &mut b, x, 100), 0);
+        assert_eq!(b.buffer_room(), room);
+        assert_eq!(b.memory_counters().prune_called, prunes);
+        assert!(b.buffer_bytes() <= cap);
+        assert_eq!(forward(&b, x.1), kept);
+    }
+
+    #[test]
+    fn ended_and_reclaimed_connections_return_their_forward_allocations() {
+        let (mut a, mut b, listener) = endpoints(256 << 20);
+        let pairs: Vec<_> = (0..8)
+            .map(|i| connect(&mut a, &mut b, listener, 40000 + i))
+            .collect();
+        for &ids in &pairs {
+            request(&mut a, &mut b, ids, 100 + 300 * (ids.1.slot % 4));
+        }
+        balanced(&b);
+        let kept: usize = pairs.iter().map(|&(_, s)| forward(&b, s)).sum();
+        assert!(kept != 0 && kept <= pairs.len() * RECEIVE_FORWARD);
+        // An abort purges the server's storage with its forward allocation.
+        let (_, aborted) = pairs[0];
+        let (before, held) = (b.buffer_bytes(), forward(&b, aborted));
+        assert!(held != 0);
+        b.abort(aborted).unwrap();
+        assert_eq!(forward(&b, aborted), 0);
+        assert!(b.buffer_bytes() <= before - held);
+        balanced(&b);
+        // So does a reset from the peer.
+        let (client, reset) = pairs[1];
+        assert!(forward(&b, reset) != 0);
+        a.abort(client).unwrap();
+        exchange(&mut a, &mut b, 0);
+        assert_eq!(b.state(reset), Ok(State::Closed));
+        assert_eq!(forward(&b, reset), 0);
+        balanced(&b);
+        // Reclaiming every connection returns everything.
+        for &(_, server) in &pairs {
+            let _ = b.abort(server);
+            b.release(server).unwrap();
+        }
+        exchange(&mut a, &mut b, 0);
+        b.on_timeout(1 << 40, 64).unwrap();
+        exchange(&mut a, &mut b, 1 << 40);
+        assert!(pairs.iter().all(|&(_, s)| !b.connection_exists(s)));
+        assert_eq!(b.buffer_bytes(), 0);
     }
 }

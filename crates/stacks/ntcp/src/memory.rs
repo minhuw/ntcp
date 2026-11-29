@@ -57,7 +57,9 @@ impl fmt::Display for BufferMemory {
 pub struct MemoryCounters {
     /// The bytes charged now against `max_buffer_bytes`
     /// (`Endpoint::buffer_bytes`): /proc/net/sockstat's TCP `mem`, in
-    /// bytes where Linux counts pages.
+    /// bytes where Linux counts pages. As there, it includes the receive
+    /// memory each connection keeps charged for its next data (Linux's
+    /// sk_forward_alloc), at most 4096 bytes per connection.
     pub buffer_bytes: usize,
     /// Whether the endpoint is under memory pressure now
     /// (`Endpoint::memory_pressure`): Linux's tcp_memory_pressure.
