@@ -337,11 +337,11 @@ pub(crate) struct Rack {
     pub(crate) reo_grew: bool,
     pub(crate) delivered_segments_valid: bool,
     rescan: bool,
-    min_rtt_buckets: [Option<(u64, u64)>; 4],
     // Every interval the scoreboard covers is marked SACKed, except in
     // these ranges (or anywhere, with rescan): ACKs visit only them, their
     // cumulative prefix and the scoreboard's fresh ranges.
     dirty: [(Seq, Seq); DIRTY],
+    min_rtt_buckets: [Option<(u64, u64)>; 4],
     // Cold on in-order ACKs: reordering, PTB marks and the timebase.
     multiplier: u128,
     timebase: CallerTimebase,

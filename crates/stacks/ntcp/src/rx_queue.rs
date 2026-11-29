@@ -215,37 +215,38 @@ impl FrameQueue {
     }
 }
 
-// Keep the in-order queue and its byte/sequence accounting together. The
-// out-of-order maps, SACK report history and deferred SYN frame are cold on
-// an established stream with no gaps.
+// Keep what an established stream with no gaps reads contiguous: the
+// in-order queue and its byte/sequence accounting, the tag of
+// `deferred_syn` and the length of `runs` (which end with it) and the head
+// of `lend` and `inorder` (which begin with it). The out-of-order maps and
+// SACK report history are cold.
 #[repr(C)]
 pub(crate) struct RxQueue {
-    inorder: FrameQueue,
+    deferred_syn: Option<DeferredSyn>,
+    // Start -> end of each maximal run of held out-of-order bytes.
+    runs: BTreeMap<u64, u64>,
     // The sequence and stream offset of the first unread byte.
     read: u64,
     readable: usize,
     // Running sums over held frames: their truesize, and how many.
     frames: usize,
     entries: usize,
+    report_debt: usize,
+    latest: Option<Seq>,
+    fin_sequence: Option<Seq>,
+    dsack: Option<(Seq, Seq)>,
     read_base: Seq,
     // Set on insertion. `shed` clears it after releasing all three maps.
     rooted: bool,
     pushed: bool,
     eof: bool,
+    lend: Lend,
+    inorder: FrameQueue,
     ofo_bytes: usize,
-    fin_sequence: Option<Seq>,
-    latest: Option<Seq>,
-    dsack: Option<(Seq, Seq)>,
-
-    // Start -> end of each maximal run of held out-of-order bytes.
-    runs: BTreeMap<u64, u64>,
     ofo: BTreeMap<u64, OfoSeg>,
     anchors: BTreeSet<u64>,
     reported: [Option<Seq>; 4],
-    report_debt: usize,
     pending_first: Option<Seq>,
-    deferred_syn: Option<DeferredSyn>,
-    lend: Lend,
 }
 
 impl core::fmt::Debug for RxQueue {

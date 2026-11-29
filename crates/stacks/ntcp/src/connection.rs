@@ -242,10 +242,10 @@ pub struct ConnectionConfig {
     // its backend (`PacketIo::tcp_checksum_offload`); a segment sent any
     // other way leaves with a wrong checksum.
     pub tcp_checksum_offload: bool,
+    pub keepalive: Option<KeepaliveConfig>,
     // None preserves legacy PRR-only pacing, including its one-tick minimum.
     // Some enables fractional bounded-burst pacing independently of PRR/CC.
     pub pacing: Option<PacingConfig>,
-    pub keepalive: Option<KeepaliveConfig>,
     // Cold: read at setup, by PMTUD, autotuning, or by timers that do not
     // run on an established in-order exchange.
     pub pmtud: Option<crate::PmtudConfig>,
