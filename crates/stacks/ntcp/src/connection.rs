@@ -3479,8 +3479,22 @@ impl Connection {
         &self,
         count: usize,
     ) -> Result<Option<RxReadTimestamps>, Error> {
+        let mut timestamps = None;
+        self.peek_rx_timestamps_into(count, &mut timestamps)?;
+        Ok(timestamps)
+    }
+
+    // Keep the validation result independent of the stamps. A count-only
+    // reader can discard the lookup while still checking the byte range.
+    #[inline(always)]
+    pub(crate) fn peek_rx_timestamps_into(
+        &self,
+        count: usize,
+        out: &mut Option<RxReadTimestamps>,
+    ) -> Result<(), Error> {
         if count == 0 {
-            return Ok(None);
+            *out = None;
+            return Ok(());
         }
         if count > self.readable_bytes().max(self.terminal_readable_bytes()) {
             return Err(Error::InvalidArgument);
@@ -3489,11 +3503,12 @@ impl Connection {
             .received_read
             .checked_add(count as u64)
             .ok_or(Error::InvalidArgument)?;
-        Ok(Some(RxReadTimestamps {
+        *out = Some(RxReadTimestamps {
             start: self.received_read,
             end,
             timestamps: self.rx_timestamps.at(end - 1),
-        }))
+        });
+        Ok(())
     }
 
     #[cfg(test)]
@@ -7845,6 +7860,7 @@ impl Connection {
 
     // The second result records a new immediate window update. Draining
     // receive data at the current clock otherwise leaves the timers alone.
+    #[inline(always)]
     pub(crate) fn read_stream(&mut self, out: &mut [u8]) -> Result<(usize, bool), Error> {
         if self.read_closed {
             return Err(Error::InvalidState);
@@ -11890,6 +11906,7 @@ impl Connection {
             return Err(Error::InvalidArgument);
         }
         self.send.set_shared_output(Some(payload.capacity()));
+        let mut selected = None;
         let result = self.transmit_selected_payload(
             pool,
             now,
@@ -11899,12 +11916,13 @@ impl Connection {
             true,
             None,
             Some(&mut *payload),
+            &mut selected,
         );
         self.send.set_shared_output(None);
         if result.is_err() {
             payload.clear();
         }
-        result
+        result.map(|()| selected)
     }
 
     #[cfg(test)]
@@ -11932,7 +11950,19 @@ impl Connection {
         reserve: bool,
         gso: Option<crate::GsoLimits>,
     ) -> Result<Option<SelectedOutput>, Error> {
-        self.transmit_selected_payload(pool, now, out, packet_limit, gather, reserve, gso, None)
+        let mut selected = None;
+        self.transmit_selected_payload(
+            pool,
+            now,
+            out,
+            packet_limit,
+            gather,
+            reserve,
+            gso,
+            None,
+            &mut selected,
+        )?;
+        Ok(selected)
     }
 
     #[cfg(test)]
@@ -11943,11 +11973,15 @@ impl Connection {
         record: &mut Option<StreamRecord>,
     ) -> Result<Option<usize>, Error> {
         self.with_local_tx(|c, pool| {
-            c.transmit_offered_in(pool, now, out, usize::MAX, true, record)
-                .map(|opt| opt.map(|s| s.total_len))
+            let mut selected = None;
+            c.transmit_offered_in(pool, now, out, usize::MAX, true, record, &mut selected)?;
+            Ok(selected.map(|s| s.total_len))
         })
     }
 
+    // The caller lends an empty destination. A successfully encoded segment
+    // fills it in place, including when the general planner supplies the output.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn transmit_offered_in(
         &mut self,
         pool: &mut TxPool,
@@ -11956,7 +11990,8 @@ impl Connection {
         packet_limit: usize,
         gather: bool,
         record: &mut Option<StreamRecord>,
-    ) -> Result<Option<SelectedOutput>, Error> {
+        selected: &mut Option<SelectedOutput>,
+    ) -> Result<(), Error> {
         // A directly offered packet has a scalar backend buffer. Keep its
         // selection and accounting together while the owner is borrowed.
         if self.selects_stream()
@@ -11968,10 +12003,10 @@ impl Connection {
         {
             if self.stream_queue_drained() {
                 debug_assert!(self.output_idle());
-                return self.check_time(now).map(|()| None);
+                return self.check_time(now);
             }
             if self.send.len() == 0 && self.flight() == 0 {
-                self.select_output::<true, true, true>(
+                self.select_output_into::<true, true, true>(
                     pool,
                     now,
                     out,
@@ -11981,9 +12016,10 @@ impl Connection {
                     None,
                     None,
                     Some(record),
+                    selected,
                 )
             } else {
-                self.select_output::<true, true, false>(
+                self.select_output_into::<true, true, false>(
                     pool,
                     now,
                     out,
@@ -11993,10 +12029,21 @@ impl Connection {
                     None,
                     None,
                     Some(record),
+                    selected,
                 )
             }
         } else {
-            self.transmit_selected_in(pool, now, out, packet_limit, gather, true)
+            self.transmit_selected_payload(
+                pool,
+                now,
+                out,
+                packet_limit,
+                gather,
+                true,
+                None,
+                None,
+                selected,
+            )
         }
     }
 
@@ -12038,14 +12085,15 @@ impl Connection {
         reserve: bool,
         gso: Option<crate::GsoLimits>,
         shared: Option<&mut Vec<crate::Payload>>,
-    ) -> Result<Option<SelectedOutput>, Error> {
+        selected: &mut Option<SelectedOutput>,
+    ) -> Result<(), Error> {
         // A connection is offered output after every change, and most changes
         // (input, a read, the send that took its last data) leave it nothing
         // to send. The selection below would find that only after building
         // its options and planning every kind of output; see it at once, as
         // Linux tests the send head before tcp_write_xmit.
         if self.output_idle() {
-            let idle = self.check_time(now).map(|()| None);
+            let idle = self.check_time(now);
             // The selection finds nothing either, and changes nothing doing
             // so.
             #[cfg(debug_assertions)]
@@ -12061,13 +12109,13 @@ impl Connection {
                     shared,
                     None
                 ),
-                idle,
+                idle.map(|()| None),
                 "an idle connection selected output"
             );
             return idle;
         }
         if gso.is_none() && shared.is_none() && self.selects_stream() {
-            self.select_output::<true, false, false>(
+            self.select_output_into::<true, false, false>(
                 pool,
                 now,
                 out,
@@ -12077,9 +12125,10 @@ impl Connection {
                 None,
                 None,
                 None,
+                selected,
             )
         } else {
-            self.select_output::<false, false, false>(
+            self.select_output_into::<false, false, false>(
                 pool,
                 now,
                 out,
@@ -12089,6 +12138,7 @@ impl Connection {
                 gso,
                 shared,
                 None,
+                selected,
             )
         }
     }
@@ -12195,6 +12245,7 @@ impl Connection {
             && self.ptb_idle()
     }
 
+    #[cfg(any(test, debug_assertions))]
     #[allow(clippy::too_many_arguments)]
     fn select_output<const STREAM: bool, const OFFERED: bool, const ACK_ONLY: bool>(
         &mut self,
@@ -12208,9 +12259,39 @@ impl Connection {
         shared: Option<&mut Vec<crate::Payload>>,
         offered: Option<&mut Option<StreamRecord>>,
     ) -> Result<Option<SelectedOutput>, Error> {
+        let mut selected = None;
+        self.select_output_into::<STREAM, OFFERED, ACK_ONLY>(
+            pool,
+            now,
+            out,
+            packet_limit,
+            gather,
+            reserve,
+            gso,
+            shared,
+            offered,
+            &mut selected,
+        )?;
+        Ok(selected)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn select_output_into<const STREAM: bool, const OFFERED: bool, const ACK_ONLY: bool>(
+        &mut self,
+        pool: &mut TxPool,
+        now: Instant,
+        out: &mut [u8],
+        packet_limit: usize,
+        gather: bool,
+        reserve: bool,
+        gso: Option<crate::GsoLimits>,
+        shared: Option<&mut Vec<crate::Payload>>,
+        offered: Option<&mut Option<StreamRecord>>,
+        selected: &mut Option<SelectedOutput>,
+    ) -> Result<(), Error> {
         self.check_time(now)?;
         if self.local_resource.is_some_and(|r| r.retry_at.is_some()) || self.timestamp_ambiguous {
-            return Ok(None); // Owner must service the timer first.
+            return Ok(()); // Owner must service the timer first.
         }
         if STREAM
             && OFFERED
@@ -12243,6 +12324,7 @@ impl Connection {
                 reserve,
                 shared,
                 offered,
+                selected,
                 plan,
                 true,
             );
@@ -12264,6 +12346,7 @@ impl Connection {
             reserve,
             shared,
             offered,
+            selected,
             plan,
             false,
         )
@@ -13847,10 +13930,11 @@ impl Connection {
         reserve: bool,
         mut shared: Option<&mut Vec<crate::Payload>>,
         offered: Option<&mut Option<StreamRecord>>,
+        selected: &mut Option<SelectedOutput>,
         plan: OutputPlan,
         // The planner bounded the segment by the path's payload budget.
         path_fits: bool,
-    ) -> Result<Option<SelectedOutput>, Error> {
+    ) -> Result<(), Error> {
         let OutputPlan {
             mut segmentation,
             keepalive_garbage,
@@ -13954,11 +14038,11 @@ impl Connection {
             && !self.ack_pending
             && !challenge
         {
-            return Ok(None);
+            return Ok(());
         }
         // Stream output is selected in ESTABLISHED alone.
         if !STREAM && self.state == State::Closed && reset.is_none() {
-            return Ok(None);
+            return Ok(());
         }
         let mut urgent_pointer = 0;
         if !challenge
@@ -14361,7 +14445,7 @@ impl Connection {
                 Error::Wire(error)
             }
         })?;
-        let selected = SelectedOutput {
+        *selected = Some(SelectedOutput {
             total_len,
             written_len,
             payload_offset: if count == 0 || keepalive_garbage {
@@ -14371,7 +14455,7 @@ impl Connection {
             },
             payload_len: if keepalive_garbage { 0 } else { count },
             keepalive_garbage,
-        };
+        });
         // Only the first timer-entry repair has not charged PRR at selection.
         // Fixed receive-report metadata is journaled along with sender state.
         // FIN/URG outputs retain the existing immutable reservation contract.
@@ -14694,7 +14778,7 @@ impl Connection {
             self.pending_rst = None;
             self.reset_echo = None;
             self.reset_reply = false;
-            return Ok(Some(selected));
+            return Ok(());
         }
         //= https://www.rfc-editor.org/rfc/rfc2883#section-4
         //= reason=Planning/retry does not consume pending report; successful SACK-bearing ACK consumes it once. Second identical report requires fresh duplicate recording.
@@ -14841,7 +14925,7 @@ impl Connection {
             }
             // The ACK satisfies receiver work, but must not re-arm, consume,
             // or otherwise perturb sender work or any protocol timer.
-            return Ok(Some(selected));
+            return Ok(());
         }
         //= https://www.rfc-editor.org/rfc/rfc7413#section-4.2.2
         //# 2. Advance to SYN-SENT state and update SND.NXT to include the data accordingly.
@@ -15067,7 +15151,7 @@ impl Connection {
                 self.rare_timers.set(true);
             }
         }
-        Ok(Some(selected))
+        Ok(())
     }
 
     fn commit_ack_window(&mut self, window: u16, syn: bool, sack_limited: bool) {

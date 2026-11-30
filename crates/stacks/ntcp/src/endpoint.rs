@@ -360,7 +360,7 @@ struct ReadUpdate {
 }
 
 impl ReadUpdate {
-    #[inline]
+    #[inline(always)]
     fn apply(self, endpoint: &mut Endpoint, index: usize) {
         let settled = self.settled && endpoint.memory_waiters.is_empty();
         if let Some((old, new)) = self.charge {
@@ -590,23 +590,25 @@ struct FreshOffer<'a> {
     owner: ConnectionId,
     bytes: &'a mut [u8],
     offset: usize,
-    pending: Option<(crate::TransmitAttempt, SelectedOutput)>,
+    pending: Option<SelectedOutput>,
+    // Arm after selection has committed. A physical receipt disarms capture.
+    attempt: Option<crate::TransmitAttempt>,
     record: Option<crate::connection::StreamRecord>,
 }
 
 impl Drop for FreshOffer<'_> {
     #[inline]
     fn drop(&mut self) {
-        if self.pending.is_some() {
-            self.capture_unsubmitted();
+        if let Some(attempt) = self.attempt {
+            self.capture_unsubmitted(attempt);
         }
     }
 }
 
 impl FreshOffer<'_> {
     #[cold]
-    fn capture_unsubmitted(&mut self) {
-        let (attempt, selected) = self.pending.take().unwrap();
+    fn capture_unsubmitted(&mut self, attempt: crate::TransmitAttempt) {
+        let selected = self.pending.unwrap();
         self.endpoint.output.move_to_back(self.owner.slot);
         let slot = self.endpoint.slots[self.owner.slot].as_mut().unwrap();
         let packet = slot.transmit(self.owner, selected.total_len);
@@ -1318,7 +1320,9 @@ struct Slot {
 }
 
 impl Slot {
-    #[inline]
+    // Let the caller consume state and count directly. Passing StreamRead
+    // or the read's scheduler update out of line needs a return buffer.
+    #[inline(always)]
     fn read_with_state(
         &mut self,
         now: Instant,
@@ -1346,7 +1350,7 @@ impl Slot {
         if let Some(timestamps) = timestamps
             && count != 0
         {
-            *timestamps = connection.peek_rx_timestamps(count)?;
+            connection.peek_rx_timestamps_into(count, timestamps)?;
         }
         let result = if terminal {
             self.read_terminal(now, reserved, out).map(|len| (len, false))
@@ -1364,7 +1368,7 @@ impl Slot {
         })
     }
 
-    #[inline]
+    #[inline(always)]
     fn read_open(
         &mut self,
         now: Instant,
@@ -5696,7 +5700,8 @@ impl Endpoint {
             .unwrap()
             .connection
             .pseudo_header();
-        let parsed = pseudo.parse(bytes, metadata.tcp_checksum_verified);
+        let mut parsed = Err(wire::WireError::Truncated);
+        pseudo.parse_into(bytes, metadata.tcp_checksum_verified, &mut parsed);
         let Some(segment) = self.admit_segment(
             |ep| ep.predicted_addresses(index),
             bytes,
@@ -6892,7 +6897,7 @@ impl Endpoint {
 
     /// Inspect and read a live stream with a single handle lookup. The
     /// returned state and timestamps describe the bytes before consumption.
-    #[inline]
+    #[inline(always)]
     pub fn read_with_state(
         &mut self,
         id: ConnectionId,
@@ -8939,6 +8944,7 @@ impl Endpoint {
             bytes,
             offset: headroom,
             pending: None,
+            attempt: None,
             record: None,
         };
         let ep = &mut *offer.endpoint;
@@ -8977,29 +8983,27 @@ impl Endpoint {
                 more_work: ep.has_pending_output(),
             });
         }
-        let selected = match slot.connection.transmit_offered_in(
+        if let Err(error) = slot.connection.transmit_offered_in(
             &mut ep.tx_pool,
             now,
             out,
             reservation.packet_bytes,
             false,
             &mut offer.record,
+            &mut offer.pending,
         ) {
-            Ok(Some(selected)) => selected,
-            Ok(None) => {
-                ep.retire_empty_output(index);
-                return Ok(FreshPoll::Empty {
-                    more_work: ep.has_pending_output(),
-                });
-            }
-            Err(error) => {
-                ep.output.move_to_back(index);
-                return Err(error.into());
-            }
+            ep.output.move_to_back(index);
+            return Err(error.into());
+        }
+        let Some(selected) = &offer.pending else {
+            ep.retire_empty_output(index);
+            return Ok(FreshPoll::Empty {
+                more_work: ep.has_pending_output(),
+            });
         };
         slot.closed_output_drained = slot.connection.state() == State::Closed;
         ep.control_turn = true;
-        let (_, selected) = offer.pending.insert((attempt, selected));
+        offer.attempt = Some(attempt);
         let reserved = FreshPoll::Reserved {
             more_work: true,
             attempt,
@@ -9031,7 +9035,7 @@ impl Endpoint {
         let Some(receipt) = receipt else {
             return Ok(reserved);
         };
-        offer.pending = None;
+        offer.attempt = None;
         ep.preflighted.set(None);
         let owner_drained = if let Some(d) = departure {
             ep.output.move_to_back(index);

@@ -1989,7 +1989,14 @@ impl<P: PacketIo> Network<P> {
         self.running()?;
         let connection = id.writer(self.instance, &mut self.connections)?;
         let core = connection.core;
-        let stream = self.endpoint.stream_io(core)?;
+        #[expect(
+            clippy::question_mark,
+            reason = "passing StreamIo through `?` splits its endpoint pointer store into four on x86-64"
+        )]
+        let stream = match self.endpoint.stream_io(core) {
+            Ok(stream) => stream,
+            Err(error) => return Err(error.into()),
+        };
         let before = Self::write_position(stream.state())?;
         if data.is_empty() {
             return Ok(WriteReceipt {
@@ -2132,6 +2139,38 @@ impl<P: PacketIo> Network<P> {
     /// queued stays readable and the rules above hold unchanged; only the
     /// ACK and window update the read gives wait for the backend.
     pub fn try_read(&mut self, id: ConnId, out: &mut [u8]) -> Result<ReadOutcome> {
+        let empty = out.is_empty();
+        self.read_into(id, out, |len, end, last_byte_timestamps| {
+            if len != 0 {
+                ReadOutcome::Data {
+                    len,
+                    range: TxStreamRange {
+                        start: end - len as u64,
+                        end,
+                    },
+                    last_byte_timestamps,
+                }
+            } else if empty {
+                ReadOutcome::EmptyBuffer
+            } else {
+                ReadOutcome::Eof
+            }
+        })
+    }
+
+    /// Reads as `try_read` and returns the number of bytes copied. With a
+    /// nonempty destination, zero means EOF. An empty destination returns
+    /// zero after validating the handle and leaves notifications alone.
+    pub fn try_read_len(&mut self, id: ConnId, out: &mut [u8]) -> Result<usize> {
+        self.read_into(id, out, |len, _, _| len)
+    }
+
+    fn read_into<R>(
+        &mut self,
+        id: ConnId,
+        out: &mut [u8],
+        report: impl FnOnce(usize, u64, Option<RxReadTimestamps>) -> R,
+    ) -> Result<R> {
         if self.empty_reader == Some(id) && !out.is_empty() {
             // The last read held this live stream at the current clock.
             // Input, output, closure and recycling all invalidate the hint,
@@ -2153,7 +2192,7 @@ impl<P: PacketIo> Network<P> {
             return Err(Error::InvalidHandle);
         }
         if out.is_empty() {
-            return Ok(ReadOutcome::EmptyBuffer);
+            return Ok(report(0, c.read_cursor, None));
         }
         let mut metadata = None;
         let timestamps = (self.config.rx_timestamp_ranges != 0).then_some(&mut metadata);
@@ -2184,36 +2223,22 @@ impl<P: PacketIo> Network<P> {
                 Err(e) => break 'read e,
             };
             let terminal = state == State::Closed;
-            let (len, outcome) = match transfer {
+            let (len, error) = match transfer {
                 Ok((len, waiting)) => {
                     if waiting {
                         self.empty_reader = Some(id);
                     }
-                    let outcome = if len != 0 {
-                        let start = c.read_cursor;
-                        c.read_cursor += len as u64;
-                        Ok(ReadOutcome::Data {
-                            len,
-                            range: TxStreamRange {
-                                start,
-                                end: c.read_cursor,
-                            },
-                            last_byte_timestamps: metadata,
-                        })
-                    } else if terminal && reason != Some(CloseReason::Normal) {
-                        Err(Error::ConnectionClosed(reason))
-                    } else {
-                        Ok(ReadOutcome::Eof)
-                    };
-                    (len, outcome)
+                    c.read_cursor += len as u64;
+                    let closed = len == 0 && terminal && reason != Some(CloseReason::Normal);
+                    (len, closed.then_some(Error::ConnectionClosed(reason)))
                 }
                 Err(EndpointError::Connection(ntcp::Error::WouldBlock)) => {
-                    (0, Err(Error::WouldBlock(BlockReason::Receive)))
+                    (0, Some(Error::WouldBlock(BlockReason::Receive)))
                 }
                 Err(EndpointError::Connection(ntcp::Error::InvalidState))
                     if terminal && available == 0 && reason == Some(CloseReason::Normal) =>
                 {
-                    (0, Ok(ReadOutcome::Eof))
+                    (0, None)
                 }
                 Err(e) => break 'read e,
             };
@@ -2230,7 +2255,10 @@ impl<P: PacketIo> Network<P> {
             if c.pending_events != 0 || c.write_waiting.is_some() {
                 self.ready.push(id.slot);
             }
-            return outcome;
+            return match error {
+                Some(error) => Err(error),
+                None => Ok(report(len, c.read_cursor, metadata)),
+            };
         };
         // A timestamp or transfer error may leave the endpoint changed.
         c.pending_events &= !READABLE;

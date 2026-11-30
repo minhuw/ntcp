@@ -150,6 +150,19 @@ pub trait Ipv4NeighborTable: Any + Send {
         self.cached_resolution(link, address, now)
             .map(CachedNeighbor::new)
     }
+    /// Write a `cached_output` hit into the packet's destination and return its
+    /// `needs_confirmation` flag. A miss leaves `destination` untouched.
+    fn cached_output_into(
+        &self,
+        link: LinkId,
+        address: Ipv4Addr,
+        now: Instant,
+        destination: &mut [u8; 6],
+    ) -> Option<bool> {
+        let cached = self.cached_output(link, address, now)?;
+        *destination = cached.mac;
+        Some(cached.needs_confirmation)
+    }
     /// The neighbour-state generation (`ArpCache::neighbor_generation`):
     /// it changes whenever a REACHABLE or PERMANENT entry leaves that
     /// state, changes its MAC or is removed. While it is unchanged, a MAC

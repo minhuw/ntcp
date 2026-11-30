@@ -555,6 +555,61 @@ fn shared_admission_refuses_spans_past_iov_max() {
 }
 
 #[test]
+fn scalar_read_drains_bytes_and_preserves_probe_cursor_and_fin_readiness() {
+    let mut pair = Pair::new(false, false);
+    let server = pair.server;
+    let mut out = [0; 8];
+    assert!(matches!(
+        pair.b.try_read_len(server, &mut out),
+        Err(Error::WouldBlock(BlockReason::Receive))
+    ));
+    assert!(matches!(
+        pair.b.try_read_len(pair.client, &mut []),
+        Err(Error::InvalidHandle)
+    ));
+    let clock = ClockDescriptor {
+        domain: ClockDomain::Device(17),
+        unit: TimestampUnit::RawTicks { identity: 23 },
+    };
+    pair.b.backend().clock.set(Some(clock));
+    pair.a
+        .try_write(pair.client, b"abcd", WriteOptions::default())
+        .unwrap();
+    pair.a.shutdown_write(pair.client).unwrap();
+    pair.step();
+    pair.step();
+    assert!(drain(&mut pair.b).contains(&Event::Readable(server)));
+    assert_eq!(pair.b.try_read_len(server, &mut []).unwrap(), 0);
+    assert!(drain(&mut pair.b).is_empty());
+    assert_eq!(pair.b.try_read_len(server, &mut out[..1]).unwrap(), 1);
+    assert_eq!(out[0], b'a');
+    assert!(drain(&mut pair.b).contains(&Event::Readable(server)));
+    let ReadOutcome::Data {
+        len,
+        range,
+        last_byte_timestamps: Some(stamp),
+    } = pair.b.try_read(server, &mut out[..1]).unwrap() else {
+        panic!("expected a stamped byte");
+    };
+    assert_eq!((len, out[0]), (1, b'b'));
+    assert_eq!((range.start, range.end, stamp.start, stamp.end), (1, 2, 1, 2));
+    assert_eq!(
+        pair.b.backend_clock(stamp.timestamps.hardware.unwrap().clock),
+        Some(clock)
+    );
+    assert_eq!(pair.b.try_read_len(server, &mut out).unwrap(), 2);
+    assert_eq!(&out[..2], b"cd");
+    assert_eq!(
+        pair.b.rx_timestamp_status(server).unwrap().retained_ranges,
+        0
+    );
+    assert!(drain(&mut pair.b).contains(&Event::Readable(server)));
+    assert_eq!(pair.b.try_read_len(server, &mut out).unwrap(), 0);
+    assert!(drain(&mut pair.b).contains(&Event::Readable(server)));
+    assert_eq!(pair.b.try_read(server, &mut out).unwrap(), ReadOutcome::Eof);
+}
+
+#[test]
 fn device_clock_metadata_preserves_calibration_identity_and_counts_capacity_loss() {
     let mut pair = Pair::new(false, false);
     pair.a.set_nodelay(pair.client, true).unwrap();

@@ -3148,11 +3148,12 @@ impl Host {
         let Some(total_len) = frame.len().checked_add(shared_payload_len) else {
             return Ok(None);
         };
-        let Some((binding, address)) = self.connected_frame::<false>(
+        let mut address = resolve.then_some([0; 6]);
+        let Some((binding, needs_confirmation)) = self.connected_frame::<false>(
             owner,
             &packet.ip,
             packet.dscp,
-            resolve,
+            address.as_mut(),
             now,
             |route| endpoint.managed_route_matches(owner, route),
             |snapshot| frame_fits(snapshot, packet.ip.source.is_ipv4(), frame, total_len),
@@ -3174,9 +3175,14 @@ impl Host {
             ),
             Ok(())
         );
-        let address = self.confirm_connected(binding, address, now, || {
-            endpoint.take_neighbor_confirmation(owner)
-        });
+        if resolve {
+            self.confirm_connected(
+                binding,
+                needs_confirmation,
+                now,
+                endpoint.take_neighbor_confirmation(owner),
+            );
+        }
         let context =
             EgressContext::for_path(attempt, &self.bindings[binding].as_ref().unwrap().prepared);
         let Some(permit) = endpoint.prepare_transmit_submission(now, attempt)? else {
@@ -3194,6 +3200,8 @@ impl Host {
         }))
     }
 
+    // On a hit, write the MAC directly to the requested destination. The
+    // caller needs only the binding index and the table's confirmation flag.
     #[allow(clippy::too_many_arguments)]
     #[inline]
     fn connected_frame<const LIVE: bool>(
@@ -3201,18 +3209,19 @@ impl Host {
         owner: ConnectionId,
         ip: &IpMetadata,
         dscp: u8,
-        resolve: bool,
+        destination: Option<&mut [u8; 6]>,
         now: Instant,
         matches: impl FnOnce(&ManagedRoute) -> bool,
         fits: impl FnOnce(&PathSnapshot) -> bool,
-    ) -> Option<(usize, Option<CachedNeighbor>)> {
+    ) -> Option<(usize, bool)> {
         let index = self.binding_index(owner)?;
         let binding = self.bindings[index].as_ref().unwrap();
         let Some(egress) = binding
             .egress
+            .as_ref()
             .filter(|egress| egress.revision == self.paths.revision())
         else {
-            return self.checked_frame::<LIVE>(index, ip, dscp, resolve, now, matches, fits);
+            return self.checked_frame::<LIVE>(index, ip, dscp, destination, now, matches, fits);
         };
         let dst = binding.dst.as_ref().unwrap();
         let snapshot = &binding.prepared.snapshot;
@@ -3231,10 +3240,10 @@ impl Host {
         if (!LIVE && !on_route()) || !fits(snapshot) {
             return None;
         }
-        if !resolve {
-            return Some((index, None));
-        }
-        if let Some(n) = egress.neighbor
+        let Some(destination) = destination else {
+            return Some((index, false));
+        };
+        if let Some(n) = &egress.neighbor
             && self.family_generation(n.ipv6) == Some(n.generation)
         {
             debug_assert!(snapshot.neighbor().is_some_and(|(link, via)| {
@@ -3242,20 +3251,29 @@ impl Host {
                     && self.egress_address(link, via, snapshot.stamp(), binding.neighbor, now)
                         == Some(n.mac)
             }));
-            return Some((index, Some(CachedNeighbor::new(n.mac))));
+            *destination = n.mac;
+            return Some((index, true));
         }
-        Some((index, Some(self.connected_address(index, now)?)))
+        Some((index, self.connected_address(index, now, destination)?))
     }
-    // The next hop's address for binding `index`'s held decision, kept in
-    // its `Egress` while the mapping is connected (`NeighborDst`).
-    fn connected_address(&mut self, index: usize, now: Instant) -> Option<CachedNeighbor> {
+    // Write the next hop's MAC and report whether its table needs a
+    // confirmation. Keep connected mappings in the binding's `Egress`.
+    fn connected_address(
+        &mut self,
+        index: usize,
+        now: Instant,
+        destination: &mut [u8; 6],
+    ) -> Option<bool> {
         let binding = self.bindings[index].as_ref().unwrap();
         let snapshot = &binding.prepared.snapshot;
         let (link, via) = snapshot.neighbor()?;
         let stamp = snapshot.stamp();
         let Some(mac) = self.connected_mapping(binding.neighbor, link, via, stamp) else {
             let IpAddr::V4(via) = via else { return None };
-            return self.ipv4_neighbors.table().cached_output(link, via, now);
+            return self
+                .ipv4_neighbors
+                .table()
+                .cached_output_into(link, via, now, destination);
         };
         let generation = self.neighbor_generation(via);
         if let Some(egress) = &mut self.bindings[index].as_mut().unwrap().egress {
@@ -3265,26 +3283,25 @@ impl Host {
                 mac,
             });
         }
-        Some(CachedNeighbor::new(mac))
+        *destination = mac;
+        Some(true)
     }
 
     fn confirm_connected(
         &mut self,
         index: usize,
-        address: Option<CachedNeighbor>,
+        needs_confirmation: bool,
         now: Instant,
-        progress: impl FnOnce() -> Option<Instant>,
-    ) -> Option<[u8; 6]> {
-        let address = address?;
-        // Take the mark only after resolution succeeded. A lookup at `now`
-        // can settle confirmation at that time, but a later host clock must
-        // still advance the table and may put the mapping near expiry.
-        if let Some(sent) = progress()
-            && (address.needs_confirmation || self.now > now)
+        progress: Option<Instant>,
+    ) {
+        // The mark is taken only after resolution succeeds. A lookup at
+        // `now` can settle confirmation at that time, but a later host clock
+        // must still advance the table and may put the mapping near expiry.
+        if let Some(sent) = progress
+            && (needs_confirmation || self.now > now)
         {
             self.confirm_neighbor(index, sent, now);
         }
-        Some(address.mac)
     }
     // `connected_frame` in full, keeping what it found (`Egress`).
     #[allow(clippy::too_many_arguments)]
@@ -3294,11 +3311,11 @@ impl Host {
         index: usize,
         ip: &IpMetadata,
         dscp: u8,
-        resolve: bool,
+        destination: Option<&mut [u8; 6]>,
         now: Instant,
         matches: impl FnOnce(&ManagedRoute) -> bool,
         fits: impl FnOnce(&PathSnapshot) -> bool,
-    ) -> Option<(usize, Option<CachedNeighbor>)> {
+    ) -> Option<(usize, bool)> {
         let binding = self.bindings[index].as_ref().unwrap();
         let dst = self.held_matching_dst(binding, matches)?;
         let prepared = &binding.prepared;
@@ -3322,10 +3339,10 @@ impl Host {
             revision: self.paths.revision(),
             neighbor: None,
         });
-        if !resolve {
-            return Some((index, None));
-        }
-        Some((index, Some(self.connected_address(index, now)?)))
+        let Some(destination) = destination else {
+            return Some((index, false));
+        };
+        Some((index, self.connected_address(index, now, destination)?))
     }
 
     /// Encapsulate and offer a preflighted TCP segment on a live connected
@@ -3358,11 +3375,16 @@ impl Host {
             return None;
         }
         let len = encoded + header.tcp_len();
-        let (index, address) = self.connected_frame::<true>(
+        let destination = if resolve {
+            Some(prefix.first_chunk_mut::<6>()?)
+        } else {
+            None
+        };
+        let (index, needs_confirmation) = self.connected_frame::<true>(
             owner,
             header.ip(),
             header.dscp(),
-            resolve,
+            destination,
             now,
             |route| header.matches_route(route),
             // The plain IPv4 encoder sets DF. Both encoders emit a whole,
@@ -3372,9 +3394,14 @@ impl Host {
                     && (!ipv4 || !snapshot.clears_dont_fragment())
             },
         )?;
-        let address = self.confirm_connected(index, address, now, || {
-            selected.take_neighbor_confirmation()
-        });
+        if resolve {
+            self.confirm_connected(
+                index,
+                needs_confirmation,
+                now,
+                selected.take_neighbor_confirmation(),
+            );
+        }
         #[cfg(debug_assertions)]
         {
             let frame = &selected.header_frame()[link_header..];
@@ -3400,9 +3427,6 @@ impl Host {
             ip_packet_len: len as u32,
             dont_fragment: true,
         };
-        if let Some(mac) = address {
-            selected.headroom().get_mut(..6)?.copy_from_slice(&mac);
-        }
         let outcome = selected.with_tx_packet(minimum, submit)?;
         self.now = self.now.max(now);
         Some(match outcome {

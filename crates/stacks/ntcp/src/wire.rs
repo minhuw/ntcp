@@ -147,13 +147,27 @@ impl PseudoHeader {
     }
 
     pub(crate) fn parse(self, bytes: &[u8], verified: bool) -> Result<Segment<'_>, WireError> {
-        if bytes.len() > self.limit as usize {
+        let sum = self.input_sum(bytes.len(), verified)?;
+        parse_segment(bytes, sum)
+    }
+
+    pub(crate) fn parse_into<'a>(
+        self,
+        bytes: &'a [u8],
+        verified: bool,
+        parsed: &mut Result<Segment<'a>, WireError>,
+    ) {
+        match self.input_sum(bytes.len(), verified) {
+            Ok(sum) => parse_segment_into(bytes, sum, parsed),
+            Err(error) => *parsed = Err(error),
+        }
+    }
+
+    fn input_sum(self, len: usize, verified: bool) -> Result<Option<u64>, WireError> {
+        if len > self.limit as usize {
             return Err(WireError::TooLong);
         }
-        parse_segment(
-            bytes,
-            (!verified).then(|| u64::from(self.sum) + bytes.len() as u64),
-        )
+        Ok((!verified).then(|| u64::from(self.sum) + len as u64))
     }
 
     fn sum(self, len: u32) -> u32 {
@@ -245,8 +259,11 @@ fn pseudo_header_sum(ip: IpMetadata, len: u32) -> Result<u32, WireError> {
 //= https://www.rfc-editor.org/rfc/rfc7413#section-4.1.1
 //= reason=Invalid incoming Kind 34 lengths discard credential metadata; an unframeable suffix stops traversal without guessing boundaries, preserving validated prefix options and DataOffset payload. Non-SYN credentials are ignored. Strict output, checksum/header and unrelated malformed-option rejection remain enforced.
 //# Options with invalid Length values or without the SYN flag set MUST be ignored.
-fn walk_options(mut bytes: &[u8], outgoing: bool) -> Result<Options, WireError> {
-    let mut options = Options::default();
+fn walk_options_into(
+    mut bytes: &[u8],
+    outgoing: bool,
+    options: &mut Options,
+) -> Result<(), WireError> {
     let mut fast_open_seen = false;
     while let Some(&kind) = bytes.first() {
         // Codec support for EOL, NOP, and MSS; connection-level MSS negotiation is
@@ -372,7 +389,7 @@ fn walk_options(mut bytes: &[u8], outgoing: bool) -> Result<Options, WireError> 
             }
         }
     }
-    Ok(options)
+    Ok(())
 }
 
 // Established segments carry timestamps alone, aligned behind two NOPs
@@ -384,22 +401,21 @@ fn aligned_timestamp(options: &[u8]) -> bool {
     options.len() == 12 && options.starts_with(&[1, 1, 8, 10])
 }
 
+// The destination starts with Options::default(), so absent options stay unset.
 #[inline]
-fn read_options(bytes: &[u8], outgoing: bool) -> Result<Options, WireError> {
+fn read_options_into(bytes: &[u8], outgoing: bool, options: &mut Options) -> Result<(), WireError> {
     if bytes.is_empty() {
-        return Ok(Options::default());
+        return Ok(());
     }
     if aligned_timestamp(bytes) {
         let ts = &bytes[4..];
-        return Ok(Options {
-            timestamps: Some((
-                u32::from_be_bytes(ts[..4].try_into().unwrap()),
-                u32::from_be_bytes(ts[4..].try_into().unwrap()),
-            )),
-            ..Options::default()
-        });
+        options.timestamps = Some((
+            u32::from_be_bytes(ts[..4].try_into().unwrap()),
+            u32::from_be_bytes(ts[4..].try_into().unwrap()),
+        ));
+        return Ok(());
     }
-    walk_options(bytes, outgoing)
+    walk_options_into(bytes, outgoing, options)
 }
 
 /// Write `options` in the one layout every outgoing segment uses, as Linux's
@@ -475,6 +491,32 @@ pub(crate) fn parse_unchecked(ip: IpMetadata, bytes: &[u8]) -> Result<Segment<'_
 
 #[inline]
 fn parse_segment(bytes: &[u8], pseudo: Option<u64>) -> Result<Segment<'_>, WireError> {
+    let mut parsed = Err(WireError::Truncated);
+    parse_segment_into(bytes, pseudo, &mut parsed);
+    parsed
+}
+
+// Construct the header and decode its options in the same Result slot the caller reads.
+fn parse_segment_into<'a>(
+    bytes: &'a [u8],
+    pseudo: Option<u64>,
+    parsed: &mut Result<Segment<'a>, WireError>,
+) {
+    *parsed = parse_header(bytes, pseudo);
+    if let Ok(segment) = parsed {
+        // Other options remain flag-independent; Fast Open is only meaningful on SYN.
+        //= https://www.rfc-editor.org/rfc/rfc9293#section-3.1
+        //# A TCP implementation MUST be able to receive a TCP Option in any segment (MUST-5).
+        if let Err(error) = read_options_into(segment.raw_options, false, &mut segment.options) {
+            *parsed = Err(error);
+        } else if segment.header.flags & SYN == 0 {
+            segment.options.fast_open = None;
+        }
+    }
+}
+
+#[inline]
+fn parse_header(bytes: &[u8], pseudo: Option<u64>) -> Result<Segment<'_>, WireError> {
     if bytes.len() < 20 {
         return Err(WireError::Truncated);
     }
@@ -496,13 +538,6 @@ fn parse_segment(bytes: &[u8], pseudo: Option<u64>) -> Result<Segment<'_>, WireE
         return Err(WireError::InvalidChecksum);
     }
     let raw_options = &bytes[20..header_len];
-    // Other options remain flag-independent; Fast Open is only meaningful on SYN.
-    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.1
-    //# A TCP implementation MUST be able to receive a TCP Option in any segment (MUST-5).
-    let mut options = read_options(raw_options, false)?;
-    if bytes[13] & SYN == 0 {
-        options.fast_open = None;
-    }
     Ok(Segment {
         header: Header {
             source_port: u16::from_be_bytes([bytes[0], bytes[1]]),
@@ -518,7 +553,7 @@ fn parse_segment(bytes: &[u8], pseudo: Option<u64>) -> Result<Segment<'_>, WireE
             window: u16::from_be_bytes([bytes[14], bytes[15]]),
             urgent_pointer: u16::from_be_bytes([bytes[18], bytes[19]]),
         },
-        options,
+        options: Options::default(),
         raw_options,
         payload: &bytes[header_len..],
     })
@@ -541,7 +576,8 @@ fn validate_output_options(flags: u8, options: &[u8]) -> Result<(), WireError> {
     if options.len() > 40 {
         return Err(WireError::TooLong);
     }
-    let parsed_options = read_options(options, true)?;
+    let mut parsed_options = Options::default();
+    walk_options_into(options, true, &mut parsed_options)?;
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.2
     //# This field may be sent in the initial connection request (i.e., in
     //# segments with the SYN control bit set) and MUST NOT be sent in other
@@ -1140,6 +1176,18 @@ mod tests {
     use super::*;
     use core::net::{Ipv4Addr, Ipv6Addr};
     use std::{vec, vec::Vec};
+
+    fn read_options(bytes: &[u8], outgoing: bool) -> Result<Options, WireError> {
+        let mut options = Options::default();
+        read_options_into(bytes, outgoing, &mut options)?;
+        Ok(options)
+    }
+
+    fn walk_options(bytes: &[u8], outgoing: bool) -> Result<Options, WireError> {
+        let mut options = Options::default();
+        walk_options_into(bytes, outgoing, &mut options)?;
+        Ok(options)
+    }
 
     fn ips() -> [IpMetadata; 2] {
         [

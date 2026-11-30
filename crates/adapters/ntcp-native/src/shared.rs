@@ -713,15 +713,29 @@ impl Ipv4NeighborTable for Member {
         address: Ipv4Addr,
         now: Instant,
     ) -> Option<CachedNeighbor> {
+        let mut mac = [0; 6];
+        let needs_confirmation = self.cached_output_into(link, address, now, &mut mac)?;
+        Some(CachedNeighbor {
+            mac,
+            needs_confirmation,
+        })
+    }
+    fn cached_output_into(
+        &self,
+        link: LinkId,
+        address: Ipv4Addr,
+        now: Instant,
+        destination: &mut [u8; 6],
+    ) -> Option<bool> {
         self.check(link).ok()?;
         let latest = self.local.advance(now);
         let front = self.usable(address, latest)?;
-        Some(CachedNeighbor {
-            mac: front.mac,
-            needs_confirmation: front
+        *destination = front.mac;
+        Some(
+            front
                 .confirmation(latest, self.shared.delay_first_probe)
                 .is_none(),
-        })
+        )
     }
     fn resolve(
         &mut self,
