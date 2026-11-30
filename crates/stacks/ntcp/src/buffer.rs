@@ -67,17 +67,33 @@ impl TxSeg {
     }
 }
 
-#[cold]
-#[inline(never)]
-fn drop_payload_cold(_: Payload) {}
+// Empty and Copied retain the charged deque reservation, including the split
+// spare. A copied span owns the sole chunk reference here. Its start, length
+// and final-byte flags are already described by head, len, push_end and eor_end.
+#[derive(Debug)]
+enum EntryMode {
+    Unallocated,
+    Empty,
+    Copied { chunk: ChunkRef, offset: u32 },
+    Deque { chunk_bytes: usize },
+}
+
+impl EntryMode {
+    fn deque_bytes_mut(&mut self) -> &mut usize {
+        match self {
+            Self::Deque { chunk_bytes } => chunk_bytes,
+            _ => unreachable!("expected materialized send entries"),
+        }
+    }
+}
 
 // What in-order sends and ACKs read first (`Connection`'s layout).
 #[derive(Debug)]
 #[repr(C)]
 pub(crate) struct SendBuffer {
-    entries: VecDeque<TxSeg>,
+    mode: EntryMode,
     len: usize,
-    chunk_bytes: usize,
+    entries: VecDeque<TxSeg>,
     shared_entries: usize,
     // Discontiguous shared Payload spans (Shared entries without
     // `FLAG_CONTIGUOUS_SHARED`), bounded by `MAX_SHARED_SEGMENTS`.
@@ -107,27 +123,11 @@ impl SendBuffer {
         if capacity > (1 << 30) {
             return Err(());
         }
-        let mut entries = VecDeque::new();
+        let mut send = Self::unallocated(capacity);
         if capacity > 0 {
-            entries
-                .try_reserve_exact(SEND_ENTRY_RESERVE)
-                .map_err(|_| ())?;
+            send.reserve_entries(0)?;
         }
-        Ok(Self {
-            entries,
-            len: 0,
-            chunk_bytes: 0,
-            capacity,
-            head: 0,
-            shared_entries: 0,
-            shared_spans: 0,
-            shared_output: None,
-            push_end: 0,
-            single_push_len: 0,
-            eor_end: 0,
-            has_ptb: false,
-            ptb: PtbMarks::default(),
-        })
+        Ok(send)
     }
 
     // A logical capacity limit with zero heap storage allocated: entries are
@@ -137,7 +137,7 @@ impl SendBuffer {
         Self {
             entries: VecDeque::new(),
             len: 0,
-            chunk_bytes: 0,
+            mode: EntryMode::Unallocated,
             capacity,
             head: 0,
             shared_entries: 0,
@@ -173,7 +173,11 @@ impl SendBuffer {
 
     #[inline]
     pub(crate) fn chunk_bytes(&self) -> usize {
-        self.chunk_bytes
+        match self.mode {
+            EntryMode::Copied { .. } => self.len,
+            EntryMode::Deque { chunk_bytes } => chunk_bytes,
+            _ => 0,
+        }
     }
 
     #[inline]
@@ -198,63 +202,53 @@ impl SendBuffer {
     /// Whether no `TxSegData::Chunk` handles remain in this buffer.
     #[cfg(test)]
     pub(crate) fn has_no_chunks(&self) -> bool {
-        self.entries
-            .iter()
-            .all(|seg| !matches!(seg.data, TxSegData::Chunk { .. }))
+        !matches!(self.mode, EntryMode::Copied { .. })
+            && self
+                .entries
+                .iter()
+                .all(|seg| !matches!(seg.data, TxSegData::Chunk { .. }))
     }
 
     /// Releases every live `ChunkRef` back to `pool` and empties the queue.
     #[inline]
     pub(crate) fn clear_chunks(&mut self, pool: &mut TxPool) {
-        if self.entries.len() == 1 && self.shared_entries == 0 && !self.has_ptb {
-            let seg = self.entries.pop_front().unwrap();
-            match seg.data {
-                TxSegData::Chunk { chunk, .. } => pool.release(chunk),
-                TxSegData::Shared(payload) => drop_payload_cold(payload),
-                TxSegData::Released(_) => {}
-            }
-            debug_assert_eq!(self.ptb, PtbMarks::default());
-            self.len = 0;
-            self.chunk_bytes = 0;
-            self.push_end = 0;
-            self.single_push_len = 0;
-            self.eor_end = 0;
-            return;
-        }
-        self.clear_chunks_slow(pool);
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn clear_chunks_slow(&mut self, pool: &mut TxPool) {
-        while let Some(seg) = self.entries.pop_front() {
-            if let TxSegData::Chunk { chunk, .. } = seg.data {
-                pool.release(chunk);
-            }
+        match core::mem::replace(&mut self.mode, EntryMode::Empty) {
+            EntryMode::Copied { chunk, .. } => pool.release(chunk),
+            EntryMode::Deque { .. } => self.clear_deque(pool),
+            EntryMode::Unallocated => self.mode = EntryMode::Unallocated,
+            EntryMode::Empty => {}
         }
         if self.has_ptb {
             self.ptb.clear();
             self.has_ptb = false;
         }
-        debug_assert_eq!(self.ptb, PtbMarks::default());
         self.len = 0;
-        self.chunk_bytes = 0;
-        self.shared_entries = 0;
-        self.shared_spans = 0;
         self.push_end = 0;
         self.single_push_len = 0;
         self.eor_end = 0;
     }
 
+    #[cold]
+    #[inline(never)]
+    fn clear_deque(&mut self, pool: &mut TxPool) {
+        while let Some(seg) = self.entries.pop_front() {
+            if let TxSegData::Chunk { chunk, .. } = seg.data {
+                pool.release(chunk);
+            }
+        }
+        self.shared_entries = 0;
+        self.shared_spans = 0;
+    }
+
     // Frees the entry deque and PTB storage of an empty queue.
     pub(crate) fn release(&mut self) {
-        assert!(self.entries.is_empty());
-        debug_assert_eq!(self.len, 0);
-        debug_assert_eq!(self.chunk_bytes, 0);
+        assert!(self.len == 0 && self.entries.is_empty());
+        debug_assert_eq!(self.chunk_bytes(), 0);
         debug_assert_eq!(self.shared_entries, 0);
         debug_assert_eq!(self.shared_spans, 0);
         debug_assert!(self.push_end == 0 && self.eor_end == 0);
         self.entries = VecDeque::new();
+        self.mode = EntryMode::Unallocated;
         if self.has_ptb {
             self.ptb.clear();
             self.has_ptb = false;
@@ -274,18 +268,27 @@ impl SendBuffer {
     }
 
     /// Whether a copying append into `pool`'s current tail chunk can extend
-    /// `self.entries.back()` in place without creating a new `TxSeg`.
+    /// the last copied span in place without creating a new `TxSeg`.
     #[inline]
     pub(crate) fn can_extend_tail(&self, pool: &TxPool) -> bool {
-        let Some(back) = self.entries.back() else {
-            return false;
-        };
-        if back.flags != 0 {
-            return false;
-        }
-        match &back.data {
-            TxSegData::Chunk { chunk, offset, len } => pool.tail_continues(chunk, *offset + *len),
-            _ => false,
+        self.unmarked_tail()
+            .is_some_and(|(chunk, end)| pool.tail_continues(chunk, end))
+    }
+
+    fn unmarked_tail(&self) -> Option<(&ChunkRef, u32)> {
+        match &self.mode {
+            EntryMode::Copied { chunk, offset } if self.push_end == 0 && self.eor_end == 0 => {
+                Some((chunk, *offset + self.len as u32))
+            }
+            EntryMode::Deque { .. } => match self.entries.back()? {
+                TxSeg {
+                    data: TxSegData::Chunk { chunk, offset, len },
+                    flags: 0,
+                    ..
+                } => Some((chunk, *offset + *len)),
+                _ => None,
+            },
+            _ => None,
         }
     }
 
@@ -304,12 +307,19 @@ impl SendBuffer {
         first + (copy_bytes - tail_rem).div_ceil(chunk_size)
     }
 
+    fn entry_count(&self) -> usize {
+        match self.mode {
+            EntryMode::Copied { .. } => 1,
+            EntryMode::Deque { .. } => self.entries.len(),
+            _ => 0,
+        }
+    }
+
     /// Target entry-deque capacity to accommodate `new_entries` plus split
     /// headroom.
     fn entry_target(&self, new_entries: usize) -> usize {
         let needed = self
-            .entries
-            .len()
+            .entry_count()
             .saturating_add(new_entries)
             .saturating_add(ENTRY_SPLIT_SPARE);
         if self.entries.capacity() >= needed {
@@ -326,17 +336,20 @@ impl SendBuffer {
     /// `ENTRY_SPLIT_SPARE` spare slots without reallocating.
     #[inline]
     pub(crate) fn has_entry_room(&self, new_entries: usize) -> bool {
+        if new_entries <= 1 && matches!(self.mode, EntryMode::Empty | EntryMode::Copied { .. }) {
+            // These modes are entered with at least SEND_ENTRY_RESERVE slots.
+            return true;
+        }
         new_entries
             .checked_add(ENTRY_SPLIT_SPARE)
-            .is_some_and(|needed| self.entries.capacity() - self.entries.len() >= needed)
+            .is_some_and(|needed| self.entries.capacity() - self.entry_count() >= needed)
     }
 
     /// Peak additional bytes reallocating `self.entries` for `new_entries`
     /// plus `ENTRY_SPLIT_SPARE` would allocate, or `0` if already reserved.
     pub(crate) fn entry_growth_bytes(&self, new_entries: usize) -> Option<usize> {
         let needed = self
-            .entries
-            .len()
+            .entry_count()
             .checked_add(new_entries)?
             .checked_add(ENTRY_SPLIT_SPARE)?;
         if self.entries.capacity() >= needed {
@@ -350,8 +363,7 @@ impl SendBuffer {
     /// free slots without mutating any queued bytes on failure.
     pub(crate) fn reserve_entries(&mut self, new_entries: usize) -> Result<(), ()> {
         let needed = self
-            .entries
-            .len()
+            .entry_count()
             .checked_add(new_entries)
             .and_then(|n| n.checked_add(ENTRY_SPLIT_SPARE))
             .ok_or(())?;
@@ -360,12 +372,16 @@ impl SendBuffer {
         }
         let target = self.entry_target(new_entries);
         let additional = target.saturating_sub(self.entries.len());
-        self.entries.try_reserve_exact(additional).map_err(|_| ())
+        self.entries.try_reserve_exact(additional).map_err(|_| ())?;
+        if matches!(self.mode, EntryMode::Unallocated) {
+            self.mode = EntryMode::Empty;
+        }
+        Ok(())
     }
 
     /// Appends up to `input.len()` bytes by copying into `pool`'s tail and
-    /// freshly allocated chunks. Extends `entries.back_mut()` in place when
-    /// `back.flags == 0` and it continues the tail chunk (zero `dup`/`release`).
+    /// freshly allocated chunks. Extends an unmarked span in place when it
+    /// continues the tail chunk (zero `dup`/`release`).
     ///
     /// Returns the number of bytes actually copied (`< input.len()` only if the
     /// chunk source ran dry or arena page allocation failed).
@@ -377,46 +393,15 @@ impl SendBuffer {
             return 0;
         }
         if n <= pool.tail_remaining() {
-            let can_extend = if let Some(back) = self.entries.back()
-                && back.flags == 0
-                && let TxSegData::Chunk {
-                    chunk,
-                    offset: back_off,
-                    len: back_len,
-                } = &back.data
-            {
-                pool.tail_continues(chunk, *back_off + *back_len)
-            } else {
-                false
-            };
-            if can_extend {
-                let (_off, taken) = pool.append_to_tail_no_dup(input);
+            if self.can_extend_tail(pool) {
+                let (_, taken) = pool.append_to_tail_no_dup(input);
                 debug_assert_eq!(taken, n);
-                if let Some(back) = self.entries.back_mut()
-                    && let TxSegData::Chunk { len: back_len, .. } = &mut back.data
-                {
-                    *back_len += taken as u32;
-                }
+                self.extend_copy(taken as u32);
             } else {
-                assert!(
-                    self.entries.len() < self.entries.capacity(),
-                    "TxSeg entries not reserved before append"
-                );
                 let (chunk, off, taken) = pool.append_to_tail_and_dup(input);
                 debug_assert_eq!(taken, n);
-                let start = self.head.wrapping_add(self.len as u32);
-                self.entries.push_back(TxSeg {
-                    start,
-                    data: TxSegData::Chunk {
-                        chunk,
-                        offset: off,
-                        len: taken as u32,
-                    },
-                    flags: 0,
-                });
+                self.push_copy(chunk, off, taken as u32);
             }
-            self.len += n;
-            self.chunk_bytes += n;
             return n;
         }
         self.append_slow(pool, input)
@@ -425,41 +410,82 @@ impl SendBuffer {
     #[cold]
     #[inline(never)]
     fn append_slow(&mut self, pool: &mut TxPool, input: &[u8]) -> usize {
-        let entries = &mut self.entries;
-        let head = self.head;
-        let len_ref = &mut self.len;
-        let chunk_bytes_ref = &mut self.chunk_bytes;
-        pool.append_into(input, |arena, tail, off, taken| {
-            if let Some(back) = entries.back_mut()
-                && back.flags == 0
-                && let TxSegData::Chunk {
-                    chunk,
-                    offset: back_off,
-                    len: back_len,
-                } = &mut back.data
-                && arena.same_chunk(chunk, tail)
-                && *back_off + *back_len == off
+        pool.append_into(input, |arena, tail, offset, taken| {
+            if self
+                .unmarked_tail()
+                .is_some_and(|(chunk, end)| end == offset && arena.same_chunk(chunk, tail))
             {
-                *back_len += taken;
+                self.extend_copy(taken);
             } else {
-                assert!(
-                    entries.len() < entries.capacity(),
-                    "TxSeg entries not reserved before append"
+                self.push_copy(arena.dup(tail), offset, taken);
+            }
+        })
+    }
+
+    fn extend_copy(&mut self, taken: u32) {
+        if let EntryMode::Deque { chunk_bytes } = &mut self.mode {
+            let TxSegData::Chunk { len, .. } = &mut self.entries.back_mut().unwrap().data else {
+                unreachable!()
+            };
+            *len += taken;
+            *chunk_bytes += taken as usize;
+        }
+        self.len += taken as usize;
+    }
+
+    fn push_copy(&mut self, chunk: ChunkRef, offset: u32, taken: u32) {
+        if matches!(self.mode, EntryMode::Empty) {
+            self.mode = EntryMode::Copied { chunk, offset };
+        } else {
+            self.materialize();
+            assert!(
+                self.entries.len() < self.entries.capacity(),
+                "TxSeg entries not reserved before append"
+            );
+            self.entries.push_back(TxSeg {
+                start: self.head.wrapping_add(self.len as u32),
+                data: TxSegData::Chunk {
+                    chunk,
+                    offset,
+                    len: taken,
+                },
+                flags: 0,
+            });
+            *self.mode.deque_bytes_mut() += taken as usize;
+        }
+        self.len += taken as usize;
+    }
+
+    // Move the only owned handle into its reserved slot before the deque is
+    // needed for a split, a second span, or a general mutation.
+    fn materialize(&mut self) {
+        if matches!(self.mode, EntryMode::Deque { .. }) {
+            return;
+        }
+        let previous = core::mem::replace(
+            &mut self.mode,
+            EntryMode::Deque {
+                chunk_bytes: self.len,
+            },
+        );
+        match previous {
+            EntryMode::Copied { chunk, offset } => {
+                debug_assert!(
+                    self.entries.is_empty() && self.entries.capacity() >= SEND_ENTRY_RESERVE
                 );
-                let start = head.wrapping_add(*len_ref as u32);
-                entries.push_back(TxSeg {
-                    start,
+                self.entries.push_back(TxSeg {
+                    start: self.head,
                     data: TxSegData::Chunk {
-                        chunk: arena.dup(tail),
-                        offset: off,
-                        len: taken,
+                        chunk,
+                        offset,
+                        len: self.len as u32,
                     },
-                    flags: 0,
+                    flags: u8::from(self.push_end != 0) | (u8::from(self.eor_end != 0) << 1),
                 });
             }
-            *len_ref += taken as usize;
-            *chunk_bytes_ref += taken as usize;
-        })
+            EntryMode::Empty => {}
+            _ => unreachable!("send entries must be reserved before materialization"),
+        }
     }
 
     #[cfg(test)]
@@ -479,14 +505,14 @@ impl SendBuffer {
         seg.start.wrapping_sub(self.head) as usize
     }
 
-    /// Index of the entry containing byte `offset`, or `None` if `offset >= self.len`.
+    /// Index of the deque entry containing `offset`, if any.
     /// O(1) when hitting the front or back entry; O(log E) otherwise.
     #[inline]
     fn entry_at(&self, offset: usize) -> Option<usize> {
-        if offset >= self.len {
+        // Copied spans have no interior boundaries for the deque walkers.
+        if offset >= self.len || !matches!(self.mode, EntryMode::Deque { .. }) {
             return None;
         }
-        debug_assert!(!self.entries.is_empty());
         if offset < self.entries[0].len() {
             return Some(0);
         }
@@ -513,6 +539,12 @@ impl SendBuffer {
         }
         if bits == 0 {
             return true;
+        }
+        if matches!(self.mode, EntryMode::Copied { .. }) {
+            if offset + 1 == self.len {
+                return true;
+            }
+            self.materialize();
         }
         let idx = self.entry_at(offset).unwrap();
         let seg_start = self.seg_start(&self.entries[idx]);
@@ -625,8 +657,8 @@ impl SendBuffer {
     }
 
     pub(crate) fn mark_push(&mut self) {
-        if let Some(back) = self.entries.back_mut() {
-            back.flags |= FLAG_PUSH;
+        if self.len != 0 {
+            self.set_tail_flags(FLAG_PUSH);
             self.note_push(self.len - 1);
         }
     }
@@ -762,6 +794,13 @@ impl SendBuffer {
             return;
         }
         let range_end = offset.saturating_add(count).min(self.len);
+        if matches!(self.mode, EntryMode::Copied { .. }) {
+            if offset.checked_add(count) == Some(self.len) {
+                self.note_push(self.len - 1);
+                return;
+            }
+            self.materialize();
+        }
         let mut cleared_last = false;
         if offset < range_end
             && let Some(mut idx) = self.entry_at(offset)
@@ -817,11 +856,7 @@ impl SendBuffer {
     pub(crate) fn finish_append(&mut self, push: bool, end_of_record: bool) {
         if push || end_of_record {
             let end = self.len;
-            let back = self
-                .entries
-                .back_mut()
-                .expect("finish_append requires a nonempty buffer");
-            back.flags |= u8::from(push) | (u8::from(end_of_record) << 1);
+            self.set_tail_flags(u8::from(push) | (u8::from(end_of_record) << 1));
             if push {
                 debug_assert!(end > self.push_end);
                 self.single_push_len = end - self.push_end;
@@ -833,10 +868,19 @@ impl SendBuffer {
         }
     }
 
+    fn set_tail_flags(&mut self, bits: u8) {
+        if !matches!(self.mode, EntryMode::Copied { .. }) {
+            self.entries
+                .back_mut()
+                .expect("mark requires a nonempty buffer")
+                .flags |= bits;
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn mark_end_of_record(&mut self) {
-        if let Some(back) = self.entries.back_mut() {
-            back.flags |= FLAG_EOR;
+        if self.len != 0 {
+            self.set_tail_flags(FLAG_EOR);
             self.eor_end = self.len;
         }
     }
@@ -1045,6 +1089,7 @@ impl SendBuffer {
             self.clear_chunks(pool);
             return;
         }
+        self.materialize();
         let mut drop_bytes = self.len - len;
         while drop_bytes > 0 {
             let back_len = self.entries.back().unwrap().len();
@@ -1052,7 +1097,7 @@ impl SendBuffer {
                 let seg = self.entries.pop_back().unwrap();
                 match seg.data {
                     TxSegData::Chunk { chunk, len: n, .. } => {
-                        self.chunk_bytes -= n as usize;
+                        *self.mode.deque_bytes_mut() -= n as usize;
                         pool.release(chunk);
                     }
                     TxSegData::Shared(_) => {
@@ -1073,7 +1118,7 @@ impl SendBuffer {
                 back.flags &= !FLAG_MARK_MASK;
                 match &mut back.data {
                     TxSegData::Chunk { len: n, .. } => {
-                        self.chunk_bytes -= drop_bytes;
+                        *self.mode.deque_bytes_mut() -= drop_bytes;
                         *n = keep as u32;
                     }
                     TxSegData::Shared(payload) => {
@@ -1113,22 +1158,7 @@ impl SendBuffer {
             return Ok(());
         }
         if count == self.len {
-            if self.entries.len() == 1 && self.shared_entries == 0 && !self.has_ptb {
-                let seg = self.entries.pop_front().unwrap();
-                match seg.data {
-                    TxSegData::Chunk { chunk, .. } => pool.release(chunk),
-                    TxSegData::Shared(payload) => drop_payload_cold(payload),
-                    TxSegData::Released(_) => {}
-                }
-                debug_assert_eq!(self.ptb, PtbMarks::default());
-                self.len = 0;
-                self.chunk_bytes = 0;
-                self.push_end = 0;
-                self.single_push_len = 0;
-                self.eor_end = 0;
-            } else {
-                self.clear_chunks_slow(pool);
-            }
+            self.clear_chunks(pool);
             self.head = self.head.wrapping_add(count as u32);
             return Ok(());
         }
@@ -1137,6 +1167,7 @@ impl SendBuffer {
     }
 
     fn acknowledge_partial(&mut self, pool: &mut TxPool, count: usize) {
+        self.materialize();
         let mut rem = count;
         while rem > 0 {
             let front_len = self.entries.front().unwrap().len();
@@ -1144,7 +1175,7 @@ impl SendBuffer {
                 let seg = self.entries.pop_front().unwrap();
                 match seg.data {
                     TxSegData::Chunk { chunk, len: n, .. } => {
-                        self.chunk_bytes -= n as usize;
+                        *self.mode.deque_bytes_mut() -= n as usize;
                         pool.release(chunk);
                     }
                     TxSegData::Shared(_) => {
@@ -1163,7 +1194,7 @@ impl SendBuffer {
                     TxSegData::Chunk { offset, len: n, .. } => {
                         *offset += rem as u32;
                         *n -= rem as u32;
-                        self.chunk_bytes -= rem;
+                        *self.mode.deque_bytes_mut() -= rem;
                     }
                     TxSegData::Shared(payload) => {
                         *payload = payload.slice(rem..payload.len()).unwrap();
@@ -1218,23 +1249,7 @@ impl SendBuffer {
         if count == 0 {
             return (offset <= self.len).then_some(&[][..]);
         }
-        let idx = self.entry_at(offset)?;
-        let seg = &self.entries[idx];
-        let rel = offset - self.seg_start(seg);
-        match &seg.data {
-            TxSegData::Chunk {
-                chunk,
-                offset: chunk_off,
-                len,
-            } => {
-                if rel.checked_add(count)? > *len as usize {
-                    return None;
-                }
-                let start = *chunk_off as usize + rel;
-                Some(arena.get(chunk).bytes(start..start + count))
-            }
-            TxSegData::Shared(_) | TxSegData::Released(_) => None,
-        }
+        self.single_tx_slice(arena, offset, count)
     }
 
     /// Length of the next output span at `offset` bounded by `limit`,
@@ -1251,6 +1266,10 @@ impl SendBuffer {
             return 0;
         }
         if self.shared_output.is_some() && self.shared_prefix(offset, count, usize::MAX) == count {
+            return count;
+        }
+        if let Some((chunk, range)) = self.front_chunk_range(offset, count) {
+            out[..count].copy_from_slice(arena.get(chunk).bytes(range));
             return count;
         }
         let Some(mut idx) = self.entry_at(offset) else {
@@ -1297,15 +1316,28 @@ impl SendBuffer {
         offset: usize,
         count: usize,
     ) -> Option<TxPart<'a>> {
-        let front = self.entries.front()?;
-        let TxSegData::Chunk { chunk, offset: start, len } = &front.data else {
-            return None;
+        let (chunk, range) = self.front_chunk_range(offset, count)?;
+        ChunkSlice::new(arena.get(chunk), range).map(TxPart::Chunk)
+    }
+
+    fn front_chunk_range(
+        &self,
+        offset: usize,
+        count: usize,
+    ) -> Option<(&ChunkRef, core::ops::Range<usize>)> {
+        let (chunk, start, len) = match &self.mode {
+            EntryMode::Copied { chunk, offset } => (chunk, *offset, self.len),
+            EntryMode::Deque { .. } => match &self.entries.front()?.data {
+                TxSegData::Chunk { chunk, offset, len } => (chunk, *offset, *len as usize),
+                _ => return None,
+            },
+            _ => return None,
         };
-        if offset.checked_add(count)? > *len as usize {
+        if offset.checked_add(count)? > len {
             return None;
         }
-        let start = *start as usize + offset;
-        ChunkSlice::new(arena.get(chunk), start..start + count).map(TxPart::Chunk)
+        let start = start as usize + offset;
+        Some((chunk, start..start + count))
     }
 
     /// Borrow a contiguous byte slice covering `[offset, offset + count)` when
@@ -1321,18 +1353,8 @@ impl SendBuffer {
         if count == 0 {
             return None;
         }
-        let front = self.entries.front()?;
-        if let TxSegData::Chunk {
-            chunk,
-            offset: chunk_off,
-            len,
-        } = &front.data
-            && offset
-                .checked_add(count)
-                .is_some_and(|end| end <= *len as usize)
-        {
-            let start = *chunk_off as usize + offset;
-            return Some(arena.get(chunk).bytes(start..start + count));
+        if let Some((chunk, range)) = self.front_chunk_range(offset, count) {
+            return Some(arena.get(chunk).bytes(range));
         }
         self.single_tx_slice_slow(arena, offset, count)
     }
@@ -1377,6 +1399,10 @@ impl SendBuffer {
         let count = count.min(self.len.saturating_sub(offset));
         if count == 0 {
             return 0;
+        }
+        if let Some(part) = self.front_tx_part(arena, offset, count) {
+            out.push_merged(part);
+            return count;
         }
         let Some(first) = self.entry_at(offset) else {
             return 0;
@@ -1424,6 +1450,10 @@ impl SendBuffer {
         if count == 0 {
             return 0;
         }
+        if let Some((chunk, range)) = self.front_chunk_range(offset, count) {
+            Self::dup_chunk_part(pool, chunk, range.start as u32, count as u32, out);
+            return count;
+        }
         let Some(mut idx) = self.entry_at(offset) else {
             return 0;
         };
@@ -1441,22 +1471,7 @@ impl SendBuffer {
                 } => {
                     let start = *chunk_off + rel as u32;
                     let len = take as u32;
-                    if let Some(OwnedTxPart::Chunk {
-                        chunk: prev_chunk,
-                        offset: prev_off,
-                        len: prev_len,
-                    }) = out.last_mut()
-                        && pool.same_chunk(prev_chunk, chunk)
-                        && *prev_off + *prev_len == start
-                    {
-                        *prev_len += len;
-                    } else {
-                        out.push(OwnedTxPart::Chunk {
-                            chunk: pool.dup(chunk),
-                            offset: start,
-                            len,
-                        });
-                    }
+                    Self::dup_chunk_part(pool, chunk, start, len, out);
                 }
                 TxSegData::Shared(payload) => {
                     let sliced = payload.slice(rel..rel + take).unwrap();
@@ -1478,6 +1493,31 @@ impl SendBuffer {
             idx += 1;
         }
         covered
+    }
+
+    fn dup_chunk_part(
+        pool: &mut TxPool,
+        chunk: &ChunkRef,
+        start: u32,
+        len: u32,
+        out: &mut Vec<OwnedTxPart>,
+    ) {
+        if let Some(OwnedTxPart::Chunk {
+            chunk: prev_chunk,
+            offset: prev_off,
+            len: prev_len,
+        }) = out.last_mut()
+            && pool.same_chunk(prev_chunk, chunk)
+            && *prev_off + *prev_len == start
+        {
+            *prev_len += len;
+        } else {
+            out.push(OwnedTxPart::Chunk {
+                chunk: pool.dup(chunk),
+                offset: start,
+                len,
+            });
+        }
     }
 
     #[cfg(test)]
@@ -1542,6 +1582,7 @@ impl SendBuffer {
             return 0;
         }
         let payload = payload.slice(0..count).unwrap();
+        self.materialize();
         if let Some(joined) = self.joined_shared(&payload) {
             self.entries.back_mut().unwrap().data = TxSegData::Shared(joined);
         } else {
@@ -1691,6 +1732,14 @@ impl SendBuffer {
         let mut chunk_sum = 0usize;
         let mut shared_count = 0usize;
         let mut span_count = 0usize;
+        if matches!(self.mode, EntryMode::Copied { .. }) {
+            assert!(self.len > 0 && self.entries.is_empty());
+            assert!(self.entries.capacity() >= SEND_ENTRY_RESERVE);
+            assert!(self.push_end == 0 || self.push_end == self.len);
+            assert!(self.eor_end == 0 || self.eor_end == self.len);
+            assert_eq!((self.shared_entries, self.shared_spans), (0, 0));
+            return;
+        }
         for (i, seg) in self.entries.iter().enumerate() {
             assert!(seg.len() > 0, "empty TxSeg");
             assert_eq!(self.seg_start(seg), pos, "non-contiguous TxSeg");
@@ -1723,7 +1772,7 @@ impl SendBuffer {
             pos += seg.len();
         }
         assert_eq!(pos, self.len);
-        assert_eq!(chunk_sum, self.chunk_bytes);
+        assert_eq!(chunk_sum, self.chunk_bytes());
         assert_eq!(shared_count, self.shared_entries);
         assert_eq!(span_count, self.shared_spans);
         assert_eq!(self.push_end, self.find_last_flag(FLAG_PUSH));
