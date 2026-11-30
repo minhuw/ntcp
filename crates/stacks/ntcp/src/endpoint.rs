@@ -4521,9 +4521,9 @@ impl Endpoint {
 
     // The part of the walk a steady connection with nothing pending needs.
     fn refresh_steady<const OFFERED: bool>(&mut self, index: usize) {
+        let slot = self.slots[index].as_ref().unwrap();
         if !OFFERED
             && self.managed_context.is_some()
-            && let Some(slot) = &self.slots[index]
             && slot.connection.managed_results.unpublished()
         {
             self.progress.push(index);
@@ -4533,9 +4533,7 @@ impl Endpoint {
             !OFFERED
                 || self.managed_context.is_none()
                 || self.progress.contains(index)
-                || self.slots[index]
-                    .as_ref()
-                    .is_some_and(|slot| !slot.connection.managed_results.unpublished())
+                || !slot.connection.managed_results.unpublished()
         );
         // This is the live socket slot. A held reservation owns this slot
         // until it is released, including for a closed connection's reset.
@@ -4545,14 +4543,13 @@ impl Endpoint {
             self.set_deadline(index, None);
             return;
         }
-        self.defer_deadline::<OFFERED>(index);
-        let slot = self.slots[index].as_ref().unwrap();
         if slot.listener.is_none() && !slot.released && slot.connection.events_pending() {
             self.events.push(index);
         }
         if !OFFERED {
             self.queue_connection_output(index);
         }
+        self.defer_deadline::<OFFERED>(index);
     }
 
     fn queue_connection_output(&mut self, index: usize) {
@@ -5259,7 +5256,9 @@ impl Endpoint {
         backing: Option<&mut Option<RxFrame>>,
     ) -> Result<InputDisposition, EndpointError> {
         debug_assert!(!PREDICTED || (segment.header.flags & SYN == 0 && received_options.is_none()));
-        if self.is_output_reserved(self.id(index)) {
+        let reserved = self.slot_output_reserved(index);
+        debug_assert_eq!(reserved, self.is_output_reserved(self.id(index)));
+        if reserved {
             return Err(EndpointError::OutputReserved);
         }
         self.clock(now)?;
@@ -5371,6 +5370,9 @@ impl Endpoint {
             }
         }
         slot.connection.hold_establishment = false;
+        // The data the input took into, or released from, the receive
+        // queue, as Linux charges an skb when it is queued.
+        let charge = slot.connection.settle_receive_charge();
         // Linux counts it at tcp_v4_syn_recv_sock's exit_overflow.
         let mut held = false;
         if let Some(reason) = dropped {
@@ -5385,14 +5387,7 @@ impl Endpoint {
             let tuple = self.slots[index].as_ref().unwrap().connection.scoped_tuple();
             self.receive_memory_events(events, tuple);
         }
-        // The data the input took into, or released from, the receive
-        // queue, as Linux charges an skb when it is queued.
-        if let Some((old, new)) = self.slots[index]
-            .as_mut()
-            .unwrap()
-            .connection
-            .settle_receive_charge()
-        {
+        if let Some((old, new)) = charge {
             self.recharge(old, new);
         }
         self.maybe_shrink_and_settle_tx_pool();
