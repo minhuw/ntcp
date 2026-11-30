@@ -1242,29 +1242,16 @@ int ntcp_dpdk_port_configure(uint16_t port, const struct ntcp_port_config *confi
     uint32_t overhead = info.max_mtu != UINT16_MAX && info.max_rx_pktlen > info.max_mtu ?
         info.max_rx_pktlen - info.max_mtu : RTE_ETHER_HDR_LEN + RTE_ETHER_CRC_LEN;
     int large = (uint32_t)config->mtu + overhead > config->mbuf_data_size;
-    if (large) {
-        *stage = NTCP_STAGE_SCATTER;
-        if (!(info.rx_offload_capa & RTE_ETH_RX_OFFLOAD_SCATTER)) return -ENOTSUP;
-        rx |= RTE_ETH_RX_OFFLOAD_SCATTER;
-    }
-    // The adapter chains any frame longer than one mbuf, and explicit zero-copy
-    // needs chains: enable multi-segment TX whenever supported, require it
-    // when MTU-sized frames cannot fit one mbuf.
-    if (info.tx_offload_capa & RTE_ETH_TX_OFFLOAD_MULTI_SEGS) {
+    if (info.tx_offload_capa & RTE_ETH_TX_OFFLOAD_MULTI_SEGS)
         tx |= RTE_ETH_TX_OFFLOAD_MULTI_SEGS;
-    } else if (large) {
-        *stage = NTCP_STAGE_MULTI_SEGS;
-        return -ENOTSUP;
-    }
     // TCP segmentation, when requested and the device offers it with the
     // checksum offloads that fill each segment's checksums
     // (ntcp_dpdk_tso_gate). Only mbufs that ask for them, by their ol_flags
     // (ntcp_dpdk_tso_transmit), are segmented or checksummed.
     const uint64_t segmentation = RTE_ETH_TX_OFFLOAD_TCP_TSO |
         RTE_ETH_TX_OFFLOAD_TCP_CKSUM | RTE_ETH_TX_OFFLOAD_IPV4_CKSUM;
-    *tcp_segmentation = config->tcp_segmentation &&
-        (info.tx_offload_capa & segmentation) == segmentation;
-    if (*tcp_segmentation) tx |= segmentation;
+    if (config->tcp_segmentation && (info.tx_offload_capa & segmentation) == segmentation)
+        tx |= segmentation;
     // TCP checksum verification on RX whenever the device offers it and the
     // host asks (checksum_offload): its verdict (RTE_MBUF_F_RX_L4_CKSUM_*)
     // spares the stack verifying a good checksum, as Linux enables rx
@@ -1279,6 +1266,15 @@ int ntcp_dpdk_port_configure(uint16_t port, const struct ntcp_port_config *confi
     if (config->checksum_offload && (info.tx_offload_capa & RTE_ETH_TX_OFFLOAD_TCP_CKSUM)) {
         tx |= RTE_ETH_TX_OFFLOAD_TCP_CKSUM;
         *checksums |= 2;
+    }
+    tx &= ~(RTE_ETH_TX_OFFLOAD_TCP_TSO | RTE_ETH_TX_OFFLOAD_MULTI_SEGS);
+    *tcp_segmentation = 0;
+    if (large) {
+        *stage = NTCP_STAGE_MULTI_SEGS;
+        if (!(tx & RTE_ETH_TX_OFFLOAD_MULTI_SEGS)) return -ENOTSUP;
+        *stage = NTCP_STAGE_SCATTER;
+        if (!(info.rx_offload_capa & RTE_ETH_RX_OFFLOAD_SCATTER)) return -ENOTSUP;
+        rx |= RTE_ETH_RX_OFFLOAD_SCATTER;
     }
     // Without RSS a queue receives only what flows steer to it (or queue 0's
     // default traffic), so each worker sees exactly its own connections. With
