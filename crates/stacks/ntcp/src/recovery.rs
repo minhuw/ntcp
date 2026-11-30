@@ -249,6 +249,9 @@ pub(crate) struct Congestion {
     algorithm: RecoveryAlgorithm,
     cubic: Option<Cubic>,
     hystart: Option<HyStart>,
+    // Match the pre-ade866e6 field layout for the r650 comparison. Each ACK
+    // still passes its context directly to the congestion controller.
+    _layout_pad: Option<StartupAck>,
     initial_window: InitialWindow,
     mss: u32,
     cwnd: u32,
@@ -298,6 +301,7 @@ impl Congestion {
             algorithm,
             cubic: None,
             hystart: None,
+            _layout_pad: None,
             initial_window,
             mss,
             cwnd: initial_window.bytes(mss),
