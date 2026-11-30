@@ -5677,13 +5677,19 @@ impl Endpoint {
                 return Ok(InputDisposition::Dropped);
             }
         }
-        // The Internet checksum adds the addresses in either direction.
-        let pseudo = self.slots[index]
-            .as_ref()
-            .unwrap()
-            .connection
-            .pseudo_header();
-        let parsed = pseudo.parse(bytes, metadata.tcp_checksum_verified);
+        // Prediction proves IPv4. Check its TCP length limit even on
+        // verified raw input, which arrives without an IP header.
+        let parsed = if metadata.tcp_checksum_verified {
+            wire::parse_verified_ipv4(bytes)
+        } else {
+            // The Internet checksum adds the addresses in either direction.
+            self.slots[index]
+                .as_ref()
+                .unwrap()
+                .connection
+                .pseudo_header()
+                .parse(bytes, false)
+        };
         let Some(segment) = self.admit_segment(
             |ep| ep.predicted_addresses(index),
             bytes,

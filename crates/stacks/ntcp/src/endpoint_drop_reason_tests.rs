@@ -167,6 +167,20 @@ fn tcp_invalid_option() {
 fn pkt_too_big() {
     let mut p = pair();
     assert_eq!(p.input_b(&vec![0; 70_000]), [DropReason::PktTooBig]);
+
+    // Raw input can match the established IPv4 tuple even when the TCP
+    // segment plus the minimum IPv4 header exceeds the total length field.
+    let mut bytes = segment(p.next, Some(p.ts), &[]);
+    bytes.resize(usize::from(u16::MAX) - 20 + 1, 0);
+    let metadata = crate::RxPacketMetadata {
+        tcp_checksum_verified: true,
+        ..Default::default()
+    };
+    let reasons = recorded(&mut p.b, |b| {
+        b.input_with_metadata(3_000, ab(), 0, Ipv4Options::default(), &bytes, metadata)
+            .unwrap();
+    });
+    assert_eq!(reasons, [DropReason::PktTooBig]);
 }
 
 #[test]

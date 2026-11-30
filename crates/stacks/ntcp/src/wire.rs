@@ -114,6 +114,8 @@ pub enum WireError {
     OutputTooSmall,
 }
 
+const IPV4_SEGMENT_LIMIT: u32 = u16::MAX as u32 - 20;
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PseudoHeader {
     limit: u32,
@@ -124,7 +126,7 @@ impl PseudoHeader {
     pub(crate) fn new(ip: IpMetadata) -> Result<Self, WireError> {
         let (limit, addresses) = match (ip.source, ip.destination) {
             (IpAddr::V4(src), IpAddr::V4(dst)) => (
-                u32::from(u16::MAX) - 20,
+                IPV4_SEGMENT_LIMIT,
                 u64::from(u32::from(src)) + u64::from(u32::from(dst)),
             ),
             (IpAddr::V6(src), IpAddr::V6(dst)) => (
@@ -147,13 +149,7 @@ impl PseudoHeader {
     }
 
     pub(crate) fn parse(self, bytes: &[u8], verified: bool) -> Result<Segment<'_>, WireError> {
-        if bytes.len() > self.limit as usize {
-            return Err(WireError::TooLong);
-        }
-        parse_segment(
-            bytes,
-            (!verified).then(|| u64::from(self.sum) + bytes.len() as u64),
-        )
+        parse_limited(bytes, self.limit, (!verified).then_some(self.sum))
     }
 
     fn sum(self, len: u32) -> u32 {
@@ -172,7 +168,7 @@ impl PseudoHeader {
 
 fn checked_length(ip: IpMetadata, len: usize) -> Result<u32, WireError> {
     let limit = match (ip.source, ip.destination) {
-        (IpAddr::V4(_), IpAddr::V4(_)) => u16::MAX as u32 - 20,
+        (IpAddr::V4(_), IpAddr::V4(_)) => IPV4_SEGMENT_LIMIT,
         (IpAddr::V6(_), IpAddr::V6(_)) => u32::MAX,
         _ => return Err(WireError::AddressFamily),
     };
@@ -471,6 +467,18 @@ pub fn parse(ip: IpMetadata, bytes: &[u8]) -> Result<Segment<'_>, WireError> {
 pub(crate) fn parse_unchecked(ip: IpMetadata, bytes: &[u8]) -> Result<Segment<'_>, WireError> {
     checked_length(ip, bytes.len())?;
     parse_segment(bytes, None)
+}
+
+pub(crate) fn parse_verified_ipv4(bytes: &[u8]) -> Result<Segment<'_>, WireError> {
+    parse_limited(bytes, IPV4_SEGMENT_LIMIT, None)
+}
+
+#[inline]
+fn parse_limited(bytes: &[u8], limit: u32, sum: Option<u32>) -> Result<Segment<'_>, WireError> {
+    if bytes.len() > limit as usize {
+        return Err(WireError::TooLong);
+    }
+    parse_segment(bytes, sum.map(|sum| u64::from(sum) + bytes.len() as u64))
 }
 
 #[inline]
