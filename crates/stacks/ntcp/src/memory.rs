@@ -478,6 +478,17 @@ impl Budget {
             .saturating_add_signed(share.reserve)
     }
 
+    // Outside pressure, any socket may grow up to tcp_mem[0], regardless
+    // of its fair share. Only a sole owner knows that room locally.
+    #[inline]
+    pub(crate) fn local_low_room(&self, own_low: impl FnOnce() -> usize) -> usize {
+        if self.shared_counts {
+            return 0;
+        }
+        let low = self.share.as_ref().map_or_else(own_low, |share| share.limits.low);
+        low.saturating_sub(self.charged)
+    }
+
     // Live connections counted for the fair share: the group's, or its own.
     pub(crate) fn sockets(&self) -> usize {
         if self.shared_counts {

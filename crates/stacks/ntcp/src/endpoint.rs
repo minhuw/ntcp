@@ -1380,11 +1380,7 @@ impl Slot {
             connection.update_time(now)?;
         }
         let (count, update) = connection.read_stream(out)?;
-        if connection.receive_tuned()
-            && let Some(target) = connection.receive_space_adjust()
-        {
-            connection.raise_receive_clamp(target);
-        }
+        connection.adjust_receive_space_if_due();
         let waiting =
             !reserved && connection.awaiting_stream_data(connection.open_readable_bytes());
         let charge = connection.settle_receive_charge();
@@ -5321,22 +5317,35 @@ impl Endpoint {
         } else {
             None
         };
-        let slot = self.slots[index].as_ref().unwrap();
-        let pressure = self.budget.under_pressure();
-        // A pure ACK on an established stream does not schedule an incoming
-        // skb. The next data-bearing input takes its own snapshot of room.
-        let needs_room = !PREDICTED || !segment.payload.is_empty()
-            || segment.header.flags != ACK || slot.connection.state() != State::Established;
-        let limits = needs_room.then(|| self.receive_budget(&slot.connection, pressure));
         let slot = self.slots[index].as_mut().unwrap();
-        slot.connection.hold_establishment = hold;
-        slot.connection.memory_pressure = pressure;
-        if let Some((room, low)) = limits {
+        let pressure = self.budget.under_pressure();
+        let backing = backing.unwrap_or(&mut self.ingress);
+        // Only text schedules a frame. A backend frame keeps its truesize
+        // through trimming; a copied segment takes at most its payload length.
+        if !segment.payload.is_empty() {
+            let frame_size = backing
+                .as_ref()
+                .map_or(segment.payload.len(), RxFrame::truesize);
+            let own_low = || self.config.buffer_memory().low;
+            let (room, low) = if !pressure
+                && Connection::receive_frame_fits(self.budget.local_low_room(own_low), frame_size)
+            {
+                (usize::MAX, true)
+            } else {
+                Self::receive_budget(
+                    &self.budget,
+                    &self.config,
+                    &slot.connection,
+                    pressure,
+                    frame_size,
+                )
+            };
             slot.connection.receive_room = room;
             slot.connection.receive_memory_low = low;
         }
+        slot.connection.hold_establishment = hold;
+        slot.connection.memory_pressure = pressure;
         slot.received_dscp = Some(traffic_class >> 2);
-        let backing = backing.unwrap_or(&mut self.ingress);
         let backing = (!segment.payload.is_empty() && backing.is_some()).then_some(backing);
         // Ingress admission checked these timestamps and any GRO size
         // against the parsed segment before choosing an owner.
@@ -6161,16 +6170,33 @@ impl Endpoint {
     // The budget's room for a connection's receive memory: Linux's
     // __sk_mem_raise_allocated for SK_MEM_RECV, which grants a socket below
     // tcp_rmem[0] whatever pressure.
-    fn receive_budget(&self, connection: &Connection, pressure: bool) -> (usize, bool) {
-        let memory = self.memory();
-        let allocated = self.budget.allocated();
+    fn receive_budget(
+        budget: &crate::memory::Budget,
+        config: &EndpointConfig,
+        connection: &Connection,
+        pressure: bool,
+        frame_size: usize,
+    ) -> (usize, bool) {
+        let forward = connection.receive_forward();
+        // Prepaid bytes remain available even if another owner filled the
+        // budget. Only a prune outside pressure can use the low watermark.
+        // An established ACK leaves its receive queue intact before text.
+        if Connection::receive_frame_fits(forward, frame_size)
+            && (pressure
+                || connection.state() == State::Established
+                    && connection.receive_queue_within_limit())
+        {
+            return (usize::MAX, false);
+        }
+        let memory = budget.memory(config.buffer_memory());
+        let allocated = budget.allocated();
         let mut room = memory.high.saturating_sub(allocated);
         if !connection.receive_below_min() {
-            let sockets = self.budget.sockets();
+            let sockets = budget.sockets();
             // A connection's charged storage is part of this endpoint's
             // charge even in a shared group. Walk the socket's allocations
             // only if this upper bound could reach its fair share.
-            if self.budget.charged().saturating_mul(sockets) >= memory.high
+            if budget.charged().saturating_mul(sockets) >= memory.high
                 && connection
                     .buffer_charge()
                     .saturating_add(connection.send_chunk_bytes())
@@ -6185,10 +6211,7 @@ impl Endpoint {
         }
         // Its forward allocation is charged already: sk_rmem_schedule takes
         // what sk_forward_alloc covers before __sk_mem_schedule.
-        (
-            room.saturating_add(connection.receive_forward()),
-            allocated < memory.low,
-        )
+        (room.saturating_add(forward), allocated < memory.low)
     }
 
     // Counts what a connection's receive memory rules did, and records the
@@ -16620,6 +16643,79 @@ mod receive_forward_tests {
         assert_eq!(b.memory_counters().prune_called, prunes);
         assert!(b.buffer_bytes() <= cap);
         assert_eq!(forward(&b, x.1), kept);
+    }
+
+    #[test]
+    fn receive_admission_includes_the_entry_at_the_largest_representable_room() {
+        let entry = crate::rx_queue::RX_ENTRY_TRUESIZE;
+        for max in [u32::MAX as usize, usize::MAX] {
+            assert!(Connection::receive_frame_fits(max, max - entry));
+            assert!(!Connection::receive_frame_fits(max, max - entry + 1));
+            assert!(!Connection::receive_frame_fits(max, max));
+        }
+    }
+
+    #[test]
+    fn unsettled_queue_growth_does_not_spend_forward_until_settlement() {
+        let (mut a, mut b, listener) = endpoints(1 << 16);
+        let ids = connect(&mut a, &mut b, listener, 40000);
+        request(&mut a, &mut b, ids, 100);
+        let kept = forward(&b, ids.1);
+        let before = storage(&b, ids.1);
+        assert_eq!(a.write(ids.0, &[1; 1000]), Ok(1000));
+        let mut bytes = [0; 2048];
+        let packet = a.poll_transmit(0, &mut bytes, 16).unwrap().packet.unwrap();
+        let segment = wire::parse(packet.ip, &bytes[..packet.len]).unwrap();
+        let c = &mut b.slots[ids.1.slot].as_mut().unwrap().connection;
+        c.input_backed_no_metadata_in(&mut b.tx_pool, 0, 0, &segment, None)
+            .unwrap();
+        let growth = c.receive_queue().storage() - before;
+        assert!(growth > kept);
+        assert_eq!(c.receive_forward(), kept);
+        let (old, new) = c.settle_receive_charge().unwrap();
+        assert_eq!(new - old, growth - kept);
+        assert_eq!(c.receive_forward(), 0);
+        b.recharge(old, new);
+        balanced(&b);
+    }
+
+    #[test]
+    fn prepaid_frames_and_queue_overhead_track_shared_room() {
+        let cap = 1 << 16;
+        let (mut a, mut b, listener) = endpoints(cap);
+        let ids = connect(&mut a, &mut b, listener, 40000);
+        let frame = 1000;
+        request(&mut a, &mut b, ids, frame);
+        let kept = forward(&b, ids.1);
+        assert!((frame..frame + crate::rx_queue::RX_ENTRY_TRUESIZE).contains(&kept));
+
+        let limits = crate::BufferMemory {
+            low: cap / 2,
+            pressure: cap - 1,
+            high: cap,
+        };
+        let group = crate::SharedBufferMemory::new(2, Some(limits), 1).unwrap();
+        let mut other = Endpoint::new(config(cap), [3; 32], 0, |_| true).unwrap();
+        b.share_buffer_memory(&group, 0).unwrap();
+        other.share_buffer_memory(&group, 1).unwrap();
+        other.set_embedding_charge(cap - group.buffer_bytes());
+        assert!(b.memory_pressure());
+
+        // The smaller segment's frame and entry both fit the prepaid charge.
+        let prunes = b.memory_counters().prune_called;
+        assert_eq!(request(&mut a, &mut b, ids, 100), 0);
+        assert_eq!(b.memory_counters().prune_called, prunes);
+        other.set_embedding_charge(0);
+        assert!(!b.memory_pressure());
+        assert_eq!(request(&mut a, &mut b, ids, frame), 0);
+        assert_eq!(b.memory_counters().prune_called, prunes);
+
+        // The original frame fits, but scheduling also checks its entry.
+        // At the cap it goes through prune and empty-queue force, which
+        // answers the peer with a zero window.
+        other.set_embedding_charge(cap - group.buffer_bytes());
+        assert_eq!(request(&mut a, &mut b, ids, frame), 0);
+        assert_eq!(b.memory_counters().prune_called, prunes + 1);
     }
 
     #[test]

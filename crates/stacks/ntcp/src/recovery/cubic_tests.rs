@@ -132,7 +132,7 @@ fn cubic_ecn_one_mss_floor_no_ece_growth_and_idle_restart() {
         assert!(c.cwnd >= 1000 && c.ssthresh >= 2000);
         let before = c.cwnd;
         c.prepare_ack(1, Some(1), end, flight, MAX_WINDOW);
-        c.on_ack_with_ecn(end, flight, 0, true);
+        c.on_ack_with_ecn(end, flight, 0, true, None);
         assert_eq!(c.cwnd, before);
         ack = end.wrapping_add(1);
         flight = c.cwnd;
@@ -203,12 +203,12 @@ fn hystart_exit_is_authoritative_and_congestion_disables_initial_startup() {
                 1000,
                 MAX_WINDOW,
             );
-            c.prepare_startup_ack(StartupAck {
+            let startup_ack = Some(StartupAck {
                 rtt: Some(if round == 0 { 100_000 } else { 113_000 }),
                 snd_nxt: end,
                 paced: false,
             });
-            c.on_ack(ack, 1000, (10 - n) * 1000);
+            c.on_ack_with_ecn(ack, 1000, (10 - n) * 1000, false, startup_ack);
         }
         base = end;
     }
@@ -570,12 +570,12 @@ fn cubic_no_sack_cwnd_basis_keeps_app_and_receiver_growth_guards() {
                 flight,
                 if receiver_limited { 5000 } else { MAX_WINDOW },
             );
-            c.prepare_startup_ack(StartupAck {
+            let startup_ack = Some(StartupAck {
                 rtt: Some(100),
                 snd_nxt: end,
                 paced: false,
             });
-            assert!(!c.on_ack(end, flight, 0));
+            assert!(!c.on_ack_with_ecn(end, flight, 0, false, startup_ack));
             assert_eq!(c.cwnd(), 10000);
             for duplicate in 1..=3 {
                 assert_eq!(

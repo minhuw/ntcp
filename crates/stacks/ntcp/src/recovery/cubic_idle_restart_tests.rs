@@ -8,7 +8,7 @@ fn ca(recovery: RecoveryAlgorithm, base: Seq) -> (Congestion, Seq) {
     c.on_data_sent(0, 10000, first, false);
     assert!(c.on_ecn(base, 10000, first));
     c.prepare_ack(100000, Some(100000), first, 10000, MAX_WINDOW);
-    c.on_ack_with_ecn(first, 10000, 0, true);
+    c.on_ack_with_ecn(first, 10000, 0, true, None);
     let flight = c.cwnd();
     let next = first.wrapping_add(flight);
     c.on_data_sent(200000, flight, next, false);

@@ -249,7 +249,6 @@ pub(crate) struct Congestion {
     algorithm: RecoveryAlgorithm,
     cubic: Option<Cubic>,
     hystart: Option<HyStart>,
-    startup_ack: Option<StartupAck>,
     initial_window: InitialWindow,
     mss: u32,
     cwnd: u32,
@@ -299,7 +298,6 @@ impl Congestion {
             algorithm,
             cubic: None,
             hystart: None,
-            startup_ack: None,
             initial_window,
             mss,
             cwnd: initial_window.bytes(mss),
@@ -374,8 +372,8 @@ impl Congestion {
         }
     }
 
-    pub(crate) fn prepare_startup_ack(&mut self, context: StartupAck) {
-        self.startup_ack = self.hystart.as_ref().map(|_| context);
+    pub(crate) fn has_hystart(&self) -> bool {
+        self.hystart.is_some()
     }
 
     // Caller invokes only after committed data output and SND.NXT accounting.
@@ -494,7 +492,6 @@ impl Congestion {
     pub(crate) fn commit_probe_response(&mut self) {
         if let Some(response) = self.probe_response.take() {
             self.hystart = None;
-            self.startup_ack = None;
             if let Some(cubic) = &mut self.cubic {
                 cubic.congestion(self.cwnd);
             }
@@ -649,7 +646,7 @@ impl Congestion {
 
     #[cfg(test)]
     pub(crate) fn on_ack(&mut self, ack: Seq, acked: u32, flight_after_ack: u32) -> bool {
-        self.on_ack_with_ecn(ack, acked, flight_after_ack, false)
+        self.on_ack_with_ecn(ack, acked, flight_after_ack, false, None)
     }
 
     // Call only for advancing cumulative ACKs; acked counts new data bytes.
@@ -853,15 +850,21 @@ impl Congestion {
         acked: u32,
         flight_after_ack: u32,
         ece: bool,
+        startup_ack: Option<StartupAck>,
     ) -> bool {
-        self.on_delivery_ack::<false>(ack, acked, flight_after_ack, ece)
+        self.on_delivery_ack::<false>(ack, acked, flight_after_ack, ece, startup_ack)
     }
 
     /// A cumulative data ACK that covers the whole flight, already
     /// validated for ordinary non-ECN congestion processing.
-    pub(crate) fn on_drained_ack(&mut self, ack: Seq, acked: u32) -> bool {
+    pub(crate) fn on_drained_ack(
+        &mut self,
+        ack: Seq,
+        acked: u32,
+        startup_ack: Option<StartupAck>,
+    ) -> bool {
         debug_assert!(acked != 0 && !self.in_recovery() && self.ecn_prr.is_none());
-        self.on_delivery_ack::<true>(ack, acked, 0, false)
+        self.on_delivery_ack::<true>(ack, acked, 0, false, startup_ack)
     }
 
     fn on_delivery_ack<const DRAINED: bool>(
@@ -870,6 +873,7 @@ impl Congestion {
         acked: u32,
         flight_after_ack: u32,
         ece: bool,
+        startup_ack: Option<StartupAck>,
     ) -> bool {
         if self
             .retransmitted_end
@@ -991,8 +995,7 @@ impl Congestion {
             //# When _cwnd_ is no more than _ssthresh_, CUBIC MUST employ a slow
             //# start algorithm.
             if !self.congestion_avoidance && self.cwnd <= self.ssthresh {
-                if let (Some(hystart), Some(context)) = (&mut self.hystart, self.startup_ack.take())
-                {
+                if let (Some(hystart), Some(context)) = (&mut self.hystart, startup_ack) {
                     let (increase, exit) = hystart.ack(
                         ack,
                         context,
@@ -1503,7 +1506,6 @@ impl Congestion {
     //# during fast recovery.
     fn reduce_threshold(&mut self, flight: u32) {
         self.hystart = None;
-        self.startup_ack = None;
         // Optional RFC 9438 sections 4.6/4.8 are the scoped exception to
         // RFC 5681's half-flight threshold, not a recovery-algorithm change.
         if let Some(cubic) = &mut self.cubic {
@@ -1604,7 +1606,6 @@ impl Congestion {
         self.end_ecn_prr();
         self.commit_probe_response();
         self.hystart = None;
-        self.startup_ack = None;
         // Repeated RTOs for the same unacknowledged segment retain ssthresh.
         // RFC 3168 section 6.1.2: loss of a retransmission is new congestion,
         // even inside the ECN epoch. An original-flight loss shares its reduction.
@@ -2821,11 +2822,17 @@ mod tests {
                     assert!(!c.on_ack(end.wrapping_add(1 << 31), 1, 8_000));
                     assert!(c.sack_recovery);
                     assert!(!c.on_ack(base.wrapping_add(2_000), 2_000, 6_000));
-                    assert!(!c.on_ack_with_ecn(base.wrapping_add(3_000), 1_000, 5_000, true));
+                    assert!(!c.on_ack_with_ecn(base.wrapping_add(3_000), 1_000, 5_000, true, None));
                     assert_eq!(c.cwnd(), 4_000);
                     assert_eq!(c.acknowledged, 0);
                     assert!(c.sack_recovery);
-                    assert!(!c.on_ack_with_ecn(end.wrapping_add(extra), 5_000 + extra, 0, true));
+                    assert!(!c.on_ack_with_ecn(
+                        end.wrapping_add(extra),
+                        5_000 + extra,
+                        0,
+                        true,
+                        None
+                    ));
                     assert!(!c.sack_recovery);
                     assert_eq!(c.cwnd(), 2_000);
                     assert_eq!(c.recover, if extra == 0 { Some(end) } else { None });
@@ -2953,7 +2960,13 @@ mod tests {
                 c.on_retransmit(base.wrapping_add(1_000));
                 assert_eq!(c.retransmitted_end, Some(base.wrapping_add(3_000)));
                 c.timeout_retransmitted = true;
-                assert!(!c.on_ack_with_ecn(base.wrapping_add(acked), acked, 16_000 - acked, true));
+                assert!(!c.on_ack_with_ecn(
+                    base.wrapping_add(acked),
+                    acked,
+                    16_000 - acked,
+                    true,
+                    None
+                ));
                 assert!(!c.timeout_retransmitted);
                 assert_eq!(c.retransmitted_end.is_some(), acked < 3_000);
                 assert_eq!(c.cwnd(), 8_000);
@@ -3498,10 +3511,10 @@ mod tests {
                 assert_eq!(c.ssthresh(), 2_000);
                 assert!(!c.on_ecn(base, 2_000, end));
                 assert_eq!(
-                    c.on_ack_with_ecn(base.wrapping_add(1_000), 1_000, 1_000, true),
+                    c.on_ack_with_ecn(base.wrapping_add(1_000), 1_000, 1_000, true, None),
                     algorithm == RecoveryAlgorithm::NewReno
                 );
-                assert!(!c.on_ack_with_ecn(end, 1_000, 0, true));
+                assert!(!c.on_ack_with_ecn(end, 1_000, 0, true, None));
                 assert!(!c.fast_recovery);
                 assert!(!c.on_ecn(end, 2_000, end));
                 assert!(c.on_ecn(end.wrapping_add(1), 2_000, end.wrapping_add(2_000)));
@@ -3525,6 +3538,33 @@ mod tests {
                 assert_eq!(c.cwnd(), 1_000);
             }
         }
+    }
+
+    #[test]
+    fn hystart_suppressed_ack_does_not_supply_the_next_acks_sample() {
+        let mut c = Congestion::new(
+            1000,
+            RecoveryAlgorithm::NewReno,
+            InitialWindow::Iw10,
+            Seq(0),
+        )
+        .with_congestion(CongestionAlgorithm::Cubic, CallerTimebase::default());
+        let end = Seq(8001);
+        let sampled = StartupAck {
+            rtt: Some(100),
+            snd_nxt: end,
+            paced: false,
+        };
+        c.on_ack_with_ecn(Seq(1001), 1000, 7000, true, Some(sampled));
+        assert_eq!(c.startup_state(), Some((0, None, 0, None)));
+        let unsampled = StartupAck {
+            rtt: None,
+            ..sampled
+        };
+        c.on_ack_with_ecn(Seq(2001), 1000, 6000, false, Some(unsampled));
+        assert_eq!(c.startup_state(), Some((0, None, 0, Some(end))));
+        c.on_ack_with_ecn(Seq(3001), 1000, 5000, false, Some(sampled));
+        assert_eq!(c.startup_state(), Some((1, None, 0, Some(end))));
     }
 
     #[test]
@@ -3632,7 +3672,7 @@ mod tests {
                 a.on_data_sent(now, acked, ack, rng.chance(70));
                 let sample = (!rng.chance(10)).then_some(rtt);
                 a.prepare_ack(now, sample, ack, acked, a.cwnd().saturating_add(mss));
-                a.prepare_startup_ack(StartupAck {
+                let startup_ack = Some(StartupAck {
                     rtt: sample,
                     snd_nxt: ack,
                     paced,
@@ -3641,7 +3681,7 @@ mod tests {
                 // Only compare under on_drained_ack's preconditions.
                 if a.in_recovery() || a.ecn_prr.is_some() {
                     a.observe_ack_advance(una, ack);
-                    a.on_ack_with_ecn(ack, acked, 0, false);
+                    a.on_ack_with_ecn(ack, acked, 0, false, startup_ack);
                     una = ack;
                     continue;
                 }
@@ -3673,8 +3713,8 @@ mod tests {
                 }
                 let had_hystart = a.hystart.is_some();
 
-                let ret_drained = a.on_drained_ack(test_ack, test_acked);
-                let ret_general = b.on_ack_with_ecn(test_ack, test_acked, 0, false);
+                let ret_drained = a.on_drained_ack(test_ack, test_acked, startup_ack);
+                let ret_general = b.on_ack_with_ecn(test_ack, test_acked, 0, false, startup_ack);
 
                 assert_eq!(
                     ret_drained, ret_general,
@@ -3714,7 +3754,7 @@ mod tests {
                     now += 1_000;
                     a.on_data_sent(now, 8_000 - k * 1000, flight_end, true);
                     a.prepare_ack(now, Some(rtt), ack, 1000, a.cwnd());
-                    a.prepare_startup_ack(StartupAck {
+                    let startup_ack = Some(StartupAck {
                         rtt: Some(rtt),
                         snd_nxt: flight_end,
                         paced: false,
@@ -3724,8 +3764,8 @@ mod tests {
                         a.observe_ack_advance(una, ack);
                         b.observe_ack_advance(una, ack);
                         assert_eq!(
-                            a.on_drained_ack(ack, 1000),
-                            b.on_ack_with_ecn(ack, 1000, 0, false)
+                            a.on_drained_ack(ack, 1000, startup_ack),
+                            b.on_ack_with_ecn(ack, 1000, 0, false, startup_ack)
                         );
                         assert_eq!(format!("{a:?}"), format!("{b:?}"));
                         if a.hystart.is_none() {
@@ -3733,7 +3773,7 @@ mod tests {
                         }
                     } else {
                         a.observe_ack_advance(una, ack);
-                        a.on_ack_with_ecn(ack, 1000, remaining, false);
+                        a.on_ack_with_ecn(ack, 1000, remaining, false, startup_ack);
                     }
                     una = ack;
                 }

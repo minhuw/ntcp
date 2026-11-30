@@ -264,6 +264,39 @@ fn the_first_drs_measure_is_ten_full_segments_of_payload() {
     }
 }
 
+#[test]
+fn drs_finishes_the_measure_on_an_eof_read_at_exactly_one_rtt() {
+    for scale in [1, 1_000] {
+        let mut cfg = bulk_receiver(true);
+        cfg.connection.timebase.units_per_second = 1_000_000 * scale;
+        let mut a = Endpoint::new(cfg.clone(), [1; 32], 0, |_| true).unwrap();
+        let mut b = Endpoint::new(cfg, [2; 32], 0, |_| true).unwrap();
+        let mut trace = [Vec::new(), Vec::new()];
+        let (client, server) = connect(&mut a, &mut b, 40000, &mut trace);
+        let space = |b: &Endpoint| b.slot(server).unwrap().connection.receive_space();
+        let initial = space(&b);
+        let mut bytes = [0; 32_768];
+        // The bulk data will echo a fresh timestamp from this ACK.
+        let rtt = 1_000 * scale;
+        a.write(client, b"x").unwrap();
+        exchange(&mut a, &mut b, rtt, &mut trace);
+        assert_eq!(b.read(server, &mut bytes).unwrap(), 1);
+        assert_eq!(a.write(client, &bytes).unwrap(), bytes.len());
+        a.shutdown(client).unwrap();
+        exchange(&mut a, &mut b, 2 * rtt, &mut trace);
+        assert_eq!(b.slot(server).unwrap().connection.receive_rtt_us(), 1_000);
+
+        // Start a new measure while most of the data is still unread.
+        assert_eq!(b.read(server, &mut bytes[..1]).unwrap(), 1);
+        b.advance_clock(3 * rtt - 1).unwrap();
+        assert_eq!(b.read(server, &mut bytes).unwrap(), bytes.len() - 1);
+        assert_eq!(space(&b), initial);
+        b.advance_clock(3 * rtt).unwrap();
+        assert_eq!(b.read(server, &mut bytes).unwrap(), 0);
+        assert_eq!(space(&b), bytes.len() - 1);
+    }
+}
+
 // The packets of a short bulk transfer from a client of `config`.
 fn transfer(config: &EndpointConfig) -> [Vec<Vec<u8>>; 2] {
     let mut a = Endpoint::new(config.clone(), [1; 32], 0, |_| true).unwrap();

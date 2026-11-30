@@ -1119,11 +1119,9 @@ pub(crate) struct Connection {
     received_read: u64,
     received_total: u64,
     ack_ato: u64,
-    // Set by the Endpoint for each input: the budget's room for this
-    // connection's receive memory (Linux's sk_rmem_schedule ->
-    // __sk_mem_raise_allocated for SK_MEM_RECV), and whether the budget is
-    // below its low threshold (sk_memory_allocated < tcp_mem[0],
-    // `receive_memory_low`).
+    // Set by the Endpoint for each input with text: MAX if the entire
+    // frame fits the budget, otherwise the exact room for a trimmed frame
+    // and any prune. Only the current input may schedule against it.
     pub(crate) receive_room: usize,
     persist_interval: u64,
     progress_at: Instant,
@@ -2943,7 +2941,7 @@ impl Connection {
         {
             return None;
         }
-        // PTO sizing uses the same original-packet count as eligibility.
+        // Reuse the ledger's original data packet count if this event arms a PTO.
         let counts = self.rack.packet_counts();
         (counts.sacked == 0).then_some(counts.unacked)
     }
@@ -3032,57 +3030,55 @@ impl Connection {
         self.select_loss_timer();
     }
 
-    fn tlp_deadline_from_short(
-        &self,
-        unacked_packets: u32,
-        has_short: bool,
-    ) -> Option<Instant> {
-        // Preserve a short flight's peer ACK budget without imposing that
-        // delay on full-sized flights. A separate scheduling margin covers
-        // local timing variance for sampled multi-packet flights.
-        let pto = self.rtt.srtt().map_or_else(
-            || self.config.timebase.ticks_from_us(1_000_000),
-            |srtt| {
-                let peer_delay = self
-                    .config
-                    .timebase
-                    .ticks_from_us(self.config.peer_max_ack_delay_us);
-                let fin_packet = u32::from(self.fin_sequence.is_some_and(|fin| {
-                    fin.at_or_after(self.snd_una)
-                        && (self.fin_standalone || fin == self.snd_una)
-                }));
-                let packets = unacked_packets + fin_packet;
-                let delay = if packets == 1 {
-                    peer_delay
-                } else if packets > 1 {
-                    // Conservative scheduling allowance, not delivery or
-                    // congestion credit. Preserve RTO as the outer cap.
-                    self.config
-                        .timebase
-                        .ticks_from_us(self.config.tlp_timer_margin_us)
-                } else {
-                    0
-                };
-                let pto = srtt.saturating_mul(2).saturating_add(delay);
-                // A singleton's PTO already includes the peer delay in
-                // full. A short original can only raise a larger flight's
-                // timeout (or one whose originals were split).
-                if packets != 1 && has_short {
-                    pto.max(srtt.saturating_add(peer_delay))
-                } else {
-                    pto
-                }
-                .max(1)
-            },
-        );
-        self.rto_deadline
-            .map(|rto| self.now.saturating_add(pto).min(rto))
+    fn tlp_interval(
+        config: &ConnectionConfig,
+        srtt: Option<u64>,
+        packets: u32,
+        has_short: impl FnOnce() -> bool,
+    ) -> u64 {
+        let Some(srtt) = srtt else {
+            return config.timebase.ticks_from_us(1_000_000);
+        };
+        let peer_delay = || config.timebase.ticks_from_us(config.peer_max_ack_delay_us);
+        let mut pto = srtt.saturating_mul(2);
+        if packets == 1 {
+            return pto.saturating_add(peer_delay()).max(1);
+        }
+        if packets > 1 {
+            pto = pto.saturating_add(config.timebase.ticks_from_us(config.tlp_timer_margin_us));
+        }
+        // Short originals retain their peer-delay floor even when ledger
+        // splits leave no whole outstanding packet.
+        if has_short() {
+            pto = pto.max(srtt.saturating_add(peer_delay()));
+        }
+        pto.max(1)
+    }
+
+    fn tlp_flight_packets(&self, data_packets: u32) -> u32 {
+        // A standalone FIN, or the FIN left after its data was acknowledged,
+        // counts as one more packet than the data ledger reports.
+        let fin_packet = self.fin_sequence.is_some_and(|fin| {
+            fin.at_or_after(self.snd_una) && (self.fin_standalone || fin == self.snd_una)
+        });
+        data_packets + u32::from(fin_packet)
+    }
+
+    fn capped_tlp_deadline(&mut self, packets: u32, rto: Instant) -> Instant {
+        let pto = Self::tlp_interval(&self.config, self.rtt.srtt(), packets, || {
+            self.rack.has_short_transmission(self.mss as u32)
+        });
+        self.now.saturating_add(pto).min(rto)
     }
 
     #[cfg(debug_assertions)]
-    fn expected_tlp_deadline(&self, unacked_packets: u32) -> Option<Instant> {
-        let has_short = self.rack.has_short_transmission_ref(self.mss as u32);
-        self.tlp_deadline_from_short(unacked_packets, has_short)
+    fn expected_tlp_deadline(&self, data_packets: u32) -> Option<Instant> {
+        let rto = self.rto_deadline?;
+        let packets = self.tlp_flight_packets(data_packets);
+        let pto = Self::tlp_interval(&self.config, self.rtt.srtt(), packets, || {
+            self.rack.has_short_transmission_ref(self.mss as u32)
+        });
+        Some(self.now.saturating_add(pto).min(rto))
     }
 
     // The PTO deadline for `packets`, tlp_arm_packets() as the caller has
@@ -3091,16 +3087,11 @@ impl Connection {
     // (tcp_schedule_loss_probe).
     fn arm_tlp(&mut self, packets: Option<u32>) {
         debug_assert_eq!(packets, self.tlp_arm_packets::<false>());
-        if let Some(unacked_packets) = packets {
-            let has_short = self.rtt.srtt().is_some()
-                && unacked_packets
-                    + u32::from(self.fin_sequence.is_some_and(|fin| {
-                        fin.at_or_after(self.snd_una)
-                            && (self.fin_standalone || fin == self.snd_una)
-                    }))
-                    != 1
-                && self.rack.has_short_transmission(self.mss as u32);
-            self.tlp_deadline = self.tlp_deadline_from_short(unacked_packets, has_short);
+        if let Some(data_packets) = packets {
+            self.tlp_deadline = self.rto_deadline.map(|rto| {
+                let packets = self.tlp_flight_packets(data_packets);
+                self.capped_tlp_deadline(packets, rto)
+            });
         }
     }
 
@@ -6301,22 +6292,27 @@ impl Connection {
         self.clear_persist();
         self.arm_send_queue(self.send.len() > self.snd_nxt.distance_from(self.send_base) as usize);
         self.keepalive_deadline = None;
-        let overdue = self.rto_deadline.is_some_and(|at| at <= self.now);
-        let packets = self.tlp_arm_packets::<true>();
-        if overdue || packets.is_none() {
-            self.tlp_deadline = None;
+        if let Some(rto) = self.rto_deadline
+            && rto > self.now
+            && let Some(packets) = self.tlp_arm_packets::<true>()
+        {
+            // Established stream output has no FIN. Eligibility excludes a
+            // RACK timer, so this PTO wins even when capped at the RTO.
+            let at = self.capped_tlp_deadline(packets, rto);
+            self.tlp_deadline = Some(at);
+            self.loss_timer = Some((LossTimer::Pto, at));
         } else {
-            self.arm_tlp(packets);
+            self.tlp_deadline = None;
+            self.select_loss_timer();
         }
-        self.select_loss_timer();
         #[cfg(debug_assertions)]
-        self.assert_arm_submitted_stream_invariants(overdue);
+        self.assert_arm_submitted_stream_invariants();
     }
 
     // Pure `&self` verification that `arm_work_with_probe(true)` (followed by
     // clearing TLP when RTO is already overdue) leaves the exact same timer state.
     #[cfg(debug_assertions)]
-    fn assert_arm_submitted_stream_invariants(&self, overdue: bool) {
+    fn assert_arm_submitted_stream_invariants(&self) {
         debug_assert!(!self.early_response_eligible() && self.synchronized());
         debug_assert!(!self.keepalive_pending && self.keepalive_deadline.is_none());
         debug_assert!(!self.tlp_pending);
@@ -6328,6 +6324,7 @@ impl Connection {
             "submitted stream left stale persist state"
         );
         let expected_packets = self.tlp_arm_packets::<false>();
+        let overdue = self.rto_deadline.is_some_and(|at| at <= self.now);
         let expected_tlp = if overdue || self.rack.deadline.is_some() {
             None
         } else {
@@ -7891,10 +7888,6 @@ impl Connection {
         self.rcvq_space
     }
 
-    pub(crate) fn receive_tuned(&self) -> bool {
-        self.receive_tuned
-    }
-
     // Linux's tcp_rcv_rtt_update: a sample of `sample` microseconds. A
     // smaller one replaces the estimate. A larger one is ignored when it
     // timed a whole window (`whole_window`), which an application stalled
@@ -7960,6 +7953,25 @@ impl Connection {
         }
     }
 
+    #[inline]
+    pub(crate) fn adjust_receive_space_if_due(&mut self) {
+        if self.receive_space_adjust_due()
+            && let Some(target) = self.receive_space_adjust()
+        {
+            self.raise_receive_clamp(target);
+        }
+    }
+
+    #[inline]
+    fn receive_space_adjust_due(&self) -> bool {
+        if !self.receive_tuned || self.rcv_rtt_us8 == 0 {
+            return false;
+        }
+        // The whole-microsecond RTT fits in either supported tick unit.
+        let rtt_us = u64::from(self.rcv_rtt_us8 >> 3);
+        self.now.saturating_sub(self.rcvq_time) >= self.config.timebase.ticks_from_us(rtt_us)
+    }
+
     // Linux's tcp_rcv_space_adjust, after a read: once a receiver RTT has
     // passed since the measure began, the bytes read in it, less those
     // still unread, and if they exceed the most read in one RTT so far the
@@ -7967,17 +7979,7 @@ impl Connection {
     // current one. Reads the connection's clock as of its last event, as
     // Linux reads the cached tcp_mstamp.
     #[inline(never)]
-    pub(crate) fn receive_space_adjust(&mut self) -> Option<usize> {
-        if !self.receive_tuned || self.rcv_rtt_us8 == 0 {
-            return None;
-        }
-        let elapsed = self
-            .config
-            .timebase
-            .us_from_ticks(self.now.saturating_sub(self.rcvq_time));
-        if elapsed < u64::from(self.rcv_rtt_us8 >> 3) {
-            return None;
-        }
+    fn receive_space_adjust(&mut self) -> Option<usize> {
         let copied = (self.received_read - self.rcvq_seq) as i64 - self.receive.readable() as i64;
         let target = if copied > self.rcvq_space as i64 {
             self.rcvbuf_grow(copied as usize)
@@ -8023,7 +8025,7 @@ impl Connection {
     //= reason=Autotuning only raises window_clamp (receive_capacity) and rcv_ssthresh; it never lowers either, so no right edge already offered moves left.
     //# A TCP receiver SHOULD NOT shrink the window, i.e., move the right window
     //# edge to the left (SHLD-14).
-    pub(crate) fn raise_receive_clamp(&mut self, target: usize) {
+    fn raise_receive_clamp(&mut self, target: usize) {
         self.config.receive_capacity = target;
     }
 
@@ -8150,21 +8152,46 @@ impl Connection {
         self.receive.rmem() < self.receive_min
     }
 
-    // Linux's tcp_try_rmem_schedule for a segment whose frame would hold
-    // `incoming` bytes of truesize (with RX_ENTRY_TRUESIZE), arriving at
+    // Linux's tcp_try_rmem_schedule for the accepted `count` bytes at
     // `seq`: if the queue is past its limit or the budget has no room for
-    // it, prune (`prune_queue`), then drop out-of-order data until the
+    // the frame and its entry, prune, then drop out-of-order data until the
     // budget has room. False if the segment cannot be taken.
-    fn try_rmem_schedule(&mut self, seq: Seq, incoming: usize) -> bool {
-        let queued = self.receive.rmem();
-        if incoming <= self.receive_room && (queued == 0 || queued <= self.receive_limit()) {
+    fn try_rmem_schedule(
+        &mut self,
+        seq: Seq,
+        count: usize,
+        backing: Option<&crate::RxFrame>,
+    ) -> bool {
+        let queue_fits = self.receive_queue_within_limit();
+        // The whole segment already fits the budget, including any prefix
+        // the sequence/window checks trimmed. Pruning still checks the queue.
+        // A u32 backend truesize plus its entry always fits usize on 64-bit
+        // hosts, as does a copy (bounded by the maximum slice length). On
+        // 32-bit hosts even MAX room must check the actual frame below.
+        if usize::BITS > 32 && self.receive_room == usize::MAX && queue_fits {
             return true;
         }
-        self.prune_for_receive(seq, incoming)
+        let frame_size = backing.map_or_else(
+            || self.receive.incoming_truesize(count),
+            crate::RxFrame::truesize,
+        );
+        (queue_fits && Self::receive_frame_fits(self.receive_room, frame_size))
+            || self.prune_for_receive(seq, frame_size)
+    }
+
+    // Equivalent to frame + RX_ENTRY_TRUESIZE <= room, including when
+    // that sum would exceed usize::MAX. The entry has positive size.
+    pub(crate) fn receive_frame_fits(room: usize, frame: usize) -> bool {
+        room.saturating_sub(frame) >= RX_ENTRY_TRUESIZE
+    }
+
+    pub(crate) fn receive_queue_within_limit(&self) -> bool {
+        let queued = self.receive.rmem();
+        queued == 0 || queued <= self.receive_limit()
     }
 
     #[cold]
-    fn prune_for_receive(&mut self, seq: Seq, incoming: usize) -> bool {
+    fn prune_for_receive(&mut self, seq: Seq, frame_size: usize) -> bool {
         let storage = self.receive.storage();
         // The Endpoint's room for this input, plus what pruning freed.
         let room = |c: &Self| {
@@ -8174,7 +8201,7 @@ impl Connection {
         if !self.prune_queue(seq) {
             return false;
         }
-        while incoming > room(self) {
+        while !Self::receive_frame_fits(room(self), frame_size) {
             if !self.prune_ofo(seq) {
                 return false;
             }
@@ -9821,14 +9848,16 @@ impl Connection {
                 && !response_handshake
                 && let Some(sample) = self.rack.ack_sample
             {
-                self.congestion.observe_startup_ack(
-                    live_ack,
-                    crate::hystart::StartupAck {
-                        rtt: Some(sample),
-                        snd_nxt: self.snd_nxt,
-                        paced: self.pacing_enabled(),
-                    },
-                );
+                if self.congestion.has_hystart() {
+                    self.congestion.observe_startup_ack(
+                        live_ack,
+                        crate::hystart::StartupAck {
+                            rtt: Some(sample),
+                            snd_nxt: self.snd_nxt,
+                            paced: self.pacing_enabled(),
+                        },
+                    );
+                }
                 if self.rack_enabled() {
                     self.update_rtt(sample);
                 }
@@ -10673,7 +10702,9 @@ impl Connection {
             self.take_rtt(sample);
             self.syn_timed_out = false;
         }
-        if !syn_ack {
+        let retransmit = if syn_ack {
+            false
+        } else {
             // send_base is the cumulative DATA edge (unlike SEG.ACK it excludes
             // an acknowledged FIN), matching the successful-output data marker.
             //= https://www.rfc-editor.org/rfc/rfc9438#section-4.1.2
@@ -10694,13 +10725,15 @@ impl Connection {
             // causal-round gate used by the fixed-weight RTO estimator. RACK's
             // ledger excludes incomplete/retransmitted/previously delivered
             // originals even when time-based loss detection is disabled.
-            self.congestion
-                //= https://www.rfc-editor.org/rfc/rfc9406#section-4.3
-                //= reason=At most one fresh original-delivery RTT per ACK, independent of RTO estimator gating; Karn-safe scalar fallback only without original-send ledger coverage. Retransmitted/incomplete/cached candidates are excluded.
-                //# While all TCP implementations are REQUIRED to take at least one RTT
-                //# sample each round, implementations of HyStart++ are RECOMMENDED to
-                //# take at least N_RTT_SAMPLE RTT samples.
-                .prepare_startup_ack(crate::hystart::StartupAck {
+            //= https://www.rfc-editor.org/rfc/rfc9406#section-4.3
+            //= reason=At most one fresh original-delivery RTT per ACK, independent of RTO estimator gating; Karn-safe scalar fallback only without original-send ledger coverage. Retransmitted/incomplete/cached candidates are excluded.
+            //# While all TCP implementations are REQUIRED to take at least one RTT
+            //# sample each round, implementations of HyStart++ are RECOMMENDED to
+            //# take at least N_RTT_SAMPLE RTT samples.
+            let startup_ack = self
+                .congestion
+                .has_hystart()
+                .then(|| crate::hystart::StartupAck {
                     rtt: self
                         .rack
                         .ack_sample
@@ -10709,14 +10742,15 @@ impl Connection {
                     snd_nxt: self.snd_nxt,
                     paced: self.pacing_enabled(),
                 });
-        }
-        let retransmit = if DRAINED && self.pmtud.is_none() {
-            // The ordinary ACK path already excluded loss and ECN
-            // recovery. Without PMTU feedback these have not changed.
-            self.congestion.on_drained_ack(ack, bytes)
-        } else {
-            let flight = if DRAINED { 0 } else { self.data_flight() };
-            !syn_ack && self.congestion.on_ack_with_ecn(ack, bytes, flight, ece)
+            if DRAINED && self.pmtud.is_none() {
+                // The ordinary ACK path already excluded loss and ECN
+                // recovery. Without PMTU feedback these have not changed.
+                self.congestion.on_drained_ack(ack, bytes, startup_ack)
+            } else {
+                let flight = if DRAINED { 0 } else { self.data_flight() };
+                self.congestion
+                    .on_ack_with_ecn(ack, bytes, flight, ece, startup_ack)
+            }
         };
         if retransmit {
             self.note_probe_loss(ack, false);
@@ -10995,12 +11029,7 @@ impl Connection {
         // Receive memory, in Linux's order (tcp_data_queue,
         // tcp_data_queue_ofo): schedule, prune, then refuse.
         if count != 0 {
-            let frame_size = backing
-                .as_deref()
-                .and_then(Option::as_ref)
-                .map_or_else(|| self.receive.incoming_truesize(count), crate::RxFrame::truesize);
-            let incoming = frame_size + RX_ENTRY_TRUESIZE;
-            if !self.try_rmem_schedule(start, incoming) {
+            if !self.try_rmem_schedule(start, count, backing.as_deref().and_then(Option::as_ref)) {
                 if offset != 0 {
                     // tcp_data_queue_ofo: TCPOFODrop.
                     self.receive_events.ofo_drops += 1;
