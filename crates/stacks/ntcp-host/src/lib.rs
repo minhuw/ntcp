@@ -99,7 +99,7 @@ pub use neighbor::NeighborState;
 mod redirect;
 pub use redirect::{RedirectOutcome, RedirectRejection};
 mod arp;
-pub use arp::{Ipv4NeighborTable, NeighborHold};
+pub use arp::{CachedNeighbor, Ipv4NeighborTable, NeighborHold};
 mod discovery;
 pub use discovery::{NeighborHop, NeighborReport, NeighborTicket, NeighborTransmit, NeighborWake};
 mod udp;
@@ -3174,9 +3174,9 @@ impl Host {
             ),
             Ok(())
         );
-        if resolve && let Some(sent) = endpoint.take_neighbor_confirmation(owner) {
-            self.confirm_neighbor(binding, sent, now);
-        }
+        let address = self.confirm_connected(binding, address, now, || {
+            endpoint.take_neighbor_confirmation(owner)
+        });
         let context =
             EgressContext::for_path(attempt, &self.bindings[binding].as_ref().unwrap().prepared);
         let Some(permit) = endpoint.prepare_transmit_submission(now, attempt)? else {
@@ -3205,7 +3205,7 @@ impl Host {
         now: Instant,
         matches: impl FnOnce(&ManagedRoute) -> bool,
         fits: impl FnOnce(&PathSnapshot) -> bool,
-    ) -> Option<(usize, Option<[u8; 6]>)> {
+    ) -> Option<(usize, Option<CachedNeighbor>)> {
         let index = self.binding_index(owner)?;
         let binding = self.bindings[index].as_ref().unwrap();
         let Some(egress) = binding
@@ -3242,19 +3242,20 @@ impl Host {
                     && self.egress_address(link, via, snapshot.stamp(), binding.neighbor, now)
                         == Some(n.mac)
             }));
-            return Some((index, Some(n.mac)));
+            return Some((index, Some(CachedNeighbor::new(n.mac))));
         }
         Some((index, Some(self.connected_address(index, now)?)))
     }
     // The next hop's address for binding `index`'s held decision, kept in
     // its `Egress` while the mapping is connected (`NeighborDst`).
-    fn connected_address(&mut self, index: usize, now: Instant) -> Option<[u8; 6]> {
+    fn connected_address(&mut self, index: usize, now: Instant) -> Option<CachedNeighbor> {
         let binding = self.bindings[index].as_ref().unwrap();
         let snapshot = &binding.prepared.snapshot;
         let (link, via) = snapshot.neighbor()?;
         let stamp = snapshot.stamp();
         let Some(mac) = self.connected_mapping(binding.neighbor, link, via, stamp) else {
-            return self.egress_address(link, via, stamp, binding.neighbor, now);
+            let IpAddr::V4(via) = via else { return None };
+            return self.ipv4_neighbors.table().cached_output(link, via, now);
         };
         let generation = self.neighbor_generation(via);
         if let Some(egress) = &mut self.bindings[index].as_mut().unwrap().egress {
@@ -3264,7 +3265,26 @@ impl Host {
                 mac,
             });
         }
-        Some(mac)
+        Some(CachedNeighbor::new(mac))
+    }
+
+    fn confirm_connected(
+        &mut self,
+        index: usize,
+        address: Option<CachedNeighbor>,
+        now: Instant,
+        progress: impl FnOnce() -> Option<Instant>,
+    ) -> Option<[u8; 6]> {
+        let address = address?;
+        // Take the mark only after resolution succeeded. A lookup at `now`
+        // can settle confirmation at that time, but a later host clock must
+        // still advance the table and may put the mapping near expiry.
+        if let Some(sent) = progress()
+            && (address.needs_confirmation || self.now > now)
+        {
+            self.confirm_neighbor(index, sent, now);
+        }
+        Some(address.mac)
     }
     // `connected_frame` in full, keeping what it found (`Egress`).
     #[allow(clippy::too_many_arguments)]
@@ -3278,7 +3298,7 @@ impl Host {
         now: Instant,
         matches: impl FnOnce(&ManagedRoute) -> bool,
         fits: impl FnOnce(&PathSnapshot) -> bool,
-    ) -> Option<(usize, Option<[u8; 6]>)> {
+    ) -> Option<(usize, Option<CachedNeighbor>)> {
         let binding = self.bindings[index].as_ref().unwrap();
         let dst = self.held_matching_dst(binding, matches)?;
         let prepared = &binding.prepared;
@@ -3352,9 +3372,9 @@ impl Host {
                     && (!ipv4 || !snapshot.clears_dont_fragment())
             },
         )?;
-        if resolve && let Some(sent) = selected.take_neighbor_confirmation() {
-            self.confirm_neighbor(index, sent, now);
-        }
+        let address = self.confirm_connected(index, address, now, || {
+            selected.take_neighbor_confirmation()
+        });
         #[cfg(debug_assertions)]
         {
             let frame = &selected.header_frame()[link_header..];

@@ -14,7 +14,9 @@
 // output it held.
 use crate::{Error, Instant, Result};
 use ntcp_arp::{AddressKind, Arp, ArpCache, ArpLimits, ArpState, ArpTimers, Event};
-use ntcp_host::{ArpCounters, Entropy, Host, Ipv4NeighborTable, NeighborHold, path::LinkId};
+use ntcp_host::{
+    ArpCounters, CachedNeighbor, Entropy, Host, Ipv4NeighborTable, NeighborHold, path::LinkId,
+};
 use std::{
     any::Any,
     fs::File,
@@ -325,6 +327,18 @@ struct Front {
     generation: u64,
     // Until when (exclusive) resolution returns it unchanged.
     until: Instant,
+}
+
+impl Front {
+    // What confirming this mapping returns locally. Near expiry or while
+    // probing, the shared table applies the hint under its lock.
+    fn confirmation(&self, now: Instant, delay_first_probe: Instant) -> Option<bool> {
+        match self.state {
+            ArpState::Permanent => Some(false),
+            ArpState::Reachable if now.saturating_add(delay_first_probe) < self.until => Some(true),
+            _ => None,
+        }
+    }
 }
 
 /// One Network's membership in a shared table, installed as its Host's IPv4
@@ -691,8 +705,23 @@ impl Ipv4NeighborTable for Member {
         .map_err(host_error)
     }
     fn cached_resolution(&self, link: LinkId, address: Ipv4Addr, now: Instant) -> Option<[u8; 6]> {
+        self.cached_output(link, address, now).map(|f| f.mac)
+    }
+    fn cached_output(
+        &self,
+        link: LinkId,
+        address: Ipv4Addr,
+        now: Instant,
+    ) -> Option<CachedNeighbor> {
         self.check(link).ok()?;
-        self.usable(address, self.local.advance(now)).map(|f| f.mac)
+        let latest = self.local.advance(now);
+        let front = self.usable(address, latest)?;
+        Some(CachedNeighbor {
+            mac: front.mac,
+            needs_confirmation: front
+                .confirmation(latest, self.shared.delay_first_probe)
+                .is_none(),
+        })
     }
     fn resolve(
         &mut self,
@@ -808,15 +837,10 @@ impl Ipv4NeighborTable for Member {
     ) -> HostResult<bool> {
         self.check(link)?;
         let latest = self.local.advance(now);
-        let near = self.shared.delay_first_probe;
-        if let Some(front) = self.usable(address, latest) {
-            match front.state {
-                ArpState::Permanent => return Ok(false),
-                ArpState::Reachable if latest.saturating_add(near) < front.until => {
-                    return Ok(true);
-                }
-                _ => {}
-            }
+        if let Some(front) = self.usable(address, latest)
+            && let Some(confirmed) = front.confirmation(latest, self.shared.delay_first_probe)
+        {
+            return Ok(confirmed);
         }
         self.confirm_shared(address, carried_at, now, entropy)
     }
@@ -1023,6 +1047,10 @@ mod tests {
             member_mut(&mut host_a).cached_resolution(link_a, PEER, 25),
             Some(PEER_MAC_1)
         );
+        let needs_confirmation = |member: &Member, now| {
+            member.cached_output(link_a, PEER, now).unwrap().needs_confirmation
+        };
+        assert!(!needs_confirmation(member_mut(&mut host_a), 25));
         assert_eq!(member_mut(&mut host_a).counters(), counters_before);
         assert_eq!(member_mut(&mut host_a).entry(link_a, PEER), entry_before);
         assert_eq!(
@@ -1054,13 +1082,10 @@ mod tests {
             Some(PEER_MAC_2)
         );
 
-        // Expiry: once ReachableTime passes, cached_resolution returns None.
-        let expiry = member_mut(&mut host_a)
-            .front
-            .iter()
-            .find(|f| f.address == PEER)
-            .expect("front entry present for PEER")
-            .until;
+        let member = member_mut(&mut host_a);
+        assert!(needs_confirmation(member, 35));
+        // The changed MAC's DELAY mapping expires at its probe deadline.
+        let expiry = member.usable(PEER, 35).unwrap().until;
         assert!(expiry > 35);
         assert_eq!(
             member_mut(&mut host_a).cached_resolution(link_a, PEER, expiry - 1),
@@ -1106,5 +1131,15 @@ mod tests {
             ),
             Some(STATIC_MAC)
         );
+
+        // Confirm the learned mapping. Its next hint is needed exactly at
+        // the start of the renewal window, even if caller time regresses.
+        let now = expiry + 10_000 * SECOND;
+        let member = member_mut(&mut host_a);
+        assert!(member.confirm(link_a, PEER, 35, now, Some(&mut entropy)).unwrap());
+        let renewal = member.usable(PEER, now).unwrap().until - member.shared.delay_first_probe;
+        assert!(!needs_confirmation(member, renewal - 1));
+        assert!(needs_confirmation(member, renewal));
+        assert!(needs_confirmation(member, now));
     }
 }

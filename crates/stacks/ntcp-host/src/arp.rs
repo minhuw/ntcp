@@ -24,6 +24,25 @@ use crate::{Entropy, Error, NeighborLimits};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct NeighborHold(pub(crate) HeldOutput);
 
+/// A next hop's MAC and whether a reachability confirmation carried by this
+/// transmission needs to be reported to the table.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CachedNeighbor {
+    pub mac: [u8; 6],
+    /// May be false only when `confirm` at the lookup time has no effect
+    /// for any transmit timestamp. Applies only to this output.
+    pub needs_confirmation: bool,
+}
+
+impl CachedNeighbor {
+    pub(crate) fn new(mac: [u8; 6]) -> Self {
+        Self {
+            mac,
+            needs_confirmation: true,
+        }
+    }
+}
+
 /// The IPv4 neighbor (ARP) state behind a Host's neighbor calls
 /// (`Host::set_ipv4_neighbor_table`). Times are the Host's caller time; a
 /// table clamps them never to move backwards. Every call is made by the
@@ -119,6 +138,17 @@ pub trait Ipv4NeighborTable: Any + Send {
     /// link). Returning `None` falls back to `resolve`.
     fn cached_resolution(&self, _link: LinkId, _address: Ipv4Addr, _now: Instant) -> Option<[u8; 6]> {
         None
+    }
+    /// `cached_resolution` for a TCP transmission that may carry an ACK's
+    /// confirmation. The lookup can also settle whether the table needs it.
+    fn cached_output(
+        &self,
+        link: LinkId,
+        address: Ipv4Addr,
+        now: Instant,
+    ) -> Option<CachedNeighbor> {
+        self.cached_resolution(link, address, now)
+            .map(CachedNeighbor::new)
     }
     /// The neighbour-state generation (`ArpCache::neighbor_generation`):
     /// it changes whenever a REACHABLE or PERMANENT entry leaves that
