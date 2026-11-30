@@ -627,10 +627,8 @@ impl FreshTransmit<'_> {
         connection.submit_immediate_stream_in(now, record);
         let drained = finish_owner && connection.stream_queue_drained();
         debug_assert_eq!(drained, finish_owner && connection.output_idle());
+        // Submitting this stream record never splits a send entry.
         debug_assert!(!connection.refresh_work());
-        if let Some((old, new)) = connection.settle_send_entries_charge() {
-            endpoint.recharge(old, new);
-        }
         endpoint.preflighted.set(None);
         debug_assert!(endpoint.slots[index].as_ref().unwrap().steady());
         debug_assert!(!endpoint.is_output_reserved(owner));
@@ -11914,6 +11912,29 @@ mod memory_wait_tests {
         assert_eq!(out[..9], [1; 9]);
         assert_eq!(out[9..9 + data.len()], data[..]);
         assert!(a.buffer_bytes() <= a.config.max_buffer_bytes);
+    }
+
+    #[test]
+    fn moving_push_on_output_charges_a_send_entry_split() {
+        let (mut a, mut b, listener) = endpoints();
+        let (client, _) = connect(&mut a, &mut b, listener, 40000);
+        let first = crate::Payload::from_vec(alloc::vec![1]);
+        a.write_shared(client, first, false, false, None).unwrap();
+        a.write_with_push(client, &[2; 63], false).unwrap();
+        // Fill the rest of the first ring with EORs beyond the first MSS.
+        // Output moves the shared entry's PUSH into the copied entry. The
+        // two cannot coalesce, so the new boundary has to grow the ring.
+        for i in 2..crate::buffer::SEND_ENTRY_RESERVE {
+            a.finish_send(client, 16 + i as u64, true, true, false).unwrap();
+        }
+        let ring = |a: &Endpoint| a.slot(client).unwrap().connection.send_ring_bytes();
+        let before = ring(&a);
+        let charged = a.buffer_bytes();
+        let mut packet = [0; 2048];
+        assert!(a.poll_transmit(1, &mut packet, 1).unwrap().packet.is_some());
+        let after = ring(&a);
+        assert!(after > before);
+        assert_eq!(a.buffer_bytes() - charged, after - before);
     }
 
     // A connection whose queue and flight drained frees ledgers grown past

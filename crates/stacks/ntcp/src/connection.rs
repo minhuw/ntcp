@@ -1309,8 +1309,8 @@ pub(crate) struct Connection {
     // that takes them settles it, so the refresh of a connection with
     // nothing pending skips the walk over them.
     refresh_work: bool,
-    // Storage grows only on admission. An ordinary refresh needs to
-    // inspect a drained queue for reclamation only above its reserve.
+    // An ordinary refresh needs to inspect a drained queue for reclamation
+    // only above its reserve.
     large_send_ring: bool,
     large_ledgers: bool,
     // An abort, reset, timeout or hard error left the send queue and
@@ -2124,6 +2124,15 @@ impl Connection {
             + self.rack.allocation_bytes()
             + self.tx_timestamps.storage_bytes()
             + self.rx_timestamps.storage_bytes()
+    }
+
+    // A PUSH or EOR inside an entry can split it after a write's reserved
+    // slots have been used. Admission and drained-ring reclaim already
+    // update the charge directly. A purge settles it in the same refresh.
+    fn note_send_entry_split(&mut self) {
+        let storage = self.send.entries_storage_bytes();
+        self.large_send_ring = storage > SEND_RING_RESERVE;
+        self.refresh_work |= storage != self.send_entries_charged;
     }
 
     #[inline]
@@ -4275,7 +4284,7 @@ impl Connection {
                 Seq(d.start).distance_from(self.send_base) as usize,
                 d.payload,
             );
-            self.large_send_ring = self.send.entries_storage_bytes() > SEND_RING_RESERVE;
+            self.note_send_entry_split();
             d.defer_push = false;
         }
         if data
@@ -5877,6 +5886,7 @@ impl Connection {
             // only its still-buffered original endpoint, not later queued data.
             if end.after(self.send_base) && remaining <= self.send.len() {
                 self.send.finish_send(pool, remaining - 1, true, false);
+                self.note_send_entry_split();
             }
         }
         if self.fast_open_initial != 0 && self.snd_nxt.after(self.snd_una) {
@@ -6672,7 +6682,6 @@ impl Connection {
     pub(crate) fn refresh_work(&self) -> bool {
         debug_assert!(self.refresh_work || !self.refresh_work_held());
         self.refresh_work
-            || self.send.entries_storage_bytes() != self.send_entries_charged
             || (self.large_send_ring | self.large_ledgers)
                 && (self.send_ring_reclaimable() || self.ledgers_reclaimable())
             || self.receive_spare_reclaimable()
@@ -6681,9 +6690,7 @@ impl Connection {
     // A write accepted bytes, so neither send allocation can be reclaimed.
     pub(crate) fn refresh_after_write(&self) -> bool {
         debug_assert!(self.send.len() != 0);
-        let work = self.refresh_work
-            || self.send.entries_storage_bytes() != self.send_entries_charged
-            || self.receive_spare_reclaimable();
+        let work = self.refresh_work || self.receive_spare_reclaimable();
         debug_assert_eq!(work, self.refresh_work());
         work
     }
@@ -6711,6 +6718,7 @@ impl Connection {
 
     fn refresh_work_held(&self) -> bool {
         self.send_expand_pending
+            || self.send.entries_storage_bytes() != self.send_entries_charged
             || self.loss_events != crate::LossCounters::default()
             || self.rack.split_refusals != 0
             || self.fast_open_learned.is_some()
@@ -8441,7 +8449,7 @@ impl Connection {
             && let Ok(offset) = usize::try_from(offset)
         {
             self.send.finish_send(pool, offset, !more, end_of_record);
-            self.large_send_ring = self.send.entries_storage_bytes() > SEND_RING_RESERVE;
+            self.note_send_entry_split();
         }
         if end == self.acknowledged + self.send.len() as u64 {
             self.more = more;
@@ -14619,7 +14627,7 @@ impl Connection {
                 seq.distance_from(self.send_base) as usize,
                 count,
             );
-            self.large_send_ring = self.send.entries_storage_bytes() > SEND_RING_RESERVE;
+            self.note_send_entry_split();
         }
         // Selection validated the clock before planning any output.
         self.commit_checked_time(now);
