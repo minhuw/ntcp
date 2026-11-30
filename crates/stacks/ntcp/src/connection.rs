@@ -1432,6 +1432,27 @@ pub(crate) struct Connection {
     general_plan_only: bool,
 }
 
+// Layout observed in the r650 phase-1 node binary (7e23c259).
+#[cfg(all(
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    target_os = "linux",
+    not(test)
+))]
+const _: () = {
+    use core::mem::{align_of, offset_of, size_of};
+    assert!(align_of::<Connection>() == 64);
+    assert!(size_of::<Connection>() == 5760);
+    assert!(offset_of!(Connection, send) == 0x450);
+    // Debug builds store an extra arena ID in each ChunkRef in SendBuffer.
+    #[cfg(not(debug_assertions))]
+    {
+        assert!(offset_of!(Connection, rtt_sample_after) == 0x598);
+        assert!(offset_of!(Connection, state) == 0xa1d);
+        assert!(offset_of!(Connection, rcvq_time) == 0x15e8);
+    }
+};
+
 #[cfg(test)]
 impl Drop for Connection {
     fn drop(&mut self) {

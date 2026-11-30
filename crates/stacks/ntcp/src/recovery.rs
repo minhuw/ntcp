@@ -244,37 +244,43 @@ struct ProbeResponse {
     target: u32,
 }
 
+// Keep the established connection layout, including the recovery sequence fields
+// after the reserved words, independent of Rust field reordering.
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub(crate) struct Congestion {
-    algorithm: RecoveryAlgorithm,
     cubic: Option<Cubic>,
+    probe_response: Option<ProbeResponse>,
     hystart: Option<HyStart>,
-    initial_window: InitialWindow,
-    mss: u32,
-    cwnd: u32,
-    ssthresh: u32,
-    acknowledged: u64,
-    duplicate_acks: u8,
+    // Reserve the former per-ACK scratch space to preserve the established
+    // connection layout. ACK processing passes its context directly.
+    _reserved: [u64; 3],
     // Exclusive SND.NXT, not the inclusive highest byte used in RFC 6582.
     recover: Option<Seq>,
     initial_recover: Option<Seq>,
+    ecn_end: Option<Seq>,
+    // TLP repair reduces congestion without starting recovery. This epoch
+    // shares that reduction with later original losses, never bars recovery.
+    tlp_reduction_end: Option<Seq>,
+    // Exclusive end of successfully emitted, still-unacknowledged retransmissions.
+    retransmitted_end: Option<Seq>,
+    acknowledged: u64,
     // RFC 6582 section 4.1: actual consecutive cumulative ACK edges, not
     // duplicate ACKs or an invented zero-based history.
     ack_history: Option<(Seq, Seq)>,
+    // ECN PRR keeps logical cwnd separate from temporary admission.
+    ecn_prr: Option<(Seq, u32)>,
+    mss: u32,
+    cwnd: u32,
+    ssthresh: u32,
+    algorithm: RecoveryAlgorithm,
+    initial_window: InitialWindow,
     initial_ack_heuristic: bool,
     congestion_avoidance: bool,
     fast_recovery: bool,
     sack_recovery: bool,
-    ecn_end: Option<Seq>,
-    // ECN PRR keeps logical cwnd separate from temporary admission.
-    ecn_prr: Option<(Seq, u32)>,
-    // TLP repair reduces congestion without starting recovery. This epoch
-    // shares that reduction with later original losses, never bars recovery.
-    tlp_reduction_end: Option<Seq>,
     timeout_retransmitted: bool,
-    // Exclusive end of successfully emitted, still-unacknowledged retransmissions.
-    retransmitted_end: Option<Seq>,
-    probe_response: Option<ProbeResponse>,
+    duplicate_acks: u8,
 }
 
 impl Congestion {
@@ -298,6 +304,7 @@ impl Congestion {
             algorithm,
             cubic: None,
             hystart: None,
+            _reserved: [0; 3],
             initial_window,
             mss,
             cwnd: initial_window.bytes(mss),
