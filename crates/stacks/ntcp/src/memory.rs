@@ -128,9 +128,9 @@ pub struct MemoryCounters {
 
 // What a connection's receive memory rules did since the Endpoint last
 // took them (`Connection::receive_events`).
+#[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ReceiveMemoryEvents {
-    pub prune_called: u64,
     pub rcv_pruned: u64,
     pub ofo_pruned: u64,
     pub rcv_collapsed: u64,
@@ -140,6 +140,9 @@ pub(crate) struct ReceiveMemoryEvents {
     // their bytes.
     pub pruned_frames: u64,
     pub pruned_bytes: u64,
+    // Input checks only this counter until a prune. Put it last to share
+    // the cache line of the following Connection::last_discovery tag.
+    pub prune_called: u64,
 }
 
 impl ReceiveMemoryEvents {

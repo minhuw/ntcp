@@ -22,17 +22,20 @@ pub(crate) struct UpdateOutcome {
 // Advisory byte ranges only: the caller retains data until cumulative ACK and
 // calls clear on RTO. All edges, including high_data and high_rxt, are exclusive.
 // Intentionally not Clone: packet processing must not copy this heap storage.
+#[repr(C)]
 #[derive(Debug)]
 pub(crate) struct Scoreboard {
-    ranges: Vec<(Seq, Seq)>,
+    // The first fresh_len ranges cover all bytes SACKed since take_fresh
+    // and may include older advice. On overflow fresh_len is None and
+    // the ledger must revisit all ranges.
+    fresh: [(Seq, Seq); FRESH],
+    // An in-order ACK resets this count and advances ack. Keep both in
+    // the same cache line in Connection, beyond the unused range array.
+    fresh_len: Option<usize>,
     capacity: usize,
     len: usize,
     ack: Seq,
-    // Every octet SACKed since the last take_fresh lies in one of these
-    // ranges (they may also hold octets SACKed before), so a ledger that
-    // has marked all earlier advice visits only them. None when more were
-    // added than fit: anything may be new.
-    fresh: Option<([(Seq, Seq); FRESH], usize)>,
+    ranges: Vec<(Seq, Seq)>,
 }
 
 impl Scoreboard {
@@ -55,7 +58,8 @@ impl Scoreboard {
             capacity,
             len: 0,
             ack: Seq(0),
-            fresh: Some(([EMPTY; FRESH], 0)),
+            fresh: [EMPTY; FRESH],
+            fresh_len: Some(0),
         })
     }
 
@@ -79,6 +83,7 @@ impl Scoreboard {
         result.len = self.len;
         result.ack = self.ack;
         result.fresh = self.fresh;
+        result.fresh_len = self.fresh_len;
         Ok(result)
     }
 
@@ -120,25 +125,21 @@ impl Scoreboard {
     // The ranges holding every octet SACKed since the previous call, or None
     // if they did not fit: the caller must then consider all of ranges().
     pub(crate) fn take_fresh(&mut self) -> Option<([(Seq, Seq); FRESH], usize)> {
-        self.fresh.replace(([EMPTY; FRESH], 0))
+        self.fresh_len.replace(0).map(|len| (self.fresh, len))
     }
 
     // All intervals are being retired. Only the length of the next set of
     // fresh ranges matters until the next note_fresh writes its entries.
     pub(crate) fn discard_fresh(&mut self) {
-        if let Some((_, len)) = &mut self.fresh {
-            *len = 0;
-        } else {
-            self.fresh = Some(([EMPTY; FRESH], 0));
-        }
+        self.fresh_len = Some(0);
     }
 
     fn note_fresh(&mut self, left: Seq, right: Seq) {
-        if let Some((fresh, len)) = &mut self.fresh {
+        if let Some(len) = &mut self.fresh_len {
             if *len == FRESH {
-                self.fresh = None;
+                self.fresh_len = None;
             } else {
-                fresh[*len] = (left, right);
+                self.fresh[*len] = (left, right);
                 *len += 1;
             }
         }
@@ -1237,6 +1238,7 @@ mod tests {
                     }
                 }
                 assert_eq!((a.ranges(), a.ack, a.fresh), (b.ranges(), b.ack, b.fresh));
+                assert_eq!(a.fresh_len, b.fresh_len);
                 let start = ack.wrapping_add(next(3000).wrapping_sub(1000));
                 let end = start.wrapping_add(next(6000).wrapping_sub(500));
                 assert_eq!(
@@ -1273,18 +1275,25 @@ mod tests {
             b.take_fresh().map(|(_, n)| n)
         );
 
-        // Overflow fresh to None, then reset with discard_fresh vs take_fresh.
-        a.fresh = None;
-        b.fresh = None;
+        // The next range after a full set overflows. Growth retains that
+        // state, and both ways of retiring the set restore an empty prefix.
+        for i in 0..=FRESH {
+            let left = Seq(500 + i as u32 * 2);
+            a.note_fresh(left, left.wrapping_add(1));
+            b.note_fresh(left, left.wrapping_add(1));
+        }
+        a = a.grown(a.admitted_entries() + 2).unwrap();
+        assert_eq!(a.fresh_len, None);
         a.discard_fresh();
-        let _ = b.take_fresh();
-        assert_eq!(a.fresh.map(|(_, n)| n), Some(0));
-        assert_eq!(a.fresh.map(|(_, n)| n), b.fresh.map(|(_, n)| n));
+        assert!(b.take_fresh().is_none());
+        assert_eq!(a.fresh_len, Some(0));
+        assert_eq!(a.fresh_len, b.fresh_len);
 
         // Subsequent SACK writes populate identical fresh slices.
         let more = [Some((460, 490)), None, None, None];
         a.update(Seq(100), Seq(500), &more);
         b.update(Seq(100), Seq(500), &more);
+        a = a.grown(a.admitted_entries() + 2).unwrap();
         let (af, alen) = a.take_fresh().unwrap();
         let (bf, blen) = b.take_fresh().unwrap();
         assert_eq!(&af[..alen], &bf[..blen]);
