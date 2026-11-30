@@ -350,7 +350,7 @@ fn reserved_handshake_retains_nanosecond_local_clock_precision() {
 }
 
 #[test]
-fn reserved_fin_options_fragment_waits_for_sequence_and_retry_cannot_sample() {
+fn reserved_fin_options_fragment_waits_for_sequence_and_retry_samples_echo() {
     let (_, mut b) = handshake(true, true, 0, 100_000);
     b.config.tlp = false;
     b.shutdown().unwrap();
@@ -373,6 +373,7 @@ fn reserved_fin_options_fragment_waits_for_sequence_and_retry_cannot_sample() {
     let end = b.snd_nxt;
     let echo = b.timestamp_value(200_000); // Delayed ACK of the original FIN.
     timestamp_input(&mut b, 2_100_000, next, end, ACK, Some((3000, echo)), b"");
-    assert_eq!((b.rtt.srtt(), b.rtt.variance()), rtt);
-    assert_eq!(b.rto(), 600_000); // Ambiguous ACK cannot collapse the backoff.
+    // Karn voids the sequence sample; the echo times the original at 1.9 s.
+    assert_eq!(rtt, (Some(100_000), 50_000));
+    assert_eq!((b.rtt.srtt(), b.rtt.variance()), (Some(325_000), 487_500));
 }

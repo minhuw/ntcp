@@ -306,12 +306,11 @@ fn shrink(ipv4: bool, scaled: bool) {
     assert_eq!(read_all(&mut b), data);
 }
 
-// Karn: the ACK of a PTB repair copy is ambiguous and yields no RTT sample,
-// with or without timestamps (whose echo of the copy's TSval is not used to
-// sample retransmitted data) and with or without RACK. A later original is
-// sampled under the existing rules.
+// Karn: without timestamps the ACK of a PTB repair copy is ambiguous and
+// yields no RTT sample, with or without RACK; with timestamps its echo of the
+// copy's TSval times it. A later original is sampled under the existing rules.
 #[test]
-fn ptb_repair_copies_never_yield_rtt_samples_and_later_originals_do() {
+fn ptb_repair_copies_yield_rtt_samples_only_by_echo_and_later_originals_do() {
     for ipv4 in [true, false] {
         for timestamps in [false, true] {
             for rack in [false, true] {
@@ -354,12 +353,18 @@ fn karn(ipv4: bool, timestamps: bool, rack: bool) {
     let r = span(&a, &out[0]);
     assert_eq!(r.0, sent[1].0.0);
     assert!(a.sample.is_none());
-    // The repair arrives much later; the ACKs of it and of the rest of s1
-    // are ambiguous (original or copy) and must not be sampled.
+    // The repair arrives much later. Without timestamps the ACKs of it and
+    // of the rest of s1 are ambiguous (original or copy) and must not be
+    // sampled; with them the first echoes the copy's TSval, 7 ms back.
+    let mut echoed = a.rtt.clone();
+    echoed.sample(7_000);
     input(&mut b, &out[0], 9_000);
     drain(&mut b, &mut a, 9_000);
     assert!(a.snd_una.at_or_after(r.1));
-    assert_eq!(a.rtt.srtt(), srtt);
+    assert_eq!(
+        a.rtt.srtt(),
+        if timestamps { echoed.srtt() } else { srtt }
+    );
     let mut now = 9_000;
     while a.snd_una != high {
         now += 500;
@@ -370,9 +375,12 @@ fn karn(ipv4: bool, timestamps: bool, rack: bool) {
         drain(&mut b, &mut a, now);
     }
     assert_eq!(a.consecutive_timeouts, 0);
-    assert_eq!(a.rtt.srtt(), srtt);
+    if !timestamps {
+        assert_eq!(a.rtt.srtt(), srtt);
+    }
     assert_eq!(read_all(&mut b), data);
     // A fresh original after the repair is sampled again (400 ticks).
+    let srtt = a.rtt.srtt();
     a.write(&vec![2; a.mss]).unwrap();
     let bytes = packet(&mut a, 30_000);
     input(&mut b, &bytes, 30_200);

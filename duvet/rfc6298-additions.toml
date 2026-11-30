@@ -98,17 +98,6 @@ removes the ambiguity regarding which instance of the data segment triggered the
 acknowledgment.
 '''
 
-# 6298:section-3:timestamp-permission
-[[exception]]
-target = "https://www.rfc-editor.org/rfc/rfc6298#section-3"
-reason = "Timestamp-based RTT sampling on retransmitted segments is permitted, not required. This implementation conservatively excludes all retransmissions from the ordinary RTO estimator, including RACK ack_sample; timestamps_rtt_validated_echo_and_karn and retransmitted_ack_requires_min_rtt_and_matching_timestamp assert exclusion. Does not excuse minimum sampling-rate TODO."
-quote = '''
-The only case when TCP can safely take RTT samples from retransmitted segments
-is when the TCP timestamp option [JBB92] is employed, since the timestamp option
-removes the ambiguity regarding which instance of the data segment triggered the
-acknowledgment.
-'''
-
 # 6298:section-3:many-timestamp-samples
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc6298#section-3"

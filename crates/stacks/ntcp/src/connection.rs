@@ -1236,6 +1236,9 @@ pub(crate) struct Connection {
     sack_send: bool,
     sack_receive: bool,
     tlp_fresh_rtt: bool,
+    // A retransmission voided the pending samples (Karn) and no RTT sample
+    // has been taken since; with timestamps, an advancing ACK times its echo.
+    karn_pending: bool,
     initial_pacing_open: bool,
     sack_omit: bool,
     sack_data_turn: bool,
@@ -1747,6 +1750,7 @@ impl Connection {
             tlp_end: None,
             tlp_flight: None,
             tlp_fresh_rtt: false,
+            karn_pending: false,
             prr: None,
             pacing_deadline: None,
             pacer: Pacer::default(),
@@ -10267,10 +10271,42 @@ impl Connection {
         if self.rtt_sample_after.is_some_and(|after| sent < after) {
             return false;
         }
+        self.take_rtt(sample);
+        true
+    }
+
+    fn take_rtt(&mut self, sample: u64) {
         self.rtt.sample(sample);
         self.rtt_sample_after = Some(self.now.saturating_add(u64::from(sample == 0)));
         self.tlp_fresh_rtt = true;
-        true
+        self.karn_pending = false;
+    }
+
+    // Linux tcp_rtt_tsopt_us: the RTT that echo `tsecr` stands for, now less
+    // the tick of the TSval it echoes, a zero difference counting one tick.
+    // The causal-round gate applies at the timestamp clock's granularity: the
+    // echoed tick must not precede the last sampling ACK's (before any
+    // sample, the clock's first tick). An echo from the future or more than
+    // half the TS space back names no transmission.
+    #[cold]
+    fn tsecr_rtt(&self, tsecr: u32) -> Option<u64> {
+        let granularity = self.config.timestamp_granularity;
+        let tick = |at| granularity.tick_in(at, self.config.timebase);
+        let now = tick(self.now);
+        let floor = match self.rtt_sample_after {
+            Some(after) if after > self.now => return None,
+            Some(after) => tick(after),
+            None => 0,
+        };
+        let elapsed = self.timestamp_value_at(now).wrapping_sub(tsecr);
+        if u64::from(elapsed) > (now - floor).min(i32::MAX as u64) {
+            return None;
+        }
+        Some(
+            self.config
+                .timebase
+                .ticks_from_us(u64::from(elapsed.max(1)) * granularity.tick_us()),
+        )
     }
 
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4
@@ -10300,7 +10336,7 @@ impl Connection {
     //# A segment will not be dequeued and its buffer freed until the left window
     //# edge is advanced over it.
     //= https://www.rfc-editor.org/rfc/rfc8985#section-6.2
-    //= reason=Validated advancing ACK sample from ordinary estimator also updates Rack::sample.
+    //= reason=Validated advancing ACK sample from ordinary estimator also updates Rack::sample; the TSecr sample after a retransmission does not, as Linux RACK times only never-retransmitted data.
     //# Use the RTT measurements obtained via [RFC6298] or [RFC7323] to
     //# update the estimated minimum RTT in RACK.min_RTT.
     //= https://www.rfc-editor.org/rfc/rfc6298#section-1
@@ -10574,10 +10610,11 @@ impl Connection {
         if let Some((end, sent)) = self.sample
             && ack.at_or_after(end)
         {
-            // One bounded sample per flight. Never infer a transmission time
-            // from an unvalidated echo, and retain Karn's exclusion on retransmit.
+            // One bounded sample per flight, timed on the local clock from a
+            // matching echo. Karn voids it on retransmit; with timestamps the
+            // TSecr fallback below then times the repair.
             //= https://www.rfc-editor.org/rfc/rfc7323#section-4.1
-            //= reason=Matching TSecr on duplicate and SACK-only ACK cannot consume/update the ordinary pending RTTM sample or advance UNA. Under negotiated TS, original-transmission RACK samples now-minus-local-send-time independently of matching/forged TSecr; only RACK-enabled connections feed that separate sample into RTO.
+            //= reason=Matching TSecr on duplicate and SACK-only ACK cannot consume/update the ordinary pending RTTM sample or advance UNA. Under negotiated TS, original-transmission RACK samples now-minus-local-send-time independently of matching/forged TSecr; only RACK-enabled connections feed that separate sample into RTO. After a retransmission voids those, an advancing ACK's TSecr alone is timed, as Linux tcp_ack_update_rtt.
             //# RTTM Rule: A TSecr value received in a segment MAY be used to update
             //# the averaged RTT measurement only if the segment advances
             //# the left edge of the send window, i.e., SND.UNA is
@@ -10613,6 +10650,27 @@ impl Connection {
             && !response_handshake
             && self.update_rtt(sample)
         {
+            self.syn_timed_out = false;
+        }
+        // No sample since a retransmission: the echo is unambiguous where the
+        // sequence is not, so time it as Linux tcp_ack_update_rtt does when
+        // seq_rtt_us < 0. Otherwise each further lost repair segment waits
+        // the backed-off RTO, which only fresh data could collapse. A zero
+        // TSecr is taken as unset, as Linux does.
+        //= https://www.rfc-editor.org/rfc/rfc6298#section-3
+        //= reason=Negotiated timestamps only, after Karn voided the sequence-based samples: an advancing ACK's nonzero TSecr within the causal-round gate is timed at timestamp-clock granularity and collapses the backed-off RTO. Without timestamps Karn's exclusion stands; RACK's ack_sample and min-RTT still exclude retransmissions.
+        //# The only case when TCP can safely take RTT samples from retransmitted segments
+        //# is when the TCP timestamp option [JBB92] is employed, since the timestamp option
+        //# removes the ambiguity regarding which instance of the data segment triggered the
+        //# acknowledgment.
+        if self.karn_pending
+            && !syn_ack
+            && !response_handshake
+            && let Some(sample) = echo
+                .filter(|&tsecr| tsecr != 0)
+                .and_then(|tsecr| self.tsecr_rtt(tsecr))
+        {
+            self.take_rtt(sample);
             self.syn_timed_out = false;
         }
         if !syn_ack {
@@ -14759,8 +14817,10 @@ impl Connection {
                 //# including Karn's algorithm for taking RTT samples (MUST-18).
                 // Karn: invalidate every pending sample when retransmitting.
                 // Fresh sequence space sent afterwards may start a new sample;
-                // its ACK cannot predate its first transmission.
+                // its ACK cannot predate its first transmission. With
+                // timestamps the repair's own ACK is timed by its echo.
                 self.sample = None;
+                self.karn_pending = self.timestamps;
             } else if self.sample.is_none() {
                 // A synchronously submitted original is sampled by its RACK
                 // interval. Only an offer that becomes a held reservation

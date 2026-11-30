@@ -17871,13 +17871,15 @@ fn rtt_cadence_invalid_echo_ledger_fallback_and_karn_counts() {
         let next = a.receive.next();
         let echo = a.timestamp_value(3_000_000);
         timestamp_input(&mut a, 3_100_000, next, end, ACK, Some((4000, echo)), b"");
-        assert_eq!(a.rtt.srtt(), None); // Matching echo does not undo Karn.
+        // Karn voids the sequence sample; the echo times the retransmission.
+        assert_eq!((a.rtt.srtt(), a.rtt.variance()), (Some(100_000), 50_000));
         a.write(b"fresh").unwrap();
         packet(&mut a, 3_100_000);
         let end = a.snd_nxt;
         let echo = a.timestamp_value(3_100_000);
         timestamp_input(&mut a, 3_200_000, next, end, ACK, Some((4000, echo)), b"");
-        assert_eq!((a.rtt.srtt(), a.rtt.variance()), (Some(100_000), 50_000));
+        // A second 100 ms sample: RTTVAR = 3/4 * R/2.
+        assert_eq!((a.rtt.srtt(), a.rtt.variance()), (Some(100_000), 37_500));
     }
 }
 
@@ -18273,14 +18275,11 @@ fn timestamps_paws_echo_order_wrap_idle_and_rst_exemption() {
 #[test]
 //= https://www.rfc-editor.org/rfc/rfc6298#section-3
 //= type=test
-//= reason=Negotiated timestamp option remains conservatively Karn-excluding retransmissions.
-//# TCP MUST use Karn's algorithm [KP87] for taking RTT samples.
-//= https://www.rfc-editor.org/rfc/rfc6298#section-3
-//= type=test
-//= reason=Negotiated timestamp option remains conservatively Karn-excluding retransmissions.
-//# That is, RTT samples MUST NOT be made using segments that were retransmitted (and thus
-//# for which it is ambiguous whether the reply was for the first instance of the packet
-//# or a later instance).
+//= reason=After an RTO the ACK of the retransmission is timed by its TSecr alone: matching, older and wrapped echoes sample now less the echoed tick; a zero echo is unset.
+//# The only case when TCP can safely take RTT samples from retransmitted segments
+//# is when the TCP timestamp option [JBB92] is employed, since the timestamp option
+//# removes the ambiguity regarding which instance of the data segment triggered the
+//# acknowledgment.
 //= https://www.rfc-editor.org/rfc/rfc7323#section-4.1
 //= type=test
 //= reason=Matching TSecr on duplicate and SACK-only ACK cannot consume/update the ordinary pending RTTM sample or advance UNA. Under negotiated TS, original-transmission RACK samples now-minus-local-send-time independently of matching/forged TSecr; only RACK-enabled connections feed that separate sample into RTO.
@@ -18315,7 +18314,15 @@ fn timestamps_rtt_validated_echo_and_karn() {
         );
         assert!(a.sample.is_none());
     }
-    for echo in [3000, 2000, 0, u32::MAX] {
+    // The retransmission leaves at 3000 ms and is acked at 3600 ms. With no
+    // earlier sample the echo is bounded by the TS clock's first tick, which
+    // u32::MAX (3601 ms back) predates. A zero echo is unset, as in Linux.
+    for (echo, rtt) in [
+        (3000, Some(600_000)),
+        (2000, Some(1_600_000)),
+        (0, None),
+        (u32::MAX, None),
+    ] {
         let (mut a, _) = pair(cfg.clone(), 10);
         a.rtt = RttEstimator::new(1_000_000);
         a.rtt_sample_after = None;
@@ -18337,8 +18344,52 @@ fn timestamps_rtt_validated_echo_and_karn() {
         let next = a.receive.next();
         let ack = a.snd_nxt;
         timestamp_input(&mut a, 3_600_000, next, ack, ACK, Some((6, echo)), b"");
-        assert_eq!(a.rtt.rto(), rto);
-        assert_eq!(a.rtt.srtt(), None);
+        assert_eq!(a.rtt.srtt(), rtt);
+        assert_eq!(a.rtt.rto(), rtt.map_or(rto, |rtt| 3 * rtt)); // RTTVAR = R/2.
+    }
+}
+
+// RFC 6298 section 5: the RTO collapses on the first valid sample after a
+// backoff. With timestamps that is the ACK of the retransmission itself,
+// timed by its echo (Linux tcp_ack_update_rtt); without them Karn's
+// algorithm leaves the backed-off RTO until fresh data is acked.
+#[test]
+fn rto_collapses_on_tsecr_of_acked_retransmission() {
+    for timestamps in [false, true] {
+        let mut cfg = config(1024, 128);
+        cfg.timestamps = timestamps;
+        cfg.nagle = false;
+        let (mut a, _) = pair(cfg, 10);
+        a.rtt = RttEstimator::new(1_000_000);
+        a.write(b"first").unwrap();
+        packet(&mut a, 1_000_000);
+        let next = a.receive.next();
+        let ack = a.snd_nxt;
+        let echo = a.timestamp_value(1_000_000);
+        timestamp_input(&mut a, 1_100_000, next, ack, ACK, timestamps.then_some((5, echo)), b"");
+        assert_eq!(a.rtt.srtt(), Some(100_000));
+        let rto = a.rtt.rto();
+        a.write(b"lost").unwrap();
+        packet(&mut a, 2_000_000);
+        a.timeout(2_000_000 + rto).unwrap();
+        packet(&mut a, 2_000_000 + rto);
+        a.timeout(2_000_000 + 3 * rto).unwrap();
+        let sent = 2_000_000 + 3 * rto;
+        packet(&mut a, sent);
+        assert_eq!(a.rtt.rto(), 4 * rto);
+        let ack = a.snd_nxt;
+        let echo = a.timestamp_value(sent);
+        timestamp_input(&mut a, sent + 100_000, next, ack, ACK, timestamps.then_some((6, echo)), b"");
+        assert_eq!(a.snd_una, ack);
+        if timestamps {
+            let mut expected = RttEstimator::new(1_000_000);
+            expected.sample(100_000);
+            expected.sample(100_000);
+            assert_eq!(a.rtt.rto(), expected.rto());
+            assert!(a.rtt.rto() < 4 * rto);
+        } else {
+            assert_eq!(a.rtt.rto(), 4 * rto);
+        }
     }
 }
 

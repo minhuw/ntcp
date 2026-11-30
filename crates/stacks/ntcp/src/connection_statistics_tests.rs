@@ -169,7 +169,13 @@ fn statistics_syn_timeout_karn_and_repaired_payload_delivery() {
                     assert_eq!(a.transport_info().delivered_segments, 2);
                     assert!(a.transport_info().delivered_segments_valid);
                     assert!(!a.transport_info().syn_data_acked);
-                    assert_eq!(a.rtt.srtt(), None); // Retransmitted data is Karn-ineligible too.
+                    // Karn voids the sequence sample of the repaired payload;
+                    // with timestamps its echo times it, in millisecond ticks.
+                    let elapsed = a.timestamp_value(timeout + 30_000).wrapping_sub(echo);
+                    assert_eq!(
+                        a.rtt.srtt(),
+                        (timestamps && echo != 0).then_some(u64::from(elapsed.max(1)) * 1000)
+                    );
                 }
             }
         }
