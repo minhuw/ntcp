@@ -182,6 +182,19 @@ same 40 ms delay.
 
 Script: `ioctl/ioctl-siocinq-fin.pkt`.
 
+### Advertised receive window after the peer's FIN
+
+ntcp continues to advertise the free receive window when it acknowledges the
+peer's FIN. A TIME-WAIT record retains the window advertised by its connection.
+The native IPv4 `smoke` fixtures below expect `tcp_window` to be zero on that
+ACK. The exception covers the indicated window value on that ACK only.
+
+| Advertised window | Smoke fixtures |
+|---:|---|
+| 65534 | `close-after-shutdown.pkt`, `connecting-send.pkt`, `retransmit.pkt`, `user-timeout.pkt` |
+| 65530 | `blocking.pkt`, `messages.pkt`, `passive.pkt` |
+| 64534 | `read-shutdown.pkt` |
+
 ### Soft ICMP errors during a passive handshake
 
 ntcp reports IPv4 host-unreachable as a soft error and retains the pending
