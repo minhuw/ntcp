@@ -346,14 +346,8 @@ impl Endpoint {
     #[inline]
     pub fn take_neighbor_confirmation(&mut self, owner: ConnectionId) -> Option<Instant> {
         // A released connection still sends what it owes.
-        let slot = self.retained_slot(owner).ok()?;
-        let una = slot.connection.unacknowledged();
-        if una == self.progress_una[owner.slot] {
-            return None;
-        }
-        let delivered = slot.connection.delivered_sent_at();
-        self.progress_una[owner.slot] = una;
-        delivered
+        let slot = owner.retained_slot(&self.slots).ok()?;
+        slot.take_neighbor_confirmation(&mut self.progress_una[owner.slot])
     }
 
     /// The live connection an ICMP error quoting `tuple` is about, as RFC

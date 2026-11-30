@@ -97,9 +97,20 @@ fn transmit_slot_packet<P: PacketIo>(
         io.transmit_packet(&packet, request)
     }
 }
+// Validated by push. Native connection slots cannot be reclaimed in a push turn.
+#[derive(Clone, Copy)]
+struct PushOwner {
+    core: ntcp::ConnectionId,
+    slot: usize,
+}
+
 enum FreshResult {
-    Done(bool),
-    Reserved(bool, ntcp::TransmitAttempt),
+    Done {
+        idle: bool,
+        data_in_device: bool,
+    },
+    // Continue with an already selected attempt, or poll for a reservation.
+    Reservation(Option<(bool, ntcp::TransmitAttempt)>),
 }
 // A SYN a member takes in itself (`take_syn`): its flow, whether the member
 // holds that for its owner, and what a handoff of it carries.
@@ -300,8 +311,10 @@ impl<P: PacketIo> Network<P> {
         if c.close_requested || c.abort_requested || c.released {
             return Err(Error::InvalidHandle);
         }
-        let core = c.core;
-        self.empty_reader = None;
+        let owner = PushOwner {
+            core: c.core,
+            slot: id.slot,
+        };
         match self.advance_time(now) {
             Ok(()) => {}
             Err(error @ Error::Tcp(EndpointError::Connection(ntcp::Error::AmbiguousTimeJump))) => {
@@ -310,10 +323,10 @@ impl<P: PacketIo> Network<P> {
             Err(error) => return Err(error),
         }
         let mut report = DriveReport::default();
-        let result = match self.autocork(id, core) {
+        let result = match self.autocork(owner) {
             Ok(Some(held)) => return Ok(held),
             Ok(None) => self
-                .push_inner(core, now, self.host.output_changes_pending(), &mut report)
+                .push_inner(owner, now, self.host.output_changes_pending(), &mut report)
                 .and_then(|more| self.flush_transmit().map(|()| more)),
             Err(error) => Err(error),
         };
@@ -407,27 +420,29 @@ impl<P: PacketIo> Network<P> {
     // A data frame of `owner` was submitted: it is in the device until the
     // device completes it.
     fn mark_in_device(&mut self, owner: ntcp::ConnectionId) {
-        if self.tx_completion == ntcp_io::TxCompletion::Synchronous {
-            return;
-        }
-        let position = self.tx_position();
-        if let Some(slot) = self.connection_slot(owner)
-            && let Some(c) = self.connections[slot].value.as_mut()
+        if self.tx_completion != ntcp_io::TxCompletion::Synchronous
+            && let Some(slot) = self.connection_slot(owner)
         {
+            self.mark_slot_in_device(slot);
+        }
+    }
+    fn mark_slot_in_device(&mut self, slot: usize) {
+        let position = self.tx_position();
+        if let Some(c) = self.connections[slot].value.as_mut() {
             c.tx_mark = position;
             c.nodelay_push = false;
         }
     }
-    // A push of `id` held by autocorking, Linux's tcp_should_autocork: the
+    // A push of `owner` held by autocorking, Linux's tcp_should_autocork: the
     // device still has a data frame of the connection (its sk_wmem_alloc
     // test), and TCP's half holds (`Endpoint::should_autocork`). The hold
     // counts once, until the connection's next data frame is submitted.
-    fn autocork(&mut self, id: ConnId, core: ntcp::ConnectionId) -> Result<Option<PushReport>> {
+    fn autocork(&mut self, owner: PushOwner) -> Result<Option<PushReport>> {
         let completion = self.tx_completion;
         if completion == ntcp_io::TxCompletion::Synchronous {
             return Ok(None);
         }
-        let c = self.conn_mut(id)?;
+        let c = self.connections[owner.slot].value.as_mut().unwrap();
         let nodelay = std::mem::take(&mut c.nodelay_push);
         let mark = c.tx_mark & !HELD;
         let in_device = match completion {
@@ -456,11 +471,10 @@ impl<P: PacketIo> Network<P> {
         };
         if !self
             .endpoint
-            .should_autocork(core, gso_bytes, gso_segments)?
+            .should_autocork(owner.core, gso_bytes, gso_segments)?
         {
             return Ok(None);
         }
-        let c = self.conn_mut(id)?;
         if c.tx_mark & HELD == 0 {
             c.tx_mark |= HELD;
             self.counters.autocorked += 1;
@@ -472,12 +486,12 @@ impl<P: PacketIo> Network<P> {
             more_work: true,
         }))
     }
-    // The push's transmit loop for `core`; true when it ended at the frame
+    // The push's transmit loop for `owner`; true when it ended at the frame
     // limit with the connection's output still selectable.
     // `changes`: `Host::output_changes_pending`, as the push began.
     fn push_inner(
         &mut self,
-        core: ntcp::ConnectionId,
+        owner: PushOwner,
         now: Instant,
         changes: bool,
         report: &mut DriveReport,
@@ -491,31 +505,24 @@ impl<P: PacketIo> Network<P> {
                 return Err(error.into());
             }
         }
+        // Frames waiting for backend room go first, in the drive. Reuse the
+        // same free slot until it holds a frame or the owner's push ends.
+        if self.tx_pending != 0 {
+            return Ok(false);
+        }
         let held = self.tx_held;
-        let mut frames = 0;
+        let index = if held == 0 {
+            self.tx_cursor
+        } else if let Some(index) = self.tx.iter().position(|s| s.pending.is_none()) {
+            index
+        } else {
+            return Ok(false);
+        };
         let mut more = false;
-        // Frames waiting for backend room go first, in the drive.
-        while self.tx_pending == 0 {
-            if frames == PUSH_FRAMES {
-                more = self.endpoint.output_selectable(core);
-                break;
-            }
-            // No frame waits for room, so every slot is free but those
-            // held for their next hop.
-            let index = if self.tx_held == 0 {
-                self.tx_cursor
-            } else {
-                match (0..self.tx.len()).find(|&i| self.tx[i].pending.is_none()) {
-                    Some(index) => index,
-                    None => break,
-                }
-            };
-            frames += 1;
-            let mut tx = std::mem::take(&mut self.tx);
-            let slot = &mut tx[index];
-            let result = self.transmit_slot(slot, Some(core), frames < PUSH_FRAMES, report);
-            let waiting = slot.pending.as_ref().map(|p| p.held);
-            self.tx = tx;
+        for frame in 1..=PUSH_FRAMES {
+            let finish_owner = frame < PUSH_FRAMES;
+            let result = self.push_frame(index, owner, finish_owner, report);
+            let waiting = self.tx[index].pending.as_ref().map(|p| p.held);
             if let Some(held) = waiting {
                 occupy(&mut self.tx_frames, index);
                 if held {
@@ -524,11 +531,11 @@ impl<P: PacketIo> Network<P> {
                     self.tx_pending += 1;
                 }
             }
-            if result?
-                || waiting.is_some()
-                || frames < PUSH_FRAMES && self.endpoint.finish_idle_output(core)
-            {
+            if result? || waiting.is_some() {
                 break;
+            }
+            if !finish_owner {
+                more = self.endpoint.output_selectable(owner.core);
             }
         }
         // The request for a next hop the push began resolving.
@@ -540,6 +547,37 @@ impl<P: PacketIo> Network<P> {
             }
         }
         Ok(more)
+    }
+    // The selected slot is free. A fresh scalar submission settles the owner
+    // and its device mark in this turn. Only retained output needs send/fill.
+    fn push_frame(
+        &mut self,
+        index: usize,
+        owner: PushOwner,
+        finish_owner: bool,
+        report: &mut DriveReport,
+    ) -> Result<bool> {
+        let selected = if self.tx_held == 0 {
+            match self.offer_fresh(index, owner.core, finish_owner, report)? {
+                FreshResult::Done {
+                    idle,
+                    data_in_device,
+                } => {
+                    if data_in_device {
+                        self.mark_slot_in_device(owner.slot);
+                    }
+                    return Ok(idle);
+                }
+                FreshResult::Reservation(selected) => selected,
+            }
+        } else {
+            None
+        };
+        let idle = self.transmit_reserved(index, Some(owner.core), selected, report)?;
+        Ok(idle
+            || finish_owner
+                && self.tx[index].pending.is_none()
+                && self.endpoint.finish_idle_output(owner.core))
     }
     // The start of a drive or a push on a member of a shared neighbor
     // table: the table's mapping epoch, which egress resolution checks its
@@ -567,11 +605,12 @@ impl<P: PacketIo> Network<P> {
     // A blocked submission retains its packet and egress context in the slot.
     fn offer_fresh(
         &mut self,
-        slot: &mut TxSlot,
+        index: usize,
         core: ntcp::ConnectionId,
         finish_owner: bool,
         report: &mut DriveReport,
-    ) -> Result<Option<FreshResult>> {
+    ) -> Result<FreshResult> {
+        let slot = &mut self.tx[index];
         let offset = self.config.link.offset();
         let ipv4 = self.config.local_address.is_ipv4();
         let ip_header = if ipv4 { 20 } else { 40 };
@@ -640,22 +679,28 @@ impl<P: PacketIo> Network<P> {
             },
         )?;
         match poll {
-            ntcp::FreshPoll::Unavailable => Ok(None),
+            ntcp::FreshPoll::Unavailable => Ok(FreshResult::Reservation(None)),
             ntcp::FreshPoll::Empty { more_work } => {
                 report.more_work |= more_work;
-                Ok(Some(FreshResult::Done(true)))
+                Ok(FreshResult::Done {
+                    idle: true,
+                    data_in_device: false,
+                })
             }
             ntcp::FreshPoll::Submitted {
                 more_work,
                 owner_drained,
             } => {
                 report.more_work |= !resolve && more_work;
-                self.note_submitted(Some(core), data_in_device, report);
-                Ok(Some(FreshResult::Done(owner_drained)))
+                self.note_submitted(report);
+                Ok(FreshResult::Done {
+                    idle: owner_drained,
+                    data_in_device,
+                })
             }
             ntcp::FreshPoll::Reserved { more_work, attempt } => {
                 let Some((context, ip_len, resident_ip_len)) = attempted else {
-                    return Ok(Some(FreshResult::Reserved(more_work, attempt)));
+                    return Ok(FreshResult::Reservation(Some((more_work, attempt))));
                 };
                 report.more_work |= !resolve && more_work;
                 slot.pending = Some(PendingFrame {
@@ -677,7 +722,10 @@ impl<P: PacketIo> Network<P> {
                 }
                 report.tx_blocked = true;
                 self.counters.backend_backpressure += 1;
-                Ok(Some(FreshResult::Done(false)))
+                Ok(FreshResult::Done {
+                    idle: false,
+                    data_in_device: false,
+                })
             }
         }
     }
@@ -1181,19 +1229,15 @@ impl<P: PacketIo> Network<P> {
                 exhausted = true;
                 continue;
             }
-            // The table is set aside while one slot is served in place: a
-            // slot carries its frame's egress context, too large to move out
-            // and back for every frame.
-            let mut tx = std::mem::take(&mut self.tx);
-            let slot = &mut tx[index];
+            let slot = &self.tx[index];
             let was_pending = slot.pending.is_some();
             let was_held = slot.pending.as_ref().is_some_and(|p| p.held);
             let owner = slot.pending.as_ref().and_then(|p| p.owner);
             let sent = report.transmitted;
-            let result = self.transmit_slot(slot, None, control + data < limit, report);
+            let result = self.transmit_slot(index, control + data < limit, report);
+            let slot = &self.tx[index];
             let still_pending = slot.pending.is_some();
             let still_held = slot.pending.as_ref().is_some_and(|p| p.held);
-            self.tx = tx;
             match (was_pending, still_pending) {
                 (false, true) => occupy(&mut self.tx_frames, index),
                 (true, false) => {
@@ -2306,34 +2350,61 @@ impl<P: PacketIo> Network<P> {
     // more work, and the next connection may have a packet.
     fn transmit_slot(
         &mut self,
-        slot: &mut TxSlot,
-        owner: Option<ntcp::ConnectionId>,
+        index: usize,
         finish_owner: bool,
         report: &mut DriveReport,
     ) -> Result<bool> {
-        if slot.pending.is_none() {
-            let fresh = if self.tx_held == 0
-                && let Some(core) = owner.or_else(|| self.endpoint.next_fresh_connection())
-            {
-                let follow =
-                    finish_owner && (owner.is_some() || self.endpoint.follows_own_output(core));
-                self.offer_fresh(slot, core, follow, report)?
-            } else {
-                None
-            };
-            match fresh {
-                Some(FreshResult::Done(idle)) => {
-                    return Ok(idle && (owner.is_some() || !self.endpoint.has_pending_output()));
-                }
-                Some(FreshResult::Reserved(more, attempt)) => {
-                    self.fill_selected(slot, owner, true, report, more, Some(attempt))?;
-                }
-                None => {
-                    if let Some(idle) = self.fill(slot, owner, false, report)? {
-                        return Ok(owner.is_some() || idle);
+        let selected = if self.tx[index].pending.is_none()
+            && self.tx_held == 0
+            && let Some(core) = self.endpoint.next_fresh_connection()
+        {
+            let follow = finish_owner && self.endpoint.follows_own_output(core);
+            match self.offer_fresh(index, core, follow, report)? {
+                FreshResult::Done {
+                    idle,
+                    data_in_device,
+                } => {
+                    if data_in_device {
+                        self.mark_in_device(core);
                     }
+                    return Ok(idle && !self.endpoint.has_pending_output());
                 }
+                FreshResult::Reservation(selected) => selected,
             }
+        } else {
+            None
+        };
+        self.transmit_reserved(index, None, selected, report)
+    }
+
+    fn transmit_reserved(
+        &mut self,
+        index: usize,
+        owner: Option<ntcp::ConnectionId>,
+        selected: Option<(bool, ntcp::TransmitAttempt)>,
+        report: &mut DriveReport,
+    ) -> Result<bool> {
+        // Reservation handling borrows the network while it serves the slot
+        // in place. Set the table aside to avoid moving its egress context.
+        let mut tx = std::mem::take(&mut self.tx);
+        let result = self.send_reserved_slot(&mut tx[index], owner, selected, report);
+        self.tx = tx;
+        result
+    }
+
+    fn send_reserved_slot(
+        &mut self,
+        slot: &mut TxSlot,
+        owner: Option<ntcp::ConnectionId>,
+        selected: Option<(bool, ntcp::TransmitAttempt)>,
+        report: &mut DriveReport,
+    ) -> Result<bool> {
+        if let Some((more, attempt)) = selected {
+            self.fill_selected(slot, owner, true, report, more, Some(attempt))?;
+        } else if slot.pending.is_none()
+            && let Some(idle) = self.fill(slot, owner, false, report)?
+        {
+            return Ok(owner.is_some() || idle);
         }
         loop {
             match self.send(slot, report)? {
@@ -2708,22 +2779,19 @@ impl<P: PacketIo> Network<P> {
     fn submitted_frame(&mut self, slot: &mut TxSlot, report: &mut DriveReport) {
         debug_assert!(slot.pending.is_some());
         if let Some(pending) = slot.pending.take() {
-            self.note_submitted(pending.owner, pending.data, report);
+            self.note_submitted(report);
+            if pending.data
+                && let Some(owner) = pending.owner
+            {
+                self.mark_in_device(owner);
+            }
         }
     }
 
-    fn note_submitted(
-        &mut self,
-        owner: Option<ntcp::ConnectionId>,
-        data: bool,
-        report: &mut DriveReport,
-    ) {
+    fn note_submitted(&mut self, report: &mut DriveReport) {
         report.transmitted += 1;
         self.tcp_segments += 1;
         self.tx_submitted += 1;
-        if data && let Some(owner) = owner {
-            self.mark_in_device(owner);
-        }
     }
 
     fn prepare_group(

@@ -70,6 +70,20 @@ pub struct ConnectionId {
     generation: u64,
 }
 impl ConnectionId {
+    fn retained_slot(self, slots: &[Option<Slot>]) -> Result<&Slot, EndpointError> {
+        slots.get(self.slot)
+            .and_then(Option::as_ref)
+            .filter(|slot| slot.generation == self.generation)
+            .ok_or(EndpointError::InvalidHandle)
+    }
+
+    fn retained_slot_mut(self, slots: &mut [Option<Slot>]) -> Result<&mut Slot, EndpointError> {
+        slots.get_mut(self.slot)
+            .and_then(Option::as_mut)
+            .filter(|slot| slot.generation == self.generation)
+            .ok_or(EndpointError::InvalidHandle)
+    }
+
     /// The connection's slot, below the endpoint's `max_connections` and
     /// shared by the slot's successive generations: an index for tables an
     /// embedding keeps per connection.
@@ -87,36 +101,49 @@ impl ConnectionId {
 /// A read-only view of one live stream. An adapter inspecting several
 /// readiness conditions can validate the handle once for the whole poll.
 #[derive(Clone, Copy)]
-pub struct StreamState<'a>(&'a Connection);
+pub struct StreamState<'a> {
+    connection: &'a Connection,
+    pool: &'a TxPool,
+}
 
 impl StreamState<'_> {
     pub fn state(self) -> State {
-        self.0.state()
+        self.connection.state()
     }
 
     pub fn close_reason(self) -> Option<crate::CloseReason> {
-        self.0.close_reason()
+        self.connection.close_reason()
     }
 
     /// Bytes available to a stream reader, including terminal draining.
     pub fn readable_bytes(self) -> usize {
         if self.state() == State::Closed {
-            self.0.terminal_readable_bytes()
+            self.connection.terminal_readable_bytes()
         } else {
-            self.0.open_readable_bytes()
+            self.connection.open_readable_bytes()
         }
     }
 
     pub fn writable(self, lowat: Option<u32>, request: TxTimestampRequest) -> bool {
-        self.0.writable(lowat, request)
+        self.connection.writable(lowat, request)
+    }
+
+    /// Whether a waiting writer meets the poll threshold and at least one
+    /// byte fits under its current memory admission limit.
+    pub fn writable_with_storage(self, lowat: Option<u32>, request: TxTimestampRequest) -> bool {
+        // writable already checks byte admission. Only a writer waiting
+        // for memory is limited to the storage it has allocated.
+        self.writable(lowat, request)
+            && (!self.connection.send_memory_throttled()
+                || self.connection.allocated_send_room_in(self.pool) != 0)
     }
 
     pub fn queued_end(self) -> u64 {
-        self.0.queued_end()
+        self.connection.queued_end()
     }
 
     pub fn send_progress(self) -> SendProgress {
-        self.0.send_progress()
+        self.connection.send_progress()
     }
 }
 
@@ -148,12 +175,10 @@ pub struct StreamIo<'a> {
 impl StreamIo<'_> {
     #[inline]
     pub fn state(&self) -> StreamState<'_> {
-        StreamState(
-            &self.endpoint.slots[self.id.slot]
-                .as_ref()
-                .unwrap()
-                .connection,
-        )
+        StreamState {
+            connection: &self.endpoint.slots[self.id.slot].as_ref().unwrap().connection,
+            pool: &self.endpoint.tx_pool,
+        }
     }
 
     /// Bytes to inspect before reading, or None when a nonempty read would
@@ -170,13 +195,13 @@ impl StreamIo<'_> {
     }
 
     fn would_wait(&self, stream: StreamState<'_>, available: usize) -> bool {
-        stream.0.awaiting_stream_data(available)
+        stream.connection.awaiting_stream_data(available)
             && !self.reserved
-            && stream.0.at_time(self.endpoint.now)
+            && stream.connection.at_time(self.endpoint.now)
     }
 
     pub fn peek_timestamps(&self, count: usize) -> Result<Option<RxReadTimestamps>, EndpointError> {
-        Ok(self.state().0.peek_rx_timestamps(count)?)
+        Ok(self.state().connection.peek_rx_timestamps(count)?)
     }
 
     /// A nonempty read in one pass: the stream's state, the bytes
@@ -192,33 +217,14 @@ impl StreamIo<'_> {
         out: &mut [u8],
         timestamps: Option<&mut Option<RxReadTimestamps>>,
     ) -> Result<StreamRead, EndpointError> {
-        let stream = self.state();
-        let state = stream.state();
-        if matches!(state, State::SynSent | State::SynReceived) {
-            return Ok(StreamRead::Connecting);
+        let endpoint = self.endpoint;
+        let slot = endpoint.slots[self.id.slot].as_mut().unwrap();
+        let mut update = None;
+        let read = slot.read_with_state(endpoint.now, self.reserved, out, timestamps, &mut update)?;
+        if let Some(update) = update {
+            update.apply(endpoint, self.id.slot);
         }
-        let available = stream.readable_bytes();
-        if self.would_wait(stream, available) {
-            return Ok(StreamRead::Empty);
-        }
-        let reason = stream.close_reason();
-        let count = out.len().min(available);
-        if let Some(timestamps) = timestamps
-            && count != 0
-        {
-            *timestamps = stream.0.peek_rx_timestamps(count)?;
-        }
-        let result = if state == State::Closed {
-            self.read_terminal(out).map(|len| (len, false))
-        } else {
-            self.read_with_wait(out)
-        };
-        Ok(StreamRead::Read {
-            state,
-            available,
-            reason,
-            result,
-        })
+        Ok(read)
     }
 
     pub fn read(self, out: &mut [u8]) -> Result<usize, EndpointError> {
@@ -231,55 +237,9 @@ impl StreamIo<'_> {
     pub fn read_with_wait(self, out: &mut [u8]) -> Result<(usize, bool), EndpointError> {
         let endpoint = self.endpoint;
         let slot = endpoint.slots[self.id.slot].as_mut().unwrap();
-        let connection = &mut slot.connection;
-        let same_clock = connection.at_time(endpoint.now);
-        let quiet_clock = same_clock || connection.quiet_advance(endpoint.now);
-        if self.reserved {
-            connection.forget_reserved_undo();
-        } else if !same_clock {
-            connection.update_time(endpoint.now)?;
-        }
-        let (count, update) = connection.read_stream(out)?;
-        if connection.receive_tuned()
-            && let Some(target) = connection.receive_space_adjust()
-        {
-            connection.raise_receive_clamp(target);
-        }
-        let waiting =
-            !self.reserved && connection.awaiting_stream_data(connection.open_readable_bytes());
-        let charge = connection.settle_receive_charge();
-        // A stream read can newly arm a window update or free a drained
-        // deque. At the same clock, or after a clock advance that reviews
-        // no timestamp and moves no deadline, it otherwise changes no
-        // timer, event or managed progress. Keep the scheduler's live
-        // output hint.
-        let settled = quiet_clock
-            && !update
-            && !self.reserved
-            && slot.steady()
-            && !slot.connection.refresh_work()
-            && endpoint.memory_waiters.is_empty();
-        let output_checked = slot.output_checked;
-        if let Some((old, new)) = charge {
-            endpoint.recharge(old, new);
-        }
-        if settled {
-            if !output_checked {
-                endpoint.queue_connection_output(self.id.slot);
-            } else {
-                debug_assert!(
-                    endpoint.output.contains(self.id.slot)
-                        || endpoint.slots[self.id.slot]
-                            .as_ref()
-                            .unwrap()
-                            .connection
-                            .output_idle()
-                );
-            }
-        } else {
-            endpoint.refresh(self.id.slot);
-        }
-        Ok((count, waiting))
+        let (read, update) = slot.read_open(endpoint.now, self.reserved, out)?;
+        update.apply(endpoint, self.id.slot);
+        Ok(read)
     }
 
     /// Queue bytes with PUSH at the end, retaining the timestamp request for
@@ -376,7 +336,7 @@ impl StreamIo<'_> {
                 endpoint.events.push(index);
             }
             endpoint.output.push(index);
-            endpoint.defer_deadline::<false>(index);
+            endpoint.defer_deadline(index);
         } else {
             endpoint.refresh(index);
         }
@@ -384,14 +344,44 @@ impl StreamIo<'_> {
     }
 
     pub fn read_terminal(self, out: &mut [u8]) -> Result<usize, EndpointError> {
-        let connection = &mut self.endpoint.slots[self.id.slot]
-            .as_mut()
-            .unwrap()
-            .connection;
-        if !self.reserved {
-            connection.update_time(self.endpoint.now)?;
+        self.endpoint.slots[self.id.slot].as_mut().unwrap().read_terminal(
+            self.endpoint.now,
+            self.reserved,
+            out,
+        )
+    }
+}
+
+// Endpoint work that may visit other slots after releasing the reader's slot.
+struct ReadUpdate {
+    charge: Option<(usize, usize)>,
+    settled: bool,
+    output_checked: bool,
+}
+
+impl ReadUpdate {
+    #[inline]
+    fn apply(self, endpoint: &mut Endpoint, index: usize) {
+        let settled = self.settled && endpoint.memory_waiters.is_empty();
+        if let Some((old, new)) = self.charge {
+            endpoint.recharge(old, new);
         }
-        Ok(connection.read_terminal(out)?)
+        if settled {
+            if !self.output_checked {
+                endpoint.queue_connection_output(index);
+            } else {
+                debug_assert!(
+                    endpoint.output.contains(index)
+                        || endpoint.slots[index]
+                            .as_ref()
+                            .unwrap()
+                            .connection
+                            .output_idle()
+                );
+            }
+        } else {
+            endpoint.refresh(index);
+        }
     }
 }
 
@@ -419,43 +409,38 @@ pub enum FreshPoll {
 /// through `with_tx_packet`. The original TCP header remains available if
 /// submission blocks and the endpoint must retain the selection.
 pub struct FreshTransmit<'a> {
-    endpoint: &'a mut Endpoint,
+    slot: &'a mut Slot,
+    pool: &'a mut TxPool,
+    progress_una: &'a mut [u32],
+    managed_context: Option<ntcp_path::ContextId>,
     owner: ConnectionId,
     attempt: crate::TransmitAttempt,
     packet: OnceCell<Transmit>,
-    len: usize,
-    header_len: usize,
-    payload_offset: usize,
-    payload_len: usize,
-    keepalive_garbage: bool,
+    selected: &'a SelectedOutput,
     bytes: &'a mut [u8],
     offset: usize,
-    record: Option<crate::connection::StreamRecord>,
-    complete: bool,
 }
 
 impl FreshTransmit<'_> {
     pub fn packet(&self) -> &Transmit {
-        let slot = self.endpoint.slots[self.owner.slot].as_ref().unwrap();
         self.packet
-            .get_or_init(|| slot.transmit(self.owner, self.len))
+            .get_or_init(|| self.slot.transmit(self.owner, self.selected.total_len))
     }
     pub fn owner(&self) -> ConnectionId {
         self.owner
     }
     pub fn header_len(&self) -> usize {
-        self.header_len
+        self.selected.written_len
     }
     pub fn payload_len(&self) -> usize {
-        self.payload_len
+        self.selected.payload_len
     }
     pub fn plain_encapsulation(&mut self) -> Option<(ConnectedIpHeader<'_>, &mut [u8])> {
-        let slot = self.endpoint.slots[self.owner.slot].as_ref().unwrap();
-        slot.ipv4_options.is_empty().then(|| {
+        self.slot.ipv4_options.is_empty().then(|| {
             (
                 ConnectedIpHeader {
-                    slot,
-                    len: self.len,
+                    slot: self.slot,
+                    len: self.selected.total_len,
                 },
                 &mut self.bytes[..self.offset],
             )
@@ -465,38 +450,37 @@ impl FreshTransmit<'_> {
         self.attempt
     }
     pub fn managed_context(&self) -> Option<ntcp_path::ContextId> {
-        self.endpoint.managed_context()
+        self.managed_context
     }
     /// The neighbour confirmation this segment's transmission carries
     /// (`Endpoint::take_neighbor_confirmation`).
     #[inline]
     pub fn take_neighbor_confirmation(&mut self) -> Option<Instant> {
-        self.endpoint.take_neighbor_confirmation(self.owner)
+        self.slot
+            .take_neighbor_confirmation(&mut self.progress_una[self.owner.slot])
     }
     /// The IP/transport metadata and the disjoint, writable prefix.
     pub fn encapsulation(&mut self) -> (&Transmit, &mut [u8]) {
-        let slot = self.endpoint.slots[self.owner.slot].as_ref().unwrap();
         let packet = self
             .packet
-            .get_or_init(|| slot.transmit(self.owner, self.len));
+            .get_or_init(|| self.slot.transmit(self.owner, self.selected.total_len));
         (packet, &mut self.bytes[..self.offset])
     }
     pub fn headroom(&mut self) -> &mut [u8] {
         &mut self.bytes[..self.offset]
     }
     pub fn header_frame(&self) -> &[u8] {
-        &self.bytes[..self.offset + self.header_len]
+        &self.bytes[..self.offset + self.selected.written_len]
     }
     /// Whether the selected TCP segment carries bytes which can remain in
     /// the device after submission.
     pub fn carries_payload(&self) -> bool {
-        let encoded = || self.len > usize::from(self.bytes[self.offset + 12] >> 4) * 4;
-        if let Some(record) = &self.record {
-            debug_assert_eq!(record.has_data(), encoded());
-            record.has_data()
-        } else {
-            encoded()
-        }
+        let carries = self.selected.payload_len != 0 || self.selected.keepalive_garbage;
+        debug_assert_eq!(
+            carries,
+            self.selected.total_len > usize::from(self.bytes[self.offset + 12] >> 4) * 4
+        );
+        carries
     }
 
     /// Expose the encapsulated frame as a scatter-gather `TxPacket`, padding
@@ -507,23 +491,22 @@ impl FreshTransmit<'_> {
         minimum: usize,
         f: impl FnOnce(&TxPacket<'_>) -> R,
     ) -> Option<R> {
-        let total = self.offset + self.len;
+        let total = self.offset + self.selected.total_len;
         if total < minimum {
             return self.with_tx_packet_padded(minimum, total, f);
         }
-        let header = &self.bytes[..self.offset + self.header_len];
-        if self.payload_len == 0 {
+        let header = self.header_frame();
+        if self.selected.payload_len == 0 {
             let packet = TxPacket {
                 header,
                 payload: &[],
             };
             return Some(f(&packet));
         }
-        let slot = self.endpoint.slots[self.owner.slot].as_ref().unwrap();
-        if let Some(part) = slot.connection.front_send_tx_part(
-            self.endpoint.tx_pool.arena(),
-            self.payload_offset,
-            self.payload_len,
+        if let Some(part) = self.slot.connection.front_send_tx_part(
+            self.pool.arena(),
+            self.selected.payload_offset,
+            self.selected.payload_len,
         ) {
             let parts = [part];
             let packet = TxPacket {
@@ -545,26 +528,25 @@ impl FreshTransmit<'_> {
         if minimum > self.bytes.len() {
             return None;
         }
-        if self.payload_len != 0 {
-            let slot = self.endpoint.slots[self.owner.slot].as_ref().unwrap();
-            let dst = self.offset + self.header_len;
-            if let Some(part) = slot.connection.front_send_tx_part(
-                self.endpoint.tx_pool.arena(),
-                self.payload_offset,
-                self.payload_len,
+        if self.selected.payload_len != 0 {
+            let dst = self.offset + self.selected.written_len;
+            if let Some(part) = self.slot.connection.front_send_tx_part(
+                self.pool.arena(),
+                self.selected.payload_offset,
+                self.selected.payload_len,
             ) {
                 let src = part.bytes();
                 self.bytes[dst..dst + src.len()].copy_from_slice(src);
                 debug_assert_eq!(dst + src.len(), total);
             } else {
                 let mut parts = TxPartsBuf::new();
-                let covered = slot.connection.send_tx_parts(
-                    self.endpoint.tx_pool.arena(),
-                    self.payload_offset,
-                    self.payload_len,
+                let covered = self.slot.connection.send_tx_parts(
+                    self.pool.arena(),
+                    self.selected.payload_offset,
+                    self.selected.payload_len,
                     &mut parts,
                 );
-                debug_assert_eq!(covered, self.payload_len);
+                debug_assert_eq!(covered, self.selected.payload_len);
                 let mut at = dst;
                 for part in parts.as_slice() {
                     let src = part.bytes();
@@ -585,135 +567,64 @@ impl FreshTransmit<'_> {
     #[cold]
     fn with_tx_packet_multi<R>(&self, f: impl FnOnce(&TxPacket<'_>) -> R) -> R {
         let mut parts = TxPartsBuf::new();
-        let slot = self.endpoint.slots[self.owner.slot].as_ref().unwrap();
-        let covered = slot.connection.send_tx_parts(
-            self.endpoint.tx_pool.arena(),
-            self.payload_offset,
-            self.payload_len,
+        let covered = self.slot.connection.send_tx_parts(
+            self.pool.arena(),
+            self.selected.payload_offset,
+            self.selected.payload_len,
             &mut parts,
         );
-        debug_assert_eq!(covered, self.payload_len);
+        debug_assert_eq!(covered, self.selected.payload_len);
         let packet = TxPacket {
-            header: &self.bytes[..self.offset + self.header_len],
+            header: self.header_frame(),
             payload: parts.as_slice(),
         };
         f(&packet)
     }
-
-    // The live scalar owner of a submitted offer, which `complete` now
-    // keeps from capturing a reservation on drop.
-    fn submitted_owner(&mut self) -> Option<(&mut Endpoint, usize)> {
-        self.complete = true;
-        let index = self.owner.slot;
-        if self.endpoint.slots.get(index).is_some_and(Option::is_some) {
-            Some((&mut *self.endpoint, index))
-        } else {
-            debug_assert!(false, "live scalar transmit owner");
-            None
-        }
-    }
-
-    // The backend took the offered stream segment (`record`). The offer
-    // held this steady socket through submission. A data packet or ACK
-    // leaves the send head and ACK as its only possible output, with the
-    // owner still in the scheduler. True when the owner is drained.
-    fn submitted_stream(&mut self, now: Instant, finish_owner: bool) -> bool {
-        let record = self.record.take().unwrap();
-        let owner = self.owner;
-        let Some((endpoint, index)) = self.submitted_owner() else {
-            return false;
-        };
-        let connection = &mut endpoint.slots[index].as_mut().unwrap().connection;
-        connection.submit_immediate_stream_in(now, record);
-        let drained = finish_owner && connection.stream_queue_drained();
-        debug_assert_eq!(drained, finish_owner && connection.output_idle());
-        debug_assert!(!connection.refresh_work());
-        if let Some((old, new)) = connection.settle_send_entries_charge() {
-            endpoint.recharge(old, new);
-        }
-        endpoint.preflighted.set(None);
-        debug_assert!(endpoint.slots[index].as_ref().unwrap().steady());
-        debug_assert!(!endpoint.is_output_reserved(owner));
-        debug_assert!(endpoint.output.contains(index));
-        endpoint.refresh_steady::<true>(index);
-        if drained {
-            endpoint.output.remove(index);
-        }
-        drained
-    }
-
-    // The backend took the preflighted departure `d` of a selection other
-    // than a stream segment.
-    fn submitted_departure(
-        &mut self,
-        now: Instant,
-        receipt: crate::PhysicalReceipt,
-        d: crate::output_reservation::Departure,
-    ) {
-        let Some((endpoint, index)) = self.submitted_owner() else {
-            return;
-        };
-        let connection = &mut endpoint.slots[index].as_mut().unwrap().connection;
-        connection.submit_immediate_departure_in(&mut endpoint.tx_pool, now, d, receipt);
-        if let Some((old, new)) = connection.settle_send_entries_charge() {
-            endpoint.recharge(old, new);
-        }
-        endpoint.preflighted.set(None);
-        endpoint.refresh(index);
-    }
 }
 
-impl Drop for FreshTransmit<'_> {
+// Own the endpoint through the offer so an unsubmitted selection can still
+// be captured if the backend unwinds. The backend itself only borrows the
+// selected slot and the packet resources it can use.
+struct FreshOffer<'a> {
+    endpoint: &'a mut Endpoint,
+    owner: ConnectionId,
+    bytes: &'a mut [u8],
+    offset: usize,
+    pending: Option<(crate::TransmitAttempt, SelectedOutput)>,
+    record: Option<crate::connection::StreamRecord>,
+}
+
+impl Drop for FreshOffer<'_> {
     #[inline]
     fn drop(&mut self) {
-        if !self.complete {
+        if self.pending.is_some() {
             self.capture_unsubmitted();
         }
     }
 }
 
-impl FreshTransmit<'_> {
-    // The backend took no receipt: the selection becomes an ordinary,
-    // fully captured reservation.
+impl FreshOffer<'_> {
     #[cold]
     fn capture_unsubmitted(&mut self) {
-        let Some(slot) = self
-            .endpoint
-            .slots
-            .get_mut(self.owner.slot)
-            .and_then(Option::as_mut)
-        else {
-            debug_assert!(false, "live scalar transmit owner");
-            return;
-        };
-        let packet = *self
-            .packet
-            .get_or_init(|| slot.transmit(self.owner, self.len));
+        let (attempt, selected) = self.pending.take().unwrap();
+        self.endpoint.output.move_to_back(self.owner.slot);
+        let slot = self.endpoint.slots[self.owner.slot].as_mut().unwrap();
+        let packet = slot.transmit(self.owner, selected.total_len);
         if let Some(record) = self.record.take() {
             slot.connection.finish_offered_record(record);
         }
-        let Some(tcp) = self.bytes.get(self.offset..self.offset + self.header_len) else {
-            debug_assert!(false, "valid headroom offset in FreshTransmit");
-            return;
-        };
-        let selected = SelectedOutput {
-            total_len: self.len,
-            written_len: self.header_len,
-            payload_offset: self.payload_offset,
-            payload_len: self.payload_len,
-            keepalive_garbage: self.keepalive_garbage,
-        };
-        if let Err(_error) = self.endpoint.capture_selection(
-            self.attempt.reservation,
-            self.attempt,
-            &packet,
-            tcp,
-            selected,
-            None,
-            None,
-        ) {
-            debug_assert!(false, "live scalar transmit owner: {_error:?}");
-        }
+        let tcp = &self.bytes[self.offset..self.offset + selected.written_len];
+        self.endpoint
+            .capture_selection(
+                attempt.reservation,
+                attempt,
+                &packet,
+                tcp,
+                selected,
+                None,
+                None,
+            )
+            .expect("live scalar transmit owner");
     }
 }
 
@@ -1407,6 +1318,119 @@ struct Slot {
 }
 
 impl Slot {
+    #[inline]
+    fn read_with_state(
+        &mut self,
+        now: Instant,
+        reserved: bool,
+        out: &mut [u8],
+        timestamps: Option<&mut Option<RxReadTimestamps>>,
+        update: &mut Option<ReadUpdate>,
+    ) -> Result<StreamRead, EndpointError> {
+        let connection = &self.connection;
+        let state = connection.state();
+        if matches!(state, State::SynSent | State::SynReceived) {
+            return Ok(StreamRead::Connecting);
+        }
+        let terminal = state == State::Closed;
+        let available = if terminal {
+            connection.terminal_readable_bytes()
+        } else {
+            connection.open_readable_bytes()
+        };
+        if connection.awaiting_stream_data(available) && !reserved && connection.at_time(now) {
+            return Ok(StreamRead::Empty);
+        }
+        let reason = connection.close_reason();
+        let count = out.len().min(available);
+        if let Some(timestamps) = timestamps
+            && count != 0
+        {
+            *timestamps = connection.peek_rx_timestamps(count)?;
+        }
+        let result = if terminal {
+            self.read_terminal(now, reserved, out).map(|len| (len, false))
+        } else {
+            self.read_open(now, reserved, out).map(|(read, changes)| {
+                *update = Some(changes);
+                read
+            })
+        };
+        Ok(StreamRead::Read {
+            state,
+            available,
+            reason,
+            result,
+        })
+    }
+
+    #[inline]
+    fn read_open(
+        &mut self,
+        now: Instant,
+        reserved: bool,
+        out: &mut [u8],
+    ) -> Result<((usize, bool), ReadUpdate), EndpointError> {
+        let connection = &mut self.connection;
+        let same_clock = connection.at_time(now);
+        let quiet_clock = same_clock || connection.quiet_advance(now);
+        if reserved {
+            connection.forget_reserved_undo();
+        } else if !same_clock {
+            connection.update_time(now)?;
+        }
+        let (count, update) = connection.read_stream(out)?;
+        if connection.receive_tuned()
+            && let Some(target) = connection.receive_space_adjust()
+        {
+            connection.raise_receive_clamp(target);
+        }
+        let waiting =
+            !reserved && connection.awaiting_stream_data(connection.open_readable_bytes());
+        let charge = connection.settle_receive_charge();
+        // A stream read can newly arm a window update or free a drained
+        // deque. At the same clock, or after a clock advance that reviews
+        // no timestamp and moves no deadline, it otherwise changes no
+        // timer, event or managed progress. Keep the scheduler's live
+        // output hint.
+        let settled = quiet_clock
+            && !update
+            && !reserved
+            && self.steady()
+            && !self.connection.refresh_work();
+        let update = ReadUpdate {
+            charge,
+            settled,
+            output_checked: self.output_checked,
+        };
+        Ok(((count, waiting), update))
+    }
+
+    fn read_terminal(
+        &mut self,
+        now: Instant,
+        reserved: bool,
+        out: &mut [u8],
+    ) -> Result<usize, EndpointError> {
+        if !reserved {
+            self.connection.update_time(now)?;
+        }
+        Ok(self.connection.read_terminal(out)?)
+    }
+
+    fn application_events_pending(&self) -> bool {
+        self.listener.is_none() && !self.released && self.connection.events_pending()
+    }
+
+    fn take_neighbor_confirmation(&self, progress_una: &mut u32) -> Option<Instant> {
+        let una = self.connection.unacknowledged();
+        if una == *progress_una {
+            return None;
+        }
+        *progress_una = una;
+        self.connection.delivered_sent_at()
+    }
+
     fn ip_header(&self) -> IpHeader {
         IpHeader {
             ip: self.connection.ip,
@@ -2309,18 +2333,10 @@ impl Endpoint {
     }
     // Internal output ownership outlives application release, but not generation reuse.
     fn retained_slot(&self, id: ConnectionId) -> Result<&Slot, EndpointError> {
-        self.slots
-            .get(id.slot)
-            .and_then(Option::as_ref)
-            .filter(|slot| slot.generation == id.generation)
-            .ok_or(EndpointError::InvalidHandle)
+        id.retained_slot(&self.slots)
     }
     fn retained_slot_mut(&mut self, id: ConnectionId) -> Result<&mut Slot, EndpointError> {
-        self.slots
-            .get_mut(id.slot)
-            .and_then(Option::as_mut)
-            .filter(|slot| slot.generation == id.generation)
-            .ok_or(EndpointError::InvalidHandle)
+        id.retained_slot_mut(&mut self.slots)
     }
     fn slot(&self, id: ConnectionId) -> Result<&Slot, EndpointError> {
         let slot = self.retained_slot(id)?;
@@ -4510,7 +4526,7 @@ impl Endpoint {
         {
             #[cfg(debug_assertions)]
             self.check_refresh_steady(index);
-            self.refresh_steady::<false>(index);
+            self.refresh_steady(index);
             return;
         }
         self.refresh_walk(index);
@@ -4520,36 +4536,24 @@ impl Endpoint {
     }
 
     // The part of the walk a steady connection with nothing pending needs.
-    fn refresh_steady<const OFFERED: bool>(&mut self, index: usize) {
+    fn refresh_steady(&mut self, index: usize) {
         let slot = self.slots[index].as_ref().unwrap();
-        if !OFFERED
-            && self.managed_context.is_some()
-            && slot.connection.managed_results.unpublished()
-        {
+        if self.managed_context.is_some() && slot.connection.managed_results.unpublished() {
             self.progress.push(index);
         }
-        // A submitted original cannot publish a PMTU result.
-        debug_assert!(
-            !OFFERED
-                || self.managed_context.is_none()
-                || self.progress.contains(index)
-                || !slot.connection.managed_results.unpublished()
-        );
-        // This is the live socket slot. A held reservation owns this slot
-        // until it is released, including for a closed connection's reset.
+        // A held reservation owns this slot until it is released, including
+        // for a closed connection's reset.
         let reserved = self.slot_output_reserved(index);
         debug_assert_eq!(reserved, self.is_output_reserved(self.id(index)));
-        if !OFFERED && reserved {
+        if reserved {
             self.set_deadline(index, None);
             return;
         }
-        if slot.listener.is_none() && !slot.released && slot.connection.events_pending() {
+        if slot.application_events_pending() {
             self.events.push(index);
         }
-        if !OFFERED {
-            self.queue_connection_output(index);
-        }
-        self.defer_deadline::<OFFERED>(index);
+        self.queue_connection_output(index);
+        self.defer_deadline(index);
     }
 
     fn queue_connection_output(&mut self, index: usize) {
@@ -6863,6 +6867,30 @@ impl Endpoint {
         Ok(self.slot(id)?.connection.peek_terminal(out)?)
     }
 
+    /// Inspect and read a live stream with a single handle lookup. The
+    /// returned state and timestamps describe the bytes before consumption.
+    #[inline]
+    pub fn read_with_state(
+        &mut self,
+        id: ConnectionId,
+        out: &mut [u8],
+        timestamps: Option<&mut Option<RxReadTimestamps>>,
+    ) -> Result<StreamRead, EndpointError> {
+        let now = self.now;
+        let reserved = self.has_output_reservations() && self.is_output_reserved(id);
+        let slot = self.retained_slot_mut(id)?;
+        if slot.released {
+            return Err(EndpointError::InvalidHandle);
+        }
+        let mut update = None;
+        let read = slot.read_with_state(now, reserved, out, timestamps, &mut update)?;
+        if let Some(update) = update {
+            update.apply(self, id.slot);
+        }
+        Ok(read)
+    }
+
+    #[inline]
     pub fn stream_io(&mut self, id: ConnectionId) -> Result<StreamIo<'_>, EndpointError> {
         self.slot(id)?;
         let reserved = self.has_output_reservations() && self.reservation_owners[id.slot].is_some();
@@ -7370,7 +7398,10 @@ impl Endpoint {
         Ok(self.slot(id)?.connection.tuple())
     }
     pub fn stream_state(&self, id: ConnectionId) -> Result<StreamState<'_>, EndpointError> {
-        Ok(StreamState(&self.slot(id)?.connection))
+        Ok(StreamState {
+            connection: &self.slot(id)?.connection,
+            pool: &self.tx_pool,
+        })
     }
     pub fn readable_bytes(&self, id: ConnectionId) -> Result<usize, EndpointError> {
         Ok(self.slot(id)?.connection.readable_bytes())
@@ -7589,7 +7620,6 @@ impl Endpoint {
                     generation: self.listener_generations[slot],
                 }));
             }
-            let id = self.id(index);
             let slot = self.slots[index].as_mut()?;
             if slot.released || slot.listener.is_some() {
                 continue;
@@ -7606,8 +7636,14 @@ impl Endpoint {
                 .take_reported_events(self.config.error_reports)
             {
                 return Some(Event::Connection(
-                    id,
-                    connection(events, StreamState(&slot.connection)),
+                    ConnectionId {
+                        slot: index,
+                        generation: slot.generation,
+                    },
+                    connection(events, StreamState {
+                        connection: &slot.connection,
+                        pool: &self.tx_pool,
+                    }),
                 ));
             }
         }
@@ -7771,7 +7807,7 @@ impl Endpoint {
     // the deadline stale until a timer query, or until a submitted
     // transmission settles it, as Linux arms a socket's timer at the end of
     // tcp_ack and tcp_write_xmit and reads the wheel only as it runs.
-    fn defer_deadline<const SUBMITTED: bool>(&mut self, index: usize) {
+    fn defer_deadline(&mut self, index: usize) {
         // Returning socket memory can refresh a waiting writer from inside
         // another connection's operation, before its own refresh completes.
         let slot = self.slots[index].as_ref().unwrap();
@@ -7780,20 +7816,17 @@ impl Endpoint {
             self.set_deadline(index, deadline);
             return;
         }
+        self.stale_deadlines.get_mut().push(index);
+        self.socket_poll_at = 0;
+    }
+
+    fn set_submitted_deadline(&mut self, index: usize, next: Option<Instant>) {
         let stale = self.stale_deadlines.get_mut();
-        if SUBMITTED {
-            debug_assert!(slot.memory_retry.is_none());
-            let next = slot.connection.submitted_stream_deadline();
-            stale.remove(index);
-            let settled = stale.is_empty();
-            self.deadlines.set(index, next);
-            // `earliest_possible` bounds every settled entry, this one too.
-            if settled {
-                self.socket_poll_at = self.deadlines.earliest_possible();
-            }
-        } else {
-            stale.push(index);
-            self.socket_poll_at = 0;
+        stale.remove(index);
+        self.deadlines.set(index, next);
+        // `earliest_possible` bounds every settled entry, this one too.
+        if stale.is_empty() {
+            self.socket_poll_at = self.deadlines.earliest_possible();
         }
     }
 
@@ -8873,106 +8906,164 @@ impl Endpoint {
         finish_owner: bool,
         submit: impl FnOnce(&mut FreshTransmit<'_>) -> Option<crate::PhysicalReceipt>,
     ) -> Result<FreshPoll, EndpointError> {
-        let slot = self.retained_slot(id)?;
-        if self.free_reservations == 0
-            || !self.cleanup.is_empty()
-            || self.reservations[0].gso.is_some()
-                && self.output.contains(id.slot)
-                && slot.connection.may_segment_gso()
+        // Check a changed clock before borrowing the slot. As with a reserved
+        // poll, token exhaustion takes precedence and consumes no output.
+        let clock = (now != self.now).then(|| self.check_clock(now));
+        let held = self.has_output_reservations();
+        let mut offer = FreshOffer {
+            endpoint: self,
+            owner: id,
+            bytes,
+            offset: headroom,
+            pending: None,
+            record: None,
+        };
+        let ep = &mut *offer.endpoint;
+        let index = id.slot;
+        let slot = id.retained_slot_mut(&mut ep.slots)?;
+        // A reservation pins its owner's generation until it is released.
+        if ep.free_reservations == 0
+            || !ep.cleanup.is_empty()
+            || held && ep.reservation_owners[index].is_some()
         {
             return Ok(FreshPoll::Unavailable);
         }
-        // A synchronous offer usually starts with every reservation free.
-        // In that case the first slot is also the scheduler's first free one.
-        let reservation = if self.has_output_reservations() {
-            if self.is_output_reserved(id) {
-                return Ok(FreshPoll::Unavailable);
-            }
-            let Some(slot) = self.reservations.iter_mut().find(|s| s.current.is_none()) else {
+        let ready = ep.output.contains(index);
+        if ready && ep.reservations[0].gso.is_some() && slot.connection.may_segment_gso() {
+            return Ok(FreshPoll::Unavailable);
+        }
+        let reservation = if held {
+            let Some(free) = ep.reservations.iter_mut().find(|s| s.current.is_none()) else {
                 return Ok(FreshPoll::Unavailable);
             };
-            slot
+            free
         } else {
-            &mut self.reservations[0]
+            &mut ep.reservations[0]
         };
-        let out = bytes.get_mut(headroom..).ok_or(Error::InvalidArgument)?;
-        let packet_limit = reservation.packet_bytes;
+        let out = offer
+            .bytes
+            .get_mut(headroom..)
+            .ok_or(Error::InvalidArgument)?;
         let attempt = reservation.token()?;
-        // The driver advanced the clock to the time it offers at.
-        if now != self.now {
-            self.clock(now)?;
+        if let Some(check) = clock {
+            check?;
+            ep.now = now;
         }
-        let mut record = None;
-        let selected = if self.output.contains(id.slot) {
-            self.poll_connection(
-                now,
-                out,
-                id,
-                packet_limit,
-                false,
-                true,
-                None,
-                None,
-                Some(&mut record),
-                // A held steady socket only publishes delivery progress and
-                // masks its timer. The offer cannot service either one while
-                // its caller owns the endpoint. A completed scalar send
-                // preserves the delivery cursor and publications for
-                // refresh, and installs the final timer.
-                |slot, _, selected| {
-                    let c = &slot.connection;
-                    let immediate = slot.steady() && !c.refresh_work() && c.last_discovery.is_none();
-                    (selected, immediate)
-                },
-            )?
-        } else {
-            None
-        };
-        let Some((selected, immediate)) = selected else {
+        if !ready {
             return Ok(FreshPoll::Empty {
-                more_work: self.has_pending_output(),
+                more_work: ep.has_pending_output(),
             });
+        }
+        let selected = match slot.connection.transmit_offered_in(
+            &mut ep.tx_pool,
+            now,
+            out,
+            reservation.packet_bytes,
+            false,
+            &mut offer.record,
+        ) {
+            Ok(Some(selected)) => selected,
+            Ok(None) => {
+                ep.retire_empty_output(index);
+                return Ok(FreshPoll::Empty {
+                    more_work: ep.has_pending_output(),
+                });
+            }
+            Err(error) => {
+                ep.output.move_to_back(index);
+                return Err(error.into());
+            }
         };
-        // The selection kept its owner queued.
-        debug_assert!(self.has_pending_output());
-        let more_work = true;
-        // Any other selection submits with its preflighted departure.
-        let departure = if immediate && record.is_none() {
-            let slot = self.slots[id.slot].as_ref().unwrap();
-            slot.connection.can_submit_immediate(now)
+        slot.closed_output_drained = slot.connection.state() == State::Closed;
+        ep.control_turn = true;
+        let (_, selected) = offer.pending.insert((attempt, selected));
+        let reserved = FreshPoll::Reserved {
+            more_work: true,
+            attempt,
+        };
+        let c = &slot.connection;
+        if !slot.steady() || c.refresh_work() || c.last_discovery.is_some() {
+            return Ok(reserved);
+        }
+        let departure = if offer.record.is_none() {
+            let Some(d) = c.can_submit_immediate(now) else {
+                return Ok(reserved);
+            };
+            Some(d)
         } else {
             None
         };
-        let immediate = immediate && (record.is_some() || departure.is_some());
-        let mut selected = FreshTransmit {
-            len: selected.total_len,
-            header_len: selected.written_len,
-            payload_offset: selected.payload_offset,
-            payload_len: selected.payload_len,
-            keepalive_garbage: selected.keepalive_garbage,
-            packet: OnceCell::new(),
-            endpoint: self,
+        let receipt = submit(&mut FreshTransmit {
+            slot,
+            pool: &mut ep.tx_pool,
+            progress_una: &mut ep.progress_una,
+            managed_context: ep.managed_context,
             owner: id,
             attempt,
-            bytes,
+            packet: OnceCell::new(),
+            selected,
+            bytes: offer.bytes,
             offset: headroom,
-            record,
-            complete: false,
+        });
+        let Some(receipt) = receipt else {
+            return Ok(reserved);
         };
-        if immediate && let Some(receipt) = submit(&mut selected) {
-            let owner_drained = if let Some(d) = departure {
-                selected.submitted_departure(now, receipt, d);
-                false
-            } else {
-                selected.submitted_stream(now, finish_owner)
-            };
-            Ok(FreshPoll::Submitted {
-                more_work,
-                owner_drained,
-            })
+        offer.pending = None;
+        ep.preflighted.set(None);
+        let owner_drained = if let Some(d) = departure {
+            ep.output.move_to_back(index);
+            slot.connection
+                .submit_immediate_departure_in(&mut ep.tx_pool, now, d, receipt);
+            if let Some((old, new)) = slot.connection.settle_send_entries_charge() {
+                ep.recharge(old, new);
+            }
+            ep.refresh(index);
+            false
         } else {
-            Ok(FreshPoll::Reserved { more_work, attempt })
-        }
+            let connection = &mut slot.connection;
+            connection.submit_immediate_stream_in(now, offer.record.take().unwrap());
+            let drained = finish_owner && connection.stream_queue_drained();
+            debug_assert_eq!(drained, finish_owner && connection.output_idle());
+            debug_assert!(!connection.refresh_work());
+            // The endpoint is exclusive through the callback. A drained
+            // owner can consume its turn by leaving the queue directly.
+            if !drained {
+                ep.output.move_to_back(index);
+            }
+            // Settle charge changes before reading events and the deadline.
+            // Returning memory can wake this owner and remove its retry timer.
+            let slot = if let Some((old, new)) = connection.settle_send_entries_charge() {
+                ep.recharge(old, new);
+                ep.slots[index].as_ref().unwrap()
+            } else {
+                &*slot
+            };
+            debug_assert!(slot.steady());
+            debug_assert!(
+                ep.managed_context.is_none()
+                    || ep.progress.contains(index)
+                    || !slot.connection.managed_results.unpublished()
+            );
+            if slot.application_events_pending() {
+                ep.events.push(index);
+            }
+            if !ep.memory_waiters.is_empty() || slot.connection.deadline_uses_clock() {
+                let deadline = slot.deadline();
+                ep.set_deadline(index, deadline);
+            } else {
+                debug_assert!(slot.memory_retry.is_none());
+                let next = slot.connection.submitted_stream_deadline();
+                ep.set_submitted_deadline(index, next);
+            }
+            if drained {
+                ep.output.remove(index);
+            }
+            drained
+        };
+        Ok(FreshPoll::Submitted {
+            more_work: true,
+            owner_drained,
+        })
     }
 
     pub(crate) fn poll_reserved_any(
@@ -9194,8 +9285,6 @@ impl Endpoint {
                     true,
                     None,
                     None,
-                    None,
-                    |slot, id, selected| (slot.transmit(id, selected.total_len), selected),
                 )?
             } else {
                 None
@@ -10026,7 +10115,7 @@ impl Endpoint {
     // its generation and the endpoint clock. An empty selection retires the
     // readiness hint, including a closed socket's last poll.
     #[allow(clippy::too_many_arguments)]
-    fn poll_connection<T>(
+    fn poll_connection(
         &mut self,
         now: Instant,
         out: &mut [u8],
@@ -10036,21 +10125,10 @@ impl Endpoint {
         reserve: bool,
         gso: Option<crate::GsoLimits>,
         shared: Option<&mut Vec<crate::Payload>>,
-        offered: Option<&mut Option<crate::connection::StreamRecord>>,
-        describe: impl FnOnce(&Slot, ConnectionId, SelectedOutput) -> T,
-    ) -> Result<Option<T>, EndpointError> {
+    ) -> Result<Option<(Transmit, SelectedOutput)>, EndpointError> {
         let index = id.slot;
         let slot = self.slots[index].as_mut().unwrap();
-        let output = if let Some(record) = offered {
-            slot.connection.transmit_offered_in(
-                &mut self.tx_pool,
-                now,
-                out,
-                packet_limit,
-                gather,
-                record,
-            )
-        } else if let Some(parts) = shared {
+        let output = if let Some(parts) = shared {
             slot.connection.transmit_shared_selected_in(
                 &mut self.tx_pool,
                 now,
@@ -10081,7 +10159,7 @@ impl Endpoint {
         match output {
             Ok(Some(selected)) => {
                 slot.closed_output_drained = slot.connection.state() == State::Closed;
-                let packet = describe(slot, id, selected);
+                let packet = slot.transmit(id, selected.total_len);
                 self.control_turn = true;
                 if reserve {
                     self.output.move_to_back(index);
@@ -10089,27 +10167,32 @@ impl Endpoint {
                     self.output.remove(index);
                     self.refresh(index);
                 }
-                Ok(Some(packet))
+                Ok(Some((packet, selected)))
             }
             Ok(None) => {
-                self.output.remove(index);
-                slot.output_checked = false;
-                let deadline = slot.deadline();
-                let closed = slot.connection.state() == State::Closed;
-                if closed {
-                    slot.closed_output_drained = true;
-                }
-                let reclaim = closed && slot.released && !slot.connection.reset_pending();
-                self.set_deadline(index, deadline);
-                if reclaim {
-                    self.reclaim(index);
-                }
+                self.retire_empty_output(index);
                 Ok(None)
             }
             Err(error) => {
                 self.output.move_to_back(index);
                 Err(error.into())
             }
+        }
+    }
+
+    fn retire_empty_output(&mut self, index: usize) {
+        let slot = self.slots[index].as_mut().unwrap();
+        self.output.remove(index);
+        slot.output_checked = false;
+        let deadline = slot.deadline();
+        let closed = slot.connection.state() == State::Closed;
+        if closed {
+            slot.closed_output_drained = true;
+        }
+        let reclaim = closed && slot.released && !slot.connection.reset_pending();
+        self.set_deadline(index, deadline);
+        if reclaim {
+            self.reclaim(index);
         }
     }
 
@@ -10273,8 +10356,6 @@ impl Endpoint {
                 reserve,
                 gso,
                 shared.as_deref_mut(),
-                None,
-                |slot, id, selected| (slot.transmit(id, selected.total_len), selected),
             )? {
                 return Ok((
                     PollTransmit {
@@ -13428,6 +13509,65 @@ mod reserved_poll_tests {
         }
         let server = b.accept(listener).unwrap();
         (a, b, client, server)
+    }
+
+    #[test]
+    fn fresh_offer_reserves_identity_before_advancing_time_or_selecting() {
+        let (mut ep, _, id, _) = pair_connected(41003);
+        ep.enable_output_reservations_with_capacity(1).unwrap();
+        ep.write(id, b"queued").unwrap();
+        let mut bytes = [0; 128];
+        let now = ep.latest_clock();
+        ep.reservations[0].ordinal = u64::MAX;
+        let result = ep.offer_fresh_transmit(now + 1, id, &mut bytes, 0, true, |_| unreachable!());
+        assert_eq!(result.err(), Some(Error::InvalidArgument.into()));
+        assert_eq!(ep.latest_clock(), now);
+        ep.reservations[0].ordinal = 0;
+        let result = ep.offer_fresh_transmit(now - 1, id, &mut bytes, 0, true, |_| unreachable!());
+        assert_eq!(result.err(), Some(Error::TimeWentBackwards.into()));
+        assert_eq!(ep.reservations[0].ordinal, 1);
+        assert!(!ep.is_output_reserved(id));
+        let result = ep.offer_fresh_transmit(now, id, &mut bytes, 0, true, |frame| {
+            assert_eq!(frame.payload_len(), 6);
+            Some(crate::PhysicalReceipt {
+                ip_packet_len: frame.packet().len as u32 + 20,
+                dont_fragment: true,
+            })
+        });
+        assert!(matches!(
+            result,
+            Ok(FreshPoll::Submitted {
+                owner_drained: true,
+                ..
+            })
+        ));
+    }
+
+    #[cfg(panic = "unwind")]
+    #[test]
+    fn unwinding_fresh_offer_keeps_the_attempt_for_retry() {
+        extern crate std;
+        let (mut ep, _, id, _) = pair_connected(41003);
+        ep.enable_output_reservations_with_capacity(1).unwrap();
+        ep.write(id, b"unsubmitted").unwrap();
+        let mut attempt = None;
+        let mut bytes = [0; 128];
+        let result = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
+            ep.offer_fresh_transmit(9, id, &mut bytes, 14, true, |frame| {
+                attempt = Some(frame.attempt());
+                panic!("backend unwound before submission");
+            })
+        }));
+        assert!(result.is_err());
+        let attempt = attempt.unwrap();
+        assert!(ep.is_output_reserved(id));
+        let packet = ep.transmit_attempt_packet(attempt).unwrap();
+        let receipt = crate::PhysicalReceipt {
+            ip_packet_len: packet.len as u32 + 20,
+            dont_fragment: true,
+        };
+        assert!(ep.accept_transmit_submitted(10, attempt, receipt).unwrap());
+        assert!(!ep.is_output_reserved(id));
     }
 
     #[test]
