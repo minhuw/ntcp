@@ -428,13 +428,14 @@ impl<P: PacketIo> Network<P> {
         self.with_stream_turn(move |net| {
             let (_, report) =
                 net.push_turn(id, || Error::InvalidHandle, |_, _, _| Ok(((), Some(now))))?;
-            report.expect("standalone push supplies a time")
+            let (_, pushed) = report.expect("standalone push supplies a time");
+            pushed
         })
     }
 
     // `prepare` may queue a write and choose whether to push it. The write
     // result survives any later clock, protocol or device error.
-    #[inline]
+    #[inline(always)]
     pub(super) fn push_turn<R>(
         &mut self,
         id: ConnId,
@@ -444,7 +445,7 @@ impl<P: PacketIo> Network<P> {
             &mut Endpoint,
             usize,
         ) -> Result<(R, Option<Instant>)>,
-    ) -> Result<(R, Option<Result<PushReport>>)> {
+    ) -> Result<(R, Option<TimedPush>)> {
         self.running()?;
         let mut owner = id.turn(self.instance, &mut self.connections, closing)?;
         let (written, time) = prepare(
@@ -468,7 +469,7 @@ impl<P: PacketIo> Network<P> {
                 }
                 other => other,
             };
-            return Ok((written, Some(Err(error))));
+            return Ok((written, Some((now, Err(error)))));
         }
         match fresh_egress!(self).autocork(
             &mut owner,
@@ -477,8 +478,8 @@ impl<P: PacketIo> Network<P> {
             self.aggregate_max_len,
             self.tx_pending,
         ) {
-            Ok(Some(held)) => return Ok((written, Some(Ok(held)))),
-            Err(error) => return Ok((written, Some(Err(self.fail_push(error, 0))))),
+            Ok(Some(held)) => return Ok((written, Some((now, Ok(held))))),
+            Err(error) => return Ok((written, Some((now, Err(self.fail_push(error, 0)))))),
             Ok(None) => {}
         }
         let core = owner.connection.core;
@@ -581,19 +582,21 @@ impl<P: PacketIo> Network<P> {
             }
             Ok(more)
         };
-        let pushed = result
-            .and_then(|more| {
-                self.flush_transmit()?;
-                self.account_push(report.transmitted);
-                Ok(PushReport {
-                    transmitted: report.transmitted,
-                    tx_blocked: report.tx_blocked || self.tx_pending != 0,
-                    more,
-                    more_work: more || self.tx_pending != 0 || self.tx_staged != 0,
-                })
-            })
-            .map_err(|error| self.fail_push(error, report.transmitted));
-        Ok((written, Some(pushed)))
+        let more = match result.and_then(|more| self.flush_transmit().map(|()| more)) {
+            Ok(more) => more,
+            Err(error) => {
+                let error = self.fail_push(error, report.transmitted);
+                return Ok((written, Some((now, Err(error)))));
+            }
+        };
+        self.account_push(report.transmitted);
+        let pushed = PushReport {
+            transmitted: report.transmitted,
+            tx_blocked: report.tx_blocked || self.tx_pending != 0,
+            more,
+            more_work: more || self.tx_pending != 0 || self.tx_staged != 0,
+        };
+        Ok((written, Some((now, Ok(pushed)))))
     }
     fn account_push(&mut self, transmitted: usize) {
         self.wake_members_for_memory();

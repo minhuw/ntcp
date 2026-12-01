@@ -275,6 +275,8 @@ fn write_closed() -> Error {
     Error::Tcp(EndpointError::Connection(ntcp::Error::InvalidState))
 }
 
+type TimedPush = (Instant, Result<PushReport>);
+
 // The live native record checked for this call. A scalar write and its push
 // share the waiter, timestamp and device-completion state in this record.
 struct ConnectionTurn<'a> {
@@ -2156,28 +2158,34 @@ impl<P: PacketIo> Network<P> {
 
     /// Queues a scalar write without timestamps. A nonempty full write, or a
     /// positive short write with `push_short` set, calls `now` after the write
-    /// and pushes the connection once. A push failure accompanies the accepted
-    /// count. A write failure is returned directly and leaves the clock unread.
+    /// and pushes the connection once. The sampled tick accompanies the push
+    /// result, including a failure after the write accepted bytes. A write
+    /// failure is returned directly and leaves the clock unread.
+    #[inline(always)]
     pub fn write_turn(
         &mut self,
         id: ConnId,
         data: &[u8],
         push_short: bool,
         now: impl FnOnce() -> Instant,
-    ) -> Result<(usize, Option<Result<PushReport>>)> {
-        self.with_stream_turn(move |net| {
-            net.push_turn(id, write_closed, move |owner, endpoint, phase_capacity| {
-                let ((), accepted) = owner.write(
-                    endpoint,
-                    phase_capacity,
-                    data,
-                    TxTimestampRequest::default(),
-                    |_| (),
-                )?;
-                let push = accepted != 0 && (accepted == data.len() || push_short);
-                Ok((accepted, push.then(now)))
-            })
-        })
+    ) -> Result<(usize, Option<TimedPush>)> {
+        // Keep the result in the caller so adapters can fill their output directly.
+        self.with_stream_turn(
+            #[inline(always)]
+            move |net| {
+                net.push_turn(id, write_closed, move |owner, endpoint, phase_capacity| {
+                    let ((), accepted) = owner.write(
+                        endpoint,
+                        phase_capacity,
+                        data,
+                        TxTimestampRequest::default(),
+                        |_| (),
+                    )?;
+                    let push = accepted != 0 && (accepted == data.len() || push_short);
+                    Ok((accepted, push.then(now)))
+                })
+            },
+        )
     }
 
     #[inline]

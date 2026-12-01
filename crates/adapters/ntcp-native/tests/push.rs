@@ -363,7 +363,8 @@ fn write_turn_samples_the_clock_only_for_a_push() {
         assert!(0 < accepted && accepted < bytes.len());
         assert_eq!(report.is_some(), push_short);
         assert_eq!(calls.get(), u32::from(push_short));
-        if let Some(report) = report {
+        if let Some((tick, report)) = report {
+            assert_eq!(tick, now);
             assert!(report.unwrap().transmitted > 0);
         }
         let sent: usize = lengths(&net.sent()).into_iter().sum();
@@ -393,7 +394,9 @@ fn write_turn_samples_the_clock_only_for_a_push() {
             })
             .unwrap();
         assert_eq!(accepted, 5);
-        assert_eq!(report.unwrap().unwrap().transmitted, 1);
+        let (tick, pushed) = report.unwrap();
+        assert_eq!(tick, net.now);
+        assert_eq!(pushed.unwrap().transmitted, 1);
         assert_eq!(calls.get(), 1 + u32::from(push_short));
     }
 }
@@ -413,7 +416,7 @@ fn write_turn_reports_a_push_error_after_queuing_the_bytes() {
         .write_turn(id, b"later", false, || net.now - 1)
         .unwrap();
     assert_eq!(accepted, 5);
-    assert!(matches!(report, Some(Err(Error::TimeWentBackwards))));
+    assert!(matches!(report, Some((tick, Err(Error::TimeWentBackwards))) if tick == net.now - 1));
     assert!(net.sent().is_empty());
     assert_eq!(net.read(id), b"later");
     net.server.close(id).unwrap();
@@ -440,9 +443,32 @@ fn write_turn_preserves_the_count_when_submission_stops_the_network() {
         .write_turn(id, b"once", false, || net.now)
         .unwrap();
     assert_eq!(accepted, 4);
-    assert!(matches!(report, Some(Err(Error::Backend(_)))));
+    assert!(matches!(report, Some((tick, Err(Error::Backend(_)))) if tick == net.now));
     assert!(net.server.is_stopped());
     assert!(matches!(net.push_result(id), Err(Error::Stopped)));
+}
+
+#[test]
+fn write_turn_returns_the_sampled_tick_on_an_autocork_hold() {
+    let mut net = Net::completing(false, TxCompletion::NextPoll);
+    let id = net.connect(true);
+    let first = net.now + 1;
+    let (_, pushed) = net
+        .server
+        .write_turn(id, b"first", false, || first)
+        .unwrap();
+    let (tick, report) = pushed.unwrap();
+    assert_eq!(tick, first);
+    assert_eq!(report.unwrap().transmitted, 1);
+    let second = first + 1;
+    let (accepted, pushed) = net
+        .server
+        .write_turn(id, b"held", false, || second)
+        .unwrap();
+    let (tick, report) = pushed.unwrap();
+    let report = report.unwrap();
+    assert_eq!((accepted, tick, report.transmitted), (4, second, 0));
+    assert!(report.more_work);
 }
 
 #[test]
