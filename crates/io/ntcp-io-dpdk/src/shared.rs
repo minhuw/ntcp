@@ -219,12 +219,20 @@ impl Dpdk {
         // sentinel. The owner budgets this service alongside RX and timestamps.
         let result = unsafe {
             match self.tx_release {
-                TxRelease::Cleanup => ntcp_dpdk_reclaim(
-                    self.port,
-                    self.tx_queue,
-                    budget.min(u32::MAX as usize) as u32,
-                ),
-                TxRelease::LaterBurst => ntcp_dpdk_reclaim_later_burst(self.port, self.tx_queue),
+                TxRelease::Cleanup => {
+                    let polls = &mut self.tx_stage.stats.cleanup_polls;
+                    *polls = polls.wrapping_add(1);
+                    ntcp_dpdk_reclaim(
+                        self.port,
+                        self.tx_queue,
+                        budget.min(u32::MAX as usize) as u32,
+                    )
+                }
+                TxRelease::LaterBurst => {
+                    let polls = &mut self.tx_stage.stats.descriptor_status_polls;
+                    *polls = polls.wrapping_add(1);
+                    ntcp_dpdk_reclaim_later_burst(self.port, self.tx_queue)
+                }
             }
         };
         if result < 0 {
@@ -381,11 +389,13 @@ pub(super) fn ring_test(io: &mut Dpdk) {
     // Inject descriptor geometry only in this private test, as for TSO tests.
     // Public opt-in continues to require actual PMD configuration evidence.
     io.shared_limit = Some(8);
+    let before = io.tx_queue_stats().clone();
     assert_eq!(io.reclaim_transmit(0).unwrap(), 0);
     // Nothing sent by reference: reclaim stays out of the PMD, whose
     // missing tx_done_cleanup (the ethdev dummy) would fail it.
     assert_eq!(io.tx_out(), 0);
     assert_eq!(io.reclaim_transmit(1).unwrap(), 0);
+    assert_eq!(io.tx_queue_stats(), &before);
     let mut storage = unsafe { DpdkBuffer::allocate(4096) }.unwrap();
     storage.as_mut_slice().fill(0x53);
     let original = storage.as_ref().as_ptr();
@@ -422,10 +432,14 @@ pub(super) fn ring_test(io: &mut Dpdk) {
         assert_eq!(io.device_counters().tx_nombuf, before); // The ring was full.
         // One per lease mbuf, staged or in the ring: reclaim reaches the PMD.
         assert_eq!(io.tx_out(), frames as u64);
+        let mut expected = io.tx_queue_stats().clone();
+        assert_eq!(io.reclaim_transmit(0).unwrap(), 0);
         assert_eq!(
             io.reclaim_transmit(1).unwrap_err().kind(),
             io::ErrorKind::Unsupported
         );
+        expected.cleanup_polls += 1;
+        assert_eq!(io.tx_queue_stats(), &expected);
         let prior = count.load(Ordering::SeqCst);
         drop(packet); // all remaining per-send leases now belong to real mbufs.
         unsafe {

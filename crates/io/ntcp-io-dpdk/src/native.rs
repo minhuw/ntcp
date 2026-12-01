@@ -59,8 +59,32 @@ pub(crate) struct TsoConfig {
 struct TxStage {
     count: u16,
     mbufs: [*mut c_void; TX_STAGE_LEN],
-    bursts: u64,
-    packets: u64,
+    stats: TxQueueStats,
+}
+
+/// Cumulative counters for one adapter's TX queue. Each burst packet is one
+/// mbuf chain offered to the PMD, including a TSO chain as one packet.
+#[repr(C)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TxQueueStats {
+    /// Calls to `rte_eth_tx_burst`, including stage-full submissions and retries.
+    pub bursts: u64,
+    /// Sum of the packet counts returned by `rte_eth_tx_burst`.
+    pub packets: u64,
+    /// Explicit `flush_transmit` calls entering with at least one staged packet.
+    pub nonempty_flushes: u64,
+    /// Explicit `flush_transmit` calls entering with zero staged packets.
+    pub empty_flushes: u64,
+    /// Bursts accepting a positive count strictly smaller than the offer.
+    pub partial_bursts: u64,
+    /// Sum of offered minus accepted over all bursts, counting each retry.
+    pub unaccepted_packets: u64,
+    /// Runtime reclaim calls issuing `rte_eth_tx_done_cleanup`, including errors.
+    pub cleanup_polls: u64,
+    /// Runtime reclaim calls issuing `rte_eth_tx_descriptor_status`, including errors.
+    pub descriptor_status_polls: u64,
+    /// Bin n counts burst calls accepting exactly n packets. Bin zero counts refusals.
+    pub accepted_per_burst: [u64; TX_STAGE_LEN + 1],
 }
 
 #[repr(C)]
@@ -564,8 +588,17 @@ impl Dpdk {
             tx_stage: TxStage {
                 count: 0,
                 mbufs: [ptr::null_mut(); TX_STAGE_LEN],
-                bursts: 0,
-                packets: 0,
+                stats: TxQueueStats {
+                    bursts: 0,
+                    packets: 0,
+                    nonempty_flushes: 0,
+                    empty_flushes: 0,
+                    partial_bursts: 0,
+                    unaccepted_packets: 0,
+                    cleanup_polls: 0,
+                    descriptor_status_polls: 0,
+                    accepted_per_burst: [0; TX_STAGE_LEN + 1],
+                },
             },
             tso: None,
             tso_psh: false,
@@ -604,12 +637,17 @@ impl Dpdk {
     /// rte_eth_tx_burst calls this adapter made, each one doorbell at most;
     /// `tx_burst_packets` over this is the mean burst.
     pub fn tx_bursts(&self) -> u64 {
-        self.tx_stage.bursts
+        self.tx_stage.stats.bursts
     }
 
     /// Packets the PMD took in `tx_bursts`.
     pub fn tx_burst_packets(&self) -> u64 {
-        self.tx_stage.packets
+        self.tx_stage.stats.packets
+    }
+
+    /// Owner-local counters since this queue adapter was created.
+    pub fn tx_queue_stats(&self) -> &TxQueueStats {
+        &self.tx_stage.stats
     }
 
     /// Submitted packets the PMD has not taken yet: what its TX ring had no
@@ -1090,8 +1128,10 @@ impl PacketIo for Dpdk {
     }
     fn flush_transmit(&mut self) -> io::Result<usize> {
         if self.tx_stage.count == 0 {
+            self.tx_stage.stats.empty_flushes = self.tx_stage.stats.empty_flushes.wrapping_add(1);
             return Ok(0);
         }
+        self.tx_stage.stats.nonempty_flushes = self.tx_stage.stats.nonempty_flushes.wrapping_add(1);
         // SAFETY: the live queue is exclusively borrowed; the stage holds
         // prepared mbufs this adapter owns, which the PMD takes in order.
         Ok(usize::from(unsafe {
