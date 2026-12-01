@@ -144,11 +144,83 @@ fn transmit_slot_packet<P: PacketIo>(
         io.transmit_packet(&packet, request)
     }
 }
-// Validated by push. Native connection slots cannot be reclaimed in a push turn.
-#[derive(Clone, Copy)]
-struct PushOwner {
-    core: ntcp::ConnectionId,
-    slot: usize,
+// The fields used by a fresh offer. Borrowing them independently leaves the
+// checked native record in hand for a push's device-completion update.
+struct FreshEgress<'a, P> {
+    endpoint: &'a mut Endpoint,
+    host: &'a mut Host,
+    io: &'a mut P,
+    config: &'a NetworkConfig,
+    now: Instant,
+    resolve: bool,
+    tx_completion: ntcp_io::TxCompletion,
+    tx_submitted: &'a mut u64,
+    tcp_segments: &'a mut u64,
+    counters: &'a mut Counters,
+}
+
+// A method taking &mut Network would also borrow its connection table.
+macro_rules! fresh_egress {
+    ($net:ident) => {
+        FreshEgress {
+            endpoint: &mut $net.endpoint,
+            host: &mut $net.host,
+            io: &mut $net.io,
+            config: &$net.config,
+            now: $net.now,
+            resolve: !$net.control.is_empty(),
+            tx_completion: $net.tx_completion,
+            tx_submitted: &mut $net.tx_submitted,
+            tcp_segments: &mut $net.tcp_segments,
+            counters: &mut $net.counters,
+        }
+    };
+}
+
+// Where the backend's transmission stands, for a frame submitted now
+// (`Connection::tx_mark`): the drive epoch for a NextPoll device, the
+// submissions so far, this one's included, for a Counter one.
+fn tx_position(completion: ntcp_io::TxCompletion, epoch: u64, submitted: u64) -> u64 {
+    match completion {
+        ntcp_io::TxCompletion::Counter => submitted,
+        _ => epoch,
+    }
+}
+
+impl Connection {
+    fn mark_in_device(&mut self, position: u64) {
+        self.tx_mark = position;
+        self.nodelay_push = false;
+    }
+}
+
+fn note_submitted(report: &mut DriveReport, tcp_segments: &mut u64, tx_submitted: &mut u64) {
+    report.transmitted += 1;
+    *tcp_segments += 1;
+    *tx_submitted += 1;
+}
+
+// The start of a drive or a push on a member of a shared neighbor
+// table: the table's mapping epoch, which egress resolution checks its
+// front cache against, and the member's wake. The member begins only
+// when either moved since it last began, which is what beginning it
+// would find (`shared::Probe`); debug builds check the member's epoch
+// when it does not.
+fn begin_member(host: &mut Host, probe: &mut Option<shared::Probe>) {
+    if probe.as_ref().is_some_and(|p| !p.current())
+        && let Some(member) = super::shared::member(host)
+    {
+        member.begin();
+        let epoch = member.epoch();
+        if let Some(probe) = probe {
+            probe.began(epoch);
+        }
+    } else if cfg!(debug_assertions)
+        && let Some(probe) = probe.as_ref()
+        && let Some(member) = super::shared::member(host)
+    {
+        debug_assert_eq!(member.epoch(), probe.epoch());
+    }
 }
 
 enum FreshResult {
@@ -353,43 +425,175 @@ impl<P: PacketIo> Network<P> {
     /// connection released, closed or aborted, nothing done; any other
     /// stops the network first.
     pub fn push(&mut self, id: ConnId, now: Instant) -> Result<PushReport> {
+        self.with_stream_turn(move |net| {
+            let (_, report) =
+                net.push_turn(id, || Error::InvalidHandle, |_, _, _| Ok(((), Some(now))))?;
+            report.expect("standalone push supplies a time")
+        })
+    }
+
+    // `prepare` may queue a write and choose whether to push it. The write
+    // result survives any later clock, protocol or device error.
+    #[inline]
+    pub(super) fn push_turn<R>(
+        &mut self,
+        id: ConnId,
+        closing: impl FnOnce() -> Error,
+        prepare: impl FnOnce(
+            &mut ConnectionTurn<'_>,
+            &mut Endpoint,
+            usize,
+        ) -> Result<(R, Option<Instant>)>,
+    ) -> Result<(R, Option<Result<PushReport>>)> {
         self.running()?;
-        let c = self.conn(id).inspect_err(|_| core::hint::cold_path())?;
-        if c.close_requested || c.abort_requested || c.released {
-            core::hint::cold_path();
-            return Err(Error::InvalidHandle);
-        }
-        let owner = PushOwner {
-            core: c.core,
-            slot: id.slot,
+        let mut owner = id.turn(self.instance, &mut self.connections, closing)?;
+        let (written, time) = prepare(
+            &mut owner,
+            &mut self.endpoint,
+            self.config.tx_timestamp_phases,
+        )?;
+        let Some(now) = time else {
+            return Ok((written, None));
         };
-        if let Err(error) = self.advance_time(now) {
+        if let Err(error) = advance_clock(
+            &mut self.endpoint,
+            &mut self.empty_reader,
+            &mut self.now,
+            now,
+        ) {
             core::hint::cold_path();
-            return Err(match error {
+            let error = match error {
                 Error::Tcp(EndpointError::Connection(ntcp::Error::AmbiguousTimeJump)) => {
                     self.stop_with_cause(error)
                 }
                 other => other,
-            });
+            };
+            return Ok((written, Some(Err(error))));
         }
-        match self.autocork(owner) {
-            Ok(Some(held)) => return Ok(held),
-            Err(error) => return Err(self.fail_push(error, 0)),
+        match fresh_egress!(self).autocork(
+            &mut owner,
+            self.tx_epoch,
+            self.segmentation,
+            self.aggregate_max_len,
+            self.tx_pending,
+        ) {
+            Ok(Some(held)) => return Ok((written, Some(Ok(held)))),
+            Err(error) => return Ok((written, Some(Err(self.fail_push(error, 0))))),
             Ok(None) => {}
         }
+        let core = owner.connection.core;
+        let changes = self.host.output_changes_pending();
+        begin_member(&mut self.host, &mut self.member_probe);
         let mut report = DriveReport::default();
-        let more = self
-            .push_inner(owner, now, self.host.output_changes_pending(), &mut report)
-            .map_err(|error| self.fail_push(error, report.transmitted))?;
-        self.flush_transmit()
-            .map_err(|error| self.fail_push(error, report.transmitted))?;
-        self.account_push(report.transmitted);
-        Ok(PushReport {
-            transmitted: report.transmitted,
-            tx_blocked: report.tx_blocked || self.tx_pending != 0,
-            more,
-            more_work: more || self.tx_pending != 0 || self.tx_staged != 0,
-        })
+        let result = 'push: {
+            if changes
+                && let Err(error) = service_push_changes(&mut self.host, &mut self.endpoint, now)
+            {
+                break 'push Err(error);
+            }
+            if self.tx_pending != 0 {
+                break 'push Ok(false);
+            }
+            let held = self.tx_held;
+            let index = if held == 0 {
+                self.tx_cursor
+            } else if let Some(index) = self.tx.iter().position(|s| s.pending.is_none()) {
+                index
+            } else {
+                break 'push Ok(false);
+            };
+            let mut frame = 1;
+            let done = loop {
+                let follow = frame < PUSH_FRAMES;
+                let fresh = if held == 0 {
+                    fresh_egress!(self).offer_fresh(&mut self.tx[index], core, follow, &mut report)
+                } else {
+                    Ok(FreshResult::Reservation(None))
+                };
+                match fresh {
+                    Ok(FreshResult::Done {
+                        idle,
+                        data_in_device,
+                    }) => {
+                        if data_in_device {
+                            owner.connection.mark_in_device(tx_position(
+                                self.tx_completion,
+                                self.tx_epoch,
+                                self.tx_submitted,
+                            ));
+                        }
+                        if idle || self.tx[index].pending.is_some() || !follow {
+                            break Ok(idle);
+                        }
+                    }
+                    Ok(FreshResult::Reservation(selected)) => {
+                        let slot = owner.id.slot;
+                        match self.transmit_reserved(index, Some(core), selected, &mut report) {
+                            Ok(false) if self.tx[index].pending.is_none() && follow => {
+                                if self.endpoint.finish_idle_output(core) {
+                                    break Ok(true);
+                                }
+                            }
+                            done => break done,
+                        }
+                        // Reservation/ARP handling borrows the full network. A
+                        // continuing push can borrow its record again by index,
+                        // since only a drive can reclaim the native connection.
+                        owner = ConnectionTurn {
+                            id,
+                            connection: self.connections[slot].value.as_mut().unwrap(),
+                        };
+                    }
+                    Err(error) => break Err(error),
+                }
+                frame += 1;
+            };
+            let waiting = self.tx[index].pending.as_ref();
+            if let Some(pending) = waiting {
+                occupy(&mut self.tx_frames, index);
+                if pending.held {
+                    self.tx_held += 1;
+                } else {
+                    self.tx_pending += 1;
+                }
+            }
+            let idle = match done {
+                Ok(idle) => idle,
+                Err(error) => break 'push Err(error),
+            };
+            let more = !idle
+                && frame == PUSH_FRAMES
+                && waiting.is_none()
+                && self.endpoint.output_selectable(core);
+            if self.tx_held != held {
+                let resolution = if self.shared_neighbors {
+                    self.shared_output(now, PUSH_FRAMES, false, &mut report)
+                        .map(|_| ())
+                } else if !self.control.is_empty() {
+                    self.control_output(now, PUSH_FRAMES, &mut report)
+                        .map(|_| ())
+                } else {
+                    Ok(())
+                };
+                if let Err(error) = resolution {
+                    break 'push Err(error);
+                }
+            }
+            Ok(more)
+        };
+        let pushed = result
+            .and_then(|more| {
+                self.flush_transmit()?;
+                self.account_push(report.transmitted);
+                Ok(PushReport {
+                    transmitted: report.transmitted,
+                    tx_blocked: report.tx_blocked || self.tx_pending != 0,
+                    more,
+                    more_work: more || self.tx_pending != 0 || self.tx_staged != 0,
+                })
+            })
+            .map_err(|error| self.fail_push(error, report.transmitted));
+        Ok((written, Some(pushed)))
     }
     fn account_push(&mut self, transmitted: usize) {
         self.wake_members_for_memory();
@@ -460,15 +664,6 @@ impl<P: PacketIo> Network<P> {
                 self.tx_pending != 0 || self.endpoint.has_queued_output()
             }
     }
-    // Where the backend's transmission stands, for a frame submitted now
-    // (`Connection::tx_mark`): the drive epoch for a NextPoll device, the
-    // submissions so far, this one's included, for a Counter one.
-    fn tx_position(&self) -> u64 {
-        match self.tx_completion {
-            ntcp_io::TxCompletion::Counter => self.tx_submitted,
-            _ => self.tx_epoch,
-        }
-    }
     // The end of a drive's or a push's egress: what the backend staged goes
     // to the device now, one burst, so no frame waits past the call that
     // sent it (`PacketIo::flush_transmit`). What the device has no room for
@@ -487,34 +682,44 @@ impl<P: PacketIo> Network<P> {
         }
     }
     fn mark_slot_in_device(&mut self, slot: usize) {
-        let position = self.tx_position();
+        let position = tx_position(self.tx_completion, self.tx_epoch, self.tx_submitted);
         if let Some(c) = self.connections[slot].value.as_mut() {
-            c.tx_mark = position;
-            c.nodelay_push = false;
+            c.mark_in_device(position);
         }
     }
+}
+
+impl<P: PacketIo> FreshEgress<'_, P> {
     // A push of `owner` held by autocorking, Linux's tcp_should_autocork: the
     // device still has a data frame of the connection (its sk_wmem_alloc
     // test), and TCP's half holds (`Endpoint::should_autocork`). The hold
     // counts once, until the connection's next data frame is submitted.
-    fn autocork(&mut self, owner: PushOwner) -> Result<Option<PushReport>> {
+    #[inline(always)]
+    fn autocork(
+        &mut self,
+        owner: &mut ConnectionTurn<'_>,
+        epoch: u64,
+        segmentation: Option<ntcp_io::TcpSegmentationCapabilities>,
+        aggregate_max_len: usize,
+        tx_pending: usize,
+    ) -> Result<Option<PushReport>> {
         let completion = self.tx_completion;
         if completion == ntcp_io::TxCompletion::Synchronous {
             return Ok(None);
         }
-        let c = self.connections[owner.slot].value.as_mut().unwrap();
+        let c = &mut *owner.connection;
         let nodelay = std::mem::take(&mut c.nodelay_push);
         let mark = c.tx_mark & !HELD;
         let in_device = match completion {
             ntcp_io::TxCompletion::Counter => mark > self.io.tx_submissions_completed(),
-            _ => mark == self.tx_epoch,
+            _ => mark == epoch,
         };
         if nodelay || !in_device {
             return Ok(None);
         }
         // tcp_xmit_size_goal's GSO size: the aggregate, less the headers
         // (Linux's sk_gso_max_size less MAX_TCP_HEADER).
-        let (gso_bytes, gso_segments) = match self.segmentation {
+        let (gso_bytes, gso_segments) = match segmentation {
             Some(capabilities) => {
                 let ip = if self.config.local_address.is_ipv4() {
                     20
@@ -523,7 +728,7 @@ impl<P: PacketIo> Network<P> {
                 };
                 let headers = self.config.link.offset() + ip + 60;
                 (
-                    self.aggregate_max_len.saturating_sub(headers),
+                    aggregate_max_len.saturating_sub(headers),
                     capabilities.max_segments,
                 )
             }
@@ -531,7 +736,7 @@ impl<P: PacketIo> Network<P> {
         };
         if !self
             .endpoint
-            .should_autocork(owner.core, gso_bytes, gso_segments)?
+            .should_autocork(c.core, gso_bytes, gso_segments)?
         {
             return Ok(None);
         }
@@ -541,138 +746,29 @@ impl<P: PacketIo> Network<P> {
         }
         Ok(Some(PushReport {
             transmitted: 0,
-            tx_blocked: self.tx_pending != 0,
+            tx_blocked: tx_pending != 0,
             more: false,
             more_work: true,
         }))
     }
-    // The push's transmit loop for `owner`; true when it ended at the frame
-    // limit with the connection's output still selectable.
-    // `changes`: `Host::output_changes_pending`, as the push began.
-    fn push_inner(
-        &mut self,
-        owner: PushOwner,
-        now: Instant,
-        changes: bool,
-        report: &mut DriveReport,
-    ) -> Result<bool> {
-        self.begin_member();
-        // A path change an earlier drive queued reaches the connection
-        // before its selection, as in the drive.
-        if changes {
-            service_push_changes(&mut self.host, &mut self.endpoint, now)?;
-        }
-        // Frames waiting for backend room go first, in the drive. Reuse the
-        // same free slot until it holds a frame or the owner's push ends.
-        if self.tx_pending != 0 {
-            return Ok(false);
-        }
-        let held = self.tx_held;
-        let index = if held == 0 {
-            self.tx_cursor
-        } else if let Some(index) = self.tx.iter().position(|s| s.pending.is_none()) {
-            index
-        } else {
-            return Ok(false);
-        };
-        let mut more = false;
-        for frame in 1..=PUSH_FRAMES {
-            let finish_owner = frame < PUSH_FRAMES;
-            let result = self.push_frame(index, owner, finish_owner, report);
-            let waiting = self.tx[index].pending.as_ref().map(|p| p.held);
-            if let Some(held) = waiting {
-                occupy(&mut self.tx_frames, index);
-                if held {
-                    self.tx_held += 1;
-                } else {
-                    self.tx_pending += 1;
-                }
-            }
-            if result? || waiting.is_some() {
-                break;
-            }
-            if !finish_owner {
-                more = self.endpoint.output_selectable(owner.core);
-            }
-        }
-        // The request for a next hop the push began resolving.
-        if self.tx_held != held {
-            if self.shared_neighbors {
-                self.shared_output(now, PUSH_FRAMES, false, report)?;
-            } else if !self.control.is_empty() {
-                self.control_output(now, PUSH_FRAMES, report)?;
-            }
-        }
-        Ok(more)
-    }
-    // The selected slot is free. A fresh scalar submission settles the owner
-    // and its device mark in this turn. Only retained output needs send/fill.
-    fn push_frame(
-        &mut self,
-        index: usize,
-        owner: PushOwner,
-        finish_owner: bool,
-        report: &mut DriveReport,
-    ) -> Result<bool> {
-        let selected = if self.tx_held == 0 {
-            match self.offer_fresh(index, owner.core, finish_owner, report)? {
-                FreshResult::Done {
-                    idle,
-                    data_in_device,
-                } => {
-                    if data_in_device {
-                        self.mark_slot_in_device(owner.slot);
-                    }
-                    return Ok(idle);
-                }
-                FreshResult::Reservation(selected) => selected,
-            }
-        } else {
-            None
-        };
-        let idle = self.transmit_reserved(index, Some(owner.core), selected, report)?;
-        Ok(idle
-            || finish_owner
-                && self.tx[index].pending.is_none()
-                && self.endpoint.finish_idle_output(owner.core))
-    }
-    // The start of a drive or a push on a member of a shared neighbor
-    // table: the table's mapping epoch, which egress resolution checks its
-    // front cache against, and the member's wake. The member begins only
-    // when either moved since it last began, which is what beginning it
-    // would find (`shared::Probe`); debug builds check the member's epoch
-    // when it does not.
-    fn begin_member(&mut self) {
-        if self.member_probe.as_ref().is_some_and(|p| !p.current())
-            && let Some(member) = super::shared::member(&mut self.host)
-        {
-            member.begin();
-            let epoch = member.epoch();
-            if let Some(probe) = &mut self.member_probe {
-                probe.began(epoch);
-            }
-        } else if cfg!(debug_assertions)
-            && let Some(probe) = &self.member_probe
-            && let Some(member) = super::shared::member(&mut self.host)
-        {
-            debug_assert_eq!(member.epoch(), probe.epoch());
-        }
-    }
     // Offer one connection's scalar output before capturing a reservation.
     // A blocked submission retains its packet and egress context in the slot.
+    #[inline(always)]
     fn offer_fresh(
-        &mut self,
-        index: usize,
+        self,
+        slot: &mut TxSlot,
         core: ntcp::ConnectionId,
         finish_owner: bool,
         report: &mut DriveReport,
     ) -> Result<FreshResult> {
-        let slot = &mut self.tx[index];
-        let offset = self.config.link.offset();
-        let ipv4 = self.config.local_address.is_ipv4();
+        let config = self.config;
+        let host = self.host;
+        let io = self.io;
+        let offset = config.link.offset();
+        let ipv4 = config.local_address.is_ipv4();
         let ip_header = if ipv4 { 20 } else { 40 };
         let headroom = offset + ip_header;
-        let resolve = !self.control.is_empty();
+        let resolve = self.resolve;
         let mut attempted = None;
         let mut failure = None;
         let track_completion = self.tx_completion != ntcp_io::TxCompletion::Synchronous;
@@ -688,7 +784,7 @@ impl<P: PacketIo> Network<P> {
                 if let Link::Ethernet {
                     local_mac,
                     next_hop,
-                } = self.config.link
+                } = config.link
                 {
                     let head = selected.headroom();
                     if let EthernetNextHop::Fixed(mac) = next_hop {
@@ -699,24 +795,23 @@ impl<P: PacketIo> Network<P> {
                         .copy_from_slice(&(if ipv4 { 0x0800u16 } else { 0x86dd }).to_be_bytes());
                 }
                 data_in_device = track_completion && selected.carries_payload();
-                let io = &mut self.io;
-                let offload = self.config.tcp.connection.tcp_checksum_offload;
-                let submission = self.host.submit_fresh_tcp(
+                let offload = config.tcp.connection.tcp_checksum_offload;
+                let submission = host.submit_fresh_tcp(
                     selected,
                     now,
                     offset,
                     if offset == 0 { 0 } else { 60 },
                     resolve,
-                    |tx_packet| {
-                        match io.transmit_packet(tx_packet, scalar_transmit_request(offload)) {
-                            Ok(TxOutcome::Submitted) => BackendOutcome::Submitted,
-                            Ok(TxOutcome::WouldBlock | TxOutcome::Rejected) => {
-                                BackendOutcome::WouldBlock
-                            }
-                            Err(error) => {
-                                failure = Some(transmit_error_to_io(error));
-                                BackendOutcome::Unknown
-                            }
+                    |tx_packet| match io
+                        .transmit_packet(tx_packet, scalar_transmit_request(offload))
+                    {
+                        Ok(TxOutcome::Submitted) => BackendOutcome::Submitted,
+                        Ok(TxOutcome::WouldBlock | TxOutcome::Rejected) => {
+                            BackendOutcome::WouldBlock
+                        }
+                        Err(error) => {
+                            failure = Some(transmit_error_to_io(error));
+                            BackendOutcome::Unknown
                         }
                     },
                 )?;
@@ -749,7 +844,7 @@ impl<P: PacketIo> Network<P> {
                 owner_drained,
             } => {
                 report.more_work |= !resolve && more_work;
-                self.note_submitted(report);
+                note_submitted(report, self.tcp_segments, self.tx_submitted);
                 Ok(FreshResult::Done {
                     idle: owner_drained,
                     data_in_device,
@@ -770,6 +865,9 @@ impl<P: PacketIo> Network<P> {
             }
         }
     }
+}
+
+impl<P: PacketIo> Network<P> {
     // The earliest instant the network has timed work: the endpoint's
     // timers, reassembly expiry, held TIME-WAIT flows and, on a resolving
     // link, its neighbor timers.
@@ -818,7 +916,7 @@ impl<P: PacketIo> Network<P> {
         budget: WorkBudget,
         report: &mut DriveReport,
     ) -> Result<()> {
-        self.begin_member();
+        begin_member(&mut self.host, &mut self.member_probe);
         self.maintain_connections()?;
         report.more_work |= self.endpoint.on_timeout(now, budget.timers)?;
         let changes = self.host.service_changes(&mut self.endpoint, now)?;
@@ -2400,7 +2498,7 @@ impl<P: PacketIo> Network<P> {
             && let Some(core) = self.endpoint.next_fresh_connection()
         {
             let follow = finish_owner && self.endpoint.follows_own_output(core);
-            match self.offer_fresh(index, core, follow, report)? {
+            match fresh_egress!(self).offer_fresh(&mut self.tx[index], core, follow, report)? {
                 FreshResult::Done {
                     idle,
                     data_in_device,
@@ -2820,19 +2918,13 @@ impl<P: PacketIo> Network<P> {
     fn submitted_frame(&mut self, slot: &mut TxSlot, report: &mut DriveReport) {
         debug_assert!(slot.pending.is_some());
         if let Some(pending) = slot.pending.take() {
-            self.note_submitted(report);
+            note_submitted(report, &mut self.tcp_segments, &mut self.tx_submitted);
             if pending.data
                 && let Some(owner) = pending.owner
             {
                 self.mark_in_device(owner);
             }
         }
-    }
-
-    fn note_submitted(&mut self, report: &mut DriveReport) {
-        report.transmitted += 1;
-        self.tcp_segments += 1;
-        self.tx_submitted += 1;
     }
 
     fn prepare_group(

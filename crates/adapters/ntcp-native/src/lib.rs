@@ -97,10 +97,11 @@ struct Connection {
     read_cursor: u64,
     trace_count: usize,
     pending_events: u8,
+    record: Option<RecordKey>,
     read_waiting: bool,
     write_waiting: Option<TxTimestampRequest>,
     // Autocorking (`Network::push`): the transmit position
-    // (`Network::tx_position`) of the connection's last data frame
+    // (`driver::tx_position`) of the connection's last data frame
     // submitted, with `HELD` set once a push held its output since, so the
     // hold counts once (Linux's TSQ_THROTTLED).
     tx_mark: u64,
@@ -223,14 +224,145 @@ impl ConnId {
             .ok_or(Error::InvalidHandle)
     }
 
-    fn writer(self, instance: u64, slots: &mut [Slot<Connection>]) -> Result<&mut Connection> {
-        let c = self.connection_mut(instance, slots)?;
-        if c.close_requested || c.abort_requested || c.released {
-            return Err(Error::Tcp(EndpointError::Connection(
-                ntcp::Error::InvalidState,
-            )));
+    fn turn(
+        self,
+        instance: u64,
+        slots: &mut [Slot<Connection>],
+        closing: impl FnOnce() -> Error,
+    ) -> Result<ConnectionTurn<'_>> {
+        let connection = self.connection_mut(instance, slots)?;
+        if connection.close_requested || connection.abort_requested || connection.released {
+            return Err(closing());
         }
-        Ok(c)
+        Ok(ConnectionTurn {
+            id: self,
+            connection,
+        })
+    }
+
+    fn writer(self, instance: u64, slots: &mut [Slot<Connection>]) -> Result<&mut Connection> {
+        Ok(self.turn(instance, slots, write_closed)?.connection)
+    }
+}
+
+#[inline]
+fn advance_clock(
+    endpoint: &mut Endpoint,
+    empty_reader: &mut Option<ConnId>,
+    clock: &mut Instant,
+    now: Instant,
+) -> Result<()> {
+    *empty_reader = None;
+    endpoint.advance_clock(now)?;
+    *clock = now;
+    Ok(())
+}
+
+fn check_write_state(stream: ntcp::StreamState<'_>) -> Result<()> {
+    match stream.state() {
+        State::SynSent | State::SynReceived => Err(Error::WouldBlock(BlockReason::Connecting)),
+        State::Established | State::CloseWait => Ok(()),
+        _ => Err(Error::ConnectionClosed(stream.close_reason())),
+    }
+}
+
+fn write_position(stream: ntcp::StreamState<'_>) -> Result<u64> {
+    check_write_state(stream)?;
+    Ok(stream.queued_end())
+}
+
+fn write_closed() -> Error {
+    Error::Tcp(EndpointError::Connection(ntcp::Error::InvalidState))
+}
+
+// The live native record checked for this call. A scalar write and its push
+// share the waiter, timestamp and device-completion state in this record.
+struct ConnectionTurn<'a> {
+    id: ConnId,
+    connection: &'a mut Connection,
+}
+
+impl ConnectionTurn<'_> {
+    #[inline]
+    fn write<R>(
+        &mut self,
+        endpoint: &mut Endpoint,
+        phase_capacity: usize,
+        data: &[u8],
+        request: TxTimestampRequest,
+        cursor: impl FnOnce(ntcp::StreamState<'_>) -> R,
+    ) -> Result<(R, usize)> {
+        let phases = usize::from(request.scheduled) + usize::from(request.acknowledged);
+        let inspect = |stream: ntcp::StreamState<'_>| {
+            check_write_state(stream)?;
+            Ok(cursor(stream))
+        };
+        let result = if phases == 0 {
+            endpoint.write_stream_checked(self.connection.core, data, None, inspect)
+        } else {
+            endpoint.write_stream_checked(self.connection.core, data, Some(request), |stream| {
+                let cursor = inspect(stream)?;
+                if !data.is_empty() {
+                    if phases > phase_capacity {
+                        return Err(Error::Unsupported(
+                            "requested timestamp phases exceed the configured capacity",
+                        ));
+                    }
+                    if phases > phase_capacity.saturating_sub(self.connection.trace_count) {
+                        self.connection.write_waiting = Some(request);
+                        return Err(Error::WouldBlock(BlockReason::TimestampCapacity));
+                    }
+                }
+                Ok(cursor)
+            })
+        };
+        match result {
+            Ok((cursor, accepted)) => {
+                if !data.is_empty() && phases != 0 {
+                    self.connection.trace_count += phases;
+                }
+                if accepted < data.len() {
+                    self.connection.write_waiting = Some(request);
+                }
+                Ok((cursor, accepted))
+            }
+            Err(Error::Tcp(EndpointError::Connection(ntcp::Error::WouldBlock))) => {
+                self.connection.write_waiting = Some(request);
+                Err(Error::WouldBlock(BlockReason::SendBuffer))
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
+// Only passive errors and route advice need to keep their payload in the
+// network's event queue. Connection and listener readiness live in their slots.
+enum QueuedEvent {
+    PassiveError {
+        listener: ListenerId,
+        peer: SocketAddr,
+        error: ntcp::NetworkError,
+    },
+    RouteAdvice {
+        local: SocketAddr,
+        peer: SocketAddr,
+    },
+}
+
+impl<C> From<QueuedEvent> for Event<C> {
+    fn from(event: QueuedEvent) -> Self {
+        match event {
+            QueuedEvent::PassiveError {
+                listener,
+                peer,
+                error,
+            } => Event::PassiveError {
+                listener,
+                peer,
+                error,
+            },
+            QueuedEvent::RouteAdvice { local, peer } => Event::RouteAdvice { local, peer },
+        }
     }
 }
 
@@ -291,7 +423,7 @@ pub struct Network<P: PacketIo> {
     // takes last: an open finds a slot without a pass over the table.
     free_connections: Vec<usize>,
     free_listeners: Vec<usize>,
-    events: VecDeque<Event>,
+    events: VecDeque<QueuedEvent>,
     event_capacity: usize,
     // Last stream observed empty by a read at this clock. Cleared on any
     // drive, push, clock advance, stop, or state/slot transition.
@@ -1438,10 +1570,12 @@ impl<P: PacketIo> Network<P> {
     // Advances logical time without servicing timers or touching packet I/O.
     pub fn advance_time(&mut self, now: Instant) -> Result<()> {
         self.running()?;
-        self.empty_reader = None;
-        self.endpoint.advance_clock(now)?;
-        self.now = now;
-        Ok(())
+        advance_clock(
+            &mut self.endpoint,
+            &mut self.empty_reader,
+            &mut self.now,
+            now,
+        )
     }
     #[inline]
     fn clear_empty_reader(&mut self, id: ConnId) {
@@ -1547,6 +1681,7 @@ impl<P: PacketIo> Network<P> {
             read_cursor: 0,
             trace_count: 0,
             pending_events: if state == State::Established { CONNECTED } else { 0 },
+            record: None,
             read_waiting: true,
             write_waiting: None,
             tx_mark: 0,
@@ -1868,6 +2003,27 @@ impl<P: PacketIo> Network<P> {
         self.maintain.push(self.connections.len() + listener.slot);
         Ok(())
     }
+    /// Sets the caller's record for connection events, including events already
+    /// pending. Every connect or accept starts unbound. A binding lasts for
+    /// this handle's generation. Binding the same key to two handles makes
+    /// their events name the same record in the caller's table.
+    /// Binding the same handle and key again succeeds. Changing its key gives
+    /// `Error::InvalidConfig`. A foreign, stale or locally closed handle gives
+    /// `Error::InvalidHandle`, and a stopped network gives `Error::Stopped`.
+    pub fn bind_record(&mut self, id: ConnId, key: RecordKey) -> Result<()> {
+        self.running()?;
+        let c = self.conn_mut(id)?;
+        if c.close_requested || c.abort_requested || c.released {
+            return Err(Error::InvalidHandle);
+        }
+        if c.record.is_some_and(|old| old != key) {
+            return Err(Error::InvalidConfig(
+                "connection already bound to a different record",
+            ));
+        }
+        c.record = Some(key);
+        Ok(())
+    }
     pub fn connection_info(&self, id: ConnId) -> Result<ConnectionInfo> {
         let c = self.conn(id)?;
         // The endpoint's own state, not the one events were derived from: a
@@ -1963,13 +2119,6 @@ impl<P: PacketIo> Network<P> {
         }
         Ok(self.endpoint.transport_info(c.core)?)
     }
-    fn write_position(stream: ntcp::StreamState<'_>) -> Result<u64> {
-        match stream.state() {
-            State::SynSent | State::SynReceived => Err(Error::WouldBlock(BlockReason::Connecting)),
-            State::Established | State::CloseWait => Ok(stream.queued_end()),
-            _ => Err(Error::ConnectionClosed(stream.close_reason())),
-        }
-    }
     /// Queues `data` on connection `id`, PUSH on its last byte; it is sent
     /// by the next `push(id, now)`, where Linux's sendmsg ends, or else by
     /// the next drive. A write the send buffer takes only part of makes the
@@ -1987,61 +2136,55 @@ impl<P: PacketIo> Network<P> {
             return Err(Error::Unsupported("native backend transmit timestamps"));
         }
         self.running()?;
-        let connection = id.writer(self.instance, &mut self.connections)?;
-        let core = connection.core;
-        #[expect(
-            clippy::question_mark,
-            reason = "passing StreamIo through `?` splits its endpoint pointer store into four on x86-64"
-        )]
-        let stream = match self.endpoint.stream_io(core) {
-            Ok(stream) => stream,
-            Err(error) => return Err(error.into()),
-        };
-        let before = Self::write_position(stream.state())?;
-        if data.is_empty() {
-            return Ok(WriteReceipt {
-                accepted: 0,
-                range: TxStreamRange {
-                    start: before,
-                    end: before,
-                },
-            });
-        }
-        let phases = usize::from(options.timestamps.scheduled)
-            + usize::from(options.timestamps.acknowledged);
-        if phases > self.config.tx_timestamp_phases {
-            return Err(Error::Unsupported(
-                "requested timestamp phases exceed the configured capacity",
-            ));
-        }
-        if phases != 0
-            && phases > self.config.tx_timestamp_phases.saturating_sub(connection.trace_count)
-        {
-            connection.write_waiting = Some(options.timestamps);
-            return Err(Error::WouldBlock(BlockReason::TimestampCapacity));
-        }
-        let accepted = match stream.write(data, (phases != 0).then_some(options.timestamps)) {
-            Ok(n) => n,
-            Err(EndpointError::Connection(ntcp::Error::WouldBlock)) => {
-                connection.write_waiting = Some(options.timestamps);
-                return Err(Error::WouldBlock(BlockReason::SendBuffer));
-            }
-            Err(e) => return Err(e.into()),
-        };
-        if phases != 0 {
-            connection.trace_count += phases;
-        }
-        if accepted < data.len() {
-            connection.write_waiting = Some(options.timestamps);
-        }
+        let (start, accepted) = id
+            .turn(self.instance, &mut self.connections, write_closed)?
+            .write(
+                &mut self.endpoint,
+                self.config.tx_timestamp_phases,
+                data,
+                options.timestamps,
+                |stream| stream.queued_end(),
+            )?;
         Ok(WriteReceipt {
             accepted,
             range: TxStreamRange {
-                start: before,
-                end: before + accepted as u64,
+                start,
+                end: start + accepted as u64,
             },
         })
     }
+
+    /// Queues a scalar write without timestamps. A nonempty full write, or a
+    /// positive short write with `push_short` set, calls `now` after the write
+    /// and pushes the connection once. A push failure accompanies the accepted
+    /// count. A write failure is returned directly and leaves the clock unread.
+    pub fn write_turn(
+        &mut self,
+        id: ConnId,
+        data: &[u8],
+        push_short: bool,
+        now: impl FnOnce() -> Instant,
+    ) -> Result<(usize, Option<Result<PushReport>>)> {
+        self.with_stream_turn(move |net| {
+            net.push_turn(id, write_closed, move |owner, endpoint, phase_capacity| {
+                let ((), accepted) = owner.write(
+                    endpoint,
+                    phase_capacity,
+                    data,
+                    TxTimestampRequest::default(),
+                    |_| (),
+                )?;
+                let push = accepted != 0 && (accepted == data.len() || push_short);
+                Ok((accepted, push.then(now)))
+            })
+        })
+    }
+
+    #[inline]
+    fn with_stream_turn<R>(&mut self, operation: impl FnOnce(&mut Self) -> R) -> R {
+        Endpoint::with_stream_turn(self, |net| &mut net.endpoint, operation)
+    }
+
     /// Writes `bufs` in order as one send, as Linux's sendmsg(2) or
     /// writev(2) of their iovec does on a TCP socket: the bytes of every
     /// slice queue as by `try_write`, but only the last byte taken carries
@@ -2067,9 +2210,17 @@ impl<P: PacketIo> Network<P> {
         bufs: &[std::io::IoSlice<'_>],
     ) -> Result<WriteReceipt> {
         self.running()?;
+        self.with_stream_turn(move |net| net.write_vectored_in_turn(id, bufs))
+    }
+
+    fn write_vectored_in_turn(
+        &mut self,
+        id: ConnId,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Result<WriteReceipt> {
         let connection = id.writer(self.instance, &mut self.connections)?;
         let core = connection.core;
-        let start = Self::write_position(self.endpoint.stream_state(core)?)?;
+        let start = write_position(self.endpoint.stream_state(core)?)?;
         let last = bufs.iter().rposition(|b| !b.is_empty());
         let mut accepted = 0;
         // Whether the bytes taken end without PUSH: a slice written as
@@ -2278,7 +2429,7 @@ impl<P: PacketIo> Network<P> {
         self.running()?;
         let connection = id.writer(self.instance, &mut self.connections)?;
         let core = connection.core;
-        let start = Self::write_position(self.endpoint.stream_state(core)?)?;
+        let start = write_position(self.endpoint.stream_state(core)?)?;
         if payload.is_empty() {
             return Ok(WriteReceipt {
                 accepted: 0,
@@ -2547,7 +2698,7 @@ impl<P: PacketIo> Network<P> {
                     error,
                 }) => {
                     if let Some(&slot) = self.listener_map.get(&listener) {
-                        self.events.push_back(Event::PassiveError {
+                        self.events.push_back(QueuedEvent::PassiveError {
                             listener: ListenerId {
                                 instance: self.instance,
                                 slot,
@@ -2559,7 +2710,7 @@ impl<P: PacketIo> Network<P> {
                     }
                 }
                 Some(ntcp::Event::RouteAdvice(tuple)) => {
-                    self.events.push_back(Event::RouteAdvice {
+                    self.events.push_back(QueuedEvent::RouteAdvice {
                         local: tuple.local,
                         peer: tuple.remote,
                     })
@@ -2570,13 +2721,24 @@ impl<P: PacketIo> Network<P> {
     }
     // The connection's next event, from what the change that queued it
     // left: every change that queues a connection refreshed it.
-    fn next_connection_event(&mut self, slot: usize) -> Option<Event> {
+    fn next_connection_event<C>(
+        &mut self,
+        slot: usize,
+        project: impl FnOnce(Option<RecordKey>, ConnId) -> C,
+    ) -> Option<Event<C>> {
         let entry = &mut self.connections[slot];
         let c = entry.value.as_mut()?;
-        let id = ConnId {
-            instance: self.instance,
-            slot,
-            generation: entry.generation,
+        // Each drain builds its event directly from this slot. Its choice of
+        // target is static, so the legacy drain never needs the record key.
+        let target = || {
+            project(
+                c.record,
+                ConnId {
+                    instance: self.instance,
+                    slot,
+                    generation: entry.generation,
+                },
+            )
         };
         let stream = |core| self.endpoint.stream_state(core).ok();
         let event = if c.pending_events != 0 {
@@ -2588,19 +2750,19 @@ impl<P: PacketIo> Network<P> {
                 self.ready.push(slot);
             }
             if pending & CONNECTED != 0 {
-                Event::Connected(id)
+                Event::Connected(target())
             } else if pending & CLOSED != 0 {
                 Event::Closed {
-                    connection: id,
+                    connection: target(),
                     reason: c.reason,
                 }
             } else {
                 c.read_waiting = false;
-                Event::Readable(id)
+                Event::Readable(target())
             }
         } else if c.has_event(self.stopped, self.config.tx_timestamp_phases, stream) {
             c.write_waiting = None;
-            Event::Writable(id)
+            Event::Writable(target())
         } else {
             return None;
         };
@@ -2628,6 +2790,26 @@ impl<P: PacketIo> Network<P> {
     /// `abort` drops it.
     #[inline]
     pub fn drain_events(&mut self, out: &mut [Event]) -> DrainReport {
+        self.drain_events_with(out, |_, id| id)
+    }
+
+    /// Drains the same event stream as [`Self::drain_events`], in the same order.
+    /// Connection events carry their bound key or, until [`Self::bind_record`],
+    /// the original handle. Either drain consumes the events it returns.
+    #[inline]
+    pub fn drain_record_events(&mut self, out: &mut [Event<RecordTarget>]) -> DrainReport {
+        self.drain_events_with(out, |record, id| match record {
+            Some(key) => RecordTarget::Bound(key),
+            None => RecordTarget::Unbound(id),
+        })
+    }
+
+    #[inline]
+    fn drain_events_with<C>(
+        &mut self,
+        out: &mut [Event<C>],
+        target: impl Fn(Option<RecordKey>, ConnId) -> C + Copy,
+    ) -> DrainReport {
         self.collect_core_events();
         if self.ready.is_empty() && self.events.is_empty() && !self.stopped_event {
             self.check_live();
@@ -2637,16 +2819,20 @@ impl<P: PacketIo> Network<P> {
                 more: false,
             };
         }
-        self.drain_ready_events(out)
+        self.drain_ready_events(out, target)
     }
 
-    fn drain_ready_events(&mut self, out: &mut [Event]) -> DrainReport {
+    fn drain_ready_events<C>(
+        &mut self,
+        out: &mut [Event<C>],
+        target: impl Fn(Option<RecordKey>, ConnId) -> C + Copy,
+    ) -> DrainReport {
         let mut written = 0;
         while written < out.len() {
             let Some(event) = self.events.pop_front() else {
                 break;
             };
-            out[written] = event;
+            out[written] = event.into();
             written += 1;
         }
         if written < out.len() && self.stopped_event {
@@ -2666,7 +2852,7 @@ impl<P: PacketIo> Network<P> {
             }
             let slot = self.ready.pop().unwrap();
             let event = if slot < connections {
-                self.next_connection_event(slot)
+                self.next_connection_event(slot, target)
             } else {
                 let index = slot - connections;
                 let entry = &mut self.listeners[index];

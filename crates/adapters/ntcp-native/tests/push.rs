@@ -22,6 +22,8 @@ enum Mode {
     // Every frame and aggregate is submitted.
     #[default]
     Submit,
+    // The backend cannot tell whether a scalar frame was submitted.
+    Fail,
     // No TX room: everything WouldBlock.
     Block,
     // Aggregates are refused (Unsupported); scalar frames are submitted.
@@ -83,8 +85,10 @@ impl PacketIo for Wire {
         Ok(Some(packet.len()))
     }
     fn transmit(&mut self, packet: &[u8]) -> io::Result<TxOutcome> {
-        if self.shared.mode.get() == Mode::Block {
-            return Ok(TxOutcome::WouldBlock);
+        match self.shared.mode.get() {
+            Mode::Fail => return Err(io::Error::other("submission outcome unknown")),
+            Mode::Block => return Ok(TxOutcome::WouldBlock),
+            Mode::Submit | Mode::Refuse => {}
         }
         self.deliver(packet.to_vec());
         Ok(TxOutcome::Submitted)
@@ -105,7 +109,7 @@ impl PacketIo for Wire {
     ) -> std::result::Result<TxOutcome, TcpSegmentationError> {
         match self.shared.mode.get() {
             Mode::Block => return Ok(TxOutcome::WouldBlock),
-            Mode::Refuse => return Err(TcpSegmentationError::Unsupported),
+            Mode::Fail | Mode::Refuse => return Err(TcpSegmentationError::Unsupported),
             Mode::Submit => {}
         }
         self.shared.aggregates.set(self.shared.aggregates.get() + 1);
@@ -332,6 +336,126 @@ fn data(len: usize) -> Vec<u8> {
 }
 fn lengths(frames: &[Vec<u8>]) -> Vec<usize> {
     frames.iter().map(|f| payload_len(f)).collect()
+}
+
+#[test]
+fn write_turn_samples_the_clock_only_for_a_push() {
+    for push_short in [false, true] {
+        let mut net = Net::new(false);
+        let id = net.connect(true);
+        net.server.set_send_buffer(id, 4096).unwrap();
+        let calls = Cell::new(0);
+        let now = net.now;
+        let clock = || {
+            calls.set(calls.get() + 1);
+            now
+        };
+        let (empty, report) = net.server.write_turn(id, b"", push_short, clock).unwrap();
+        assert_eq!(empty, 0);
+        assert!(report.is_none());
+        assert_eq!(calls.get(), 0);
+
+        let bytes = data(6000);
+        let (accepted, report) = net
+            .server
+            .write_turn(id, &bytes, push_short, clock)
+            .unwrap();
+        assert!(0 < accepted && accepted < bytes.len());
+        assert_eq!(report.is_some(), push_short);
+        assert_eq!(calls.get(), u32::from(push_short));
+        if let Some(report) = report {
+            assert!(report.unwrap().transmitted > 0);
+        }
+        let sent: usize = lengths(&net.sent()).into_iter().sum();
+        assert_eq!(sent, if push_short { accepted } else { 0 });
+        assert!(matches!(
+            net.server.write_turn(id, b"x", true, clock),
+            Err(Error::WouldBlock(BlockReason::SendBuffer))
+        ));
+        assert_eq!(calls.get(), u32::from(push_short));
+        assert_eq!(net.read(id), bytes[..accepted]);
+
+        let mut events = [Event::NetworkStopped; 8];
+        let mut writable = false;
+        loop {
+            let drain = net.server.drain_events(&mut events);
+            writable |= events[..drain.written].contains(&Event::Writable(id));
+            if !drain.more {
+                break;
+            }
+        }
+        assert!(writable);
+        let (accepted, report) = net
+            .server
+            .write_turn(id, b"again", false, || {
+                calls.set(calls.get() + 1);
+                net.now
+            })
+            .unwrap();
+        assert_eq!(accepted, 5);
+        assert_eq!(report.unwrap().unwrap().transmitted, 1);
+        assert_eq!(calls.get(), 1 + u32::from(push_short));
+    }
+}
+
+#[test]
+fn write_turn_reports_a_push_error_after_queuing_the_bytes() {
+    let mut net = Net::new(false);
+    let id = net.connect(true);
+    let never = || panic!("clock sampled before a successful write");
+    let (_, foreign) = net.connections[0];
+    assert!(matches!(
+        net.server.write_turn(foreign, b"x", true, never),
+        Err(Error::InvalidHandle)
+    ));
+    let (accepted, report) = net
+        .server
+        .write_turn(id, b"later", false, || net.now - 1)
+        .unwrap();
+    assert_eq!(accepted, 5);
+    assert!(matches!(report, Some(Err(Error::TimeWentBackwards))));
+    assert!(net.sent().is_empty());
+    assert_eq!(net.read(id), b"later");
+    net.server.close(id).unwrap();
+    assert!(matches!(
+        net.server.write_turn(id, b"x", true, never),
+        Err(Error::Tcp(ntcp::EndpointError::Connection(
+            ntcp::Error::InvalidState
+        )))
+    ));
+    net.server.stop();
+    assert!(matches!(
+        net.server.write_turn(id, b"x", true, never),
+        Err(Error::Stopped)
+    ));
+}
+
+#[test]
+fn write_turn_preserves_the_count_when_submission_stops_the_network() {
+    let mut net = Net::new(false);
+    let id = net.connect(true);
+    net.wire.mode.set(Mode::Fail);
+    let (accepted, report) = net
+        .server
+        .write_turn(id, b"once", false, || net.now)
+        .unwrap();
+    assert_eq!(accepted, 4);
+    assert!(matches!(report, Some(Err(Error::Backend(_)))));
+    assert!(net.server.is_stopped());
+    assert!(matches!(net.push_result(id), Err(Error::Stopped)));
+}
+
+#[test]
+fn write_turn_queues_before_calling_the_clock() {
+    let mut net = Net::new(false);
+    let id = net.connect(true);
+    let clock = || panic!("clock unavailable");
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = net.server.write_turn(id, b"queued", false, clock);
+    }));
+    assert!(panic.is_err());
+    assert!(net.sent().is_empty());
+    assert_eq!(net.read(id), b"queued");
 }
 
 // A write's push sends all of it that the windows allow, at once, and only
