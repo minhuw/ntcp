@@ -1564,11 +1564,21 @@ impl Slot {
 
     // The slot's next timer: the connection's, or the retry of a wait for
     // memory if that comes first.
+    #[inline(always)]
     fn deadline(&self) -> Option<Instant> {
-        match (self.connection.next_deadline(), self.memory_retry) {
+        match (self.connection.scheduled_deadline(), self.memory_retry) {
             (Some(deadline), Some(retry)) => Some(deadline.min(retry)),
             (deadline, retry) => deadline.or(retry),
         }
+    }
+
+    #[cfg(test)]
+    fn reference_deadline(&self) -> Option<Instant> {
+        self.connection
+            .next_deadline()
+            .into_iter()
+            .chain(self.memory_retry)
+            .min()
     }
 }
 // What a segment's tuple names: a connection slot or a TIME-WAIT record.
@@ -8058,7 +8068,7 @@ impl Endpoint {
             .occupied
             .iter()
             .filter(|&index| !self.is_output_reserved(self.id(index)))
-            .filter_map(|index| self.slots[index].as_ref()?.deadline());
+            .filter_map(|index| self.slots[index].as_ref()?.reference_deadline());
         let reserved = self.unattempted_reservations.iter().filter_map(|index| {
             let r = self.reservations[index].current.as_ref()?;
             self.retained_slot(r.packet.connection?)
@@ -9310,11 +9320,7 @@ impl Endpoint {
             // the last frame. Publish from the slot still borrowed here. A
             // further selection in the same push would only replace this wake.
             if drained || !finish_owner {
-                let next = if slot.memory_retry.is_some() || slot.connection.deadline_uses_clock() {
-                    slot.deadline()
-                } else {
-                    slot.connection.submitted_stream_deadline()
-                };
+                let next = slot.deadline();
                 ep.deadlines.set(index, next);
                 ep.timer_turn = TimerTurn::Open;
             }
@@ -15734,7 +15740,9 @@ mod deferred_timer_model_tests {
         ep.occupied
             .iter()
             .filter(|&index| !ep.is_output_reserved(ep.id(index)))
-            .filter_map(|index| ep.slots[index].as_ref()?.deadline().map(|at| (at, index)))
+            .filter_map(|index| {
+                ep.slots[index].as_ref()?.reference_deadline().map(|at| (at, index))
+            })
             .min()
     }
 
@@ -15854,6 +15862,44 @@ mod deferred_timer_model_tests {
             },
         );
         assert_eq!(a.deadlines.first(), Some((now + 150, one.slot)));
+    }
+
+    #[test]
+    fn write_and_delayed_ack_compete_across_queries_in_one_turn() {
+        let mut now = 1_000;
+        let mut a = make_endpoint(1, now, 40_000);
+        let mut b = make_endpoint(2, now, 40_000);
+        b.config.connection.adaptive_ack = false;
+        let listener = b.listen(addr(2, 80), 4).unwrap();
+        let (client, server) = open_pair(&mut a, &mut b, listener, 40001, &mut now);
+        a.write(client, b"request").unwrap();
+        let packets = drain_tx(&mut a, now);
+        now += 10;
+        deliver(&mut b, now, &packets);
+        let ack = now + 40_000;
+        assert_eq!(b.next_deadline(), Some(ack));
+        b.set_user_timeout(server, 20_000).unwrap();
+        Endpoint::with_stream_turn(
+            &mut b,
+            |ep| ep,
+            |ep| {
+                let payload = crate::Payload::from_vec(alloc::vec![42]);
+                ep.write_shared(server, payload, false, false, None).unwrap();
+                assert_eq!(ep.next_deadline(), Some(now + 20_000));
+                ep.set_user_timeout(server, 40_000).unwrap();
+                assert_eq!(ep.next_deadline(), Some(ack));
+                ep.set_user_timeout(server, 60_000).unwrap();
+                assert_eq!(ep.next_deadline(), Some(ack));
+                ep.write(server, b"response").unwrap();
+                assert_eq!(ep.next_deadline(), Some(ack));
+                // Sending the response cancels the ACK that owned the minimum.
+                assert_eq!(drain_tx(ep, now).len(), 1);
+                let next = ep.next_deadline().unwrap();
+                assert!(next > ack);
+                assert_eq!(Some(next), ep.slot(server).unwrap().reference_deadline());
+            },
+        );
+        assert_timer_oracle(&b, "after shared write, tie and ACK cancellation");
     }
 
     #[test]

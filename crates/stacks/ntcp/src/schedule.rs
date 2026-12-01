@@ -307,9 +307,13 @@ impl SocketTimers {
     }
 
     // A query interposed inside a stream turn may publish its current slot.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn set(&self, slot: usize, deadline: Option<u64>) {
-        self.deadlines[slot].set(deadline);
+        let published = &self.deadlines[slot];
+        if published.get() == deadline {
+            return;
+        }
+        published.set(deadline);
         if let Some(at) = deadline {
             let group = slot / TIMERS_PER_GROUP;
             let key = (at, slot);
