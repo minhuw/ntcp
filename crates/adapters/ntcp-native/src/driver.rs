@@ -50,6 +50,53 @@ pub(super) struct TxSlot {
     pub pending: Option<PendingFrame>,
 }
 
+// The egress context and lengths checked for a fresh offer the device did
+// not acknowledge. Only a definite refusal permits another submission.
+struct RetainedEgress {
+    context: EgressContext,
+    ip_len: usize,
+    resident_ip_len: usize,
+}
+
+impl TxSlot {
+    #[cold]
+    #[inline(never)]
+    fn retain_fresh(
+        &mut self,
+        attempt: ntcp::TransmitAttempt,
+        owner: ntcp::ConnectionId,
+        egress: RetainedEgress,
+        data: bool,
+        failure: Option<io::Error>,
+    ) -> Result<()> {
+        self.pending = Some(PendingFrame {
+            attempt,
+            owner: Some(owner),
+            context: Some(egress.context),
+            ip_len: egress.ip_len,
+            resident_ip_len: egress.resident_ip_len,
+            ticket: failure.is_none().then(SubmissionTicket::connection),
+            held: false,
+            group: None,
+            scalar: true,
+            data,
+        });
+        match failure {
+            Some(error) => Err(Error::Backend(error)),
+            None => Ok(()),
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn service_push_changes(host: &mut Host, endpoint: &mut Endpoint, now: Instant) -> Result<()> {
+    if let Some(error) = host.service_changes(endpoint, now)?.first_error {
+        return Err(error.into());
+    }
+    Ok(())
+}
+
 fn transmit_error_to_io(error: TransmitError) -> io::Error {
     match error {
         TransmitError::Unsupported => io::Error::new(io::ErrorKind::Unsupported, error),
@@ -307,47 +354,60 @@ impl<P: PacketIo> Network<P> {
     /// stops the network first.
     pub fn push(&mut self, id: ConnId, now: Instant) -> Result<PushReport> {
         self.running()?;
-        let c = self.conn(id)?;
+        let c = self.conn(id).inspect_err(|_| core::hint::cold_path())?;
         if c.close_requested || c.abort_requested || c.released {
+            core::hint::cold_path();
             return Err(Error::InvalidHandle);
         }
         let owner = PushOwner {
             core: c.core,
             slot: id.slot,
         };
-        match self.advance_time(now) {
-            Ok(()) => {}
-            Err(error @ Error::Tcp(EndpointError::Connection(ntcp::Error::AmbiguousTimeJump))) => {
-                return Err(self.stop_with_cause(error));
-            }
-            Err(error) => return Err(error),
+        if let Err(error) = self.advance_time(now) {
+            core::hint::cold_path();
+            return Err(match error {
+                Error::Tcp(EndpointError::Connection(ntcp::Error::AmbiguousTimeJump)) => {
+                    self.stop_with_cause(error)
+                }
+                other => other,
+            });
+        }
+        match self.autocork(owner) {
+            Ok(Some(held)) => return Ok(held),
+            Err(error) => return Err(self.fail_push(error, 0)),
+            Ok(None) => {}
         }
         let mut report = DriveReport::default();
-        let result = match self.autocork(owner) {
-            Ok(Some(held)) => return Ok(held),
-            Ok(None) => self
-                .push_inner(owner, now, self.host.output_changes_pending(), &mut report)
-                .and_then(|more| self.flush_transmit().map(|()| more)),
-            Err(error) => Err(error),
-        };
-        self.wake_members_for_memory();
-        self.counters.transmitted += report.transmitted as u64;
-        let more = match result {
-            Ok(more) => more,
-            Err(Error::Backend(error)) => return Err(self.stop_with_error(error)),
-            Err(other) => {
-                if cfg!(debug_assertions) {
-                    panic!("push: broken invariant: {other}");
-                }
-                return Err(self.stop_with_cause(other));
-            }
-        };
+        let more = self
+            .push_inner(owner, now, self.host.output_changes_pending(), &mut report)
+            .map_err(|error| self.fail_push(error, report.transmitted))?;
+        self.flush_transmit()
+            .map_err(|error| self.fail_push(error, report.transmitted))?;
+        self.account_push(report.transmitted);
         Ok(PushReport {
             transmitted: report.transmitted,
             tx_blocked: report.tx_blocked || self.tx_pending != 0,
             more,
             more_work: more || self.tx_pending != 0 || self.tx_staged != 0,
         })
+    }
+    fn account_push(&mut self, transmitted: usize) {
+        self.wake_members_for_memory();
+        self.counters.transmitted += transmitted as u64;
+    }
+    #[cold]
+    #[inline(never)]
+    fn fail_push(&mut self, error: Error, transmitted: usize) -> Error {
+        self.account_push(transmitted);
+        match error {
+            Error::Backend(error) => self.stop_with_error(error),
+            other => {
+                if cfg!(debug_assertions) {
+                    panic!("push: broken invariant: {other}");
+                }
+                self.stop_with_cause(other)
+            }
+        }
     }
     /// The instant by which the network next has work for a drive, for an
     /// embedding about to sleep: the earliest of the endpoint's timers
@@ -500,10 +560,7 @@ impl<P: PacketIo> Network<P> {
         // A path change an earlier drive queued reaches the connection
         // before its selection, as in the drive.
         if changes {
-            let changes = self.host.service_changes(&mut self.endpoint, now)?;
-            if let Some(error) = changes.first_error {
-                return Err(error.into());
-            }
+            service_push_changes(&mut self.host, &mut self.endpoint, now)?;
         }
         // Frames waiting for backend room go first, in the drive. Reuse the
         // same free slot until it holds a frame or the owner's push ends.
@@ -668,11 +725,11 @@ impl<P: PacketIo> Network<P> {
                     ntcp_host::FreshSubmission::Retained {
                         context, receipt, ..
                     } => {
-                        attempted = Some((
+                        attempted = Some(RetainedEgress {
                             context,
-                            receipt.ip_packet_len as usize,
-                            selected.header_frame().len() - offset,
-                        ));
+                            ip_len: receipt.ip_packet_len as usize,
+                            resident_ip_len: selected.header_frame().len() - offset,
+                        });
                         None
                     }
                 }
@@ -699,27 +756,11 @@ impl<P: PacketIo> Network<P> {
                 })
             }
             ntcp::FreshPoll::Reserved { more_work, attempt } => {
-                let Some((context, ip_len, resident_ip_len)) = attempted else {
+                let Some(egress) = attempted else {
                     return Ok(FreshResult::Reservation(Some((more_work, attempt))));
                 };
                 report.more_work |= !resolve && more_work;
-                slot.pending = Some(PendingFrame {
-                    attempt,
-                    owner: Some(core),
-                    context: Some(context),
-                    ip_len,
-                    resident_ip_len,
-                    ticket: failure
-                        .is_none()
-                        .then(ntcp_host::SubmissionTicket::connection),
-                    held: false,
-                    group: None,
-                    scalar: true,
-                    data: data_in_device,
-                });
-                if let Some(error) = failure {
-                    return Err(Error::Backend(error));
-                }
+                slot.retain_fresh(attempt, core, egress, data_in_device, failure)?;
                 report.tx_blocked = true;
                 self.counters.backend_backpressure += 1;
                 Ok(FreshResult::Done {

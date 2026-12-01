@@ -6097,6 +6097,7 @@ impl Endpoint {
         self.prepare_write_growth(id, accepted, lowat, kind)
     }
 
+    #[inline(never)]
     fn prepare_write_growth(
         &mut self,
         id: ConnectionId,
@@ -8917,6 +8918,12 @@ impl Endpoint {
         Ok((result.more_work, result.attempt))
     }
 
+    #[cold]
+    #[inline(never)]
+    fn check_fresh_offer_clock(&self, now: Instant) -> Result<(), EndpointError> {
+        self.check_clock(now)
+    }
+
     /// Offer a fresh scalar segment before making a retained copy. Writes only
     /// the TCP header (plus any 1-byte keepalive garbage) into `bytes[headroom..]`;
     /// payload parts remain zero-copy in the TX pool and are exposed through
@@ -8936,7 +8943,7 @@ impl Endpoint {
     ) -> Result<FreshPoll, EndpointError> {
         // Check a changed clock before borrowing the slot. As with a reserved
         // poll, token exhaustion takes precedence and consumes no output.
-        let clock = (now != self.now).then(|| self.check_clock(now));
+        let clock = (now != self.now).then(|| self.check_fresh_offer_clock(now));
         let held = self.has_output_reservations();
         let mut offer = FreshOffer {
             endpoint: self,

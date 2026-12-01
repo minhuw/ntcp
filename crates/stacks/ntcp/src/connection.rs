@@ -12329,6 +12329,27 @@ impl Connection {
                 true,
             );
         }
+        self.select_planned_output_into::<STREAM, OFFERED, ACK_ONLY>(
+            pool, now, out, packet_limit, gather, reserve, gso, shared, offered, selected,
+        )
+    }
+
+    // Keep the general plan and its commit together, outside the single-segment offer.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn select_planned_output_into<const STREAM: bool, const OFFERED: bool, const ACK_ONLY: bool>(
+        &mut self,
+        pool: &mut TxPool,
+        now: Instant,
+        out: &mut [u8],
+        packet_limit: usize,
+        gather: bool,
+        reserve: bool,
+        gso: Option<crate::GsoLimits>,
+        shared: Option<&mut Vec<crate::Payload>>,
+        offered: Option<&mut Option<StreamRecord>>,
+        selected: &mut Option<SelectedOutput>,
+    ) -> Result<(), Error> {
         let plan = self.plan_output::<STREAM, OFFERED, ACK_ONLY>(
             now,
             out.len(),
