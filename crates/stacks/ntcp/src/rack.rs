@@ -709,19 +709,28 @@ impl Rack {
     //# that can adapt when migrating to significantly longer paths rather
     //# than tracking a simple global minimum of all RTT measurements.
     pub(crate) fn sample(&mut self, rtt: u64, now: u64) {
-        // now and RTT are caller-supplied ticks, as for acknowledge.
+        if self.latest.is_none() {
+            self.rtt = rtt;
+        }
+        self.sample_min_rtt(rtt, now);
+    }
+
+    #[inline]
+    fn sample_min_rtt(&mut self, rtt: u64, now: u64) {
+        let in_current_bucket = now >= self.current_bucket_start && now <= self.current_bucket_last;
+        if !in_current_bucket || rtt < self.current_bucket_min {
+            self.update_min_rtt(rtt, now, in_current_bucket);
+        }
+    }
+
+    #[inline(never)]
+    fn update_min_rtt(&mut self, rtt: u64, now: u64, in_current_bucket: bool) {
         // ponytail: bucket minima retain samples for 300..400 seconds, giving
         // a conservative (never higher) estimate of the exact 300-second min;
         // use a full sample deque only if exact expiration becomes necessary.
         // Like Linux tcp_update_rtt_min, aging happens on accepted samples,
         // not on timers: idle time alone does not erase the ambiguity guard.
-        if self.latest.is_none() {
-            self.rtt = rtt;
-        }
-        if now >= self.current_bucket_start && now <= self.current_bucket_last {
-            if rtt >= self.current_bucket_min {
-                return;
-            }
+        if in_current_bucket {
             self.current_bucket_min = rtt;
             self.min_rtt_buckets[(self.min_rtt_epoch % 4) as usize] =
                 Some((self.min_rtt_epoch, rtt));
@@ -2459,15 +2468,15 @@ impl Rack {
     }
 
     fn record_delivery(&mut self, sent: u64, end: Seq, rtt: u64, now: u64, retransmitted: bool) {
-        // Karn: retransmissions can advance RACK's latest delivery.
-        // Only an original also updates the ordinary RTT estimator.
-        if !retransmitted {
-            self.ack_sample = Some(rtt);
-            self.sample(rtt, now);
-        }
         self.rtt = rtt;
         if self.latest.is_none_or(|old| sent_after((sent, end), old)) {
             self.latest = Some((sent, end));
+        }
+        // Karn: retransmissions can advance RACK's latest delivery.
+        // Only an original also updates the ordinary RTT estimator and minimum.
+        if !retransmitted {
+            self.ack_sample = Some(rtt);
+            self.sample_min_rtt(rtt, now);
         }
     }
 
