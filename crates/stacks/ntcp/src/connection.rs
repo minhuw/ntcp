@@ -12254,12 +12254,17 @@ impl Connection {
 
     // Control packets, probes and repairs all precede ordinary stream output.
     fn stream_output_only(&self) -> bool {
-        !(self.syn_pending
-            | self.challenge_ack_pending
-            | self.retx_pending
-            | self.probe_pending
-            | self.keepalive_pending
-            | self.tlp_pending)
+        // Test the six adjacent flag bytes with two scalar comparisons.
+        let syn_through_persist = u32::from_ne_bytes([
+            self.syn_pending as u8,
+            self.challenge_ack_pending as u8,
+            self.retx_pending as u8,
+            self.probe_pending as u8,
+        ]);
+        let keepalive_and_tlp =
+            u16::from_ne_bytes([self.keepalive_pending as u8, self.tlp_pending as u8]);
+        syn_through_persist == 0
+            && keepalive_and_tlp == 0
             && self.pending_rst.is_none()
             && self.fast_open_retry.is_none()
             && self.sack_recovery.is_none()
