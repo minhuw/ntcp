@@ -175,6 +175,9 @@ impl Connection {
         let state = seen.state;
         let readable =
             (self.read_waiting || arrived).then(|| seen.unread || read_closed(state));
+        if state == self.state {
+            return Raised { connected: false, closed: false, readable };
+        }
         Raised {
             connected: matches!(state, State::Established | State::CloseWait)
                 && matches!(self.state, State::SynSent | State::SynReceived),

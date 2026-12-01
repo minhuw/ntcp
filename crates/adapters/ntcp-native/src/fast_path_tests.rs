@@ -726,6 +726,27 @@ fn empty_reader_invalidated_by_same_clock_peer_data_fin_and_rst() {
 // =========================================================================
 
 #[test]
+fn closed_event_uses_reason_refreshed_in_the_same_state() {
+    let mut pair = Pair::new_ip();
+    let id = pair.client.connect(pair.peer_addr).unwrap();
+    let c = pair.client.conn_mut(id).unwrap();
+    let open = Seen { state: State::Established, reason: None, unread: false };
+    c.refresh(open, false);
+    let closed = Seen { state: State::Closed, ..open };
+    c.refresh(closed, false);
+    let reset = Seen { reason: Some(CloseReason::Reset), ..closed };
+    c.refresh(reset, false);
+    assert_eq!(pair.client.next_connection_event(id.slot()), Some(Event::Connected(id)));
+    assert_eq!(
+        pair.client.next_connection_event(id.slot()),
+        Some(Event::Closed { connection: id, reason: reset.reason })
+    );
+    pair.client.conn_mut(id).unwrap().refresh(reset, false);
+    assert_eq!(pair.client.next_connection_event(id.slot()), Some(Event::Readable(id)));
+    assert_eq!(pair.client.next_connection_event(id.slot()), None);
+}
+
+#[test]
 fn events_idle_reader_skip_armed_writer_and_close_reasons() {
     let mut pair = Pair::new_ip();
     let (c, s) = pair.connected();
