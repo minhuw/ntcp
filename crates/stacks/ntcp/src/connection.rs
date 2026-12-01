@@ -1098,7 +1098,8 @@ pub(crate) struct Connection {
     // aged by a serial half-range. New samples can only move it later.
     sample_review: Instant,
     send_entries_charged: usize,
-    send_ptb_charged: usize,
+    // Immutable peer delayed-ACK budget in caller ticks, beside the clock PTO reads.
+    peer_max_ack_delay_ticks: u64,
     // The receive queue's storage as last settled with the Endpoint's
     // budget (`settle_receive_charge`), the part of buffer_charge it holds.
     receive_charged: usize,
@@ -1426,6 +1427,7 @@ pub(crate) struct Connection {
     fast_open_write_pending: bool,
     handshake_retransmission_limit: Option<NonZeroU8>,
     committed_syn_retransmissions: u8,
+    send_ptb_charged: usize,
     #[cfg(test)]
     local_tx: Option<TxPool>,
     // Sends every offered stream segment through the general planner, so a
@@ -1694,6 +1696,7 @@ impl Connection {
             ip_header_len,
             pmtud,
             sample_review: Self::sample_expiration(&config, now),
+            peer_max_ack_delay_ticks: config.timebase.ticks_from_us(config.peer_max_ack_delay_us),
             config,
             state: State::SynSent,
             reason: None,
@@ -3055,6 +3058,7 @@ impl Connection {
 
     fn tlp_interval(
         config: &ConnectionConfig,
+        peer_delay: u64,
         srtt: Option<u64>,
         packets: u32,
         has_short: impl FnOnce() -> bool,
@@ -3062,10 +3066,9 @@ impl Connection {
         let Some(srtt) = srtt else {
             return config.timebase.ticks_from_us(1_000_000);
         };
-        let peer_delay = || config.timebase.ticks_from_us(config.peer_max_ack_delay_us);
         let mut pto = srtt.saturating_mul(2);
         if packets == 1 {
-            return pto.saturating_add(peer_delay()).max(1);
+            return pto.saturating_add(peer_delay).max(1);
         }
         if packets > 1 {
             pto = pto.saturating_add(config.timebase.ticks_from_us(config.tlp_timer_margin_us));
@@ -3073,7 +3076,7 @@ impl Connection {
         // Short originals retain their peer-delay floor even when ledger
         // splits leave no whole outstanding packet.
         if has_short() {
-            pto = pto.max(srtt.saturating_add(peer_delay()));
+            pto = pto.max(srtt.saturating_add(peer_delay));
         }
         pto.max(1)
     }
@@ -3088,9 +3091,13 @@ impl Connection {
     }
 
     fn capped_tlp_deadline(&mut self, packets: u32, rto: Instant) -> Instant {
-        let pto = Self::tlp_interval(&self.config, self.rtt.srtt(), packets, || {
-            self.rack.has_short_transmission(self.mss as u32)
-        });
+        let pto = Self::tlp_interval(
+            &self.config,
+            self.peer_max_ack_delay_ticks,
+            self.rtt.srtt(),
+            packets,
+            || self.rack.has_short_transmission(self.mss as u32),
+        );
         self.now.saturating_add(pto).min(rto)
     }
 
@@ -3098,9 +3105,13 @@ impl Connection {
     fn expected_tlp_deadline(&self, data_packets: u32) -> Option<Instant> {
         let rto = self.rto_deadline?;
         let packets = self.tlp_flight_packets(data_packets);
-        let pto = Self::tlp_interval(&self.config, self.rtt.srtt(), packets, || {
-            self.rack.has_short_transmission_ref(self.mss as u32)
-        });
+        let pto = Self::tlp_interval(
+            &self.config,
+            self.peer_max_ack_delay_ticks,
+            self.rtt.srtt(),
+            packets,
+            || self.rack.has_short_transmission_ref(self.mss as u32),
+        );
         Some(self.now.saturating_add(pto).min(rto))
     }
 

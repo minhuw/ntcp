@@ -1,13 +1,18 @@
 use super::*;
 
-fn sampled(margin_us: u64, units: u64, iss: u32) -> (Connection, Connection) {
+fn sampled(
+    margin_us: u64,
+    peer_max_ack_delay_us: u64,
+    units: u64,
+    iss: u32,
+) -> (Connection, Connection) {
     let cfg = ConnectionConfig {
         sack: true,
         rack: true,
         prr: true,
         tlp: true,
         tlp_timer_margin_us: margin_us,
-        peer_max_ack_delay_us: 0,
+        peer_max_ack_delay_us,
         initial_window: InitialWindow::Iw10,
         rto_min_us: 200_000,
         timebase: CallerTimebase {
@@ -59,7 +64,7 @@ fn pto_margin_ack_loss_and_rto_cap_wire() {
     for units in [1_000_000, 1_000_000_000] {
         for iss in [0, u32::MAX - 1999] {
             for (margin, expected_us) in [(0, 400), (2000, 2400), (5000, 5400)] {
-                let (mut a, mut b) = sampled(margin, units, iss);
+                let (mut a, mut b) = sampled(margin, 0, units, iss);
                 let t = a.config.timebase;
                 flight(&mut a, &mut b, false);
                 assert_eq!(a.tlp_deadline, Some(t.ticks_from_us(expected_us)));
@@ -89,7 +94,7 @@ fn pto_margin_ack_loss_and_rto_cap_wire() {
 
                 // Lose the tail and drop the receiver's earlier ACK: the
                 // sender still sees a four-packet flight at the probe deadline.
-                let (mut a, mut b) = sampled(margin, units, iss);
+                let (mut a, mut b) = sampled(margin, 0, units, iss);
                 flight(&mut a, &mut b, true);
                 b.immediate_ack();
                 packet(&mut b, t.ticks_from_us(300)); // dropped feedback
@@ -114,7 +119,7 @@ fn pto_margin_ack_loss_and_rto_cap_wire() {
                 assert_eq!(a.loss_timer, None);
             }
             for margin in [200_000, u64::MAX] {
-                let (mut a, mut b) = sampled(margin, units, iss);
+                let (mut a, mut b) = sampled(margin, 0, units, iss);
                 let t = a.config.timebase;
                 flight(&mut a, &mut b, true);
                 let rto = a.rto_deadline.unwrap();
@@ -148,9 +153,8 @@ fn pto_margin_ack_loss_and_rto_cap_wire() {
 fn pto_margin_preserves_single_short_and_unsampled_budgets() {
     for units in [1_000_000, 1_000_000_000] {
         for margin in [0, 2000, u64::MAX] {
-            let (mut a, _) = sampled(margin, units, 0);
+            let (mut a, _) = sampled(margin, 10_000, units, 0);
             let t = a.config.timebase;
-            a.config.peer_max_ack_delay_us = 10_000;
             a.write(&[42; 1000]).unwrap();
             packet(&mut a, t.ticks_from_us(200));
             assert_eq!(a.tlp_deadline, Some(t.ticks_from_us(10_400)));
@@ -162,15 +166,31 @@ fn pto_margin_preserves_single_short_and_unsampled_budgets() {
             assert_eq!(a.tlp_deadline, Some(t.ticks_from_us(1_000_200)));
         }
         for margin in [0, 2000] {
-            let (mut a, _) = sampled(margin, units, 0);
+            let (mut a, _) = sampled(margin, 10_000, units, 0);
             let t = a.config.timebase;
-            a.config.peer_max_ack_delay_us = 10_000;
             a.set_nagle(false);
             a.write(&[42; 500]).unwrap();
             packet(&mut a, t.ticks_from_us(200));
             a.write(&[43; 500]).unwrap();
             packet(&mut a, t.ticks_from_us(201));
             assert_eq!(a.tlp_deadline, Some(t.ticks_from_us(10_301)));
+        }
+    }
+}
+
+#[test]
+fn oversized_peer_ack_budget_caps_single_and_short_flights_at_rto() {
+    for units in [1_000_000, 1_000_000_000] {
+        // The first budget wraps to a few hundred ticks if ns conversion overflows.
+        for delay in [u64::MAX / 1000 + 1, u64::MAX] {
+            let (mut a, _) = sampled(0, delay, units, 0);
+            let t = a.config.timebase;
+            a.set_nagle(false);
+            for sent in [200, 201] {
+                a.write(&[42; 500]).unwrap();
+                packet(&mut a, t.ticks_from_us(sent));
+                assert_eq!(a.tlp_deadline, Some(a.rto_deadline.unwrap()));
+            }
         }
     }
 }

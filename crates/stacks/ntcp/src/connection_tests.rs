@@ -147,8 +147,7 @@ fn pto_arming_is_independent_of_expiry_gates_and_restores_rto() {
 //# any delayed ACKs that it is withholding.
 fn pto_peer_ack_budget_covers_delayed_and_stretched_short_packets() {
     for stretched in [false, true] {
-        let (mut a, _) = tlp_baseline_pair(0);
-        a.config.peer_max_ack_delay_us = 499_999;
+        let (mut a, _) = tlp_pair_with_peer_delay(0, 499_999);
         a.config.rto_min_us = 1_000_000;
         a.rtt = RttEstimator::new(1_000_000);
         a.rtt.sample(100_000);
@@ -175,8 +174,7 @@ fn pto_peer_ack_budget_covers_delayed_and_stretched_short_packets() {
 fn full_mss_flight_partial_sack_preserves_two_srtt_pto_and_rto_fallback() {
     for iss in [0, u32::MAX - 1999] {
         for acknowledged in [0, 1] {
-            let (mut a, _) = tlp_baseline_pair(iss);
-            a.config.peer_max_ack_delay_us = 499_999;
+            let (mut a, _) = tlp_pair_with_peer_delay(iss, 499_999);
             let base = a.snd_una;
             a.write(&[0x55; 4000]).unwrap();
             for _ in 0..4 {
@@ -5676,6 +5674,10 @@ fn cubic_two_rtt_samples_cap_pto_before_rto() {
 }
 
 fn tlp_baseline_pair(iss: u32) -> (Connection, Connection) {
+    tlp_pair_with_peer_delay(iss, 0)
+}
+
+fn tlp_pair_with_peer_delay(iss: u32, peer_max_ack_delay_us: u64) -> (Connection, Connection) {
     let cfg = ConnectionConfig {
         sack: true,
         rack: true,
@@ -5685,7 +5687,7 @@ fn tlp_baseline_pair(iss: u32) -> (Connection, Connection) {
         // equation traces. Default-margin behavior has independent real
         // wire tests in pto_margin, plus socket/packetdrill regressions.
         tlp_timer_margin_us: 0,
-        peer_max_ack_delay_us: 0,
+        peer_max_ack_delay_us,
         rto_min_us: 200_000,
         ..config(65_536, 1000)
     };
@@ -6540,8 +6542,7 @@ fn tlp_fin_gates_and_application_timeout_origin() {
         assert_eq!(a.tlp_end, None);
         assert!(a.tlp_fresh_rtt || gate == "freshness");
     }
-    let (mut a, _) = tlp_baseline_pair(0);
-    a.config.peer_max_ack_delay_us = 200_000;
+    let (mut a, _) = tlp_pair_with_peer_delay(0, 200_000);
     a.timeout(2_100_000).unwrap();
     a.set_application_timeout(Some(3_000_000)).unwrap();
     a.shutdown().unwrap();
