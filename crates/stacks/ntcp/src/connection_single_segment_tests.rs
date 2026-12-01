@@ -359,6 +359,36 @@ fn short_replies_take_the_single_segment_plan() {
     }
 }
 
+#[test]
+fn pushed_tail_collapses_interior_mark_only_after_encoding() {
+    let mut c = established(&test_support::upstream_config());
+    c.write_with_push(b"abc", true).unwrap();
+    c.write_with_push(b"def", false).unwrap();
+    assert!(c.single_segment_plan(3_000).is_some());
+
+    let mut record = None;
+    assert_eq!(
+        c.transmit_offered(3_000, &mut [], &mut record),
+        Err(Error::OutputTooSmall)
+    );
+    assert!(record.is_none());
+    assert!(c.send.pushed(0, 3));
+    assert!(!c.send.pushed(3, 3));
+
+    let mut out = [0; 128];
+    let n = c
+        .transmit_offered(3_000, &mut out, &mut record)
+        .unwrap()
+        .unwrap();
+    let segment = wire::parse(local_ip(), &out[..n]).unwrap();
+    assert_eq!(segment.payload, b"abcdef");
+    assert_ne!(segment.header.flags & PSH, 0);
+    assert!(!c.send.pushed(0, 3));
+    assert!(c.send.pushed(5, 1));
+    c.finish_offered_record(record.unwrap());
+    test_support::commit_reserved(&mut c, 3_000);
+}
+
 // Segments that only just fit: the whole MSS, the window's last byte, and a
 // write behind segments still in flight.
 #[test]

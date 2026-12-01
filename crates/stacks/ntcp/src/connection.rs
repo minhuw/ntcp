@@ -940,6 +940,12 @@ pub(crate) struct SelectedOutput {
     pub keepalive_garbage: bool,
 }
 
+enum PlanSource {
+    General,
+    // The entire nonempty unsent tail fits the path and contains a PUSH mark.
+    SinglePushedTail,
+}
+
 // One output as selection planned it, before it is encoded: the segment's
 // sequence, payload and flags, its options and timestamp credit, and the
 // output obligations and recovery choices its commit settles.
@@ -12367,7 +12373,7 @@ impl Connection {
                 offered,
                 selected,
                 plan,
-                true,
+                PlanSource::SinglePushedTail,
             );
         }
         self.select_planned_output_into::<STREAM, OFFERED, ACK_ONLY>(
@@ -12410,7 +12416,7 @@ impl Connection {
             offered,
             selected,
             plan,
-            false,
+            PlanSource::General,
         )
     }
 
@@ -13994,9 +14000,9 @@ impl Connection {
         offered: Option<&mut Option<StreamRecord>>,
         selected: &mut Option<SelectedOutput>,
         plan: OutputPlan,
-        // The planner bounded the segment by the path's payload budget.
-        path_fits: bool,
+        source: PlanSource,
     ) -> Result<(), Error> {
+        let pushed_tail = matches!(source, PlanSource::SinglePushedTail);
         let OutputPlan {
             mut segmentation,
             keepalive_garbage,
@@ -14078,8 +14084,11 @@ impl Connection {
             .wrapping_add(u32::from(syn))
             .distance_from(self.send_base) as usize;
         let push_at_end = !keepalive && self.send.push_at_end(offset, count);
-        let application_push =
-            push_at_end || count != 0 && !keepalive && self.send.pushed(offset, count);
+        // A mark anywhere in the selected tail sets PSH. Its exact position
+        // still determines whether to collapse marks after a successful encode.
+        let application_push = pushed_tail
+            || push_at_end
+            || count != 0 && !keepalive && self.send.pushed(offset, count);
         let group_push = self.config.output_group_flush
             && segmentation.is_some()
             && self.send.push_after(offset);
@@ -14363,8 +14372,8 @@ impl Connection {
         //# that exceed the Path MTU.
 
         let wire_count = segmentation.map_or(count, |s| s.segment_payload_len);
-        debug_assert!(!path_fits || pmtu_probe.is_none());
-        if !path_fits {
+        debug_assert!(!pushed_tail || pmtu_probe.is_none());
+        if !pushed_tail {
             let path_limit = pmtu_probe.map_or(self.path_payload_limit(), |(size, _, _)| {
                 size.saturating_sub(u32::from(self.ip_header_len)) as usize
             });
@@ -14372,7 +14381,7 @@ impl Connection {
                 return Err(Error::InvalidArgument);
             }
         }
-        debug_assert!(!path_fits || 20 + option_len + wire_count <= self.path_payload_limit());
+        debug_assert!(!pushed_tail || 20 + option_len + wire_count <= self.path_payload_limit());
         let timestamp_cost =
             count as u32 + u32::from(flags & SYN != 0) + u32::from(flags & FIN != 0);
         if timestamp_cost > timestamp_credit {
