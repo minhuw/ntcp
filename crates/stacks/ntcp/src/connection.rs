@@ -5296,7 +5296,30 @@ impl Connection {
         }
     }
 
+    #[inline(never)]
     fn advance_checked_time(&mut self, now: Instant) {
+        if now >= self.sample_review {
+            return self.advance_checked_time_slow(now);
+        }
+        if self.transport_busy() {
+            let flight = self.flight();
+            // With a full segment of peer credit and no backpressure,
+            // limited_chronograph can only return None.
+            if self.send_backpressured
+                || self.snd_wnd <= flight
+                || self.snd_wnd - flight < self.mss as u32
+            {
+                return self.advance_checked_time_slow(now);
+            }
+            self.transport_ticks[0] = self.transport_ticks[0].saturating_add(now - self.now);
+        }
+        debug_assert!(!self.timestamps_stale(now));
+        self.now = now;
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn advance_checked_time_slow(&mut self, now: Instant) {
         // Only a running chronograph has a counter to update. Both move
         // across the state transition using the same pre-transition time.
         if self.transport_busy() {
