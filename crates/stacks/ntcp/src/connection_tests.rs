@@ -1624,6 +1624,30 @@ fn transport_info_congestion_exhaustion_is_not_rwnd_or_sndbuf_limitation() {
 }
 
 #[test]
+fn transport_info_busy_through_last_caller_tick() {
+    for scale in [1, 1000] {
+        let mut cfg = config(64, 8);
+        cfg.timebase.units_per_second = 1_000_000 * scale;
+        let mut a = Connection::active(tuple(), cfg, 100, 0).unwrap();
+        packet(&mut a, 0);
+        inject(&mut a, 0, Seq(900), Seq(101), SYN | ACK, 64, &[]);
+        a.write(b"busy").unwrap();
+
+        // Continuous busy time from tick zero attains the upper bound.
+        // Cross a timestamp review, then advance with the peer window open.
+        a.update_time(u64::MAX - 2).unwrap();
+        a.update_time(u64::MAX - 1).unwrap();
+        assert_eq!(a.transport_ticks[0], u64::MAX - 1);
+        assert_eq!(a.transport_info_at(0).busy_time_us, (u64::MAX - 1) / scale);
+        assert_eq!(a.transport_info_at(u64::MAX).busy_time_us, u64::MAX / scale);
+        assert_eq!(a.update_time(0), Err(Error::TimeWentBackwards));
+        a.update_time(u64::MAX).unwrap();
+        a.update_time(u64::MAX).unwrap();
+        assert_eq!(a.transport_ticks[0], u64::MAX);
+    }
+}
+
+#[test]
 fn transport_info_sampling_is_read_only_and_preserves_fractional_caller_ticks() {
     let mut cfg = config(64, 8);
     cfg.timebase.units_per_second = 1_000_000_000;

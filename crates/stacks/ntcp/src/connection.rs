@@ -1347,6 +1347,8 @@ pub(crate) struct Connection {
     // Independent of RTT sampling and loss RTO backoff: (flight end, interval).
     ecn_backoff: Option<(Seq, u64)>,
     // Caller ticks retain sub-microsecond fractions across state transitions.
+    // Busy ticks start at zero and count disjoint intervals through `self.now`.
+    // Thus adding `next - self.now` to the busy total yields at most `next`.
     transport_ticks: [u64; 3],
     pub(crate) fast_open_learned: Option<(Option<wire::FastOpenCookie>, Option<u16>)>,
     receive: RxQueue,
@@ -2861,7 +2863,7 @@ impl Connection {
         let mut ticks = self.transport_ticks;
         if self.transport_busy() {
             let elapsed = now.saturating_sub(self.now);
-            ticks[0] = ticks[0].saturating_add(elapsed);
+            ticks[0] += elapsed;
             if let Some(index) = self.limited_chronograph() {
                 ticks[index] = ticks[index].saturating_add(elapsed);
             }
@@ -5311,7 +5313,7 @@ impl Connection {
             {
                 return self.advance_checked_time_slow(now);
             }
-            self.transport_ticks[0] = self.transport_ticks[0].saturating_add(now - self.now);
+            self.transport_ticks[0] += now - self.now;
         }
         debug_assert!(!self.timestamps_stale(now));
         self.now = now;
@@ -5324,7 +5326,7 @@ impl Connection {
         // across the state transition using the same pre-transition time.
         if self.transport_busy() {
             let elapsed = now - self.now;
-            self.transport_ticks[0] = self.transport_ticks[0].saturating_add(elapsed);
+            self.transport_ticks[0] += elapsed;
             if let Some(index) = self.limited_chronograph() {
                 self.transport_ticks[index] = self.transport_ticks[index].saturating_add(elapsed);
             }
