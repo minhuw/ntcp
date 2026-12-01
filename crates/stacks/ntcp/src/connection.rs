@@ -7893,8 +7893,8 @@ impl Connection {
         now < self.sample_review && !self.deadline_uses_clock()
     }
 
-    pub(crate) fn awaiting_stream_data(&self, available: usize) -> bool {
-        available == 0
+    pub(crate) fn would_wait_after_read(&self, available: usize, capacity: usize) -> bool {
+        available <= capacity
             && self.state == State::Established
             && !self.read_closed
             && !self.receive.eof()

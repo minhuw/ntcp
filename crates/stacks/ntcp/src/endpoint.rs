@@ -195,7 +195,7 @@ impl StreamIo<'_> {
     }
 
     fn would_wait(&self, stream: StreamState<'_>, available: usize) -> bool {
-        stream.connection.awaiting_stream_data(available)
+        stream.connection.would_wait_after_read(available, 0)
             && !self.reserved
             && stream.connection.at_time(self.endpoint.now)
     }
@@ -237,7 +237,8 @@ impl StreamIo<'_> {
     pub fn read_with_wait(self, out: &mut [u8]) -> Result<(usize, bool), EndpointError> {
         let endpoint = self.endpoint;
         let slot = endpoint.slots[self.id.slot].as_mut().unwrap();
-        let (read, update) = slot.read_open(endpoint.now, self.reserved, out)?;
+        let available = slot.connection.open_readable_bytes();
+        let (read, update) = slot.read_open(endpoint.now, self.reserved, out, available)?;
         update.apply(endpoint, self.id.slot);
         Ok(read)
     }
@@ -1342,7 +1343,7 @@ impl Slot {
         } else {
             connection.open_readable_bytes()
         };
-        if connection.awaiting_stream_data(available) && !reserved && connection.at_time(now) {
+        if connection.would_wait_after_read(available, 0) && !reserved && connection.at_time(now) {
             return Ok(StreamRead::Empty);
         }
         let reason = connection.close_reason();
@@ -1355,7 +1356,7 @@ impl Slot {
         let result = if terminal {
             self.read_terminal(now, reserved, out).map(|len| (len, false))
         } else {
-            self.read_open(now, reserved, out).map(|(read, changes)| {
+            self.read_open(now, reserved, out, available).map(|(read, changes)| {
                 *update = Some(changes);
                 read
             })
@@ -1374,8 +1375,12 @@ impl Slot {
         now: Instant,
         reserved: bool,
         out: &mut [u8],
+        available: usize,
     ) -> Result<((usize, bool), ReadUpdate), EndpointError> {
         let connection = &mut self.connection;
+        // A successful open read takes min(available, out.len()). Neither a
+        // clock advance nor receive tuning changes its input, state or FIN.
+        let waiting = !reserved && connection.would_wait_after_read(available, out.len());
         let same_clock = connection.at_time(now);
         let quiet_clock = same_clock || connection.quiet_advance(now);
         if reserved {
@@ -1385,8 +1390,6 @@ impl Slot {
         }
         let (count, update) = connection.read_stream(out)?;
         connection.adjust_receive_space_if_due();
-        let waiting =
-            !reserved && connection.awaiting_stream_data(connection.open_readable_bytes());
         let charge = connection.settle_receive_charge();
         // A stream read can newly arm a window update or free a drained
         // deque. At the same clock, or after a clock advance that reviews
