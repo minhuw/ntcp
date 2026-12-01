@@ -1149,11 +1149,8 @@ impl SendBuffer {
     //# The acknowledgment mechanism employed is cumulative so that an acknowledgment of
     //# sequence number X indicates that all octets up to but not including X have been
     //# received.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn acknowledge(&mut self, pool: &mut TxPool, count: usize) -> Result<(), ()> {
-        if count > self.len {
-            return Err(());
-        }
         if count == 0 {
             return Ok(());
         }
@@ -1162,10 +1159,15 @@ impl SendBuffer {
             self.head = self.head.wrapping_add(count as u32);
             return Ok(());
         }
+        if count > self.len {
+            return Err(());
+        }
         self.acknowledge_partial(pool, count);
         Ok(())
     }
 
+    // Keep the deque walk's stack frame off the full-buffer ACK path.
+    #[inline(never)]
     fn acknowledge_partial(&mut self, pool: &mut TxPool, count: usize) {
         self.materialize();
         let mut rem = count;
