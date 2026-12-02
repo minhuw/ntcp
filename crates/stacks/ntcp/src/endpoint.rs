@@ -9340,8 +9340,9 @@ impl Endpoint {
             false
         } else {
             let connection = &mut slot.connection;
-            connection.submit_immediate_stream_in(now, offer.record.take().unwrap());
-            let drained = finish_owner && connection.stream_queue_drained();
+            let stream_drained =
+                connection.submit_immediate_stream_in(now, offer.record.take().unwrap());
+            let drained = finish_owner && stream_drained;
             debug_assert_eq!(drained, finish_owner && connection.output_idle());
             debug_assert!(!connection.refresh_work());
             // The endpoint is exclusive through the callback. A drained

@@ -1000,6 +1000,8 @@ struct OutputPlan {
 pub(crate) struct StreamRecord {
     start: Seq,
     end: Seq,
+    // Queued bytes past this selection, while the offer holds its owner.
+    unsent: u32,
     data_ack: bool,
     window: u16,
     received_syn_data_acked: bool,
@@ -4182,13 +4184,14 @@ impl Connection {
     // commit left to submission, in one pass. The owner was held
     // exclusively since selection, which left the RTO, the head, the undo
     // records and the RACK ledger untouched.
-    pub(crate) fn submit_immediate_stream_in(&mut self, now: Instant, r: StreamRecord) {
+    // Returns whether the submitted stream exhausted both queued data and ACK work.
+    pub(crate) fn submit_immediate_stream_in(&mut self, now: Instant, r: StreamRecord) -> bool {
         debug_assert!(self.now == now && self.pmtud.is_none());
         if !r.has_data() {
             // Selection settled the advertised window and idle timers.
             // This ACK consumes no send sequence space or RACK entry.
             self.ack_departed(r.data_ack, false, r.received_syn_data_acked);
-            return;
+            return !self.ack_pending;
         }
         debug_assert!(self.repair_undo.is_none() && self.reserved_retransmit_counts.is_none());
         // The backend already owns this packet. No reservation can
@@ -4206,7 +4209,7 @@ impl Connection {
             self.rto_deadline = Some(head.map_or(now, |(_, sent)| sent).saturating_add(rto));
         }
         self.commit_ack_window(r.window, false, false);
-        self.account_data_flight::<true>(now);
+        self.account_data_flight::<true>(now, r.unsent as usize);
         self.congestion.on_startup_sent(self.snd_nxt, false);
         self.rack
             .record_submitted_original(r.start, r.end, now, true);
@@ -4219,7 +4222,8 @@ impl Connection {
             self.sample = None;
         }
         self.last_sent = now;
-        self.arm_submitted_stream();
+        self.arm_submitted_stream(r.unsent);
+        r.unsent == 0 && !self.ack_pending
     }
 
     // Structurally infallible synchronous departure commit for a preflighted
@@ -6420,12 +6424,21 @@ impl Connection {
     // RTO. With the device and socket held together, no timer can fire
     // between selection and submission. Arm the PTO against the final RTO
     // and the actual wire packet count, once, after the physical departure.
-    fn arm_submitted_stream(&mut self) {
+    fn arm_submitted_stream(&mut self, unsent: u32) {
         debug_assert_eq!(self.state, State::Established);
         debug_assert!(self.flight() != 0 && self.snd_wnd != 0 && self.rto_deadline.is_some());
         debug_assert!(self.stream_output_only() && self.pmtud.is_none());
         self.clear_persist();
-        self.arm_send_queue(self.send.len() > self.snd_nxt.distance_from(self.send_base) as usize);
+        let sws = if unsent == 0 {
+            // Selection already cleared SWS. Only the cork flush boundary
+            // and its timer need settling when the last queued byte leaves.
+            self.update_cork_flush();
+            self.cork_deadline = None;
+            None
+        } else {
+            self.arm_send_queue(true);
+            self.sws_deadline
+        };
         self.keepalive_deadline = None;
         if let Some(rto) = self.rto_deadline
             && rto > self.now
@@ -6440,7 +6453,10 @@ impl Connection {
             self.tlp_deadline = None;
             self.select_loss_timer();
         }
-        self.send_deadline = Some(self.active_send_deadline());
+        // The selected range ends inside the peer window. Its outstanding
+        // bytes use the progress deadline even when the queue is exhausted.
+        let send = first_timer(self.loss_timer.map(|(_, at)| at), sws);
+        self.send_deadline = Some(first_timer(send, Some(self.progress_deadline())));
         #[cfg(debug_assertions)]
         self.assert_arm_submitted_stream_invariants();
     }
@@ -14825,6 +14841,11 @@ impl Connection {
             let record = StreamRecord {
                 start: seq,
                 end,
+                unsent: if pushed_tail || ACK_ONLY {
+                    0
+                } else {
+                    (self.send.len() - offset - count) as u32
+                },
                 data_ack,
                 window,
                 received_syn_data_acked,
@@ -15310,7 +15331,11 @@ impl Connection {
         }
         if !staged && count != 0 && !syn && !keepalive {
             if !probe {
-                self.account_data_flight::<STREAM>(now);
+                let unsent = self
+                    .send
+                    .len()
+                    .saturating_sub(self.snd_nxt.distance_from(self.send_base) as usize);
+                self.account_data_flight::<STREAM>(now, unsent);
             }
             self.congestion.on_startup_sent(
                 self.snd_nxt,
@@ -15401,7 +15426,7 @@ impl Connection {
         }
     }
 
-    fn account_data_flight<const STREAM: bool>(&mut self, now: Instant) {
+    fn account_data_flight<const STREAM: bool>(&mut self, now: Instant, unsent: usize) {
         // Successful encode only: failed polls cannot start/advance CUBIC's
         // clock or validate an application-limited flight for growth.
         let flight = if STREAM {
@@ -15410,10 +15435,6 @@ impl Connection {
         } else {
             self.data_flight()
         };
-        let unsent = self
-            .send
-            .len()
-            .saturating_sub(self.snd_nxt.distance_from(self.send_base) as usize);
         // Sender SWS may leave <MSS credit in a fractional CUBIC window.
         // Validate that case only with queued data and rwnd >= cwnd.
         let cwnd_limited = unsent != 0
@@ -15431,7 +15452,7 @@ impl Connection {
             self.rto_deadline = Some(self.now.saturating_add(self.rto()));
         }
         self.commit_ack_window(r.window, false, false);
-        self.account_data_flight::<true>(self.now);
+        self.account_data_flight::<true>(self.now, r.unsent as usize);
         self.congestion.on_startup_sent(self.snd_nxt, false);
     }
 
