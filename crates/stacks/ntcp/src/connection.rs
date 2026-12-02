@@ -11046,7 +11046,7 @@ impl Connection {
         {
             self.rcv_rtt_measure_ts(echo, payload.len());
         }
-        if payload.is_empty() && flags & (URG | FIN) == 0 {
+        if payload.is_empty() && (IN_ORDER || flags & (URG | FIN) == 0) {
             self.events
                 .raise_if(Signal::Pushed, self.receive.take_push());
             return;
