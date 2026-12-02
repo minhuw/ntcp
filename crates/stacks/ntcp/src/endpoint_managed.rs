@@ -973,24 +973,17 @@ impl Endpoint {
                 core::net::Ipv4Addr::from([header[12], header[13], header[14], header[15]]);
             let destination =
                 core::net::Ipv4Addr::from([header[16], header[17], header[18], header[19]]);
-            let payload = &datagram[20..];
-            let same_context = self.managed_context == Some(arrival.context());
-            let index = self.predict_ipv4_tcp(destination, source, payload).filter(|_| same_context);
-            return self.input_checked_backed(
+            return self.input_plain_ipv4_tcp_backed(
                 now,
                 arrival,
-                || IpMetadata {
-                    source: source.into(),
-                    destination: destination.into(),
-                },
+                source,
+                destination,
                 header[1],
-                None,
-                payload,
+                &datagram[20..],
                 backing,
                 metadata,
                 outgoing_dscp,
                 provider,
-                index,
             );
         }
         self.input_ipv4_non_plain_backed(
@@ -1002,6 +995,43 @@ impl Endpoint {
             metadata,
             outgoing_dscp,
             provider,
+        )
+    }
+
+    /// Deliver a TCP segment from a complete, optionless IPv4 datagram after
+    /// the caller has parsed the IP header. `bytes` begins at the TCP header.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn input_plain_ipv4_tcp_backed<P: PathProvider>(
+        &mut self,
+        now: Instant,
+        arrival: ntcp_path::LinkId,
+        source: core::net::Ipv4Addr,
+        destination: core::net::Ipv4Addr,
+        traffic_class: u8,
+        bytes: &[u8],
+        backing: &mut Option<RxFrame>,
+        metadata: crate::RxPacketMetadata,
+        outgoing_dscp: u8,
+        provider: &mut P,
+    ) -> Result<InputDisposition, ManagedError<P::Error>> {
+        let same_context = self.managed_context == Some(arrival.context());
+        let index = self.predict_ipv4_tcp(destination, source, bytes).filter(|_| same_context);
+        self.input_checked_backed(
+            now,
+            arrival,
+            move || IpMetadata {
+                source: source.into(),
+                destination: destination.into(),
+            },
+            traffic_class,
+            None,
+            bytes,
+            backing,
+            metadata,
+            outgoing_dscp,
+            provider,
+            index,
         )
     }
 
@@ -1880,6 +1910,46 @@ mod commit7_managed_ingress_tests {
         .unwrap();
         let server = b.accept(listener).unwrap();
         (a, pa, b, pb, client, server)
+    }
+
+    #[test]
+    fn input_ipv4_backed_segment_checks_wire_lengths_on_a_live_tuple() {
+        let (mut client, _, mut server, mut provider, sender, receiver) = setup_managed_pair(false);
+        client.write(sender, b"data").unwrap();
+        let (packet, mut segment) = drain(&mut client, 200).pop().unwrap();
+        let (IpAddr::V4(source), IpAddr::V4(destination)) = (packet.ip.source, packet.ip.destination)
+        else {
+            unreachable!()
+        };
+        assert!(server.predict_ipv4_tcp(destination, source, &segment).is_some());
+        for (len, reason) in [
+            (usize::from(u16::MAX) + 1, DropReason::PktTooBig),
+            (usize::from(u16::MAX) - 19, DropReason::PktTooBig),
+            (19, DropReason::PktTooSmall),
+        ] {
+            segment.resize(len, 0);
+            let before = server.drop_counts().get(reason);
+            let disposition = server
+                .input_plain_ipv4_tcp_backed(
+                    210,
+                    provider.link,
+                    source,
+                    destination,
+                    0,
+                    &segment,
+                    &mut None,
+                    crate::RxPacketMetadata {
+                        tcp_checksum_verified: true,
+                        ..Default::default()
+                    },
+                    0,
+                    &mut provider,
+                )
+                .unwrap();
+            assert_eq!(disposition, InputDisposition::Dropped);
+            assert_eq!(server.drop_counts().get(reason), before + 1);
+        }
+        assert_eq!(server.readable_bytes(receiver).unwrap(), 0);
     }
 
     #[test]

@@ -842,15 +842,12 @@ impl Host {
             self.plain_ingress = Some((local, port));
         }
         self.make_binding_room(endpoint)?;
-        let disposition = endpoint.input_backed_with_path_provider(
+        let disposition = endpoint.input_plain_ipv4_tcp_backed(
             now,
             context.link,
-            ntcp::wire::IpMetadata {
-                source: source.into(),
-                destination: destination.into(),
-            },
+            source,
+            destination,
             tcp.traffic_class(),
-            None,
             tcp.payload(),
             frame,
             metadata,
