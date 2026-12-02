@@ -374,6 +374,10 @@ impl RxQueue {
         }
     }
 
+    pub(crate) fn has_held_frames(&self) -> bool {
+        self.entries != 0
+    }
+
     // Linux's sk_rmem_alloc: every held frame's truesize plus
     // RX_ENTRY_TRUESIZE.
     pub(crate) fn rmem(&self) -> usize {

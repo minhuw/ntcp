@@ -11591,7 +11591,11 @@ impl Connection {
         // Linux's __tcp_select_window: the free space (tcp_space, counting
         // the truesize of every held frame, beyond a gap too), at most
         // rcv_ssthresh (u32::MAX for a fixed or locked direction).
-        let quota = (self.receive_free().min(u32::MAX as usize) as u32).min(self.rcv_ssthresh);
+        let quota = if self.receive.has_held_frames() {
+            (self.receive_free().min(u32::MAX as usize) as u32).min(self.rcv_ssthresh)
+        } else {
+            self.read_window_ceiling()
+        };
         // Never retract credit already offered to the peer on shrink.
         let old = self.receive_window();
         let retained = (old >> shift).min(u32::from(u16::MAX));
