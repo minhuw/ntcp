@@ -435,7 +435,8 @@ impl ReadUpdate {
                 endpoint.timer_turn = TimerTurn::Open;
             }
             if !self.output_checked {
-                endpoint.queue_connection_output(index);
+                let slot = endpoint.slots[index].as_mut().unwrap();
+                slot.queue_output(&mut endpoint.output, index);
             } else {
                 debug_assert!(
                     endpoint.output.contains(index)
@@ -1525,6 +1526,13 @@ impl Slot {
 
     fn application_events_pending(&self) -> bool {
         self.listener.is_none() && !self.released && self.connection.events_pending()
+    }
+
+    fn queue_output(&mut self, output: &mut ReadyQueue, index: usize) {
+        self.output_checked = true;
+        if self.mapped && !output.contains(index) && !self.connection.output_idle() {
+            output.push(index);
+        }
     }
 
     fn take_neighbor_confirmation(&self, progress_una: &mut u32, needed: bool) -> Option<Instant> {
@@ -4655,24 +4663,13 @@ impl Endpoint {
     }
 
     fn refresh_in_turn(&mut self, index: usize, finish: bool) {
-        if let Some(slot) = self.slots[index].as_ref()
-            && slot.steady()
-            && !slot.connection.refresh_work()
-        {
-            #[cfg(debug_assertions)]
-            self.check_refresh_steady(index);
-            self.refresh_steady(index, finish);
-            return;
-        }
-        self.refresh_walk(index, finish);
-        if let Some(slot) = self.slots[index].as_mut() {
-            slot.connection.settle_refresh_work();
-        }
-    }
-
-    // The part of the walk a steady connection with nothing pending needs.
-    fn refresh_steady(&mut self, index: usize, finish: bool) {
-        let slot = self.slots[index].as_ref().unwrap();
+        let Some(slot) = self.slots[index].as_ref().filter(|slot| {
+            slot.steady() && !slot.connection.refresh_work()
+        }) else {
+            return self.refresh_unsteady(index, finish);
+        };
+        #[cfg(debug_assertions)]
+        self.check_refresh_steady(index);
         if self.managed_context.is_some() && slot.connection.managed_results.unpublished() {
             self.progress.push(index);
         }
@@ -4680,6 +4677,7 @@ impl Endpoint {
         // for a closed connection's reset.
         let reserved = self.slot_output_reserved(index);
         debug_assert_eq!(reserved, self.is_output_reserved(self.id(index)));
+        let slot = self.slots[index].as_mut().unwrap();
         self.timer_turn.refresh(&self.deadlines, index, slot, reserved, finish);
         if reserved {
             return;
@@ -4687,18 +4685,20 @@ impl Endpoint {
         if slot.application_events_pending() {
             self.events.push(index);
         }
-        self.queue_connection_output(index);
+        slot.queue_output(&mut self.output, index);
     }
 
-    fn queue_connection_output(&mut self, index: usize) {
-        let slot = self.slots[index].as_mut().unwrap();
-        slot.output_checked = true;
-        if slot.mapped && !self.output.contains(index) && !slot.connection.output_idle() {
-            self.output.push(index);
+    // Keep the full walk's frame off the steady path. The walk can reclaim
+    // its slot, so look it up again before settling the remaining work.
+    #[inline(never)]
+    fn refresh_unsteady(&mut self, index: usize, finish: bool) {
+        self.refresh_walk(index, finish);
+        if let Some(slot) = self.slots[index].as_mut() {
+            slot.connection.settle_refresh_work();
         }
     }
 
-    // Every test of the walk that `refresh_steady` leaves out finds
+    // Every test of the walk that the steady branch leaves out finds
     // nothing to do.
     #[cfg(debug_assertions)]
     fn check_refresh_steady(&self, index: usize) {
