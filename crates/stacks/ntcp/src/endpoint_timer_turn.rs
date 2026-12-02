@@ -112,11 +112,18 @@ impl Endpoint {
 
     // A query during the borrow sees the slot as it stands at that instant.
     // Reclaim clears its index immediately, before returning its storage.
-    #[inline]
+    // Keep the inactive check small in callers with many live values. Only
+    // the selected owner needs the publication frame.
+    #[inline(never)]
     pub(super) fn publish_timer_turn(&self) {
-        if let TimerTurn::Owner(id) = self.timer_turn
-            && let Ok(slot) = id.retained_slot(&self.slots)
-        {
+        if let TimerTurn::Owner(id) = self.timer_turn {
+            self.publish_timer_owner(id);
+        }
+    }
+
+    #[inline(never)]
+    fn publish_timer_owner(&self, id: ConnectionId) {
+        if let Ok(slot) = id.retained_slot(&self.slots) {
             let next = if self.slot_output_reserved(id.slot) {
                 None
             } else {
