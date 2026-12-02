@@ -940,7 +940,7 @@ impl RxQueue {
         // A drained deque within DEQUE_RESERVE keeps its allocation,
         // charged as held, until its connection frees it (`release_spare`);
         // a larger one, grown for a burst of small frames, goes at once.
-        if self.inorder.is_empty() && self.inorder.capacity() * size_of::<RxFrame>() > DEQUE_RESERVE
+        if self.inorder.capacity() > DEQUE_RESERVE / size_of::<RxFrame>() && self.inorder.is_empty()
         {
             self.inorder = FrameQueue::default();
         }
@@ -2267,6 +2267,25 @@ mod tests {
         queue.release_spare();
         assert_eq!((queue.storage(), queue.inorder.capacity()), (0, 0));
         assert!(queue.take_push());
+    }
+
+    #[test]
+    fn drained_deque_respects_the_byte_reserve() {
+        let slots = DEQUE_RESERVE / size_of::<RxFrame>();
+        for (capacity, retained) in [(slots, slots), (slots + 1, 0)] {
+            let mut queue = RxQueue::new(Seq(0));
+            queue.inorder.rest.reserve_exact(capacity);
+            let outcome = queue.append(RxPayload::Borrowed(b"ab"), 2, false, |_, _| {});
+            assert_eq!(outcome.new_bytes, 2);
+
+            let mut out = [0; 2];
+            assert_eq!(queue.read(&mut out[..1]), 1);
+            assert_eq!(queue.inorder.capacity(), capacity);
+            assert_eq!(queue.read(&mut out[1..]), 1);
+            assert_eq!(&out, b"ab");
+            assert_eq!(queue.inorder.capacity(), retained);
+            assert_eq!(queue.storage(), retained * size_of::<RxFrame>());
+        }
     }
 
     // Overlapping arrivals with different bytes: a frame covering held
