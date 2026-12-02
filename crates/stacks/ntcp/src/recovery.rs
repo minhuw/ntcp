@@ -863,7 +863,7 @@ impl Congestion {
     }
 
     /// A cumulative data ACK that covers the whole flight, already
-    /// validated for ordinary non-ECN congestion processing.
+    /// validated for ordinary non-ECN congestion processing at SND.NXT.
     pub(crate) fn on_drained_ack(
         &mut self,
         ack: Seq,
@@ -871,6 +871,7 @@ impl Congestion {
         startup_ack: Option<StartupAck>,
     ) -> bool {
         debug_assert!(acked != 0 && !self.in_recovery() && self.ecn_prr.is_none());
+        debug_assert!(startup_ack.is_none_or(|context| context.snd_nxt == ack));
         self.on_delivery_ack::<true>(ack, acked, 0, false, startup_ack)
     }
 
@@ -1003,6 +1004,14 @@ impl Congestion {
             //# start algorithm.
             if !self.congestion_avoidance && self.cwnd <= self.ssthresh {
                 if let (Some(hystart), Some(context)) = (&mut self.hystart, startup_ack) {
+                    if DRAINED
+                        && !cubic.can_grow()
+                        && hystart.finish_single_ack_round(ack, context.rtt)
+                    {
+                        // Zero eligible bytes and no CSS. The startup window is already bounded.
+                        cubic.ack_flight(0, self.cwnd);
+                        return false;
+                    }
                     let (increase, exit) = hystart.ack(
                         ack,
                         context,

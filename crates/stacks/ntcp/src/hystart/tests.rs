@@ -298,3 +298,32 @@ fn tuned_unpaced_limit_boundaries_css_and_pacing_provenance() {
         u32::MAX
     );
 }
+
+#[test]
+fn single_ack_round_retires_only_covered_unpaced_output() {
+    let ack = Seq(0);
+    for (marker, covered) in [
+        (Seq(u32::MAX), true),
+        (ack, true),
+        (Seq(1), false),
+        (Seq(1 << 31), false),
+    ] {
+        let mut h = HyStart::default();
+        assert!(h.finish_single_ack_round(ack, Some(17)));
+        assert_eq!(h.last_min, Some(17));
+        h.sent(marker, false);
+        assert!(h.finish_single_ack_round(ack, None));
+        assert_eq!(h.last_min, None);
+        assert_eq!(h.unpaced_end, (!covered).then_some(marker));
+        // The next actually paced ACK still observes any outstanding bypass.
+        let next = ack.wrapping_add(20_000);
+        let result = h.ack(
+            next,
+            context(next, Some(11), true),
+            20_000,
+            1000,
+            CallerTimebase::default(),
+        );
+        assert_eq!(result, (if covered { 20_000 } else { 16_000 }, false));
+    }
+}

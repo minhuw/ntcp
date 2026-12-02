@@ -104,18 +104,29 @@ impl HyStart {
         } else {
             eligible_bytes.min(mss.saturating_mul(UNPACED_ACK_LIMIT))
         };
+        if ack == context.snd_nxt && self.finish_single_ack_round(ack, context.rtt) {
+            return (bytes, false);
+        }
+        self.retire_unpaced(ack);
+        self.ack_round(ack, &context, bytes, timebase)
+    }
+
+    fn retire_unpaced(&mut self, ack: Seq) {
         if self.unpaced_end.is_some_and(|end| ack.at_or_after(end)) {
             self.unpaced_end = None;
         }
-        // A flight delivered by the first ACK in its round supplies at
-        // most one sample. It cannot enter CSS, and the next round starts
-        // empty. Keep the resulting minimum without opening a round.
-        if self.window_end.is_none() && ack == context.snd_nxt && self.baseline.is_none() {
-            debug_assert!(self.current_min.is_none() && self.samples == 0);
-            self.last_min = context.rtt;
-            return (bytes, false);
+    }
+
+    // ACK == SND.NXT. A flight delivered by the first ACK in its round supplies
+    // at most one sample. It cannot enter CSS, and the next round starts empty.
+    pub(crate) fn finish_single_ack_round(&mut self, ack: Seq, rtt: Option<u64>) -> bool {
+        if self.window_end.is_some() || self.baseline.is_some() {
+            return false;
         }
-        self.ack_round(ack, &context, bytes, timebase)
+        debug_assert!(self.current_min.is_none() && self.samples == 0);
+        self.retire_unpaced(ack);
+        self.last_min = rtt;
+        true
     }
 
     // Keep the RTT threshold calculation and round rotation off the single-ACK path.
