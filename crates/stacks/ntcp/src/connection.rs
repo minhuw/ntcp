@@ -14572,20 +14572,12 @@ impl Connection {
         let encoded = if STREAM {
             debug_assert!(!shared_payload && !keepalive_garbage && segmentation.is_none());
             debug_assert_eq!(option_len, 12 * usize::from(options.timestamps.is_some()));
-            if wire_count == 0 || (partial && !gather) {
-                wire::encode_stream_slice(
-                    self.pseudo_header,
-                    self.wire_ports,
-                    wire_header,
-                    options.timestamps,
-                    &[],
-                    wire_count,
-                    out,
-                    partial,
-                    false,
-                )
-            } else if let Some(slice) = self.send.single_tx_slice(pool.arena(), offset, wire_count)
-            {
+            let slice = if wire_count == 0 || (partial && !gather) {
+                Some(&[][..])
+            } else {
+                self.send.single_tx_slice(pool.arena(), offset, wire_count)
+            };
+            if let Some(slice) = slice {
                 wire::encode_stream_slice(
                     self.pseudo_header,
                     self.wire_ports,

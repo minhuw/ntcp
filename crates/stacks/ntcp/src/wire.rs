@@ -876,7 +876,9 @@ pub(crate) fn encode_slice_with(
 
 /// Stream fast-path counterpart of `encode_slice_with` for established
 /// segments carrying no options or an aligned Timestamps option.
-#[inline]
+// Keep the negotiated option and the caller's header fields available while
+// emitting the header, including when only the device checksum seed is needed.
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_stream_slice(
     pseudo_header: PseudoHeader,
@@ -1101,7 +1103,7 @@ fn encode_segment_parts(
     }
 }
 
-#[inline]
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn encode_segment_slice(
     pseudo_header: PseudoHeader,
