@@ -8318,11 +8318,24 @@ impl Endpoint {
 
     #[inline]
     pub fn on_timeout(&mut self, now: Instant, budget: usize) -> Result<bool, EndpointError> {
-        // At the endpoint's clock with nothing due by `now`, a run only
-        // moves the wheel's time to `now`, and finds nothing due.
-        if now == self.now && budget != 0 && !self.socket_timer_due(now) {
-            // The TIME-WAIT table owns every wheel timer. The first record
-            // advances an empty wheel to the endpoint clock before filing.
+        if now != self.now || budget == 0 {
+            return self.on_timeout_pass(now, budget);
+        }
+        // Between owners the published lower bound covers every socket. The
+        // first TIME-WAIT record advances an empty wheel before filing.
+        if !matches!(self.timer_turn, TimerTurn::Owner(_))
+            && now < self.deadlines.earliest_possible()
+            && self.time_wait.len() == 0
+        {
+            debug_assert!(self.wheel.next_expiry().is_none());
+            return Ok(false);
+        }
+        self.on_timeout_at_clock(now, budget)
+    }
+
+    #[inline(never)]
+    fn on_timeout_at_clock(&mut self, now: Instant, budget: usize) -> Result<bool, EndpointError> {
+        if !self.socket_timer_due(now) {
             if self.time_wait.len() == 0 {
                 debug_assert!(self.wheel.next_expiry().is_none());
                 return Ok(false);
