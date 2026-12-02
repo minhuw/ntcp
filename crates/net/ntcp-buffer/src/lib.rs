@@ -208,6 +208,9 @@ pub struct TxPacket<'a> {
 impl TxPacket<'_> {
     #[inline]
     pub fn checked_len(&self) -> Option<usize> {
+        if let [TxPart::Chunk(slice)] = self.payload {
+            return self.header.len().checked_add(slice.len());
+        }
         self.payload
             .iter()
             .try_fold(self.header.len(), |n, p| n.checked_add(p.len()))
