@@ -9686,9 +9686,11 @@ impl Connection {
         let ack = Seq(h.acknowledgment);
         self.accepted_metadata = true;
         self.last_received = now;
-        self.keepalive_probes = 0;
-        self.keepalive_pending = false;
-        self.keepalive_deadline = None;
+        if self.config.keepalive.is_some() {
+            self.keepalive_probes = 0;
+            self.keepalive_pending = false;
+            self.keepalive_deadline = None;
+        }
         debug_assert!(!IN_ORDER || (!response_handshake && h.flags & !PSH == ACK));
         //= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.1
         //= reason=Negotiated receive commitment gates CE handling after sequence/control/ACK validation, including exact-sequence zero-window probes without receive credit. Tests cover normal CE, repeated feedback, fallback commitment, invalid packets and ECN-off receive.
@@ -10776,8 +10778,8 @@ impl Connection {
         } else {
             0
         };
-        self.ptb_acknowledged(ack, bytes as usize);
-        if bytes != 0 {
+        self.ptb_acknowledged::<DRAINED>(ack, bytes as usize);
+        if DRAINED || bytes != 0 {
             self.initial_pacing_open = false;
             self.send
                 .acknowledge(pool, bytes as usize)

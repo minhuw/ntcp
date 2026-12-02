@@ -640,9 +640,9 @@ impl Connection {
     /// Cumulative delivery of `bytes` stream bytes up to `ack`, before the send
     /// buffer releases them: delivered bytes leave the pending set and release
     /// their outstanding PTB copies.
-    pub(super) fn ptb_acknowledged(&mut self, ack: Seq, bytes: usize) {
+    pub(super) fn ptb_acknowledged<const DRAINED: bool>(&mut self, ack: Seq, bytes: usize) {
         self.ptb_progress();
-        if bytes != 0 {
+        if DRAINED || bytes != 0 {
             if self.ptb.span.is_some() {
                 self.ptb_release(self.send_base, self.send_base.wrapping_add(bytes as u32));
             } else {
