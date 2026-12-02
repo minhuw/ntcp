@@ -251,3 +251,26 @@ fn a_reused_slot_starts_unbound_and_rejects_its_old_handle() {
         ]
     );
 }
+
+#[test]
+fn short_drains_deliver_queued_advice_then_stop_then_ready_slots() {
+    let mut net = network(1, &Queue::default(), &Queue::default());
+    let local = SocketAddr::from(([10, 76, 0, 1], 8000));
+    let peer = SocketAddr::from(([10, 76, 0, 2], 9000));
+    let id = net.connect(peer).unwrap();
+    net.events.push_back(QueuedEvent::RouteAdvice { local, peer });
+    net.stop();
+
+    let mut out = [Event::NetworkStopped; 2];
+    let report = net.drain_record_events(&mut out[..0]);
+    assert_eq!(report, DrainReport { written: 0, more: true });
+    let report = net.drain_record_events(&mut out[..1]);
+    assert_eq!(report, DrainReport { written: 1, more: true });
+    assert_eq!(out[0], Event::RouteAdvice { local, peer });
+    let report = net.drain_record_events(&mut out);
+    assert_eq!(report, DrainReport { written: 2, more: false });
+    assert_eq!(out, [Event::NetworkStopped, Event::Closed {
+        connection: RecordTarget::Unbound(id),
+        reason: None,
+    }]);
+}

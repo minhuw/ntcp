@@ -2824,36 +2824,18 @@ impl<P: PacketIo> Network<P> {
         target: impl Fn(Option<RecordKey>, ConnId) -> C + Copy,
     ) -> DrainReport {
         self.collect_core_events();
-        if self.ready.is_empty() && self.events.is_empty() && !self.stopped_event {
-            self.check_live();
-            self.check_ready();
-            return DrainReport {
-                written: 0,
-                more: false,
-            };
-        }
-        self.drain_ready_events(out, target)
-    }
-
-    fn drain_ready_events<C>(
-        &mut self,
-        out: &mut [Event<C>],
-        target: impl Fn(Option<RecordKey>, ConnId) -> C + Copy,
-    ) -> DrainReport {
-        let mut written = 0;
-        while written < out.len() {
-            let Some(event) = self.events.pop_front() else {
-                break;
-            };
-            out[written] = event.into();
-            written += 1;
-        }
-        if written < out.len() && self.stopped_event {
-            out[written] = Event::NetworkStopped;
-            written += 1;
-            self.stopped_event = false;
-        }
         self.check_live();
+        // Network-wide events precede the ready slots. Their count cannot
+        // change while delivering a slot, so settle this prefix once.
+        let network_events = self.events.len() + usize::from(self.stopped_event);
+        let mut written = 0;
+        if network_events != 0 {
+            written = network_events.min(out.len());
+            self.drain_network_events(&mut out[..written]);
+            if written < network_events {
+                return DrainReport { written, more: true };
+            }
+        }
         // The slots queued when the drain began give at most one event each,
         // oldest change first; one with another event goes back to the tail
         // for a later drain. A slot is queued only by a change, so the queue
@@ -2888,11 +2870,24 @@ impl<P: PacketIo> Network<P> {
             out[written] = event;
             written += 1;
         }
-        let more = !self.events.is_empty() || self.stopped_event || !self.ready.is_empty();
+        let more = !self.ready.is_empty();
         if !more {
             self.check_ready();
         }
         DrainReport { written, more }
+    }
+    // `out` covers the queued network events that fit, including the
+    // stop notification only after the last queued error or advice.
+    fn drain_network_events<C>(&mut self, out: &mut [Event<C>]) {
+        for dest in out {
+            *dest = if let Some(event) = self.events.pop_front() {
+                event.into()
+            } else {
+                debug_assert!(self.stopped_event);
+                self.stopped_event = false;
+                Event::NetworkStopped
+            };
+        }
     }
     // The full-scan form of the ready queue, for debug builds: when a drain
     // leaves nothing queued, no live connection or listener has an event a
