@@ -6992,7 +6992,7 @@ impl Connection {
         let entries = self.ledger_entries(live);
         let needed = entries.saturating_add(SPARE);
         let ceiling = SplitBound::entries(self.config.send_capacity).saturating_add(SPARE);
-        let doubled = entries.max(10).saturating_mul(2).saturating_add(SPARE);
+        let doubled = entries.max(LEDGER_INITIAL_SEGMENTS).saturating_mul(2).saturating_add(SPARE);
         let wanted = doubled.max(needed).min(ceiling);
         let target = doubled
             .checked_next_power_of_two()
@@ -7407,22 +7407,33 @@ impl Connection {
             }
         }
         let live = self.send.len() + accepted;
-        // Growth asks for twice the needed entries plus the split reserve,
-        // bounded by the configured ceiling. Work backwards from the held
-        // entries. If even all live bytes fit, no send cursor is needed.
-        let capacity = self.ledger_capacity();
-        let entries = capacity.saturating_sub(SPARE) / 2;
         let held = self.rack.len();
-        let fits = entries >= LEDGER_INITIAL_SEGMENTS && entries >= held && {
-            let free = entries - held;
-            // One free entry takes a full MSS without counting a send cursor
-            // or converting the whole ledger's capacity to bytes.
-            free != 0 && live <= self.mss || {
-                let bytes = free.saturating_mul(self.mss.max(1));
-                live <= bytes || self.notsent_bytes().saturating_add(accepted) <= bytes
-            }
-        } || capacity >= SplitBound::entries(self.config.send_capacity).saturating_add(SPARE);
-        debug_assert_eq!(fits, self.ledger_growth(live).0 <= capacity);
+        const INITIAL_WANTED: usize = 2 * LEDGER_INITIAL_SEGMENTS + SPARE;
+        // At most one new segment beside the held entries still fits in the
+        // initial window. Test each ledger against its fixed reserve directly.
+        let fits = if live <= self.mss
+            && held < LEDGER_INITIAL_SEGMENTS
+            && self.rack.capacity() >= INITIAL_WANTED
+            && self.scoreboard.admits_entries(INITIAL_WANTED)
+        {
+            true
+        } else {
+            // Growth asks for twice the needed entries plus the split reserve,
+            // bounded by the configured ceiling. Work backwards from the held
+            // entries. If even all live bytes fit, no send cursor is needed.
+            let capacity = self.ledger_capacity();
+            let entries = capacity.saturating_sub(SPARE) / 2;
+            entries >= LEDGER_INITIAL_SEGMENTS && entries >= held && {
+                let free = entries - held;
+                // One free entry takes a full MSS without counting a send cursor
+                // or converting the whole ledger's capacity to bytes.
+                free != 0 && live <= self.mss || {
+                    let bytes = free.saturating_mul(self.mss.max(1));
+                    live <= bytes || self.notsent_bytes().saturating_add(accepted) <= bytes
+                }
+            } || capacity >= SplitBound::entries(self.config.send_capacity).saturating_add(SPARE)
+        };
+        debug_assert_eq!(fits, self.ledger_growth(live).0 <= self.ledger_capacity());
         fits
     }
 
