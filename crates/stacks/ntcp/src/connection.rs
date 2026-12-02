@@ -14283,7 +14283,9 @@ impl Connection {
             return Ok(());
         }
         let mut urgent_pointer = 0;
-        if !challenge
+        // Single-tail selection already excluded an urgent endpoint.
+        if !pushed_tail
+            && !challenge
             && reset.is_none()
             && !syn
             && let Some(end) = self.snd_up
