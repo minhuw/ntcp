@@ -393,7 +393,12 @@ impl SendBuffer {
             return 0;
         }
         if n <= pool.tail_remaining() {
-            if self.can_extend_tail(pool) {
+            if matches!(self.mode, EntryMode::Empty) {
+                let (chunk, offset, taken) = pool.append_to_tail_and_dup(input);
+                debug_assert_eq!(taken, n);
+                self.mode = EntryMode::Copied { chunk, offset };
+                self.len = taken;
+            } else if self.can_extend_tail(pool) {
                 let (_, taken) = pool.append_to_tail_no_dup(input);
                 debug_assert_eq!(taken, n);
                 self.extend_copy(taken as u32);
@@ -2018,6 +2023,25 @@ mod tests {
         assert_eq!(&bytes[..5], b"defij");
         send.clear_chunks(&mut pool);
         pool.release_tail();
+        assert_eq!(pool.live(), 0);
+    }
+
+    #[test]
+    fn drained_send_owns_the_last_bytes_of_the_pool_tail() {
+        let mut pool = TxPool::heap(8);
+        let mut send = SendBuffer::new(8).unwrap();
+        assert_eq!(send.write(&mut pool, b"abc"), 3);
+        send.finish_append(true, true);
+        send.acknowledge(&mut pool, 3).unwrap();
+
+        assert_eq!(pool.tail_remaining(), 5);
+        assert_eq!(send.append(&mut pool, b""), 0);
+        assert_eq!(send.append(&mut pool, b"defgh"), 5);
+        assert_eq!(pool.tail_remaining(), 0);
+        assert_eq!(send.chunk_bytes(), 5);
+        assert_eq!(send.contiguous(pool.arena(), 0, 5), Some(&b"defgh"[..]));
+        assert!(!send.pushed(0, 5) && !send.ends_record());
+        send.acknowledge(&mut pool, 5).unwrap();
         assert_eq!(pool.live(), 0);
     }
 
