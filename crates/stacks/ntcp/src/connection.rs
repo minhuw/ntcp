@@ -14758,7 +14758,9 @@ impl Connection {
                 }
             }
         }
-        self.resolve_probe_response();
+        if !STREAM {
+            self.resolve_probe_response();
+        }
         // A retained reservation records its copy only on accepted
         // (Submitted or PossiblySubmitted) coverage; direct output is
         // committed here, after successful encoding.
