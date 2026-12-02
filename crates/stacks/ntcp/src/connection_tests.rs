@@ -17829,7 +17829,7 @@ fn rtt_cadence_continuous_delayed_stretched_and_same_tick() {
                             a.rtt = RttEstimator::new(1_000_000);
                             let mut expected = RttEstimator::new(1_000_000);
                             let mut expected_local = RttEstimator::new(1_000_000);
-                            a.rtt_sample_after = None;
+                            a.rtt_sample_after = 0;
                             let mut flight = alloc::collections::VecDeque::new();
                             let base = 2_000_000;
                             let send_one = |a: &mut Connection, sent| {
@@ -17938,7 +17938,7 @@ fn rtt_cadence_invalid_echo_ledger_fallback_and_karn_counts() {
         // Exercise the secret offset and millisecond wrap, not raw TSecr arithmetic.
         a.timestamp_offset = u32::MAX - 2000;
         a.rtt = RttEstimator::new(1_000_000);
-        a.rtt_sample_after = None;
+        a.rtt_sample_after = 0;
         a.write(&[1; 232]).unwrap();
         packet(&mut a, 2_000_000);
         let first = a.snd_nxt;
@@ -17971,7 +17971,7 @@ fn rtt_cadence_invalid_echo_ledger_fallback_and_karn_counts() {
 
         let (mut a, _) = pair(cfg, 100);
         a.rtt = RttEstimator::new(1_000_000);
-        a.rtt_sample_after = None;
+        a.rtt_sample_after = 0;
         a.write(b"lost").unwrap();
         packet(&mut a, 2_000_000);
         a.timeout(3_000_000).unwrap();
@@ -18434,7 +18434,7 @@ fn timestamps_rtt_validated_echo_and_karn() {
     ] {
         let (mut a, _) = pair(cfg.clone(), 10);
         a.rtt = RttEstimator::new(1_000_000);
-        a.rtt_sample_after = None;
+        a.rtt_sample_after = 0;
         a.write(b"lost").unwrap();
         packet(&mut a, 2_000_000);
         a.timeout(3_000_000).unwrap();

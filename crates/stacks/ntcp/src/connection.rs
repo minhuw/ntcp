@@ -1072,7 +1072,11 @@ pub(crate) struct Connection {
     // Reserved control RTT uses physical departure; sample's time still names
     // the immutable wire TSval for ordinary RTTM echo validation.
     sample_departure: Option<Instant>,
-    rtt_sample_after: Option<Instant>,
+    // Earliest eligible departure. Zero admits every local send instant.
+    rtt_sample_after: Instant,
+    // Reserve the other word of the former Option<Instant> so the following
+    // fields stay on their established cache lines.
+    _rtt_sample_reserved: MaybeUninit<u64>,
     // When the SYN last left: the departure its acknowledgment delivers,
     // which RACK, tracking payload only, does not record.
     syn_sent_at: Option<Instant>,
@@ -1884,7 +1888,8 @@ impl Connection {
             dropped: None,
             sample: None,
             sample_departure: None,
-            rtt_sample_after: None,
+            rtt_sample_after: 0,
+            _rtt_sample_reserved: MaybeUninit::uninit(),
             syn_sent_at: None,
             syn_timed_out: false,
             consecutive_timeouts: 0,
@@ -5474,7 +5479,7 @@ impl Connection {
         }
         self.update_time(now)?;
         self.sample = None;
-        self.rtt_sample_after = Some(now);
+        self.rtt_sample_after = now;
         self.rack.discard_samples_before(now);
         Ok(self.timestamp_ambiguous)
     }
@@ -10487,7 +10492,7 @@ impl Connection {
     // The ledger keeps in-flight candidates, so output need not rearm a timer.
     fn update_rtt(&mut self, sample: u64) -> bool {
         let sent = self.now.saturating_sub(sample);
-        if self.rtt_sample_after.is_some_and(|after| sent < after) {
+        if sent < self.rtt_sample_after {
             return false;
         }
         self.take_rtt(sample);
@@ -10496,7 +10501,7 @@ impl Connection {
 
     fn take_rtt(&mut self, sample: u64) {
         self.rtt.sample(sample);
-        self.rtt_sample_after = Some(self.now.saturating_add(u64::from(sample == 0)));
+        self.rtt_sample_after = self.now.saturating_add(u64::from(sample == 0));
         self.tlp_fresh_rtt = true;
         self.karn_pending = false;
     }
@@ -10512,11 +10517,10 @@ impl Connection {
         let granularity = self.config.timestamp_granularity;
         let tick = |at| granularity.tick_in(at, self.config.timebase);
         let now = tick(self.now);
-        let floor = match self.rtt_sample_after {
-            Some(after) if after > self.now => return None,
-            Some(after) => tick(after),
-            None => 0,
-        };
+        if self.rtt_sample_after > self.now {
+            return None;
+        }
+        let floor = tick(self.rtt_sample_after);
         let elapsed = self.timestamp_value_at(now).wrapping_sub(tsecr);
         if u64::from(elapsed) > (now - floor).min(i32::MAX as u64) {
             return None;
@@ -10865,33 +10869,30 @@ impl Connection {
         // The SYN scalar owns handshake RTT: payload must not sample twice or
         // bypass a rejected echo/Karn gate when that ACK also covers SYN data.
         // The split passive response ACK retains this rule through its data step.
-        if let Some(sample) = self.rack.ack_sample
-            && !syn_ack
-            && !response_handshake
-            && self.update_rtt(sample)
-        {
-            self.syn_timed_out = false;
-        }
-        // No sample since a retransmission: the echo is unambiguous where the
-        // sequence is not, so time it as Linux tcp_ack_update_rtt does when
-        // seq_rtt_us < 0. Otherwise each further lost repair segment waits
-        // the backed-off RTO, which only fresh data could collapse. A zero
-        // TSecr is taken as unset, as Linux does.
-        //= https://www.rfc-editor.org/rfc/rfc6298#section-3
-        //= reason=Negotiated timestamps only, after Karn voided the sequence-based samples: an advancing ACK's nonzero TSecr within the causal-round gate is timed at timestamp-clock granularity and collapses the backed-off RTO. Without timestamps Karn's exclusion stands; RACK's ack_sample and min-RTT still exclude retransmissions.
-        //# The only case when TCP can safely take RTT samples from retransmitted segments
-        //# is when the TCP timestamp option [JBB92] is employed, since the timestamp option
-        //# removes the ambiguity regarding which instance of the data segment triggered the
-        //# acknowledgment.
-        if self.karn_pending
-            && !syn_ack
-            && !response_handshake
-            && let Some(sample) = echo
-                .filter(|&tsecr| tsecr != 0)
-                .and_then(|tsecr| self.tsecr_rtt(tsecr))
-        {
-            self.take_rtt(sample);
-            self.syn_timed_out = false;
+        if !syn_ack && !response_handshake {
+            if let Some(sample) = self.rack.ack_sample
+                && self.update_rtt(sample)
+            {
+                self.syn_timed_out = false;
+            } else if self.karn_pending
+                && let Some(sample) = echo
+                    .filter(|&tsecr| tsecr != 0)
+                    .and_then(|tsecr| self.tsecr_rtt(tsecr))
+            {
+                // No sample since a retransmission: the echo is unambiguous where the
+                // sequence is not, so time it as Linux tcp_ack_update_rtt does when
+                // seq_rtt_us < 0. Otherwise each further lost repair segment waits
+                // the backed-off RTO, which only fresh data could collapse. A zero
+                // TSecr is taken as unset, as Linux does.
+                //= https://www.rfc-editor.org/rfc/rfc6298#section-3
+                //= reason=Negotiated timestamps only, after Karn voided the sequence-based samples: an advancing ACK's nonzero TSecr within the causal-round gate is timed at timestamp-clock granularity and collapses the backed-off RTO. Without timestamps Karn's exclusion stands; RACK's ack_sample and min-RTT still exclude retransmissions.
+                //# The only case when TCP can safely take RTT samples from retransmitted segments
+                //# is when the TCP timestamp option [JBB92] is employed, since the timestamp option
+                //# removes the ambiguity regarding which instance of the data segment triggered the
+                //# acknowledgment.
+                self.take_rtt(sample);
+                self.syn_timed_out = false;
+            }
         }
         let retransmit = if syn_ack {
             false
