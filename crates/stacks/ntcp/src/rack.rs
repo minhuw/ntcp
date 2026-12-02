@@ -364,11 +364,27 @@ pub(crate) struct Rack {
 }
 
 // The wire record of a lone original, reconstructed from the selection.
-struct Single {
+pub(crate) struct Single {
     start: Seq,
     end: Seq,
     sent: u64,
     originally_in_window: bool,
+}
+
+// What an ordinary ACK can retire. A covered singleton carries the wire
+// record used to admit it through to retirement, before any other Rack change.
+pub(crate) enum InOrderAck {
+    Single(Single),
+    Prefix(usize),
+}
+
+impl InOrderAck {
+    pub(crate) fn count(&self) -> usize {
+        match self {
+            Self::Single(_) => 1,
+            Self::Prefix(count) => *count,
+        }
+    }
 }
 
 impl Interval {
@@ -2094,14 +2110,22 @@ impl Rack {
         // delivery evidence. Whole intervals can be retired directly,
         // including when more packets follow them in the flight.
         if scoreboard.is_empty() && self.valid() {
-            let count = if self.covered_by(ack) {
+            let count = if self.ledger_covered_by(ack) {
                 self.intervals.len()
             } else {
                 self.locate(ack)
             };
             if count == self.intervals.len() || !ack.after(self.intervals[count].start) {
                 return self.acknowledge_in_order(
-                    count, ack, high, scoreboard, now, echo, timestamps, mss, dsack,
+                    InOrderAck::Prefix(count),
+                    ack,
+                    high,
+                    scoreboard,
+                    now,
+                    echo,
+                    timestamps,
+                    mss,
+                    dsack,
                 );
             }
         }
@@ -2217,10 +2241,7 @@ impl Rack {
         self.finish_ack(walk, acked, ack, high, now, dsack)
     }
 
-    fn covered_by(&self, ack: Seq) -> bool {
-        if let Some(s) = self.single() {
-            return !s.end.after(ack);
-        }
+    fn ledger_covered_by(&self, ack: Seq) -> bool {
         self.intervals
             .last()
             .map_or_else(|| self.valid(), |r| !r.end.after(ack))
@@ -2237,16 +2258,20 @@ impl Rack {
         high: Seq,
         advancing: bool,
         carries_data: bool,
-    ) -> Option<usize> {
+    ) -> Option<InOrderAck> {
         if ack == high {
-            return if advancing {
-                self.covered_by(ack).then_some(self.len())
-            } else {
-                (ack == low && self.empty_valid()).then_some(0)
-            };
+            if !advancing {
+                return (ack == low && self.empty_valid()).then_some(InOrderAck::Prefix(0));
+            }
+            if let Some(s) = self.single() {
+                return (!s.end.after(ack)).then_some(InOrderAck::Single(s));
+            }
+            return self
+                .ledger_covered_by(ack)
+                .then_some(InOrderAck::Prefix(self.intervals.len()));
         }
         if advancing || ack == low && carries_data {
-            self.in_order_prefix(low, ack, high)
+            self.in_order_prefix(low, ack, high).map(InOrderAck::Prefix)
         } else {
             None
         }
@@ -2289,7 +2314,7 @@ impl Rack {
     #[inline(always)]
     pub(crate) fn acknowledge_in_order(
         &mut self,
-        count: usize,
+        admitted: InOrderAck,
         ack: Seq,
         high: Seq,
         scoreboard: &mut Scoreboard,
@@ -2299,15 +2324,15 @@ impl Rack {
         mss: u32,
         dsack: bool,
     ) -> u32 {
+        let count = admitted.count();
         debug_assert!(count <= self.len());
-        if count != 0
-            && let Some(s) = self.single()
+        if let InOrderAck::Single(s) = admitted
             && self
                 .fack
                 .is_none_or(|fack| s.start == fack || s.start.after(fack) && s.end.after(fack))
         {
             // acknowledge_prefix of one committed original.
-            debug_assert!(count == 1 && !s.end.after(ack));
+            debug_assert!(!s.end.after(ack));
             self.begin_in_order_ack(scoreboard);
             self.single_in_window = None;
             self.fack = Some(s.end);

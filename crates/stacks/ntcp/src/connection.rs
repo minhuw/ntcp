@@ -9686,7 +9686,7 @@ impl Connection {
         if (IN_ORDER || self.state == State::Established && !response_handshake && !ece)
             && !segment.carries_sack()
             && (!self.slow_path || self.leave_slow_path())
-            && let Some(count) = self.rack.in_order_ack(
+            && let Some(admitted) = self.rack.in_order_ack(
                 self.snd_una,
                 ack,
                 self.snd_nxt,
@@ -9700,7 +9700,7 @@ impl Connection {
             if advancing {
                 let echo = segment.options.timestamps.map(|ts| ts.1);
                 self.rack.acknowledge_in_order(
-                    count,
+                    admitted,
                     ack,
                     self.snd_nxt,
                     &mut self.scoreboard,
@@ -9716,7 +9716,7 @@ impl Connection {
                     self.accept_ack(pool, ack, false, echo, send_window, false, 0);
                 }
             } else {
-                debug_assert_eq!(count, 0);
+                debug_assert_eq!(admitted.count(), 0);
                 self.rack.acknowledge_unchanged(ack, &mut self.scoreboard);
                 self.reset_limited_transmit();
                 self.congestion.reset_duplicate_acks();

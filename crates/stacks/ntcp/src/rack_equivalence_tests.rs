@@ -1221,7 +1221,10 @@ fn in_order_ack_matches_general_acknowledge_across_loss_free_and_sack_mixed_runs
                 reference.trim_cumulative(ack);
 
                 if sb_fast.is_empty() && !has_sack_blocks {
-                    if let Some(count) = fast.in_order_ack(una, ack, nxt, advancing, carries_data) {
+                    if let Some(admitted) =
+                        fast.in_order_ack(una, ack, nxt, advancing, carries_data)
+                    {
+                        let count = admitted.count();
                         if saw_sack_this_seed {
                             sack_then_in_order_hits += 1;
                         }
@@ -1239,7 +1242,7 @@ fn in_order_ack_matches_general_acknowledge_across_loss_free_and_sack_mixed_runs
                                 prefix_originals_fast_hits += 1;
                             }
                             fast.acknowledge_in_order(
-                                count,
+                                admitted,
                                 ack,
                                 nxt,
                                 &mut sb_fast,
@@ -1342,6 +1345,46 @@ fn in_order_ack_matches_general_acknowledge_across_loss_free_and_sack_mixed_runs
 }
 
 #[test]
+fn drained_singleton_below_fack_uses_the_reordering_walk() {
+    let mut rack = Rack::with_capacity(16).unwrap();
+    let start = Seq(u32::MAX - 49);
+    let end = start.wrapping_add(100);
+    let fack = end.wrapping_add(100);
+    assert!(rack.record_submitted_original(start, end, 10, true));
+    rack.fack = Some(fack);
+    rack.dsack_round = Some(end);
+    let short = start.wrapping_add(99);
+    assert!(
+        rack.in_order_ack(start, short, short, true, false)
+            .is_none()
+    );
+
+    let admitted = rack.in_order_ack(start, end, end, true, false).unwrap();
+    let mut scoreboard = Scoreboard::new();
+    scoreboard.acknowledge_empty(end);
+    assert_eq!(
+        rack.acknowledge_in_order(
+            admitted,
+            end,
+            end,
+            &mut scoreboard,
+            30,
+            None,
+            None,
+            100,
+            false
+        ),
+        100
+    );
+    assert!(rack.empty_valid());
+    assert_eq!(rack.fack, Some(fack));
+    assert_eq!(rack.reordering_events, 1);
+    assert_eq!(rack.latest, Some((10, end)));
+    assert_eq!(rack.ack_sample, Some(20));
+    assert_eq!(rack.dsack_round, None);
+}
+
+#[test]
 fn in_order_prefix_latest_boundary_conditions() {
     for base in [Seq(1000), Seq(u32::MAX - 250)] {
         let p0 = (base, base.wrapping_add(100));
@@ -1352,49 +1395,52 @@ fn in_order_prefix_latest_boundary_conditions() {
         assert!(r.record_submitted_original(p1.0, p1.1, 20, true));
         assert!(r.record_submitted_original(p2.0, p2.1, 20, true));
 
+        let prefix = |r: &Rack, ack, advancing, carries_data| {
+            r.in_order_ack(p0.0, ack, p2.1, advancing, carries_data)
+                .map(|admitted| admitted.count())
+        };
+
         // Partial ACK retiring p0, leaving next = p1 (sent=20, end=p1.1), tail = p2 (sent=20, end=p2.1).
         r.latest = None;
-        assert_eq!(r.in_order_ack(p0.0, p1.0, p2.1, true, false), Some(1));
+        assert_eq!(prefix(&r, p1.0, true, false), Some(1));
 
         // latest.sent < next.sent: always safe regardless of latest.end.
         r.latest = Some((19, p2.1.wrapping_add(500)));
-        assert_eq!(r.in_order_ack(p0.0, p1.0, p2.1, true, false), Some(1));
+        assert_eq!(prefix(&r, p1.0, true, false), Some(1));
 
         // latest.sent > next.sent: p1 would be a RACK loss candidate -> must reject.
         r.latest = Some((21, p0.1));
-        assert_eq!(r.in_order_ack(p0.0, p1.0, p2.1, true, false), None);
+        assert_eq!(prefix(&r, p1.0, true, false), None);
 
         // Equal sent (20), edge < next.end: safe.
         r.latest = Some((20, p0.1));
-        assert_eq!(r.in_order_ack(p0.0, p1.0, p2.1, true, false), Some(1));
+        assert_eq!(prefix(&r, p1.0, true, false), Some(1));
 
         // Equal sent (20), equal ends (edge == next.end): safe (sent_after is strict).
         r.latest = Some((20, p1.1));
-        assert_eq!(r.in_order_ack(p0.0, p1.0, p2.1, true, false), Some(1));
+        assert_eq!(prefix(&r, p1.0, true, false), Some(1));
         let mut probe = r.grown(r.capacity).unwrap();
         let mut sb = Scoreboard::new();
         sb.acknowledge_empty(p1.0);
-        probe.acknowledge_in_order(1, p1.0, p2.1, &mut sb, 30, None, None, 100, false);
+        let admitted = InOrderAck::Prefix(1);
+        probe.acknowledge_in_order(admitted, p1.0, p2.1, &mut sb, 30, None, None, 100, false);
         assert!(!probe.detect(1_000_000, false, Some(10)));
         assert_eq!(probe.deadline, None);
 
         // Equal sent (20), edge > next.end (e.g. edge == p2.1): sent_after((20, p2.1), (20, p1.1)) is true -> must reject!
         r.latest = Some((20, p2.1));
-        assert_eq!(r.in_order_ack(p0.0, p1.0, p2.1, true, false), None);
+        assert_eq!(prefix(&r, p1.0, true, false), None);
 
         // Non-advancing ACK at low: accepted only when carrying data (and respecting latest).
         r.latest = Some((10, p0.1));
-        assert_eq!(r.in_order_ack(p0.0, p0.0, p2.1, false, false), None);
-        assert_eq!(r.in_order_ack(p0.0, p0.0, p2.1, false, true), Some(0));
+        assert_eq!(prefix(&r, p0.0, false, false), None);
+        assert_eq!(prefix(&r, p0.0, false, true), Some(0));
         r.latest = Some((10, p1.1));
-        assert_eq!(r.in_order_ack(p0.0, p0.0, p2.1, false, true), None);
+        assert_eq!(prefix(&r, p0.0, false, true), None);
 
         // Unaligned ACK inside p1 rejects in_order_prefix.
         r.latest = None;
-        assert_eq!(
-            r.in_order_ack(p0.0, p1.0.wrapping_add(1), p2.1, true, false),
-            None
-        );
+        assert_eq!(prefix(&r, p1.0.wrapping_add(1), true, false), None);
     }
 }
 
