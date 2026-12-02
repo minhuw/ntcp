@@ -1053,9 +1053,14 @@ pub enum InputDisposition {
 #[derive(Clone, Copy, Eq, PartialEq)]
 struct Ipv4Flow {
     addresses: [core::net::Ipv4Addr; 2],
-    ports: [u16; 2],
+    // TCP header order: the remote (source) port occupies the high 16 bits.
+    wire_ports: u32,
 }
 impl Ipv4Flow {
+    fn wire_ports(local: u16, remote: u16) -> u32 {
+        (u32::from(remote) << 16) | u32::from(local)
+    }
+
     fn from_tuple(tuple: &ScopedTuple) -> Option<Self> {
         let (SocketAddr::V4(local), SocketAddr::V4(remote)) =
             (&tuple.tuple.local, &tuple.tuple.remote)
@@ -1064,7 +1069,7 @@ impl Ipv4Flow {
         };
         tuple.zone.is_none().then(|| Self {
             addresses: [*local.ip(), *remote.ip()],
-            ports: [local.port(), remote.port()],
+            wire_ports: Self::wire_ports(local.port(), remote.port()),
         })
     }
 }
@@ -1194,16 +1199,14 @@ impl TupleTable {
         &self,
         local: core::net::Ipv4Addr,
         remote: core::net::Ipv4Addr,
-        local_port: u16,
-        remote_port: u16,
+        wire_ports: u32,
     ) -> Option<usize> {
-        let hints = self.port_hint(local_port, remote_port).get();
+        let hints = self.port_hint(wire_ports as u16, (wire_ports >> 16) as u16).get();
         self.hinted(hints, |entry| {
             let Bucket::Ipv4(key, slot) = entry else {
                 return None;
             };
-            (key.addresses == [local, remote] && key.ports == [local_port, remote_port])
-                .then_some(*slot)
+            (key.addresses == [local, remote] && key.wire_ports == wire_ports).then_some(*slot)
         })
     }
     fn predicted(&self, tuple: ScopedTuple, slots: &[Option<Slot>]) -> Option<usize> {
@@ -5624,11 +5627,10 @@ impl Endpoint {
         if bytes.len() < 20 || bytes.len() > u16::MAX as usize || bytes[13] & SYN != 0 {
             return None;
         }
-        let source = u16::from_be_bytes([bytes[0], bytes[1]]);
-        let destination = u16::from_be_bytes([bytes[2], bytes[3]]);
+        let wire_ports = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
         self.tuples
-            .predicted_ipv4(local, remote, destination, source)
-            .or_else(|| self.lookup_ipv4_stream(local, remote, destination, source))
+            .predicted_ipv4(local, remote, wire_ports)
+            .or_else(|| self.lookup_ipv4_stream(local, remote, wire_ports))
     }
 
     // A hint collision still has the same connected ingress policy. Look
@@ -5639,13 +5641,12 @@ impl Endpoint {
         &self,
         local: core::net::Ipv4Addr,
         remote: core::net::Ipv4Addr,
-        local_port: u16,
-        remote_port: u16,
+        wire_ports: u32,
     ) -> Option<usize> {
         let tuple = ScopedTuple {
             tuple: Tuple {
-                local: SocketAddr::new(IpAddr::V4(local), local_port),
-                remote: SocketAddr::new(IpAddr::V4(remote), remote_port),
+                local: SocketAddr::new(IpAddr::V4(local), wire_ports as u16),
+                remote: SocketAddr::new(IpAddr::V4(remote), (wire_ports >> 16) as u16),
             },
             zone: None,
         };
@@ -15057,8 +15058,7 @@ mod commit7_ingress_policy_tests {
                         assert!(pred.is_some() || srv_f.tuples.predicted_ipv4(
                             Ipv4Addr::new(10, 0, 0, 2),
                             Ipv4Addr::new(10, 0, 0, 1),
-                            80,
-                            ports[idx],
+                            Ipv4Flow::wire_ports(80, ports[idx]),
                         ).is_none());
                     }
                     let df = srv_f
@@ -16393,7 +16393,8 @@ mod tuple_hint_tests {
         else {
             unreachable!()
         };
-        let by_ports = table.predicted_ipv4(*local.ip(), *remote.ip(), local.port(), remote.port());
+        let ports = Ipv4Flow::wire_ports(local.port(), remote.port());
+        let by_ports = table.predicted_ipv4(*local.ip(), *remote.ip(), ports);
         assert_eq!(by_ports, table.predicted(tuple, &[]));
         by_ports
     }
