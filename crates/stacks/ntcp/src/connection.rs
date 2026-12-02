@@ -8150,16 +8150,14 @@ impl Connection {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn adjust_receive_space_if_due(&mut self) {
-        if self.receive_space_adjust_due()
-            && let Some(target) = self.receive_space_adjust()
-        {
-            self.raise_receive_clamp(target);
+        if self.receive_space_adjust_due() {
+            self.receive_space_adjust();
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn receive_space_adjust_due(&self) -> bool {
         if !self.receive_tuned || self.rcv_rtt_us8 == 0 {
             return false;
@@ -8182,7 +8180,7 @@ impl Connection {
     // current one. Reads the connection's clock as of its last event, as
     // Linux reads the cached tcp_mstamp.
     #[inline(never)]
-    fn receive_space_adjust(&mut self) -> Option<usize> {
+    fn receive_space_adjust(&mut self) {
         let copied = (self.received_read - self.rcvq_seq) as i64 - self.receive.readable() as i64;
         let target = if copied > self.rcvq_space as i64 {
             self.rcvbuf_grow(copied as usize)
@@ -8191,7 +8189,9 @@ impl Connection {
         };
         self.rcvq_seq = self.received_read;
         self.rcvq_time = self.now;
-        target
+        if let Some(target) = target {
+            self.raise_receive_clamp(target);
+        }
     }
 
     // Linux's tcp_rcvbuf_grow for `copied` bytes read in one RTT: a window

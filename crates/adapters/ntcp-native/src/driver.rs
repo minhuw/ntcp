@@ -359,7 +359,6 @@ impl<P: PacketIo> Network<P> {
         // After the wake is taken: memory another member returned since
         // wakes this member's waiting writers.
         self.endpoint.poll_shared_memory();
-        self.empty_reader = None;
         match self.advance_time(now) {
             Ok(()) => {}
             Err(error @ Error::Tcp(EndpointError::Connection(ntcp::Error::AmbiguousTimeJump))) => {
