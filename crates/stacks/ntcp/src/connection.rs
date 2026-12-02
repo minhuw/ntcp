@@ -3079,7 +3079,19 @@ impl Connection {
         self.select_loss_timer();
     }
 
-    fn tlp_interval(
+    fn single_tlp_interval(&self, packets: u32) -> Option<u64> {
+        if packets != 1 {
+            return None;
+        }
+        let srtt = self.rtt.srtt()?;
+        Some(
+            srtt.saturating_mul(2)
+                .saturating_add(self.peer_max_ack_delay_ticks)
+                .max(1),
+        )
+    }
+
+    fn tlp_fallback_interval(
         config: &ConnectionConfig,
         peer_delay: u64,
         srtt: Option<u64>,
@@ -3090,9 +3102,6 @@ impl Connection {
             return config.timebase.ticks_from_us(1_000_000);
         };
         let mut pto = srtt.saturating_mul(2);
-        if packets == 1 {
-            return pto.saturating_add(peer_delay).max(1);
-        }
         if packets > 1 {
             pto = pto.saturating_add(config.timebase.ticks_from_us(config.tlp_timer_margin_us));
         }
@@ -3113,14 +3122,22 @@ impl Connection {
         data_packets + u32::from(fin_packet)
     }
 
-    fn capped_tlp_deadline(&mut self, packets: u32, rto: Instant) -> Instant {
-        let pto = Self::tlp_interval(
+    // Keep the timebase, MSS and ledger reads off the sampled single-packet path.
+    #[inline(never)]
+    fn other_tlp_interval(&mut self, packets: u32) -> u64 {
+        Self::tlp_fallback_interval(
             &self.config,
             self.peer_max_ack_delay_ticks,
             self.rtt.srtt(),
             packets,
             || self.rack.has_short_transmission(self.mss as u32),
-        );
+        )
+    }
+
+    fn capped_tlp_deadline(&mut self, packets: u32, rto: Instant) -> Instant {
+        let pto = self
+            .single_tlp_interval(packets)
+            .unwrap_or_else(|| self.other_tlp_interval(packets));
         self.now.saturating_add(pto).min(rto)
     }
 
@@ -3128,13 +3145,15 @@ impl Connection {
     fn expected_tlp_deadline(&self, data_packets: u32) -> Option<Instant> {
         let rto = self.rto_deadline?;
         let packets = self.tlp_flight_packets(data_packets);
-        let pto = Self::tlp_interval(
-            &self.config,
-            self.peer_max_ack_delay_ticks,
-            self.rtt.srtt(),
-            packets,
-            || self.rack.has_short_transmission_ref(self.mss as u32),
-        );
+        let pto = self.single_tlp_interval(packets).unwrap_or_else(|| {
+            Self::tlp_fallback_interval(
+                &self.config,
+                self.peer_max_ack_delay_ticks,
+                self.rtt.srtt(),
+                packets,
+                || self.rack.has_short_transmission_ref(self.mss as u32),
+            )
+        });
         Some(self.now.saturating_add(pto).min(rto))
     }
 
