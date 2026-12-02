@@ -484,9 +484,8 @@ pub struct Network<P: PacketIo> {
     tx_completion: ntcp_io::TxCompletion,
     tx_epoch: u64,
     tx_submitted: u64,
-    // TCP segments submitted, an aggregate's counted one by one: with the
-    // retransmitted ones taken out, Linux's OutSegs.
-    tcp_segments: u64,
+    // Logical TCP segments minus submitted frames, modulo 2^64.
+    tcp_delta: u64,
     // The backend's TCP segmentation, when reservations are sized for it
     // (`NetworkConfig::gso`), and the maximum wire length of one aggregate
     // frame (headers + payload).
@@ -1328,7 +1327,7 @@ impl<P: PacketIo> Network<P> {
             tx_completion,
             tx_epoch: 1,
             tx_submitted: 0,
-            tcp_segments: 0,
+            tcp_delta: 0,
             segmentation,
             aggregate_max_len,
             control,
@@ -1445,7 +1444,8 @@ impl<P: PacketIo> Network<P> {
             rcv_queue_drops: memory.rcv_queue_drops,
             ofo_drops: memory.ofo_drops,
             out_segments: self
-                .tcp_segments
+                .tx_submitted
+                .wrapping_add(self.tcp_delta)
                 .saturating_sub(loss.retransmitted_segments),
             rx_frames_held: self.io.rx_frames_outstanding().unwrap_or(0),
             rx_nombuf: device.rx_nombuf,

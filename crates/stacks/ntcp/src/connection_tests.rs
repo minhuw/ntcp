@@ -20638,6 +20638,26 @@ fn randomized_exchanges_cross_check_sack_and_tlp_fast_paths() {
 }
 
 #[test]
+fn receive_space_due_at_the_largest_receiver_rtt() {
+    for ticks_per_us in [1, 1_000] {
+        let mut cfg = config(4_096, 512);
+        cfg.receive_capacity_max = 65_536;
+        cfg.timebase.units_per_second = 1_000_000 * ticks_per_us;
+        let start = 37;
+        let mut c = Connection::active(tuple(), cfg, 100, start).unwrap();
+        assert!(!c.receive_space_adjust_due());
+        c.rcv_rtt_update(u32::MAX, true);
+        assert_eq!(c.rcv_rtt_us8, u32::MAX);
+        assert!(!c.receive_space_adjust_due());
+        let deadline = start + 536_870_911 * ticks_per_us;
+        c.update_time(deadline - 1).unwrap();
+        assert!(!c.receive_space_adjust_due());
+        c.update_time(deadline).unwrap();
+        assert!(c.receive_space_adjust_due());
+    }
+}
+
+#[test]
 fn timebase_conversions_match_the_dividing_formulas() {
     // The formulas before the constant-factor match.
     let ticks_from_us = |units: u64, us: u64| us.saturating_mul(units / 1_000_000);

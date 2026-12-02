@@ -804,12 +804,12 @@ impl Host {
             address: destination,
             revision: self.paths.revision(),
         };
-        if let Some((key, port)) = self.plain_ingress
+        let uncached = if let Some((key, port)) = self.plain_ingress
             && key == local
             && bytes.len() <= port.max_ip_packet
             && (metadata.tcp_segment_size.is_none() || port.gro)
         {
-            self.check_endpoint(endpoint)?;
+            None
         } else {
             let port = self.port(context.link)?.receive;
             if bytes.len() > port.max_ip_packet {
@@ -827,8 +827,15 @@ impl Host {
             if self.local.get() != Some(owned) {
                 self.owned_in_context(context, ip_destination)?;
             }
-            self.check_endpoint(endpoint)?;
-            self.owned_on_link(context, ip_destination)?;
+            Some(port)
+        };
+        // Both the current cache entry and port lookup identify this host's link.
+        debug_assert_eq!(context.context(), self.paths.context());
+        if endpoint.managed_context() != Some(context.context()) {
+            return Err(Error::InvalidContext);
+        }
+        if let Some(port) = uncached {
+            self.owned_on_link(context, destination.into())?;
             if metadata.tcp_segment_size.is_some() && !port.gro {
                 return Err(Error::Unsupported);
             }

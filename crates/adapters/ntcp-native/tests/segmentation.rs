@@ -440,7 +440,12 @@ fn segments_lost_from_aggregates_are_retransmitted() {
         let lost = pair.wire.lose.borrow().len();
         assert!(pair.wire.cut.get() > 250);
         assert!(pair.wire.retransmitted() >= lost);
-        assert!(pair.a.counters().segmented > 20);
+        let counters = pair.a.counters();
+        assert!(counters.segmented > 20);
+        assert_eq!(
+            counters.out_segments + counters.retransmitted_segments,
+            (pair.wire.frames.get() + lost) as u64
+        );
     }
 }
 
@@ -487,12 +492,18 @@ fn a_blocked_aggregate_is_retried_unchanged() {
     assert!(blocked.len() >= 5);
     assert!(blocked.iter().all(|a| a.frame == blocked[0].frame));
     assert_eq!(pair.wire.frames.get(), frames);
-    assert!(pair.a.counters().backend_backpressure >= 5);
+    let counters = pair.a.counters();
+    assert_eq!(counters.out_segments, frames as u64);
+    assert!(counters.backend_backpressure >= 5);
     pair.wire.mode.set(Mode::Segment);
     pair.step();
     let aggregates = pair.wire.aggregates.borrow().clone();
     let first = aggregates.iter().find(|a| a.submitted).unwrap();
     assert_eq!(first.frame, blocked[0].frame);
+    assert_eq!(
+        pair.a.counters().out_segments,
+        pair.wire.frames.get() as u64
+    );
     let mut received = vec![0; accepted];
     let mut read = 0;
     for _ in 0..1000 {

@@ -21,6 +21,33 @@ use std::{
     rc::Rc,
 };
 
+#[test]
+fn submission_counts_preserve_u64_overflow() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    for (frames, segments) in [(u64::MAX, u64::MAX), (u64::MAX, 0), (0, u64::MAX - 1)] {
+        for (added_frames, added_segments) in [(1, 1), (1, 4), (2, 0)] {
+            let mut submitted = frames;
+            let mut delta = segments.wrapping_sub(frames);
+            let (mut expected_frames, mut expected_segments) = (frames, segments);
+            let expected = catch_unwind(AssertUnwindSafe(|| {
+                expected_segments += added_segments;
+                expected_frames += added_frames;
+            }));
+            let actual = catch_unwind(AssertUnwindSafe(|| {
+                if added_segments == 0 {
+                    driver::count_non_tcp_frames(&mut submitted, &mut delta, added_frames);
+                } else {
+                    driver::count_tcp_frame(&mut submitted, &mut delta, added_segments);
+                }
+            }));
+            assert_eq!(actual.is_err(), expected.is_err());
+            assert_eq!(submitted, expected_frames);
+            assert_eq!(submitted.wrapping_add(delta), expected_segments);
+        }
+    }
+}
+
 type Queue = Rc<RefCell<VecDeque<Vec<u8>>>>;
 
 struct MockIo {

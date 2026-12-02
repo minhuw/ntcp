@@ -2571,7 +2571,7 @@ impl Host {
         // so a full table can only hold generations this embedding has not
         // yet collected. Reclaim them before a factory needs one, rather
         // than reporting admissible input as a capacity failure.
-        if self.live_bindings.len() == self.bindings.len() {
+        if self.free_bindings.is_empty() {
             self.collect(endpoint)?;
         }
         Ok(())
@@ -4832,6 +4832,14 @@ mod commit7_cache_tests {
                 frame.as_ref().unwrap().len(),
             )
         };
+        // The cached destination is valid on B. Passing A's endpoint still
+        // fails before the backing frame is trimmed or the socket receives data.
+        assert_eq!(
+            b.0.receive_tcp_frame(&mut a.1, b.2, 105, slice, &mut frame, Default::default(), 0),
+            Err(Error::InvalidContext)
+        );
+        assert_eq!(frame.as_deref(), Some(slice));
+        assert_eq!(b.1.readable_bytes(s).unwrap(), 0);
         assert_eq!(
             b.0.receive_tcp_frame(&mut b.1, b.2, 105, slice, &mut frame, Default::default(), 0)
                 .unwrap(),
@@ -4884,6 +4892,83 @@ mod commit7_cache_tests {
                 .is_err(),
             "stale plain_ingress cache must not admit packet after local source removal"
         );
+    }
+
+    #[test]
+    fn plain_ingress_checks_the_link_and_endpoint_in_order() {
+        let (mut a, mut b, client, server) = connect_pair();
+        a.1.write(client, b"context").unwrap();
+        let pkt = emit_ipv4(&mut a.0, &mut a.1, 100).unwrap();
+        let tcp = ntcp_ip::PlainTcp::parse(&pkt).unwrap();
+        let gro = RxPacketMetadata {
+            tcp_segment_size: core::num::NonZeroU16::new(1),
+            ..Default::default()
+        };
+        let input = |host: &mut Host, ep: &mut Endpoint, link, metadata| {
+            host.receive_plain_tcp(ep, link, 105, tcp, &mut None, metadata, 0)
+        };
+        assert_eq!(
+            input(&mut b.0, &mut a.1, b.2, gro),
+            Err(Error::InvalidContext)
+        );
+        assert_eq!(input(&mut b.0, &mut b.1, b.2, gro), Err(Error::Unsupported));
+        assert_eq!(
+            input(&mut b.0, &mut a.1, a.2, gro),
+            Err(path::Error::ForeignContext.into())
+        );
+        let other =
+            b.0.register_link(
+                path::InterfaceKey(3),
+                1500,
+                plain_recv_caps(),
+                Forwarding::Forwarder(ForwarderId(9)),
+            )
+            .unwrap();
+        // B owns the destination, but only on its original link.
+        assert_eq!(
+            input(&mut b.0, &mut a.1, other, gro),
+            Err(Error::InvalidContext)
+        );
+        assert_eq!(
+            input(&mut b.0, &mut b.1, other, gro),
+            Err(path::Error::NoRoute.into())
+        );
+        b.0.remove_link(other).unwrap();
+        assert_eq!(
+            input(&mut b.0, &mut a.1, other, gro),
+            Err(path::Error::StaleHandle.into())
+        );
+        for (limit, drop_count) in [(20, 0), (1500, 1)] {
+            let disabled =
+                b.0.register_link(
+                    path::InterfaceKey(3),
+                    1500,
+                    ReceiveCapabilities {
+                        max_ip_packet: limit,
+                        ipv4: Ipv4Receive::Disabled,
+                        ..plain_recv_caps()
+                    },
+                    Forwarding::Forwarder(ForwarderId(9)),
+                )
+                .unwrap();
+            let before = b.0.drop_counts().get(ntcp::DropReason::UnhandledProto);
+            assert_eq!(
+                input(&mut b.0, &mut a.1, disabled, gro),
+                Err(Error::Unsupported)
+            );
+            assert_eq!(
+                b.0.drop_counts().get(ntcp::DropReason::UnhandledProto),
+                before + drop_count
+            );
+            b.0.remove_link(disabled).unwrap();
+        }
+        let source = b.0.source(B_IP.into(), None).unwrap();
+        b.0.remove_source_owner(source, b.2.link()).unwrap();
+        assert_eq!(
+            input(&mut b.0, &mut a.1, b.2, gro),
+            Err(path::Error::NoRoute.into())
+        );
+        assert_eq!(b.1.readable_bytes(server).unwrap(), 0);
     }
 
     #[test]

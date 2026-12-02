@@ -234,6 +234,63 @@ fn full_endpoint_backlog_or_uncollected_bindings_do_not_turn_admissible_syns_int
     assert_eq!((b.1.listen_overflows(), b.1.listen_drops()), (0, 0));
 }
 
+#[test]
+fn full_binding_table_collects_before_preparing_a_passive_open() {
+    let (local, remote) = addresses(false);
+    let cfg = config(1);
+    let ip = IpMetadata {
+        source: local.ip(),
+        destination: remote.ip(),
+    };
+    let frame = ipv4_frame(ip, &syn(ip, local.port()));
+    for bindings in [0, 1] {
+        let (mut host, mut endpoint, ingress) = managed_limited(
+            remote,
+            54,
+            cfg.clone(),
+            false,
+            None,
+            None,
+            |paths, mut limits| {
+                limits.bindings = bindings;
+                (paths, limits, 1)
+            },
+        );
+        endpoint.listen(remote, 1).unwrap();
+        if bindings == 1 {
+            let from = SocketAddr::new(remote.ip(), 2000);
+            let stale = endpoint
+                .connect_with_path_provider(0, from, local, options(&cfg, 12), &mut host)
+                .unwrap();
+            endpoint.cancel_unsubmitted_open(stale).unwrap();
+            assert_eq!(host.binding_count(), 1);
+        }
+        let result = host.input_ip(
+            &mut endpoint,
+            ingress,
+            1,
+            &frame,
+            RxPacketMetadata::default(),
+            12,
+            None,
+        );
+        if bindings == 0 {
+            assert_eq!(result, Err(Error::Capacity));
+            assert_eq!(host.binding_count(), 0);
+        } else {
+            assert_eq!(result, Ok(ntcp::InputDisposition::Processed));
+            let child = endpoint
+                .connection_id(Tuple {
+                    local: remote,
+                    remote: local,
+                })
+                .unwrap();
+            assert!(host.binding(child).is_ok());
+            assert_eq!(host.collect_visits, 1);
+        }
+    }
+}
+
 // Linux counts a SYN its listener finds no route to answer in ListenDrops.
 #[test]
 fn managed_syn_without_a_path_to_answer_is_a_listen_drop() {

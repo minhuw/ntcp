@@ -8146,9 +8146,15 @@ impl Connection {
         if !self.receive_tuned || self.rcv_rtt_us8 == 0 {
             return false;
         }
-        // The whole-microsecond RTT fits in either supported tick unit.
+        // Connections validate the clock unit at open. Even the largest
+        // whole-microsecond RTT (u32::MAX >> 3) fits in u64 nanoseconds.
         let rtt_us = u64::from(self.rcv_rtt_us8 >> 3);
-        self.now.saturating_sub(self.rcvq_time) >= self.config.timebase.ticks_from_us(rtt_us)
+        let rtt_ticks = if self.config.timebase.units_per_second == 1_000_000_000 {
+            rtt_us * 1_000
+        } else {
+            rtt_us
+        };
+        self.now.saturating_sub(self.rcvq_time) >= rtt_ticks
     }
 
     // Linux's tcp_rcv_space_adjust, after a read: once a receiver RTT has

@@ -31,6 +31,7 @@ struct Wire {
     incoming: Frames,
     outgoing: Frames,
     blocked: Rc<Cell<bool>>,
+    fail_after: Cell<Option<usize>>,
 }
 impl PacketIo for Wire {
     fn layer(&self) -> PacketLayer {
@@ -49,6 +50,12 @@ impl PacketIo for Wire {
     fn transmit(&mut self, frame: &[u8]) -> io::Result<TxOutcome> {
         if self.blocked.get() {
             return Ok(TxOutcome::WouldBlock);
+        }
+        if let Some(left) = self.fail_after.get() {
+            if left == 0 {
+                return Err(io::Error::other("transmit failed"));
+            }
+            self.fail_after.set(Some(left - 1));
         }
         self.outgoing.borrow_mut().push_back(frame.to_vec());
         Ok(TxOutcome::Submitted)
@@ -78,6 +85,7 @@ impl Station {
             incoming: incoming.clone(),
             outgoing: outgoing.clone(),
             blocked: blocked.clone(),
+            fail_after: Cell::new(None),
         };
         Self {
             network: Network::new(config, wire, [5; 32], 0).unwrap(),
@@ -260,6 +268,30 @@ fn an_echo_request_draws_exactly_one_reply() {
     assert_eq!(sent.len(), 1);
     assert_eq!(icmp6(&sent[0]), reply_to(true, &request));
     assert!(s.drive().is_empty());
+}
+
+#[test]
+fn counters_after_one_icmp_reply_and_a_backend_error() {
+    let mut s = Station::new(IpAddr::V4(LOCAL.into()), |_| {});
+    s.network
+        .connect((Ipv4Addr::from(REMOTE), 80).into())
+        .unwrap();
+    assert_eq!(s.drive().len(), 1);
+    let before = s.network.counters();
+    assert_eq!((before.transmitted, before.out_segments), (1, 1));
+
+    let requests = (0..2).map(|n| ipv4_from(REMOTE, 1, &echo(false, 1, n, b"ping")));
+    s.incoming.borrow_mut().extend(requests);
+    s.network.backend().fail_after.set(Some(1));
+    assert!(matches!(
+        s.network.drive(s.now + 100, BUDGET),
+        Err(Error::Backend(_))
+    ));
+    assert_eq!(s.outgoing.borrow().len(), 1);
+    assert!(s.network.is_stopped());
+    let after = s.network.counters();
+    assert_eq!(after.transmitted, before.transmitted + 1);
+    assert_eq!(after.out_segments, before.out_segments);
 }
 
 // On an Ethernet port the reply goes to the next hop's MAC: the fixed one,
@@ -489,6 +521,7 @@ fn icmp_output_can_be_turned_off() {
         incoming: Frames::default(),
         outgoing: Frames::default(),
         blocked: Rc::default(),
+        fail_after: Cell::new(None),
     };
     let with = on.buffer_budget(0, &wire).unwrap();
     off(&mut on);

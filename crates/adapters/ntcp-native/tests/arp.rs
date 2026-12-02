@@ -190,6 +190,7 @@ fn stations_resolve_each_other_and_exchange_data_both_ways() {
     assert_eq!(report.transmitted, 1);
     assert!(!report.more_work && !report.tx_blocked);
     assert_eq!(a.network.next_deadline(), Some(10 + SECOND));
+    assert_eq!(a.network.counters().out_segments, 0);
     // Waiting neither spins nor reports backpressure.
     for now in [20, 1000, 500_000] {
         let report = a.drive(now);
@@ -224,6 +225,7 @@ fn stations_resolve_each_other_and_exchange_data_both_ways() {
     assert_eq!(report.transmitted, 1);
     b.deliver(&syn);
     let mut now = 500_010;
+    assert_eq!(a.network.counters().out_segments, 1);
     let server = established(&mut a, &mut b, &mut now, listener);
     // Both directions carry data; B learned A from its request and never
     // asks, and neither probes while TCP makes progress.

@@ -913,7 +913,7 @@ impl Endpoint {
     /// may keep its backing frame when it covers these bytes. Reassembly
     /// or option processing can instead supply bytes from a different buffer.
     #[allow(clippy::too_many_arguments)]
-    #[inline]
+    #[inline(always)]
     pub fn input_backed_with_path_provider<P: PathProvider>(
         &mut self,
         now: Instant,
@@ -927,7 +927,8 @@ impl Endpoint {
         outgoing_dscp: u8,
         provider: &mut P,
     ) -> Result<InputDisposition, ManagedError<P::Error>> {
-        let index = self.predicted_plain_input(ip, options, bytes);
+        let same_context = self.managed_context == Some(arrival.context());
+        let index = self.predicted_plain_input(ip, options, bytes).filter(|_| same_context);
         self.input_checked_backed(
             now,
             arrival,
@@ -973,7 +974,8 @@ impl Endpoint {
             let destination =
                 core::net::Ipv4Addr::from([header[16], header[17], header[18], header[19]]);
             let payload = &datagram[20..];
-            let index = self.predict_ipv4_tcp(destination, source, payload);
+            let same_context = self.managed_context == Some(arrival.context());
+            let index = self.predict_ipv4_tcp(destination, source, payload).filter(|_| same_context);
             return self.input_checked_backed(
                 now,
                 arrival,
@@ -1063,7 +1065,7 @@ impl Endpoint {
         )
     }
 
-    #[inline]
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn input_checked_backed<P: PathProvider>(
         &mut self,
@@ -1084,9 +1086,8 @@ impl Endpoint {
         let held = backing
             .as_mut()
             .is_some_and(|frame| frame.retain_slice(bytes));
-        if self.managed_context == Some(arrival.context())
-            && let Some(index) = index
-        {
+        if let Some(index) = index {
+            debug_assert_eq!(self.managed_context, Some(arrival.context()));
             #[cfg(debug_assertions)]
             {
                 let at = bytes.as_ptr() as usize;
@@ -1871,7 +1872,7 @@ mod commit7_managed_ingress_tests {
         let b_ip = Ipv4Addr::new(10, 0, 0, 2);
 
         // Case 1: ipv4_options_enabled = false, established connection with warmed TupleTable hint.
-        let (mut a, _pa, mut b, mut pb, client, server) = setup_managed_pair(false);
+        let (mut a, pa, mut b, mut pb, client, server) = setup_managed_pair(false);
 
         // Send one plain packet first so TupleTable hint predicts `server`.
         a.write(client, b"warm").unwrap();
@@ -1884,6 +1885,40 @@ mod commit7_managed_ingress_tests {
                 warm_frame.as_ref().unwrap().len(),
             )
         };
+        // A matching live tuple still cannot predict across managed contexts.
+        assert!(b.predict_ipv4_tcp(b_ip, a_ip, &warm[0].1).is_some());
+        let invalid = Err(ManagedError::Endpoint(EndpointError::Connection(
+            Error::InvalidState,
+        )));
+        assert_eq!(
+            b.input_backed_with_path_provider(
+                210,
+                pa.link,
+                warm[0].0.ip,
+                0,
+                None,
+                &warm_slice[20..],
+                &mut None,
+                Default::default(),
+                0,
+                &mut pb
+            ),
+            invalid
+        );
+        assert_eq!(
+            b.input_ipv4_backed_with_path_provider(
+                210,
+                pa.link,
+                warm_slice,
+                &mut warm_frame,
+                Default::default(),
+                0,
+                &mut pb
+            ),
+            invalid
+        );
+        assert_eq!(warm_frame.as_deref(), Some(&warm_slice[20..]));
+        assert_eq!(b.readable_bytes(server).unwrap(), 0);
         assert_eq!(
             b.input_ipv4_backed_with_path_provider(
                 210,

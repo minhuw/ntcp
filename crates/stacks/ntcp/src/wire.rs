@@ -401,21 +401,21 @@ fn aligned_timestamp(options: &[u8]) -> bool {
     options.len() == 12 && options.starts_with(&[1, 1, 8, 10])
 }
 
-// The destination starts with Options::default(), so absent options stay unset.
+// The destination starts with Options::default(). Return false for layouts that need a walk.
 #[inline]
-fn read_options_into(bytes: &[u8], outgoing: bool, options: &mut Options) -> Result<(), WireError> {
+fn read_fast_options(bytes: &[u8], options: &mut Options) -> bool {
     if bytes.is_empty() {
-        return Ok(());
+        return true;
     }
-    if aligned_timestamp(bytes) {
-        let ts = &bytes[4..];
-        options.timestamps = Some((
-            u32::from_be_bytes(ts[..4].try_into().unwrap()),
-            u32::from_be_bytes(ts[4..].try_into().unwrap()),
-        ));
-        return Ok(());
+    if !aligned_timestamp(bytes) {
+        return false;
     }
-    walk_options_into(bytes, outgoing, options)
+    let ts = &bytes[4..];
+    options.timestamps = Some((
+        u32::from_be_bytes(ts[..4].try_into().unwrap()),
+        u32::from_be_bytes(ts[4..].try_into().unwrap()),
+    ));
+    true
 }
 
 /// Write `options` in the one layout every outgoing segment uses, as Linux's
@@ -504,10 +504,13 @@ fn parse_segment_into<'a>(
 ) {
     *parsed = parse_header(bytes, pseudo);
     if let Ok(segment) = parsed {
-        // Other options remain flag-independent; Fast Open is only meaningful on SYN.
+        if read_fast_options(segment.raw_options, &mut segment.options) {
+            return;
+        }
+        // Only the walk can set Fast Open, which is meaningful on SYN.
         //= https://www.rfc-editor.org/rfc/rfc9293#section-3.1
         //# A TCP implementation MUST be able to receive a TCP Option in any segment (MUST-5).
-        if let Err(error) = read_options_into(segment.raw_options, false, &mut segment.options) {
+        if let Err(error) = walk_options_into(segment.raw_options, false, &mut segment.options) {
             *parsed = Err(error);
         } else if segment.header.flags & SYN == 0 {
             segment.options.fast_open = None;
@@ -1181,7 +1184,9 @@ mod tests {
 
     fn read_options(bytes: &[u8], outgoing: bool) -> Result<Options, WireError> {
         let mut options = Options::default();
-        read_options_into(bytes, outgoing, &mut options)?;
+        if !read_fast_options(bytes, &mut options) {
+            walk_options_into(bytes, outgoing, &mut options)?;
+        }
         Ok(options)
     }
 

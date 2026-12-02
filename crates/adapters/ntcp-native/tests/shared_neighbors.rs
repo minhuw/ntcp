@@ -464,6 +464,7 @@ fn any_member_answers_for_every_members_address_and_for_no_other() {
     for member in &mut members {
         member.drive(20);
         assert!(member.sent().is_empty());
+        assert_eq!(member.network.counters().out_segments, 0);
     }
     assert_eq!(shared.counters().replies_sent, 3);
 }

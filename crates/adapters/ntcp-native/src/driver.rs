@@ -97,6 +97,20 @@ fn service_push_changes(host: &mut Host, endpoint: &mut Endpoint, now: Instant) 
     Ok(())
 }
 
+pub(super) fn count_tcp_frame(submitted: &mut u64, tcp_delta: &mut u64, segments: u64) {
+    // Count segments before the frame so checked overflow leaves the same
+    // partial counts. For a scalar segment the two delta updates cancel.
+    let total = submitted.wrapping_add(*tcp_delta) + segments;
+    *tcp_delta = total.wrapping_sub(*submitted);
+    *submitted += 1;
+    *tcp_delta = tcp_delta.wrapping_sub(1);
+}
+
+pub(super) fn count_non_tcp_frames(submitted: &mut u64, tcp_delta: &mut u64, frames: u64) {
+    *submitted += frames;
+    *tcp_delta = tcp_delta.wrapping_sub(frames);
+}
+
 fn transmit_error_to_io(error: TransmitError) -> io::Error {
     match error {
         TransmitError::Unsupported => io::Error::new(io::ErrorKind::Unsupported, error),
@@ -155,7 +169,7 @@ struct FreshEgress<'a, P> {
     resolve: bool,
     tx_completion: ntcp_io::TxCompletion,
     tx_submitted: &'a mut u64,
-    tcp_segments: &'a mut u64,
+    tcp_delta: &'a mut u64,
     counters: &'a mut Counters,
 }
 
@@ -171,7 +185,7 @@ macro_rules! fresh_egress {
             resolve: !$net.control.is_empty(),
             tx_completion: $net.tx_completion,
             tx_submitted: &mut $net.tx_submitted,
-            tcp_segments: &mut $net.tcp_segments,
+            tcp_delta: &mut $net.tcp_delta,
             counters: &mut $net.counters,
         }
     };
@@ -194,10 +208,9 @@ impl Connection {
     }
 }
 
-fn note_submitted(report: &mut DriveReport, tcp_segments: &mut u64, tx_submitted: &mut u64) {
+fn note_submitted(report: &mut DriveReport, tcp_delta: &mut u64, tx_submitted: &mut u64) {
     report.transmitted += 1;
-    *tcp_segments += 1;
-    *tx_submitted += 1;
+    count_tcp_frame(tx_submitted, tcp_delta, 1);
 }
 
 // The start of a drive or a push on a member of a shared neighbor
@@ -872,7 +885,7 @@ impl<P: PacketIo> FreshEgress<'_, P> {
                 owner_drained,
             } => {
                 report.more_work |= !resolve && more_work;
-                note_submitted(report, self.tcp_segments, self.tx_submitted);
+                note_submitted(report, self.tcp_delta, self.tx_submitted);
                 Ok(FreshResult::Done {
                     idle: owner_drained,
                     data_in_device,
@@ -1529,6 +1542,7 @@ impl<P: PacketIo> Network<P> {
             control,
             counters,
             tx_submitted,
+            tcp_delta,
             ..
         } = self;
         let Some(member) = super::shared::member(host) else {
@@ -1557,7 +1571,7 @@ impl<P: PacketIo> Network<P> {
         });
         report.transmitted += sent;
         counters.arp_sent += sent as u64;
-        *tx_submitted += sent as u64;
+        count_non_tcp_frames(tx_submitted, tcp_delta, sent as u64);
         if blocked {
             report.tx_blocked = true;
             counters.backend_backpressure += 1;
@@ -1661,7 +1675,7 @@ impl<P: PacketIo> Network<P> {
                 }
             });
             report.transmitted += sent;
-            self.tx_submitted += sent as u64;
+            count_non_tcp_frames(&mut self.tx_submitted, &mut self.tcp_delta, sent as u64);
             if let Some(error) = failure {
                 return Err(Error::Backend(error));
             }
@@ -1763,7 +1777,7 @@ impl<P: PacketIo> Network<P> {
                 BackendOutcome::Submitted => {
                     report.transmitted += 1;
                     self.counters.arp_sent += 1;
-                    self.tx_submitted += 1;
+                    count_non_tcp_frames(&mut self.tx_submitted, &mut self.tcp_delta, 1);
                 }
                 BackendOutcome::WouldBlock => {
                     report.tx_blocked = true;
@@ -2946,7 +2960,7 @@ impl<P: PacketIo> Network<P> {
     fn submitted_frame(&mut self, slot: &mut TxSlot, report: &mut DriveReport) {
         debug_assert!(slot.pending.is_some());
         if let Some(pending) = slot.pending.take() {
-            note_submitted(report, &mut self.tcp_segments, &mut self.tx_submitted);
+            note_submitted(report, &mut self.tcp_delta, &mut self.tx_submitted);
             if pending.data
                 && let Some(owner) = pending.owner
             {
@@ -3093,8 +3107,7 @@ impl<P: PacketIo> Network<P> {
                 slot.pending = None;
                 report.transmitted += segments;
                 self.counters.segmented += 1;
-                self.tcp_segments += segments as u64;
-                self.tx_submitted += 1;
+                count_tcp_frame(&mut self.tx_submitted, &mut self.tcp_delta, segments as u64);
                 self.mark_in_device(owner);
             }
             Ok(Submission::Blocked(_) | Submission::Rejected(_)) => {
