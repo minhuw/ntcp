@@ -12538,6 +12538,44 @@ fn ack_of_data_and_fin_offers_the_free_receive_space() {
 }
 
 #[test]
+fn coalesced_read_credit_at_half_the_locked_window() {
+    for capacity in [64u32, 65] {
+        for old in [31, 32, 33] {
+            let cfg = ConnectionConfig {
+                delayed_ack_us: 0,
+                ..config(32, 8)
+            };
+            let (_, mut b) = pair(cfg, u32::MAX - 4);
+            b.set_receive_buffer(capacity as usize);
+            packet(&mut b, 40);
+            let next = b.receive.next();
+            let ack = b.snd_una;
+            let payload = vec![1; (capacity - old) as usize];
+            inject(&mut b, 41, next, ack, ACK, 20000, &payload);
+            packet(&mut b, 41);
+            assert_eq!(b.receive_window(), old);
+            assert!(!b.ack_pending);
+
+            let expected = old <= capacity / 2;
+            let mut out = [0; 64];
+            assert_eq!(b.read_stream(&mut out), Ok((payload.len(), expected)));
+            assert_eq!(b.ack_pending, expected);
+            let len = b.transmit(42, &mut out).unwrap();
+            if expected {
+                let seg = wire::parse(ip(b.tuple()), &out[..len.unwrap()]).unwrap();
+                assert_eq!(u32::from(seg.header.window), capacity);
+                assert_eq!(
+                    seg.header.acknowledgment,
+                    next.wrapping_add(payload.len() as u32).0
+                );
+            } else {
+                assert_eq!(len, None);
+            }
+        }
+    }
+}
+
+#[test]
 fn coalesced_read_credit_unscaled_large_mss_buffer_drain() {
     for iss in [100, u32::MAX - 32] {
         for coalesce in [false, true] {
@@ -12663,6 +12701,27 @@ fn coalesced_read_credit_reopens_scaled_zero_with_retained_promise() {
     assert_ne!(segment.header.window, 0);
     assert!(b.advertised_edge.after(promised));
     assert!(window_bound(&b, b.config.receive_capacity).at_or_after(b.advertised_edge));
+}
+
+#[test]
+fn coalesced_read_credit_reopens_a_subscale_promise_above_half_the_ceiling() {
+    let cfg = ConnectionConfig {
+        delayed_ack_us: 0,
+        receive_capacity_max: 1 << 17,
+        ..config(4, 1)
+    };
+    let (_, mut b) = pair(cfg, u32::MAX - 1);
+    assert!(b.scaling);
+    assert_eq!(b.local_scale, 2);
+    let next = b.receive.next();
+    let ack = b.snd_una;
+    inject(&mut b, 40, next, ack, ACK, 20000, b"x");
+    let bytes = packet(&mut b, 40);
+    assert_eq!(wire::parse(ip(b.tuple()), &bytes).unwrap().header.window, 0);
+    assert_eq!(b.receive_window(), 3);
+    assert_eq!(b.read_stream(&mut [0]), Ok((1, true)));
+    let bytes = packet(&mut b, 41);
+    assert_eq!(wire::parse(ip(b.tuple()), &bytes).unwrap().header.window, 1);
 }
 
 #[test]
@@ -20751,7 +20810,7 @@ fn read_window_update_handles_eof_and_ack_pending_states() {
     // read_window_update returns early and preserves immediate ACK state.
     b.immediate_ack();
     let mut buf = [0; 64];
-    assert_eq!(b.read(&mut buf), Ok(64));
+    assert_eq!(b.read_stream(&mut buf), Ok((64, false)));
     assert!(b.ack_pending);
     assert_eq!(b.ack_deadline, None);
 
@@ -20759,7 +20818,7 @@ fn read_window_update_handles_eof_and_ack_pending_states() {
     // must still promote it to an immediate ACK (`ack_deadline == None`).
     b.ack_pending = true;
     b.ack_deadline = Some(50_000);
-    assert_eq!(b.read(&mut [0; 192]), Ok(192));
+    assert_eq!(b.read_stream(&mut [0; 192]), Ok((192, true)));
     assert!(b.ack_pending);
     assert_eq!(b.ack_deadline, None);
 
@@ -20776,7 +20835,7 @@ fn read_window_update_handles_eof_and_ack_pending_states() {
     deliver(&mut b, &mut a, 400);
     assert!(!b.ack_pending);
     assert_eq!(b.ack_deadline, None);
-    assert_eq!(b.read(&mut [0; 128]), Ok(128));
+    assert_eq!(b.read_stream(&mut [0; 128]), Ok((128, false)));
     assert!(!b.ack_pending);
     assert_eq!(b.ack_deadline, None);
 }

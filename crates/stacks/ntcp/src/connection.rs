@@ -1364,6 +1364,8 @@ pub(crate) struct Connection {
     config: ConnectionConfig,
     reserved_retransmit_counts: Option<crate::rack::Counts>,
     sack_recovery: Option<SackRecovery>,
+    // Above this remaining promise a read cannot trigger a coalesced update.
+    read_window_cutoff: u32,
     // What the receive memory rules did, for the Endpoint to take.
     pub(crate) receive_events: crate::memory::ReceiveMemoryEvents,
     // The intent of the PLPMTUD probe `last_departure` sends, if it is one.
@@ -1924,6 +1926,7 @@ impl Connection {
             } else {
                 u32::MAX
             },
+            read_window_cutoff: u32::MAX,
             rcv_scaling: (1, 1),
             rcv_limit_scaling: (1, 2),
             rcv_memory_limit: core::cell::Cell::new(RCV_MEMORY_LIMIT_UNSET),
@@ -1936,6 +1939,7 @@ impl Connection {
         };
         let mut connection = Box::write(storage, connection);
         connection.refresh_send_space();
+        connection.refresh_read_window_cutoff();
         Ok(connection)
     }
 
@@ -2420,6 +2424,7 @@ impl Connection {
                 self.advertised_edge = self.receive.next().wrapping_add(self.syn_window as u32);
             }
         }
+        self.refresh_read_window_cutoff();
         self.refresh_writable();
         if self.synchronized() && self.advertised_window(false) > old_window {
             self.immediate_ack();
@@ -5665,6 +5670,7 @@ impl Connection {
         self.advertised_edge = start.wrapping_add(self.syn_window as u32);
         self.last_ack_sent = start;
         self.scaling = syn.options.window_scale.is_some();
+        self.refresh_read_window_cutoff();
         self.peer_scale = syn.options.window_scale.unwrap_or(0);
         if let Some(scale) = syn.options.invalid_window_scale
             && !self.invalid_scale_reported
@@ -7940,12 +7946,14 @@ impl Connection {
         // Only credit that an ordinary ACK can actually offer is useful: the
         // free space may exceed the wire cap, or be below a scale unit.
         let old = self.receive_window();
+        if old > self.read_window_cutoff {
+            return false;
+        }
         let threshold = self.read_window_threshold();
         // Even a fully drained queue cannot open more than the clamp and
         // receive slow-start threshold allow. Most reads replace only a
         // small part of the last advertised window.
-        let ceiling = self.config.receive_capacity.min(self.rcv_ssthresh as usize) as u32;
-        if ceiling.saturating_sub(old) < threshold {
+        if self.read_window_ceiling().saturating_sub(old) < threshold {
             return false;
         }
         let shift = if self.scaling { self.local_scale } else { 0 };
@@ -8106,6 +8114,7 @@ impl Connection {
     //# edge to the left (SHLD-14).
     fn raise_receive_clamp(&mut self, target: usize) {
         self.config.receive_capacity = target;
+        self.refresh_read_window_cutoff();
     }
 
     // Linux's tcp_win_from_space: the window `space` bytes of receive
@@ -8187,6 +8196,7 @@ impl Connection {
         };
         if increment != 0 {
             self.rcv_ssthresh += room.min(increment.max(2 * len as u32));
+            self.refresh_read_window_cutoff();
         }
     }
 
@@ -8318,6 +8328,7 @@ impl Connection {
             self.clamp_window();
         } else if self.memory_pressure && self.receive_tuned {
             self.rcv_ssthresh = self.rcv_ssthresh.min(4 * advmss);
+            self.refresh_read_window_cutoff();
         }
         if self.receive.rmem() <= self.receive_limit() {
             return true;
@@ -8368,6 +8379,7 @@ impl Connection {
             self.rcv_ssthresh = (self.config.receive_capacity.min(u32::MAX as usize) as u32)
                 .min(2 * u32::from(self.advertised_payload_mss()));
         }
+        self.refresh_read_window_cutoff();
     }
 
     // What the receive window model (receive_window_model_tests) reads:
@@ -11420,6 +11432,22 @@ impl Connection {
     fn window_threshold(&self) -> u32 {
         // RFC 9293 section 3.8.6.2.2: min(Fr * RCV.BUFF, Eff.snd.MSS), Fr = 1/2.
         (self.config.receive_capacity / 2).max(1).min(self.mss) as u32
+    }
+
+    fn read_window_ceiling(&self) -> u32 {
+        self.config.receive_capacity.min(self.rcv_ssthresh as usize) as u32
+    }
+
+    fn refresh_read_window_cutoff(&mut self) {
+        // A coalesced update must double a promise of at least one scale unit.
+        // Above half the ceiling even a drained queue cannot do that. Equality
+        // can double exactly, and a sub-unit promise follows the SWS rule.
+        self.read_window_cutoff = if self.config.coalesce_read_window_updates {
+            let shift = if self.scaling { self.local_scale } else { 0 };
+            (self.read_window_ceiling() / 2).max((1u32 << shift) - 1)
+        } else {
+            u32::MAX
+        };
     }
 
     fn read_window_threshold(&self) -> u32 {
@@ -16663,6 +16691,7 @@ mod fast_path_differential_tests {
                             c.advertised_edge = c.receive.next().wrapping_add(old);
                             for coalesce in [false, true] {
                                 c.config.coalesce_read_window_updates = coalesce;
+                                c.refresh_read_window_cutoff();
                                 c.ack_pending = false;
                                 c.ack_deadline = None;
 
