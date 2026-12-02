@@ -14918,13 +14918,15 @@ impl Connection {
                 start,
                 end: start + count as u64,
             };
-            self.tx_timestamps.observe(
-                range,
-                TxTimestampStage::Scheduled,
-                TxTimestampSource::Software,
-                now,
-                TxTimestampClock::CallerTicks(self.config.timebase),
-            );
+            if !self.tx_timestamps.is_empty() {
+                self.tx_timestamps.observe(
+                    range,
+                    TxTimestampStage::Scheduled,
+                    TxTimestampSource::Software,
+                    now,
+                    TxTimestampClock::CallerTicks(self.config.timebase),
+                );
+            }
             Some(range)
         } else {
             None
