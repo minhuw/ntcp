@@ -1180,8 +1180,8 @@ pub(crate) struct Connection {
     // Retain a retransmitted probe at equality until DSACK/duplicate ACK or
     // an ACK beyond its end resolves the RFC 8985 section 7.4.2 ambiguity.
     tlp_end: Option<(Seq, Seq, bool)>,
-    // The immutable snapshot's packet budget, updated on a path rebind.
-    managed_packet_budget: u32,
+    // The managed path's packet budget after its complete IP header.
+    managed_ip_payload_budget: u32,
     wire_ports: u32,
     iss: Seq,
     snd_una: Seq,
@@ -1695,9 +1695,7 @@ impl Connection {
             destination: tuple.remote.ip(),
         };
         let connection = Self {
-            managed_packet_budget: managed_path.as_ref().map_or(u32::MAX, |path| {
-                path.snapshot.ip_packet_budget().unwrap_or(0)
-            }),
+            managed_ip_payload_budget: u32::MAX,
             managed_path,
             send_space: config.send_capacity,
             managed_results: crate::endpoint::ManagedResults::new(pmtud.is_some())?,
@@ -1949,6 +1947,7 @@ impl Connection {
             slow_path: true,
         };
         let mut connection = Box::write(storage, connection);
+        connection.refresh_managed_ip_payload_budget();
         connection.refresh_send_space();
         connection.refresh_read_window_cutoff();
         Ok(connection)
@@ -4587,43 +4586,34 @@ impl Connection {
         self.resolve_probe_response();
     }
 
+    fn configured_path_payload_limit(&self) -> usize {
+        self.managed_ip_payload_budget.min(u32::from(self.config.send_ip_payload_limit)) as usize
+    }
+
     pub(crate) fn path_payload_limit(&self) -> usize {
-        let local = self.pmtud
-            .as_ref()
-            .map_or(self.config.send_ip_payload_limit as usize, |p| {
-                (self.config.send_ip_payload_limit as usize).min(
-                    p.info
-                        .current_mtu
-                        .saturating_sub(u32::from(self.ip_header_len)) as usize,
-                )
-            });
-        local.min(
-            self.managed_ip_budget()
-                .saturating_sub(u32::from(self.ip_header_len)) as usize,
-        )
+        let limit = self.configured_path_payload_limit();
+        self.pmtud.as_ref().map_or(limit, |p| {
+            limit.min(p.info.current_mtu.saturating_sub(u32::from(self.ip_header_len)) as usize)
+        })
     }
 
     fn managed_payload_mss(&self) -> usize {
         self.managed_path.as_ref().map_or(usize::MAX, |_| {
-            self.managed_ip_budget()
-                .saturating_sub(
-                    u32::from(self.ip_header_len) + 20 + if self.timestamps { 12 } else { 0 },
-                )
+            self.managed_ip_payload_budget
+                .saturating_sub(20 + if self.timestamps { 12 } else { 0 })
                 .max(1) as usize
         })
     }
 
-    // The path's packet budget for this connection. Without discovery an
-    // IPv6 connection keeps every complete packet within the IPv6 minimum
-    // link MTU, whose payload ceiling `send_ip_payload_limit` states only
-    // for the base header: an SR route's Segment Routing Header counts too.
-    fn managed_ip_budget(&self) -> u32 {
-        let budget = self.managed_packet_budget;
-        if self.pmtud.is_none() && !self.tuple.local.is_ipv4() && self.managed_path.is_some() {
-            budget.min(min_mtu(false))
-        } else {
-            budget
-        }
+    fn refresh_managed_ip_payload_budget(&mut self) {
+        self.managed_ip_payload_budget = self.managed_path.as_ref().map_or(u32::MAX, |path| {
+            let mut budget = path.snapshot.ip_packet_budget().unwrap_or(0);
+            // With discovery off the IPv6 minimum includes any Segment Routing Header.
+            if self.pmtud.is_none() && !self.tuple.local.is_ipv4() {
+                budget = budget.min(min_mtu(false));
+            }
+            budget.saturating_sub(u32::from(self.ip_header_len))
+        });
     }
 
     // The complete IP header this connection's packets carry on `path`: its
@@ -4708,11 +4698,11 @@ impl Connection {
             // applied decrease stays: the Host discards it once subsumed.
             self.managed_results.clear_probe();
         }
-        self.managed_packet_budget = path.snapshot.ip_packet_budget().unwrap_or(0);
         self.managed_path = Some(path);
         // A replacement route may add, change or drop a Segment Routing
         // Header: every later packet is sized for the new path's header.
         self.ip_header_len = self.path_ip_header_len(&path);
+        self.refresh_managed_ip_payload_budget();
         self.refresh_send_space();
         let base = if self.tuple.local.is_ipv4() { 20 } else { 40 };
         let options = usize::from(self.ip_header_len - base) + if self.timestamps { 12 } else { 0 };
@@ -4814,6 +4804,7 @@ impl Connection {
     pub(crate) fn set_ip_header_len(&mut self, len: u16) {
         if self.ip_header_len != len {
             self.ip_header_len = len;
+            self.refresh_managed_ip_payload_budget();
             self.refresh_send_space();
             self.refresh_path_mss();
         }
@@ -12594,7 +12585,7 @@ impl Connection {
         };
         let payload_mss = self
             .mss
-            .min(self.path_payload_limit().saturating_sub(20 + option_len));
+            .min(self.configured_path_payload_limit().saturating_sub(20 + option_len));
         let wire_mss = if self.managed_path.is_some() && self.mss > 1 {
             self.mss
         } else {
@@ -17243,7 +17234,7 @@ mod fast_path_differential_tests {
             };
             for c in [&mut fast, &mut slow] {
                 c.managed_path = Some(managed_path);
-                c.managed_packet_budget = 1500;
+                c.refresh_managed_ip_payload_budget();
                 c.set_send_buffer(256);
                 c.max_snd_wnd = 32_768;
                 c.snd_wnd = 256;
