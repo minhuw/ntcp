@@ -899,9 +899,11 @@ pub(crate) fn encode_stream_slice(
         gather,
         |area| {
             if let Some((value, echo)) = timestamps {
-                area[..4].copy_from_slice(&[1, 1, 8, 10]);
-                area[4..8].copy_from_slice(&value.to_be_bytes());
-                area[8..12].copy_from_slice(&echo.to_be_bytes());
+                // Check the whole option once before its three fixed-offset stores.
+                let option = &mut area[..12];
+                option[..4].copy_from_slice(&[1, 1, 8, 10]);
+                option[4..8].copy_from_slice(&value.to_be_bytes());
+                option[8..].copy_from_slice(&echo.to_be_bytes());
                 Some(0x0101 + 0x080a + u64::from(value) + u64::from(echo))
             } else {
                 Some(0)
@@ -2625,6 +2627,56 @@ mod tests {
             encode_stream(pseudo_v4, ports, hdr, None, &oversize, &mut big, false),
             Err(WireError::TooLong)
         );
+    }
+
+    #[test]
+    fn stream_slice_timestamp_output_capacity() {
+        let hdr = header();
+        let ports = (u32::from(hdr.source_port) << 16) | u32::from(hdr.destination_port);
+        let ts = Some((0x1234_5678, 0x9abc_def0));
+        let options = [1, 1, 8, 10, 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0];
+        let payload = b"abc";
+        for ip in ips() {
+            let pseudo = PseudoHeader::new(ip).unwrap();
+            for partial in [false, true] {
+                let mut packet = [0; 35];
+                encode_with(ip, hdr, &options, payload, &mut packet, partial).unwrap();
+                for gather in [false, true] {
+                    let required = if gather { packet.len() } else { 32 };
+                    let bytes = if partial && !gather { &[][..] } else { payload };
+                    for capacity in 0..=36 {
+                        let mut actual = [0xa5; 40];
+                        let mut expected = actual;
+                        let result = encode_stream_slice(
+                            pseudo,
+                            ports,
+                            hdr,
+                            ts,
+                            bytes,
+                            payload.len(),
+                            &mut actual[2..2 + capacity],
+                            partial,
+                            gather,
+                        );
+                        if capacity < required {
+                            assert_eq!(result, Err(WireError::OutputTooSmall));
+                        } else {
+                            assert_eq!(result, Ok(required));
+                            expected[2..2 + required].copy_from_slice(&packet[..required]);
+                        }
+                        assert_eq!(actual, expected);
+                    }
+                }
+            }
+            let mut untouched = [0xa5; 1];
+            assert_eq!(
+                encode_stream_slice(
+                    pseudo, ports, hdr, ts, &[], usize::MAX, &mut untouched, true, false,
+                ),
+                Err(WireError::TooLong)
+            );
+            assert_eq!(untouched, [0xa5]);
+        }
     }
 
     #[test]
