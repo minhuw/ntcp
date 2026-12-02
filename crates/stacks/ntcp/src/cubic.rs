@@ -33,8 +33,8 @@ pub(crate) struct Cubic {
     fraction: u128,
     k: i64, // signed Q31 seconds (fast convergence can put W_max below cwnd_epoch)
     epoch: bool,
-    elapsed: u64, // caller ticks, excluding application-limited intervals
-    last_clock: Option<u64>,
+    elapsed: u64,    // caller ticks, excluding application-limited intervals
+    last_clock: u64, // sent records a tick before it can set active.
     active: bool,
     // Successful output that filled cwnd validates ACKs for that flight, even
     // as the flight drains (including caller-validated sender SWS slack).
@@ -56,7 +56,7 @@ impl Cubic {
             k: 0,
             epoch: false,
             elapsed: 0,
-            last_clock: None,
+            last_clock: 0,
             active: false,
             limited_end: None,
             acked: 0,
@@ -69,13 +69,12 @@ impl Cubic {
     //= reason=Caller clock accumulates only active CA intervals; idle/application-limited intervals are excluded.
     //# *  _t_current_: Current time of the system in seconds.
     fn clock(&mut self, now: u64) {
-        if let Some(last) = self.last_clock
-            && self.active
-            && self.epoch
-        {
-            self.elapsed = self.elapsed.saturating_add(now.saturating_sub(last));
+        if self.active && self.epoch {
+            self.elapsed = self
+                .elapsed
+                .saturating_add(now.saturating_sub(self.last_clock));
         }
-        self.last_clock = Some(now);
+        self.last_clock = now;
     }
 
     //= https://www.rfc-editor.org/rfc/rfc9438#section-5.8
