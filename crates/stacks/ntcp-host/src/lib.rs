@@ -3294,14 +3294,17 @@ impl Host {
         now: Instant,
         progress: Option<Instant>,
     ) {
-        // The mark is taken only after resolution succeeds. A lookup at
-        // `now` can settle confirmation at that time, but a later host clock
-        // must still advance the table and may put the mapping near expiry.
         if let Some(sent) = progress
-            && (needs_confirmation || self.now > now)
+            && self.connected_confirmation_needed(needs_confirmation, now)
         {
             self.confirm_neighbor(index, sent, now);
         }
+    }
+
+    fn connected_confirmation_needed(&self, needs_confirmation: bool, now: Instant) -> bool {
+        // A lookup at `now` can settle confirmation at that time. A later
+        // host clock must still advance the table and may be near expiry.
+        needs_confirmation || self.now > now
     }
     // `connected_frame` in full, keeping what it found (`Egress`).
     #[allow(clippy::too_many_arguments)]
@@ -3394,13 +3397,12 @@ impl Host {
                     && (!ipv4 || !snapshot.clears_dont_fragment())
             },
         )?;
-        if resolve {
-            self.confirm_connected(
-                index,
-                needs_confirmation,
-                now,
-                selected.take_neighbor_confirmation(),
-            );
+        if resolve
+            && let Some(sent) = selected.take_neighbor_confirmation_if(
+                self.connected_confirmation_needed(needs_confirmation, now),
+            )
+        {
+            self.confirm_neighbor(index, sent, now);
         }
         #[cfg(debug_assertions)]
         {
@@ -6017,6 +6019,8 @@ mod commit7_cache_tests {
         link: LinkId,
         target: Ipv4Addr,
         mapping: alloc::sync::Arc<MappingCell>,
+        confirm_from: Instant,
+        last_confirmation: Option<(Instant, Instant)>,
     }
     impl SharedArp {
         fn current(&self, link: LinkId, address: Ipv4Addr, now: Instant) -> Option<[u8; 6]> {
@@ -6070,6 +6074,17 @@ mod commit7_cache_tests {
         ) -> Option<[u8; 6]> {
             self.current(link, address, now)
         }
+        fn cached_output(
+            &self,
+            link: LinkId,
+            address: Ipv4Addr,
+            now: Instant,
+        ) -> Option<CachedNeighbor> {
+            Some(CachedNeighbor {
+                mac: self.current(link, address, now)?,
+                needs_confirmation: now >= self.confirm_from,
+            })
+        }
         fn receive(
             &mut self,
             _: LinkId,
@@ -6096,10 +6111,11 @@ mod commit7_cache_tests {
             &mut self,
             _: LinkId,
             _: Ipv4Addr,
-            _: Instant,
-            _: Instant,
+            carried_at: Instant,
+            now: Instant,
             _: Option<&mut Entropy>,
         ) -> Result<bool, Error> {
+            self.last_confirmation = Some((carried_at, now));
             Ok(false)
         }
         fn counters(&self) -> ArpCounters {
@@ -6163,6 +6179,43 @@ mod commit7_cache_tests {
         }
     }
 
+    #[test]
+    fn fresh_resolution_consumes_ack_progress_at_the_host_clock() {
+        const MAC: [u8; 6] = [2, 0, 0, 0, 0, 1];
+        // The final handshake ACK covers the server's SYN-ACK sent at 12.
+        // Exercise lookup before and at renewal, and a host already at renewal.
+        for (lookup, clock, confirmation) in [
+            (99, 99, None),
+            (100, 100, Some((12, 100))),
+            (99, 100, Some((12, 100))),
+        ] {
+            let mut b = make_host_with(B_IP, 2, Forwarding::IpNextHop, path::NextHop::OnLink);
+            let mapping = alloc::sync::Arc::new(MappingCell::default());
+            mapping.set(Mapping {
+                mac: MAC,
+                generation: 1,
+                expires_at: 200,
+            });
+            b.0.ipv4_neighbors.install(Box::new(SharedArp {
+                link: b.2.link(),
+                target: A_IP,
+                mapping,
+                confirm_from: 100,
+                last_confirmation: None,
+            }));
+            let (_, mut b, _, server) = connect(make_host(A_IP, 1), b);
+            b.0.refresh(&mut b.1, server).unwrap();
+            b.0.expire_submissions(clock);
+            assert_eq!(fresh_segment(&mut b, server, lookup), Some(MAC));
+            let table: &mut dyn core::any::Any = b.0.ipv4_neighbor_table_mut().unwrap();
+            assert_eq!(
+                table.downcast_ref::<SharedArp>().unwrap().last_confirmation,
+                confirmation
+            );
+            assert_eq!(b.1.take_neighbor_confirmation(server), None);
+        }
+    }
+
     // The connection's binding keeps its checked egress result, and the
     // next hop's connected address with it, until something it depends on
     // changes: a neighbor remap or expiry (the neighbor part alone), a route
@@ -6185,6 +6238,8 @@ mod commit7_cache_tests {
             link,
             target: B_IP,
             mapping: mapping.clone(),
+            confirm_from: 0,
+            last_confirmation: None,
         }));
         let (mut a, _b, c, _s) = connect(a, make_host(B_IP, 2));
         let mut now = 1_000;

@@ -347,7 +347,7 @@ impl Endpoint {
     pub fn take_neighbor_confirmation(&mut self, owner: ConnectionId) -> Option<Instant> {
         // A released connection still sends what it owes.
         let slot = owner.retained_slot(&self.slots).ok()?;
-        slot.take_neighbor_confirmation(&mut self.progress_una[owner.slot])
+        slot.take_neighbor_confirmation(&mut self.progress_una[owner.slot], true)
     }
 
     /// The live connection an ICMP error quoting `tuple` is about, as RFC
@@ -1491,6 +1491,22 @@ impl Endpoint {
 #[cfg(test)]
 mod managed_results_tests {
     use super::*;
+
+    #[test]
+    fn neighbor_progress_is_consumed_without_a_delivered_timestamp() {
+        let local = SocketAddr::from(([192, 0, 2, 1], 40001));
+        let remote = SocketAddr::from(([192, 0, 2, 2], 80));
+        let mut ep = Endpoint::for_local_address(EndpointConfig::default(), [1; 32], 0, local.ip())
+            .unwrap();
+        let owner = ep.connect(0, local, remote).unwrap();
+        let slot = ep.slot(owner).unwrap();
+        let una = slot.connection.unacknowledged();
+        for needed in [false, true] {
+            let mut mark = una.wrapping_sub(1);
+            assert_eq!(slot.take_neighbor_confirmation(&mut mark, needed), None);
+            assert_eq!(mark, una);
+        }
+    }
 
     fn sample_prepared_path() -> PreparedPath {
         use ntcp_path::{

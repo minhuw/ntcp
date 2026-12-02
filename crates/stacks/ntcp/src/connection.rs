@@ -12349,25 +12349,29 @@ impl Connection {
         if unsent == 0 {
             return false;
         }
-        let ts_len: usize = if self.timestamps { 12 } else { 0 };
-        let sack_max = if self.sack_send && !self.sack_omit && self.receive.has_sack_blocks() {
-            let blocks = (40usize - ts_len).saturating_sub(4) / 8;
-            4 + blocks * 8
-        } else {
-            0
+        let has_sack = self.sack_send && !self.sack_omit && self.receive.has_sack_blocks();
+        let min_wire_mss = || {
+            let ts_len = if self.timestamps { 12 } else { 0 };
+            let sack_max = if has_sack {
+                let blocks = (40usize - ts_len).saturating_sub(4) / 8;
+                4 + blocks * 8
+            } else {
+                0
+            };
+            self.gso_min_wire_mss(ts_len, sack_max)
         };
         // A managed MSS already fits the path budget with the option-free or
         // timestamp-only header (select_output asserts it), so without SACK
         // blocks or a PMTU probe the smallest segment is the MSS itself.
-        let fits = if sack_max == 0
+        let fits = if !has_sack
             && self.managed_path.is_some()
             && self.mss > 1
             && self.pmtud.as_ref().is_none_or(|p| p.probe.is_none())
         {
-            debug_assert_eq!(self.mss, self.gso_min_wire_mss(ts_len, sack_max));
+            debug_assert_eq!(self.mss, min_wire_mss());
             unsent <= self.mss
         } else {
-            unsent <= self.gso_min_wire_mss(ts_len, sack_max)
+            unsent <= min_wire_mss()
         };
         !(fits
             || self.pending_rst.is_some()

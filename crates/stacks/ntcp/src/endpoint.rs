@@ -532,8 +532,14 @@ impl FreshTransmit<'_> {
     /// (`Endpoint::take_neighbor_confirmation`).
     #[inline]
     pub fn take_neighbor_confirmation(&mut self) -> Option<Instant> {
+        self.take_neighbor_confirmation_if(true)
+    }
+    /// Consume this transmission's ACK progress even when the resolved
+    /// neighbour already has all the confirmation it needs.
+    #[inline]
+    pub fn take_neighbor_confirmation_if(&mut self, needed: bool) -> Option<Instant> {
         self.slot
-            .take_neighbor_confirmation(&mut self.progress_una[self.owner.slot])
+            .take_neighbor_confirmation(&mut self.progress_una[self.owner.slot], needed)
     }
     /// The IP/transport metadata and the disjoint, writable prefix.
     pub fn encapsulation(&mut self) -> (&Transmit, &mut [u8]) {
@@ -1521,13 +1527,17 @@ impl Slot {
         self.listener.is_none() && !self.released && self.connection.events_pending()
     }
 
-    fn take_neighbor_confirmation(&self, progress_una: &mut u32) -> Option<Instant> {
+    fn take_neighbor_confirmation(&self, progress_una: &mut u32, needed: bool) -> Option<Instant> {
         let una = self.connection.unacknowledged();
         if una == *progress_una {
             return None;
         }
         *progress_una = una;
-        self.connection.delivered_sent_at()
+        if needed {
+            self.connection.delivered_sent_at()
+        } else {
+            None
+        }
     }
 
     fn ip_header(&self) -> IpHeader {
