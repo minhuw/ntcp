@@ -260,7 +260,8 @@ fn real_ring_pmd_copy_and_ownership() {
 
             // Transmits stage; the flush hands the ring all of them in one
             // burst.
-            let (bursts, packets) = (io.tx_bursts(), io.tx_burst_packets());
+            let before = io.tx_queue_stats().clone();
+            let (bursts, packets) = (before.bursts, before.packets);
             for _ in 0..7 {
                 assert_eq!(io.transmit(&[8; 64]).unwrap(), TxOutcome::Submitted);
             }
@@ -284,6 +285,21 @@ fn real_ring_pmd_copy_and_ownership() {
             let available = ntcp_test_available();
             assert_eq!(io.transmit(&[9; 129]).unwrap(), TxOutcome::WouldBlock);
             assert_eq!(ntcp_test_available(), available);
+            let stats = io.tx_queue_stats();
+            assert_eq!(stats.empty_flushes - before.empty_flushes, 1);
+            assert_eq!(stats.nonempty_flushes - before.nonempty_flushes, 2);
+            assert_eq!(
+                stats.accepted_per_burst[7] - before.accepted_per_burst[7],
+                1
+            );
+            // Stage fill, explicit flush and retry each offered 32 and took zero.
+            assert_eq!(stats.bursts - bursts, 4);
+            assert_eq!(
+                stats.accepted_per_burst[0] - before.accepted_per_burst[0],
+                3
+            );
+            assert_eq!(stats.unaccepted_packets - before.unaccepted_packets, 96);
+            assert_eq!(stats.partial_bursts, before.partial_bursts);
             // A full TX ring is not a pool shortage.
             assert_eq!(io.device_counters(), DeviceCounters::default());
             for _ in 0..7 {
@@ -292,6 +308,13 @@ fn real_ring_pmd_copy_and_ownership() {
                 assert_eq!(io.receive(&mut out).unwrap(), Some(64));
                 assert_eq!(out[..64], [8; 64]);
             }
+            // The first flush still had no room, the next six each took one.
+            let stats = io.tx_queue_stats();
+            assert_eq!(stats.partial_bursts - before.partial_bursts, 6);
+            assert_eq!(
+                stats.accepted_per_burst[1] - before.accepted_per_burst[1],
+                6
+            );
             // Each flush, the ring takes the oldest it has room for, and
             // the rest stays staged, in order.
             for (sent, left) in [(0, 25), (7, 18), (14, 11), (21, 4), (28, 0)] {
@@ -304,6 +327,15 @@ fn real_ring_pmd_copy_and_ownership() {
                 }
             }
             assert_eq!(io.tx_burst_packets(), packets + 39);
+            let bins = &io.tx_queue_stats().accepted_per_burst;
+            assert_eq!(bins.iter().sum::<u64>(), io.tx_bursts());
+            assert_eq!(
+                bins.iter()
+                    .enumerate()
+                    .map(|(n, count)| n as u64 * count)
+                    .sum::<u64>(),
+                io.tx_burst_packets()
+            );
             assert_eq!(ntcp_test_available(), 1023);
             for leave in [0, 1] {
                 ntcp_test_hold(leave);

@@ -761,14 +761,14 @@ fn closed_event_uses_reason_refreshed_in_the_same_state() {
     c.refresh(closed, false);
     let reset = Seen { reason: Some(CloseReason::Reset), ..closed };
     c.refresh(reset, false);
-    assert_eq!(pair.client.next_connection_event(id.slot()), Some(Event::Connected(id)));
+    assert_eq!(pair.client.next_connection_event(id.slot(), |_, id| id), Some(Event::Connected(id)));
     assert_eq!(
-        pair.client.next_connection_event(id.slot()),
+        pair.client.next_connection_event(id.slot(), |_, id| id),
         Some(Event::Closed { connection: id, reason: reset.reason })
     );
     pair.client.conn_mut(id).unwrap().refresh(reset, false);
-    assert_eq!(pair.client.next_connection_event(id.slot()), Some(Event::Readable(id)));
-    assert_eq!(pair.client.next_connection_event(id.slot()), None);
+    assert_eq!(pair.client.next_connection_event(id.slot(), |_, id| id), Some(Event::Readable(id)));
+    assert_eq!(pair.client.next_connection_event(id.slot(), |_, id| id), None);
 }
 
 #[test]

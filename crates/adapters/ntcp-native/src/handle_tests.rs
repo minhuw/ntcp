@@ -109,3 +109,145 @@ fn handle_parts_are_the_slots_the_network_keeps() {
     assert_ne!(again, gone);
     assert!(matches!(client.readiness(gone), Err(Error::InvalidHandle)));
 }
+
+#[test]
+fn record_events_share_the_legacy_stream_and_preserve_unbound_handles() {
+    let (a, b) = (Queue::default(), Queue::default());
+    let mut client = network(1, &a, &b);
+    let mut server = network(2, &b, &a);
+    let peer = SocketAddr::new(IpAddr::from([10, 76, 0, 2]), 9000);
+    let listener = server.listen(peer.port(), 4).unwrap();
+    let first = client.connect(peer).unwrap();
+    let second = client.connect(peer).unwrap();
+    let key = RecordKey {
+        index: 17,
+        generation: u64::MAX,
+    };
+    client.bind_record(first, key).unwrap();
+    assert!(matches!(
+        server.bind_record(first, key),
+        Err(Error::InvalidHandle)
+    ));
+    for now in [1000, 2000, 3000] {
+        client.drive(now, BUDGET).unwrap();
+        server.drive(now, BUDGET).unwrap();
+    }
+
+    let mut records = [Event::NetworkStopped; 4];
+    let report = server.drain_record_events(&mut records);
+    assert_eq!(&records[..report.written], &[Event::Acceptable(listener)]);
+    let bound = server.accept(listener).unwrap();
+    let unbound = server.accept(listener).unwrap();
+    // Connected was raised at accept. A bind before the drain supplies its key.
+    server.bind_record(bound, key).unwrap();
+    server.bind_record(bound, key).unwrap();
+    let conflict = RecordKey {
+        generation: 0,
+        ..key
+    };
+    assert!(matches!(
+        server.bind_record(bound, conflict),
+        Err(Error::InvalidConfig(_))
+    ));
+    let report = server.drain_record_events(&mut records);
+    assert_eq!(
+        &records[..report.written],
+        &[
+            Event::Connected(RecordTarget::Bound(key)),
+            Event::Connected(RecordTarget::Unbound(unbound))
+        ]
+    );
+
+    let mut legacy = [Event::NetworkStopped; 4];
+    assert_eq!(server.drain_events(&mut legacy), DrainReport::default());
+    let report = client.drain_events(&mut legacy);
+    assert_eq!(report.written, 2);
+    for id in [first, second] {
+        assert!(legacy[..report.written].contains(&Event::Connected(id)));
+        client
+            .try_write(id, b"data", WriteOptions::default())
+            .unwrap();
+    }
+    client.drive(4000, BUDGET).unwrap();
+    server.drive(4000, BUDGET).unwrap();
+    let report = server.drain_record_events(&mut records);
+    let readable = &records[..report.written];
+    assert_eq!(readable.len(), 2);
+    assert!(readable.contains(&Event::Readable(RecordTarget::Bound(key))));
+    assert!(readable.contains(&Event::Readable(RecordTarget::Unbound(unbound))));
+
+    server.stop();
+    assert!(matches!(
+        server.bind_record(bound, key),
+        Err(Error::Stopped)
+    ));
+    let report = server.drain_events(&mut legacy[..1]);
+    assert_eq!(
+        report,
+        DrainReport {
+            written: 1,
+            more: true
+        }
+    );
+    assert_eq!(legacy[0], Event::NetworkStopped);
+    let report = server.drain_record_events(&mut records);
+    assert_eq!(
+        report,
+        DrainReport {
+            written: 2,
+            more: false
+        }
+    );
+    for target in [RecordTarget::Bound(key), RecordTarget::Unbound(unbound)] {
+        assert!(records[..report.written].contains(&Event::Closed {
+            connection: target,
+            reason: None
+        }));
+    }
+}
+
+#[test]
+fn a_reused_slot_starts_unbound_and_rejects_its_old_handle() {
+    let mut net = network(1, &Queue::default(), &Queue::default());
+    let peer = SocketAddr::new(IpAddr::from([10, 76, 0, 2]), 9000);
+    let old = net.connect(peer).unwrap();
+    let key = RecordKey {
+        index: usize::MAX,
+        generation: 1 << 40,
+    };
+    net.bind_record(old, key).unwrap();
+    net.abort(old).unwrap();
+    assert!(matches!(
+        net.bind_record(old, key),
+        Err(Error::InvalidHandle)
+    ));
+    net.drive(1000, BUDGET).unwrap();
+    let mut records = [Event::NetworkStopped; 4];
+    let report = net.drain_record_events(&mut records);
+    let [closed] = &records[..report.written] else {
+        panic!("missing close")
+    };
+    assert!(
+        matches!(closed, Event::Closed { connection: RecordTarget::Bound(k), .. } if *k == key)
+    );
+    net.drive(2000, BUDGET).unwrap();
+    let new = net.connect(peer).unwrap();
+    assert_eq!(new.slot(), old.slot());
+    assert_ne!(new.generation(), old.generation());
+    assert!(matches!(
+        net.bind_record(old, key),
+        Err(Error::InvalidHandle)
+    ));
+    net.stop();
+    let report = net.drain_record_events(&mut records);
+    assert_eq!(
+        &records[..report.written],
+        &[
+            Event::NetworkStopped,
+            Event::Closed {
+                connection: RecordTarget::Unbound(new),
+                reason: None
+            }
+        ]
+    );
+}

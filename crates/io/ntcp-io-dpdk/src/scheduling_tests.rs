@@ -992,7 +992,9 @@ unsafe fn burst_network(io: Dpdk) {
         (before + 1 + drives as u64, packets + sent as u64)
     );
     // Nothing staged: a drive with nothing to send makes no burst.
+    let empty = a.backend().tx_queue_stats().empty_flushes;
     let report = a.drive(now, budget).unwrap();
+    assert_eq!(a.backend().tx_queue_stats().empty_flushes, empty + 1);
     assert_eq!(report.transmitted, 0);
     assert_eq!(bursts(&a).0, before + 1 + drives as u64);
     // What is left on the rings goes back to the pool.
@@ -2199,10 +2201,13 @@ unsafe fn later_burst_ring_test(io: &mut Dpdk) {
     // A chunk is out: the completion poll runs (the ethdev dummy's
     // tx_descriptor_status here).
     assert_eq!(io.tx_out(), 1);
+    let mut expected = io.tx_queue_stats().clone();
     assert_eq!(
         io.reclaim_transmit(1).unwrap_err().kind(),
         io::ErrorKind::Unsupported
     );
+    expected.descriptor_status_polls += 1;
+    assert_eq!(io.tx_queue_stats(), &expected);
     io.flush_transmit().unwrap();
     let m = unsafe { ntcp_test_tx_dequeue(&mut info, segs.as_mut_ptr(), 16) };
     assert_eq!((info.nb_segs, segs[1].external), (2, 1));

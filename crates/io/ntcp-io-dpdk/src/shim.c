@@ -310,11 +310,17 @@ static inline size_t copy_segment(struct rte_mbuf *m, const uint8_t *packet, siz
 uint16_t ntcp_dpdk_tx_flush(uint16_t port, uint16_t queue, struct ntcp_tx_stage *stage) {
     uint16_t sent = rte_eth_tx_burst(port, queue, (struct rte_mbuf **)stage->mbufs,
                                      stage->count);
-    stage->bursts++;
-    stage->packets += sent;
+    stage->stats.bursts++;
+    stage->stats.packets += sent;
+    stage->stats.accepted_per_burst[sent]++;
     stage->count -= sent;
-    if (stage->count && sent)
-        memmove(stage->mbufs, stage->mbufs + sent, stage->count * sizeof(*stage->mbufs));
+    if (stage->count) {
+        stage->stats.unaccepted_packets += stage->count;
+        if (sent) {
+            stage->stats.partial_bursts++;
+            memmove(stage->mbufs, stage->mbufs + sent, stage->count * sizeof(*stage->mbufs));
+        }
+    }
     return stage->count;
 }
 

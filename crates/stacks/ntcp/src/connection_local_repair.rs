@@ -449,6 +449,7 @@ impl Connection {
         self.sample = undo.sample;
         self.sample_departure = undo.sample_departure;
         self.rto_deadline = undo.rto_deadline;
+        self.send_deadline = None;
         self.loss_timer = undo.loss_timer;
         self.last_sent = undo.last_sent;
         self.last_ack_sent = undo.last_ack_sent;
@@ -460,7 +461,7 @@ impl Connection {
         self.advertised_edge = undo.advertised_edge;
         self.advertised_snd_up = undo.advertised_snd_up;
         self.timestamp_tick = undo.timestamp_tick;
-        self.timestamp_bytes = undo.timestamp_bytes;
+        self.set_timestamp_bytes(undo.timestamp_bytes);
         self.last_timestamp_sent_at = undo.last_timestamp_sent_at;
         self.retransmit_burst = undo.retransmit_burst;
         self.sws_deadline = undo.sws_deadline;
@@ -485,6 +486,9 @@ impl Connection {
             self.cork_flush = fresh.cork_flush;
             self.cork_deadline = fresh.cork_deadline;
             self.keepalive_deadline = fresh.keepalive_deadline;
+            if self.cork_deadline.is_some() || self.keepalive_deadline.is_some() {
+                self.rare_timers.set(true);
+            }
         }
     }
 }

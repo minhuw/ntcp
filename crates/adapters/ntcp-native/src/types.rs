@@ -14,6 +14,21 @@ pub struct ConnId {
     pub(crate) generation: u64,
 }
 
+/// A record in the caller's table. The caller supplies a new generation when
+/// reusing an index and can check it before acting on a drained event.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct RecordKey {
+    pub index: usize,
+    pub generation: u64,
+}
+
+/// The connection named by [`crate::Network::drain_record_events`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum RecordTarget {
+    Bound(RecordKey),
+    Unbound(ConnId),
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct ListenerId {
     pub(crate) instance: u64,
@@ -213,15 +228,15 @@ pub struct Readiness {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Event {
-    Connected(ConnId),
+pub enum Event<C = ConnId> {
+    Connected(C),
     /// Data, the end of the stream or the end of the connection is there to
     /// read. Raised when a read (`try_read`, or `Network::readiness` finding
     /// nothing) is followed by something to read, when a read leaves some,
     /// and on every arrival of data or the peer's FIN, also while earlier
     /// data is unread, as Linux wakes a socket for each segment it queues:
     /// at most once per connection per drain.
-    Readable(ConnId),
+    Readable(C),
     /// A write refused with `WouldBlock`, or a `Network::readiness` that
     /// found the connection not writable, is followed by writability, as
     /// Linux's sk_stream_write_space wakes a socket once
@@ -243,9 +258,9 @@ pub enum Event {
     /// the network also raises Writable on other connections whose writes
     /// it refused. Linux has no such cross-socket wake: a writer blocked in
     /// sk_stream_wait_memory only retries on its own vm_wait timeout.
-    Writable(ConnId),
+    Writable(C),
     Closed {
-        connection: ConnId,
+        connection: C,
         reason: Option<CloseReason>,
     },
     Acceptable(ListenerId),
@@ -352,6 +367,7 @@ pub struct DriveReport {
     /// does not show; the next drive's report shows them. It is the state of
     /// the queues `drain_events` takes from, not a record of what raised
     /// them, so no event is left out by a cause the drive did not foresee.
+    /// The same flag covers `drain_record_events`, which drains those queues.
     /// It says nothing of `drain_timestamps`. A drive that fails reports
     /// nothing: drain then, for `Event::NetworkStopped` and the events it
     /// raised before it failed.

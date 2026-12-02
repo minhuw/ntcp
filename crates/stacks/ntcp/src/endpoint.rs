@@ -1,12 +1,16 @@
 extern crate alloc;
 
+#[path = "endpoint_timer_turn.rs"]
+mod timer_turn;
+use timer_turn::TimerTurn;
+
 #[cfg(all(test, feature = "tfo-linux-cookie"))]
 #[path = "mac_cost_tests.rs"]
 pub(crate) mod mac_cost_tests;
 
 use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
 use core::{
-    cell::{Cell, OnceCell, RefCell},
+    cell::{Cell, OnceCell},
     net::{IpAddr, SocketAddr},
     num::NonZeroU8,
 };
@@ -217,14 +221,16 @@ impl StreamIo<'_> {
         out: &mut [u8],
         timestamps: Option<&mut Option<RxReadTimestamps>>,
     ) -> Result<StreamRead, EndpointError> {
-        let endpoint = self.endpoint;
-        let slot = endpoint.slots[self.id.slot].as_mut().unwrap();
-        let mut update = None;
-        let read = slot.read_with_state(endpoint.now, self.reserved, out, timestamps, &mut update)?;
-        if let Some(update) = update {
-            update.apply(endpoint, self.id.slot);
-        }
-        Ok(read)
+        let index = self.id.slot;
+        self.endpoint.with_owner_turn(self.id, |endpoint, finish| {
+            let mut update = None;
+            let slot = endpoint.slots[index].as_mut().unwrap();
+            let read = slot.read_with_state(
+                endpoint.now, self.reserved, out, timestamps, &mut update,
+            )?;
+            ReadUpdate::finish(endpoint, index, &read, update, finish);
+            Ok(read)
+        })
     }
 
     pub fn read(self, out: &mut [u8]) -> Result<usize, EndpointError> {
@@ -235,12 +241,14 @@ impl StreamIo<'_> {
     /// clock would wait for input. A reservation keeps its ordinary read
     /// path, including invalidation of provisional send state.
     pub fn read_with_wait(self, out: &mut [u8]) -> Result<(usize, bool), EndpointError> {
-        let endpoint = self.endpoint;
-        let slot = endpoint.slots[self.id.slot].as_mut().unwrap();
-        let available = slot.connection.open_readable_bytes();
-        let (read, update) = slot.read_open(endpoint.now, self.reserved, out, available)?;
-        update.apply(endpoint, self.id.slot);
-        Ok(read)
+        let index = self.id.slot;
+        self.endpoint.with_owner_turn(self.id, |endpoint, finish| {
+            let slot = endpoint.slots[index].as_mut().unwrap();
+            let available = slot.connection.open_readable_bytes();
+            let (read, update) = slot.read_open(endpoint.now, self.reserved, out, available)?;
+            update.apply(endpoint, index, finish);
+            Ok(read)
+        })
     }
 
     /// Queue bytes with PUSH at the end, retaining the timestamp request for
@@ -250,106 +258,144 @@ impl StreamIo<'_> {
         bytes: &[u8],
         timestamp: Option<TxTimestampRequest>,
     ) -> Result<usize, EndpointError> {
-        self.write_copy(bytes, true, false, false, None, timestamp)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn write_copy(
-        self,
-        bytes: &[u8],
-        push: bool,
-        more: bool,
-        end_of_record: bool,
-        lowat: Option<u32>,
-        request: Option<TxTimestampRequest>,
-    ) -> Result<usize, EndpointError> {
-        let endpoint = self.endpoint;
-        let connection = &mut endpoint.slots[self.id.slot].as_mut().unwrap().connection;
-        if self.reserved {
-            connection.forget_reserved_undo();
-        } else if !connection.at_time(endpoint.now) {
-            connection.update_time(endpoint.now)?;
-        }
-        let room = endpoint.prepare_write_accessed(
-            self.id,
-            bytes.len(),
-            lowat,
-            request,
-            SendWriteKind::Copy,
-        )?;
-        let index = self.id.slot;
-        let result = endpoint.slots[index]
-            .as_mut()
-            .unwrap()
-            .connection
-            .write_prepared_in(
-                &mut endpoint.tx_pool,
-                bytes,
-                push,
-                more,
-                end_of_record,
-                room,
-                request,
-            );
-        endpoint.settle_tx_pool_charge();
-        let count = match result {
-            Ok(count) => {
-                if count < room
-                    && endpoint.slots[index]
-                        .as_ref()
-                        .unwrap()
-                        .connection
-                        .send_memory_throttled()
-                    && endpoint.slots[index].as_ref().unwrap().memory_retry.is_none()
-                {
-                    endpoint.memory_throttled(index);
-                }
-                count
-            }
-            Err(err) => {
-                if err == Error::WouldBlock
-                    && endpoint.slots[index]
-                        .as_ref()
-                        .unwrap()
-                        .connection
-                        .send_memory_throttled()
-                    && endpoint.slots[index].as_ref().unwrap().memory_retry.is_none()
-                {
-                    endpoint.memory_throttled(index);
-                }
-                return Err(err.into());
-            }
-        };
-        let slot = endpoint.slots[index].as_mut().unwrap();
-        // Appending to a synchronized stream leaves new unsent bytes. It
-        // changes the write timers and can free a memory-waiting writer,
-        // but cannot advance SND.UNA or the managed path's delivery.
-        if count != 0
-            && !self.reserved
-            && slot.mapped
-            && slot.connection.state() == State::Established
-            && slot.steady()
-            && !slot.connection.refresh_after_write()
-            && !slot.connection.managed_results.unpublished()
-        {
-            debug_assert!(!slot.connection.output_idle());
-            if slot.listener.is_none() && !slot.released && slot.connection.events_pending() {
-                endpoint.events.push(index);
-            }
-            endpoint.output.push(index);
-            endpoint.defer_deadline(index);
-        } else {
-            endpoint.refresh(index);
-        }
-        Ok(count)
+        self.endpoint
+            .write_copy(self.id, bytes, true, false, false, None, timestamp)
     }
 
     pub fn read_terminal(self, out: &mut [u8]) -> Result<usize, EndpointError> {
-        self.endpoint.slots[self.id.slot].as_mut().unwrap().read_terminal(
-            self.endpoint.now,
-            self.reserved,
-            out,
+        let index = self.id.slot;
+        self.endpoint.with_owner_turn(self.id, |endpoint, _| {
+            endpoint.slots[index].as_mut().unwrap().read_terminal(endpoint.now, self.reserved, out)
+        })
+    }
+}
+
+// A validated live writer and the endpoint resources its write may change.
+// A budget return can refresh *this* slot through the FIFO waiter list. The
+// caller ends this borrow before such a wake and reacquires it afterwards.
+struct WriteSlot<'a> {
+    slot: &'a mut Slot,
+    pool: &'a mut TxPool,
+    pool_charged: &'a mut usize,
+    budget: &'a mut crate::memory::Budget,
+    waiters: &'a mut ReadyQueue,
+    config: &'a EndpointConfig,
+    now: Instant,
+}
+
+struct CopyWrite<'a> {
+    bytes: &'a [u8],
+    push: bool,
+    more: bool,
+    end_of_record: bool,
+}
+
+enum WriteInput<'a> {
+    Copy { write: CopyWrite<'a>, finish: bool },
+    Prepare { len: usize, kind: SendWriteKind },
+}
+
+struct WriteGrant {
+    approved: usize,
+    refused_total: Option<usize>,
+    wake: bool,
+}
+
+enum WriteGrowth {
+    Granted(WriteGrant),
+    // The idle tail was returned. Refresh the FIFO before deciding how much
+    // this writer can grow. Its original charge is the accounting baseline.
+    WakeAfterReclaim { old_charge: usize },
+}
+
+impl WriteSlot<'_> {
+    // True when the return must run the endpoint's FIFO wake before the
+    // write continues. A return to an empty queue also clears the group flag.
+    fn recharge(&mut self, old: usize, new: usize) -> bool {
+        if !Endpoint::adjust_charge(self.budget, self.config, self.now, old, new) {
+            return false;
+        }
+        if self.waiters.is_empty() {
+            self.budget.set_waiting(false);
+            return false;
+        }
+        true
+    }
+
+    // Compare storage bytes at the append site. Only a changed charge
+    // needs the budget and waiter queue.
+    #[inline(always)]
+    fn settle_pool_charge(&mut self) -> bool {
+        let new = self.pool.storage_bytes();
+        if new == *self.pool_charged {
+            return false;
+        }
+        let old = core::mem::replace(self.pool_charged, new);
+        self.recharge(old, new)
+    }
+
+    fn stop_wait(&mut self, index: usize) {
+        Endpoint::clear_memory_wait(Some(self.slot), self.waiters, self.budget, index);
+    }
+
+    fn growth_room(&self, own_charge: usize) -> usize {
+        let connection = &self.slot.connection;
+        Endpoint::send_growth_budget(
+            self.config,
+            self.budget,
+            connection,
+            own_charge.saturating_add(connection.send_chunk_bytes()),
         )
+    }
+
+    #[inline(never)]
+    fn prepare_write_growth(&mut self, accepted: usize, kind: SendWriteKind) -> WriteGrowth {
+        let old_charge = self.slot.connection.buffer_charge();
+        let mut available = self.growth_room(old_charge);
+        if self.shrink_for_growth(accepted, kind, available) {
+            if self.settle_pool_charge() {
+                return WriteGrowth::WakeAfterReclaim { old_charge };
+            }
+            available = self.growth_room(old_charge);
+        }
+        WriteGrowth::Granted(self.grow_prefix(old_charge, accepted, kind, available))
+    }
+
+    fn grow_prefix(
+        &mut self,
+        old_charge: usize,
+        accepted: usize,
+        kind: SendWriteKind,
+        available: usize,
+    ) -> WriteGrant {
+        let before = self.budget.allocated();
+        let (approved, refused) = self
+            .slot
+            .connection
+            .grow_send_prefix_in(self.pool, accepted, kind, available);
+        WriteGrant {
+            approved,
+            refused_total: refused.map(|wanted| before.saturating_add(wanted)),
+            wake: self.recharge(old_charge, self.slot.connection.buffer_charge()),
+        }
+    }
+
+    // Before refusing storage under a tight budget, an idle tail that this
+    // write needs to replace can be returned. Its return precedes admission.
+    fn shrink_for_growth(&mut self, accepted: usize, kind: SendWriteKind, room: usize) -> bool {
+        if !self.pool.has_idle_tail() {
+            return false;
+        }
+        let needed = match kind {
+            SendWriteKind::Copy if accepted <= self.pool.tail_remaining() => return false,
+            SendWriteKind::Copy => self.pool.growth_bytes(accepted),
+            SendWriteKind::Shared { .. } => 4096,
+        };
+        if room >= needed {
+            return false;
+        }
+        self.pool.shrink();
+        true
     }
 }
 
@@ -362,12 +408,32 @@ struct ReadUpdate {
 
 impl ReadUpdate {
     #[inline(always)]
-    fn apply(self, endpoint: &mut Endpoint, index: usize) {
+    fn finish(
+        endpoint: &mut Endpoint,
+        index: usize,
+        read: &StreamRead,
+        update: Option<Self>,
+        finish: bool,
+    ) {
+        if let Some(update) = update {
+            update.apply(endpoint, index, finish);
+        } else if finish && matches!(read, StreamRead::Connecting | StreamRead::Empty) {
+            endpoint.timer_turn = TimerTurn::Open;
+        }
+    }
+
+    #[inline(always)]
+    fn apply(self, endpoint: &mut Endpoint, index: usize, finish: bool) {
         let settled = self.settled && endpoint.memory_waiters.is_empty();
         if let Some((old, new)) = self.charge {
             endpoint.recharge(old, new);
         }
         if settled {
+            // The previous entry still names the exact same deadline after
+            // this quiet read. An enclosing turn can have earlier changes.
+            if finish {
+                endpoint.timer_turn = TimerTurn::Open;
+            }
             if !self.output_checked {
                 endpoint.queue_connection_output(index);
             } else {
@@ -381,7 +447,7 @@ impl ReadUpdate {
                 );
             }
         } else {
-            endpoint.refresh(index);
+            endpoint.refresh_in_turn(index, finish);
         }
     }
 }
@@ -415,7 +481,8 @@ pub struct FreshTransmit<'a> {
     progress_una: &'a mut [u32],
     managed_context: Option<ntcp_path::ContextId>,
     owner: ConnectionId,
-    attempt: crate::TransmitAttempt,
+    attempt: &'a mut OnceCell<crate::TransmitAttempt>,
+    reservation: Cell<Option<&'a mut crate::output_reservation::OutputReservation>>,
     packet: OnceCell<Transmit>,
     selected: &'a SelectedOutput,
     bytes: &'a mut [u8],
@@ -447,8 +514,16 @@ impl FreshTransmit<'_> {
             )
         })
     }
+    /// Issue this offer's identity on first request. If the offer is retained,
+    /// the returned token names the captured packet.
     pub fn attempt(&self) -> crate::TransmitAttempt {
-        self.attempt
+        *self.attempt.get_or_init(|| {
+            self.reservation
+                .take()
+                .expect("unissued fresh attempt")
+                .token()
+                .expect("preflighted fresh attempt")
+        })
     }
     pub fn managed_context(&self) -> Option<ntcp_path::ContextId> {
         self.managed_context
@@ -592,23 +667,30 @@ struct FreshOffer<'a> {
     bytes: &'a mut [u8],
     offset: usize,
     pending: Option<SelectedOutput>,
-    // Arm after selection has committed. A physical receipt disarms capture.
-    attempt: Option<crate::TransmitAttempt>,
+    // Arm only after selection commits and disarm on the physical receipt.
+    reservation: Option<usize>,
+    attempt: OnceCell<crate::TransmitAttempt>,
     record: Option<crate::connection::StreamRecord>,
 }
 
 impl Drop for FreshOffer<'_> {
     #[inline]
     fn drop(&mut self) {
-        if let Some(attempt) = self.attempt {
-            self.capture_unsubmitted(attempt);
+        if self.reservation.is_some() {
+            self.capture_unsubmitted();
         }
     }
 }
 
 impl FreshOffer<'_> {
     #[cold]
-    fn capture_unsubmitted(&mut self, attempt: crate::TransmitAttempt) {
+    fn capture_unsubmitted(&mut self) -> FreshPoll {
+        let index = self.reservation.take().unwrap();
+        let attempt = self.attempt.take().unwrap_or_else(|| {
+            self.endpoint.reservations[index]
+                .token()
+                .expect("preflighted fresh attempt")
+        });
         let selected = self.pending.unwrap();
         self.endpoint.output.move_to_back(self.owner.slot);
         let slot = self.endpoint.slots[self.owner.slot].as_mut().unwrap();
@@ -628,6 +710,10 @@ impl FreshOffer<'_> {
                 None,
             )
             .expect("live scalar transmit owner");
+        FreshPoll::Reserved {
+            more_work: true,
+            attempt,
+        }
     }
 }
 
@@ -1359,10 +1445,12 @@ impl Slot {
         let result = if terminal {
             self.read_terminal(now, reserved, out).map(|len| (len, false))
         } else {
-            self.read_open(now, reserved, out, available).map(|(read, changes)| {
-                *update = Some(changes);
-                read
-            })
+            self.read_open(now, reserved, out, available)
+                .map(|(read, changes)| {
+                    *update = Some(changes);
+                    read
+                })
+                .map_err(EndpointError::Connection)
         };
         Ok(StreamRead::Read {
             state,
@@ -1379,7 +1467,7 @@ impl Slot {
         reserved: bool,
         out: &mut [u8],
         available: usize,
-    ) -> Result<((usize, bool), ReadUpdate), EndpointError> {
+    ) -> Result<((usize, bool), ReadUpdate), Error> {
         let connection = &mut self.connection;
         // A successful open read takes min(available, out.len()). Neither a
         // clock advance nor receive tuning changes its input, state or FIN.
@@ -1486,11 +1574,21 @@ impl Slot {
 
     // The slot's next timer: the connection's, or the retry of a wait for
     // memory if that comes first.
+    #[inline(always)]
     fn deadline(&self) -> Option<Instant> {
-        match (self.connection.next_deadline(), self.memory_retry) {
+        match (self.connection.scheduled_deadline(), self.memory_retry) {
             (Some(deadline), Some(retry)) => Some(deadline.min(retry)),
             (deadline, retry) => deadline.or(retry),
         }
+    }
+
+    #[cfg(test)]
+    fn reference_deadline(&self) -> Option<Instant> {
+        self.connection
+            .next_deadline()
+            .into_iter()
+            .chain(self.memory_retry)
+            .min()
     }
 }
 // What a segment's tuple names: a connection slot or a TIME-WAIT record.
@@ -1677,10 +1775,7 @@ pub struct Endpoint {
     // their refresh and reclaim.
     ledger_split_refusals: u64,
     deadlines: SocketTimers,
-    // Steady connections whose `deadlines` entry is stale: touched since
-    // they last settled, each resolved once when a timer query comes.
-    stale_deadlines: RefCell<ReadyQueue>,
-    socket_poll_at: Instant,
+    timer_turn: TimerTurn,
     // The owner's timer wheel geometry: how far ahead a timer may be set.
     timer_wheel: crate::TimerWheelGeometry,
     // The owner's timer wheel: TIME-WAIT records' timers.
@@ -1993,10 +2088,7 @@ impl Endpoint {
                 una
             },
             deadlines: SocketTimers::new(count).map_err(|_| Error::NoMemory)?,
-            stale_deadlines: RefCell::new(
-                ReadyQueue::new(count).map_err(|_| Error::NoMemory)?,
-            ),
-            socket_poll_at: 0,
+            timer_turn: TimerTurn::Outside,
             timer_wheel: config.timer_wheel_geometry()?,
             wheel: {
                 let mut wheel = crate::wheel::Wheel::new(config.timer_wheel_geometry()?)
@@ -2364,7 +2456,7 @@ impl Endpoint {
     ) -> Result<&mut Slot, EndpointError> {
         let reserved = self.is_output_reserved(id);
         let now = self.now;
-        let slot = self.retained_slot_mut(id)?;
+        let slot = id.retained_slot_mut(&mut self.slots)?;
         if slot.released {
             return Err(EndpointError::InvalidHandle);
         }
@@ -2372,8 +2464,13 @@ impl Endpoint {
             if invalidate_undo {
                 slot.connection.forget_reserved_undo();
             }
-        } else {
+        } else if !slot.connection.at_time(now) {
+            let publish = self.timer_turn != TimerTurn::Owner(id)
+                && !slot.connection.quiet_advance(now);
             slot.connection.update_time(now)?;
+            if publish {
+                self.deadlines.set(id.slot, slot.deadline());
+            }
         }
         Ok(slot)
     }
@@ -2741,13 +2838,29 @@ impl Endpoint {
         self.wake_memory_waiters();
     }
 
-    // Storage charged `old` bytes now holds `new`.
+    // Storage charged `old` bytes now holds `new`. A return also wakes the
+    // FIFO, which may visit the owner of the storage as well as other slots.
     fn recharge(&mut self, old: usize, new: usize) {
-        if new > old {
-            self.charge(new - old);
-        } else if new < old {
-            self.uncharge(old - new);
+        if Self::adjust_charge(&mut self.budget, &self.config, self.now, old, new) {
+            self.wake_memory_waiters();
         }
+    }
+
+    fn adjust_charge(
+        budget: &mut crate::memory::Budget,
+        config: &EndpointConfig,
+        now: Instant,
+        old: usize,
+        new: usize,
+    ) -> bool {
+        if new > old {
+            let memory = budget.memory(config.buffer_memory());
+            budget.raise(new - old, now, memory);
+        } else if new < old {
+            budget.reduce(old - new, now, config.buffer_memory().low);
+            return true;
+        }
+        false
     }
 
     //= https://www.rfc-editor.org/rfc/rfc7323#section-7.1
@@ -3085,12 +3198,6 @@ impl Endpoint {
             let old = core::mem::replace(&mut self.tx_pool_charged, storage);
             self.recharge(old, storage);
         }
-    }
-
-    #[cold]
-    fn shrink_tx_pool(&mut self) {
-        self.tx_pool.shrink();
-        self.settle_tx_pool_charge();
     }
 
     #[inline]
@@ -4368,7 +4475,10 @@ impl Endpoint {
         self.advice.remove(index);
         self.progress.remove(index);
         self.stop_memory_wait(index);
-        self.set_deadline(index, None);
+        if self.timer_turn == TimerTurn::Owner(id) {
+            self.timer_turn = TimerTurn::Open;
+        }
+        self.deadlines.set(index, None);
         if slot.time_wait {
             self.time_wait_slots -= 1;
         }
@@ -4526,23 +4636,27 @@ impl Endpoint {
     // output and managed results: the walk would find nothing else to do,
     // as Linux does that work where it arises, not on every pass.
     fn refresh(&mut self, index: usize) {
+        self.refresh_in_turn(index, false);
+    }
+
+    fn refresh_in_turn(&mut self, index: usize, finish: bool) {
         if let Some(slot) = self.slots[index].as_ref()
             && slot.steady()
             && !slot.connection.refresh_work()
         {
             #[cfg(debug_assertions)]
             self.check_refresh_steady(index);
-            self.refresh_steady(index);
+            self.refresh_steady(index, finish);
             return;
         }
-        self.refresh_walk(index);
+        self.refresh_walk(index, finish);
         if let Some(slot) = self.slots[index].as_mut() {
             slot.connection.settle_refresh_work();
         }
     }
 
     // The part of the walk a steady connection with nothing pending needs.
-    fn refresh_steady(&mut self, index: usize) {
+    fn refresh_steady(&mut self, index: usize, finish: bool) {
         let slot = self.slots[index].as_ref().unwrap();
         if self.managed_context.is_some() && slot.connection.managed_results.unpublished() {
             self.progress.push(index);
@@ -4551,15 +4665,14 @@ impl Endpoint {
         // for a closed connection's reset.
         let reserved = self.slot_output_reserved(index);
         debug_assert_eq!(reserved, self.is_output_reserved(self.id(index)));
+        self.timer_turn.refresh(&self.deadlines, index, slot, reserved, finish);
         if reserved {
-            self.set_deadline(index, None);
             return;
         }
         if slot.application_events_pending() {
             self.events.push(index);
         }
         self.queue_connection_output(index);
-        self.defer_deadline(index);
     }
 
     fn queue_connection_output(&mut self, index: usize) {
@@ -4624,7 +4737,7 @@ impl Endpoint {
     //# timeouts.
     //= https://www.rfc-editor.org/rfc/rfc7413#section-4.2.1
     //# 3. If the SYN-ACK has a Fast Open option with a cookie, the client replaces the cookie and other information as described in the "Client Cookie Handling" section (Section 4.1.3). Otherwise, if the SYN-ACK is first seen and not a (spurious) retransmission, the client MAY remove the server information from the cookie cache. If the SYN-ACK is a spurious retransmission, the client does nothing to the cookie cache for the reasons below.
-    fn refresh_walk(&mut self, index: usize) {
+    fn refresh_walk(&mut self, index: usize, finish: bool) {
         // RFC 7413 §5.1: retain recent remote resets in admission accounting.
         // Sixty seconds and latest-reset batch retention are local policy.
         let reset_cooldown = self.config.connection.timebase.ticks_from_us(60_000_000);
@@ -4748,7 +4861,8 @@ impl Endpoint {
             self.progress.push(index);
         }
         if self.slot_output_reserved(index) {
-            self.set_deadline(index, None);
+            let slot = self.slots[index].as_ref().unwrap();
+            self.timer_turn.refresh(&self.deadlines, index, slot, true, finish);
             return;
         }
         if let Some(slot) = &self.slots[index]
@@ -4837,9 +4951,8 @@ impl Endpoint {
                 self.events.push(self.config.max_connections + parent.slot);
             }
         }
-        let deadline = self.slots[index].as_ref().unwrap().deadline();
-        self.set_deadline(index, deadline);
         let slot = self.slots[index].as_ref().unwrap();
+        self.timer_turn.refresh(&self.deadlines, index, slot, false, finish);
         if slot.listener.is_none() && !slot.released && slot.connection.events_pending() {
             self.events.push(index);
         }
@@ -5265,6 +5378,30 @@ impl Endpoint {
         metadata: Option<&crate::RxPacketMetadata>,
         backing: Option<&mut Option<RxFrame>>,
     ) -> Result<InputDisposition, EndpointError> {
+        self.with_owner_turn(
+            self.id(index),
+            #[inline(always)]
+            |endpoint, finish| {
+                endpoint.input_connection_turn::<PREDICTED>(
+                    now, index, traffic_class, received_options, segment, metadata, backing, finish,
+                )
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn input_connection_turn<const PREDICTED: bool>(
+        &mut self,
+        now: Instant,
+        index: usize,
+        traffic_class: u8,
+        received_options: Option<(&Ipv4Options, Option<&SourceRoute>)>,
+        segment: &wire::Segment<'_>,
+        metadata: Option<&crate::RxPacketMetadata>,
+        backing: Option<&mut Option<RxFrame>>,
+        finish: bool,
+    ) -> Result<InputDisposition, EndpointError> {
         debug_assert!(!PREDICTED || (segment.header.flags & SYN == 0 && received_options.is_none()));
         let reserved = self.slot_output_reserved(index);
         debug_assert_eq!(reserved, self.is_output_reserved(self.id(index)));
@@ -5418,7 +5555,7 @@ impl Endpoint {
             self.recharge(old, new);
         }
         self.maybe_shrink_and_settle_tx_pool();
-        self.refresh(index);
+        self.refresh_in_turn(index, finish);
         Ok(if held {
             InputDisposition::Dropped
         } else {
@@ -6063,6 +6200,23 @@ impl Endpoint {
         Ok(Some(InputDisposition::Processed))
     }
 
+    #[inline]
+    fn write_slot(&mut self, id: ConnectionId) -> Result<WriteSlot<'_>, EndpointError> {
+        let slot = id.retained_slot_mut(&mut self.slots)?;
+        if slot.released {
+            return Err(EndpointError::InvalidHandle);
+        }
+        Ok(WriteSlot {
+            slot,
+            pool: &mut self.tx_pool,
+            pool_charged: &mut self.tx_pool_charged,
+            budget: &mut self.budget,
+            waiters: &mut self.memory_waiters,
+            config: &self.config,
+            now: self.now,
+        })
+    }
+
     fn prepare_write_metadata(
         &mut self,
         id: ConnectionId,
@@ -6071,114 +6225,174 @@ impl Endpoint {
         timestamp: Option<TxTimestampRequest>,
         kind: SendWriteKind,
     ) -> Result<usize, EndpointError> {
-        self.access_slot(id, true)?;
-        self.prepare_write_accessed(id, len, lowat, timestamp, kind)
+        self.with_write_room(
+            id,
+            WriteInput::Prepare { len, kind },
+            lowat,
+            timestamp,
+            false,
+            |_| Ok(()),
+        )
+        .map(|((), room)| room)
     }
 
-    fn prepare_write_accessed(
+    #[inline(always)]
+    fn with_write_room<T, E: From<EndpointError>>(
         &mut self,
         id: ConnectionId,
-        len: usize,
+        input: WriteInput<'_>,
         lowat: Option<u32>,
         timestamp: Option<TxTimestampRequest>,
-        kind: SendWriteKind,
-    ) -> Result<usize, EndpointError> {
-        let slot = self.slots[id.slot].as_mut().unwrap();
-        let connection = &mut slot.connection;
-        let accepted = connection.write_prefix(len, lowat, timestamp)?;
-        // A write into the existing tail chunk, entries, and ledgers has no
-        // allocation to charge. Only consult the shared budget when storage
-        // can grow.
-        if accepted == 0 || connection.send_storage_fits_in(&self.tx_pool, accepted, kind) {
+        inspect_empty_only: bool,
+        check: impl FnOnce(StreamState<'_>) -> Result<T, E>,
+    ) -> Result<(T, usize), E> {
+        let index = id.slot;
+        let reserved = self.is_output_reserved(id);
+        let mut writer = self.write_slot(id)?;
+        let checked = check(StreamState {
+            connection: &writer.slot.connection,
+            pool: writer.pool,
+        })?;
+        let (len, kind) = match &input {
+            WriteInput::Copy { write, .. } => (write.bytes.len(), SendWriteKind::Copy),
+            WriteInput::Prepare { len, kind } => (*len, *kind),
+        };
+        if inspect_empty_only && len == 0 {
+            return Ok((checked, 0));
+        }
+        let connection = &mut writer.slot.connection;
+        if reserved {
+            connection.forget_reserved_undo();
+        } else if !connection.at_time(writer.now) {
+            connection
+                .update_time(writer.now)
+                .map_err(EndpointError::from)?;
+        }
+        let accepted = connection
+            .write_prefix(len, lowat, timestamp)
+            .map_err(EndpointError::from)?;
+        let room = if accepted == 0 || connection.send_storage_fits_in(writer.pool, accepted, kind)
+        {
             if accepted != 0 {
                 connection.memory_released();
             }
-            if !connection.send_memory_throttled() {
-                if slot.memory_retry.is_some() {
-                    self.stop_memory_wait(id.slot);
-                } else {
-                    debug_assert!(!self.memory_waiters.contains(id.slot));
-                }
+            if writer.slot.memory_retry.is_some() && !connection.send_memory_throttled() {
+                writer.stop_wait(index);
             }
-            return Ok(accepted);
-        }
-        self.prepare_write_growth(id, accepted, lowat, kind)
-    }
-
-    #[inline(never)]
-    fn prepare_write_growth(
-        &mut self,
-        id: ConnectionId,
-        accepted: usize,
-        lowat: Option<u32>,
-        kind: SendWriteKind,
-    ) -> Result<usize, EndpointError> {
-        let _ = lowat;
-        let connection = &self.slots[id.slot].as_ref().unwrap().connection;
-        let own_charge = connection.buffer_charge();
-        let fair_share = own_charge.saturating_add(connection.send_chunk_bytes());
-        let mut available = self.send_growth_room(connection, fair_share);
-        // Before refusing on a tight budget, reclaim any idle unreferenced
-        // tail chunk when this write would need a new chunk anyway (or is a
-        // shared write that doesn't use the tail chunk).
-        if self.tx_pool.has_idle_tail() {
-            let needs_new_chunk = match kind {
-                SendWriteKind::Copy => accepted > self.tx_pool.tail_remaining(),
-                SendWriteKind::Shared { .. } => true,
+            accepted
+        } else {
+            let grant = match writer.prepare_write_growth(accepted, kind) {
+                WriteGrowth::Granted(grant) => grant,
+                WriteGrowth::WakeAfterReclaim { old_charge } => {
+                    self.wake_memory_waiters();
+                    writer = self.write_slot(id)?;
+                    let available = writer.growth_room(writer.slot.connection.buffer_charge());
+                    writer.grow_prefix(old_charge, accepted, kind, available)
+                }
             };
-            if needs_new_chunk {
-                let needed_hint = match kind {
-                    SendWriteKind::Copy => self.tx_pool.growth_bytes(accepted),
-                    SendWriteKind::Shared { .. } => 4096,
-                };
-                if available < needed_hint {
-                    self.shrink_tx_pool();
-                    let connection = &self.slots[id.slot].as_ref().unwrap().connection;
-                    let fair_share = connection
-                        .buffer_charge()
-                        .saturating_add(connection.send_chunk_bytes());
-                    available = self.send_growth_room(connection, fair_share);
+            if grant.wake {
+                self.wake_memory_waiters();
+                writer = self.write_slot(id)?;
+            }
+            if let Some(total) = grant.refused_total {
+                let memory = writer.budget.memory(writer.config.buffer_memory());
+                writer.budget.attempted(total, writer.now, memory);
+                if writer.budget.under_pressure() {
+                    writer
+                        .slot
+                        .connection
+                        .moderate_send_in(writer.pool, grant.approved);
                 }
+                // Registration can visit other waiters after a group return.
+                self.memory_throttled(index);
+                writer = self.write_slot(id)?;
+                grant.approved.min(accepted)
+            } else {
+                writer.stop_wait(index);
+                grant.approved
             }
+        };
+        let WriteInput::Copy { write: copy, finish } = input else {
+            return Ok((checked, room));
+        };
+        let result = writer.slot.connection.write_prepared_in(
+            writer.pool,
+            copy.bytes,
+            copy.push,
+            copy.more,
+            copy.end_of_record,
+            room,
+            timestamp,
+        );
+        if writer.settle_pool_charge() {
+            self.wake_memory_waiters();
+            writer = self.write_slot(id)?;
         }
-        let before = self.budget.allocated();
-        let connection = &mut self.slots[id.slot].as_mut().unwrap().connection;
-        let (approved, refused) =
-            connection.grow_send_prefix_in(&self.tx_pool, accepted, kind, available);
-        let charge = connection.buffer_charge();
-        self.recharge(own_charge, charge);
-        if let Some(wanted) = refused {
-            // As __sk_mem_raise_allocated, the allocation tried enters
-            // pressure if it passes the threshold, refused or not, and a
-            // suppressed send allocation moderates the send limit.
-            let memory = self.memory();
-            self.budget
-                .attempted(before.saturating_add(wanted), self.now, memory);
-            if self.budget.under_pressure() {
-                self.slots[id.slot]
-                    .as_mut()
-                    .unwrap()
-                    .connection
-                    .moderate_send_in(&self.tx_pool, approved);
+        if (result == Err(Error::WouldBlock) || result.is_ok_and(|count| count < room))
+            && writer.slot.connection.send_memory_throttled()
+            && writer.slot.memory_retry.is_none()
+        {
+            self.memory_throttled(index);
+            writer = self.write_slot(id)?;
+        }
+        let count = result.map_err(EndpointError::from)?;
+        let slot = writer.slot;
+        // Appending to a synchronized stream leaves new unsent bytes. It
+        // changes the write timers and can free a memory-waiting writer,
+        // but cannot advance SND.UNA or the managed path's delivery.
+        if count != 0
+            && !reserved
+            && slot.mapped
+            && slot.connection.state() == State::Established
+            && slot.steady()
+            && !slot.connection.refresh_after_write()
+            && !slot.connection.managed_results.unpublished()
+        {
+            debug_assert!(!slot.connection.output_idle());
+            let events = slot.application_events_pending();
+            if finish {
+                let next = slot.deadline();
+                self.deadlines.set(index, next);
+                self.timer_turn = TimerTurn::Open;
             }
-            self.memory_throttled(id.slot);
-            return Ok(approved.min(accepted));
+            if events {
+                self.events.push(index);
+            }
+            self.output.push(index);
+        } else {
+            self.refresh_in_turn(index, finish);
         }
-        self.stop_memory_wait(id.slot);
-        Ok(approved)
+        Ok((checked, count))
     }
 
     // What `connection`, charged `charge`, may add to the budget for its send
-    // storage, after Linux's __sk_mem_raise_allocated: what the hard cap
-    // leaves, except that a tuned send direction which holds at least its
-    // floor and its fair share of the cap (charge · live connections ≥ cap)
-    // may not pass the pressure threshold, and under pressure may not grow.
-    // A fixed (untuned) direction is held to the hard cap alone.
+    // storage, after Linux's __sk_mem_raise_allocated: a tuned direction at
+    // its floor and fair share may not pass the pressure threshold, and
+    // under pressure may not grow. Otherwise only the hard cap applies.
+    fn send_growth_budget(
+        config: &EndpointConfig,
+        budget: &crate::memory::Budget,
+        connection: &Connection,
+        charge: usize,
+    ) -> usize {
+        let room = budget
+            .high(config.max_buffer_bytes)
+            .saturating_sub(budget.allocated());
+        if !connection.send_tuned() || connection.send_below_min() {
+            return room;
+        }
+        let memory = budget.memory(config.buffer_memory());
+        if charge.saturating_mul(budget.sockets()) < memory.high {
+            room
+        } else if budget.under_pressure() {
+            0
+        } else {
+            room.min(memory.pressure.saturating_sub(budget.allocated()))
+        }
+    }
+
     fn send_growth_room(&self, connection: &Connection, charge: usize) -> usize {
-        self.growth_room(
-            connection.send_tuned() && !connection.send_below_min(),
-            || charge,
-        )
+        Self::send_growth_budget(&self.config, &self.budget, connection, charge)
     }
 
     // The budget's room for a connection's receive memory: Linux's
@@ -6252,23 +6466,6 @@ impl Endpoint {
         }
     }
 
-    // What the hard cap leaves, and when `pressured`, Linux's limits past
-    // tcp_mem[1] for a connection charged `charge` that holds its fair share.
-    fn growth_room(&self, pressured: bool, charge: impl FnOnce() -> usize) -> usize {
-        let room = self.buffer_room();
-        if !pressured {
-            return room;
-        }
-        let memory = self.memory();
-        if charge().saturating_mul(self.budget.sockets()) < memory.high {
-            room
-        } else if self.budget.under_pressure() {
-            0
-        } else {
-            room.min(memory.pressure.saturating_sub(self.budget.allocated()))
-        }
-    }
-
     // A write of the connection at `index` found its storage growth refused.
     // Besides the wakes that returns bring (`wake_memory_waiters`), it looks
     // again after a random delay, as Linux's sk_stream_wait_memory sleeps a
@@ -6297,8 +6494,9 @@ impl Endpoint {
             let slot = self.slots[index].as_mut().unwrap();
             slot.memory_retry = Some(retry);
             // A write refused whole refreshes nothing.
-            let deadline = slot.deadline();
-            self.set_deadline(index, deadline);
+            let reserved = self.slot_output_reserved(index);
+            let slot = self.slots[index].as_ref().unwrap();
+            self.timer_turn.refresh(&self.deadlines, index, slot, reserved, false);
         }
     }
 
@@ -6381,16 +6579,30 @@ impl Endpoint {
 
     // The connection at `index` waits for memory no more.
     fn stop_memory_wait(&mut self, index: usize) {
-        if let Some(slot) = self.slots[index].as_mut() {
+        Self::clear_memory_wait(
+            self.slots[index].as_mut(),
+            &mut self.memory_waiters,
+            &mut self.budget,
+            index,
+        );
+    }
+
+    fn clear_memory_wait(
+        slot: Option<&mut Slot>,
+        waiters: &mut ReadyQueue,
+        budget: &mut crate::memory::Budget,
+        index: usize,
+    ) {
+        if let Some(slot) = slot {
             if slot.memory_retry.is_none() {
-                debug_assert!(!self.memory_waiters.contains(index));
+                debug_assert!(!waiters.contains(index));
                 return;
             }
             slot.memory_retry = None;
         }
-        self.memory_waiters.remove(index);
-        if self.memory_waiters.is_empty() {
-            self.budget.set_waiting(false);
+        waiters.remove(index);
+        if waiters.is_empty() {
+            budget.set_waiting(false);
         }
     }
 
@@ -6423,33 +6635,35 @@ impl Endpoint {
         end_of_record: bool,
         lowat: Option<u32>,
     ) -> Result<usize, EndpointError> {
-        // A span the connection may not take grows nothing.
-        if !payload.is_empty()
-            && !self
-                .slot(id)?
+        self.with_owner_turn(id, |endpoint, finish| {
+            // A span the connection may not take grows nothing.
+            if !payload.is_empty()
+                && !endpoint
+                    .slot(id)?
+                    .connection
+                    .admits_shared(&payload, Self::MAX_SHARED_SEGMENTS)
+            {
+                return Err(Error::InvalidArgument.into());
+            }
+            let new_entries = if payload.is_empty() {
+                0
+            } else {
+                endpoint.slot(id)?.connection.needed_entries_for_shared(&payload)
+            };
+            let room = endpoint.prepare_write_metadata(
+                id,
+                payload.len(),
+                lowat,
+                None,
+                SendWriteKind::Shared { new_entries },
+            )?;
+            let result = endpoint
+                .slot_mut(id)?
                 .connection
-                .admits_shared(&payload, Self::MAX_SHARED_SEGMENTS)
-        {
-            return Err(Error::InvalidArgument.into());
-        }
-        let new_entries = if payload.is_empty() {
-            0
-        } else {
-            self.slot(id)?.connection.needed_entries_for_shared(&payload)
-        };
-        let room = self.prepare_write_metadata(
-            id,
-            payload.len(),
-            lowat,
-            None,
-            SendWriteKind::Shared { new_entries },
-        )?;
-        let result = self
-            .slot_mut(id)?
-            .connection
-            .write_shared_prepared(payload, more, end_of_record, room);
-        self.refresh(id.slot);
-        result.map_err(Into::into)
+                .write_shared_prepared(payload, more, end_of_record, room);
+            endpoint.refresh_in_turn(id.slot, finish);
+            result.map_err(Into::into)
+        })
     }
 
     pub fn write(&mut self, id: ConnectionId, bytes: &[u8]) -> Result<usize, EndpointError> {
@@ -6622,38 +6836,40 @@ impl Endpoint {
         lowat: Option<u32>,
         request: TxTimestampRequest,
     ) -> Result<usize, EndpointError> {
-        let room = self
-            .slot(id)?
-            .connection
-            .check_write_admission(lowat, request)?;
-        let count = capacity.min(room);
-        let mut approved = self.prepare_write_metadata(
-            id,
-            count,
-            lowat,
-            Some(request),
-            SendWriteKind::Copy,
-        )?;
-        if approved > 0 {
-            if !self.tx_pool.ensure_tail_for(approved) {
-                let slot = self.slots[id.slot].as_mut().unwrap();
-                slot.connection.throttle_send();
-                if slot.memory_retry.is_none() {
-                    self.memory_throttled(id.slot);
+        self.with_owner_turn(id, |endpoint, _| {
+            let room = endpoint
+                .slot(id)?
+                .connection
+                .check_write_admission(lowat, request)?;
+            let count = capacity.min(room);
+            let mut approved = endpoint.prepare_write_metadata(
+                id,
+                count,
+                lowat,
+                Some(request),
+                SendWriteKind::Copy,
+            )?;
+            if approved > 0 {
+                if !endpoint.tx_pool.ensure_tail_for(approved) {
+                    let slot = endpoint.slots[id.slot].as_mut().unwrap();
+                    slot.connection.throttle_send();
+                    if slot.memory_retry.is_none() {
+                        endpoint.memory_throttled(id.slot);
+                    }
+                    approved = endpoint.slots[id.slot]
+                        .as_ref()
+                        .unwrap()
+                        .connection
+                        .allocated_send_room_in(&endpoint.tx_pool);
                 }
-                approved = self.slots[id.slot]
-                    .as_ref()
-                    .unwrap()
-                    .connection
-                    .allocated_send_room_in(&self.tx_pool);
+                endpoint.settle_tx_pool_charge();
             }
-            self.settle_tx_pool_charge();
-        }
-        // Storage refused for memory admits what the allocated storage holds.
-        match count.min(approved) {
-            0 => Err(Error::WouldBlock.into()),
-            count => Ok(count),
-        }
+            // Storage refused for memory admits what the allocated storage holds.
+            match count.min(approved) {
+                0 => Err(Error::WouldBlock.into()),
+                count => Ok(count),
+            }
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6688,8 +6904,72 @@ impl Endpoint {
         lowat: Option<u32>,
         request: Option<TxTimestampRequest>,
     ) -> Result<usize, EndpointError> {
-        self.stream_io(id)?
-            .write_copy(bytes, push, more, end_of_record, lowat, request)
+        self.write_copy_checked(
+            id,
+            CopyWrite {
+                bytes,
+                push,
+                more,
+                end_of_record,
+            },
+            lowat,
+            request,
+            false,
+            |_| Ok(()),
+        )
+        .map(|((), count)| count)
+    }
+
+    /// Inspect a live writer before queuing a scalar PUSH write. The check's
+    /// result accompanies the accepted count. An empty slice only inspects
+    /// the stream, and a failed check leaves its clock and send state alone.
+    #[inline]
+    pub fn write_stream_checked<T, E: From<EndpointError>>(
+        &mut self,
+        id: ConnectionId,
+        bytes: &[u8],
+        timestamp: Option<TxTimestampRequest>,
+        check: impl FnOnce(StreamState<'_>) -> Result<T, E>,
+    ) -> Result<(T, usize), E> {
+        self.write_copy_checked(
+            id,
+            CopyWrite {
+                bytes,
+                push: true,
+                more: false,
+                end_of_record: false,
+            },
+            None,
+            timestamp,
+            true,
+            check,
+        )
+    }
+
+    #[inline]
+    fn write_copy_checked<T, E: From<EndpointError>>(
+        &mut self,
+        id: ConnectionId,
+        copy: CopyWrite<'_>,
+        lowat: Option<u32>,
+        timestamp: Option<TxTimestampRequest>,
+        inspect_empty_only: bool,
+        check: impl FnOnce(StreamState<'_>) -> Result<T, E>,
+    ) -> Result<(T, usize), E> {
+        self.with_owner_turn(
+            id,
+            #[inline(always)]
+            |endpoint, finish| {
+                endpoint.with_write_room(
+                    id,
+                    WriteInput::Copy { write: copy, finish },
+                    lowat,
+                    timestamp,
+                    inspect_empty_only,
+                    check,
+                )
+            },
+        )
     }
 
     pub fn report_tx_timestamp(
@@ -6796,17 +7076,19 @@ impl Endpoint {
         end_of_record: bool,
         force: bool,
     ) -> Result<(), EndpointError> {
-        self.access_slot(id, true)?;
-        let entries_delta = {
-            let connection = &mut self.slots[id.slot].as_mut().unwrap().connection;
-            connection.finish_send_in(&mut self.tx_pool, end, more, end_of_record, force);
-            connection.settle_send_entries_charge()
-        };
-        if let Some((old, new)) = entries_delta {
-            self.recharge(old, new);
-        }
-        self.refresh(id.slot);
-        Ok(())
+        self.with_owner_turn(id, |endpoint, finish| {
+            endpoint.access_slot(id, true)?;
+            let entries_delta = {
+                let connection = &mut endpoint.slots[id.slot].as_mut().unwrap().connection;
+                connection.finish_send_in(&mut endpoint.tx_pool, end, more, end_of_record, force);
+                connection.settle_send_entries_charge()
+            };
+            if let Some((old, new)) = entries_delta {
+                endpoint.recharge(old, new);
+            }
+            endpoint.refresh_in_turn(id.slot, finish);
+            Ok(())
+        })
     }
 
     pub fn cancel_tx_timestamps(&mut self, id: ConnectionId) -> Result<(), EndpointError> {
@@ -6838,15 +7120,17 @@ impl Endpoint {
     }
 
     pub fn flush(&mut self, id: ConnectionId) -> Result<usize, EndpointError> {
-        self.access_slot(id, true)?;
-        let count = self.slots[id.slot]
-            .as_mut()
-            .unwrap()
-            .connection
-            .flush_in(&mut self.tx_pool)?;
-        self.maybe_shrink_and_settle_tx_pool();
-        self.refresh(id.slot);
-        Ok(count)
+        self.with_owner_turn(id, |endpoint, finish| {
+            endpoint.access_slot(id, true)?;
+            let count = endpoint.slots[id.slot]
+                .as_mut()
+                .unwrap()
+                .connection
+                .flush_in(&mut endpoint.tx_pool)?;
+            endpoint.maybe_shrink_and_settle_tx_pool();
+            endpoint.refresh_in_turn(id.slot, finish);
+            Ok(count)
+        })
     }
     pub fn close(&mut self, id: ConnectionId) -> Result<(), EndpointError> {
         self.reject_if_output_reserved(id)?;
@@ -6855,45 +7139,47 @@ impl Endpoint {
         Ok(())
     }
     pub fn write_urgent(&mut self, id: ConnectionId, bytes: &[u8]) -> Result<usize, EndpointError> {
-        let room =
-            self.prepare_write_metadata(id, bytes.len(), None, None, SendWriteKind::Copy)?;
-        let index = id.slot;
-        let result = self.slots[index]
-            .as_mut()
-            .unwrap()
-            .connection
-            .write_urgent_prepared_in(&mut self.tx_pool, bytes, room);
-        self.settle_tx_pool_charge();
-        let count = match result {
-            Ok(count) => {
-                if count < room
-                    && self.slots[index]
-                        .as_ref()
-                        .unwrap()
-                        .connection
-                        .send_memory_throttled()
-                    && self.slots[index].as_ref().unwrap().memory_retry.is_none()
-                {
-                    self.memory_throttled(index);
+        self.with_owner_turn(id, |endpoint, finish| {
+            let room =
+                endpoint.prepare_write_metadata(id, bytes.len(), None, None, SendWriteKind::Copy)?;
+            let index = id.slot;
+            let result = endpoint.slots[index]
+                .as_mut()
+                .unwrap()
+                .connection
+                .write_urgent_prepared_in(&mut endpoint.tx_pool, bytes, room);
+            endpoint.settle_tx_pool_charge();
+            let count = match result {
+                Ok(count) => {
+                    if count < room
+                        && endpoint.slots[index]
+                            .as_ref()
+                            .unwrap()
+                            .connection
+                            .send_memory_throttled()
+                        && endpoint.slots[index].as_ref().unwrap().memory_retry.is_none()
+                    {
+                        endpoint.memory_throttled(index);
+                    }
+                    count
                 }
-                count
-            }
-            Err(err) => {
-                if err == Error::WouldBlock
-                    && self.slots[index]
-                        .as_ref()
-                        .unwrap()
-                        .connection
-                        .send_memory_throttled()
-                    && self.slots[index].as_ref().unwrap().memory_retry.is_none()
-                {
-                    self.memory_throttled(index);
+                Err(err) => {
+                    if err == Error::WouldBlock
+                        && endpoint.slots[index]
+                            .as_ref()
+                            .unwrap()
+                            .connection
+                            .send_memory_throttled()
+                        && endpoint.slots[index].as_ref().unwrap().memory_retry.is_none()
+                    {
+                        endpoint.memory_throttled(index);
+                    }
+                    return Err(err.into());
                 }
-                return Err(err.into());
-            }
-        };
-        self.refresh(index);
-        Ok(count)
+            };
+            endpoint.refresh_in_turn(index, finish);
+            Ok(count)
+        })
     }
     // Inspect accepted contiguous bytes without consuming receive credit or
     // scheduling output. Terminal eligibility matches read_terminal.
@@ -6913,17 +7199,24 @@ impl Endpoint {
         out: &mut [u8],
         timestamps: Option<&mut Option<RxReadTimestamps>>,
     ) -> Result<StreamRead, EndpointError> {
-        let now = self.now;
-        let reserved = self.has_output_reservations() && self.is_output_reserved(id);
-        let slot = self.retained_slot_mut(id)?;
-        if slot.released {
-            return Err(EndpointError::InvalidHandle);
-        }
-        let mut update = None;
-        let read = slot.read_with_state(now, reserved, out, timestamps, &mut update)?;
-        if let Some(update) = update {
-            update.apply(self, id.slot);
-        }
+        // Keep the transfer in its destination while the owner turn finishes.
+        let mut read = StreamRead::Empty;
+        self.with_owner_turn(
+            id,
+            #[inline(always)]
+            |endpoint, finish| {
+                let reserved = endpoint.has_output_reservations() && endpoint.is_output_reserved(id);
+                let now = endpoint.now;
+                let slot = id.retained_slot_mut(&mut endpoint.slots)?;
+                if slot.released {
+                    return Err(EndpointError::InvalidHandle);
+                }
+                let mut update = None;
+                read = slot.read_with_state(now, reserved, out, timestamps, &mut update)?;
+                ReadUpdate::finish(endpoint, id.slot, &read, update, finish);
+                Ok(())
+            },
+        )?;
         Ok(read)
     }
 
@@ -7804,7 +8097,7 @@ impl Endpoint {
             .occupied
             .iter()
             .filter(|&index| !self.is_output_reserved(self.id(index)))
-            .filter_map(|index| self.slots[index].as_ref()?.deadline());
+            .filter_map(|index| self.slots[index].as_ref()?.reference_deadline());
         let reserved = self.unattempted_reservations.iter().filter_map(|index| {
             let r = self.reservations[index].current.as_ref()?;
             self.retained_slot(r.packet.connection?)
@@ -7836,57 +8129,6 @@ impl Endpoint {
             .timebase
             .ticks_from_us(self.config.connection.time_wait_us);
         self.timer_wheel.lateness_bound(duration)
-    }
-
-    // Input, reads, writes and output selection can each refresh an owner
-    // several times before anything looks at the timer queue, and a drive's
-    // input reaches many owners before the application answers any. Leave
-    // the deadline stale until a timer query, or until a submitted
-    // transmission settles it, as Linux arms a socket's timer at the end of
-    // tcp_ack and tcp_write_xmit and reads the wheel only as it runs.
-    fn defer_deadline(&mut self, index: usize) {
-        // Returning socket memory can refresh a waiting writer from inside
-        // another connection's operation, before its own refresh completes.
-        let slot = self.slots[index].as_ref().unwrap();
-        if !self.memory_waiters.is_empty() || slot.connection.deadline_uses_clock() {
-            let deadline = slot.deadline();
-            self.set_deadline(index, deadline);
-            return;
-        }
-        self.stale_deadlines.get_mut().push(index);
-        self.socket_poll_at = 0;
-    }
-
-    fn set_submitted_deadline(&mut self, index: usize, next: Option<Instant>) {
-        let stale = self.stale_deadlines.get_mut();
-        stale.remove(index);
-        self.deadlines.set(index, next);
-        // `earliest_possible` bounds every settled entry, this one too.
-        if stale.is_empty() {
-            self.socket_poll_at = self.deadlines.earliest_possible();
-        }
-    }
-
-    // Resolve every stale deadline, each from its connection's timers now.
-    fn settle_deadlines(&self) {
-        let mut stale = self.stale_deadlines.borrow_mut();
-        while let Some(index) = stale.pop() {
-            let deadline = self.slots[index].as_ref().unwrap().deadline();
-            self.deadlines.set(index, deadline);
-        }
-    }
-
-    fn set_deadline(&mut self, index: usize, deadline: Option<Instant>) {
-        if let Some(at) = deadline {
-            self.socket_poll_at = self.socket_poll_at.min(at);
-        }
-        self.stale_deadlines.get_mut().remove(index);
-        self.deadlines.set(index, deadline);
-    }
-
-    fn first_connection_deadline(&self) -> Option<(Instant, usize)> {
-        self.settle_deadlines();
-        self.deadlines.first()
     }
 
     pub fn next_deadline(&self) -> Option<Instant> {
@@ -8051,16 +8293,12 @@ impl Endpoint {
         self.clock(now)
     }
 
-    fn socket_timer_due(&mut self, now: Instant) -> bool {
-        if now < self.socket_poll_at {
-            return false;
+    fn socket_timer_due(&self, now: Instant) -> bool {
+        // Between owners the index already covers every socket.
+        if matches!(self.timer_turn, TimerTurn::Owner(_)) {
+            self.publish_timer_turn();
         }
-        self.settle_deadlines();
-        if self.deadlines.due(now) {
-            return true;
-        }
-        self.socket_poll_at = self.deadlines.earliest_possible();
-        false
+        self.deadlines.due(now)
     }
 
     #[inline]
@@ -8087,9 +8325,8 @@ impl Endpoint {
         self.clock(now)?;
         let mut drained = false;
         for _ in 0..budget {
-            let connection = self
-                .first_connection_deadline()
-                .filter(|&(deadline, _)| deadline <= now);
+            self.publish_timer_turn();
+            let connection = self.deadlines.due_by(now);
             // A TIME-WAIT record's timer runs at its wheel bucket's expiry,
             // never before its deadline: a record whose deadline a restart
             // moved later is filed again instead.
@@ -8111,39 +8348,36 @@ impl Endpoint {
                 drained = true;
                 break;
             };
-            self.set_deadline(index, None);
-            let slot = self.slots[index].as_mut().unwrap();
-            let retry = slot.memory_retry.is_some_and(|deadline| deadline <= now);
-            if !retry
-                || slot
-                    .connection
-                    .next_deadline()
-                    .is_some_and(|deadline| deadline <= now)
-            {
-                slot.connection.timeout(now)?;
-            }
-            if retry {
-                self.retry_memory(index);
-            }
-            //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.8
-            //# If the time-wait timeout expires on a connection, delete the TCB,
-            //# enter the CLOSED state, and return.
+            self.with_owner_turn(self.id(index), |endpoint, finish| -> Result<(), EndpointError> {
+                let slot = endpoint.slots[index].as_mut().unwrap();
+                let retry = slot.memory_retry.is_some_and(|deadline| deadline <= now);
+                if !retry
+                    || slot
+                        .connection
+                        .next_deadline()
+                        .is_some_and(|deadline| deadline <= now)
+                {
+                    slot.connection.timeout(now)?;
+                }
+                if retry {
+                    endpoint.retry_memory(index);
+                }
+                //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.8
+                //# If the time-wait timeout expires on a connection, delete the TCB,
+                //# enter the CLOSED state, and return.
 
-            // Traceability limitation: Released TIME-WAIT connections are reclaimed on
-            // expiry; unreleased terminal handles retain storage until release.
-            self.refresh(index);
+                // Traceability limitation: Released TIME-WAIT connections are reclaimed on
+                // expiry; unreleased terminal handles retain storage until release.
+                endpoint.refresh_in_turn(index, finish);
+                Ok(())
+            })?;
         }
         // Every bucket up to `now` ran: timers filed from now on are placed
         // against it.
         if drained && self.time_wait.len() != 0 {
             self.wheel.finish(now);
         }
-        Ok(self
-            .first_connection_deadline()
-            .map(|(deadline, _)| deadline)
-            .into_iter()
-            .chain(self.wheel.next_expiry())
-            .any(|deadline| deadline <= now))
+        Ok(self.socket_timer_due(now) || self.wheel.next_expiry().is_some_and(|at| at <= now))
     }
 
     /// Allocate reusable payload-reference descriptors before packet service.
@@ -8949,6 +9183,25 @@ impl Endpoint {
         finish_owner: bool,
         submit: impl FnOnce(&mut FreshTransmit<'_>) -> Option<crate::PhysicalReceipt>,
     ) -> Result<FreshPoll, EndpointError> {
+        self.with_owner_turn(
+            id,
+            #[inline(always)]
+            |endpoint, _| {
+                endpoint.offer_fresh_in_turn(now, id, bytes, headroom, finish_owner, submit)
+            },
+        )
+    }
+
+    #[inline(always)]
+    fn offer_fresh_in_turn(
+        &mut self,
+        now: Instant,
+        id: ConnectionId,
+        bytes: &mut [u8],
+        headroom: usize,
+        finish_owner: bool,
+        submit: impl FnOnce(&mut FreshTransmit<'_>) -> Option<crate::PhysicalReceipt>,
+    ) -> Result<FreshPoll, EndpointError> {
         // Check a changed clock before borrowing the slot. As with a reserved
         // poll, token exhaustion takes precedence and consumes no output.
         let clock = (now != self.now).then(|| self.check_fresh_offer_clock(now));
@@ -8959,7 +9212,8 @@ impl Endpoint {
             bytes,
             offset: headroom,
             pending: None,
-            attempt: None,
+            reservation: None,
+            attempt: OnceCell::new(),
             record: None,
         };
         let ep = &mut *offer.endpoint;
@@ -8976,24 +9230,31 @@ impl Endpoint {
         if ready && ep.reservations[0].gso.is_some() && slot.connection.may_segment_gso() {
             return Ok(FreshPoll::Unavailable);
         }
-        let reservation = if held {
-            let Some(free) = ep.reservations.iter_mut().find(|s| s.current.is_none()) else {
+        let reservation_index = if held {
+            let Some(free) = ep.reservations.iter().position(|s| s.current.is_none()) else {
                 return Ok(FreshPoll::Unavailable);
             };
             free
         } else {
-            &mut ep.reservations[0]
+            0
         };
+        let reservation = &mut ep.reservations[reservation_index];
         let out = offer
             .bytes
             .get_mut(headroom..)
             .ok_or(Error::InvalidArgument)?;
-        let attempt = reservation.token()?;
+        // From here, empty polls and failed clock or selection checks still
+        // consume an ordinal. An accepted stream record can bypass issuance.
+        reservation.next_ordinal()?;
         if let Some(check) = clock {
-            check?;
+            if let Err(error) = check {
+                reservation.token()?;
+                return Err(error);
+            }
             ep.now = now;
         }
         if !ready {
+            reservation.token()?;
             return Ok(FreshPoll::Empty {
                 more_work: ep.has_pending_output(),
             });
@@ -9007,30 +9268,30 @@ impl Endpoint {
             &mut offer.record,
             &mut offer.pending,
         ) {
+            reservation.token()?;
             ep.output.move_to_back(index);
             return Err(error.into());
         }
         let Some(selected) = &offer.pending else {
+            reservation.token()?;
             ep.retire_empty_output(index);
             return Ok(FreshPoll::Empty {
                 more_work: ep.has_pending_output(),
             });
         };
+        offer.reservation = Some(reservation_index);
         slot.closed_output_drained = slot.connection.state() == State::Closed;
         ep.control_turn = true;
-        offer.attempt = Some(attempt);
-        let reserved = FreshPoll::Reserved {
-            more_work: true,
-            attempt,
-        };
         let c = &slot.connection;
         if !slot.steady() || c.refresh_work() || c.last_discovery.is_some() {
-            return Ok(reserved);
+            return Ok(offer.capture_unsubmitted());
         }
         let departure = if offer.record.is_none() {
             let Some(d) = c.can_submit_immediate(now) else {
-                return Ok(reserved);
+                return Ok(offer.capture_unsubmitted());
             };
+            // Full departures (including retransmissions) keep their usual identity.
+            offer.attempt = OnceCell::from(reservation.token()?);
             Some(d)
         } else {
             None
@@ -9041,16 +9302,17 @@ impl Endpoint {
             progress_una: &mut ep.progress_una,
             managed_context: ep.managed_context,
             owner: id,
-            attempt,
+            attempt: &mut offer.attempt,
+            reservation: Cell::new(Some(reservation)),
             packet: OnceCell::new(),
             selected,
             bytes: offer.bytes,
             offset: headroom,
         });
         let Some(receipt) = receipt else {
-            return Ok(reserved);
+            return Ok(offer.capture_unsubmitted());
         };
-        offer.attempt = None;
+        offer.reservation = None;
         ep.preflighted.set(None);
         let owner_drained = if let Some(d) = departure {
             ep.output.move_to_back(index);
@@ -9072,13 +9334,15 @@ impl Endpoint {
             if !drained {
                 ep.output.move_to_back(index);
             }
-            // Settle charge changes before reading events and the deadline.
-            // Returning memory can wake this owner and remove its retry timer.
-            let slot = if let Some((old, new)) = connection.settle_send_entries_charge() {
-                ep.recharge(old, new);
-                ep.slots[index].as_ref().unwrap()
-            } else {
-                &*slot
+            // A return with waiters can change this owner's events and retry
+            // timer. Other budget updates can follow publication under this borrow.
+            let charge = connection.settle_send_entries_charge();
+            let (slot, charge) = match charge {
+                Some((old, new)) if new < old && !ep.memory_waiters.is_empty() => {
+                    ep.recharge(old, new);
+                    (ep.slots[index].as_ref().unwrap(), None)
+                }
+                _ => (&*slot, charge),
             };
             debug_assert!(slot.steady());
             debug_assert!(
@@ -9089,16 +9353,19 @@ impl Endpoint {
             if slot.application_events_pending() {
                 ep.events.push(index);
             }
-            if !ep.memory_waiters.is_empty() || slot.connection.deadline_uses_clock() {
-                let deadline = slot.deadline();
-                ep.set_deadline(index, deadline);
-            } else {
-                debug_assert!(slot.memory_retry.is_none());
-                let next = slot.connection.submitted_stream_deadline();
-                ep.set_submitted_deadline(index, next);
+            // This submission ends the push when it drains the owner or uses
+            // the last frame. Publish from the slot still borrowed here. A
+            // further selection in the same push would only replace this wake.
+            if drained || !finish_owner {
+                let next = slot.deadline();
+                ep.deadlines.set(index, next);
+                ep.timer_turn = TimerTurn::Open;
             }
             if drained {
                 ep.output.remove(index);
+            }
+            if let Some((old, new)) = charge {
+                ep.recharge(old, new);
             }
             drained
         };
@@ -10226,15 +10493,15 @@ impl Endpoint {
         let slot = self.slots[index].as_mut().unwrap();
         self.output.remove(index);
         slot.output_checked = false;
-        let deadline = slot.deadline();
         let closed = slot.connection.state() == State::Closed;
         if closed {
             slot.closed_output_drained = true;
         }
         let reclaim = closed && slot.released && !slot.connection.reset_pending();
-        self.set_deadline(index, deadline);
         if reclaim {
             self.reclaim(index);
+        } else {
+            self.timer_turn.refresh(&self.deadlines, index, slot, false, false);
         }
     }
 
@@ -13430,6 +13697,62 @@ mod memory_wait_tests {
     }
 
     #[test]
+    fn scalar_write_returning_an_idle_tail_wakes_queued_writers_in_order() {
+        let (mut a, mut b, listener) = endpoints();
+        let (warm, _) = connect(&mut a, &mut b, listener, 40000);
+        let (first, _) = connect(&mut a, &mut b, listener, 40001);
+        let (writer, _) = connect(&mut a, &mut b, listener, 40002);
+        let data = alloc::vec![7; 128 * 1024];
+        a.set_send_buffer(writer, data.len()).unwrap();
+        assert_eq!(a.write(warm, &[1]), Ok(1));
+        exchange(&mut a, &mut b, 1);
+        assert!(a.tx_pool.has_idle_tail());
+        while a.next_event().is_some() {}
+
+        // Each short write fits the tail but needs metadata. Neither one
+        // reclaims it. Queue this write behind the first writer.
+        a.config.max_buffer_bytes = a.buffer_bytes();
+        for id in [first, writer] {
+            assert_eq!(a.write(id, &[1]), Err(Error::WouldBlock.into()));
+        }
+        assert_eq!(
+            a.memory_waiters.iter().collect::<Vec<_>>(),
+            [first.slot, writer.slot]
+        );
+
+        // Room for both one-byte retries, while a large copy still needs
+        // to reclaim the tail. Its return wakes both slots *inside* this
+        // write; its partial grant then registers the writer again.
+        let retry = a
+            .slot(writer)
+            .unwrap()
+            .connection
+            .send_next_growth_in(&a.tx_pool)
+            .unwrap();
+        a.config.max_buffer_bytes += 2 * (a.tx_pool_bytes() + retry);
+        assert!(a.tx_pool.growth_bytes(data.len()) > a.buffer_room());
+        let (start, count) = a
+            .write_stream_checked(writer, &data, None, |stream| {
+                Ok::<_, EndpointError>(stream.queued_end())
+            })
+            .unwrap();
+        assert_eq!(start, 0);
+        assert!(count > 0 && count < data.len());
+        assert_eq!(a.send_progress(writer).unwrap().queued_end, count as u64);
+        let mut woken = Vec::new();
+        while let Some(event) = a.next_event() {
+            if let Event::Connection(id, events) = event
+                && events.writable
+            {
+                woken.push(id);
+            }
+        }
+        assert_eq!(woken, [first, writer]);
+        assert_eq!(a.memory_waiters.iter().collect::<Vec<_>>(), [writer.slot]);
+        assert!(a.buffer_bytes() <= a.config.max_buffer_bytes);
+    }
+
+    #[test]
     fn zero_length_write_under_memory_pressure_succeeds_without_charging_or_stalling() {
         let (mut a, mut b, listener) = endpoints();
         let (client, _) = connect(&mut a, &mut b, listener, 40013);
@@ -13486,6 +13809,45 @@ mod memory_wait_tests {
     }
 
     #[test]
+    fn read_with_state_returns_data_while_waking_the_reader_and_a_peer() {
+        let (mut a, mut b, listener) = endpoints();
+        let local = SocketAddr::new("192.0.2.1".parse().unwrap(), 40000);
+        let reader = a
+            .connect_with_buffer_capacities(0, local, REMOTE.parse().unwrap(), 1024, 65536)
+            .unwrap();
+        exchange(&mut a, &mut b, 0);
+        let peer = b.accept(listener).unwrap();
+        let (other, _) = connect(&mut a, &mut b, listener, 40001);
+        let mut bytes = [0; 24_576];
+        hold_unread(&mut a, &mut b, peer, bytes.len());
+        while a.next_event().is_some() {}
+        a.config.max_buffer_bytes = a.buffer_bytes();
+        for id in [other, reader] {
+            assert_eq!(a.write(id, &[7; 9]), Err(Error::WouldBlock.into()));
+            assert!(retry_at(&a, id).is_some());
+        }
+        assert!(matches!(
+            a.read_with_state(reader, &mut bytes, None).unwrap(),
+            StreamRead::Read {
+                state: State::Established,
+                reason: None,
+                available: 24_576,
+                result: Ok((24_576, true)),
+            }
+        ));
+        assert!(bytes.iter().all(|&byte| byte == 9));
+        let woken: Vec<_> = core::iter::from_fn(|| a.next_event())
+            .filter_map(|event| match event {
+                Event::Connection(id, events) if events.writable => Some(id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(woken, [other, reader]);
+        assert!(a.memory_waiters.is_empty());
+        assert_eq!(a.deadlines.first(), None);
+    }
+
+    #[test]
     fn throttled_memory_waiter_wakes_on_free_and_stop_memory_wait_clears_waiter() {
         let (mut a, mut b, listener) = endpoints();
         let (waiter, _) = connect(&mut a, &mut b, listener, 40015);
@@ -13503,8 +13865,12 @@ mod memory_wait_tests {
         assert!(a.memory_waiters.contains(waiter.slot));
         assert!(retry_at(&a, waiter).is_some());
 
-        // Releasing memory on another connection wakes the waiter and clears retry state.
-        a.set_rx_timestamp_capacity(other, 0).unwrap();
+        // The return cancels the waiter's indexed retry inside another owner's turn.
+        assert_eq!(a.next_deadline(), retry_at(&a, waiter));
+        a.with_owner_turn(other, |ep, _| {
+            ep.set_rx_timestamp_capacity(other, 0).unwrap();
+            assert_eq!(ep.next_deadline(), None);
+        });
         assert!(a.memory_waiters.is_empty());
         assert_eq!(retry_at(&a, waiter), None);
         assert!(writable(&mut a, waiter));
@@ -13583,6 +13949,107 @@ mod reserved_poll_tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn accepted_fresh_scalar_consumes_only_an_explicitly_requested_identity() {
+        for request_identity in [false, true] {
+            let (mut ep, _, id, _) = pair_connected(41003);
+            ep.enable_output_reservations_with_capacity(1).unwrap();
+            ep.reservations[0].ordinal = u64::MAX - 1;
+            ep.write(id, b"last identity").unwrap();
+            let mut bytes = [0; 128];
+            let mut requested = None;
+            let poll = ep.offer_fresh_transmit(9, id, &mut bytes, 0, true, |frame| {
+                if request_identity {
+                    let shared: &FreshTransmit<'_> = frame;
+                    requested = Some(shared.attempt());
+                    assert_eq!(requested, Some(shared.attempt()));
+                }
+                Some(crate::PhysicalReceipt {
+                    ip_packet_len: frame.packet().len as u32 + 20,
+                    dont_fragment: true,
+                })
+            });
+            assert!(matches!(poll, Ok(FreshPoll::Submitted { .. })));
+            assert_eq!(ep.free_reservations, 1);
+            assert!(ep.reservations[0].current.is_none());
+            assert_eq!(
+                ep.reservations[0].ordinal,
+                u64::MAX - 1 + u64::from(request_identity)
+            );
+            if let Some(token) = requested {
+                assert!(!ep.accept_transmit(9, token).unwrap());
+                assert!(!ep.reject_unsubmitted(token).unwrap());
+                let result = ep.offer_fresh_transmit(8, id, &mut bytes, 0, true, |_| unreachable!());
+                assert_eq!(result.err(), Some(Error::InvalidArgument.into()));
+                assert_eq!(ep.latest_clock(), 9);
+            }
+        }
+    }
+
+    #[test]
+    fn declined_fresh_scalar_holds_the_requested_identity_until_resolved() {
+        for certainly_unsubmitted in [false, true] {
+            let (mut ep, _, id, _) = pair_connected(41003);
+            ep.enable_output_reservations_with_capacity(1).unwrap();
+            ep.write(id, b"held until resolved").unwrap();
+            let mut bytes = [0; 128];
+            let mut requested = None;
+            let poll = ep.offer_fresh_transmit(9, id, &mut bytes, 0, false, |frame| {
+                requested = Some(frame.attempt());
+                assert_eq!(requested, Some(frame.attempt()));
+                None
+            });
+            let Ok(FreshPoll::Reserved { attempt, .. }) = poll else {
+                panic!("declined scalar must be held");
+            };
+            assert_eq!(requested, Some(attempt));
+            assert_eq!(ep.reservations[0].ordinal, 1);
+            // While the backend outcome is uncertain, polling cannot submit a copy.
+            assert_eq!(
+                ep.poll_transmit_attempt(10, &mut bytes, 1, Some(id)),
+                Err(EndpointError::OutputReserved)
+            );
+            let current = if certainly_unsubmitted {
+                assert!(ep.reject_unsubmitted(attempt).unwrap());
+                assert!(!ep.reject_unsubmitted(attempt).unwrap());
+                let (_, retry) = ep
+                    .poll_transmit_attempt(10, &mut bytes, 1, Some(id))
+                    .unwrap();
+                let retry = retry.unwrap();
+                assert_ne!(retry, attempt);
+                assert!(!ep.accept_transmit(10, attempt).unwrap());
+                retry
+            } else {
+                attempt
+            };
+            assert!(ep.accept_transmit(10, current).unwrap());
+            assert!(!ep.accept_transmit(10, current).unwrap());
+            assert!(!ep.is_output_reserved(id));
+        }
+    }
+
+    #[cfg(panic = "unwind")]
+    #[test]
+    fn unwinding_before_requesting_identity_captures_one_fresh_attempt() {
+        extern crate std;
+        let (mut ep, _, id, _) = pair_connected(41003);
+        ep.enable_output_reservations_with_capacity(1).unwrap();
+        ep.write(id, b"unsubmitted").unwrap();
+        let mut bytes = [0; 128];
+        let result = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
+            ep.offer_fresh_transmit(9, id, &mut bytes, 0, true, |_| {
+                panic!("backend unwound")
+            })
+        }));
+        assert!(result.is_err());
+        let reservation = &ep.reservations[0];
+        let token = reservation.current.as_ref().unwrap().attempt.unwrap();
+        assert_eq!(reservation.ordinal, 1);
+        assert!(ep.is_output_reserved(id));
+        assert!(ep.accept_transmit(10, token).unwrap());
+        assert!(!ep.accept_transmit(10, token).unwrap());
     }
 
     #[cfg(panic = "unwind")]
@@ -15348,52 +15815,23 @@ mod deferred_timer_model_tests {
         ep.occupied
             .iter()
             .filter(|&index| !ep.is_output_reserved(ep.id(index)))
-            .filter_map(|index| ep.slots[index].as_ref()?.deadline().map(|at| (at, index)))
+            .filter_map(|index| {
+                ep.slots[index].as_ref()?.reference_deadline().map(|at| (at, index))
+            })
             .min()
-    }
-
-    fn stale(ep: &Endpoint, index: usize) -> bool {
-        ep.stale_deadlines.borrow().contains(index)
     }
 
     fn assert_timer_oracle(ep: &Endpoint, label: &str) {
         let brute = brute_force_connection_deadline(ep);
-
-        // Check the stale set's invariant before touching any lazy state.
-        for index in ep.stale_deadlines.borrow().iter() {
-            assert!(
-                ep.slots[index].is_some(),
-                "{label}: stale deadline of empty slot {index}"
-            );
-        }
-
-        // socket_poll_at must NEVER exceed the true earliest connection deadline.
-        let min_conn = brute.map_or(Instant::MAX, |(at, _)| at);
         assert!(
-            ep.socket_poll_at <= min_conn,
-            "{label}: socket_poll_at={} > brute min={min_conn}",
-            ep.socket_poll_at
+            ep.timer_turn == TimerTurn::Outside,
+            "{label}: unfinished timer turn"
         );
-
-        // Lazy SocketTimers earliest_possible must NEVER exceed any settled slot.
-        let min_indexed = ep
-            .occupied
-            .iter()
-            .filter(|&index| !stale(ep, index) && !ep.is_output_reserved(ep.id(index)))
-            .filter_map(|index| ep.slots[index].as_ref()?.deadline())
-            .min()
-            .unwrap_or(Instant::MAX);
-        assert!(
-            ep.deadlines.earliest_possible() <= min_indexed,
-            "{label}: earliest_possible={} > min_indexed={min_indexed}",
-            ep.deadlines.earliest_possible()
-        );
-
-        // Exact connection deadline must match brute-force scan (including tie-break).
+        assert!(ep.deadlines.earliest_possible() <= brute.map_or(Instant::MAX, |(at, _)| at));
         assert_eq!(
-            ep.first_connection_deadline(),
+            ep.deadlines.first(),
             brute,
-            "{label}: first_connection_deadline mismatch"
+            "{label}: published connection deadline"
         );
 
         // Public next_deadline() must stay within reference_next_deadline() bounds.
@@ -15461,6 +15899,152 @@ mod deferred_timer_model_tests {
         (cid, sid)
     }
 
+    #[test]
+    fn interposed_timer_query_and_budget_observe_both_owners() {
+        let mut now = 1_000;
+        let mut a = make_endpoint(1, now, 40_000);
+        let mut b = make_endpoint(2, now, 40_000);
+        let listener = b.listen(addr(2, 80), 4).unwrap();
+        let (one, _) = open_pair(&mut a, &mut b, listener, 40001, &mut now);
+        let (two, _) = open_pair(&mut a, &mut b, listener, 40002, &mut now);
+        a.advance_clock(now).unwrap();
+        let keepalive = |idle_us| {
+            Some(crate::KeepaliveConfig {
+                idle_us,
+                ..crate::KeepaliveConfig::default()
+            })
+        };
+        Endpoint::with_stream_turn(
+            &mut a,
+            |ep| ep,
+            |ep| {
+                ep.with_owner_turn(one, |ep, _| {
+                    ep.set_keepalive(one, keepalive(500)).unwrap();
+                    assert_eq!(ep.deadlines.first(), None);
+                    assert_eq!(ep.next_deadline(), Some(now + 500));
+                    ep.with_owner_turn(two, |ep, _| {
+                        ep.set_keepalive(two, keepalive(100)).unwrap();
+                        assert_eq!(ep.next_deadline(), Some(now + 100));
+                    });
+                    ep.set_keepalive(one, None).unwrap();
+                    assert_eq!(ep.next_deadline(), Some(now + 100));
+                    ep.set_keepalive(one, keepalive(100)).unwrap();
+                    assert!(ep.on_timeout(now + 100, 0).unwrap());
+                    assert!(ep.on_timeout(now + 100, 1).unwrap());
+                    assert!(!ep.on_timeout(now + 100, 1).unwrap());
+                    ep.set_keepalive(one, keepalive(50)).unwrap();
+                });
+            },
+        );
+        assert_eq!(a.deadlines.first(), Some((now + 150, one.slot)));
+    }
+
+    #[test]
+    fn write_and_delayed_ack_compete_across_queries_in_one_turn() {
+        let mut now = 1_000;
+        let mut a = make_endpoint(1, now, 40_000);
+        let mut b = make_endpoint(2, now, 40_000);
+        b.config.connection.adaptive_ack = false;
+        let listener = b.listen(addr(2, 80), 4).unwrap();
+        let (client, server) = open_pair(&mut a, &mut b, listener, 40001, &mut now);
+        a.write(client, b"request").unwrap();
+        let packets = drain_tx(&mut a, now);
+        now += 10;
+        deliver(&mut b, now, &packets);
+        let ack = now + 40_000;
+        assert_eq!(b.next_deadline(), Some(ack));
+        b.set_user_timeout(server, 20_000).unwrap();
+        Endpoint::with_stream_turn(
+            &mut b,
+            |ep| ep,
+            |ep| {
+                let payload = crate::Payload::from_vec(alloc::vec![42]);
+                ep.write_shared(server, payload, false, false, None).unwrap();
+                assert_eq!(ep.next_deadline(), Some(now + 20_000));
+                ep.set_user_timeout(server, 40_000).unwrap();
+                assert_eq!(ep.next_deadline(), Some(ack));
+                ep.set_user_timeout(server, 60_000).unwrap();
+                assert_eq!(ep.next_deadline(), Some(ack));
+                ep.write(server, b"response").unwrap();
+                assert_eq!(ep.next_deadline(), Some(ack));
+                // Sending the response cancels the ACK that owned the minimum.
+                assert_eq!(drain_tx(ep, now).len(), 1);
+                let next = ep.next_deadline().unwrap();
+                assert!(next > ack);
+                assert_eq!(Some(next), ep.slot(server).unwrap().reference_deadline());
+            },
+        );
+        assert_timer_oracle(&b, "after shared write, tie and ACK cancellation");
+    }
+
+    #[test]
+    fn suspended_turn_cannot_publish_over_a_reused_slot() {
+        let mut now = 1_000;
+        let mut a = make_endpoint(1, now, 40_000);
+        let mut b = make_endpoint(2, now, 40_000);
+        let listener = b.listen(addr(2, 80), 4).unwrap();
+        let (old, _) = open_pair(&mut a, &mut b, listener, 40001, &mut now);
+        let (other, _) = open_pair(&mut a, &mut b, listener, 40002, &mut now);
+        let expected = a.with_owner_turn(old, |ep, _| {
+            let new = ep.with_owner_turn(other, |ep, _| {
+                ep.abort(old).unwrap();
+                drain_tx(ep, now);
+                ep.release(old).unwrap();
+                let new = ep.connect(now, addr(1, 40003), addr(2, 80)).unwrap();
+                assert_eq!(new.slot, old.slot);
+                assert_ne!(new.generation, old.generation);
+                assert_eq!(drain_tx(ep, now).len(), 1);
+                new
+            });
+            assert_eq!(ep.write(old, b"x"), Err(EndpointError::InvalidHandle));
+            assert!(matches!(
+                ep.read_with_state(old, &mut [0], None),
+                Err(EndpointError::InvalidHandle)
+            ));
+            let due = ep.next_deadline().unwrap();
+            assert!(due > now);
+            (due, new.slot)
+        });
+        assert_eq!(a.deadlines.first(), Some(expected));
+    }
+
+    #[test]
+    fn denied_read_and_write_publish_the_new_timestamp_tick() {
+        for read in [true, false] {
+            let mut now = 0;
+            let mut a = make_endpoint(1, now, 40_000);
+            let mut b = make_endpoint(2, now, 40_000);
+            for ep in [&mut a, &mut b] {
+                ep.config.connection.timestamps = true;
+                ep.config.connection.timestamp_bytes_per_tick = 8;
+                ep.config.connection.timestamp_granularity =
+                    crate::TimestampGranularity::Milliseconds;
+            }
+            let listener = b.listen(addr(2, 80), 4).unwrap();
+            let (id, _) = open_pair(&mut a, &mut b, listener, 40001, &mut now);
+            a.write(id, &[1; 32]).unwrap();
+            let mut out = [0; 2048];
+            assert!(
+                a.poll_transmit(1_000, &mut out, 1)
+                    .unwrap()
+                    .packet
+                    .is_some()
+            );
+            assert_eq!(a.next_deadline(), Some(2_000));
+            a.advance_clock(2_000).unwrap();
+            if read {
+                assert_eq!(a.read(id, &mut []), Err(Error::InvalidArgument.into()));
+            } else {
+                assert_eq!(
+                    a.write_with_options_and_notsent_lowat(id, b"x", false, false, Some(1)),
+                    Err(Error::WouldBlock.into())
+                );
+            }
+            assert!(a.deadlines.first().unwrap().0 > 2_000);
+            assert!(!a.on_timeout(2_000, 0).unwrap());
+        }
+    }
+
     // A read at a later clock than its connection's, after another
     // connection's push, ends as it does when the read refreshes the slot.
     #[test]
@@ -15491,17 +16075,14 @@ mod deferred_timer_model_tests {
             let connection = &server.slots[s2.slot].as_ref().unwrap().connection;
             assert!(!connection.at_time(server.now));
             assert!(connection.quiet_advance(server.now));
-            // The query settles s2's deadline, stale since its input.
-            server.next_deadline();
-            assert!(!stale(&server, s2.slot));
+            assert_timer_oracle(&server, "before quiet read");
             let mut bytes = [0u8; 64];
             let (count, waiting) = server
                 .stream_io(s2)
                 .unwrap()
                 .read_with_wait(&mut bytes)
                 .unwrap();
-            // The read took the fast path: it deferred no deadline.
-            assert!(!stale(&server, s2.slot));
+            assert_timer_oracle(&server, "after quiet read");
             if refresh {
                 server.refresh(s2.slot);
             }
@@ -15529,7 +16110,7 @@ mod deferred_timer_model_tests {
     }
 
     #[test]
-    fn deferred_deadline_edge_cases_reclaim_abort_close_timeout_and_next_deadline() {
+    fn published_deadline_after_reclaim_abort_close_timeout_and_query() {
         let mut now = 1_000u64;
         let mut client = make_endpoint(1, now, 40_000);
         let mut server = make_endpoint(2, now, 40_000);
@@ -15546,70 +16127,53 @@ mod deferred_timer_model_tests {
         client.set_keepalive(c1, ka).unwrap();
         client.set_keepalive(c2, ka).unwrap();
 
-        // 1) Defer-then-next_deadline: c2 is stale after set_keepalive, and
-        // the query settles it.
-        assert!(stale(&client, c2.slot));
+        assert_timer_oracle(&client, "after setting keepalive");
         let d = client.next_deadline();
         assert!(d.is_some());
-        assert!(!stale(&client, c2.slot));
-        assert_timer_oracle(&client, "defer_then_next_deadline");
+        assert_timer_oracle(&client, "next_deadline");
 
-        // 2) Defer-then-on_timeout at same clock (not due) populates socket_poll_at,
-        // and repeated same-clock call hits the socket_poll_at fast gate.
         client.advance_clock(now).unwrap();
         client.write(c1, b"hello").unwrap();
-        assert!(stale(&client, c1.slot));
-        assert_eq!(client.socket_poll_at, 0);
         assert!(!client.on_timeout(now, 8).unwrap());
-        assert!(client.socket_poll_at > now);
+        assert!(client.deadlines.earliest_possible() > now);
         assert!(!client.on_timeout(now, 8).unwrap());
-        assert_timer_oracle(&client, "defer_then_same_clock_on_timeout");
+        assert_timer_oracle(&client, "same_clock_on_timeout");
 
-        // 3) Defer-then-on_timeout when deferred timer IS due (via delayed ACK on server).
         let data = drain_tx(&mut client, now);
         now += 10;
         deliver(&mut server, now, &data);
-        assert!(stale(&server, s1.slot));
+        assert_timer_oracle(&server, "published after input");
         let due = server.next_deadline().unwrap();
         server.advance_clock(due).unwrap();
-        // The query settled s1; its timer still fires at the due clock.
-        assert!(!stale(&server, s1.slot));
         assert!(!server.on_timeout(due, 8).unwrap());
-        assert_timer_oracle(&server, "defer_then_due_on_timeout");
+        assert_timer_oracle(&server, "due_on_timeout");
         let acks = drain_tx(&mut server, due);
         now = due + 10;
         deliver(&mut client, now, &acks);
         assert_timer_oracle(&client, "after_delayed_ack");
 
-        // 4) Defer-then-abort & reclaim: leave c1 deferred, abort + drain RST + release -> reclaim.
         client.write(c1, b"x").unwrap();
-        assert!(stale(&client, c1.slot));
         client.abort(c1).unwrap();
-        assert_timer_oracle(&client, "defer_then_abort");
+        assert_timer_oracle(&client, "abort");
         let rsts = drain_tx(&mut client, now);
         client.release(c1).unwrap();
-        assert_timer_oracle(&client, "defer_then_reclaim_same_slot");
+        assert_timer_oracle(&client, "reclaim_same_slot");
         deliver(&mut server, now + 5, &rsts);
         server.release(s1).unwrap();
         assert_timer_oracle(&server, "server_after_rst_release");
 
-        // 5) Defer-then-close on c2 while another connection (c3) is deferred!
         now += 10;
         let (c3, s3) = open_pair(&mut client, &mut server, listener, 40003, &mut now);
         client.write(c3, b"keep-c3-deferred").unwrap();
-        assert!(stale(&client, c3.slot));
-        // Close c2 while c3 is deferred -> must flush c3 cleanly.
         client.close(c2).unwrap();
-        assert_timer_oracle(&client, "close_other_while_c3_deferred");
-        // Now leave c2 deferred via write? c2 is closing; defer c3, then abort+release c2.
+        assert_timer_oracle(&client, "close_other_after_c3_write");
         client.write(c3, b"again").unwrap();
-        assert!(stale(&client, c3.slot));
         client.abort(c2).unwrap();
         let pkts = drain_tx(&mut client, now);
         client.release(c2).unwrap();
-        assert_timer_oracle(&client, "reclaim_other_while_c3_deferred");
+        assert_timer_oracle(&client, "reclaim_other_after_c3_write");
 
-        // 6) Settled read fast path at same clock (both output_checked true and false).
+        // Settled reads at the same clock, with and without a live output hint.
         now += 5;
         deliver(&mut server, now, &pkts);
         let mut rbuf = [0u8; 4];
@@ -15752,7 +16316,7 @@ mod deferred_timer_model_tests {
                     let next_s = server.next_deadline();
                     let earliest = next_c.into_iter().chain(next_s).min();
                     let delta = match (rng() >> 24) % 5 {
-                        0 => 0, // Same-clock poll (hits socket_poll_at fast gate)
+                        0 => 0, // Same-clock poll (hits timer lower bound)
                         1 => 1_000,
                         2 => earliest
                             .map(|t| t.saturating_sub(now).saturating_sub(1))
@@ -15768,7 +16332,7 @@ mod deferred_timer_model_tests {
                     let budget = [0, 1, 2, 8][((rng() >> 32) as usize) % 4];
                     let _ = client.on_timeout(now, budget).unwrap();
                     let _ = server.on_timeout(now, budget).unwrap();
-                    // Second same-clock poll to verify socket_poll_at gate after on_timeout.
+                    // Second same-clock poll to verify timer lower bound after on_timeout.
                     let _ = client.on_timeout(now, 4).unwrap();
                     let _ = server.on_timeout(now, 4).unwrap();
                 }

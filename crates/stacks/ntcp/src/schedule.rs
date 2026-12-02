@@ -306,11 +306,14 @@ impl SocketTimers {
         })
     }
 
-    // Shared, so that a timer query can settle what touched connections
-    // left stale (`Endpoint::settle_deadlines`).
-    #[inline]
+    // A query interposed inside a stream turn may publish its current slot.
+    #[inline(always)]
     pub(crate) fn set(&self, slot: usize, deadline: Option<u64>) {
-        self.deadlines[slot].set(deadline);
+        let published = &self.deadlines[slot];
+        if published.get() == deadline {
+            return;
+        }
+        published.set(deadline);
         if let Some(at) = deadline {
             let group = slot / TIMERS_PER_GROUP;
             let key = (at, slot);
@@ -322,7 +325,7 @@ impl SocketTimers {
         }
     }
 
-    fn due_by(&self, through: u64) -> Option<(u64, usize)> {
+    pub(crate) fn due_by(&self, through: u64) -> Option<(u64, usize)> {
         let mut index = self.index.borrow_mut();
         loop {
             let Some((at, group)) = index.first() else {
@@ -355,7 +358,7 @@ impl SocketTimers {
     }
 
     pub(crate) fn due(&self, now: u64) -> bool {
-        now >= self.earliest.get() && self.due_by(now).is_some()
+        now >= self.earliest_possible() && self.due_by(now).is_some()
     }
 
     pub(crate) fn earliest_possible(&self) -> u64 {

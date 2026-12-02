@@ -56,6 +56,7 @@ pub(crate) const PEER_TS_RECENT_IDLE_US: u64 = 24 * 86_400 * 1_000_000;
 
 // Adaptive ACK timeout floor (Linux TCP_ATO_MIN); a shorter delayed_ack_us lowers it.
 const ACK_TIMEOUT_FLOOR_US: u64 = 40_000;
+const SWS_OVERRIDE_US: u64 = 500_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CallerTimebase {
@@ -845,6 +846,14 @@ impl ConnectionEvents {
     }
 }
 
+#[inline]
+fn first_timer(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        _ => a.or(b),
+    }
+}
+
 fn due(deadline: Option<Instant>, now: Instant) -> bool {
     deadline.is_some_and(|deadline| now >= deadline)
 }
@@ -1075,7 +1084,9 @@ pub(crate) struct Connection {
     shrink_unanswered_since: Option<Instant>,
     sws_deadline: Option<Instant>,
     cork_deadline: Option<Instant>,
-    time_wait_deadline: Option<Instant>,
+    // Exact minimum of the selected loss, SWS and transport user timers
+    // after stream timer arming. None requests the general calculation.
+    send_deadline: Option<Option<Instant>>,
     application_timeout_us: Option<u64>,
     rcv_rtt_time: Option<Instant>,
     keepalive_deadline: Option<Instant>,
@@ -1343,10 +1354,9 @@ pub(crate) struct Connection {
     duplicate_acks: u8,
     last_output_ecn: u8,
     unacked_segments: u8,
-    // Set when pacing, an ECN pause, the cork timer, TIME-WAIT, keepalive
-    // or a local resource retry is armed; cleared only by a deadline
-    // computation that finds none of them. While clear, the next deadline
-    // is that of the loss, ACK, SWS and user timers (`next_deadline`).
+    // Set when any timer outside loss/ACK/SWS/user becomes eligible,
+    // including clock-derived pacing and exhausted timestamp credit.
+    // Only a deadline calculation that checks them all may clear it.
     rare_timers: core::cell::Cell<bool>,
     ptb: PtbRepair,
     pub(crate) tx_timestamps: TxTimestamps,
@@ -1371,13 +1381,13 @@ pub(crate) struct Connection {
     // The intent of the PLPMTUD probe `last_departure` sends, if it is one.
     pub(crate) last_discovery: Option<crate::DiscoveryIntent>,
     pub(crate) managed_path: Option<crate::PreparedPath>,
+    send_ptb_charged: usize,
     repair_undo: Option<ReservationUndo>,
     // Cold: handshake, Fast Open, urgent, receive autotuning and the rest
     // of what an established in-order exchange leaves alone.
     pacer: Pacer,
     rcv_up: Option<u64>,
     fin_sent_at: Option<Instant>,
-    challenge_ack_start: Option<Instant>,
     input_timestamps: RxPacketTimestamps,
     // Window clamp and corresponding byte limit at the measured scaling.
     rcv_memory_limit: core::cell::Cell<(usize, usize)>,
@@ -1435,7 +1445,8 @@ pub(crate) struct Connection {
     fast_open_write_pending: bool,
     handshake_retransmission_limit: Option<NonZeroU8>,
     committed_syn_retransmissions: u8,
-    send_ptb_charged: usize,
+    time_wait_deadline: Option<Instant>,
+    challenge_ack_start: Option<Instant>,
     #[cfg(test)]
     local_tx: Option<TxPool>,
     // Sends every offered stream segment through the general planner, so a
@@ -1702,6 +1713,7 @@ impl Connection {
             receive_capability,
             send_mss_limit: config.mss,
             ip_header_len,
+            rare_timers: core::cell::Cell::new(pmtud.is_some() || config.pacing.is_some()),
             pmtud,
             sample_review: Self::sample_expiration(&config, now),
             peer_max_ack_delay_ticks: config.timebase.ticks_from_us(config.peer_max_ack_delay_us),
@@ -1766,6 +1778,7 @@ impl Connection {
             syn_retransmissions: 0,
             handshake_retransmission_limit: None,
             committed_syn_retransmissions: 0,
+            send_deadline: None,
             total_retrans: 0,
             loss_events: crate::LossCounters::default(),
             syn_committed: false,
@@ -1934,7 +1947,6 @@ impl Connection {
             retransmit_burst: None,
             keepalive_deadline: None,
             keepalive_probes: 0,
-            rare_timers: core::cell::Cell::new(false),
             slow_path: true,
         };
         let mut connection = Box::write(storage, connection);
@@ -2187,6 +2199,7 @@ impl Connection {
     }
 
     pub(crate) fn release_send_chunks(&mut self, pool: &mut TxPool) {
+        self.send_deadline = None;
         self.send.clear_chunks(pool);
     }
 
@@ -3010,6 +3023,7 @@ impl Connection {
     }
 
     fn select_loss_timer(&mut self) {
+        self.send_deadline = None;
         self.loss_timer = if let Some(deadline) = self.rack.deadline {
             self.tlp_deadline = None;
             Some((LossTimer::Rack, deadline))
@@ -3744,6 +3758,7 @@ impl Connection {
         if timeout_us == 0 {
             return Err(Error::InvalidArgument);
         }
+        self.send_deadline = None;
         self.config.user_timeout_us = timeout_us;
         Ok(())
     }
@@ -3753,6 +3768,11 @@ impl Connection {
             return Err(Error::InvalidArgument);
         }
         self.application_timeout_us = timeout_us;
+        if timeout_us.is_some() {
+            self.rare_timers.set(true);
+        } else if self.rare_timers.get() {
+            self.recheck_rare_timers();
+        }
         Ok(())
     }
 
@@ -5440,6 +5460,9 @@ impl Connection {
     pub(crate) fn suspended(&mut self, now: Instant) -> Result<bool, Error> {
         self.check_time(now)?;
         self.timestamp_ambiguous |= self.next_timestamp_appears_older(now);
+        if self.timestamp_ambiguous {
+            self.rare_timers.set(true);
+        }
         self.update_time(now)?;
         self.sample = None;
         self.rtt_sample_after = Some(now);
@@ -5487,6 +5510,13 @@ impl Connection {
         )
     }
 
+    fn set_timestamp_bytes(&mut self, bytes: u32) {
+        self.timestamp_bytes = bytes;
+        if bytes >= self.config.timestamp_bytes_per_tick {
+            self.rare_timers.set(true);
+        }
+    }
+
     // TSval at timestamp clock tick `tick`.
     fn timestamp_value_at(&self, tick: u64) -> u32 {
         (tick as u32).wrapping_add(self.timestamp_offset)
@@ -5505,7 +5535,7 @@ impl Connection {
             .tick_in(now, self.config.timebase);
         if tick != self.timestamp_tick {
             self.timestamp_tick = tick;
-            self.timestamp_bytes = d.payload as u32 + u32::from(d.syn) + u32::from(d.fin);
+            self.set_timestamp_bytes(d.payload as u32 + u32::from(d.syn) + u32::from(d.fin));
         }
         let end = Seq(d.start).wrapping_add(if d.syn {
             1
@@ -6096,6 +6126,7 @@ impl Connection {
         self.probe_pending = false;
         self.keepalive_pending = false;
         self.rto_deadline = None;
+        self.send_deadline = Some(None);
         self.loss_timer = None;
         self.ack_deadline = None;
         self.persist_deadline = None;
@@ -6251,6 +6282,9 @@ impl Connection {
             self.sws_override = false;
             self.arm_idle_keepalive();
             self.select_loss_timer();
+            // No send queue, flight or FIN. User and SWS are disarmed;
+            // select_loss_timer still owns the RFC 8985 arbitration.
+            self.send_deadline = Some(self.loss_timer.map(|(_, at)| at));
             return;
         }
         let early_response = self.early_response_eligible();
@@ -6326,6 +6360,9 @@ impl Connection {
             self.arm_tlp(probe_packets);
         }
         self.select_loss_timer();
+        if self.state == State::Established && pending && self.snd_wnd != 0 {
+            self.send_deadline = Some(self.active_send_deadline());
+        }
     }
 
     fn arm_send_queue(&mut self, unsent: bool) {
@@ -6356,7 +6393,7 @@ impl Connection {
             if self.sws_deadline.is_none() && !self.sws_override {
                 self.sws_deadline = Some(
                     self.now
-                        .saturating_add(self.config.timebase.ticks_from_us(500_000)),
+                        .saturating_add(self.config.timebase.ticks_from_us(SWS_OVERRIDE_US)),
                 );
             }
         } else {
@@ -6389,6 +6426,7 @@ impl Connection {
             self.tlp_deadline = None;
             self.select_loss_timer();
         }
+        self.send_deadline = Some(self.active_send_deadline());
         #[cfg(debug_assertions)]
         self.assert_arm_submitted_stream_invariants();
     }
@@ -6421,7 +6459,7 @@ impl Connection {
     // Appending bytes changes the unsent queue and ends keepalive idleness.
     // In an established socket with an open window, it does not change
     // flight, RACK delivery, PTO eligibility or an armed retransmission.
-    fn arm_after_write(&mut self) {
+    fn arm_after_write(&mut self, was_idle: bool) {
         if self.state != State::Established
             || self.snd_wnd == 0
             || self.pmtud.is_some()
@@ -6435,10 +6473,48 @@ impl Connection {
         // last byte beyond SND.NXT.
         debug_assert!(self.send.len() > self.snd_nxt.distance_from(self.send_base) as usize);
         self.arm_send_queue(true);
+        // An append only adds SWS to this open window. Its first byte
+        // also starts user timeout from this write's progress epoch.
+        // No armed loss timer is restarted by the append.
+        let send = if was_idle {
+            // SWS was armed no later than now + SWS_OVERRIDE_US. The
+            // user epoch just began, so only a shorter timeout can win.
+            let queue = match self.sws_deadline {
+                Some(at) if self.config.user_timeout_us >= SWS_OVERRIDE_US => Some(at),
+                sws => first_timer(sws, Some(self.progress_deadline())),
+            };
+            first_timer(self.loss_timer.map(|(_, at)| at), queue)
+        } else if let Some(old) = self.send_deadline {
+            first_timer(old, self.sws_deadline)
+        } else {
+            self.active_send_deadline()
+        };
+        self.send_deadline = Some(send);
         self.keepalive_deadline = None;
         self.keepalive_pending = false;
         #[cfg(debug_assertions)]
         self.assert_arm_after_write_invariants();
+    }
+
+    // Established data is pending and the advertised window is nonzero.
+    // Shrink liveness starts only on an unanswered retransmission.
+    fn active_send_deadline(&self) -> Option<Instant> {
+        let user = if self.flight() <= self.snd_wnd {
+            Some(self.progress_deadline())
+        } else {
+            self.shrink_unanswered_since.map(|epoch| {
+                epoch.saturating_add(self.config.timebase.ticks_from_us(self.config.user_timeout_us))
+            })
+        };
+        first_timer(
+            first_timer(self.loss_timer.map(|(_, at)| at), self.sws_deadline),
+            user,
+        )
+    }
+
+    fn progress_deadline(&self) -> Instant {
+        self.progress_at
+            .saturating_add(self.config.timebase.ticks_from_us(self.config.user_timeout_us))
     }
 
     // Pure `&self` verification that `arm_work()` would make no further state
@@ -7563,7 +7639,7 @@ impl Connection {
             self.progress_at = self.now;
             self.application_progress_at = self.now;
         }
-        self.arm_after_write();
+        self.arm_after_write(application_idle);
         Ok(accepted)
     }
 
@@ -7705,7 +7781,7 @@ impl Connection {
             self.progress_at = self.now;
             self.application_progress_at = self.now;
         }
-        self.arm_after_write();
+        self.arm_after_write(application_idle);
         Ok(accepted)
     }
 
@@ -10292,6 +10368,7 @@ impl Connection {
         //# The scale factor applies only to the window field as transmitted in
         //# the TCP header; each TCP using extended windows will maintain the
         //# window values locally as 32-bit numbers.
+        self.send_deadline = None;
         self.snd_wnd = window;
         // Also freeze CUBIC on accepted non-advancing window updates;
         // otherwise a zero-window interval could age the cubic curve.
@@ -10687,6 +10764,7 @@ impl Connection {
                 self.events.raise_if(Signal::Writable, !self.shutdown);
             }
         }
+        self.send_deadline = None;
         self.snd_una = ack;
         if let Some((start, end)) = self.fast_open_retry {
             self.fast_open_retry = if ack.at_or_after(end) {
@@ -14828,7 +14906,7 @@ impl Connection {
         }
         if timestamp.is_some() {
             self.timestamp_tick = tick;
-            self.timestamp_bytes = tick_bytes + timestamp_cost;
+            self.set_timestamp_bytes(tick_bytes + timestamp_cost);
         }
         if !challenge {
             self.retransmit_burst = retransmit_burst;
@@ -15066,6 +15144,7 @@ impl Connection {
                 self.sample_departure = None;
             }
             if end.after(self.snd_nxt) {
+                self.send_deadline = None;
                 self.snd_nxt = end;
             }
             // Linux tcp_minshall_update, for new data only (tcp_write_xmit,
@@ -15194,6 +15273,7 @@ impl Connection {
                     && self.send.len() > self.snd_nxt.distance_from(self.send_base) as usize
                     && self.snd_wnd > self.flight();
             }
+            self.send_deadline = None;
             self.sws_deadline = None;
             self.sws_override = false;
         }
@@ -15421,62 +15501,18 @@ impl Connection {
             || self.timestamp_bytes >= self.config.timestamp_bytes_per_tick
     }
 
-    // A fresh unpaced stream packet just acknowledged all contiguous
-    // receive data. A payload has a loss timer. An ACK with an empty
-    // send queue and no flight can still leave a keepalive or ECN pause.
-    pub(crate) fn submitted_stream_deadline(&self) -> Option<Instant> {
-        debug_assert!(!self.deadline_uses_clock() && !self.pacing_enabled());
-        debug_assert_eq!(self.state, State::Established);
-        debug_assert!(self.pmtud.is_none() && self.ack_deadline.is_none());
-        debug_assert!(self.pacing_deadline.is_none() && self.time_wait_deadline.is_none());
-        if self.flight() == 0 {
-            debug_assert!(self.send.len() == 0 && !self.shutdown);
-            debug_assert!(self.cork_deadline.is_none() && self.sws_deadline.is_none());
-            let first = self
-                .keepalive_deadline
-                .into_iter()
-                .chain(self.ecn_pause)
-                .chain(self.loss_timer.map(|(_, at)| at))
-                .chain(self.local_resource.and_then(|r| r.retry_at))
-                .min();
-            debug_assert_eq!(first, self.next_deadline());
-            return first;
+    // The send domain records its own arming result. ACK is independent:
+    // arming it can beat the send deadline and cancelling it exposes that
+    // deadline, including when the two were tied. Clock-dependent timers
+    // keep the rare mark, so errors and interposed queries use the live clock.
+    #[inline]
+    pub(crate) fn scheduled_deadline(&self) -> Option<Instant> {
+        if !self.rare_timers.get()
+            && let Some(send) = self.send_deadline
+        {
+            return first_timer(send, self.ack_deadline);
         }
-        debug_assert!(
-            self.keepalive_deadline.is_none()
-                && self.local_resource.is_none_or(|r| r.retry_at.is_none())
-        );
-        let Some((_, mut first)) = self.loss_timer else {
-            return self.next_deadline();
-        };
-        if let Some(at) = self.ecn_pause {
-            first = first.min(at);
-        }
-        if let Some(at) = self.sws_deadline {
-            first = first.min(at);
-        }
-        if let Some(at) = self.cork_deadline {
-            first = first.min(at);
-        }
-        if let Some(at) = self.application_deadline() {
-            first = first.min(at);
-        }
-        debug_assert!(self.flight() != 0 && self.snd_wnd != 0);
-        if let Some(since) = if self.flight() <= self.snd_wnd {
-            Some(self.progress_at)
-        } else {
-            self.shrink_unanswered_since
-        } {
-            first = first.min(
-                since.saturating_add(
-                    self.config
-                        .timebase
-                        .ticks_from_us(self.config.user_timeout_us),
-                ),
-            );
-        }
-        debug_assert_eq!(Some(first), self.next_deadline());
-        Some(first)
+        self.next_deadline()
     }
 
     // Without a rare timer, discovery, an application timeout or a timer
@@ -15500,7 +15536,15 @@ impl Connection {
             debug_assert_eq!(earliest, self.every_deadline());
             return earliest;
         }
-        if self.pacing_deadline.is_none()
+        self.recheck_rare_timers();
+        self.every_deadline()
+    }
+
+    fn recheck_rare_timers(&self) {
+        if self.pmtud.is_none()
+            && self.application_timeout_us.is_none()
+            && !self.deadline_uses_clock()
+            && self.pacing_deadline.is_none()
             && self.ecn_pause.is_none()
             && self.cork_deadline.is_none()
             && self.time_wait_deadline.is_none()
@@ -15509,7 +15553,6 @@ impl Connection {
         {
             self.rare_timers.set(false);
         }
-        self.every_deadline()
     }
 
     fn every_deadline(&self) -> Option<Instant> {
@@ -16800,7 +16843,7 @@ mod fast_path_differential_tests {
     }
 
     #[test]
-    fn submitted_stream_deadline_matches_next_deadline_and_never_panics_without_loss_timer() {
+    fn scheduled_deadline_matches_next_deadline_and_never_panics_without_loss_timer() {
         let config = ConnectionConfig {
             keepalive: Some(crate::KeepaliveConfig {
                 idle_us: 30_000_000,
@@ -16816,21 +16859,21 @@ mod fast_path_differential_tests {
 
         // 1) Idle (flight == 0): keepalive, ECN pause, local resource retry, and none.
         assert_eq!(c.flight(), 0);
-        assert_eq!(c.submitted_stream_deadline(), c.next_deadline());
+        assert_eq!(c.scheduled_deadline(), c.next_deadline());
         c.ecn_pause = Some(c.now + 5_000);
         c.rare_timers.set(true);
-        assert_eq!(c.submitted_stream_deadline(), c.next_deadline());
+        assert_eq!(c.scheduled_deadline(), c.next_deadline());
         c.local_resource = Some(LocalResource {
             retry_at: Some(c.now + 2_000),
             epoch: Some(c.now),
         });
         c.rare_timers.set(true);
-        assert_eq!(c.submitted_stream_deadline(), c.next_deadline());
+        assert_eq!(c.scheduled_deadline(), c.next_deadline());
         c.local_resource = None;
         c.ecn_pause = None;
         c.keepalive_deadline = None;
-        assert_eq!(c.submitted_stream_deadline(), None);
-        assert_eq!(c.submitted_stream_deadline(), c.next_deadline());
+        assert_eq!(c.scheduled_deadline(), None);
+        assert_eq!(c.scheduled_deadline(), c.next_deadline());
 
         // 2) Active flight > 0: send data and verify across ECN pause, SWS, cork,
         // application timeout, and shrunk window.
@@ -16839,48 +16882,44 @@ mod fast_path_differential_tests {
         let _len = c.transmit(c.now + 10, &mut pkt).unwrap().unwrap();
         assert!(c.flight() > 0);
         assert!(c.loss_timer.is_some());
-        assert_eq!(c.submitted_stream_deadline(), c.next_deadline());
+        assert_eq!(c.scheduled_deadline(), c.next_deadline());
 
         // Add queued unsent data to arm SWS + cork deadlines.
         c.set_cork(true);
         c.write(b"more").unwrap();
-        assert_eq!(c.submitted_stream_deadline(), c.next_deadline());
+        assert_eq!(c.scheduled_deadline(), c.next_deadline());
 
         // Application timeout earlier than loss timer.
         c.set_application_timeout(Some(10_000)).unwrap();
-        assert_eq!(c.submitted_stream_deadline(), c.next_deadline());
+        assert_eq!(c.scheduled_deadline(), c.next_deadline());
 
         // ECN pause earlier still.
         c.ecn_pause = Some(c.now + 1_000);
         c.rare_timers.set(true);
-        assert_eq!(c.submitted_stream_deadline(), c.next_deadline());
+        assert_eq!(c.scheduled_deadline(), c.next_deadline());
         c.ecn_pause = None;
 
         // Shrunk window (flight > snd_wnd) with and without shrink_unanswered_since.
         let saved_wnd = c.snd_wnd;
-        c.snd_wnd = 1;
-        c.shrink_unanswered_since = None;
-        assert_eq!(c.submitted_stream_deadline(), c.next_deadline());
+        c.apply_send_window(c.wl1, c.snd_una, 1, false);
+        assert_eq!(c.scheduled_deadline(), c.next_deadline());
         c.shrink_unanswered_since = Some(c.now);
-        assert_eq!(c.submitted_stream_deadline(), c.next_deadline());
-        c.snd_wnd = saved_wnd;
-        c.shrink_unanswered_since = None;
+        assert_eq!(c.scheduled_deadline(), c.next_deadline());
+        c.apply_send_window(c.wl1, c.snd_una, saved_wnd, true);
 
-        // 3) R13 fix verification: loss_timer == None with flight > 0 MUST NOT panic,
-        // and falls back cleanly to next_deadline().
-        c.loss_timer = None;
+        // An unarmed loss timer can still leave a user deadline in flight.
         c.rto_deadline = None;
         c.tlp_deadline = None;
-        let fallback = c.submitted_stream_deadline();
+        c.select_loss_timer();
+        let fallback = c.scheduled_deadline();
         assert_eq!(fallback, c.next_deadline());
 
         // Even when every timer is None while flight > 0, returns None cleanly without panicking.
         c.sws_deadline = None;
         c.cork_deadline = None;
-        c.application_timeout_us = None;
-        c.snd_wnd = 1;
-        c.shrink_unanswered_since = None;
-        assert_eq!(c.submitted_stream_deadline(), None);
+        c.set_application_timeout(None).unwrap();
+        c.apply_send_window(c.wl1, c.snd_una, 1, false);
+        assert_eq!(c.scheduled_deadline(), None);
         assert_eq!(c.next_deadline(), None);
     }
 
@@ -17396,8 +17435,8 @@ mod fast_path_differential_tests {
                     let rec = record.expect("pmtud=None should take offered StreamRecord path");
                     assert!(rec.has_data());
                     imm.submit_immediate_stream(now, rec);
-                    // Also check submitted_stream_deadline matches next_deadline.
-                    assert_eq!(imm.submitted_stream_deadline(), imm.next_deadline());
+                    // Also check scheduled_deadline matches next_deadline.
+                    assert_eq!(imm.scheduled_deadline(), imm.next_deadline());
                 } else {
                     assert!(record.is_none(), "pmtud=Some must fall back to general path");
                     let d = imm

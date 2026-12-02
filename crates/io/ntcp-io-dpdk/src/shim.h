@@ -14,11 +14,16 @@
 // doorbell for a burst, as Linux's xmit_more. What the PMD does not take
 // stays staged, in order, for the next flush.
 #define NTCP_TX_STAGE 32
+// Rust's TxQueueStats. Only the thread owning this queue updates it.
+struct ntcp_tx_queue_stats {
+    uint64_t bursts, packets, nonempty_flushes, empty_flushes;
+    uint64_t partial_bursts, unaccepted_packets, cleanup_polls, descriptor_status_polls;
+    uint64_t accepted_per_burst[NTCP_TX_STAGE + 1];
+};
 struct ntcp_tx_stage {
     uint16_t count;
     void *mbufs[NTCP_TX_STAGE];
-    // rte_eth_tx_burst calls, and the packets they handed the PMD.
-    uint64_t bursts, packets;
+    struct ntcp_tx_queue_stats stats;
 };
 uint16_t ntcp_dpdk_tx_flush(uint16_t port, uint16_t queue, struct ntcp_tx_stage *stage);
 void ntcp_dpdk_tx_stage_free(struct ntcp_tx_stage *stage);

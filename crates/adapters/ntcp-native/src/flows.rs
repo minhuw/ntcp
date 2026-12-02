@@ -1228,6 +1228,8 @@ impl Member {
     /// member whose writers wait for memory, which looks again as its next
     /// drive begins (`Endpoint::poll_shared_memory`). The return was
     /// published before the flags are read (`SharedBufferMemory::waiting`).
+    // Keep the member scan's stack frame off the common push with no return.
+    #[inline(never)]
     pub(crate) fn wake_memory_waiters(&self) {
         let Some(memory) = &self.shared.memory else {
             return;

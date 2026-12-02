@@ -281,12 +281,17 @@ impl OutputReservation {
         }
     }
 
-    pub fn token(&mut self) -> Result<TransmitAttempt, Error> {
-        let next = self
-            .ordinal
+    // Selection may commit before a synchronous backend asks for an identity.
+    // Check capacity while the reservation is still exclusively available.
+    pub fn next_ordinal(&self) -> Result<core::num::NonZeroU64, Error> {
+        self.ordinal
             .checked_add(1)
             .and_then(core::num::NonZeroU64::new)
-            .ok_or(Error::InvalidArgument)?;
+            .ok_or(Error::InvalidArgument)
+    }
+
+    pub fn token(&mut self) -> Result<TransmitAttempt, Error> {
+        let next = self.next_ordinal()?;
         self.ordinal = next.get();
         Ok(TransmitAttempt {
             ordinal: next,
