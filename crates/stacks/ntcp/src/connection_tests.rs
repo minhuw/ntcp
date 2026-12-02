@@ -1005,6 +1005,31 @@ fn pair(cfg: ConnectionConfig, iss: u32) -> (Connection, Connection) {
     (a, b)
 }
 
+#[test]
+fn settled_receive_growth_uses_its_credit_even_on_close() {
+    let (_, mut receiver) = pair(ConnectionConfig::default(), 0);
+    let seq = receiver.receive.next();
+    let ack = receiver.snd_una;
+    inject(&mut receiver, 40, seq, ack, ACK, 65535, &[1; 1000]);
+    let charged = receiver.receive.storage();
+    assert_eq!(receiver.settle_receive_charge(), Some((0, charged)));
+    assert_eq!(receiver.read(&mut [0; 1000]), Ok(1000));
+    assert_eq!(receiver.settle_receive_charge(), None);
+    let prepaid = receiver.receive_forward();
+
+    let seq = receiver.receive.next();
+    inject(&mut receiver, 50, seq, ack, ACK, 65535, &[2; 100]);
+    let storage = receiver.receive.storage();
+    assert!(storage < charged);
+    assert_eq!(receiver.receive_forward(), prepaid);
+    receiver.state = State::Closed;
+    assert_eq!(receiver.settle_receive_charge(), None);
+    assert_eq!(receiver.receive_forward(), charged - storage);
+    assert_eq!(receiver.settle_receive_charge(), Some((charged, storage)));
+    assert_eq!(receiver.receive_forward(), 0);
+    assert_eq!(receiver.settle_receive_charge(), None);
+}
+
 #[path = "connection_persist_idle_restart_tests.rs"]
 mod persist_idle_restart;
 
