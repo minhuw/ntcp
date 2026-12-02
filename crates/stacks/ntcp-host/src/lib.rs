@@ -3254,6 +3254,9 @@ impl Host {
             *destination = n.mac;
             return Some((index, true));
         }
+        if binding.neighbor.is_none() {
+            return Some((index, self.cached_ipv4_output(snapshot, now, destination)?));
+        }
         Some((index, self.connected_address(index, now, destination)?))
     }
     // Write the next hop's MAC and report whether its table needs a
@@ -3269,11 +3272,7 @@ impl Host {
         let (link, via) = snapshot.neighbor()?;
         let stamp = snapshot.stamp();
         let Some(mac) = self.connected_mapping(binding.neighbor, link, via, stamp) else {
-            let IpAddr::V4(via) = via else { return None };
-            return self
-                .ipv4_neighbors
-                .table()
-                .cached_output_into(link, via, now, destination);
+            return self.cached_ipv4_output(snapshot, now, destination);
         };
         let generation = self.neighbor_generation(via);
         if let Some(egress) = &mut self.bindings[index].as_mut().unwrap().egress {
@@ -3285,6 +3284,21 @@ impl Host {
         }
         *destination = mac;
         Some(true)
+    }
+
+    #[inline(never)]
+    fn cached_ipv4_output(
+        &self,
+        snapshot: &PathSnapshot,
+        now: Instant,
+        destination: &mut [u8; 6],
+    ) -> Option<bool> {
+        let (link, IpAddr::V4(via)) = snapshot.neighbor()? else {
+            return None;
+        };
+        self.ipv4_neighbors
+            .table()
+            .cached_output_into(link, via, now, destination)
     }
 
     fn confirm_connected(

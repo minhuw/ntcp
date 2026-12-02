@@ -440,7 +440,7 @@ impl Host {
     pub(super) fn neighbor_generation(&self, next_hop: IpAddr) -> Option<u64> {
         self.family_generation(next_hop.is_ipv6())
     }
-    #[inline]
+    #[inline(never)]
     pub(super) fn family_generation(&self, ipv6: bool) -> Option<u64> {
         if ipv6 {
             Some(self.neighbors.generation())
