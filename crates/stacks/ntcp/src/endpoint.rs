@@ -5333,9 +5333,13 @@ impl Endpoint {
             let frame_size = backing
                 .as_ref()
                 .map_or(segment.payload.len(), RxFrame::truesize);
+            // The charge is a u32 truesize or a byte slice length (at most
+            // isize::MAX). Adding the entry fits u64 even on a 32-bit host
+            // whose backend reports u32::MAX.
+            let frame_charge = frame_size as u64 + crate::rx_queue::RX_ENTRY_TRUESIZE as u64;
             let own_low = || self.config.buffer_memory().low;
             let (room, low) = if !pressure
-                && Connection::receive_frame_fits(self.budget.local_low_room(own_low), frame_size)
+                && frame_charge <= self.budget.local_low_room(own_low) as u64
             {
                 (usize::MAX, true)
             } else {
