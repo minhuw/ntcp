@@ -7996,12 +7996,19 @@ impl Connection {
         if self.receive.readable() == 0 && !self.receive.eof() {
             return Err(Error::WouldBlock);
         }
+        Ok(self.consume_stream(out))
+    }
+
+    // An open connection with a positive min(open_readable_bytes, out.len())
+    // has already passed the stream checks above.
+    #[inline(always)]
+    pub(crate) fn consume_stream(&mut self, out: &mut [u8]) -> (usize, bool) {
         let count = self.receive.read(out);
         self.receive_used -= count;
         self.received_read = self.received_read.saturating_add(count as u64);
         self.rx_timestamps.consumed(self.received_read);
         let update = count != 0 && self.read_window_update();
-        Ok((count, update))
+        (count, update)
     }
 
     // A read made room: ACK now if the window it opens is worth an update.

@@ -245,7 +245,7 @@ impl StreamIo<'_> {
         self.endpoint.with_owner_turn(self.id, |endpoint, finish| {
             let slot = endpoint.slots[index].as_mut().unwrap();
             let available = slot.connection.open_readable_bytes();
-            let (read, update) = slot.read_open(endpoint.now, self.reserved, out, available)?;
+            let (read, update) = slot.read_open(endpoint.now, self.reserved, out, available, false)?;
             update.apply(endpoint, index, finish);
             Ok(read)
         })
@@ -1445,7 +1445,7 @@ impl Slot {
         let result = if terminal {
             self.read_terminal(now, reserved, out).map(|len| (len, false))
         } else {
-            self.read_open(now, reserved, out, available)
+            self.read_open(now, reserved, out, available, count != 0)
                 .map(|(read, changes)| {
                     *update = Some(changes);
                     read
@@ -1467,6 +1467,7 @@ impl Slot {
         reserved: bool,
         out: &mut [u8],
         available: usize,
+        admitted: bool,
     ) -> Result<((usize, bool), ReadUpdate), Error> {
         let connection = &mut self.connection;
         // A successful open read takes min(available, out.len()). Neither a
@@ -1479,7 +1480,11 @@ impl Slot {
         } else if !same_clock {
             connection.update_time(now)?;
         }
-        let (count, update) = connection.read_stream(out)?;
+        let (count, update) = if admitted {
+            connection.consume_stream(out)
+        } else {
+            connection.read_stream(out)?
+        };
         connection.adjust_receive_space_if_due();
         let charge = connection.settle_receive_charge();
         // A stream read can newly arm a window update or free a drained
