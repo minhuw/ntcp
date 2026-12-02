@@ -1095,7 +1095,9 @@ impl Endpoint {
         )
     }
 
-    #[inline(never)]
+    // Keep the predicted handoff in the caller. Only the unpredicted path
+    // needs the factory arguments and the complete IP metadata.
+    #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     fn input_checked_backed<P: PathProvider>(
         &mut self,
@@ -1152,6 +1154,7 @@ impl Endpoint {
         )
     }
 
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn input_unpredicted_backed<P: PathProvider>(
         &mut self,
