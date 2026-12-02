@@ -8132,16 +8132,8 @@ impl Connection {
     //# These TSval values are echoed in TSecr values in the reverse
     //# direction.  The difference between a received TSecr value and the
     //# current timestamp clock value provides an RTT measurement.
-    //= https://www.rfc-editor.org/rfc/rfc7323#section-4.1
-    //= reason=A TSecr already seen is not sampled again: during one-way data flow it repeats across segments sent before the next local segment, and timing those would add the peer's sending time.
-    //# When timestamps are used, every segment that is received will contain
-    //# a TSecr value.  However, these values cannot all be used to update
-    //# the measured RTT.
     #[inline(never)]
     fn rcv_rtt_measure_ts(&mut self, echo: u32, payload: usize) {
-        if echo == self.rcv_rtt_last_tsecr {
-            return;
-        }
         self.rcv_rtt_last_tsecr = echo;
         if payload < usize::from(self.received_mss.value(self.receive_mss())) {
             return;
@@ -11161,10 +11153,16 @@ impl Connection {
         }
         // As Linux's tcp_rcv_established, every segment with a new echo,
         // before its text; only a tuned receive direction uses the estimate.
+        //= https://www.rfc-editor.org/rfc/rfc7323#section-4.1
+        //= reason=A TSecr already seen is not sampled again: during one-way data flow it repeats across segments sent before the next local segment, and timing those would add the peer's sending time.
+        //# When timestamps are used, every segment that is received will contain
+        //# a TSecr value.  However, these values cannot all be used to update
+        //# the measured RTT.
         if self.receive_tuned
             && (IN_ORDER || self.state == State::Established)
             && self.timestamps
             && let Some((_, echo)) = segment.options.timestamps
+            && echo != self.rcv_rtt_last_tsecr
         {
             self.rcv_rtt_measure_ts(echo, payload.len());
         }
