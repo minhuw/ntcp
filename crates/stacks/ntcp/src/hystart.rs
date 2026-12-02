@@ -71,6 +71,7 @@ impl HyStart {
     //= reason=Selected L16 tuning improves credit for coalesced ACKs while retaining a finite non-paced bound. Larger bursts and loss are a policy tradeoff, not a claim of measured performance improvement.
     //# An implementation MAY tune them for different
     //# network characteristics.
+    #[inline(never)]
     pub(crate) fn ack(
         &mut self,
         ack: Seq,
@@ -79,15 +80,6 @@ impl HyStart {
         mss: u32,
         timebase: CallerTimebase,
     ) -> (u32, bool) {
-        //= https://www.rfc-editor.org/rfc/rfc9406#section-4.2
-        //= reason=Round edge uses committed SND.NXT and serial comparisons; empty-flight arming waits for fresh delivery, never SYN timing.
-        //# HyStart++ measures rounds using sequence numbers, as follows:
-        //#
-        //# *  Define windowEnd as a sequence number initialized to SND.NXT.
-        //#
-        //# *  When windowEnd is ACKed, the current round ends and windowEnd is
-        //# set to SND.NXT.
-        let end = self.window_end.unwrap_or(context.snd_nxt);
         //= https://www.rfc-editor.org/rfc/rfc9406#section-4.2
         //= reason=Eligible newly acknowledged bytes use tuned L=16 unless actually paced; bypassed output retains the finite limit.
         //# The following pseudocode uses a limit, L, to control the
@@ -123,6 +115,27 @@ impl HyStart {
             self.last_min = context.rtt;
             return (bytes, false);
         }
+        self.ack_round(ack, &context, bytes, timebase)
+    }
+
+    // Keep the RTT threshold calculation and round rotation off the single-ACK path.
+    #[inline(never)]
+    fn ack_round(
+        &mut self,
+        ack: Seq,
+        context: &StartupAck,
+        bytes: u32,
+        timebase: CallerTimebase,
+    ) -> (u32, bool) {
+        //= https://www.rfc-editor.org/rfc/rfc9406#section-4.2
+        //= reason=Round edge uses committed SND.NXT and serial comparisons; empty-flight arming waits for fresh delivery, never SYN timing.
+        //# HyStart++ measures rounds using sequence numbers, as follows:
+        //#
+        //# *  Define windowEnd as a sequence number initialized to SND.NXT.
+        //#
+        //# *  When windowEnd is ACKed, the current round ends and windowEnd is
+        //# set to SND.NXT.
+        let end = self.window_end.unwrap_or(context.snd_nxt);
         self.window_end = Some(end);
         // Entry ACK grows in standard SS; fallback ACK still grows in CSS.
         //= https://www.rfc-editor.org/rfc/rfc9406#section-4.2
