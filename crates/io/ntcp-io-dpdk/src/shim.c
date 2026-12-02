@@ -85,7 +85,7 @@ void ntcp_dpdk_packet_free(void *packet) {
 }
 
 void ntcp_dpdk_frame_free(void *packet) {
-    // receive_check and direct_frame verified a direct mbuf with refcnt 1,
+    // The receive path verified a direct mbuf with refcnt 1,
     // nb_segs 1 and next NULL. Only the frame owned it since then, and the
     // frame's cursors never modify the mbuf.
     rte_mbuf_raw_free(packet);
@@ -112,10 +112,7 @@ int ntcp_dpdk_rx_checksum_check(uint16_t port, uint16_t queue) {
 
 enum { NTCP_L4_UNKNOWN, NTCP_L4_GOOD, NTCP_L4_BAD };
 
-// 0 for an mbuf chain the adapter takes, else the negative errno it is
-// refused with: transformed bytes, or a chain that is malformed or longer
-// than `capacity`. Reads only; frees nothing.
-static int receive_check(const struct rte_mbuf *m, size_t capacity) {
+static inline int receive_header_check(const struct rte_mbuf *m, size_t capacity) {
     // PacketIo carries bytes only: stripped tags and coalesced packets cannot
     // be reconstructed from offload metadata without changing its contract.
     if (m->ol_flags & (RTE_MBUF_F_RX_VLAN_STRIPPED |
@@ -124,15 +121,23 @@ static int receive_check(const struct rte_mbuf *m, size_t capacity) {
     size_t total = m->pkt_len;
     if (total > NTCP_DPDK_MAX_PACKET_LEN || total > capacity)
         return -EMSGSIZE;
-    // The usual packet is the head alone. Its packet and segment lengths
-    // must agree, and the entire data range must belong to its buffer.
-    if (m->nb_segs == 1) {
-        if (m->next || m->data_len != total ||
-            (uint32_t)m->data_off + m->data_len > m->buf_len)
-            return -EIO;
-        return 0;
-    }
-    // Validate the entire chain before any of its bytes are used.
+    return 0;
+}
+
+// Both callers have already checked nb_segs == 1.
+static inline int receive_single_check(const struct rte_mbuf *m) {
+    if (m->next || m->data_len != m->pkt_len ||
+        (uint32_t)m->data_off + m->data_len > m->buf_len)
+        return -EIO;
+    return 0;
+}
+
+// Validate the entire chain before any of its bytes are used.
+static int receive_check(const struct rte_mbuf *m, size_t capacity) {
+    int result = receive_header_check(m, capacity);
+    if (result < 0) return result;
+    if (m->nb_segs == 1) return receive_single_check(m);
+    size_t total = m->pkt_len;
     size_t sum = 0;
     const struct rte_mbuf *segment = m;
     for (uint32_t i = 0; i < m->nb_segs; ++i) {
@@ -165,7 +170,9 @@ uint16_t ntcp_dpdk_receive_burst(uint16_t port, uint16_t queue,
     if (views) {
         for (uint16_t i = 0; i < received; ++i) {
             struct rte_mbuf *m = packets[i];
-            if (direct_frame(m, pool) && receive_check(m, NTCP_DPDK_MAX_PACKET_LEN) == 0) {
+            if (direct_frame(m, pool) &&
+                receive_header_check(m, NTCP_DPDK_MAX_PACKET_LEN) == 0 &&
+                receive_single_check(m) == 0) {
                 views[i].data = rte_pktmbuf_mtod(m, void *);
                 views[i].length = m->data_len;
                 uint8_t l4_status = NTCP_L4_UNKNOWN;
