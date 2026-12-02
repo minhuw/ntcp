@@ -701,6 +701,21 @@ impl<P: PacketIo> Network<P> {
     }
 }
 
+// The endpoint owns the selection, reservation and timer turn for every device.
+// Its callback borrows the selected packet and submits it through the backend.
+#[inline(never)]
+fn poll_fresh(
+    endpoint: &mut Endpoint,
+    now: Instant,
+    core: ntcp::ConnectionId,
+    bytes: &mut [u8],
+    headroom: usize,
+    finish_owner: bool,
+    submit: &mut dyn FnMut(&mut ntcp::FreshTransmit<'_>) -> Option<ntcp::PhysicalReceipt>,
+) -> core::result::Result<ntcp::FreshPoll, EndpointError> {
+    endpoint.offer_fresh_transmit(now, core, bytes, headroom, finish_owner, submit)
+}
+
 impl<P: PacketIo> FreshEgress<'_, P> {
     // A push of `owner` held by autocorking, Linux's tcp_should_autocork: the
     // device still has a data frame of the connection (its sk_wmem_alloc
@@ -786,13 +801,14 @@ impl<P: PacketIo> FreshEgress<'_, P> {
         let track_completion = self.tx_completion != ntcp_io::TxCompletion::Synchronous;
         let mut data_in_device = false;
         let now = self.now;
-        let poll = self.endpoint.offer_fresh_transmit(
+        let poll = poll_fresh(
+            self.endpoint,
             now,
             core,
             &mut slot.bytes,
             headroom,
             finish_owner,
-            |selected| {
+            &mut |selected| {
                 if let Link::Ethernet {
                     local_mac,
                     next_hop,
