@@ -557,17 +557,16 @@ struct SlotQueue {
     head: usize,
     tail: usize,
     len: usize,
-    // Per slot, the slot queued after it: END for the newest, IDLE for a
-    // slot not queued. Allocated slot indexes are smaller than both.
+    // Only queued slots with a successor have a link. The newest slot and
+    // every idle slot hold END, so a singleton needs no links at all.
     next: Vec<usize>,
 }
 const END: usize = usize::MAX;
-const IDLE: usize = usize::MAX - 1;
 impl SlotQueue {
     fn new(slots: usize) -> Result<Self> {
         let mut next = Vec::new();
         next.try_reserve_exact(slots).map_err(|_| Error::Capacity)?;
-        next.resize(slots, IDLE);
+        next.resize(slots, END);
         Ok(Self {
             head: END,
             tail: END,
@@ -577,14 +576,15 @@ impl SlotQueue {
     }
     #[inline]
     fn push(&mut self, slot: usize) {
-        if self.next[slot] != IDLE {
-            return;
-        }
-        self.next[slot] = END;
-        if self.tail == END {
-            self.head = slot;
-        } else {
+        let next = &self.next[slot];
+        if self.tail < self.next.len() {
+            if slot == self.tail || *next != END {
+                return;
+            }
             self.next[self.tail] = slot;
+        } else {
+            debug_assert_eq!(self.tail, END);
+            self.head = slot;
         }
         self.tail = slot;
         self.len += 1;
@@ -595,9 +595,11 @@ impl SlotQueue {
         if slot == END {
             return None;
         }
-        self.head = std::mem::replace(&mut self.next[slot], IDLE);
-        if self.head == END {
+        if slot == self.tail {
+            self.head = END;
             self.tail = END;
+        } else {
+            self.head = std::mem::replace(&mut self.next[slot], END);
         }
         self.len -= 1;
         Some(slot)

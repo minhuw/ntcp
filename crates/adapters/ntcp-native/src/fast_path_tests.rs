@@ -380,7 +380,11 @@ fn check_slot_queue_invariants(q: &SlotQueue, oracle: &VecDeque<usize>) {
     assert!(listed.iter().copied().eq(oracle.iter().copied()));
     assert_eq!(q.tail, oracle.back().copied().unwrap_or(END));
     for (slot, &next) in q.next.iter().enumerate() {
-        assert_eq!(next == IDLE, !oracle.contains(&slot), "idle mismatch for slot {slot}");
+        assert_eq!(
+            slot == q.tail || next != END,
+            oracle.contains(&slot),
+            "membership of slot {slot}"
+        );
     }
 }
 
@@ -438,6 +442,27 @@ fn slot_queue_differential_model() {
         assert_eq!(q.pop(), None);
         check_slot_queue_invariants(&q, &oracle);
     }
+}
+
+#[test]
+fn slot_queue_partial_drains_requeue_behind_waiting_slots() {
+    let mut q = SlotQueue::new(4).unwrap();
+    for slot in 0..4 {
+        q.push(slot);
+    }
+    for expected in (0..4).cycle().take(64) {
+        // Every queued slot changes again, including the tail with no link.
+        for slot in 0..4 {
+            q.push(slot);
+        }
+        assert_eq!(q.len(), 4);
+        assert_eq!(q.pop(), Some(expected));
+        q.push(expected);
+    }
+    for slot in 0..4 {
+        assert_eq!(q.pop(), Some(slot));
+    }
+    assert_eq!(q.pop(), None);
 }
 
 #[test]
