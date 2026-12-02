@@ -404,6 +404,27 @@ fn mss_rebases_history_and_overflow_is_bounded() {
 }
 
 #[test]
+fn ack_reaching_full_flight_boundary_uses_its_own_srtt() {
+    for (srtt, expected_cwnd) in [(Some(100_000), 10_370), (None, 10_320)] {
+        let mut c = Cubic::new(CallerTimebase::default());
+        c.sent(0, 10_000, 10_000, Seq(10_000), false, false);
+        c.prepare_ack(0, Some(3_000_000), Seq(10_000), 10_000, true);
+        c.startup_exit(10_000, 1000);
+
+        c.sent(0, 1000, 10_000, Seq(11_000), false, false);
+        c.prepare_ack(0, Some(2_000_000), Seq(11_000), 1000, true);
+        assert_eq!(c.grow(10_000, 1000), 10_000);
+
+        c.sent(0, 10_000, 10_000, Seq(21_000), false, false);
+        c.prepare_ack(2_000_000, srtt, Seq(21_000), 10_000, true);
+        assert_eq!(c.slow_start_acked(), 10_000);
+        assert_eq!(c.limited_end, None);
+        // At t = 2 s the target is 13,704.4 bytes with 100 ms RTT, or 13,200 with zero.
+        assert_eq!(c.grow(10_000, 1000), expected_cwnd);
+    }
+}
+
+#[test]
 fn nonadvancing_receive_window_limit_freezes_clock() {
     let mut c = state(7000, 1000);
     c.sent(0, 7000, 7000, Seq(7000), false, false);

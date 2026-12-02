@@ -124,7 +124,9 @@ impl Cubic {
         growth_allowed: bool,
     ) {
         self.clock(now);
-        self.rtt = rtt.unwrap_or(0);
+        if self.limited_end.is_some() {
+            self.rtt = rtt.unwrap_or(0);
+        }
         let start = ack.wrapping_add(0u32.wrapping_sub(acked));
         self.acked = self.growth_prefix(start, acked);
         if self.limited_end.is_some_and(|end| ack.at_or_after(end)) {
