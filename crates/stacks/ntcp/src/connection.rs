@@ -2311,7 +2311,11 @@ impl Connection {
     // admitted. Input and reads settle at once; any other change of the
     // queue (a clear, SACK output's anchors) leaves refresh work.
     pub(crate) fn settle_receive_charge(&mut self) -> Option<(usize, usize)> {
-        let storage = self.receive.storage();
+        self.settle_receive_storage(self.receive.storage())
+    }
+
+    #[inline]
+    pub(crate) fn settle_receive_storage(&mut self, storage: usize) -> Option<(usize, usize)> {
         let previous_storage = core::mem::replace(&mut self.receive_settled_storage, storage);
         let charged = self.receive_charged;
         let new_charge = if storage > previous_storage {
@@ -7992,7 +7996,7 @@ impl Connection {
 
     #[cfg(test)]
     pub(crate) fn read(&mut self, out: &mut [u8]) -> Result<usize, Error> {
-        self.read_stream(out).map(|(count, _)| count)
+        self.read_stream(out).map(|(count, _, _)| count)
     }
 
     pub(crate) fn at_time(&self, now: Instant) -> bool {
@@ -8014,8 +8018,9 @@ impl Connection {
 
     // The second result records a new immediate window update. Draining
     // receive data at the current clock otherwise leaves the timers alone.
+    // The third result is the storage to settle with the endpoint.
     #[inline(always)]
-    pub(crate) fn read_stream(&mut self, out: &mut [u8]) -> Result<(usize, bool), Error> {
+    pub(crate) fn read_stream(&mut self, out: &mut [u8]) -> Result<(usize, bool, usize), Error> {
         if self.read_closed {
             return Err(Error::InvalidState);
         }
@@ -8042,13 +8047,13 @@ impl Connection {
     // An open connection with a positive min(open_readable_bytes, out.len())
     // has already passed the stream checks above.
     #[inline(always)]
-    pub(crate) fn consume_stream(&mut self, out: &mut [u8]) -> (usize, bool) {
-        let count = self.receive.read(out);
+    pub(crate) fn consume_stream(&mut self, out: &mut [u8]) -> (usize, bool, usize) {
+        let (count, storage) = self.receive.read_with_storage(out);
         self.receive_used -= count;
         self.received_read = self.received_read.saturating_add(count as u64);
         self.rx_timestamps.consumed(self.received_read);
         let update = count != 0 && self.read_window_update();
-        (count, update)
+        (count, update, storage)
     }
 
     // A read made room: ACK now if the window it opens is worth an update.

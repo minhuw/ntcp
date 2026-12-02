@@ -902,9 +902,15 @@ impl RxQueue {
     }
 
     pub(crate) fn read(&mut self, out: &mut [u8]) -> usize {
+        self.read_with_storage(out).0
+    }
+
+    // The receive budget settles the heap left after the read. At this point
+    // both the deque reserve decision and any anchor removals are final.
+    pub(crate) fn read_with_storage(&mut self, out: &mut [u8]) -> (usize, usize) {
         let count = out.len().min(self.readable);
         if count == 0 {
-            return 0;
+            return (0, self.storage());
         }
         // Each frame read to its end is released (Linux
         // tcp_eat_recv_skb); a partly read one keeps its whole charge.
@@ -953,7 +959,7 @@ impl RxQueue {
         self.read_base = self.read_base.wrapping_add(count as u32);
         if !self.rooted {
             debug_assert!(self.anchors.is_empty() && self.pending_first.is_none());
-            return count;
+            return (count, self.storage());
         }
         // Anchors survive in the in-order data only after out-of-order
         // input.
@@ -969,7 +975,7 @@ impl RxQueue {
         {
             self.pending_first = self.find_pending(self.read);
         }
-        count
+        (count, self.storage())
     }
 
     // Takes the run that starts at the in-order edge, if any, into the
@@ -2283,9 +2289,15 @@ mod tests {
             assert_eq!(outcome.new_bytes, 2);
 
             let mut out = [0; 2];
-            assert_eq!(queue.read(&mut out[..1]), 1);
+            assert_eq!(
+                queue.read_with_storage(&mut out[..1]),
+                (1, 2 + capacity * size_of::<RxFrame>())
+            );
             assert_eq!(queue.inorder.capacity(), capacity);
-            assert_eq!(queue.read(&mut out[1..]), 1);
+            assert_eq!(
+                queue.read_with_storage(&mut out[1..]),
+                (1, retained * size_of::<RxFrame>())
+            );
             assert_eq!(&out, b"ab");
             assert_eq!(queue.inorder.capacity(), retained);
             assert_eq!(queue.storage(), retained * size_of::<RxFrame>());

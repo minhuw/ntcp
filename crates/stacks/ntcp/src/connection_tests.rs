@@ -1030,6 +1030,24 @@ fn settled_receive_growth_uses_its_credit_even_on_close() {
     assert_eq!(receiver.settle_receive_charge(), None);
 }
 
+#[test]
+fn read_settles_previously_uncharged_receive_storage() {
+    let (_, mut receiver) = pair(ConnectionConfig::default(), 0);
+    let seq = receiver.receive.next();
+    let ack = receiver.snd_una;
+    inject(&mut receiver, 40, seq, ack, ACK, 65535, &[1; 5000]);
+    let allocated = receiver.receive.storage();
+    // A partial read keeps the whole frame. The connection has not yet
+    // settled its insertion, so reading can increase the endpoint charge.
+    let (count, _, storage) = receiver.consume_stream(&mut [0; 1]);
+    assert_eq!((count, storage), (1, allocated));
+    assert_eq!(receiver.settle_receive_storage(storage), Some((0, allocated)));
+    let (count, _, spare) = receiver.consume_stream(&mut [0; 4999]);
+    assert_eq!((count, spare), (4999, allocated - 5000));
+    assert_eq!(receiver.settle_receive_storage(spare), Some((allocated, spare + RECEIVE_FORWARD)));
+    assert_eq!(receiver.settle_receive_charge(), None);
+}
+
 #[path = "connection_persist_idle_restart_tests.rs"]
 mod persist_idle_restart;
 
@@ -12583,7 +12601,7 @@ fn coalesced_read_credit_at_half_the_locked_window() {
 
             let expected = old <= capacity / 2;
             let mut out = [0; 64];
-            assert_eq!(b.read_stream(&mut out), Ok((payload.len(), expected)));
+            assert_eq!(b.read_stream(&mut out), Ok((payload.len(), expected, b.receive.storage())));
             assert_eq!(b.ack_pending, expected);
             let len = b.transmit(42, &mut out).unwrap();
             if expected {
@@ -12744,7 +12762,7 @@ fn coalesced_read_credit_reopens_a_subscale_promise_above_half_the_ceiling() {
     let bytes = packet(&mut b, 40);
     assert_eq!(wire::parse(ip(b.tuple()), &bytes).unwrap().header.window, 0);
     assert_eq!(b.receive_window(), 3);
-    assert_eq!(b.read_stream(&mut [0]), Ok((1, true)));
+    assert_eq!(b.read_stream(&mut [0]), Ok((1, true, b.receive.storage())));
     let bytes = packet(&mut b, 41);
     assert_eq!(wire::parse(ip(b.tuple()), &bytes).unwrap().header.window, 1);
 }
@@ -20855,7 +20873,7 @@ fn read_window_update_handles_eof_and_ack_pending_states() {
     // read_window_update returns early and preserves immediate ACK state.
     b.immediate_ack();
     let mut buf = [0; 64];
-    assert_eq!(b.read_stream(&mut buf), Ok((64, false)));
+    assert_eq!(b.read_stream(&mut buf), Ok((64, false, b.receive.storage())));
     assert!(b.ack_pending);
     assert_eq!(b.ack_deadline, None);
 
@@ -20863,7 +20881,7 @@ fn read_window_update_handles_eof_and_ack_pending_states() {
     // must still promote it to an immediate ACK (`ack_deadline == None`).
     b.ack_pending = true;
     b.ack_deadline = Some(50_000);
-    assert_eq!(b.read_stream(&mut [0; 192]), Ok((192, true)));
+    assert_eq!(b.read_stream(&mut [0; 192]), Ok((192, true, b.receive.storage())));
     assert!(b.ack_pending);
     assert_eq!(b.ack_deadline, None);
 
@@ -20880,7 +20898,7 @@ fn read_window_update_handles_eof_and_ack_pending_states() {
     deliver(&mut b, &mut a, 400);
     assert!(!b.ack_pending);
     assert_eq!(b.ack_deadline, None);
-    assert_eq!(b.read_stream(&mut [0; 128]), Ok((128, false)));
+    assert_eq!(b.read_stream(&mut [0; 128]), Ok((128, false, b.receive.storage())));
     assert!(!b.ack_pending);
     assert_eq!(b.ack_deadline, None);
 }

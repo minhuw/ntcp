@@ -1486,13 +1486,13 @@ impl Slot {
         } else if !same_clock {
             connection.update_time(now)?;
         }
-        let (count, update) = if admitted {
+        let (count, update, storage) = if admitted {
             connection.consume_stream(out)
         } else {
             connection.read_stream(out)?
         };
         connection.adjust_receive_space_if_due();
-        let charge = connection.settle_receive_charge();
+        let charge = connection.settle_receive_storage(storage);
         // A stream read can newly arm a window update or free a drained
         // deque. At the same clock, or after a clock advance that reviews
         // no timestamp and moves no deadline, it otherwise changes no
