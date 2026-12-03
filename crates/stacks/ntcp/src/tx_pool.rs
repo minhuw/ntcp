@@ -352,7 +352,7 @@ impl TxPool {
     /// shared tail chunk and needs a new `ChunkRef` for the caller's entry:
     /// copies bytes and increments the refcount in a single arena slot lookup.
     #[inline]
-    pub(crate) fn append_to_tail_and_dup(&mut self, bytes: &[u8]) -> (ChunkRef, u32, usize) {
+    pub(crate) fn append_to_tail_and_dup(&mut self, bytes: &[u8]) -> (ChunkRef, u32) {
         debug_assert!(!bytes.is_empty() && bytes.len() <= self.tail_remaining as usize);
         let tail = self.tail.as_ref().expect("tail chunk present");
         let (offset, taken, full, dup) = self.arena.append_and_dup(tail, bytes);
@@ -362,7 +362,8 @@ impl TxPool {
             let tail = self.tail.take().unwrap();
             self.release(tail);
         }
-        (dup, offset, taken)
+        debug_assert_eq!(taken, bytes.len());
+        (dup, offset)
     }
 
     /// Fast path for a copying write that fits completely inside the current

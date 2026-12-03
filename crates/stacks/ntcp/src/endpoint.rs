@@ -1443,16 +1443,16 @@ impl Slot {
             return Ok(StreamRead::Empty);
         }
         let reason = connection.close_reason();
-        let count = out.len().min(available);
+        let admitted = available != 0 && !out.is_empty();
         if let Some(timestamps) = timestamps
-            && count != 0
+            && admitted
         {
-            connection.peek_rx_timestamps_into(count, timestamps)?;
+            connection.peek_rx_timestamps_into(out.len().min(available), timestamps)?;
         }
         let result = if terminal {
             self.read_terminal(now, reserved, out).map(|len| (len, false))
         } else {
-            self.read_open(now, reserved, out, available, count != 0)
+            self.read_open(now, reserved, out, available, admitted)
                 .map(|(read, changes)| {
                     *update = Some(changes);
                     read

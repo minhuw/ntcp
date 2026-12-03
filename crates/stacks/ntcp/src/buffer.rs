@@ -394,18 +394,16 @@ impl SendBuffer {
         }
         if n <= pool.tail_remaining() {
             if matches!(self.mode, EntryMode::Empty) {
-                let (chunk, offset, taken) = pool.append_to_tail_and_dup(input);
-                debug_assert_eq!(taken, n);
+                let (chunk, offset) = pool.append_to_tail_and_dup(input);
                 self.mode = EntryMode::Copied { chunk, offset };
-                self.len = taken;
+                self.len = n;
             } else if self.can_extend_tail(pool) {
                 let (_, taken) = pool.append_to_tail_no_dup(input);
                 debug_assert_eq!(taken, n);
                 self.extend_copy(taken as u32);
             } else {
-                let (chunk, off, taken) = pool.append_to_tail_and_dup(input);
-                debug_assert_eq!(taken, n);
-                self.push_copy(chunk, off, taken as u32);
+                let (chunk, off) = pool.append_to_tail_and_dup(input);
+                self.push_copy(chunk, off, n as u32);
             }
             return n;
         }
