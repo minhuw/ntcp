@@ -8124,13 +8124,17 @@ impl Connection {
     // Linux's tcp_rcv_rtt_measure, for in-sequence data: the time it took
     // the peer to send the window advertised when the last timing began, a
     // receiver's RTT without timestamps (DRS).
-    #[inline(never)]
+    #[inline]
     fn rcv_rtt_measure(&mut self) {
         let next = self.receive.next();
+        if self.rcv_rtt_time.is_none() || !self.rcv_rtt_seq.after(next) {
+            self.start_rcv_rtt_measure(next);
+        }
+    }
+
+    #[inline(never)]
+    fn start_rcv_rtt_measure(&mut self, next: Seq) {
         if let Some(time) = self.rcv_rtt_time {
-            if self.rcv_rtt_seq.after(next) {
-                return;
-            }
             let delta = self.config.timebase.us_from_ticks(self.now - time);
             self.rcv_rtt_update(delta.clamp(1, u64::from(u32::MAX)) as u32, true);
         }
