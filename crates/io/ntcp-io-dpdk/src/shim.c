@@ -2,6 +2,10 @@
 #include "shim.h"
 #include <errno.h>
 #include <stdio.h>
+#ifdef NTCP_RX_POLL_WINDOW
+#include <stdlib.h>
+#include <time.h>
+#endif
 #include <string.h>
 #include <rte_ethdev.h>
 #include <rte_mbuf.h>
@@ -165,8 +169,18 @@ static inline int direct_frame(struct rte_mbuf *m, const void *pool) {
 uint16_t ntcp_dpdk_receive_burst(uint16_t port, uint16_t queue,
                                  struct rte_mbuf **packets, uint16_t count,
                                  const void *pool, int l4_checksum,
+#ifdef NTCP_RX_POLL_WINDOW
+                                 uint64_t *poll_start_ns,
+#endif
                                  struct ntcp_rx_view *views) {
+#ifdef NTCP_RX_POLL_WINDOW
+    struct timespec start;
+    if (clock_gettime(CLOCK_MONOTONIC, &start) != 0) abort();
+#endif
     uint16_t received = rte_eth_rx_burst(port, queue, packets, count);
+#ifdef NTCP_RX_POLL_WINDOW
+    *poll_start_ns = (uint64_t)start.tv_sec * UINT64_C(1000000000) + start.tv_nsec;
+#endif
     if (views) {
         for (uint16_t i = 0; i < received; ++i) {
             struct rte_mbuf *m = packets[i];

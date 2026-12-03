@@ -13,6 +13,8 @@ default = []
 native = ["dep:cc", "dep:pkg-config", "dep:shlex"]
 # Statically link DPDK, not the Rust standard library or all system libraries.
 static = ["native"]
+# Clock each hardware receive burst for owner-window diagnostics.
+rx-poll-window = ["native"]
 test-pmd = ["native"]
 
 [dependencies]

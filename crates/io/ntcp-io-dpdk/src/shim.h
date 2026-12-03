@@ -45,6 +45,9 @@ struct ntcp_rx_view {
 uint16_t ntcp_dpdk_receive_burst(uint16_t port, uint16_t queue,
                                  struct rte_mbuf **packets, uint16_t count,
                                  const void *pool, int l4_checksum,
+#ifdef NTCP_RX_POLL_WINDOW
+                                 uint64_t *poll_start_ns,
+#endif
                                  struct ntcp_rx_view *views);
 void ntcp_dpdk_packet_free(void *packet);
 void ntcp_dpdk_frame_free(void *packet);

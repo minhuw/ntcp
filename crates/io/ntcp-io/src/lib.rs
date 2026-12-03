@@ -339,6 +339,16 @@ pub struct DeviceCounters {
     pub tx_nombuf: u64,
 }
 
+/// One RX queue's optional hardware-poll diagnostic, sampled by its owner.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RxPollWindow {
+    /// Largest start-to-start interval whose two polls fell after the prior
+    /// snapshot, including empty polls. None until two polls have started.
+    pub max_gap_ns: Option<u64>,
+    /// Cumulative calls that returned all of a nonzero request.
+    pub full_bursts: u64,
+}
+
 /// When a backend's device is done with a frame it submitted, for
 /// autocorking: Linux's tcp_push holds a small write while an earlier data
 /// skb of the socket is still in the qdisc or device (sk_wmem_alloc, freed
@@ -472,6 +482,12 @@ pub trait PacketIo {
     // (DPDK rte_eth_stats_get, which mlx5 serves with a system call).
     fn device_counters(&self) -> DeviceCounters {
         DeviceCounters::default()
+    }
+
+    /// Finish this queue's RX poll interval and begin the next. Ordinary
+    /// device counter reads never reset it. None when unavailable.
+    fn take_rx_poll_window(&self) -> Option<RxPollWindow> {
+        None
     }
 
     // How the device completes what this backend submits (`TxCompletion`).

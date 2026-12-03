@@ -279,6 +279,7 @@ unsafe extern "C" {
         count: u16,
         pool: *const c_void,
         l4_checksum: i32,
+        #[cfg(feature = "rx-poll-window")] poll_start_ns: *mut u64,
         views: *mut RxView,
     ) -> u16;
     fn ntcp_dpdk_packet_free(packet: *mut c_void);
@@ -409,6 +410,10 @@ pub struct Dpdk {
     pool: NonNull<c_void>,
     rx_packets: [*mut c_void; RX_BURST_LEN],
     rx_views: Option<[RxView; RX_BURST_LEN]>,
+    #[cfg(feature = "rx-poll-window")]
+    poll_window: std::cell::Cell<ntcp_io::RxPollWindow>,
+    #[cfg(feature = "rx-poll-window")]
+    previous_poll_ns: std::cell::Cell<Option<u64>>,
     rx_next: usize,
     rx_count: usize,
     // Submitted frames the PMD has not taken yet (`flush_transmit`).
@@ -583,6 +588,10 @@ impl Dpdk {
             pool,
             rx_packets: [ptr::null_mut(); RX_BURST_LEN],
             rx_views: None,
+            #[cfg(feature = "rx-poll-window")]
+            poll_window: Default::default(),
+            #[cfg(feature = "rx-poll-window")]
+            previous_poll_ns: Default::default(),
             rx_next: 0,
             rx_count: 0,
             tx_stage: TxStage {
@@ -692,6 +701,8 @@ impl Dpdk {
 
     fn refill_rx_burst(&mut self) -> bool {
         self.rx_next = 0;
+        #[cfg(feature = "rx-poll-window")]
+        let mut poll_start_ns = 0;
         // SAFETY: the live queue is exclusively borrowed, `self.pool` is
         // live, and the packet array (and optional view array) can hold
         // the requested burst. Each returned mbuf transfers to us.
@@ -703,11 +714,21 @@ impl Dpdk {
                 RX_BURST_LEN as u16,
                 self.pool.as_ptr(),
                 i32::from(self.rx_checksum),
+                #[cfg(feature = "rx-poll-window")]
+                &mut poll_start_ns,
                 self.rx_views
                     .as_mut()
                     .map_or(ptr::null_mut(), |views| views.as_mut_ptr()),
             )
         } as usize;
+        #[cfg(feature = "rx-poll-window")]
+        {
+            let window = self.poll_window.get_mut();
+            if let Some(previous) = self.previous_poll_ns.replace(Some(poll_start_ns)) {
+                window.max_gap_ns = window.max_gap_ns.max(Some(poll_start_ns - previous));
+            }
+            window.full_bursts += u64::from(self.rx_count == RX_BURST_LEN);
+        }
         self.rx_count > 0
     }
 
@@ -953,8 +974,7 @@ impl Dpdk {
             && packet.header.len() <= usize::from(self.pool_room)
             && (offload.l3 == 0 || packet.header.len() >= 14 + usize::from(offload.l3) + 20)
             && (offload.mss == 0
-                || packet.header.len()
-                    >= 14 + usize::from(offload.l3) + usize::from(offload.l4));
+                || packet.header.len() >= 14 + usize::from(offload.l3) + usize::from(offload.l4));
         let seg_limit_ok = total_segs <= usize::from(limit)
             && (max_descriptors == 0 || total_segs <= usize::from(max_descriptors));
         let all_dma_backed = payload_segs > 0
@@ -1236,6 +1256,17 @@ impl PacketIo for Dpdk {
     }
     // Only what this adapter counts: the port's receive counters belong to
     // the host that owns the port (HostedQueue reads them).
+    #[cfg(feature = "rx-poll-window")]
+    fn take_rx_poll_window(&self) -> Option<ntcp_io::RxPollWindow> {
+        self.previous_poll_ns.set(None);
+        let window = self.poll_window.get();
+        self.poll_window.set(ntcp_io::RxPollWindow {
+            max_gap_ns: None,
+            ..window
+        });
+        Some(window)
+    }
+
     fn device_counters(&self) -> DeviceCounters {
         DeviceCounters {
             tx_nombuf: self.tx_nombuf,
@@ -1559,8 +1590,7 @@ impl PacketIo for Dpdk {
             if total_len == 0 || total_len > MAX_PACKET_LEN {
                 return Err(TransmitError::InvalidInput);
             }
-            let l3 =
-                tcp_frame_l3(packet.header, total_len).ok_or(TransmitError::InvalidInput)?;
+            let l3 = tcp_frame_l3(packet.header, total_len).ok_or(TransmitError::InvalidInput)?;
             offload.l3 = l3;
         } else if total_len == 0 || total_len > MAX_PACKET_LEN {
             return Err(TransmitError::InvalidInput);

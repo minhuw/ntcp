@@ -354,6 +354,26 @@ fn real_ring_pmd_copy_and_ownership() {
                 }
             );
         } // Ending the adapter lifetime does not stop the borrowed port/pool.
+        #[cfg(feature = "rx-poll-window")]
+        {
+            let mut io = Dpdk::from_borrowed(port as u16, 0, 0, pool).unwrap();
+            assert_eq!(io.take_rx_poll_window().unwrap(), Default::default());
+            assert_eq!(io.receive(&mut out).unwrap(), None);
+            assert_eq!(io.take_rx_poll_window().unwrap().max_gap_ns, None);
+            assert_eq!(io.receive(&mut out).unwrap(), None);
+            assert_eq!(io.receive(&mut out).unwrap(), None);
+            assert!(io.take_rx_poll_window().unwrap().max_gap_ns.unwrap() > 0);
+            for _ in 0..32 {
+                assert_eq!(ntcp_test_inject([0u8; 64].as_ptr(), 64), 0);
+            }
+            for _ in 0..32 {
+                assert_eq!(io.receive(&mut out).unwrap(), Some(64));
+            }
+            let window = io.take_rx_poll_window().unwrap();
+            assert_eq!(window.max_gap_ns, None); // One real poll, 31 prefetched.
+            assert_eq!(window.full_bursts, 1);
+            assert_eq!(io.take_rx_poll_window().unwrap(), window);
+        }
         buffered_receive_ownership(port as u16, pool);
         frames_by_reference(port as u16, pool);
         rx_views_equivalence(port as u16, pool);

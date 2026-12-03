@@ -28,8 +28,10 @@ fn native() {
     );
     let flags = shlex::split(std::str::from_utf8(&output.stdout).unwrap())
         .expect("ntcp-io-dpdk native: invalid quoted pkg-config flags");
-    cc::Build::new()
-        .file("src/shim.c")
+    let mut shim = cc::Build::new();
+    #[cfg(feature = "rx-poll-window")]
+    shim.define("NTCP_RX_POLL_WINDOW", None);
+    shim.file("src/shim.c")
         .flags(&flags)
         .flag_if_supported("-std=gnu11")
         .warnings(true)

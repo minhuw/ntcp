@@ -1509,6 +1509,11 @@ impl PacketIo for HostedQueue {
     fn set_packet_mark(&mut self, mark: u32) -> io::Result<()> {
         self.io.set_packet_mark(mark)
     }
+    #[cfg(feature = "rx-poll-window")]
+    fn take_rx_poll_window(&self) -> Option<ntcp_io::RxPollWindow> {
+        self.io.take_rx_poll_window()
+    }
+
     fn device_counters(&self) -> DeviceCounters {
         HostedQueue::device_counters(self)
     }
