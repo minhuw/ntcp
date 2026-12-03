@@ -1065,10 +1065,14 @@ pub(crate) struct Connection {
     rack: Rack,
     congestion: Congestion,
     send: SendBuffer,
+    // An abort, reset, timeout or hard error left the send queue and
+    // ledgers for Endpoint::refresh to free (`purge_send_queue`), which
+    // needs the owner's TxPool.
+    send_purge_pending: bool,
+    persist_interval: u64,
+    persist_deadline: Option<Instant>,
+    persist_unanswered_since: Option<Instant>,
     tlp_deadline: Option<Instant>,
-    // Legacy eligibility time, or latest general-pacer wakeup. Fractional
-    // general-pacing debt lives separately and survives servicing this timer.
-    pacing_deadline: Option<Instant>,
     last_timestamp_sent_at: Option<Instant>,
     ecn_pause: Option<Instant>,
     // Reserved control RTT uses physical departure; sample's time still names
@@ -1076,36 +1080,22 @@ pub(crate) struct Connection {
     sample_departure: Option<Instant>,
     // Earliest eligible departure. Zero admits every local send instant.
     rtt_sample_after: Instant,
-    // Reserve the other word of the former Option<Instant> so the following
-    // fields stay on their established cache lines.
-    _rtt_sample_reserved: MaybeUninit<u64>,
-    // When the SYN last left: the departure its acknowledgment delivers,
-    // which RACK, tracking payload only, does not record.
-    syn_sent_at: Option<Instant>,
     // Unarmed RFC 6298 reference expiration, retained for PTO cap/fallback.
     rto_deadline: Option<Instant>,
     ack_deadline: Option<Instant>,
-    persist_deadline: Option<Instant>,
-    persist_unanswered_since: Option<Instant>,
     shrink_unanswered_since: Option<Instant>,
     sws_deadline: Option<Instant>,
     cork_deadline: Option<Instant>,
     // Exact minimum of the selected loss, SWS and transport user timers
     // after stream timer arming. None requests the general calculation.
     send_deadline: Option<Option<Instant>>,
-    application_timeout_us: Option<u64>,
     rcv_rtt_time: Option<Instant>,
     keepalive_deadline: Option<Instant>,
     local_resource: Option<LocalResource>,
     // The boolean distinguishes the establishment seed from the first data sample.
     ack_receive: Option<(Instant, bool)>,
-    // Optional timing evidence, separate from the retained output obligation.
-    reserved_ledger: Option<crate::rack::DepartureSelection>,
     loss_timer: Option<(LossTimer, Instant)>,
     events: PendingEvents,
-    // Loss events the endpoint has not yet taken into its LossCounters, at
-    // the connection's refresh or reclaim.
-    pub(crate) loss_events: crate::LossCounters,
     prr: Option<Prr>,
     pub(crate) last_output_range: Option<TxStreamRange>,
     rtt: RttEstimator,
@@ -1114,8 +1104,6 @@ pub(crate) struct Connection {
     // Both can change independently (autotuning, negotiation and path MTU).
     send_space: usize,
     pub(crate) managed_results: crate::endpoint::ManagedResults,
-    // The link scoping `tuple`; set by the Endpoint before insertion.
-    zone: Option<ntcp_path::LinkId>,
     now: Instant,
     // First clock instant at which an RTT or timestamp sample can have
     // aged by a serial half-range. New samples can only move it later.
@@ -1146,21 +1134,16 @@ pub(crate) struct Connection {
     // frame fits the budget, otherwise the exact room for a trimmed frame
     // and any prune. Only the current input may schedule against it.
     pub(crate) receive_room: usize,
-    persist_interval: u64,
     progress_at: Instant,
     application_progress_at: Instant,
     last_received: Instant,
     last_data_received: Instant,
-    // Linux's tcp_rmem[0]: receive memory always granted under pressure.
-    receive_min: usize,
     // Successful data output only; ACKs and keepalives do not restart data-idle time.
     last_sent: Instant,
     // First actually stored authenticated SYN byte, independent of reads and
     // active/passive open role. Its exclusive ACK is sufficient departure proof.
     received_syn_data_start: Option<Seq>,
     sack_guard: Option<Seq>,
-    sack_fallback: Option<Seq>,
-    tlp_flight: Option<Seq>,
     snd_up: Option<Seq>,
     advertised_snd_up: Option<Seq>,
     fin_sequence: Option<Seq>,
@@ -1170,12 +1153,6 @@ pub(crate) struct Connection {
     iw_epoch: Option<IwEpoch>,
     pending_rst: Option<(Seq, bool)>,
     pseudo_header: wire::PseudoHeader,
-    // Linux's scaling_ratio, as an exact ratio (payload, truesize) of the
-    // last in-order segment that changed the receive MSS estimate
-    // (tcp_measure_rcv_mss): how much window the receive memory backs.
-    // 1:1 until then (Linux starts at 1:2, TCP_DEFAULT_SCALING_RATIO: n0bw
-    // decision Q2, as buffer sizes are configured in window bytes, D2).
-    rcv_scaling: (u32, u32),
     fast_open_retry: Option<(Seq, Seq)>,
     // Retransmitted prefix and fixed data boundary at the most recent timeout.
     // Without SACK recovery the prefix is a go-back-N frontier: the timed-out
@@ -1183,9 +1160,6 @@ pub(crate) struct Connection {
     sack_post_rto: Option<(Seq, Seq)>,
     last_pmtu_output: Option<(Seq, Seq)>,
     retransmit_burst: Option<(Seq, u32)>,
-    // Retain a retransmitted probe at equality until DSACK/duplicate ACK or
-    // an ACK beyond its end resolves the RFC 8985 section 7.4.2 ambiguity.
-    tlp_end: Option<(Seq, Seq, bool)>,
     // The managed path's packet budget after its complete IP header.
     managed_ip_payload_budget: u32,
     wire_ports: u32,
@@ -1334,10 +1308,6 @@ pub(crate) struct Connection {
     // inspect a drained queue for reclamation only above its reserve.
     large_send_ring: bool,
     large_ledgers: bool,
-    // An abort, reset, timeout or hard error left the send queue and
-    // ledgers for Endpoint::refresh to free (`purge_send_queue`), which
-    // needs the owner's TxPool.
-    send_purge_pending: bool,
     // The receive direction's limits, as the send direction's: whether it
     // is tuned and the window_clamp DRS may raise it to (tcp_rmem[2],
     // `receive_max`).
@@ -1366,30 +1336,56 @@ pub(crate) struct Connection {
     ptb: PtbRepair,
     pub(crate) tx_timestamps: TxTimestamps,
     pub(crate) rx_timestamps: RxTimestamps,
-    // Independent of RTT sampling and loss RTO backoff: (flight end, interval).
-    ecn_backoff: Option<(Seq, u64)>,
     // Caller ticks retain sub-microsecond fractions across state transitions.
     // Busy ticks start at zero and count disjoint intervals through `self.now`.
     // Thus adding `next - self.now` to the busy total yields at most `next`.
     transport_ticks: [u64; 3],
-    pub(crate) fast_open_learned: Option<(Option<wire::FastOpenCookie>, Option<u16>)>,
     receive: RxQueue,
     scoreboard: Scoreboard,
-    tuple: Tuple,
+    // Optional timing evidence, separate from the retained output obligation.
+    reserved_ledger: Option<crate::rack::DepartureSelection>,
     config: ConnectionConfig,
     reserved_retransmit_counts: Option<crate::rack::Counts>,
     sack_recovery: Option<SackRecovery>,
     // Above this remaining promise a read cannot trigger a coalesced update.
     read_window_cutoff: u32,
+    repair_undo: Option<ReservationUndo>,
     // What the receive memory rules did, for the Endpoint to take.
     pub(crate) receive_events: crate::memory::ReceiveMemoryEvents,
     // The intent of the PLPMTUD probe `last_departure` sends, if it is one.
     pub(crate) last_discovery: Option<crate::DiscoveryIntent>,
     pub(crate) managed_path: Option<crate::PreparedPath>,
     send_ptb_charged: usize,
-    repair_undo: Option<ReservationUndo>,
-    // Cold: handshake, Fast Open, urgent, receive autotuning and the rest
-    // of what an established in-order exchange leaves alone.
+    // Exceptional paths and the less frequently accessed portions of the connection.
+    // Legacy eligibility time, or latest general-pacer wakeup. Fractional
+    // general-pacing debt lives separately and survives servicing this timer.
+    pacing_deadline: Option<Instant>,
+    // When the SYN last left: the departure its acknowledgment delivers,
+    // which RACK, tracking payload only, does not record.
+    syn_sent_at: Option<Instant>,
+    application_timeout_us: Option<u64>,
+    // Loss events the endpoint has not yet taken into its LossCounters, at
+    // the connection's refresh or reclaim.
+    pub(crate) loss_events: crate::LossCounters,
+    // The link scoping `tuple`; set by the Endpoint before insertion.
+    zone: Option<ntcp_path::LinkId>,
+    // Linux's tcp_rmem[0]: receive memory always granted under pressure.
+    receive_min: usize,
+    sack_fallback: Option<Seq>,
+    tlp_flight: Option<Seq>,
+    // Linux's scaling_ratio, as an exact ratio (payload, truesize) of the
+    // last in-order segment that changed the receive MSS estimate
+    // (tcp_measure_rcv_mss): how much window the receive memory backs.
+    // 1:1 until then (Linux starts at 1:2, TCP_DEFAULT_SCALING_RATIO: n0bw
+    // decision Q2, as buffer sizes are configured in window bytes, D2).
+    rcv_scaling: (u32, u32),
+    // Retain a retransmitted probe at equality until DSACK/duplicate ACK or
+    // an ACK beyond its end resolves the RFC 8985 section 7.4.2 ambiguity.
+    tlp_end: Option<(Seq, Seq, bool)>,
+    // Independent of RTT sampling and loss RTO backoff: (flight end, interval).
+    ecn_backoff: Option<(Seq, u64)>,
+    pub(crate) fast_open_learned: Option<(Option<wire::FastOpenCookie>, Option<u16>)>,
+    tuple: Tuple,
     pacer: Pacer,
     rcv_up: Option<u64>,
     fin_sent_at: Option<Instant>,
@@ -1460,7 +1456,7 @@ pub(crate) struct Connection {
     general_plan_only: bool,
 }
 
-// Layout observed in the r650 phase-1 node binary (7e23c259).
+// The production owner allocates an aligned Connection box per flow.
 #[cfg(all(
     target_arch = "x86_64",
     target_pointer_width = "64",
@@ -1470,14 +1466,15 @@ pub(crate) struct Connection {
 const _: () = {
     use core::mem::{align_of, offset_of, size_of};
     assert!(align_of::<Connection>() == 64);
-    assert!(size_of::<Connection>() == 5760);
+    assert!(size_of::<Connection>() == if cfg!(debug_assertions) { 5824 } else { 5760 });
     assert!(offset_of!(Connection, send) == 0x450);
     // Debug builds store an extra arena ID in each ChunkRef in SendBuffer.
     #[cfg(not(debug_assertions))]
     {
-        assert!(offset_of!(Connection, rtt_sample_after) == 0x598);
-        assert!(offset_of!(Connection, state) == 0xa1d);
-        assert!(offset_of!(Connection, rcvq_time) == 0x15e8);
+        assert!(
+            offset_of!(Connection, persist_interval) / 64
+                == offset_of!(Connection, persist_unanswered_since) / 64
+        );
     }
 };
 
@@ -1891,7 +1888,6 @@ impl Connection {
             sample: None,
             sample_departure: None,
             rtt_sample_after: 0,
-            _rtt_sample_reserved: MaybeUninit::uninit(),
             syn_sent_at: None,
             syn_timed_out: false,
             consecutive_timeouts: 0,
