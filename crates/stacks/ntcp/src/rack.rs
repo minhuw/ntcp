@@ -157,6 +157,61 @@ pub(crate) struct DepartureSelection {
     retransmit: bool,
 }
 
+// A single submitted original and its departure token name the same wire
+// record. Changing its kind retains the token when the scalar is retired
+// or materialized, without loading a second selection discriminant.
+#[derive(Clone, Copy, Debug)]
+enum DepartureKind {
+    Absent,
+    Original,
+    Retransmit,
+    Single { originally_in_window: bool },
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RecordedDeparture {
+    generation: u64,
+    start: Seq,
+    end: Seq,
+    selected: u64,
+    kind: DepartureKind,
+}
+
+impl RecordedDeparture {
+    const EMPTY: Self = Self {
+        generation: 0,
+        start: Seq(0),
+        end: Seq(0),
+        selected: 0,
+        kind: DepartureKind::Absent,
+    };
+
+    fn clear(&mut self) {
+        // An invalidated token can never be reissued, even across wrap.
+        *self = Self {
+            generation: self.generation,
+            ..Self::EMPTY
+        };
+    }
+
+    fn selection(&self) -> Option<DepartureSelection> {
+        match self.kind {
+            DepartureKind::Absent => None,
+            kind => Some(DepartureSelection {
+                generation: self.generation,
+                start: self.start,
+                end: self.end,
+                selected: self.selected,
+                retransmit: matches!(kind, DepartureKind::Retransmit),
+            }),
+        }
+    }
+
+    fn is_single(&self) -> bool {
+        matches!(self.kind, DepartureKind::Single { .. })
+    }
+}
+
 // Constant-size undo for one homogeneous original wire packet. Arbitrarily
 // split intervals remain in place; no packet-path allocation or ledger clone.
 #[derive(Clone, Copy, Debug)]
@@ -310,7 +365,7 @@ pub(crate) struct Rack {
     min_rtt: Option<u64>,
     pub(crate) deadline: Option<u64>,
     pub(crate) ack_sample: Option<u64>,
-    departure_selection: Option<DepartureSelection>,
+    departure: RecordedDeparture,
     // No Clone/snapshot on packet paths: split copies one Interval and all
     // pushes/inserts stay inside the entries allocated at write.
     intervals: storage::Intervals,
@@ -319,7 +374,6 @@ pub(crate) struct Rack {
     // SACK splits refused at the SplitBound (Linux's TCPWqueueTooBig), for
     // the connection to take.
     pub(crate) split_refusals: u64,
-    selection_generation: u64,
     // Transmissions before this tick give no RTT sample.
     sample_floor: u64,
     min_rtt_epoch: u64,
@@ -338,10 +392,6 @@ pub(crate) struct Rack {
     pub(crate) reo_grew: bool,
     pub(crate) delivered_segments_valid: bool,
     rescan: bool,
-    // A lone immediately submitted original shares its wire bounds and send
-    // time with departure_selection. Its window status is the only extra
-    // field needed until settle moves it into the interval ledger.
-    single_in_window: Option<bool>,
     // Every interval the scoreboard covers is marked SACKed, except in
     // these ranges (or anywhere, with rescan): ACKs visit only them, their
     // cumulative prefix and the scoreboard's fresh ranges.
@@ -446,7 +496,7 @@ impl Rack {
     // Entries held now: what SplitBound charges ENTRY_BYTES for, and send
     // usage for those beyond full-size segments.
     pub(crate) fn len(&self) -> usize {
-        if self.single_in_window.is_some() {
+        if self.departure.is_single() {
             1
         } else {
             self.intervals.len()
@@ -461,7 +511,7 @@ impl Rack {
     // Frees every entry of an empty ledger, as Linux frees the skbs of an
     // emptied retransmission queue; the next write allocates again.
     pub(crate) fn release(&mut self) {
-        debug_assert!(self.intervals.is_empty() && self.single_in_window.is_none());
+        debug_assert!(self.intervals.is_empty() && !self.departure.is_single());
         self.intervals.release();
         self.capacity = 0;
     }
@@ -478,14 +528,13 @@ impl Rack {
     }
 
     fn single(&self) -> Option<Single> {
-        let originally_in_window = self.single_in_window?;
-        let selection = self
-            .departure_selection
-            .expect("submitted original selection");
+        let DepartureKind::Single { originally_in_window } = self.departure.kind else {
+            return None;
+        };
         Some(Single {
-            start: selection.start,
-            end: selection.end,
-            sent: selection.selected,
+            start: self.departure.start,
+            end: self.departure.end,
+            sent: self.departure.selected,
             originally_in_window,
         })
     }
@@ -493,7 +542,7 @@ impl Rack {
     // Moves the single interval into the ledger, for the general code.
     #[inline]
     fn settle(&mut self) {
-        if self.single_in_window.is_some() {
+        if self.departure.is_single() {
             self.settle_single();
         }
     }
@@ -505,7 +554,7 @@ impl Rack {
             return;
         };
         debug_assert!(self.intervals.is_empty() && self.valid());
-        self.single_in_window = None;
+        self.departure.kind = DepartureKind::Original;
         self.tally_original(s.end.distance_from(s.start));
         self.intervals.push(Interval::original(
             s.start,
@@ -557,11 +606,9 @@ impl Rack {
         let intervals = storage::Intervals::new(capacity)?;
         Ok(Self {
             intervals,
-            single_in_window: None,
             capacity,
             split_refusals: 0,
-            selection_generation: 0,
-            departure_selection: None,
+            departure: RecordedDeparture::EMPTY,
             timebase,
             sample_floor: 0,
             fallback: None,
@@ -836,26 +883,24 @@ impl Rack {
     // acknowledged again. The connection's statistics and the ledger's
     // validity stay, for what TCP_INFO reports of the closed connection.
     pub(crate) fn purge(&mut self) {
-        self.single_in_window = None;
         self.intervals.clear();
         self.tally = Tally::default();
         self.dirty_len = 0;
         self.ptb_some_len = 0;
         self.ptb_some_all = false;
-        self.departure_selection = None;
+        self.departure.clear();
         self.deadline = None;
         self.release();
     }
 
     pub(crate) fn abandon(&mut self, boundary: Seq) {
-        self.single_in_window = None;
         self.intervals.clear();
         self.tally = Tally::default();
         self.dirty_len = 0;
         self.ptb_some_len = 0;
         self.ptb_some_all = false;
         self.delivered_segments_valid = false;
-        self.departure_selection = None;
+        self.departure.clear();
         self.fallback = Some(boundary);
         self.latest = None;
         self.deadline = None;
@@ -1329,7 +1374,7 @@ impl Rack {
     pub(crate) fn cancel_retry(&mut self, selection: DepartureSelection, undo: RetryUndo) -> bool {
         self.settle();
         let (first, last) = self.overlapping(undo.start, undo.end);
-        if self.departure_selection != Some(selection)
+        if self.departure.selection() != Some(selection)
             || !self.valid()
             || !selection.retransmit
             || selection.start != undo.start
@@ -1372,7 +1417,7 @@ impl Rack {
             let (start, end) = (self.intervals[a].start, self.intervals[b - 1].end);
             self.mark_dirty(start, end);
         }
-        self.departure_selection = None; // Generations are never rolled back.
+        self.departure.clear(); // Generations are never rolled back.
         self.verify();
         true
     }
@@ -1381,7 +1426,7 @@ impl Rack {
     // The caller binds the token to its connection generation and freezes input
     // and timeout processing until the reserved output has been resolved.
     pub(crate) fn departure_selection(&self) -> Option<DepartureSelection> {
-        self.departure_selection.filter(|_| self.valid())
+        self.departure.selection().filter(|_| self.valid())
     }
 
     // Shared read-only preflight lets the endpoint reject invalid departures
@@ -1394,7 +1439,7 @@ impl Rack {
         now: u64,
     ) -> bool {
         if !self.valid()
-            || self.departure_selection != Some(selection)
+            || self.departure.selection() != Some(selection)
             || !end.after(start)
             || start.distance_from(selection.start) >= selection.end.distance_from(selection.start)
             || end.distance_from(selection.start) > selection.end.distance_from(selection.start)
@@ -1812,18 +1857,23 @@ impl Rack {
         originally_in_window: bool,
     ) -> bool {
         self.settle();
-        self.departure_selection = self.selection_generation.checked_add(1).map(|generation| {
-            self.selection_generation = generation;
-            DepartureSelection {
+        if let Some(generation) = self.departure.generation.checked_add(1) {
+            self.departure = RecordedDeparture {
                 generation,
                 start,
                 end,
                 selected: now,
-                retransmit,
-            }
-        });
+                kind: if retransmit {
+                    DepartureKind::Retransmit
+                } else {
+                    DepartureKind::Original
+                },
+            };
+        } else {
+            self.departure.clear();
+        }
         if let Some(boundary) = self.fallback {
-            self.departure_selection = None;
+            self.departure.clear();
             if end.after(boundary) {
                 self.fallback = Some(end);
             }
@@ -1873,12 +1923,14 @@ impl Rack {
                 None
             };
             let committed = SUBMITTED
-                && self.departure_selection.is_some()
+                && !matches!(self.departure.kind, DepartureKind::Absent)
                 && self.intervals.originals == self.intervals.len()
                 && previous.is_none_or(|r| r.end == start && r.sent <= now);
             if committed {
                 let Some(previous) = previous else {
-                    self.single_in_window = Some(originally_in_window);
+                    self.departure.kind = DepartureKind::Single {
+                        originally_in_window,
+                    };
                     self.mark_dirty(start, end);
                     self.verify();
                     return true;
@@ -2334,7 +2386,7 @@ impl Rack {
             // acknowledge_prefix of one committed original.
             debug_assert!(!s.end.after(ack));
             self.begin_in_order_ack(scoreboard);
-            self.single_in_window = None;
+            self.departure.kind = DepartureKind::Original;
             self.fack = Some(s.end);
             if self.delivered_segments_valid {
                 self.delivered_segments = self.delivered_segments.saturating_add(1);
@@ -3087,7 +3139,7 @@ impl Rack {
     // Diagnostic/accounting identity remains the logical selection, not local
     // repair packetization (which must not manufacture new loss/retry counts).
     pub(crate) fn empty_valid(&self) -> bool {
-        self.valid() && self.intervals.is_empty() && self.single_in_window.is_none()
+        self.valid() && self.intervals.is_empty() && !self.departure.is_single()
     }
 
     // Only a whole fresh selection with no physical acceptance or feedback.
@@ -3095,7 +3147,7 @@ impl Rack {
     pub(crate) fn cancel_unsubmitted_fresh(&mut self, selection: DepartureSelection) -> bool {
         self.settle();
         if !self.valid()
-            || self.departure_selection != Some(selection)
+            || self.departure.selection() != Some(selection)
             || selection.retransmit
             || self.intervals.is_empty()
             || self.intervals.iter().any(|r| {
@@ -3113,7 +3165,7 @@ impl Rack {
         self.dirty_len = 0;
         self.ptb_some_len = 0;
         self.ptb_some_all = false;
-        self.departure_selection = None;
+        self.departure.clear();
         true
     }
 
@@ -3129,7 +3181,7 @@ impl Rack {
     // by RACK/TLP. Commit, not selection, supplies boundaries and retry
     // status; ACK/SACK splits retain them.
     pub(crate) fn diagnostic_packet_counts(&self) -> Counts {
-        if self.single_in_window.is_some() {
+        if self.departure.is_single() {
             Counts::ONE_ORIGINAL
         } else {
             self.tally.units
@@ -3137,7 +3189,7 @@ impl Rack {
     }
 
     pub(crate) fn packet_counts(&self) -> Counts {
-        if self.single_in_window.is_some() {
+        if self.departure.is_single() {
             Counts::ONE_ORIGINAL
         } else {
             self.tally.packets
@@ -3146,7 +3198,7 @@ impl Rack {
 
     fn count_by_original(&self, physical: bool) -> Counts {
         let mut counts = Counts {
-            unacked: u32::from(self.single_in_window.is_some()),
+            unacked: u32::from(self.departure.is_single()),
             ..Counts::default()
         };
         let mut intervals = self.intervals.iter().peekable();

@@ -523,7 +523,7 @@ fn departure_rejects_stale_duplicate_invalid_and_exhausted_tokens() {
     let before = alloc::format!("{rack:?}");
     assert!(!rack.commit_departure(token, Seq(8), Seq(24), 20));
     assert_eq!(alloc::format!("{rack:?}"), before);
-    rack.selection_generation = u64::MAX;
+    rack.departure.generation = u64::MAX;
     rack.transmit(Seq(0), Seq(24), 10, true);
     assert_eq!(rack.departure_selection(), None);
     assert!(!rack.commit_departure(token, Seq(8), Seq(24), 20));

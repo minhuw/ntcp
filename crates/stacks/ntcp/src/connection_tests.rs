@@ -12686,7 +12686,7 @@ fn coalesced_read_credit_unscaled_large_mss_buffer_drain() {
             // draining all 200000 bytes from the larger backing buffer.
             assert!(b.ack_pending);
             assert_eq!(
-                b.read_window_threshold(),
+                b.read_window_threshold(b.receive_window()),
                 if coalesce { 25535 } else { 40000 }
             );
             assert_eq!(b.advertised_edge, promised);
@@ -12729,7 +12729,7 @@ fn coalesced_read_credit_reopens_scaled_zero_with_retained_promise() {
     // more than one MSS and one scale unit.
     let count = 21845;
     assert_eq!(b.read(&mut vec![0; count]), Ok(count));
-    assert_eq!(b.read_window_threshold(), b.window_threshold());
+    assert_eq!(b.read_window_threshold(b.receive_window()), b.window_threshold());
     assert!(b.ack_pending);
     assert_eq!(b.transmit(42, &mut [0; 19]), Err(Error::OutputTooSmall));
     assert_eq!(b.advertised_edge, promised);
@@ -12776,7 +12776,7 @@ fn coalesced_read_credit_small_capacity_and_validation() {
         };
         let (_, mut b) = pair(cfg, u32::MAX);
         let threshold = (capacity / 2).max(1);
-        assert_eq!(b.read_window_threshold(), capacity as u32);
+        assert_eq!(b.read_window_threshold(b.receive_window()), capacity as u32);
         let next = b.receive.next();
         let ack = b.snd_una;
         inject(&mut b, 40, next, ack, ACK, 20000, &vec![1; capacity]);
@@ -12813,9 +12813,9 @@ fn coalesced_read_credit_small_capacity_and_validation() {
     b.local_scale = 14;
     b.advertised_edge = b.receive.next().wrapping_add(65535 << 14);
     b.mss = 65495;
-    assert_eq!(b.read_window_threshold(), 65535 << 14);
+    assert_eq!(b.read_window_threshold(b.receive_window()), 65535 << 14);
     b.scaling = false;
-    assert_eq!(b.read_window_threshold(), 65535 << 14);
+    assert_eq!(b.read_window_threshold(b.receive_window()), 65535 << 14);
 }
 
 #[test]

@@ -77,8 +77,8 @@ fn snapshot_rack(r: &Rack) -> String {
     format!(
         "{:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
         r.capacity - SPARE,
-        r.selection_generation,
-        r.departure_selection,
+        r.departure.generation,
+        r.departure.selection(),
         r.sample_floor,
         r.fallback,
         r.latest,
@@ -767,8 +767,8 @@ fn submitting_an_original_directly_matches_record_then_commit() {
     for generation in [0, u64::MAX - 2] {
         let mut recorded = Rack::with_timebase(16, CallerTimebase::default()).unwrap();
         let mut submitted = Rack::with_timebase(16, CallerTimebase::default()).unwrap();
-        recorded.selection_generation = generation;
-        submitted.selection_generation = generation;
+        recorded.departure.generation = generation;
+        submitted.departure.generation = generation;
         let mut start = Seq(u32::MAX - 1100);
         for i in 0..20 {
             if i == 3 {

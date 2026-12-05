@@ -1064,6 +1064,10 @@ pub(crate) struct Connection {
     pub(crate) last_departure: Option<Departure>,
     rack: Rack,
     congestion: Congestion,
+    // Cumulative ACK retirement updates these with the send-buffer head.
+    acknowledged: u64,
+    send_base: Seq,
+    snd_una: Seq,
     send: SendBuffer,
     // An abort, reset, timeout or hard error left the send queue and
     // ledgers for Endpoint::refresh to free (`purge_send_queue`), which
@@ -1126,7 +1130,6 @@ pub(crate) struct Connection {
     //# Network or subnet numbers MUST NOT be used as representations of a path, because
     //# there is not a general mechanism to determine the network mask at the remote host.
     pmtud: Option<crate::pmtud::Pmtud>,
-    acknowledged: u64,
     received_read: u64,
     received_total: u64,
     ack_ato: u64,
@@ -1164,12 +1167,10 @@ pub(crate) struct Connection {
     managed_ip_payload_budget: u32,
     wire_ports: u32,
     iss: Seq,
-    snd_una: Seq,
     snd_nxt: Seq,
     // End of the last new-data segment sent shorter than the MSS (Linux's
     // snd_sml), for Minshall's Nagle test.
     snd_sml: Seq,
-    send_base: Seq,
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.1
     //= reason=Send windows use u32; receive_window derives u32 width from Seq-backed advertised_edge.
     //# It is RECOMMENDED that implementations will reserve 32-bit fields for the send
@@ -1466,7 +1467,7 @@ pub(crate) struct Connection {
 const _: () = {
     use core::mem::{align_of, offset_of, size_of};
     assert!(align_of::<Connection>() == 64);
-    assert!(size_of::<Connection>() == if cfg!(debug_assertions) { 5824 } else { 5760 });
+    assert!(size_of::<Connection>() == 5760);
     assert!(offset_of!(Connection, send) == 0x450);
     // Debug builds store an extra arena ID in each ChunkRef in SendBuffer.
     #[cfg(not(debug_assertions))]
@@ -8074,7 +8075,7 @@ impl Connection {
         if old > self.read_window_cutoff {
             return false;
         }
-        let threshold = self.read_window_threshold();
+        let threshold = self.read_window_threshold(old);
         // Even a fully drained queue cannot open more than the clamp and
         // receive slow-start threshold allow. Most reads replace only a
         // small part of the last advertised window.
@@ -8082,7 +8083,8 @@ impl Connection {
             return false;
         }
         let shift = if self.scaling { self.local_scale } else { 0 };
-        let credit = (u32::from(self.advertised_window(false)) << shift).saturating_sub(old);
+        let field = self.select_receive_window(old, shift);
+        let credit = (u32::from(field) << shift).saturating_sub(old);
         if credit >= threshold {
             self.immediate_ack();
             return true;
@@ -9795,7 +9797,7 @@ impl Connection {
         let now = self.now;
         let seq = Seq(h.sequence);
         let ack = Seq(h.acknowledgment);
-        self.congestion.observe_ack(ack);
+        let high = self.snd_nxt;
         let old_window = self.snd_wnd;
         // Compute the existing WL1/WL2 admission once. CUBIC needs the
         // accepted receive window before cumulative ACK growth; commit it
@@ -9811,14 +9813,14 @@ impl Connection {
         // A forward ACK on a flight with neither holes nor congestion
         // feedback only retires data and grants ordinary congestion credit.
         // A nonadvancing ACK carrying data supplies no duplicate-ACK signal.
-        let drained = ack == self.snd_nxt;
+        let drained = ack == high;
         if (IN_ORDER || self.state == State::Established && !response_handshake && !ece)
             && !segment.carries_sack()
             && (!self.slow_path || self.leave_slow_path())
             && let Some(admitted) = self.rack.in_order_ack(
                 self.snd_una,
                 ack,
-                self.snd_nxt,
+                high,
                 advancing,
                 !segment.payload.is_empty(),
             )
@@ -9831,7 +9833,7 @@ impl Connection {
                 self.rack.acknowledge_in_order(
                     admitted,
                     ack,
-                    self.snd_nxt,
+                    high,
                     &mut self.scoreboard,
                     now,
                     echo.map(|ts| ts.wrapping_sub(self.timestamp_offset)),
@@ -9845,18 +9847,22 @@ impl Connection {
                     self.accept_ack(pool, ack, false, echo, send_window, false, 0);
                 }
             } else {
+                self.congestion.observe_ack(ack);
                 debug_assert_eq!(admitted.count(), 0);
                 self.rack.acknowledge_unchanged(ack, &mut self.scoreboard);
                 self.reset_limited_transmit();
                 self.congestion.reset_duplicate_acks();
             }
             if window_update {
-                self.apply_send_window(seq, ack, new_window, was_blocked);
+                // Admission proved that ACK is the surviving cumulative edge.
+                let blocked = was_blocked || high.distance_from(ack) > new_window;
+                self.apply_send_window(seq, ack, new_window, blocked);
             }
             debug_assert!(!drained || self.rack.empty_valid());
             self.rack.deadline = None;
             return true;
         }
+        self.congestion.observe_ack(ack);
         self.process_recovery_ack(
             pool,
             segment,
@@ -10202,7 +10208,8 @@ impl Connection {
             return false;
         }
         if window_update {
-            self.apply_send_window(seq, ack, new_window, was_blocked);
+            let blocked = was_blocked || self.flight() > new_window;
+            self.apply_send_window(seq, ack, new_window, blocked);
         }
         // Permission to receive SACK is directional, not proof that this
         // peer supplies it. Retained advice keeps RFC6675 active across ACKs
@@ -10406,7 +10413,7 @@ impl Connection {
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4
     //# If (SND.WL1 < SEG.SEQ or (SND.WL1 = SEG.SEQ and SND.WL2 =< SEG.ACK)), set
     //# SND.WND <- SEG.WND, set SND.WL1 <- SEG.SEQ, and set SND.WL2 <- SEG.ACK.
-    fn apply_send_window(&mut self, seq: Seq, ack: Seq, window: u32, was_blocked: bool) {
+    fn apply_send_window(&mut self, seq: Seq, ack: Seq, window: u32, blocked_before_or_after: bool) {
         //= https://www.rfc-editor.org/rfc/rfc7323#section-2.2
         //= reason=Changed WS on established data and ACK is ignored: negotiated shifts and subsequent effective incoming/outgoing windows remain fixed, including zero, nonzero and absent negotiation.
         //# A Window Scale option in a segment
@@ -10437,7 +10444,7 @@ impl Connection {
         // Only current, acceptable ACK/window feedback proves responsiveness.
         // Old ACKs, stale window updates and rejected controls cannot prolong
         // persist or shrink liveness. Reopening also gets a fresh timeout.
-        if was_blocked || self.flight() > self.snd_wnd {
+        if blocked_before_or_after {
             self.progress_at = self.now;
             self.persist_unanswered_since = None;
         }
@@ -10789,19 +10796,25 @@ impl Connection {
             // lets the endpoint raise a tuned limit (`expand_send`).
             self.send_expand_pending |= self.send_tuned && self.send_backpressured;
             self.refresh_work |= self.send_expand_pending;
-            self.send_base = self.send_base.wrapping_add(bytes);
+            self.send_base = if DRAINED {
+                ack
+            } else {
+                self.send_base.wrapping_add(bytes)
+            };
             self.acknowledged = self.acknowledged.saturating_add(bytes as u64);
             self.events.raise(Signal::Acknowledged);
-            self.tx_timestamps.observe(
-                TxStreamRange {
-                    start: 0,
-                    end: self.acknowledged,
-                },
-                TxTimestampStage::Acknowledged,
-                TxTimestampSource::Software,
-                self.now,
-                TxTimestampClock::CallerTicks(self.config.timebase),
-            );
+            if !self.tx_timestamps.is_empty() {
+                self.tx_timestamps.observe(
+                    TxStreamRange {
+                        start: 0,
+                        end: self.acknowledged,
+                    },
+                    TxTimestampStage::Acknowledged,
+                    TxTimestampSource::Software,
+                    self.now,
+                    TxTimestampClock::CallerTicks(self.config.timebase),
+                );
+            }
             // sk_stream_write_space: SOCK_NOSPACE clears, and the writer is
             // told, once the space the ACK freed makes it writable.
             let writable = if DRAINED {
@@ -11583,11 +11596,11 @@ impl Connection {
         };
     }
 
-    fn read_window_threshold(&self) -> u32 {
+    fn read_window_threshold(&self, remaining: u32) -> u32 {
         let shift = if self.scaling { self.local_scale } else { 0 };
         // A retained sub-scale promise can coexist with a zero wire window.
         // Do not make a stalled sender wait for the coalescing threshold.
-        if !self.config.coalesce_read_window_updates || self.receive_window() < (1u32 << shift) {
+        if !self.config.coalesce_read_window_updates || remaining < (1u32 << shift) {
             return self.window_threshold();
         }
         // Linux v6.12 __tcp_cleanup_rbuf: new_window >= 2 * rcv_window_now.
@@ -11595,7 +11608,7 @@ impl Connection {
         // equivalently doubling without multiplication/overflow. Selection
         // still enforces RFC9293 3.8.6.2.2 / RFC1122 4.2.3.3 receiver SWS;
         // this only gates unsolicited read updates, not data/delayed ACKs.
-        self.receive_window().max(1)
+        remaining
     }
 
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.6.2.2
@@ -11636,13 +11649,17 @@ impl Connection {
         if syn {
             return self.syn_window;
         }
+        let shift = if self.scaling { self.local_scale } else { 0 };
+        self.select_receive_window(self.receive_window(), shift)
+    }
+
+    fn select_receive_window(&self, old: u32, shift: u8) -> u16 {
         // Reads after the ACK of the peer's FIN open no TIME-WAIT window.
         if self.state == State::TimeWait && self.last_ack_sent == self.receive.next() {
             return self.time_wait_window();
         }
         // The peer's FIN closes no window: Linux's __tcp_select_window has
         // no FIN case and keeps offering the free space.
-        let shift = if self.scaling { self.local_scale } else { 0 };
         let unit = 1u32 << shift;
         // Linux's __tcp_select_window: the free space (tcp_space, counting
         // the truesize of every held frame, beyond a gap too), at most
@@ -11653,7 +11670,6 @@ impl Connection {
             self.read_window_ceiling()
         };
         // Never retract credit already offered to the peer on shrink.
-        let old = self.receive_window();
         let retained = (old >> shift).min(u32::from(u16::MAX));
         // Apply both wire limits before SWS avoidance. If the available
         // field is no larger than the retained field, no new unit can be
@@ -14770,15 +14786,13 @@ impl Connection {
                 self.initial_pacing_room()
             }) >= count as u32;
         let timeout_recovery = self.sack_post_rto.is_some() || self.consecutive_timeouts != 0;
-        self.last_discovery = pmtu_probe
-            .filter(|_| reserve)
-            .and_then(|(size, _, _)| {
-                self.managed_path.map(|binding| crate::DiscoveryIntent {
-                    binding,
-                    ip_packet_len: size,
-                    selected_at: now,
-                })
-            });
+        let discovery = pmtu_probe.filter(|_| reserve).and_then(|(size, _, _)| {
+            self.managed_path.map(|binding| crate::DiscoveryIntent {
+                binding,
+                ip_packet_len: size,
+                selected_at: now,
+            })
+        });
         let staged = OFFERED && fresh_data;
         debug_assert!(
             !ACK_ONLY
@@ -14786,6 +14800,11 @@ impl Connection {
         );
         let offered_ack = ACK_ONLY;
         let compact = staged || offered_ack;
+        // A previous full selection can leave its metadata on the owner.
+        // Compact offers only need to clear it on the transition to None.
+        if !compact || discovery.is_some() || self.last_discovery.is_some() {
+            self.last_discovery = discovery;
+        }
         let departure = if reserve && (!compact || cfg!(debug_assertions)) {
             Some(Departure {
                 initial_burst,
@@ -14863,7 +14882,9 @@ impl Connection {
             debug_assert_eq!(Some(record.departure(self, now)), departure);
             debug_assert!(!staged || self.rack.fresh_room() != 0);
             *offered.unwrap() = Some(record);
-            self.last_departure = None;
+            if self.last_departure.is_some() {
+                self.last_departure = None;
+            }
         } else {
             self.last_departure = departure;
         }
@@ -16759,7 +16780,7 @@ mod fast_path_differential_tests {
         let shift = if c.scaling { c.local_scale } else { 0 };
         let credit = (u32::from(reference_advertised_window(c)) << shift)
             .saturating_sub(c.receive_window());
-        credit >= c.read_window_threshold()
+        credit >= c.read_window_threshold(c.receive_window())
     }
 
     #[test]
@@ -16965,7 +16986,7 @@ mod fast_path_differential_tests {
 
         // Shrunk window (flight > snd_wnd) with and without shrink_unanswered_since.
         let saved_wnd = c.snd_wnd;
-        c.apply_send_window(c.wl1, c.snd_una, 1, false);
+        c.apply_send_window(c.wl1, c.snd_una, 1, c.flight() > 1);
         assert_eq!(c.scheduled_deadline(), c.next_deadline());
         c.shrink_unanswered_since = Some(c.now);
         assert_eq!(c.scheduled_deadline(), c.next_deadline());
@@ -16982,7 +17003,7 @@ mod fast_path_differential_tests {
         c.sws_deadline = None;
         c.cork_deadline = None;
         c.set_application_timeout(None).unwrap();
-        c.apply_send_window(c.wl1, c.snd_una, 1, false);
+        c.apply_send_window(c.wl1, c.snd_una, 1, c.flight() > 1);
         assert_eq!(c.scheduled_deadline(), None);
         assert_eq!(c.next_deadline(), None);
     }

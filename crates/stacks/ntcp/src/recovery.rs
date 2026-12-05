@@ -28,11 +28,12 @@ pub(crate) struct RttEstimator {
 //# The RTO MUST be computed according to the algorithm in [10], including Karn's algorithm
 //# for taking RTT samples (MUST-18).
 // floor((old * (2^SHIFT - 1) + sample) / 2^SHIFT) with full clock
-// range. Splitting each value at SHIFT avoids a double-width multiply.
+// range. The signed difference needs 65 bits. Its arithmetic shift rounds
+// toward minus infinity, including for a sample just below the old value.
 #[inline]
 fn smooth<const SHIFT: u32>(old: u64, sample: u64) -> u64 {
-    let mask = (1 << SHIFT) - 1;
-    old - (old >> SHIFT) + (sample >> SHIFT) - u64::from((sample & mask) < (old & mask))
+    let delta = i128::from(sample) - i128::from(old);
+    (i128::from(old) + (delta >> SHIFT)) as u64
 }
 
 impl RttEstimator {
