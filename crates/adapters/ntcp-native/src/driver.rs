@@ -7,8 +7,9 @@ use ntcp_host::{
     NeighborWake, Owner, Processed, ProcessedEnvelope, Received, Submission, SubmissionTicket,
 };
 use ntcp_io::{
-    BorrowedFrame, ClockDomain, PacketLayer, PacketTimestamp, ReceivedPacket, RxChecksum,
-    TcpSegmentationRequest, TimestampUnit, TransmitError, TransmitRequest, TxOutcome,
+    BorrowedFrame, ClockDomain, PacketLayer, PacketTimestamp, RX_BURST_MAX, ReceivedPacket,
+    RxBurstSlot, RxChecksum, TcpSegmentationRequest, TimestampUnit, TransmitError, TransmitRequest,
+    TxOutcome,
 };
 
 pub(super) struct PendingFrame {
@@ -119,50 +120,19 @@ fn plain_tcp_owned_by_member(
     flows.fast_owns_plain_tcp(dst_ip, src_ip, dst_port, src_port, syn, trusted)
 }
 
-#[inline]
-fn encode_ipv4_gso_header_zero_checksum(
-    out: &mut [u8],
-    transmit: ntcp::Transmit,
-    tcp_len: usize,
-) -> Result<usize> {
-    if !transmit.ipv4_options.is_empty() {
-        let len = ntcp_ip::encode_shared_header(out, transmit, 0, tcp_len)
-            .map_err(|e| Error::Host(e.into()))?;
-        out[10..12].fill(0);
-        return Ok(len);
+#[inline(always)]
+fn empty_batch_segment() -> ntcp::BatchSegment<'static> {
+    ntcp::BatchSegment {
+        ip: ntcp::IpMetadata {
+            source: std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+            destination: std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+        },
+        traffic_class: 0,
+        tcp: &[],
+        metadata: ntcp::RxPacketMetadata::default(),
+        backing: None,
+        rss_hash: 0,
     }
-    let (std::net::IpAddr::V4(source), std::net::IpAddr::V4(destination)) =
-        (transmit.ip.source, transmit.ip.destination)
-    else {
-        return Err(Error::Host(ntcp_ip::Error::Version.into()));
-    };
-    if !(20..=60).contains(&tcp_len)
-        || !tcp_len.is_multiple_of(4)
-        || tcp_len > transmit.len
-    {
-        return Err(Error::Host(ntcp_ip::Error::Length.into()));
-    }
-    let total_len = 20usize
-        .checked_add(transmit.len)
-        .and_then(|l| u16::try_from(l).ok())
-        .ok_or_else(|| Error::Host(ntcp_ip::Error::Length.into()))?;
-    let stored_len = 20 + tcp_len;
-    if stored_len > out.len() {
-        return Err(Error::Host(ntcp_ip::Error::Length.into()));
-    }
-    if transmit.hop_limit == 0 || transmit.dscp > 63 || transmit.ecn > 3 {
-        return Err(Error::Host(ntcp_ip::Error::Invalid.into()));
-    }
-    out[0] = 0x45;
-    out[1] = (transmit.dscp << 2) | transmit.ecn;
-    out[2..4].copy_from_slice(&total_len.to_be_bytes());
-    out[4..8].copy_from_slice(&[0, 0, 0x40, 0]);
-    out[8] = transmit.hop_limit;
-    out[9] = 6;
-    out[10..12].fill(0);
-    out[12..16].copy_from_slice(&source.octets());
-    out[16..20].copy_from_slice(&destination.octets());
-    Ok(stored_len)
 }
 
 pub(super) fn count_tcp_frame(submitted: &mut u64, tcp_delta: &mut u64, segments: u64) {
@@ -239,7 +209,8 @@ struct FreshEgress<'a, P> {
     tx_submitted: &'a mut u64,
     tcp_delta: &'a mut u64,
     counters: &'a mut Counters,
-    rpc_enabled: bool,
+    segmentation: Option<ntcp_io::TcpSegmentationCapabilities>,
+    aggregate_max_len: usize,
 }
 
 // A method taking &mut Network would also borrow its connection table.
@@ -256,7 +227,8 @@ macro_rules! fresh_egress {
             tx_submitted: &mut $net.tx_submitted,
             tcp_delta: &mut $net.tcp_delta,
             counters: &mut $net.counters,
-            rpc_enabled: $net.rpc.is_some(),
+            segmentation: $net.segmentation,
+            aggregate_max_len: $net.aggregate_max_len,
         }
     };
 }
@@ -879,16 +851,221 @@ impl<P: PacketIo> FreshEgress<'_, P> {
             more_work: true,
         }))
     }
-    // Offer one connection's scalar output before capturing a reservation.
-    // A blocked submission retains its packet and egress context in the slot.
+    // Offer one synchronous multi-segment fresh GSO aggregate before falling
+    // back to scalar `offer_fresh_transmit` or the reserved scheduler.
+    // Returns `Ok(Some(res))` when the group submitted or the owner was empty,
+    // `Ok(None)` when unavailable (zero TCP state mutated).
+    #[inline]
+    fn try_offer_fresh_group(
+        &mut self,
+        capabilities: ntcp_io::TcpSegmentationCapabilities,
+        slot: &mut TxSlot,
+        core: ntcp::ConnectionId,
+        finish_owner: bool,
+        report: &mut DriveReport,
+    ) -> Result<Option<FreshResult>> {
+        let Ok(expected_route) = self.endpoint.managed_route(core) else {
+            return Ok(None);
+        };
+        let config = self.config;
+        let offset = config.link.offset();
+        let ipv4 = config.local_address.is_ipv4();
+        let ip_header = if ipv4 { 20 } else { 40 };
+        let headroom = offset + ip_header;
+        if headroom > 64 {
+            return Ok(None);
+        }
+        let max_frame = (offset + capabilities.local_ip_mtu as usize).max(if offset == 0 {
+            0
+        } else {
+            60
+        });
+        let max_segments = capabilities
+            .max_segments
+            .min(capabilities.max_wire_bytes / max_frame);
+        let max_tcp_header = if config.tcp.connection.timestamps {
+            32
+        } else {
+            20
+        };
+        let max_bytes = self.aggregate_max_len.saturating_sub(headroom + max_tcp_header);
+        if max_segments < 2 || max_bytes < 2 {
+            return Ok(None);
+        }
+        let limits = ntcp::TransmitGroupLimits {
+            max_bytes,
+            max_segments,
+            allow_psh: capabilities.allow_psh,
+            allow_cwr: capabilities.allow_cwr,
+            allow_options: true,
+        };
+        let host = &mut *self.host;
+        let io = &mut *self.io;
+        let resolve = self.resolve;
+        let now = self.now;
+        let aggregate_max_len = self.aggregate_max_len;
+        let track_completion = self.tx_completion != ntcp_io::TxCompletion::Synchronous;
+        let mut backend_error: Option<io::Error> = None;
+        let mut would_block = false;
+        let mut segmentation_refused = false;
+
+        let poll = self.endpoint.offer_fresh_transmit_group(
+            now,
+            core,
+            limits,
+            &mut slot.bytes,
+            headroom,
+            finish_owner,
+            |group| {
+                let tcp_header_len = group.header_len();
+                let payload_len = group.payload_len();
+                let segment_payload_len = group.segment_payload_len();
+                let aggregate_tcp_len = tcp_header_len + payload_len;
+                let segment_ip_len = ip_header + tcp_header_len + segment_payload_len;
+                let total_wire = headroom + aggregate_tcp_len;
+                let segment_wire = (offset + segment_ip_len).max(if offset == 0 { 0 } else { 60 });
+                if segment_ip_len > capabilities.local_ip_mtu as usize
+                    || total_wire > aggregate_max_len
+                    || group.segment_count().saturating_mul(segment_wire)
+                        > capabilities.max_wire_bytes
+                {
+                    return None;
+                }
+                let header_fields = {
+                    let (hdr, _) = group.plain_encapsulation()?;
+                    // No backend copies IP ECN codepoints into TSO cuts.
+                    if hdr.ecn() != 0 {
+                        return None;
+                    }
+                    hdr.fields()
+                };
+                let mut prefix_buf = [0u8; 64];
+                let prefix = &mut prefix_buf[..headroom];
+                if let Link::Ethernet {
+                    local_mac,
+                    next_hop,
+                } = config.link
+                {
+                    if let EthernetNextHop::Fixed(mac) = next_hop {
+                        prefix[..6].copy_from_slice(&mac);
+                    }
+                    prefix[6..12].copy_from_slice(&local_mac);
+                    prefix[12..14]
+                        .copy_from_slice(&(if ipv4 { 0x0800u16 } else { 0x86dd }).to_be_bytes());
+                }
+                let descriptor = ntcp_host::TcpGsoDescriptor {
+                    owner: group.owner(),
+                    header: header_fields,
+                    tcp_header_len,
+                    aggregate_tcp_len,
+                    segment_payload_len,
+                };
+                let grant = host.encapsulate_connected_tcp_gso(
+                    now,
+                    descriptor,
+                    prefix,
+                    offset,
+                    resolve,
+                    |route| {
+                        route.client == expected_route.client
+                            && route.stamp == expected_route.stamp
+                            && route.dscp == expected_route.dscp
+                            && route.ip_header_len == expected_route.ip_header_len
+                            && route.zone == expected_route.zone
+                            && route.forwarding_destination == expected_route.forwarding_destination
+                    },
+                    |needed| group.take_neighbor_confirmation_if(needed),
+                )?;
+                group.headroom().copy_from_slice(prefix);
+                let wire_header = group.header_frame();
+                let request = TransmitRequest {
+                    segmentation: Some(TcpSegmentationRequest {
+                        segment_payload_len,
+                    }),
+                    ..Default::default()
+                };
+                let outcome = group.with_tx_parts(|parts| {
+                    let tx_packet = ntcp::TxPacket {
+                        header: wire_header,
+                        payload: parts,
+                    };
+                    io.transmit_packet(&tx_packet, request)
+                });
+                match outcome {
+                    Ok(TxOutcome::Submitted) => Some(grant.receipt),
+                    Ok(TxOutcome::WouldBlock) => {
+                        would_block = true;
+                        None
+                    }
+                    Ok(TxOutcome::Rejected) => None,
+                    Err(TransmitError::Unsupported | TransmitError::InvalidInput) => {
+                        segmentation_refused = true;
+                        None
+                    }
+                    Err(TransmitError::Other(err)) => {
+                        backend_error = Some(err);
+                        None
+                    }
+                }
+            },
+        )?;
+
+        if segmentation_refused {
+            self.counters.segmentation_refused += 1;
+        }
+        if let Some(err) = backend_error {
+            return Err(Error::Backend(err));
+        }
+        match poll {
+            ntcp::FreshGroupPoll::Unavailable => {
+                if would_block {
+                    Ok(Some(FreshResult::Reservation(None)))
+                } else {
+                    Ok(None)
+                }
+            }
+            ntcp::FreshGroupPoll::Empty { more_work } => {
+                report.more_work |= more_work;
+                Ok(Some(FreshResult::Done {
+                    idle: true,
+                    data_in_device: false,
+                }))
+            }
+            ntcp::FreshGroupPoll::Submitted {
+                more_work,
+                owner_drained,
+                segments,
+                ..
+            } => {
+                report.more_work |= !resolve && more_work;
+                report.transmitted += segments;
+                self.counters.segmented += 1;
+                count_tcp_frame(self.tx_submitted, self.tcp_delta, segments as u64);
+                Ok(Some(FreshResult::Done {
+                    idle: owner_drained,
+                    data_in_device: track_completion,
+                }))
+            }
+        }
+    }
+
+    // Offer one connection's fresh output (GSO aggregate first when available,
+    // else scalar) before capturing a reservation. A blocked scalar submission
+    // retains its packet and egress context in the slot.
     #[inline(always)]
     fn offer_fresh(
-        self,
+        mut self,
         slot: &mut TxSlot,
         core: ntcp::ConnectionId,
         finish_owner: bool,
         report: &mut DriveReport,
     ) -> Result<FreshResult> {
+        if let Some(capabilities) = self.segmentation
+            && let Some(result) =
+                self.try_offer_fresh_group(capabilities, slot, core, finish_owner, report)?
+        {
+            return Ok(result);
+        }
         let config = self.config;
         let host = self.host;
         let io = self.io;
@@ -974,15 +1151,6 @@ impl<P: PacketIo> FreshEgress<'_, P> {
             } => {
                 report.more_work |= !resolve && more_work;
                 note_submitted(report, self.tcp_delta, self.tx_submitted);
-                if self.rpc_enabled
-                    && owner_drained
-                    && !self
-                        .endpoint
-                        .rpc_slot_hot(core.index() as u32)
-                        .is_some_and(|hot| hot.fast_ok())
-                {
-                    host.rpc_prepare_fast_egress(self.endpoint, core, now);
-                }
                 Ok(FreshResult::Done {
                     idle: owner_drained,
                     data_in_device,
@@ -1233,8 +1401,23 @@ impl<P: PacketIo> Network<P> {
         };
         let has_inlet = self.inlet.is_some();
         let rss_hash_trusted = self.rss_hash_trusted;
+        let use_burst_rx = borrowed_mac.is_some()
+            && self.io.rpc_burst_supported()
+            && self.config.rx_timestamp_ranges == 0;
         let mut rx_meta = ReceivedPacket::default();
         while receive_work < budget.receive && !self.receive_free.is_empty() {
+            if use_burst_rx && !self.endpoint.has_output_reservations() {
+                let cap = (budget.receive - receive_work)
+                    .min(self.receive_free.len())
+                    .min(RX_BURST_MAX);
+                if cap >= 2 {
+                    let received = self.drive_rx_burst(now, cap, &mut receive_work, report)?;
+                    if received == 0 {
+                        break;
+                    }
+                    continue;
+                }
+            }
             if let Some(local_mac) = borrowed_mac
                 && !self.endpoint.has_output_reservations()
             {
@@ -1244,50 +1427,108 @@ impl<P: PacketIo> Network<P> {
                         let Some((header, ip)) = bytes.split_first_chunk::<14>() else {
                             return false;
                         };
-                        if header[12..] != ntcp_ethernet::ETHERTYPE_IPV4.to_be_bytes()
-                            || header[..6] != local_mac
-                        {
+                        if header[..6] != local_mac {
                             return false;
                         }
-                        let Some(tcp) = ntcp_ip::PlainTcp::parse_header_only(ip) else {
-                            return false;
-                        };
-                        if has_inlet
-                            && !plain_tcp_owned_by_member(
-                                self.flows.as_ref(),
-                                rss_hash_trusted,
-                                rss_hash,
-                                tcp,
-                            )
-                        {
-                            return false;
+                        if header[12..] == ntcp_ethernet::ETHERTYPE_IPV4.to_be_bytes() {
+                            let Some(tcp) = ntcp_ip::PlainTcp::parse_header_only(ip) else {
+                                return false;
+                            };
+                            if has_inlet
+                                && !plain_tcp_owned_by_member(
+                                    self.flows.as_ref(),
+                                    rss_hash_trusted,
+                                    rss_hash,
+                                    tcp,
+                                )
+                            {
+                                return false;
+                            }
+                            let metadata = ntcp::RxPacketMetadata {
+                                tcp_checksum_verified: checksum == RxChecksum::Good,
+                                ..Default::default()
+                            };
+                            let tp = tcp.payload();
+                            let result = if let Some(h) = rss_hash
+                                && h != 0
+                                && self.config.tcp.dscp == 0
+                                && tp.len() >= 20
+                                && (tp[13] & 0x02) == 0
+                            {
+                                self.host
+                                    .admit_plain_tcp(&self.endpoint, self.ingress, now, tcp, metadata)
+                                    .and_then(|()| {
+                                        let (src, dst) = tcp.addresses();
+                                        let disp = self
+                                            .endpoint
+                                            .input_ipv4_tcp_with_hash(
+                                                now,
+                                                src,
+                                                dst,
+                                                tcp.traffic_class(),
+                                                h,
+                                                tp,
+                                                None,
+                                                metadata,
+                                            )
+                                            .map_err(ntcp_host::Error::from)?;
+                                        self.host.take_endpoint_progress(&mut self.endpoint);
+                                        Ok(disp)
+                                    })
+                            } else {
+                                self.host.receive_plain_tcp(
+                                    &mut self.endpoint,
+                                    self.ingress,
+                                    now,
+                                    tcp,
+                                    &mut None,
+                                    metadata,
+                                    self.config.tcp.dscp,
+                                )
+                            };
+                            if let Err(error) = result {
+                                Self::record_input_failure(
+                                    &mut self.endpoint,
+                                    &mut self.host,
+                                    &mut self.rx_recorded,
+                                    &mut self.drops,
+                                    self.now,
+                                    &error.into(),
+                                    ip,
+                                );
+                            }
+                            return true;
                         }
-                        // Unannotated: no timestamps or receive offload size,
-                        // only the device's checksum verdict (`receive_metadata`).
-                        let metadata = ntcp::RxPacketMetadata {
-                            tcp_checksum_verified: checksum == RxChecksum::Good,
-                            ..Default::default()
-                        };
-                        if let Err(error) = self.host.receive_plain_tcp(
-                            &mut self.endpoint,
-                            self.ingress,
-                            now,
-                            tcp,
-                            &mut None,
-                            metadata,
-                            self.config.tcp.dscp,
-                        ) {
-                            Self::record_input_failure(
+                        if !has_inlet
+                            && header[12..] == ntcp_ethernet::ETHERTYPE_IPV6.to_be_bytes()
+                            && let Some(tcp6) = ntcp_ip6::PlainTcp6::parse_header_only(ip)
+                        {
+                            let metadata = ntcp::RxPacketMetadata {
+                                tcp_checksum_verified: checksum == RxChecksum::Good,
+                                ..Default::default()
+                            };
+                            if let Err(error) = self.host.receive_plain_tcp6(
                                 &mut self.endpoint,
-                                &mut self.host,
-                                &mut self.rx_recorded,
-                                &mut self.drops,
-                                self.now,
-                                &error.into(),
-                                ip,
-                            );
+                                self.ingress,
+                                now,
+                                tcp6,
+                                &mut None,
+                                metadata,
+                                self.config.tcp.dscp,
+                            ) {
+                                Self::record_input_failure(
+                                    &mut self.endpoint,
+                                    &mut self.host,
+                                    &mut self.rx_recorded,
+                                    &mut self.drops,
+                                    self.now,
+                                    &error.into(),
+                                    ip,
+                                );
+                            }
+                            return true;
                         }
-                        true
+                        false
                     });
                 match borrowed {
                     // Observed empty: the receive below would poll it again.
@@ -1355,30 +1596,41 @@ impl<P: PacketIo> Network<P> {
                 // shares, and foreign flows to the handoff path below).
                 if !self.endpoint.has_output_reservations()
                     && let Some((header, ip)) = bytes.split_first_chunk::<14>()
-                    && header[12..] == ntcp_ethernet::ETHERTYPE_IPV4.to_be_bytes()
                     && header[..6] == local_mac
-                    && let Some(tcp) = ntcp_ip::PlainTcp::parse(ip)
-                    && (!has_inlet
-                        || plain_tcp_owned_by_member(
-                            self.flows.as_ref(),
-                            rss_hash_trusted,
-                            self.io.last_rx_rss_hash(),
-                            tcp,
-                        ))
                 {
-                    let metadata = self.receive_metadata(packet);
-                    if let Err(error) = self.host.receive_plain_tcp(
-                        &mut self.endpoint,
-                        self.ingress,
-                        now,
-                        tcp,
-                        &mut arrival,
-                        metadata,
-                        self.config.tcp.dscp,
-                    ) {
-                        self.input_failed(&error.into(), ip);
+                    if header[12..] == ntcp_ethernet::ETHERTYPE_IPV4.to_be_bytes()
+                        && let Some(tcp) = ntcp_ip::PlainTcp::parse(ip)
+                        && (!has_inlet
+                            || plain_tcp_owned_by_member(
+                                self.flows.as_ref(),
+                                rss_hash_trusted,
+                                self.io.last_rx_rss_hash(),
+                                tcp,
+                            ))
+                    {
+                        let metadata = self.receive_metadata(packet);
+                        let rss_hash = self.io.last_rx_rss_hash().unwrap_or(0);
+                        self.deliver_plain_tcp_with_hash(now, tcp, &mut arrival, metadata, rss_hash);
+                        continue;
                     }
-                    continue;
+                    if !has_inlet
+                        && header[12..] == ntcp_ethernet::ETHERTYPE_IPV6.to_be_bytes()
+                        && let Some(tcp6) = ntcp_ip6::PlainTcp6::parse(ip)
+                    {
+                        let metadata = self.receive_metadata(packet);
+                        if let Err(error) = self.host.receive_plain_tcp6(
+                            &mut self.endpoint,
+                            self.ingress,
+                            now,
+                            tcp6,
+                            &mut arrival,
+                            metadata,
+                            self.config.tcp.dscp,
+                        ) {
+                            self.input_failed(&error.into(), ip);
+                        }
+                        continue;
+                    }
                 }
                 match ntcp_ethernet::parse_ethernet_fragment(bytes) {
                     Ok(frame) => {
@@ -2094,6 +2346,24 @@ impl<P: PacketIo> Network<P> {
         // read could have taken it past ¾: each receive hands out at most
         // one frame (`PacketIo::rx_frames_outstanding`), so until then it
         // is known to be within.
+        self.enforce_frame_budget_with_threshold(frame, threshold);
+        Ok(true)
+    }
+
+    #[inline]
+    pub(crate) fn enforce_frame_budget(&mut self, frame: &mut RxFrame) {
+        match self.frame_threshold {
+            None => {
+                if !frame.is_heap() {
+                    *frame = RxFrame::copy_from_slice(frame);
+                }
+            }
+            Some(threshold) => self.enforce_frame_budget_with_threshold(frame, threshold),
+        }
+    }
+
+    #[inline]
+    fn enforce_frame_budget_with_threshold(&mut self, frame: &mut RxFrame, threshold: usize) {
         if frame.is_heap() {
             self.counters.rx_frames_copied += 1;
         } else if self.frame_slack != 0 {
@@ -2112,7 +2382,639 @@ impl<P: PacketIo> Network<P> {
             }
             self.frame_slack = threshold.saturating_sub(out);
         }
-        Ok(true)
+    }
+
+    #[inline]
+    fn deliver_plain_tcp_with_hash(
+        &mut self,
+        now: Instant,
+        tcp: ntcp_ip::PlainTcp<'_>,
+        arrival: &mut Option<RxFrame>,
+        metadata: ntcp::RxPacketMetadata,
+        rss_hash: u32,
+    ) {
+        let tp = tcp.payload();
+        let result = if rss_hash != 0
+            && self.config.tcp.dscp == 0
+            && tp.len() >= 20
+            && (tp[13] & 0x02) == 0
+        {
+            self.host
+                .admit_plain_tcp(&self.endpoint, self.ingress, now, tcp, metadata)
+                .and_then(|()| {
+                    let (src, dst) = tcp.addresses();
+                    let disp = self
+                        .endpoint
+                        .input_ipv4_tcp_with_hash(
+                            now,
+                            src,
+                            dst,
+                            tcp.traffic_class(),
+                            rss_hash,
+                            tp,
+                            Some(arrival),
+                            metadata,
+                        )
+                        .map_err(ntcp_host::Error::from)?;
+                    self.host.take_endpoint_progress(&mut self.endpoint);
+                    Ok(disp)
+                })
+        } else {
+            self.host.receive_plain_tcp(
+                &mut self.endpoint,
+                self.ingress,
+                now,
+                tcp,
+                arrival,
+                metadata,
+                self.config.tcp.dscp,
+            )
+        };
+        if let Err(error) = result {
+            self.input_failed(&error.into(), tcp.bytes());
+        }
+    }
+
+    /// Burst RX driver for `Network::drive` on burst-capable backends (e.g., DPDK):
+    /// coalesces consecutive same-flow segments through `Endpoint::input_batch`
+    /// (SW TCP GRO + pure-ACK compression), handles single pure ACKs without
+    /// `RxFrame` promotion, and preserves HW LRO / `PlainTcp6` / `SharedFlows`.
+    fn drive_rx_burst(
+        &mut self,
+        now: Instant,
+        cap: usize,
+        receive_work: &mut usize,
+        report: &mut DriveReport,
+    ) -> Result<usize> {
+        let mut slots = [RxBurstSlot::default(); RX_BURST_MAX];
+        let received = match self.io.receive_rx_burst(&mut slots[..cap]) {
+            Ok(0) => return Ok(0),
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(0),
+            Err(e) => return Err(Error::Backend(e)),
+        };
+        let Link::Ethernet { local_mac, .. } = self.config.link else {
+            self.io.release_rx_burst(received);
+            return Ok(0);
+        };
+        let has_inlet = self.inlet.is_some();
+        let rss_hash_trusted = self.rss_hash_trusted;
+        let result = (|| -> Result<()> {
+            let mut i = 0usize;
+            while i < received {
+                let consumed = self.deliver_burst_slow_run(&slots[..received], i, now, false)?;
+                if consumed >= 2 {
+                    *receive_work += consumed;
+                    report.received += consumed;
+                    i += consumed;
+                    continue;
+                }
+                let slot = slots[i];
+                *receive_work += 1;
+                report.received += 1;
+                i += 1;
+
+                // Single direct pure ACK: process in-place with zero RxFrame promotion.
+                if !slot.data.is_null() && !self.endpoint.has_output_reservations() {
+                    #[allow(unsafe_code)]
+                    // SAFETY: `slot.data` owns `slot.len` initialized frame bytes
+                    // valid until `release_rx_burst` below.
+                    let bytes =
+                        unsafe { core::slice::from_raw_parts(slot.data, usize::from(slot.len)) };
+                    if let Some((header, ip)) = bytes.split_first_chunk::<14>()
+                        && header[..6] == local_mac
+                    {
+                        if header[12..] == ntcp_ethernet::ETHERTYPE_IPV4.to_be_bytes()
+                            && let Some(tcp) = ntcp_ip::PlainTcp::parse_header_only(ip)
+                            && (!has_inlet
+                                || plain_tcp_owned_by_member(
+                                    self.flows.as_ref(),
+                                    rss_hash_trusted,
+                                    (slot.rss_hash != 0).then_some(slot.rss_hash),
+                                    tcp,
+                                ))
+                        {
+                            let metadata = ntcp::RxPacketMetadata {
+                                tcp_checksum_verified: slot.l4_good,
+                                ..Default::default()
+                            };
+                            self.deliver_plain_tcp_with_hash(
+                                now,
+                                tcp,
+                                &mut None,
+                                metadata,
+                                slot.rss_hash,
+                            );
+                            continue;
+                        }
+                        if !has_inlet
+                            && header[12..] == ntcp_ethernet::ETHERTYPE_IPV6.to_be_bytes()
+                            && let Some(tcp6) = ntcp_ip6::PlainTcp6::parse_header_only(ip)
+                        {
+                            let metadata = ntcp::RxPacketMetadata {
+                                tcp_checksum_verified: slot.l4_good,
+                                ..Default::default()
+                            };
+                            if let Err(error) = self.host.receive_plain_tcp6(
+                                &mut self.endpoint,
+                                self.ingress,
+                                now,
+                                tcp6,
+                                &mut None,
+                                metadata,
+                                self.config.tcp.dscp,
+                            ) {
+                                self.input_failed(&error.into(), ip);
+                            }
+                            continue;
+                        }
+                    }
+                }
+
+                // General packet (single data segment, SYN, LRO scatter, ARP, ICMP, foreign flow).
+                let (mut frame, mut packet) =
+                    match self.io.promote_rx_slot_with_metadata(slot.slot_token) {
+                        Ok(Some(pair)) => pair,
+                        Ok(None) => continue,
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                io::ErrorKind::InvalidData | io::ErrorKind::Unsupported
+                            ) =>
+                        {
+                            self.drop_received(DropReason::DevHdr, &[]);
+                            continue;
+                        }
+                        Err(e) => return Err(Error::Backend(e)),
+                    };
+                self.enforce_frame_budget(&mut frame);
+                if packet.l4_checksum == RxChecksum::Unknown && slot.l4_good {
+                    packet.l4_checksum = RxChecksum::Good;
+                }
+                let mut arrival = Some(frame);
+                self.deliver_promoted_frame(now, &packet, &mut arrival)?;
+            }
+            Ok(())
+        })();
+        self.io.release_rx_burst(received);
+        result?;
+        Ok(received)
+    }
+
+    /// Detect and deliver a run of `>= 2` consecutive same-flow IPv4/IPv6
+    /// pure-ACK or contiguous SW-GRO data segments starting at `slots[start]`
+    /// through `Endpoint::input_batch` + `Host::take_endpoint_progress`.
+    ///
+    /// Returns `Ok(0)` when `slots[start]` should be handled individually.
+    pub(crate) fn deliver_burst_slow_run(
+        &mut self,
+        slots: &[RxBurstSlot],
+        start: usize,
+        now: Instant,
+        check_rpc_fast: bool,
+    ) -> Result<usize> {
+        if start + 1 >= slots.len()
+            || self.endpoint.has_output_reservations()
+            || self.config.rx_timestamp_ranges != 0
+            || self.config.tcp.dscp != 0
+        {
+            return Ok(0);
+        }
+        let Link::Ethernet { local_mac, .. } = self.config.link else {
+            return Ok(0);
+        };
+        let slot0 = slots[start];
+        let slot1 = slots[start + 1];
+        if slot0.data.is_null() || slot1.data.is_null() {
+            return Ok(0);
+        }
+        #[allow(unsafe_code)]
+        // SAFETY: active burst slots point to initialized frame bytes until `release_rx_burst`.
+        let frame0 = unsafe { core::slice::from_raw_parts(slot0.data, usize::from(slot0.len)) };
+        let Some((eth0, ip0)) = frame0.split_first_chunk::<14>() else {
+            return Ok(0);
+        };
+        if eth0[..6] != local_mac {
+            return Ok(0);
+        }
+        let has_inlet = self.inlet.is_some();
+        let rss_hash_trusted = self.rss_hash_trusted;
+
+        // --- IPv4 runs ---
+        if eth0[12..] == ntcp_ethernet::ETHERTYPE_IPV4.to_be_bytes() {
+            // Check whether slot0 starts a pure-ACK run OR a contiguous SW GRO data run.
+            if let Some(tcp0) = ntcp_ip::PlainTcp::parse_header_only(ip0) {
+                let tp0 = tcp0.payload();
+                if tp0.len() < 20 || (tp0[13] & 0x02) != 0 {
+                    return Ok(0);
+                }
+                if has_inlet
+                    && !plain_tcp_owned_by_member(
+                        self.flows.as_ref(),
+                        rss_hash_trusted,
+                        (slot0.rss_hash != 0).then_some(slot0.rss_hash),
+                        tcp0,
+                    )
+                {
+                    return Ok(0);
+                }
+                let (src0, dst0) = tcp0.addresses();
+                let ports0 = [tp0[0], tp0[1], tp0[2], tp0[3]];
+                if check_rpc_fast && self.rpc_flow_is_fast_or_live(src0, ports0, slot0) {
+                    return Ok(0);
+                }
+
+                let mut batch: [ntcp::BatchSegment<'_>; RX_BURST_MAX] =
+                    core::array::from_fn(|_| empty_batch_segment());
+                let mut count = 0usize;
+                for &slot in &slots[start..] {
+                    if slot.data.is_null() {
+                        break;
+                    }
+                    #[allow(unsafe_code)]
+                    let f = unsafe { core::slice::from_raw_parts(slot.data, usize::from(slot.len)) };
+                    let Some((eth, ip)) = f.split_first_chunk::<14>() else {
+                        break;
+                    };
+                    if eth[..6] != local_mac
+                        || eth[12..] != ntcp_ethernet::ETHERTYPE_IPV4.to_be_bytes()
+                    {
+                        break;
+                    }
+                    let Some(tcp) = ntcp_ip::PlainTcp::parse_header_only(ip) else {
+                        break;
+                    };
+                    let tp = tcp.payload();
+                    if tp.len() < 20 || (tp[13] & 0x02) != 0 {
+                        break;
+                    }
+                    if tcp.addresses() != (src0, dst0) || tp[..4] != ports0 {
+                        break;
+                    }
+                    if has_inlet
+                        && !plain_tcp_owned_by_member(
+                            self.flows.as_ref(),
+                            rss_hash_trusted,
+                            (slot.rss_hash != 0).then_some(slot.rss_hash),
+                            tcp,
+                        )
+                    {
+                        break;
+                    }
+                    let metadata = ntcp::RxPacketMetadata {
+                        tcp_checksum_verified: slot.l4_good,
+                        ..Default::default()
+                    };
+                    if self
+                        .host
+                        .admit_plain_tcp(&self.endpoint, self.ingress, now, tcp, metadata)
+                        .is_err()
+                    {
+                        break;
+                    }
+                    batch[count] = ntcp::BatchSegment {
+                        ip: tcp.ip(),
+                        traffic_class: tcp.traffic_class(),
+                        tcp: tp,
+                        metadata,
+                        backing: None,
+                        rss_hash: slot.rss_hash,
+                    };
+                    count += 1;
+                }
+                if count < 2 {
+                    return Ok(0);
+                }
+                if let Err(error) = self.endpoint.input_batch(now, &mut batch[..count]) {
+                    self.input_failed(&Error::Tcp(error), ip0);
+                }
+                self.host.take_endpoint_progress(&mut self.endpoint);
+                return Ok(count);
+            }
+
+            // Contiguous SW GRO data run (IPv4).
+            let Some(seg0) = crate::gro::parse_gro_candidate(frame0, local_mac) else {
+                return Ok(0);
+            };
+            if seg0.psh {
+                return Ok(0);
+            }
+            if has_inlet
+                && let Some(tcp0) = ntcp_ip::PlainTcp::parse(ip0)
+                && !plain_tcp_owned_by_member(
+                    self.flows.as_ref(),
+                    rss_hash_trusted,
+                    (slot0.rss_hash != 0).then_some(slot0.rss_hash),
+                    tcp0,
+                )
+            {
+                return Ok(0);
+            }
+            let ports0 = [ip0[20], ip0[21], ip0[22], ip0[23]];
+            if check_rpc_fast && self.rpc_flow_is_fast_or_live(seg0.flow.src_ip, ports0, slot0) {
+                return Ok(0);
+            }
+
+            let mut run_len = 1usize;
+            let mut next_seq = seg0.seq.wrapping_add(u32::from(seg0.payload_len));
+            let mut prev_ts = seg0.ts_val;
+            let mut total_bytes = usize::from(seg0.payload_len);
+            for &slot in &slots[start + 1..] {
+                if slot.data.is_null() {
+                    break;
+                }
+                #[allow(unsafe_code)]
+                let f = unsafe { core::slice::from_raw_parts(slot.data, usize::from(slot.len)) };
+                let Some(seg) = crate::gro::parse_gro_candidate(f, local_mac) else {
+                    break;
+                };
+                if seg.flow != seg0.flow
+                    || seg.seq != next_seq
+                    || seg.ack != seg0.ack
+                    || seg.window != seg0.window
+                    || seg.ts_ecr != seg0.ts_ecr
+                    || seg.ts_val.wrapping_sub(prev_ts) >= (1u32 << 31)
+                    || seg.payload_len > seg0.payload_len
+                    || total_bytes + usize::from(seg.payload_len) > crate::gro::GRO_MAX_RUN_BYTES
+                {
+                    break;
+                }
+                if has_inlet
+                    && let Some((_, ip)) = f.split_first_chunk::<14>()
+                    && let Some(tcp) = ntcp_ip::PlainTcp::parse(ip)
+                    && !plain_tcp_owned_by_member(
+                        self.flows.as_ref(),
+                        rss_hash_trusted,
+                        (slot.rss_hash != 0).then_some(slot.rss_hash),
+                        tcp,
+                    )
+                {
+                    break;
+                }
+                run_len += 1;
+                next_seq = next_seq.wrapping_add(u32::from(seg.payload_len));
+                prev_ts = seg.ts_val;
+                total_bytes += usize::from(seg.payload_len);
+                if seg.psh || seg.payload_len < seg0.payload_len {
+                    break;
+                }
+            }
+            if run_len < 2 {
+                return Ok(0);
+            }
+
+            // Promote the run's frames zero-copy and feed directly into `Endpoint::input_batch`.
+            let mut batch: [ntcp::BatchSegment<'_>; RX_BURST_MAX] =
+                core::array::from_fn(|_| empty_batch_segment());
+            let mut admitted = 0usize;
+            for &slot in &slots[start..start + run_len] {
+                let (mut frame, mut packet) =
+                    match self.io.promote_rx_slot_with_metadata(slot.slot_token) {
+                        Ok(Some(pair)) => pair,
+                        Ok(None) => break,
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                io::ErrorKind::InvalidData | io::ErrorKind::Unsupported
+                            ) =>
+                        {
+                            self.drop_received(DropReason::DevHdr, &[]);
+                            break;
+                        }
+                        Err(e) => return Err(Error::Backend(e)),
+                    };
+                self.enforce_frame_budget(&mut frame);
+                if packet.l4_checksum == RxChecksum::Unknown && slot.l4_good {
+                    packet.l4_checksum = RxChecksum::Good;
+                }
+                #[allow(unsafe_code)]
+                // SAFETY: `frame` moves into `batch[admitted].backing` below; its
+                // underlying buffer never moves or frees while `batch` is live.
+                let fbytes = unsafe { core::slice::from_raw_parts(frame.as_ptr(), frame.len()) };
+                let Some((_, ip)) = fbytes.split_first_chunk::<14>() else {
+                    break;
+                };
+                let Some(tcp) = ntcp_ip::PlainTcp::parse(ip) else {
+                    break;
+                };
+                let metadata = self.receive_metadata(&packet);
+                if let Err(error) =
+                    self.host
+                        .admit_plain_tcp(&self.endpoint, self.ingress, now, tcp, metadata)
+                {
+                    if admitted != 0 {
+                        if let Err(batch_err) =
+                            self.endpoint.input_batch(now, &mut batch[..admitted])
+                        {
+                            self.input_failed(&Error::Tcp(batch_err), &[]);
+                        }
+                        self.host.take_endpoint_progress(&mut self.endpoint);
+                    }
+                    self.input_failed(&error.into(), ip);
+                    return Ok(admitted + 1);
+                }
+                batch[admitted] = ntcp::BatchSegment {
+                    ip: tcp.ip(),
+                    traffic_class: tcp.traffic_class(),
+                    tcp: tcp.payload(),
+                    metadata,
+                    backing: Some(frame),
+                    rss_hash: slot.rss_hash,
+                };
+                admitted += 1;
+            }
+            if admitted != 0 {
+                if let Err(error) = self.endpoint.input_batch(now, &mut batch[..admitted]) {
+                    self.input_failed(&Error::Tcp(error), &[]);
+                }
+                self.host.take_endpoint_progress(&mut self.endpoint);
+            }
+            return Ok(admitted);
+        }
+
+        // --- IPv6 runs (when not in IPv4-only SharedFlows) ---
+        if !has_inlet && eth0[12..] == ntcp_ethernet::ETHERTYPE_IPV6.to_be_bytes() {
+            let Some(tcp6_0) = ntcp_ip6::PlainTcp6::parse(ip0) else {
+                return Ok(0);
+            };
+            let (src6, dst6) = tcp6_0.addresses();
+            if src6.segments()[0] & 0xffc0 == 0xfe80 || dst6.segments()[0] & 0xffc0 == 0xfe80 {
+                return Ok(0);
+            }
+            let tp0 = tcp6_0.payload();
+            if tp0.len() < 20 || (tp0[13] & 0x02) != 0 {
+                return Ok(0);
+            }
+            let ports0 = [tp0[0], tp0[1], tp0[2], tp0[3]];
+            let hdr0 = usize::from(tp0[12] >> 4) * 4;
+            if hdr0 < 20 || hdr0 > tp0.len() {
+                return Ok(0);
+            }
+            let pure_ack = tp0.len() == hdr0;
+            if !pure_ack && (tp0[13] & 0x08) != 0 {
+                return Ok(0);
+            }
+
+            let mut run_len = 1usize;
+            for &slot in &slots[start + 1..] {
+                if slot.data.is_null() {
+                    break;
+                }
+                #[allow(unsafe_code)]
+                let f = unsafe { core::slice::from_raw_parts(slot.data, usize::from(slot.len)) };
+                let Some((eth, ip)) = f.split_first_chunk::<14>() else {
+                    break;
+                };
+                if eth[..6] != local_mac
+                    || eth[12..] != ntcp_ethernet::ETHERTYPE_IPV6.to_be_bytes()
+                {
+                    break;
+                }
+                let Some(tcp6) = ntcp_ip6::PlainTcp6::parse(ip) else {
+                    break;
+                };
+                let tp = tcp6.payload();
+                if tp.len() < 20 || (tp[13] & 0x02) != 0 {
+                    break;
+                }
+                if tcp6.addresses() != (src6, dst6) || tp[..4] != ports0 {
+                    break;
+                }
+                let hdr = usize::from(tp[12] >> 4) * 4;
+                if hdr < 20 || hdr > tp.len() || (tp.len() == hdr) != pure_ack {
+                    break;
+                }
+                run_len += 1;
+                if !pure_ack && (tp[13] & 0x08) != 0 {
+                    break;
+                }
+            }
+            if run_len < 2 {
+                return Ok(0);
+            }
+
+            let mut batch: [ntcp::BatchSegment<'_>; RX_BURST_MAX] =
+                core::array::from_fn(|_| empty_batch_segment());
+            let mut admitted = 0usize;
+            for &slot in &slots[start..start + run_len] {
+                if pure_ack {
+                    #[allow(unsafe_code)]
+                    let f = unsafe { core::slice::from_raw_parts(slot.data, usize::from(slot.len)) };
+                    let Some((_, ip)) = f.split_first_chunk::<14>() else {
+                        break;
+                    };
+                    let Some(tcp6) = ntcp_ip6::PlainTcp6::parse(ip) else {
+                        break;
+                    };
+                    let metadata = ntcp::RxPacketMetadata {
+                        tcp_checksum_verified: slot.l4_good,
+                        ..Default::default()
+                    };
+                    if self
+                        .host
+                        .admit_plain_tcp6(&self.endpoint, self.ingress, now, tcp6, metadata)
+                        .is_err()
+                    {
+                        break;
+                    }
+                    batch[admitted] = ntcp::BatchSegment {
+                        ip: tcp6.ip(),
+                        traffic_class: tcp6.traffic_class(),
+                        tcp: tcp6.payload(),
+                        metadata,
+                        backing: None,
+                        rss_hash: slot.rss_hash,
+                    };
+                    admitted += 1;
+                } else {
+                    let (mut frame, mut packet) =
+                        match self.io.promote_rx_slot_with_metadata(slot.slot_token) {
+                            Ok(Some(pair)) => pair,
+                            Ok(None) => break,
+                            Err(e)
+                                if matches!(
+                                    e.kind(),
+                                    io::ErrorKind::InvalidData | io::ErrorKind::Unsupported
+                                ) =>
+                            {
+                                self.drop_received(DropReason::DevHdr, &[]);
+                                break;
+                            }
+                            Err(e) => return Err(Error::Backend(e)),
+                        };
+                    self.enforce_frame_budget(&mut frame);
+                    if packet.l4_checksum == RxChecksum::Unknown && slot.l4_good {
+                        packet.l4_checksum = RxChecksum::Good;
+                    }
+                    #[allow(unsafe_code)]
+                    let fbytes =
+                        unsafe { core::slice::from_raw_parts(frame.as_ptr(), frame.len()) };
+                    let Some((_, ip)) = fbytes.split_first_chunk::<14>() else {
+                        break;
+                    };
+                    let Some(tcp6) = ntcp_ip6::PlainTcp6::parse(ip) else {
+                        break;
+                    };
+                    let metadata = self.receive_metadata(&packet);
+                    if let Err(error) =
+                        self.host
+                            .admit_plain_tcp6(&self.endpoint, self.ingress, now, tcp6, metadata)
+                    {
+                        if admitted != 0 {
+                            if let Err(batch_err) =
+                                self.endpoint.input_batch(now, &mut batch[..admitted])
+                            {
+                                self.input_failed(&Error::Tcp(batch_err), &[]);
+                            }
+                            self.host.take_endpoint_progress(&mut self.endpoint);
+                        }
+                        self.input_failed(&error.into(), ip);
+                        return Ok(admitted + 1);
+                    }
+                    batch[admitted] = ntcp::BatchSegment {
+                        ip: tcp6.ip(),
+                        traffic_class: tcp6.traffic_class(),
+                        tcp: tcp6.payload(),
+                        metadata,
+                        backing: Some(frame),
+                        rss_hash: slot.rss_hash,
+                    };
+                    admitted += 1;
+                }
+            }
+            if admitted != 0 {
+                if let Err(error) = self.endpoint.input_batch(now, &mut batch[..admitted]) {
+                    self.input_failed(&Error::Tcp(error), &[]);
+                }
+                self.host.take_endpoint_progress(&mut self.endpoint);
+            }
+            return Ok(admitted);
+        }
+
+        Ok(0)
+    }
+
+    #[inline]
+    fn rpc_flow_is_fast_or_live(
+        &self,
+        src_ip: std::net::Ipv4Addr,
+        wire_ports_be: [u8; 4],
+        slot: RxBurstSlot,
+    ) -> bool {
+        let Some(rpc) = self.rpc.as_ref() else {
+            return false;
+        };
+        if rpc.retx_ring.live_count() != 0 {
+            return true;
+        }
+        let key = ntcp::RpcDemuxKey {
+            peer_ipv4_be: u32::from_ne_bytes(src_ip.octets()),
+            wire_ports: u32::from_be_bytes(wire_ports_be).rotate_left(16),
+        };
+        self.endpoint
+            .rpc_demux_lookup(slot.fdir_mark, slot.rss_hash, key)
+            .and_then(|cs| self.endpoint.rpc_slot_hot(cs))
+            .is_some_and(|h| h.fast_ok())
     }
     // `fragment`: a member of shared flows keyed the packet as a fragment.
     // `held`: the frame `frame` lies in, if the backend handed one over.
@@ -2475,30 +3377,41 @@ impl<P: PacketIo> Network<P> {
         };
         if !self.endpoint.has_output_reservations()
             && let Some((header, ip)) = bytes.split_first_chunk::<14>()
-            && header[12..] == ntcp_ethernet::ETHERTYPE_IPV4.to_be_bytes()
             && header[..6] == local_mac
-            && let Some(tcp) = ntcp_ip::PlainTcp::parse(ip)
-            && (self.inlet.is_none()
-                || plain_tcp_owned_by_member(
-                    self.flows.as_ref(),
-                    self.rss_hash_trusted,
-                    self.io.last_rx_rss_hash(),
-                    tcp,
-                ))
         {
-            let metadata = self.receive_metadata(packet);
-            if let Err(error) = self.host.receive_plain_tcp(
-                &mut self.endpoint,
-                self.ingress,
-                now,
-                tcp,
-                arrival,
-                metadata,
-                self.config.tcp.dscp,
-            ) {
-                self.input_failed(&error.into(), ip);
+            if header[12..] == ntcp_ethernet::ETHERTYPE_IPV4.to_be_bytes()
+                && let Some(tcp) = ntcp_ip::PlainTcp::parse(ip)
+                && (self.inlet.is_none()
+                    || plain_tcp_owned_by_member(
+                        self.flows.as_ref(),
+                        self.rss_hash_trusted,
+                        self.io.last_rx_rss_hash(),
+                        tcp,
+                    ))
+            {
+                let metadata = self.receive_metadata(packet);
+                let rss_hash = self.io.last_rx_rss_hash().unwrap_or(0);
+                self.deliver_plain_tcp_with_hash(now, tcp, arrival, metadata, rss_hash);
+                return Ok(());
             }
-            return Ok(());
+            if self.inlet.is_none()
+                && header[12..] == ntcp_ethernet::ETHERTYPE_IPV6.to_be_bytes()
+                && let Some(tcp6) = ntcp_ip6::PlainTcp6::parse(ip)
+            {
+                let metadata = self.receive_metadata(packet);
+                if let Err(error) = self.host.receive_plain_tcp6(
+                    &mut self.endpoint,
+                    self.ingress,
+                    now,
+                    tcp6,
+                    arrival,
+                    metadata,
+                    self.config.tcp.dscp,
+                ) {
+                    self.input_failed(&error.into(), ip);
+                }
+                return Ok(());
+            }
         }
         let frame = match ntcp_ethernet::parse_ethernet_fragment(bytes) {
             Ok(frame) => {
@@ -3234,23 +4147,27 @@ impl<P: PacketIo> Network<P> {
         let (mut resident_ip_len, mut payload_len, mut segments) = (0, 0, 0);
         // A stale group is refused by the Host before any backend call.
         if let Some(view) = self.endpoint.transmit_group(group) {
-            let tcp = &mut header_buf[offset + ip_hdr..];
-            let tcp_len = ntcp::wire::encode_header_zero_checksum(
-                view.packet.ip,
-                view.header,
-                view.options,
-                tcp,
-            )
-            .map_err(|_| Error::Unsupported("TCP aggregate header"))?;
-            resident_ip_len = if view.packet.ip.source.is_ipv4() {
-                encode_ipv4_gso_header_zero_checksum(
+            resident_ip_len = if view.packet.ipv4_options.is_empty() {
+                ntcp_host::encode_tcp_gso_header(&mut header_buf, offset, &view)
+                    .map_err(Error::Host)?
+            } else {
+                let tcp = &mut header_buf[offset + ip_hdr..];
+                let tcp_len = ntcp::wire::encode_header_zero_checksum(
+                    view.packet.ip,
+                    view.header,
+                    view.options,
+                    tcp,
+                )
+                .map_err(|_| Error::Unsupported("TCP aggregate header"))?;
+                let len = ntcp_ip::encode_shared_header(
                     &mut header_buf[offset..],
                     view.packet,
+                    0,
                     tcp_len,
-                )?
-            } else {
-                ntcp_ip6::encode_shared_header(&mut header_buf[offset..], view.packet, tcp_len)
-                    .map_err(|e| Error::Host(e.into()))?
+                )
+                .map_err(|e| Error::Host(e.into()))?;
+                header_buf[offset + 10..offset + 12].fill(0);
+                len
             };
             header_buf[..offset].copy_from_slice(&slot.bytes[..offset]);
             request.segment_payload_len = view.segment_payload_len;

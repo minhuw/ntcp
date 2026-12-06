@@ -1865,7 +1865,8 @@ impl<P: PacketIo> Network<P> {
 
         // 3. Process each packet in the burst with 2-ahead RX data prefetch and
         //    1-ahead `HotRpcConn` / `RpcDemuxTable` prefetch (A2).
-        for i in 0..received {
+        let mut i = 0usize;
+        while i < received {
             if i + 2 < received {
                 let ahead = slots[i + 2].data;
                 if !ahead.is_null() {
@@ -2038,6 +2039,7 @@ impl<P: PacketIo> Network<P> {
                                             payload_len,
                                         };
                                         summary.fast_ready += 1;
+                                        i += 1;
                                         continue;
                                     }
                                     RpcRxOutcome::FastPureAck {
@@ -2055,6 +2057,7 @@ impl<P: PacketIo> Network<P> {
                                             }
                                         }
                                         summary.fast_acks += 1;
+                                        i += 1;
                                         continue;
                                     }
                                     RpcRxOutcome::SlowPath => {
@@ -2067,11 +2070,26 @@ impl<P: PacketIo> Network<P> {
                 }
             }
 
-            // Slow/non-fast packet: promote out of burst and run normal ingress.
+            // Slow/non-fast packet: batch consecutive same-flow bulk/pure-ACK
+            // runs through `Endpoint::input_batch` (SW TCP GRO / pure-ACK
+            // compression), falling back to single-slot promotion otherwise.
             core::hint::cold_path();
+            let consumed = self.deliver_burst_slow_run(&slots[..received], i, now, true)?;
+            if consumed >= 2 {
+                if let Some(rpc) = self.rpc.as_deref_mut() {
+                    rpc.egress_valid = false;
+                }
+                summary.rx_packets += consumed - 1;
+                self.counters.received += (consumed - 1) as u64;
+                summary.slow_packets += consumed;
+                summary.slow_work_pending = true;
+                i += consumed;
+                continue;
+            }
             self.drive_rpc_slow_slot(slot, now)?;
             summary.slow_packets += 1;
             summary.slow_work_pending = true;
+            i += 1;
         }
 
         // 4. O(1) FIFO oldest-bit TX PTO timeout check over `RpcRetxRing` after
@@ -2133,20 +2151,22 @@ impl<P: PacketIo> Network<P> {
         if let Some(rpc) = self.rpc.as_deref_mut() {
             rpc.egress_valid = false;
         }
-        let (promoted, mut packet) = match self.io.promote_rx_slot_with_metadata(slot.slot_token) {
-            Ok(Some(pair)) => pair,
-            Ok(None) => return Ok(()),
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::InvalidData | io::ErrorKind::Unsupported
-                ) =>
-            {
-                self.drop_received(ntcp::DropReason::DevHdr, &[]);
-                return Ok(());
-            }
-            Err(e) => return Err(self.stop_with_error(e)),
-        };
+        let (mut promoted, mut packet) =
+            match self.io.promote_rx_slot_with_metadata(slot.slot_token) {
+                Ok(Some(pair)) => pair,
+                Ok(None) => return Ok(()),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::InvalidData | io::ErrorKind::Unsupported
+                    ) =>
+                {
+                    self.drop_received(ntcp::DropReason::DevHdr, &[]);
+                    return Ok(());
+                }
+                Err(e) => return Err(self.stop_with_error(e)),
+            };
+        self.enforce_frame_budget(&mut promoted);
 
         // If this slow packet targets a hot connection with an unacked reply
         // sitting in RpcRetxRing (e.g., OOO/FIN/RST/options/bad-csum), retire
@@ -3691,6 +3711,9 @@ mod tests {
         };
 
         // --- Subtest A: Full fast read (~5 cyc copy, zero promote, bulk release of both slots) ---
+        let promotes_base = server_stats.rx_promote_calls.get();
+        let releases_base = server_stats.rx_release_calls.get();
+        let released_slots_base = server_stats.rx_released_slots.get();
         inject_fast_rx(&mut server, &frame_bytes);
         assert!(server.readiness(s).unwrap().readable);
         let mut buf = [0u8; 32];
@@ -3699,9 +3722,9 @@ mod tests {
         // Second fast read sees empty fast slot -> None.
         assert_eq!(server.try_read_fast_rx(s, &mut buf), None);
         server.finish_rpc_rx_burst().unwrap();
-        assert_eq!(server_stats.rx_promote_calls.get(), 0);
-        assert_eq!(server_stats.rx_release_calls.get(), 1);
-        assert_eq!(server_stats.rx_released_slots.get(), 2);
+        assert_eq!(server_stats.rx_promote_calls.get(), promotes_base);
+        assert_eq!(server_stats.rx_release_calls.get(), releases_base + 1);
+        assert_eq!(server_stats.rx_released_slots.get(), released_slots_base + 2);
 
         // --- Subtest B: Partial read -> remaining tail promoted and readable by try_read_len ---
         inject_fast_rx(&mut server, &frame_bytes);
@@ -4593,6 +4616,190 @@ mod tests {
         server.drive(now, BUDGET).unwrap();
         assert_eq!(
             server.try_read_frames(s, &mut out).unwrap(),
+            crate::ReadFramesOutcome::Eof
+        );
+    }
+
+    #[test]
+    fn fresh_gso_synchronous_group_tx_and_zero_copy_read_frames() {
+        let (mut client, mut server, c, s, server_stats, _, _) = make_pair_with_tso(true);
+        let mut now = server.now();
+        let payload: Vec<u8> = (0..16_384usize).map(|i| ((i * 29 + 11) & 0xff) as u8).collect();
+        let mut sent = 0usize;
+        let mut got = Vec::with_capacity(payload.len());
+        let mut out_frames: [Option<RxFrame>; 16] = core::array::from_fn(|_| None);
+
+        for _ in 0..40 {
+            if sent < payload.len() {
+                if let Ok(w) = server.try_write(s, &payload[sent..], WriteOptions::default()) {
+                    sent += w.accepted;
+                }
+                let _ = server.push(s, now);
+            }
+            server.drive(now, BUDGET).unwrap();
+            client.drive(now, BUDGET).unwrap();
+            loop {
+                match client.try_read_frames(c, &mut out_frames) {
+                    Ok(crate::ReadFramesOutcome::Data { frames, bytes, .. }) => {
+                        let mut sum = 0usize;
+                        for slot in &mut out_frames[..frames] {
+                            let f = slot.take().expect("populated frame slot");
+                            sum += f.len();
+                            got.extend_from_slice(&f);
+                        }
+                        assert_eq!(sum, bytes);
+                    }
+                    Ok(crate::ReadFramesOutcome::Eof | crate::ReadFramesOutcome::EmptyBuffer)
+                    | Err(Error::WouldBlock(BlockReason::Receive)) => break,
+                    Err(e) => panic!("unexpected client try_read_frames error: {e:?}"),
+                }
+            }
+            if sent == payload.len()
+                && got.len() == payload.len()
+                && server.transport_info(s).unwrap().unacked == 0
+            {
+                break;
+            }
+            now += us_to_ticks(&server, 5_000);
+        }
+
+        assert_eq!(got, payload);
+        assert!(
+            server.counters().segmented >= 1,
+            "expected synchronous fresh GSO segmented count >= 1, got {}",
+            server.counters().segmented
+        );
+        assert!(server_stats.tso_calls.get() >= 1 && server_stats.tso_segments.get() >= 8);
+    }
+
+    #[test]
+    fn drive_rpc_fast_bulk_rx_batches_sw_gro_and_pure_acks() {
+        let (mut client, mut server, c, s, server_stats, to_server, _) = make_pair_with_tso(true);
+        let mut now = server.now();
+        let core_slot = server.connections[s.slot()].value.as_ref().unwrap().core.index();
+        let bulk: Vec<u8> = (0..11_584usize).map(|i| ((i * 17 + 5) & 0xff) as u8).collect();
+        let mut sent = 0usize;
+        let mut got = Vec::with_capacity(bulk.len());
+        let mut ready = [RpcReadyEvent::EMPTY; 32];
+        let mut out_frames: [Option<RxFrame>; 16] = core::array::from_fn(|_| None);
+
+        // Queue a full window of consecutive MSS segments on client before server polls
+        // `drive_rpc_fast` so `deliver_burst_slow_run` batches them through `input_batch`.
+        for _ in 0..40 {
+            if sent < bulk.len() {
+                if let Ok(w) = client.try_write(c, &bulk[sent..], WriteOptions::default()) {
+                    sent += w.accepted;
+                }
+                let _ = client.push(c, now);
+            }
+            client.drive(now, BUDGET).unwrap();
+            let queued = to_server.borrow().len();
+            if queued != 0 {
+                let summary = server.drive_rpc_fast(now, 32, &mut ready).unwrap();
+                assert_eq!(summary.fast_ready, 0);
+                assert_eq!(summary.slow_packets, queued);
+                server.finish_rpc_rx_burst().unwrap();
+            }
+            server.drive(now, WorkBudget::new(0, 64, 64, 64)).unwrap();
+            loop {
+                match server.try_read_frames(s, &mut out_frames) {
+                    Ok(crate::ReadFramesOutcome::Data { frames, .. }) => {
+                        for slot in &mut out_frames[..frames] {
+                            got.extend_from_slice(&slot.take().unwrap());
+                        }
+                    }
+                    Ok(crate::ReadFramesOutcome::Eof | crate::ReadFramesOutcome::EmptyBuffer)
+                    | Err(Error::WouldBlock(BlockReason::Receive)) => break,
+                    Err(e) => panic!("unexpected server try_read_frames error: {e:?}"),
+                }
+            }
+            if got.len() == bulk.len() {
+                break;
+            }
+            now += us_to_ticks(&server, 5_000);
+        }
+
+        assert_eq!(got, bulk);
+        assert_eq!(server.rpc.as_ref().unwrap().conn_egress_epoch[core_slot], 0);
+        assert_eq!(server_stats.flow_mark_installs.get(), 0);
+    }
+
+    #[test]
+    fn ipv6_plain_tcp6_fast_path_and_burst_gro() {
+        let to_server: Queue = Rc::new(RefCell::new(VecDeque::new()));
+        let to_client: Queue = Rc::new(RefCell::new(VecDeque::new()));
+        let c_stats = BurstStats::new();
+        let s_stats = BurstStats::new();
+        let c_io = MockBurstIo::new(&to_client, &to_server, c_stats);
+        let s_io = MockBurstIo::new(&to_server, &to_client, s_stats);
+
+        let c_ip: std::net::IpAddr = "2001:db8::1".parse().unwrap();
+        let s_ip: std::net::IpAddr = "2001:db8::2".parse().unwrap();
+        let mut c_cfg = NetworkConfig::new(c_ip, 1500);
+        c_cfg.link = Link::Ethernet {
+            local_mac: [0x02, 0, 0, 0, 0, 1],
+            next_hop: EthernetNextHop::Fixed([0x02, 0, 0, 0, 0, 2]),
+        };
+        let mut s_cfg = NetworkConfig::new(s_ip, 1500);
+        s_cfg.link = Link::Ethernet {
+            local_mac: [0x02, 0, 0, 0, 0, 2],
+            next_hop: EthernetNextHop::Fixed([0x02, 0, 0, 0, 0, 1]),
+        };
+
+        let mut client = Network::new(c_cfg, c_io, [1u8; 32], 1_000_000).unwrap();
+        let mut server = Network::new(s_cfg, s_io, [2u8; 32], 1_000_000).unwrap();
+        let listener = server.listen(8080, 16).unwrap();
+        let c = client
+            .connect(std::net::SocketAddr::new(s_ip, 8080))
+            .unwrap();
+        let mut now = 1_000_000u64;
+        for _ in 0..8 {
+            client.drive(now, BUDGET).unwrap();
+            server.drive(now, BUDGET).unwrap();
+            now += 1_000;
+        }
+        let s = server.accept(listener).unwrap();
+
+        let payload: Vec<u8> = (0..8_192usize).map(|i| ((i * 13 + 9) & 0xff) as u8).collect();
+        let mut sent = 0usize;
+        let mut got = Vec::with_capacity(payload.len());
+        let mut out_frames: [Option<RxFrame>; 16] = core::array::from_fn(|_| None);
+        for _ in 0..30 {
+            if sent < payload.len() {
+                if let Ok(w) = client.try_write(c, &payload[sent..], WriteOptions::default()) {
+                    sent += w.accepted;
+                }
+                let _ = client.push(c, now);
+            }
+            client.drive(now, BUDGET).unwrap();
+            server.drive(now, BUDGET).unwrap();
+            loop {
+                match server.try_read_frames(s, &mut out_frames) {
+                    Ok(crate::ReadFramesOutcome::Data { frames, .. }) => {
+                        for slot in &mut out_frames[..frames] {
+                            got.extend_from_slice(&slot.take().unwrap());
+                        }
+                    }
+                    Ok(crate::ReadFramesOutcome::Eof | crate::ReadFramesOutcome::EmptyBuffer)
+                    | Err(Error::WouldBlock(BlockReason::Receive)) => break,
+                    Err(e) => panic!("unexpected IPv6 try_read_frames error: {e:?}"),
+                }
+            }
+            if got.len() == payload.len() {
+                break;
+            }
+            now += 5_000;
+        }
+        assert_eq!(got, payload);
+
+        client.shutdown_write(c).unwrap();
+        for _ in 0..4 {
+            now += 1_000;
+            client.drive(now, BUDGET).unwrap();
+            server.drive(now, BUDGET).unwrap();
+        }
+        assert_eq!(
+            server.try_read_frames(s, &mut out_frames).unwrap(),
             crate::ReadFramesOutcome::Eof
         );
     }

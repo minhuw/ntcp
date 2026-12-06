@@ -1618,9 +1618,12 @@ int ntcp_dpdk_port_configure(uint16_t port, const struct ntcp_port_config *confi
     conf.rxmode.mtu = config->mtu;
     conf.rxmode.offloads = rx;
     if (rx_lro) {
-        conf.rxmode.max_lro_pkt_size = info.max_lro_pkt_size
+        uint32_t max_lro = info.max_lro_pkt_size
             ? RTE_MIN(info.max_lro_pkt_size, (uint32_t)NTCP_DPDK_MAX_PACKET_LEN)
             : (uint32_t)NTCP_DPDK_MAX_PACKET_LEN;
+        // mlx5 LRO expects 256-byte aligned max_lro_pkt_size (e.g. 65280).
+        max_lro &= ~UINT32_C(255);
+        conf.rxmode.max_lro_pkt_size = max_lro ? max_lro : 256;
     }
     conf.txmode.mq_mode = RTE_ETH_MQ_TX_NONE;
     conf.txmode.offloads = tx;
