@@ -500,6 +500,7 @@ pub struct Network<P: PacketIo> {
     // frame (headers + payload).
     segmentation: Option<ntcp_io::TcpSegmentationCapabilities>,
     aggregate_max_len: usize,
+    fresh_group: Option<driver::FreshGroupConfig>,
     // The one transmit slot of ARP control frames (empty without ARP).
     control: Vec<u8>,
     // The Host's ICMP output: the packet it writes and the frame that
@@ -1216,6 +1217,15 @@ impl<P: PacketIo> Network<P> {
             c.max_aggregate_len
                 .min(config.link.offset() + 65535 + if local.is_ipv4() { 0 } else { 40 })
         });
+        let fresh_group = segmentation.and_then(|c| {
+            driver::FreshGroupConfig::from_capabilities(
+                c,
+                aggregate_max_len,
+                config.link.offset(),
+                local.is_ipv4(),
+                config.tcp.connection.timestamps,
+            )
+        });
         let retained = config.retained_receive_packets.unwrap_or(owners);
         let ip_capacity = config.mtu as usize;
         // A reassembled datagram is completed into `completed` and may be
@@ -1365,6 +1375,7 @@ impl<P: PacketIo> Network<P> {
             tcp_delta: 0,
             segmentation,
             aggregate_max_len,
+            fresh_group,
             control,
             icmp_packet,
             icmp_frame,
@@ -2191,7 +2202,7 @@ impl<P: PacketIo> Network<P> {
             return Err(Error::Unsupported("native backend transmit timestamps"));
         }
         self.running()?;
-        if self.rpc.is_some()
+        if self.rpc_burst_active()
             && let Ok(core) = self.open_core(id)
         {
             self.sync_rpc_conn_to_cold(core);
@@ -2205,7 +2216,8 @@ impl<P: PacketIo> Network<P> {
                 options.timestamps,
                 |stream| stream.queued_end(),
             )?;
-        if accepted > 0
+        if self.rpc_burst_active()
+            && accepted > 0
             && accepted <= rpc_burst::RPC_RETX_SLOT_BYTES
             && let Ok(core) = self.open_core(id)
         {
@@ -2248,7 +2260,8 @@ impl<P: PacketIo> Network<P> {
                     let push = accepted != 0 && (accepted == data.len() || push_short);
                     Ok((accepted, push.then(now)))
                 });
-                if let Ok((accepted, _)) = &res
+                if net.rpc_burst_active()
+                    && let Ok((accepted, _)) = &res
                     && *accepted > 0
                     && *accepted <= rpc_burst::RPC_RETX_SLOT_BYTES
                     && let Ok(core) = net.open_core(id)
@@ -2298,7 +2311,7 @@ impl<P: PacketIo> Network<P> {
         id: ConnId,
         bufs: &[std::io::IoSlice<'_>],
     ) -> Result<WriteReceipt> {
-        if self.rpc.is_some()
+        if self.rpc_burst_active()
             && let Ok(core) = self.open_core(id)
         {
             self.sync_rpc_conn_to_cold(core);
@@ -2539,7 +2552,9 @@ impl<P: PacketIo> Network<P> {
             return Err(Error::InvalidHandle);
         }
         if out.is_empty() {
-            self.flush_fast_read_cursor(id.slot);
+            if self.rpc_burst_active() {
+                self.flush_fast_read_cursor(id.slot);
+            }
             return Ok(ReadFramesOutcome::EmptyBuffer);
         }
         if self.rpc.as_ref().is_some_and(|r| r.burst_active)
@@ -2552,7 +2567,9 @@ impl<P: PacketIo> Network<P> {
             c.pending_events &= !READABLE;
             return Err(Error::WouldBlock(BlockReason::Receive));
         }
-        self.flush_fast_read_cursor(id.slot);
+        if self.rpc_burst_active() {
+            self.flush_fast_read_cursor(id.slot);
+        }
         let core = self.connections[id.slot].value.as_ref().unwrap().core;
         let error = 'read: {
             let read = self.endpoint.read_frames_with_state(core, out, None);
@@ -2610,7 +2627,8 @@ impl<P: PacketIo> Network<P> {
                 self.ready.push(id.slot);
             }
             let end = c.read_cursor;
-            if err.is_none()
+            if self.rpc_burst_active()
+                && err.is_none()
                 && total > 0
                 && total <= rpc_burst::RPC_RETX_SLOT_BYTES
                 && !unread
@@ -2771,7 +2789,9 @@ impl<P: PacketIo> Network<P> {
             return Err(Error::InvalidHandle);
         }
         if out.is_empty() {
-            self.flush_fast_read_cursor(id.slot);
+            if self.rpc_burst_active() {
+                self.flush_fast_read_cursor(id.slot);
+            }
             let cursor = self.connections[id.slot].value.as_ref().unwrap().read_cursor;
             return Ok(report(0, cursor, None));
         }
@@ -2788,7 +2808,9 @@ impl<P: PacketIo> Network<P> {
             c.pending_events &= !READABLE;
             return Err(Error::WouldBlock(BlockReason::Receive));
         }
-        self.flush_fast_read_cursor(id.slot);
+        if self.rpc_burst_active() {
+            self.flush_fast_read_cursor(id.slot);
+        }
         let c = self.connections[id.slot].value.as_mut().unwrap();
         let mut metadata = None;
         let timestamps = (self.config.rx_timestamp_ranges != 0).then_some(&mut metadata);
@@ -2853,7 +2875,8 @@ impl<P: PacketIo> Network<P> {
             }
             let cursor = c.read_cursor;
             let core = c.core;
-            if error.is_none()
+            if self.rpc_burst_active()
+                && error.is_none()
                 && len > 0
                 && len <= rpc_burst::RPC_RETX_SLOT_BYTES
                 && !unread
@@ -2882,7 +2905,7 @@ impl<P: PacketIo> Network<P> {
     // may still copy it; the remaining suffix stays in the caller's Payload.
     pub fn try_write_shared(&mut self, id: ConnId, payload: &mut Payload) -> Result<WriteReceipt> {
         self.running()?;
-        if self.rpc.is_some()
+        if self.rpc_burst_active()
             && let Ok(core) = self.open_core(id)
         {
             self.sync_rpc_conn_to_cold(core);

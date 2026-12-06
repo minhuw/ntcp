@@ -120,18 +120,106 @@ fn plain_tcp_owned_by_member(
     flows.fast_owns_plain_tcp(dst_ip, src_ip, dst_port, src_port, syn, trusted)
 }
 
+/// O(1) inline pre-filter before calling out-of-line `deliver_burst_slow_run`:
+/// returns `false` unless two consecutive burst frames share the same IPv4/IPv6
+/// EtherType and optionless TCP 4-tuple bytes (eliminating function call + GRO
+/// parse cost on single-packet bursts and mixed-flow small-RPC bursts).
 #[inline(always)]
-fn empty_batch_segment() -> ntcp::BatchSegment<'static> {
-    ntcp::BatchSegment {
-        ip: ntcp::IpMetadata {
-            source: std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
-            destination: std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
-        },
-        traffic_class: 0,
-        tcp: &[],
-        metadata: ntcp::RxPacketMetadata::default(),
-        backing: None,
-        rss_hash: 0,
+pub(crate) fn burst_pair_may_batch(a: RxBurstSlot, b: RxBurstSlot) -> bool {
+    if a.data.is_null() || b.data.is_null() {
+        return false;
+    }
+    let la = usize::from(a.len);
+    let lb = usize::from(b.len);
+    if la < 54 || lb < 54 {
+        return false;
+    }
+    #[allow(unsafe_code)]
+    // SAFETY: both active burst slots point to at least 54 initialized bytes
+    // valid until `release_rx_burst`.
+    let (fa, fb) = unsafe {
+        (
+            core::slice::from_raw_parts(a.data, la),
+            core::slice::from_raw_parts(b.data, lb),
+        )
+    };
+    let eth = [fa[12], fa[13]];
+    if eth != [fb[12], fb[13]] {
+        return false;
+    }
+    if eth == [0x08, 0x00] {
+        // Optionless IPv4 (`0x45`) + TCP (6) + identical ports `[34..38]` and IPs `[26..34]`.
+        fa[14] == 0x45
+            && fb[14] == 0x45
+            && fa[23] == 6
+            && fb[23] == 6
+            && fa[34..38] == fb[34..38]
+            && fa[26..34] == fb[26..34]
+    } else if eth == [0x86, 0xdd] {
+        // Optionless IPv6 (`next_header == 6`) + identical 36 B 4-tuple `[22..58]`.
+        la >= 74
+            && lb >= 74
+            && fa[20] == 6
+            && fb[20] == 6
+            && fa[54..58] == fb[54..58]
+            && fa[22..54] == fb[22..54]
+    } else {
+        false
+    }
+}
+
+/// Uninitialized stack buffer for up to `RX_BURST_MAX` [`ntcp::BatchSegment`]s:
+/// avoids zero-initializing unused slots (eliminating `core::array::try_from_fn`)
+/// while dropping only the `0..len` initialized entries on return or unwind.
+struct BatchSegments<'a> {
+    slots: [core::mem::MaybeUninit<ntcp::BatchSegment<'a>>; RX_BURST_MAX],
+    len: usize,
+}
+
+impl<'a> BatchSegments<'a> {
+    #[inline(always)]
+    fn new() -> Self {
+        Self {
+            slots: [const { core::mem::MaybeUninit::uninit() }; RX_BURST_MAX],
+            len: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn push(&mut self, seg: ntcp::BatchSegment<'a>) {
+        debug_assert!(self.len < RX_BURST_MAX);
+        self.slots[self.len].write(seg);
+        self.len += 1;
+    }
+
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline(always)]
+    fn as_mut_slice(&mut self) -> &mut [ntcp::BatchSegment<'a>] {
+        #[allow(unsafe_code)]
+        // SAFETY: `self.slots[..self.len]` were initialized by `push`, and
+        // `MaybeUninit<T>` has identical layout to `T`.
+        unsafe {
+            core::slice::from_raw_parts_mut(self.slots.as_mut_ptr().cast(), self.len)
+        }
+    }
+}
+
+impl Drop for BatchSegments<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        let len = self.len;
+        self.len = 0;
+        for slot in &mut self.slots[..len] {
+            #[allow(unsafe_code)]
+            // SAFETY: `self.slots[..len]` are initialized and dropped at most once.
+            unsafe {
+                slot.assume_init_drop();
+            }
+        }
     }
 }
 
@@ -196,6 +284,61 @@ fn transmit_slot_packet<P: PacketIo>(
         io.transmit_packet(&packet, request)
     }
 }
+/// Precomputed synchronous fresh GSO aggregate limits so hot-path TX never
+/// repeats header/MTU division arithmetic.
+#[derive(Clone, Copy)]
+pub(crate) struct FreshGroupConfig {
+    pub(crate) limits: ntcp::TransmitGroupLimits,
+    pub(crate) headroom: usize,
+    pub(crate) ip_header: usize,
+    pub(crate) local_ip_mtu: usize,
+    pub(crate) max_wire_bytes: usize,
+    pub(crate) aggregate_max_len: usize,
+}
+
+impl FreshGroupConfig {
+    pub(crate) fn from_capabilities(
+        capabilities: ntcp_io::TcpSegmentationCapabilities,
+        aggregate_max_len: usize,
+        offset: usize,
+        ipv4: bool,
+        timestamps: bool,
+    ) -> Option<Self> {
+        let ip_header = if ipv4 { 20 } else { 40 };
+        let headroom = offset + ip_header;
+        if headroom > 64 {
+            return None;
+        }
+        let max_frame = (offset + capabilities.local_ip_mtu as usize).max(if offset == 0 {
+            0
+        } else {
+            60
+        });
+        let max_segments = capabilities
+            .max_segments
+            .min(capabilities.max_wire_bytes / max_frame);
+        let max_tcp_header = if timestamps { 32 } else { 20 };
+        let max_bytes = aggregate_max_len.saturating_sub(headroom + max_tcp_header);
+        if max_segments < 2 || max_bytes < 2 {
+            return None;
+        }
+        Some(Self {
+            limits: ntcp::TransmitGroupLimits {
+                max_bytes,
+                max_segments,
+                allow_psh: capabilities.allow_psh,
+                allow_cwr: capabilities.allow_cwr,
+                allow_options: true,
+            },
+            headroom,
+            ip_header,
+            local_ip_mtu: capabilities.local_ip_mtu as usize,
+            max_wire_bytes: capabilities.max_wire_bytes,
+            aggregate_max_len,
+        })
+    }
+}
+
 // The fields used by a fresh offer. Borrowing them independently leaves the
 // checked native record in hand for a push's device-completion update.
 struct FreshEgress<'a, P> {
@@ -209,8 +352,7 @@ struct FreshEgress<'a, P> {
     tx_submitted: &'a mut u64,
     tcp_delta: &'a mut u64,
     counters: &'a mut Counters,
-    segmentation: Option<ntcp_io::TcpSegmentationCapabilities>,
-    aggregate_max_len: usize,
+    fresh_group: Option<FreshGroupConfig>,
 }
 
 // A method taking &mut Network would also borrow its connection table.
@@ -227,8 +369,7 @@ macro_rules! fresh_egress {
             tx_submitted: &mut $net.tx_submitted,
             tcp_delta: &mut $net.tcp_delta,
             counters: &mut $net.counters,
-            segmentation: $net.segmentation,
-            aggregate_max_len: $net.aggregate_max_len,
+            fresh_group: $net.fresh_group,
         }
     };
 }
@@ -507,7 +648,7 @@ impl<P: PacketIo> Network<P> {
         ) -> Result<(R, Option<Instant>)>,
     ) -> Result<(R, Option<TimedPush>)> {
         self.running()?;
-        if self.rpc.is_some()
+        if self.rpc_burst_active()
             && let Ok(core) = self.open_core(id)
         {
             self.sync_rpc_conn_to_cold(core);
@@ -660,7 +801,8 @@ impl<P: PacketIo> Network<P> {
             }
         };
         self.account_push(report.transmitted);
-        if report.transmitted == 0
+        if self.rpc_burst_active()
+            && report.transmitted == 0
             && !more
             && !report.tx_blocked
             && self.tx_pending == 0
@@ -752,7 +894,9 @@ impl<P: PacketIo> Network<P> {
     // stays staged, and the call reports more work for it.
     fn flush_transmit(&mut self) -> Result<()> {
         self.tx_staged = self.io.flush_transmit().map_err(Error::Backend)?;
-        if let Some(rpc) = self.rpc.as_deref_mut() {
+        if let Some(rpc) = self.rpc.as_deref_mut()
+            && rpc.burst_active
+        {
             rpc.tx_staged_since_flush = 0;
         }
         Ok(())
@@ -855,10 +999,10 @@ impl<P: PacketIo> FreshEgress<'_, P> {
     // back to scalar `offer_fresh_transmit` or the reserved scheduler.
     // Returns `Ok(Some(res))` when the group submitted or the owner was empty,
     // `Ok(None)` when unavailable (zero TCP state mutated).
-    #[inline]
+    #[inline(never)]
     fn try_offer_fresh_group(
         &mut self,
-        capabilities: ntcp_io::TcpSegmentationCapabilities,
+        group_cfg: FreshGroupConfig,
         slot: &mut TxSlot,
         core: ntcp::ConnectionId,
         finish_owner: bool,
@@ -870,40 +1014,16 @@ impl<P: PacketIo> FreshEgress<'_, P> {
         let config = self.config;
         let offset = config.link.offset();
         let ipv4 = config.local_address.is_ipv4();
-        let ip_header = if ipv4 { 20 } else { 40 };
-        let headroom = offset + ip_header;
-        if headroom > 64 {
-            return Ok(None);
-        }
-        let max_frame = (offset + capabilities.local_ip_mtu as usize).max(if offset == 0 {
-            0
-        } else {
-            60
-        });
-        let max_segments = capabilities
-            .max_segments
-            .min(capabilities.max_wire_bytes / max_frame);
-        let max_tcp_header = if config.tcp.connection.timestamps {
-            32
-        } else {
-            20
-        };
-        let max_bytes = self.aggregate_max_len.saturating_sub(headroom + max_tcp_header);
-        if max_segments < 2 || max_bytes < 2 {
-            return Ok(None);
-        }
-        let limits = ntcp::TransmitGroupLimits {
-            max_bytes,
-            max_segments,
-            allow_psh: capabilities.allow_psh,
-            allow_cwr: capabilities.allow_cwr,
-            allow_options: true,
-        };
+        let ip_header = group_cfg.ip_header;
+        let headroom = group_cfg.headroom;
+        let limits = group_cfg.limits;
         let host = &mut *self.host;
         let io = &mut *self.io;
         let resolve = self.resolve;
         let now = self.now;
-        let aggregate_max_len = self.aggregate_max_len;
+        let aggregate_max_len = group_cfg.aggregate_max_len;
+        let local_ip_mtu = group_cfg.local_ip_mtu;
+        let max_wire_bytes = group_cfg.max_wire_bytes;
         let track_completion = self.tx_completion != ntcp_io::TxCompletion::Synchronous;
         let mut backend_error: Option<io::Error> = None;
         let mut would_block = false;
@@ -924,10 +1044,9 @@ impl<P: PacketIo> FreshEgress<'_, P> {
                 let segment_ip_len = ip_header + tcp_header_len + segment_payload_len;
                 let total_wire = headroom + aggregate_tcp_len;
                 let segment_wire = (offset + segment_ip_len).max(if offset == 0 { 0 } else { 60 });
-                if segment_ip_len > capabilities.local_ip_mtu as usize
+                if segment_ip_len > local_ip_mtu
                     || total_wire > aggregate_max_len
-                    || group.segment_count().saturating_mul(segment_wire)
-                        > capabilities.max_wire_bytes
+                    || group.segment_count().saturating_mul(segment_wire) > max_wire_bytes
                 {
                     return None;
                 }
@@ -1060,9 +1179,10 @@ impl<P: PacketIo> FreshEgress<'_, P> {
         finish_owner: bool,
         report: &mut DriveReport,
     ) -> Result<FreshResult> {
-        if let Some(capabilities) = self.segmentation
+        if let Some(group_cfg) = self.fresh_group
+            && self.endpoint.has_multi_segment_fresh(core)
             && let Some(result) =
-                self.try_offer_fresh_group(capabilities, slot, core, finish_owner, report)?
+                self.try_offer_fresh_group(group_cfg, slot, core, finish_owner, report)?
         {
             return Ok(result);
         }
@@ -2439,6 +2559,7 @@ impl<P: PacketIo> Network<P> {
     /// coalesces consecutive same-flow segments through `Endpoint::input_batch`
     /// (SW TCP GRO + pure-ACK compression), handles single pure ACKs without
     /// `RxFrame` promotion, and preserves HW LRO / `PlainTcp6` / `SharedFlows`.
+    #[inline(never)]
     fn drive_rx_burst(
         &mut self,
         now: Instant,
@@ -2462,12 +2583,15 @@ impl<P: PacketIo> Network<P> {
         let result = (|| -> Result<()> {
             let mut i = 0usize;
             while i < received {
-                let consumed = self.deliver_burst_slow_run(&slots[..received], i, now, false)?;
-                if consumed != 0 {
-                    *receive_work += consumed;
-                    report.received += consumed;
-                    i += consumed;
-                    continue;
+                if i + 1 < received && burst_pair_may_batch(slots[i], slots[i + 1]) {
+                    let consumed =
+                        self.deliver_burst_slow_run(&slots[..received], i, now, false)?;
+                    if consumed != 0 {
+                        *receive_work += consumed;
+                        report.received += consumed;
+                        i += consumed;
+                        continue;
+                    }
                 }
                 let slot = slots[i];
                 *receive_work += 1;
@@ -2581,6 +2705,7 @@ impl<P: PacketIo> Network<P> {
         self.host.take_endpoint_progress(&mut self.endpoint);
     }
 
+    #[inline(never)]
     pub(crate) fn deliver_burst_slow_run(
         &mut self,
         slots: &[RxBurstSlot],
@@ -2639,9 +2764,7 @@ impl<P: PacketIo> Network<P> {
                     return Ok(0);
                 }
 
-                let mut batch: [ntcp::BatchSegment<'_>; RX_BURST_MAX] =
-                    core::array::from_fn(|_| empty_batch_segment());
-                let mut count = 0usize;
+                let mut batch = BatchSegments::new();
                 for &slot in &slots[start..] {
                     if slot.data.is_null() {
                         break;
@@ -2687,20 +2810,20 @@ impl<P: PacketIo> Network<P> {
                     {
                         break;
                     }
-                    batch[count] = ntcp::BatchSegment {
+                    batch.push(ntcp::BatchSegment {
                         ip: tcp.ip(),
                         traffic_class: tcp.traffic_class(),
                         tcp: tp,
                         metadata,
                         backing: None,
                         rss_hash: slot.rss_hash,
-                    };
-                    count += 1;
+                    });
                 }
+                let count = batch.len();
                 if count < 2 {
                     return Ok(0);
                 }
-                self.flush_input_batch(now, &mut batch[..count]);
+                self.flush_input_batch(now, batch.as_mut_slice());
                 return Ok(count);
             }
 
@@ -2776,15 +2899,14 @@ impl<P: PacketIo> Network<P> {
             }
 
             // Promote the run's frames zero-copy and feed directly into `Endpoint::input_batch`.
-            let mut batch: [ntcp::BatchSegment<'_>; RX_BURST_MAX] =
-                core::array::from_fn(|_| empty_batch_segment());
-            let mut admitted = 0usize;
+            let mut batch = BatchSegments::new();
             for &slot in &slots[start..start + run_len] {
                 let (mut frame, mut packet) =
                     match self.io.promote_rx_slot_with_metadata(slot.slot_token) {
                         Ok(Some(pair)) => pair,
                         Ok(None) => {
-                            self.flush_input_batch(now, &mut batch[..admitted]);
+                            let admitted = batch.len();
+                            self.flush_input_batch(now, batch.as_mut_slice());
                             return Ok(admitted + 1);
                         }
                         Err(e)
@@ -2793,7 +2915,8 @@ impl<P: PacketIo> Network<P> {
                                 io::ErrorKind::InvalidData | io::ErrorKind::Unsupported
                             ) =>
                         {
-                            self.flush_input_batch(now, &mut batch[..admitted]);
+                            let admitted = batch.len();
+                            self.flush_input_batch(now, batch.as_mut_slice());
                             self.drop_received(DropReason::DevHdr, &[]);
                             return Ok(admitted + 1);
                         }
@@ -2804,16 +2927,18 @@ impl<P: PacketIo> Network<P> {
                     packet.l4_checksum = RxChecksum::Good;
                 }
                 #[allow(unsafe_code)]
-                // SAFETY: `frame` moves into `batch[admitted].backing` below; its
-                // underlying buffer never moves or frees while `batch` is live.
+                // SAFETY: `frame` moves into `batch` (`backing: Some(frame)`) below;
+                // its underlying buffer never moves or frees while `batch` is live.
                 let fbytes = unsafe { core::slice::from_raw_parts(frame.as_ptr(), frame.len()) };
                 let Some((_, ip)) = fbytes.split_first_chunk::<14>() else {
-                    self.flush_input_batch(now, &mut batch[..admitted]);
+                    let admitted = batch.len();
+                    self.flush_input_batch(now, batch.as_mut_slice());
                     self.drop_received(DropReason::DevHdr, &[]);
                     return Ok(admitted + 1);
                 };
                 let Some(tcp) = ntcp_ip::PlainTcp::parse(ip) else {
-                    self.flush_input_batch(now, &mut batch[..admitted]);
+                    let admitted = batch.len();
+                    self.flush_input_batch(now, batch.as_mut_slice());
                     self.drop_received(DropReason::DevHdr, &[]);
                     return Ok(admitted + 1);
                 };
@@ -2822,21 +2947,22 @@ impl<P: PacketIo> Network<P> {
                     self.host
                         .admit_plain_tcp(&self.endpoint, self.ingress, now, tcp, metadata)
                 {
-                    self.flush_input_batch(now, &mut batch[..admitted]);
+                    let admitted = batch.len();
+                    self.flush_input_batch(now, batch.as_mut_slice());
                     self.input_failed(&error.into(), ip);
                     return Ok(admitted + 1);
                 }
-                batch[admitted] = ntcp::BatchSegment {
+                batch.push(ntcp::BatchSegment {
                     ip: tcp.ip(),
                     traffic_class: tcp.traffic_class(),
                     tcp: tcp.payload(),
                     metadata,
                     backing: Some(frame),
                     rss_hash: slot.rss_hash,
-                };
-                admitted += 1;
+                });
             }
-            self.flush_input_batch(now, &mut batch[..admitted]);
+            let admitted = batch.len();
+            self.flush_input_batch(now, batch.as_mut_slice());
             return Ok(admitted);
         }
 
@@ -2901,9 +3027,7 @@ impl<P: PacketIo> Network<P> {
                 return Ok(0);
             }
 
-            let mut batch: [ntcp::BatchSegment<'_>; RX_BURST_MAX] =
-                core::array::from_fn(|_| empty_batch_segment());
-            let mut admitted = 0usize;
+            let mut batch = BatchSegments::new();
             for &slot in &slots[start..start + run_len] {
                 if pure_ack {
                     #[allow(unsafe_code)]
@@ -2925,21 +3049,21 @@ impl<P: PacketIo> Network<P> {
                     {
                         break;
                     }
-                    batch[admitted] = ntcp::BatchSegment {
+                    batch.push(ntcp::BatchSegment {
                         ip: tcp6.ip(),
                         traffic_class: tcp6.traffic_class(),
                         tcp: tcp6.payload(),
                         metadata,
                         backing: None,
                         rss_hash: slot.rss_hash,
-                    };
-                    admitted += 1;
+                    });
                 } else {
                     let (mut frame, mut packet) =
                         match self.io.promote_rx_slot_with_metadata(slot.slot_token) {
                             Ok(Some(pair)) => pair,
                             Ok(None) => {
-                                self.flush_input_batch(now, &mut batch[..admitted]);
+                                let admitted = batch.len();
+                                self.flush_input_batch(now, batch.as_mut_slice());
                                 return Ok(admitted + 1);
                             }
                             Err(e)
@@ -2948,7 +3072,8 @@ impl<P: PacketIo> Network<P> {
                                     io::ErrorKind::InvalidData | io::ErrorKind::Unsupported
                                 ) =>
                             {
-                                self.flush_input_batch(now, &mut batch[..admitted]);
+                                let admitted = batch.len();
+                                self.flush_input_batch(now, batch.as_mut_slice());
                                 self.drop_received(DropReason::DevHdr, &[]);
                                 return Ok(admitted + 1);
                             }
@@ -2962,12 +3087,14 @@ impl<P: PacketIo> Network<P> {
                     let fbytes =
                         unsafe { core::slice::from_raw_parts(frame.as_ptr(), frame.len()) };
                     let Some((_, ip)) = fbytes.split_first_chunk::<14>() else {
-                        self.flush_input_batch(now, &mut batch[..admitted]);
+                        let admitted = batch.len();
+                        self.flush_input_batch(now, batch.as_mut_slice());
                         self.drop_received(DropReason::DevHdr, &[]);
                         return Ok(admitted + 1);
                     };
                     let Some(tcp6) = ntcp_ip6::PlainTcp6::parse(ip) else {
-                        self.flush_input_batch(now, &mut batch[..admitted]);
+                        let admitted = batch.len();
+                        self.flush_input_batch(now, batch.as_mut_slice());
                         self.drop_received(DropReason::DevHdr, &[]);
                         return Ok(admitted + 1);
                     };
@@ -2976,25 +3103,26 @@ impl<P: PacketIo> Network<P> {
                         self.host
                             .admit_plain_tcp6(&self.endpoint, self.ingress, now, tcp6, metadata)
                     {
-                        self.flush_input_batch(now, &mut batch[..admitted]);
+                        let admitted = batch.len();
+                        self.flush_input_batch(now, batch.as_mut_slice());
                         self.input_failed(&error.into(), ip);
                         return Ok(admitted + 1);
                     }
-                    batch[admitted] = ntcp::BatchSegment {
+                    batch.push(ntcp::BatchSegment {
                         ip: tcp6.ip(),
                         traffic_class: tcp6.traffic_class(),
                         tcp: tcp6.payload(),
                         metadata,
                         backing: Some(frame),
                         rss_hash: slot.rss_hash,
-                    };
-                    admitted += 1;
+                    });
                 }
             }
+            let admitted = batch.len();
             if pure_ack && admitted < 2 {
                 return Ok(0);
             }
-            self.flush_input_batch(now, &mut batch[..admitted]);
+            self.flush_input_batch(now, batch.as_mut_slice());
             return Ok(admitted);
         }
 

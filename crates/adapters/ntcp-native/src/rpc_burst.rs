@@ -1110,6 +1110,14 @@ impl<P: PacketIo> Network<P> {
             {
                 self.retire_all_rpc_tx_to_cold();
             }
+            if self.rpc.as_ref().is_some_and(|r| r.burst_active) {
+                let slots = self.connections.len();
+                for conn_slot in 0..slots {
+                    if self.rpc.as_ref().unwrap().native_to_core[conn_slot].active {
+                        self.flush_fast_conn_meta(conn_slot);
+                    }
+                }
+            }
             self.endpoint.rpc_invalidate_fast_all();
             if let Some(rpc) = self.rpc.as_deref_mut() {
                 rpc.enabled = false;
@@ -1140,6 +1148,14 @@ impl<P: PacketIo> Network<P> {
             && config.local_address.is_ipv4()
             && matches!(config.link, Link::Ethernet { .. })
             && io.layer() == PacketLayer::Ethernet
+    }
+
+    /// Internal: whether burst RPC mode has been entered on this network.
+    /// Stays `false` for pure normal-path `Network::drive` workloads so
+    /// `try_read`/`try_write`/`write_turn`/`push_turn` never touch `RpcBurstState`.
+    #[inline(always)]
+    pub(crate) fn rpc_burst_active(&self) -> bool {
+        self.rpc.as_ref().is_some_and(|r| r.burst_active)
     }
 
     /// Internal: whether any connection slot has active or promoted fast-RX bytes.
@@ -2070,26 +2086,11 @@ impl<P: PacketIo> Network<P> {
                 }
             }
 
-            // Slow/non-fast packet: batch consecutive same-flow bulk/pure-ACK
-            // runs through `Endpoint::input_batch` (SW TCP GRO / pure-ACK
-            // compression), falling back to single-slot promotion otherwise.
+            // Slow/non-fast packet: outline the entire slow/GRO fallback so
+            // `BatchSegments` stack frames and register pressure never inflate
+            // `drive_rpc_fast`'s hot loop.
             core::hint::cold_path();
-            let consumed = self.deliver_burst_slow_run(&slots[..received], i, now, true)?;
-            if consumed != 0 {
-                if let Some(rpc) = self.rpc.as_deref_mut() {
-                    rpc.egress_valid = false;
-                }
-                summary.rx_packets += consumed - 1;
-                self.counters.received += (consumed - 1) as u64;
-                summary.slow_packets += consumed;
-                summary.slow_work_pending = true;
-                i += consumed;
-                continue;
-            }
-            self.drive_rpc_slow_slot(slot, now)?;
-            summary.slow_packets += 1;
-            summary.slow_work_pending = true;
-            i += 1;
+            i += self.drive_rpc_slow_from_burst(&slots[..received], i, now, &mut summary)?;
         }
 
         // 4. O(1) FIFO oldest-bit TX PTO timeout check over `RpcRetxRing` after
@@ -2141,6 +2142,39 @@ impl<P: PacketIo> Network<P> {
         }
         summary.slow_work_pending |= self.rpc_slow_work_pending(now);
         Ok(summary)
+    }
+
+    /// Out-of-line slow/bulk RX fallback for `drive_rpc_fast`: tries consecutive
+    /// same-flow batching (`deliver_burst_slow_run`) when the next slot shares
+    /// the 4-tuple, otherwise promotes the single slow slot.
+    #[cold]
+    #[inline(never)]
+    fn drive_rpc_slow_from_burst(
+        &mut self,
+        slots: &[RxBurstSlot],
+        index: usize,
+        now: Instant,
+        summary: &mut RpcDriveSummary,
+    ) -> Result<usize> {
+        if index + 1 < slots.len()
+            && crate::driver::burst_pair_may_batch(slots[index], slots[index + 1])
+        {
+            let consumed = self.deliver_burst_slow_run(slots, index, now, true)?;
+            if consumed != 0 {
+                if let Some(rpc) = self.rpc.as_deref_mut() {
+                    rpc.egress_valid = false;
+                }
+                summary.rx_packets += consumed - 1;
+                self.counters.received += (consumed - 1) as u64;
+                summary.slow_packets += consumed;
+                summary.slow_work_pending = true;
+                return Ok(consumed);
+            }
+        }
+        self.drive_rpc_slow_slot(slots[index], now)?;
+        summary.slow_packets += 1;
+        summary.slow_work_pending = true;
+        Ok(1)
     }
 
     /// Promote a single non-fast packet from the active RX burst and deliver it
@@ -5094,5 +5128,126 @@ mod tests {
         assert_eq!(server_stats.rx_promote_calls.get() - promotes_before, 2);
         assert_eq!(server_stats.duplicate_promote_calls.get(), 0);
         assert!(server.counters().discarded > drops_before);
+    }
+
+    #[test]
+    fn burst_pair_may_batch_filters_mixed_flows_and_non_tcp() {
+        let slot_of = |frame: &[u8]| RxBurstSlot {
+            data: frame.as_ptr(),
+            len: frame.len() as u16,
+            l3_good: true,
+            l4_good: true,
+            slot_token: 0,
+            rss_hash: 0,
+            fdir_mark: 0,
+        };
+        let v4_a = build_eth_ipv4_tcp_data_frame(
+            [0x02, 0, 0, 0, 0, 1],
+            [0x02, 0, 0, 0, 0, 2],
+            [10, 0, 0, 1],
+            [10, 0, 0, 2],
+            40_000,
+            8080,
+            1_000,
+            1,
+            &[0xaa; 64],
+        );
+        let v4_same = build_eth_ipv4_tcp_data_frame(
+            [0x02, 0, 0, 0, 0, 1],
+            [0x02, 0, 0, 0, 0, 2],
+            [10, 0, 0, 1],
+            [10, 0, 0, 2],
+            40_000,
+            8080,
+            1_064,
+            1,
+            &[0xbb; 64],
+        );
+        let v4_diff_port = build_eth_ipv4_tcp_data_frame(
+            [0x02, 0, 0, 0, 0, 1],
+            [0x02, 0, 0, 0, 0, 2],
+            [10, 0, 0, 1],
+            [10, 0, 0, 2],
+            40_001,
+            8080,
+            1_000,
+            1,
+            &[0xaa; 64],
+        );
+        let v4_diff_ip = build_eth_ipv4_tcp_data_frame(
+            [0x02, 0, 0, 0, 0, 1],
+            [0x02, 0, 0, 0, 0, 2],
+            [10, 0, 0, 9],
+            [10, 0, 0, 2],
+            40_000,
+            8080,
+            1_000,
+            1,
+            &[0xaa; 64],
+        );
+        assert!(crate::driver::burst_pair_may_batch(
+            slot_of(&v4_a),
+            slot_of(&v4_same)
+        ));
+        assert!(!crate::driver::burst_pair_may_batch(
+            slot_of(&v4_a),
+            slot_of(&v4_diff_port)
+        ));
+        assert!(!crate::driver::burst_pair_may_batch(
+            slot_of(&v4_a),
+            slot_of(&v4_diff_ip)
+        ));
+        assert!(!crate::driver::burst_pair_may_batch(
+            RxBurstSlot::default(),
+            slot_of(&v4_a)
+        ));
+
+        let src6: std::net::Ipv6Addr = "2001:db8::1".parse().unwrap();
+        let dst6: std::net::Ipv6Addr = "2001:db8::2".parse().unwrap();
+        let v6_a = build_eth_ipv6_tcp_data_frame(
+            [0x02, 0, 0, 0, 0, 1],
+            [0x02, 0, 0, 0, 0, 2],
+            src6,
+            dst6,
+            40_000,
+            8080,
+            1_000,
+            1,
+            &[0xcc; 64],
+        );
+        let v6_same = build_eth_ipv6_tcp_data_frame(
+            [0x02, 0, 0, 0, 0, 1],
+            [0x02, 0, 0, 0, 0, 2],
+            src6,
+            dst6,
+            40_000,
+            8080,
+            1_064,
+            1,
+            &[0xdd; 64],
+        );
+        let v6_diff = build_eth_ipv6_tcp_data_frame(
+            [0x02, 0, 0, 0, 0, 1],
+            [0x02, 0, 0, 0, 0, 2],
+            src6,
+            dst6,
+            40_001,
+            8080,
+            1_000,
+            1,
+            &[0xdd; 64],
+        );
+        assert!(crate::driver::burst_pair_may_batch(
+            slot_of(&v6_a),
+            slot_of(&v6_same)
+        ));
+        assert!(!crate::driver::burst_pair_may_batch(
+            slot_of(&v6_a),
+            slot_of(&v6_diff)
+        ));
+        assert!(!crate::driver::burst_pair_may_batch(
+            slot_of(&v4_a),
+            slot_of(&v6_a)
+        ));
     }
 }
