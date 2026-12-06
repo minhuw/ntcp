@@ -1018,6 +1018,9 @@ impl Host {
             ) => None,
             Err(error) => return Err(error.into()),
         };
+        if published == Some(ntcp_path::DeliveryConfirmation::Raised) {
+            self.invalidate_rpc_egress();
+        }
         Ok(ProbeOutcome::Confirmed {
             size: probe.size,
             published,

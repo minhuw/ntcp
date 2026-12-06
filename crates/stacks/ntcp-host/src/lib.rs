@@ -103,7 +103,7 @@ pub use arp::{CachedNeighbor, Ipv4NeighborTable, NeighborHold};
 mod rpc_egress;
 pub use rpc_egress::{
     EgressPrefix, RPC_EGRESS_MAX_ENTRIES, RPC_EGRESS_NONE, RPC_ETH_IPV4_LEN, RpcEgressTable,
-    RpcRxL2L3, emit_tx_eth_ipv4_34b, validate_rx_eth_ipv4_tcp,
+    RpcRxL2L3, emit_tx_eth_ipv4_34b, emit_tx_eth_ipv4_34b_with_csum, validate_rx_eth_ipv4_tcp,
 };
 mod discovery;
 pub use discovery::{NeighborHop, NeighborReport, NeighborTicket, NeighborTransmit, NeighborWake};
@@ -757,6 +757,8 @@ struct Port {
     link: LinkId,
     receive: ReceiveCapabilities,
     forwarding: Forwarding,
+    local_mac: Option<[u8; 6]>,
+    fixed_peer_mac: Option<[u8; 6]>,
 }
 // A destination address `owned_on_link` found to be a source owned on
 // `link` at path revision `revision`. Every change of links, sources or
@@ -779,6 +781,10 @@ struct Binding {
     // The connection's local and remote ports, which with its path's
     // addresses name it in a quote (`redirected_path`).
     ports: (u16, u16),
+    // Most recently observed connection IPv4 hop limit and ECN bits (packed
+    // into the padding bytes following `ports`, keeping `Binding` size unchanged).
+    hop_limit: u8,
+    ecn: u8,
     // The egress decision `refresh` last checked in full for `prepared`.
     dst: Option<Dst>,
     owner: Option<ConnectionId>,
@@ -961,6 +967,10 @@ pub struct Host {
     attached: bool,
     // `ipv4_header_errors`.
     ipv4_header_errors: u64,
+    // L1D-resident RPC fast egress L2+L3 prefix table and coherence state.
+    rpc_egress: RpcEgressTable,
+    rpc_egress_arp_gen: Option<u64>,
+    rpc_egress_endpoint_dirty: bool,
     // What this Host discarded without returning an error, by reason.
     pub(crate) drops: ntcp::DropRecorder,
 }
@@ -1091,6 +1101,9 @@ impl Host {
             timebase,
             attached: false,
             ipv4_header_errors: 0,
+            rpc_egress: RpcEgressTable::new(),
+            rpc_egress_arp_gen: None,
+            rpc_egress_endpoint_dirty: false,
             drops: ntcp::DropRecorder::new(),
         })
     }
@@ -1112,17 +1125,25 @@ impl Host {
         if address.address().is_ipv4() && self.ipv4_neighbors.table().has_link(link) {
             return Err(Error::Unsupported);
         }
-        Ok(self.paths.register_source(address, link)?)
+        let id = self.paths.register_source(address, link)?;
+        self.refresh_rpc_local_identity();
+        self.invalidate_rpc_egress();
+        Ok(id)
     }
     pub fn remove_source_owner(
         &mut self,
         source: path::SourceId,
         link: LinkId,
     ) -> Result<(), Error> {
-        Ok(self.paths.remove_source_owner(source, link)?)
+        self.paths.remove_source_owner(source, link)?;
+        self.refresh_rpc_local_identity();
+        self.invalidate_rpc_egress();
+        Ok(())
     }
     pub fn add_route(&mut self, route: path::Route) -> Result<path::RouteId, Error> {
-        Ok(self.paths.add_route(route)?)
+        let id = self.paths.add_route(route)?;
+        self.invalidate_rpc_egress();
+        Ok(id)
     }
     /// An owner-configured Segment Routing route (`PathService::add_segment_route`).
     pub fn add_segment_route(
@@ -1130,23 +1151,39 @@ impl Host {
         route: path::Route,
         segments: &[core::net::Ipv6Addr],
     ) -> Result<path::RouteId, Error> {
-        Ok(self.paths.add_segment_route(route, segments)?)
+        let id = self.paths.add_segment_route(route, segments)?;
+        self.invalidate_rpc_egress();
+        Ok(id)
     }
     pub fn replace_route(
         &mut self,
         old: path::RouteId,
         route: path::Route,
     ) -> Result<path::RouteId, Error> {
-        Ok(self.paths.replace_route(old, route)?)
+        let id = self.paths.replace_route(old, route)?;
+        self.invalidate_rpc_egress();
+        Ok(id)
     }
     pub fn remove_route(&mut self, route: path::RouteId) -> Result<(), Error> {
-        Ok(self.paths.remove_route(route)?)
+        self.paths.remove_route(route)?;
+        self.invalidate_rpc_egress();
+        Ok(())
     }
     pub fn set_link_mtu(&mut self, link: LinkId, mtu: u32) -> Result<(), Error> {
-        Ok(self.paths.set_link_mtu(link, mtu)?)
+        let before = self.paths.revision();
+        self.paths.set_link_mtu(link, mtu)?;
+        if self.paths.revision() != before {
+            self.invalidate_rpc_egress();
+        }
+        Ok(())
     }
     pub fn set_ipv4_plateaus(&mut self, plateaus: path::Ipv4Plateaus) -> Result<(), Error> {
-        Ok(self.paths.set_ipv4_plateaus(plateaus)?)
+        let before = self.paths.revision();
+        self.paths.set_ipv4_plateaus(plateaus)?;
+        if self.paths.revision() != before {
+            self.invalidate_rpc_egress();
+        }
+        Ok(())
     }
     /// None while reassembly is disabled.
     pub fn reassembly_capacity(&self, ipv6: bool) -> Option<ReassemblyCapacity> {
@@ -1335,8 +1372,28 @@ impl Host {
             link,
             receive,
             forwarding,
+            local_mac: None,
+            fixed_peer_mac: None,
         });
+        self.invalidate_rpc_egress();
         Ok(IngressContext { link })
+    }
+    /// Configure the local Ethernet MAC (and optional fixed peer Ethernet MAC
+    /// for a [`Forwarding::Forwarder`] link) used by the RPC fast egress and
+    /// ingress layer.
+    pub fn set_link_ethernet_macs(
+        &mut self,
+        link: LinkId,
+        local_mac: [u8; 6],
+        fixed_peer_mac: Option<[u8; 6]>,
+    ) -> Result<(), Error> {
+        let slot = self.port_slot(link)?;
+        let port = self.ports[slot].as_mut().unwrap();
+        port.local_mac = Some(local_mac);
+        port.fixed_peer_mac = fixed_peer_mac;
+        self.refresh_rpc_local_identity();
+        self.invalidate_rpc_egress();
+        Ok(())
     }
     fn port(&self, link: LinkId) -> Result<Port, Error> {
         self.port_slot(link).map(|slot| self.ports[slot].unwrap())
@@ -1372,6 +1429,8 @@ impl Host {
         self.neighbors.remove_port(context.link);
         self.ipv4_neighbors.table_mut().remove_link(context.link);
         self.ports[slot] = None;
+        self.refresh_rpc_local_identity();
+        self.invalidate_rpc_egress();
         Ok(())
     }
     pub fn attach(&mut self, endpoint: &mut Endpoint) -> Result<(), Error> {
@@ -1385,6 +1444,7 @@ impl Host {
         endpoint.enable_managed_paths(self.paths.context())?;
         self.owner_bindings.resize(connections, None);
         self.attached = true;
+        self.invalidate_rpc_egress_with_endpoint(endpoint);
         Ok(())
     }
     #[inline]
@@ -1562,9 +1622,14 @@ impl Host {
         let not_before = now
             .checked_add(self.decrease_hold()?)
             .ok_or(Error::Capacity)?;
-        Ok(self
+        let before = self.paths.revision();
+        let change = self
             .paths
-            .trusted_decrease_with_hold(path, mtu, not_before)?)
+            .trusted_decrease_with_hold(path, mtu, not_before)?;
+        if self.paths.revision() != before {
+            self.invalidate_rpc_egress();
+        }
+        Ok(change)
     }
 
     // The RFC 1191/8201 600-second hold after a decrease, in caller units.
@@ -1674,6 +1739,7 @@ impl Host {
         let now = self.now;
         self.bindings[index].as_mut().unwrap().rebind(prepared, now);
         self.paths.acknowledge(prepared.client, snapshot.stamp())?;
+        endpoint.rpc_invalidate_slot(owner.index() as u32);
         Ok(())
     }
 
@@ -1810,6 +1876,7 @@ impl Host {
         let now = self.now;
         self.bindings[index].as_mut().unwrap().rebind(prepared, now);
         self.paths.acknowledge(client, snapshot.stamp())?;
+        endpoint.rpc_invalidate_slot(owner.index() as u32);
         Ok(())
     }
 
@@ -1817,6 +1884,7 @@ impl Host {
     /// lifetime participates. Reserved output pins its owner independently.
     pub fn refresh_all(&mut self, endpoint: &mut Endpoint) -> Result<(), Error> {
         self.collect(endpoint)?;
+        self.sync_rpc_egress(endpoint);
         let mut first = None;
         for index in 0..self.bindings.len() {
             if let Some(owner) = self.bindings[index].as_ref().and_then(|b| b.owner)
@@ -1856,6 +1924,9 @@ impl Host {
         now: Instant,
     ) -> Result<ServiceReport, Error> {
         self.collect(endpoint)?;
+        if self.rpc_egress_needs_sync() {
+            self.sync_rpc_egress(endpoint);
+        }
         if !self.reassembly.holds()
             && !self.adjunct.enabled()
             && !self.output_changes_pending()
@@ -1864,7 +1935,11 @@ impl Host {
             debug_assert!(self.holders_listed());
             return Ok(ServiceReport::default());
         }
-        self.service_changes_pass(endpoint, now)
+        let report = self.service_changes_pass(endpoint, now)?;
+        if self.rpc_egress_needs_sync() {
+            self.sync_rpc_egress(endpoint);
+        }
+        Ok(report)
     }
 
     #[inline(never)]
@@ -2063,7 +2138,12 @@ impl Host {
             intent.selected_at(),
             now,
         ) {
-            Ok(outcome) => Ok(Some(outcome)),
+            Ok(outcome) => {
+                if outcome == path::DeliveryConfirmation::Raised {
+                    self.invalidate_rpc_egress();
+                }
+                Ok(Some(outcome))
+            }
             // An invalidated or replaced path incarnation is stale evidence.
             Err(
                 path::Error::Invalidated
@@ -2658,6 +2738,7 @@ impl Host {
         }
         self.now = self.now.max(now);
         let dispatch = self.tcp_report(endpoint, now, deferred)?;
+        self.sync_rpc_egress(endpoint);
         self.record_icmp_outcome(now, &dispatch, &[]);
         Ok(dispatch)
     }
@@ -3165,6 +3246,10 @@ impl Host {
         ) else {
             return Ok(None);
         };
+        if let Some(record) = self.bindings[binding].as_mut() {
+            record.hop_limit = packet.hop_limit;
+            record.ecn = packet.ecn;
+        }
         debug_assert_eq!(
             self.attempt_frame(
                 self.bindings[binding]
@@ -3402,6 +3487,7 @@ impl Host {
         } else {
             None
         };
+        let (hop_limit, ecn) = (header.hop_limit(), header.ecn());
         let (index, needs_confirmation) = self.connected_frame::<true>(
             owner,
             header.ip(),
@@ -3416,6 +3502,10 @@ impl Host {
                     && (!ipv4 || !snapshot.clears_dont_fragment())
             },
         )?;
+        if let Some(record) = self.bindings[index].as_mut() {
+            record.hop_limit = hop_limit;
+            record.ecn = ecn;
+        }
         if resolve
             && let Some(sent) = selected.take_neighbor_confirmation_if(
                 self.connected_confirmation_needed(needs_confirmation, now),
@@ -3522,7 +3612,13 @@ impl Host {
             .transmit_attempt_packet_ref(attempt)
             .ok_or(Error::Obsolete)?;
         let destination = wire_destination(packet);
-        let (ip, dscp, owner) = (packet.ip, packet.dscp, packet.connection);
+        let (ip, dscp, hop_limit, ecn, owner) = (
+            packet.ip,
+            packet.dscp,
+            packet.hop_limit,
+            packet.ecn,
+            packet.connection,
+        );
         let (binding, index, zone, checked) = if let Some(owner) = owner {
             let with_options = !packet.ipv4_options.is_empty();
             let Some(index) = self.binding_index(owner) else {
@@ -3570,10 +3666,14 @@ impl Host {
         }
         // The connection's packet is about to leave through its neighbor,
         // selected no earlier than the endpoint's latest clock.
-        if let (Some(owner), Some(index)) = (owner, index)
-            && let Some(sent) = endpoint.take_neighbor_confirmation(owner)
-        {
-            self.confirm_neighbor(index, sent, endpoint.latest_clock());
+        if let (Some(owner), Some(index)) = (owner, index) {
+            if let Some(record) = self.bindings[index].as_mut() {
+                record.hop_limit = hop_limit;
+                record.ecn = ecn;
+            }
+            if let Some(sent) = endpoint.take_neighbor_confirmation(owner) {
+                self.confirm_neighbor(index, sent, endpoint.latest_clock());
+            }
         }
         Ok((context, index))
     }
@@ -4577,6 +4677,8 @@ impl PathProvider for Host {
             owner: None,
             moved: None,
             ports,
+            hop_limit: 64,
+            ecn: 0,
             prepared,
             dst: None,
             neighbor: None,

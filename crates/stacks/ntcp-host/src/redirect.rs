@@ -247,7 +247,10 @@ impl Host {
         type_of_service: bool,
     ) -> Result<RedirectOutcome, Error> {
         match self.paths.redirect(key, sender, target, type_of_service) {
-            Ok(()) => Ok(RedirectOutcome::Installed),
+            Ok(()) => {
+                self.invalidate_rpc_egress();
+                Ok(RedirectOutcome::Installed)
+            }
             Err(path::Error::InvalidArgument) => {
                 Ok(RedirectOutcome::Rejected(RedirectRejection::Target))
             }

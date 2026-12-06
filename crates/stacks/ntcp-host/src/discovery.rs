@@ -165,6 +165,10 @@ impl Host {
             self.remove_link(context)?;
             return Err(error);
         }
+        if let Some(slot) = self.ports[context.link.index()].as_mut() {
+            slot.local_mac = Some(port.mac);
+        }
+        self.refresh_rpc_local_identity();
         Ok(context)
     }
 
@@ -214,6 +218,8 @@ impl Host {
             self.ipv4_neighbors.table_mut().remove_local(link, address);
             return Err(error.into());
         }
+        self.refresh_rpc_local_identity();
+        self.invalidate_rpc_egress();
         Ok(AddressState::Assigned)
     }
 
@@ -236,7 +242,9 @@ impl Host {
         if !table.has_link(link) {
             return Err(Error::Unsupported);
         }
-        table.add_permanent(link, address, mac, now)
+        table.add_permanent(link, address, mac, now)?;
+        self.sync_rpc_egress_arp_in_place();
+        Ok(())
     }
 
     /// Resolve the IPv4 next hops of neighbor ports through `table` instead
@@ -252,6 +260,7 @@ impl Host {
             return Err(Error::InvalidContext);
         }
         self.ipv4_neighbors.install(table);
+        self.invalidate_rpc_egress();
         Ok(())
     }
 
@@ -315,9 +324,11 @@ impl Host {
             ..
         } = self;
         neighbors.service(now, &mut |event| apply(paths, event, &mut report));
+        let mut ipv4_unreachable = false;
         ipv4_neighbors
             .table_mut()
             .service(now, &mut |link, address| {
+                ipv4_unreachable = true;
                 lost(
                     paths,
                     link,
@@ -328,6 +339,11 @@ impl Host {
                 )
             });
         self.settle_held_icmp(now);
+        if ipv4_unreachable {
+            self.invalidate_rpc_egress();
+        } else {
+            self.sync_rpc_egress_arp_in_place();
+        }
         report
     }
 
@@ -639,6 +655,7 @@ impl Host {
             .table_mut()
             .receive(context.link, &arp, now, entropy.as_mut())?;
         self.settle_held_icmp(now);
+        self.sync_rpc_egress_arp_in_place();
         Ok(())
     }
 

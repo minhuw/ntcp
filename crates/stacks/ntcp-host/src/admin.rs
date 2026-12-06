@@ -353,6 +353,9 @@ impl Host {
         let since = self.paths.revision();
         self.paths.commit_admin(candidate.plan)?;
         self.admin_fanout(endpoint, since);
+        if self.paths.revision() != since {
+            self.invalidate_rpc_egress_with_endpoint(endpoint);
+        }
         Ok(candidate.plan.generation())
     }
 
@@ -372,6 +375,9 @@ impl Host {
         let since = self.paths.revision();
         self.paths.set_ipv4_plateaus(plateaus)?;
         self.admin_fanout(endpoint, since);
+        if self.paths.revision() != since {
+            self.invalidate_rpc_egress_with_endpoint(endpoint);
+        }
         Ok(())
     }
 
@@ -417,6 +423,7 @@ impl Host {
                 let _ = self.apply_search_aging(endpoint, now, owner);
             }
         }
+        self.invalidate_rpc_egress_with_endpoint(endpoint);
         Ok(())
     }
 
