@@ -763,12 +763,27 @@ fn curve_target_cache_hits_within_horizon_and_invalidates_on_state_change() {
     let _ = c.grow(cwnd + 1000, 1000);
     assert_eq!(c.last_cwnd, cwnd + 1000);
 
-    // Changing RTT beyond cache horizon in prepare_ack invalidates the cache.
+    // Any RTT change (even < 2 ms) in prepare_ack invalidates the cache immediately,
+    // eliminating cumulative multi-ACK RTT drift.
     c.limited_end = Some(Seq(100_000));
-    c.prepare_ack(2_000_000, Some(200_000), Seq(1000), 1000, true);
+    c.prepare_ack(2_000_000, Some(100_100), Seq(1000), 1000, true);
+    assert!(!c.flag(FLAG_CACHE_VALID));
+
+    // Receiver-limited / pause transitions also invalidate the cache immediately.
+    let _ = c.grow(700_000, 1000);
+    assert!(c.flag(FLAG_CACHE_VALID));
+    c.receiver_limited(2_000_100);
+    assert!(!c.flag(FLAG_CACHE_VALID));
+
+    c.acked = 1000;
+    let _ = c.grow(700_000, 1000);
+    assert!(c.flag(FLAG_CACHE_VALID));
+    c.limited_end = Some(Seq(100_000));
+    c.prepare_ack(2_000_200, Some(100_100), Seq(2000), 1000, false);
     assert!(!c.flag(FLAG_CACHE_VALID));
 
     // Congestion, timeout, mss_changed, and restart all invalidate the cache.
+    c.acked = 1000;
     let _ = c.grow(700_000, 1000);
     assert!(c.flag(FLAG_CACHE_VALID));
     c.congestion(700_000);

@@ -49,12 +49,12 @@ fn div_ceil_q32(num: u64, den: u64) -> u128 {
     (u128::from(q_hi) << 32) + u128::from(q_lo)
 }
 
-// Computes (floor(2^126 / dn), rem != 0) for normalized dn in [2^63, 2^64)
+// Computes (floor(2^126 / dn), 2^126 mod dn) for normalized dn in [2^63, 2^64)
 // using one 64-bit division and Newton-Raphson in u128 (zero __udivti3).
 #[inline]
-fn recip_126_floor(dn: u64) -> (u64, bool) {
+fn recip_126_floor(dn: u64) -> (u64, u64) {
     if dn == 1u64 << 63 {
-        return (1u64 << 63, false);
+        return (1u64 << 63, 0);
     }
     let d_hi = (dn >> 32) + 1;
     let q0 = if d_hi == 1u64 << 32 {
@@ -70,12 +70,15 @@ fn recip_126_floor(dn: u64) -> (u64, bool) {
         rem -= u128::from(dn);
         q += 1;
     }
-    (q, rem != 0)
+    (q, rem as u64)
 }
 
 // Packs `(recip_56 << 8) | shift` for `interval >= 1` where
-// `2^shift <= interval < 2^(shift + 1)` and `recip_56 = ceil(2^(55 + shift) / interval)`
-// (in `[2^54 + 1, 2^55]`, >=55 bits of precision, exact on all powers of 2).
+// `2^shift <= interval < 2^(shift + 1)` and `recip_56 = floor(2^(55 + shift) / interval)`
+// (in `[2^54, 2^55]`, exact floor across the entire u128 domain).
+// Rounding DOWN guarantees `drained <= floor((dt << 64) / interval)` so
+// `drained * interval <= (dt << 64)` never overflows and pacing timers can
+// never fire earlier than exact rational division.
 #[inline]
 fn pack_reciprocal(interval: u128) -> u64 {
     debug_assert!(interval >= 1);
@@ -83,17 +86,52 @@ fn pack_reciprocal(interval: u128) -> u64 {
     let shift = (127 - lz) as u64;
     let norm = interval << lz; // [2^127, 2^128)
     let dn = (norm >> 64) as u64; // [2^63, 2^64)
-    let has_lo = (norm as u64) != 0;
-    let (q63, rem_nz) = recip_126_floor(dn);
-    let recip = if !has_lo {
-        (q63 >> 8) + u64::from((q63 & 0xff) != 0 || rem_nz)
-    } else {
-        // norm = dn * 2^64 + lo with lo > 0, so 2^182 / norm lies strictly below
-        // 2^118 / dn by < 2^-8; rounding up guarantees we never under-drain exact ticks.
-        (q63 >> 8) + u64::from((q63 & 0xff) != 0 || rem_nz)
-    };
-    debug_assert!(recip <= 1u64 << 55);
+    let lo = norm as u64;
+    let (q63, rem126) = recip_126_floor(dn);
+    let mut recip = q63 >> 8;
+    // Since 2^118/dn - 2^182/(dn*2^64 + lo) < 2^-8, q63 >> 8 can exceed
+    // floor(2^182 / norm) by at most 1, and only when lo != 0 and q63 is a
+    // multiple of 256. Check exact product recip * lo <= rem126 * 2^56.
+    if lo != 0
+        && (q63 & 0xff) == 0
+        && u128::from(recip) * u128::from(lo) > (u128::from(rem126) << 56)
+    {
+        recip -= 1;
+    }
+    debug_assert!(recip >= (1u64 << 54) && recip <= (1u64 << 55));
     (recip << 8) | shift
+}
+
+// Refines a multi-ULP residual `rem >= interval` to exact `drained + floor(rem / interval)`
+// using the cached 56-bit floor reciprocal (zero __udivti3; shrinks rem by >=53 bits/iter,
+// finishing in <= 2 iterations even for u128::MAX debt).
+#[cold]
+#[inline(never)]
+fn refine_drained(
+    mut drained: u128,
+    mut rem: u128,
+    interval: u128,
+    recip: u64,
+    shift: u32,
+) -> u128 {
+    while rem >= interval {
+        let r_bits = 128 - rem.leading_zeros();
+        if r_bits <= 64 {
+            return drained + u128::from((rem as u64) / (interval as u64));
+        }
+        let sh = r_bits - 64;
+        let r_hi = (rem >> sh) as u64;
+        let prod = u128::from(r_hi) * u128::from(recip);
+        let net_rshift = (55 + shift) as i32 - sh as i32;
+        let q = if net_rshift >= 0 {
+            (prod >> (net_rshift as u32)).max(1)
+        } else {
+            prod << ((-net_rshift) as u32)
+        };
+        drained += q;
+        rem -= q * interval;
+    }
+    drained
 }
 
 impl Pacer {
@@ -112,17 +150,32 @@ impl Pacer {
         if dt == 0 || self.debt == 0 {
             return self.debt;
         }
+        let interval = self.interval.max(1);
         let (recip, shift) = if self.cached_rate != 0 {
             (self.cached_rate >> 8, (self.cached_rate & 0xff) as u32)
         } else {
             (1u64 << 55, 0)
         };
         let prod = u128::from(dt) * u128::from(recip);
-        let drained = if shift <= 9 {
+        let mut drained = if shift <= 9 {
             prod << (9 - shift)
         } else {
             prod >> (shift - 9)
         };
+        if drained >= self.debt {
+            return 0;
+        }
+        // Floor reciprocal guarantees `drained <= floor((dt << 64) / interval)`,
+        // so `drained * interval <= (dt << 64)` never overflows u128. Refine the
+        // residual (0 or 1 ULP for all debt < 4 MiB) so debt_at is bit-exact.
+        let mut rem = (u128::from(dt) << 64) - drained * interval;
+        if rem >= interval {
+            rem -= interval;
+            drained += 1;
+            if rem >= interval {
+                drained = refine_drained(drained, rem, interval, recip, shift);
+            }
+        }
         self.debt.saturating_sub(drained)
     }
 
@@ -253,27 +306,40 @@ mod tests {
             assert_eq!(Pacer::interval(rtt, cwnd, gain, cap, units), expected);
         }
 
-        // Verify reciprocal drainage stays within 1 ULP of exact u128 division across
-        // rates from ultra-fast (interval=1) to ultra-slow (interval > 2^96), and
-        // preserves exact deadline wakeup boundaries and idle clamping.
+        // Verify floor-reciprocal + residual refinement matches exact u128 rational
+        // division BIT-FOR-BIT across rates from ultra-fast (interval=1, 3) to
+        // ultra-slow (interval = u128::MAX), never firing a pacing timer early or late,
+        // including huge debts (> 2^64) that exercise `refine_drained`.
         for interval in [
             1u128,
             2,
             3,
+            5,
             7,
             511,
             512,
             513,
+            1023,
             1024,
+            1025,
             FRACTION / 3,
             FRACTION / 2,
             (4 * FRACTION).div_ceil(5),
+            FRACTION - 1,
             FRACTION,
+            FRACTION + 1,
+            3 * FRACTION,
             3 * FRACTION + 17,
             10_000 * FRACTION + 123_456,
+            (1u128 << 64) - 1,
+            (1u128 << 64) + 1,
             (1u128 << 64) + 12345,
+            (1u128 << 96) + 999_999,
+            u128::MAX - 1,
+            u128::MAX,
             Pacer::interval(100_000, 14_480, 125, None, 1_000_000),
             Pacer::interval(50_000, 1_000_000, 120, Some(12_500_000_000), 1_000_000_000),
+            Pacer::interval(1_000_000, 1_448, 100, None, 1_000_000_000),
         ] {
             let mut p = Pacer::default();
             p.sent(1000, 10_000, interval);
@@ -283,27 +349,71 @@ mod tests {
             p.sent(1000, 5_000, interval);
             assert_eq!(p.cached_rate, cached);
             assert_eq!(p.debt, 15_000 * FRACTION);
+            let burst = 2896u32;
+            let mss = 1448usize;
 
-            for dt in [0u64, 1, 7, 100, 9_999, 1_000_000, 1_000_000_000] {
+            for dt in [
+                0u64,
+                1,
+                2,
+                3,
+                7,
+                100,
+                9_999,
+                1_000_000,
+                1_000_000_000,
+                u64::MAX - 1000,
+            ] {
+                let now = 1000 + dt;
                 let exact_drained = (u128::from(dt) * SQUARED) / interval;
                 let exact_debt = p.debt.saturating_sub(exact_drained);
-                let got_debt = p.debt_at(1000 + dt);
-                // Relative error < 2^-54: at most a tiny fraction of one byte.
-                let tol = (exact_drained >> 52).max(2);
-                assert!(
-                    got_debt.abs_diff(exact_debt) <= tol,
-                    "interval={interval} dt={dt} got={got_debt} exact={exact_debt} tol={tol}"
+                let got_debt = p.debt_at(now);
+                assert_eq!(
+                    got_debt, exact_debt,
+                    "debt_at mismatch: interval={interval} dt={dt} got={got_debt} exact={exact_debt}"
+                );
+                let exact_excess =
+                    exact_debt.saturating_sub((burst as u128 - mss as u128) * FRACTION);
+                let exact_deadline = (exact_excess != 0).then(|| {
+                    let ticks = exact_excess.saturating_mul(interval).div_ceil(SQUARED);
+                    now.saturating_add(ticks.min(u64::MAX as u128) as u64)
+                });
+                assert_eq!(
+                    p.deadline(now, burst, mss),
+                    exact_deadline,
+                    "deadline mismatch: interval={interval} dt={dt}"
                 );
             }
-            // Verify deadline wakeup actually drains excess to 0 at the reported tick.
-            if let Some(wake) = p.deadline(1000, 2896, 1448) {
-                assert_eq!(p.deadline(wake, 2896, 1448), None);
+            // Verify non-saturated deadline wakeup drains excess to 0 at the exact
+            // reported tick, and never fires 1 tick earlier.
+            if let Some(wake) = p.deadline(1000, burst, mss)
+                && wake < u64::MAX
+            {
+                assert_eq!(p.deadline(wake, burst, mss), None);
                 if wake > 1000 && interval >= FRACTION {
-                    assert!(p.deadline(wake - 1, 2896, 1448).is_some());
+                    assert!(p.deadline(wake - 1, burst, mss).is_some());
                 }
             }
+            // Exercise `refine_drained` with huge synthetic debt (u128::MAX) and large dt.
+            let huge = Pacer {
+                debt: u128::MAX,
+                at: 0,
+                interval,
+                cached_rate: pack_reciprocal(interval),
+            };
+            for dt in [1u64, 1_000_000, 1u64 << 48, u64::MAX] {
+                let exact_drained = (u128::from(dt) * SQUARED) / interval;
+                let exact_debt = u128::MAX - exact_drained;
+                assert_eq!(
+                    huge.debt_at(dt),
+                    exact_debt,
+                    "huge debt_at mismatch: interval={interval} dt={dt}"
+                );
+            }
             // Idle clamping: after a huge idle gap, debt clamps to 0 (no negative debt).
-            assert_eq!(p.debt_at(u64::MAX), 0);
+            if interval <= (1u128 << 64) {
+                assert_eq!(p.debt_at(u64::MAX), 0);
+            }
         }
     }
 }

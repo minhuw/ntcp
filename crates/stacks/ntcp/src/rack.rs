@@ -506,7 +506,6 @@ struct AckWalk {
 }
 
 // What in-order sends and ACKs read first (`Connection`'s layout).
-#[derive(Debug)]
 #[cfg_attr(test, derive(Clone))]
 #[repr(C)]
 pub(crate) struct Rack {
@@ -559,6 +558,59 @@ pub(crate) struct Rack {
     reordering_seen: bool,
     ptb_some_all: bool,
     persist: u8,
+    // Extra slots reserved in `capacity` to materialize every live super-segment
+    // (`sum(r.gso_segs - 1)` across `self.intervals`), placed in the existing
+    // 8-byte tail padding so `size_of::<Rack>()` is unchanged. Keeping
+    // `intervals.len() + super_extra <= capacity` guarantees every segment-aligned
+    // super-segment split (RACK detect, RTO, mark_head_lost, scoreboard loss,
+    // aligned SACK, FIN/SYN isolation, and expand_super) can never fail for lack
+    // of space.
+    super_extra: u32,
+}
+
+// Formats all logical fields (omitting the internal run-length compression
+// counter `super_extra`, matching `Intervals::fmt` which formats the logical
+// materialized wire segments and omits internal `head`).
+impl core::fmt::Debug for Rack {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Rack")
+            .field("min_rtt", &self.min_rtt)
+            .field("deadline", &self.deadline)
+            .field("ack_sample", &self.ack_sample)
+            .field("departure", &self.departure)
+            .field("intervals", &self.intervals)
+            .field("latest", &self.latest)
+            .field("capacity", &self.capacity)
+            .field("split_refusals", &self.split_refusals)
+            .field("sample_floor", &self.sample_floor)
+            .field("min_rtt_epoch", &self.min_rtt_epoch)
+            .field("current_bucket_start", &self.current_bucket_start)
+            .field("current_bucket_last", &self.current_bucket_last)
+            .field("current_bucket_min", &self.current_bucket_min)
+            .field("rtt", &self.rtt)
+            .field("delivered_segments", &self.delivered_segments)
+            .field("dirty_len", &self.dirty_len)
+            .field("fallback", &self.fallback)
+            .field("fack", &self.fack)
+            .field("dsack_round", &self.dsack_round)
+            .field("short_mss", &self.short_mss)
+            .field("reo_grew", &self.reo_grew)
+            .field("delivered_segments_valid", &self.delivered_segments_valid)
+            .field("rescan", &self.rescan)
+            .field("dirty", &self.dirty)
+            .field("tally", &self.tally)
+            .field("min_rtt_buckets", &self.min_rtt_buckets)
+            .field("multiplier", &self.multiplier)
+            .field("timebase", &self.timebase)
+            .field("reordering_events", &self.reordering_events)
+            .field("ptb_some_len", &self.ptb_some_len)
+            .field("ptb_some", &self.ptb_some)
+            .field("reordering", &self.reordering)
+            .field("reordering_seen", &self.reordering_seen)
+            .field("ptb_some_all", &self.ptb_some_all)
+            .field("persist", &self.persist)
+            .finish()
+    }
 }
 
 // The wire record of a lone original (scalar or GSO super-segment), reconstructed
@@ -717,9 +769,22 @@ impl Rack {
         self.intervals.allocation_bytes()
     }
 
-    // Entries held now: what SplitBound charges ENTRY_BYTES for, and send
-    // usage for those beyond full-size segments.
+    // Materialized entries reserved now (physical intervals plus `super_extra`
+    // slots pre-reserved so every live super-segment can split to 1 entry per
+    // wire segment without ever overflowing `capacity`): what SplitBound,
+    // ledger_growth, and fresh_room account against.
+    #[inline]
     pub(crate) fn len(&self) -> usize {
+        if let Some(s) = self.single() {
+            usize::from(s.gso_segs)
+        } else {
+            self.intervals.len() + self.super_extra as usize
+        }
+    }
+
+    // Physical interval entries currently stored (1 per compressed super-segment).
+    #[inline]
+    fn physical_len(&self) -> usize {
         if self.departure.is_single() {
             1
         } else {
@@ -735,7 +800,9 @@ impl Rack {
     // Frees every entry of an empty ledger, as Linux frees the skbs of an
     // emptied retransmission queue; the next write allocates again.
     pub(crate) fn release(&mut self) {
-        debug_assert!(self.intervals.is_empty() && !self.departure.is_single());
+        debug_assert!(
+            self.intervals.is_empty() && !self.departure.is_single() && self.super_extra == 0
+        );
         self.intervals.release();
         self.capacity = 0;
     }
@@ -751,19 +818,17 @@ impl Rack {
             .saturating_sub(SPARE)
     }
 
-    // Max segments a fresh GSO group may carry given `fresh_room()`: one
-    // super-segment occupies a single ledger entry when `gso_size <= u16::MAX`.
+    // Max segments a fresh GSO group may carry given `fresh_room()`: bounded by
+    // `fresh_room()` so every super-segment pre-reserves enough capacity to split
+    // to 1 entry per wire segment on partial loss/SACK/retransmit.
     #[allow(dead_code)] // Additive Phase 2 hook for Connection GSO sizing
     pub(crate) fn fresh_group_segments(&self, gso_size: u32, max_segments: usize) -> usize {
         if !self.valid() {
             return max_segments;
         }
         let room = self.fresh_room();
-        if room == 0 {
-            return 0;
-        }
         if gso_size <= u32::from(u16::MAX) {
-            max_segments.min(usize::from(u16::MAX))
+            room.min(max_segments).min(usize::from(u16::MAX))
         } else {
             room.min(max_segments)
         }
@@ -814,6 +879,7 @@ impl Rack {
             s.originally_in_window,
             true,
         ));
+        self.super_extra = u32::from(s.gso_segs - 1);
         self.intervals.originals = 1;
         self.verify();
     }
@@ -891,6 +957,7 @@ impl Rack {
             ptb_some: [(Seq(0), Seq(0)); PTB_SOME_SPANS],
             ptb_some_len: 0,
             ptb_some_all: false,
+            super_extra: 0,
         })
     }
 
@@ -1140,6 +1207,7 @@ impl Rack {
                     if rem == 0 {
                         let rem_segs = head.gso_segs - full_segs;
                         let trimmed = head.slice_super(ack, head.end, rem_segs);
+                        self.super_extra -= u32::from(full_segs);
                         if self.intervals.originals > 0 {
                             let short_delta = if size < self.short_mss {
                                 u32::from(full_segs)
@@ -1174,8 +1242,12 @@ impl Rack {
                             ..head
                         };
                         if !has_suffix {
+                            self.super_extra -= u32::from(head.gso_segs - 1);
                             self.retally(0, 1, |s| s.intervals[0] = partial);
-                        } else if self.intervals.len() < self.capacity {
+                        } else {
+                            // `head.is_super()` guarantees `super_extra >= head.gso_segs - 1 >= 1`,
+                            // so `intervals.len() < capacity` always holds under `len() <= capacity`.
+                            debug_assert!(self.intervals.len() < self.capacity);
                             let before = self.contribution(Hull {
                                 items: (0, 1),
                                 packets: (0, 1),
@@ -1185,16 +1257,13 @@ impl Rack {
                                 head.slice_super(seg_end, head.end, head.gso_segs - full_segs - 1);
                             self.intervals[0] = partial;
                             self.intervals.insert(1, suffix);
+                            self.super_extra -= u32::from(full_segs) + 1;
                             let after = self.contribution(Hull {
                                 items: (0, 2),
                                 packets: (0, 2),
                                 units: (0, 2),
                             });
                             self.tally.apply(before, after);
-                        } else {
-                            // Full ledger fallback: trim in place without allocation.
-                            let boundary = self.intervals.last().map_or(ack, |r| r.end);
-                            self.abandon(boundary);
                         }
                     }
                 } else {
@@ -1217,6 +1286,7 @@ impl Rack {
     // validity stay, for what TCP_INFO reports of the closed connection.
     pub(crate) fn purge(&mut self) {
         self.intervals.clear();
+        self.super_extra = 0;
         self.tally = Tally::default();
         self.dirty_len = 0;
         self.ptb_some_len = 0;
@@ -1228,6 +1298,7 @@ impl Rack {
 
     pub(crate) fn abandon(&mut self, boundary: Seq) {
         self.intervals.clear();
+        self.super_extra = 0;
         self.tally = Tally::default();
         self.dirty_len = 0;
         self.ptb_some_len = 0;
@@ -1239,32 +1310,13 @@ impl Rack {
         self.deadline = None;
     }
 
-    // Number of extra interval entries needed to split at `edge`.
-    fn split_needed(&self, edge: Seq) -> usize {
-        let Some(i) = self.inside(edge) else {
-            return 0;
-        };
-        let r = &self.intervals[i];
-        if !r.is_super() {
-            return 1;
-        }
-        let offset = edge.distance_from(r.start);
-        let size = u32::from(r.gso_size);
-        let seg_idx = offset / size;
-        if offset % size == 0 {
-            1
-        } else {
-            1 + usize::from(seg_idx > 0) + usize::from(seg_idx + 1 < u32::from(r.gso_segs))
-        }
-    }
-
     fn split(&mut self, edge: Seq) -> bool {
         let Some(i) = self.inside(edge) else {
             return true;
         };
         let r = self.intervals[i];
         if !r.is_super() {
-            if self.intervals.len() == self.capacity {
+            if self.len() >= self.capacity {
                 return false;
             }
             // Both pieces keep the fields, packet and delivery unit of the
@@ -1282,24 +1334,26 @@ impl Rack {
         let seg_idx = offset / size;
         let rem = offset % size;
         if rem == 0 {
-            if self.intervals.len() == self.capacity {
-                return false;
-            }
+            // Segment-aligned super-segment split consumes 1 pre-reserved slot
+            // from `super_extra` (net 0 change to `self.len()`), so it is
+            // guaranteed to fit under `intervals.len() + super_extra <= capacity`.
+            debug_assert!(self.intervals.len() < self.capacity && self.super_extra >= 1);
             let left_segs = seg_idx as u16;
             let right_segs = r.gso_segs - left_segs;
             let left = r.slice_super(r.start, edge, left_segs);
             let right = r.slice_super(edge, r.end, right_segs);
+            self.super_extra -= 1;
             self.intervals.split_preserving_originals(i, left, right);
             return true;
         }
-        // Mid-segment split inside segment `seg_idx`: isolate segment `seg_idx`
-        // (keeping untouched prefix/suffix as super-segments) and divide it at `edge`.
-        let has_prefix = seg_idx > 0;
-        let has_suffix = seg_idx + 1 < u32::from(r.gso_segs);
-        let added = 1 + usize::from(has_prefix) + usize::from(has_suffix);
-        if self.intervals.len() + added > self.capacity {
+        // Mid-segment split inside segment `seg_idx`: isolating `seg_idx` uses
+        // pre-reserved slots from `super_extra` (net 0), and dividing `seg_idx`
+        // at `edge` takes +1 new reserved slot.
+        if self.len() >= self.capacity {
             return false;
         }
+        let has_prefix = seg_idx > 0;
+        let has_suffix = seg_idx + 1 < u32::from(r.gso_segs);
         let seg_start = r.start.wrapping_add(seg_idx * size);
         let seg_end = if has_suffix {
             seg_start.wrapping_add(size)
@@ -1311,6 +1365,7 @@ impl Rack {
         if has_prefix {
             let prefix = r.slice_super(r.start, seg_start, seg_idx as u16);
             let rest = r.slice_super(seg_start, r.end, r.gso_segs - seg_idx as u16);
+            self.super_extra -= 1;
             self.intervals.split_preserving_originals(mid, prefix, rest);
             mid += 1;
         }
@@ -1318,6 +1373,7 @@ impl Rack {
             let cur = self.intervals[mid];
             let seg = cur.slice_super(seg_start, seg_end, 1);
             let suffix = cur.slice_super(seg_end, r.end, cur.gso_segs - 1);
+            self.super_extra -= 1;
             self.intervals.split_preserving_originals(mid, seg, suffix);
         } else if !has_prefix {
             unreachable!("super-segment has gso_segs >= 2");
@@ -1333,26 +1389,27 @@ impl Rack {
 
     // Materializes a super-segment at `index` into its `gso_segs` scalar wire
     // segments (only needed when a single retransmission or SYN-payload marker
-    // spans an entire multi-segment super-segment).
-    fn expand_super(&mut self, index: usize) -> bool {
+    // spans an entire multi-segment super-segment). Uses pre-reserved slots from
+    // `super_extra` (net 0 change to `self.len()`), so it can never fail.
+    fn expand_super(&mut self, index: usize) {
         let r = self.intervals[index];
         if !r.is_super() {
-            return true;
+            return;
         }
         let segs = usize::from(r.gso_segs);
         let needed = segs - 1;
-        if self.intervals.len() + needed > self.capacity {
-            return false;
-        }
+        debug_assert!(
+            self.intervals.len() + needed <= self.capacity && self.super_extra as usize >= needed
+        );
         for k in 0..needed {
             let cur = self.intervals[index + k];
             let edge = cur.first_seg_end();
             let left = cur.slice_super(cur.start, edge, 1);
             let right = cur.slice_super(edge, cur.end, cur.gso_segs - 1);
+            self.super_extra -= 1;
             self.intervals
                 .split_preserving_originals(index + k, left, right);
         }
-        true
     }
 
     // Splits interval i at edge, strictly inside it, leaving the tally to
@@ -1600,6 +1657,7 @@ impl Rack {
     // (tcp_event_new_data_sent).
     fn push(&mut self, interval: Interval) {
         debug_assert!(!interval.stats_flag(DELIVERY_END));
+        debug_assert_eq!(interval.gso_segs, 1);
         debug_assert!(self.intervals.last().is_none_or(|last| {
             (last.original_wire_start, last.original_wire_end)
                 != (interval.original_wire_start, interval.original_wire_end)
@@ -1618,6 +1676,7 @@ impl Rack {
         if count == len {
             // The tally sums the whole ledger, so an empty one counts nothing.
             self.intervals.remove_prefix(count);
+            self.super_extra = 0;
             self.tally = Tally::default();
             return;
         }
@@ -1643,8 +1702,16 @@ impl Rack {
             self.tally.short -= short;
             self.tally.packets.unacked -= segs;
             self.tally.units.unacked -= segs;
+            self.super_extra -= segs - count as u32;
             self.intervals.remove_prefix(count);
             return;
+        }
+        if self.super_extra != 0 {
+            let mut removed_extra = 0u32;
+            for r in self.intervals.range(0, count) {
+                removed_extra += u32::from(r.gso_segs - 1);
+            }
+            self.super_extra -= removed_extra;
         }
         let packets = if count < len {
             self.packet_end(count + 1)
@@ -1752,6 +1819,11 @@ impl Rack {
     pub(crate) fn recount(&mut self) {
         self.settle();
         let len = self.intervals.len();
+        self.super_extra = self
+            .intervals
+            .iter()
+            .map(|r| u32::from(r.gso_segs - 1))
+            .sum();
         self.tally = self.contribution(Hull {
             items: (0, len),
             packets: (0, len),
@@ -1762,8 +1834,14 @@ impl Rack {
     #[cfg(debug_assertions)]
     fn verify(&self) {
         if let Some(s) = self.single() {
-            debug_assert!(self.intervals.is_empty() && self.valid() && s.end.after(s.start));
+            debug_assert!(
+                self.intervals.is_empty()
+                    && self.super_extra == 0
+                    && self.valid()
+                    && s.end.after(s.start)
+            );
             debug_assert!(s.gso_segs >= 1);
+            debug_assert!(usize::from(s.gso_segs) <= self.capacity);
             if s.is_super() {
                 let len = s.end.distance_from(s.start);
                 debug_assert!(s.gso_size > 0);
@@ -1773,6 +1851,13 @@ impl Rack {
             }
         }
         let len = self.intervals.len();
+        let expected_extra: u32 = self
+            .intervals
+            .iter()
+            .map(|r| u32::from(r.gso_segs - 1))
+            .sum();
+        debug_assert_eq!(self.super_extra, expected_extra);
+        debug_assert!(self.len() <= self.capacity);
         let all = Hull {
             items: (0, len),
             packets: (0, len),
@@ -2043,9 +2128,12 @@ impl Rack {
             return false;
         }
         if self.can_commit_as_super_segment(selection, start, size, bytes) {
+            let segments = bytes.div_ceil(size as usize);
             let splits =
                 usize::from(self.inside(start).is_some()) + usize::from(self.inside(end).is_some());
-            return splits <= self.capacity.saturating_sub(self.intervals.len());
+            // Reserve 1 slot per wire segment in `capacity` so every super-segment
+            // can always split down to per-MSS granularity on loss/SACK/retransmit.
+            return splits + (segments - 1) <= self.capacity.saturating_sub(self.len());
         }
         let segments = bytes.div_ceil(size as usize);
         let splits = (0..=segments)
@@ -2054,7 +2142,7 @@ impl Rack {
                 self.inside(edge).is_some()
             })
             .count();
-        splits <= self.capacity.saturating_sub(self.intervals.len())
+        splits <= self.capacity.saturating_sub(self.len())
     }
 
     pub(crate) fn commit_departure(
@@ -2178,7 +2266,7 @@ impl Rack {
             // Nothing allocates; a split that would take a SPARE entry, which
             // retransmissions and cumulative ACKs need, coalesces.
             for edge in [start, end] {
-                if self.intervals.len() + SPARE < self.capacity {
+                if self.len() + SPARE < self.capacity {
                     self.split(edge);
                 }
             }
@@ -2421,6 +2509,7 @@ impl Rack {
                 Self::depart(tail, selection, start, end, now);
                 tail.gso_segs = gso_segs;
                 tail.gso_size = gso_size;
+                self.super_extra += u32::from(gso_segs - 1);
                 let short_after = self.short_count(&self.intervals[index]);
                 if extend {
                     self.intervals.originals = index + 1;
@@ -2465,6 +2554,7 @@ impl Rack {
             r.gso_segs = gso_segs;
             r.gso_size = gso_size;
         }
+        self.super_extra += u32::from(gso_segs - 1);
         if self.can_extend_originals(first) {
             self.intervals.originals = first + 1;
         }
@@ -2580,7 +2670,12 @@ impl Rack {
             }
             return true;
         }
-        if self.intervals.len() < self.intervals.capacity() {
+        let needed = if matches!(self.departure.kind, DepartureKind::Absent) {
+            1
+        } else {
+            usize::from(gso_segs)
+        };
+        if self.len() + needed <= self.capacity {
             debug_assert_eq!(self.capacity, self.intervals.capacity());
             let previous = self.intervals.last();
             let committed = !matches!(self.departure.kind, DepartureKind::Absent)
@@ -2608,6 +2703,7 @@ impl Rack {
                     originally_in_window,
                     true,
                 ));
+                self.super_extra += u32::from(gso_segs - 1);
                 self.intervals.originals = self.intervals.len();
                 self.mark_dirty(from, end);
                 self.verify();
@@ -2695,11 +2791,7 @@ impl Rack {
             while idx < last {
                 if self.intervals[idx].is_super() {
                     let added = usize::from(self.intervals[idx].gso_segs) - 1;
-                    if !self.expand_super(idx) {
-                        let boundary = self.intervals.last().map_or(end, |r| r.end);
-                        self.abandon(boundary);
-                        return true;
-                    }
+                    self.expand_super(idx);
                     last += added;
                     idx += added + 1;
                 } else {
@@ -2736,7 +2828,7 @@ impl Rack {
                     self.mark_dirty(start, end);
                 }
             }
-        } else if self.intervals.len() < self.intervals.capacity() {
+        } else if self.len() < self.capacity {
             debug_assert_eq!(self.capacity, self.intervals.capacity());
             let previous = if SUBMITTED {
                 self.intervals.last()
@@ -2830,7 +2922,8 @@ impl Rack {
                 if first_k < u32::from(r.gso_segs) {
                     let edge = r.start.wrapping_add(first_k * sz);
                     if !edge.after(end) {
-                        let _ = self.split(edge);
+                        let ok = self.split(edge);
+                        debug_assert!(ok);
                     }
                 }
             }
@@ -2845,7 +2938,8 @@ impl Rack {
                 if last_k > 0 {
                     let edge = r.start.wrapping_add(last_k * sz);
                     if !start.after(edge) {
-                        let _ = self.split(edge);
+                        let ok = self.split(edge);
+                        debug_assert!(ok);
                     }
                 }
             }
@@ -2951,9 +3045,7 @@ impl Rack {
             let r = self.intervals[idx];
             if r.is_super() && !start.after(r.start) && !r.end.after(end) {
                 let added = usize::from(r.gso_segs) - 1;
-                if !self.expand_super(idx) {
-                    break;
-                }
+                self.expand_super(idx);
                 last += added;
                 idx += added + 1;
             } else {
@@ -3374,7 +3466,7 @@ impl Rack {
         dsack: bool,
     ) -> u32 {
         let count = admitted.count();
-        debug_assert!(count <= self.len());
+        debug_assert!(count <= self.physical_len());
         match admitted {
             InOrderAck::Single(s)
                 if self.fack.is_none_or(|fack| {
@@ -3459,6 +3551,7 @@ impl Rack {
         self.tally.short -= trimmed_short;
         self.tally.packets.unacked -= u32::from(trim_segs);
         self.tally.units.unacked -= u32::from(trim_segs);
+        self.super_extra -= u32::from(trim_segs);
         self.intervals.replace_head_preserving_originals(new_head);
         self.finish_dsack_round(ack, high, dsack);
         self.verify();
@@ -3689,14 +3782,38 @@ impl Rack {
         let Some(i) = self.inside(edge) else {
             return;
         };
-        let needed = self.split_needed(edge);
-        let len = self.intervals.len();
-        let end = i == self.locate(ack) || i + 1 == len;
-        if len + needed + SPARE > self.capacity || !end && bound.refuses(len) {
+        let r = &self.intervals[i];
+        if r.is_super() {
+            let offset = edge.distance_from(r.start);
+            let size = u32::from(r.gso_size);
+            if offset % size == 0 {
+                // Segment-aligned boundary inside a super-segment: wire-level
+                // boundary already reserved in `super_extra` (net 0 reserved
+                // entries), so never refused by capacity/SPARE or SplitBound.
+                let ok = self.split(edge);
+                debug_assert!(ok);
+                return;
+            }
+            let seg_idx = offset / size;
+            let reserved = self.len();
+            let end = (i == self.locate(ack) && seg_idx == 0)
+                || (i + 1 == self.intervals.len() && seg_idx + 1 == u32::from(r.gso_segs));
+            if reserved + 1 + SPARE > self.capacity || !end && bound.refuses(reserved) {
+                self.split_refusals = self.split_refusals.saturating_add(1);
+                return;
+            }
+            let ok = self.split(edge);
+            debug_assert!(ok);
+            return;
+        }
+        let reserved = self.len();
+        let end = i == self.locate(ack) || i + 1 == self.intervals.len();
+        if reserved + 1 + SPARE > self.capacity || !end && bound.refuses(reserved) {
             self.split_refusals = self.split_refusals.saturating_add(1);
             return;
         }
-        self.split(edge);
+        let ok = self.split(edge);
+        debug_assert!(ok);
     }
 
     // Covered by this ACK or its scoreboard but not marked yet.
@@ -3890,7 +4007,8 @@ impl Rack {
                     let size = u32::from(r.gso_size);
                     let eligible_segs = (latest.1.distance_from(r.start) - 1) / size;
                     let edge = r.start.wrapping_add(eligible_segs * size);
-                    let _ = self.split(edge);
+                    let ok = self.split(edge);
+                    debug_assert!(ok);
                 }
                 let r = &self.intervals[i];
                 retransmission_lost |= r.retransmitted && r.loss_response_pending();
@@ -3934,7 +4052,8 @@ impl Rack {
             && now < head.sent.saturating_add(self.rtt).saturating_add(window)
         {
             let edge = head.first_seg_end();
-            let _ = self.split(edge);
+            let ok = self.split(edge);
+            debug_assert!(ok);
         }
         for r in self.intervals.iter_mut() {
             // RTO discards prior SACK advice (possible receiver reneging).
@@ -3965,7 +4084,8 @@ impl Rack {
             && head.is_super()
         {
             let edge = head.first_seg_end();
-            let _ = self.split(edge);
+            let ok = self.split(edge);
+            debug_assert!(ok);
         }
         if let Some(end) = self.intervals.first().map(|r| r.original_wire_end) {
             let count = self
@@ -4002,7 +4122,8 @@ impl Rack {
                         k += 1;
                     }
                     let edge = r.start.wrapping_add(k * size);
-                    let _ = self.split(edge);
+                    let ok = self.split(edge);
+                    debug_assert!(ok);
                 }
                 newly_lost |= !self.intervals[i].needs_retransmit;
                 self.edit(i, i + 1, |s| {
@@ -4285,6 +4406,7 @@ impl Rack {
             return false;
         }
         self.intervals.clear();
+        self.super_extra = 0;
         self.tally = Tally::default();
         self.dirty_len = 0;
         self.ptb_some_len = 0;

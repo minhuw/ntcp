@@ -384,7 +384,7 @@ fn departure_retry_crosses_physical_originals_without_rewriting_history() {
 #[test]
 fn group_departure_preflight_capacity_wrap_and_distinct_physical_identity() {
     for base in [Seq(100), Seq(u32::MAX - 15)] {
-        for capacity in [1, 2] {
+        for capacity in [3, 4] {
             let mut rack = Rack::with_capacity(capacity).unwrap();
             rack.transmit(base, base.wrapping_add(32), 10, false);
             let token = rack.departure_selection().unwrap();
@@ -398,30 +398,26 @@ fn group_departure_preflight_capacity_wrap_and_distinct_physical_identity() {
             ] {
                 assert!(!rack.validate_departure_group(token, base, size, bytes, now));
             }
-            // Super-segment commit of [0, 24) or [0, 20) out of [0, 32) needs only
-            // 1 split (2 entries total: super-segment + uncommitted suffix), whereas
-            // committing the whole [0, 32) fits in capacity == 1.
-            assert!(rack.validate_departure_group(token, base, 8, 32, 20));
+            // Super-segment commit pre-reserves 1 slot per wire segment so it
+            // matches scalar capacity accounting exactly (3 segs + uncommitted
+            // suffix need 4 reserved slots; 2 segs + suffix need 3).
             assert_eq!(
                 rack.validate_departure_group(token, base, 8, 24, 20),
-                capacity == 2
+                capacity == 4
             );
             assert_eq!(
                 rack.validate_departure_group(token, base, 8, 20, 20),
-                capacity == 2
+                capacity == 4
             );
-            assert_eq!(
-                rack.validate_departure_group(token, base, 16, 20, 20),
-                capacity == 2
-            );
+            assert!(rack.validate_departure_group(token, base, 16, 20, 20));
             assert_eq!(alloc::format!("{rack:?}"), before);
-            if capacity == 1 {
-                // Scalar fallback still works when partial prefix split cannot.
+            if capacity == 3 {
+                // Scalar fallback still works when the whole prefix cannot.
                 assert!(rack.commit_departure(token, base, base.wrapping_add(8), 20));
                 continue;
             }
             // Scalar departures keep SPARE entries free.
-            let mut rack = rack.grown(4 + SPARE).unwrap();
+            let mut rack = rack.grown(capacity + SPARE).unwrap();
             crate::allocation_tests::fail_after(0, || {
                 for n in 0..3 {
                     assert!(rack.commit_departure(
@@ -2086,18 +2082,15 @@ fn single_interval_departure_fast_path_and_empty_clean_ack() {
 
 #[test]
 fn super_segment_gso_commit_originals_and_fresh_group_segments() {
-    let mut rack = Rack::with_capacity(16).unwrap();
+    let mut rack = Rack::with_capacity(32).unwrap();
     let base = Seq(u32::MAX - 4096);
     let mss: u32 = 1000;
 
-    // fresh_group_segments allows up to u16::MAX segments in a single entry
-    // whenever fresh_room() >= 1 and gso_size <= u16::MAX.
-    assert!(rack.fresh_room() >= 1);
-    assert_eq!(rack.fresh_group_segments(mss, 64), 64);
-    assert_eq!(
-        rack.fresh_group_segments(mss, usize::from(u16::MAX) + 10),
-        usize::from(u16::MAX)
-    );
+    // fresh_group_segments bounds the group by fresh_room() (so every segment
+    // pre-reserves a split slot in capacity) and by u16::MAX when gso_size <= u16::MAX.
+    assert_eq!(rack.fresh_room(), 32 - SPARE);
+    assert_eq!(rack.fresh_group_segments(mss, 64), 32 - SPARE);
+    assert_eq!(rack.fresh_group_segments(mss, 10), 10);
     assert_eq!(
         rack.fresh_group_segments(u32::from(u16::MAX) + 1, 64),
         rack.fresh_room().min(64)
@@ -2106,7 +2099,8 @@ fn super_segment_gso_commit_originals_and_fresh_group_segments() {
     // 1) record_submitted_group on empty ledger: O(1) Single super-segment (8 full segs + 1 short tail).
     let g1_end = base.wrapping_add(8 * mss + 400);
     assert!(rack.record_submitted_group(base, g1_end, mss, 100, true));
-    assert_eq!(rack.len(), 1);
+    assert_eq!(rack.physical_len(), 1);
+    assert_eq!(rack.len(), 9);
     assert_eq!(rack.pipe(), 8400);
     assert_eq!(rack.packet_counts().unacked, 9);
     assert_eq!(rack.diagnostic_packet_counts().unacked, 9);
@@ -2123,7 +2117,8 @@ fn super_segment_gso_commit_originals_and_fresh_group_segments() {
     // 2) Second contiguous record_submitted_group settles the first and stays in originals.
     let g2_end = g1_end.wrapping_add(6 * mss);
     assert!(rack.record_submitted_group(g1_end, g2_end, mss, 110, false));
-    assert_eq!(rack.len(), 2);
+    assert_eq!(rack.physical_len(), 2);
+    assert_eq!(rack.len(), 15);
     assert_eq!(rack.intervals.originals, 2);
     assert_eq!(rack.pipe(), 14_400);
     assert_eq!(rack.packet_counts().unacked, 15);
@@ -2139,20 +2134,24 @@ fn super_segment_gso_commit_originals_and_fresh_group_segments() {
     let g3_mid = g2_end.wrapping_add(4 * mss);
     assert!(rack.validate_departure_group(sel, g2_end, mss, 4 * mss as usize, 125));
     rack.commit_validated_group(sel, g2_end, mss, 4 * mss as usize, 125);
-    assert_eq!(rack.len(), 4); // g1, g2, g3_prefix (4 segs), g3_suffix (uncommitted)
+    assert_eq!(rack.physical_len(), 4); // g1, g2, g3_prefix (4 segs), g3_suffix (uncommitted)
+    assert_eq!(rack.len(), 20); // 9 + 6 + 4 + 1 uncommitted suffix
     assert_eq!(rack.intervals.originals, 3);
     // Commit the remaining 6 segments -> whole tail fast path, originals advances to 4.
     assert!(rack.validate_departure_group(sel, g3_mid, mss, 6 * mss as usize, 126));
     rack.commit_validated_group(sel, g3_mid, mss, 6 * mss as usize, 126);
-    assert_eq!(rack.len(), 4);
+    assert_eq!(rack.physical_len(), 4);
+    assert_eq!(rack.len(), 25);
     assert_eq!(rack.intervals.originals, 4);
     assert_eq!(rack.packet_counts().unacked, 25);
     assert_eq!(rack.diagnostic_packet_counts().unacked, 25);
     assert_eq!(rack.pipe(), 24_400);
 
     // When fresh_room() == 0, fresh_group_segments returns 0.
-    let mut full = Rack::with_capacity(1 + SPARE).unwrap();
+    let mut full = Rack::with_capacity(4 + SPARE).unwrap();
     assert!(full.record_submitted_group(Seq(0), Seq(4000), 1000, 10, true));
+    assert_eq!(full.physical_len(), 1);
+    assert_eq!(full.len(), 4);
     assert_eq!(full.fresh_room(), 0);
     assert_eq!(full.fresh_group_segments(1000, 16), 0);
 }
@@ -2164,7 +2163,7 @@ fn super_segment_partial_ack_aligned_in_place_and_mid_segment_split() {
     let mut scoreboard = Scoreboard::new();
 
     // 1) Segment-aligned partial ACK on Single super-segment: settles and trims in place,
-    // keeping rack.len() == 1 and originals == 1 while preserving departure_selection().
+    // keeping physical_len() == 1 and originals == 1 while preserving departure_selection().
     let mut rack = Rack::with_capacity(16).unwrap();
     let g1_end = base.wrapping_add(8 * mss);
     assert!(rack.record_submitted_group(base, g1_end, mss, 100, true));
@@ -2185,7 +2184,8 @@ fn super_segment_partial_ack_aligned_in_place_and_mid_segment_split() {
         false,
     );
     assert_eq!(delivered, 3 * mss);
-    assert_eq!(rack.len(), 1);
+    assert_eq!(rack.physical_len(), 1);
+    assert_eq!(rack.len(), 5);
     assert_eq!(rack.intervals.originals, 1);
     assert_eq!(rack.delivered_segments, 3);
     assert_eq!(rack.packet_counts().unacked, 5);
@@ -2196,7 +2196,8 @@ fn super_segment_partial_ack_aligned_in_place_and_mid_segment_split() {
     // uses PrefixTrim (drops group 1, trims group 2 in place, keeps originals == 1).
     let g2_end = g1_end.wrapping_add(6 * mss);
     assert!(rack.record_submitted_group(g1_end, g2_end, mss, 210, true));
-    assert_eq!(rack.len(), 2);
+    assert_eq!(rack.physical_len(), 2);
+    assert_eq!(rack.len(), 11);
     assert_eq!(rack.intervals.originals, 2);
     let ack2 = g1_end.wrapping_add(2 * mss);
     let fast2 = rack
@@ -2214,7 +2215,8 @@ fn super_segment_partial_ack_aligned_in_place_and_mid_segment_split() {
         false,
     );
     assert_eq!(delivered, 7 * mss);
-    assert_eq!(rack.len(), 1);
+    assert_eq!(rack.physical_len(), 1);
+    assert_eq!(rack.len(), 4);
     assert_eq!(rack.intervals.originals, 1);
     assert_eq!(rack.delivered_segments, 10);
     assert_eq!(rack.packet_counts().unacked, 4);
@@ -2226,7 +2228,8 @@ fn super_segment_partial_ack_aligned_in_place_and_mid_segment_split() {
     assert!(rack.in_order_ack(ack2, ack3, g2_end, true, false).is_none());
     let delivered = rack.acknowledge(ack3, g2_end, &mut scoreboard, 350, None, None, mss, false);
     assert_eq!(delivered, 450);
-    assert_eq!(rack.len(), 2); // [ack2+450..ack2+1000) partial + [ack2+1000..g2_end) 3-seg super
+    assert_eq!(rack.physical_len(), 2); // [ack2+450..ack2+1000) partial + [ack2+1000..g2_end) 3-seg super
+    assert_eq!(rack.len(), 4);
     assert_eq!(rack.delivered_segments, 10); // partial segment not completed yet
     assert_eq!(rack.packet_counts().unacked, 4);
     assert_eq!(rack.pipe(), 4 * mss - 450);
@@ -2235,7 +2238,8 @@ fn super_segment_partial_ack_aligned_in_place_and_mid_segment_split() {
     let ack4 = ack2.wrapping_add(2 * mss);
     let delivered = rack.acknowledge(ack4, g2_end, &mut scoreboard, 360, None, None, mss, false);
     assert_eq!(delivered, 2 * mss - 450);
-    assert_eq!(rack.len(), 1);
+    assert_eq!(rack.physical_len(), 1);
+    assert_eq!(rack.len(), 2);
     assert_eq!(rack.delivered_segments, 12);
     assert_eq!(rack.packet_counts().unacked, 2);
     assert_eq!(rack.pipe(), 2 * mss);
@@ -2248,7 +2252,7 @@ fn super_segment_sack_mid_group_lazy_split_and_bound() {
     let end = base.wrapping_add(8 * mss);
 
     // 1) Segment-aligned SACK hole in the middle of an 8-segment super-segment:
-    // splits into 3 intervals (prefix 2-seg, sacked 3-seg, suffix 3-seg), NOT 8!
+    // splits into 3 physical intervals (prefix 2-seg, sacked 3-seg, suffix 3-seg), NOT 8!
     let mut rack = Rack::with_capacity(16).unwrap();
     let mut scoreboard = Scoreboard::new();
     assert!(rack.record_submitted_group(base, end, mss, 100, true));
@@ -2257,7 +2261,8 @@ fn super_segment_sack_mid_group_lazy_split_and_bound() {
     scoreboard.update(base, end, &[Some((s1.0, s2.0)), None, None, None]);
     let delivered = rack.acknowledge(base, end, &mut scoreboard, 200, None, None, mss, false);
     assert_eq!(delivered, 3 * mss);
-    assert_eq!(rack.len(), 3);
+    assert_eq!(rack.physical_len(), 3);
+    assert_eq!(rack.len(), 8);
     assert_eq!(rack.delivered_segments, 3);
     assert_eq!(rack.packet_counts().unacked, 8);
     assert_eq!(rack.packet_counts().sacked, 3);
@@ -2293,21 +2298,44 @@ fn super_segment_sack_mid_group_lazy_split_and_bound() {
     let delivered2 = rack2.acknowledge(base, end, &mut sb2, 200, None, None, mss, false);
     assert_eq!(delivered2, 600);
     // [0..3000) 3-seg super, [3000..3400) unsacked, [3400..4000) sacked, [4000..8000) 4-seg super
-    assert_eq!(rack2.len(), 4);
+    assert_eq!(rack2.physical_len(), 4);
+    assert_eq!(rack2.len(), 9);
     assert_eq!(rack2.packet_counts().unacked, 8);
     assert_eq!(rack2.packet_counts().sacked, 0); // segment 3 only partially sacked
     assert_eq!(rack2.pipe(), 8 * mss - 600);
 
-    // 3) SplitBound refusal: tight bound refuses splitting interior super-segments cleanly.
-    let mut tight = Rack::with_capacity(16).unwrap();
+    // 3) SplitBound refusal: segment-aligned SACK edges on interior super-segments
+    // are pre-reserved wire boundaries (0 refusals), while mid-segment SACK edges
+    // inside interior segments are refused by SplitBound just like scalar Rack.
+    let mut tight = Rack::with_capacity(20).unwrap();
     let mut sb3 = Scoreboard::new();
-    // 3 super-segments so the middle one is neither the first nor last entry.
     let mid_start = base.wrapping_add(4 * mss);
     let tail_start = base.wrapping_add(8 * mss);
     let total_end = base.wrapping_add(12 * mss);
     assert!(tight.record_submitted_group(base, mid_start, mss, 100, true));
     assert!(tight.record_submitted_group(mid_start, tail_start, mss, 105, true));
     assert!(tight.record_submitted_group(tail_start, total_end, mss, 110, true));
+    let bound = SplitBound {
+        queued: 1 << 20,
+        limit: 0,
+    };
+    assert!(bound.refuses(tight.len()));
+    // Mid-segment interior SACK inside segment 5 ([mid_start + 1300, mid_start + 1800)): refused!
+    let sub_l = mid_start.wrapping_add(mss + 300);
+    let sub_r = mid_start.wrapping_add(mss + 800);
+    sb3.update(
+        base,
+        total_end,
+        &[Some((sub_l.0, sub_r.0)), None, None, None],
+    );
+    let delivered3 = tight.acknowledge_within(
+        base, total_end, &mut sb3, 200, None, None, mss, false, bound,
+    );
+    assert_eq!(delivered3, 0);
+    assert_eq!(tight.physical_len(), 3);
+    assert!(tight.split_refusals > 0);
+    // Segment-aligned SACK [mid_start + mss, mid_start + 3*mss) still succeeds cleanly!
+    let refusals_before = tight.split_refusals;
     let hole_l = mid_start.wrapping_add(mss);
     let hole_r = mid_start.wrapping_add(3 * mss);
     sb3.update(
@@ -2315,17 +2343,12 @@ fn super_segment_sack_mid_group_lazy_split_and_bound() {
         total_end,
         &[Some((hole_l.0, hole_r.0)), None, None, None],
     );
-    let bound = SplitBound {
-        queued: 1 << 20,
-        limit: 0,
-    };
-    assert!(bound.refuses(tight.len()));
-    let delivered3 = tight.acknowledge_within(
-        base, total_end, &mut sb3, 200, None, None, mss, false, bound,
+    let delivered4 = tight.acknowledge_within(
+        base, total_end, &mut sb3, 205, None, None, mss, false, bound,
     );
-    assert_eq!(delivered3, 0);
-    assert_eq!(tight.len(), 3);
-    assert!(tight.split_refusals > 0);
+    assert_eq!(delivered4, 2 * mss);
+    assert_eq!(tight.split_refusals, refusals_before);
+    assert_eq!(tight.packet_counts().sacked, 2);
 }
 
 #[test]
@@ -2336,11 +2359,13 @@ fn super_segment_retransmit_split_and_retry_undo() {
 
     let mut rack = Rack::with_capacity(16).unwrap();
     assert!(rack.record_submitted_group(base, end, mss, 100, true));
-    assert_eq!(rack.len(), 1);
+    assert_eq!(rack.physical_len(), 1);
+    assert_eq!(rack.len(), 6);
 
     // RTO marks all 6 segments of the super-segment lost without splitting it.
     rack.rto(200, base, Some(100));
-    assert_eq!(rack.len(), 1);
+    assert_eq!(rack.physical_len(), 1);
+    assert_eq!(rack.len(), 6);
     assert_eq!(rack.tally.lost, 6);
     assert_eq!(rack.packet_counts().lost, 6);
     assert_eq!(rack.pipe(), 0);
@@ -2352,7 +2377,8 @@ fn super_segment_retransmit_split_and_retry_undo() {
     let undo = rack.retry_undo(base, seg0_end).unwrap();
     rack.transmit(base, seg0_end, 200, true);
     let sel = rack.departure_selection().unwrap();
-    assert_eq!(rack.len(), 2); // seg0 (scalar) + seg1..5 (5-seg super-segment)
+    assert_eq!(rack.physical_len(), 2); // seg0 (scalar) + seg1..5 (5-seg super-segment)
+    assert_eq!(rack.len(), 6);
     assert_eq!(rack.tally.lost, 5);
     assert_eq!(rack.packet_counts().retransmitted, 1);
     assert_eq!(
@@ -2380,7 +2406,8 @@ fn super_segment_retransmit_split_and_retry_undo() {
     rack.transmit(seg2_start, seg2_end, 250, true);
     let sel2 = rack.departure_selection().unwrap();
     assert!(rack.commit_departure(sel2, seg2_start, seg2_end, 255));
-    assert_eq!(rack.len(), 4); // seg0, seg1, seg2 (retrans), seg3..5 (3-seg super)
+    assert_eq!(rack.physical_len(), 4); // seg0, seg1, seg2 (retrans), seg3..5 (3-seg super)
+    assert_eq!(rack.len(), 6);
     assert_eq!(rack.tally.lost, 5);
     assert_eq!(rack.packet_counts().retransmitted, 1);
     assert_eq!(rack.pipe(), mss);
@@ -2403,4 +2430,177 @@ fn super_segment_retransmit_split_and_retry_undo() {
         original_packet(&rack, seg3_start.wrapping_add(mss)),
         Some((seg3_start.wrapping_add(mss), seg5_end, 100, true))
     );
+}
+
+#[test]
+fn full_capacity_rack_super_segment_loss_preserves_per_mss_granularity() {
+    let mss: u32 = 1000;
+    let base = Seq(100_000);
+
+    // 1) mark_head_lost() at 100% full capacity (len == capacity): must mark ONLY segment 0 lost!
+    {
+        let mut rack = Rack::with_capacity(8).unwrap();
+        let end = base.wrapping_add(8 * mss);
+        assert!(rack.record_submitted_group(base, end, mss, 100, true));
+        assert_eq!(rack.len(), rack.capacity()); // 100% full logical capacity
+        assert_eq!(rack.physical_len(), 1);
+        rack.mark_head_lost();
+        assert_eq!(rack.physical_len(), 2); // seg 0 split off; segs 1..8 remain super-segment
+        assert_eq!(rack.len(), 8);
+        assert_eq!(rack.packet_counts().lost, 1);
+        assert_eq!(rack.tally.lost, 1);
+        assert_eq!(rack.pipe(), 7 * mss);
+        assert_eq!(rack.lowest_lost(mss), Some((base, base.wrapping_add(mss))));
+    }
+
+    // 2) rto() at 100% full capacity when now < sent + rtt + reo_window:
+    // RFC 8985 §6.3 marks ONLY segment 0 (at ack) lost, never the remaining 7 segments!
+    {
+        let mut rack = Rack::with_capacity(8).unwrap();
+        let mut sb = Scoreboard::new();
+        let end = base.wrapping_add(8 * mss);
+        assert!(rack.record_submitted_group(base, end, mss, 100, true));
+        // Seed RTT sample = 500 via SACK of segment 7, then refill so rack is 100% full.
+        let s7 = base.wrapping_add(7 * mss);
+        sb.update(base, end, &[Some((s7.0, end.0)), None, None, None]);
+        assert_eq!(
+            rack.acknowledge(base, end, &mut sb, 600, None, None, mss, false),
+            mss
+        );
+        assert_eq!(rack.len(), rack.capacity()); // 8 == 8 (full!)
+        assert_eq!(rack.physical_len(), 2); // [0..7000) 7-seg super + [7000..8000) sacked
+        // RTO at t = 400 (< sent 100 + rtt 500): ONLY seg 0 at `base` is lost!
+        rack.rto(400, base, Some(500));
+        assert_eq!(rack.packet_counts().lost, 1);
+        assert_eq!(rack.tally.lost, 1);
+        assert_eq!(rack.pipe(), 7 * mss);
+        assert_eq!(rack.lowest_lost(mss), Some((base, base.wrapping_add(mss))));
+    }
+
+    // 3) detect() at 100% full capacity when latest.1 sits mid-super-segment:
+    // must split and mark ONLY segments strictly below latest.1 lost!
+    {
+        let mut rack = Rack::with_capacity(8).unwrap();
+        let mut sb = Scoreboard::new();
+        let end = base.wrapping_add(8 * mss);
+        assert!(rack.record_submitted_group(base, end, mss, 100, true));
+        assert_eq!(rack.len(), rack.capacity()); // 8 == 8 (full!)
+        // SACK segments [3, 6) so latest = (100, base + 6000) and RTT = 50.
+        let s3 = base.wrapping_add(3 * mss);
+        let s6 = base.wrapping_add(6 * mss);
+        sb.update(base, end, &[Some((s3.0, s6.0)), None, None, None]);
+        assert_eq!(
+            rack.acknowledge(base, end, &mut sb, 150, None, None, mss, false),
+            3 * mss
+        );
+        assert_eq!(rack.len(), rack.capacity()); // still 8 == 8 (full!)
+        // Reset SACK via RTO at t=110 (only seg 0 lost, latest stays (100, base+6000)),
+        // then create a fresh 7-seg unsacked super-segment scenario where latest.1 = base+4000:
+        let mut rack_d = Rack::with_capacity(8).unwrap();
+        let mut sb_d = Scoreboard::new();
+        let end_d = base.wrapping_add(8 * mss);
+        assert!(rack_d.record_submitted_group(base, end_d, mss, 100, true));
+        // SACK segments [4, 7) (3 segs) -> reo_window = 0, latest = (100, base + 7000), rtt = 50.
+        let s4 = base.wrapping_add(4 * mss);
+        let s7 = base.wrapping_add(7 * mss);
+        sb_d.update(base, end_d, &[Some((s4.0, s7.0)), None, None, None]);
+        assert_eq!(
+            rack_d.acknowledge(base, end_d, &mut sb_d, 150, None, None, mss, false),
+            3 * mss
+        );
+        // Now clear SACKs with RTO at t=110? Better: SACK [3, 4) of an 8-seg group, then
+        // re-mark via detect on a super-segment whose end > latest.1:
+        // Put latest = (100, base + 4000) via SACK of [3, 4), then renege with rto(110)
+        // followed by a fresh 1-seg-unsacked check, OR test directly with 2 groups:
+        // Group A [0..4000) at t=100, SACK [3000..4000) at t=150 -> latest=(100, 4000), rtt=50.
+        // Instead, test detect() directly on an 8-seg super-segment after RTO clears SACK:
+        // rack_d has [0..4000) unsacked, [4000..7000) sacked, [7000..8000) unsacked.
+        // At t=150 (now == sent 100 + rtt 50 + reo_wnd 0): detect() marks ONLY [0..4000) lost
+        // (4 segs), NOT [7000..8000)!
+        assert_eq!(rack_d.len(), rack_d.capacity()); // 8 == 8 (full!)
+        assert!(!rack_d.detect(150, false, Some(50)));
+        assert_eq!(rack_d.packet_counts().lost, 4);
+        assert_eq!(rack_d.tally.lost, 4);
+        assert_eq!(rack_d.pipe(), mss); // seg 7 [7000..8000) stays in flight, NOT lost!
+        // Now test detect() splitting a single super-segment mid-group at full capacity:
+        // Start with 8-seg super-segment [0..8000) at t=100, SACK [3000..4000) at t=150
+        // (sets latest=(100, 4000), rtt=50), then RTO at t=110 (clears SACK, marks seg 0 lost,
+        // keeps segs [1..8) as 7-seg super-segment? No, rto clears SACK on already-split [0..3), [3..4), [4..8)).
+        // Construct a single 8-seg super-segment with latest = (100, base + 3000) directly at full capacity:
+        let mut rack_mid = Rack::with_capacity(8).unwrap();
+        assert!(rack_mid.record_submitted_group(base, end_d, mss, 100, true));
+        rack_mid.latest = Some((100, base.wrapping_add(3 * mss)));
+        rack_mid.rtt = 50;
+        assert_eq!(rack_mid.len(), rack_mid.capacity()); // 8 == 8 (full!)
+        assert_eq!(rack_mid.physical_len(), 1);
+        assert!(!rack_mid.detect(200, true, Some(50)));
+        // Only segments 0 and 1 (end <= 2000 < 3000) have sent_after((100, 3000), (100, seg_end))!
+        assert_eq!(rack_mid.physical_len(), 2); // [0..2000) lost + [2000..8000) in-flight!
+        assert_eq!(rack_mid.packet_counts().lost, 2);
+        assert_eq!(rack_mid.tally.lost, 2);
+        assert_eq!(rack_mid.pipe(), 6 * mss);
+    }
+
+    // 4) mark_scoreboard_losses() at 100% full capacity when only a prefix of a super-segment
+    // is below 3 SACKed segments: splits ONLY the lost prefix, NEVER the whole super-segment!
+    {
+        let mut rack = Rack::with_capacity(8).unwrap();
+        let mut sb = Scoreboard::new();
+        let end = base.wrapping_add(8 * mss);
+        assert!(rack.record_submitted_group(base, end, mss, 100, true));
+        // Put 3 discontiguous SACKed blocks above a 4-seg super-segment prefix by SACKing
+        // [4..5), [5..6)? Wait: 3 segments SACKed at [5..8) means segments 0..5 are below
+        // 3 SACKed segments, while with mss=1000 and 1-seg SACK blocks:
+        // SACK [4000..7000) (3 full segments) on an 8-seg group splits into [0..4000), [4000..7000), [7000..8000).
+        // Better: SACK [3000..4000), [5000..6000), [7000..8000) (3 discontiguous blocks) —
+        // segments [0..3000) have 3 blocks above them (lost), while [4000..5000) has 2 (not lost).
+        // And to force a mid-super-segment split inside mark_scoreboard_losses at full capacity,
+        // use 6-seg super-segment [0..6000) + 2-seg SACK [6000..8000)? No, with mss=1000,
+        // scoreboard.is_lost(seq, 2000) or 3 bytes: put 3 SACKed segments at [4000..7000) while
+        // rack holds [0..8000) (before ack splits it, or directly via scoreboard with 3 blocks above [0..2000)).
+        let s2 = base.wrapping_add(2 * mss);
+        let s3 = base.wrapping_add(3 * mss);
+        let s4 = base.wrapping_add(4 * mss);
+        let s5 = base.wrapping_add(5 * mss);
+        let s6 = base.wrapping_add(6 * mss);
+        let s7 = base.wrapping_add(7 * mss);
+        sb.update(
+            base,
+            end,
+            &[
+                Some((s2.0, s3.0)),
+                Some((s4.0, s5.0)),
+                Some((s6.0, s7.0)),
+                None,
+            ],
+        );
+        // Without running acknowledge() yet, rack still holds 1 8-seg super-segment at 100% capacity!
+        assert_eq!(rack.len(), rack.capacity()); // 8 == 8 (full!)
+        assert_eq!(rack.physical_len(), 1);
+        assert!(rack.mark_scoreboard_losses(&sb, mss));
+        // Only segments [0..3000) have `scoreboard.is_lost(seg_start, mss) == true` (3 ranges above
+        // `seg_start + 1`); segments [3000..8000) must stay in-flight, NEVER marked lost!
+        assert_eq!(rack.physical_len(), 2);
+        assert_eq!(rack.packet_counts().lost, 3);
+        assert_eq!(rack.tally.lost, 3);
+        assert_eq!(rack.pipe(), 5 * mss);
+    }
+
+    // 5) Over-capacity GSO group declines cleanly instead of creating an unsplittable super-segment:
+    // validate_departure_group returns false (caller falls back to scalar per-segment commit_departure),
+    // and record_submitted_group abandons cleanly when capacity < len + segs.
+    {
+        let mut rack = Rack::with_capacity(6).unwrap();
+        let end = base.wrapping_add(8 * mss);
+        rack.transmit(base, end, 100, false);
+        let sel = rack.departure_selection().unwrap();
+        assert!(!rack.validate_departure_group(sel, base, mss, 8 * mss as usize, 100));
+        // Scalar fallback commits up to available capacity cleanly.
+        assert!(rack.commit_departure(sel, base, base.wrapping_add(mss), 100));
+        assert_eq!(rack.packet_counts().unacked, 2);
+
+        let mut rack2 = Rack::with_capacity(6).unwrap();
+        rack2.record_submitted_group(base, end, mss, 100, true);
+        assert!(!rack2.valid()); // abandoned rather than storing an unsplittable 8-seg super-segment
+    }
 }

@@ -220,13 +220,10 @@ impl Cubic {
         self.clock(now);
         if self.limited_end.is_some() {
             let new_rtt = rtt.unwrap_or(0);
-            if self.flag(FLAG_CACHE_VALID)
-                && ((new_rtt == 0) != (self.rtt == 0)
-                    || new_rtt.abs_diff(self.rtt) > self.cache_window())
-            {
+            if new_rtt != self.rtt {
                 self.invalidate_cache();
+                self.rtt = new_rtt;
             }
-            self.rtt = new_rtt;
         }
         let start = ack.wrapping_add(0u32.wrapping_sub(acked));
         self.acked = self.growth_prefix(start, acked);
@@ -272,6 +269,7 @@ impl Cubic {
         self.limited_end = None;
         self.set_flag(FLAG_ACTIVE, false);
         self.acked = 0;
+        self.invalidate_cache();
     }
 
     pub(crate) fn receiver_limited(&mut self, now: u64) {
@@ -434,10 +432,10 @@ impl Cubic {
         self.invalidate_cache();
     }
 
-    // C=0.4 segments/s^3. Evaluated in pure 64-bit fixed point (Q22 seconds -> Q32 bytes)
+    // C=0.4 segments/s^3. Evaluated in pure 64-bit fixed point (Q27 seconds -> Q32 bytes)
     // using hardware 64x64->128 multiplies and magic-constant divide by 5 (zero __udivti3).
     //= https://www.rfc-editor.org/rfc/rfc9438#section-4.1.1
-    //= reason=Q22 seconds/Q32 bytes implement C=2/5 segments/s^3 and signed cubic offset; no low-C profile.
+    //= reason=Q27 seconds/Q32 bytes implement C=2/5 segments/s^3 and signed cubic offset; no low-C profile.
     //# *  _C_: Constant that determines the aggressiveness of CUBIC in
     //# competing with other congestion control algorithms in high-BDP
     //# networks.  Please see Section 5 for more explanation on how it is
@@ -448,12 +446,12 @@ impl Cubic {
     //# 3
     //# second
     //= https://www.rfc-editor.org/rfc/rfc9438#section-4.1.2
-    //= reason=Q22 seconds/Q32 bytes implement C=2/5 segments/s^3 and signed cubic offset; no low-C profile.
+    //= reason=Q27 seconds/Q32 bytes implement C=2/5 segments/s^3 and signed cubic offset; no low-C profile.
     //# *  W_cubic(_t_): The congestion window in segments at time _t_ in
     //# seconds based on the cubic increase function, as described in
     //# Section 4.2.
     //= https://www.rfc-editor.org/rfc/rfc9438#section-4.2
-    //= reason=Q22 seconds/Q32 bytes implement C=2/5 segments/s^3 and signed cubic offset; no low-C profile.
+    //= reason=Q27 seconds/Q32 bytes implement C=2/5 segments/s^3 and signed cubic offset; no low-C profile.
     //# CUBIC uses the following window increase function:
     //#
     //# 3
@@ -486,13 +484,13 @@ impl Cubic {
     //# where _cwnd_epoch_ is the congestion window at the beginning of the
     //# current congestion avoidance stage.
     //= https://www.rfc-editor.org/rfc/rfc9438#section-5.1
-    //= reason=Q22 seconds/Q32 bytes implement C=2/5 segments/s^3 and signed cubic offset; no low-C profile.
+    //= reason=Q27 seconds/Q32 bytes implement C=2/5 segments/s^3 and signed cubic offset; no low-C profile.
     //# However, it is NOT
     //# RECOMMENDED to set _C_ to a very low value like 0.04, since CUBIC
     //# with a low _C_ cannot efficiently use the bandwidth in fast and long-
     //# distance networks.
     //= https://www.rfc-editor.org/rfc/rfc9438#section-5.1
-    //= reason=Q22 seconds/Q32 bytes implement C=2/5 segments/s^3 and signed cubic offset; no low-C profile.
+    //= reason=Q27 seconds/Q32 bytes implement C=2/5 segments/s^3 and signed cubic offset; no low-C profile.
     //# Therefore, _C_ SHOULD be set to 0.4.
     fn window(&self, time: u64, mss: u32) -> u64 {
         let (negative, delta) = if self.k < 0 {
