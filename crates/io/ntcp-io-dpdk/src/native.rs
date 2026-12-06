@@ -1535,11 +1535,15 @@ impl PacketIo for Dpdk {
     ) -> Result<TxOutcome, TransmitError> {
         let total_len = packet.checked_len().ok_or(TransmitError::InvalidInput)?;
         let TransmitRequest {
+            ipv4_checksum_offload,
             tcp_checksum_offload,
             segmentation,
             timestamp,
             when,
         } = request;
+        if ipv4_checksum_offload {
+            return Err(TransmitError::Unsupported);
+        }
         if segmentation.is_some() && (timestamp.is_some() || when.is_some()) {
             return Err(TransmitError::Unsupported);
         }

@@ -100,6 +100,11 @@ mod redirect;
 pub use redirect::{RedirectOutcome, RedirectRejection};
 mod arp;
 pub use arp::{CachedNeighbor, Ipv4NeighborTable, NeighborHold};
+mod rpc_egress;
+pub use rpc_egress::{
+    EgressPrefix, RPC_EGRESS_MAX_ENTRIES, RPC_EGRESS_NONE, RPC_ETH_IPV4_LEN, RpcEgressTable,
+    RpcRxL2L3, emit_tx_eth_ipv4_34b, validate_rx_eth_ipv4_tcp,
+};
 mod discovery;
 pub use discovery::{NeighborHop, NeighborReport, NeighborTicket, NeighborTransmit, NeighborWake};
 mod udp;

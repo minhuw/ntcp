@@ -29,6 +29,9 @@ pub struct ZeroCopyCapabilities {
 /// separate transmit methods take, together.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct TransmitRequest {
+    /// The device completes the IPv4 header checksum (scalar IPv4 frames with
+    /// header checksum zeroed).
+    pub ipv4_checksum_offload: bool,
     /// The device completes the TCP checksum, as for
     /// `transmit_tcp_checksum_offload`.
     pub tcp_checksum_offload: bool,
@@ -95,11 +98,15 @@ fn transmit_contiguous<P: PacketIo + ?Sized>(
     request: TransmitRequest,
 ) -> Result<TxOutcome, TransmitError> {
     let TransmitRequest {
+        ipv4_checksum_offload,
         tcp_checksum_offload,
         segmentation,
         timestamp,
         when,
     } = request;
+    if ipv4_checksum_offload {
+        return Err(TransmitError::Unsupported);
+    }
     if let Some(segmentation) = segmentation {
         if timestamp.is_some() || when.is_some() {
             return Err(TransmitError::Unsupported);
@@ -303,6 +310,47 @@ pub enum BorrowedFrame {
     /// or the closure returned `false`). Call `receive_frame_into` /
     /// `receive_frame` to take it normally.
     Deferred,
+}
+
+/// Maximum packets returned in one burst RX call.
+pub const RX_BURST_MAX: usize = 32;
+
+/// One packet slot borrowed directly from a backend's active RX burst ring.
+///
+/// The `data` pointer covers `len` bytes and remains valid until the caller
+/// invokes [`PacketIo::release_rx_burst`] or transfers ownership via
+/// [`PacketIo::promote_rx_slot`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct RxBurstSlot {
+    pub data: *const u8,
+    pub len: u16,
+    pub l3_good: bool,
+    pub l4_good: bool,
+    pub slot_token: u32,
+    pub rss_hash: u32,
+    pub fdir_mark: u32,
+}
+
+impl Default for RxBurstSlot {
+    fn default() -> Self {
+        Self {
+            data: core::ptr::null(),
+            len: 0,
+            l3_good: false,
+            l4_good: false,
+            slot_token: 0,
+            rss_hash: 0,
+            fdir_mark: 0,
+        }
+    }
+}
+
+/// Hardware offload flags for [`PacketIo::transmit_rpc_copy_staged`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RpcTxFlags {
+    pub ipv4_checksum_offload: bool,
+    pub tcp_checksum_offload: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -742,6 +790,44 @@ pub trait PacketIo {
     // allocates heap chunks, for a backend that copies on transmit.
     fn tx_chunk_source(&self) -> Box<dyn TxChunkSource> {
         Box::new(HeapChunkSource::default())
+    }
+
+    // Whether this backend implements the burst RPC RX/TX hooks below.
+    fn rpc_burst_supported(&self) -> bool {
+        false
+    }
+
+    // Receive up to `out.len()` direct packet descriptors into `out` without
+    // allocating `RxFrame`s. Each returned slot stays valid until
+    // `release_rx_burst` or `promote_rx_slot`.
+    fn receive_rx_burst(&mut self, _out: &mut [RxBurstSlot]) -> io::Result<usize> {
+        Ok(0)
+    }
+
+    // Release all unpromoted slots from the active burst returned by
+    // `receive_rx_burst` (e.g., via one bulk mbuf free).
+    fn release_rx_burst(&mut self, _count: usize) {}
+
+    // Promote one slot from the active RX burst into an owned `RxFrame` for
+    // slow-path or out-of-order handling.
+    fn promote_rx_slot(&mut self, _slot_token: u32) -> io::Result<Option<RxFrame>> {
+        Ok(None)
+    }
+
+    // Copy one small RPC header + payload into the backend's TX stage without
+    // ringing the device doorbell until `flush_rpc_staged` or stage full.
+    fn transmit_rpc_copy_staged(
+        &mut self,
+        _header: &[u8],
+        _payload: &[u8],
+        _flags: RpcTxFlags,
+    ) -> Result<TxOutcome, TransmitError> {
+        Err(TransmitError::Unsupported)
+    }
+
+    // Flush staged RPC transmit frames to the device in one burst.
+    fn flush_rpc_staged(&mut self) -> io::Result<usize> {
+        self.flush_transmit()
     }
 }
 

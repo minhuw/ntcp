@@ -956,12 +956,17 @@ impl PacketIo for AfXdp {
     ) -> Result<TxOutcome, TransmitError> {
         let total = packet.checked_len().ok_or(TransmitError::InvalidInput)?;
         let TransmitRequest {
+            ipv4_checksum_offload,
             tcp_checksum_offload,
             segmentation,
             timestamp,
             when,
         } = request;
-        if segmentation.is_some() || tcp_checksum_offload || when.is_some() {
+        if ipv4_checksum_offload
+            || segmentation.is_some()
+            || tcp_checksum_offload
+            || when.is_some()
+        {
             return Err(TransmitError::Unsupported);
         }
         if let Some(ts) = timestamp {
