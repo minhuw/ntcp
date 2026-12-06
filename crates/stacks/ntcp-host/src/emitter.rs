@@ -280,6 +280,128 @@ impl From<Error> for DatagramError {
     }
 }
 
+/// Parameters of a connected TCP GSO aggregate offered for single-pass
+/// synchronous emission.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TcpGsoDescriptor {
+    pub owner: ntcp::ConnectionId,
+    pub header: ntcp::IpHeader,
+    /// Total aggregate TCP length (`tcp_header_len + payload_len`).
+    pub aggregate_tcp_len: usize,
+    /// Length of one physical segment's TCP header + options (`20..=60`).
+    pub tcp_header_len: usize,
+    /// Maximum TCP payload carried by each segmented wire packet (`mss`).
+    pub segment_payload_len: usize,
+}
+
+/// Validated egress grant produced by [`Host::encapsulate_connected_tcp_gso`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ConnectedGsoGrant {
+    /// Physical IP packet length of one segmented wire packet
+    /// (`ip_header_len + tcp_header_len + segment_payload_len`).
+    pub segment_ip_len: u32,
+    /// Encoded IP header length (`20` for IPv4, `40` for IPv6).
+    pub ip_header_len: usize,
+    /// Physical receipt certifying every segment's wire size (`dont_fragment = true`).
+    pub receipt: ntcp::PhysicalReceipt,
+}
+
+/// Outcome of offering a synchronous TCP GSO aggregate on its live connected
+/// route.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FreshGroupSubmission {
+    /// Handed to the backend; pass this receipt to commit the group.
+    Submitted(ntcp::PhysicalReceipt),
+    /// Not submitted by the backend (`WouldBlock`, `Rejected`, `NotSubmitted`,
+    /// or `Unknown`).
+    NotSubmitted(BackendOutcome),
+}
+
+/// Write the outer IP header of an unfragmentable TCP GSO/TSO aggregate into
+/// `space` in one pass.
+///
+/// For IPv4, writes an optionless 20-byte header with `DF = 1`, `ip_id = 0`,
+/// and a zeroed header checksum (`[0, 0]`) per HW TSO / IP checksum offload
+/// convention without computing a throwaway software checksum. For IPv6,
+/// writes the 40-byte base header via [`ntcp_ip6::write_plain_tcp_header`].
+#[inline]
+pub fn write_tcp_gso_ip_header(
+    space: &mut [u8],
+    header: ntcp::IpHeader,
+    tcp_total_len: usize,
+) -> Result<usize, Error> {
+    if tcp_total_len == 0 || header.hop_limit == 0 || header.dscp > 63 || header.ecn > 3 {
+        return Err(ntcp_ip::Error::Invalid.into());
+    }
+    match (header.ip.source, header.ip.destination) {
+        (IpAddr::V4(source), IpAddr::V4(destination)) => {
+            let total = tcp_total_len
+                .checked_add(ntcp_ip::IPV4_HEADER)
+                .and_then(|len| u16::try_from(len).ok())
+                .ok_or(ntcp_ip::Error::Length)?;
+            let out = space
+                .get_mut(..ntcp_ip::IPV4_HEADER)
+                .ok_or(ntcp_ip::Error::Length)?;
+            out[0] = 0x45;
+            out[1] = (header.dscp << 2) | header.ecn;
+            out[2..4].copy_from_slice(&total.to_be_bytes());
+            out[4..8].copy_from_slice(&[0, 0, 0x40, 0]);
+            out[8] = header.hop_limit;
+            out[9] = ntcp_ip::PROTOCOL_TCP;
+            out[10..12].fill(0);
+            out[12..16].copy_from_slice(&source.octets());
+            out[16..20].copy_from_slice(&destination.octets());
+            Ok(ntcp_ip::IPV4_HEADER)
+        }
+        (IpAddr::V6(_), IpAddr::V6(_)) => {
+            Ok(ntcp_ip6::write_plain_tcp_header(space, header, tcp_total_len)?)
+        }
+        _ => Err(ntcp_ip::Error::Version.into()),
+    }
+}
+
+/// Encode the outer IP header (zeroed IPv4 checksum for HW TSO offload, or
+/// 40-byte IPv6 base header) and zero-checksum TCP aggregate header for `view`
+/// into `buf[link_header..]` in one pass. Returns the encoded IP + TCP header
+/// length (`resident_ip_len`).
+#[inline]
+pub fn encode_tcp_gso_header(
+    buf: &mut [u8],
+    link_header: usize,
+    view: &ntcp::TransmitGroupView<'_>,
+) -> Result<usize, Error> {
+    if !view.packet.ipv4_options.is_empty() {
+        return Err(Error::Unsupported);
+    }
+    let ip_len = if view.packet.ip.source.is_ipv4() {
+        ntcp_ip::IPV4_HEADER
+    } else {
+        ntcp_ip6::IPV6_HEADER
+    };
+    let tcp_offset = link_header.checked_add(ip_len).ok_or(Error::Capacity)?;
+    let tcp_space = buf.get_mut(tcp_offset..).ok_or(Error::Capacity)?;
+    let tcp_len = ntcp::wire::encode_header_zero_checksum(
+        view.packet.ip,
+        view.header,
+        view.options,
+        tcp_space,
+    )
+    .map_err(|_| Error::Unsupported)?;
+    if tcp_len.checked_add(view.payload_len) != Some(view.packet.len) {
+        return Err(Error::Obsolete);
+    }
+    let ip_header = ntcp::IpHeader {
+        ip: view.packet.ip,
+        hop_limit: view.packet.hop_limit,
+        dscp: view.packet.dscp,
+        ecn: view.packet.ecn,
+    };
+    let written_ip =
+        write_tcp_gso_ip_header(&mut buf[link_header..tcp_offset], ip_header, view.packet.len)?;
+    debug_assert_eq!(written_ip, ip_len);
+    Ok(written_ip + tcp_len)
+}
+
 pub(crate) fn header_len(ipv4: bool) -> usize {
     if ipv4 {
         ntcp_ip::IPV4_HEADER

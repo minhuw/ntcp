@@ -96,6 +96,72 @@ fn v6(b: &[u8]) -> Ipv6Addr {
     a.copy_from_slice(b);
     a.into()
 }
+
+/// A complete, extension-free, unfragmented IPv6 datagram carrying TCP
+/// (RFC 8200 section 3). Version, exact Payload Length, and Next Header == 6
+/// are validated in one pass with no chain walk or allocation; all Hop Limit
+/// values (including zero) are preserved for destination processing.
+#[derive(Clone, Copy)]
+pub struct PlainTcp6<'a> {
+    bytes: &'a [u8],
+}
+
+impl<'a> PlainTcp6<'a> {
+    #[inline]
+    pub fn parse(bytes: &'a [u8]) -> Option<Self> {
+        let header = bytes.first_chunk::<IPV6_HEADER>()?;
+        if header[0] >> 4 != 6
+            || header[6] != PROTOCOL_TCP
+            || IPV6_HEADER + usize::from(u16::from_be_bytes([header[4], header[5]])) != bytes.len()
+        {
+            return None;
+        }
+        Some(Self { bytes })
+    }
+
+    /// A plain IPv6/TCP datagram whose TCP header occupies the entire IPv6
+    /// payload (e.g. a pure ACK). The transport still validates the TCP
+    /// checksum, options and flags.
+    #[inline]
+    pub fn parse_header_only(bytes: &'a [u8]) -> Option<Self> {
+        let tcp_words = bytes.get(IPV6_HEADER + 12)? >> 4;
+        if tcp_words < 5 || bytes.len() != IPV6_HEADER + usize::from(tcp_words) * 4 {
+            return None;
+        }
+        Self::parse(bytes)
+    }
+
+    #[inline]
+    pub fn bytes(self) -> &'a [u8] {
+        self.bytes
+    }
+
+    /// The wire source and destination of the validated IPv6 base header.
+    #[inline]
+    pub fn addresses(self) -> (Ipv6Addr, Ipv6Addr) {
+        (v6(&self.bytes[8..24]), v6(&self.bytes[24..40]))
+    }
+
+    #[inline]
+    pub fn ip(self) -> IpMetadata {
+        metadata(self.bytes)
+    }
+
+    #[inline]
+    pub fn traffic_class(self) -> u8 {
+        (self.bytes[0] << 4) | (self.bytes[1] >> 4)
+    }
+
+    #[inline]
+    pub fn hop_limit(self) -> u8 {
+        self.bytes[7]
+    }
+
+    #[inline]
+    pub fn payload(self) -> &'a [u8] {
+        &self.bytes[IPV6_HEADER..]
+    }
+}
 // Validate a complete header; declared packet length may exceed the supplied
 // bytes for ICMP quotes. Callers must check it before slicing packet data.
 //= https://www.rfc-editor.org/rfc/rfc8200#section-3
@@ -467,15 +533,20 @@ impl FragmentPacket<'_> {
 pub fn parse_fragment(bytes: &[u8]) -> Result<FragmentPacket<'_>, Error> {
     let chain = receive(bytes)?;
     let Some(f) = chain.fragment() else {
-        let packet = parse(bytes)?;
+        let upper = chain.header_len();
+        let protocol = chain.protocol();
         return Ok(FragmentPacket {
-            ip: packet.ip,
-            traffic_class: packet.traffic_class,
-            hop_limit: packet.hop_limit,
-            protocol: packet.protocol,
+            ip: metadata(bytes),
+            traffic_class: (bytes[0] << 4) | (bytes[1] >> 4),
+            hop_limit: bytes[7],
+            protocol,
             fragment: None,
-            header: &bytes[..chain.header_len()],
-            payload: packet.payload,
+            header: &bytes[..upper],
+            payload: if protocol == ntcp_ip_common::ipv6::NO_NEXT_HEADER {
+                &bytes[upper..upper]
+            } else {
+                &bytes[upper..]
+            },
             chain,
         });
     };
@@ -772,5 +843,105 @@ mod tests {
             write_plain_tcp_header(&mut headroom, v4_header, 20),
             Err(Error::Version)
         );
+    }
+
+    #[test]
+    fn plain_tcp6_parses_valid_and_rejects_extensions_fragments_and_bad_bounds() {
+        let src = Ipv6Addr::new(0x2001, 0xdb8, 0, 1, 0, 0, 0, 1);
+        let dst = Ipv6Addr::new(0x2001, 0xdb8, 0, 2, 0, 0, 0, 2);
+        let mut pkt = [0u8; IPV6_HEADER + 32 + 16];
+        let tcp_len = 32 + 16;
+        let header = Header {
+            ip: IpMetadata {
+                source: src.into(),
+                destination: dst.into(),
+            },
+            hop_limit: 64,
+            dscp: 18,
+            ecn: 2,
+        };
+        assert_eq!(
+            write_plain_tcp_header(&mut pkt[..IPV6_HEADER], header, tcp_len),
+            Ok(IPV6_HEADER)
+        );
+        // 32-byte TCP header (data offset = 8 words) + 16 bytes payload.
+        pkt[IPV6_HEADER + 12] = 8 << 4;
+        for (i, b) in pkt[IPV6_HEADER + 32..].iter_mut().enumerate() {
+            *b = i as u8;
+        }
+
+        let parsed = PlainTcp6::parse(&pkt).expect("valid plain IPv6/TCP");
+        assert_eq!(parsed.bytes(), &pkt);
+        assert_eq!(parsed.addresses(), (src, dst));
+        assert_eq!(parsed.ip(), header.ip);
+        assert_eq!(parsed.traffic_class(), (18 << 2) | 2);
+        assert_eq!(parsed.hop_limit(), 64);
+        assert_eq!(parsed.payload(), &pkt[IPV6_HEADER..]);
+        // Payload-bearing packet is not header-only.
+        assert!(PlainTcp6::parse_header_only(&pkt).is_none());
+
+        // Hop limit 0 is valid on destination RX (RFC 8200 section 3).
+        let mut hl0 = pkt;
+        hl0[7] = 0;
+        assert_eq!(PlainTcp6::parse(&hl0).unwrap().hop_limit(), 0);
+
+        // Header-only TCP (20B and 32B) passes parse_header_only.
+        for tcp_hdr in [20usize, 32] {
+            let mut ack = [0u8; IPV6_HEADER + 32];
+            write_plain_tcp_header(&mut ack[..IPV6_HEADER], header, tcp_hdr).unwrap();
+            ack[IPV6_HEADER + 12] = ((tcp_hdr / 4) as u8) << 4;
+            let exact = &ack[..IPV6_HEADER + tcp_hdr];
+            let p = PlainTcp6::parse_header_only(exact).expect("header-only IPv6/TCP");
+            assert_eq!(p.payload().len(), tcp_hdr);
+            // Invalid TCP data offset (<5) is rejected by parse_header_only.
+            let mut bad_doff = ack;
+            bad_doff[IPV6_HEADER + 12] = 4 << 4;
+            assert!(PlainTcp6::parse_header_only(&bad_doff[..IPV6_HEADER + tcp_hdr]).is_none());
+        }
+
+        // Rejects non-TCP Next Headers, extension headers, and Fragment header.
+        for nh in [0u8, 17, 43, 44, 58, 59, 60] {
+            let mut ext = pkt;
+            ext[6] = nh;
+            assert!(PlainTcp6::parse(&ext).is_none(), "nh={nh}");
+        }
+        // Rejects wrong version, truncated base header, mismatched payload length.
+        let mut v4 = pkt;
+        v4[0] = 0x45;
+        assert!(PlainTcp6::parse(&v4).is_none());
+        assert!(PlainTcp6::parse(&pkt[..IPV6_HEADER - 1]).is_none());
+        assert!(PlainTcp6::parse(&pkt[..pkt.len() - 1]).is_none());
+        let mut extra = [0u8; IPV6_HEADER + 32 + 17];
+        extra[..pkt.len()].copy_from_slice(&pkt);
+        assert!(PlainTcp6::parse(&extra).is_none());
+    }
+
+    #[test]
+    fn parse_fragment_unfragmented_matches_parse_exactly() {
+        let ip = IpMetadata {
+            source: Ipv6Addr::new(0x2001, 0xdb8, 0, 1, 0, 0, 0, 1).into(),
+            destination: Ipv6Addr::new(0x2001, 0xdb8, 0, 2, 0, 0, 0, 2).into(),
+        };
+        let header = Header {
+            ip,
+            hop_limit: 55,
+            dscp: 10,
+            ecn: 1,
+        };
+        for next in [PROTOCOL_TCP, PROTOCOL_UDP, 58, ntcp_ip_common::ipv6::NO_NEXT_HEADER] {
+            let mut pkt = [0u8; IPV6_HEADER + 24];
+            pkt[IPV6_HEADER..].fill(0x5a);
+            encode_datagram(&mut pkt, header, next, 24).unwrap();
+            let p = parse(&pkt).unwrap();
+            let pf = parse_fragment(&pkt).unwrap();
+            assert_eq!(pf.fragment, None);
+            assert_eq!(pf.ip, p.ip);
+            assert_eq!(pf.traffic_class, p.traffic_class);
+            assert_eq!(pf.hop_limit, p.hop_limit);
+            assert_eq!(pf.protocol, p.protocol);
+            assert_eq!(pf.header, &pkt[..IPV6_HEADER]);
+            assert_eq!(pf.payload, p.payload);
+            assert_eq!(pf.base_layout(), p.base_layout());
+        }
     }
 }

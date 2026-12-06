@@ -682,6 +682,30 @@ impl Host {
         if self.neighbors.port(context.link).is_none() {
             return Ok(None);
         }
+        // Fast exit: Neighbor Discovery rides ICMPv6 (58) types 135..=137.
+        // An unextended packet whose Next Header is not ICMPv6 or an extension
+        // header, or an unextended ICMPv6 packet of another type, cannot be ND.
+        if let Some(header) = frame.first_chunk::<{ ntcp_ip6::IPV6_HEADER }>()
+            && header[0] >> 4 == 6
+        {
+            let next = header[6];
+            if next == ICMPV6 {
+                if !matches!(
+                    frame.get(ntcp_ip6::IPV6_HEADER),
+                    Some(&(SOLICITATION | ADVERTISEMENT | REDIRECT))
+                ) {
+                    return Ok(None);
+                }
+            } else if !matches!(
+                next,
+                ntcp_ip_common::ipv6::HOP_BY_HOP
+                    | ntcp_ip_common::ipv6::ROUTING
+                    | ntcp_ip_common::ipv6::FRAGMENT
+                    | ntcp_ip_common::ipv6::DESTINATION_OPTIONS
+            ) {
+                return Ok(None);
+            }
+        }
         let Ok(packet) = ntcp_ip6::parse_fragment(frame) else {
             return Ok(None);
         };

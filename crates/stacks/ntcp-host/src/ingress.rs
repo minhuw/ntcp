@@ -616,6 +616,14 @@ impl Host {
                 Piece::ipv4(&packet)
             }
             6 if capabilities.ipv6 == crate::Ipv6Receive::BaseHeader => {
+                if let Some(header) = frame.first_chunk::<{ ntcp_ip6::IPV6_HEADER }>()
+                    && processed_upper_layer(header[6])
+                    && ntcp_ip6::IPV6_HEADER
+                        + usize::from(u16::from_be_bytes([header[4], header[5]]))
+                        == frame.len()
+                {
+                    return Ok(Received::Datagram(whole));
+                }
                 let packet = ntcp_ip6::parse_fragment(frame)?;
                 // This profile has no extension header receive processing
                 // or reassembly of a variable unfragmentable part.
@@ -759,9 +767,10 @@ impl Host {
             .inspect_err(|&error| self.count_header_error(frame, error))?)
     }
 
-    /// Deliver a complete, optionless physical IPv4/TCP datagram directly.
-    /// A caller receiving a different kind of packet, or holding a transmit
-    /// reservation that could defer input, continues with `receive_processed`.
+    /// Deliver a complete, optionless physical IPv4/TCP or extension-free
+    /// IPv6/TCP datagram directly. A caller receiving a different kind of
+    /// packet, or holding a transmit reservation that could defer input,
+    /// continues with `receive_processed`.
     #[allow(clippy::too_many_arguments)]
     pub fn receive_tcp_frame(
         &mut self,
@@ -776,29 +785,35 @@ impl Host {
         if endpoint.has_output_reservations() {
             return Ok(None);
         }
-        let Some(tcp) = ntcp_ip::PlainTcp::parse(bytes) else {
-            return Ok(None);
-        };
-        self.receive_plain_tcp(endpoint, context, now, tcp, frame, metadata, outgoing_dscp)
-            .map(Some)
+        if let Some(tcp) = ntcp_ip::PlainTcp::parse(bytes) {
+            return self
+                .receive_plain_tcp(endpoint, context, now, tcp, frame, metadata, outgoing_dscp)
+                .map(Some);
+        }
+        if let Some(tcp6) = ntcp_ip6::PlainTcp6::parse(bytes) {
+            return self
+                .receive_plain_tcp6(endpoint, context, now, tcp6, frame, metadata, outgoing_dscp)
+                .map(Some);
+        }
+        Ok(None)
     }
 
-    /// Deliver an IPv4/TCP header validated while delimiting its link frame.
-    /// A caller that can defer reserved input checks the endpoint's output
-    /// reservations before delivery.
-    #[allow(clippy::too_many_arguments)]
-    pub fn receive_plain_tcp(
+    /// Validate port capabilities, GRO/LRO admission, and local destination
+    /// ownership for a parsed [`ntcp_ip::PlainTcp`] datagram without entering
+    /// `endpoint`. Callers batching segments into `Endpoint::input_batch` call
+    /// this per segment and [`Host::take_endpoint_progress`] after the batch.
+    #[inline]
+    pub fn admit_plain_tcp(
         &mut self,
-        endpoint: &mut ntcp::Endpoint,
+        endpoint: &ntcp::Endpoint,
         context: IngressContext,
         now: Instant,
         tcp: ntcp_ip::PlainTcp<'_>,
-        frame: &mut Option<ntcp::RxFrame>,
         metadata: RxPacketMetadata,
-        outgoing_dscp: u8,
-    ) -> Result<InputDisposition, Error> {
+    ) -> Result<(), Error> {
         let bytes = tcp.bytes();
-        let (source, destination) = tcp.addresses();
+        let (_, destination) = tcp.addresses();
+        let lro = metadata.tcp_segment_size.is_some();
         let local = crate::LocalDestination {
             link: context.link,
             address: destination,
@@ -806,13 +821,23 @@ impl Host {
         };
         let uncached = if let Some((key, port)) = self.plain_ingress
             && key == local
-            && bytes.len() <= port.max_ip_packet
-            && (metadata.tcp_segment_size.is_none() || port.gro)
+            && (!lro || port.gro)
+            && bytes.len()
+                <= if lro {
+                    usize::from(u16::MAX)
+                } else {
+                    port.max_ip_packet
+                }
         {
             None
         } else {
             let port = self.port(context.link)?.receive;
-            if bytes.len() > port.max_ip_packet {
+            let max_len = if lro && port.gro {
+                usize::from(u16::MAX)
+            } else {
+                port.max_ip_packet
+            };
+            if bytes.len() > max_len {
                 return Err(Error::Unsupported);
             }
             if port.ipv4.source_routes().is_none() {
@@ -836,11 +861,30 @@ impl Host {
         }
         if let Some(port) = uncached {
             self.owned_on_link(context, destination.into())?;
-            if metadata.tcp_segment_size.is_some() && !port.gro {
+            if lro && !port.gro {
                 return Err(Error::Unsupported);
             }
             self.plain_ingress = Some((local, port));
         }
+        Ok(())
+    }
+
+    /// Deliver an IPv4/TCP header validated while delimiting its link frame.
+    /// A caller that can defer reserved input checks the endpoint's output
+    /// reservations before delivery.
+    #[allow(clippy::too_many_arguments)]
+    pub fn receive_plain_tcp(
+        &mut self,
+        endpoint: &mut ntcp::Endpoint,
+        context: IngressContext,
+        now: Instant,
+        tcp: ntcp_ip::PlainTcp<'_>,
+        frame: &mut Option<ntcp::RxFrame>,
+        metadata: RxPacketMetadata,
+        outgoing_dscp: u8,
+    ) -> Result<InputDisposition, Error> {
+        self.admit_plain_tcp(endpoint, context, now, tcp, metadata)?;
+        let (source, destination) = tcp.addresses();
         self.make_binding_room(endpoint)?;
         let disposition = endpoint.input_plain_ipv4_tcp_backed(
             now,
@@ -858,9 +902,110 @@ impl Host {
         Ok(disposition)
     }
 
+    /// Validate port capabilities, GRO/LRO admission, and local destination
+    /// ownership for a parsed [`ntcp_ip6::PlainTcp6`] datagram without entering
+    /// `endpoint`. Callers batching segments into `Endpoint::input_batch` call
+    /// this per segment and [`Host::take_endpoint_progress`] after the batch.
+    #[inline]
+    pub fn admit_plain_tcp6(
+        &mut self,
+        endpoint: &ntcp::Endpoint,
+        context: IngressContext,
+        now: Instant,
+        tcp: ntcp_ip6::PlainTcp6<'_>,
+        metadata: RxPacketMetadata,
+    ) -> Result<(), Error> {
+        const MAX_IPV6_LRO: usize = ntcp_ip6::IPV6_HEADER + u16::MAX as usize;
+        let bytes = tcp.bytes();
+        let (_, destination) = tcp.addresses();
+        let lro = metadata.tcp_segment_size.is_some();
+        let local = crate::LocalDestination {
+            link: context.link,
+            address: destination,
+            revision: self.paths.revision(),
+        };
+        let uncached = if let Some((key, port)) = self.plain_ingress6
+            && key == local
+            && (!lro || port.gro)
+            && bytes.len() <= if lro { MAX_IPV6_LRO } else { port.max_ip_packet }
+        {
+            None
+        } else {
+            let port = self.port(context.link)?.receive;
+            let max_len = if lro && port.gro {
+                MAX_IPV6_LRO
+            } else {
+                port.max_ip_packet
+            };
+            if bytes.len() > max_len {
+                return Err(Error::Unsupported);
+            }
+            if port.ipv6 == crate::Ipv6Receive::Disabled {
+                return Err(self.version_refused(now, bytes, DropReason::Ipv6Disabled));
+            }
+            let ip_destination = core::net::IpAddr::V6(destination);
+            let owned = crate::LocalDestination {
+                link: local.link,
+                address: ip_destination,
+                revision: local.revision,
+            };
+            if self.local.get() != Some(owned) {
+                self.owned_in_context(context, ip_destination)?;
+            }
+            Some(port)
+        };
+        // Both the current cache entry and port lookup identify this host's link.
+        debug_assert_eq!(context.context(), self.paths.context());
+        if endpoint.managed_context() != Some(context.context()) {
+            return Err(Error::InvalidContext);
+        }
+        if let Some(port) = uncached {
+            self.owned_on_link(context, destination.into())?;
+            if lro && !port.gro {
+                return Err(Error::Unsupported);
+            }
+            self.plain_ingress6 = Some((local, port));
+        }
+        Ok(())
+    }
+
+    /// Deliver an extension-free, unfragmented IPv6/TCP header validated in
+    /// one pass (mirroring [`Host::receive_plain_tcp`]). A caller that can
+    /// defer reserved input checks the endpoint's output reservations before
+    /// delivery.
+    #[allow(clippy::too_many_arguments)]
+    pub fn receive_plain_tcp6(
+        &mut self,
+        endpoint: &mut ntcp::Endpoint,
+        context: IngressContext,
+        now: Instant,
+        tcp: ntcp_ip6::PlainTcp6<'_>,
+        frame: &mut Option<ntcp::RxFrame>,
+        metadata: RxPacketMetadata,
+        outgoing_dscp: u8,
+    ) -> Result<InputDisposition, Error> {
+        self.admit_plain_tcp6(endpoint, context, now, tcp, metadata)?;
+        self.make_binding_room(endpoint)?;
+        let disposition = endpoint.input_backed_with_path_provider(
+            now,
+            context.link,
+            tcp.ip(),
+            tcp.traffic_class(),
+            None,
+            tcp.payload(),
+            frame,
+            metadata,
+            outgoing_dscp,
+            self,
+        )?;
+        self.take_progress(endpoint);
+        Ok(disposition)
+    }
+
     /// Receive and process a datagram on this host in one pass. A complete
-    /// physical IPv4 packet carries its validated header into destination
-    /// processing. Fragments and neighbor traffic use the receive service.
+    /// physical IPv4 or extension-free IPv6 packet carries its validated
+    /// header directly into destination processing. Fragments, IPv6 extension
+    /// headers, and neighbor traffic use the receive service.
     ///
     /// Returns `Ok(None)` when the frame was consumed internally (for example,
     /// a buffered fragment or neighbor-discovery/non-datagram control frame)
@@ -874,12 +1019,35 @@ impl Host {
         out: &'a mut [u8],
         timestamps: Option<&mut dyn Ipv4TimestampProvider>,
     ) -> Result<Option<Processed<'a>>, Error> {
+        self.receive_processed_lro(context, now, frame, link_multicast, false, out, timestamps)
+    }
+
+    /// [`Host::receive_processed`] with an explicit HW LRO / GRO flag: when
+    /// `lro` is true and the arrival port advertises `gro`, coalesced
+    /// unfragmented IPv4/IPv6 packets up to the family wire limit (65,535 /
+    /// 65,575 octets) are admitted even when larger than `max_ip_packet`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn receive_processed_lro<'a>(
+        &mut self,
+        context: IngressContext,
+        now: Instant,
+        frame: &'a [u8],
+        link_multicast: bool,
+        lro: bool,
+        out: &'a mut [u8],
+        timestamps: Option<&mut dyn Ipv4TimestampProvider>,
+    ) -> Result<Option<Processed<'a>>, Error> {
         if frame
             .get(..8)
             .is_some_and(|h| h[0] >> 4 == 4 && u16::from_be_bytes([h[6], h[7]]) & !0x4000 == 0)
         {
             let capabilities = self.port(context.link)?.receive;
-            if frame.len() > capabilities.max_ip_packet {
+            let max_len = if lro && capabilities.gro {
+                usize::from(u16::MAX)
+            } else {
+                capabilities.max_ip_packet
+            };
+            if frame.len() > max_len {
                 return Err(Error::Unsupported);
             }
             let packet = self.receive_ipv4(now, frame, capabilities.ipv4)?;
@@ -901,10 +1069,90 @@ impl Host {
             let processed = self.process_header(datagram, packet, capabilities.ipv4, clock)?;
             return processed.map(Some).ok_or(ntcp_ip::Error::Options.into());
         }
+        if let Some(processed) =
+            self.try_receive_plain_ipv6_processed(context, now, frame, link_multicast, lro)?
+        {
+            return Ok(Some(processed));
+        }
         match self.receive(context, now, frame, link_multicast, out)? {
             Received::Datagram(datagram) => self.process(datagram, timestamps).map(Some),
             _ => Ok(None),
         }
+    }
+
+    // One-pass receive + destination processing for an ordinary unfragmented,
+    // extension-free IPv6 packet (TCP, UDP, or non-ND ICMPv6). Returns
+    // `Ok(None)` when the packet needs the general receive path (not IPv6,
+    // shorter than base header, carries extension/fragment headers,
+    // unrecognized Next Header, No Next Header, or ND ICMPv6 types 135..=137).
+    pub(crate) fn try_receive_plain_ipv6_processed<'a>(
+        &mut self,
+        context: IngressContext,
+        now: Instant,
+        frame: &'a [u8],
+        link_multicast: bool,
+        lro: bool,
+    ) -> Result<Option<Processed<'a>>, Error> {
+        let Some(header) = frame.first_chunk::<{ ntcp_ip6::IPV6_HEADER }>() else {
+            return Ok(None);
+        };
+        if header[0] >> 4 != 6 {
+            return Ok(None);
+        }
+        let protocol = header[6];
+        let is_plain_upper = match protocol {
+            ntcp_ip6::PROTOCOL_TCP | ntcp_ip6::PROTOCOL_UDP => true,
+            58 => !matches!(frame.get(ntcp_ip6::IPV6_HEADER), Some(&(135..=137))),
+            _ => false,
+        };
+        if !is_plain_upper {
+            return Ok(None);
+        }
+        let capabilities = self.port(context.link)?.receive;
+        let max_len = if lro && capabilities.gro {
+            ntcp_ip6::IPV6_HEADER + usize::from(u16::MAX)
+        } else {
+            capabilities.max_ip_packet
+        };
+        if frame.len() > max_len {
+            return Err(Error::Unsupported);
+        }
+        if capabilities.ipv6 == crate::Ipv6Receive::Disabled {
+            return Err(self.version_refused(now, frame, DropReason::Ipv6Disabled));
+        }
+        let declared =
+            ntcp_ip6::IPV6_HEADER + usize::from(u16::from_be_bytes([header[4], header[5]]));
+        if frame.len() != declared {
+            return Err(
+                if capabilities.ipv6 == crate::Ipv6Receive::Extensions && frame.len() < declared {
+                    ntcp_ip::Error::Truncated
+                } else {
+                    ntcp_ip::Error::Length
+                }
+                .into(),
+            );
+        }
+        let source = IpAddr::from(<[u8; 16]>::try_from(&header[8..24]).unwrap());
+        let destination = IpAddr::from(<[u8; 16]>::try_from(&header[24..40]).unwrap());
+        self.owned_in_context(context, destination)?;
+        let traffic_class = (header[0] << 4) | (header[1] >> 4);
+        Ok(Some(Processed {
+            envelope: ProcessedEnvelope {
+                envelope: Envelope {
+                    link_multicast,
+                    ..Envelope::physical(context, frame.len(), true)
+                },
+                ip: IpMetadata {
+                    source,
+                    destination,
+                },
+                traffic_class,
+                protocol,
+                header_len: ntcp_ip6::IPV6_HEADER,
+                options: Ipv4Options::default(),
+            },
+            bytes: frame,
+        }))
     }
 
     // An arriving IPv4 packet refused with `error` (`ipv4_header_errors`).
@@ -998,6 +1246,15 @@ impl Host {
             local,
             link_multicast,
         };
+        if processed_upper_layer(frame[6]) {
+            return Ok(Received::Datagram(Datagram {
+                envelope: Envelope {
+                    link_multicast,
+                    ..Envelope::physical(context, frame.len(), true)
+                },
+                bytes: frame,
+            }));
+        }
         if let Some(fragment) = ntcp_ip6::FragmentHeader::locate(frame)
             .filter(|f| f.fragment_offset != 0 || f.more_fragments)
         {

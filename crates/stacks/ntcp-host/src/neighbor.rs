@@ -221,6 +221,9 @@ struct Entry {
     // submitted, failure). For STALE, which has no timer, when the entry
     // became STALE: the order in which idle entries are reclaimed.
     deadline: Instant,
+    // Earliest time at which an upper-layer confirmation for a REACHABLE
+    // entry re-arms ReachableTime and draws fresh jitter.
+    confirm_after: Instant,
     // Solicitations possibly or definitely submitted in INCOMPLETE or PROBE.
     sent: u8,
 }
@@ -289,6 +292,25 @@ impl<T: Copy + PartialEq> NdTables<T> {
         });
         debug_assert_eq!(next, self.tables.next_deadline());
         next
+    }
+    // Upper-layer confirmation that keeps the cached deadline intact when
+    // the entry was already REACHABLE within its throttle window or ignored.
+    pub(crate) fn confirm_throttled(
+        &mut self,
+        link: LinkId,
+        address: Ipv6Addr,
+        carried_at: Instant,
+        now: Instant,
+        entropy: Option<&mut Entropy>,
+    ) -> Result<Option<Instant>, Error> {
+        let Some(confirm_after) = self
+            .tables
+            .confirm_with_next(link, address, carried_at, now, entropy)?
+        else {
+            return Ok(None);
+        };
+        self.next.set(None);
+        Ok(Some(confirm_after))
     }
 }
 impl<T> Deref for NdTables<T> {
@@ -370,6 +392,12 @@ impl<T: Copy + PartialEq> Neighbors<T> {
     pub(crate) fn connected(&self, link: LinkId, address: Ipv6Addr) -> Option<[u8; 6]> {
         self.port(link)?;
         connected(&self.entries[self.find(link, address)?])
+    }
+    // Earliest time a REACHABLE entry will re-arm on confirmation.
+    pub(crate) fn confirm_after(&self, link: LinkId, address: Ipv6Addr) -> Option<Instant> {
+        self.port(link)?;
+        let e = self.entries[self.find(link, address)?]?;
+        (e.state == NeighborState::Reachable).then_some(e.confirm_after)
     }
     // Store `entry` in `slot`; the generation moves when the write ends a
     // REACHABLE mapping.
@@ -658,6 +686,7 @@ impl<T: Copy + PartialEq> Neighbors<T> {
                     e.mapped_at = now;
                     e.state = NeighborState::Stale;
                     e.deadline = now;
+                    e.confirm_after = 0;
                     e.sent = 0;
                     self.store(slot, Some(e));
                 }
@@ -678,6 +707,7 @@ impl<T: Copy + PartialEq> Neighbors<T> {
                             mapped_at: now,
                             router: false,
                             deadline: now,
+                            confirm_after: 0,
                             sent: 0,
                         }),
                     );
@@ -755,11 +785,14 @@ impl<T: Copy + PartialEq> Neighbors<T> {
             e.sent = 0;
             if na.solicited {
                 e.state = NeighborState::Reachable;
-                e.deadline = reachable(self, entropy)?;
+                let (deadline, confirm_after) = reachable(self, entropy)?;
+                e.deadline = deadline;
+                e.confirm_after = confirm_after;
                 NaBranch::IncompleteSolicited
             } else {
                 e.state = NeighborState::Stale;
                 e.deadline = now;
+                e.confirm_after = 0;
                 NaBranch::IncompleteUnsolicited
             }
         } else {
@@ -770,10 +803,13 @@ impl<T: Copy + PartialEq> Neighbors<T> {
                 }
                 e.state = NeighborState::Stale;
                 e.deadline = now;
+                e.confirm_after = 0;
                 NaBranch::KeptReachableToStale
             } else {
                 if na.solicited {
-                    e.deadline = reachable(self, entropy)?;
+                    let (deadline, confirm_after) = reachable(self, entropy)?;
+                    e.deadline = deadline;
+                    e.confirm_after = confirm_after;
                 }
                 if changed {
                     e.mac = na.target_link_layer;
@@ -788,6 +824,7 @@ impl<T: Copy + PartialEq> Neighbors<T> {
                 } else if changed {
                     e.state = NeighborState::Stale;
                     e.deadline = now;
+                    e.confirm_after = 0;
                     e.sent = 0;
                     NaBranch::UpdatedChanged
                 } else {
@@ -811,27 +848,35 @@ impl<T: Copy + PartialEq> Neighbors<T> {
 
     // Reachability is confirmed on `link`: a fresh ReachableTime is drawn
     // (RFC 4861 section 6.3.2 re-randomizes it at least every few hours;
-    // every confirmation satisfies that), returning the REACHABLE deadline.
+    // every confirmation re-arm satisfies that), returning the REACHABLE
+    // deadline and the earliest time another upper-layer confirmation will
+    // re-arm it.
     fn confirmation(
         &mut self,
         link: LinkId,
         now: Instant,
         entropy: Option<&mut Entropy>,
-    ) -> Result<Instant, Error> {
+    ) -> Result<(Instant, Instant), Error> {
+        let delay = self.units(DELAY_FIRST_PROBE_TIME_MS);
         let interface = self
             .interfaces
             .iter_mut()
             .flatten()
             .find(|i| i.link == link)
             .ok_or(Error::InvalidContext)?;
-        interface.reachable = reachable_time(interface.base_reachable, entropy)?;
-        Ok(now.saturating_add(interface.reachable))
+        let reachable = reachable_time(interface.base_reachable, entropy)?;
+        interface.reachable = reachable;
+        let deadline = now.saturating_add(reachable);
+        let renew_window = (reachable / 2).max(delay);
+        let confirm_after = deadline.saturating_sub(renew_window);
+        Ok((deadline, confirm_after))
     }
 
     // An upper-layer reachability hint (RFC 4861 section 7.3.1): forward
     // progress through the neighbor by a packet submitted at `carried_at`.
     // It never resolves INCOMPLETE and confirms nothing when the mapping
     // has changed since: the packet went to another link-layer address.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn confirm(
         &mut self,
         link: LinkId,
@@ -847,11 +892,45 @@ impl<T: Copy + PartialEq> Neighbors<T> {
         if e.state == NeighborState::Incomplete || e.mapped_at > carried_at {
             return Ok(false);
         }
-        e.deadline = self.confirmation(link, now, entropy)?;
+        if e.state == NeighborState::Reachable && now < e.confirm_after {
+            return Ok(true);
+        }
+        let (deadline, confirm_after) = self.confirmation(link, now, entropy)?;
+        e.deadline = deadline;
+        e.confirm_after = confirm_after;
         e.state = NeighborState::Reachable;
         e.sent = 0;
         self.store(slot, Some(e));
         Ok(true)
+    }
+
+    // Returns `Ok(Some(confirm_after))` only when the entry was actually
+    // updated (re-armed), `Ok(None)` when throttled or ignored.
+    fn confirm_with_next(
+        &mut self,
+        link: LinkId,
+        address: Ipv6Addr,
+        carried_at: Instant,
+        now: Instant,
+        entropy: Option<&mut Entropy>,
+    ) -> Result<Option<Instant>, Error> {
+        let Some(slot) = self.find(link, address) else {
+            return Ok(None);
+        };
+        let mut e = self.entries[slot].unwrap();
+        if e.state == NeighborState::Incomplete || e.mapped_at > carried_at {
+            return Ok(None);
+        }
+        if e.state == NeighborState::Reachable && now < e.confirm_after {
+            return Ok(None);
+        }
+        let (deadline, confirm_after) = self.confirmation(link, now, entropy)?;
+        e.deadline = deadline;
+        e.confirm_after = confirm_after;
+        e.state = NeighborState::Reachable;
+        e.sent = 0;
+        self.store(slot, Some(e));
+        Ok(Some(confirm_after))
     }
 
     // Egress.
@@ -911,6 +990,7 @@ impl<T: Copy + PartialEq> Neighbors<T> {
                         mapped_at: now,
                         router: false,
                         deadline: now,
+                        confirm_after: 0,
                         sent: 0,
                     }),
                 );

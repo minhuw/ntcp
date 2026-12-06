@@ -73,8 +73,10 @@ use reassembly::Reassembly;
 pub use reassembly::{DiscardCounters, ReassemblyCounters, ReassemblyLimits};
 mod emitter;
 pub use emitter::{
-    ConnectionlessSizing, DatagramError, DatagramLimits, DatagramReport, IPV4_PEER_REASSEMBLY,
-    IPV6_PEER_REASSEMBLY, ProbeRecord, UdpDatagramLimits, UdpSend, UdpSendMode,
+    ConnectedGsoGrant, ConnectionlessSizing, DatagramError, DatagramLimits, DatagramReport,
+    FreshGroupSubmission, IPV4_PEER_REASSEMBLY, IPV6_PEER_REASSEMBLY, ProbeRecord,
+    TcpGsoDescriptor, UdpDatagramLimits, UdpSend, UdpSendMode, encode_tcp_gso_header,
+    write_tcp_gso_ip_header,
 };
 mod adjunct;
 use adjunct::Adjunct;
@@ -833,6 +835,10 @@ struct EgressNeighbor {
     generation: u64,
     ipv6: bool,
     mac: [u8; 6],
+    // Earliest time an upper-layer confirmation will re-arm this connected
+    // entry in the Host's own neighbor cache (`0` for installed IPv4 tables,
+    // which manage their own throttling; `u64::MAX` for permanent entries).
+    confirm_after: Instant,
 }
 // A connection's resolved next hop, as Linux's neigh_output sends to a
 // NUD_CONNECTED entry through its cached header (neigh_hh_output) with no
@@ -915,6 +921,7 @@ pub struct Host {
     // generation. A matching destination and path revision also retain
     // the source-ownership checks made for an option-free TCP datagram.
     plain_ingress: Option<(LocalDestination<core::net::Ipv4Addr>, ReceiveCapabilities)>,
+    plain_ingress6: Option<(LocalDestination<core::net::Ipv6Addr>, ReceiveCapabilities)>,
     bindings: Vec<Option<Binding>>,
     // Occupied `bindings` records: what service and collection passes and
     // owner lookups visit.
@@ -1056,6 +1063,7 @@ impl Host {
             ports: table(path_limits.links, None)?,
             local: Cell::new(None),
             plain_ingress: None,
+            plain_ingress6: None,
             bindings: table(limits.bindings, None)?,
             live_bindings: Live::new(limits.bindings)?,
             free_bindings: free_slots(limits.bindings)?,
@@ -2272,6 +2280,13 @@ impl Host {
     // results wait for the next service pass. Forward progress confirms
     // the neighbor at the connection's next transmission
     // (`confirm_neighbor`).
+    /// Apply any pending endpoint progress reports accumulated after a batch
+    /// of inputs (e.g. `Endpoint::input_batch`).
+    #[inline]
+    pub fn take_endpoint_progress(&mut self, endpoint: &mut Endpoint) {
+        self.take_progress(endpoint);
+    }
+
     #[inline]
     fn take_progress(&mut self, endpoint: &mut Endpoint) {
         if endpoint.progress_pending() {
@@ -2306,24 +2321,37 @@ impl Host {
         {
             return;
         }
+        if let Some(egress) = &binding.egress
+            && let Some(n) = &egress.neighbor
+            && now < n.confirm_after
+            && self.family_generation(n.ipv6) == Some(n.generation)
+        {
+            return;
+        }
         let Some((link, next_hop)) = snapshot.neighbor() else {
             return;
         };
         // A confirmation without entropy for its ReachableTime is lost, like
         // an unsent hint; NUD then probes.
-        let _ = match next_hop {
-            IpAddr::V6(next_hop) => {
-                self.neighbors
-                    .confirm(link, next_hop, sent, now, self.entropy.as_mut())
-            }
-            IpAddr::V4(next_hop) => self.ipv4_neighbors.table_mut().confirm(
-                link,
-                next_hop,
-                sent,
-                now,
-                self.entropy.as_mut(),
-            ),
+        let updated_after = match next_hop {
+            IpAddr::V6(next_hop) => self
+                .neighbors
+                .confirm_throttled(link, next_hop, sent, now, self.entropy.as_mut())
+                .ok()
+                .flatten(),
+            IpAddr::V4(next_hop) => self
+                .ipv4_neighbors
+                .confirm(link, next_hop, sent, now, self.entropy.as_mut())
+                .ok()
+                .flatten(),
         };
+        if let Some(confirm_after) = updated_after
+            && let Some(binding) = self.bindings[index].as_mut()
+            && let Some(egress) = binding.egress.as_mut()
+            && let Some(neighbor) = egress.neighbor.as_mut()
+        {
+            neighbor.confirm_after = confirm_after;
+        }
     }
 
     // Idempotent: one reservation per physical attempt. Owner admission is
@@ -2519,6 +2547,15 @@ impl Host {
         timestamp: Option<u32>,
     ) -> Result<ntcp::InputDisposition, Error> {
         self.check_endpoint(endpoint)?;
+        if let Some(processed) = self.try_receive_plain_ipv6_processed(
+            context,
+            now,
+            frame,
+            false,
+            metadata.tcp_segment_size.is_some(),
+        )? {
+            return self.input_datagram(endpoint, now, processed, metadata, outgoing_dscp);
+        }
         // The completion buffer leaves the Host for the dispatch below, which
         // never reassembles, and is always restored.
         let mut completed = core::mem::take(&mut self.completed);
@@ -3342,7 +3379,7 @@ impl Host {
                         == Some(n.mac)
             }));
             *destination = n.mac;
-            return Some((index, true));
+            return Some((index, now >= n.confirm_after));
         }
         if binding.neighbor.is_none() {
             return Some((index, self.cached_ipv4_output(snapshot, now, destination)?));
@@ -3365,15 +3402,20 @@ impl Host {
             return self.cached_ipv4_output(snapshot, now, destination);
         };
         let generation = self.neighbor_generation(via);
+        let confirm_after = match via {
+            IpAddr::V6(v6) => self.neighbors.confirm_after(link, v6).unwrap_or(0),
+            IpAddr::V4(v4) => self.ipv4_neighbors.own_confirm_after(link, v4).unwrap_or(0),
+        };
         if let Some(egress) = &mut self.bindings[index].as_mut().unwrap().egress {
             egress.neighbor = generation.map(|generation| EgressNeighbor {
                 generation,
                 ipv6: via.is_ipv6(),
                 mac,
+                confirm_after,
             });
         }
         *destination = mac;
-        Some(true)
+        Some(now >= confirm_after)
     }
 
     #[inline(never)]
@@ -3549,6 +3591,93 @@ impl Host {
                 ),
                 receipt,
                 outcome,
+            },
+        })
+    }
+
+    /// Encapsulate and validate a synchronous TCP GSO aggregate on a live
+    /// connected route in one pass (mirroring [`Host::submit_fresh_tcp`] for
+    /// multi-segment TSO/GSO bursts).
+    ///
+    /// `prefix` holds `link_header` bytes of caller link header followed by
+    /// the exact space for the plain IP header (20 B IPv4 or 40 B IPv6).
+    /// Writes the outer IP header directly with zeroed IPv4 checksum (HW TSO
+    /// offload convention, avoiding any throwaway SW checksum), optionally
+    /// writes the connected Ethernet destination MAC into `prefix[..6]`,
+    /// verifies that each segmented wire packet fits the first-hop MTU and
+    /// that an IPv4 path keeps DF, and applies throttled neighbor reachability
+    /// confirmation.
+    ///
+    /// Returns `None` when the route or neighbor is not currently connected,
+    /// the path clears DF (IPv4), a segmented packet exceeds the first-hop
+    /// MTU, or the descriptor is invalid.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encapsulate_connected_tcp_gso(
+        &mut self,
+        now: Instant,
+        descriptor: TcpGsoDescriptor,
+        prefix: &mut [u8],
+        link_header: usize,
+        resolve: bool,
+        matches_route: impl FnOnce(&ManagedRoute) -> bool,
+        take_confirmation: impl FnOnce(bool) -> Option<Instant>,
+    ) -> Option<ConnectedGsoGrant> {
+        if resolve && link_header < 14 {
+            return None;
+        }
+        if !(20..=60).contains(&descriptor.tcp_header_len)
+            || !descriptor.tcp_header_len.is_multiple_of(4)
+            || descriptor.segment_payload_len == 0
+            || descriptor.aggregate_tcp_len <= descriptor.tcp_header_len
+        {
+            return None;
+        }
+        let space = prefix.get_mut(link_header..)?;
+        let ipv4 = descriptor.header.ip.source.is_ipv4();
+        let ip_header_len =
+            write_tcp_gso_ip_header(space, descriptor.header, descriptor.aggregate_tcp_len).ok()?;
+        if ip_header_len != space.len() {
+            return None;
+        }
+        let segment_ip_len = ip_header_len
+            .checked_add(descriptor.tcp_header_len)?
+            .checked_add(descriptor.segment_payload_len)?;
+        let segment_ip_len_u32 = u32::try_from(segment_ip_len).ok()?;
+        let destination = if resolve {
+            Some(prefix.first_chunk_mut::<6>()?)
+        } else {
+            None
+        };
+        let (hop_limit, ecn) = (descriptor.header.hop_limit, descriptor.header.ecn);
+        let (index, needs_confirmation) = self.connected_frame::<true>(
+            descriptor.owner,
+            &descriptor.header.ip,
+            descriptor.header.dscp,
+            destination,
+            now,
+            matches_route,
+            |snapshot| {
+                segment_ip_len <= snapshot.first_hop_mtu() as usize
+                    && (!ipv4 || !snapshot.clears_dont_fragment())
+            },
+        )?;
+        if let Some(record) = self.bindings[index].as_mut() {
+            record.hop_limit = hop_limit;
+            record.ecn = ecn;
+        }
+        if resolve
+            && let Some(sent) =
+                take_confirmation(self.connected_confirmation_needed(needs_confirmation, now))
+        {
+            self.confirm_neighbor(index, sent, now);
+        }
+        self.now = self.now.max(now);
+        Some(ConnectedGsoGrant {
+            segment_ip_len: segment_ip_len_u32,
+            ip_header_len,
+            receipt: ntcp::PhysicalReceipt {
+                ip_packet_len: segment_ip_len_u32,
+                dont_fragment: true,
             },
         })
     }
@@ -4278,6 +4407,63 @@ impl Host {
         self.now = self.now.max(now);
         let outcome = endpoint
             .with_transmit_group_parts(group, |parts| submit(context, parts))
+            .ok_or(Error::Obsolete)?;
+        Self::finalize_group_submission(endpoint, now, group, segment, outcome)
+    }
+
+    /// Single-pass encode and zero-copy submission of a prepared
+    /// [`TransmitGroup`]: writes the outer IP header (zeroed IPv4 checksum for
+    /// HW TSO offload, or 40-byte IPv6 base header) and zero-checksum TCP
+    /// aggregate header once into `header_buf[link_header..]`, optionally
+    /// fills the connected Ethernet destination MAC into `header_buf[..6]`
+    /// when `resolve` is true, validates the aggregate, borrows payload
+    /// [`ntcp::TxPart`]s zero-copy from `endpoint`, and finalizes acceptance.
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_connected_group_parts(
+        &mut self,
+        endpoint: &mut Endpoint,
+        now: Instant,
+        context: EgressContext,
+        group: TransmitGroup,
+        header_buf: &mut [u8],
+        link_header: usize,
+        resolve: bool,
+        submit: impl FnOnce(EgressContext, &[u8], &[ntcp::TxPart<'_>]) -> BackendOutcome,
+    ) -> Result<Submission, Error> {
+        if resolve && link_header < 14 {
+            return Err(Error::InvalidContext);
+        }
+        self.check_endpoint(endpoint)?;
+        let (resident_ip_len, payload_len, owner) = {
+            let view = endpoint.transmit_group(group).ok_or(Error::Obsolete)?;
+            let owner = view.packet.connection.ok_or(Error::Obsolete)?;
+            let resident = encode_tcp_gso_header(header_buf, link_header, &view)?;
+            (resident, view.payload_len, owner)
+        };
+        if resolve {
+            let dst = header_buf.first_chunk_mut::<6>().ok_or(Error::Capacity)?;
+            let neighbor = self
+                .binding_index(owner)
+                .and_then(|i| self.bindings[i].as_ref().unwrap().neighbor);
+            let via = context.neighbor_address().ok_or(Error::Unsupported)?;
+            let mac = self
+                .egress_address(context.link, via, context.stamp, neighbor, now)
+                .ok_or(Error::Obsolete)?;
+            *dst = mac;
+        }
+        let ip_end = link_header + resident_ip_len;
+        let segment = self.validate_group_egress(
+            endpoint,
+            now,
+            context,
+            group,
+            &header_buf[link_header..ip_end],
+            payload_len,
+        )?;
+        self.now = self.now.max(now);
+        let wire_header = &header_buf[..ip_end];
+        let outcome = endpoint
+            .with_transmit_group_parts(group, |parts| submit(context, wire_header, parts))
             .ok_or(Error::Obsolete)?;
         Self::finalize_group_submission(endpoint, now, group, segment, outcome)
     }
@@ -6464,5 +6650,537 @@ mod commit7_cache_tests {
         assert!(!a.0.egress_kept(c).0);
         now += 1;
         assert_eq!(fresh_segment(&mut a, c, now), None);
+    }
+
+    #[test]
+    fn plain_tcp6_ingress_cache_lro_and_fallback_parity() {
+        use core::net::Ipv6Addr;
+        const V6_A: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
+        const V6_B: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2);
+
+        let test_cfg = || EndpointConfig {
+            max_connections: 4,
+            max_listeners: 2,
+            connection: ConnectionConfig {
+                mss: 1460,
+                send_capacity: 65536,
+                receive_capacity: 65536,
+                initial_window: InitialWindow::Iw10,
+                nagle: false,
+                delayed_ack_us: 0,
+                timestamps: true,
+                pmtud: Some(PmtudConfig::new(1500)),
+                ..ConnectionConfig::default()
+            },
+            ..EndpointConfig::default()
+        };
+
+        let make_v6 = |ip: Ipv6Addr, id: u64, gro: bool, ipv6: Ipv6Receive| {
+            let cfg = test_cfg();
+            let (paths, limits) = managed_limits(&cfg, 2, 2, 2, 2, 0).unwrap();
+            let mut host =
+                Host::new(path::ContextId::new(id), paths, limits, cfg.connection.timebase, [id as u8; 16])
+                    .unwrap();
+            let caps = ReceiveCapabilities {
+                max_ip_packet: 1500,
+                ipv4: Ipv4Receive::Disabled,
+                ipv6,
+                gro,
+            };
+            let ingress = host
+                .register_link(
+                    path::InterfaceKey(1),
+                    1500,
+                    caps,
+                    Forwarding::Forwarder(ForwarderId(1)),
+                )
+                .unwrap();
+            host.register_source(ScopedAddress::new(IpAddr::V6(ip), None).unwrap(), ingress.link())
+                .unwrap();
+            host.add_route(path::Route {
+                destination: path::IpPrefix::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0).unwrap(),
+                source: None,
+                dscp: None,
+                link: ingress.link(),
+                next_hop: path::NextHop::Forwarder(ForwarderId(1)),
+                metric: 0,
+            })
+            .unwrap();
+            let mut ep = Endpoint::new(cfg, [id as u8; 32], 0, |_| true).unwrap();
+            host.attach(&mut ep).unwrap();
+            ep.enable_output_reservations_with_capacity(2).unwrap();
+            (host, ep, ingress)
+        };
+
+        let emit_v6 = |host: &mut Host, ep: &mut Endpoint, now: Instant| -> Option<Vec<u8>> {
+            let mut tcp = vec![0u8; 2048];
+            let (_, att) = ep.poll_reserved_transmit(now, &mut tcp, 32).ok()?;
+            let att = att?;
+            let pkt = ep.transmit_attempt_packet(att)?;
+            let ctx = host.egress_context(ep, att).ok()?;
+            let ticket = host.submission_ticket(ep, ctx).ok()?;
+            let mut frame = vec![0u8; ntcp_ip6::IPV6_HEADER + pkt.len];
+            frame[ntcp_ip6::IPV6_HEADER..].copy_from_slice(&tcp[..pkt.len]);
+            let len = ntcp_ip6::encode(&mut frame, pkt).unwrap();
+            frame.truncate(len);
+            assert_eq!(
+                host.submit(ep, now, ticket, ctx, &frame, 0, |_| BackendOutcome::Submitted)
+                    .unwrap(),
+                Submission::Submitted
+            );
+            Some(frame)
+        };
+
+        let mut a = make_v6(V6_A, 11, true, Ipv6Receive::Extensions);
+        let mut b = make_v6(V6_B, 12, true, Ipv6Receive::Extensions);
+        let a_addr = core::net::SocketAddr::new(IpAddr::V6(V6_A), 40000);
+        let b_addr = core::net::SocketAddr::new(IpAddr::V6(V6_B), 8080);
+        let listener = b.1.listen(b_addr, 4).unwrap();
+        let cfg = test_cfg();
+        let opts = ManagedOpenOptions {
+            transport: ActiveOpenOptions::from(&cfg.connection),
+            dscp: 0,
+            ipv4_options: OutgoingIpv4Options::default(),
+            registration: None,
+            receive_authority: None,
+        };
+        let client = a
+            .1
+            .connect_with_path_provider(0, a_addr, b_addr, opts, &mut a.0)
+            .unwrap();
+        let mut now = 0;
+        for _ in 0..16 {
+            let mut moved = false;
+            while let Some(pkt) = emit_v6(&mut a.0, &mut a.1, now) {
+                let mut frame = Some(ntcp::RxFrame::copy_from_slice(&pkt));
+                let slice = unsafe {
+                    core::slice::from_raw_parts(
+                        frame.as_ref().unwrap().as_ptr(),
+                        frame.as_ref().unwrap().len(),
+                    )
+                };
+                assert_eq!(
+                    b.0.receive_tcp_frame(
+                        &mut b.1,
+                        b.2,
+                        now + 1,
+                        slice,
+                        &mut frame,
+                        RxPacketMetadata::default(),
+                        0
+                    )
+                    .unwrap(),
+                    Some(ntcp::InputDisposition::Processed)
+                );
+                moved = true;
+            }
+            while let Some(pkt) = emit_v6(&mut b.0, &mut b.1, now + 2) {
+                let mut frame = Some(ntcp::RxFrame::copy_from_slice(&pkt));
+                let slice = unsafe {
+                    core::slice::from_raw_parts(
+                        frame.as_ref().unwrap().as_ptr(),
+                        frame.as_ref().unwrap().len(),
+                    )
+                };
+                assert_eq!(
+                    a.0.receive_tcp_frame(
+                        &mut a.1,
+                        a.2,
+                        now + 3,
+                        slice,
+                        &mut frame,
+                        RxPacketMetadata::default(),
+                        0
+                    )
+                    .unwrap(),
+                    Some(ntcp::InputDisposition::Processed)
+                );
+                moved = true;
+            }
+            if !moved {
+                break;
+            }
+            now += 10;
+        }
+        let server = b.1.accept(listener).unwrap();
+        // Handshake populated plain_ingress6 cache for B.
+        let (cached, _) = b.0.plain_ingress6.expect("plain_ingress6 populated");
+        assert_eq!(cached.link, b.2.link());
+        assert_eq!(cached.address, V6_B);
+
+        // In-order IPv6 payload hits plain_ingress6 and retains RxFrame zero-copy.
+        a.1.write(client, b"plain-tcp6-hello").unwrap();
+        let pkt = emit_v6(&mut a.0, &mut a.1, now + 10).unwrap();
+        let mut frame = Some(ntcp::RxFrame::copy_from_slice(&pkt));
+        let slice = unsafe {
+            core::slice::from_raw_parts(
+                frame.as_ref().unwrap().as_ptr(),
+                frame.as_ref().unwrap().len(),
+            )
+        };
+        assert_eq!(
+            b.0.receive_tcp_frame(
+                &mut b.1,
+                b.2,
+                now + 11,
+                slice,
+                &mut frame,
+                RxPacketMetadata::default(),
+                0
+            )
+            .unwrap(),
+            Some(ntcp::InputDisposition::Processed)
+        );
+        assert!(frame.is_none(), "backed IPv6 RxFrame should be retained");
+        let mut out = [0u8; 32];
+        let n = b.1.read(server, &mut out).unwrap();
+        assert_eq!(&out[..n], b"plain-tcp6-hello");
+
+        // Extension-header IPv6 packet returns Ok(None) from receive_tcp_frame
+        // (falls back to receive_processed).
+        let mut ext_pkt = vec![0u8; pkt.len() + 8];
+        ext_pkt[..40].copy_from_slice(&pkt[..40]);
+        let new_payload = (pkt.len() - 40 + 8) as u16;
+        ext_pkt[4..6].copy_from_slice(&new_payload.to_be_bytes());
+        ext_pkt[6] = ntcp_ip_common::ipv6::DESTINATION_OPTIONS;
+        // 8-byte Destination Options (Next Header = TCP, Hdr Ext Len = 0, PadN(4))
+        ext_pkt[40..48].copy_from_slice(&[ntcp_ip6::PROTOCOL_TCP, 0, 1, 4, 0, 0, 0, 0]);
+        ext_pkt[48..].copy_from_slice(&pkt[40..]);
+        assert_eq!(
+            b.0.receive_tcp_frame(
+                &mut b.1,
+                b.2,
+                now + 12,
+                &ext_pkt,
+                &mut None,
+                RxPacketMetadata::default(),
+                0
+            )
+            .unwrap(),
+            None
+        );
+        let mut scratch = vec![0u8; 2048];
+        let processed = b
+            .0
+            .receive_processed(b.2, now + 12, &ext_pkt, false, &mut scratch, None)
+            .unwrap()
+            .expect("extension-bearing IPv6 falls back to receive_processed");
+        assert_eq!(processed.packet().protocol, ntcp_ip6::PROTOCOL_TCP);
+
+        // HW LRO: >1500 B coalesced IPv6/TCP packet with tcp_segment_size is
+        // admitted on gro:true port (both admit_plain_tcp6 and receive_processed_lro),
+        // while rejected without LRO metadata or on a gro:false port.
+        let lro_payload_len = 4096usize;
+        let mut lro_pkt = vec![0u8; ntcp_ip6::IPV6_HEADER + 20 + lro_payload_len];
+        let lro_hdr = ntcp_ip6::Header {
+            ip: IpMetadata {
+                source: IpAddr::V6(V6_A),
+                destination: IpAddr::V6(V6_B),
+            },
+            hop_limit: 64,
+            dscp: 0,
+            ecn: 0,
+        };
+        ntcp_ip6::write_plain_tcp_header(
+            &mut lro_pkt[..ntcp_ip6::IPV6_HEADER],
+            lro_hdr,
+            20 + lro_payload_len,
+        )
+        .unwrap();
+        lro_pkt[ntcp_ip6::IPV6_HEADER + 12] = 5 << 4;
+        let tcp6_lro = ntcp_ip6::PlainTcp6::parse(&lro_pkt).unwrap();
+        let lro_meta = RxPacketMetadata {
+            tcp_segment_size: core::num::NonZeroU16::new(1428),
+            ..Default::default()
+        };
+        assert_eq!(
+            b.0.admit_plain_tcp6(&b.1, b.2, now + 15, tcp6_lro, lro_meta),
+            Ok(())
+        );
+        // Without tcp_segment_size, >1500 B is refused against max_ip_packet=1500.
+        assert_eq!(
+            b.0.admit_plain_tcp6(&b.1, b.2, now + 15, tcp6_lro, RxPacketMetadata::default()),
+            Err(Error::Unsupported)
+        );
+        // receive_processed_lro admits it with lro=true and refuses with lro=false.
+        let mut big_scratch = vec![0u8; 8192];
+        assert!(
+            b.0.receive_processed_lro(
+                b.2,
+                now + 15,
+                &lro_pkt,
+                false,
+                true,
+                &mut big_scratch,
+                None
+            )
+            .unwrap()
+            .is_some()
+        );
+        assert_eq!(
+            b.0.receive_processed_lro(
+                b.2,
+                now + 15,
+                &lro_pkt,
+                false,
+                false,
+                &mut big_scratch,
+                None
+            )
+            .err(),
+            Some(Error::Unsupported)
+        );
+
+        // On a gro:false port, LRO metadata is refused; on Ipv6Receive::Disabled,
+        // DropReason::Ipv6Disabled is recorded.
+        let mut no_gro = make_v6(V6_B, 13, false, Ipv6Receive::Extensions);
+        assert_eq!(
+            no_gro
+                .0
+                .admit_plain_tcp6(&no_gro.1, no_gro.2, now + 15, tcp6_lro, lro_meta),
+            Err(Error::Unsupported)
+        );
+        let mut disabled = make_v6(V6_B, 14, false, Ipv6Receive::Disabled);
+        let small_tcp6 = ntcp_ip6::PlainTcp6::parse(&pkt).unwrap();
+        let before = disabled.0.drop_counts().get(ntcp::DropReason::Ipv6Disabled);
+        assert_eq!(
+            disabled.0.admit_plain_tcp6(
+                &disabled.1,
+                disabled.2,
+                now + 15,
+                small_tcp6,
+                RxPacketMetadata::default()
+            ),
+            Err(Error::Unsupported)
+        );
+        assert_eq!(
+            disabled.0.drop_counts().get(ntcp::DropReason::Ipv6Disabled),
+            before + 1
+        );
+
+        // Removing the local IPv6 source invalidates plain_ingress6 via paths.revision().
+        let src_id = b.0.source(IpAddr::V6(V6_B), None).unwrap();
+        b.0.remove_source_owner(src_id, b.2.link()).unwrap();
+        assert!(
+            b.0.admit_plain_tcp6(
+                &b.1,
+                b.2,
+                now + 20,
+                small_tcp6,
+                RxPacketMetadata::default()
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn host_own_arp_confirm_skips_entropy_and_preserves_deadline_cache_in_window() {
+        const SECOND: u64 = 1_000_000;
+        const OWN_MAC: [u8; 6] = [2, 0, 0, 0, 0, 1];
+        const PEER_MAC: [u8; 6] = [2, 0, 0, 0, 0, 2];
+
+        let cfg = EndpointConfig {
+            max_connections: 4,
+            max_listeners: 2,
+            connection: ConnectionConfig {
+                mss: 1460,
+                send_capacity: 65536,
+                receive_capacity: 65536,
+                initial_window: InitialWindow::Iw10,
+                nagle: false,
+                delayed_ack_us: 0,
+                timestamps: true,
+                pmtud: Some(PmtudConfig::new(1500)),
+                ..ConnectionConfig::default()
+            },
+            ..EndpointConfig::default()
+        };
+        let (paths, mut limits) = managed_limits(&cfg, 1, 1, 1, 2, 0).unwrap();
+        limits.ipv4_neighbors = NeighborLimits {
+            entries: 2,
+            pending_packets: 2,
+            addresses: 1,
+            answers: 1,
+        };
+        let mut host = Host::new(
+            path::ContextId::new(21),
+            paths,
+            limits,
+            cfg.connection.timebase,
+            [21; 16],
+        )
+        .unwrap();
+        let draws = alloc::sync::Arc::new(core::sync::atomic::AtomicUsize::new(0));
+        let draws_clone = draws.clone();
+        host.set_entropy(alloc::boxed::Box::new(move |out: &mut [u8]| {
+            draws_clone.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            out.fill(0);
+            out[0] = 0x80; // 1<<31 => 30s ReachableTime
+            Ok(())
+        }));
+        let ingress = host
+            .register_neighbor_port(
+                path::InterfaceKey(1),
+                1500,
+                plain_recv_caps(),
+                NdPort::new(OWN_MAC),
+            )
+            .unwrap();
+        let link = ingress.link();
+        host.add_neighbor_address(link, A_IP).unwrap();
+        host.add_route(path::Route {
+            destination: path::IpPrefix::new(IpAddr::V4(core::net::Ipv4Addr::UNSPECIFIED), 0)
+                .unwrap(),
+            source: None,
+            dscp: None,
+            link,
+            next_hop: path::NextHop::OnLink,
+            metric: 0,
+        })
+        .unwrap();
+
+        // Trigger resolution of B_IP and complete via ARP reply at t=0.
+        let mut ep = Endpoint::new(cfg.clone(), [21; 32], 0, |_| true).unwrap();
+        host.attach(&mut ep).unwrap();
+        ep.enable_output_reservations_with_capacity(2).unwrap();
+        let opts = ManagedOpenOptions {
+            transport: ActiveOpenOptions::from(&cfg.connection),
+            dscp: 0,
+            ipv4_options: OutgoingIpv4Options::default(),
+            registration: None,
+            receive_authority: None,
+        };
+        let conn = ep
+            .connect_with_path_provider(
+                0,
+                core::net::SocketAddr::new(IpAddr::V4(A_IP), 40001),
+                core::net::SocketAddr::new(IpAddr::V4(B_IP), 80),
+                opts,
+                &mut host,
+            )
+            .unwrap();
+        let mut tcp = [0u8; 2048];
+        let (_, att) = ep.poll_reserved_transmit(0, &mut tcp, 32).unwrap();
+        let att = att.unwrap();
+        let ctx = host.egress_context(&mut ep, att).unwrap();
+        assert_eq!(
+            host.resolve_neighbor(ctx, Owner::Tcp(conn), 0),
+            Ok(NeighborHop::Held)
+        );
+        let mut arp_out = [0u8; 64];
+        let tx = host.neighbor_output(link, 0, &mut arp_out).unwrap().unwrap();
+        host.complete_neighbor_output(tx.ticket, BackendOutcome::Submitted, 0)
+            .unwrap();
+        let mut reply = [0u8; 28];
+        ntcp_arp::encode(
+            &mut reply,
+            &ntcp_arp::Arp {
+                operation: ntcp_arp::Operation::Reply,
+                sender_mac: PEER_MAC,
+                sender_ip: B_IP,
+                target_mac: OWN_MAC,
+                target_ip: A_IP,
+            },
+        )
+        .unwrap();
+        host.receive_arp(ingress, 0, &reply).unwrap();
+        assert!(host.neighbor_wake().is_some());
+        assert_eq!(
+            host.resolve_neighbor(ctx, Owner::Tcp(conn), 0),
+            Ok(NeighborHop::Resolved(PEER_MAC))
+        );
+
+        // Prime cached deadline; record entropy draw count after resolution.
+        assert_eq!(host.next_neighbor_deadline(), Some(30 * SECOND));
+        assert!(host.ipv4_neighbors.has_cached_deadline());
+        let draws_after_resolve = draws.load(core::sync::atomic::Ordering::Relaxed);
+        let binding_idx = host.binding_index(conn).unwrap();
+
+        // Confirmations well within ReachableTime/2 (15s) do NOT call entropy
+        // and do NOT invalidate the cached next_deadline.
+        for t in [SECOND, 5 * SECOND, 14 * SECOND] {
+            host.confirm_neighbor(binding_idx, 0, t);
+        }
+        assert_eq!(
+            draws.load(core::sync::atomic::Ordering::Relaxed),
+            draws_after_resolve
+        );
+        assert!(host.ipv4_neighbors.has_cached_deadline());
+        assert_eq!(host.next_neighbor_deadline(), Some(30 * SECOND));
+
+        // At 15s (confirm_after), confirmation draws entropy once and extends deadline to 45s.
+        host.confirm_neighbor(binding_idx, 0, 15 * SECOND);
+        assert_eq!(
+            draws.load(core::sync::atomic::Ordering::Relaxed),
+            draws_after_resolve + 1
+        );
+        assert_eq!(host.next_neighbor_deadline(), Some(45 * SECOND));
+    }
+
+    #[test]
+    fn admit_plain_tcp_v4_lro_allows_coalesced_over_mtu_only_when_gro_enabled() {
+        let (a, mut b, c, _s) = connect_pair();
+        // Enable gro on a new link with max_ip_packet=1500.
+        let gro_link = b
+            .0
+            .register_link(
+                path::InterfaceKey(9),
+                1500,
+                ReceiveCapabilities {
+                    max_ip_packet: 1500,
+                    ipv4: Ipv4Receive::Enabled {
+                        interpretation: false,
+                        source_routes: false,
+                    },
+                    ipv6: Ipv6Receive::Disabled,
+                    gro: true,
+                },
+                Forwarding::Forwarder(ForwarderId(1)),
+            )
+            .unwrap();
+        let gro_ip = core::net::Ipv4Addr::new(192, 0, 2, 99);
+        b.0.register_source(ScopedAddress::new(IpAddr::V4(gro_ip), None).unwrap(), gro_link.link())
+            .unwrap();
+        let _ = (a, c);
+
+        // Build a valid 4136-byte optionless IPv4/TCP LRO packet (>1500 B MTU).
+        let total_len = 20 + 20 + 4096;
+        let mut lro_pkt = vec![0u8; total_len];
+        lro_pkt[0] = 0x45;
+        lro_pkt[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+        lro_pkt[6] = 0x40;
+        lro_pkt[8] = 64;
+        lro_pkt[9] = ntcp_ip::PROTOCOL_TCP;
+        lro_pkt[12..16].copy_from_slice(&A_IP.octets());
+        lro_pkt[16..20].copy_from_slice(&gro_ip.octets());
+        let sum = ntcp_ip_common::checksum(&lro_pkt[..20]);
+        lro_pkt[10..12].copy_from_slice(&sum.to_be_bytes());
+        lro_pkt[20 + 12] = 5 << 4;
+
+        let tcp = ntcp_ip::PlainTcp::parse(&lro_pkt).unwrap();
+        let lro_meta = RxPacketMetadata {
+            tcp_segment_size: core::num::NonZeroU16::new(1448),
+            ..Default::default()
+        };
+        assert_eq!(b.0.admit_plain_tcp(&b.1, gro_link, 100, tcp, lro_meta), Ok(()));
+        // Second call hits the plain_ingress cache cleanly.
+        assert_eq!(b.0.admit_plain_tcp(&b.1, gro_link, 101, tcp, lro_meta), Ok(()));
+        // Without tcp_segment_size, >1500 B packet is still rejected.
+        assert_eq!(
+            b.0.admit_plain_tcp(&b.1, gro_link, 102, tcp, RxPacketMetadata::default()),
+            Err(Error::Unsupported)
+        );
+        // receive_processed_lro accepts with lro=true and refuses with lro=false.
+        let mut scratch = vec![0u8; 8192];
+        assert!(
+            b.0.receive_processed_lro(gro_link, 102, &lro_pkt, false, true, &mut scratch, None)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            b.0.receive_processed_lro(gro_link, 102, &lro_pkt, false, false, &mut scratch, None)
+                .err(),
+            Some(Error::Unsupported)
+        );
     }
 }

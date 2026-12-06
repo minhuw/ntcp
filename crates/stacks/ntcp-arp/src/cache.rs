@@ -204,6 +204,12 @@ struct Entry<L> {
     // REACHABLE expiry, DELAY end, or for INCOMPLETE and PROBE when the
     // next request is due (or, once all were sent, failure).
     deadline: u64,
+    // Earliest time at which an upper-layer confirmation for a REACHABLE
+    // entry re-arms ReachableTime and draws fresh jitter; confirmations
+    // before this point leave the entry untouched (throttling CSPRNG and
+    // table writes to at most once per ~ReachableTime/2 while keeping
+    // Stale/Delay/Probe transitions immediate).
+    confirm_after: u64,
     // Requests possibly or definitely submitted in INCOMPLETE or PROBE.
     sent: u8,
 }
@@ -419,6 +425,23 @@ impl<L: Copy + Eq, T: Copy + PartialEq> ArpCache<L, T> {
         }
         connected(&self.entries[self.find(link, address)?])
     }
+
+    /// Connected MAC and earliest time a reachability confirmation will
+    /// re-arm this entry (`u64::MAX` for PERMANENT). Returns `None` when the
+    /// entry is not connected (`REACHABLE` or `PERMANENT`).
+    pub fn connected_confirm_after(&self, link: L, address: Ipv4Addr) -> Option<([u8; 6], u64)> {
+        self.interface(link)?;
+        if unresolvable(address) || self.answered(address).is_some() {
+            return None;
+        }
+        let e = self.entries[self.find(link, address)?]?;
+        let mac = e.mac?;
+        match e.state {
+            ArpState::Permanent => Some((mac, u64::MAX)),
+            ArpState::Reachable => Some((mac, e.confirm_after)),
+            _ => None,
+        }
+    }
     // Store `entry` in `slot`, which is occupied before and after.
     fn update(&mut self, slot: usize, entry: Entry<L>) {
         self.changed(slot, &Some(entry));
@@ -621,6 +644,7 @@ impl<L: Copy + Eq, T: Copy + PartialEq> ArpCache<L, T> {
                 mapped_at: now,
                 used_at: now,
                 deadline: now,
+                confirm_after: u64::MAX,
                 sent: 0,
             }),
         );
@@ -734,23 +758,31 @@ impl<L: Copy + Eq, T: Copy + PartialEq> ArpCache<L, T> {
     }
 
     // Reachability is confirmed on `link`: a fresh ReachableTime is drawn
-    // (Linux re-randomizes it periodically; every confirmation satisfies
-    // that), returning the REACHABLE deadline.
+    // (Linux re-randomizes it periodically; every confirmation re-arm
+    // satisfies that), returning the REACHABLE deadline and the earliest time
+    // another upper-layer confirmation will re-arm it. The renewal threshold
+    // is at least `delay_first_probe` so callers that defer confirmations
+    // until `deadline - delay_first_probe` always trigger a refresh.
     fn confirmation(
         &mut self,
         link: L,
         now: u64,
         random: &mut dyn FnMut() -> Option<u32>,
-    ) -> Result<u64, Error> {
+    ) -> Result<(u64, u64), Error> {
         let base = self.base_reachable;
+        let delay = self.delay_first_probe;
         let interface = self
             .interfaces
             .iter_mut()
             .flatten()
             .find(|i| i.link == link)
             .ok_or(Error::UnknownLink)?;
-        interface.reachable = reachable_time(base, random)?;
-        Ok(now.saturating_add(interface.reachable))
+        let reachable = reachable_time(base, random)?;
+        interface.reachable = reachable;
+        let deadline = now.saturating_add(reachable);
+        let renew_window = (reachable / 2).max(delay);
+        let confirm_after = deadline.saturating_sub(renew_window);
+        Ok((deadline, confirm_after))
     }
 
     /// An upper-layer reachability confirmation (Linux dst_confirm; RFC
@@ -758,6 +790,10 @@ impl<L: Copy + Eq, T: Copy + PartialEq> ArpCache<L, T> {
     /// packet submitted at `carried_at`. It never resolves INCOMPLETE,
     /// leaves permanent entries alone, and confirms nothing when the
     /// mapping has changed since: the packet went to another MAC.
+    ///
+    /// When the entry is already REACHABLE and well within its current
+    /// ReachableTime (`now < confirm_after`), the confirmation succeeds
+    /// without re-drawing jitter or updating the deadline.
     pub fn confirm(
         &mut self,
         link: L,
@@ -774,7 +810,12 @@ impl<L: Copy + Eq, T: Copy + PartialEq> ArpCache<L, T> {
         {
             return Ok(false);
         }
-        e.deadline = self.confirmation(link, now, random)?;
+        if e.state == ArpState::Reachable && now < e.confirm_after {
+            return Ok(true);
+        }
+        let (deadline, confirm_after) = self.confirmation(link, now, random)?;
+        e.deadline = deadline;
+        e.confirm_after = confirm_after;
         e.state = ArpState::Reachable;
         e.sent = 0;
         self.update(slot, e);
@@ -842,6 +883,7 @@ impl<L: Copy + Eq, T: Copy + PartialEq> ArpCache<L, T> {
                         mapped_at: now,
                         used_at: now,
                         deadline: now,
+                        confirm_after: 0,
                         sent: 0,
                     },
                 );
@@ -1019,13 +1061,15 @@ impl<L: Copy + Eq, T: Copy + PartialEq> ArpCache<L, T> {
                     e.mac = Some(arp.sender_mac);
                     e.mapped_at = now;
                 }
-                if let Some(deadline) = reachable {
+                if let Some((deadline, confirm_after)) = reachable {
                     e.state = ArpState::Reachable;
                     e.deadline = deadline;
+                    e.confirm_after = confirm_after;
                     e.sent = 0;
                 } else if changed {
                     e.state = ArpState::Stale;
                     e.deadline = now;
+                    e.confirm_after = 0;
                     e.sent = 0;
                 }
                 self.update(slot, e);
@@ -1058,6 +1102,7 @@ impl<L: Copy + Eq, T: Copy + PartialEq> ArpCache<L, T> {
                     mapped_at: now,
                     used_at: now,
                     deadline: now,
+                    confirm_after: 0,
                     sent: 0,
                 },
             );
@@ -1324,5 +1369,156 @@ impl<L: Copy + Eq, T: Copy + PartialEq> ArpCache<L, T> {
             .iter()
             .filter_map(|slot| Some(self.replies[slot]?.queued));
         entries.chain(replies).min()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LOCAL_MAC: [u8; 6] = [2, 0, 0, 0, 0, 1];
+    const PEER_MAC: [u8; 6] = [2, 0, 0, 0, 0, 2];
+    const LOCAL_IP: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
+    const PEER_IP: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 2);
+    const S: u64 = 1000;
+
+    fn make_cache(timers: ArpTimers) -> ArpCache<u8, u32> {
+        let limits = ArpLimits {
+            links: 1,
+            entries: 4,
+            held: 4,
+            replies: 2,
+            addresses: 2,
+        };
+        let mut cache = ArpCache::new(limits, timers, 1000).unwrap();
+        cache.add_link(0, LOCAL_MAC, &mut || Some(1 << 31)).unwrap();
+        cache.add_address(0, LOCAL_IP, AddressKind::Local).unwrap();
+        cache
+    }
+
+    fn resolve_peer(cache: &mut ArpCache<u8, u32>, now: u64, draw: u32) {
+        assert_eq!(cache.resolve(0, PEER_IP, now, 1), Ok(Resolution::Held));
+        let (_, token) = cache.next_control(0, now).unwrap();
+        cache.complete(token, ControlOutcome::Submitted, now);
+        let reply = Arp {
+            operation: Operation::Reply,
+            sender_mac: PEER_MAC,
+            sender_ip: PEER_IP,
+            target_mac: LOCAL_MAC,
+            target_ip: LOCAL_IP,
+        };
+        cache.receive(0, &reply, now, &mut || Some(draw)).unwrap();
+        assert_eq!(cache.next_wake(|_| true), Some(Wake::Retry(1)));
+    }
+
+    #[test]
+    fn confirm_throttles_csprng_within_reachable_window_and_rearms_at_threshold() {
+        let mut cache = make_cache(ArpTimers::default());
+        // draw = 1<<31 => ReachableTime = 30s, deadline = 30s, confirm_after = 15s.
+        resolve_peer(&mut cache, 0, 1 << 31);
+        assert_eq!(cache.next_deadline(), Some(30 * S));
+        assert_eq!(
+            cache.connected_confirm_after(0, PEER_IP),
+            Some((PEER_MAC, 15 * S))
+        );
+
+        let draws = core::cell::Cell::new(0usize);
+        let mut rng = || {
+            draws.set(draws.get() + 1);
+            Some(1 << 31)
+        };
+        // Repeated confirmations well within ReachableTime/2 do not touch CSPRNG
+        // or move the deadline.
+        for now in [1, S, 5 * S, 14 * S, 15 * S - 1] {
+            assert_eq!(cache.confirm(0, PEER_IP, 0, now, &mut rng), Ok(true));
+        }
+        assert_eq!(draws.get(), 0);
+        assert_eq!(cache.next_deadline(), Some(30 * S));
+        // Even an absent entropy source succeeds while throttled.
+        assert_eq!(
+            cache.confirm(0, PEER_IP, 0, 15 * S - 1, &mut || None),
+            Ok(true)
+        );
+
+        // At confirm_after (15s), confirm draws once and extends deadline to 45s.
+        assert_eq!(cache.confirm(0, PEER_IP, 0, 15 * S, &mut rng), Ok(true));
+        assert_eq!(draws.get(), 1);
+        assert_eq!(cache.next_deadline(), Some(45 * S));
+        assert_eq!(
+            cache.connected_confirm_after(0, PEER_IP),
+            Some((PEER_MAC, 30 * S))
+        );
+
+        // Subsequent confirms before 30s are throttled again.
+        assert_eq!(cache.confirm(0, PEER_IP, 0, 29 * S, &mut rng), Ok(true));
+        assert_eq!(draws.get(), 1);
+        assert_eq!(cache.next_deadline(), Some(45 * S));
+    }
+
+    #[test]
+    fn confirm_throttle_handles_min_draw_delay_bound_and_non_reachable_states() {
+        // Minimum random draw (0) => ReachableTime = 15s, confirm_after = 7.5s.
+        let mut cache = make_cache(ArpTimers::default());
+        resolve_peer(&mut cache, 0, 0);
+        assert_eq!(cache.next_deadline(), Some(15 * S));
+        assert_eq!(
+            cache.connected_confirm_after(0, PEER_IP),
+            Some((PEER_MAC, 7_500))
+        );
+        let mut draws = 0usize;
+        assert_eq!(
+            cache.confirm(0, PEER_IP, 0, 7_499, &mut || {
+                draws += 1;
+                Some(0)
+            }),
+            Ok(true)
+        );
+        assert_eq!(draws, 0);
+        assert_eq!(
+            cache.confirm(0, PEER_IP, 0, 7_500, &mut || {
+                draws += 1;
+                Some(1 << 31)
+            }),
+            Ok(true)
+        );
+        assert_eq!(draws, 1);
+        assert_eq!(cache.next_deadline(), Some(37_500));
+
+        // When delay_first_probe >= ReachableTime/2, renewal threshold stays >=
+        // delay_first_probe so SharedNeighbors renewal at `deadline - delay` always rearms.
+        let short_timers = ArpTimers {
+            base_reachable_ms: 6_000,
+            delay_first_probe_ms: 5_000,
+            ..ArpTimers::default()
+        };
+        let mut short = make_cache(short_timers);
+        resolve_peer(&mut short, 0, 1 << 31); // R = 6s, deadline = 6s, renew = max(3s, 5s) = 5s => confirm_after = 1s.
+        assert_eq!(short.connected_confirm_after(0, PEER_IP), Some((PEER_MAC, S)));
+        let mut short_draws = 0usize;
+        assert_eq!(
+            short.confirm(0, PEER_IP, 0, S - 1, &mut || {
+                short_draws += 1;
+                Some(1 << 31)
+            }),
+            Ok(true)
+        );
+        assert_eq!(short_draws, 0);
+        assert_eq!(
+            short.confirm(0, PEER_IP, 0, S, &mut || {
+                short_draws += 1;
+                Some(1 << 31)
+            }),
+            Ok(true)
+        );
+        assert_eq!(short_draws, 1);
+        assert_eq!(short.next_deadline(), Some(7 * S));
+
+        // Permanent entries never re-arm and report u64::MAX confirm_after.
+        cache.add_permanent(0, PEER_IP, PEER_MAC, 40 * S).unwrap();
+        assert_eq!(
+            cache.connected_confirm_after(0, PEER_IP),
+            Some((PEER_MAC, u64::MAX))
+        );
+        assert_eq!(cache.confirm(0, PEER_IP, 40 * S, 100 * S, &mut || None), Ok(false));
     }
 }

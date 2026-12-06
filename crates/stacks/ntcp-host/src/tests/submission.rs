@@ -1243,3 +1243,248 @@ fn submit_group_parts_matches_contiguous_aggregate_bytes() {
         assert_eq!(bytes, payload);
     }
 }
+
+#[test]
+fn write_tcp_gso_ip_header_and_submit_connected_group_parts_cover_v4_and_v6() {
+    for v6 in [false, true] {
+        let mut cfg = config(4);
+        cfg.connection.pmtud.as_mut().unwrap().initial_search_low = Some(1500);
+        let (local, remote) = addresses(v6);
+        let mut a = managed_configured(local, 1042, cfg.clone(), true, None);
+        let mut b = managed(remote, 1043, cfg.clone());
+        let listener = b.1.listen(remote, 1).unwrap();
+        let id =
+            a.1.connect_with_path_provider(0, local, remote, options(&cfg, 0), &mut a.0)
+                .unwrap();
+        let mut now = 0;
+        pump(&mut a, &mut b, &mut now);
+        let child = b.1.accept(listener).unwrap();
+        let limits = ntcp::TransmitGroupLimits {
+            max_bytes: usize::MAX,
+            max_segments: usize::MAX,
+            allow_psh: false,
+            allow_cwr: false,
+            allow_options: true,
+        };
+        let payload: Vec<u8> = (0..16000).map(|i| (i * 7 + 3) as u8).collect();
+        a.1.write(id, &payload).unwrap();
+        now += 10;
+        let (attempt, _, _) = selected(&mut a.1, now).unwrap();
+        let context = a.0.egress_context(&mut a.1, attempt).unwrap();
+        let group =
+            a.1.prepare_transmit_group(attempt, limits)
+                .unwrap()
+                .unwrap();
+        let (expected_frame, segments) = group_frames(&a.1, group);
+
+        // Pre-populate 14-byte Ethernet header prefix and verify single-pass
+        // encode + submit_connected_group_parts produces identical IP+TCP+payload
+        // bytes with zeroed IPv4/TCP checksums and preserved link prefix.
+        let mut header_buf = [0u8; 160];
+        let eth_prefix = [
+            0x02, 0, 0, 0, 0, 2, 0x02, 0, 0, 0, 0, 1,
+            if v6 { 0x86 } else { 0x08 },
+            if v6 { 0xdd } else { 0x00 },
+        ];
+        header_buf[..14].copy_from_slice(&eth_prefix);
+
+        let mut gathered_ip = Vec::new();
+        let result = a
+            .0
+            .submit_connected_group_parts(
+                &mut a.1,
+                now,
+                context,
+                group,
+                &mut header_buf,
+                14,
+                false,
+                |_, wire_header, parts| {
+                    assert_eq!(&wire_header[..14], &eth_prefix);
+                    if !v6 {
+                        // IPv4 header checksum is written as 0 directly (HW TSO offload).
+                        assert_eq!(&wire_header[14 + 10..14 + 12], &[0, 0]);
+                        assert_eq!(wire_header[14 + 6] & 0x40, 0x40); // DF set
+                    }
+                    gathered_ip.extend_from_slice(&wire_header[14..]);
+                    for part in parts {
+                        gathered_ip.extend_from_slice(part.bytes());
+                    }
+                    BackendOutcome::Submitted
+                },
+            )
+            .unwrap();
+        assert_eq!(result, Submission::Submitted);
+        assert_eq!(gathered_ip, expected_frame);
+        assert!(a.1.transmit_group(group).is_none());
+
+        for segment in &segments {
+            input(&mut b.0, &mut b.1, b.2, now + 4, segment, 0);
+        }
+        for _ in 0..10 {
+            now += 10;
+            pump(&mut a, &mut b, &mut now);
+        }
+        let mut bytes = vec![0; payload.len()];
+        assert_eq!(b.1.read(child, &mut bytes).unwrap(), payload.len());
+        assert_eq!(bytes, payload);
+    }
+
+    // Direct validation edge cases for write_tcp_gso_ip_header.
+    let v4_hdr = ntcp::IpHeader {
+        ip: IpMetadata {
+            source: "192.0.2.1".parse().unwrap(),
+            destination: "198.51.100.2".parse().unwrap(),
+        },
+        hop_limit: 64,
+        dscp: 18,
+        ecn: 0,
+    };
+    let mut buf = [0xaa; 40];
+    assert_eq!(write_tcp_gso_ip_header(&mut buf[..20], v4_hdr, 3000), Ok(20));
+    assert_eq!(buf[0], 0x45);
+    assert_eq!(buf[1], 18 << 2);
+    assert_eq!(u16::from_be_bytes([buf[2], buf[3]]), 3020);
+    assert_eq!(&buf[4..8], &[0, 0, 0x40, 0]);
+    assert_eq!(&buf[8..12], &[64, 6, 0, 0]);
+    assert!(write_tcp_gso_ip_header(&mut buf[..19], v4_hdr, 3000).is_err());
+    assert!(write_tcp_gso_ip_header(&mut buf[..20], v4_hdr, 0).is_err());
+    assert!(write_tcp_gso_ip_header(&mut buf[..20], v4_hdr, 65536 - 20).is_err());
+    assert!(
+        write_tcp_gso_ip_header(
+            &mut buf[..20],
+            ntcp::IpHeader {
+                hop_limit: 0,
+                ..v4_hdr
+            },
+            100
+        )
+        .is_err()
+    );
+    let mixed = ntcp::IpHeader {
+        ip: IpMetadata {
+            source: "192.0.2.1".parse().unwrap(),
+            destination: "2001:db8::2".parse().unwrap(),
+        },
+        ..v4_hdr
+    };
+    assert_eq!(
+        write_tcp_gso_ip_header(&mut buf, mixed, 100),
+        Err(Error::Codec(ntcp_ip::Error::Version))
+    );
+}
+
+#[test]
+fn encapsulate_connected_tcp_gso_validates_mtu_df_and_writes_zero_csum_header() {
+    for v6 in [false, true] {
+        let mut cfg = config(4);
+        cfg.connection.pmtud.as_mut().unwrap().initial_search_low = Some(1500);
+        let (local, remote) = addresses(v6);
+        let mut a = managed_configured(local, 1052, cfg.clone(), true, None);
+        let mut b = managed(remote, 1053, cfg.clone());
+        let _listener = b.1.listen(remote, 1).unwrap();
+        let id =
+            a.1.connect_with_path_provider(0, local, remote, options(&cfg, 0), &mut a.0)
+                .unwrap();
+        let mut now = 0;
+        pump(&mut a, &mut b, &mut now);
+        a.0.refresh(&mut a.1, id).unwrap();
+
+        let ip_len = if v6 { 40 } else { 20 };
+        let mut prefix = vec![0u8; 14 + ip_len];
+        let desc = TcpGsoDescriptor {
+            owner: id,
+            header: ntcp::IpHeader {
+                ip: IpMetadata {
+                    source: local.ip(),
+                    destination: remote.ip(),
+                },
+                hop_limit: 64,
+                dscp: 0,
+                ecn: 0,
+            },
+            aggregate_tcp_len: 32 + 4 * 1400,
+            tcp_header_len: 32,
+            segment_payload_len: 1400,
+        };
+        let grant = a
+            .0
+            .encapsulate_connected_tcp_gso(
+                now + 1,
+                desc,
+                &mut prefix,
+                14,
+                false,
+                |_| true,
+                |_| None,
+            )
+            .expect("connected GSO grant");
+        assert_eq!(grant.ip_header_len, ip_len);
+        assert_eq!(grant.segment_ip_len as usize, ip_len + 32 + 1400);
+        assert_eq!(grant.receipt.ip_packet_len, grant.segment_ip_len);
+        assert!(grant.receipt.dont_fragment);
+        if !v6 {
+            assert_eq!(&prefix[14 + 10..14 + 12], &[0, 0]);
+        }
+
+        // A segment exceeding the 1500 B first-hop MTU is rejected cleanly.
+        let oversize = TcpGsoDescriptor {
+            segment_payload_len: 1480,
+            ..desc
+        };
+        assert_eq!(
+            a.0.encapsulate_connected_tcp_gso(
+                now + 2,
+                oversize,
+                &mut prefix,
+                14,
+                false,
+                |_| true,
+                |_| None,
+            ),
+            None
+        );
+
+        // On a DF-clear IPv4 route, encapsulate_connected_tcp_gso refuses TSO.
+        if !v6 {
+            let route = a.0.binding(id).unwrap().snapshot.key().route();
+            let capability = a.0.administration();
+            let expected = a
+                .0
+                .admin_routes(&capability)
+                .unwrap()
+                .find(|r| r.route == route)
+                .unwrap()
+                .generation;
+            let candidate = a
+                .0
+                .admin_validate(
+                    &capability,
+                    now + 3,
+                    path::AdminChange {
+                        target: path::AdminTarget::Route(route),
+                        expected,
+                        policy: path::AdminPolicy {
+                            discovery_disabled: true,
+                            estimate: None,
+                        },
+                    },
+                )
+                .unwrap();
+            a.0.admin_apply(&capability, &mut a.1, candidate).unwrap();
+            a.0.refresh(&mut a.1, id).unwrap();
+            assert_eq!(
+                a.0.encapsulate_connected_tcp_gso(
+                    now + 3,
+                    desc,
+                    &mut prefix,
+                    14,
+                    false,
+                    |_| true,
+                    |_| None,
+                ),
+                None
+            );
+        }
+    }
+}

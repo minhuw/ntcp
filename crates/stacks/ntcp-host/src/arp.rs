@@ -263,6 +263,52 @@ impl Ipv4Backend {
             }
         }
     }
+    // Earliest time an upper-layer confirmation will re-arm a connected entry
+    // in the Host's own ARP cache (`None` when an external table is installed).
+    pub(crate) fn own_confirm_after(&self, link: LinkId, address: Ipv4Addr) -> Option<Instant> {
+        if self.installed.is_some() {
+            return None;
+        }
+        self.own
+            .cache
+            .connected_confirm_after(link, address)
+            .map(|(_, after)| after)
+    }
+    // Confirm reachability without invalidating the own cache's cached
+    // deadline when the confirmation is throttled or ignored. Returns the new
+    // `confirm_after` for the Host's own cache when re-armed.
+    pub(crate) fn confirm(
+        &mut self,
+        link: LinkId,
+        address: Ipv4Addr,
+        carried_at: Instant,
+        now: Instant,
+        entropy: Option<&mut Entropy>,
+    ) -> Result<Option<Instant>, Error> {
+        if let Some(table) = &mut self.installed {
+            table.confirm(link, address, carried_at, now, entropy)?;
+            return Ok(None);
+        }
+        let now = self.own.now(now);
+        if let Some((_, confirm_after)) = self.own.cache.connected_confirm_after(link, address)
+            && now < confirm_after
+        {
+            return Ok(Some(confirm_after));
+        }
+        let confirmed =
+            self.own
+                .cache
+                .confirm(link, address, carried_at, now, &mut draw(entropy))?;
+        if confirmed {
+            self.next.set(None);
+            return Ok(self
+                .own
+                .cache
+                .connected_confirm_after(link, address)
+                .map(|(_, after)| after));
+        }
+        Ok(None)
+    }
     #[cfg(test)]
     pub(crate) fn has_cached_deadline(&self) -> bool {
         self.next.get().is_some()
