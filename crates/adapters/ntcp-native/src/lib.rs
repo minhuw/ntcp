@@ -1291,10 +1291,11 @@ impl<P: PacketIo> Network<P> {
                 next = port.checked_add(1).and_then(|p| tagged.first_in(p..=last));
             }
         }
-        let rpc = if Self::should_enable_rpc_burst(&config, &io, inlet.is_some()) {
+        let rpc = if Self::should_enable_rpc_burst(&config, &io) {
             Some(Box::new(rpc_burst::RpcBurstState::try_new(
                 config.tcp.max_connections,
                 config.tcp.connection.tcp_checksum_offload,
+                u32::try_from(config.tcp.connection.delayed_ack_us).unwrap_or(u32::MAX),
             )?))
         } else {
             None
@@ -1409,6 +1410,13 @@ impl<P: PacketIo> Network<P> {
             next_hop: path::NextHop::Forwarder(path::ForwarderId(1)),
             metric: 0,
         })?;
+        if let Link::Ethernet {
+            local_mac,
+            next_hop: EthernetNextHop::Fixed(peer_mac),
+        } = config.link
+        {
+            host.set_link_ethernet_macs(ingress.link(), local_mac, Some(peer_mac))?;
+        }
         Ok(ingress)
     }
     pub fn config(&self) -> &NetworkConfig {
@@ -2379,6 +2387,25 @@ impl<P: PacketIo> Network<P> {
             let prefix = self.read_rpc_rx_prefix(id, out);
             if prefix != 0 {
                 let more_fast = self.has_rpc_rx_slot(id.slot);
+                let core = self.connections[id.slot].value.as_ref().unwrap().core;
+                if !more_fast
+                    && self
+                        .endpoint
+                        .rpc_slot_hot(core.index() as u32)
+                        .is_some_and(|h| h.fast_ok())
+                {
+                    // `RPC_FAST_OK` guarantees cold receive is empty and the
+                    // connection is Established with no FIN/RST. Return without
+                    // touching cold `Connection` (which would clear `RPC_FAST_OK`).
+                    let c = self.connections[id.slot].value.as_mut().unwrap();
+                    let cursor = c.read_cursor;
+                    c.read_waiting = true;
+                    c.pending_events &= !READABLE;
+                    if c.pending_events != 0 || c.write_waiting.is_some() {
+                        self.ready.push(id.slot);
+                    }
+                    return Ok(report(prefix, cursor, None));
+                }
                 let mut total = prefix;
                 let mut metadata = None;
                 let mut core_available = 0usize;
@@ -2386,7 +2413,6 @@ impl<P: PacketIo> Network<P> {
                 let mut core_reason = self.connections[id.slot].value.as_ref().unwrap().reason;
                 let mut core_read = false;
                 if !more_fast && total < out.len() {
-                    let core = self.connections[id.slot].value.as_ref().unwrap().core;
                     let timestamps =
                         (self.config.rx_timestamp_ranges != 0).then_some(&mut metadata);
                     if let Ok(StreamRead::Read {
@@ -2450,8 +2476,12 @@ impl<P: PacketIo> Network<P> {
             debug_assert!(!self.stopped && !c.close_requested && !c.abort_requested && !c.released);
             debug_assert!(
                 self.endpoint
-                    .stream_io(c.core)
-                    .is_ok_and(|s| s.read_available().is_none())
+                    .rpc_slot_hot(c.core.index() as u32)
+                    .is_some_and(|h| h.fast_ok())
+                    || self
+                        .endpoint
+                        .stream_io(c.core)
+                        .is_ok_and(|s| s.read_available().is_none())
             );
             c.pending_events &= !READABLE;
             c.read_waiting = true;
@@ -2464,6 +2494,19 @@ impl<P: PacketIo> Network<P> {
         }
         if out.is_empty() {
             return Ok(report(0, c.read_cursor, None));
+        }
+        if self.rpc.is_some()
+            && self
+                .endpoint
+                .rpc_slot_hot(c.core.index() as u32)
+                .is_some_and(|h| h.fast_ok())
+        {
+            // Fast-path connection has no unread fast-RX bytes (checked above)
+            // and empty cold receive by invariant of `RPC_FAST_OK`. Avoid
+            // `read_with_state` -> `with_owner_turn` -> `rpc_ensure_cold_slot`.
+            c.read_waiting = true;
+            c.pending_events &= !READABLE;
+            return Err(Error::WouldBlock(BlockReason::Receive));
         }
         let mut metadata = None;
         let timestamps = (self.config.rx_timestamp_ranges != 0).then_some(&mut metadata);
@@ -2526,9 +2569,14 @@ impl<P: PacketIo> Network<P> {
             if c.pending_events != 0 || c.write_waiting.is_some() {
                 self.ready.push(id.slot);
             }
+            let cursor = c.read_cursor;
+            let core = c.core;
+            if error.is_none() && len > 0 && !unread && state == State::Established {
+                self.maybe_graduate_rpc_fast(core);
+            }
             return match error {
                 Some(error) => Err(error),
-                None => Ok(report(len, c.read_cursor, metadata)),
+                None => Ok(report(len, cursor, metadata)),
             };
         };
         // A timestamp or transfer error may leave the endpoint changed.
@@ -2594,6 +2642,7 @@ impl<P: PacketIo> Network<P> {
         if enabled {
             self.conn_mut(id)?.nodelay_push = true;
         }
+        self.maybe_graduate_rpc_fast(core);
         Ok(())
     }
     // The core connection of `id` for a buffer setter or getter: refused,
@@ -3042,7 +3091,7 @@ impl<P: PacketIo> Network<P> {
             return false;
         };
         let mut seen = Seen::of(stream);
-        seen.unread |= self.has_rpc_rx_slot(slot);
+        seen.unread |= self.has_pending_fast_rx_slot(slot);
         let raised = c.raised(seen, false);
         raised.connected
             || raised.closed

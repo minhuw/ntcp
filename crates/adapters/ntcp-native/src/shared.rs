@@ -68,9 +68,11 @@ struct Shared {
     // Timer and attempt counts of the cache, in caller units.
     delay_first_probe: u64,
     table: Mutex<Table>,
-    // The cache's mapping epoch and next deadline (u64::MAX: none), stored
-    // after every change under the lock: members read them without it.
+    // The cache's mapping epoch, neighbor generation (NUD_CONNECTED), and next
+    // deadline (u64::MAX: none), stored after every change under the lock:
+    // members read them without it.
     generation: AtomicU64,
+    neighbor_generation: AtomicU64,
     deadline: AtomicU64,
     // Per member slot: one of the member's held resolutions ended, or a
     // neighbor it must report lost failed, since its last drive.
@@ -170,6 +172,7 @@ impl SharedNeighbors {
             units_per_second,
             delay_first_probe,
             generation: AtomicU64::new(table.cache.mapping_epoch()),
+            neighbor_generation: AtomicU64::new(table.cache.neighbor_generation()),
             deadline: AtomicU64::new(u64::MAX),
             table: Mutex::new(table),
             wakes: wakes.into_boxed_slice(),
@@ -243,6 +246,8 @@ impl Shared {
     fn publish(&self, table: &Table) {
         self.generation
             .store(table.cache.mapping_epoch(), Ordering::Release);
+        self.neighbor_generation
+            .store(table.cache.neighbor_generation(), Ordering::Release);
         self.deadline.store(
             table.cache.next_deadline().unwrap_or(u64::MAX),
             Ordering::Release,
@@ -863,6 +868,30 @@ impl Ipv4NeighborTable for Member {
     }
     fn entry(&self, _: LinkId, address: Ipv4Addr) -> Option<(ArpState, Option<[u8; 6]>)> {
         self.shared.lock().cache.entry((), address)
+    }
+    fn generation(&self) -> Option<u64> {
+        Some(self.shared.neighbor_generation.load(Ordering::Acquire))
+    }
+    fn connected(&self, link: LinkId, address: Ipv4Addr) -> Option<[u8; 6]> {
+        self.check(link).ok()?;
+        let epoch = self.shared.generation.load(Ordering::Acquire);
+        let latest = self.local.latest();
+        if let Some(front) = self
+            .front
+            .iter()
+            .find(|f| f.address == address && f.generation == epoch && latest < f.until)
+            && matches!(front.state, ArpState::Reachable | ArpState::Permanent)
+        {
+            return Some(front.mac);
+        }
+        // Never block a worker thread while another member holds the shared
+        // table lock (e.g., during ARP housekeeping).
+        let table = match self.shared.table.try_lock() {
+            Ok(table) => table,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => return None,
+        };
+        table.cache.connected((), address)
     }
 }
 

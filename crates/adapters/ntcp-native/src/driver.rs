@@ -620,6 +620,9 @@ impl<P: PacketIo> Network<P> {
             }
         };
         self.account_push(report.transmitted);
+        if !more && !report.tx_blocked && self.tx_pending == 0 && self.tx_held == 0 {
+            self.maybe_graduate_rpc_fast(core);
+        }
         let pushed = PushReport {
             transmitted: report.transmitted,
             tx_blocked: report.tx_blocked || self.tx_pending != 0,
