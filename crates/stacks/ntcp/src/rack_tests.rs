@@ -10,12 +10,12 @@ pub(crate) fn original_packet(rack: &Rack, start: Seq) -> Option<(Seq, Seq, u64,
         .iter()
         .find(|r| !r.start.after(start) && r.end.after(start))
         .map(|r| {
-            (
-                r.original_wire_start,
-                r.original_wire_end,
-                r.original_sent,
-                r.original_retransmitted,
-            )
+            let (ws, we) = if r.is_super() {
+                r.seg_bounds_at(start)
+            } else {
+                (r.original_wire_start, r.original_wire_end)
+            };
+            (ws, we, r.original_sent, r.original_retransmitted())
         })
 }
 
@@ -111,7 +111,7 @@ fn departure_timestamp_evidence_requires_unchanged_encoding_time() {
                             rack.transmit(Seq(0), Seq(8), selected, retransmit);
                             let token = rack.departure_selection().unwrap();
                             assert!(rack.commit_departure(token, Seq(0), Seq(8), accepted));
-                            assert_eq!(rack.intervals[0].timestamp_eligible, delay == 0);
+                            assert_eq!(rack.intervals[0].timestamp_eligible(), delay == 0);
                             assert_eq!(
                                 rack.acknowledge(
                                     Seq(8),
@@ -151,7 +151,7 @@ fn departure_timestamp_eligibility_survives_splits_and_renews_only_on_transmit()
     assert_eq!(
         rack.intervals
             .iter()
-            .map(|r| r.timestamp_eligible)
+            .map(|r| r.timestamp_eligible())
             .collect::<Vec<_>>(),
         [true, false, false]
     );
@@ -175,7 +175,7 @@ fn departure_timestamp_eligibility_survives_splits_and_renews_only_on_transmit()
         rack.intervals
             .iter()
             .filter(|r| r.start != Seq(0))
-            .all(|r| !r.timestamp_eligible)
+            .all(|r| !r.timestamp_eligible())
     );
     // The on-time sibling qualifies despite both delayed siblings.
     assert_eq!(
@@ -200,7 +200,7 @@ fn departure_timestamp_eligibility_survives_splits_and_renews_only_on_transmit()
     assert!(
         rack.intervals
             .iter()
-            .all(|r| r.timestamp_eligible == (r.end.0 <= 16))
+            .all(|r| r.timestamp_eligible() == (r.end.0 <= 16))
     );
     assert_eq!(
         rack.acknowledge(
@@ -256,7 +256,7 @@ fn departure_fresh_fragments_preserve_logical_coverage_and_wrap() {
         assert!(rack.intervals.iter().all(|r| !r.delivered
             && !r.sacked
             && !r.retransmitted
-            && !r.loss_response_pending
+            && !r.loss_response_pending()
             && r.successful_retries == 0));
 
         assert_eq!(rack.tail_segment(100), Some((seq(12), seq(24))));
@@ -312,17 +312,17 @@ fn departure_retry_preserves_history_and_one_shot_delivery() {
         let original = original_packet(&rack, seq(4));
         assert!(rack.commit_departure(token, seq(8), seq(16), 100));
         let accepted = rack.intervals.iter().find(|r| r.start == seq(8)).unwrap();
-        let expected = Interval {
+        let mut expected = Interval {
             start: seq(8),
             end: seq(16),
             sent: 100,
-            timestamp_eligible: false,
             transmission_start: seq(8),
             transmission_end: seq(16),
-            departure_committed: true,
             stats_flags: (before.stats_flags | DELIVERY_END | DIAGNOSTIC_RETRY) & !DIAGNOSTIC_LOST,
             ..before
         };
+        expected.set_timestamp_eligible(false);
+        expected.set_departure_committed(true);
         assert_eq!(*accepted, expected);
         assert_eq!(rack.head_transmission(seq(4)), Some((seq(8), 30)));
         assert_eq!(rack.head_transmission(seq(16)), Some((seq(20), 30)));
@@ -372,7 +372,7 @@ fn departure_retry_crosses_physical_originals_without_rewriting_history() {
         rack.intervals
             .iter()
             .filter(|r| !Seq(4).after(r.start) && !r.end.after(Seq(20)))
-            .all(|r| r.successful_retries == 1 && r.retransmitted && r.loss_response_pending)
+            .all(|r| r.successful_retries == 1 && r.retransmitted && r.loss_response_pending())
     );
     rack.abandon(Seq(24));
     let before = alloc::format!("{rack:?}");
@@ -384,7 +384,7 @@ fn departure_retry_crosses_physical_originals_without_rewriting_history() {
 #[test]
 fn group_departure_preflight_capacity_wrap_and_distinct_physical_identity() {
     for base in [Seq(100), Seq(u32::MAX - 15)] {
-        for capacity in [3, 4] {
+        for capacity in [1, 2] {
             let mut rack = Rack::with_capacity(capacity).unwrap();
             rack.transmit(base, base.wrapping_add(32), 10, false);
             let token = rack.departure_selection().unwrap();
@@ -398,25 +398,30 @@ fn group_departure_preflight_capacity_wrap_and_distinct_physical_identity() {
             ] {
                 assert!(!rack.validate_departure_group(token, base, size, bytes, now));
             }
+            // Super-segment commit of [0, 24) or [0, 20) out of [0, 32) needs only
+            // 1 split (2 entries total: super-segment + uncommitted suffix), whereas
+            // committing the whole [0, 32) fits in capacity == 1.
+            assert!(rack.validate_departure_group(token, base, 8, 32, 20));
             assert_eq!(
                 rack.validate_departure_group(token, base, 8, 24, 20),
-                capacity == 4
+                capacity == 2
             );
-            // A short last segment ends at its own edge, not a full one: two
-            // inner edges and the end split the interval.
             assert_eq!(
                 rack.validate_departure_group(token, base, 8, 20, 20),
-                capacity == 4
+                capacity == 2
             );
-            assert!(rack.validate_departure_group(token, base, 16, 20, 20));
+            assert_eq!(
+                rack.validate_departure_group(token, base, 16, 20, 20),
+                capacity == 2
+            );
             assert_eq!(alloc::format!("{rack:?}"), before);
-            if capacity == 3 {
-                // Scalar fallback still works when the whole prefix cannot.
+            if capacity == 1 {
+                // Scalar fallback still works when partial prefix split cannot.
                 assert!(rack.commit_departure(token, base, base.wrapping_add(8), 20));
                 continue;
             }
             // Scalar departures keep SPARE entries free.
-            let mut rack = rack.grown(capacity + SPARE).unwrap();
+            let mut rack = rack.grown(4 + SPARE).unwrap();
             crate::allocation_tests::fail_after(0, || {
                 for n in 0..3 {
                     assert!(rack.commit_departure(
@@ -433,7 +438,7 @@ fn group_departure_preflight_capacity_wrap_and_distinct_physical_identity() {
                 assert_eq!(rack.head_transmission(start), Some((end, 20)));
                 assert_eq!(original_packet(&rack, start), Some((start, end, 20, false)));
             }
-            assert!(!rack.intervals.last().unwrap().departure_committed);
+            assert!(!rack.intervals.last().unwrap().departure_committed());
             assert!(!rack.validate_departure_group(token, base, 8, 24, 20));
             assert!(rack.commit_departure(token, base.wrapping_add(24), base.wrapping_add(32), 30));
             assert_eq!(
@@ -477,7 +482,7 @@ fn departure_capacity_no_allocation_and_failure_atomicity() {
         assert!(rack.commit_departure(token, Seq(2), Seq(6), 25));
     });
     assert_eq!(rack.intervals.len(), 1);
-    assert!(!rack.intervals[0].departure_committed);
+    assert!(!rack.intervals[0].departure_committed());
     assert_eq!(rack.intervals[0].sent, 10);
     crate::allocation_tests::fail_after(0, || {
         assert!(rack.commit_departure(token, Seq(6), Seq(8), 30));
@@ -487,7 +492,7 @@ fn departure_capacity_no_allocation_and_failure_atomicity() {
         original_packet(&rack, Seq(0)),
         Some((Seq(0), Seq(8), 30, false))
     );
-    assert!(rack.intervals[0].departure_committed);
+    assert!(rack.intervals[0].departure_committed());
 }
 
 #[test]
@@ -1003,7 +1008,7 @@ fn clipped_retransmit_makes_untouched_original_prefix_rtt_ambiguous() {
         rack.transmit(base, end, 100_000, false);
         rack.transmit(base.wrapping_add(12), end, 300_000, true);
         assert!(!rack.intervals[0].retransmitted);
-        assert!(rack.intervals[0].original_retransmitted);
+        assert!(rack.intervals[0].original_retransmitted());
         assert!(rack.intervals[1].retransmitted);
         assert_eq!(
             sack(
@@ -1324,7 +1329,7 @@ fn retransmission_copy_windows_survive_splits_and_renew_on_commit() {
             &[(seq(1000).0, seq(2000).0)],
         );
         assert!(rack.detect(201, true, Some(100)));
-        assert!(rack.intervals.iter().all(|r| !r.loss_response_pending));
+        assert!(rack.intervals.iter().all(|r| !r.loss_response_pending()));
         // A split of an accounted, still outstanding copy stays accounted.
         assert!(rack.split(seq(2500)));
         sack(
@@ -1340,7 +1345,7 @@ fn retransmission_copy_windows_survive_splits_and_renew_on_commit() {
             rack.intervals
                 .iter()
                 .filter(|r| r.start == seq(2000) || r.start == seq(2500))
-                .all(|r| r.needs_retransmit && !r.loss_response_pending)
+                .all(|r| r.needs_retransmit && !r.loss_response_pending())
         );
         // Two successful replacements share the timestamp of the prior
         // detect call, but constitute new, unaccounted committed copies.
@@ -1350,7 +1355,7 @@ fn retransmission_copy_windows_survive_splits_and_renew_on_commit() {
             rack.intervals
                 .iter()
                 .filter(|r| r.start == seq(0) || r.start == seq(500))
-                .all(|r| r.loss_response_pending)
+                .all(|r| r.loss_response_pending())
         );
         rack.transmit(seq(2000), seq(3000), 203, true);
         sack(
@@ -1365,8 +1370,8 @@ fn retransmission_copy_windows_survive_splits_and_renew_on_commit() {
         assert!(!rack.detect(303, true, Some(100))); // Response is one-shot.
         // Partial retransmission renews just its successfully sent range.
         rack.transmit(seq(0), seq(500), 303, true);
-        assert!(rack.intervals[0].loss_response_pending);
-        assert!(!rack.intervals[1].loss_response_pending);
+        assert!(rack.intervals[0].loss_response_pending());
+        assert!(!rack.intervals[1].loss_response_pending());
     }
 }
 
@@ -2077,4 +2082,325 @@ fn single_interval_departure_fast_path_and_empty_clean_ack() {
     assert_eq!(rack.tally.short, 1);
     assert_eq!(rack.diagnostic_packet_counts().unacked, 2);
     assert_eq!(rack.diagnostic_packet_counts().retransmitted, 2);
+}
+
+#[test]
+fn super_segment_gso_commit_originals_and_fresh_group_segments() {
+    let mut rack = Rack::with_capacity(16).unwrap();
+    let base = Seq(u32::MAX - 4096);
+    let mss: u32 = 1000;
+
+    // fresh_group_segments allows up to u16::MAX segments in a single entry
+    // whenever fresh_room() >= 1 and gso_size <= u16::MAX.
+    assert!(rack.fresh_room() >= 1);
+    assert_eq!(rack.fresh_group_segments(mss, 64), 64);
+    assert_eq!(
+        rack.fresh_group_segments(mss, usize::from(u16::MAX) + 10),
+        usize::from(u16::MAX)
+    );
+    assert_eq!(
+        rack.fresh_group_segments(u32::from(u16::MAX) + 1, 64),
+        rack.fresh_room().min(64)
+    );
+
+    // 1) record_submitted_group on empty ledger: O(1) Single super-segment (8 full segs + 1 short tail).
+    let g1_end = base.wrapping_add(8 * mss + 400);
+    assert!(rack.record_submitted_group(base, g1_end, mss, 100, true));
+    assert_eq!(rack.len(), 1);
+    assert_eq!(rack.pipe(), 8400);
+    assert_eq!(rack.packet_counts().unacked, 9);
+    assert_eq!(rack.diagnostic_packet_counts().unacked, 9);
+    assert!(rack.has_short_transmission(mss));
+    assert_eq!(
+        rack.head_transmission(base),
+        Some((base.wrapping_add(mss), 100))
+    );
+    assert_eq!(
+        rack.tail_segment(mss),
+        Some((base.wrapping_add(8 * mss), g1_end))
+    );
+
+    // 2) Second contiguous record_submitted_group settles the first and stays in originals.
+    let g2_end = g1_end.wrapping_add(6 * mss);
+    assert!(rack.record_submitted_group(g1_end, g2_end, mss, 110, false));
+    assert_eq!(rack.len(), 2);
+    assert_eq!(rack.intervals.originals, 2);
+    assert_eq!(rack.pipe(), 14_400);
+    assert_eq!(rack.packet_counts().unacked, 15);
+    assert_eq!(rack.diagnostic_packet_counts().unacked, 15);
+    assert!(rack.has_short_transmission(mss));
+    assert_eq!(rack.tally.short, 1);
+
+    // 3) commit_validated_group on a fresh reserved selection commits O(1) and extends originals.
+    let g3_end = g2_end.wrapping_add(10 * mss);
+    rack.transmit(g2_end, g3_end, 120, false);
+    let sel = rack.departure_selection().unwrap();
+    // Commit first 4 segments out of the 10-segment selection -> 1 split, originals advances to 3.
+    let g3_mid = g2_end.wrapping_add(4 * mss);
+    assert!(rack.validate_departure_group(sel, g2_end, mss, 4 * mss as usize, 125));
+    rack.commit_validated_group(sel, g2_end, mss, 4 * mss as usize, 125);
+    assert_eq!(rack.len(), 4); // g1, g2, g3_prefix (4 segs), g3_suffix (uncommitted)
+    assert_eq!(rack.intervals.originals, 3);
+    // Commit the remaining 6 segments -> whole tail fast path, originals advances to 4.
+    assert!(rack.validate_departure_group(sel, g3_mid, mss, 6 * mss as usize, 126));
+    rack.commit_validated_group(sel, g3_mid, mss, 6 * mss as usize, 126);
+    assert_eq!(rack.len(), 4);
+    assert_eq!(rack.intervals.originals, 4);
+    assert_eq!(rack.packet_counts().unacked, 25);
+    assert_eq!(rack.diagnostic_packet_counts().unacked, 25);
+    assert_eq!(rack.pipe(), 24_400);
+
+    // When fresh_room() == 0, fresh_group_segments returns 0.
+    let mut full = Rack::with_capacity(1 + SPARE).unwrap();
+    assert!(full.record_submitted_group(Seq(0), Seq(4000), 1000, 10, true));
+    assert_eq!(full.fresh_room(), 0);
+    assert_eq!(full.fresh_group_segments(1000, 16), 0);
+}
+
+#[test]
+fn super_segment_partial_ack_aligned_in_place_and_mid_segment_split() {
+    let mss: u32 = 1000;
+    let base = Seq(10_000);
+    let mut scoreboard = Scoreboard::new();
+
+    // 1) Segment-aligned partial ACK on Single super-segment: settles and trims in place,
+    // keeping rack.len() == 1 and originals == 1 while preserving departure_selection().
+    let mut rack = Rack::with_capacity(16).unwrap();
+    let g1_end = base.wrapping_add(8 * mss);
+    assert!(rack.record_submitted_group(base, g1_end, mss, 100, true));
+    let sel_before = rack.departure_selection().unwrap();
+    let ack1 = base.wrapping_add(3 * mss);
+    let fast1 = rack
+        .in_order_ack(base, ack1, g1_end, true, false)
+        .expect("segment-aligned partial ACK on Single super-segment takes SinglePartial");
+    let delivered = rack.acknowledge_in_order(
+        fast1,
+        ack1,
+        g1_end,
+        &mut scoreboard,
+        200,
+        None,
+        None,
+        mss,
+        false,
+    );
+    assert_eq!(delivered, 3 * mss);
+    assert_eq!(rack.len(), 1);
+    assert_eq!(rack.intervals.originals, 1);
+    assert_eq!(rack.delivered_segments, 3);
+    assert_eq!(rack.packet_counts().unacked, 5);
+    assert_eq!(rack.pipe(), 5 * mss);
+    assert_eq!(rack.departure_selection(), Some(sel_before));
+
+    // 2) Add a second super-segment; segment-aligned ACK crossing into the second super-segment
+    // uses PrefixTrim (drops group 1, trims group 2 in place, keeps originals == 1).
+    let g2_end = g1_end.wrapping_add(6 * mss);
+    assert!(rack.record_submitted_group(g1_end, g2_end, mss, 210, true));
+    assert_eq!(rack.len(), 2);
+    assert_eq!(rack.intervals.originals, 2);
+    let ack2 = g1_end.wrapping_add(2 * mss);
+    let fast2 = rack
+        .in_order_ack(ack1, ack2, g2_end, true, false)
+        .expect("segment-aligned partial ACK across super-segments takes PrefixTrim");
+    let delivered = rack.acknowledge_in_order(
+        fast2,
+        ack2,
+        g2_end,
+        &mut scoreboard,
+        300,
+        None,
+        None,
+        mss,
+        false,
+    );
+    assert_eq!(delivered, 7 * mss);
+    assert_eq!(rack.len(), 1);
+    assert_eq!(rack.intervals.originals, 1);
+    assert_eq!(rack.delivered_segments, 10);
+    assert_eq!(rack.packet_counts().unacked, 4);
+    assert_eq!(rack.pipe(), 4 * mss);
+
+    // 3) Mid-segment unaligned partial ACK inside the remaining 4-segment super-segment:
+    // lazy-splits only the straddling segment, keeping the 3 untouched tail segments as 1 super-segment.
+    let ack3 = ack2.wrapping_add(450);
+    assert!(rack.in_order_ack(ack2, ack3, g2_end, true, false).is_none());
+    let delivered = rack.acknowledge(ack3, g2_end, &mut scoreboard, 350, None, None, mss, false);
+    assert_eq!(delivered, 450);
+    assert_eq!(rack.len(), 2); // [ack2+450..ack2+1000) partial + [ack2+1000..g2_end) 3-seg super
+    assert_eq!(rack.delivered_segments, 10); // partial segment not completed yet
+    assert_eq!(rack.packet_counts().unacked, 4);
+    assert_eq!(rack.pipe(), 4 * mss - 450);
+
+    // Finish the partial segment + 1 full segment -> remaining 2 segments still 1 super-segment.
+    let ack4 = ack2.wrapping_add(2 * mss);
+    let delivered = rack.acknowledge(ack4, g2_end, &mut scoreboard, 360, None, None, mss, false);
+    assert_eq!(delivered, 2 * mss - 450);
+    assert_eq!(rack.len(), 1);
+    assert_eq!(rack.delivered_segments, 12);
+    assert_eq!(rack.packet_counts().unacked, 2);
+    assert_eq!(rack.pipe(), 2 * mss);
+}
+
+#[test]
+fn super_segment_sack_mid_group_lazy_split_and_bound() {
+    let mss: u32 = 1000;
+    let base = Seq(50_000);
+    let end = base.wrapping_add(8 * mss);
+
+    // 1) Segment-aligned SACK hole in the middle of an 8-segment super-segment:
+    // splits into 3 intervals (prefix 2-seg, sacked 3-seg, suffix 3-seg), NOT 8!
+    let mut rack = Rack::with_capacity(16).unwrap();
+    let mut scoreboard = Scoreboard::new();
+    assert!(rack.record_submitted_group(base, end, mss, 100, true));
+    let s1 = base.wrapping_add(2 * mss);
+    let s2 = base.wrapping_add(5 * mss);
+    scoreboard.update(base, end, &[Some((s1.0, s2.0)), None, None, None]);
+    let delivered = rack.acknowledge(base, end, &mut scoreboard, 200, None, None, mss, false);
+    assert_eq!(delivered, 3 * mss);
+    assert_eq!(rack.len(), 3);
+    assert_eq!(rack.delivered_segments, 3);
+    assert_eq!(rack.packet_counts().unacked, 8);
+    assert_eq!(rack.packet_counts().sacked, 3);
+    assert_eq!(rack.pipe(), 5 * mss);
+    assert!(!rack.reordering_seen); // first SACK sets fack; reordering needs delivery below fack
+
+    // Mark losses with 3-dup-ACK threshold: prefix [0, 2) becomes lost (2 segments in 1 entry).
+    let lost = rack.mark_scoreboard_losses(&scoreboard, 3);
+    assert!(lost);
+    assert_eq!(rack.packet_counts().lost, 2);
+    assert_eq!(rack.tally.lost, 2);
+    assert_eq!(rack.lowest_lost(mss), Some((base, base.wrapping_add(mss))));
+
+    // Delivering segment 0 below RACK.fack sets reordering_seen (RFC 8985 §6.2).
+    let ack_seg0 = base.wrapping_add(mss);
+    scoreboard.update(ack_seg0, end, &[Some((s1.0, s2.0)), None, None, None]);
+    let d_reo = rack.acknowledge(ack_seg0, end, &mut scoreboard, 210, None, None, mss, false);
+    assert_eq!(d_reo, mss);
+    assert!(rack.reordering_seen);
+
+    // 2) Mid-segment SACK edge inside segment 3 of an 8-segment super-segment:
+    // splits only segment 3 while keeping prefix [0, 3) and suffix [4, 8) as super-segments.
+    let mut rack2 = Rack::with_capacity(16).unwrap();
+    let mut sb2 = Scoreboard::new();
+    assert!(rack2.record_submitted_group(base, end, mss, 100, true));
+    let mid_left = base.wrapping_add(3 * mss + 400);
+    let mid_right = base.wrapping_add(4 * mss);
+    sb2.update(
+        base,
+        end,
+        &[Some((mid_left.0, mid_right.0)), None, None, None],
+    );
+    let delivered2 = rack2.acknowledge(base, end, &mut sb2, 200, None, None, mss, false);
+    assert_eq!(delivered2, 600);
+    // [0..3000) 3-seg super, [3000..3400) unsacked, [3400..4000) sacked, [4000..8000) 4-seg super
+    assert_eq!(rack2.len(), 4);
+    assert_eq!(rack2.packet_counts().unacked, 8);
+    assert_eq!(rack2.packet_counts().sacked, 0); // segment 3 only partially sacked
+    assert_eq!(rack2.pipe(), 8 * mss - 600);
+
+    // 3) SplitBound refusal: tight bound refuses splitting interior super-segments cleanly.
+    let mut tight = Rack::with_capacity(16).unwrap();
+    let mut sb3 = Scoreboard::new();
+    // 3 super-segments so the middle one is neither the first nor last entry.
+    let mid_start = base.wrapping_add(4 * mss);
+    let tail_start = base.wrapping_add(8 * mss);
+    let total_end = base.wrapping_add(12 * mss);
+    assert!(tight.record_submitted_group(base, mid_start, mss, 100, true));
+    assert!(tight.record_submitted_group(mid_start, tail_start, mss, 105, true));
+    assert!(tight.record_submitted_group(tail_start, total_end, mss, 110, true));
+    let hole_l = mid_start.wrapping_add(mss);
+    let hole_r = mid_start.wrapping_add(3 * mss);
+    sb3.update(
+        base,
+        total_end,
+        &[Some((hole_l.0, hole_r.0)), None, None, None],
+    );
+    let bound = SplitBound {
+        queued: 1 << 20,
+        limit: 0,
+    };
+    assert!(bound.refuses(tight.len()));
+    let delivered3 = tight.acknowledge_within(
+        base, total_end, &mut sb3, 200, None, None, mss, false, bound,
+    );
+    assert_eq!(delivered3, 0);
+    assert_eq!(tight.len(), 3);
+    assert!(tight.split_refusals > 0);
+}
+
+#[test]
+fn super_segment_retransmit_split_and_retry_undo() {
+    let mss: u32 = 1000;
+    let base = Seq(80_000);
+    let end = base.wrapping_add(6 * mss);
+
+    let mut rack = Rack::with_capacity(16).unwrap();
+    assert!(rack.record_submitted_group(base, end, mss, 100, true));
+    assert_eq!(rack.len(), 1);
+
+    // RTO marks all 6 segments of the super-segment lost without splitting it.
+    rack.rto(200, base, Some(100));
+    assert_eq!(rack.len(), 1);
+    assert_eq!(rack.tally.lost, 6);
+    assert_eq!(rack.packet_counts().lost, 6);
+    assert_eq!(rack.pipe(), 0);
+    assert_eq!(rack.lowest_lost(mss), Some((base, base.wrapping_add(mss))));
+
+    // Retransmit segment 0 only: retry_undo succeeds directly on the super-segment,
+    // and transmitting [seg0] splits only segment 0 off the 6-segment super-segment.
+    let seg0_end = base.wrapping_add(mss);
+    let undo = rack.retry_undo(base, seg0_end).unwrap();
+    rack.transmit(base, seg0_end, 200, true);
+    let sel = rack.departure_selection().unwrap();
+    assert_eq!(rack.len(), 2); // seg0 (scalar) + seg1..5 (5-seg super-segment)
+    assert_eq!(rack.tally.lost, 5);
+    assert_eq!(rack.packet_counts().retransmitted, 1);
+    assert_eq!(
+        original_packet(&rack, base),
+        Some((base, seg0_end, 100, true))
+    );
+    assert_eq!(
+        original_packet(&rack, seg0_end),
+        Some((seg0_end, seg0_end.wrapping_add(mss), 100, false))
+    );
+
+    // cancel_retry restores segment 0 cleanly before commit.
+    assert!(rack.cancel_retry(sel, undo));
+    assert_eq!(rack.tally.lost, 6);
+    assert_eq!(rack.packet_counts().retransmitted, 0);
+    assert_eq!(
+        original_packet(&rack, base),
+        Some((base, seg0_end, 100, false))
+    );
+
+    // Retransmit interior segment 2 [base+2000, base+3000): splits only segment 2
+    // while keeping [1000..2000) and [3000..6000) compressed.
+    let seg2_start = base.wrapping_add(2 * mss);
+    let seg2_end = base.wrapping_add(3 * mss);
+    rack.transmit(seg2_start, seg2_end, 250, true);
+    let sel2 = rack.departure_selection().unwrap();
+    assert!(rack.commit_departure(sel2, seg2_start, seg2_end, 255));
+    assert_eq!(rack.len(), 4); // seg0, seg1, seg2 (retrans), seg3..5 (3-seg super)
+    assert_eq!(rack.tally.lost, 5);
+    assert_eq!(rack.packet_counts().retransmitted, 1);
+    assert_eq!(rack.pipe(), mss);
+
+    // Multi-segment retransmit spanning segments 3..5 expands cleanly and keeps
+    // per-segment original wire identities intact.
+    let seg3_start = base.wrapping_add(3 * mss);
+    let seg5_end = base.wrapping_add(5 * mss);
+    rack.transmit(seg3_start, seg5_end, 300, true);
+    let sel3 = rack.departure_selection().unwrap();
+    assert!(rack.commit_departure(sel3, seg3_start, seg5_end, 305));
+    assert_eq!(rack.tally.lost, 3);
+    assert_eq!(rack.packet_counts().retransmitted, 3);
+    assert_eq!(rack.pipe(), 3 * mss);
+    assert_eq!(
+        original_packet(&rack, seg3_start),
+        Some((seg3_start, seg3_start.wrapping_add(mss), 100, true))
+    );
+    assert_eq!(
+        original_packet(&rack, seg3_start.wrapping_add(mss)),
+        Some((seg3_start.wrapping_add(mss), seg5_end, 100, true))
+    );
 }

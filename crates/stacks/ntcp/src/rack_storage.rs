@@ -28,13 +28,17 @@ pub(super) struct Intervals {
     allocation: usize,
 }
 
-// The live intervals only: slots outside them hold nothing.
+// The logical live wire intervals only: slots outside them hold nothing, and
+// run-length-compressed GSO super-segments format as their wire segments.
 impl core::fmt::Debug for Intervals {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let original_segments: usize = self
+            .range(0, self.originals)
+            .map(|r| usize::from(r.gso_segs))
+            .sum();
         f.debug_struct("Intervals")
             .field("live", &DebugList(self))
-            .field("head", &self.head)
-            .field("originals", &self.originals)
+            .field("originals", &original_segments)
             .field("capacity", &self.capacity)
             .field("allocation", &self.allocation)
             .finish()
@@ -45,7 +49,24 @@ struct DebugList<'a>(&'a Intervals);
 
 impl core::fmt::Debug for DebugList<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_list().entries(self.0.iter()).finish()
+        let mut list = f.debug_list();
+        for &iv in self.0.iter() {
+            if !iv.is_super() {
+                list.entry(&iv);
+            } else {
+                let size = u32::from(iv.gso_size);
+                for k in 0..u32::from(iv.gso_segs) {
+                    let s = iv.start.wrapping_add(k * size);
+                    let e = if k + 1 == u32::from(iv.gso_segs) {
+                        iv.end
+                    } else {
+                        s.wrapping_add(size)
+                    };
+                    list.entry(&iv.slice_super(s, e, 1));
+                }
+            }
+        }
+        list.finish()
     }
 }
 
@@ -326,6 +347,37 @@ impl Intervals {
         self.len += 1;
         self.set_slot(self.head + index, value);
     }
+    // Replaces slot 0 in place without retracting `originals`: used when an
+    // in-order segment-aligned ACK trims the leading segments of an untouched
+    // original super-segment, leaving its surviving suffix contiguous and
+    // ordered with the rest of `originals`.
+    #[inline]
+    pub(super) fn replace_head_preserving_originals(&mut self, value: Interval) {
+        assert!(!self.is_empty());
+        let slot = self.head;
+        self.set_slot(slot, value);
+    }
+    // Splits slot `index` into `left` (at `index`) and `right` (at `index + 1`),
+    // advancing `originals` by 1 when splitting inside the untouched original
+    // prefix (a segment-aligned split of an original super-segment produces two
+    // untouched contiguous originals with identical departure time).
+    pub(super) fn split_preserving_originals(
+        &mut self,
+        index: usize,
+        left: Interval,
+        right: Interval,
+    ) {
+        assert!(index < self.len && self.len < self.capacity);
+        let was_original = index < self.originals;
+        let saved_originals = self.originals;
+        self.set_slot(self.head + index, left);
+        self.insert(index + 1, right);
+        self.originals = if was_original {
+            saved_originals + 1
+        } else {
+            saved_originals
+        };
+    }
     pub(super) fn remove_prefix(&mut self, count: usize) {
         assert!(count <= self.len);
         self.originals = self.originals.saturating_sub(count);
@@ -397,7 +449,10 @@ impl IndexMut<usize> for Intervals {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Interval, Ptb, Rack, Seq};
+    use super::super::{
+        Interval, META_DEPARTURE_COMMITTED, META_ORIGINALLY_IN_WINDOW, META_TIMESTAMP_ELIGIBLE,
+        Ptb, Rack, Seq,
+    };
     use super::{BLOCK, Blocks, Intervals};
 
     fn dummy_interval(start: u32) -> Interval {
@@ -411,21 +466,21 @@ mod tests {
             original_wire_start: s,
             original_wire_end: e,
             original_sent: 1,
-            originally_in_window: true,
             successful_retries: 0,
             transmission_start: s,
             transmission_end: e,
             sent: 1,
-            timestamp_eligible: true,
+            gso_segs: 1,
+            gso_size: 0,
             retransmitted: false,
-            departure_committed: true,
-            original_retransmitted: false,
             delivered: false,
-            stats_flags: 0,
             sacked: false,
             original_lost: false,
             needs_retransmit: false,
-            loss_response_pending: false,
+            meta_flags: META_ORIGINALLY_IN_WINDOW
+                | META_TIMESTAMP_ELIGIBLE
+                | META_DEPARTURE_COMMITTED,
+            stats_flags: 0,
             ptb: Ptb::None,
         }
     }
@@ -594,6 +649,24 @@ mod tests {
             assert!(ivs.originals > 0);
             ivs.clear();
             assert_eq!(ivs.originals, 0);
+
+            // Super-segment helpers preserve/advance originals accurately.
+            for i in 0..4u32 {
+                ivs.push(dummy_interval(i * 10));
+            }
+            ivs.originals = 4;
+            ivs.replace_head_preserving_originals(dummy_interval(5));
+            assert_eq!(ivs.originals, 4);
+            assert_eq!(ivs[0].start, Seq(5));
+            // Note: reading ivs[0] via Index does not retract originals.
+            ivs.split_preserving_originals(1, dummy_interval(10), dummy_interval(15));
+            assert_eq!(ivs.originals, 5);
+            assert_eq!(ivs.len(), 5);
+            // Splitting outside originals leaves originals unchanged.
+            ivs.originals = 2;
+            ivs.split_preserving_originals(3, dummy_interval(20), dummy_interval(25));
+            assert_eq!(ivs.originals, 2);
+            ivs.clear();
         }
     }
 }

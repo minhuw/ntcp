@@ -73,6 +73,30 @@ fn settled(r: &Rack) -> Rack {
     r
 }
 
+// Expands any super-segment intervals into their virtual scalar wire segments
+// for exact structural comparison against the per-segment walking Reference.
+fn materialize(r: &Rack) -> Vec<Interval> {
+    let settled = settled(r);
+    let mut out = Vec::new();
+    for &iv in settled.intervals.iter() {
+        if !iv.is_super() {
+            out.push(iv);
+        } else {
+            let size = u32::from(iv.gso_size);
+            for k in 0..u32::from(iv.gso_segs) {
+                let s = iv.start.wrapping_add(k * size);
+                let e = if k + 1 == u32::from(iv.gso_segs) {
+                    iv.end
+                } else {
+                    s.wrapping_add(size)
+                };
+                out.push(iv.slice_super(s, e, 1));
+            }
+        }
+    }
+    out
+}
+
 fn snapshot_rack(r: &Rack) -> String {
     format!(
         "{:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
@@ -187,7 +211,7 @@ impl Model {
 
     fn check(&mut self) {
         assert_eq!(self.rack.split_refusals, 0, "{}", self.context());
-        let a: Vec<Interval> = self.rack.intervals.iter().copied().collect();
+        let a: Vec<Interval> = materialize(&self.rack);
         let b: Vec<Interval> = self.reference.intervals.iter().copied().collect();
         if a != b || snapshot_rack(&self.rack) != snapshot_reference(&self.reference) {
             panic!(
@@ -255,9 +279,22 @@ impl Model {
                 format!("{:?}", r.retry_undo(seq, end)),
                 format!("{:?}", o.retry_undo(seq, end))
             );
+            let coalesce = |iter: alloc::vec::Vec<(Seq, Seq)>| {
+                let mut merged: Vec<(Seq, Seq)> = Vec::new();
+                for (l, r) in iter {
+                    if let Some(last) = merged.last_mut()
+                        && last.1 == l
+                    {
+                        last.1 = r;
+                    } else {
+                        merged.push((l, r));
+                    }
+                }
+                merged
+            };
             assert_eq!(
-                r.lost_ranges(seq, end).collect::<Vec<_>>(),
-                o.lost_ranges(seq, end).collect::<Vec<_>>()
+                coalesce(r.lost_ranges(seq, end).collect()),
+                coalesce(o.lost_ranges(seq, end).collect())
             );
         }
     }
@@ -443,8 +480,31 @@ impl Model {
                 whole.commit_validated_group(p.selection, start, segment, bytes, now);
                 self.rack
                     .commit_validated_group(p.selection, start, segment, bytes, now);
-                let (a, b) = (format!("{whole:?}"), format!("{each:?}"));
-                assert_eq!(a, b, "{}", self.context());
+                assert_eq!(
+                    materialize(&whole),
+                    materialize(&each),
+                    "{}",
+                    self.context()
+                );
+                assert_eq!(
+                    snapshot_rack(&whole),
+                    snapshot_rack(&each),
+                    "{}",
+                    self.context()
+                );
+                assert_eq!(whole.pipe(), each.pipe(), "{}", self.context());
+                assert_eq!(
+                    whole.packet_counts(),
+                    each.packet_counts(),
+                    "{}",
+                    self.context()
+                );
+                assert_eq!(
+                    whole.diagnostic_packet_counts(),
+                    each.diagnostic_packet_counts(),
+                    "{}",
+                    self.context()
+                );
                 p.offset += bytes as u32;
                 if p.offset < total {
                     self.pending = Some(p);
@@ -1545,4 +1605,286 @@ fn sample_rtt_bucket_early_return_matches_window_min_with_epoch_rollover() {
         epoch_rollovers > 40,
         "epoch rollovers rarely hit: {epoch_rollovers}"
     );
+}
+
+#[test]
+fn submitting_a_group_directly_matches_record_then_commit_group() {
+    for generation in [0, u64::MAX - 2] {
+        let mut recorded = Rack::with_timebase(32, CallerTimebase::default()).unwrap();
+        let mut submitted = Rack::with_timebase(32, CallerTimebase::default()).unwrap();
+        recorded.departure.generation = generation;
+        submitted.departure.generation = generation;
+        let mss: u32 = 1000;
+        let mut start = Seq(u32::MAX - 3500);
+        for i in 0..12u32 {
+            if i == 3 {
+                start = start.wrapping_add(1); // non-contiguous gap
+            }
+            let len = match i % 4 {
+                0 => 4 * mss,
+                1 => 3 * mss + 250, // short last segment
+                2 => mss,           // single segment delegation
+                _ => 2 * mss + 1,
+            };
+            let end = start.wrapping_add(len);
+            let now = u64::from(i.saturating_sub(u32::from(i == 5)));
+            let in_window = i % 3 != 0;
+            recorded.record_transmission(start, end, now, false, in_window);
+            if let Some(sel) = recorded.departure_selection() {
+                if len <= mss {
+                    recorded.commit_validated_departure(sel, start, end, now);
+                } else if recorded.validate_departure_group(sel, start, mss, len as usize, now) {
+                    recorded.commit_validated_group(sel, start, mss, len as usize, now);
+                } else {
+                    recorded.abandon(end);
+                }
+            }
+            submitted.record_submitted_group(start, end, mss, now, in_window);
+            assert_eq!(
+                materialize(&submitted),
+                materialize(&recorded),
+                "step {i} gen {generation}"
+            );
+            assert_eq!(
+                snapshot_rack(&submitted),
+                snapshot_rack(&recorded),
+                "step {i} gen {generation}"
+            );
+            assert_eq!(submitted.pipe(), recorded.pipe());
+            assert_eq!(submitted.packet_counts(), recorded.packet_counts());
+            assert_eq!(
+                submitted.diagnostic_packet_counts(),
+                recorded.diagnostic_packet_counts()
+            );
+            assert_eq!(
+                submitted.departure_selection(),
+                recorded.departure_selection()
+            );
+            start = end;
+        }
+    }
+}
+
+#[test]
+fn randomized_super_segment_groups_match_reference() {
+    let mss: u32 = 1000;
+    for seed in 1..=64u64 {
+        let mut rng = Rng(seed ^ 0x51a7_9b3c_1d0e_4f21);
+        let base = if seed % 2 == 0 {
+            Seq(u32::MAX - 8_000)
+        } else {
+            Seq(10_000)
+        };
+        let mut rack = Rack::with_capacity(512).unwrap();
+        let mut reference = Reference::with_capacity(512).unwrap();
+        let mut sb_r = Scoreboard::new();
+        let mut sb_o = Scoreboard::new();
+        let mut una = base;
+        let mut nxt = base;
+        let mut now: u64 = 100;
+        let mut group_commits = 0usize;
+
+        for step in 0..250usize {
+            match rng.below(10) {
+                // 0..3: submit a fresh GSO super-segment group of 2..8 segments
+                0..=3
+                    if nxt.distance_from(una) < 60_000
+                        && reference.intervals.len() + 10 + SPARE <= reference.capacity =>
+                {
+                    let segs = 2 + rng.below(7) as u32;
+                    let tail = if rng.chance(35) {
+                        1 + rng.below(u64::from(mss - 1)) as u32
+                    } else {
+                        mss
+                    };
+                    let bytes = (segs - 1) * mss + tail;
+                    let start = nxt;
+                    let end = start.wrapping_add(bytes);
+                    let in_window = rng.chance(50);
+                    rack.record_submitted_group(start, end, mss, now, in_window);
+                    reference.transmit(start, end, now, false);
+                    reference.commit_original_window(start, end, in_window);
+                    let sel = reference.departure_selection().unwrap();
+                    for k in 0..segs {
+                        let a = start.wrapping_add(k * mss);
+                        let b = if k + 1 == segs {
+                            end
+                        } else {
+                            a.wrapping_add(mss)
+                        };
+                        assert!(reference.commit_departure(sel, a, b, now));
+                    }
+                    nxt = end;
+                    group_commits += 1;
+                }
+                // 4..5: partial or full ACK with optional mid-group SACK blocks
+                4..=5 if nxt.after(una) => {
+                    now += 1 + rng.below(50);
+                    let span = nxt.distance_from(una);
+                    let ack = match rng.below(4) {
+                        0 => una, // dup/SACK-only ACK
+                        1 => {
+                            // Segment-aligned partial ACK
+                            let max_segs = (span / mss).max(1);
+                            let advance = (1 + rng.below(u64::from(max_segs)) as u32) * mss;
+                            una.wrapping_add(advance.min(span))
+                        }
+                        2 => una.wrapping_add(1 + rng.below(u64::from(span)) as u32), // unaligned
+                        _ => nxt,                                                     // full ACK
+                    };
+                    let mut blocks = [None; 4];
+                    let mut has_sack = false;
+                    if nxt.after(ack) && rng.chance(60) {
+                        let rem = nxt.distance_from(ack);
+                        if rem > 2 {
+                            let s_off = if rng.chance(60) {
+                                let k = 1 + rng.below(u64::from((rem / mss).max(1))) as u32;
+                                (k * mss).min(rem - 1)
+                            } else {
+                                1 + rng.below(u64::from(rem - 1)) as u32
+                            };
+                            let e_off = s_off + 1 + rng.below(u64::from(rem - s_off)) as u32;
+                            blocks[0] =
+                                Some((ack.wrapping_add(s_off).0, ack.wrapping_add(e_off).0));
+                            has_sack = true;
+                        }
+                    }
+                    let advancing = ack.after(una);
+                    let dr = if !has_sack && sb_r.is_empty() {
+                        if let Some(fast) = rack.in_order_ack(una, ack, nxt, advancing, false) {
+                            rack.acknowledge_in_order(
+                                fast, ack, nxt, &mut sb_r, now, None, None, mss, false,
+                            )
+                        } else {
+                            sb_r.update(ack, nxt, &blocks);
+                            rack.acknowledge(ack, nxt, &mut sb_r, now, None, None, mss, false)
+                        }
+                    } else {
+                        sb_r.update(ack, nxt, &blocks);
+                        rack.acknowledge(ack, nxt, &mut sb_r, now, None, None, mss, false)
+                    };
+                    sb_o.update(ack, nxt, &blocks);
+                    let do_ =
+                        reference.acknowledge(ack, nxt, &mut sb_o, now, None, None, mss, false);
+                    assert_eq!(dr, do_, "seed {seed} step {step} ack delivered");
+                    una = ack;
+                }
+                // 6: RACK detect or scoreboard loss marking
+                6 if nxt.after(una) => {
+                    now += 10 + rng.below(100);
+                    if rng.chance(50) {
+                        let recovery = rng.chance(50);
+                        let srtt = rng.chance(70).then_some(20 + rng.below(100));
+                        assert_eq!(
+                            rack.detect(now, recovery, srtt),
+                            reference.detect(now, recovery, srtt),
+                            "seed {seed} step {step} detect"
+                        );
+                    } else {
+                        assert_eq!(
+                            rack.mark_scoreboard_losses(&sb_r, 3),
+                            reference.mark_scoreboard_losses(&sb_o, 3),
+                            "seed {seed} step {step} scoreboard losses"
+                        );
+                    }
+                }
+                // 7: RTO or mark_head_lost
+                7 if nxt.after(una) => {
+                    now += 500;
+                    if rng.chance(50) {
+                        let srtt = rng.chance(70).then_some(50);
+                        rack.rto(now, una, srtt);
+                        reference.rto(now, una, srtt);
+                        sb_r.clear();
+                        sb_o.clear();
+                    } else {
+                        rack.mark_head_lost();
+                        reference.mark_head_lost();
+                    }
+                }
+                // 8: Retransmit lowest_lost (or random slice), optionally cancel_retry
+                8 if nxt.after(una) => {
+                    now += 5;
+                    let range = if let Some(lost) = reference.lowest_lost(mss) {
+                        lost
+                    } else {
+                        let span = nxt.distance_from(una);
+                        let off = rng.below(u64::from(span)) as u32;
+                        let len = (1 + rng.below(u64::from(mss * 2)) as u32).min(span - off);
+                        (una.wrapping_add(off), una.wrapping_add(off + len))
+                    };
+                    let (s, e) = range;
+                    let undo_r = rack.retry_undo(s, e);
+                    let undo_o = reference.retry_undo(s, e);
+                    assert_eq!(
+                        format!("{undo_r:?}"),
+                        format!("{undo_o:?}"),
+                        "seed {seed} step {step} retry_undo"
+                    );
+                    rack.transmit(s, e, now, true);
+                    reference.transmit(s, e, now, true);
+                    if let (Some(ur), Some(uo), Some(sr), Some(so)) = (
+                        undo_r,
+                        undo_o,
+                        rack.departure_selection(),
+                        reference.departure_selection(),
+                    ) && rng.chance(30)
+                    {
+                        assert_eq!(rack.cancel_retry(sr, ur), reference.cancel_retry(so, uo));
+                    } else if let (Some(sr), Some(so)) =
+                        (rack.departure_selection(), reference.departure_selection())
+                    {
+                        assert_eq!(
+                            rack.commit_departure(sr, s, e, now),
+                            reference.commit_departure(so, s, e, now)
+                        );
+                    }
+                }
+                _ => {
+                    now += 1 + rng.below(30);
+                }
+            }
+            let expected: Vec<Interval> = reference.intervals.iter().copied().collect();
+            assert_eq!(
+                materialize(&rack),
+                expected,
+                "seed {seed} step {step} intervals"
+            );
+            assert_eq!(
+                rack.pipe(),
+                reference.pipe(),
+                "seed {seed} step {step} pipe"
+            );
+            assert_eq!(
+                format!("{:?}", rack.packet_counts()),
+                format!("{:?}", reference.packet_counts()),
+                "seed {seed} step {step} packet_counts"
+            );
+            assert_eq!(
+                format!("{:?}", rack.diagnostic_packet_counts()),
+                format!("{:?}", reference.diagnostic_packet_counts()),
+                "seed {seed} step {step} diagnostic_packet_counts"
+            );
+            assert_eq!(
+                rack.delivered_segments, reference.delivered_segments,
+                "seed {seed} step {step} delivered_segments"
+            );
+            assert_eq!(
+                rack.lowest_lost(mss),
+                reference.lowest_lost(mss),
+                "seed {seed} step {step} lowest_lost"
+            );
+            assert_eq!(
+                rack.tail_segment(mss),
+                reference.tail_segment(mss),
+                "seed {seed} step {step} tail_segment"
+            );
+            assert_eq!(
+                rack.has_short_transmission(mss),
+                reference.has_short_transmission(mss),
+                "seed {seed} step {step} short"
+            );
+        }
+        assert!(group_commits > 10, "seed {seed} too few groups");
+    }
 }

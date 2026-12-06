@@ -4,7 +4,7 @@
 // operations and compare every result and the intervals themselves.
 use super::{
     Counts, DELIVERY_END, DIAGNOSTIC_LOST, DIAGNOSTIC_RETRY, DepartureSelection, Interval,
-    MAX_MULTIPLIER, MIN_RTT_BUCKET, OriginalRetrySpan, PACKET_DELIVERED, PACKET_INCLUDES_FIN, Ptb,
+    MAX_MULTIPLIER, MIN_RTT_BUCKET, OriginalRetrySpan, PACKET_DELIVERED, PACKET_INCLUDES_FIN,
     RetryUndo, SYN_PAYLOAD, sent_after,
 };
 use crate::{
@@ -168,7 +168,7 @@ impl Reference {
         Some(OriginalRetrySpan {
             original_start: head.original_start,
             original_end: head.original_end,
-            originally_in_window: head.originally_in_window,
+            originally_in_window: head.originally_in_window(),
             successful_retries: head.successful_retries,
             retry_end: if end.after(proposed_end) {
                 proposed_end
@@ -181,7 +181,7 @@ impl Reference {
     pub(super) fn commit_original_window(&mut self, start: Seq, end: Seq, in_window: bool) {
         for r in &mut self.intervals {
             if r.original_start == start && r.original_end == end {
-                r.originally_in_window = in_window;
+                r.set_originally_in_window(in_window);
             }
         }
     }
@@ -329,11 +329,11 @@ impl Reference {
                 || r.transmission_start != prior.transmission_start
                 || r.transmission_end != prior.transmission_end
                 || r.sent != prior.sent
-                || r.timestamp_eligible != prior.timestamp_eligible
+                || r.timestamp_eligible() != prior.timestamp_eligible()
                 || r.retransmitted != prior.retransmitted
-                || r.departure_committed != prior.departure_committed
-                || r.original_retransmitted != prior.original_retransmitted
-                || r.loss_response_pending != prior.loss_response_pending
+                || r.departure_committed() != prior.departure_committed()
+                || r.original_retransmitted() != prior.original_retransmitted()
+                || r.loss_response_pending() != prior.loss_response_pending()
                 || r.successful_retries != prior.successful_retries
                 || r.sacked
                 || !r.needs_retransmit
@@ -353,7 +353,7 @@ impl Reference {
             || selection.start != undo.start
             || selection.end != undo.end
             || self.intervals.iter().any(|r| {
-                undo.end.after(r.start) && r.end.after(undo.start) && r.departure_committed
+                undo.end.after(r.start) && r.end.after(undo.start) && r.departure_committed()
             })
         {
             return false;
@@ -362,16 +362,16 @@ impl Reference {
             if r.original_wire_start == undo.prior.original_wire_start
                 && r.original_wire_end == undo.prior.original_wire_end
             {
-                r.original_retransmitted = undo.prior.original_retransmitted;
+                r.set_original_retransmitted(undo.prior.original_retransmitted());
             }
             if !undo.start.after(r.start) && !r.end.after(undo.end) {
                 r.transmission_start = undo.prior.transmission_start;
                 r.transmission_end = undo.prior.transmission_end;
                 r.sent = undo.prior.sent;
-                r.timestamp_eligible = undo.prior.timestamp_eligible;
+                r.set_timestamp_eligible(undo.prior.timestamp_eligible());
                 r.retransmitted = undo.prior.retransmitted;
-                r.departure_committed = undo.prior.departure_committed;
-                r.loss_response_pending = undo.prior.loss_response_pending;
+                r.set_departure_committed(undo.prior.departure_committed());
+                r.set_loss_response_pending(undo.prior.loss_response_pending());
                 r.successful_retries = undo.prior.successful_retries;
                 r.needs_retransmit = undo.prior.needs_retransmit;
                 r.sacked = undo.prior.sacked;
@@ -409,7 +409,7 @@ impl Reference {
             .filter(|r| end.after(r.start) && r.end.after(start))
         {
             if r.start.after(covered)
-                || r.departure_committed
+                || r.departure_committed()
                 || r.sent != selection.selected
                 || r.transmission_start != selection.start
                 || r.transmission_end != selection.end
@@ -502,10 +502,10 @@ impl Reference {
                     r.set_stats_flag(PACKET_INCLUDES_FIN, false);
                 }
                 r.sent = now;
-                r.timestamp_eligible &= now == selection.selected;
+                r.set_timestamp_eligible(r.timestamp_eligible() && now == selection.selected);
                 r.transmission_start = start;
                 r.transmission_end = end;
-                r.departure_committed = true;
+                r.set_departure_committed(true);
                 if !selection.retransmit {
                     r.original_wire_start = start;
                     r.original_wire_end = end;
@@ -553,7 +553,7 @@ impl Reference {
                     end.after(self.intervals[i].start) && self.intervals[i].end.after(start)
                 }) {
                     for i in first..last {
-                        self.intervals[i].original_retransmitted = true;
+                        self.intervals[i].set_original_retransmitted(true);
                     }
                 }
                 first = last;
@@ -564,40 +564,17 @@ impl Reference {
                     r.transmission_start = start;
                     r.transmission_end = end;
                     r.sent = now;
-                    r.timestamp_eligible = true;
-                    r.departure_committed = false;
+                    r.set_timestamp_eligible(true);
+                    r.set_departure_committed(false);
                     r.retransmitted = true;
-                    r.loss_response_pending = true;
+                    r.set_loss_response_pending(true);
                     r.needs_retransmit = false;
                     r.sacked = false;
                 }
             }
         } else if self.intervals.len() < self.capacity {
-            self.intervals.push(Interval {
-                start,
-                end,
-                original_start: start,
-                original_end: end,
-                original_wire_start: start,
-                original_wire_end: end,
-                original_sent: now,
-                originally_in_window: false,
-                successful_retries: 0,
-                transmission_start: start,
-                transmission_end: end,
-                sent: now,
-                timestamp_eligible: true,
-                retransmitted: false,
-                departure_committed: false,
-                original_retransmitted: false,
-                delivered: false,
-                stats_flags: 0,
-                sacked: false,
-                original_lost: false,
-                needs_retransmit: false,
-                loss_response_pending: false,
-                ptb: Ptb::None,
-            });
+            self.intervals
+                .push(Interval::original(start, end, now, false, false));
         } else {
             self.abandon(end);
         }
@@ -625,7 +602,7 @@ impl Reference {
                 continue;
             }
             let complete = self.intervals.range(start, end + 1).all(|r| {
-                r.departure_committed
+                r.departure_committed()
                     && (!r.end.after(ack)
                         || scoreboard.is_some_and(|s| {
                             s.unsacked_bytes(if r.start.after(ack) { r.start } else { ack }, r.end)
@@ -714,7 +691,7 @@ impl Reference {
                     delivered += r.end.distance_from(r.start);
                     r.delivered = true;
                 }
-                if !r.original_retransmitted
+                if !r.original_retransmitted()
                     && let Some(fack) = self.fack
                     && fack.after(r.end)
                 {
@@ -734,11 +711,11 @@ impl Reference {
                 let rtt = now.saturating_sub(r.sent);
                 let eligible = packet_complete
                     && r.sent >= self.sample_floor
-                    && (r.retransmitted || !r.original_retransmitted)
+                    && (r.retransmitted || !r.original_retransmitted())
                     && (!r.retransmitted
                         || (rtt >= self.min_rtt.unwrap_or(u64::MAX)
                             && timestamps.is_none_or(|granularity| {
-                                r.timestamp_eligible
+                                r.timestamp_eligible()
                                     && echo
                                         == Some(granularity.tick_in(r.sent, self.timebase) as u32)
                             })));
@@ -815,7 +792,7 @@ impl Reference {
             }
             let deadline = r.sent.saturating_add(self.rtt).saturating_add(window);
             if now >= deadline {
-                retransmission_lost |= r.retransmitted && r.loss_response_pending;
+                retransmission_lost |= r.retransmitted && r.loss_response_pending();
                 r.original_lost = true;
                 r.needs_retransmit = true;
                 r.set_stats_flag(DIAGNOSTIC_LOST, true);
@@ -825,7 +802,7 @@ impl Reference {
         }
         if retransmission_lost {
             for r in &mut self.intervals {
-                r.loss_response_pending = false;
+                r.set_loss_response_pending(false);
             }
         }
         retransmission_lost
@@ -957,7 +934,7 @@ impl Reference {
             || selection.retransmit
             || self.intervals.is_empty()
             || self.intervals.iter().any(|r| {
-                r.departure_committed
+                r.departure_committed()
                     || r.retransmitted
                     || r.sacked
                     || r.original_start != selection.start

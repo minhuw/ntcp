@@ -78,27 +78,40 @@ fn state(cwnd: u32, mss: u32) -> Cubic {
 //= reason=Independent cube-root floor bounds, signed curve origin and +/-one second +/-400 byte vectors establish C=0.4 at MSS1000.
 //# Therefore, _C_ SHOULD be set to 0.4.
 fn cube_root_and_curve_reference_vectors() {
-    for value in [0, 1, 2, 7, 8, 9, 27, 1000, (1u128 << 96) - 1, u128::MAX] {
-        let root = u128::from(cube_root(value));
-        assert!(root.pow(3) <= value);
-        assert!(root + 1 > value / (root + 1) / (root + 1));
+    for value in [
+        0u64,
+        1,
+        2,
+        7,
+        8,
+        9,
+        27,
+        63,
+        64,
+        65,
+        1000,
+        (1u64 << 48) - 1,
+        1u64 << 48,
+        u64::MAX - 1,
+        u64::MAX,
+    ] {
+        let root = u128::from(cube_root64(value));
+        assert!(root.pow(3) <= u128::from(value));
+        assert!((root + 1).pow(3) > u128::from(value));
     }
     let mut c = Cubic::new(CallerTimebase::default());
     c.congestion(10_000);
     c.start_epoch(7000, 1000);
     assert!(
-        c.k as u128 * 1_000_000 / TIME_SCALE > 1_957_000
-            && c.k as u128 * 1_000_000 / TIME_SCALE < 1_958_000
+        c.k as u128 * 1_000_000 / u128::from(TIME_SCALE) > 1_957_000
+            && c.k as u128 * 1_000_000 / u128::from(TIME_SCALE) < 1_958_000
     );
     assert_eq!(c.window(c.k as u64, 1000), 10_000 * WINDOW_SCALE);
     assert_eq!(
-        c.window(c.k as u64 + TIME_SCALE as u64, 1000),
+        c.window(c.k as u64 + TIME_SCALE, 1000),
         10_400 * WINDOW_SCALE
     );
-    assert_eq!(
-        c.window(c.k as u64 - TIME_SCALE as u64, 1000),
-        9600 * WINDOW_SCALE
-    );
+    assert_eq!(c.window(c.k as u64 - TIME_SCALE, 1000), 9600 * WINDOW_SCALE);
     // Integer cube-root rounding perturbs the epoch origin by <0.01 byte.
     assert!(c.window(0, 1000).abs_diff(7000 * WINDOW_SCALE) < WINDOW_SCALE / 100);
 }
@@ -201,10 +214,11 @@ fn published_per_ack_cubic_rule_not_reported_erratum_9186() {
 fn reno_friendly_byte_counting_alpha_switch_and_fractional_growth() {
     let mut c = state(7000, 1000);
     c.acked = 1000;
-    let expected = 7000 * WINDOW_SCALE + 1000 * 1000 * WINDOW_SCALE * 9 / (7000 * 17);
+    let expected = (7000 * u128::from(WINDOW_SCALE)
+        + 1000 * 1000 * u128::from(WINDOW_SCALE) * 9 / (7000 * 17)) as u64;
     assert_eq!(c.grow(7000, 1000), (expected / WINDOW_SCALE) as u32);
     assert_eq!(c.w_est, expected);
-    c.w_est = u128::from(c.cwnd_prior) * WINDOW_SCALE;
+    c.w_est = u64::from(c.cwnd_prior) * WINDOW_SCALE;
     c.acked = 1000;
     let prior = c.cwnd_prior;
     assert_eq!(c.grow(prior, 1000), prior + 1000 * 1000 / prior);
@@ -358,7 +372,7 @@ fn committed_full_flight_idle_exclusion_and_caller_timebases() {
         );
         let third = c.grow(second, 1000);
         results.push((first, second, third, c.seconds(c.elapsed), c.k, c.w_est));
-        assert_eq!(c.seconds(c.elapsed), (TIME_SCALE / 5) as u64);
+        assert_eq!(c.seconds(c.elapsed), TIME_SCALE / 5);
     }
     assert_eq!(results[0], results[1]);
 }
@@ -368,11 +382,11 @@ fn mss_rebases_history_and_overflow_is_bounded() {
     let mut c = state(7000, 1000);
     c.mss_changed(1000, 500);
     assert_eq!((c.w_max, c.cwnd_prior), (5000, 5000));
-    assert!(!c.epoch && !c.can_grow());
+    assert!(!c.flag(FLAG_EPOCH) && !c.can_grow());
     c.start_epoch(3500, 500);
     assert!(
-        c.k as u128 * 1_000_000 / TIME_SCALE > 1_957_000
-            && c.k as u128 * 1_000_000 / TIME_SCALE < 1_958_000
+        c.k as u128 * 1_000_000 / u128::from(TIME_SCALE) > 1_957_000
+            && c.k as u128 * 1_000_000 / u128::from(TIME_SCALE) < 1_958_000
     );
     c.mss_changed(500, 1000);
     assert_eq!(c.w_max, 5000);
@@ -380,10 +394,10 @@ fn mss_rebases_history_and_overflow_is_bounded() {
         let mut c = Cubic::new(CallerTimebase::default());
         c.congestion(MAX_WINDOW);
         c.start_epoch(2, mss);
-        assert!(c.window(0, mss) <= (3 + u128::from(mss) / 10000) * WINDOW_SCALE);
+        assert!(c.window(0, mss) <= (3 + u64::from(mss) / 10000) * WINDOW_SCALE);
         assert_eq!(
             c.window(u64::MAX, mss),
-            u128::from(MAX_WINDOW) * WINDOW_SCALE
+            u64::from(MAX_WINDOW) * WINDOW_SCALE
         );
         c.elapsed = u64::MAX;
         c.rtt = u64::MAX;
@@ -488,7 +502,7 @@ fn short_application_suffix_pauses_clock_not_historical_ack_credit() {
             let cwnd = c.grow(7000, 1000);
             c.ack_flight(6000, cwnd);
             assert_eq!(cwnd, 7075);
-            assert!(!c.active);
+            assert!(!c.flag(FLAG_ACTIVE));
             assert_eq!(c.limited_end, Some(Seq(7000)));
             // Either no output, or a delayed short suffix before the 1s RTO.
             if suffix != 0 {
@@ -540,7 +554,7 @@ fn explicit_single_flow_fast_convergence_opt_out_and_lossless_epoch() {
     assert_eq!((c.cwnd_prior, single.cwnd_prior), (8000, 8000));
     c.startup_exit(12_345, 500);
     assert_eq!((c.cwnd_prior, c.w_max, c.k), (12_345, 12_345, 0));
-    assert!(c.epoch);
+    assert!(c.flag(FLAG_EPOCH));
     assert_eq!((c.k, c.w_max, c.w_est), (0, 12_345, 12_345 * WINDOW_SCALE));
 }
 
@@ -647,17 +661,18 @@ fn concave_convex_equality_and_target_bounds() {
         // lower target clamp; this is not a reachable-state integration claim.
         c.w_est = 0;
         c.acked = 1;
-        let current = u128::from(cwnd) * WINDOW_SCALE;
+        let current = u64::from(cwnd) * WINDOW_SCALE;
         let raw = c.window(c.seconds(elapsed + c.rtt), 1000);
         match bound {
             -1 => assert!(raw < current),
-            1 => assert!(raw > current * 3 / 2),
-            _ => assert!(raw > current && raw < current * 3 / 2),
+            1 => assert!(raw > current + current / 2),
+            _ => assert!(raw > current && raw < current + current / 2),
         }
-        let increment = (raw.clamp(current, current * 3 / 2) - current) * 1000 / u128::from(cwnd);
+        let increment = ((u128::from(raw.clamp(current, current + current / 2) - current) * 1000)
+            / u128::from(cwnd)) as u64;
         let expected = cwnd + (increment / WINDOW_SCALE) as u32;
         assert_eq!(c.grow(cwnd, 1000), expected);
-        assert_eq!(c.fraction, increment % WINDOW_SCALE);
+        assert_eq!(u64::from(c.fraction), increment % WINDOW_SCALE);
         if bound == 1 {
             assert_eq!(expected, cwnd + 500);
         } else if bound == -1 {
@@ -673,4 +688,107 @@ fn concave_convex_equality_and_target_bounds() {
             assert_eq!(delayed.grow(cwnd, 1000), expected);
         }
     }
+}
+
+#[test]
+fn cube_root64_exact_and_time_reciprocals_match_reference() {
+    // Exhaustive small values and cube boundaries across the full u64 domain.
+    for v in 0u64..=10_000 {
+        let r = u128::from(cube_root64(v));
+        assert!(
+            r.pow(3) <= u128::from(v) && (r + 1).pow(3) > u128::from(v),
+            "v={v} r={r}"
+        );
+    }
+    let mut rng = 0x1234_5678_9abc_def1u64;
+    for _ in 0..4_000 {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        let r = u128::from(cube_root64(rng));
+        assert!(
+            r.pow(3) <= u128::from(rng) && (r + 1).pow(3) > u128::from(rng),
+            "v={rng} r={r}"
+        );
+    }
+    // Verify precomputed standard timebase reciprocals match time_reciprocal() and exact u128.
+    assert_eq!(time_reciprocal(1_000_000), RECIP_US);
+    assert_eq!(time_reciprocal(1_000_000_000), RECIP_NS);
+    for units in [1_000u64, 1_000_000, 1_000_000_000, 3_579_545] {
+        let c = Cubic::new(CallerTimebase {
+            units_per_second: units,
+            ..CallerTimebase::default()
+        });
+        for ticks in [0u64, 1, 10, units / 5, units, 10 * units, 1000 * units] {
+            let exact = ((u128::from(ticks) * u128::from(TIME_SCALE)) / u128::from(units)) as u64;
+            assert!(
+                c.seconds(ticks).abs_diff(exact) <= 1,
+                "units={units} ticks={ticks} got={} exact={exact}",
+                c.seconds(ticks)
+            );
+        }
+    }
+}
+
+#[test]
+fn curve_target_cache_hits_within_horizon_and_invalidates_on_state_change() {
+    let mut c = state(700_000, 1000);
+    c.w_est = 0;
+    c.elapsed = 1_500_000;
+    c.rtt = 100_000;
+    c.acked = 1000;
+
+    // First ACK populates the ~2ms curve target cache.
+    assert!(!c.flag(FLAG_CACHE_VALID));
+    let cwnd = c.grow(700_000, 1000);
+    assert!(c.flag(FLAG_CACHE_VALID));
+    assert_eq!(c.last_cwnd, 700_000);
+    assert_eq!(c.last_elapsed, 1_500_000);
+    let cached_inc = c.cached_target_inc;
+
+    // Subsequent ACK 500 us later with same cwnd reuses cached target without updating last_elapsed.
+    c.elapsed = 1_500_500;
+    let cwnd2 = c.grow(cwnd, 1000);
+    if cwnd2 == cwnd {
+        assert_eq!(c.last_elapsed, 1_500_000);
+        assert_eq!(c.cached_target_inc, cached_inc);
+    }
+
+    // Advancing elapsed past the 2048 us horizon refreshes the cache.
+    c.elapsed = 1_503_000;
+    let _ = c.grow(cwnd, 1000);
+    assert_eq!(c.last_elapsed, 1_503_000);
+
+    // Changing cwnd refreshes the cache.
+    let _ = c.grow(cwnd + 1000, 1000);
+    assert_eq!(c.last_cwnd, cwnd + 1000);
+
+    // Changing RTT beyond cache horizon in prepare_ack invalidates the cache.
+    c.limited_end = Some(Seq(100_000));
+    c.prepare_ack(2_000_000, Some(200_000), Seq(1000), 1000, true);
+    assert!(!c.flag(FLAG_CACHE_VALID));
+
+    // Congestion, timeout, mss_changed, and restart all invalidate the cache.
+    let _ = c.grow(700_000, 1000);
+    assert!(c.flag(FLAG_CACHE_VALID));
+    c.congestion(700_000);
+    assert!(!c.flag(FLAG_CACHE_VALID));
+
+    c.acked = 1000;
+    let _ = c.grow(500_000, 1000);
+    assert!(c.flag(FLAG_CACHE_VALID));
+    c.timeout();
+    assert!(!c.flag(FLAG_CACHE_VALID));
+
+    c.acked = 1000;
+    let _ = c.grow(500_000, 1000);
+    assert!(c.flag(FLAG_CACHE_VALID));
+    c.mss_changed(1000, 500);
+    assert!(!c.flag(FLAG_CACHE_VALID));
+
+    c.acked = 1000;
+    let _ = c.grow(500_000, 500);
+    assert!(c.flag(FLAG_CACHE_VALID));
+    c.restart();
+    assert!(!c.flag(FLAG_CACHE_VALID));
 }
