@@ -1550,8 +1550,9 @@ impl HostedQueue {
         self.zero_copy.as_ref()
     }
 
-    /// See `Dpdk::lease_zero_copy_error`: set by the `enable_zero_copy`
-    /// that turned zero-copy on, on mlx5.
+    /// See `Dpdk::lease_zero_copy_error`: `None` whenever payload leases go by
+    /// reference (including `LaterBurst` drivers such as mlx5) or while
+    /// zero-copy TX is off.
     pub fn lease_zero_copy_error(&self) -> Option<&io::Error> {
         self.io.lease_zero_copy_error()
     }

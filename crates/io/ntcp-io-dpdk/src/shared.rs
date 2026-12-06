@@ -519,6 +519,99 @@ pub(super) fn ring_test(io: &mut Dpdk) {
     assert_eq!(lb_released.load(Ordering::SeqCst), 1);
     assert_eq!(io.tx_out(), 0);
     assert_eq!(unsafe { ntcp_test_available() }, 1023);
+
+    // Multi-segment `transmit_packet` under `TxRelease::LaterBurst`:
+    // verifies zero-copy `TxPart::Shared` slices (> tx_copybreak), pool-empty /
+    // ring-full `WouldBlock` rollback releasing all leases cleanly, and orphan
+    // `ntcp_tx_out` freeing safely when leases complete AFTER adapter drop.
+    let mut big = unsafe { DpdkBuffer::allocate(2048) }.unwrap();
+    big.as_mut_slice().fill(0x7a);
+    let big_ptr = big.as_ref().as_ptr();
+    let big_base = big.freeze();
+    let multi_released = Arc::new(AtomicUsize::new(0));
+    let mr = multi_released.clone();
+    let big_lease = big_base.with_release(move || {
+        mr.fetch_add(1, Ordering::SeqCst);
+    });
+    let hdr = [0x42u8; 54];
+    let parts = [
+        TxPart::Shared(PayloadSlice::new(&big_lease, 0..1024).unwrap()),
+        TxPart::Shared(PayloadSlice::new(&big_lease, 1024..2048).unwrap()),
+    ];
+    let tx_pkt = TxPacket {
+        header: &hdr,
+        payload: &parts,
+    };
+    // Pool-empty rollback under LaterBurst releases both leases immediately.
+    unsafe { ntcp_test_hold(1) };
+    let ext_before = io.tx_external();
+    assert_eq!(
+        io.transmit_packet(&tx_pkt, TransmitRequest::default()).unwrap(),
+        TxOutcome::WouldBlock
+    );
+    assert_eq!(io.tx_external(), ext_before);
+    assert_eq!(io.tx_out(), 0);
+    assert_eq!(unsafe { ntcp_test_available() }, 1);
+    unsafe { ntcp_test_release() };
+    // Ring-full WouldBlock rollback under LaterBurst releases all unsubmitted leases.
+    let frames = unsafe {
+        super::scheduling_tests::fill_ring(io, |io| {
+            io.transmit_packet(&tx_pkt, TransmitRequest::default()).unwrap()
+        })
+    };
+    assert_eq!(io.tx_external(), ext_before + frames as u64);
+    assert_eq!(io.tx_out(), (frames * 2) as u64);
+    drop(big_lease);
+    assert_eq!(multi_released.load(Ordering::SeqCst), 0);
+    unsafe {
+        super::scheduling_tests::drain_ring(io, frames, |i| {
+            ntcp_test_check_shared(big_ptr, 1024, big_ptr.add(1024), 1024, 54, 54 + 2048);
+            assert_eq!(
+                multi_released.load(Ordering::SeqCst),
+                usize::from(i == frames - 1)
+            );
+        });
+    }
+    assert_eq!(io.tx_out(), 0);
+    assert_eq!(unsafe { ntcp_test_available() }, 1023);
+
+    // Simulate mlx5 `<32`-elt idle tail released at port teardown AFTER adapter
+    // leaves: `ntcp_dpdk_tx_out_leave` runs while `tx_out > 0`, then draining
+    // the ring runs `external_free` -> `tx_out_put` -> frees `ntcp_tx_out`.
+    let orphan_released = Arc::new(AtomicUsize::new(0));
+    let or = orphan_released.clone();
+    let mut tail_buf = unsafe { DpdkBuffer::allocate(1024) }.unwrap();
+    tail_buf.as_mut_slice().fill(0x33);
+    let tail_ptr = tail_buf.as_ref().as_ptr();
+    let tail_lease = tail_buf.freeze().with_release(move || {
+        or.fetch_add(1, Ordering::SeqCst);
+    });
+    let mut temp_io = unsafe { Dpdk::from_borrowed(io.port, io.rx_queue, io.tx_queue, io.pool.as_ptr()) }.unwrap();
+    temp_io.shared_limit = Some(8);
+    temp_io.tx_release = TxRelease::LaterBurst;
+    let tail_parts = [TxPart::Shared(PayloadSlice::new(&tail_lease, 0..1024).unwrap())];
+    assert_eq!(
+        temp_io
+            .transmit_packet(
+                &TxPacket {
+                    header: &hdr,
+                    payload: &tail_parts,
+                },
+                TransmitRequest::default(),
+            )
+            .unwrap(),
+        TxOutcome::Submitted
+    );
+    assert_eq!(temp_io.tx_out(), 1);
+    drop(tail_lease);
+    // Drop adapter BEFORE the ring drains (leaves 1 mbuf in TX ring, exactly
+    // like mlx5 `<32` idle tail before `rte_eth_dev_stop`).
+    drop(temp_io);
+    assert_eq!(orphan_released.load(Ordering::SeqCst), 0);
+    unsafe { ntcp_test_check_shared(tail_ptr, 1024, std::ptr::null(), 0, 54, 54 + 1024) };
+    assert_eq!(orphan_released.load(Ordering::SeqCst), 1);
+    assert_eq!(unsafe { ntcp_test_available() }, 1023);
+
     io.tx_release = TxRelease::Cleanup;
     io.shared_limit = None;
 }

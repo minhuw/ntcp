@@ -16,6 +16,7 @@ use std::{
     net::Ipv4Addr,
     ptr::{self, NonNull},
     rc::Rc,
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 /// Maximum complete frame size accepted by the bounded copy shim.
@@ -554,9 +555,9 @@ pub struct Dpdk {
     tx_nombuf: u64,
     // Packets `transmit_packet` submitted with external payload buffers.
     tx_external: u64,
-    // External buffers the device may still hold, the count first in shim.c's
-    // struct ntcp_tx_out; it outlives the adapter while nonzero.
-    tx_out: NonNull<u64>,
+    // Reference-counted external-buffer tracker (shim.c struct ntcp_tx_out,
+    // biased by +1 for the adapter itself); outlives the adapter while > 1.
+    tx_out: NonNull<AtomicU64>,
     // Mbufs handed over by reference (`receive_frame`): how many, and
     // their returns, which the adapter's block counts (`MBUF_FRAME`).
     frames_taken: u64,
@@ -739,8 +740,8 @@ impl Dpdk {
         let (element, _, _) = unsafe { pool_geometry(pool.as_ptr()) };
         // SAFETY: the caller guarantees a live pktmbuf pool.
         let pool_room = unsafe { ntcp_dpdk_pool_room(pool.as_ptr()) };
-        // SAFETY: plain heap allocation; freed by ntcp_dpdk_tx_out_leave.
-        let tx_out = NonNull::new(unsafe { ntcp_dpdk_tx_out_new() }.cast::<u64>())
+        // SAFETY: refcounted heap allocation; released by ntcp_dpdk_tx_out_leave.
+        let tx_out = NonNull::new(unsafe { ntcp_dpdk_tx_out_new() }.cast::<AtomicU64>())
             .ok_or(io::ErrorKind::OutOfMemory)?;
         Ok(Self {
             port,
@@ -813,8 +814,10 @@ impl Dpdk {
 
     // External buffers the device may still hold (shim.c struct ntcp_tx_out).
     fn tx_out(&self) -> u64 {
-        // SAFETY: live until Drop; changed only on this thread, in shim calls.
-        unsafe { *self.tx_out.as_ptr() }
+        // SAFETY: adapter holds +1 ref until Drop; count is atomic in C.
+        unsafe { self.tx_out.as_ref() }
+            .load(Ordering::Relaxed)
+            .saturating_sub(1)
     }
 
     /// rte_eth_tx_burst calls this adapter made, each one doorbell at most;

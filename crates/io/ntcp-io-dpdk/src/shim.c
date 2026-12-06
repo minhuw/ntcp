@@ -881,29 +881,27 @@ int ntcp_dpdk_shared_check(uint16_t port, uint16_t queue, void *pool, int later_
     return result < 0 ? result : 0;
 }
 
-// External buffers a TX queue's device may still hold: lease mbufs until
-// freed, and chunks attached there until recycled (refcnt 0, so also while
-// their owner holds them). Reclaim runs only while nonzero (shared.rs
-// reclaim_shared). Plain: changed only on the queue's thread, by the
-// transmit paths and the free callbacks of its rte_pktmbuf_free calls
-// (tx_burst, cleanup, the backend owner's chunk release); after the adapter
-// left, by the host's port stop or the queue's next adapter.
+// Reference-counted tracker for external buffers a TX queue's device may still
+// hold: starts at 1 for the adapter itself, plus 1 per in-flight lease mbuf or
+// attached chunk until its free/recycle callback runs. Atomic so cross-thread
+// `TxChunk` drops and port teardown after adapter drop are race-free.
 struct ntcp_tx_out {
-    _Alignas(RTE_CACHE_LINE_SIZE) uint64_t count; // Read by Rust: first.
-    int orphan; // The adapter left: the decrement to 0 frees this.
+    _Alignas(RTE_CACHE_LINE_SIZE) uint64_t count; // Read by Rust: first (1 + live).
 };
+static inline void tx_out_get(struct ntcp_tx_out *o) {
+    __atomic_fetch_add(&o->count, 1, __ATOMIC_RELAXED);
+}
+static inline void tx_out_put(struct ntcp_tx_out *o) {
+    if (__atomic_fetch_sub(&o->count, 1, __ATOMIC_ACQ_REL) == 1)
+        free(o);
+}
 void *ntcp_dpdk_tx_out_new(void) {
     struct ntcp_tx_out *o = aligned_alloc(_Alignof(struct ntcp_tx_out), sizeof(*o));
-    if (o) *o = (struct ntcp_tx_out){0};
+    if (o) o->count = 1;
     return o;
 }
 void ntcp_dpdk_tx_out_leave(void *out) {
-    struct ntcp_tx_out *o = out;
-    if (!o->count) free(o);
-    else o->orphan = 1;
-}
-static inline void tx_out_put(struct ntcp_tx_out *o) {
-    if (!--o->count && o->orphan) free(o);
+    tx_out_put((struct ntcp_tx_out *)out);
 }
 
 struct ntcp_external {
@@ -955,7 +953,7 @@ int ntcp_dpdk_shared_transmit(uint16_t port, uint16_t queue, struct ntcp_tx_stag
         e->lease = s->lease;
         e->release = release;
         e->out = out;
-        e->out->count++;
+        tx_out_get(e->out);
         e->shared.free_cb = external_free;
         e->shared.fcb_opaque = e;
         rte_mbuf_ext_refcnt_set(&e->shared, 1);
@@ -1195,12 +1193,11 @@ int ntcp_dpdk_packet_transmit_ext(uint16_t port, uint16_t queue, struct ntcp_tx_
                 goto done;
             }
             rte_mbuf_ext_refcnt_update(&c->shared, 1);
-            // Counted once, on the first queue; one also sent on another
-            // keeps that queue's count up (not in ntcp: a backend's chunks
-            // are its owner's, tx_chunk_source).
-            if (c->out != o) {
-                if (!c->out) c->out = o;
-                o->count++;
+            // Counted once on the first queue that attaches this chunk; paired
+            // 1-to-1 with `chunk_recycle`'s `tx_out_put(c->out)`.
+            if (!c->out) {
+                c->out = o;
+                tx_out_get(o);
             }
             rte_pktmbuf_attach_extbuf(m, c->data + p->offset,
                                       c->data_iova + p->offset, p->length, &c->shared);
@@ -1218,7 +1215,7 @@ int ntcp_dpdk_packet_transmit_ext(uint16_t port, uint16_t queue, struct ntcp_tx_
             e->lease = p->handle;
             e->release = shared_release;
             e->out = o;
-            o->count++;
+            tx_out_get(o);
             e->shared.free_cb = external_free;
             e->shared.fcb_opaque = e;
             rte_mbuf_ext_refcnt_set(&e->shared, 1);
