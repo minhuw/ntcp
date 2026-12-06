@@ -4735,12 +4735,12 @@ impl Connection {
         plan: FreshGroupPlan,
         _receipt: crate::PhysicalReceipt,
     ) -> bool {
-        debug_assert!(self.cold.pmtud.is_none());
-        debug_assert!(self.cold.repair_undo.is_none() && self.cold.reserved_retransmit_counts.is_none());
-        debug_assert!(self.cold.reserved_ledger.is_none());
         if self.cold_tx_dirty {
             self.clear_cold_tx_state();
         }
+        debug_assert!(self.cold.pmtud.is_none());
+        debug_assert!(self.cold.repair_undo.is_none() && self.cold.reserved_retransmit_counts.is_none());
+        debug_assert!(self.cold.reserved_ledger.is_none());
         if plan.idle_before_send {
             self.congestion.restart_after_idle(self.restart_window());
         }
