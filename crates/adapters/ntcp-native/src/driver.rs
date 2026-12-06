@@ -171,6 +171,7 @@ struct FreshEgress<'a, P> {
     tx_submitted: &'a mut u64,
     tcp_delta: &'a mut u64,
     counters: &'a mut Counters,
+    rpc_enabled: bool,
 }
 
 // A method taking &mut Network would also borrow its connection table.
@@ -187,6 +188,7 @@ macro_rules! fresh_egress {
             tx_submitted: &mut $net.tx_submitted,
             tcp_delta: &mut $net.tcp_delta,
             counters: &mut $net.counters,
+            rpc_enabled: $net.rpc.is_some(),
         }
     };
 }
@@ -273,7 +275,7 @@ pub(super) struct RetainedInput {
 }
 
 impl<P: PacketIo> Network<P> {
-    fn stop_with_error(&mut self, error: io::Error) -> Error {
+    pub(crate) fn stop_with_error(&mut self, error: io::Error) -> Error {
         self.stopped = true;
         self.stopped_event = true;
         self.empty_reader = None;
@@ -295,7 +297,7 @@ impl<P: PacketIo> Network<P> {
     // Stops the network for `cause`, an error no drive can get past, and
     // gives `cause` back for the drive to return; `failure` tells it again.
     #[cold]
-    fn stop_with_cause(&mut self, cause: Error) -> Error {
+    pub(crate) fn stop_with_cause(&mut self, cause: Error) -> Error {
         let _ = self.stop_with_error(io::Error::other(cause.to_string()));
         cause
     }
@@ -345,6 +347,8 @@ impl<P: PacketIo> Network<P> {
     ///   wrap (`Tcp(Connection(AmbiguousTimeJump))`); otherwise a broken
     ///   invariant of the stack, which debug builds assert.
     pub fn drive(&mut self, now: Instant, budget: WorkBudget) -> Result<DriveReport> {
+        self.running()?;
+        self.prepare_slow_drive(budget.receive)?;
         // A NextPoll device has completed what was submitted before this
         // drive (autocorking, `Network::push`).
         self.tx_epoch += 1;
@@ -463,6 +467,11 @@ impl<P: PacketIo> Network<P> {
         ) -> Result<(R, Option<Instant>)>,
     ) -> Result<(R, Option<TimedPush>)> {
         self.running()?;
+        if self.rpc.is_some()
+            && let Ok(core) = self.open_core(id)
+        {
+            self.sync_rpc_conn_to_cold(core);
+        }
         let mut owner = id.turn(self.instance, &mut self.connections, closing)?;
         let (written, time) = prepare(
             &mut owner,
@@ -679,9 +688,10 @@ impl<P: PacketIo> Network<P> {
     // shows: output to poll or a frame to retry (as each drive's end
     // tells it in `more_work`; a frame held for its next hop waits for
     // the resolution's wake, not a poll), or retained input to replay.
-    fn work_pending(&self) -> bool {
+    pub(crate) fn work_pending(&self) -> bool {
         !self.retained.is_empty()
             || self.tx_staged != 0
+            || self.has_staged_rpc_tx()
             || if self.tx_held == 0 {
                 self.endpoint.has_pending_output()
             } else {
@@ -694,6 +704,9 @@ impl<P: PacketIo> Network<P> {
     // stays staged, and the call reports more work for it.
     fn flush_transmit(&mut self) -> Result<()> {
         self.tx_staged = self.io.flush_transmit().map_err(Error::Backend)?;
+        if let Some(rpc) = self.rpc.as_deref_mut() {
+            rpc.tx_staged_since_flush = 0;
+        }
         Ok(())
     }
     // A data frame of `owner` was submitted: it is in the device until the
@@ -885,6 +898,15 @@ impl<P: PacketIo> FreshEgress<'_, P> {
             } => {
                 report.more_work |= !resolve && more_work;
                 note_submitted(report, self.tcp_delta, self.tx_submitted);
+                if self.rpc_enabled
+                    && owner_drained
+                    && !self
+                        .endpoint
+                        .rpc_slot_hot(core.index() as u32)
+                        .is_some_and(|hot| hot.fast_ok())
+                {
+                    host.rpc_prepare_fast_egress(self.endpoint, core, now);
+                }
                 Ok(FreshResult::Done {
                     idle: owner_drained,
                     data_in_device,
@@ -930,7 +952,7 @@ impl<P: PacketIo> Network<P> {
     // endpoint's events it collects first. When it would not, no live
     // connection or listener holds an event left unqueued (a full scan in
     // debug builds).
-    fn events_pending(&self) -> bool {
+    pub(crate) fn events_pending(&self) -> bool {
         let pending = !self.events.is_empty()
             || self.stopped_event
             || !self.ready.is_empty()
@@ -2334,10 +2356,81 @@ impl<P: PacketIo> Network<P> {
     fn drop_total(&self) -> u64 {
         self.endpoint.drops().total() + self.host.drops().total() + self.drops.total()
     }
+    /// Deliver one promoted Ethernet `RxFrame` from `drive_rpc_fast`'s slow-path
+    /// fallback through the standard Ethernet/plain-TCP/ARP/IP ingress path.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn deliver_promoted_frame(
+        &mut self,
+        now: Instant,
+        packet: &ReceivedPacket,
+        arrival: &mut Option<RxFrame>,
+    ) -> Result<()> {
+        #[allow(unsafe_code)]
+        // SAFETY: `arrival` owns a live `RxFrame` whose bytes stay valid until
+        // it is dropped or moved into `Host`/`retain`; no reference escapes.
+        let bytes: &[u8] = match arrival.as_ref() {
+            Some(frame) => unsafe { core::slice::from_raw_parts(frame.as_ptr(), frame.len()) },
+            None => return Ok(()),
+        };
+        let Link::Ethernet { local_mac, .. } = self.config.link else {
+            return Ok(());
+        };
+        if self.inlet.is_none()
+            && !self.endpoint.has_output_reservations()
+            && let Some((header, ip)) = bytes.split_first_chunk::<14>()
+            && header[12..] == ntcp_ethernet::ETHERTYPE_IPV4.to_be_bytes()
+            && header[..6] == local_mac
+            && let Some(tcp) = ntcp_ip::PlainTcp::parse(ip)
+        {
+            let metadata = self.receive_metadata(packet);
+            if let Err(error) = self.host.receive_plain_tcp(
+                &mut self.endpoint,
+                self.ingress,
+                now,
+                tcp,
+                arrival,
+                metadata,
+                self.config.tcp.dscp,
+            ) {
+                self.input_failed(&error.into(), ip);
+            }
+            return Ok(());
+        }
+        let frame = match ntcp_ethernet::parse_ethernet_fragment(bytes) {
+            Ok(frame) => {
+                if frame.destination != local_mac {
+                    self.drop_received(DropReason::OtherHost, bytes);
+                    return Ok(());
+                }
+                frame.payload
+            }
+            Err(error) => {
+                let arp = bytes.get(12..14) == Some(&[0x08, 0x06]);
+                let result = match (arp, self.control.is_empty()) {
+                    (true, false) => self.arp_input(bytes),
+                    (true, true) => Err(DropReason::ArpInvalid),
+                    (false, _) => Err(ntcp_host::ip_drop_reason(error)),
+                };
+                if let Err(reason) = result {
+                    self.drop_received(reason, bytes);
+                }
+                return Ok(());
+            }
+        };
+        let mut completed = std::mem::take(&mut self.completed);
+        let result = self.input(frame, packet, false, &mut completed, arrival);
+        self.completed = completed;
+        if let Err(error) = result {
+            self.input_failed(&error, frame);
+        }
+        Ok(())
+    }
+
     // Record the discard of a received frame as the backend delivered it.
     #[cold]
     #[inline(never)]
-    fn drop_received(&mut self, reason: DropReason, frame: &[u8]) {
+    pub(crate) fn drop_received(&mut self, reason: DropReason, frame: &[u8]) {
         let ethernet = self.io.layer() == PacketLayer::Ethernet;
         self.drops.record(reason, self.now, frame.len(), || {
             if ethernet {
@@ -2960,10 +3053,11 @@ impl<P: PacketIo> Network<P> {
         debug_assert!(slot.pending.is_some());
         if let Some(pending) = slot.pending.take() {
             note_submitted(report, &mut self.tcp_delta, &mut self.tx_submitted);
-            if pending.data
-                && let Some(owner) = pending.owner
-            {
-                self.mark_in_device(owner);
+            if let Some(owner) = pending.owner {
+                if pending.data {
+                    self.mark_in_device(owner);
+                }
+                self.maybe_graduate_rpc_fast(owner);
             }
         }
     }
@@ -3160,7 +3254,7 @@ impl<P: PacketIo> Network<P> {
     // With no close, abort or shutdown queued, no connection reclaimed since
     // the last pass and no TIME-WAIT flow due, a pass changes nothing.
     #[inline]
-    fn maintain_connections(&mut self) -> Result<()> {
+    pub(crate) fn maintain_connections(&mut self) -> Result<()> {
         if self.maintain.is_empty()
             && self.endpoint.reclaimed() == self.reclaimed
             && self.time_wait_flows.due.is_empty()
@@ -3350,6 +3444,15 @@ impl<P: PacketIo> Network<P> {
                     if self.empty_reader.is_some_and(|id| id.slot == index) {
                         self.empty_reader = None;
                     }
+                    if let Some(rpc) = self.rpc.as_deref_mut() {
+                        if rpc.fast_rx_slots[index].is_active() {
+                            rpc.fast_rx_slots[index].clear();
+                            rpc.active_fast_rx_live -= 1;
+                        }
+                        if rpc.pending_fast_rx[index].take().is_some() {
+                            rpc.pending_fast_rx_count -= 1;
+                        }
+                    }
                     vacate(&mut self.live_connections, index);
                     give_back(&mut self.free_connections, &self.connections, index);
                     self.ports.give(c.local.port(), c.binding);
@@ -3368,6 +3471,15 @@ impl<P: PacketIo> Network<P> {
                     .forget(core, &self.live_connections, &self.connections);
                 self.connections[index].value = None;
                 self.clear_empty_reader_slot(index);
+                if let Some(rpc) = self.rpc.as_deref_mut() {
+                    if rpc.fast_rx_slots[index].is_active() {
+                        rpc.fast_rx_slots[index].clear();
+                        rpc.active_fast_rx_live -= 1;
+                    }
+                    if rpc.pending_fast_rx[index].take().is_some() {
+                        rpc.pending_fast_rx_count -= 1;
+                    }
+                }
                 vacate(&mut self.live_connections, index);
                 give_back(&mut self.free_connections, &self.connections, index);
                 self.ports.give(port, binding);

@@ -7,15 +7,16 @@
 //! (see `eal_args`).
 
 use crate::native::{
-    Dpdk, RX_BURST_LEN, driver_name, pool_geometry, rx_checksum_check, tso_check, tx_checksum_check,
+    Dpdk, RX_BURST_LEN, driver_name, fast_free_check, pool_geometry, rx_checksum_check,
+    rx_ipv4_checksum_check, tso_check, tx_checksum_check, tx_ipv4_checksum_check,
 };
 use ntcp_io::{
     BorrowedFrame, ClockDescriptor, ClockDomain, DeviceCounters, OwnedPacket, PacketIo,
-    PacketLayer, Payload, ReceivedPacket, RxChecksum, RxFrame, TcpSegmentationCapabilities,
-    TcpSegmentationError, TcpSegmentationRequest, TimestampCapabilities, TimestampUnit,
-    TransmitError, TransmitRequest, TransmitTime, TxChunkSource, TxOutcome, TxPacket,
-    TxSchedulingCapabilities, TxSchedulingError, TxTimestampCompletion, TxTimestampRequest,
-    ZeroCopyCapabilities,
+    PacketLayer, Payload, ReceivedPacket, RpcTxFlags, RxBurstSlot, RxChecksum, RxFrame,
+    TcpSegmentationCapabilities, TcpSegmentationError, TcpSegmentationRequest,
+    TimestampCapabilities, TimestampUnit, TransmitError, TransmitRequest, TransmitTime,
+    TxChunkSource, TxOutcome, TxPacket, TxSchedulingCapabilities, TxSchedulingError,
+    TxTimestampCompletion, TxTimestampRequest, ZeroCopyCapabilities,
 };
 use std::{
     cell::Cell,
@@ -43,6 +44,7 @@ struct PortSetup {
     rss_key_len: u8,
     tcp_segmentation: u8,
     checksum_offload: u8,
+    fast_free_rpc: u8,
     rss_key: *const u8,
 }
 
@@ -549,6 +551,12 @@ pub struct PortConfig {
     /// mlx5). None keeps the PMD's key. Its length is checked whenever it is
     /// given, also with a single queue, where it goes unused.
     pub rss_key: Option<Vec<u8>>,
+    /// Single-segment RPC fast-free queue profile (default `false`). When
+    /// `true` and `tcp_segmentation == false` (and MTU frames fit one mbuf),
+    /// omits `RTE_ETH_TX_OFFLOAD_MULTI_SEGS` and enables
+    /// `RTE_ETH_TX_OFFLOAD_MBUF_FAST_FREE | IPV4_CKSUM | TCP_CKSUM` to select
+    /// single-segment fast-free TX burst routines (e.g., `mlx5_tx_burst_sc_empw`).
+    pub fast_free_rpc: bool,
 }
 
 impl PortConfig {
@@ -571,6 +579,7 @@ impl PortConfig {
             rss_key: None,
             tcp_segmentation: false,
             checksum_offload: true,
+            fast_free_rpc: false,
         }
     }
 }
@@ -593,7 +602,10 @@ struct PortInner {
     rss: bool,
     tcp_segmentation: bool,
     rx_checksum: bool,
+    rx_ipv4_checksum: bool,
     tx_checksum: bool,
+    tx_ipv4_checksum: bool,
+    fast_free_rpc: bool,
     // ethdev keeps a pointer to the configured key; it lives with the port.
     _rss_key: Option<Box<[u8]>>,
     // Serializes rte_eth_stats_get among the port's queues, each read on
@@ -681,7 +693,10 @@ impl Port {
             rss,
             tcp_segmentation: false,
             rx_checksum: false,
+            rx_ipv4_checksum: false,
             tx_checksum: false,
+            tx_ipv4_checksum: false,
+            fast_free_rpc: false,
             _rss_key: rss_key,
             stats: Mutex::new(()),
         };
@@ -705,6 +720,7 @@ impl Port {
             rss_key_len,
             tcp_segmentation: u8::from(config.tcp_segmentation),
             checksum_offload: u8::from(config.checksum_offload),
+            fast_free_rpc: u8::from(config.fast_free_rpc),
             rss_key: inner
                 ._rss_key
                 .as_ref()
@@ -748,6 +764,9 @@ impl Port {
         (inner.rx_desc, inner.tx_desc) = (rx_desc, tx_desc);
         inner.rx_checksum = checksums & 1 != 0;
         inner.tx_checksum = checksums & 2 != 0;
+        inner.rx_ipv4_checksum = checksums & 4 != 0;
+        inner.tx_ipv4_checksum = checksums & 8 != 0;
+        inner.fast_free_rpc = checksums & 16 != 0;
         if u64::from(config.mbufs_per_queue) <= u64::from(rx_desc) + u64::from(tx_desc) {
             return Err(invalid(&format!(
                 "mbufs_per_queue {} must exceed rx_desc {rx_desc} + tx_desc {tx_desc}",
@@ -810,6 +829,18 @@ impl Port {
             // SAFETY: started port with this queue configured.
             unsafe { tx_checksum_check(port, queue) }.is_ok()
         });
+        inner.rx_ipv4_checksum &= (0..config.queues).all(|queue| {
+            // SAFETY: started port with this queue configured.
+            unsafe { rx_ipv4_checksum_check(port, queue) }.is_ok()
+        });
+        inner.tx_ipv4_checksum &= (0..config.queues).all(|queue| {
+            // SAFETY: started port with this queue configured.
+            unsafe { tx_ipv4_checksum_check(port, queue) }.is_ok()
+        });
+        inner.fast_free_rpc &= (0..config.queues).all(|queue| {
+            // SAFETY: started port with this queue configured.
+            unsafe { fast_free_check(port, queue) }.is_ok()
+        });
         Ok(Port {
             inner: Arc::new(inner),
         })
@@ -850,6 +881,21 @@ impl Port {
     /// attached queue then completes the TCP checksum of its segments.
     pub fn tx_checksum(&self) -> bool {
         self.inner.tx_checksum
+    }
+
+    /// Whether RX IPv4 header checksum verification is enabled on every queue.
+    pub fn rx_ipv4_checksum(&self) -> bool {
+        self.inner.rx_ipv4_checksum
+    }
+
+    /// Whether TX IPv4 header checksum offload is enabled on every queue.
+    pub fn tx_ipv4_checksum(&self) -> bool {
+        self.inner.tx_ipv4_checksum
+    }
+
+    /// Whether single-segment `MBUF_FAST_FREE` RPC mode is active on every queue.
+    pub fn fast_free_rpc(&self) -> bool {
+        self.inner.fast_free_rpc
     }
 
     /// Current device clock (rte_eth_read_clock), in the same raw units as
@@ -1277,8 +1323,17 @@ impl QueueHandle {
         if self.port.rx_checksum {
             io.enable_rx_checksum()?;
         }
+        if self.port.rx_ipv4_checksum {
+            io.enable_rx_ipv4_checksum()?;
+        }
         if self.port.tx_checksum {
             io.enable_tx_checksum()?;
+        }
+        if self.port.tx_ipv4_checksum {
+            io.enable_tx_ipv4_checksum()?;
+        }
+        if self.port.fast_free_rpc {
+            io.enable_fast_free_rpc()?;
         }
         // SAFETY: the queue's pool is live while the port is.
         let (_, cache, mbufs) = unsafe { pool_geometry(pool.as_ptr()) };
@@ -1476,6 +1531,11 @@ impl HostedQueue {
     pub fn set_tx_copybreak(&mut self, bytes: usize) {
         self.io.set_tx_copybreak(bytes);
     }
+
+    /// See `Dpdk::fast_free_rpc`.
+    pub fn fast_free_rpc(&self) -> bool {
+        self.io.fast_free_rpc()
+    }
 }
 
 impl PacketIo for HostedQueue {
@@ -1611,6 +1671,29 @@ impl PacketIo for HostedQueue {
     }
     fn tx_chunk_source(&self) -> Box<dyn TxChunkSource> {
         self.io.tx_chunk_source()
+    }
+    fn rpc_burst_supported(&self) -> bool {
+        self.io.rpc_burst_supported()
+    }
+    fn receive_rx_burst(&mut self, out: &mut [RxBurstSlot]) -> io::Result<usize> {
+        self.io.receive_rx_burst(out)
+    }
+    fn release_rx_burst(&mut self, count: usize) {
+        self.io.release_rx_burst(count)
+    }
+    fn promote_rx_slot(&mut self, slot_token: u32) -> io::Result<Option<RxFrame>> {
+        self.io.promote_rx_slot(slot_token)
+    }
+    fn transmit_rpc_copy_staged(
+        &mut self,
+        header: &[u8],
+        payload: &[u8],
+        flags: RpcTxFlags,
+    ) -> Result<TxOutcome, TransmitError> {
+        self.io.transmit_rpc_copy_staged(header, payload, flags)
+    }
+    fn flush_rpc_staged(&mut self) -> io::Result<usize> {
+        self.io.flush_rpc_staged()
     }
 }
 

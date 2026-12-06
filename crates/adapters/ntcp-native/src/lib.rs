@@ -11,12 +11,17 @@ mod fast_path_tests;
 #[cfg(test)]
 mod handle_tests;
 mod inbox;
+mod rpc_burst;
 mod shared;
 mod toeplitz;
 mod types;
 pub use config::{EthernetNextHop, Link, NetworkConfig};
 pub use flows::{DEFAULT_FLOW_KEY, FlowOwnership, SharedFlowLimits, SharedFlows};
 pub use ntcp_host::{IcmpOutputCounters, IcmpRateLimits, ReassemblyCounters};
+pub use rpc_burst::{
+    RPC_RETX_SLOT_BYTES, RPC_RETX_SLOTS, RPC_TX_AUTO_FLUSH_THRESHOLD, RpcDriveSummary,
+    RpcReadyEvent,
+};
 pub use shared::{SharedNeighborLimits, SharedNeighbors};
 pub use types::*;
 
@@ -522,9 +527,12 @@ pub struct Network<P: PacketIo> {
     // How many more of the backend's frames may arrive before its count
     // of frames out must be read again to know it within ¾ of the budget.
     frame_slack: usize,
+    // Tier A single-small-packet RPC burst bypass state; None when the backend
+    // or link configuration does not support burst RPC I/O.
+    rpc: Option<Box<rpc_burst::RpcBurstState>>,
     // Last: everything above that holds the backend's frames (the
-    // endpoint's receive queues, retained input) drops before it, so that
-    // a DPDK pool is full when its port goes.
+    // endpoint's receive queues, retained input, pending fast-RX frames)
+    // drops before it, so that a DPDK pool is full when its port goes.
     io: P,
 }
 
@@ -855,6 +863,7 @@ pub(crate) fn entropy() -> ntcp_host::Entropy {
 // members whose writers wait for memory.
 impl<P: PacketIo> Drop for Network<P> {
     fn drop(&mut self) {
+        self.drop_rpc_burst();
         if self.endpoint.leave_buffer_memory()
             && let Some(flows) = &self.flows
         {
@@ -1282,6 +1291,14 @@ impl<P: PacketIo> Network<P> {
                 next = port.checked_add(1).and_then(|p| tagged.first_in(p..=last));
             }
         }
+        let rpc = if Self::should_enable_rpc_burst(&config, &io, inlet.is_some()) {
+            Some(Box::new(rpc_burst::RpcBurstState::try_new(
+                config.tcp.max_connections,
+                config.tcp.connection.tcp_checksum_offload,
+            )?))
+        } else {
+            None
+        };
         Ok(Self {
             config,
             instance,
@@ -1348,6 +1365,7 @@ impl<P: PacketIo> Network<P> {
             frame_threshold,
             frame_target,
             frame_slack: 0,
+            rpc,
             io,
         })
     }
@@ -1997,7 +2015,9 @@ impl<P: PacketIo> Network<P> {
         if acceptable {
             self.ready.push(self.connections.len() + listener.slot);
         }
-        self.install(slot, core, Binding::Bound)
+        let id = self.install(slot, core, Binding::Bound)?;
+        self.maybe_graduate_rpc_fast(core);
+        Ok(id)
     }
     pub fn close_listener(&mut self, listener: ListenerId) -> Result<()> {
         self.running()?;
@@ -2080,9 +2100,11 @@ impl<P: PacketIo> Network<P> {
         );
         // As `Connection::refresh` raises Readable, and
         // next_connection_event Writable.
-        let readable = read_closed || stream.readable_bytes() != 0;
+        let core_readable = read_closed || stream.readable_bytes() != 0;
         let open = matches!(state, State::Established | State::CloseWait);
         let writable = open && stream.writable(None, TxTimestampRequest::default());
+        let readable = core_readable || self.has_rpc_rx_slot(id.slot);
+        let c = self.connections[id.slot].value.as_mut().unwrap();
         if !readable {
             c.read_waiting = true;
         }
@@ -2143,6 +2165,11 @@ impl<P: PacketIo> Network<P> {
             return Err(Error::Unsupported("native backend transmit timestamps"));
         }
         self.running()?;
+        if self.rpc.is_some()
+            && let Ok(core) = self.open_core(id)
+        {
+            self.sync_rpc_conn_to_cold(core);
+        }
         let (start, accepted) = id
             .turn(self.instance, &mut self.connections, write_closed)?
             .write(
@@ -2231,6 +2258,11 @@ impl<P: PacketIo> Network<P> {
         id: ConnId,
         bufs: &[std::io::IoSlice<'_>],
     ) -> Result<WriteReceipt> {
+        if self.rpc.is_some()
+            && let Ok(core) = self.open_core(id)
+        {
+            self.sync_rpc_conn_to_cold(core);
+        }
         let connection = id.writer(self.instance, &mut self.connections)?;
         let core = connection.core;
         let start = write_position(self.endpoint.stream_state(core)?)?;
@@ -2335,6 +2367,81 @@ impl<P: PacketIo> Network<P> {
         out: &mut [u8],
         report: impl FnOnce(usize, u64, Option<RxReadTimestamps>) -> R,
     ) -> Result<R> {
+        if self.has_any_rpc_rx() {
+            self.running()?;
+            let c = id.connection_mut(self.instance, &mut self.connections)?;
+            if c.close_requested || c.abort_requested || c.released {
+                return Err(Error::InvalidHandle);
+            }
+            if out.is_empty() {
+                return Ok(report(0, c.read_cursor, None));
+            }
+            let prefix = self.read_rpc_rx_prefix(id, out);
+            if prefix != 0 {
+                let more_fast = self.has_rpc_rx_slot(id.slot);
+                let mut total = prefix;
+                let mut metadata = None;
+                let mut core_available = 0usize;
+                let mut core_state = self.connections[id.slot].value.as_ref().unwrap().state;
+                let mut core_reason = self.connections[id.slot].value.as_ref().unwrap().reason;
+                let mut core_read = false;
+                if !more_fast && total < out.len() {
+                    let core = self.connections[id.slot].value.as_ref().unwrap().core;
+                    let timestamps =
+                        (self.config.rx_timestamp_ranges != 0).then_some(&mut metadata);
+                    if let Ok(StreamRead::Read {
+                        state,
+                        available,
+                        reason,
+                        result: Ok((extra, waiting)),
+                    }) = self
+                        .endpoint
+                        .read_with_state(core, &mut out[total..], timestamps)
+                    {
+                        core_read = true;
+                        core_state = state;
+                        core_reason = reason;
+                        core_available = available.saturating_sub(extra);
+                        total += extra;
+                        if let Some(c) = self.connections[id.slot].value.as_mut() {
+                            c.read_cursor += extra as u64;
+                        }
+                        if waiting {
+                            self.empty_reader = Some(id);
+                        }
+                    }
+                }
+                let more_core = if core_read {
+                    core_available != 0 || read_closed(core_state)
+                } else {
+                    let core = self.connections[id.slot].value.as_ref().unwrap().core;
+                    self.endpoint
+                        .stream_state(core)
+                        .is_ok_and(|s| s.readable_bytes() != 0 || read_closed(s.state()))
+                };
+                let c = self.connections[id.slot].value.as_mut().unwrap();
+                let cursor = c.read_cursor;
+                c.read_waiting = true;
+                if core_read && (core_state != c.state || core_reason != c.reason) {
+                    c.refresh(
+                        Seen {
+                            state: core_state,
+                            reason: core_reason,
+                            unread: more_fast || core_available != 0,
+                        },
+                        false,
+                    );
+                } else {
+                    let readable = more_fast || more_core;
+                    c.pending_events =
+                        (c.pending_events & !READABLE) | (u8::from(readable) * READABLE);
+                }
+                if c.pending_events != 0 || c.write_waiting.is_some() {
+                    self.ready.push(id.slot);
+                }
+                return Ok(report(total, cursor, metadata));
+            }
+        }
         if self.empty_reader == Some(id) && !out.is_empty() {
             // The last read held this live stream at the current clock.
             // Input, output, closure and recycling all invalidate the hint,
@@ -2440,6 +2547,11 @@ impl<P: PacketIo> Network<P> {
     // may still copy it; the remaining suffix stays in the caller's Payload.
     pub fn try_write_shared(&mut self, id: ConnId, payload: &mut Payload) -> Result<WriteReceipt> {
         self.running()?;
+        if self.rpc.is_some()
+            && let Ok(core) = self.open_core(id)
+        {
+            self.sync_rpc_conn_to_cold(core);
+        }
         let connection = id.writer(self.instance, &mut self.connections)?;
         let core = connection.core;
         let start = write_position(self.endpoint.stream_state(core)?)?;
@@ -2476,7 +2588,9 @@ impl<P: PacketIo> Network<P> {
     /// `push(id, now)` after it does, or else the next drive.
     pub fn set_nodelay(&mut self, id: ConnId, enabled: bool) -> Result<()> {
         self.running()?;
-        self.endpoint.set_nagle(self.conn(id)?.core, !enabled)?;
+        let core = self.conn(id)?.core;
+        self.sync_rpc_conn_to_cold(core);
+        self.endpoint.set_nagle(core, !enabled)?;
         if enabled {
             self.conn_mut(id)?.nodelay_push = true;
         }
@@ -2507,6 +2621,7 @@ impl<P: PacketIo> Network<P> {
         self.running()?;
         let core = self.open_core(id)?;
         let bytes = send_size(bytes)?;
+        self.sync_rpc_conn_to_cold(core);
         let result = self.endpoint.set_send_buffer(core, bytes);
         // Whatever the setter gave back wakes the group's waiting writers.
         self.wake_members_for_memory();
@@ -2534,6 +2649,7 @@ impl<P: PacketIo> Network<P> {
         let core = self.open_core(id)?;
         let bytes = receive_size(bytes)?;
         self.clear_empty_reader(id);
+        self.sync_rpc_conn_to_cold(core);
         let result = self.endpoint.set_receive_buffer(core, bytes);
         self.wake_members_for_memory();
         Ok(result?)
@@ -2604,6 +2720,7 @@ impl<P: PacketIo> Network<P> {
         }
         let core = c.core;
         self.clear_empty_reader(id);
+        self.sync_rpc_conn_to_cold(core);
         match self.endpoint.shutdown(core) {
             Ok(()) => {}
             // Still connecting, the shutdown ends the connection, which
@@ -2620,22 +2737,26 @@ impl<P: PacketIo> Network<P> {
     pub fn close(&mut self, id: ConnId) -> Result<()> {
         self.running()?;
         let c = self.conn_mut(id)?;
+        let core = c.core;
         c.close_requested = true;
         c.pending_events &= !READABLE;
         c.read_waiting = false;
         c.write_waiting = None;
         self.clear_empty_reader(id);
+        self.clear_rpc_conn_state(id.slot, core);
         self.touch(id.slot);
         Ok(())
     }
     pub fn abort(&mut self, id: ConnId) -> Result<()> {
         self.running()?;
         let c = self.conn_mut(id)?;
+        let core = c.core;
         c.abort_requested = true;
         c.pending_events &= !READABLE;
         c.read_waiting = false;
         c.write_waiting = None;
         self.clear_empty_reader(id);
+        self.clear_rpc_conn_state(id.slot, core);
         self.touch(id.slot);
         Ok(())
     }
@@ -2920,7 +3041,9 @@ impl<P: PacketIo> Network<P> {
         let Ok(stream) = self.endpoint.stream_state(c.core) else {
             return false;
         };
-        let raised = c.raised(Seen::of(stream), false);
+        let mut seen = Seen::of(stream);
+        seen.unread |= self.has_rpc_rx_slot(slot);
+        let raised = c.raised(seen, false);
         raised.connected
             || raised.closed
             || raised.readable == Some(true)

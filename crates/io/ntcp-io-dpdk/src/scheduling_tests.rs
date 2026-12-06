@@ -526,7 +526,139 @@ fn scheduled_mbuf_encoding_and_rejection_not_live_launch() {
         let io = Dpdk::from_borrowed(port as u16, 0, 0, ntcp_test_pool()).unwrap();
         burst_network(io);
         assert_eq!(ntcp_test_available(), 1023);
+        let io = Dpdk::from_borrowed(port as u16, 0, 0, ntcp_test_pool()).unwrap();
+        rpc_burst_io_and_ipv4_offload(io);
+        assert_eq!(ntcp_test_available(), 1023);
     }
+}
+
+unsafe fn rpc_burst_io_and_ipv4_offload(mut io: Dpdk) {
+    assert!(io.rpc_burst_supported());
+
+    // 1. RX burst: 3 direct frames + 1 multi-seg (129 B > 128 B fixture dataroom).
+    let pkts = [vec![0x11; 64], vec![0x22; 64], vec![0x33; 129], vec![0x44; 64]];
+    for pkt in &pkts {
+        assert_eq!(
+            unsafe { ntcp_test_inject(pkt.as_ptr(), pkt.len() as u32) },
+            0
+        );
+    }
+    let mut slots = [RxBurstSlot::default(); 8];
+    let n = io.receive_rx_burst(&mut slots).unwrap();
+    assert_eq!(n, 4);
+    assert!(!slots[0].data.is_null() && slots[0].len == 64);
+    assert!(!slots[1].data.is_null() && slots[1].len == 64);
+    // Multi-seg chain reports null data pointer and promotes via copy.
+    assert!(slots[2].data.is_null() && slots[2].len == 0);
+    assert!(!slots[3].data.is_null() && slots[3].len == 64);
+
+    // Promote direct slot 1 (zero-copy) and multi-seg slot 2 (copy).
+    let f1 = io.promote_rx_slot(slots[1].slot_token).unwrap().unwrap();
+    assert!(!f1.is_heap());
+    assert_eq!(f1.as_slice(), pkts[1].as_slice());
+    // Double-promoting same token is an idempotent no-op.
+    assert!(io.promote_rx_slot(slots[1].slot_token).unwrap().is_none());
+    let f2 = io.promote_rx_slot(slots[2].slot_token).unwrap().unwrap();
+    assert_eq!(f2.as_slice(), pkts[2].as_slice());
+
+    // Bulk-release unpromoted slots 0 and 3.
+    io.release_rx_burst(n);
+    drop(f1);
+    drop(f2);
+    assert_eq!(unsafe { ntcp_test_available() }, 1023);
+
+    // 2. Staged RPC TX with 32-mbuf bulk alloc cache + HW IPv4/TCP csum offload.
+    let mut hdr = [0u8; 54];
+    hdr[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+    hdr[14] = 0x45;
+    hdr[23] = 6;
+    hdr[46] = 0x50;
+    let payload = b"rpc-fast-reply";
+
+    // Offload rejected when disabled.
+    assert!(matches!(
+        io.transmit_rpc_copy_staged(
+            &hdr,
+            payload,
+            RpcTxFlags {
+                ipv4_checksum_offload: true,
+                tcp_checksum_offload: false,
+            },
+        ),
+        Err(TransmitError::Unsupported)
+    ));
+
+    // PRIVATE fixture opt-in: verify fast_free_rpc + IPv4 + TCP csum metadata.
+    io.tx_ipv4_checksum = true;
+    io.tx_checksum = true;
+    io.fast_free_rpc = true;
+
+    for _ in 0..4 {
+        assert_eq!(
+            io.transmit_rpc_copy_staged(
+                &hdr,
+                payload,
+                RpcTxFlags {
+                    ipv4_checksum_offload: true,
+                    tcp_checksum_offload: true,
+                },
+            )
+            .unwrap(),
+            TxOutcome::Submitted
+        );
+    }
+    assert_eq!(io.tx_staged(), 4);
+    assert_eq!(io.flush_rpc_staged().unwrap(), 0);
+    assert_eq!(io.tx_staged(), 0);
+    for _ in 0..4 {
+        let mut info = TestTxInfo::default();
+        let mut segs = [TestTxSeg::default(); 4];
+        let m = unsafe { ntcp_test_tx_dequeue(&mut info, segs.as_mut_ptr(), 4) };
+        assert!(!m.is_null());
+        assert_eq!(info.pkt_len as usize, hdr.len() + payload.len());
+        assert_eq!(info.nb_segs, 1);
+        assert_eq!(info.l2_len, 14);
+        assert_eq!(info.l3_len, 20);
+        // RTE_MBUF_F_TX_IPV4 (1<<55) | RTE_MBUF_F_TX_IP_CKSUM (1<<54) | RTE_MBUF_F_TX_TCP_CKSUM (1<<52)
+        let expected_ol = (1u64 << 55) | (1u64 << 54) | (1u64 << 52);
+        assert_eq!(info.ol_flags, expected_ol);
+        let mut got = [0u8; 128];
+        let got_len = unsafe { ntcp_test_tx_read(m, got.as_mut_ptr(), 128) } as usize;
+        assert_eq!(&got[..hdr.len()], &hdr);
+        assert_eq!(&got[hdr.len()..got_len], payload);
+        unsafe { ntcp_test_tx_free(m) };
+    }
+
+    // 3. Scalar transmit_packet with ipv4_checksum_offload: true.
+    let tx_pkt = TxPacket {
+        header: &hdr,
+        payload: &[],
+    };
+    assert_eq!(
+        io.transmit_packet(
+            &tx_pkt,
+            TransmitRequest {
+                ipv4_checksum_offload: true,
+                tcp_checksum_offload: true,
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+        TxOutcome::Submitted
+    );
+    assert_eq!(io.flush_transmit().unwrap(), 0);
+    let mut info = TestTxInfo::default();
+    let mut segs = [TestTxSeg::default(); 4];
+    let m = unsafe { ntcp_test_tx_dequeue(&mut info, segs.as_mut_ptr(), 4) };
+    assert!(!m.is_null());
+    assert_eq!(info.l2_len, 14);
+    assert_eq!(info.l3_len, 20);
+    assert_eq!(info.ol_flags, (1u64 << 55) | (1u64 << 54) | (1u64 << 52));
+    unsafe { ntcp_test_tx_free(m) };
+
+    // Drop must return every remaining mbuf from the 32-mbuf TX alloc cache!
+    drop(io);
+    assert_eq!(unsafe { ntcp_test_available() }, 1023);
 }
 
 // The software peer of a Network on the ring port.

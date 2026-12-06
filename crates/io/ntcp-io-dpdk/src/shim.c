@@ -7,11 +7,21 @@
 #include <time.h>
 #endif
 #include <string.h>
+#include <rte_branch_prediction.h>
 #include <rte_ethdev.h>
 #include <rte_mbuf.h>
 #include <rte_mbuf_dyn.h>
 #include <rte_mempool.h>
 #include <rte_errno.h>
+
+_Static_assert(sizeof(struct ntcp_rx_burst_slot) == 24, "RxBurstSlot size mismatch");
+_Static_assert(offsetof(struct ntcp_rx_burst_slot, data) == 0, "RxBurstSlot data offset");
+_Static_assert(offsetof(struct ntcp_rx_burst_slot, len) == 8, "RxBurstSlot len offset");
+_Static_assert(offsetof(struct ntcp_rx_burst_slot, l3_good) == 10, "RxBurstSlot l3_good offset");
+_Static_assert(offsetof(struct ntcp_rx_burst_slot, l4_good) == 11, "RxBurstSlot l4_good offset");
+_Static_assert(offsetof(struct ntcp_rx_burst_slot, slot_token) == 12, "RxBurstSlot slot_token offset");
+_Static_assert(offsetof(struct ntcp_rx_burst_slot, rss_hash) == 16, "RxBurstSlot rss_hash offset");
+_Static_assert(offsetof(struct ntcp_rx_burst_slot, fdir_mark) == 20, "RxBurstSlot fdir_mark offset");
 
 int ntcp_dpdk_get_mtu(uint16_t port, uint16_t *mtu) {
     return rte_eth_dev_get_mtu(port, mtu);
@@ -95,23 +105,55 @@ void ntcp_dpdk_frame_free(void *packet) {
     rte_mbuf_raw_free(packet);
 }
 
-// Whether TCP checksum offload is enabled on RX queue `queue`: on the port
-// (every queue), or on the queue itself when the PMD reports its
-// configuration. Read-only; a borrowed port is never configured here.
-int ntcp_dpdk_rx_checksum_check(uint16_t port, uint16_t queue) {
+static int check_rx_offload(uint16_t port, uint16_t queue, uint64_t flag) {
     struct rte_eth_dev_info info;
     int result = rte_eth_dev_info_get(port, &info);
     if (result < 0) return result;
     if (queue >= info.nb_rx_queues) return -EINVAL;
-    if (!(info.rx_offload_capa & RTE_ETH_RX_OFFLOAD_TCP_CKSUM)) return -ENOTSUP;
+    if (!(info.rx_offload_capa & flag)) return -ENOTSUP;
     struct rte_eth_conf conf;
     result = rte_eth_dev_conf_get(port, &conf);
     if (result < 0) return result;
-    if (conf.rxmode.offloads & RTE_ETH_RX_OFFLOAD_TCP_CKSUM) return 0;
+    if (conf.rxmode.offloads & flag) return 0;
     struct rte_eth_rxq_info qinfo;
     result = rte_eth_rx_queue_info_get(port, queue, &qinfo);
     if (result < 0) return result;
-    return (qinfo.conf.offloads & RTE_ETH_RX_OFFLOAD_TCP_CKSUM) ? 0 : -ENOTSUP;
+    return (qinfo.conf.offloads & flag) ? 0 : -ENOTSUP;
+}
+
+static int check_tx_offload(uint16_t port, uint16_t queue, uint64_t flag) {
+    struct rte_eth_dev_info info;
+    int result = rte_eth_dev_info_get(port, &info);
+    if (result < 0) return result;
+    if (queue >= info.nb_tx_queues) return -EINVAL;
+    if (!(info.tx_offload_capa & flag)) return -ENOTSUP;
+    struct rte_eth_conf conf;
+    result = rte_eth_dev_conf_get(port, &conf);
+    if (result < 0) return result;
+    if (conf.txmode.offloads & flag) return 0;
+    struct rte_eth_txq_info qinfo;
+    result = rte_eth_tx_queue_info_get(port, queue, &qinfo);
+    if (result < 0) return result;
+    return (qinfo.conf.offloads & flag) ? 0 : -ENOTSUP;
+}
+
+// Whether TCP checksum offload is enabled on RX queue `queue`: on the port
+// (every queue), or on the queue itself when the PMD reports its
+// configuration. Read-only; a borrowed port is never configured here.
+int ntcp_dpdk_rx_checksum_check(uint16_t port, uint16_t queue) {
+    return check_rx_offload(port, queue, RTE_ETH_RX_OFFLOAD_TCP_CKSUM);
+}
+
+int ntcp_dpdk_rx_ipv4_checksum_check(uint16_t port, uint16_t queue) {
+    return check_rx_offload(port, queue, RTE_ETH_RX_OFFLOAD_IPV4_CKSUM);
+}
+
+int ntcp_dpdk_tx_ipv4_checksum_check(uint16_t port, uint16_t queue) {
+    return check_tx_offload(port, queue, RTE_ETH_TX_OFFLOAD_IPV4_CKSUM);
+}
+
+int ntcp_dpdk_fast_free_check(uint16_t port, uint16_t queue) {
+    return check_tx_offload(port, queue, RTE_ETH_TX_OFFLOAD_MBUF_FAST_FREE);
 }
 
 enum { NTCP_L4_UNKNOWN, NTCP_L4_GOOD, NTCP_L4_BAD };
@@ -187,23 +229,99 @@ uint16_t ntcp_dpdk_receive_burst(uint16_t port, uint16_t queue,
             if (direct_frame(m, pool) &&
                 receive_header_check(m, NTCP_DPDK_MAX_PACKET_LEN) == 0 &&
                 receive_single_check(m) == 0) {
+                uint64_t ol = m->ol_flags;
                 views[i].data = rte_pktmbuf_mtod(m, void *);
                 views[i].length = m->data_len;
+                uint8_t l3_status = NTCP_L4_UNKNOWN;
+                switch (ol & RTE_MBUF_F_RX_IP_CKSUM_MASK) {
+                case RTE_MBUF_F_RX_IP_CKSUM_GOOD: l3_status = NTCP_L4_GOOD; break;
+                case RTE_MBUF_F_RX_IP_CKSUM_BAD: l3_status = NTCP_L4_BAD; break;
+                default: break;
+                }
                 uint8_t l4_status = NTCP_L4_UNKNOWN;
                 if (l4_checksum) {
-                    switch (m->ol_flags & RTE_MBUF_F_RX_L4_CKSUM_MASK) {
+                    switch (ol & RTE_MBUF_F_RX_L4_CKSUM_MASK) {
                     case RTE_MBUF_F_RX_L4_CKSUM_GOOD: l4_status = NTCP_L4_GOOD; break;
                     case RTE_MBUF_F_RX_L4_CKSUM_BAD: l4_status = NTCP_L4_BAD; break;
                     default: break;
                     }
                 }
+                views[i].l3_status = l3_status;
                 views[i].l4_status = l4_status;
+                views[i].rss_hash = (ol & RTE_MBUF_F_RX_RSS_HASH) ? m->hash.rss : 0;
+                views[i].fdir_mark = (ol & RTE_MBUF_F_RX_FDIR_ID) ? m->hash.fdir.hi : 0;
             } else {
                 views[i].data = NULL;
             }
         }
     }
     return received;
+}
+
+void ntcp_dpdk_fill_rpc_slots(struct rte_mbuf *const *packets, uint16_t count,
+                              const void *pool, int l3_checksum, int l4_checksum,
+                              struct ntcp_rx_burst_slot *slots) {
+    for (uint16_t i = 0; i < count; ++i) {
+        struct rte_mbuf *m = packets[i];
+        slots[i].slot_token = i;
+        if (likely(direct_frame(m, pool) &&
+                   receive_header_check(m, NTCP_DPDK_MAX_PACKET_LEN) == 0 &&
+                   receive_single_check(m) == 0)) {
+            uint64_t ol = m->ol_flags;
+            slots[i].data = rte_pktmbuf_mtod(m, const uint8_t *);
+            slots[i].len = m->data_len;
+            slots[i].l3_good = l3_checksum &&
+                ((ol & RTE_MBUF_F_RX_IP_CKSUM_MASK) == RTE_MBUF_F_RX_IP_CKSUM_GOOD) ? 1 : 0;
+            slots[i].l4_good = l4_checksum &&
+                ((ol & RTE_MBUF_F_RX_L4_CKSUM_MASK) == RTE_MBUF_F_RX_L4_CKSUM_GOOD) ? 1 : 0;
+            slots[i].rss_hash = (ol & RTE_MBUF_F_RX_RSS_HASH) ? m->hash.rss : 0;
+            slots[i].fdir_mark = (ol & RTE_MBUF_F_RX_FDIR_ID) ? m->hash.fdir.hi : 0;
+        } else {
+            slots[i].data = NULL;
+            slots[i].len = 0;
+            slots[i].l3_good = 0;
+            slots[i].l4_good = 0;
+            slots[i].rss_hash = 0;
+            slots[i].fdir_mark = 0;
+        }
+    }
+}
+
+uint16_t ntcp_dpdk_receive_rpc_burst(uint16_t port, uint16_t queue,
+                                     struct rte_mbuf **packets, uint16_t count,
+                                     const void *pool, int l3_checksum, int l4_checksum,
+#ifdef NTCP_RX_POLL_WINDOW
+                                     uint64_t *poll_start_ns,
+#endif
+                                     struct ntcp_rx_burst_slot *slots) {
+#ifdef NTCP_RX_POLL_WINDOW
+    struct timespec start;
+    if (clock_gettime(CLOCK_MONOTONIC, &start) != 0) abort();
+#endif
+    uint16_t received = rte_eth_rx_burst(port, queue, packets, count);
+#ifdef NTCP_RX_POLL_WINDOW
+    *poll_start_ns = (uint64_t)start.tv_sec * UINT64_C(1000000000) + start.tv_nsec;
+#endif
+    ntcp_dpdk_fill_rpc_slots(packets, received, pool, l3_checksum, l4_checksum, slots);
+    return received;
+}
+
+void ntcp_dpdk_release_rpc_burst(struct rte_mbuf **packets, uint16_t count) {
+    struct rte_mbuf *to_free[32];
+    uint16_t n = 0;
+    for (uint16_t i = 0; i < count; ++i) {
+        if (packets[i]) {
+            to_free[n++] = packets[i];
+            packets[i] = NULL;
+            if (unlikely(n == 32)) {
+                rte_pktmbuf_free_bulk(to_free, n);
+                n = 0;
+            }
+        }
+    }
+    if (n) {
+        rte_pktmbuf_free_bulk(to_free, n);
+    }
 }
 
 static void receive_metadata(const struct rte_mbuf *m, int timestamp_offset,
@@ -279,6 +397,25 @@ int ntcp_dpdk_receive_meta(void *packet, const void *pool, int timestamp_offset,
     return 1;
 }
 
+int ntcp_dpdk_promote_rpc_slot(void *packet, const void *pool, int l4_checksum,
+                               struct ntcp_rx_meta *out) {
+    struct rte_mbuf *m = packet;
+    int result = receive_check(m, NTCP_DPDK_MAX_PACKET_LEN);
+    if (result < 0) {
+        rte_pktmbuf_free(m);
+        return result;
+    }
+    if (!direct_frame(m, pool)) {
+        out->length = (uint16_t)m->pkt_len;
+        return NTCP_DPDK_COPY;
+    }
+    receive_metadata(m, -1, 0, &out->timestamp,
+                     &out->timestamp_valid, l4_checksum, &out->l4_status);
+    out->data = rte_pktmbuf_mtod(m, void *);
+    out->length = m->data_len;
+    return 1;
+}
+
 // What an element of `pool` takes (its object header, the element and its
 // trailer: the memory one mbuf keeps from the pool), the per-lcore cache
 // size, and the element count.
@@ -298,19 +435,7 @@ uint16_t ntcp_dpdk_pool_room(const void *pool) {
 // Whether TCP checksum offload is enabled on TX queue `queue`, as
 // ntcp_dpdk_rx_checksum_check reads RX.
 int ntcp_dpdk_tx_checksum_check(uint16_t port, uint16_t queue) {
-    struct rte_eth_dev_info info;
-    int result = rte_eth_dev_info_get(port, &info);
-    if (result < 0) return result;
-    if (queue >= info.nb_tx_queues) return -EINVAL;
-    if (!(info.tx_offload_capa & RTE_ETH_TX_OFFLOAD_TCP_CKSUM)) return -ENOTSUP;
-    struct rte_eth_conf conf;
-    result = rte_eth_dev_conf_get(port, &conf);
-    if (result < 0) return result;
-    if (conf.txmode.offloads & RTE_ETH_TX_OFFLOAD_TCP_CKSUM) return 0;
-    struct rte_eth_txq_info qinfo;
-    result = rte_eth_tx_queue_info_get(port, queue, &qinfo);
-    if (result < 0) return result;
-    return (qinfo.conf.offloads & RTE_ETH_TX_OFFLOAD_TCP_CKSUM) ? 0 : -ENOTSUP;
+    return check_tx_offload(port, queue, RTE_ETH_TX_OFFLOAD_TCP_CKSUM);
 }
 
 // Fill one newly allocated segment, up to the room provided by its pool.
@@ -345,11 +470,40 @@ uint16_t ntcp_dpdk_tx_flush(uint16_t port, uint16_t queue, struct ntcp_tx_stage 
     return stage->count;
 }
 
-// Staged mbufs that never reached the PMD, freed with the adapter.
+// Staged mbufs that never reached the PMD, plus any bulk-allocated TX cache,
+// freed with the adapter.
 void ntcp_dpdk_tx_stage_free(struct ntcp_tx_stage *stage) {
-    for (uint16_t i = 0; i < stage->count; ++i)
-        rte_pktmbuf_free(stage->mbufs[i]);
-    stage->count = 0;
+    if (stage->count) {
+        rte_pktmbuf_free_bulk((struct rte_mbuf **)stage->mbufs, stage->count);
+        stage->count = 0;
+    }
+    if (stage->alloc_count) {
+        rte_pktmbuf_free_bulk((struct rte_mbuf **)stage->alloc_cache, stage->alloc_count);
+        stage->alloc_count = 0;
+    }
+}
+
+uint16_t ntcp_dpdk_flush_rpc_staged(uint16_t port, uint16_t queue,
+                                    struct ntcp_tx_stage *stage) {
+    if (stage->count == 0) {
+        stage->stats.empty_flushes++;
+        return 0;
+    }
+    stage->stats.nonempty_flushes++;
+    return ntcp_dpdk_tx_flush(port, queue, stage);
+}
+
+static inline struct rte_mbuf *alloc_rpc_mbuf(struct ntcp_tx_stage *stage, void *pool) {
+    if (unlikely(stage->alloc_count == 0)) {
+        if (likely(rte_pktmbuf_alloc_bulk((struct rte_mempool *)pool,
+                                          (struct rte_mbuf **)stage->alloc_cache,
+                                          NTCP_TX_ALLOC_CACHE) == 0)) {
+            stage->alloc_count = NTCP_TX_ALLOC_CACHE;
+        } else {
+            return rte_pktmbuf_alloc((struct rte_mempool *)pool);
+        }
+    }
+    return (struct rte_mbuf *)stage->alloc_cache[--stage->alloc_count];
 }
 
 // Whether the stage takes one more packet. A full one is the rest of a
@@ -427,6 +581,66 @@ int ntcp_dpdk_transmit(uint16_t port, uint16_t queue, struct ntcp_tx_stage *stag
         }
     }
     stage_put(port, queue, stage, head);
+    return 1;
+}
+
+int ntcp_dpdk_transmit_rpc_copy_staged(uint16_t port, uint16_t queue,
+                                       struct ntcp_tx_stage *stage, void *pool,
+                                       const uint8_t *header, size_t header_length,
+                                       const uint8_t *payload, size_t payload_length,
+                                       uint8_t ipv4_csum, uint8_t tcp_csum,
+                                       uint8_t fast_free_rpc) {
+    if (unlikely(header_length > NTCP_DPDK_MAX_PACKET_LEN ||
+                 payload_length > NTCP_DPDK_MAX_PACKET_LEN))
+        return -EMSGSIZE;
+    size_t total = header_length + payload_length;
+    if (unlikely(!total))
+        return -EINVAL;
+    if (unlikely(total > NTCP_DPDK_MAX_PACKET_LEN))
+        return -EMSGSIZE;
+    size_t wire_len = total < 60 ? 60 : total;
+    if (unlikely(!stage_room(port, queue, stage)))
+        return 0;
+    struct rte_mbuf *m = alloc_rpc_mbuf(stage, pool);
+    if (unlikely(!m))
+        return NTCP_DPDK_NOMBUF;
+    size_t room = rte_pktmbuf_tailroom(m);
+    if (unlikely(wire_len > room)) {
+        if (stage->alloc_count < NTCP_TX_ALLOC_CACHE) {
+            stage->alloc_cache[stage->alloc_count++] = m;
+        } else {
+            rte_pktmbuf_free(m);
+        }
+        return -ENOTSUP;
+    }
+    uint8_t *dst = rte_pktmbuf_mtod(m, uint8_t *);
+    if (header_length) {
+        memcpy(dst, header, header_length);
+    }
+    if (payload_length) {
+        memcpy(dst + header_length, payload, payload_length);
+    }
+    if (total < wire_len) {
+        memset(dst + total, 0, wire_len - total);
+    }
+    m->data_len = (uint16_t)wire_len;
+    m->pkt_len = (uint32_t)wire_len;
+    if (ipv4_csum || tcp_csum) {
+        m->l2_len = 14;
+        m->l3_len = 20;
+        uint64_t ol = RTE_MBUF_F_TX_IPV4;
+        if (ipv4_csum) ol |= RTE_MBUF_F_TX_IP_CKSUM;
+        if (tcp_csum) ol |= RTE_MBUF_F_TX_TCP_CKSUM;
+        m->ol_flags = ol;
+        if (!fast_free_rpc) {
+            if (rte_eth_tx_prepare(port, queue, &m, 1) != 1) {
+                int error = rte_errno ? -rte_errno : -EIO;
+                rte_pktmbuf_free(m);
+                return error;
+            }
+        }
+    }
+    stage_put(port, queue, stage, m);
     return 1;
 }
 
@@ -860,16 +1074,25 @@ static int prepare_and_stage(uint16_t port, uint16_t queue, struct ntcp_tx_stage
             rte_pktmbuf_free(head);
             return error;
         }
-    } else if (offload->l3) {
-        if (head->data_len < 15u) {
+    } else if (offload->ipv4_csum || offload->tcp_csum) {
+        if (head->data_len < 15u || !offload->l3) {
             rte_pktmbuf_free(head);
             return -EINVAL;
         }
         const uint8_t *hdr = rte_pktmbuf_mtod(head, const uint8_t *);
         head->l2_len = 14;
         head->l3_len = offload->l3;
-        head->ol_flags |= RTE_MBUF_F_TX_TCP_CKSUM |
-            ((hdr[14] >> 4) == 4 ? RTE_MBUF_F_TX_IPV4 : RTE_MBUF_F_TX_IPV6);
+        if (offload->ipv4_csum) {
+            if ((hdr[14] >> 4) != 4) {
+                rte_pktmbuf_free(head);
+                return -EINVAL;
+            }
+            head->ol_flags |= RTE_MBUF_F_TX_IPV4 | RTE_MBUF_F_TX_IP_CKSUM;
+        }
+        if (offload->tcp_csum) {
+            head->ol_flags |= RTE_MBUF_F_TX_TCP_CKSUM |
+                ((hdr[14] >> 4) == 4 ? RTE_MBUF_F_TX_IPV4 : RTE_MBUF_F_TX_IPV6);
+        }
         if (rte_eth_tx_prepare(port, queue, &head, 1) != 1) {
             int error = rte_errno ? -rte_errno : -EIO;
             rte_pktmbuf_free(head);
@@ -1274,10 +1497,20 @@ int ntcp_dpdk_port_configure(uint16_t port, const struct ntcp_port_config *confi
         if (!(info.rx_offload_capa & RTE_ETH_RX_OFFLOAD_SCATTER)) return -ENOTSUP;
         rx |= RTE_ETH_RX_OFFLOAD_SCATTER;
     }
-    // The adapter chains any frame longer than one mbuf, and explicit zero-copy
-    // needs chains: enable multi-segment TX whenever supported, require it
-    // when MTU-sized frames cannot fit one mbuf.
-    if (info.tx_offload_capa & RTE_ETH_TX_OFFLOAD_MULTI_SEGS) {
+    *checksums = 0;
+    // When fast_free_rpc is requested (and neither TSO nor multi-segment
+    // frames are required), omit MULTI_SEGS and enable MBUF_FAST_FREE along
+    // with IPv4/TCP checksum offloads (unlocking mlx5_tx_burst_sc_empw).
+    int fast_free = config->fast_free_rpc && !config->tcp_segmentation && !large;
+    if (fast_free) {
+        if (info.tx_offload_capa & RTE_ETH_TX_OFFLOAD_MBUF_FAST_FREE) {
+            tx |= RTE_ETH_TX_OFFLOAD_MBUF_FAST_FREE;
+            *checksums |= 16;
+        }
+    } else if (info.tx_offload_capa & RTE_ETH_TX_OFFLOAD_MULTI_SEGS) {
+        // The adapter chains any frame longer than one mbuf, and explicit
+        // zero-copy needs chains: enable multi-segment TX whenever supported,
+        // require it when MTU-sized frames cannot fit one mbuf.
         tx |= RTE_ETH_TX_OFFLOAD_MULTI_SEGS;
     } else if (large) {
         *stage = NTCP_STAGE_MULTI_SEGS;
@@ -1292,20 +1525,25 @@ int ntcp_dpdk_port_configure(uint16_t port, const struct ntcp_port_config *confi
     *tcp_segmentation = config->tcp_segmentation &&
         (info.tx_offload_capa & segmentation) == segmentation;
     if (*tcp_segmentation) tx |= segmentation;
-    // TCP checksum verification on RX whenever the device offers it and the
-    // host asks (checksum_offload): its verdict (RTE_MBUF_F_RX_L4_CKSUM_*)
-    // spares the stack verifying a good checksum, as Linux enables rx
-    // checksumming by default. Bit 0 of *checksums reports it.
-    *checksums = 0;
-    if (config->checksum_offload && (info.rx_offload_capa & RTE_ETH_RX_OFFLOAD_TCP_CKSUM)) {
+    // Checksum offloads on RX/TX whenever the device offers them and the
+    // host asks (checksum_offload or fast_free_rpc).
+    // Bits of *checksums: 0=RX TCP, 1=TX TCP, 2=RX IPv4, 3=TX IPv4, 4=TX MBUF_FAST_FREE.
+    int csum_req = config->checksum_offload || fast_free;
+    if (csum_req && (info.rx_offload_capa & RTE_ETH_RX_OFFLOAD_TCP_CKSUM)) {
         rx |= RTE_ETH_RX_OFFLOAD_TCP_CKSUM;
         *checksums |= 1;
     }
-    // And on TX, bit 1: the device completes the TCP checksum of each
-    // segment that asks for it by its ol_flags (ntcp_dpdk_transmit).
-    if (config->checksum_offload && (info.tx_offload_capa & RTE_ETH_TX_OFFLOAD_TCP_CKSUM)) {
+    if (csum_req && (info.tx_offload_capa & RTE_ETH_TX_OFFLOAD_TCP_CKSUM)) {
         tx |= RTE_ETH_TX_OFFLOAD_TCP_CKSUM;
         *checksums |= 2;
+    }
+    if (csum_req && (info.rx_offload_capa & RTE_ETH_RX_OFFLOAD_IPV4_CKSUM)) {
+        rx |= RTE_ETH_RX_OFFLOAD_IPV4_CKSUM;
+        *checksums |= 4;
+    }
+    if (csum_req && (info.tx_offload_capa & RTE_ETH_TX_OFFLOAD_IPV4_CKSUM)) {
+        tx |= RTE_ETH_TX_OFFLOAD_IPV4_CKSUM;
+        *checksums |= 8;
     }
     // Without RSS a queue receives only what flows steer to it (or queue 0's
     // default traffic), so each worker sees exactly its own connections. With
