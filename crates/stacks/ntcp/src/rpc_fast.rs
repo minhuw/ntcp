@@ -140,17 +140,17 @@ impl Default for HotRpcConn {
 }
 
 impl HotRpcConn {
-    #[inline]
+    #[inline(always)]
     pub const fn fast_ok(&self) -> bool {
         (self.hot_flags & RPC_FAST_OK) != 0
     }
 
-    #[inline]
+    #[inline(always)]
     pub const fn has_flight(&self) -> bool {
         (self.hot_flags & RPC_FLAG_HAS_FLIGHT) != 0
     }
 
-    #[inline]
+    #[inline(always)]
     pub const fn flight_bytes(&self) -> u32 {
         self.snd_nxt.wrapping_sub(self.snd_una)
     }
@@ -193,7 +193,7 @@ pub struct RpcDemuxKey {
 }
 
 impl RpcDemuxKey {
-    #[inline]
+    #[inline(always)]
     pub const fn as_u64(self) -> u64 {
         (self.peer_ipv4_be as u64) | ((self.wire_ports as u64) << 32)
     }
@@ -349,16 +349,37 @@ fn fold_pseudo_with_len(pseudo_sum: u16, tcp_len: u16) -> u16 {
 
 /// Cross-crate `Endpoint` hooks for the Tier A/B RPC fast path.
 impl Endpoint {
+    /// Prefetch the demux target for an upcoming RX packet into L1D (`T0`):
+    /// prefetches `hot_rpc[fdir_mark - 1]` directly when hardware `fdir_mark`
+    /// is present, otherwise prefetches the `rpc_demux` home bucket.
+    #[inline(always)]
+    pub fn rpc_prefetch_demux(&self, key: RpcDemuxKey, _rss_hash: u32, fdir_mark: u32) {
+        if fdir_mark != 0 {
+            self.rpc_prefetch_hot(fdir_mark - 1);
+        } else {
+            self.rpc_demux.prefetch_bucket(0, key);
+        }
+    }
+
+    /// Prefetch one 1-CL `HotRpcConn` record into L1D (`T0`).
+    #[inline(always)]
+    pub fn rpc_prefetch_hot(&self, slot: u32) {
+        if let Some(hot) = self.hot_rpc.get(slot as usize) {
+            crate::rpc_demux::prefetch_read_t0((hot as *const HotRpcConn).cast::<i8>());
+        }
+    }
+
     /// Look up an established RPC connection slot by NIC `fdir_mark` (1-based,
     /// `0` = unmarked) or `rss_hash` + `key`.
-    #[inline]
+    #[inline(always)]
     pub fn rpc_demux_lookup(&self, fdir_mark: u32, _rss_hash: u32, key: RpcDemuxKey) -> Option<u32> {
         if fdir_mark != 0 {
             let slot = (fdir_mark - 1) as usize;
             if let Some(hot) = self.hot_rpc.get(slot)
-                && hot.fast_ok()
-                && hot.ipv4_dst == key.peer_ipv4_be
-                && hot.wire_ports == key.wire_ports
+                && (((hot.hot_flags & RPC_FAST_OK) ^ RPC_FAST_OK)
+                    | (hot.ipv4_dst ^ key.peer_ipv4_be)
+                    | (hot.wire_ports ^ key.wire_ports))
+                    == 0
             {
                 return Some(slot as u32);
             }
@@ -370,7 +391,7 @@ impl Endpoint {
     }
 
     /// Attempt the 1-CL single-branch established RX fast path.
-    #[inline]
+    #[inline(always)]
     pub fn rpc_rx_accept(
         &mut self,
         slot: u32,
@@ -516,7 +537,7 @@ impl Endpoint {
 
     /// Attempt the 1-CL single-segment TX reply fast path, writing 20 or 32
     /// bytes of TCP header into `tcp_hdr_out`.
-    #[inline]
+    #[inline(always)]
     pub fn rpc_tx_reply(
         &mut self,
         slot: u32,
@@ -532,14 +553,13 @@ impl Endpoint {
         };
         let hot_flags = hot.hot_flags;
         // Require RPC_FAST_OK && !HAS_FLIGHT, non-empty reply <= mss, valid
-        // egress prefix, and RFC 5681 §4.1 not idle >= RTO.
+        // egress prefix, and RFC 5681 §4.1 not idle >= RTO in one branch.
         let idle_16us = burst_now_us.wrapping_sub(hot.last_tx_us) >> 4;
-        if (hot_flags & (RPC_FAST_OK | RPC_FLAG_HAS_FLIGHT)) != RPC_FAST_OK
-            || reply_len == 0
-            || reply_len > hot.mss
-            || hot.neigh_id == RPC_NONE_U16
-            || idle_16us >= u32::from(hot.rto_16us)
-        {
+        let bad = ((hot_flags & (RPC_FAST_OK | RPC_FLAG_HAS_FLIGHT)) ^ RPC_FAST_OK)
+            | u32::from(reply_len.wrapping_sub(1) >= hot.mss)
+            | u32::from(hot.neigh_id == RPC_NONE_U16)
+            | u32::from(idle_16us >= u32::from(hot.rto_16us));
+        if bad != 0 {
             return RpcTxOutcome::SlowPath;
         }
 
@@ -549,19 +569,19 @@ impl Endpoint {
         let seq = hot.snd_nxt;
         let ack = hot.rcv_nxt;
         let csum = fold_pseudo_with_len(hot.pseudo_sum, tcp_len);
+        let word3 = ((if has_ts { 0x80u32 } else { 0x50u32 }) << 24)
+            | (u32::from(wire::ACK | wire::PSH) << 16)
+            | u32::from(hot.rcv_wnd_wire);
+        let word4 = u32::from(csum) << 16;
 
         tcp_hdr_out[0..4].copy_from_slice(&hot.wire_ports.to_be_bytes());
         tcp_hdr_out[4..8].copy_from_slice(&seq.to_be_bytes());
         tcp_hdr_out[8..12].copy_from_slice(&ack.to_be_bytes());
-        tcp_hdr_out[12] = if has_ts { 0x80 } else { 0x50 };
-        tcp_hdr_out[13] = wire::ACK | wire::PSH;
-        tcp_hdr_out[14..16].copy_from_slice(&hot.rcv_wnd_wire.to_be_bytes());
-        tcp_hdr_out[16..18].copy_from_slice(&csum.to_be_bytes());
-        tcp_hdr_out[18] = 0;
-        tcp_hdr_out[19] = 0;
+        tcp_hdr_out[12..16].copy_from_slice(&word3.to_be_bytes());
+        tcp_hdr_out[16..20].copy_from_slice(&word4.to_be_bytes());
         if has_ts {
             let ts_val = burst_ts_tick.wrapping_add(hot.ts_offset);
-            tcp_hdr_out[20..24].copy_from_slice(&[1, 1, 8, 10]);
+            tcp_hdr_out[20..24].copy_from_slice(&ALIGNED_TSOPT_WORD.to_be_bytes());
             tcp_hdr_out[24..28].copy_from_slice(&ts_val.to_be_bytes());
             tcp_hdr_out[28..32].copy_from_slice(&hot.ts_recent.to_be_bytes());
         }
@@ -662,11 +682,19 @@ impl Endpoint {
 
     /// Read-only view of one connection's 1-CL fast-path record (e.g. for the
     /// O(1) FIFO oldest-slot timeout check).
-    #[inline]
+    ///
+    /// When `RPC_FAST_OK` is set, the slot is guaranteed live (`rpc_clear_slot`
+    /// always zeroes `hot_rpc[idx]` before freeing `slots[idx]`), so fast-path
+    /// callers never touch the cold 224 B `Endpoint::Slot` array.
+    #[inline(always)]
     pub fn rpc_slot_hot(&self, slot: u32) -> Option<&HotRpcConn> {
         let idx = slot as usize;
+        let hot = self.hot_rpc.get(idx)?;
+        if hot.fast_ok() {
+            return Some(hot);
+        }
         self.slots.get(idx)?.as_ref()?;
-        self.hot_rpc.get(idx)
+        Some(hot)
     }
 
     /// Promote a lingering in-flight RPC connection from the O(1) FIFO ring
@@ -1200,6 +1228,14 @@ mod tests {
         assert_eq!(server.rpc_demux_lookup(0, 0, key), Some(slot));
         assert_eq!(server.rpc_demux_lookup(slot + 1, 0, key), Some(slot));
         assert_eq!(server.rpc_connection_id(slot), Some(sid));
+        // Exercise prefetch helpers for unmarked, marked, and out-of-bounds slots.
+        server.rpc_prefetch_demux(key, 0, 0);
+        server.rpc_prefetch_demux(key, 0, slot + 1);
+        server.rpc_prefetch_demux(key, 0, 999);
+        server.rpc_prefetch_hot(slot);
+        server.rpc_prefetch_hot(999);
+        // Unoccupied slots return None from `rpc_slot_hot`.
+        assert!(server.rpc_slot_hot(slot + 1).is_none());
 
         let peer_wnd = (hot0.pred_flags & 0xffff) as u16;
         let mut c_seq = hot0.rcv_nxt;

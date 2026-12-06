@@ -8215,6 +8215,7 @@ impl Endpoint {
 
     /// Whether a selected transmission is still held by the caller. Input
     /// targeting its owner may have to be retained for replay after submission.
+    #[inline(always)]
     pub fn has_output_reservations(&self) -> bool {
         self.free_reservations != self.reservations.len()
     }

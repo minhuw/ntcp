@@ -102,6 +102,24 @@ const _: () = {
     assert!(offset_of!(RpcDemuxBucket, hashes) == 48);
 };
 
+/// Prefetch a cache line for reading into L1D (`T0`). No-op on non-x86_64.
+#[inline(always)]
+pub(crate) fn prefetch_read_t0(ptr: *const i8) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use core::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+        // SAFETY: `_mm_prefetch` is an architectural hint that never faults
+        // even on invalid addresses, and callers only pass in-bounds slab pointers.
+        unsafe {
+            _mm_prefetch(ptr, _MM_HINT_T0);
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = ptr;
+    }
+}
+
 /// Compare `key_u64` against all 4 64-bit keys in a 64-byte-aligned bucket,
 /// returning a 4-bit mask where bit `i` is set iff `keys[i] == key_u64`.
 #[inline(always)]
@@ -234,8 +252,20 @@ impl RpcDemuxTable {
         }
     }
 
+    /// Prefetch the home bucket for `(hash, key)` into L1D (`T0`).
+    #[inline(always)]
+    pub fn prefetch_bucket(&self, hash: u32, key: RpcDemuxKey) {
+        let count = self.buckets.len();
+        if count == 0 {
+            return;
+        }
+        let eff_hash = self.effective_hash(hash, key.as_u64());
+        let home = (eff_hash as usize) & (count - 1);
+        prefetch_read_t0((&raw const self.buckets[home]).cast::<i8>());
+    }
+
     /// Look up `key` using `hash` (or keyed fallback hash when `hash == 0`).
-    #[inline]
+    #[inline(always)]
     pub fn lookup(&self, hash: u32, key: RpcDemuxKey) -> Option<u32> {
         let count = self.buckets.len();
         if count == 0 {
@@ -243,18 +273,40 @@ impl RpcDemuxTable {
         }
         let key_u64 = key.as_u64();
         let eff_hash = self.effective_hash(hash, key_u64);
-        let home = (eff_hash as usize) & self.mask;
+        let home = (eff_hash as usize) & (count - 1);
+        let bucket = &self.buckets[home];
+        let m = match_keys_4(&bucket.keys, key_u64);
+        if m != 0 {
+            // Occupied lanes are compacted into `0..used`, so the lowest
+            // matching lane is guaranteed to be the occupied match if present
+            // (even when `key_u64 == 0`).
+            let lane = m.trailing_zeros() as usize;
+            let slot = bucket.slots[lane];
+            if slot != RPC_DEMUX_EMPTY {
+                return Some(slot);
+            }
+        }
+        if !bucket.is_full() {
+            return None;
+        }
+        self.lookup_overflow(home, key_u64)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn lookup_overflow(&self, home: usize, key_u64: u64) -> Option<u32> {
+        let count = self.buckets.len();
+        let mask = count - 1;
         let max_steps = count.min(MAX_PROBE_BUCKETS);
-        for step in 0..max_steps {
-            let bucket = &self.buckets[(home + step) & self.mask];
-            let mut m = match_keys_4(&bucket.keys, key_u64);
-            while m != 0 {
+        for step in 1..max_steps {
+            let bucket = &self.buckets[(home + step) & mask];
+            let m = match_keys_4(&bucket.keys, key_u64);
+            if m != 0 {
                 let lane = m.trailing_zeros() as usize;
                 let slot = bucket.slots[lane];
                 if slot != RPC_DEMUX_EMPTY {
                     return Some(slot);
                 }
-                m &= m - 1;
             }
             if !bucket.is_full() {
                 return None;
@@ -506,6 +558,11 @@ mod tests {
         let k1 = key(0x0a00_0001, 8080, 40001);
         let k2 = key(0x0a00_0002, 8080, 40002);
         let k_zero = RpcDemuxKey::default();
+
+        // Prefetching an empty or populated table must never fault.
+        RpcDemuxTable::default().prefetch_bucket(0, k1);
+        table.prefetch_bucket(0xdead_beef, k1);
+        table.prefetch_bucket(0, k2);
 
         assert!(table.insert(0xdead_beef, k1, 7));
         assert!(table.insert(0, k2, 42));

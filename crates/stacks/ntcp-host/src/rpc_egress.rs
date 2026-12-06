@@ -262,40 +262,44 @@ impl RpcEgressTable {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub const fn len(&self) -> usize {
         self.len as usize
     }
 
-    #[inline]
+    #[inline(always)]
     pub const fn is_empty(&self) -> bool {
         self.len == 0
     }
 
-    #[inline]
+    #[inline(always)]
     pub const fn generation(&self) -> u64 {
         self.generation
     }
 
-    #[inline]
+    #[inline(always)]
     pub const fn local_mac(&self) -> [u8; 6] {
         self.local_mac
     }
 
-    #[inline]
+    #[inline(always)]
     pub const fn local_ipv4_be(&self) -> u32 {
         self.local_ipv4_be
     }
 
-    #[inline]
+    #[inline(always)]
     pub const fn has_arp_entries(&self) -> bool {
         self.arp_count != 0
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn get(&self, neigh_id: u16) -> Option<&EgressPrefix> {
         let index = usize::from(neigh_id);
-        (index < usize::from(self.len)).then(|| &self.entries[index])
+        if index < usize::from(self.len) {
+            self.entries.get(index)
+        } else {
+            None
+        }
     }
 
     #[inline]
@@ -452,6 +456,7 @@ impl RpcEgressTable {
 
 /// Verify a 20-byte IPv4 base header checksum in software when NIC L3 checksum
 /// offload did not validate it (`!l3_good`).
+#[cold]
 #[inline]
 fn ipv4_header_checksum_ok(hdr: &[u8; IPV4_HEADER_LEN]) -> bool {
     let mut sum = 0u32;
@@ -503,8 +508,8 @@ static RX_L2L3_MASK: AlignedMask = AlignedMask([
     all(target_arch = "x86_64", target_feature = "avx2"),
     all(test, target_arch = "x86_64")
 ))]
-#[target_feature(enable = "avx2")]
-#[inline]
+#[cfg_attr(target_feature = "avx2", inline(always))]
+#[cfg_attr(not(target_feature = "avx2"), target_feature(enable = "avx2"), inline)]
 unsafe fn validate_rx_eth_ipv4_tcp_avx2<'a>(
     frame: &'a [u8],
     local_mac: [u8; 6],
@@ -574,7 +579,7 @@ unsafe fn validate_rx_eth_ipv4_tcp_avx2<'a>(
 }
 
 #[cfg(any(not(all(target_arch = "x86_64", target_feature = "avx2")), test))]
-#[inline]
+#[inline(always)]
 fn validate_rx_eth_ipv4_tcp_scalar<'a>(
     frame: &'a [u8],
     local_mac: [u8; 6],
@@ -648,7 +653,7 @@ fn validate_rx_eth_ipv4_tcp_scalar<'a>(
 /// mismatch, IPv4 options, fragmentation, reserved IPv4 flag bit, non-TCP
 /// protocol, truncated length, missing L4 HW checksum (`!l4_good`), or bad
 /// software IPv4 checksum when `!l3_good`.
-#[inline]
+#[inline(always)]
 pub fn validate_rx_eth_ipv4_tcp<'a>(
     frame: &'a [u8],
     local_mac: [u8; 6],
@@ -674,8 +679,8 @@ pub fn validate_rx_eth_ipv4_tcp<'a>(
     all(target_arch = "x86_64", target_feature = "avx2"),
     all(test, target_arch = "x86_64")
 ))]
-#[target_feature(enable = "avx2")]
-#[inline]
+#[cfg_attr(target_feature = "avx2", inline(always))]
+#[cfg_attr(not(target_feature = "avx2"), target_feature(enable = "avx2"), inline)]
 unsafe fn emit_tx_eth_ipv4_34b_avx2(
     prefix: &EgressPrefix,
     peer_ipv4_be: u32,
@@ -715,7 +720,7 @@ unsafe fn emit_tx_eth_ipv4_34b_avx2(
 }
 
 #[cfg(any(not(all(target_arch = "x86_64", target_feature = "avx2")), test))]
-#[inline]
+#[inline(always)]
 fn emit_tx_eth_ipv4_34b_scalar(
     prefix: &EgressPrefix,
     peer_ipv4_be: u32,
@@ -740,7 +745,7 @@ fn emit_tx_eth_ipv4_34b_scalar(
 ///
 /// Writes one 32-byte store `[0..32]` + one 2-byte store `[32..34]` (zero
 /// store-forwarding hazard; 256-bit AVX2 when enabled, portable scalar fallback).
-#[inline]
+#[inline(always)]
 pub fn emit_tx_eth_ipv4_34b(
     prefix: &EgressPrefix,
     peer_ipv4_be: u32,
@@ -761,7 +766,7 @@ pub fn emit_tx_eth_ipv4_34b(
 /// Emit a complete 34-byte Ethernet + IPv4 header, computing the RFC 791/1071
 /// IPv4 header checksum in software when `!tx_l3_csum_offload` or leaving it
 /// `0` for hardware TX IPv4 checksum offload when `tx_l3_csum_offload == true`.
-#[inline]
+#[inline(always)]
 pub fn emit_tx_eth_ipv4_34b_with_csum(
     prefix: &EgressPrefix,
     peer_ipv4_be: u32,
@@ -794,7 +799,7 @@ pub fn emit_tx_eth_ipv4_34b_with_csum(
 impl Host {
     /// Access the L1D-resident egress prefix table when RPC fast egress is
     /// configured and current with the Host's path revision and ARP state.
-    #[inline]
+    #[inline(always)]
     pub fn rpc_egress_table(&self) -> Option<&RpcEgressTable> {
         if self.rpc_egress_endpoint_dirty
             || self.rpc_egress.local_ipv4_be() == 0
@@ -808,6 +813,27 @@ impl Host {
             return None;
         }
         Some(&self.rpc_egress)
+    }
+
+    /// Direct access to the L1D-resident egress prefix table without
+    /// re-checking `Ipv4NeighborTable::generation()`.
+    ///
+    /// Callers that already validated [`Host::rpc_egress_table`] once at burst
+    /// entry (or checked [`Host::rpc_egress_arp_generation`] against a direct
+    /// atomic generation counter) use this on per-reply TX to avoid repeated
+    /// `dyn Ipv4NeighborTable` vtable dispatch. Local invalidation clears
+    /// `RpcEgressTable::len` to 0 so `get(neigh_id)` still returns `None`.
+    #[inline(always)]
+    pub fn rpc_egress_table_unchecked(&self) -> &RpcEgressTable {
+        &self.rpc_egress
+    }
+
+    /// Expected ARP neighbor generation that `rpc_egress` was last synchronized
+    /// against (`None` when no ARP-backed entries are active or after
+    /// invalidation).
+    #[inline(always)]
+    pub fn rpc_egress_arp_generation(&self) -> Option<u64> {
+        self.rpc_egress_arp_gen
     }
 
     /// Resolve or refresh a live connection's `EgressPrefix` entry and publish
@@ -1899,5 +1925,13 @@ mod tests {
                 .dscp_ecn(),
             46 << 2
         );
+        assert_eq!(
+            host.rpc_egress_table_unchecked()
+                .get(id_dscp46)
+                .unwrap()
+                .dscp_ecn(),
+            46 << 2
+        );
+        assert!(host.rpc_egress_arp_generation().is_some());
     }
 }
