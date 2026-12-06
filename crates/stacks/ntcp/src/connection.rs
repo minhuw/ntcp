@@ -17532,10 +17532,10 @@ impl Connection {
         use crate::rpc_fast::{
             HotRpcConn, RPC_FAST_OK, RPC_FLAG_ADAPTIVE_ACK, RPC_FLAG_ATO_AT_FLOOR,
             RPC_FLAG_HAS_COLD, RPC_FLAG_HAS_SRTT, RPC_FLAG_HYSTART_ACTIVE, RPC_FLAG_NS_TIMEBASE,
-            RPC_FLAG_RCV_TUNED, RPC_FLAG_RX_TIME_IN_META, RPC_FLAG_SCALING, RPC_FLAG_TIMESTAMPS,
-            RPC_FLAG_TX_CSUM_OFFLOAD, RPC_FLAG_WND_THRESH_IS_MSS, RPC_FLAG_ZERO_RTT_BLOCKED,
-            RPC_LOCAL_SCALE_SHIFT, RPC_MIN_RTT_COLD, RPC_NONE_U16, RPC_PEER_SCALE_SHIFT,
-            RPC_STATE_SHIFT,
+            RPC_FLAG_RCV_GROW_NEEDED, RPC_FLAG_RCV_TUNED, RPC_FLAG_RX_TIME_IN_META,
+            RPC_FLAG_SCALING, RPC_FLAG_TIMESTAMPS, RPC_FLAG_TX_CSUM_OFFLOAD,
+            RPC_FLAG_WND_THRESH_IS_MSS, RPC_FLAG_ZERO_RTT_BLOCKED, RPC_LOCAL_SCALE_SHIFT,
+            RPC_MIN_RTT_COLD, RPC_NONE_U16, RPC_PEER_SCALE_SHIFT, RPC_STATE_SHIFT,
         };
 
         if neigh_id == RPC_NONE_U16
@@ -17604,7 +17604,6 @@ impl Connection {
             || self.cold.local_resource.is_some()
             || self.local_refusals
             || self.memory_pressure
-            || (self.receive_tuned && (self.rcv_ssthresh as usize) < self.receive_capacity)
             || self.ack_quick != 0
             || (self.config.adaptive_ack && !self.ack_engine_initialized)
             || self.unacked_segments > 1
@@ -17721,6 +17720,9 @@ impl Connection {
         }
         if self.receive_tuned {
             hot_flags |= RPC_FLAG_RCV_TUNED;
+            if (self.rcv_ssthresh as usize) < self.receive_capacity {
+                hot_flags |= RPC_FLAG_RCV_GROW_NEEDED;
+            }
         }
         if ns_timebase {
             hot_flags |= RPC_FLAG_NS_TIMEBASE;
@@ -17848,20 +17850,22 @@ impl Connection {
         }
     }
 
-    /// Periodic DRS receive-autotuning check on fast-path RX: updates receiver
-    /// RTT (`rcv_rtt_measure_ts` / `rcv_rtt_measure`) and returns `true` iff
-    /// `receive_space_adjust` would grow `receive_capacity` (triggering clean
-    /// sync-to-cold so the advertised window grows identically to normal path).
+    /// Periodic DRS receive-autotuning tick on fast-path RX: updates receiver
+    /// RTT (`rcv_rtt_measure_ts` / `rcv_rtt_measure`) and runs `rcvbuf_grow` /
+    /// `raise_receive_clamp` directly when due (without evicting `RPC_FAST_OK`,
+    /// since raising `receive_capacity` leaves `rcv_ssthresh` and
+    /// `read_window_ceiling()` unchanged). Returns `(rcv_grow_needed, window_threshold)`.
     pub(crate) fn rpc_check_rcv_autotune(
         &mut self,
         at: Instant,
         new_rcv_nxt: Seq,
         rx_bytes_delta: u64,
+        remaining_wnd: u32,
         req_len: usize,
         tsecr: Option<u32>,
-    ) -> bool {
+    ) -> (bool, u32) {
         if !self.receive_tuned {
-            return false;
+            return (false, self.window_threshold());
         }
         let prev_now = self.now;
         self.now = self.now.max(at);
@@ -17873,41 +17877,34 @@ impl Connection {
         }
         if self.rcv_rtt_time.is_none() || !self.rcv_rtt_seq.after(new_rcv_nxt) {
             if let Some(time) = self.rcv_rtt_time {
-                let delta = self.config.timebase.us_from_ticks(self.now.saturating_sub(time));
+                let delta = self
+                    .config
+                    .timebase
+                    .us_from_ticks(self.now.saturating_sub(time));
                 self.rcv_rtt_update(delta.clamp(1, u64::from(u32::MAX)) as u32, true);
             }
-            self.rcv_rtt_seq = new_rcv_nxt.wrapping_add(self.receive_window());
+            self.rcv_rtt_seq = new_rcv_nxt.wrapping_add(remaining_wnd);
             self.rcv_rtt_time = Some(self.now);
         }
-        let mut should_grow = false;
         if self.receive_space_adjust_due() {
             let live_read = self.received_read.saturating_add(rx_bytes_delta);
             let copied = live_read.saturating_sub(self.cold.rcvq_seq) as usize;
-            if copied > self.cold.rcvq_space {
-                let old = self.cold.rcvq_space.max(1) as u64;
-                let mut window = 2 * (copied as u64);
-                let rtt = u64::from(self.rcv_rtt_us8 >> 3);
-                window += if rtt < 1000 {
-                    window * rtt / 1000
-                } else {
-                    2 * window * (copied as u64).saturating_sub(old) / old
-                };
-                let target = window.min(self.cold.receive_max as u64) as usize;
-                if target > self.receive_capacity {
-                    should_grow = true;
-                }
-            }
-            if !should_grow {
-                // Reset DRS measurement window identically to `receive_space_adjust`.
-                if copied > self.cold.rcvq_space {
-                    self.cold.rcvq_space = copied;
-                }
-                self.cold.rcvq_seq = live_read;
-                self.cold.rcvq_time = self.now;
+            let target = if copied > self.cold.rcvq_space {
+                self.rcvbuf_grow(copied)
+            } else {
+                None
+            };
+            self.cold.rcvq_seq = live_read;
+            self.cold.rcvq_time = self.now;
+            if let Some(target) = target {
+                self.raise_receive_clamp(target);
             }
         }
         self.now = prev_now;
-        should_grow
+        (
+            (self.rcv_ssthresh as usize) < self.receive_capacity,
+            self.window_threshold(),
+        )
     }
 
     /// Synchronize 1-CL fast-path progress back into cold `Connection` state.

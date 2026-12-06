@@ -43,7 +43,7 @@ pub const RPC_PEER_SCALE_MASK: u32 = 0xF << RPC_PEER_SCALE_SHIFT;
 pub const RPC_CFG_ID_SHIFT: u32 = 20;
 pub const RPC_CFG_ID_MASK: u32 = 0xF << RPC_CFG_ID_SHIFT;
 
-/// Internal `hot_flags` parity bits (bits 20..30).
+/// Internal `hot_flags` parity bits (bits 20..31).
 pub(crate) const RPC_FLAG_HAS_SRTT: u32 = 1 << 20;
 pub(crate) const RPC_FLAG_RTT_SAMPLED: u32 = 1 << 21;
 pub(crate) const RPC_FLAG_ZERO_RTT_BLOCKED: u32 = 1 << 22;
@@ -55,6 +55,11 @@ pub(crate) const RPC_FLAG_NS_TIMEBASE: u32 = 1 << 27;
 pub(crate) const RPC_FLAG_HYSTART_ACTIVE: u32 = 1 << 28;
 pub(crate) const RPC_FLAG_WND_THRESH_IS_MSS: u32 = 1 << 29;
 pub(crate) const RPC_FLAG_RX_TIME_IN_META: u32 = 1 << 30;
+/// Set when `receive_tuned && (rcv_ssthresh as usize) < receive_capacity`.
+/// Normal `input_connected` only calls `grow_window` for in-order segments with
+/// `count >= 128`, so `< 128 B` RPCs stay on `RPC_FAST_OK` with bit-exact
+/// `read_window_ceiling()`, while `>= 128 B` requests fall back to slow path.
+pub(crate) const RPC_FLAG_RCV_GROW_NEEDED: u32 = 1 << 31;
 
 /// Mask applied to TCP header word 3 (`(doff << 28) | (flags << 16) | window`)
 /// to validate the top 16 bits (exact `doff`, reserved == 0, `ACK` set, no
@@ -515,7 +520,8 @@ impl Endpoint {
         if req_len != 0 {
             bad |= (hot_flags & RPC_FLAG_ACK_DELAYED)
                 | u32::from(new_deficit >= candidate_bytes)
-                | u32::from(new_deficit > u32::from(u16::MAX));
+                | u32::from(new_deficit > u32::from(u16::MAX))
+                | u32::from((hot_flags & RPC_FLAG_RCV_GROW_NEEDED) != 0 && req_len >= 128);
         }
         if bad != 0 {
             return RpcRxOutcome::SlowPath;
@@ -1267,26 +1273,41 @@ impl Endpoint {
         let hot = self.hot_rpc[idx];
         let now_instant = self.rpc_cold_meta[idx].instant_from_us32(burst_now_us, timebase);
         let rx_bytes_delta = self.rpc_cold_meta[idx].rx_bytes_delta(hot.rcv_nxt);
-        let should_promote = self
+        let local_shift = (hot.hot_flags >> RPC_LOCAL_SCALE_SHIFT) & 0xF;
+        let remaining_wnd = (u32::from(hot.rcv_wnd_wire) << local_shift)
+            .saturating_sub(u32::from(hot.rcv_wnd_deficit));
+        let Some((rcv_grow_needed, window_threshold)) = self
             .slots
             .get_mut(idx)
             .and_then(Option::as_mut)
-            .is_some_and(|s| {
+            .map(|s| {
                 s.connection.rpc_check_rcv_autotune(
                     now_instant,
                     crate::seq::Seq(hot.rcv_nxt),
                     rx_bytes_delta,
+                    remaining_wnd,
                     req_len,
                     tsecr,
                 )
-            });
-        if should_promote {
-            self.now = self.now.max(now_instant);
-            let _ = self.rpc_sync_to_cold_slot(idx);
-            if let Some(s) = self.slots.get_mut(idx).and_then(Option::as_mut) {
-                s.connection.adjust_receive_space_if_due();
-            }
-            self.refresh(idx);
+            })
+        else {
+            return;
+        };
+        // Raising `receive_capacity` never alters `rcv_ssthresh` or
+        // `read_window_ceiling()`, so keep `RPC_FAST_OK` armed! Small RPCs
+        // (`req_len < 128`) never call `grow_window` on the normal path and
+        // continue at full fast-path speed; any `req_len >= 128` sees
+        // `RPC_FLAG_RCV_GROW_NEEDED` and falls back to grow `rcv_ssthresh`.
+        self.rpc_cold_meta[idx].window_threshold = window_threshold;
+        if window_threshold == u32::from(hot.mss) {
+            self.hot_rpc[idx].hot_flags |= RPC_FLAG_WND_THRESH_IS_MSS;
+        } else {
+            self.hot_rpc[idx].hot_flags &= !RPC_FLAG_WND_THRESH_IS_MSS;
+        }
+        if rcv_grow_needed {
+            self.hot_rpc[idx].hot_flags |= RPC_FLAG_RCV_GROW_NEEDED;
+        } else {
+            self.hot_rpc[idx].hot_flags &= !RPC_FLAG_RCV_GROW_NEEDED;
         }
     }
 
@@ -3256,33 +3277,33 @@ mod tests {
         let mut hdr = [0u8; 32];
         let req = vec![0x77u8; 1024];
         let mut t = 10_000u64;
-        let mut promoted_for_drs = false;
-        // Send >128 KiB across two 2 ms RTT intervals so `rcv_rtt_measure` and
-        // `receive_space_adjust` observe >65 KiB/RTT and raise `receive_capacity`.
+        let mut fallback_for_grow = false;
+        // Send >128 KiB so `rcv_rtt_measure` and `receive_space_adjust` raise
+        // `receive_capacity` and set `RPC_FLAG_RCV_GROW_NEEDED`, causing the
+        // next `1024 B >= 128` request to fall back so `grow_window` can run.
         for i in 0..200u16 {
-            if !srv.rpc_slot_hot(slot).unwrap().fast_ok() {
-                promoted_for_drs = true;
-                break;
-            }
             let pkt = build_client_segment(c_seq, c_ack, ACK | PSH, peer_wnd, Some((c_ts, 0)), &req);
-            assert!(matches!(
-                srv.rpc_rx_accept(slot, t as u32, key, &pkt),
-                RpcRxOutcome::FastData { .. }
-            ));
-            c_seq = c_seq.wrapping_add(req.len() as u32);
-            c_ts = c_ts.wrapping_add(1);
-            if srv.rpc_slot_hot(slot).unwrap().fast_ok() {
-                assert!(matches!(
-                    srv.rpc_tx_reply(slot, t as u32, (t / 1000) as u32, 4, i, &mut hdr),
-                    RpcTxOutcome::Fast { .. }
-                ));
-                c_ack = c_ack.wrapping_add(4);
+            match srv.rpc_rx_accept(slot, t as u32, key, &pkt) {
+                RpcRxOutcome::FastData { .. } => {
+                    c_seq = c_seq.wrapping_add(req.len() as u32);
+                    c_ts = c_ts.wrapping_add(1);
+                    assert!(matches!(
+                        srv.rpc_tx_reply(slot, t as u32, (t / 1000) as u32, 4, i, &mut hdr),
+                        RpcTxOutcome::Fast { .. }
+                    ));
+                    c_ack = c_ack.wrapping_add(4);
+                }
+                RpcRxOutcome::SlowPath => {
+                    fallback_for_grow = true;
+                    break;
+                }
+                other => panic!("unexpected outcome: {other:?}"),
             }
             t += 20;
         }
         assert!(
-            promoted_for_drs,
-            "DRS fast-path connection must promote to grow receive_capacity"
+            fallback_for_grow,
+            "DRS fast-path connection must fall back on >=128 B request once receive_capacity grows above rcv_ssthresh"
         );
         let (_, _, grown_cap, _) = srv.slots[sid.index()]
             .as_ref()
@@ -4027,6 +4048,432 @@ mod tests {
                     .rpc_test_window_state()
                     .0,
             );
+        }
+    }
+
+    #[test]
+    fn parity_drs_small_rpc_stays_fast_past_64kib_and_large_rpc_grows_ssthresh() {
+        let make_mbuf = |wire_bytes: &[u8], truesize: usize| -> crate::RxFrame {
+            let mut vec = Vec::with_capacity(truesize.max(wire_bytes.len()));
+            vec.extend_from_slice(wire_bytes);
+            crate::RxFrame::from_vec(vec)
+        };
+
+        // Part 1: 5,000 x 17 B RPCs (`truesize = 2560`, `receive_tuned = true`,
+        // `receive_capacity = 64 KiB`, `receive_capacity_max = 32 MiB`).
+        // Crosses 64 KiB (~3,856 reqs) and grows `receive_capacity` to 32 MiB
+        // while `rcv_ssthresh` stays 64 KiB (`count < 128` never calls `grow_window`).
+        // Fast path must stay active (>99% — 100% here!) and match normal path bit-for-bit!
+        {
+            let mut s_cfg_fast = rpc_endpoint_config(true, true);
+            s_cfg_fast.connection.receive_capacity = 65_536;
+            s_cfg_fast.connection.receive_capacity_max = 32 << 20;
+            let mut s_cfg_norm = s_cfg_fast.clone();
+            s_cfg_norm.connection.tcp_checksum_offload = false;
+
+            let (_cf, mut fast_srv, _cid_f, sid_f, now_f) =
+                establish_pair_with_cfg(rpc_endpoint_config(true, false), s_cfg_fast);
+            let (_cn, mut norm_srv, _cid_n, sid_n, now_n) =
+                establish_pair_with_cfg(rpc_endpoint_config(true, false), s_cfg_norm);
+            assert_eq!(now_f, now_n);
+
+            let slot_f = sid_f.index() as u32;
+            let key = server_key();
+            let mut t = now_f + 10_000;
+
+            // One initial slow-path 17 B warmup exchange (matching real RPC startup,
+            // initializing `rcv_rtt_time` and scaled window identically on both servers).
+            let req17 = b"get key_000000001";
+            assert_eq!(req17.len(), 17);
+            for (srv, sid) in [(&mut fast_srv, sid_f), (&mut norm_srv, sid_n)] {
+                let (_, snd_nxt, rcv_nxt, ts_r, _, _) = srv.slots[sid.index()]
+                    .as_ref()
+                    .unwrap()
+                    .connection
+                    .batch_test_snapshot(t);
+                let pkt = build_client_segment(
+                    rcv_nxt,
+                    snd_nxt,
+                    ACK | PSH,
+                    32_768,
+                    Some((ts_r.wrapping_add(1), 0)),
+                    req17,
+                );
+                let frame = make_mbuf(&pkt, 2560);
+                srv.input_frame(
+                    t,
+                    client_to_server_ip(),
+                    0,
+                    crate::Ipv4Options::default(),
+                    frame,
+                    crate::RxPacketMetadata::default(),
+                )
+                .unwrap();
+                let mut sink = [0u8; 32];
+                assert_eq!(srv.read(sid, &mut sink).unwrap(), 17);
+                assert_eq!(srv.write(sid, b"val_0001").unwrap(), 8);
+                assert_eq!(drain_tx(srv, t).len(), 1);
+                let (_, snd_nxt2, rcv_nxt2, ts_r2, _, _) = srv.slots[sid.index()]
+                    .as_ref()
+                    .unwrap()
+                    .connection
+                    .batch_test_snapshot(t + 20);
+                let ack = build_client_segment(
+                    rcv_nxt2,
+                    snd_nxt2,
+                    ACK,
+                    32_768,
+                    Some((ts_r2.wrapping_add(1), 0)),
+                    &[],
+                );
+                srv.input(t + 20, client_to_server_ip(), &ack).unwrap();
+            }
+            t += 100;
+
+            fast_srv.rpc_set_fast_egress(sid_f, 1, 1480);
+            let hot0 = *fast_srv.rpc_slot_hot(slot_f).unwrap();
+            assert!(hot0.fast_ok());
+
+            let peer_wnd = hot0.peer_wnd_wire;
+            let mut c_seq_f = hot0.rcv_nxt;
+            let mut c_ack_f = hot0.snd_nxt;
+            let mut c_ts_f = hot0.ts_recent.wrapping_add(1);
+            let (_, n_snd_nxt, n_rcv_nxt, n_ts_recent, _, _) = norm_srv.slots[sid_n.index()]
+                .as_ref()
+                .unwrap()
+                .connection
+                .batch_test_snapshot(t);
+            let mut c_seq_n = n_rcv_nxt;
+            let mut c_ack_n = n_snd_nxt;
+            let mut c_ts_n = n_ts_recent.wrapping_add(1);
+
+            let mut hdr_out = [0u8; 32];
+            let mut sink = [0u8; 64];
+            let mut fast_hits = 0usize;
+            for i in 0..5_000usize {
+                let pkt_f = build_client_segment(
+                    c_seq_f,
+                    c_ack_f,
+                    ACK | PSH,
+                    peer_wnd,
+                    Some((c_ts_f, 0)),
+                    req17,
+                );
+                match fast_srv.rpc_rx_accept(slot_f, t as u32, key, &pkt_f) {
+                    RpcRxOutcome::FastData { payload_len, .. } => {
+                        assert_eq!(usize::from(payload_len), 17);
+                        fast_hits += 1;
+                    }
+                    other => panic!("17 B RPC #{i} unexpectedly exited fast path: {other:?}"),
+                }
+                c_seq_f = c_seq_f.wrapping_add(17);
+                c_ts_f = c_ts_f.wrapping_add(1);
+
+                assert!(matches!(
+                    fast_srv.rpc_tx_reply(
+                        slot_f,
+                        t as u32,
+                        (t / 1000) as u32,
+                        8,
+                        (i & 0x3fff) as u16,
+                        &mut hdr_out,
+                    ),
+                    RpcTxOutcome::Fast { .. }
+                ));
+                c_ack_f = c_ack_f.wrapping_add(8);
+                let fast_wire = finalize_partial_tcp_checksum(&hdr_out[..32], b"val_0001");
+                let fast_seg = wire::parse(server_to_client_ip(), &fast_wire).unwrap();
+
+                let pkt_n = build_client_segment(
+                    c_seq_n,
+                    c_ack_n,
+                    ACK | PSH,
+                    peer_wnd,
+                    Some((c_ts_n, 0)),
+                    req17,
+                );
+                let frame_n = make_mbuf(&pkt_n, 2560);
+                norm_srv
+                    .input_frame(
+                        t,
+                        client_to_server_ip(),
+                        0,
+                        crate::Ipv4Options::default(),
+                        frame_n,
+                        crate::RxPacketMetadata::default(),
+                    )
+                    .unwrap();
+                assert_eq!(norm_srv.read(sid_n, &mut sink).unwrap(), 17);
+                assert_eq!(norm_srv.write(sid_n, b"val_0001").unwrap(), 8);
+                let norm_tx = drain_tx(&mut norm_srv, t);
+                assert_eq!(norm_tx.len(), 1);
+                let norm_seg = wire::parse_unchecked(norm_tx[0].0, &norm_tx[0].1).unwrap();
+                c_seq_n = c_seq_n.wrapping_add(17);
+                c_ack_n = c_ack_n.wrapping_add(8);
+                c_ts_n = c_ts_n.wrapping_add(1);
+
+                assert_eq!(
+                    fast_seg.header.window, norm_seg.header.window,
+                    "wire window mismatch on 17 B RPC #{i}"
+                );
+                t += 50;
+            }
+            assert_eq!(fast_hits, 5_000, "all 5,000 x 17 B RPCs must stay on fast path");
+            let hot_end = *fast_srv.rpc_slot_hot(slot_f).unwrap();
+            assert!(hot_end.fast_ok(), "RPC_FAST_OK must remain active past 64 KiB");
+            assert_ne!(
+                hot_end.hot_flags & RPC_FLAG_RCV_GROW_NEEDED,
+                0,
+                "RPC_FLAG_RCV_GROW_NEEDED must be armed once receive_capacity > rcv_ssthresh"
+            );
+
+            // Acknowledge final reply on both, sync to cold, and verify bit-exact
+            // `receive_capacity`, `rcv_ssthresh`, `advertised_window`, and re-graduation!
+            let ack_f =
+                build_client_segment(c_seq_f, c_ack_f, ACK, peer_wnd, Some((c_ts_f, 0)), &[]);
+            assert!(matches!(
+                fast_srv.rpc_rx_accept(slot_f, t as u32, key, &ack_f),
+                RpcRxOutcome::FastPureAck { .. }
+            ));
+            let ack_n =
+                build_client_segment(c_seq_n, c_ack_n, ACK, peer_wnd, Some((c_ts_n, 0)), &[]);
+            norm_srv.input(t, client_to_server_ip(), &ack_n).unwrap();
+
+            fast_srv.on_timeout(t, 16).unwrap();
+            let _ = fast_srv.rpc_invalidate_slot(slot_f).unwrap();
+            let (f_adv, f_edge, f_cap, f_ssthresh) = fast_srv.slots[sid_f.index()]
+                .as_ref()
+                .unwrap()
+                .connection
+                .rpc_test_window_state();
+            let (n_adv, n_edge, n_cap, n_ssthresh) = norm_srv.slots[sid_n.index()]
+                .as_ref()
+                .unwrap()
+                .connection
+                .rpc_test_window_state();
+            assert!(f_cap > 65_536, "DRS must have raised receive_capacity > 64 KiB, got {f_cap}");
+            assert!(n_cap > 65_536, "normal DRS must have raised receive_capacity > 64 KiB, got {n_cap}");
+            // Fast path polls DRS at 32 KiB sequence crossings (1 cold call per
+            // ~1,927 x 17 B RPCs), so `copied` at first crossing is within +32 KiB
+            // of `norm_srv`, while `rcv_ssthresh` and every wire window are bit-exact.
+            assert!(
+                f_cap >= n_cap && f_cap <= n_cap.saturating_mul(2),
+                "fast DRS receive_capacity ({f_cap}) should track normal ({n_cap}) within one 32 KiB DRS sample quantum"
+            );
+            assert_eq!(f_ssthresh, 65_536);
+            assert_eq!(f_ssthresh, n_ssthresh, "rcv_ssthresh mismatch after 5,000 x 17 B RPCs");
+            assert_eq!(f_adv, n_adv, "advertised_window mismatch after 5,000 x 17 B RPCs");
+            assert_eq!(
+                f_edge.distance_from(Seq(c_seq_f)),
+                n_edge.distance_from(Seq(c_seq_n)),
+                "advertised_edge mismatch after 5,000 x 17 B RPCs"
+            );
+
+            // Re-graduating while `rcv_ssthresh < receive_capacity` must SUCCEED
+            // (never permanently banned from RPC_FAST_OK!).
+            fast_srv.rpc_set_fast_egress(sid_f, 1, 1480);
+            let hot_rearmed = *fast_srv.rpc_slot_hot(slot_f).unwrap();
+            assert!(
+                hot_rearmed.fast_ok(),
+                "must re-graduate to RPC_FAST_OK while rcv_ssthresh < receive_capacity"
+            );
+            assert_ne!(hot_rearmed.hot_flags & RPC_FLAG_RCV_GROW_NEEDED, 0);
+        }
+
+        // Part 2: Large 1448 B requests (`truesize = 2560`, `receive_tuned = true`,
+        // `receive_capacity = 64 KiB`, `receive_capacity_max = 32 MiB`): once DRS
+        // raises `receive_capacity`, `req_len >= 128` falls back cleanly so
+        // `grow_window(1448, 2560)` raises `rcv_ssthresh` identically to normal path!
+        {
+            let mut s_cfg_fast = rpc_endpoint_config(true, true);
+            s_cfg_fast.connection.receive_capacity = 65_536;
+            s_cfg_fast.connection.receive_capacity_max = 32 << 20;
+            let mut s_cfg_norm = s_cfg_fast.clone();
+            s_cfg_norm.connection.tcp_checksum_offload = false;
+
+            let (_cf, mut fast_srv, _cid_f, sid_f, now_f) =
+                establish_pair_with_cfg(rpc_endpoint_config(true, false), s_cfg_fast);
+            let (_cn, mut norm_srv, _cid_n, sid_n, now_n) =
+                establish_pair_with_cfg(rpc_endpoint_config(true, false), s_cfg_norm);
+            assert_eq!(now_f, now_n);
+
+            let slot_f = sid_f.index() as u32;
+            let key = server_key();
+            let mut t = now_f + 10_000;
+            let req1448 = vec![0x5au8; 1448];
+            let mut sink = vec![0u8; 2048];
+
+            // Warmup 1448 B exchange on both so `rcv_rtt_time` and `rcv_scaling` start identically.
+            for (srv, sid) in [(&mut fast_srv, sid_f), (&mut norm_srv, sid_n)] {
+                let (_, snd_nxt, rcv_nxt, ts_r, _, _) = srv.slots[sid.index()]
+                    .as_ref()
+                    .unwrap()
+                    .connection
+                    .batch_test_snapshot(t);
+                let pkt = build_client_segment(
+                    rcv_nxt,
+                    snd_nxt,
+                    ACK | PSH,
+                    32_768,
+                    Some((ts_r.wrapping_add(1), 0)),
+                    &req1448,
+                );
+                let frame = make_mbuf(&pkt, 2560);
+                srv.input_frame(
+                    t,
+                    client_to_server_ip(),
+                    0,
+                    crate::Ipv4Options::default(),
+                    frame,
+                    crate::RxPacketMetadata::default(),
+                )
+                .unwrap();
+                assert_eq!(srv.read(sid, &mut sink).unwrap(), 1448);
+                assert_eq!(srv.write(sid, b"ok").unwrap(), 2);
+                assert_eq!(drain_tx(srv, t).len(), 1);
+                let (_, snd_nxt2, rcv_nxt2, ts_r2, _, _) = srv.slots[sid.index()]
+                    .as_ref()
+                    .unwrap()
+                    .connection
+                    .batch_test_snapshot(t + 20);
+                let ack = build_client_segment(
+                    rcv_nxt2,
+                    snd_nxt2,
+                    ACK,
+                    32_768,
+                    Some((ts_r2.wrapping_add(1), 0)),
+                    &[],
+                );
+                srv.input(t + 20, client_to_server_ip(), &ack).unwrap();
+            }
+            t += 100;
+
+            fast_srv.rpc_set_fast_egress(sid_f, 1, 1480);
+            let hot0 = *fast_srv.rpc_slot_hot(slot_f).unwrap();
+            assert!(hot0.fast_ok());
+
+            let peer_wnd = hot0.peer_wnd_wire;
+            let mut c_seq_f = hot0.rcv_nxt;
+            let mut c_ack_f = hot0.snd_nxt;
+            let mut c_ts_f = hot0.ts_recent.wrapping_add(1);
+            let (_, n_snd_nxt, n_rcv_nxt, n_ts_recent, _, _) = norm_srv.slots[sid_n.index()]
+                .as_ref()
+                .unwrap()
+                .connection
+                .batch_test_snapshot(t);
+            let mut c_seq_n = n_rcv_nxt;
+            let mut c_ack_n = n_snd_nxt;
+            let mut c_ts_n = n_ts_recent.wrapping_add(1);
+
+            let mut hdr_out = [0u8; 32];
+            let mut fast_count = 0usize;
+            let mut slow_grow_count = 0usize;
+            for i in 0..70usize {
+                let pkt_f = build_client_segment(
+                    c_seq_f,
+                    c_ack_f,
+                    ACK | PSH,
+                    peer_wnd,
+                    Some((c_ts_f, 0)),
+                    &req1448,
+                );
+                let fast_wnd = match fast_srv.rpc_rx_accept(slot_f, t as u32, key, &pkt_f) {
+                    RpcRxOutcome::FastData { .. } => {
+                        fast_count += 1;
+                        assert!(matches!(
+                            fast_srv.rpc_tx_reply(
+                                slot_f,
+                                t as u32,
+                                (t / 1000) as u32,
+                                2,
+                                (i & 0x3fff) as u16,
+                                &mut hdr_out,
+                            ),
+                            RpcTxOutcome::Fast { .. }
+                        ));
+                        let wire = finalize_partial_tcp_checksum(&hdr_out[..32], b"ok");
+                        wire::parse(server_to_client_ip(), &wire).unwrap().header.window
+                    }
+                    RpcRxOutcome::SlowPath => {
+                        slow_grow_count += 1;
+                        // Retire live fast-path flight before cold handoff, matching ntcp-native.
+                        if fast_srv.rpc_slot_hot(slot_f).unwrap().has_flight() {
+                            assert!(fast_srv.rpc_retire_evicted_slot(slot_f, b"ok"));
+                        }
+                        let frame_f = make_mbuf(&pkt_f, 2560);
+                        fast_srv
+                            .input_frame(
+                                t,
+                                client_to_server_ip(),
+                                0,
+                                crate::Ipv4Options::default(),
+                                frame_f,
+                                crate::RxPacketMetadata::default(),
+                            )
+                            .unwrap();
+                        assert_eq!(fast_srv.read(sid_f, &mut sink).unwrap(), 1448);
+                        assert_eq!(fast_srv.write(sid_f, b"ok").unwrap(), 2);
+                        let tx_f = drain_tx(&mut fast_srv, t);
+                        assert_eq!(tx_f.len(), 1);
+                        wire::parse_unchecked(tx_f[0].0, &tx_f[0].1).unwrap().header.window
+                    }
+                    other => panic!("unexpected outcome: {other:?}"),
+                };
+                c_seq_f = c_seq_f.wrapping_add(1448);
+                c_ack_f = c_ack_f.wrapping_add(2);
+                c_ts_f = c_ts_f.wrapping_add(1);
+
+                let pkt_n = build_client_segment(
+                    c_seq_n,
+                    c_ack_n,
+                    ACK | PSH,
+                    peer_wnd,
+                    Some((c_ts_n, 0)),
+                    &req1448,
+                );
+                let frame_n = make_mbuf(&pkt_n, 2560);
+                norm_srv
+                    .input_frame(
+                        t,
+                        client_to_server_ip(),
+                        0,
+                        crate::Ipv4Options::default(),
+                        frame_n,
+                        crate::RxPacketMetadata::default(),
+                    )
+                    .unwrap();
+                assert_eq!(norm_srv.read(sid_n, &mut sink).unwrap(), 1448);
+                assert_eq!(norm_srv.write(sid_n, b"ok").unwrap(), 2);
+                let tx_n = drain_tx(&mut norm_srv, t);
+                assert_eq!(tx_n.len(), 1);
+                let norm_wnd = wire::parse_unchecked(tx_n[0].0, &tx_n[0].1).unwrap().header.window;
+                c_seq_n = c_seq_n.wrapping_add(1448);
+                c_ack_n = c_ack_n.wrapping_add(2);
+                c_ts_n = c_ts_n.wrapping_add(1);
+
+                assert_eq!(
+                    fast_wnd, norm_wnd,
+                    "wire window mismatch on 1448 B RPC #{i}"
+                );
+                t += 50;
+            }
+            assert!(fast_count >= 40, "initial 64 KiB of 1448 B RPCs should run on fast path");
+            assert!(slow_grow_count > 0, "1448 B RPCs past DRS growth must fall back to grow rcv_ssthresh");
+
+            let (f_adv, _, f_cap, f_ssthresh) = fast_srv.slots[sid_f.index()]
+                .as_ref()
+                .unwrap()
+                .connection
+                .rpc_test_window_state();
+            let (n_adv, _, n_cap, n_ssthresh) = norm_srv.slots[sid_n.index()]
+                .as_ref()
+                .unwrap()
+                .connection
+                .rpc_test_window_state();
+            assert!(f_ssthresh > 65_536, "rcv_ssthresh must grow above 64 KiB on 1448 B RPCs, got {f_ssthresh}");
+            assert_eq!(f_ssthresh, n_ssthresh, "rcv_ssthresh must match normal path bit-for-bit");
+            assert_eq!(f_cap, n_cap, "receive_capacity must match normal path bit-for-bit");
+            assert_eq!(f_adv, n_adv, "advertised_window must match normal path bit-for-bit");
         }
     }
 }
