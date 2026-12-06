@@ -44,9 +44,11 @@ pub const RPC_CFG_ID_SHIFT: u32 = 20;
 pub const RPC_CFG_ID_MASK: u32 = 0xF << RPC_CFG_ID_SHIFT;
 
 /// Mask applied to TCP header word 3 (`(doff << 28) | (flags << 16) | window`)
-/// to ignore the PSH flag (`0x08 << 16`) while rejecting FIN/SYN/RST/URG/ECE/CWR,
-/// unexpected data offset, or peer window changes.
-const PRED_FLAGS_MASK: u32 = !((wire::PSH as u32) << 16);
+/// to validate the top 16 bits (exact `doff`, reserved == 0, `ACK` set, no
+/// `FIN/SYN/RST/URG/ECE/CWR`, ignoring `PSH`). The low 16-bit peer window is
+/// checked separately against `>= mss` so normal peer window jitter (e.g.
+/// `63 <-> 64` or DRS growth) stays on the 1-CL fast path.
+const PRED_HDR_MASK: u32 = 0xfff7_0000;
 
 /// Aligned RFC 7323 Timestamp option header `[NOP=1, NOP=1, Kind=8, Len=10]`.
 const ALIGNED_TSOPT_WORD: u32 = 0x0101_080a;
@@ -398,14 +400,21 @@ impl Endpoint {
 
         // When `!HAS_FLIGHT`, `snd_una == snd_nxt`, so `ack ^ hot.snd_nxt`
         // validates both single-flight cumulative ACKs and idle exact ACKs.
+        // Peer window updates >= mss stay on the 1-CL fast path (handling
+        // normal `63 <-> 64` receive-buffer jitter and DRS growth), while
+        // sub-MSS / zero-window reductions fall back to slow path.
         debug_assert!((hot_flags & RPC_FLAG_HAS_FLIGHT) != 0 || hot.snd_una == hot.snd_nxt);
+        let pkt_wnd_wire = word3 & 0xffff;
+        let peer_shift = (hot_flags >> RPC_PEER_SCALE_SHIFT) & 0xF;
+        let pkt_snd_wnd = pkt_wnd_wire << peer_shift;
         let mut bad = (hot.ipv4_dst ^ key.peer_ipv4_be)
             | (hot.wire_ports ^ key.wire_ports)
             | (hot.wire_ports ^ pkt_ports)
-            | ((word3 & PRED_FLAGS_MASK) ^ hot.pred_flags)
+            | ((word3 ^ hot.pred_flags) & PRED_HDR_MASK)
             | (seq ^ hot.rcv_nxt)
             | (ack ^ hot.snd_nxt)
-            | u32::from(req_len > usize::from(hot.mss));
+            | u32::from(req_len > usize::from(hot.mss))
+            | u32::from(pkt_snd_wnd < u32::from(hot.mss));
 
         let mut ts_val = 0u32;
         if has_ts {
@@ -426,6 +435,10 @@ impl Endpoint {
         if bad != 0 {
             return RpcRxOutcome::SlowPath;
         }
+
+        // RFC 9293 §3.10.7.4: segment is in-order (seq == rcv_nxt, ack == snd_nxt),
+        // so track the latest >= MSS peer wire window directly in `pred_flags`.
+        hot.pred_flags = (hot.pred_flags & 0xffff_0000) | pkt_wnd_wire;
 
         // RFC 7323 §4.3: update TS.Recent only when SEG.SEQ <= Last.ACK.sent
         // (i.e. `!RPC_FLAG_ACK_DELAYED`).
@@ -1585,22 +1598,84 @@ mod tests {
         );
         assert_eq!(server.rpc_rx_accept(slot, 2_000, key, &paws_pkt), RpcRxOutcome::SlowPath);
 
-        // 2. Peer window change -> SlowPath; feeding to cold input updates pred_flags & re-arms!
-        let new_wnd = peer_wnd.saturating_sub(1).max(32);
-        assert_ne!(new_wnd, peer_wnd);
-        let wnd_pkt = build_client_segment(
+        // 2. Normal peer window jitter (>= mss, e.g. 64 -> 63 -> 128) MUST stay
+        //    on the 1-CL fast path and update `pred_flags` + cold `snd_wnd` on sync.
+        let peer_shift = (hot0.hot_flags >> RPC_PEER_SCALE_SHIFT) & 0xF;
+        let min_fast_wnd = ((u32::from(hot0.mss) + (1u32 << peer_shift) - 1) >> peer_shift) as u16;
+        let jitter_wnd = peer_wnd.saturating_sub(1).max(min_fast_wnd);
+        let wnd_jitter_pkt = build_client_segment(
+            hot0.rcv_nxt,
+            hot0.snd_nxt,
+            ACK,
+            jitter_wnd,
+            Some((ts, 0)),
+            &[],
+        );
+        assert_eq!(
+            server.rpc_rx_accept(slot, 2_005, key, &wnd_jitter_pkt),
+            RpcRxOutcome::FastPureAck {
+                slot,
+                retired_tx_slot: RPC_NONE_U16,
+            }
+        );
+        let grown_wnd = jitter_wnd.saturating_add(64);
+        let wnd_grow_pkt = build_client_segment(
+            hot0.rcv_nxt,
+            hot0.snd_nxt,
+            ACK,
+            grown_wnd,
+            Some((ts.wrapping_add(1), 0)),
+            &[],
+        );
+        assert_eq!(
+            server.rpc_rx_accept(slot, 2_008, key, &wnd_grow_pkt),
+            RpcRxOutcome::FastPureAck {
+                slot,
+                retired_tx_slot: RPC_NONE_U16,
+            }
+        );
+        let hot_after_grow = *server.rpc_slot_hot(slot).unwrap();
+        assert!(hot_after_grow.fast_ok());
+        assert_eq!((hot_after_grow.pred_flags & 0xffff) as u16, grown_wnd);
+
+        // 2b. Zero / sub-MSS window shrink -> SlowPath; cold input updates snd_wnd
+        //     and leaves `fast_ok() == false` until window reopens >= mss.
+        let zero_wnd_pkt = build_client_segment(
+            hot0.rcv_nxt,
+            hot0.snd_nxt,
+            ACK,
+            0,
+            Some((ts.wrapping_add(2), 0)),
+            &[],
+        );
+        assert_eq!(
+            server.rpc_rx_accept(slot, 2_010, key, &zero_wnd_pkt),
+            RpcRxOutcome::SlowPath
+        );
+        server.input(2_010, client_to_server_ip(), &zero_wnd_pkt).unwrap();
+        assert!(!server.rpc_slot_hot(slot).unwrap().fast_ok());
+        // Reopen peer window >= mss -> cleanly re-arms RPC_FAST_OK!
+        let new_wnd = grown_wnd;
+        let reopen_pkt = build_client_segment(
             hot0.rcv_nxt,
             hot0.snd_nxt,
             ACK,
             new_wnd,
-            Some((ts, 0)),
+            Some((ts.wrapping_add(3), 0)),
             &[],
         );
-        assert_eq!(server.rpc_rx_accept(slot, 2_010, key, &wnd_pkt), RpcRxOutcome::SlowPath);
-        server.input(2_010, client_to_server_ip(), &wnd_pkt).unwrap();
+        server.input(2_015, client_to_server_ip(), &reopen_pkt).unwrap();
         let hot_rearmed = *server.rpc_slot_hot(slot).unwrap();
         assert!(hot_rearmed.fast_ok());
         assert_eq!((hot_rearmed.pred_flags & 0xffff) as u16, new_wnd);
+        assert_eq!(
+            server.slots[slot as usize]
+                .as_ref()
+                .unwrap()
+                .connection
+                .rpc_test_snd_wnd(),
+            u32::from(new_wnd) << peer_shift
+        );
 
         // 3. RFC 5681 idle-restart: idle >= RTO -> rpc_tx_reply returns SlowPath.
         let mut hdr = [0u8; 32];
@@ -1627,7 +1702,7 @@ mod tests {
             hot_rearmed.snd_nxt,
             ACK | PSH,
             new_wnd,
-            Some((ts.wrapping_add(1), 0)),
+            Some((ts.wrapping_add(4), 0)),
             b"first",
         );
         assert!(matches!(
@@ -1639,7 +1714,7 @@ mod tests {
             hot_rearmed.snd_nxt,
             ACK | PSH,
             new_wnd,
-            Some((ts.wrapping_add(2), 0)),
+            Some((ts.wrapping_add(5), 0)),
             b"second",
         );
         assert_eq!(server.rpc_rx_accept(slot, 2_025, key, &d2), RpcRxOutcome::SlowPath);
@@ -1651,7 +1726,7 @@ mod tests {
             hot_rearmed.snd_nxt,
             ACK | PSH,
             new_wnd,
-            Some((ts.wrapping_add(3), 0)),
+            Some((ts.wrapping_add(6), 0)),
             b"ooo-data",
         );
         assert_eq!(server.rpc_rx_accept(slot, 2_030, key, &ooo), RpcRxOutcome::SlowPath);
@@ -1727,12 +1802,11 @@ mod tests {
         let mut c_ack = hot0.snd_nxt;
         let mut c_ts = hot0.ts_recent.wrapping_add(1);
 
-        // 2. Simulate a slow-path ping-pong RPC request (e.g. peer window changed
-        //    on this request, forcing slow-path `input` + `read()`).
+        // 2. Simulate a slow-path ping-pong RPC request (e.g. arriving before
+        //    `RPC_FAST_OK` is armed, or delivered via cold `input` + `read()`).
         let new_wnd = peer_wnd.saturating_sub(1).max(32);
         let req1 = b"slow-path-req-18by";
         let pkt1 = build_client_segment(c_seq, c_ack, ACK | PSH, new_wnd, Some((c_ts, 0)), req1);
-        assert_eq!(server.rpc_rx_accept(slot, 10_000, key, &pkt1), RpcRxOutcome::SlowPath);
         server.input(10_000, client_to_server_ip(), &pkt1).unwrap();
         c_seq = c_seq.wrapping_add(req1.len() as u32);
         // While unread request data sits in `receive`, connection stays cold.
@@ -1785,10 +1859,19 @@ mod tests {
         assert!(hot_after_timer.has_flight());
         assert_eq!(hot_after_timer.tx_slot, 55);
 
-        // Next request hits the 1-CL fast path and retires `tx_slot = 55`!
+        // Next request with 1-unit peer window jitter (e.g. 64 <-> 63) still
+        // hits the 1-CL fast path and retires `tx_slot = 55`!
         c_ts = c_ts.wrapping_add(1);
+        let jitter_wnd2 = new_wnd.saturating_add(1);
         let req2 = b"fast-path-req-next";
-        let pkt2 = build_client_segment(c_seq, c_ack, ACK | PSH, new_wnd, Some((c_ts, 0)), req2);
+        let pkt2 = build_client_segment(
+            c_seq,
+            c_ack,
+            ACK | PSH,
+            jitter_wnd2,
+            Some((c_ts, 0)),
+            req2,
+        );
         assert_eq!(
             server.rpc_rx_accept(slot, 60_020, key, &pkt2),
             RpcRxOutcome::FastData {
@@ -1797,6 +1880,10 @@ mod tests {
                 payload_len: req2.len() as u16,
                 retired_tx_slot: 55,
             }
+        );
+        assert_eq!(
+            (server.rpc_slot_hot(slot).unwrap().pred_flags & 0xffff) as u16,
+            jitter_wnd2
         );
         c_seq = c_seq.wrapping_add(req2.len() as u32);
 

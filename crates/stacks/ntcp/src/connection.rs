@@ -16460,11 +16460,13 @@ impl Connection {
             None => RPC_MIN_RTT_COLD,
         };
 
+        let eff_local_scale = if self.scaling { self.local_scale } else { 0 };
+        let eff_peer_scale = if self.scaling { self.peer_scale } else { 0 };
         let mut hot_flags = RPC_FAST_OK
             | RPC_FLAG_HAS_COLD
             | ((4u32 & 0xF) << RPC_STATE_SHIFT)
-            | ((u32::from(self.local_scale) & 0xF) << RPC_LOCAL_SCALE_SHIFT)
-            | ((u32::from(self.peer_scale) & 0xF) << RPC_PEER_SCALE_SHIFT);
+            | ((u32::from(eff_local_scale) & 0xF) << RPC_LOCAL_SCALE_SHIFT)
+            | ((u32::from(eff_peer_scale) & 0xF) << RPC_PEER_SCALE_SHIFT);
         if self.timestamps {
             hot_flags |= RPC_FLAG_TIMESTAMPS;
         }
@@ -16558,10 +16560,14 @@ impl Connection {
             self.advertised_edge = adv_edge;
         }
 
-        // RFC 9293 §3.10.7.4: keep WL1 = RCV.NXT, WL2 = SND.UNA so stale
-        // segments cannot bypass slow-path window admission.
+        // RFC 9293 §3.10.7.4: keep WL1 = RCV.NXT, WL2 = SND.UNA and sync the
+        // latest in-order peer send window observed on the fast path.
         self.wl1 = Seq(hot.rcv_nxt);
         self.wl2 = Seq(hot.snd_una);
+        let peer_shift = if self.scaling { self.peer_scale } else { 0 };
+        let synced_wnd = (hot.pred_flags & 0xffff) << peer_shift;
+        self.snd_wnd = synced_wnd;
+        self.max_snd_wnd = self.max_snd_wnd.max(synced_wnd);
 
         if (hot.hot_flags & RPC_FLAG_TIMESTAMPS) != 0 {
             self.ts_recent = hot.ts_recent;
