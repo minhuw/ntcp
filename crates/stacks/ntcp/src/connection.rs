@@ -16529,11 +16529,17 @@ impl Connection {
 
         self.send_base = Seq(hot.snd_una);
         self.snd_una = Seq(hot.snd_una);
+        self.snd_sml = Seq(hot.snd_una);
         if !hot.has_flight() {
             self.snd_nxt = Seq(hot.snd_nxt);
             self.rto_deadline = None;
             self.tlp_deadline = None;
             self.sample = None;
+        } else {
+            // Advance cold `snd_nxt` up to `hot.snd_una` (the end of any prior
+            // fast-path rounds already retired) so `rpc_inject_fast_flight` can
+            // append the live single-flight span `[snd_una, snd_nxt)` cleanly.
+            self.snd_nxt = Seq(hot.snd_una);
         }
         self.acknowledged = self.acknowledged.saturating_add(tx_acked_delta);
         if tx_acked_delta > 0 {

@@ -1498,25 +1498,60 @@ mod tests {
         let peer_wnd = (hot0.pred_flags & 0xffff) as u16;
         let ts = hot0.ts_recent.wrapping_add(1);
 
-        // Accept fast request and send fast reply with 64-byte payload.
-        let req = b"req-payload";
-        let pkt = build_client_segment(hot0.rcv_nxt, hot0.snd_nxt, ACK | PSH, peer_wnd, Some((ts, 0)), req);
+        // Complete Round 1 on the fast path first so `hot.snd_una` advances
+        // past cold `Connection::snd_nxt` before Round 2 is evicted (tests B6!).
+        let req0 = b"round-1-req";
+        let pkt0 = build_client_segment(
+            hot0.rcv_nxt,
+            hot0.snd_nxt,
+            ACK | PSH,
+            peer_wnd,
+            Some((ts, 0)),
+            req0,
+        );
         assert!(matches!(
-            server.rpc_rx_accept(slot, 10_000, key, &pkt),
+            server.rpc_rx_accept(slot, 9_000, key, &pkt0),
             RpcRxOutcome::FastData { .. }
         ));
+        let reply0 = b"round-1-reply";
+        let mut hdr = [0u8; 32];
+        assert!(matches!(
+            server.rpc_tx_reply(slot, 9_010, 9, reply0.len() as u16, 76, &mut hdr),
+            RpcTxOutcome::Fast { .. }
+        ));
+
+        // Round 2: retire Round 1 on fast path, then send Round 2 (64-byte payload)
+        // and evict Round 2 while `HAS_FLIGHT` is set!
+        let r2_rcv_start = hot0.rcv_nxt.wrapping_add(req0.len() as u32);
+        let reply_seq = hot0.snd_nxt.wrapping_add(reply0.len() as u32);
+        let req = b"req-payload";
+        let pkt = build_client_segment(
+            r2_rcv_start,
+            reply_seq,
+            ACK | PSH,
+            peer_wnd,
+            Some((ts.wrapping_add(1), 0)),
+            req,
+        );
+        assert_eq!(
+            server.rpc_rx_accept(slot, 10_000, key, &pkt),
+            RpcRxOutcome::FastData {
+                slot,
+                payload_offset: 32,
+                payload_len: req.len() as u16,
+                retired_tx_slot: 76,
+            }
+        );
 
         let reply_payload = b"0123456789abcdef-fast-path-evicted-reply-payload-for-retransmit!";
         assert_eq!(reply_payload.len(), 64);
-        let reply_seq = hot0.snd_nxt;
-        let mut hdr = [0u8; 32];
         assert!(matches!(
             server.rpc_tx_reply(slot, 10_000, 10, reply_payload.len() as u16, 77, &mut hdr),
             RpcTxOutcome::Fast { .. }
         ));
         assert!(server.rpc_slot_hot(slot).unwrap().has_flight());
 
-        // Evict unacked reply from RpcRetxRing into cold SendBuffer, then promote timeout.
+        // Evict Round 2 unacked reply from RpcRetxRing into cold SendBuffer, then promote timeout.
         assert!(server.rpc_retire_evicted_slot(slot, reply_payload));
         let hot_evicted = *server.rpc_slot_hot(slot).unwrap();
         assert!(!hot_evicted.fast_ok());
@@ -1541,8 +1576,9 @@ mod tests {
         assert_eq!(seg.payload, reply_payload);
 
         // Deliver peer cumulative ACK on the slow path -> retires the evicted flight.
-        let rcv_next = hot0.rcv_nxt.wrapping_add(req.len() as u32);
+        let rcv_next = r2_rcv_start.wrapping_add(req.len() as u32);
         let ack_end = reply_seq.wrapping_add(reply_payload.len() as u32);
+        let total_acked_r2 = (reply0.len() + reply_payload.len()) as u64;
         let ack_pkt = build_client_segment(
             rcv_next,
             ack_end,
@@ -1552,7 +1588,7 @@ mod tests {
             &[],
         );
         server.input(fire_at + 100, client_to_server_ip(), &ack_pkt).unwrap();
-        assert_eq!(server.acknowledged(sid).unwrap(), reply_payload.len() as u64);
+        assert_eq!(server.acknowledged(sid).unwrap(), total_acked_r2);
 
         // If a TLP retransmitted probe fired (RFC 8985 §7.4.2), ntcp stays on
         // the slow path until an ACK past `tlp_end` resolves probe ambiguity.
@@ -1569,10 +1605,34 @@ mod tests {
             &[],
         );
         server.input(fire_at + 300, client_to_server_ip(), &ack_post).unwrap();
-        assert_eq!(server.acknowledged(sid).unwrap(), reply_payload.len() as u64 + 2);
+        assert_eq!(server.acknowledged(sid).unwrap(), total_acked_r2 + 2);
         assert!(
             server.rpc_slot_hot(slot).unwrap().fast_ok(),
             "connection should cleanly re-enter RPC_FAST_OK once slow recovery completes"
+        );
+
+        // Round 3: send another fast reply, evict on incoming FIN+ACK -> must
+        // cleanly retire Round 3 flight and transition to CloseWait!
+        let r3_seq = ack_end.wrapping_add(2);
+        let reply3 = b"round-3-final";
+        assert!(matches!(
+            server.rpc_tx_reply(slot, (fire_at + 400) as u32, 300, reply3.len() as u16, 78, &mut hdr),
+            RpcTxOutcome::Fast { .. }
+        ));
+        assert!(server.rpc_retire_evicted_slot(slot, reply3));
+        let fin_ack = build_client_segment(
+            rcv_next,
+            r3_seq.wrapping_add(reply3.len() as u32),
+            ACK | FIN,
+            peer_wnd,
+            Some((ts.wrapping_add(12), 0)),
+            &[],
+        );
+        server.input(fire_at + 500, client_to_server_ip(), &fin_ack).unwrap();
+        assert_eq!(server.state(sid).unwrap(), State::CloseWait);
+        assert_eq!(
+            server.acknowledged(sid).unwrap(),
+            total_acked_r2 + 2 + reply3.len() as u64
         );
     }
 
