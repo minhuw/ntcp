@@ -1878,7 +1878,6 @@ impl PacketIo for Dpdk {
         if self.rx_timestamp.is_some() {
             return Ok(0);
         }
-        self.clear_rpc_flow_marks();
         if self.rpc_rx_count != 0 {
             self.release_rx_burst(self.rpc_rx_count);
         }
