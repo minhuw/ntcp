@@ -8,10 +8,12 @@ use ntcp_io::{
     TxSchedulingCapabilities, TxTimestampRequest,
 };
 use std::{
+    collections::HashMap,
     ffi::{CStr, c_char, c_void},
     io,
     marker::PhantomData,
     mem::MaybeUninit,
+    net::Ipv4Addr,
     ptr::{self, NonNull},
     rc::Rc,
 };
@@ -38,6 +40,9 @@ const TX_STAGE_LEN: usize = 32;
 const TX_ALLOC_CACHE_LEN: usize = 32;
 // NTCP_DPDK_COPY: ntcp_dpdk_receive_meta leaves an mbuf to be copied.
 const COPY: i32 = 2;
+// Bounded cap on per-queue hardware 24-bit rte_flow MARK rules installed on
+// fast_free_rpc queues (falls back transparently to RpcDemuxTable above cap).
+const RPC_FLOW_MARK_LIMIT: usize = 4096;
 
 const _: () = {
     use core::mem::{offset_of, size_of};
@@ -346,6 +351,16 @@ unsafe extern "C" {
         fast_free_rpc: u8,
     ) -> i32;
     fn ntcp_dpdk_flush_rpc_staged(port: u16, queue: u16, stage: *mut TxStage) -> u16;
+    fn ntcp_dpdk_flow_rpc_mark(
+        port: u16,
+        src_ip_be: u32,
+        dst_ip_be: u32,
+        src_port_be: u16,
+        dst_port_be: u16,
+        mark: u32,
+        queue: u16,
+    ) -> *mut c_void;
+    fn ntcp_dpdk_flow_destroy(port: u16, flow: *mut c_void) -> i32;
     fn ntcp_dpdk_packet_free(packet: *mut c_void);
     fn ntcp_dpdk_frame_free(packet: *mut c_void);
     fn ntcp_dpdk_rx_checksum_check(port: u16, queue: u16) -> i32;
@@ -511,6 +526,10 @@ pub struct Dpdk {
     tx_ipv4_checksum: bool,
     // Queue configured with RTE_ETH_TX_OFFLOAD_MBUF_FAST_FREE (single-seg RPC TX).
     fast_free_rpc: bool,
+    // Bounded hardware 24-bit rte_flow MARK rules installed on this RX queue.
+    rpc_flow_marks: HashMap<u64, NonNull<c_void>>,
+    next_rpc_flow_mark_handle: u64,
+    rpc_flow_marks_disabled: bool,
     // Transmit attempts that found the pool empty (DeviceCounters).
     tx_nombuf: u64,
     // Packets `transmit_packet` submitted with external payload buffers.
@@ -738,6 +757,9 @@ impl Dpdk {
             tx_checksum: false,
             tx_ipv4_checksum: false,
             fast_free_rpc: false,
+            rpc_flow_marks: HashMap::new(),
+            next_rpc_flow_mark_handle: 1,
+            rpc_flow_marks_disabled: false,
             tx_nombuf: 0,
             tx_external: 0,
             tx_out,
@@ -1002,6 +1024,21 @@ impl Dpdk {
         self.fast_free_rpc
     }
 
+    /// Number of active hardware `rte_flow` MARK rules installed on this queue.
+    pub fn rpc_flow_marks_len(&self) -> usize {
+        self.rpc_flow_marks.len()
+    }
+
+    pub(crate) fn clear_rpc_flow_marks(&mut self) {
+        for (_, flow) in self.rpc_flow_marks.drain() {
+            // SAFETY: port is live until Drop completes and each handle was
+            // created on `self.port` by `ntcp_dpdk_flow_rpc_mark`.
+            unsafe {
+                ntcp_dpdk_flow_destroy(self.port, flow.as_ptr());
+            }
+        }
+    }
+
     /// Whether scalar/RPC TX IPv4 header checksum offload is enabled on this queue.
     pub fn tx_ipv4_checksum_offload(&self) -> bool {
         self.tx_ipv4_checksum
@@ -1259,6 +1296,7 @@ impl Dpdk {
         if result < 0 {
             return Err(io::Error::from_raw_os_error(-result));
         }
+        self.clear_rpc_flow_marks();
         if self.rpc_rx_count != 0 {
             // SAFETY: active RPC burst mbufs belong exclusively to this adapter.
             unsafe {
@@ -1293,6 +1331,7 @@ impl Drop for Dpdk {
                 ntcp_dpdk_tx_stage_free(&mut self.tx_stage);
             }
         }
+        self.clear_rpc_flow_marks();
         if self.rpc_rx_count != 0 {
             // SAFETY: unpromoted RPC burst mbufs are exclusively owned by this adapter.
             unsafe {
@@ -1829,14 +1868,17 @@ impl PacketIo for Dpdk {
         }
     }
 
+    #[inline]
     fn rpc_burst_supported(&self) -> bool {
         self.rx_timestamp.is_none()
     }
 
+    #[inline]
     fn receive_rx_burst(&mut self, out: &mut [RxBurstSlot]) -> io::Result<usize> {
         if self.rx_timestamp.is_some() {
             return Ok(0);
         }
+        self.clear_rpc_flow_marks();
         if self.rpc_rx_count != 0 {
             self.release_rx_burst(self.rpc_rx_count);
         }
@@ -1917,6 +1959,7 @@ impl PacketIo for Dpdk {
         Ok(take)
     }
 
+    #[inline]
     fn release_rx_burst(&mut self, count: usize) {
         debug_assert!(count <= self.rpc_rx_count);
         if self.rpc_rx_count == 0 {
@@ -1987,6 +2030,7 @@ impl PacketIo for Dpdk {
         }
     }
 
+    #[inline]
     fn transmit_rpc_copy_staged(
         &mut self,
         header: &[u8],
@@ -2043,11 +2087,61 @@ impl PacketIo for Dpdk {
         }
     }
 
+    #[inline]
     fn flush_rpc_staged(&mut self) -> io::Result<usize> {
         // SAFETY: live exclusively borrowed queue; staged mbufs are owned by this adapter.
         Ok(usize::from(unsafe {
             ntcp_dpdk_flush_rpc_staged(self.port, self.tx_queue, &mut self.tx_stage)
         }))
+    }
+
+    fn install_rpc_flow_mark(
+        &mut self,
+        local_ip: Ipv4Addr,
+        remote_ip: Ipv4Addr,
+        local_port: u16,
+        remote_port: u16,
+        mark: u32,
+    ) -> Option<u64> {
+        if !self.fast_free_rpc
+            || self.rpc_flow_marks_disabled
+            || mark == 0
+            || mark > 0x00ff_ffff
+            || self.rpc_flow_marks.len() >= RPC_FLOW_MARK_LIMIT
+        {
+            return None;
+        }
+        // SAFETY: borrowed port and RX queue are live; exact 4-tuple MARK+QUEUE rule.
+        let flow = unsafe {
+            ntcp_dpdk_flow_rpc_mark(
+                self.port,
+                u32::from(remote_ip).to_be(),
+                u32::from(local_ip).to_be(),
+                remote_port.to_be(),
+                local_port.to_be(),
+                mark,
+                self.rx_queue,
+            )
+        };
+        let Some(flow) = NonNull::new(flow) else {
+            if self.rpc_flow_marks.is_empty() {
+                self.rpc_flow_marks_disabled = true;
+            }
+            return None;
+        };
+        let handle = self.next_rpc_flow_mark_handle;
+        self.next_rpc_flow_mark_handle = self.next_rpc_flow_mark_handle.wrapping_add(1).max(1);
+        self.rpc_flow_marks.insert(handle, flow);
+        Some(handle)
+    }
+
+    fn remove_rpc_flow_mark(&mut self, handle: u64) {
+        if let Some(flow) = self.rpc_flow_marks.remove(&handle) {
+            // SAFETY: port is live and `flow` was created on `self.port`.
+            unsafe {
+                ntcp_dpdk_flow_destroy(self.port, flow.as_ptr());
+            }
+        }
     }
 }
 

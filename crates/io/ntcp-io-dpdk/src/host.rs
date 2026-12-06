@@ -612,6 +612,9 @@ struct PortInner {
     // its own worker thread: ethdev control calls are not thread-safe, and
     // mlx5 updates its imissed state in them.
     stats: Mutex<()>,
+    // Serializes dynamic per-connection rte_flow MARK create/destroy calls
+    // across worker queues sharing this port.
+    flow_lock: Mutex<()>,
 }
 
 // SAFETY: the pool pointers are only passed to thread-agnostic DPDK calls
@@ -699,6 +702,7 @@ impl Port {
             fast_free_rpc: false,
             _rss_key: rss_key,
             stats: Mutex::new(()),
+            flow_lock: Mutex::new(()),
         };
         if config.isolate {
             let mut message = [0; 128];
@@ -1536,6 +1540,24 @@ impl HostedQueue {
     pub fn fast_free_rpc(&self) -> bool {
         self.io.fast_free_rpc()
     }
+
+    /// See `Dpdk::rpc_flow_marks_len`.
+    pub fn rpc_flow_marks_len(&self) -> usize {
+        self.io.rpc_flow_marks_len()
+    }
+}
+
+impl Drop for HostedQueue {
+    fn drop(&mut self) {
+        if self.io.rpc_flow_marks_len() != 0 {
+            let _serial = self
+                .port
+                .flow_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            self.io.clear_rpc_flow_marks();
+        }
+    }
 }
 
 impl PacketIo for HostedQueue {
@@ -1672,18 +1694,23 @@ impl PacketIo for HostedQueue {
     fn tx_chunk_source(&self) -> Box<dyn TxChunkSource> {
         self.io.tx_chunk_source()
     }
+    #[inline]
     fn rpc_burst_supported(&self) -> bool {
         self.io.rpc_burst_supported()
     }
+    #[inline]
     fn receive_rx_burst(&mut self, out: &mut [RxBurstSlot]) -> io::Result<usize> {
         self.io.receive_rx_burst(out)
     }
+    #[inline]
     fn release_rx_burst(&mut self, count: usize) {
         self.io.release_rx_burst(count)
     }
+    #[inline]
     fn promote_rx_slot(&mut self, slot_token: u32) -> io::Result<Option<RxFrame>> {
         self.io.promote_rx_slot(slot_token)
     }
+    #[inline]
     fn transmit_rpc_copy_staged(
         &mut self,
         header: &[u8],
@@ -1692,8 +1719,33 @@ impl PacketIo for HostedQueue {
     ) -> Result<TxOutcome, TransmitError> {
         self.io.transmit_rpc_copy_staged(header, payload, flags)
     }
+    #[inline]
     fn flush_rpc_staged(&mut self) -> io::Result<usize> {
         self.io.flush_rpc_staged()
+    }
+    fn install_rpc_flow_mark(
+        &mut self,
+        local_ip: Ipv4Addr,
+        remote_ip: Ipv4Addr,
+        local_port: u16,
+        remote_port: u16,
+        mark: u32,
+    ) -> Option<u64> {
+        let _serial = self
+            .port
+            .flow_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.io
+            .install_rpc_flow_mark(local_ip, remote_ip, local_port, remote_port, mark)
+    }
+    fn remove_rpc_flow_mark(&mut self, handle: u64) {
+        let _serial = self
+            .port
+            .flow_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.io.remove_rpc_flow_mark(handle);
     }
 }
 

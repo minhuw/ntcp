@@ -262,13 +262,18 @@ void ntcp_dpdk_fill_rpc_slots(struct rte_mbuf *const *packets, uint16_t count,
                               const void *pool, int l3_checksum, int l4_checksum,
                               struct ntcp_rx_burst_slot *slots) {
     for (uint16_t i = 0; i < count; ++i) {
+        if (i + 2 < count) {
+            __builtin_prefetch(packets[i + 2], 0, 3);
+        }
         struct rte_mbuf *m = packets[i];
         slots[i].slot_token = i;
         if (likely(direct_frame(m, pool) &&
                    receive_header_check(m, NTCP_DPDK_MAX_PACKET_LEN) == 0 &&
                    receive_single_check(m) == 0)) {
             uint64_t ol = m->ol_flags;
-            slots[i].data = rte_pktmbuf_mtod(m, const uint8_t *);
+            const uint8_t *data = rte_pktmbuf_mtod(m, const uint8_t *);
+            __builtin_prefetch(data, 0, 3);
+            slots[i].data = data;
             slots[i].len = m->data_len;
             slots[i].l3_good = l3_checksum &&
                 ((ol & RTE_MBUF_F_RX_IP_CKSUM_MASK) == RTE_MBUF_F_RX_IP_CKSUM_GOOD) ? 1 : 0;
@@ -499,11 +504,21 @@ static inline struct rte_mbuf *alloc_rpc_mbuf(struct ntcp_tx_stage *stage, void 
                                           (struct rte_mbuf **)stage->alloc_cache,
                                           NTCP_TX_ALLOC_CACHE) == 0)) {
             stage->alloc_count = NTCP_TX_ALLOC_CACHE;
+            __builtin_prefetch(stage->alloc_cache[NTCP_TX_ALLOC_CACHE - 1], 1, 3);
+            __builtin_prefetch(stage->alloc_cache[NTCP_TX_ALLOC_CACHE - 2], 1, 3);
         } else {
             return rte_pktmbuf_alloc((struct rte_mempool *)pool);
         }
     }
-    return (struct rte_mbuf *)stage->alloc_cache[--stage->alloc_count];
+    struct rte_mbuf *m = (struct rte_mbuf *)stage->alloc_cache[--stage->alloc_count];
+    if (likely(stage->alloc_count > 0)) {
+        struct rte_mbuf *next = (struct rte_mbuf *)stage->alloc_cache[stage->alloc_count - 1];
+        __builtin_prefetch(rte_pktmbuf_mtod(next, void *), 1, 3);
+        if (likely(stage->alloc_count > 1)) {
+            __builtin_prefetch(stage->alloc_cache[stage->alloc_count - 2], 1, 3);
+        }
+    }
+    return m;
 }
 
 // Whether the stage takes one more packet. A full one is the rest of a
@@ -1752,6 +1767,43 @@ void *ntcp_dpdk_flow_tcp_port(uint16_t port, uint32_t dst, uint16_t dst_port,
     *error = flow ? 0 : -rte_errno;
     if (!flow) flow_message(&flow_error, message, capacity);
     return flow;
+}
+
+// ETH / IPV4 (exact src, dst) / TCP (exact sport, dport) -> MARK(mark) + QUEUE(queue).
+// Addresses and ports are in network byte order. Returns the rte_flow handle or NULL
+// when unsupported or creation fails (caller falls back cleanly to software demux).
+void *ntcp_dpdk_flow_rpc_mark(uint16_t port, uint32_t src_ip_be, uint32_t dst_ip_be,
+                              uint16_t src_port_be, uint16_t dst_port_be,
+                              uint32_t mark, uint16_t queue) {
+    if (mark == 0 || mark > 0x00ffffffu) {
+        return NULL;
+    }
+    struct rte_flow_attr attr = { .ingress = 1, .priority = 0 };
+    struct rte_flow_item_ipv4 ip_spec = {0}, ip_mask = {0};
+    ip_spec.hdr.src_addr = src_ip_be;
+    ip_mask.hdr.src_addr = UINT32_MAX;
+    ip_spec.hdr.dst_addr = dst_ip_be;
+    ip_mask.hdr.dst_addr = UINT32_MAX;
+    struct rte_flow_item_tcp tcp_spec = {0}, tcp_mask = {0};
+    tcp_spec.hdr.src_port = src_port_be;
+    tcp_mask.hdr.src_port = UINT16_MAX;
+    tcp_spec.hdr.dst_port = dst_port_be;
+    tcp_mask.hdr.dst_port = UINT16_MAX;
+    struct rte_flow_item pattern[] = {
+        { .type = RTE_FLOW_ITEM_TYPE_ETH },
+        { .type = RTE_FLOW_ITEM_TYPE_IPV4, .spec = &ip_spec, .mask = &ip_mask },
+        { .type = RTE_FLOW_ITEM_TYPE_TCP, .spec = &tcp_spec, .mask = &tcp_mask },
+        { .type = RTE_FLOW_ITEM_TYPE_END },
+    };
+    struct rte_flow_action_mark mark_action = { .id = mark };
+    struct rte_flow_action_queue queue_action = { .index = queue };
+    struct rte_flow_action actions[] = {
+        { .type = RTE_FLOW_ACTION_TYPE_MARK, .conf = &mark_action },
+        { .type = RTE_FLOW_ACTION_TYPE_QUEUE, .conf = &queue_action },
+        { .type = RTE_FLOW_ACTION_TYPE_END },
+    };
+    struct rte_flow_error flow_error = {0};
+    return rte_flow_create(port, &attr, pattern, actions, &flow_error);
 }
 
 int ntcp_dpdk_flow_destroy(uint16_t port, void *flow) {

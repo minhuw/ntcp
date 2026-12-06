@@ -233,6 +233,9 @@ int ntcp_dpdk_flow_ipv4(uint16_t port, uint32_t dst, uint8_t l4, uint8_t proto,
 void *ntcp_dpdk_flow_tcp_port(uint16_t port, uint32_t dst, uint16_t dst_port,
                               uint16_t mask, uint16_t queue, int *error, int *stage,
                               char *message, size_t capacity);
+void *ntcp_dpdk_flow_rpc_mark(uint16_t port, uint32_t src_ip_be, uint32_t dst_ip_be,
+                              uint16_t src_port_be, uint16_t dst_port_be,
+                              uint32_t mark, uint16_t queue);
 int ntcp_dpdk_flow_destroy(uint16_t port, void *flow);
 int ntcp_dpdk_rss_sizes(uint16_t port, uint16_t *key_size, uint16_t *reta_size);
 int ntcp_dpdk_rss_query(uint16_t port, uint8_t *key, uint16_t key_capacity,

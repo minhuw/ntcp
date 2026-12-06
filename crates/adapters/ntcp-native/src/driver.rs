@@ -3447,15 +3447,12 @@ impl<P: PacketIo> Network<P> {
                     if self.empty_reader.is_some_and(|id| id.slot == index) {
                         self.empty_reader = None;
                     }
-                    if let Some(rpc) = self.rpc.as_deref_mut() {
-                        if rpc.fast_rx_slots[index].is_active() {
-                            rpc.fast_rx_slots[index].clear();
-                            rpc.active_fast_rx_live -= 1;
-                        }
-                        if rpc.pending_fast_rx[index].take().is_some() {
-                            rpc.pending_fast_rx_count -= 1;
-                        }
-                    }
+                    crate::rpc_burst::clear_rpc_reclaimed_slot(
+                        &mut self.rpc,
+                        &mut self.io,
+                        index,
+                        core,
+                    );
                     vacate(&mut self.live_connections, index);
                     give_back(&mut self.free_connections, &self.connections, index);
                     self.ports.give(c.local.port(), c.binding);
@@ -3474,15 +3471,12 @@ impl<P: PacketIo> Network<P> {
                     .forget(core, &self.live_connections, &self.connections);
                 self.connections[index].value = None;
                 self.clear_empty_reader_slot(index);
-                if let Some(rpc) = self.rpc.as_deref_mut() {
-                    if rpc.fast_rx_slots[index].is_active() {
-                        rpc.fast_rx_slots[index].clear();
-                        rpc.active_fast_rx_live -= 1;
-                    }
-                    if rpc.pending_fast_rx[index].take().is_some() {
-                        rpc.pending_fast_rx_count -= 1;
-                    }
-                }
+                crate::rpc_burst::clear_rpc_reclaimed_slot(
+                    &mut self.rpc,
+                    &mut self.io,
+                    index,
+                    core,
+                );
                 vacate(&mut self.live_connections, index);
                 give_back(&mut self.free_connections, &self.connections, index);
                 self.ports.give(port, binding);

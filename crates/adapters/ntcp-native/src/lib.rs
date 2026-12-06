@@ -1731,6 +1731,7 @@ impl<P: PacketIo> Network<P> {
                 .as_ref()
                 .is_some_and(|c| c.core != core && !self.endpoint.connection_exists(c.core))
         }));
+        self.register_rpc_conn_meta(slot, core.index() as u32, self.connections[slot].generation);
         self.clear_empty_reader_slot(slot);
         self.touch(slot);
         self.check_live();
@@ -2057,6 +2058,7 @@ impl<P: PacketIo> Network<P> {
             ));
         }
         c.record = Some(key);
+        self.bind_rpc_conn_record(id.slot, id.generation, key);
         Ok(())
     }
     pub fn connection_info(&self, id: ConnId) -> Result<ConnectionInfo> {
@@ -2382,10 +2384,13 @@ impl<P: PacketIo> Network<P> {
                 return Err(Error::InvalidHandle);
             }
             if out.is_empty() {
-                return Ok(report(0, c.read_cursor, None));
+                self.flush_fast_read_cursor(id.slot);
+                let cursor = self.connections[id.slot].value.as_ref().unwrap().read_cursor;
+                return Ok(report(0, cursor, None));
             }
             let prefix = self.read_rpc_rx_prefix(id, out);
             if prefix != 0 {
+                self.flush_fast_read_cursor(id.slot);
                 let more_fast = self.has_rpc_rx_slot(id.slot);
                 let core = self.connections[id.slot].value.as_ref().unwrap().core;
                 if !more_fast
@@ -2493,7 +2498,9 @@ impl<P: PacketIo> Network<P> {
             return Err(Error::InvalidHandle);
         }
         if out.is_empty() {
-            return Ok(report(0, c.read_cursor, None));
+            self.flush_fast_read_cursor(id.slot);
+            let cursor = self.connections[id.slot].value.as_ref().unwrap().read_cursor;
+            return Ok(report(0, cursor, None));
         }
         if self.rpc.is_some()
             && self
@@ -2508,6 +2515,8 @@ impl<P: PacketIo> Network<P> {
             c.pending_events &= !READABLE;
             return Err(Error::WouldBlock(BlockReason::Receive));
         }
+        self.flush_fast_read_cursor(id.slot);
+        let c = self.connections[id.slot].value.as_mut().unwrap();
         let mut metadata = None;
         let timestamps = (self.config.rx_timestamp_ranges != 0).then_some(&mut metadata);
         let error = 'read: {

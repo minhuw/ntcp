@@ -829,6 +829,26 @@ pub trait PacketIo {
     fn flush_rpc_staged(&mut self) -> io::Result<usize> {
         self.flush_transmit()
     }
+
+    // Install an optional hardware ingress flow rule matching IPv4/TCP packets
+    // from `(remote_ip, remote_port)` to `(local_ip, local_port)` and tagging
+    // them with `fdir_mark == mark` (`1..=0x00FF_FFFF`). Returns an opaque
+    // nonzero handle for `remove_rpc_flow_mark`, or `None` when unsupported or
+    // at capacity (caller falls back to software demux transparently).
+    fn install_rpc_flow_mark(
+        &mut self,
+        _local_ip: std::net::Ipv4Addr,
+        _remote_ip: std::net::Ipv4Addr,
+        _local_port: u16,
+        _remote_port: u16,
+        _mark: u32,
+    ) -> Option<u64> {
+        None
+    }
+
+    // Remove a hardware ingress flow mark rule previously installed by
+    // `install_rpc_flow_mark`.
+    fn remove_rpc_flow_mark(&mut self, _handle: u64) {}
 }
 
 #[cfg(test)]
