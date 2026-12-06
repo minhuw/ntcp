@@ -1090,6 +1090,51 @@ impl Endpoint {
         true
     }
 
+    /// Synchronize a fast-path slot to cold and inject an already-trimmed unread
+    /// fast-RX [`crate::RxFrame`] zero-copy into `Connection::receive`
+    /// (symmetric with [`Endpoint::rpc_retire_evicted_slot`] for TX).
+    ///
+    /// Rewinds `receive` and `received_read` by `frame.len()`, appends the frame
+    /// so cold `select_receive_window` deducts unread bytes identically to
+    /// ordinary ingress (for both `< window_threshold` and `>= window_threshold`),
+    /// updates receive-memory accounting and `Signal::Readable`, and refreshes
+    /// the slot. On refusal or invalid state, leaves `*frame` intact and returns
+    /// `false` so the caller can retain fallback buffering without data loss.
+    #[cold]
+    #[inline(never)]
+    pub fn rpc_inject_unread_rx(
+        &mut self,
+        slot: u32,
+        frame: &mut Option<crate::RxFrame>,
+        now: Instant,
+    ) -> bool {
+        let idx = slot as usize;
+        let Some(s) = self.slots.get(idx).and_then(Option::as_ref) else {
+            return false;
+        };
+        if s.released || frame.as_ref().is_none_or(crate::RxFrame::is_empty) {
+            return false;
+        }
+        let effective_now = now.max(self.now);
+        let _ = self.clock(effective_now);
+        if self.hot_rpc[idx].fast_ok() {
+            let _ = self.rpc_sync_to_cold_slot(idx);
+        }
+        let injected = self.slots[idx]
+            .as_mut()
+            .expect("slot validated above")
+            .connection
+            .rpc_inject_unread_rx(frame);
+        let Ok(charge) = injected else {
+            return false;
+        };
+        if let Some((old, new)) = charge {
+            self.recharge(old, new);
+        }
+        self.refresh(idx);
+        true
+    }
+
     // -------------------------------------------------------------------------
     // Internal lifecycle & cold-sync helpers (called by `endpoint.rs`)
     // -------------------------------------------------------------------------
@@ -3750,5 +3795,238 @@ mod tests {
             !fast_srv.rpc_slot_hot(slot_f).unwrap().fast_ok(),
             "must not enter RPC_FAST_OK while HyStart++ CSS is active"
         );
+    }
+
+    #[test]
+    fn parity_rpc_inject_unread_rx_matches_normal_select_receive_window() {
+        // Test both `< window_threshold` (64 B) and `>= window_threshold` (1448 B)
+        // with `local_scale = 7` (`receive_capacity = 262_144`, `receive_capacity_max = 8 MiB`,
+        // initial wire window = `2048 << 7`), plus a partial-read remainder case.
+        for &(req_len, pre_read, expected_wire_wnd) in &[
+            (64usize, 0usize, 2047u16),
+            (1448usize, 0usize, 2036u16),
+            (1448usize, 1000usize, 2036u16),
+        ] {
+            let mut s_cfg_fast = rpc_endpoint_config(true, true);
+            s_cfg_fast.connection.receive_capacity = 262_144;
+            s_cfg_fast.connection.receive_capacity_max = 4 << 20;
+            let mut s_cfg_norm = s_cfg_fast.clone();
+            s_cfg_norm.connection.tcp_checksum_offload = false;
+
+            let (_cf, mut fast_srv, _cid_f, sid_f, now_f) =
+                establish_pair_with_cfg(rpc_endpoint_config(true, false), s_cfg_fast);
+            let (_cn, mut norm_srv, _cid_n, sid_n, now_n) =
+                establish_pair_with_cfg(rpc_endpoint_config(true, false), s_cfg_norm);
+            assert_eq!(now_f, now_n);
+
+            let slot_f = sid_f.index() as u32;
+            let key = server_key();
+            let mut t = now_f + 10_000;
+
+            // Complete one initial slow-path exchange on both servers so the
+            // unscaled SYN-ACK window (65_535) opens to the scaled 262_144 B
+            // window (`2048 << 7`) before arming `RPC_FAST_OK`.
+            for (srv, sid) in [(&mut fast_srv, sid_f), (&mut norm_srv, sid_n)] {
+                let (_, snd_nxt, rcv_nxt, ts_r, _, _) = srv.slots[sid.index()]
+                    .as_ref()
+                    .unwrap()
+                    .connection
+                    .batch_test_snapshot(t);
+                let open_req = build_client_segment(
+                    rcv_nxt,
+                    snd_nxt,
+                    ACK | PSH,
+                    32_768,
+                    Some((ts_r.wrapping_add(1), 0)),
+                    b"open",
+                );
+                srv.input(t, client_to_server_ip(), &open_req).unwrap();
+                let mut sink = [0u8; 32];
+                assert_eq!(srv.read(sid, &mut sink).unwrap(), 4);
+                assert_eq!(srv.write(sid, b"open").unwrap(), 4);
+                assert_eq!(drain_tx(srv, t).len(), 1);
+                let (_, snd_nxt2, rcv_nxt2, ts_r2, _, _) = srv.slots[sid.index()]
+                    .as_ref()
+                    .unwrap()
+                    .connection
+                    .batch_test_snapshot(t + 50);
+                let open_ack = build_client_segment(
+                    rcv_nxt2,
+                    snd_nxt2,
+                    ACK,
+                    32_768,
+                    Some((ts_r2.wrapping_add(1), 0)),
+                    &[],
+                );
+                srv.input(t + 50, client_to_server_ip(), &open_ack).unwrap();
+            }
+            t += 200;
+
+            fast_srv.rpc_set_fast_egress(sid_f, 1, 1480);
+            let hot0 = *fast_srv.rpc_slot_hot(slot_f).unwrap();
+            assert!(hot0.fast_ok());
+            assert_eq!((hot0.hot_flags >> RPC_LOCAL_SCALE_SHIFT) & 0xF, 7);
+            assert_eq!(hot0.rcv_wnd_wire, 2048);
+
+            let peer_wnd = hot0.peer_wnd_wire;
+            let mut c_seq_f = hot0.rcv_nxt;
+            let mut c_ack_f = hot0.snd_nxt;
+            let mut c_ts_f = hot0.ts_recent.wrapping_add(1);
+
+            let (_, n_snd_nxt, n_rcv_nxt, n_ts_recent, _, _) = norm_srv.slots[sid_n.index()]
+                .as_ref()
+                .unwrap()
+                .connection
+                .batch_test_snapshot(t);
+            let mut c_seq_n = n_rcv_nxt;
+            let mut c_ack_n = n_snd_nxt;
+            let mut c_ts_n = n_ts_recent.wrapping_add(1);
+
+            // Warm both pairs with one completed fast-path round so `rx_bytes_delta > 0`
+            // before testing unread-RX injection + rewind.
+            let warm_req = b"warmup-request";
+            let warm_f = build_client_segment(
+                c_seq_f,
+                c_ack_f,
+                ACK | PSH,
+                peer_wnd,
+                Some((c_ts_f, 0)),
+                warm_req,
+            );
+            assert!(matches!(
+                fast_srv.rpc_rx_accept(slot_f, t as u32, key, &warm_f),
+                RpcRxOutcome::FastData { .. }
+            ));
+            c_seq_f = c_seq_f.wrapping_add(warm_req.len() as u32);
+            c_ts_f = c_ts_f.wrapping_add(1);
+            let mut hdr_out = [0u8; 32];
+            assert!(matches!(
+                fast_srv.rpc_tx_reply(slot_f, t as u32, (t / 1000) as u32, 4, 1, &mut hdr_out),
+                RpcTxOutcome::Fast { .. }
+            ));
+            c_ack_f = c_ack_f.wrapping_add(4);
+
+            let warm_n = build_client_segment(
+                c_seq_n,
+                c_ack_n,
+                ACK | PSH,
+                peer_wnd,
+                Some((c_ts_n, 0)),
+                warm_req,
+            );
+            norm_srv.input(t, client_to_server_ip(), &warm_n).unwrap();
+            let mut sink = [0u8; 64];
+            assert_eq!(norm_srv.read(sid_n, &mut sink).unwrap(), warm_req.len());
+            assert_eq!(norm_srv.write(sid_n, b"pong").unwrap(), 4);
+            assert_eq!(drain_tx(&mut norm_srv, t).len(), 1);
+            c_seq_n = c_seq_n.wrapping_add(warm_req.len() as u32);
+            c_ack_n = c_ack_n.wrapping_add(4);
+            c_ts_n = c_ts_n.wrapping_add(1);
+
+            // Now deliver a `req_len`-byte request on both servers (retiring the warmup flight),
+            // leaving `req_len - pre_read` bytes UNREAD before writing the reply!
+            t += 200;
+            let req: Vec<u8> = (0..req_len).map(|i| (i as u8).wrapping_mul(37).wrapping_add(1)).collect();
+            let pkt_f = build_client_segment(
+                c_seq_f,
+                c_ack_f,
+                ACK | PSH,
+                peer_wnd,
+                Some((c_ts_f, 0)),
+                &req,
+            );
+            assert!(matches!(
+                fast_srv.rpc_rx_accept(slot_f, t as u32, key, &pkt_f),
+                RpcRxOutcome::FastData {
+                    payload_len,
+                    retired_tx_slot: 1,
+                    ..
+                } if usize::from(payload_len) == req_len
+            ));
+            let pkt_n = build_client_segment(
+                c_seq_n,
+                c_ack_n,
+                ACK | PSH,
+                peer_wnd,
+                Some((c_ts_n, 0)),
+                &req,
+            );
+            norm_srv.input(t, client_to_server_ip(), &pkt_n).unwrap();
+
+            if pre_read != 0 {
+                let mut partial = vec![0u8; pre_read];
+                assert_eq!(norm_srv.read(sid_n, &mut partial).unwrap(), pre_read);
+                assert_eq!(partial, req[..pre_read]);
+            }
+
+            // Inject the unread (or partial-read remainder) fast-RX frame zero-copy
+            // into `Connection::receive` before writing the cold reply (using
+            // `advance(pre_read)` to match a real promoted frame's pinned truesize).
+            let mut frame = crate::RxFrame::copy_from_slice(&req);
+            if pre_read != 0 {
+                frame.advance(pre_read);
+            }
+            let mut unread = Some(frame);
+            assert!(fast_srv.rpc_inject_unread_rx(slot_f, &mut unread, t));
+            assert!(unread.is_none(), "successful injection must consume frame");
+            assert!(
+                !fast_srv.rpc_slot_hot(slot_f).unwrap().fast_ok(),
+                "slot must exit RPC_FAST_OK after unread RX injection"
+            );
+
+            // Second injection while queue is already non-empty must fail atomically
+            // and preserve the caller's frame intact.
+            let mut extra = Some(crate::RxFrame::copy_from_slice(b"extra"));
+            assert!(!fast_srv.rpc_inject_unread_rx(slot_f, &mut extra, t));
+            assert_eq!(extra.as_deref(), Some(&b"extra"[..]));
+
+            // Write reply BEFORE draining unread bytes -> wire window must match normal
+            // `select_receive_window` bit-for-bit!
+            assert_eq!(fast_srv.write(sid_f, b"reply").unwrap(), 5);
+            assert_eq!(norm_srv.write(sid_n, b"reply").unwrap(), 5);
+            let fast_tx = drain_tx(&mut fast_srv, t);
+            let norm_tx = drain_tx(&mut norm_srv, t);
+            assert_eq!(fast_tx.len(), 1);
+            assert_eq!(norm_tx.len(), 1);
+            let fast_seg = wire::parse_unchecked(fast_tx[0].0, &fast_tx[0].1).unwrap();
+            let norm_seg = wire::parse_unchecked(norm_tx[0].0, &norm_tx[0].1).unwrap();
+            assert_eq!(
+                fast_seg.header.window, norm_seg.header.window,
+                "write-before-read wire window mismatch for req_len={req_len} pre_read={pre_read}"
+            );
+            assert_eq!(
+                fast_seg.header.window, expected_wire_wnd,
+                "expected exact wire window {expected_wire_wnd} for req_len={req_len} pre_read={pre_read}"
+            );
+
+            // Now read the injected unread bytes via ordinary `Endpoint::read` and
+            // verify exact stream bytes, `receive_used`, and post-read window state.
+            let mut got_f = vec![0u8; req_len];
+            let mut got_n = vec![0u8; req_len];
+            let nf = fast_srv.read(sid_f, &mut got_f).unwrap();
+            let nn = norm_srv.read(sid_n, &mut got_n).unwrap();
+            assert_eq!(nf, req_len - pre_read);
+            assert_eq!(nn, req_len - pre_read);
+            assert_eq!(&got_f[..nf], &req[pre_read..]);
+            assert_eq!(&got_n[..nn], &req[pre_read..]);
+            assert_eq!(
+                fast_srv.transport_info(sid_f).unwrap().receive_used,
+                0
+            );
+            assert_eq!(
+                fast_srv.slots[sid_f.index()]
+                    .as_ref()
+                    .unwrap()
+                    .connection
+                    .rpc_test_window_state()
+                    .0,
+                norm_srv.slots[sid_n.index()]
+                    .as_ref()
+                    .unwrap()
+                    .connection
+                    .rpc_test_window_state()
+                    .0,
+            );
+        }
     }
 }

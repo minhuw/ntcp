@@ -1183,6 +1183,37 @@ impl RxQueue {
         }
     }
 
+    // Zero-copy append of an already-trimmed unread `RxFrame` (used by
+    // `Endpoint::rpc_inject_unread_rx` when promoting unread fast-path RX into
+    // the cold receive queue). Leaves `*backing` intact on empty or allocation
+    // refusal so callers can fall back without losing data.
+    pub(crate) fn append_owned_frame(
+        &mut self,
+        backing: &mut Option<RxFrame>,
+        push: bool,
+    ) -> Option<ReceiveOutcome> {
+        debug_assert!(self.can_append() && !self.eof && matches!(self.lend, Lend::None));
+        let frame = backing.as_ref()?;
+        if frame.is_empty() {
+            return None;
+        }
+        let inline = self.inorder.is_empty() && !frame.is_heap();
+        if !inline && self.inorder.try_reserve(1).is_err() {
+            return Some(ReceiveOutcome {
+                refused: true,
+                ..Default::default()
+            });
+        }
+        let frame = backing.take().unwrap();
+        if inline {
+            let outcome = self.account_append(&frame, push);
+            self.inorder.first = Some(frame);
+            Some(outcome)
+        } else {
+            Some(self.append_frame(frame, push))
+        }
+    }
+
     // Zero-copy batch append for a SW-GRO run of in-order backed frames.
     // Reserves deque capacity atomically before taking any frame so refusal
     // leaves every caller frame and the queue untouched.

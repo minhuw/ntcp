@@ -18153,6 +18153,62 @@ impl Connection {
         Ok((old_charge, new_charge))
     }
 
+    /// Rewind `receive` and `received_read` by `frame.len()` and append an
+    /// already-trimmed unread fast-path RX `RxFrame` zero-copy into
+    /// `Connection::receive` so cold `select_receive_window`, `read`, DRS, and
+    /// receive-memory accounting match ordinary ingress identically.
+    ///
+    /// Atomic on refusal: leaves `*frame`, `receive`, and `received_read`
+    /// unchanged when rejected.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn rpc_inject_unread_rx(
+        &mut self,
+        frame: &mut Option<crate::RxFrame>,
+    ) -> Result<Option<(usize, usize)>, ()> {
+        let Some(f) = frame.as_ref() else {
+            return Err(());
+        };
+        let len = f.len();
+        if len == 0
+            || len > u32::MAX as usize
+            || self.state == State::Closed
+            || self.read_closed
+            || self.receive_used != 0
+            || self.received_read < len as u64
+            || !self.receive.can_append()
+            || self.receive.has_data()
+            || self.receive.has_held_frames()
+            || self.receive.eof()
+            || self.cold.deferred_syn.is_some()
+        {
+            return Err(());
+        }
+        let orig_rcv_nxt = self.receive.next();
+        let start = Seq(orig_rcv_nxt.0.wrapping_sub(len as u32));
+        self.receive.reset_start(start)?;
+        let Some(outcome) = self.receive.append_owned_frame(frame, false) else {
+            let _ = self.receive.reset_start(orig_rcv_nxt);
+            return Err(());
+        };
+        if outcome.refused {
+            let _ = self.receive.reset_start(orig_rcv_nxt);
+            return Err(());
+        }
+        debug_assert_eq!(self.receive.next(), orig_rcv_nxt);
+        debug_assert_eq!(outcome.new_bytes, len);
+        self.receive_used = outcome.new_bytes;
+        self.received_read -= outcome.new_bytes as u64;
+        if self.cold.rcvq_seq > self.received_read {
+            self.cold.rcvq_seq = self.received_read;
+        }
+        self.measure_receive_scaling(outcome.new_bytes, outcome.new_bytes, outcome.truesize);
+        let offer = self.receive_mss();
+        self.received_mss.observe(outcome.new_bytes, true, offer);
+        self.events.set(Signal::Readable, true);
+        Ok(self.settle_receive_charge())
+    }
+
     /// Re-anchor an armed TLP deadline to `sent_at` capped by `rto`, matching
     /// ordinary single-flight departure timing.
     fn rpc_anchor_tlp_to(&mut self, sent_at: Instant, rto: Instant) {
