@@ -1482,4 +1482,67 @@ mod tests {
         assert_eq!(wheel.first(), None);
         assert_eq!(wheel.armed_count, 0);
     }
+
+    #[test]
+    fn socket_wheel_never_fires_early_across_all_13_levels_and_boundaries() {
+        for units_per_second in [1_000_000u64, 1_000_000_000u64] {
+            let g = TimerWheel::Internet.geometry(units_per_second).unwrap();
+            assert_eq!(g.levels, 13);
+            assert_eq!(g.slots, 64);
+            let tick = g.tick;
+
+            let mut wheel = SocketWheel::new(16, g).unwrap();
+            let base = 10_000 * tick;
+            wheel.forward(base);
+
+            // Verify every single one of the 13 levels (granules tick * 8^level)
+            // using a non-bucket-aligned offset so `bucket_start <= d - 1 < d`:
+            // `first()` must return exact `d` (never bucket floor), `due_by(d - 1)`
+            // must return `None` (never fires even 1 unit early), and `due_by(d)`
+            // must return `Some((d, slot))` at the exact tick.
+            for level in 0..u32::from(g.levels) {
+                let granule = tick << (LEVEL_SHIFT * level);
+                let delta_ticks = if level == 0 {
+                    37u64
+                } else {
+                    // Place strictly inside level `level` with a non-zero sub-granule
+                    // remainder so the bucket floor precedes `d` by `granule - 1`.
+                    (63u64 << (LEVEL_SHIFT * (level - 1))) + (3u64 << (LEVEL_SHIFT * level))
+                };
+                let d = base
+                    .saturating_add(delta_ticks.saturating_mul(tick))
+                    .saturating_add(granule - 1);
+                let slot = level as usize;
+                wheel.set(slot, Some(d));
+                assert_eq!(
+                    wheel.first(),
+                    Some((d, slot)),
+                    "level={level} units={units_per_second}"
+                );
+                assert_eq!(
+                    wheel.due_by(d - 1),
+                    None,
+                    "fired early at d-1 for level={level} units={units_per_second}"
+                );
+                assert_eq!(
+                    wheel.due_by(d),
+                    Some((d, slot)),
+                    "missed exact deadline d for level={level} units={units_per_second}"
+                );
+                wheel.reclaim(slot);
+                assert_eq!(wheel.first(), None);
+                // Reset wheel clock for the next level check.
+                wheel = SocketWheel::new(16, g).unwrap();
+                wheel.forward(base);
+            }
+
+            // Boundary check at u64::MAX - 1 vs u64::MAX.
+            wheel.set(0, Some(u64::MAX));
+            assert_eq!(wheel.first(), Some((u64::MAX, 0)));
+            assert_eq!(wheel.due_by(u64::MAX - 1), None);
+            assert_eq!(wheel.due_by(u64::MAX), Some((u64::MAX, 0)));
+            wheel.reclaim(0);
+            assert_eq!(wheel.first(), None);
+        }
+    }
 }

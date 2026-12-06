@@ -2148,6 +2148,7 @@ pub struct Endpoint {
     pub(crate) rpc_fast_active: usize,
     pub(crate) rpc_egress_armed: usize,
     pub(crate) rpc_rto_min_16us: u16,
+    pub(crate) rpc_ack_floor_quarter_us: u32,
     // The occupied `slots`, for counts over live connections.
     occupied: ReadyQueue,
     free: Vec<ConnectionId>,
@@ -2436,11 +2437,14 @@ impl Endpoint {
             .unwrap();
         let rpc_demux_seed = u64::from_ne_bytes(lookup_key[..8].try_into().unwrap());
         let rpc_demux = crate::RpcDemuxTable::try_new(count.saturating_mul(2), rpc_demux_seed)?;
-        let rpc_rto_min_16us = config
-            .connection
-            .rto_min_us
-            .div_ceil(16)
-            .min(u64::from(u16::MAX)) as u16;
+        let rpc_rto_min_16us = (config.connection.rto_min_us / 16)
+            .min(u64::from(u16::MAX))
+            .max(1) as u16;
+        let rpc_ack_floor_quarter_us = if config.connection.adaptive_ack {
+            (config.connection.delayed_ack_us.min(40_000) / 4) as u32
+        } else {
+            0
+        };
         let mut free = reserved_vec(count)?;
         free.extend((0..count).rev().map(|slot| ConnectionId {
             slot,
@@ -2559,6 +2563,7 @@ impl Endpoint {
             rpc_fast_active: 0,
             rpc_egress_armed: 0,
             rpc_rto_min_16us,
+            rpc_ack_floor_quarter_us,
             free,
             listeners,
             listener_generations,
@@ -5994,14 +5999,48 @@ impl Endpoint {
                                 run_end += 1;
                             }
                             if run_end - i >= 2 {
-                                let compressed = run_end - i - 1;
-                                let disp =
-                                    self.input_batch_segment(now, Some(index), &mut segments[run_end - 1])?;
-                                summary.acks_compressed += compressed;
-                                summary.processed += compressed
-                                    + usize::from(disp == InputDisposition::Processed);
-                                summary.dropped +=
-                                    usize::from(disp == InputDisposition::Dropped);
+                                // Preserve exact first causal-round RTT sample
+                                // when `last_sent >= rtt_sample_after`: deliver
+                                // `ACK_0` individually (setting `rtt_sample_after`),
+                                // then compress the remaining ACKs `i+1..run_end`
+                                // into `ACK_{run_end-1}` (which carries the exact
+                                // minimum & latest departure sample for `Rack`).
+                                let may_sample = conn.batch_pure_ack_may_sample_rtt();
+                                if may_sample {
+                                    let disp0 = self.input_batch_segment(
+                                        now,
+                                        Some(index),
+                                        &mut segments[i],
+                                    )?;
+                                    summary.processed +=
+                                        usize::from(disp0 == InputDisposition::Processed);
+                                    summary.dropped +=
+                                        usize::from(disp0 == InputDisposition::Dropped);
+                                    let tail_start = i + 1;
+                                    let compressed = (run_end - tail_start).saturating_sub(1);
+                                    let disp = self.input_batch_segment(
+                                        now,
+                                        Some(index),
+                                        &mut segments[run_end - 1],
+                                    )?;
+                                    summary.acks_compressed += compressed;
+                                    summary.processed += compressed
+                                        + usize::from(disp == InputDisposition::Processed);
+                                    summary.dropped +=
+                                        usize::from(disp == InputDisposition::Dropped);
+                                } else {
+                                    let compressed = run_end - i - 1;
+                                    let disp = self.input_batch_segment(
+                                        now,
+                                        Some(index),
+                                        &mut segments[run_end - 1],
+                                    )?;
+                                    summary.acks_compressed += compressed;
+                                    summary.processed += compressed
+                                        + usize::from(disp == InputDisposition::Processed);
+                                    summary.dropped +=
+                                        usize::from(disp == InputDisposition::Dropped);
+                                }
                                 i = run_end;
                                 continue;
                             }
@@ -19477,5 +19516,358 @@ mod route2_bulk_tests {
             FreshGroupPoll::Submitted { segments: 2, .. }
         ));
         assert!(!a.has_multi_segment_fresh(cid));
+    }
+
+    fn drain_all(ep: &mut Endpoint, now: Instant) -> Vec<(IpMetadata, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 2048];
+        loop {
+            let polled = ep.poll_transmit(now, &mut buf, 16).unwrap();
+            if let Some(pkt) = polled.packet {
+                out.push((pkt.ip, buf[..pkt.len].to_vec()));
+            }
+            if !polled.more_work {
+                break;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn pure_ack_compression_preserves_exact_first_causal_round_rtt_and_timers() {
+        let now = 1_000_000u64;
+        let mut cfg = bulk_config(true, None);
+        cfg.connection.congestion_algorithm = crate::CongestionAlgorithm::Cubic;
+        cfg.connection.nagle = false;
+
+        // Twin pairs: `a_batch` uses `Endpoint::input_batch` (pure-ACK compression),
+        // `a_plain` delivers every pure ACK individually via `Endpoint::input`.
+        let (mut a_batch, _b1, cid_b, _sid1) = establish_pair(cfg.clone(), bulk_config(true, None), now);
+        let (mut a_plain, _b2, cid_p, _sid2) = establish_pair(cfg, bulk_config(true, None), now);
+        a_batch.slots[cid_b.slot]
+            .as_mut()
+            .unwrap()
+            .connection
+            .batch_test_enter_ca();
+        a_plain.slots[cid_p.slot]
+            .as_mut()
+            .unwrap()
+            .connection
+            .batch_test_enter_ca();
+
+        let mss = a_batch.transport_info(cid_b).unwrap().mss as usize;
+        let seg_payload = vec![0x61u8; mss];
+        // Transmit 4 segments at STRICTLY DISTINCT departure timestamps
+        // (100 us apart) so `ACK_0` carries a different RTT sample (2300 us)
+        // than `ACK_3` (2000 us)!
+        let mut t_tx = now + 10_000;
+        let mut ack_edges_b = Vec::new();
+        let mut ack_edges_p = Vec::new();
+        for _ in 0..4 {
+            assert_eq!(a_batch.write(cid_b, &seg_payload), Ok(mss));
+            let tx_b = drain_all(&mut a_batch, t_tx);
+            assert_eq!(tx_b.len(), 1);
+            let h_b = wire::parse_unchecked(tx_b[0].0, &tx_b[0].1).unwrap();
+            ack_edges_b.push((
+                h_b.header.sequence.wrapping_add(mss as u32),
+                h_b.options.timestamps.unwrap().0,
+            ));
+
+            assert_eq!(a_plain.write(cid_p, &seg_payload), Ok(mss));
+            let tx_p = drain_all(&mut a_plain, t_tx);
+            assert_eq!(tx_p.len(), 1);
+            let h_p = wire::parse_unchecked(tx_p[0].0, &tx_p[0].1).unwrap();
+            ack_edges_p.push((
+                h_p.header.sequence.wrapping_add(mss as u32),
+                h_p.options.timestamps.unwrap().0,
+            ));
+            t_tx += 100;
+        }
+
+        // Deliver all 4 pure ACKs in one batch at `now_ack = t_tx + 2_000`:
+        // `ACK_0` must supply the exact 1st causal-round sample (`RttEstimator`),
+        // while `ACK_1..ACK_3` compress cleanly and keep `Rack::min_rtt` & `Rack::rtt` exact!
+        let now_ack = t_tx + 2_000;
+        let ip_in = IpMetadata {
+            source: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+            destination: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+        };
+        let (_, _, rcv_b, ts_b, _, _) = a_batch.slots[cid_b.slot]
+            .as_ref()
+            .unwrap()
+            .connection
+            .batch_test_snapshot(now_ack);
+        let (_, _, rcv_p, ts_p, _, _) = a_plain.slots[cid_p.slot]
+            .as_ref()
+            .unwrap()
+            .connection
+            .batch_test_snapshot(now_ack);
+
+        let mut raw_b = Vec::new();
+        for (k, &(ack_edge, tsecr)) in ack_edges_b.iter().enumerate() {
+            let mut pkt = vec![0u8; 64];
+            let mut opt_buf = [0u8; 40];
+            let opt_len = wire::write_options(
+                &wire::Options {
+                    timestamps: Some((ts_b.wrapping_add(k as u32 + 1), tsecr)),
+                    ..Default::default()
+                },
+                &mut opt_buf,
+            );
+            let n = wire::encode(
+                ip_in,
+                wire::Header {
+                    source_port: 9000,
+                    destination_port: 41000,
+                    sequence: rcv_b,
+                    acknowledgment: ack_edge,
+                    flags: wire::ACK,
+                    window: 512,
+                    urgent_pointer: 0,
+                },
+                &opt_buf[..opt_len],
+                &[],
+                &mut pkt,
+            )
+            .unwrap();
+            pkt.truncate(n);
+            raw_b.push(pkt);
+        }
+        let mut batch_segs: Vec<BatchSegment<'_>> = raw_b
+            .iter()
+            .map(|p| BatchSegment {
+                ip: ip_in,
+                traffic_class: 0,
+                tcp: p.as_slice(),
+                metadata: crate::RxPacketMetadata::default(),
+                backing: None,
+                rss_hash: 0x1234,
+            })
+            .collect();
+        let sum = a_batch.input_batch(now_ack, &mut batch_segs).unwrap();
+        assert_eq!(sum.processed, 4);
+        assert_eq!(sum.acks_compressed, 2); // ACK_0 peeled for exact RTT, ACK_1..3 compressed!
+
+        for (k, &(ack_edge, tsecr)) in ack_edges_p.iter().enumerate() {
+            let mut pkt = vec![0u8; 64];
+            let mut opt_buf = [0u8; 40];
+            let opt_len = wire::write_options(
+                &wire::Options {
+                    timestamps: Some((ts_p.wrapping_add(k as u32 + 1), tsecr)),
+                    ..Default::default()
+                },
+                &mut opt_buf,
+            );
+            let n = wire::encode(
+                ip_in,
+                wire::Header {
+                    source_port: 9000,
+                    destination_port: 41000,
+                    sequence: rcv_p,
+                    acknowledgment: ack_edge,
+                    flags: wire::ACK,
+                    window: 512,
+                    urgent_pointer: 0,
+                },
+                &opt_buf[..opt_len],
+                &[],
+                &mut pkt,
+            )
+            .unwrap();
+            pkt.truncate(n);
+            a_plain.input(now_ack, ip_in, &pkt).unwrap();
+        }
+
+        assert_eq!(
+            a_batch.slots[cid_b.slot]
+                .as_ref()
+                .unwrap()
+                .connection
+                .rpc_test_rtt_state(),
+            a_plain.slots[cid_p.slot]
+                .as_ref()
+                .unwrap()
+                .connection
+                .rpc_test_rtt_state(),
+            "pure-ACK compression must preserve exact RttEstimator and Rack RTT state"
+        );
+        assert_eq!(a_batch.next_deadline(), a_plain.next_deadline());
+    }
+
+    #[test]
+    fn sw_gro_adaptive_ack_ato_and_hw_lro_backed_admission_match_normal_path() {
+        let now = 1_000_000u64;
+        let mut s_cfg = bulk_config(true, None);
+        s_cfg.connection.adaptive_ack = true;
+        s_cfg.connection.delayed_ack_us = 200_000;
+
+        // Twin server pairs for SW GRO vs per-segment delivery while `ack_ato > ack_floor`.
+        let (a1, mut b_gro, cid1, sid_gro) = establish_pair(bulk_config(true, None), s_cfg.clone(), now);
+        let (_a2, mut b_plain, _cid2, sid_plain) = establish_pair(bulk_config(true, None), s_cfg.clone(), now);
+        let mss = a1.transport_info(cid1).unwrap().mss as usize;
+        // Raise both servers' `ack_ato` above `ack_floor` (40 ms) via a 25 ms gap,
+        // and exhaust `ack_quick` so both are in steady adaptive delayed-ACK mode.
+        let ip_c2s = IpMetadata {
+            source: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            destination: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+        };
+        let mut seq_g = b_gro.slots[sid_gro.slot].as_ref().unwrap().connection.batch_rcv_nxt().0;
+        let mut seq_p = b_plain.slots[sid_plain.slot].as_ref().unwrap().connection.batch_rcv_nxt().0;
+        let (una_g, _, _, ts_g, _, _) = b_gro.slots[sid_gro.slot].as_ref().unwrap().connection.batch_test_snapshot(now);
+        let (una_p, _, _, ts_p, _, _) = b_plain.slots[sid_plain.slot].as_ref().unwrap().connection.batch_test_snapshot(now);
+        b_gro.slots[sid_gro.slot].as_mut().unwrap().connection.batch_test_set_ack_quick(0);
+        b_plain.slots[sid_plain.slot].as_mut().unwrap().connection.batch_test_set_ack_quick(0);
+
+        let build_data = |seq: u32, ack: u32, ts: u32, flags: u8, payload: &[u8]| {
+            let mut pkt = vec![0u8; 64 + payload.len()];
+            let mut opt_buf = [0u8; 40];
+            let opt_len = wire::write_options(
+                &wire::Options {
+                    timestamps: Some((ts, 0)),
+                    ..Default::default()
+                },
+                &mut opt_buf,
+            );
+            let n = wire::encode(
+                ip_c2s,
+                wire::Header {
+                    source_port: 41000,
+                    destination_port: 9000,
+                    sequence: seq,
+                    acknowledgment: ack,
+                    flags,
+                    window: 512,
+                    urgent_pointer: 0,
+                },
+                &opt_buf[..opt_len],
+                payload,
+                &mut pkt,
+            )
+            .unwrap();
+            pkt.truncate(n);
+            pkt
+        };
+
+        // Prime two segments 25 ms apart so both servers have `ack_ato == 45 ms > 40 ms`.
+        let p0_g = build_data(seq_g, una_g, ts_g + 1, wire::ACK, &vec![1u8; mss]);
+        let p0_p = build_data(seq_p, una_p, ts_p + 1, wire::ACK, &vec![1u8; mss]);
+        b_gro.input(now + 10_000, ip_c2s, &p0_g).unwrap();
+        b_plain.input(now + 10_000, ip_c2s, &p0_p).unwrap();
+        seq_g = seq_g.wrapping_add(mss as u32);
+        seq_p = seq_p.wrapping_add(mss as u32);
+        let _ = drain_all(&mut b_gro, now + 10_000);
+        let _ = drain_all(&mut b_plain, now + 10_000);
+        b_gro.slots[sid_gro.slot].as_mut().unwrap().connection.batch_test_set_ack_quick(0);
+        b_plain.slots[sid_plain.slot].as_mut().unwrap().connection.batch_test_set_ack_quick(0);
+
+        let p1_g = build_data(seq_g, una_g, ts_g + 2, wire::ACK, &vec![2u8; mss]);
+        let p1_p = build_data(seq_p, una_p, ts_p + 2, wire::ACK, &vec![2u8; mss]);
+        b_gro.input(now + 35_000, ip_c2s, &p1_g).unwrap();
+        b_plain.input(now + 35_000, ip_c2s, &p1_p).unwrap();
+        seq_g = seq_g.wrapping_add(mss as u32);
+        seq_p = seq_p.wrapping_add(mss as u32);
+        let _ = drain_all(&mut b_gro, now + 35_000);
+        let _ = drain_all(&mut b_plain, now + 35_000);
+        let mut sink = vec![0u8; mss * 4];
+        let _ = b_gro.read(sid_gro, &mut sink);
+        let _ = b_plain.read(sid_plain, &mut sink);
+
+        // Now deliver 4 contiguous segments in one SW GRO burst at `now + 36_000`
+        // (ending with a short PSH tail) and compare exact `ack_ato`, `ack_pending`,
+        // `ack_deadline`, `ts_recent`, and `next_deadline` against per-segment delivery!
+        let burst_now = now + 36_000;
+        let mut raw_g = Vec::new();
+        let mut raw_p = Vec::new();
+        for (k, &len) in [mss, mss, mss, 500usize].iter().enumerate() {
+            let flags = if k == 3 { wire::ACK | wire::PSH } else { wire::ACK };
+            raw_g.push(build_data(
+                seq_g,
+                una_g,
+                ts_g + 10 + k as u32,
+                flags,
+                &vec![(k + 3) as u8; len],
+            ));
+            raw_p.push(build_data(
+                seq_p,
+                una_p,
+                ts_p + 10 + k as u32,
+                flags,
+                &vec![(k + 3) as u8; len],
+            ));
+            seq_g = seq_g.wrapping_add(len as u32);
+            seq_p = seq_p.wrapping_add(len as u32);
+        }
+        let mut batch_segs: Vec<BatchSegment<'_>> = raw_g
+            .iter()
+            .map(|p| BatchSegment {
+                ip: ip_c2s,
+                traffic_class: 0,
+                tcp: p.as_slice(),
+                metadata: crate::RxPacketMetadata::default(),
+                backing: None,
+                rss_hash: 0x5678,
+            })
+            .collect();
+        let sum = b_gro.input_batch(burst_now, &mut batch_segs).unwrap();
+        assert_eq!(sum.gro_coalesced, 3);
+        for p in &raw_p {
+            b_plain.input(burst_now, ip_c2s, p).unwrap();
+        }
+        assert_eq!(
+            b_gro.slots[sid_gro.slot].as_ref().unwrap().connection.rpc_test_ack_state(),
+            b_plain.slots[sid_plain.slot].as_ref().unwrap().connection.rpc_test_ack_state(),
+            "SW GRO adaptive ack_ato / ack_pending / ack_deadline must match per-segment delivery"
+        );
+        assert_eq!(
+            b_gro.slots[sid_gro.slot].as_ref().unwrap().connection.batch_test_snapshot(burst_now).3,
+            b_plain.slots[sid_plain.slot].as_ref().unwrap().connection.batch_test_snapshot(burst_now).3,
+            "SW GRO ts_recent must match per-segment delivery"
+        );
+        assert_eq!(b_gro.next_deadline(), b_plain.next_deadline());
+
+        // HW LRO backed admission (`input_backed_gro_in`) vs non-backed `input_with_metadata`:
+        // confirm identical immediate ACK (`>= 2` segs), `ts_recent`, `ack_state`, and timers.
+        let (_c_lro1, mut lro_backed, _cl1, sl1) = establish_pair(bulk_config(true, None), s_cfg.clone(), now);
+        let (_c_lro2, mut lro_plain, _cl2, sl2) = establish_pair(bulk_config(true, None), s_cfg, now);
+        let (u1, _, r1, t1, _, _) = lro_backed.slots[sl1.slot].as_ref().unwrap().connection.batch_test_snapshot(now);
+        let (u2, _, r2, t2, _, _) = lro_plain.slots[sl2.slot].as_ref().unwrap().connection.batch_test_snapshot(now);
+        let lro_payload = vec![0x99u8; mss * 4];
+        let seg_lro1 = build_data(r1, u1, t1 + 5, wire::ACK, &lro_payload);
+        let seg_lro2 = build_data(r2, u2, t2 + 5, wire::ACK, &lro_payload);
+        let meta = crate::RxPacketMetadata {
+            tcp_segment_size: core::num::NonZeroU16::new(mss as u16),
+            ..Default::default()
+        };
+        let frame = crate::RxFrame::copy_from_slice(&seg_lro1);
+        lro_backed
+            .input_frame(
+                now + 1000,
+                ip_c2s,
+                0,
+                Ipv4Options::default(),
+                frame,
+                meta,
+            )
+            .unwrap();
+        lro_plain
+            .input_with_metadata(
+                now + 1000,
+                ip_c2s,
+                0,
+                Ipv4Options::default(),
+                &seg_lro2,
+                meta,
+            )
+            .unwrap();
+        assert_eq!(
+            lro_backed.slots[sl1.slot].as_ref().unwrap().connection.rpc_test_ack_state(),
+            lro_plain.slots[sl2.slot].as_ref().unwrap().connection.rpc_test_ack_state(),
+            "HW LRO backed admission must match non-backed ACK state identically"
+        );
+        assert!(
+            lro_backed.slots[sl1.slot].as_ref().unwrap().connection.rpc_test_ack_state().0,
+            "HW LRO >= 2 segments must arm immediate ACK"
+        );
+        assert_eq!(lro_backed.next_deadline(), lro_plain.next_deadline());
     }
 }

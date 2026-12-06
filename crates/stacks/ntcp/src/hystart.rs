@@ -35,6 +35,11 @@ pub(crate) struct HyStart {
 }
 
 impl HyStart {
+    #[inline]
+    pub(crate) fn in_round_or_css(&self) -> bool {
+        self.window_end.is_some() || self.baseline.is_some()
+    }
+
     #[cfg(test)]
     pub(crate) fn test_state(&self) -> (u8, Option<u64>, u8, Option<Seq>) {
         (
@@ -42,6 +47,32 @@ impl HyStart {
             self.baseline,
             self.css_rounds,
             self.window_end,
+        )
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn test_full_state(
+        &self,
+    ) -> (
+        Option<Seq>,
+        Option<Seq>,
+        Option<u64>,
+        Option<u64>,
+        u8,
+        Option<u64>,
+        u8,
+        u8,
+    ) {
+        (
+            self.window_end,
+            self.unpaced_end,
+            self.last_min,
+            self.current_min,
+            self.samples,
+            self.baseline,
+            self.css_rounds,
+            self.fraction,
         )
     }
 

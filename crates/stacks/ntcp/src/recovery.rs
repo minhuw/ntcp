@@ -165,11 +165,15 @@ impl RttEstimator {
     }
 
     /// Synchronize RFC 6298 estimator state computed on the 1-CL RPC fast path
-    /// back into the general `RttEstimator` on fast-path exit.
-    pub(crate) fn sync_from_fast(&mut self, srtt_ticks: u64, variance_ticks: u64, rto_ticks: u64) {
+    /// back into the general `RttEstimator` on fast-path exit, recomputing
+    /// exact RTO directly from `srtt_ticks` and `variance_ticks` (zero 16 us
+    /// quantization error).
+    pub(crate) fn sync_from_fast(&mut self, srtt_ticks: u64, variance_ticks: u64) {
         self.srtt = Some(srtt_ticks);
         self.variance = variance_ticks;
-        self.rto = rto_ticks.clamp(self.minimum, self.maximum);
+        self.rto = srtt_ticks
+            .saturating_add(variance_ticks.saturating_mul(4).max(self.resolution))
+            .clamp(self.minimum, self.maximum);
     }
 }
 
@@ -402,6 +406,57 @@ impl Congestion {
 
     pub(crate) fn has_hystart(&self) -> bool {
         self.hystart.is_some()
+    }
+
+    #[inline]
+    pub(crate) fn is_cubic(&self) -> bool {
+        self.cubic.is_some()
+    }
+
+    #[inline]
+    pub(crate) fn hystart_in_round_or_css(&self) -> bool {
+        self.hystart.as_ref().is_some_and(HyStart::in_round_or_css)
+    }
+
+    /// Synchronize a single-flight fast-path RPC round (`ack == snd_nxt`,
+    /// non-cwnd-limited) into HyStart++ and CUBIC so fast-path exit preserves
+    /// exact normal-path `HyStart` state (`last_min`, `unpaced_end`) and
+    /// CUBIC's app-limited epoch pause.
+    pub(crate) fn rpc_sync_hystart_single_round(
+        &mut self,
+        now: u64,
+        srtt: Option<u64>,
+        ack: Seq,
+        rtt_ticks: u64,
+    ) {
+        if let Some(cubic) = &mut self.cubic {
+            cubic.prepare_ack(now, srtt, ack, 0, false);
+            if !self.congestion_avoidance
+                && self.cwnd <= self.ssthresh
+                && let Some(hystart) = &mut self.hystart
+            {
+                let finished = hystart.finish_single_ack_round(ack, Some(rtt_ticks));
+                debug_assert!(finished);
+            }
+            cubic.ack_flight(0, self.cwnd);
+        }
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn test_hystart_full(
+        &self,
+    ) -> Option<(
+        Option<Seq>,
+        Option<Seq>,
+        Option<u64>,
+        Option<u64>,
+        u8,
+        Option<u64>,
+        u8,
+        u8,
+    )> {
+        self.hystart.as_ref().map(HyStart::test_full_state)
     }
 
     // Caller invokes only after committed data output and SND.NXT accounting.
