@@ -16309,6 +16309,7 @@ impl Connection {
         generation: u16,
         now: Instant,
         rto_min_16us: u16,
+        defer_pending_ack: bool,
     ) -> Option<crate::HotRpcConn> {
         use crate::rpc_fast::{
             HotRpcConn, RPC_FAST_OK, RPC_FLAG_HAS_COLD, RPC_FLAG_SCALING, RPC_FLAG_TIMESTAMPS,
@@ -16380,8 +16381,11 @@ impl Connection {
             || self.send_memory_waiting
             || self.local_resource.is_some()
             || self.local_refusals
-            || self.ack_pending
-            || self.last_ack_sent != self.receive.next()
+            || self.unacked_segments > 1
+            || (self.ack_pending
+                && (!defer_pending_ack
+                    || self.config.delayed_ack_us == 0
+                    || self.last_ack_sent == self.receive.next()))
             || self.config.rto_min_us > u64::from(u16::MAX) * 16
         {
             return None;
@@ -16469,6 +16473,15 @@ impl Connection {
         }
         if self.config.tcp_checksum_offload {
             hot_flags |= RPC_FLAG_TX_CSUM_OFFLOAD;
+        }
+        let has_pending_ack = self.ack_pending
+            || self.ack_deadline.is_some()
+            || self.last_ack_sent != self.receive.next();
+        if has_pending_ack {
+            hot_flags |= crate::rpc_fast::RPC_FLAG_ACK_PENDING;
+            if self.last_ack_sent != self.receive.next() {
+                hot_flags |= crate::rpc_fast::RPC_FLAG_ACK_DELAYED;
+            }
         }
 
         Some(HotRpcConn {
@@ -16680,6 +16693,34 @@ impl Connection {
             }
             self.arm_work();
         }
+    }
+
+    /// Convert a cold pending single-segment data ACK into a delayed-ACK
+    /// safety deadline when `HotRpcConn` takes ownership of piggybacking the
+    /// ACK on the upcoming fast-path reply.
+    pub(crate) fn rpc_defer_pending_ack_to_fast(&mut self, now: Instant) -> bool {
+        if !self.ack_pending {
+            return false;
+        }
+        self.ack_pending = false;
+        if self.ack_deadline.is_none() && self.config.delayed_ack_us != 0 {
+            let ato = if self.ack_ato != 0 {
+                self.ack_ato
+            } else {
+                u64::from(self.ack_max)
+            };
+            self.ack_deadline = Some(self.now.max(now).saturating_add(ato));
+        }
+        true
+    }
+
+    /// Clear a stale cold delayed-ACK deadline after a fast-path `rpc_tx_reply`
+    /// already piggybacked the ACK.
+    pub(crate) fn rpc_clear_satisfied_ack_deadline(&mut self) {
+        self.ack_deadline = None;
+        self.ack_pending = false;
+        self.unacked_segments = 0;
+        self.unacked_bytes = 0;
     }
 
     #[cfg(test)]

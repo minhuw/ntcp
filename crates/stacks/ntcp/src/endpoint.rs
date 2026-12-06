@@ -450,6 +450,11 @@ impl ReadUpdate {
         } else {
             endpoint.refresh_in_turn(index, finish);
         }
+        if endpoint.rpc_cold_meta[index].neigh_id != crate::RPC_NONE_U16
+            && !endpoint.hot_rpc[index].fast_ok()
+        {
+            endpoint.rpc_try_arm_slot(index, true);
+        }
     }
 }
 
@@ -1386,7 +1391,7 @@ pub(crate) struct Slot {
     fast_open_owner: Option<ListenerId>,
     // While the connection waits for memory (`memory_waiters`), when it
     // looks again whether its growth fits (`memory_throttled`).
-    memory_retry: Option<Instant>,
+    pub(crate) memory_retry: Option<Instant>,
     // Boxed, so a table of `max_connections` slots holds pointers rather
     // than ~10 KB connections, and a connection moves into and out of its
     // slot by pointer.
@@ -1598,7 +1603,7 @@ impl Slot {
     // The slot's next timer: the connection's, or the retry of a wait for
     // memory if that comes first.
     #[inline(always)]
-    fn deadline(&self) -> Option<Instant> {
+    pub(crate) fn deadline(&self) -> Option<Instant> {
         match (self.connection.scheduled_deadline(), self.memory_retry) {
             (Some(deadline), Some(retry)) => Some(deadline.min(retry)),
             (deadline, retry) => deadline.or(retry),
@@ -1778,7 +1783,7 @@ pub struct Endpoint {
     listeners: Vec<Option<Listener>>,
     listener_generations: Vec<u64>,
     tuples: TupleTable,
-    output: ReadyQueue,
+    pub(crate) output: ReadyQueue,
     events: ReadyQueue,
     advice: ReadyQueue,
     cleanup: ReadyQueue,
@@ -1804,7 +1809,7 @@ pub struct Endpoint {
     // MemoryCounters::ledger_split_refusals, taken from connections at
     // their refresh and reclaim.
     ledger_split_refusals: u64,
-    deadlines: SocketTimers,
+    pub(crate) deadlines: SocketTimers,
     timer_turn: TimerTurn,
     // The owner's timer wheel geometry: how far ahead a timer may be set.
     timer_wheel: crate::TimerWheelGeometry,
@@ -4719,7 +4724,7 @@ impl Endpoint {
         if self.rpc_cold_meta[index].neigh_id != crate::RPC_NONE_U16
             && !self.hot_rpc[index].fast_ok()
         {
-            self.rpc_try_arm_slot(index);
+            self.rpc_try_arm_slot(index, false);
         }
     }
 
@@ -4733,7 +4738,7 @@ impl Endpoint {
             if self.rpc_cold_meta[index].neigh_id != crate::RPC_NONE_U16
                 && !self.hot_rpc[index].fast_ok()
             {
-                self.rpc_try_arm_slot(index);
+                self.rpc_try_arm_slot(index, false);
             }
         }
     }
@@ -8422,6 +8427,19 @@ impl Endpoint {
                 drained = true;
                 break;
             };
+            // A cold delayed-ACK deadline that was already satisfied by a
+            // fast-path piggybacked reply is cleared in place without kicking
+            // the connection off `RPC_FAST_OK`.
+            if self.rpc_fast_active != 0
+                && self.hot_rpc[index].fast_ok()
+                && (self.hot_rpc[index].hot_flags & crate::RPC_FLAG_ACK_PENDING) == 0
+            {
+                if let Some(slot) = self.slots[index].as_mut() {
+                    slot.connection.rpc_clear_satisfied_ack_deadline();
+                    self.deadlines.set(index, slot.deadline());
+                }
+                continue;
+            }
             self.with_owner_turn(self.id(index), |endpoint, finish| -> Result<(), EndpointError> {
                 let slot = endpoint.slots[index].as_mut().unwrap();
                 let retry = slot.memory_retry.is_some_and(|deadline| deadline <= now);

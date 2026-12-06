@@ -604,7 +604,7 @@ impl Endpoint {
         }
         self.rpc_cold_meta[idx].neigh_id = neigh_id;
         self.rpc_cold_meta[idx].path_mtu_payload = path_mtu_payload;
-        self.rpc_try_arm_slot(idx);
+        self.rpc_try_arm_slot(idx, true);
     }
 
     /// Invalidate `RPC_FAST_OK` on every connection (called by `ntcp-host` on
@@ -843,8 +843,14 @@ impl Endpoint {
 
     /// Populate `HotRpcConn` and register in `rpc_demux` when slot `index` has
     /// a valid cached `neigh_id` and satisfies all fast-path eligibility gates.
+    ///
+    /// When `defer_pending_ack` is `true` (e.g. immediately after `read()` or
+    /// `rpc_set_fast_egress`), a single-segment quick-ACK `ack_pending` is
+    /// converted to a delayed-ACK safety timer so the upcoming `rpc_tx_reply`
+    /// can piggyback it on the fast path. Timer/refresh paths pass `false` so
+    /// an expired delayed ACK is transmitted immediately instead of re-deferred.
     #[inline]
-    pub(crate) fn rpc_try_arm_slot(&mut self, index: usize) -> bool {
+    pub(crate) fn rpc_try_arm_slot(&mut self, index: usize, defer_pending_ack: bool) -> bool {
         let Some(meta) = self.rpc_cold_meta.get(index) else {
             return false;
         };
@@ -862,7 +868,12 @@ impl Endpoint {
         let Some(s) = self.slots.get(index).and_then(Option::as_ref) else {
             return false;
         };
-        if !s.mapped || s.released || s.listener.is_some() || !s.ipv4_options.is_empty() {
+        if !s.mapped
+            || s.released
+            || s.listener.is_some()
+            || !s.ipv4_options.is_empty()
+            || s.memory_retry.is_some()
+        {
             return false;
         }
         let Some(hot) = s.connection.rpc_fast_candidate(
@@ -871,6 +882,7 @@ impl Endpoint {
             s.generation as u16,
             self.now,
             self.rpc_rto_min_16us,
+            defer_pending_ack,
         ) else {
             return false;
         };
@@ -897,6 +909,19 @@ impl Endpoint {
         meta.enter_now_us64 = now_us64;
         meta.rx_wrap_hi = 0;
         meta.tx_wrap_hi = 0;
+
+        // If `HotRpcConn` took ownership of a single-segment unacked request's
+        // pending ACK (so the upcoming `rpc_tx_reply` can piggyback it), remove
+        // the slot from the slow output queue and keep a delayed-ACK safety
+        // timer in `deadlines` in case the application does not reply in time.
+        if (hot.hot_flags & RPC_FLAG_ACK_PENDING) != 0 {
+            let now = self.now;
+            let slot = self.slots[index].as_mut().unwrap();
+            if slot.connection.rpc_defer_pending_ack_to_fast(now) {
+                self.output.remove(index);
+                self.deadlines.set(index, slot.deadline());
+            }
+        }
 
         self.hot_rpc[index] = hot;
         self.rpc_fast_active += 1;
@@ -1678,5 +1703,149 @@ mod tests {
         server.set_hop_limit(sid, 32).unwrap();
         assert!(!server.rpc_slot_hot(slot).unwrap().fast_ok());
         assert_eq!(server.rpc_slot_hot(slot).unwrap().neigh_id, RPC_NONE_U16);
+    }
+
+    #[test]
+    fn ping_pong_regraduation_after_slow_fallback_and_set_nagle() {
+        let (_client, mut server, _cid, sid, _now) = establish_pair(true, true);
+        let slot = sid.index() as u32;
+        let key = server_key();
+
+        // 1. Arm egress, then call `set_nagle(sid, false)` (as `owner.rs` does
+        //    right after `accept()`): connection must remain/re-arm `RPC_FAST_OK`.
+        server.rpc_set_fast_egress(sid, 8, 1480);
+        assert!(server.rpc_slot_hot(slot).unwrap().fast_ok());
+        server.set_nagle(sid, false).unwrap();
+        assert!(
+            server.rpc_slot_hot(slot).unwrap().fast_ok(),
+            "set_nagle must re-arm RPC_FAST_OK on a clean connection"
+        );
+
+        let hot0 = *server.rpc_slot_hot(slot).unwrap();
+        let peer_wnd = (hot0.pred_flags & 0xffff) as u16;
+        let mut c_seq = hot0.rcv_nxt;
+        let mut c_ack = hot0.snd_nxt;
+        let mut c_ts = hot0.ts_recent.wrapping_add(1);
+
+        // 2. Simulate a slow-path ping-pong RPC request (e.g. peer window changed
+        //    on this request, forcing slow-path `input` + `read()`).
+        let new_wnd = peer_wnd.saturating_sub(1).max(32);
+        let req1 = b"slow-path-req-18by";
+        let pkt1 = build_client_segment(c_seq, c_ack, ACK | PSH, new_wnd, Some((c_ts, 0)), req1);
+        assert_eq!(server.rpc_rx_accept(slot, 10_000, key, &pkt1), RpcRxOutcome::SlowPath);
+        server.input(10_000, client_to_server_ip(), &pkt1).unwrap();
+        c_seq = c_seq.wrapping_add(req1.len() as u32);
+        // While unread request data sits in `receive`, connection stays cold.
+        assert!(!server.rpc_slot_hot(slot).unwrap().fast_ok());
+
+        // App drains the request via slow `read()` -> MUST immediately re-arm
+        // `RPC_FAST_OK` with `RPC_FLAG_ACK_PENDING | RPC_FLAG_ACK_DELAYED`
+        // (and NOT leave a standalone pure ACK queued in `output`)!
+        let mut read_buf = [0u8; 64];
+        let n = server.read(sid, &mut read_buf).unwrap();
+        assert_eq!(&read_buf[..n], req1);
+        let hot_rearmed = *server.rpc_slot_hot(slot).unwrap();
+        assert!(
+            hot_rearmed.fast_ok(),
+            "ping-pong read() must immediately re-arm RPC_FAST_OK"
+        );
+        assert_ne!(hot_rearmed.hot_flags & RPC_FLAG_ACK_PENDING, 0);
+        assert_ne!(hot_rearmed.hot_flags & RPC_FLAG_ACK_DELAYED, 0);
+        assert_eq!((hot_rearmed.pred_flags & 0xffff) as u16, new_wnd);
+        assert!(
+            !server.has_pending_output(),
+            "fast-armed delayed ACK must not trigger a slow pure-ACK poll before reply"
+        );
+
+        // App immediately replies on the 1-CL fast path -> piggybacks ACK and
+        // clears `ACK_PENDING | ACK_DELAYED`!
+        let reply1 = b"fast-reply-piggyback-ack";
+        let mut hdr = [0u8; 32];
+        assert_eq!(
+            server.rpc_tx_reply(slot, 10_010, 10, reply1.len() as u16, 55, &mut hdr),
+            RpcTxOutcome::Fast {
+                tcp_header_len: 32,
+                neigh_id: 8,
+                ipv4_dst_be: u32::from_ne_bytes(CLIENT_IP.octets()),
+                replaced_tx_slot: RPC_NONE_U16,
+            }
+        );
+        let wire_seg = finalize_partial_tcp_checksum(&hdr[..32], reply1);
+        let parsed = wire::parse(server_to_client_ip(), &wire_seg).unwrap();
+        assert_eq!(parsed.header.acknowledgment, c_seq);
+        assert_eq!(parsed.payload, reply1);
+        c_ack = c_ack.wrapping_add(reply1.len() as u32);
+
+        // Passing the old 40 ms delayed-ACK deadline via `on_timeout` must clear
+        // the stale cold deadline WITHOUT kicking the slot off `RPC_FAST_OK` or
+        // disturbing `HAS_FLIGHT`!
+        server.on_timeout(60_000, 16).unwrap();
+        let hot_after_timer = *server.rpc_slot_hot(slot).unwrap();
+        assert!(hot_after_timer.fast_ok());
+        assert!(hot_after_timer.has_flight());
+        assert_eq!(hot_after_timer.tx_slot, 55);
+
+        // Next request hits the 1-CL fast path and retires `tx_slot = 55`!
+        c_ts = c_ts.wrapping_add(1);
+        let req2 = b"fast-path-req-next";
+        let pkt2 = build_client_segment(c_seq, c_ack, ACK | PSH, new_wnd, Some((c_ts, 0)), req2);
+        assert_eq!(
+            server.rpc_rx_accept(slot, 60_020, key, &pkt2),
+            RpcRxOutcome::FastData {
+                slot,
+                payload_offset: 32,
+                payload_len: req2.len() as u16,
+                retired_tx_slot: 55,
+            }
+        );
+        c_seq = c_seq.wrapping_add(req2.len() as u32);
+
+        // 3. Verify delayed-ACK safety timer: if a slow-re-armed request with
+        //    `ACK_PENDING` is NOT replied to within `delayed_ack_us` (40 ms),
+        //    `on_timeout` promotes to cold and emits the delayed pure ACK.
+        let req3 = b"unreplied-req";
+        let pkt3 = build_client_segment(
+            c_seq,
+            c_ack,
+            ACK | PSH,
+            new_wnd,
+            Some((c_ts.wrapping_add(1), 0)),
+            req3,
+        );
+        // Back-to-back unacked data goes to slow path, then drain via read():
+        assert_eq!(server.rpc_rx_accept(slot, 60_030, key, &pkt3), RpcRxOutcome::SlowPath);
+        server.input(60_030, client_to_server_ip(), &pkt3).unwrap();
+        c_seq = c_seq.wrapping_add(req3.len() as u32);
+        // That 2nd segment triggered an immediate ACK; drain it cleanly first.
+        let ack_pkts = drain_tx(&mut server, 60_030);
+        assert_eq!(ack_pkts.len(), 1);
+        let n3 = server.read(sid, &mut read_buf).unwrap();
+        assert_eq!(&read_buf[..n3], req3);
+
+        // Now deliver ONE slow-path request (window bump) + read() -> re-armed
+        // with delayed ACK timer, and do NOT reply before 40 ms elapses.
+        let wnd4 = new_wnd.saturating_add(1);
+        let req4 = b"delayed-ack-only";
+        let pkt4 = build_client_segment(
+            c_seq,
+            c_ack,
+            ACK | PSH,
+            wnd4,
+            Some((c_ts.wrapping_add(2), 0)),
+            req4,
+        );
+        server.input(70_000, client_to_server_ip(), &pkt4).unwrap();
+        c_seq = c_seq.wrapping_add(req4.len() as u32);
+        let n4 = server.read(sid, &mut read_buf).unwrap();
+        assert_eq!(&read_buf[..n4], req4);
+        assert!(server.rpc_slot_hot(slot).unwrap().fast_ok());
+        assert_ne!(server.rpc_slot_hot(slot).unwrap().hot_flags & RPC_FLAG_ACK_PENDING, 0);
+
+        server.on_timeout(120_000, 16).unwrap();
+        let delayed_ack_pkts = drain_tx(&mut server, 120_000);
+        assert_eq!(delayed_ack_pkts.len(), 1, "unreplied fast-armed request must fire delayed ACK");
+        let ack_seg = wire::parse_unchecked(server_to_client_ip(), &delayed_ack_pkts[0].1).unwrap();
+        assert_eq!(ack_seg.header.acknowledgment, c_seq);
+        assert!(ack_seg.payload.is_empty());
     }
 }
