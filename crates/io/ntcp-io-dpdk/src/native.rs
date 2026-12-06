@@ -114,8 +114,11 @@ pub struct TxQueueStats {
 struct RxView {
     data: *mut u8,
     length: u16,
+    tcp_segment_size: u16,
     l3_status: u8,
     l4_status: u8,
+    rss_valid: u8,
+    pad_: u8,
     rss_hash: u32,
     fdir_mark: u32,
 }
@@ -127,7 +130,10 @@ struct RxMeta {
     timestamp: u64,
     timestamp_valid: i32,
     l4_status: i32,
+    rss_hash: u32,
     length: u16,
+    tcp_segment_size: u16,
+    rss_valid: u8,
 }
 
 #[repr(C)]
@@ -308,6 +314,7 @@ unsafe extern "C" {
         count: u16,
         pool: *const c_void,
         l4_checksum: i32,
+        rx_lro: i32,
         #[cfg(feature = "rx-poll-window")] poll_start_ns: *mut u64,
         views: *mut RxView,
     ) -> u16;
@@ -335,6 +342,7 @@ unsafe extern "C" {
         packet: *mut c_void,
         pool: *const c_void,
         l4_checksum: i32,
+        rx_lro: i32,
         out: *mut RxMeta,
     ) -> i32;
     fn ntcp_dpdk_transmit_rpc_copy_staged(
@@ -365,6 +373,7 @@ unsafe extern "C" {
     fn ntcp_dpdk_frame_free(packet: *mut c_void);
     fn ntcp_dpdk_rx_checksum_check(port: u16, queue: u16) -> i32;
     fn ntcp_dpdk_rx_ipv4_checksum_check(port: u16, queue: u16) -> i32;
+    fn ntcp_dpdk_rx_lro_check(port: u16, queue: u16) -> i32;
     fn ntcp_dpdk_tx_checksum_check(port: u16, queue: u16) -> i32;
     fn ntcp_dpdk_tx_ipv4_checksum_check(port: u16, queue: u16) -> i32;
     fn ntcp_dpdk_fast_free_check(port: u16, queue: u16) -> i32;
@@ -374,6 +383,7 @@ unsafe extern "C" {
         timestamp_offset: i32,
         timestamp_flag: u64,
         l4_checksum: i32,
+        rx_lro: i32,
         out: *mut RxMeta,
     ) -> i32;
     fn ntcp_dpdk_pool_geometry(
@@ -420,7 +430,11 @@ unsafe extern "C" {
         timestamp: *mut u64,
         timestamp_valid: *mut i32,
         l4_checksum: i32,
+        rx_lro: i32,
         l4_status: *mut i32,
+        tcp_segment_size: *mut u16,
+        rss_hash: *mut u32,
+        rss_valid: *mut u8,
     ) -> i32;
     fn ntcp_dpdk_tx_flush(port: u16, queue: u16, stage: *mut TxStage) -> u16;
     fn ntcp_dpdk_tx_stage_free(stage: *mut TxStage);
@@ -520,6 +534,12 @@ pub struct Dpdk {
     rx_checksum: bool,
     // The device's IPv4 header checksum verdict is read (enable_rx_ipv4_checksum).
     rx_ipv4_checksum: bool,
+    // Hardware TCP LRO is enabled on this RX queue (enable_rx_lro).
+    rx_lro: bool,
+    // Hardware RSS hash reported on the most recently delivered RX packet.
+    last_rx_rss_hash: Option<u32>,
+    // Optional active NIC RSS Toeplitz key (for SharedFlows RSS ownership bypass).
+    rx_rss_toeplitz_key: Option<Box<[u8]>>,
     // The device completes TCP checksums (enable_tx_checksum).
     tx_checksum: bool,
     // The device completes IPv4 header checksums (enable_tx_ipv4_checksum).
@@ -594,6 +614,15 @@ pub(crate) unsafe fn tx_checksum_check(port: u16, queue: u16) -> io::Result<()> 
 pub(crate) unsafe fn rx_ipv4_checksum_check(port: u16, queue: u16) -> io::Result<()> {
     // SAFETY: as the caller guarantees.
     let result = unsafe { ntcp_dpdk_rx_ipv4_checksum_check(port, queue) };
+    if result < 0 {
+        return Err(io::Error::from_raw_os_error(-result));
+    }
+    Ok(())
+}
+
+pub(crate) unsafe fn rx_lro_check(port: u16, queue: u16) -> io::Result<()> {
+    // SAFETY: as the caller guarantees.
+    let result = unsafe { ntcp_dpdk_rx_lro_check(port, queue) };
     if result < 0 {
         return Err(io::Error::from_raw_os_error(-result));
     }
@@ -754,6 +783,9 @@ impl Dpdk {
             tx_scheduling: None,
             rx_checksum: false,
             rx_ipv4_checksum: false,
+            rx_lro: false,
+            last_rx_rss_hash: None,
+            rx_rss_toeplitz_key: None,
             tx_checksum: false,
             tx_ipv4_checksum: false,
             fast_free_rpc: false,
@@ -832,13 +864,17 @@ impl Dpdk {
             .then(|| [RxView::default(); RX_BURST_LEN]);
     }
 
-    fn mark_rx_checksum_enabled(&mut self) {
-        self.rx_checksum = true;
+    fn invalidate_rx_views(&mut self) {
         if let Some(views) = &mut self.rx_views {
             for view in &mut views[self.rx_next..self.rx_count] {
                 view.data = ptr::null_mut();
             }
         }
+    }
+
+    fn mark_rx_checksum_enabled(&mut self) {
+        self.rx_checksum = true;
+        self.invalidate_rx_views();
     }
 
     fn refill_rx_burst(&mut self) -> bool {
@@ -856,6 +892,7 @@ impl Dpdk {
                 RX_BURST_LEN as u16,
                 self.pool.as_ptr(),
                 i32::from(self.rx_checksum),
+                i32::from(self.rx_lro),
                 #[cfg(feature = "rx-poll-window")]
                 &mut poll_start_ns,
                 self.rx_views
@@ -889,7 +926,9 @@ impl Dpdk {
     // receives it.
     fn copy_packet(&mut self, packet: *mut c_void, out: &mut [u8]) -> io::Result<ReceivedPacket> {
         let (mut len, mut timestamp, mut valid, mut l4) = (0, 0, 0, 0);
+        let (mut tcp_segment_size, mut rss_hash, mut rss_valid) = (0u16, 0u32, 0u8);
         let config = self.rx_timestamp;
+        self.last_rx_rss_hash = None;
         // SAFETY: the shim consumes this owned mbuf chain on success or error;
         // slice/outputs are writable, and the cached offset/flag were validated.
         match unsafe {
@@ -903,18 +942,81 @@ impl Dpdk {
                 &mut timestamp,
                 &mut valid,
                 i32::from(self.rx_checksum),
+                i32::from(self.rx_lro),
                 &mut l4,
+                &mut tcp_segment_size,
+                &mut rss_hash,
+                &mut rss_valid,
             )
         } {
-            1 => Ok(self.metadata(len, timestamp, valid, l4)),
+            1 => {
+                self.last_rx_rss_hash = (rss_valid != 0).then_some(rss_hash);
+                Ok(self.metadata(len, timestamp, valid, l4, tcp_segment_size))
+            }
             error => Err(io::Error::from_raw_os_error(-error)),
         }
     }
 
-    fn metadata(&self, len: usize, timestamp: u64, valid: i32, l4: i32) -> ReceivedPacket {
+    // Copy `packet` straight into a single exact-sized heap `RxFrame` (1 alloc,
+    // 1 copy — avoiding scratch-to-heap double copy for scatter/HW-LRO chains).
+    fn copy_packet_into_frame(
+        &mut self,
+        packet: *mut c_void,
+        max_len: usize,
+        expected_len: usize,
+    ) -> io::Result<(RxFrame, ReceivedPacket)> {
+        if expected_len > max_len {
+            let _ = self.copy_packet(packet, &mut [])?;
+            unreachable!("expected_len > max_len must fail copy_packet");
+        }
+        let mut buf: Vec<u8> = Vec::with_capacity(expected_len);
+        let (mut len, mut timestamp, mut valid, mut l4) = (0, 0, 0, 0);
+        let (mut tcp_segment_size, mut rss_hash, mut rss_valid) = (0u16, 0u32, 0u8);
+        let config = self.rx_timestamp;
+        self.last_rx_rss_hash = None;
+        // SAFETY: `buf` has `expected_len` writable bytes; the shim consumes
+        // `packet` on success or error and initializes `len <= expected_len` bytes.
+        match unsafe {
+            ntcp_dpdk_receive(
+                packet,
+                buf.as_mut_ptr(),
+                expected_len,
+                &mut len,
+                config.map_or(-1, |c| c.offset),
+                config.map_or(0, |c| c.flag),
+                &mut timestamp,
+                &mut valid,
+                i32::from(self.rx_checksum),
+                i32::from(self.rx_lro),
+                &mut l4,
+                &mut tcp_segment_size,
+                &mut rss_hash,
+                &mut rss_valid,
+            )
+        } {
+            1 => {
+                debug_assert!(len <= expected_len);
+                // SAFETY: `ntcp_dpdk_receive` initialized `len` bytes of `buf`.
+                unsafe { buf.set_len(len) };
+                self.last_rx_rss_hash = (rss_valid != 0).then_some(rss_hash);
+                let meta = self.metadata(len, timestamp, valid, l4, tcp_segment_size);
+                Ok((RxFrame::from_vec(buf), meta))
+            }
+            error => Err(io::Error::from_raw_os_error(-error)),
+        }
+    }
+
+    fn metadata(
+        &self,
+        len: usize,
+        timestamp: u64,
+        valid: i32,
+        l4: i32,
+        tcp_segment_size: u16,
+    ) -> ReceivedPacket {
         ReceivedPacket {
             len,
-            tcp_segment_size: None,
+            tcp_segment_size: std::num::NonZeroU16::new(tcp_segment_size),
             l4_checksum: match l4 {
                 1 => RxChecksum::Good,
                 2 => RxChecksum::Bad,
@@ -1008,6 +1110,27 @@ impl Dpdk {
         unsafe { tx_ipv4_checksum_check(self.port, self.tx_queue) }?;
         self.tx_ipv4_checksum = true;
         Ok(())
+    }
+
+    /// Opt into hardware TCP LRO (Large Receive Offload) metadata reporting
+    /// (`ReceivedPacket::tcp_segment_size` from `RTE_MBUF_F_RX_LRO` / `tso_segsz`)
+    /// when the host enabled `RTE_ETH_RX_OFFLOAD_TCP_LRO` on the port or queue.
+    pub fn enable_rx_lro(&mut self) -> io::Result<()> {
+        // SAFETY: the borrowed port/queue remain live and unchanged.
+        unsafe { rx_lro_check(self.port, self.rx_queue) }?;
+        self.rx_lro = true;
+        self.invalidate_rx_views();
+        Ok(())
+    }
+
+    /// Whether hardware TCP LRO reporting is active on this RX queue.
+    pub fn rx_lro(&self) -> bool {
+        self.rx_lro
+    }
+
+    /// Record the port's active NIC RSS Toeplitz key (for `PacketIo::rx_rss_toeplitz_key`).
+    pub fn set_rx_rss_toeplitz_key(&mut self, key: Option<Box<[u8]>>) {
+        self.rx_rss_toeplitz_key = key;
     }
 
     /// Opt into single-segment `MBUF_FAST_FREE` RPC TX mode when the host
@@ -1185,11 +1308,8 @@ impl Dpdk {
                 MergedPart::Chunk { chunk, .. } => {
                     core::ptr::eq(chunk.vtable(), &chunk::DPDK_CHUNK_VTABLE)
                 }
-                // Leases are copied where TX completes on a later burst
-                // (TxRelease::LaterBurst).
                 MergedPart::Shared(slice) => {
-                    self.tx_release == TxRelease::Cleanup
-                        && slice.payload().storage::<DpdkBuffer>().is_some()
+                    slice.payload().storage::<DpdkBuffer>().is_some()
                 }
             });
 
@@ -1580,10 +1700,17 @@ impl PacketIo for Dpdk {
                 self.rx_timestamp.is_none(),
                 "RX views must be disabled when RX timestamps are enabled"
             );
+            self.last_rx_rss_hash = (view.rss_valid != 0).then_some(view.rss_hash);
             (
                 data,
                 view.length,
-                self.metadata(usize::from(view.length), 0, 0, i32::from(view.l4_status)),
+                self.metadata(
+                    usize::from(view.length),
+                    0,
+                    0,
+                    i32::from(view.l4_status),
+                    view.tcp_segment_size,
+                ),
             )
         } else {
             let config = self.rx_timestamp;
@@ -1598,16 +1725,19 @@ impl PacketIo for Dpdk {
                     config.map_or(-1, |c| c.offset),
                     config.map_or(0, |c| c.flag),
                     i32::from(self.rx_checksum),
+                    i32::from(self.rx_lro),
                     &mut received,
                 )
             };
             match status {
                 1 => {
+                    self.last_rx_rss_hash = (received.rss_valid != 0).then_some(received.rss_hash);
                     let received_meta = self.metadata(
                         usize::from(received.length),
                         received.timestamp,
                         received.timestamp_valid,
                         received.l4_status,
+                        received.tcp_segment_size,
                     );
                     (
                         NonNull::new(received.data).expect("an mbuf's data is not null"),
@@ -1616,8 +1746,12 @@ impl PacketIo for Dpdk {
                     )
                 }
                 COPY => {
-                    let received_meta = self.copy_packet(packet, scratch)?;
-                    *frame = Some(RxFrame::copy_from_slice(&scratch[..received_meta.len]));
+                    let (copied, received_meta) = self.copy_packet_into_frame(
+                        packet,
+                        scratch.len(),
+                        usize::from(received.length),
+                    )?;
+                    *frame = Some(copied);
                     *metadata = received_meta;
                     return Ok(true);
                 }
@@ -1649,6 +1783,13 @@ impl PacketIo for Dpdk {
         &mut self,
         consume: impl FnOnce(&[u8], RxChecksum) -> bool,
     ) -> BorrowedFrame {
+        self.consume_unannotated_frame_with_rss(|bytes, checksum, _| consume(bytes, checksum))
+    }
+
+    fn consume_unannotated_frame_with_rss(
+        &mut self,
+        consume: impl FnOnce(&[u8], RxChecksum, Option<u32>) -> bool,
+    ) -> BorrowedFrame {
         if self.rx_views.is_none() {
             return BorrowedFrame::Deferred;
         }
@@ -1657,7 +1798,7 @@ impl PacketIo for Dpdk {
         }
         let index = self.rx_next;
         let view = self.rx_views.as_ref().expect("rx_views checked")[index];
-        if view.data.is_null() {
+        if view.data.is_null() || view.tcp_segment_size != 0 {
             return BorrowedFrame::Deferred;
         }
         let checksum = match view.l4_status {
@@ -1665,11 +1806,12 @@ impl PacketIo for Dpdk {
             1 => RxChecksum::Good,
             _ => return BorrowedFrame::Deferred,
         };
+        let rss_hash = (view.rss_valid != 0).then_some(view.rss_hash);
         // SAFETY: `direct_frame` and `receive_check` validated a direct,
         // single-segment, refcnt-1 mbuf of `view.length` initialized bytes at
         // `view.data`, owned exclusively by `self.rx_packets[index]`.
         let bytes = unsafe { std::slice::from_raw_parts(view.data, usize::from(view.length)) };
-        if !consume(bytes, checksum) {
+        if !consume(bytes, checksum, rss_hash) {
             return BorrowedFrame::Deferred;
         }
         self.rx_next += 1;
@@ -1678,6 +1820,21 @@ impl PacketIo for Dpdk {
         // longer borrowed.
         unsafe { ntcp_dpdk_frame_free(self.rx_packets[index]) };
         BorrowedFrame::Consumed
+    }
+
+    #[inline]
+    fn last_rx_rss_hash(&self) -> Option<u32> {
+        self.last_rx_rss_hash
+    }
+
+    #[inline]
+    fn rx_rss_toeplitz_key(&self) -> Option<&[u8]> {
+        self.rx_rss_toeplitz_key.as_deref()
+    }
+
+    #[inline]
+    fn rx_lro_enabled(&self) -> bool {
+        self.rx_lro
     }
 
     fn rx_frame_budget(&self) -> Option<usize> {
@@ -1976,6 +2133,15 @@ impl PacketIo for Dpdk {
     }
 
     fn promote_rx_slot(&mut self, slot_token: u32) -> io::Result<Option<RxFrame>> {
+        Ok(self
+            .promote_rx_slot_with_metadata(slot_token)?
+            .map(|(frame, _)| frame))
+    }
+
+    fn promote_rx_slot_with_metadata(
+        &mut self,
+        slot_token: u32,
+    ) -> io::Result<Option<(RxFrame, ReceivedPacket)>> {
         let index = slot_token as usize;
         if index >= self.rpc_rx_count {
             return Ok(None);
@@ -1993,16 +2159,25 @@ impl PacketIo for Dpdk {
                 packet,
                 self.pool.as_ptr(),
                 i32::from(self.rx_checksum),
+                i32::from(self.rx_lro),
                 &mut received,
             )
         };
         match status {
             1 => {
+                self.last_rx_rss_hash = (received.rss_valid != 0).then_some(received.rss_hash);
                 let data = NonNull::new(received.data).expect("an mbuf's data is not null");
+                let meta = self.metadata(
+                    usize::from(received.length),
+                    0,
+                    0,
+                    received.l4_status,
+                    received.tcp_segment_size,
+                );
                 self.frames_taken += 1;
                 // SAFETY: direct, single-segment, refcnt-1 mbuf of `self.pool`;
                 // ownership transfers to `RxFrame` and releases via `MBUF_FRAME`.
-                Ok(Some(unsafe {
+                let frame = unsafe {
                     RxFrame::from_raw_parts(
                         data,
                         u32::from(received.length),
@@ -2011,20 +2186,12 @@ impl PacketIo for Dpdk {
                         self.frames.as_ptr().cast(),
                         packet.expose_provenance(),
                     )
-                }))
+                };
+                Ok(Some((frame, meta)))
             }
-            COPY => {
-                let cap = usize::from(received.length).max(1);
-                if cap <= 2048 {
-                    let mut buf = [0u8; 2048];
-                    let meta = self.copy_packet(packet, &mut buf[..cap])?;
-                    Ok(Some(RxFrame::copy_from_slice(&buf[..meta.len])))
-                } else {
-                    let mut buf = vec![0u8; cap];
-                    let meta = self.copy_packet(packet, &mut buf)?;
-                    Ok(Some(RxFrame::copy_from_slice(&buf[..meta.len])))
-                }
-            }
+            COPY => self
+                .copy_packet_into_frame(packet, MAX_PACKET_LEN, usize::from(received.length))
+                .map(Some),
             error => Err(io::Error::from_raw_os_error(-error)),
         }
     }

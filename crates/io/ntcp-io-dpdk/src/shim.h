@@ -43,8 +43,11 @@ struct rte_mbuf;
 struct ntcp_rx_view {
     void *data;
     uint16_t length;
+    uint16_t tcp_segment_size;
     uint8_t l3_status;
     uint8_t l4_status;
+    uint8_t rss_valid;
+    uint8_t pad_;
     uint32_t rss_hash;
     uint32_t fdir_mark;
 };
@@ -59,7 +62,7 @@ struct ntcp_rx_burst_slot {
 };
 uint16_t ntcp_dpdk_receive_burst(uint16_t port, uint16_t queue,
                                  struct rte_mbuf **packets, uint16_t count,
-                                 const void *pool, int l4_checksum,
+                                 const void *pool, int l4_checksum, int rx_lro,
 #ifdef NTCP_RX_POLL_WINDOW
                                  uint64_t *poll_start_ns,
 #endif
@@ -79,22 +82,27 @@ void ntcp_dpdk_packet_free(void *packet);
 void ntcp_dpdk_frame_free(void *packet);
 int ntcp_dpdk_rx_checksum_check(uint16_t port, uint16_t queue);
 int ntcp_dpdk_rx_ipv4_checksum_check(uint16_t port, uint16_t queue);
+int ntcp_dpdk_rx_lro_check(uint16_t port, uint16_t queue);
 int ntcp_dpdk_tx_ipv4_checksum_check(uint16_t port, uint16_t queue);
 int ntcp_dpdk_fast_free_check(uint16_t port, uint16_t queue);
 int ntcp_dpdk_receive(void *packet, uint8_t *out,
                       size_t capacity, size_t *length, int timestamp_offset,
                       uint64_t timestamp_flag, uint64_t *timestamp, int *timestamp_valid,
-                      int l4_checksum, int *l4_status);
+                      int l4_checksum, int rx_lro, int *l4_status,
+                      uint16_t *tcp_segment_size, uint32_t *rss_hash, uint8_t *rss_valid);
 struct ntcp_rx_meta {
     void *data;
     uint64_t timestamp;
     int timestamp_valid, l4_status;
+    uint32_t rss_hash;
     uint16_t length;
+    uint16_t tcp_segment_size;
+    uint8_t rss_valid;
 };
 int ntcp_dpdk_receive_meta(void *packet, const void *pool, int timestamp_offset,
-                           uint64_t timestamp_flag, int l4_checksum,
+                           uint64_t timestamp_flag, int l4_checksum, int rx_lro,
                            struct ntcp_rx_meta *out);
-int ntcp_dpdk_promote_rpc_slot(void *packet, const void *pool, int l4_checksum,
+int ntcp_dpdk_promote_rpc_slot(void *packet, const void *pool, int l4_checksum, int rx_lro,
                                struct ntcp_rx_meta *out);
 int ntcp_dpdk_transmit_rpc_copy_staged(uint16_t port, uint16_t queue,
                                        struct ntcp_tx_stage *stage, void *pool,
@@ -210,7 +218,8 @@ unsigned ntcp_dpdk_pool_in_use(const void *pool);
 int ntcp_dpdk_pool_free(void *pool);
 struct ntcp_port_config {
     uint16_t queues, rx_desc, tx_desc, mtu, mbuf_data_size;
-    uint8_t rx_timestamps, rss, rss_key_len, tcp_segmentation, checksum_offload, fast_free_rpc;
+    uint8_t rx_timestamps, rss, rss_key_len, tcp_segmentation, checksum_offload, fast_free_rpc,
+            tcp_lro;
     // Must stay valid until the port is closed: ethdev keeps the pointer.
     const uint8_t *rss_key;
 };

@@ -97,6 +97,74 @@ fn service_push_changes(host: &mut Host, endpoint: &mut Endpoint, now: Instant) 
     Ok(())
 }
 
+#[inline]
+fn plain_tcp_owned_by_member(
+    flows: Option<&flows::Member>,
+    rss_hash_trusted: bool,
+    rss_hash: Option<u32>,
+    tcp: ntcp_ip::PlainTcp<'_>,
+) -> bool {
+    let Some(flows) = flows else {
+        return true;
+    };
+    let tp = tcp.payload();
+    if tp.len() < 14 {
+        return false;
+    }
+    let (src_ip, dst_ip) = tcp.addresses();
+    let src_port = u16::from_be_bytes([tp[0], tp[1]]);
+    let dst_port = u16::from_be_bytes([tp[2], tp[3]]);
+    let syn = (tp[13] & 0x16) == 0x02;
+    let trusted = if rss_hash_trusted { rss_hash } else { None };
+    flows.fast_owns_plain_tcp(dst_ip, src_ip, dst_port, src_port, syn, trusted)
+}
+
+#[inline]
+fn encode_ipv4_gso_header_zero_checksum(
+    out: &mut [u8],
+    transmit: ntcp::Transmit,
+    tcp_len: usize,
+) -> Result<usize> {
+    if !transmit.ipv4_options.is_empty() {
+        let len = ntcp_ip::encode_shared_header(out, transmit, 0, tcp_len)
+            .map_err(|e| Error::Host(e.into()))?;
+        out[10..12].fill(0);
+        return Ok(len);
+    }
+    let (std::net::IpAddr::V4(source), std::net::IpAddr::V4(destination)) =
+        (transmit.ip.source, transmit.ip.destination)
+    else {
+        return Err(Error::Host(ntcp_ip::Error::Version.into()));
+    };
+    if !(20..=60).contains(&tcp_len)
+        || !tcp_len.is_multiple_of(4)
+        || tcp_len > transmit.len
+    {
+        return Err(Error::Host(ntcp_ip::Error::Length.into()));
+    }
+    let total_len = 20usize
+        .checked_add(transmit.len)
+        .and_then(|l| u16::try_from(l).ok())
+        .ok_or_else(|| Error::Host(ntcp_ip::Error::Length.into()))?;
+    let stored_len = 20 + tcp_len;
+    if stored_len > out.len() {
+        return Err(Error::Host(ntcp_ip::Error::Length.into()));
+    }
+    if transmit.hop_limit == 0 || transmit.dscp > 63 || transmit.ecn > 3 {
+        return Err(Error::Host(ntcp_ip::Error::Invalid.into()));
+    }
+    out[0] = 0x45;
+    out[1] = (transmit.dscp << 2) | transmit.ecn;
+    out[2..4].copy_from_slice(&total_len.to_be_bytes());
+    out[4..8].copy_from_slice(&[0, 0, 0x40, 0]);
+    out[8] = transmit.hop_limit;
+    out[9] = 6;
+    out[10..12].fill(0);
+    out[12..16].copy_from_slice(&source.octets());
+    out[16..20].copy_from_slice(&destination.octets());
+    Ok(stored_len)
+}
+
 pub(super) fn count_tcp_frame(submitted: &mut u64, tcp_delta: &mut u64, segments: u64) {
     // Count segments before the frame so checked overflow leaves the same
     // partial counts. For a scalar segment the two delta updates cancel.
@@ -620,7 +688,12 @@ impl<P: PacketIo> Network<P> {
             }
         };
         self.account_push(report.transmitted);
-        if !more && !report.tx_blocked && self.tx_pending == 0 && self.tx_held == 0 {
+        if report.transmitted == 0
+            && !more
+            && !report.tx_blocked
+            && self.tx_pending == 0
+            && self.tx_held == 0
+        {
             self.maybe_graduate_rpc_fast(core);
         }
         let pushed = PushReport {
@@ -1147,61 +1220,75 @@ impl<P: PacketIo> Network<P> {
             handoffs = more;
         }
         // Where the IPv4/TCP fast path below may take a pure ACK while the
-        // backend still holds its frame (`PacketIo::consume_unannotated_frame`):
+        // backend still holds its frame (`PacketIo::consume_unannotated_frame_with_rss`):
         // it carries no data for a socket to keep, so the frame is released
-        // before the next arrival instead of handed over.
+        // before the next arrival instead of handed over. Multi-core `SharedFlows`
+        // members participate via `plain_tcp_owned_by_member` using NIC `rss_hash`
+        // when the NIC's Toeplitz key matches `SharedFlows`.
         let borrowed_mac = match self.config.link {
-            Link::Ethernet { local_mac, .. }
-                if self.inlet.is_none() && self.io.layer() == PacketLayer::Ethernet =>
-            {
+            Link::Ethernet { local_mac, .. } if self.io.layer() == PacketLayer::Ethernet => {
                 Some(local_mac)
             }
             _ => None,
         };
+        let has_inlet = self.inlet.is_some();
+        let rss_hash_trusted = self.rss_hash_trusted;
         let mut rx_meta = ReceivedPacket::default();
         while receive_work < budget.receive && !self.receive_free.is_empty() {
             if let Some(local_mac) = borrowed_mac
                 && !self.endpoint.has_output_reservations()
             {
-                let borrowed = self.io.consume_unannotated_frame(|bytes, checksum| {
-                    let Some((header, ip)) = bytes.split_first_chunk::<14>() else {
-                        return false;
-                    };
-                    if header[12..] != ntcp_ethernet::ETHERTYPE_IPV4.to_be_bytes()
-                        || header[..6] != local_mac
-                    {
-                        return false;
-                    }
-                    let Some(tcp) = ntcp_ip::PlainTcp::parse_header_only(ip) else {
-                        return false;
-                    };
-                    // Unannotated: no timestamps or receive offload size,
-                    // only the device's checksum verdict (`receive_metadata`).
-                    let metadata = ntcp::RxPacketMetadata {
-                        tcp_checksum_verified: checksum == RxChecksum::Good,
-                        ..Default::default()
-                    };
-                    if let Err(error) = self.host.receive_plain_tcp(
-                        &mut self.endpoint,
-                        self.ingress,
-                        now,
-                        tcp,
-                        &mut None,
-                        metadata,
-                        self.config.tcp.dscp,
-                    ) {
-                        Self::record_input_failure(
+                let borrowed = self
+                    .io
+                    .consume_unannotated_frame_with_rss(|bytes, checksum, rss_hash| {
+                        let Some((header, ip)) = bytes.split_first_chunk::<14>() else {
+                            return false;
+                        };
+                        if header[12..] != ntcp_ethernet::ETHERTYPE_IPV4.to_be_bytes()
+                            || header[..6] != local_mac
+                        {
+                            return false;
+                        }
+                        let Some(tcp) = ntcp_ip::PlainTcp::parse_header_only(ip) else {
+                            return false;
+                        };
+                        if has_inlet
+                            && !plain_tcp_owned_by_member(
+                                self.flows.as_ref(),
+                                rss_hash_trusted,
+                                rss_hash,
+                                tcp,
+                            )
+                        {
+                            return false;
+                        }
+                        // Unannotated: no timestamps or receive offload size,
+                        // only the device's checksum verdict (`receive_metadata`).
+                        let metadata = ntcp::RxPacketMetadata {
+                            tcp_checksum_verified: checksum == RxChecksum::Good,
+                            ..Default::default()
+                        };
+                        if let Err(error) = self.host.receive_plain_tcp(
                             &mut self.endpoint,
-                            &mut self.host,
-                            &mut self.rx_recorded,
-                            &mut self.drops,
-                            self.now,
-                            &error.into(),
-                            ip,
-                        );
-                    }
-                    true
-                });
+                            self.ingress,
+                            now,
+                            tcp,
+                            &mut None,
+                            metadata,
+                            self.config.tcp.dscp,
+                        ) {
+                            Self::record_input_failure(
+                                &mut self.endpoint,
+                                &mut self.host,
+                                &mut self.rx_recorded,
+                                &mut self.drops,
+                                self.now,
+                                &error.into(),
+                                ip,
+                            );
+                        }
+                        true
+                    });
                 match borrowed {
                     // Observed empty: the receive below would poll it again.
                     BorrowedFrame::Empty => break,
@@ -1262,15 +1349,22 @@ impl<P: PacketIo> Network<P> {
                     unreachable!()
                 };
                 // A complete IPv4/TCP datagram with exact Ethernet bounds
-                // proves the link framing and the IP checks together. A
-                // packet that can be handed off or retained still goes
-                // through the owner and reservation checks below.
-                if self.inlet.is_none()
-                    && !self.endpoint.has_output_reservations()
+                // proves the link framing and the IP checks together. Under
+                // `SharedFlows`, NIC-steered segments owned by this member
+                // take the same direct path (deferring bare SYNs, redirected
+                // shares, and foreign flows to the handoff path below).
+                if !self.endpoint.has_output_reservations()
                     && let Some((header, ip)) = bytes.split_first_chunk::<14>()
                     && header[12..] == ntcp_ethernet::ETHERTYPE_IPV4.to_be_bytes()
                     && header[..6] == local_mac
                     && let Some(tcp) = ntcp_ip::PlainTcp::parse(ip)
+                    && (!has_inlet
+                        || plain_tcp_owned_by_member(
+                            self.flows.as_ref(),
+                            rss_hash_trusted,
+                            self.io.last_rx_rss_hash(),
+                            tcp,
+                        ))
                 {
                     let metadata = self.receive_metadata(packet);
                     if let Err(error) = self.host.receive_plain_tcp(
@@ -2379,12 +2473,18 @@ impl<P: PacketIo> Network<P> {
         let Link::Ethernet { local_mac, .. } = self.config.link else {
             return Ok(());
         };
-        if self.inlet.is_none()
-            && !self.endpoint.has_output_reservations()
+        if !self.endpoint.has_output_reservations()
             && let Some((header, ip)) = bytes.split_first_chunk::<14>()
             && header[12..] == ntcp_ethernet::ETHERTYPE_IPV4.to_be_bytes()
             && header[..6] == local_mac
             && let Some(tcp) = ntcp_ip::PlainTcp::parse(ip)
+            && (self.inlet.is_none()
+                || plain_tcp_owned_by_member(
+                    self.flows.as_ref(),
+                    self.rss_hash_trusted,
+                    self.io.last_rx_rss_hash(),
+                    tcp,
+                ))
         {
             let metadata = self.receive_metadata(packet);
             if let Err(error) = self.host.receive_plain_tcp(
@@ -3056,11 +3156,10 @@ impl<P: PacketIo> Network<P> {
         debug_assert!(slot.pending.is_some());
         if let Some(pending) = slot.pending.take() {
             note_submitted(report, &mut self.tcp_delta, &mut self.tx_submitted);
-            if let Some(owner) = pending.owner {
-                if pending.data {
-                    self.mark_in_device(owner);
-                }
-                self.maybe_graduate_rpc_fast(owner);
+            if let Some(owner) = pending.owner
+                && pending.data
+            {
+                self.mark_in_device(owner);
             }
         }
     }
@@ -3144,15 +3243,11 @@ impl<P: PacketIo> Network<P> {
             )
             .map_err(|_| Error::Unsupported("TCP aggregate header"))?;
             resident_ip_len = if view.packet.ip.source.is_ipv4() {
-                let len = ntcp_ip::encode_shared_header(
+                encode_ipv4_gso_header_zero_checksum(
                     &mut header_buf[offset..],
                     view.packet,
-                    0,
                     tcp_len,
-                )
-                .map_err(|e| Error::Host(e.into()))?;
-                header_buf[offset + 10..offset + 12].fill(0);
-                len
+                )?
             } else {
                 ntcp_ip6::encode_shared_header(&mut header_buf[offset..], view.packet, tcp_len)
                     .map_err(|e| Error::Host(e.into()))?

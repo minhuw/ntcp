@@ -201,6 +201,22 @@ pub enum ReadOutcome {
     EmptyBuffer,
 }
 
+/// Result of a zero-copy frame read (`Network::try_read_frames`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReadFramesOutcome {
+    /// `frames` owned [`ntcp_io::RxFrame`]s totaling `bytes` payload octets
+    /// were written into `out[..frames]`, covering stream `range`.
+    Data {
+        frames: usize,
+        bytes: usize,
+        range: TxStreamRange,
+    },
+    /// Peer closed the write side and no unread bytes remain.
+    Eof,
+    /// Caller passed an empty `out` slice; nothing was consumed.
+    EmptyBuffer,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ConnectionInfo {
     pub local: SocketAddr,

@@ -27,6 +27,14 @@ unsafe extern "C" {
     fn ntcp_test_tx_verify_tso(mbuf: *mut c_void, l3: u32, l4: u32, mss: u32, length: u32);
     fn ntcp_test_tx_verify_checksum(mbuf: *const c_void, out: *mut u8, cap: u32);
     fn ntcp_test_tx_free(mbuf: *mut c_void);
+    fn ntcp_test_inject_lro_rss(
+        frame: *const u8,
+        length: u32,
+        lro_mss: u16,
+        rss_hash: u32,
+        rss_valid: i32,
+        l4_good: i32,
+    ) -> i32;
 }
 
 // The ring port's TX ring takes 7 frames.
@@ -529,6 +537,9 @@ fn scheduled_mbuf_encoding_and_rejection_not_live_launch() {
         let io = Dpdk::from_borrowed(port as u16, 0, 0, ntcp_test_pool()).unwrap();
         rpc_burst_io_and_ipv4_offload(io);
         assert_eq!(ntcp_test_available(), 1023);
+        let io = Dpdk::from_borrowed(port as u16, 0, 0, ntcp_test_pool()).unwrap();
+        rx_lro_and_rss_forwarding(io);
+        assert_eq!(ntcp_test_available(), 1023);
     }
 }
 
@@ -661,6 +672,110 @@ unsafe fn rpc_burst_io_and_ipv4_offload(mut io: Dpdk) {
     // Drop must return every remaining mbuf from the 32-mbuf TX alloc cache!
     drop(io);
     assert_eq!(unsafe { ntcp_test_available() }, 1023);
+}
+
+unsafe fn rx_lro_and_rss_forwarding(mut io: Dpdk) {
+    io.set_rx_frame_budget(Some(512));
+    let single_lro = vec![0x61u8; 64];
+    let scatter_lro = vec![0x72u8; 300]; // > 128 B fixture dataroom => multi-seg scatter
+    let plain_rss = vec![0x83u8; 64];
+
+    // 1. With rx_lro == false, RTE_MBUF_F_RX_LRO is still rejected as Unsupported.
+    assert!(!io.rx_lro_enabled());
+    assert_eq!(
+        unsafe { ntcp_test_inject_lro_rss(single_lro.as_ptr(), 64, 32, 0x1111_2222, 1, 1) },
+        0
+    );
+    let mut scratch = vec![0u8; 1024];
+    let mut frame = None;
+    let err = io.receive_frame(&mut scratch, &mut frame).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+    assert!(frame.is_none());
+
+    // 2. Enable LRO + RX checksum reporting.
+    io.rx_lro = true;
+    io.rx_checksum = true;
+    assert!(io.rx_lro_enabled());
+
+    // Direct single-seg LRO packet: consume_unannotated_frame_with_rss MUST defer,
+    // leaving it intact for receive_frame_into with tcp_segment_size + rss_hash.
+    assert_eq!(
+        unsafe { ntcp_test_inject_lro_rss(single_lro.as_ptr(), 64, 32, 0x1234_5678, 1, 1) },
+        0
+    );
+    assert_eq!(
+        io.consume_unannotated_frame_with_rss(|_, _, _| panic!("LRO must defer")),
+        ntcp_io::BorrowedFrame::Deferred
+    );
+    let mut meta = ReceivedPacket::default();
+    assert!(
+        io.receive_frame_into(&mut scratch, &mut frame, &mut meta)
+            .unwrap()
+    );
+    let f = frame.take().unwrap();
+    assert!(!f.is_heap());
+    assert_eq!(f.as_slice(), single_lro.as_slice());
+    assert_eq!(meta.tcp_segment_size, std::num::NonZeroU16::new(32));
+    assert_eq!(meta.l4_checksum, RxChecksum::Good);
+    assert_eq!(io.last_rx_rss_hash(), Some(0x1234_5678));
+    drop(f);
+
+    // 3. Plain single-seg RSS packet: consume_unannotated_frame_with_rss receives Some(rss_hash).
+    assert_eq!(
+        unsafe { ntcp_test_inject_lro_rss(plain_rss.as_ptr(), 64, 0, 0xabcd_ef01, 1, 1) },
+        0
+    );
+    let mut seen_rss = None;
+    let mut seen_csum = RxChecksum::Unknown;
+    assert_eq!(
+        io.consume_unannotated_frame_with_rss(|bytes, csum, rss| {
+            assert_eq!(bytes, plain_rss.as_slice());
+            seen_csum = csum;
+            seen_rss = rss;
+            true
+        }),
+        ntcp_io::BorrowedFrame::Consumed
+    );
+    assert_eq!(seen_rss, Some(0xabcd_ef01));
+    assert_eq!(seen_csum, RxChecksum::Good);
+
+    // 4. Multi-seg scattered LRO packet (> 128 B) through BOTH receive_frame_into AND
+    //    receive_rx_burst -> promote_rx_slot_with_metadata.
+    assert_eq!(
+        unsafe { ntcp_test_inject_lro_rss(scatter_lro.as_ptr(), 300, 100, 0xdead_beef, 1, 1) },
+        0
+    );
+    assert!(
+        io.receive_frame_into(&mut scratch, &mut frame, &mut meta)
+            .unwrap()
+    );
+    let f = frame.take().unwrap();
+    assert!(f.is_heap());
+    assert_eq!(f.as_slice(), scatter_lro.as_slice());
+    assert_eq!(meta.tcp_segment_size, std::num::NonZeroU16::new(100));
+    assert_eq!(meta.l4_checksum, RxChecksum::Good);
+    assert_eq!(io.last_rx_rss_hash(), Some(0xdead_beef));
+    drop(f);
+
+    assert_eq!(
+        unsafe { ntcp_test_inject_lro_rss(scatter_lro.as_ptr(), 300, 144, 0xfeed_face, 1, 1) },
+        0
+    );
+    let mut slots = [RxBurstSlot::default(); 8];
+    let n = io.receive_rx_burst(&mut slots).unwrap();
+    assert_eq!(n, 1);
+    // Scattered/LRO frame defers out of the fast RPC slot view and promotes with full metadata.
+    assert!(slots[0].data.is_null());
+    let (promoted, pmeta) = io
+        .promote_rx_slot_with_metadata(slots[0].slot_token)
+        .unwrap()
+        .unwrap();
+    assert_eq!(promoted.as_slice(), scatter_lro.as_slice());
+    assert_eq!(pmeta.tcp_segment_size, std::num::NonZeroU16::new(144));
+    assert_eq!(pmeta.l4_checksum, RxChecksum::Good);
+    assert_eq!(io.last_rx_rss_hash(), Some(0xfeed_face));
+    io.release_rx_burst(n);
+    drop(promoted);
 }
 
 // The software peer of a Network on the ring port.
@@ -1328,7 +1443,7 @@ unsafe fn chunk_and_transmit_packet_ring_test(io: &mut Dpdk) {
     // 2. DpdkChunkSource lifecycle, alignment, bounded recycler, and drop with live chunks.
     {
         let mut src = chunk::DpdkChunkSource::new(chunk::DEFAULT_DPDK_CHUNK_SIZE);
-        assert_eq!(src.chunk_size(), 16 * 1024);
+        assert_eq!(src.chunk_size(), 64 * 1024);
         assert_eq!(src.cached_count(), 0);
         let mut c1 = src.allocate().unwrap();
         assert!(core::ptr::eq(c1.vtable(), &chunk::DPDK_CHUNK_VTABLE));
@@ -1380,7 +1495,7 @@ unsafe fn chunk_and_transmit_packet_ring_test(io: &mut Dpdk) {
             dpdk_chunk.vtable(),
             &chunk::DPDK_CHUNK_VTABLE
         ));
-        assert_eq!(dpdk_chunk.capacity(), 16 * 1024);
+        assert_eq!(dpdk_chunk.capacity(), 64 * 1024);
     }
 
     // 3. Two-level refcount test: drop TxChunk while NIC mbuf still holds extbuf!
@@ -2369,22 +2484,24 @@ unsafe fn later_burst_ring_test(io: &mut Dpdk) {
             .unwrap(),
         TxOutcome::Submitted
     );
-    assert_eq!(io.tx_external(), external + 1);
-    assert_eq!(chunk::chunk_refcnt(&c), 1);
-    // The mbuf the device still holds keeps no reference to the lease.
+    // LaterBurst (mlx5) attaches BOTH chunk and DpdkBuffer lease parts by
+    // reference (zero-copy) instead of falling back to copy.
+    assert_eq!(io.tx_external(), external + 2);
+    assert_eq!(chunk::chunk_refcnt(&c), 2);
+    // The mbuf the device holds retains the lease until TX completion frees it.
     drop(lease);
-    assert_eq!(released.load(Ordering::SeqCst), 1);
+    assert_eq!(released.load(Ordering::SeqCst), 0);
     io.flush_transmit().unwrap();
     let m = unsafe { ntcp_test_tx_dequeue(&mut info, segs.as_mut_ptr(), 16) };
-    assert_eq!(info.pkt_len, 54 + 1000);
-    for seg in &segs[..usize::from(info.nb_segs)] {
-        assert_eq!(seg.external, 0);
-    }
+    assert_eq!((info.pkt_len, info.nb_segs), (54 + 1000, 3));
+    assert_eq!((segs[0].external, segs[1].external, segs[2].external), (0, 1, 1));
     let mut wire = vec![0u8; info.pkt_len as usize];
     unsafe { ntcp_test_tx_read(m, wire.as_mut_ptr(), wire.len() as u32) };
     assert_eq!(&wire[54..454], &data[..400]);
     assert_eq!(&wire[454..], &[0x6d; 600]);
     unsafe { ntcp_test_tx_free(m) };
+    assert_eq!(released.load(Ordering::SeqCst), 1);
+    assert_eq!(chunk::chunk_refcnt(&c), 1);
 
     drop((c, src));
     assert_eq!(io.tx_out(), 0);

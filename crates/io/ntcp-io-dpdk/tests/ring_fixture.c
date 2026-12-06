@@ -537,3 +537,46 @@ void ntcp_test_tx_verify_checksum(const void *mbuf, uint8_t *out, unsigned cap) 
 void ntcp_test_tx_free(void *mbuf) {
     rte_pktmbuf_free((struct rte_mbuf *)mbuf);
 }
+
+int ntcp_test_inject_lro_rss(const uint8_t *frame, unsigned length, uint16_t lro_mss,
+                             uint32_t rss_hash, int rss_valid, int l4_good) {
+    struct rte_mbuf *head = rte_pktmbuf_alloc(pool);
+    if (!head) return -1;
+    size_t offset = 0;
+    struct rte_mbuf *tail = head;
+    while (offset < length) {
+        struct rte_mbuf *m = offset == 0 ? head : rte_pktmbuf_alloc(pool);
+        if (!m) {
+            rte_pktmbuf_free(head);
+            return -2;
+        }
+        size_t room = rte_pktmbuf_tailroom(m);
+        size_t chunk = length - offset < room ? length - offset : room;
+        memcpy(rte_pktmbuf_mtod(m, void *), frame + offset, chunk);
+        m->data_len = (uint16_t)chunk;
+        m->pkt_len = (uint32_t)chunk;
+        if (m != head) {
+            tail->next = m;
+            head->nb_segs++;
+            head->pkt_len += (uint32_t)chunk;
+            tail = m;
+        }
+        offset += chunk;
+    }
+    if (lro_mss) {
+        head->ol_flags |= RTE_MBUF_F_RX_LRO;
+        head->tso_segsz = lro_mss;
+    }
+    if (rss_valid) {
+        head->ol_flags |= RTE_MBUF_F_RX_RSS_HASH;
+        head->hash.rss = rss_hash;
+    }
+    if (l4_good) {
+        head->ol_flags |= RTE_MBUF_F_RX_L4_CKSUM_GOOD;
+    }
+    if (rte_ring_enqueue(rx, head) != 0) {
+        rte_pktmbuf_free(head);
+        return -3;
+    }
+    return 0;
+}

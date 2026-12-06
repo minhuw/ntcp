@@ -8,7 +8,7 @@
 
 use crate::native::{
     Dpdk, RX_BURST_LEN, driver_name, fast_free_check, pool_geometry, rx_checksum_check,
-    rx_ipv4_checksum_check, tso_check, tx_checksum_check, tx_ipv4_checksum_check,
+    rx_ipv4_checksum_check, rx_lro_check, tso_check, tx_checksum_check, tx_ipv4_checksum_check,
 };
 use ntcp_io::{
     BorrowedFrame, ClockDescriptor, ClockDomain, DeviceCounters, OwnedPacket, PacketIo,
@@ -45,6 +45,7 @@ struct PortSetup {
     tcp_segmentation: u8,
     checksum_offload: u8,
     fast_free_rpc: u8,
+    tcp_lro: u8,
     rss_key: *const u8,
 }
 
@@ -484,17 +485,15 @@ pub struct PortConfig {
     /// (`PacketIo::receive_frame`): a Network holds each until its
     /// application reads the data, charging the mbuf's 2368 octets to the
     /// connection. Its frame budget (`PacketIo::rx_frame_budget`) is F =
-    /// `mbufs_per_queue` - `rx_desc` - 32 - 2 x `tx_desc` - 1.5 x cache x
-    /// `queues` (32 the adapter's prefetched receive burst; the pool's
-    /// cache is min(256, mbufs / 2); each queue's worker may free this
-    /// queue's mbufs, through a shared-flow handoff, into its own cache):
-    /// 12,895 with the defaults and one queue, 30.5 MB of mbufs. Past 3/4 F
-    /// out, a Network copies arrivals instead of
-    /// holding them, so readers that stop cannot drain the pool; frames
-    /// held long show as `DeviceCounters::rx_nombuf` and `rx_missed` only
-    /// when the pool is sized below that. A scatter chain (`mtu` beyond
-    /// one mbuf) or an externally attached mbuf (mlx5's `mprq_en`, whose
-    /// packets share a stride buffer) is copied, never held.
+    /// `mbufs_per_queue` - `rx_desc` - 32 - 2 x `tx_desc` - 1.5 x cache
+    /// (32 the adapter's prefetched receive burst; the pool's cache is
+    /// min(256, mbufs / 2); each hosted queue is single-lcore-affine):
+    /// 12,895 with the defaults, 30.5 MB of mbufs. Past 3/4 F out, a Network
+    /// copies arrivals instead of holding them, so readers that stop cannot
+    /// drain the pool; frames held long show as `DeviceCounters::rx_nombuf`
+    /// and `rx_missed` only when the pool is sized below that. A scatter
+    /// chain (`mtu` beyond one mbuf) or an externally attached mbuf (mlx5's
+    /// `mprq_en`, whose packets share a stride buffer) is copied, never held.
     ///
     /// Each queue's pool is hugepage memory on the device's NUMA socket,
     /// allocated whole at `Port::start`. With the default `mbuf_data_size`
@@ -557,6 +556,12 @@ pub struct PortConfig {
     /// `RTE_ETH_TX_OFFLOAD_MBUF_FAST_FREE | IPV4_CKSUM | TCP_CKSUM` to select
     /// single-segment fast-free TX burst routines (e.g., `mlx5_tx_burst_sc_empw`).
     pub fast_free_rpc: bool,
+    /// Hardware TCP Large Receive Offload (`RTE_ETH_RX_OFFLOAD_TCP_LRO`,
+    /// default `false`). When `true` and advertised by the device, coalesced
+    /// TCP frames are enabled on RX and carry their segment size in
+    /// `ReceivedPacket::tcp_segment_size`; devices/VFs without LRO start
+    /// cleanly with `Port::tcp_lro() == false` and fall back to software GRO.
+    pub tcp_lro: bool,
 }
 
 impl PortConfig {
@@ -580,6 +585,7 @@ impl PortConfig {
             tcp_segmentation: false,
             checksum_offload: true,
             fast_free_rpc: false,
+            tcp_lro: false,
         }
     }
 }
@@ -606,6 +612,9 @@ struct PortInner {
     tx_checksum: bool,
     tx_ipv4_checksum: bool,
     fast_free_rpc: bool,
+    tcp_lro: bool,
+    // Active NIC Toeplitz RSS key when RSS is enabled over IPv4 TCP.
+    rss_toeplitz_key: Option<Box<[u8]>>,
     // ethdev keeps a pointer to the configured key; it lives with the port.
     _rss_key: Option<Box<[u8]>>,
     // Serializes rte_eth_stats_get among the port's queues, each read on
@@ -700,6 +709,8 @@ impl Port {
             tx_checksum: false,
             tx_ipv4_checksum: false,
             fast_free_rpc: false,
+            tcp_lro: false,
+            rss_toeplitz_key: None,
             _rss_key: rss_key,
             stats: Mutex::new(()),
             flow_lock: Mutex::new(()),
@@ -725,6 +736,7 @@ impl Port {
             tcp_segmentation: u8::from(config.tcp_segmentation),
             checksum_offload: u8::from(config.checksum_offload),
             fast_free_rpc: u8::from(config.fast_free_rpc),
+            tcp_lro: u8::from(config.tcp_lro),
             rss_key: inner
                 ._rss_key
                 .as_ref()
@@ -771,6 +783,7 @@ impl Port {
         inner.rx_ipv4_checksum = checksums & 4 != 0;
         inner.tx_ipv4_checksum = checksums & 8 != 0;
         inner.fast_free_rpc = checksums & 16 != 0;
+        inner.tcp_lro = checksums & 32 != 0;
         if u64::from(config.mbufs_per_queue) <= u64::from(rx_desc) + u64::from(tx_desc) {
             return Err(invalid(&format!(
                 "mbufs_per_queue {} must exceed rx_desc {rx_desc} + tx_desc {tx_desc}",
@@ -845,9 +858,29 @@ impl Port {
             // SAFETY: started port with this queue configured.
             unsafe { fast_free_check(port, queue) }.is_ok()
         });
-        Ok(Port {
+        inner.tcp_lro &= (0..config.queues).all(|queue| {
+            // SAFETY: started port with this queue configured.
+            unsafe { rx_lro_check(port, queue) }.is_ok()
+        });
+        let port_obj = Port {
             inner: Arc::new(inner),
-        })
+        };
+        if port_obj.inner.rss
+            && let Ok(Some(rss)) = port_obj.rss()
+            && rss.ipv4_tcp
+            && matches!(
+                rss.algorithm,
+                RssAlgorithm::Default | RssAlgorithm::Toeplitz
+            )
+            && !rss.key.is_empty()
+        {
+            let mut port_obj = port_obj;
+            Arc::get_mut(&mut port_obj.inner)
+                .expect("unique port during start")
+                .rss_toeplitz_key = Some(rss.key.into_boxed_slice());
+            return Ok(port_obj);
+        }
+        Ok(port_obj)
     }
 
     pub fn port_id(&self) -> u16 {
@@ -900,6 +933,11 @@ impl Port {
     /// Whether single-segment `MBUF_FAST_FREE` RPC mode is active on every queue.
     pub fn fast_free_rpc(&self) -> bool {
         self.inner.fast_free_rpc
+    }
+
+    /// Whether hardware TCP LRO (`RTE_ETH_RX_OFFLOAD_TCP_LRO`) is active on every queue.
+    pub fn tcp_lro(&self) -> bool {
+        self.inner.tcp_lro
     }
 
     /// Current device clock (rte_eth_read_clock), in the same raw units as
@@ -1339,14 +1377,22 @@ impl QueueHandle {
         if self.port.fast_free_rpc {
             io.enable_fast_free_rpc()?;
         }
+        if self.port.tcp_lro {
+            io.enable_rx_lro()?;
+        }
+        if let Some(key) = &self.port.rss_toeplitz_key {
+            io.set_rx_rss_toeplitz_key(Some(key.clone()));
+        }
         // SAFETY: the queue's pool is live while the port is.
         let (_, cache, mbufs) = unsafe { pool_geometry(pool.as_ptr()) };
+        // Each HostedQueue is single-lcore-affine (`!Send`), so only its own
+        // lcore cache holds steady-state mbufs from its queue-local mempool.
         io.set_rx_frame_budget(Some(rx_frame_budget(
             mbufs,
             self.port.rx_desc,
             self.port.tx_desc,
             cache,
-            self.port.taken.len(),
+            1,
         )));
         self.attached = true;
         Ok(HostedQueue {
@@ -1541,6 +1587,11 @@ impl HostedQueue {
         self.io.fast_free_rpc()
     }
 
+    /// See `Dpdk::rx_lro`.
+    pub fn tcp_lro(&self) -> bool {
+        self.io.rx_lro()
+    }
+
     /// See `Dpdk::rpc_flow_marks_len`.
     pub fn rpc_flow_marks_len(&self) -> usize {
         self.io.rpc_flow_marks_len()
@@ -1665,6 +1716,24 @@ impl PacketIo for HostedQueue {
     ) -> BorrowedFrame {
         self.io.consume_unannotated_frame(consume)
     }
+    fn consume_unannotated_frame_with_rss(
+        &mut self,
+        consume: impl FnOnce(&[u8], RxChecksum, Option<u32>) -> bool,
+    ) -> BorrowedFrame {
+        self.io.consume_unannotated_frame_with_rss(consume)
+    }
+    #[inline]
+    fn last_rx_rss_hash(&self) -> Option<u32> {
+        self.io.last_rx_rss_hash()
+    }
+    #[inline]
+    fn rx_rss_toeplitz_key(&self) -> Option<&[u8]> {
+        self.io.rx_rss_toeplitz_key()
+    }
+    #[inline]
+    fn rx_lro_enabled(&self) -> bool {
+        self.io.rx_lro_enabled()
+    }
     fn rx_frame_budget(&self) -> Option<usize> {
         self.io.rx_frame_budget()
     }
@@ -1709,6 +1778,12 @@ impl PacketIo for HostedQueue {
     #[inline]
     fn promote_rx_slot(&mut self, slot_token: u32) -> io::Result<Option<RxFrame>> {
         self.io.promote_rx_slot(slot_token)
+    }
+    fn promote_rx_slot_with_metadata(
+        &mut self,
+        slot_token: u32,
+    ) -> io::Result<Option<(RxFrame, ReceivedPacket)>> {
+        self.io.promote_rx_slot_with_metadata(slot_token)
     }
     #[inline]
     fn transmit_rpc_copy_staged(
@@ -2051,9 +2126,12 @@ mod tests {
 
     #[test]
     fn frame_budget_leaves_the_rings_and_the_lcore_caches() {
-        // PortConfig::new: one queue, its pool's cache 256.
+        // PortConfig::new: single-lcore-affine queue, its pool's cache 256.
         assert_eq!(rx_frame_budget(16383, 1024, 1024, 256, 1), 12_895);
-        // Four queues: each worker's cache may hold this queue's mbufs.
+        // Single-lcore-affine queue keeps positive budget even with 4095 mbufs
+        // on multi-queue ports (previously starved to 0 at 4+ queues).
+        assert_eq!(rx_frame_budget(4095, 1024, 1024, 256, 1), 607);
+        // Explicit multi-lcore parameter still subtracts 1.5 x cache x lcores.
         assert_eq!(rx_frame_budget(16383, 1024, 1024, 256, 4), 11_743);
         // Rings and caches beyond the pool leave nothing to hold.
         assert_eq!(rx_frame_budget(4095, 1024, 1024, 256, 4), 0);

@@ -193,10 +193,12 @@ struct Shared {
 enum Ownership {
     ByAddress,
     Hash {
+        key: Box<[u8]>,
         hash: Toeplitz,
         table: Box<[usize]>,
     },
     TaggedPorts {
+        key: Box<[u8]>,
         hash: Toeplitz,
         table: Box<[usize]>,
         tags: Tags,
@@ -552,7 +554,11 @@ impl SharedFlows {
             FlowOwnership::ByAddress => Ownership::ByAddress,
             FlowOwnership::Hash { key, table } => {
                 let (hash, table) = hashing(&key, table, limits.members)?;
-                Ownership::Hash { hash, table }
+                Ownership::Hash {
+                    key: key.into_boxed_slice(),
+                    hash,
+                    table,
+                }
             }
             FlowOwnership::TaggedPorts {
                 key,
@@ -562,7 +568,12 @@ impl SharedFlows {
             } => {
                 let (hash, table) = hashing(&key, table, limits.members)?;
                 let tags = Tags::new(prefix, prefix_mask, limits.members)?;
-                Ownership::TaggedPorts { hash, table, tags }
+                Ownership::TaggedPorts {
+                    key: key.into_boxed_slice(),
+                    hash,
+                    table,
+                    tags,
+                }
             }
         };
         let mut slots = Vec::new();
@@ -804,6 +815,7 @@ impl Shared {
             Ownership::Hash {
                 hash: toeplitz,
                 table,
+                ..
             } => self
                 .serves(address, me)
                 .then(|| select(table, toeplitz, hash)),
@@ -811,6 +823,7 @@ impl Shared {
                 hash: toeplitz,
                 table,
                 tags,
+                ..
             } => self.serves(address, me).then(|| {
                 port.and_then(|p| tags.member(p))
                     .unwrap_or_else(|| select(table, toeplitz, hash))
@@ -1084,6 +1097,75 @@ impl Member {
             held,
         }
     }
+    /// Whether the NIC's configured RSS Toeplitz key matches the `SharedFlows`
+    /// hash key, allowing hardware `m->hash.rss` to replace software Toeplitz.
+    pub(crate) fn rss_key_matches(&self, nic_key: &[u8]) -> bool {
+        match &self.shared.ownership {
+            Ownership::ByAddress => false,
+            Ownership::Hash { key, .. } | Ownership::TaggedPorts { key, .. } => {
+                key.as_ref() == nic_key
+            }
+        }
+    }
+
+    /// Fast-path ownership check for an unfragmented, optionless IPv4/TCP
+    /// segment arriving on this member's queue.
+    ///
+    /// Returns `true` only when this member is guaranteed to be the final owner
+    /// with zero handoff and zero SYN/redirect handling needed:
+    /// - rejects bare SYNs so `take_syn` handles SO_REUSEPORT listener redirects,
+    /// - requires `dst_ip == self.address`,
+    /// - uses `trusted_rss_hash` directly against the RETA `table` when provided
+    ///   (avoiding the 12 KiB software Toeplitz lookup),
+    /// - requires `slot.held == 0` so redirected flows fall through to the exact
+    ///   `Redirected` lookup.
+    #[inline]
+    pub(crate) fn fast_owns_plain_tcp(
+        &self,
+        dst_ip: Ipv4Addr,
+        src_ip: Ipv4Addr,
+        dst_port: u16,
+        src_port: u16,
+        syn: bool,
+        trusted_rss_hash: Option<u32>,
+    ) -> bool {
+        if syn || dst_ip != self.address {
+            return false;
+        }
+        let owner = match &self.shared.ownership {
+            Ownership::ByAddress => self.index,
+            Ownership::Hash { hash, table, .. } => match table.as_ref() {
+                [member] => *member,
+                _ => {
+                    let h = trusted_rss_hash
+                        .unwrap_or_else(|| hash.ipv4_ports(src_ip, dst_ip, src_port, dst_port));
+                    table[h as usize & (table.len() - 1)]
+                }
+            },
+            Ownership::TaggedPorts {
+                hash, table, tags, ..
+            } => {
+                if let Some(member) = tags.member(dst_port) {
+                    member
+                } else {
+                    match table.as_ref() {
+                        [member] => *member,
+                        _ => {
+                            let h = trusted_rss_hash.unwrap_or_else(|| {
+                                hash.ipv4_ports(src_ip, dst_ip, src_port, dst_port)
+                            });
+                            table[h as usize & (table.len() - 1)]
+                        }
+                    }
+                }
+            }
+        };
+        if owner != self.index {
+            return false;
+        }
+        self.shared.slots[self.index].held.load(Ordering::Acquire) == 0
+    }
+
     /// Whether the flow from this member's local `port` to `peer` is its
     /// own. An IPv6 peer is no flow of the members; the endpoint refuses it.
     pub(crate) fn owns(&self, port: u16, peer: SocketAddr) -> bool {
@@ -2110,5 +2192,68 @@ mod tests {
             let remote = SocketAddrV4::new(REMOTE, 80);
             assert_eq!(flows.owner(local, remote), Some(tag));
         }
+    }
+
+    #[test]
+    fn fast_owns_plain_tcp_uses_trusted_rss_hash_and_defers_syn_and_held() {
+        let table = vec![0, 1, 2, 3];
+        let key_vec = DEFAULT_FLOW_KEY.to_vec();
+        let flows = SharedFlows::new(
+            FlowOwnership::Hash {
+                key: key_vec.clone(),
+                table,
+            },
+            limits(4),
+        )
+        .unwrap();
+        let mut members: Vec<_> = (0..4)
+            .map(|k| flows.join(k, LOCAL.into(), MTU, 4).unwrap())
+            .collect();
+
+        // Key matching check.
+        assert!(members[0].rss_key_matches(&key_vec));
+        assert!(!members[0].rss_key_matches(&[0u8; 40]));
+
+        // Compute true Toeplitz hash for a sample 4-tuple.
+        let toeplitz = Toeplitz::new(&key_vec).unwrap();
+        let h = toeplitz.ipv4_ports(REMOTE, LOCAL, 40000, 8080);
+        let owner = (h as usize) & 3;
+        let other = (owner + 1) & 3;
+
+        // Owner matches both with trusted RSS hash and with software fallback.
+        assert!(members[owner].fast_owns_plain_tcp(LOCAL, REMOTE, 8080, 40000, false, Some(h)));
+        assert!(members[owner].fast_owns_plain_tcp(LOCAL, REMOTE, 8080, 40000, false, None));
+        // Non-owner returns false.
+        assert!(!members[other].fast_owns_plain_tcp(LOCAL, REMOTE, 8080, 40000, false, Some(h)));
+        // Trusted RSS hash overrides software Toeplitz lookup when matching NIC key.
+        assert!(members[other].fast_owns_plain_tcp(
+            LOCAL,
+            REMOTE,
+            8080,
+            40000,
+            false,
+            Some(other as u32),
+        ));
+        // Bare SYN ALWAYS defers to `take_syn` so SO_REUSEPORT redirects stay exact.
+        assert!(!members[owner].fast_owns_plain_tcp(LOCAL, REMOTE, 8080, 40000, true, Some(h)));
+        // Foreign destination IP defers.
+        assert!(!members[owner].fast_owns_plain_tcp(REMOTE, REMOTE, 8080, 40000, false, Some(h)));
+
+        // Once a flow in `owner`'s share is redirected (`held != 0`), fast path defers.
+        members[other].listen(8080);
+        assert_eq!(
+            members[owner].redirect(SocketAddrV4::new(LOCAL, 8080), SocketAddrV4::new(REMOTE, 40000)),
+            Redirect::To(other)
+        );
+        assert!(!members[owner].fast_owns_plain_tcp(LOCAL, REMOTE, 8080, 40000, false, Some(h)));
+
+        // TaggedPorts checks tag BEFORE RSS hash.
+        let tflows = tagged(4, vec![0, 1, 2, 3], 0xc000, 0xc000).unwrap();
+        let tmembers: Vec<_> = (0..4)
+            .map(|k| tflows.join(k, LOCAL.into(), MTU, 0).unwrap())
+            .collect();
+        let tagged_port = 0xc002; // belongs to member 2 regardless of hash!
+        assert!(tmembers[2].fast_owns_plain_tcp(LOCAL, REMOTE, tagged_port, 40000, false, Some(0)));
+        assert!(!tmembers[0].fast_owns_plain_tcp(LOCAL, REMOTE, tagged_port, 40000, false, Some(0)));
     }
 }

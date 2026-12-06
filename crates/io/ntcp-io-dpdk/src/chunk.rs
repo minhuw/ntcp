@@ -1,11 +1,10 @@
 use ntcp_io::{TxChunk, TxChunkSource, TxChunkVtable};
 use std::{
+    cell::UnsafeCell,
     ffi::c_void,
     ptr::{self, NonNull},
-    sync::{Arc, Mutex},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence},
 };
-#[cfg(all(test, feature = "test-pmd"))]
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[cfg(all(test, feature = "test-pmd"))]
 static LIVE_DPDK_CHUNKS: AtomicUsize = AtomicUsize::new(0);
@@ -22,8 +21,16 @@ unsafe fn free_dpdk_chunk(raw: *mut c_void) {
     unsafe { ntcp_dpdk_chunk_free(raw) };
 }
 
-pub(crate) const DEFAULT_DPDK_CHUNK_SIZE: usize = 16 * 1024;
+/// 64 KiB DMA-backed chunk size: holds a full 64 KiB TSO aggregate in one
+/// contiguous IOVA span (1 header mbuf + 1 extbuf mbuf instead of 4–5).
+pub(crate) const DEFAULT_DPDK_CHUNK_SIZE: usize = 64 * 1024;
+/// Bounded power-of-two capacity of the lock-free chunk recycler ring.
 pub(crate) const CHUNK_RECYCLER_CAP: usize = 64;
+const RECYCLER_MASK: usize = CHUNK_RECYCLER_CAP - 1;
+
+const _: () = {
+    assert!(CHUNK_RECYCLER_CAP.is_power_of_two());
+};
 
 type ChunkFreeFn = unsafe extern "C" fn(*mut c_void, *mut c_void);
 
@@ -55,28 +62,131 @@ unsafe fn release_dpdk_chunk(context: *mut (), _token: usize) {
     unsafe { ntcp_dpdk_chunk_release(context.cast()) };
 }
 
-struct RawChunk(NonNull<c_void>);
-
-// SAFETY: EAL `rte_free` and chunk recycling are thread-safe; a cached chunk
-// has refcnt 0 and is exclusively owned by the recycler's free list.
-unsafe impl Send for RawChunk {}
-
-struct RecyclerState {
-    chunks: Vec<RawChunk>,
-    closed: bool,
+struct RecyclerSlot {
+    seq: AtomicUsize,
+    ptr: UnsafeCell<*mut c_void>,
 }
 
+/// Lock-free bounded Vyukov MPMC ring recycler for DMA-backed transmit chunks.
+/// Zero mutexes, zero syscalls, and zero heap allocations on steady-state
+/// allocate/recycle while remaining safe when live chunks outlive the source or
+/// drop on another thread.
 struct ChunkRecycler {
     chunk_size: usize,
-    free: Mutex<RecyclerState>,
+    head: AtomicUsize,
+    tail: AtomicUsize,
+    closed: AtomicBool,
+    refs: AtomicUsize,
+    slots: Box<[RecyclerSlot; CHUNK_RECYCLER_CAP]>,
 }
 
-impl Drop for ChunkRecycler {
-    fn drop(&mut self) {
-        let state = self.free.get_mut().unwrap_or_else(|e| e.into_inner());
-        for raw in state.chunks.drain(..) {
-            // SAFETY: exclusively owned by the free list; refcnt is 0.
-            unsafe { free_dpdk_chunk(raw.0.as_ptr()) };
+// SAFETY: `slots` entries are synchronized by Vyukov per-slot `seq` Acquire/Release
+// handoffs and exclusively owned `struct ntcp_dpdk_chunk *` pointers (refcnt 0).
+unsafe impl Send for ChunkRecycler {}
+unsafe impl Sync for ChunkRecycler {}
+
+impl ChunkRecycler {
+    fn new(chunk_size: usize) -> NonNull<Self> {
+        let slots: Box<[RecyclerSlot; CHUNK_RECYCLER_CAP]> = (0..CHUNK_RECYCLER_CAP)
+            .map(|i| RecyclerSlot {
+                seq: AtomicUsize::new(i),
+                ptr: UnsafeCell::new(ptr::null_mut()),
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice()
+            .try_into()
+            .ok()
+            .expect("exact recycler capacity");
+        let boxed = Box::new(Self {
+            chunk_size,
+            head: AtomicUsize::new(0),
+            tail: AtomicUsize::new(0),
+            closed: AtomicBool::new(false),
+            refs: AtomicUsize::new(1),
+            slots,
+        });
+        NonNull::from(Box::leak(boxed))
+    }
+
+    #[inline]
+    fn try_push(&self, chunk: *mut c_void) -> bool {
+        let mut pos = self.tail.load(Ordering::Relaxed);
+        loop {
+            let slot = &self.slots[pos & RECYCLER_MASK];
+            let seq = slot.seq.load(Ordering::Acquire);
+            let diff = seq.wrapping_sub(pos) as isize;
+            if diff == 0 {
+                match self.tail.compare_exchange_weak(
+                    pos,
+                    pos.wrapping_add(1),
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => {
+                        // SAFETY: we exclusively claimed this slot (`seq == pos`).
+                        unsafe { *slot.ptr.get() = chunk };
+                        slot.seq.store(pos.wrapping_add(1), Ordering::Release);
+                        return true;
+                    }
+                    Err(next) => pos = next,
+                }
+            } else if diff < 0 {
+                return false;
+            } else {
+                pos = self.tail.load(Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[inline]
+    fn try_pop(&self) -> Option<*mut c_void> {
+        let mut pos = self.head.load(Ordering::Relaxed);
+        loop {
+            let slot = &self.slots[pos & RECYCLER_MASK];
+            let seq = slot.seq.load(Ordering::Acquire);
+            let diff = seq.wrapping_sub(pos.wrapping_add(1)) as isize;
+            if diff == 0 {
+                match self.head.compare_exchange_weak(
+                    pos,
+                    pos.wrapping_add(1),
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => {
+                        // SAFETY: we exclusively claimed this slot (`seq == pos + 1`).
+                        let chunk = unsafe { *slot.ptr.get() };
+                        slot.seq
+                            .store(pos.wrapping_add(CHUNK_RECYCLER_CAP), Ordering::Release);
+                        return Some(chunk);
+                    }
+                    Err(next) => pos = next,
+                }
+            } else if diff < 0 {
+                return None;
+            } else {
+                pos = self.head.load(Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn drain_free(&self) {
+        while let Some(raw) = self.try_pop() {
+            if !raw.is_null() {
+                // SAFETY: popped exclusively from the ring with refcnt 0.
+                unsafe { free_dpdk_chunk(raw) };
+            }
+        }
+    }
+
+    #[inline]
+    unsafe fn release_ref(recycler: *const Self) {
+        // SAFETY: caller transfers one reference counted in `refs`.
+        if unsafe { (*recycler).refs.fetch_sub(1, Ordering::Release) } == 1 {
+            fence(Ordering::Acquire);
+            // SAFETY: final reference dropped; reconstruct Box and free.
+            let boxed = unsafe { Box::from_raw(recycler.cast_mut()) };
+            boxed.drain_free();
+            drop(boxed);
         }
     }
 }
@@ -85,98 +195,89 @@ impl Drop for ChunkRecycler {
 // `rte_pktmbuf_free` during NIC TX reclaim) once `chunk->shared.refcnt` hits 0.
 // Must never unwind across C FFI.
 unsafe extern "C" fn chunk_recycle_cb(chunk: *mut c_void, recycler_raw: *mut c_void) {
-    // SAFETY: each live chunk owns one `Arc<ChunkRecycler>` reference created
-    // in `DpdkChunkSource::allocate` and transferred here exactly once.
-    let recycler = unsafe { Arc::from_raw(recycler_raw.cast::<ChunkRecycler>()) };
-    let mut recycled = false;
-    if let Some(raw) = NonNull::new(chunk) {
-        if let Ok(mut state) = recycler.free.lock()
-            && !state.closed
-            && state.chunks.len() < CHUNK_RECYCLER_CAP
-            && state.chunks.try_reserve(1).is_ok()
-        {
-            state.chunks.push(RawChunk(raw));
+    let recycler_ptr = recycler_raw.cast::<ChunkRecycler>();
+    // SAFETY: each live chunk owns one reference in `recycler.refs` minted in
+    // `DpdkChunkSource::allocate`, keeping `recycler` live until `release_ref`.
+    let recycler = unsafe { &*recycler_ptr };
+    if !chunk.is_null() {
+        let mut recycled = false;
+        if !recycler.closed.load(Ordering::Acquire) && recycler.try_push(chunk) {
             recycled = true;
+            // Dekker fence pairing with `DpdkChunkSource::drop`: guarantees any
+            // chunk pushed concurrently with close is drained by at least one side.
+            fence(Ordering::SeqCst);
+            if recycler.closed.load(Ordering::Relaxed) {
+                recycler.drain_free();
+            }
         }
         if !recycled {
-            // SAFETY: refcnt reached 0 and the chunk was not returned to the
-            // free list, so we hold exclusive ownership to free it into EAL.
-            unsafe { free_dpdk_chunk(raw.as_ptr()) };
+            // SAFETY: refcnt reached 0 and the chunk was not placed in the ring.
+            unsafe { free_dpdk_chunk(chunk) };
         }
     }
+    // SAFETY: transfers this chunk's single reference to `recycler`.
+    unsafe { ChunkRecycler::release_ref(recycler_ptr) };
 }
 
-/// DMA-backed EAL transmit chunk source with a bounded, lazily populated
-/// free-list recycler.
+/// Queue-local, lock-free DMA-backed EAL transmit chunk source (64 KiB chunks).
 pub(crate) struct DpdkChunkSource {
-    recycler: Arc<ChunkRecycler>,
+    recycler: NonNull<ChunkRecycler>,
 }
+
+// SAFETY: `ChunkRecycler` is thread-safe (`Send + Sync`) and `DpdkChunkSource`
+// holds a dedicated reference in `recycler.refs`.
+unsafe impl Send for DpdkChunkSource {}
 
 impl DpdkChunkSource {
     pub(crate) fn new(chunk_size: usize) -> Self {
         Self {
-            recycler: Arc::new(ChunkRecycler {
-                chunk_size,
-                free: Mutex::new(RecyclerState {
-                    chunks: Vec::new(),
-                    closed: false,
-                }),
-            }),
+            recycler: ChunkRecycler::new(chunk_size),
         }
     }
 
     #[cfg(all(test, feature = "test-pmd"))]
     pub(crate) fn cached_count(&self) -> usize {
-        self.recycler
-            .free
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .chunks
-            .len()
+        // SAFETY: `self.recycler` is live while `self` holds its reference.
+        let r = unsafe { self.recycler.as_ref() };
+        let head = r.head.load(Ordering::Acquire);
+        let tail = r.tail.load(Ordering::Acquire);
+        tail.wrapping_sub(head).min(CHUNK_RECYCLER_CAP)
     }
 }
 
 impl Drop for DpdkChunkSource {
     fn drop(&mut self) {
-        let drained = {
-            let mut state = self.recycler.free.lock().unwrap_or_else(|e| e.into_inner());
-            state.closed = true;
-            std::mem::take(&mut state.chunks)
-        };
-        for raw in drained {
-            // SAFETY: exclusively owned by the free list; refcnt is 0.
-            unsafe { free_dpdk_chunk(raw.0.as_ptr()) };
-        }
+        // SAFETY: `self.recycler` is live while `self` holds its reference.
+        let recycler = unsafe { self.recycler.as_ref() };
+        recycler.closed.store(true, Ordering::Relaxed);
+        fence(Ordering::SeqCst);
+        recycler.drain_free();
+        // SAFETY: release `DpdkChunkSource`'s own reference.
+        unsafe { ChunkRecycler::release_ref(self.recycler.as_ptr()) };
     }
 }
 
 impl TxChunkSource for DpdkChunkSource {
     fn chunk_size(&self) -> usize {
-        self.recycler.chunk_size
+        // SAFETY: `self.recycler` is live while `self` exists.
+        unsafe { self.recycler.as_ref().chunk_size }
     }
 
     fn allocate(&mut self) -> Option<TxChunk> {
-        let capacity = u32::try_from(self.recycler.chunk_size).ok()?;
+        // SAFETY: `self.recycler` is live while `self` exists.
+        let recycler = unsafe { self.recycler.as_ref() };
+        let capacity = u32::try_from(recycler.chunk_size).ok()?;
         if capacity == 0 {
             return None;
         }
-        let cached = self
-            .recycler
-            .free
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .chunks
-            .pop();
-        let recycler_raw = Arc::into_raw(Arc::clone(&self.recycler))
-            .cast_mut()
-            .cast::<c_void>();
+        recycler.refs.fetch_add(1, Ordering::Relaxed);
+        let recycler_raw = self.recycler.as_ptr().cast::<c_void>();
         let mut data: *mut u8 = ptr::null_mut();
-        let chunk_ptr = if let Some(raw) = cached {
-            // SAFETY: popped exclusively from our free list (refcnt was 0);
-            // `ntcp_dpdk_chunk_reset` sets `refcnt = 1` and installs the live
-            // recycler Arc reference.
-            unsafe { ntcp_dpdk_chunk_reset(raw.0.as_ptr(), recycler_raw, &mut data) };
-            raw.0.as_ptr()
+        let chunk_ptr = if let Some(raw) = recycler.try_pop() {
+            // SAFETY: popped exclusively from the lock-free ring (refcnt 0);
+            // `ntcp_dpdk_chunk_reset` sets `refcnt = 1` and installs `recycler_raw`.
+            unsafe { ntcp_dpdk_chunk_reset(raw, recycler_raw, &mut data) };
+            raw
         } else {
             // SAFETY: EAL is initialized while any `Dpdk` or `DpdkChunkSource`
             // created from it is in use; `ntcp_dpdk_chunk_alloc` validates a
@@ -190,9 +291,8 @@ impl TxChunkSource for DpdkChunkSource {
                 )
             };
             if ptr.is_null() {
-                // SAFETY: allocation failed; reclaim the Arc reference we
-                // minted for the chunk.
-                drop(unsafe { Arc::from_raw(recycler_raw.cast::<ChunkRecycler>()) });
+                // SAFETY: allocation failed; release the reference we minted.
+                unsafe { ChunkRecycler::release_ref(self.recycler.as_ptr()) };
                 return None;
             }
             #[cfg(all(test, feature = "test-pmd"))]

@@ -6,6 +6,7 @@
 mod config;
 mod driver;
 mod flows;
+pub mod gro;
 #[cfg(test)]
 mod fast_path_tests;
 #[cfg(test)]
@@ -473,6 +474,9 @@ pub struct Network<P: PacketIo> {
     // inbox.
     flows: Option<flows::Member>,
     inlet: Option<flows::Inlet>,
+    // Whether the backend's active NIC RSS Toeplitz key matches `SharedFlows`'s
+    // hash key so hardware `rss_hash` can replace software Toeplitz on fast RX.
+    rss_hash_trusted: bool,
     // Per endpoint connection slot, a connection of a flow this member
     // holds for another member's share (`Member::redirect`), until it is
     // reclaimed; and how many there are. Empty unless the members register
@@ -1118,7 +1122,11 @@ impl<P: PacketIo> Network<P> {
             host.set_ipv4_neighbor_table(Box::new(member))?;
         }
         let receive = ntcp_host::ReceiveCapabilities {
-            max_ip_packet: config.mtu as usize,
+            max_ip_packet: if io.rx_lro_enabled() {
+                65_535
+            } else {
+                config.mtu as usize
+            },
             ipv4: if local.is_ipv4() {
                 ntcp_host::Ipv4Receive::Enabled {
                     interpretation: false,
@@ -1132,7 +1140,7 @@ impl<P: PacketIo> Network<P> {
             } else {
                 ntcp_host::Ipv6Receive::Disabled
             },
-            gro: false,
+            gro: true,
         };
         let ingress = match (arp, config.link) {
             (Some((local, prefix_len, gateway)), Link::Ethernet { local_mac, .. }) => {
@@ -1304,6 +1312,10 @@ impl<P: PacketIo> Network<P> {
         } else {
             None
         };
+        let rss_hash_trusted = flows
+            .as_ref()
+            .zip(io.rx_rss_toeplitz_key())
+            .is_some_and(|(member, key)| member.rss_key_matches(key));
         Ok(Self {
             config,
             instance,
@@ -1341,6 +1353,7 @@ impl<P: PacketIo> Network<P> {
             member_probe,
             flows,
             inlet,
+            rss_hash_trusted,
             held_flows,
             holding: 0,
             time_wait_flows: TimeWaitFlows::default(),
@@ -2029,7 +2042,6 @@ impl<P: PacketIo> Network<P> {
             self.ready.push(self.connections.len() + listener.slot);
         }
         let id = self.install(slot, core, Binding::Bound)?;
-        self.maybe_graduate_rpc_fast(core);
         Ok(id)
     }
     pub fn close_listener(&mut self, listener: ListenerId) -> Result<()> {
@@ -2193,6 +2205,12 @@ impl<P: PacketIo> Network<P> {
                 options.timestamps,
                 |stream| stream.queued_end(),
             )?;
+        if accepted > 0
+            && accepted <= rpc_burst::RPC_RETX_SLOT_BYTES
+            && let Ok(core) = self.open_core(id)
+        {
+            self.mark_small_rpc_conn(core);
+        }
         Ok(WriteReceipt {
             accepted,
             range: TxStreamRange {
@@ -2219,7 +2237,7 @@ impl<P: PacketIo> Network<P> {
         self.with_stream_turn(
             #[inline(always)]
             move |net| {
-                net.push_turn(id, write_closed, move |owner, endpoint, phase_capacity| {
+                let res = net.push_turn(id, write_closed, move |owner, endpoint, phase_capacity| {
                     let ((), accepted) = owner.write(
                         endpoint,
                         phase_capacity,
@@ -2229,7 +2247,15 @@ impl<P: PacketIo> Network<P> {
                     )?;
                     let push = accepted != 0 && (accepted == data.len() || push_short);
                     Ok((accepted, push.then(now)))
-                })
+                });
+                if let Ok((accepted, _)) = &res
+                    && *accepted > 0
+                    && *accepted <= rpc_burst::RPC_RETX_SLOT_BYTES
+                    && let Ok(core) = net.open_core(id)
+                {
+                    net.mark_small_rpc_conn(core);
+                }
+                res
             },
         )
     }
@@ -2375,6 +2401,344 @@ impl<P: PacketIo> Network<P> {
         self.read_into(id, out, |len, _, _| len)
     }
 
+    /// Whether hardware TCP LRO (Large Receive Offload) is active on the
+    /// underlying packet backend.
+    #[inline]
+    pub fn rx_lro_enabled(&self) -> bool {
+        self.io.rx_lro_enabled()
+    }
+
+    /// Zero-copy receive into caller-supplied [`ntcp_io::RxFrame`] slots.
+    ///
+    /// Populates `out[..frames]` with owned payload-trimmed frames without an
+    /// intermediate user-buffer copy on fast-RX / held-frame paths. Stream
+    /// cursor, `READABLE` readiness, `Eof`, `EmptyBuffer`, `WouldBlock`,
+    /// `ConnectionClosed`, and `InvalidHandle` semantics match [`Self::try_read`].
+    pub fn try_read_frames(
+        &mut self,
+        id: ConnId,
+        out: &mut [Option<ntcp_io::RxFrame>],
+    ) -> Result<ReadFramesOutcome> {
+        if self.has_any_rpc_rx() {
+            self.running()?;
+            let c = id.connection_mut(self.instance, &mut self.connections)?;
+            if c.close_requested || c.abort_requested || c.released {
+                return Err(Error::InvalidHandle);
+            }
+            if out.is_empty() {
+                self.flush_fast_read_cursor(id.slot);
+                return Ok(ReadFramesOutcome::EmptyBuffer);
+            }
+            if let Some(frame) = self.take_rpc_rx_frame(id)? {
+                let fast_len = frame.len();
+                out[0] = Some(frame);
+                self.flush_fast_read_cursor(id.slot);
+                let more_fast = self.has_rpc_rx_slot(id.slot);
+                let core = self.connections[id.slot].value.as_ref().unwrap().core;
+                if !more_fast
+                    && self
+                        .endpoint
+                        .rpc_slot_hot(core.index() as u32)
+                        .is_some_and(|h| h.fast_ok())
+                {
+                    let c = self.connections[id.slot].value.as_mut().unwrap();
+                    let end = c.read_cursor;
+                    c.read_waiting = true;
+                    c.pending_events &= !READABLE;
+                    if c.pending_events != 0 || c.write_waiting.is_some() {
+                        self.ready.push(id.slot);
+                    }
+                    return Ok(ReadFramesOutcome::Data {
+                        frames: 1,
+                        bytes: fast_len,
+                        range: TxStreamRange {
+                            start: end - fast_len as u64,
+                            end,
+                        },
+                    });
+                }
+                let mut frames = 1usize;
+                let mut total = fast_len;
+                let mut core_available = 0usize;
+                let mut core_state = self.connections[id.slot].value.as_ref().unwrap().state;
+                let mut core_reason = self.connections[id.slot].value.as_ref().unwrap().reason;
+                let mut core_read = false;
+                if !more_fast && frames < out.len() {
+                    let mut avail = self.endpoint.readable_bytes(core).unwrap_or(0);
+                    while frames < out.len() && avail != 0 {
+                        let cap = avail.min(65_535);
+                        let mut buf = vec![0u8; cap];
+                        if let Ok(StreamRead::Read {
+                            state,
+                            available,
+                            reason,
+                            result: Ok((extra, waiting)),
+                        }) = self.endpoint.read_with_state(core, &mut buf, None)
+                        {
+                            core_read = true;
+                            core_state = state;
+                            core_reason = reason;
+                            core_available = available.saturating_sub(extra);
+                            avail = core_available;
+                            if extra != 0 {
+                                buf.truncate(extra);
+                                out[frames] = Some(ntcp_io::RxFrame::from_vec(buf));
+                                frames += 1;
+                                total += extra;
+                                if let Some(c) = self.connections[id.slot].value.as_mut() {
+                                    c.read_cursor += extra as u64;
+                                }
+                            }
+                            if waiting {
+                                self.empty_reader = Some(id);
+                            }
+                            if extra == 0 {
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                let more_core = if core_read {
+                    core_available != 0 || read_closed(core_state)
+                } else {
+                    self.endpoint
+                        .stream_state(core)
+                        .is_ok_and(|s| s.readable_bytes() != 0 || read_closed(s.state()))
+                };
+                let c = self.connections[id.slot].value.as_mut().unwrap();
+                let end = c.read_cursor;
+                c.read_waiting = true;
+                if core_read && (core_state != c.state || core_reason != c.reason) {
+                    c.refresh(
+                        Seen {
+                            state: core_state,
+                            reason: core_reason,
+                            unread: more_fast || core_available != 0,
+                        },
+                        false,
+                    );
+                } else {
+                    let readable = more_fast || more_core;
+                    c.pending_events =
+                        (c.pending_events & !READABLE) | (u8::from(readable) * READABLE);
+                }
+                if c.pending_events != 0 || c.write_waiting.is_some() {
+                    self.ready.push(id.slot);
+                }
+                return Ok(ReadFramesOutcome::Data {
+                    frames,
+                    bytes: total,
+                    range: TxStreamRange {
+                        start: end - total as u64,
+                        end,
+                    },
+                });
+            }
+        }
+        if self.empty_reader == Some(id) && !out.is_empty() {
+            let c = self.connections[id.slot].value.as_mut().unwrap();
+            debug_assert!(
+                !self.stopped && !c.close_requested && !c.abort_requested && !c.released
+            );
+            c.pending_events &= !READABLE;
+            c.read_waiting = true;
+            return Err(Error::WouldBlock(BlockReason::Receive));
+        }
+        self.running()?;
+        let c = id.connection_mut(self.instance, &mut self.connections)?;
+        if c.close_requested || c.abort_requested || c.released {
+            return Err(Error::InvalidHandle);
+        }
+        if out.is_empty() {
+            self.flush_fast_read_cursor(id.slot);
+            return Ok(ReadFramesOutcome::EmptyBuffer);
+        }
+        if self.rpc.as_ref().is_some_and(|r| r.burst_active)
+            && self
+                .endpoint
+                .rpc_slot_hot(c.core.index() as u32)
+                .is_some_and(|h| h.fast_ok())
+        {
+            c.read_waiting = true;
+            c.pending_events &= !READABLE;
+            return Err(Error::WouldBlock(BlockReason::Receive));
+        }
+        self.flush_fast_read_cursor(id.slot);
+        let core = self.connections[id.slot].value.as_ref().unwrap().core;
+        let mut avail = self.endpoint.readable_bytes(core).unwrap_or(0);
+        let mut frames = 0usize;
+        let mut total = 0usize;
+        let mut last_state = self.connections[id.slot].value.as_ref().unwrap().state;
+        let mut last_reason = self.connections[id.slot].value.as_ref().unwrap().reason;
+        let mut unread = false;
+        let mut terminal_err: Option<Error> = None;
+
+        let failed = 'read: {
+            while frames < out.len() {
+                let mut stack_probe = [0u8; 1];
+                let mut heap_buf: Option<Vec<u8>> = if avail != 0 {
+                    Some(vec![0u8; avail.min(65_535)])
+                } else {
+                    None
+                };
+                let slice: &mut [u8] = match heap_buf.as_mut() {
+                    Some(buf) => buf.as_mut_slice(),
+                    None => &mut stack_probe,
+                };
+                let read = self.endpoint.read_with_state(core, slice, None);
+                match read {
+                    Ok(StreamRead::Connecting) => {
+                        if frames == 0 {
+                            return Err(Error::WouldBlock(BlockReason::Connecting));
+                        }
+                        break;
+                    }
+                    Ok(StreamRead::Empty) => {
+                        if frames == 0 {
+                            let c = self.connections[id.slot].value.as_mut().unwrap();
+                            c.read_waiting = true;
+                            c.pending_events &= !READABLE;
+                            self.empty_reader = Some(id);
+                            return Err(Error::WouldBlock(BlockReason::Receive));
+                        }
+                        unread = false;
+                        break;
+                    }
+                    Ok(StreamRead::Read {
+                        state,
+                        available,
+                        reason,
+                        result,
+                    }) => {
+                        last_state = state;
+                        last_reason = reason;
+                        let terminal = state == State::Closed;
+                        match result {
+                            Ok((len, waiting)) => {
+                                if waiting {
+                                    self.empty_reader = Some(id);
+                                }
+                                if len != 0 {
+                                    let frame = match heap_buf {
+                                        Some(mut buf) => {
+                                            buf.truncate(len);
+                                            ntcp_io::RxFrame::from_vec(buf)
+                                        }
+                                        None => ntcp_io::RxFrame::copy_from_slice(&stack_probe[..len]),
+                                    };
+                                    out[frames] = Some(frame);
+                                    frames += 1;
+                                    total += len;
+                                    if let Some(c) = self.connections[id.slot].value.as_mut() {
+                                        c.read_cursor += len as u64;
+                                    }
+                                    avail = available.saturating_sub(len);
+                                    unread = avail != 0;
+                                    if avail == 0 {
+                                        break;
+                                    }
+                                } else {
+                                    unread = false;
+                                    if frames == 0 && terminal && reason != Some(CloseReason::Normal) {
+                                        terminal_err = Some(Error::ConnectionClosed(reason));
+                                    }
+                                    break;
+                                }
+                            }
+                            Err(EndpointError::Connection(ntcp::Error::WouldBlock)) => {
+                                if frames == 0 {
+                                    terminal_err = Some(Error::WouldBlock(BlockReason::Receive));
+                                }
+                                unread = false;
+                                break;
+                            }
+                            Err(EndpointError::Connection(ntcp::Error::InvalidState))
+                                if terminal
+                                    && available == 0
+                                    && reason == Some(CloseReason::Normal) =>
+                            {
+                                unread = false;
+                                break;
+                            }
+                            Err(e) => {
+                                if frames == 0 {
+                                    break 'read Some(e);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        if frames == 0 {
+                            break 'read Some(e);
+                        }
+                        break;
+                    }
+                }
+            }
+            None
+        };
+
+        if let Some(error) = failed {
+            let c = self.connections[id.slot].value.as_mut().unwrap();
+            c.pending_events &= !READABLE;
+            c.read_waiting = true;
+            let stream = self.endpoint.stream_state(c.core).ok();
+            if let Some(stream) = stream {
+                c.refresh(Seen::of(stream), false);
+            }
+            if c.has_event(false, self.config.tx_timestamp_phases, |_| stream) {
+                self.ready.push(id.slot);
+            }
+            return Err(error.into());
+        }
+
+        let c = self.connections[id.slot].value.as_mut().unwrap();
+        c.read_waiting = true;
+        if last_state == c.state && last_reason == c.reason {
+            let readable = unread || read_closed(last_state);
+            c.pending_events = (c.pending_events & !READABLE) | (u8::from(readable) * READABLE);
+        } else {
+            c.refresh(
+                Seen {
+                    state: last_state,
+                    reason: last_reason,
+                    unread,
+                },
+                false,
+            );
+        }
+        if c.pending_events != 0 || c.write_waiting.is_some() {
+            self.ready.push(id.slot);
+        }
+        let end = c.read_cursor;
+        if terminal_err.is_none()
+            && total > 0
+            && total <= rpc_burst::RPC_RETX_SLOT_BYTES
+            && !unread
+            && last_state == State::Established
+        {
+            self.note_small_rpc_activity(core);
+        }
+        if let Some(err) = terminal_err {
+            return Err(err);
+        }
+        if frames != 0 {
+            Ok(ReadFramesOutcome::Data {
+                frames,
+                bytes: total,
+                range: TxStreamRange {
+                    start: end - total as u64,
+                    end,
+                },
+            })
+        } else {
+            Ok(ReadFramesOutcome::Eof)
+        }
+    }
+
     fn read_into<R>(
         &mut self,
         id: ConnId,
@@ -2506,7 +2870,7 @@ impl<P: PacketIo> Network<P> {
             let cursor = self.connections[id.slot].value.as_ref().unwrap().read_cursor;
             return Ok(report(0, cursor, None));
         }
-        if self.rpc.is_some()
+        if self.rpc.as_ref().is_some_and(|r| r.burst_active)
             && self
                 .endpoint
                 .rpc_slot_hot(c.core.index() as u32)
@@ -2584,8 +2948,13 @@ impl<P: PacketIo> Network<P> {
             }
             let cursor = c.read_cursor;
             let core = c.core;
-            if error.is_none() && len > 0 && !unread && state == State::Established {
-                self.maybe_graduate_rpc_fast(core);
+            if error.is_none()
+                && len > 0
+                && len <= rpc_burst::RPC_RETX_SLOT_BYTES
+                && !unread
+                && state == State::Established
+            {
+                self.note_small_rpc_activity(core);
             }
             return match error {
                 Some(error) => Err(error),

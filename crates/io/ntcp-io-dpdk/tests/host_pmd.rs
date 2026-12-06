@@ -135,6 +135,7 @@ fn hosted_ring_ports() {
     held_frames(eal);
     hosted_network_e2e(eal);
     rpc_burst_tso_and_fast_free_ports(eal);
+    multi_queue_budget_and_lro_fallback(eal);
     outstanding_mbufs_retain_pool(eal);
 }
 
@@ -1025,6 +1026,34 @@ fn rpc_burst_tso_and_fast_free_ports(eal: &'static Eal) {
         assert_eq!(port_named(name), None);
         assert_eq!(pools(), (0, 0));
     }
+}
+
+fn multi_queue_budget_and_lro_fallback(eal: &'static Eal) {
+    // 4 queues with 4095 mbufs/queue and tcp_lro requested:
+    // - Ring PMD lacks RTE_ETH_RX_OFFLOAD_TCP_LRO, so tcp_lro falls back to false cleanly.
+    // - Per-queue rx_frame_budget deducts 1.5 * cache for 1 worker lcore (not 4 lcores),
+    //   preventing budget starvation on multi-queue pools.
+    let mut config = PortConfig::new("net_ring8");
+    config.queues = 4;
+    config.rx_desc = 64;
+    config.tx_desc = 64;
+    config.mbufs_per_queue = 4095;
+    config.tcp_lro = true;
+    let port = Port::start(eal, config).unwrap();
+    assert!(!port.tcp_lro());
+    let q0 = port.take_queue(0).unwrap().attach().unwrap();
+    assert!(!q0.tcp_lro());
+    assert!(!q0.rx_lro_enabled());
+    // 4095 - (64 + 32 + 128) - (1.5 * 256) = 3487 (would be 2335 with 4 lcores).
+    assert!(
+        q0.rx_frame_budget().unwrap() > 3000,
+        "expected per-queue rx_frame_budget > 3000, got {:?}",
+        q0.rx_frame_budget()
+    );
+    drop(q0);
+    drop(port);
+    assert_eq!(port_named("net_ring8"), None);
+    assert_eq!(pools(), (0, 0));
 }
 
 // Last: a pool whose mbuf is lost inside the ring PMD is retained, not freed

@@ -148,6 +148,10 @@ int ntcp_dpdk_rx_ipv4_checksum_check(uint16_t port, uint16_t queue) {
     return check_rx_offload(port, queue, RTE_ETH_RX_OFFLOAD_IPV4_CKSUM);
 }
 
+int ntcp_dpdk_rx_lro_check(uint16_t port, uint16_t queue) {
+    return check_rx_offload(port, queue, RTE_ETH_RX_OFFLOAD_TCP_LRO);
+}
+
 int ntcp_dpdk_tx_ipv4_checksum_check(uint16_t port, uint16_t queue) {
     return check_tx_offload(port, queue, RTE_ETH_TX_OFFLOAD_IPV4_CKSUM);
 }
@@ -158,11 +162,17 @@ int ntcp_dpdk_fast_free_check(uint16_t port, uint16_t queue) {
 
 enum { NTCP_L4_UNKNOWN, NTCP_L4_GOOD, NTCP_L4_BAD };
 
-static inline int receive_header_check(const struct rte_mbuf *m, size_t capacity) {
-    // PacketIo carries bytes only: stripped tags and coalesced packets cannot
-    // be reconstructed from offload metadata without changing its contract.
-    if (m->ol_flags & (RTE_MBUF_F_RX_VLAN_STRIPPED |
-                       RTE_MBUF_F_RX_QINQ_STRIPPED | RTE_MBUF_F_RX_LRO))
+static inline int receive_header_check(const struct rte_mbuf *m, size_t capacity, int rx_lro) {
+    // PacketIo carries bytes only: stripped VLAN/QinQ tags cannot be
+    // reconstructed. Coalesced LRO frames are accepted only when `rx_lro`
+    // is enabled and carry a nonzero segment size (`tso_segsz`).
+    uint64_t forbidden = RTE_MBUF_F_RX_VLAN_STRIPPED | RTE_MBUF_F_RX_QINQ_STRIPPED;
+    if (!rx_lro) {
+        forbidden |= RTE_MBUF_F_RX_LRO;
+    }
+    if (m->ol_flags & forbidden)
+        return -ENOTSUP;
+    if (rx_lro && (m->ol_flags & RTE_MBUF_F_RX_LRO) && !m->tso_segsz)
         return -ENOTSUP;
     size_t total = m->pkt_len;
     if (total > NTCP_DPDK_MAX_PACKET_LEN || total > capacity)
@@ -179,8 +189,8 @@ static inline int receive_single_check(const struct rte_mbuf *m) {
 }
 
 // Validate the entire chain before any of its bytes are used.
-static int receive_check(const struct rte_mbuf *m, size_t capacity) {
-    int result = receive_header_check(m, capacity);
+static int receive_check(const struct rte_mbuf *m, size_t capacity, int rx_lro) {
+    int result = receive_header_check(m, capacity, rx_lro);
     if (result < 0) return result;
     if (m->nb_segs == 1) return receive_single_check(m);
     size_t total = m->pkt_len;
@@ -210,7 +220,7 @@ static inline int direct_frame(struct rte_mbuf *m, const void *pool) {
 
 uint16_t ntcp_dpdk_receive_burst(uint16_t port, uint16_t queue,
                                  struct rte_mbuf **packets, uint16_t count,
-                                 const void *pool, int l4_checksum,
+                                 const void *pool, int l4_checksum, int rx_lro,
 #ifdef NTCP_RX_POLL_WINDOW
                                  uint64_t *poll_start_ns,
 #endif
@@ -227,11 +237,13 @@ uint16_t ntcp_dpdk_receive_burst(uint16_t port, uint16_t queue,
         for (uint16_t i = 0; i < received; ++i) {
             struct rte_mbuf *m = packets[i];
             if (direct_frame(m, pool) &&
-                receive_header_check(m, NTCP_DPDK_MAX_PACKET_LEN) == 0 &&
+                receive_header_check(m, NTCP_DPDK_MAX_PACKET_LEN, rx_lro) == 0 &&
                 receive_single_check(m) == 0) {
                 uint64_t ol = m->ol_flags;
                 views[i].data = rte_pktmbuf_mtod(m, void *);
                 views[i].length = m->data_len;
+                views[i].tcp_segment_size =
+                    (rx_lro && (ol & RTE_MBUF_F_RX_LRO)) ? m->tso_segsz : 0;
                 uint8_t l3_status = NTCP_L4_UNKNOWN;
                 switch (ol & RTE_MBUF_F_RX_IP_CKSUM_MASK) {
                 case RTE_MBUF_F_RX_IP_CKSUM_GOOD: l3_status = NTCP_L4_GOOD; break;
@@ -248,10 +260,15 @@ uint16_t ntcp_dpdk_receive_burst(uint16_t port, uint16_t queue,
                 }
                 views[i].l3_status = l3_status;
                 views[i].l4_status = l4_status;
-                views[i].rss_hash = (ol & RTE_MBUF_F_RX_RSS_HASH) ? m->hash.rss : 0;
+                views[i].rss_valid = (ol & RTE_MBUF_F_RX_RSS_HASH) ? 1 : 0;
+                views[i].pad_ = 0;
+                views[i].rss_hash = views[i].rss_valid ? m->hash.rss : 0;
                 views[i].fdir_mark = (ol & RTE_MBUF_F_RX_FDIR_ID) ? m->hash.fdir.hi : 0;
             } else {
                 views[i].data = NULL;
+                views[i].tcp_segment_size = 0;
+                views[i].rss_valid = 0;
+                views[i].rss_hash = 0;
             }
         }
     }
@@ -268,7 +285,7 @@ void ntcp_dpdk_fill_rpc_slots(struct rte_mbuf *const *packets, uint16_t count,
         struct rte_mbuf *m = packets[i];
         slots[i].slot_token = i;
         if (likely(direct_frame(m, pool) &&
-                   receive_header_check(m, NTCP_DPDK_MAX_PACKET_LEN) == 0 &&
+                   receive_header_check(m, NTCP_DPDK_MAX_PACKET_LEN, 0) == 0 &&
                    receive_single_check(m) == 0)) {
             uint64_t ol = m->ol_flags;
             const uint8_t *data = rte_pktmbuf_mtod(m, const uint8_t *);
@@ -331,10 +348,15 @@ void ntcp_dpdk_release_rpc_burst(struct rte_mbuf **packets, uint16_t count) {
 
 static void receive_metadata(const struct rte_mbuf *m, int timestamp_offset,
                              uint64_t timestamp_flag, uint64_t *timestamp,
-                             int *timestamp_valid, int l4_checksum, int *l4_status) {
+                             int *timestamp_valid, int l4_checksum, int rx_lro,
+                             int *l4_status, uint16_t *tcp_segment_size,
+                             uint32_t *rss_hash, uint8_t *rss_valid) {
     *timestamp = 0;
     *timestamp_valid = 0;
     *l4_status = NTCP_L4_UNKNOWN;
+    *tcp_segment_size = (rx_lro && (m->ol_flags & RTE_MBUF_F_RX_LRO)) ? m->tso_segsz : 0;
+    *rss_valid = (m->ol_flags & RTE_MBUF_F_RX_RSS_HASH) ? 1 : 0;
+    *rss_hash = *rss_valid ? m->hash.rss : 0;
     if (timestamp_offset >= 0 && (m->ol_flags & timestamp_flag)) {
         *timestamp = *RTE_MBUF_DYNFIELD(m, timestamp_offset, rte_mbuf_timestamp_t *);
         *timestamp_valid = 1;
@@ -354,11 +376,17 @@ static void receive_metadata(const struct rte_mbuf *m, int timestamp_offset,
 int ntcp_dpdk_receive(void *packet, uint8_t *out,
                       size_t capacity, size_t *length, int timestamp_offset,
                       uint64_t timestamp_flag, uint64_t *timestamp, int *timestamp_valid,
-                      int l4_checksum, int *l4_status) {
+                      int l4_checksum, int rx_lro, int *l4_status,
+                      uint16_t *tcp_segment_size, uint32_t *rss_hash, uint8_t *rss_valid) {
     struct rte_mbuf *m = packet;
     *length = 0;
-    receive_metadata(m, -1, 0, timestamp, timestamp_valid, 0, l4_status);
-    int result = receive_check(m, capacity);
+    *timestamp = 0;
+    *timestamp_valid = 0;
+    *l4_status = NTCP_L4_UNKNOWN;
+    *tcp_segment_size = 0;
+    *rss_hash = 0;
+    *rss_valid = 0;
+    int result = receive_check(m, capacity, rx_lro);
     if (result == 0) {
         size_t offset = 0;
         for (struct rte_mbuf *segment = m; segment; segment = segment->next) {
@@ -366,7 +394,7 @@ int ntcp_dpdk_receive(void *packet, uint8_t *out,
             offset += segment->data_len;
         }
         receive_metadata(m, timestamp_offset, timestamp_flag, timestamp, timestamp_valid,
-                         l4_checksum, l4_status);
+                         l4_checksum, rx_lro, l4_status, tcp_segment_size, rss_hash, rss_valid);
         *length = m->pkt_len;
         result = 1;
     }
@@ -375,37 +403,31 @@ int ntcp_dpdk_receive(void *packet, uint8_t *out,
     return result;
 }
 
-// The receive of an mbuf the adapter may hand over by reference: 1 with
-// its bytes (*data, *length) and metadata when it is one segment of
-// `pool`'s own memory, uniquely held (direct, refcount 1), and kept by the
-// caller; NTCP_DPDK_COPY, nothing consumed, for one the caller copies
-// with ntcp_dpdk_receive instead (a scatter chain, an indirect or
-// extbuf-attached mbuf, whose memory is another's: mlx5 MPRQ attaches a
-// packet to a stride of a multi-packet buffer, which holding would pin
-// whole; an mbuf of another pool); a negative errno, the mbuf freed, as
-// ntcp_dpdk_receive refuses it.
 int ntcp_dpdk_receive_meta(void *packet, const void *pool, int timestamp_offset,
-                           uint64_t timestamp_flag, int l4_checksum,
+                           uint64_t timestamp_flag, int l4_checksum, int rx_lro,
                            struct ntcp_rx_meta *out) {
     struct rte_mbuf *m = packet;
-    int result = receive_check(m, NTCP_DPDK_MAX_PACKET_LEN);
+    int result = receive_check(m, NTCP_DPDK_MAX_PACKET_LEN, rx_lro);
     if (result < 0) {
         rte_pktmbuf_free(m);
         return result;
     }
-    if (!direct_frame(m, pool))
+    if (!direct_frame(m, pool)) {
+        out->length = (uint16_t)m->pkt_len;
         return NTCP_DPDK_COPY;
+    }
     receive_metadata(m, timestamp_offset, timestamp_flag, &out->timestamp,
-                     &out->timestamp_valid, l4_checksum, &out->l4_status);
+                     &out->timestamp_valid, l4_checksum, rx_lro, &out->l4_status,
+                     &out->tcp_segment_size, &out->rss_hash, &out->rss_valid);
     out->data = rte_pktmbuf_mtod(m, void *);
     out->length = m->data_len;
     return 1;
 }
 
-int ntcp_dpdk_promote_rpc_slot(void *packet, const void *pool, int l4_checksum,
+int ntcp_dpdk_promote_rpc_slot(void *packet, const void *pool, int l4_checksum, int rx_lro,
                                struct ntcp_rx_meta *out) {
     struct rte_mbuf *m = packet;
-    int result = receive_check(m, NTCP_DPDK_MAX_PACKET_LEN);
+    int result = receive_check(m, NTCP_DPDK_MAX_PACKET_LEN, rx_lro);
     if (result < 0) {
         rte_pktmbuf_free(m);
         return result;
@@ -415,7 +437,8 @@ int ntcp_dpdk_promote_rpc_slot(void *packet, const void *pool, int l4_checksum,
         return NTCP_DPDK_COPY;
     }
     receive_metadata(m, -1, 0, &out->timestamp,
-                     &out->timestamp_valid, l4_checksum, &out->l4_status);
+                     &out->timestamp_valid, l4_checksum, rx_lro, &out->l4_status,
+                     &out->tcp_segment_size, &out->rss_hash, &out->rss_valid);
     out->data = rte_pktmbuf_mtod(m, void *);
     out->length = m->data_len;
     return 1;
@@ -1542,7 +1565,8 @@ int ntcp_dpdk_port_configure(uint16_t port, const struct ntcp_port_config *confi
     if (*tcp_segmentation) tx |= segmentation;
     // Checksum offloads on RX/TX whenever the device offers them and the
     // host asks (checksum_offload or fast_free_rpc).
-    // Bits of *checksums: 0=RX TCP, 1=TX TCP, 2=RX IPv4, 3=TX IPv4, 4=TX MBUF_FAST_FREE.
+    // Bits of *checksums: 0=RX TCP, 1=TX TCP, 2=RX IPv4, 3=TX IPv4,
+    // 4=TX MBUF_FAST_FREE, 5=RX TCP LRO.
     int csum_req = config->checksum_offload || fast_free;
     if (csum_req && (info.rx_offload_capa & RTE_ETH_RX_OFFLOAD_TCP_CKSUM)) {
         rx |= RTE_ETH_RX_OFFLOAD_TCP_CKSUM;
@@ -1559,6 +1583,14 @@ int ntcp_dpdk_port_configure(uint16_t port, const struct ntcp_port_config *confi
     if (csum_req && (info.tx_offload_capa & RTE_ETH_TX_OFFLOAD_IPV4_CKSUM)) {
         tx |= RTE_ETH_TX_OFFLOAD_IPV4_CKSUM;
         *checksums |= 8;
+    }
+    int rx_lro = config->tcp_lro && (info.rx_offload_capa & RTE_ETH_RX_OFFLOAD_TCP_LRO);
+    if (rx_lro) {
+        rx |= RTE_ETH_RX_OFFLOAD_TCP_LRO;
+        if (info.rx_offload_capa & RTE_ETH_RX_OFFLOAD_SCATTER) {
+            rx |= RTE_ETH_RX_OFFLOAD_SCATTER;
+        }
+        *checksums |= 32;
     }
     // Without RSS a queue receives only what flows steer to it (or queue 0's
     // default traffic), so each worker sees exactly its own connections. With
@@ -1585,6 +1617,11 @@ int ntcp_dpdk_port_configure(uint16_t port, const struct ntcp_port_config *confi
     }
     conf.rxmode.mtu = config->mtu;
     conf.rxmode.offloads = rx;
+    if (rx_lro) {
+        conf.rxmode.max_lro_pkt_size = info.max_lro_pkt_size
+            ? RTE_MIN(info.max_lro_pkt_size, (uint32_t)NTCP_DPDK_MAX_PACKET_LEN)
+            : (uint32_t)NTCP_DPDK_MAX_PACKET_LEN;
+    }
     conf.txmode.mq_mode = RTE_ETH_MQ_TX_NONE;
     conf.txmode.offloads = tx;
     *stage = NTCP_STAGE_CONFIGURE;

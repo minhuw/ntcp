@@ -164,7 +164,7 @@ impl Dpdk {
     }
     // enable_zero_copy for `driver`, whose release `known` is, or None for
     // ntcp_dpdk_shared_check's tx_done_cleanup probe.
-    fn enable_shared(&mut self, driver: &str, known: Option<TxRelease>) -> io::Result<()> {
+    fn enable_shared(&mut self, _driver: &str, known: Option<TxRelease>) -> io::Result<()> {
         let release = known.unwrap_or(TxRelease::Cleanup);
         let (mut limit, mut stage) = (0, 0);
         // SAFETY: borrowed objects remain live and outputs are writable.
@@ -188,15 +188,7 @@ impl Dpdk {
         }
         self.shared_limit = Some(limit);
         self.tx_release = release;
-        self.lease_zero_copy = (release == TxRelease::LaterBurst).then(|| {
-            io::Error::new(
-                io::ErrorKind::Unsupported,
-                format!(
-                    "{driver}: TX completes on a later burst; up to 31 descriptors stay \
-                     held while idle, so payload leases are copied"
-                ),
-            )
-        });
+        self.lease_zero_copy = None;
         Ok(())
     }
     /// Why payload leases (`transmit_zero_copy`, `TxPart::Shared`) are
@@ -229,9 +221,16 @@ impl Dpdk {
                     )
                 }
                 TxRelease::LaterBurst => {
+                    let before = self.tx_out();
                     let polls = &mut self.tx_stage.stats.descriptor_status_polls;
                     *polls = polls.wrapping_add(1);
-                    ntcp_dpdk_reclaim_later_burst(self.port, self.tx_queue)
+                    let res = ntcp_dpdk_reclaim_later_burst(self.port, self.tx_queue);
+                    if res < 0 {
+                        res
+                    } else {
+                        let freed = before.saturating_sub(self.tx_out());
+                        freed.min(i32::MAX as u64) as i32
+                    }
                 }
             }
         };
@@ -242,10 +241,6 @@ impl Dpdk {
         }
     }
     pub(super) fn shared_capabilities(&self) -> Option<ZeroCopyCapabilities> {
-        // Leases are copied (lease_zero_copy_error).
-        if self.tx_release == TxRelease::LaterBurst {
-            return None;
-        }
         self.shared_limit.and_then(|limit| {
             // Reserve one descriptor for headers and one for Ethernet padding;
             // at least one payload segment must remain (matches
@@ -486,22 +481,40 @@ pub(super) fn ring_test(io: &mut Dpdk) {
     assert_eq!(count.load(Ordering::SeqCst), 3);
     assert_eq!(io.tx_out(), 0);
     assert_eq!(unsafe { ntcp_test_available() }, 1023);
-    // LaterBurst, injected as the limit is: reclaim, the probe, is skipped
-    // with nothing out (later_burst_ring_test calls it), and leases are
-    // refused, never taken.
+    // LaterBurst (mlx5) supports zero-copy DpdkBuffer leases directly:
+    // reclaim is skipped when nothing is out, capabilities stay active, and
+    // zero-copy leases attach by reference and release cleanly on completion.
     io.tx_release = TxRelease::LaterBurst;
     assert_eq!(io.reclaim_transmit(0).unwrap(), 0);
     assert_eq!(io.reclaim_transmit(1).unwrap(), 0);
-    assert_eq!(io.zero_copy_capabilities(), None);
+    assert_eq!(
+        io.zero_copy_capabilities(),
+        Some(ZeroCopyCapabilities {
+            max_payload_segments: 6,
+            max_packet_len: MAX_PACKET_LEN,
+        })
+    );
+    let lb_released = Arc::new(AtomicUsize::new(0));
+    let lb_state = lb_released.clone();
+    let lb_lease = base.slice(0..64).unwrap().with_release(move || {
+        lb_state.fetch_add(1, Ordering::SeqCst);
+    });
     let packet = OwnedPacket {
         header: vec![0x42; 34],
-        payload: vec![base.slice(0..64).unwrap()],
+        payload: vec![lb_lease],
     };
-    assert!(!io.zero_copy_payload_supported(&packet.payload[0]));
+    assert!(io.zero_copy_payload_supported(&packet.payload[0]));
     assert_eq!(
-        io.transmit_zero_copy(&packet).unwrap_err().kind(),
-        io::ErrorKind::Unsupported
+        io.transmit_zero_copy(&packet).unwrap(),
+        TxOutcome::Submitted
     );
+    assert_eq!(io.tx_out(), 1);
+    drop(packet);
+    assert_eq!(lb_released.load(Ordering::SeqCst), 0);
+    io.flush_transmit().unwrap();
+    unsafe { ntcp_test_check_shared(original, 64, std::ptr::null(), 0, 34, 98) };
+    assert_eq!(lb_released.load(Ordering::SeqCst), 1);
+    assert_eq!(io.tx_out(), 0);
     assert_eq!(unsafe { ntcp_test_available() }, 1023);
     io.tx_release = TxRelease::Cleanup;
     io.shared_limit = None;

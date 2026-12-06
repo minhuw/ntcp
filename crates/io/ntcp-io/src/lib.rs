@@ -739,6 +739,42 @@ pub trait PacketIo {
         BorrowedFrame::Deferred
     }
 
+    /// Like [`Self::consume_unannotated_frame`], also reporting the device's
+    /// hardware RSS hash (`Some(hash)`) when the NIC computed one for the front
+    /// direct frame (`None` otherwise).
+    fn consume_unannotated_frame_with_rss(
+        &mut self,
+        consume: impl FnOnce(&[u8], RxChecksum, Option<u32>) -> bool,
+    ) -> BorrowedFrame
+    where
+        Self: Sized,
+    {
+        self.consume_unannotated_frame(|bytes, checksum| consume(bytes, checksum, None))
+    }
+
+    /// Hardware RSS hash of the packet most recently delivered by
+    /// `receive_frame_into` / `receive_frame` / `receive_with_metadata`, if the
+    /// NIC supplied one (`None` otherwise).
+    fn last_rx_rss_hash(&self) -> Option<u32> {
+        None
+    }
+
+    /// Active NIC RSS Toeplitz hash key for IPv4 TCP traffic when hardware RSS
+    /// is enabled and uses Toeplitz hashing. Callers that configure
+    /// `SharedFlows` with the same key may trust `last_rx_rss_hash()` and
+    /// `consume_unannotated_frame_with_rss` hashes directly instead of
+    /// recomputing Toeplitz in software.
+    fn rx_rss_toeplitz_key(&self) -> Option<&[u8]> {
+        None
+    }
+
+    /// Whether hardware TCP LRO (Large Receive Offload) is active on this
+    /// receive queue, meaning received packets may carry a nonzero
+    /// [`ReceivedPacket::tcp_segment_size`] and exceed the single-segment MTU.
+    fn rx_lro_enabled(&self) -> bool {
+        false
+    }
+
     // The frame budget F of a backend that receives into a fixed pool of
     // its own (DPDK mbufs, AF_XDP UMEM frames) and hands those frames over
     // by reference (`receive_frame`): how many of them its consumer may
@@ -814,6 +850,24 @@ pub trait PacketIo {
         Ok(None)
     }
 
+    // Promote one slot from the active RX burst into an owned `RxFrame` along
+    // with full `ReceivedPacket` metadata (including hardware LRO
+    // `tcp_segment_size` and L4 checksum status for multi-segment frames).
+    fn promote_rx_slot_with_metadata(
+        &mut self,
+        slot_token: u32,
+    ) -> io::Result<Option<(RxFrame, ReceivedPacket)>> {
+        Ok(self.promote_rx_slot(slot_token)?.map(|frame| {
+            let meta = ReceivedPacket {
+                len: frame.len(),
+                timestamps: PacketTimestamps::default(),
+                tcp_segment_size: None,
+                l4_checksum: RxChecksum::Unknown,
+            };
+            (frame, meta)
+        }))
+    }
+
     // Copy one small RPC header + payload into the backend's TX stage without
     // ringing the device doorbell until `flush_rpc_staged` or stage full.
     fn transmit_rpc_copy_staged(
@@ -854,6 +908,30 @@ pub trait PacketIo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_rss_and_lro_hooks_fail_closed() {
+        struct Plain;
+        impl PacketIo for Plain {
+            fn layer(&self) -> PacketLayer {
+                PacketLayer::Ethernet
+            }
+            fn receive(&mut self, _out: &mut [u8]) -> io::Result<Option<usize>> {
+                Ok(None)
+            }
+            fn transmit(&mut self, _packet: &[u8]) -> io::Result<TxOutcome> {
+                Ok(TxOutcome::Submitted)
+            }
+        }
+        let mut io = Plain;
+        assert_eq!(io.last_rx_rss_hash(), None);
+        assert_eq!(io.rx_rss_toeplitz_key(), None);
+        assert!(!io.rx_lro_enabled());
+        assert_eq!(
+            io.consume_unannotated_frame_with_rss(|_, _, _| unreachable!()),
+            BorrowedFrame::Deferred
+        );
+    }
 
     #[test]
     fn legacy_defaults_never_submit_timestamp_requests() {
