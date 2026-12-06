@@ -978,6 +978,68 @@ impl RxQueue {
         (count, self.storage())
     }
 
+    // Total readable payload bytes across the first `max_frames` queued
+    // in-order frames (used to peek RX timestamps before zero-copy popping).
+    pub(crate) fn peek_frames_bytes(&self, max_frames: usize) -> usize {
+        self.inorder
+            .iter()
+            .take(max_frames)
+            .map(|frame| frame.len())
+            .sum()
+    }
+
+    // Zero-copy pop of up to `out.len()` whole in-order frames, returning
+    // `(frames_taken, total_bytes, storage_bytes)`.
+    pub(crate) fn read_frames_with_storage(
+        &mut self,
+        out: &mut [Option<RxFrame>],
+    ) -> (usize, usize, usize) {
+        debug_assert!(!matches!(self.lend, Lend::Held(_)));
+        if out.is_empty() || self.readable == 0 {
+            return (0, 0, self.storage());
+        }
+        let mut taken = 0usize;
+        let mut total_bytes = 0usize;
+        for slot in out.iter_mut() {
+            let Some(frame) = self.inorder.pop_front() else {
+                break;
+            };
+            let len = frame.len();
+            self.frames -= frame.truesize();
+            self.entries -= 1;
+            *slot = Some(frame);
+            taken += 1;
+            total_bytes += len;
+        }
+        if total_bytes == 0 {
+            return (taken, 0, self.storage());
+        }
+        if self.inorder.capacity() > DEQUE_RESERVE / size_of::<RxFrame>() && self.inorder.is_empty()
+        {
+            self.inorder = FrameQueue::default();
+        }
+        self.readable -= total_bytes;
+        self.read += total_bytes as u64;
+        self.read_base = self.read_base.wrapping_add(total_bytes as u32);
+        if !self.rooted {
+            debug_assert!(self.anchors.is_empty() && self.pending_first.is_none());
+            return (taken, total_bytes, self.storage());
+        }
+        while let Some(&anchor) = self.anchors.first()
+            && anchor < self.read
+        {
+            self.anchors.pop_first();
+        }
+        self.shed();
+        if self
+            .pending_first
+            .is_some_and(|seq| seq.distance_from(self.read_base) >= 1 << 31)
+        {
+            self.pending_first = self.find_pending(self.read);
+        }
+        (taken, total_bytes, self.storage())
+    }
+
     // Takes the run that starts at the in-order edge, if any, into the
     // in-order data, with its PUSH marks.
     fn promote(&mut self) {
@@ -1119,6 +1181,93 @@ impl RxQueue {
         } else {
             Some(self.append_frame(frame, push))
         }
+    }
+
+    // Zero-copy batch append for a SW-GRO run of in-order backed frames.
+    // Reserves deque capacity atomically before taking any frame so refusal
+    // leaves every caller frame and the queue untouched.
+    pub(crate) fn append_gro_backed(
+        &mut self,
+        frames: &mut [Option<RxFrame>],
+        payloads: &[&[u8]],
+        push: bool,
+    ) -> Option<ReceiveOutcome> {
+        debug_assert!(self.can_append() && !self.eof && matches!(self.lend, Lend::None));
+        debug_assert_eq!(frames.len(), payloads.len());
+        let count = frames.len();
+        if count == 0 {
+            return None;
+        }
+        // Validate every frame slice before committing any mutation.
+        for (slot, bytes) in frames.iter_mut().zip(payloads.iter()) {
+            let frame = slot.as_mut()?;
+            if bytes.is_empty() || !frame.retain_slice(bytes) {
+                return None;
+            }
+        }
+        let inline_first =
+            self.inorder.is_empty() && frames[0].as_ref().is_some_and(|f| !f.is_heap());
+        let need_deque = count.saturating_sub(usize::from(inline_first));
+        if need_deque != 0 && self.inorder.try_reserve(need_deque).is_err() {
+            return Some(ReceiveOutcome {
+                refused: true,
+                ..Default::default()
+            });
+        }
+        let mut new_bytes = 0usize;
+        let mut truesize = 0usize;
+        for (idx, slot) in frames.iter_mut().enumerate() {
+            let frame = slot.take().unwrap();
+            new_bytes += frame.len();
+            truesize += frame.truesize();
+            self.hold(&frame);
+            if idx == 0 && inline_first {
+                self.inorder.first = Some(frame);
+            } else {
+                self.inorder.push_back(frame);
+            }
+        }
+        self.readable += new_bytes;
+        self.pushed |= push;
+        self.latest = None;
+        Some(ReceiveOutcome {
+            new_bytes,
+            truesize,
+            advanced: true,
+            ..Default::default()
+        })
+    }
+
+    // Single-allocation coalescing append for an unbacked SW-GRO run.
+    pub(crate) fn append_gro_merged(
+        &mut self,
+        payloads: &[&[u8]],
+        total_len: usize,
+        push: bool,
+    ) -> ReceiveOutcome {
+        debug_assert!(self.can_append() && !self.eof && matches!(self.lend, Lend::None));
+        if total_len == 0 {
+            return ReceiveOutcome::default();
+        }
+        let mut merged = alloc::vec::Vec::new();
+        if merged.try_reserve_exact(total_len).is_err() {
+            return ReceiveOutcome {
+                refused: true,
+                ..Default::default()
+            };
+        }
+        if self.inorder.try_reserve(1).is_err() {
+            return ReceiveOutcome {
+                refused: true,
+                ..Default::default()
+            };
+        }
+        for payload in payloads {
+            merged.extend_from_slice(payload);
+        }
+        debug_assert_eq!(merged.len(), total_len);
+        let frame = RxFrame::from_vec(merged);
+        self.append_frame(frame, push)
     }
 
     fn append_frame(&mut self, frame: RxFrame, push: bool) -> ReceiveOutcome {

@@ -434,7 +434,7 @@ fn every_fallback_condition_matches_the_general_plan() {
             let mss = t.single.mss;
             let options = if t.single.timestamps { 12 } else { 0 };
             let limit = (mss + 20 + options - 8) as u16;
-            t.both(|c| c.config.send_ip_payload_limit = limit);
+            t.both(|c| c.send_ip_payload_limit = limit);
             t.write(mss, true);
         }),
         ("beyond the peer window", |t| {

@@ -86,8 +86,8 @@ impl Connection {
     /// of it.
     pub(crate) fn quote_in_window(&self, sequence: Seq) -> bool {
         match self.state {
-            State::SynReceived if self.passive_open && !self.fast_open_early => {
-                sequence == self.iss
+            State::SynReceived if self.cold.passive_open && !self.cold.fast_open_early => {
+                sequence == self.cold.iss
             }
             State::SynSent if self.flight() == 0 => false,
             _ => sequence.distance_from(self.snd_una) <= self.flight(),
@@ -120,7 +120,7 @@ impl Connection {
     /// SYN once delivered, and the payload RACK qualified (RFC 8985
     /// RACK.xmit_ts).
     pub(crate) fn delivered_sent_at(&self) -> Option<Instant> {
-        let syn = self.syn_sent_at.filter(|_| self.syn_delivered);
+        let syn = self.cold.syn_sent_at.filter(|_| self.cold.syn_delivered);
         self.rack.latest_delivered().max(syn)
     }
 
@@ -131,7 +131,7 @@ impl Connection {
             && self
                 .quoted_outstanding(start, end)
                 .is_some_and(|(low, high)| {
-                    self.iss.in_window(low, high.distance_from(low)) == Some(true)
+                    self.cold.iss.in_window(low, high.distance_from(low)) == Some(true)
                 })
     }
 
@@ -147,7 +147,7 @@ impl Connection {
         let Some((mut low, high)) = self.quoted_outstanding(start, end) else {
             return false;
         };
-        if let Some(boundary) = self.ptb.rto_flight_end {
+        if let Some(boundary) = self.cold.ptb.rto_flight_end {
             if !boundary.after(low) {
                 // Bytes first sent after that RTO remain eligible.
             } else if boundary.at_or_after(high) {
@@ -162,12 +162,12 @@ impl Connection {
             return false;
         }
         let mut added = false;
-        if let Some(fin) = self.fin_sequence
-            && !self.ptb.fin_retransmitted
-            && !self.ptb.fin_pending
+        if let Some(fin) = self.cold.fin_sequence
+            && !self.cold.ptb.fin_retransmitted
+            && !self.cold.ptb.fin_pending
             && fin.in_window(low, high.distance_from(low)) == Some(true)
         {
-            self.ptb.fin_pending = true;
+            self.cold.ptb.fin_pending = true;
             added = true;
         }
         let data_end = self.send_base.wrapping_add(self.send.len() as u32);
@@ -180,29 +180,29 @@ impl Connection {
             return added;
         }
         let base = self.send_base;
-        for (left, right) in self.scoreboard.unsacked(low, high) {
+        for (left, right) in self.cold.scoreboard.unsacked(low, high) {
             let marked = change_marks(
                 &mut self.rack,
                 &mut self.send,
                 base,
-                &mut self.ptb.lost_edge,
+                &mut self.cold.ptb.lost_edge,
                 (left, right),
                 |send, offset, count| send.mark_ptb(offset, count) as isize,
             ) as usize;
             if marked != 0 {
-                self.ptb.next = Some(match self.ptb.next {
-                    Some(next) if self.ptb.pending != 0 => earlier(next, left),
+                self.cold.ptb.next = Some(match self.cold.ptb.next {
+                    Some(next) if self.cold.ptb.pending != 0 => earlier(next, left),
                     _ => left,
                 });
-                widen(&mut self.ptb.span, left, right);
+                widen(&mut self.cold.ptb.span, left, right);
             }
-            self.ptb.pending += marked;
+            self.cold.ptb.pending += marked;
             added |= marked != 0;
         }
-        if added && !self.ptb.restart {
+        if added && !self.cold.ptb.restart {
             // Later notifications during Restart never grant another packet.
-            self.ptb.restart = true;
-            self.ptb.restart_spent = false;
+            self.cold.ptb.restart = true;
+            self.cold.ptb.restart_spent = false;
         }
         added
     }
@@ -210,22 +210,22 @@ impl Connection {
     /// Useful ACK progress ends Restart: remaining work is admitted under
     /// ordinary congestion admission.
     fn ptb_progress(&mut self) {
-        self.ptb.restart = false;
-        self.ptb.restart_spent = false;
+        self.cold.ptb.restart = false;
+        self.cold.ptb.restart_spent = false;
     }
 
     /// A PTB repair copy was accepted (direct encode or accepted reserved
     /// fragment): it consumes the Restart allowance.
     pub(super) fn ptb_repair_committed(&mut self) {
-        if self.ptb.restart {
-            self.ptb.restart_spent = true;
+        if self.cold.ptb.restart {
+            self.cold.ptb.restart_spent = true;
         }
     }
 
     /// Restart admits one accepted physical repair packet until useful ACK
     /// progress.
     pub(super) fn ptb_in_restart(&self) -> bool {
-        self.ptb.restart
+        self.cold.ptb.restart
     }
 
     /// Per-coverage charges of one accepted fragment of a reserved PTB repair,
@@ -246,7 +246,7 @@ impl Connection {
     ) {
         let end = start.wrapping_add(count as u32);
         if count != 0 {
-            if let Some(prr) = &mut self.prr {
+            if let Some(prr) = &mut self.cold.prr {
                 prr.sent(1); // One accepted fragment.
                 if last {
                     prr.finish_timer_repair();
@@ -260,9 +260,9 @@ impl Connection {
             }
             if !self.rack.valid() {
                 self.congestion.end_ecn_prr();
-                self.prr = None;
+                self.cold.prr = None;
             }
-            if let Some(mut recovery) = self.sack_recovery {
+            if let Some(mut recovery) = self.cold.sack_recovery {
                 if !self.rack_enabled() && self.ptb_extends_frontier(recovery.high_rxt, start) {
                     recovery.high_rxt = end;
                 }
@@ -271,13 +271,13 @@ impl Connection {
                 } else {
                     recovery.pipe.saturating_add(count as u32)
                 };
-                self.sack_recovery = Some(recovery);
+                self.cold.sack_recovery = Some(recovery);
             }
-            if let Some((old, boundary)) = self.sack_post_rto
+            if let Some((old, boundary)) = self.cold.sack_post_rto
                 && self.ptb_extends_frontier(old, start)
                 && end.after(old)
             {
-                self.sack_post_rto = Some((end, boundary));
+                self.cold.sack_post_rto = Some((end, boundary));
             }
         }
         if count != 0 || fin {
@@ -292,9 +292,9 @@ impl Connection {
     /// estimator counts them again until delivery or independent loss.
     pub(super) fn ptb_estimate(&self) -> u32 {
         let rack = self.rack_enabled();
-        let (estimate, counted) = if let Some(recovery) = self.sack_recovery {
+        let (estimate, counted) = if let Some(recovery) = self.cold.sack_recovery {
             (recovery.pipe, self.ptb_still_counted(rack))
-        } else if self.sack_post_rto.is_some() && self.sack_fallback.is_none() {
+        } else if self.cold.sack_post_rto.is_some() && self.cold.sack_fallback.is_none() {
             // Old-flight bytes cannot carry work; later bytes count as
             // unsacked data in the post-RTO pipe (or RACK's estimator).
             (
@@ -302,12 +302,12 @@ impl Connection {
                 if rack {
                     self.ptb_still_counted(true)
                 } else {
-                    self.ptb.pending as u32
+                    self.cold.ptb.pending as u32
                 },
             )
         } else {
             // Cumulative FlightSize counts every pending original once.
-            (self.flight(), self.ptb.pending as u32)
+            (self.flight(), self.cold.ptb.pending as u32)
         };
         estimate.saturating_sub(counted)
     }
@@ -317,11 +317,11 @@ impl Connection {
     // lost (never subtract bytes already excluded by loss inference). Both
     // counts of lost pending bytes are kept as the marks change.
     pub(super) fn ptb_still_counted(&self, rack: bool) -> u32 {
-        if self.ptb.pending == 0 {
+        if self.cold.ptb.pending == 0 {
             return 0;
         }
         #[cfg(test)]
-        if self.ptb.scan {
+        if self.cold.ptb.scan {
             return self.ptb_still_counted_scan(rack);
         }
         let lost = if rack {
@@ -335,9 +335,9 @@ impl Connection {
                 None => return self.ptb_still_counted_scan(true),
             }
         } else {
-            self.ptb_below(self.scoreboard.lost_edge(self.mss as u32))
+            self.ptb_below(self.cold.scoreboard.lost_edge(self.mss as u32))
         };
-        let counted = self.ptb.pending.saturating_sub(lost) as u32;
+        let counted = self.cold.ptb.pending.saturating_sub(lost) as u32;
         debug_assert_eq!(counted, self.ptb_still_counted_scan(rack));
         counted
     }
@@ -345,20 +345,20 @@ impl Connection {
     // ptb_still_counted by visiting the lost ranges inside the pending
     // bounds and counting their marks.
     pub(super) fn ptb_still_counted_scan(&self, rack: bool) -> u32 {
-        let Some((low, high)) = self.ptb.span.filter(|_| self.ptb.pending != 0) else {
+        let Some((low, high)) = self.cold.ptb.span.filter(|_| self.cold.ptb.pending != 0) else {
             return 0;
         };
         let base = self.send_base;
         let start = later(
             later(
-                self.ptb.next.map_or(low, |next| later(next, low)),
+                self.cold.ptb.next.map_or(low, |next| later(next, low)),
                 self.snd_una,
             ),
             base,
         );
         let end = earlier(high, self.snd_nxt);
         if !end.after(start) {
-            return self.ptb.pending as u32;
+            return self.cold.ptb.pending as u32;
         }
         let mut lost = 0;
         let mut count = |left: Seq, right: Seq| {
@@ -374,21 +374,21 @@ impl Connection {
                 .lost_ranges(start, end)
                 .for_each(|(l, r)| count(l, r));
         } else {
-            self.scoreboard
+            self.cold.scoreboard
                 .lost_holes(start, end, self.mss as u32)
                 .for_each(|(l, r)| count(l, r));
         }
-        self.ptb.pending.saturating_sub(lost) as u32
+        self.cold.ptb.pending.saturating_sub(lost) as u32
     }
 
     // Pending bytes below `edge`: the kept count, moved by the marks between
     // its edge and this one.
     fn ptb_below(&self, edge: Seq) -> usize {
-        match self.ptb.lost_edge {
+        match self.cold.ptb.lost_edge {
             Some((old, below)) if edge.after(old) => below + self.ptb_count(old, edge),
             Some((old, below)) => below - self.ptb_count(edge, old),
             None => self
-                .ptb
+                .cold.ptb
                 .span
                 .map_or(0, |(low, _)| self.ptb_count(low, edge)),
         }
@@ -406,14 +406,14 @@ impl Connection {
     // the edge is dropped, so it never trails the flight; entering it again
     // counts the pending bytes below the edge once.
     fn ptb_sync(&mut self) {
-        if self.ptb.pending == 0 {
+        if self.cold.ptb.pending == 0 {
             return;
         }
         let (base, send) = (self.send_base, &self.send);
         self.rack
             .settle_ptb(|left, right| marked(send, base, left, right));
-        self.ptb.lost_edge = if self.sack_recovery.is_some() && !self.rack_enabled() {
-            let edge = self.scoreboard.lost_edge(self.mss as u32);
+        self.cold.ptb.lost_edge = if self.cold.sack_recovery.is_some() && !self.rack_enabled() {
+            let edge = self.cold.scoreboard.lost_edge(self.mss as u32);
             Some((edge, self.ptb_below(edge)))
         } else {
             None
@@ -432,7 +432,7 @@ impl Connection {
             &mut self.rack,
             &mut self.send,
             self.send_base,
-            &mut self.ptb.lost_edge,
+            &mut self.cold.ptb.lost_edge,
             (left, right),
             op,
         )
@@ -446,7 +446,7 @@ impl Connection {
         } else {
             self.snd_una
         };
-        seq.at_or_after(from) && self.scoreboard.unsacked_bytes(from, seq) == 0
+        seq.at_or_after(from) && self.cold.scoreboard.unsacked_bytes(from, seq) == 0
     }
 
     /// RFC 6675 NextSeg rules 1 and 3: the lowest (lost, for rule 1) hole
@@ -461,9 +461,9 @@ impl Connection {
         let mut after = after;
         loop {
             let (left, right) =
-                self.scoreboard
+                self.cold.scoreboard
                     .lowest_hole(after, self.data_high(), mss, lost_only)?;
-            let (Some((_, high)), true) = (self.ptb.span, self.ptb.copies != 0) else {
+            let (Some((_, high)), true) = (self.cold.ptb.span, self.cold.ptb.copies != 0) else {
                 return Some((left, right));
             };
             let Some((offset, count)) = self.ptb_window(left, right) else {
@@ -497,19 +497,19 @@ impl Connection {
     //= reason=A PTB never causes a retransmission by itself: it only adds eligible bytes to the connection's pending repair set, which duplicate, repair-copy, path-incarnation and size variants and reports about a flight an RTO took over never enlarge, and each pending byte is repaired at most once. A notification that adds new work enters Restart, which admits one accepted physical repair packet until useful ACK progress (a cumulative advance or newly SACKed bytes; DSACK-only, duplicate and window-only ACKs do not count); remaining work then follows ordinary congestion admission. The dual-family real-receiver scheduler test sends four successively decreasing PTBs, one per oversized original, across many output polls without an ACK and observes exactly one repair packet, then every remaining byte resent exactly once without a timeout; Host reservation tests keep one physical packet when a racing decrease splits the repair; the isolated namespace tcp-burst case shows one repair packet, within a quoted range, before the first useful ACK for three real router PTBs, and no range resent twice between ACK progress.
     //# Note: One MUST not retransmit in response to every Datagram Too Big message, since a burst of several oversized segments will give rise to several such messages and hence several retransmissions of the same data. If the new estimated PMTU is still wrong, the process repeats, and there is an exponential growth in the number of superfluous segments sent!
     pub(super) fn ptb_segment(&mut self, packet_mss: usize) -> Option<(Seq, usize, bool)> {
-        if self.ptb_idle() || self.ptb.restart && self.ptb.restart_spent || self.snd_wnd == 0 {
+        if self.ptb_idle() || self.cold.ptb.restart && self.cold.ptb.restart_spent || self.snd_wnd == 0 {
             return None;
         }
         let base = self.send_base;
-        let run = if self.ptb.pending != 0 {
+        let run = if self.cold.ptb.pending != 0 {
             let sent = if self.snd_nxt.after(base) {
                 (self.snd_nxt.distance_from(base) as usize).min(self.send.len())
             } else {
                 0
             };
-            let from = later(self.ptb.next.unwrap_or(base), base).distance_from(base) as usize;
+            let from = later(self.cold.ptb.next.unwrap_or(base), base).distance_from(base) as usize;
             #[cfg(test)]
-            let limit = if self.ptb.scan {
+            let limit = if self.cold.ptb.scan {
                 usize::MAX
             } else {
                 packet_mss
@@ -519,17 +519,17 @@ impl Connection {
             let run = self.send.next_ptb(from, sent, limit);
             // Everything skipped has left the pending set for good.
             if let Some((offset, _)) = run {
-                self.ptb.next = Some(base.wrapping_add(offset as u32));
+                self.cold.ptb.next = Some(base.wrapping_add(offset as u32));
             }
             run
         } else {
             None
         };
         self.ptb_sync();
-        let credit = match self.prr {
+        let credit = match self.cold.prr {
             // Whole packets (Linux's PRR): one admits the repair whole.
             Some(prr) => prr.credit().saturating_mul(packet_mss as u32),
-            None if self.ptb.restart => u32::MAX,
+            None if self.cold.ptb.restart => u32::MAX,
             None => self.congestion.cwnd().saturating_sub(self.ptb_estimate()),
         } as usize;
         if let Some((offset, run)) = run {
@@ -542,29 +542,29 @@ impl Connection {
             // PRR's packet admits the repair whole; otherwise wait for a full
             // segment's credit (or the whole permitted run) rather than
             // dribble bytes.
-            if count == 0 || self.prr.is_none() && credit < limit.min(self.mss) {
+            if count == 0 || self.cold.prr.is_none() && credit < limit.min(self.mss) {
                 return None;
             }
             let end = left.wrapping_add(count as u32);
-            let fin = self.ptb.fin_pending
-                && self.fin_sequence == Some(end)
+            let fin = self.cold.ptb.fin_pending
+                && self.cold.fin_sequence == Some(end)
                 && end.distance_from(self.snd_una) < self.snd_wnd;
             return Some((left, count, fin));
         }
         // Only the quoted FIN remains: it needs peer-window room, not cwnd.
-        let fin = self.fin_sequence.filter(|_| self.ptb.fin_pending)?;
+        let fin = self.cold.fin_sequence.filter(|_| self.cold.ptb.fin_pending)?;
         (fin.distance_from(self.snd_una) < self.snd_wnd).then_some((fin, 0, true))
     }
 
     /// Constant-time test: no PTB repair work exists.
     pub(super) fn ptb_idle(&self) -> bool {
-        self.ptb.pending == 0 && !self.ptb.fin_pending
+        self.cold.ptb.pending == 0 && !self.cold.ptb.fin_pending
     }
 
     /// RFC 6675 pipe contribution of outstanding PTB copies that SetPipe's
     /// HighRxt term does not count.
     pub(super) fn ptb_copy_pipe(&self) -> u32 {
-        self.ptb.copies as u32
+        self.cold.ptb.copies as u32
     }
 
     /// An ordinary RFC 6675 retransmission at `seq` moves HighRxt from `from`
@@ -573,12 +573,12 @@ impl Connection {
     /// separately. Copies inside the new retransmission itself stay (that
     /// byte has two replacement copies outstanding).
     pub(super) fn ptb_high_rxt_crossed(&mut self, from: Seq, seq: Seq) {
-        if self.ptb.copies == 0 {
+        if self.cold.ptb.copies == 0 {
             return;
         }
         let from = later(from, self.snd_una);
         if let Some((offset, count)) = self.ptb_window(from, seq) {
-            self.ptb.copies -= self.send.clear_ptb_copy(offset, count);
+            self.cold.ptb.copies -= self.send.clear_ptb_copy(offset, count);
             self.ptb_settle();
         }
     }
@@ -589,8 +589,8 @@ impl Connection {
     /// will not lie below HighRxt is remembered for the RFC 6675 pipe.
     pub(super) fn record_retransmission(&mut self, start: Seq, count: usize, fin: bool, ptb: bool) {
         if fin {
-            self.ptb.fin_retransmitted = true;
-            self.ptb.fin_pending = false;
+            self.cold.ptb.fin_retransmitted = true;
+            self.cold.ptb.fin_pending = false;
         }
         if count == 0 {
             return;
@@ -601,7 +601,7 @@ impl Connection {
             return;
         }
         let base = self.send_base;
-        let cleared = if self.ptb.pending == 0 {
+        let cleared = if self.cold.ptb.pending == 0 {
             self.send.mark_retransmitted(
                 start.distance_from(base) as usize,
                 end.distance_from(start) as usize,
@@ -611,12 +611,12 @@ impl Connection {
                 -(send.mark_retransmitted(offset, count) as isize)
             }) as usize
         };
-        self.ptb.pending -= cleared;
+        self.cold.ptb.pending -= cleared;
         if ptb && self.sack_recovery_enabled() {
             // Bytes below HighRxt are already counted by SetPipe's
             // retransmission term, as is a repair contiguous with it (the
             // commit advances HighRxt over it).
-            let low = match self.sack_recovery {
+            let low = match self.cold.sack_recovery {
                 Some(r) if !self.rack_enabled() && self.ptb_extends_frontier(r.high_rxt, start) => {
                     end
                 }
@@ -629,8 +629,8 @@ impl Connection {
                     end.distance_from(low) as usize,
                 );
                 if marked != 0 {
-                    self.ptb.copies += marked;
-                    widen(&mut self.ptb.span, low, end);
+                    self.cold.ptb.copies += marked;
+                    widen(&mut self.cold.ptb.span, low, end);
                 }
             }
         }
@@ -643,21 +643,21 @@ impl Connection {
     pub(super) fn ptb_acknowledged<const DRAINED: bool>(&mut self, ack: Seq, bytes: usize) {
         self.ptb_progress();
         if DRAINED || bytes != 0 {
-            if self.ptb.span.is_some() {
+            if self.cold.ptb.span.is_some() {
                 self.ptb_release(self.send_base, self.send_base.wrapping_add(bytes as u32));
             } else {
                 self.ptb_settle();
             }
         }
-        if self.fin_sequence.is_some_and(|fin| ack.after(fin)) {
-            self.ptb.fin_pending = false;
+        if self.cold.fin_sequence.is_some_and(|fin| ack.after(fin)) {
+            self.cold.ptb.fin_pending = false;
         }
         if self
-            .ptb
+            .cold.ptb
             .rto_flight_end
             .is_some_and(|end| ack.at_or_after(end))
         {
-            self.ptb.rto_flight_end = None;
+            self.cold.ptb.rto_flight_end = None;
         }
     }
 
@@ -670,7 +670,7 @@ impl Connection {
         blocks: &[Option<(u32, u32)>; 4],
     ) -> [Option<(Seq, Seq)>; 4] {
         let mut hulls = [None; 4];
-        let Some((low, high)) = self.ptb.span else {
+        let Some((low, high)) = self.cold.ptb.span else {
             return hulls;
         };
         let low = later(low, self.snd_una);
@@ -682,7 +682,7 @@ impl Connection {
             if !right.after(left) {
                 continue;
             }
-            let mut holes = self.scoreboard.unsacked(left, right);
+            let mut holes = self.cold.scoreboard.unsacked(left, right);
             if let Some((first, end)) = holes.next() {
                 *hull = Some((first, holes.last().map_or(end, |(_, end)| end)));
             }
@@ -698,7 +698,7 @@ impl Connection {
         for &(left, right) in hulls.iter().flatten() {
             let mut cursor = left;
             while right.after(cursor) {
-                let hole = self.scoreboard.unsacked(cursor, right).next();
+                let hole = self.cold.scoreboard.unsacked(cursor, right).next();
                 let (sacked_end, next) = hole.unwrap_or((right, right));
                 if sacked_end.after(cursor) {
                     self.ptb_release(cursor, sacked_end);
@@ -714,17 +714,17 @@ impl Connection {
     pub(super) fn ptb_timeout(&mut self) {
         self.abandon_ptb();
         self.ptb_progress();
-        self.ptb.rto_flight_end = Some(self.snd_nxt);
+        self.cold.ptb.rto_flight_end = Some(self.snd_nxt);
     }
 
     /// Discard all pending work and outstanding-copy accounting (RTO takeover
     /// or abandonment of the bytes).
     pub(super) fn abandon_ptb(&mut self) {
-        if let Some((low, high)) = self.ptb.span {
+        if let Some((low, high)) = self.cold.ptb.span {
             self.ptb_release(low, high);
         }
-        debug_assert!(self.ptb.pending == 0 && self.ptb.copies == 0);
-        self.ptb.fin_pending = false;
+        debug_assert!(self.cold.ptb.pending == 0 && self.cold.ptb.copies == 0);
+        self.cold.ptb.fin_pending = false;
     }
 
     // Withdraw PTB work and outstanding copies from [left, right). A release
@@ -740,9 +740,9 @@ impl Connection {
                 copies += released;
                 -(pending as isize)
             }) as usize;
-            self.ptb.pending -= pending;
-            self.ptb.copies -= copies;
-            if let Some((low, high)) = &mut self.ptb.span {
+            self.cold.ptb.pending -= pending;
+            self.cold.ptb.copies -= copies;
+            if let Some((low, high)) = &mut self.cold.ptb.span {
                 if *low == left {
                     *low = right;
                 }
@@ -750,7 +750,7 @@ impl Connection {
                     *high = left;
                 }
                 if !high.after(*low) {
-                    self.ptb.span = None;
+                    self.cold.ptb.span = None;
                 }
             }
         }
@@ -760,23 +760,23 @@ impl Connection {
     /// (span, selection hint) of the PTB bounds, for invariant checks.
     #[cfg(test)]
     pub(super) fn ptb_bounds(&self) -> (Option<(Seq, Seq)>, Option<Seq>) {
-        (self.ptb.span, self.ptb.next)
+        (self.cold.ptb.span, self.cold.ptb.next)
     }
 
     // Forget the bounds once no byte carries PTB state.
     fn ptb_settle(&mut self) {
-        if self.ptb.pending == 0 {
-            self.ptb.next = None;
-            self.ptb.lost_edge = None;
-            if self.ptb.copies == 0 {
-                self.ptb.span = None;
+        if self.cold.ptb.pending == 0 {
+            self.cold.ptb.next = None;
+            self.cold.ptb.lost_edge = None;
+            if self.cold.ptb.copies == 0 {
+                self.cold.ptb.span = None;
             }
         }
     }
 
     // Send-buffer (offset, count) of [left, right) inside the PTB bounds.
     fn ptb_window(&self, left: Seq, right: Seq) -> Option<(usize, usize)> {
-        let (low, high) = self.ptb.span?;
+        let (low, high) = self.cold.ptb.span?;
         let base = self.send_base;
         let left = later(later(left, low), base);
         let right = earlier(

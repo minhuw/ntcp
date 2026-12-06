@@ -253,17 +253,22 @@ struct ProbeResponse {
     target: u32,
 }
 
-// Keep the established connection layout, including the recovery sequence fields
-// after the reserved words, independent of Rust field reordering.
+// Hot congestion state first so established ACK and output checks touch the
+// leading line without loading cold recovery or HyStart history.
 #[derive(Clone, Debug)]
-#[repr(C)]
 pub(crate) struct Congestion {
-    cubic: Option<Cubic>,
-    probe_response: Option<ProbeResponse>,
-    hystart: Option<HyStart>,
-    // Reserve the former per-ACK scratch space to preserve the established
-    // connection layout. ACK processing passes its context directly.
-    _reserved: [u64; 3],
+    cwnd: u32,
+    ssthresh: u32,
+    mss: u32,
+    acknowledged: u64,
+    algorithm: RecoveryAlgorithm,
+    initial_window: InitialWindow,
+    initial_ack_heuristic: bool,
+    congestion_avoidance: bool,
+    fast_recovery: bool,
+    sack_recovery: bool,
+    timeout_retransmitted: bool,
+    duplicate_acks: u8,
     // Exclusive SND.NXT, not the inclusive highest byte used in RFC 6582.
     recover: Option<Seq>,
     initial_recover: Option<Seq>,
@@ -273,23 +278,14 @@ pub(crate) struct Congestion {
     tlp_reduction_end: Option<Seq>,
     // Exclusive end of successfully emitted, still-unacknowledged retransmissions.
     retransmitted_end: Option<Seq>,
-    acknowledged: u64,
     // RFC 6582 section 4.1: actual consecutive cumulative ACK edges, not
     // duplicate ACKs or an invented zero-based history.
     ack_history: Option<(Seq, Seq)>,
     // ECN PRR keeps logical cwnd separate from temporary admission.
     ecn_prr: Option<(Seq, u32)>,
-    mss: u32,
-    cwnd: u32,
-    ssthresh: u32,
-    algorithm: RecoveryAlgorithm,
-    initial_window: InitialWindow,
-    initial_ack_heuristic: bool,
-    congestion_avoidance: bool,
-    fast_recovery: bool,
-    sack_recovery: bool,
-    timeout_retransmitted: bool,
-    duplicate_acks: u8,
+    probe_response: Option<ProbeResponse>,
+    cubic: Option<Cubic>,
+    hystart: Option<HyStart>,
 }
 
 impl Congestion {
@@ -313,7 +309,6 @@ impl Congestion {
             algorithm,
             cubic: None,
             hystart: None,
-            _reserved: [0; 3],
             initial_window,
             mss,
             cwnd: initial_window.bytes(mss),
@@ -336,6 +331,23 @@ impl Congestion {
             retransmitted_end: None,
             probe_response: None,
         }
+    }
+
+    #[inline]
+    pub(crate) fn hystart_active(&self) -> bool {
+        self.hystart.is_some() && !self.congestion_avoidance && self.cwnd <= self.ssthresh
+    }
+
+    #[inline]
+    pub(crate) fn in_congestion_avoidance(&self) -> bool {
+        self.congestion_avoidance || self.cwnd > self.ssthresh
+    }
+
+    #[cfg(test)]
+    pub(crate) fn on_loss_test_enter_ca_for_batch(&mut self) {
+        self.ssthresh = self.cwnd.saturating_sub(self.mss).max(self.mss);
+        self.congestion_avoidance = true;
+        self.hystart = None;
     }
 
     //= https://www.rfc-editor.org/rfc/rfc9438#section-4.10

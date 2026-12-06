@@ -580,7 +580,7 @@ fn scaled_retry_wire_commit_partial_ack_and_persist_are_independent() {
         );
         inject(&mut a, persist + 1, next, una, ACK, 1, b"");
         a.retx_pending = true;
-        a.config.send_ip_payload_limit = 24; // actually emit only the prefix
+        a.send_ip_payload_limit = 24; // actually emit only the prefix
         assert_eq!(
             a.transmit(persist + 2, &mut [0; 23]),
             Err(Error::OutputTooSmall)
@@ -610,7 +610,7 @@ fn scaled_retry_wire_commit_partial_ack_and_persist_are_independent() {
         assert_eq!(suffix.successful_retries, 0);
         assert_eq!(suffix.original_start, una);
         assert_eq!(suffix.original_end, una.wrapping_add(8));
-        a.config.send_ip_payload_limit = 65_535;
+        a.send_ip_payload_limit = 65_535;
         inject(&mut a, persist + 4, next, una.wrapping_add(2), ACK, 1, b"");
         a.retx_pending = true;
         let bytes = packet(&mut a, persist + 5);
@@ -1849,11 +1849,12 @@ fn live_buffer_resize_is_atomic_and_preserves_recovery_and_window_promises() {
     let promised = b.advertised_edge;
     let next = b.receive.next();
     let before_rack = alloc::format!("{:?}", a.rack);
-    a.scoreboard.update(
-        a.snd_una,
-        a.data_high(),
+    let (snd_una, data_high, base) = (a.snd_una, a.data_high(), a.send_base.0);
+    a.cold.scoreboard.update(
+        snd_una,
+        data_high,
         &[
-            Some((a.send_base.0 + 2, a.send_base.0 + 4)),
+            Some((base + 2, base + 4)),
             None,
             None,
             None,
@@ -1927,7 +1928,7 @@ fn resizing_scaled_receive_credit_keeps_negotiated_scale_and_old_edge() {
     a.write(b"abcdefghijklmnopqrstuvwxyz").unwrap();
     deliver(&mut a, &mut b, 40);
     let edge = b.advertised_edge;
-    let clamp = b.config.receive_capacity;
+    let clamp = b.receive_capacity;
     b.set_buffer_capacities(1024, 4, usize::MAX).unwrap();
     b.immediate_ack();
     let shrunk = packet(&mut b, 50);
@@ -1945,7 +1946,7 @@ fn resizing_scaled_receive_credit_keeps_negotiated_scale_and_old_edge() {
     let grown = wire::parse(ip(b.tuple()), &grown).unwrap();
     assert_eq!(grown.header.window, u16::MAX);
     assert!(b.advertised_edge.after(edge));
-    assert!(window_bound(&b, b.config.receive_capacity).at_or_after(b.advertised_edge));
+    assert!(window_bound(&b, b.receive_capacity).at_or_after(b.advertised_edge));
 }
 
 // Exact physical-time traces in both caller units, independently of wire TS units.
@@ -3620,7 +3621,7 @@ fn early_fin_retransmits_syn_until_ack_then_retransmits_fin() {
         assert_eq!(a.rto_deadline, Some(now + 3_000_000));
         assert_eq!(a.user_deadline(), Some(now + 1_000_000));
         // Lengthen post-handshake R2 so this test can service the backed-off RTO.
-        a.config.user_timeout_us = 300_000_000;
+        a.user_timeout_us = 300_000_000;
         let end = a.rto_deadline.unwrap();
         a.timeout(end).unwrap();
         assert!(!a.syn_pending);
@@ -4748,7 +4749,7 @@ fn rfc9937_safe_ack_short_output_window_stall_and_ending_ack() {
             Err(Error::OutputTooSmall)
         );
         assert_eq!(a.prr.unwrap().counters(), before.counters());
-        a.config.send_ip_payload_limit = 270;
+        a.send_ip_payload_limit = 270;
         let mut small = [0; 270];
         let size = a.transmit(202_000, &mut small).unwrap().unwrap();
         let sent = wire::parse(ip(tuple()), &small[..size])
@@ -4789,7 +4790,7 @@ fn rfc9937_forced_credit_failed_and_short_output_does_not_force_again() {
     strict_ack(&mut a, 226_000, 0, &[(7000, 8000)]);
     assert_eq!(a.prr.unwrap().counters(), before.counters());
     assert_eq!(a.prr.unwrap().credit(), 1);
-    a.config.send_ip_payload_limit = 270;
+    a.send_ip_payload_limit = 270;
     let mut small = [0; 270];
     let size = a.transmit(226_000, &mut small).unwrap().unwrap();
     assert_eq!(
@@ -4889,7 +4890,7 @@ fn rfc9937_no_sack_wire_delivery_cap_zero_ack_and_completion() {
             Err(Error::OutputTooSmall)
         );
         assert_eq!(a.prr.unwrap().counters(), before.counters());
-        a.config.send_ip_payload_limit = 270;
+        a.send_ip_payload_limit = 270;
         let mut small = [0; 270];
         let size = a.transmit(200_000, &mut small).unwrap().unwrap();
         let retry = wire::parse(ip(tuple()), &small[..size]).unwrap();
@@ -4899,7 +4900,7 @@ fn rfc9937_no_sack_wire_delivery_cap_zero_ack_and_completion() {
         // skb does in Linux's tcp_xmit_retransmit_queue.
         assert_eq!(a.prr.unwrap().counters().2, 1);
         assert_eq!(a.rack.pipe(), 9250); // Only the committed part re-enters flight.
-        a.config.send_ip_payload_limit = 1500;
+        a.send_ip_payload_limit = 1500;
         assert_eq!(a.prr.unwrap().credit(), 0);
         assert_eq!(a.transmit(200_000, &mut [0; 1500]), Ok(None));
         let prior_cwnd = a.congestion.cwnd();
@@ -5865,7 +5866,7 @@ fn tlp_repaired_loss_epoch_never_bars_recovery_of_later_original_loss() {
 fn tlp_options_clipped_suffix_full_sack_cannot_grant_fresh_rtt() {
     for iss in [0, u32::MAX - 1999] {
         let (mut a, _) = tlp_baseline_pair(iss);
-        a.config.send_ip_payload_limit = 1020;
+        a.send_ip_payload_limit = 1020;
         let base = a.send_base;
         a.write(&[0x55; 4000]).unwrap();
         for _ in 0..4 {
@@ -11629,7 +11630,7 @@ fn syn_timeout_data_rto_user_timeout_and_keepalive() {
     a.write(b"data").unwrap();
     packet(&mut a, 1_000_030);
     assert!(a.rto_deadline.unwrap() >= 4_000_030);
-    a.timeout(a.progress_at + a.config.user_timeout_us).unwrap();
+    a.timeout(a.progress_at + a.user_timeout_us).unwrap();
     assert_eq!(a.close_reason(), Some(CloseReason::TimedOut));
 
     let mut cfg = config(64, 8);
@@ -11768,7 +11769,7 @@ fn peek_does_not_release_credit_or_schedule_ack_and_respects_shutdown() {
     deliver(&mut a, &mut b, 40);
     let used = b.receive_used;
     let read = b.received_read;
-    let edge = window_bound(&b, b.config.receive_capacity);
+    let edge = window_bound(&b, b.receive_capacity);
     let ack = b.ack_pending;
     let mut out = [0; 8];
     for _ in 0..2 {
@@ -11776,7 +11777,7 @@ fn peek_does_not_release_credit_or_schedule_ack_and_respects_shutdown() {
         assert_eq!(&out[..3], b"abc");
         assert_eq!(b.receive_used, used);
         assert_eq!(b.received_read, read);
-        assert_eq!(window_bound(&b, b.config.receive_capacity), edge);
+        assert_eq!(window_bound(&b, b.receive_capacity), edge);
         assert_eq!(b.ack_pending, ack);
     }
     assert_eq!(b.read(&mut out), Ok(3));
@@ -12257,7 +12258,7 @@ fn invalid_configuration_and_unscaled_peer_defaults() {
 //# drastically beyond the requirements of the connection.
 fn scaled_window_rounding_never_overruns_storage_or_revokes_old_credit() {
     let (mut a, mut b) = pair(config(65536, 1460), 100);
-    let backing = window_bound(&b, b.config.receive_capacity);
+    let backing = window_bound(&b, b.receive_capacity);
     for step in 0..32 {
         let now = 40 + step * 10;
         a.write(b"x").unwrap();
@@ -12378,7 +12379,7 @@ fn read_credit_scaled_waits_for_encodable_sws_credit() {
         let credit = if mss == 1000 { 1024 } else { 2048 };
         assert_eq!(encoded_edge.distance_from(promised), credit);
         assert_eq!(b.advertised_edge, encoded_edge);
-        assert!(window_bound(&b, b.config.receive_capacity).at_or_after(encoded_edge));
+        assert!(window_bound(&b, b.receive_capacity).at_or_after(encoded_edge));
         assert_eq!(b.transmit(44, &mut [0; 64]), Ok(None));
     }
 }
@@ -12438,7 +12439,7 @@ fn coalesced_read_credit_is_bounded_and_commits_only_on_output() {
             assert_eq!(u32::from(segment.header.window) << b.local_scale, 2 * old);
             assert_eq!(edge.distance_from(promised), old);
             assert_eq!(b.advertised_edge, edge);
-            assert!(window_bound(&b, b.config.receive_capacity).at_or_after(edge));
+            assert!(window_bound(&b, b.receive_capacity).at_or_after(edge));
             assert_eq!(b.transmit(45, &mut [0; 64]), Ok(None));
 
             // Continued incoming traffic carries the read credit on its
@@ -12470,7 +12471,7 @@ fn coalesced_read_credit_is_bounded_and_commits_only_on_output() {
             assert!(!advances, "{capacity} {mss}");
             packet(&mut b, 47);
             assert_eq!(b.advertised_edge.after(promised), advances);
-            assert!(window_bound(&b, b.config.receive_capacity).at_or_after(b.advertised_edge));
+            assert!(window_bound(&b, b.receive_capacity).at_or_after(b.advertised_edge));
             assert_eq!(b.read(&mut vec![0; count]), Ok(count));
         }
     }
@@ -12698,7 +12699,7 @@ fn coalesced_read_credit_unscaled_large_mss_buffer_drain() {
             assert_eq!(segment.header.window, u16::MAX);
             assert!(segment.payload.is_empty());
             assert_eq!(b.advertised_edge.distance_from(promised), 40000);
-            assert!(window_bound(&b, b.config.receive_capacity).at_or_after(b.advertised_edge));
+            assert!(window_bound(&b, b.receive_capacity).at_or_after(b.advertised_edge));
             assert_eq!(b.transmit(42, &mut [0; 64]), Ok(None));
         }
     }
@@ -12743,7 +12744,7 @@ fn coalesced_read_credit_reopens_scaled_zero_with_retained_promise() {
     let segment = wire::parse(ip(reverse(tuple())), &bytes).unwrap();
     assert_ne!(segment.header.window, 0);
     assert!(b.advertised_edge.after(promised));
-    assert!(window_bound(&b, b.config.receive_capacity).at_or_after(b.advertised_edge));
+    assert!(window_bound(&b, b.receive_capacity).at_or_after(b.advertised_edge));
 }
 
 #[test]
@@ -12809,7 +12810,7 @@ fn coalesced_read_credit_small_capacity_and_validation() {
     // window. Negotiated scaling only affects the reopening exception.
     let (_, mut b) = pair(config(64, 8), 100);
     b.config.coalesce_read_window_updates = true;
-    b.config.receive_capacity = 65535usize << 14;
+    b.receive_capacity = 65535usize << 14;
     b.local_scale = 14;
     b.advertised_edge = b.receive.next().wrapping_add(65535 << 14);
     b.mss = 65495;
@@ -17189,7 +17190,7 @@ fn dsack_latest_checked_arrival_supersedes_pending_report() {
             assert_eq!(b.receive.sack_blocks(3)[0], Some(duplicate));
             let next = b.receive.next();
             let ack = b.snd_una;
-            let edge = window_bound(&b, b.config.receive_capacity);
+            let edge = window_bound(&b, b.receive_capacity);
             match newer {
                 None => {}
                 Some(0) => timestamp_input(&mut b, 4_000, next, ack, ACK, Some((4, 0)), b""),
@@ -17637,7 +17638,7 @@ fn scaled_window_accepts_previously_promised_retracted_byte() {
             &[b'c'; 32767],
         );
         assert_eq!(b.receive.next(), promised);
-        assert_eq!(b.receive_used, b.config.receive_capacity);
+        assert_eq!(b.receive_used, b.receive_capacity);
         assert_eq!(b.receive_window(), 0);
         let mut out = vec![0; 65536];
         assert_eq!(b.read(&mut out), Ok(65536));
@@ -18658,7 +18659,7 @@ fn timestamps_lower_mss_probe_garbage_keepalive_abort_and_simultaneous_open() {
             .is_some()
     );
     let (mut a, _) = pair(cfg.clone(), 10);
-    a.config.keepalive = Some(KeepaliveConfig {
+    a.cold.keepalive = Some(KeepaliveConfig {
         send_garbage: true,
         ..KeepaliveConfig::default()
     });
@@ -18814,7 +18815,7 @@ fn application_progress_requires_cumulative_ack_not_output_or_window_feedback() 
     assert_eq!(a.application_deadline(), Some(3_000));
     a.set_application_timeout(None).unwrap();
     assert_eq!(a.application_deadline(), None);
-    assert_eq!(a.user_deadline(), Some(2_000 + a.config.user_timeout_us));
+    assert_eq!(a.user_deadline(), Some(2_000 + a.user_timeout_us));
 }
 #[test]
 //= https://www.rfc-editor.org/rfc/rfc7323#section-2.3

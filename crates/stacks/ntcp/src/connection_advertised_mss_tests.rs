@@ -91,7 +91,7 @@ fn receive_offer_does_not_cap_own_sends_or_actual_reassembly() {
             assert_eq!(peer.mss, 600); // Only the peer's sender sees the smaller offer.
             assert_eq!(capped.config.receive_capacity, 65_536);
             assert_eq!(
-                capped.config.receive_ip_payload_limit,
+                capped.receive_ip_payload_limit,
                 if ipv4 { 65515 } else { 65535 }
             );
             capped.write(&[7; 1460]).unwrap();
@@ -188,7 +188,7 @@ fn receive_offer_cap_preserves_real_ack_confirmed_upward_probe() {
         assert_eq!(a.mss, payload);
         assert_eq!(a.transport_info().advertised_mss, 600);
         assert_eq!(
-            a.config.receive_ip_payload_limit,
+            a.receive_ip_payload_limit,
             if ipv4 { 65515 } else { 65535 }
         );
         assert_eq!(a.config.mss, 1460);

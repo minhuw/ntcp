@@ -236,7 +236,7 @@ fn managed_link_growth_retains_failed_probe_bound_until_search_aging() {
     a.apply_managed_budget(crate::PreparedPath {
         client: old.client, snapshot: service.snapshot(old.client).unwrap(),
     }).unwrap();
-    let p = a.pmtud.as_mut().unwrap();
+    let p = a.cold.pmtud.as_mut().unwrap();
     assert_eq!(p.info.search_high, probe.size - 1);
     assert_eq!(p.deadline, Some(deadline));
     p.tick(deadline);

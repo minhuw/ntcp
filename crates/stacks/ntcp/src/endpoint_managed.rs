@@ -7,7 +7,7 @@ use crate::{
 impl Slot {
     pub(super) fn matches_route(&self, route: &ManagedRoute, destination: IpAddr) -> bool {
         let connection = &self.connection;
-        connection.managed_path.as_ref().is_some_and(|binding| {
+        connection.cold.managed_path.as_ref().is_some_and(|binding| {
             binding.client == route.client && binding.snapshot.stamp() == route.stamp
         }) && self.dscp == route.dscp
             && connection.ip_header_len() == route.ip_header_len
@@ -291,7 +291,7 @@ impl Endpoint {
             .as_mut()
             .unwrap()
             .connection
-            .managed_results
+            .cold.managed_results
             .take_applied())
     }
 
@@ -299,7 +299,7 @@ impl Endpoint {
     /// (`take_pending_pmtu_applied` or `take_confirmed_probe`); a connection
     /// that comes to hold one is reported by `next_progress`.
     pub fn has_unpublished_results(&self, id: ConnectionId) -> Result<bool, EndpointError> {
-        Ok(self.slot(id)?.connection.managed_results.unpublished())
+        Ok(self.slot(id)?.connection.cold.managed_results.unpublished())
     }
 
     /// Whether the provider has any connection progress to collect.
@@ -324,7 +324,7 @@ impl Endpoint {
         let slot = self.slots[index].as_ref().unwrap();
         Some(ManagedProgress {
             owner: self.id(index),
-            unpublished: !slot.released && slot.connection.managed_results.unpublished(),
+            unpublished: !slot.released && slot.connection.cold.managed_results.unpublished(),
         })
     }
 
@@ -395,7 +395,7 @@ impl Endpoint {
             .as_mut()
             .unwrap()
             .connection
-            .managed_results
+            .cold.managed_results
             .take_confirmed())
     }
 
@@ -1318,7 +1318,7 @@ impl Endpoint {
         let connection = &slot.connection;
         let route = self.managed_route(id)?;
         Ok(ManagedPathInfo {
-            binding: connection.managed_path.ok_or(Error::InvalidState)?,
+            binding: connection.cold.managed_path.ok_or(Error::InvalidState)?,
             tuple: connection.tuple(),
             zone: route.zone,
             forwarding_destination: route.forwarding_destination,
@@ -1333,7 +1333,7 @@ impl Endpoint {
         let slot = self.retained_slot(id)?;
         let connection = &slot.connection;
         let binding = connection
-            .managed_path
+            .cold.managed_path
             .as_ref()
             .ok_or(Error::InvalidState)?;
         Ok(ManagedRoute {
@@ -1519,7 +1519,7 @@ impl Endpoint {
         self.retained_slot(r.packet.connection?)
             .ok()?
             .connection
-            .last_discovery
+            .cold.last_discovery
             .as_ref()
     }
 }

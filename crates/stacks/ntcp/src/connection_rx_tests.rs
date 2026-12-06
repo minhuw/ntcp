@@ -65,6 +65,7 @@ fn rx_timestamp_overlap_first_acceptance_partial_peek_wrap_fin_and_retry() {
     for iss in [100, u32::MAX - 3] {
         let (_, mut b) = pair(config(16, 8), iss);
         b.rx_timestamps.resize(8, usize::MAX).unwrap();
+        b.has_rx_timestamps = true;
         let base = b.receive.next();
         let ack = b.snd_nxt;
         input_rx(
@@ -169,6 +170,7 @@ fn rx_timestamp_overlap_first_acceptance_partial_peek_wrap_fin_and_retry() {
 fn rx_timestamp_capacity_loss_never_repairs_duplicates_or_blocks_data() {
     let (_, mut b) = pair(config(16, 8), u32::MAX - 3);
     b.rx_timestamps.resize(1, usize::MAX).unwrap();
+    b.has_rx_timestamps = true;
     let base = b.receive.next();
     let ack = b.snd_nxt;
     input_rx(
@@ -228,6 +230,7 @@ fn rx_timestamp_capacity_loss_never_repairs_duplicates_or_blocks_data() {
     );
     assert_eq!(b.read(&mut out), Ok(4));
     b.rx_timestamps.resize(0, 0).unwrap();
+    b.has_rx_timestamps = false;
     input_rx(
         &mut b,
         45,
@@ -255,6 +258,7 @@ fn rx_timestamp_paws_ack_security_window_and_terminal_drain() {
         100,
     );
     b.rx_timestamps.resize(2, usize::MAX).unwrap();
+    b.has_rx_timestamps = true;
     let base = b.receive.next();
     let ack = b.snd_nxt;
     b.ts_recent = 100;
@@ -351,6 +355,7 @@ fn send_progress_syn_payload_ack_flush_fin_wrap_is_read_only() {
 fn rx_timestamp_syn_payload_and_fragmented_bitmap_runs_coalesce_without_allocation() {
     let mut a = Connection::active(tuple(), config(16, 8), 100, 0).unwrap();
     a.rx_timestamps.resize(2, usize::MAX).unwrap();
+    a.has_rx_timestamps = true;
     packet(&mut a, 0);
     input_rx(
         &mut a,
@@ -386,6 +391,7 @@ fn rx_timestamp_syn_payload_and_fragmented_bitmap_runs_coalesce_without_allocati
     assert_eq!(a.read(&mut out), Ok(6));
     assert_eq!(&out[..6], b"abcdef");
     a.rx_timestamps.resize(8, usize::MAX).unwrap();
+    a.has_rx_timestamps = true;
     let base = a.receive.next();
     for offset in [1, 3, 5, 7] {
         input_rx(
@@ -417,6 +423,7 @@ fn rx_timestamp_syn_payload_and_fragmented_bitmap_runs_coalesce_without_allocati
 fn rx_timestamp_pending_fin_clips_metadata_to_actual_payload() {
     let (_, mut b) = pair(config(16, 8), u32::MAX - 3);
     b.rx_timestamps.resize(1, usize::MAX).unwrap();
+    b.has_rx_timestamps = true;
     let base = b.receive.next();
     let ack = b.snd_nxt;
     input_rx(

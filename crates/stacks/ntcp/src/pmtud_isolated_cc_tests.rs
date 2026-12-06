@@ -1342,7 +1342,7 @@ fn isolated_probe_cc_replenishment_does_not_extend_recovery_proof() {
                     a.congestion.pending_probe_response().is_none(),
                     "mode={mode}, prr={prr}, cubic={cubic}: replenishment pinned proof"
                 );
-                let p = a.pmtud.as_mut().unwrap();
+                let p = a.cold.pmtud.as_mut().unwrap();
                 assert!(p.probe.is_none());
                 assert!(p.take_probe_outcome(a.snd_una).is_none()); // Already consumed once.
                 assert!(p.deadline.is_some());
@@ -1460,7 +1460,7 @@ fn isolated_probe_ptb_rack_proof_ack_with_fresh_loss_commits_congestion() {
                 assert!(a.congestion.cwnd() <= committed);
                 assert_eq!(a.path_mtu_info(), accepted);
                 assert_eq!(a.pmtud.as_ref().unwrap().deadline, hold);
-                assert!(a.pmtud.as_mut().unwrap().take_probe_outcome(a.snd_una).is_none());
+                assert!(a.cold.pmtud.as_mut().unwrap().take_probe_outcome(a.snd_una).is_none());
                 let mut received = [0; 65_536];
                 assert_eq!(b.read(&mut received).unwrap(), 1 + fresh_end.distance_from(probe.start) as usize);
             }
@@ -1516,7 +1516,7 @@ fn isolated_probe_ptb_original_ack_cannot_restore_size_or_shorten_hold() {
                 !a.pmtu_feedback(47, probe.start.0, probe.size, ip_header, low - 1)
                     .unwrap()
             );
-            let p = a.pmtud.as_mut().unwrap();
+            let p = a.cold.pmtud.as_mut().unwrap();
             assert!(p.take_probe_outcome(a.snd_una).is_none());
             p.tick(deadline.unwrap() - 1);
             assert!(p.target().is_none());

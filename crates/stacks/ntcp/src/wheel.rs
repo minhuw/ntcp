@@ -489,6 +489,416 @@ impl Wheel {
     }
 }
 
+#[derive(Clone, Copy)]
+struct SocketTimerSlot {
+    deadline: Option<u64>,
+    bucket_start: u64,
+    prev: u32,
+    next: u32,
+    bucket: u32,
+}
+
+impl SocketTimerSlot {
+    const EMPTY: Self = Self {
+        deadline: None,
+        bucket_start: u64::MAX,
+        prev: NONE,
+        next: NONE,
+        bucket: NONE,
+    };
+}
+
+// Hierarchical bitmap timer wheel for live connection sockets.
+//
+// Uses the same 1 us-base, 8x-per-level bitmap geometry as `Wheel`, but files
+// each socket at the FLOOR of its bucket's start time (`bucket_start <= deadline`)
+// alongside its exact `Option<u64>` deadline:
+// - O(1) lazy re-arm: moving a deadline later (`d >= bucket_start`) writes only
+//   `slots[id].deadline = Some(d)` without unlinking, relinking, or touching bitmaps.
+// - O(1) lazy cancel: clearing a deadline writes only `slots[id].deadline = None`;
+//   dead entries are dropped when their bucket expires or when the slot is reclaimed.
+// - Exact `first()` / `due_by(now)`: never fires early or late (preserving exact
+//   sub-millisecond LAN TLP/RTO/delayed-ACK precision and `u64::MAX` deadlines).
+pub(crate) struct SocketWheel {
+    tick_shift: u32,
+    slot_bits: u32,
+    levels: u32,
+    clk: u64,
+    heads: Vec<u32>,
+    occupied: Vec<u64>,
+    slots: Vec<SocketTimerSlot>,
+    due_min: Cell<u64>,
+    next: Cell<u64>,
+    next_bucket: Cell<u32>,
+    stale: Cell<bool>,
+}
+
+impl SocketWheel {
+    pub(crate) fn new(capacity: usize, geometry: TimerWheelGeometry) -> Result<Self, ()> {
+        let slot_bits = geometry.slots.trailing_zeros();
+        let levels = u32::from(geometry.levels);
+        let buckets = ((levels as usize) << slot_bits) + 1;
+        let mut heads = Vec::new();
+        heads.try_reserve_exact(buckets).map_err(|_| ())?;
+        heads.resize(buckets, NONE);
+        let mut occupied = Vec::new();
+        let words = (levels as usize) << (slot_bits - 6);
+        occupied.try_reserve_exact(words).map_err(|_| ())?;
+        occupied.resize(words, 0);
+        let mut slots = Vec::new();
+        slots.try_reserve_exact(capacity).map_err(|_| ())?;
+        slots.resize(capacity, SocketTimerSlot::EMPTY);
+        Ok(Self {
+            tick_shift: geometry.tick.trailing_zeros(),
+            slot_bits,
+            levels,
+            clk: 0,
+            heads,
+            occupied,
+            slots,
+            due_min: Cell::new(u64::MAX),
+            next: Cell::new(u64::MAX),
+            next_bucket: Cell::new(NONE),
+            stale: Cell::new(false),
+        })
+    }
+
+    #[inline(always)]
+    fn mask(&self) -> u64 {
+        (1 << self.slot_bits) - 1
+    }
+
+    #[inline(always)]
+    fn due_list(&self) -> u32 {
+        self.levels << self.slot_bits
+    }
+
+    /// Arm, lazily re-arm, or lazily cancel socket `index`'s deadline.
+    #[inline(always)]
+    pub(crate) fn set(&mut self, index: usize, deadline: Option<u64>) {
+        let due_list = self.due_list();
+        let tick_shift = self.tick_shift;
+        let clk = self.clk;
+        let slot = &mut self.slots[index];
+        if slot.deadline == deadline {
+            return;
+        }
+        slot.deadline = deadline;
+        let Some(d) = deadline else {
+            return;
+        };
+        if slot.bucket != NONE {
+            if slot.bucket == due_list {
+                if (d >> tick_shift) <= clk {
+                    if d < self.due_min.get() {
+                        self.due_min.set(d);
+                    }
+                    return;
+                }
+            } else if slot.bucket_start <= d {
+                return;
+            }
+        }
+        self.refile_slot(index as u32, d);
+    }
+
+    /// Eagerly unlink a reclaimed socket slot so closed entries do not linger.
+    #[inline]
+    pub(crate) fn reclaim(&mut self, index: usize) {
+        self.slots[index].deadline = None;
+        if self.slots[index].bucket != NONE {
+            self.unlink_slot(index as u32);
+        }
+    }
+
+    #[inline(never)]
+    fn refile_slot(&mut self, id: u32, d: u64) {
+        if self.slots[id as usize].bucket != NONE {
+            self.unlink_slot(id);
+        }
+        self.place_and_link(id, d);
+    }
+
+    fn place_and_link(&mut self, id: u32, d: u64) {
+        let t = d >> self.tick_shift;
+        if t <= self.clk {
+            self.link_due(id, d);
+            return;
+        }
+        let delta = t - self.clk;
+        let level = level_of(delta, 1 << self.slot_bits, self.levels);
+        let shift = LEVEL_SHIFT * level;
+        let c = self.clk >> shift;
+        let position = (t >> shift).min(c.saturating_add(1 << self.slot_bits));
+        let start_tick = sat_shl(position, shift);
+        let start_units = sat_shl(start_tick, self.tick_shift);
+        let bucket = (level << self.slot_bits) | (position & self.mask()) as u32;
+        debug_assert!(start_tick > self.clk && start_units <= d);
+        self.link_bucket(id, bucket, start_units);
+        self.occupied[(bucket >> 6) as usize] |= 1u64 << (bucket & 63);
+        if start_tick < self.next.get() {
+            self.next.set(start_tick);
+            self.next_bucket.set(bucket);
+            self.stale.set(false);
+        }
+    }
+
+    #[inline]
+    fn link_due(&mut self, id: u32, d: u64) {
+        let due = self.due_list();
+        self.link_bucket(id, due, 0);
+        if d < self.due_min.get() {
+            self.due_min.set(d);
+        }
+    }
+
+    #[inline]
+    fn link_bucket(&mut self, id: u32, bucket: u32, bucket_start: u64) {
+        let head = core::mem::replace(&mut self.heads[bucket as usize], id);
+        let slot = &mut self.slots[id as usize];
+        slot.prev = NONE;
+        slot.next = head;
+        slot.bucket = bucket;
+        slot.bucket_start = bucket_start;
+        if head != NONE {
+            self.slots[head as usize].prev = id;
+        }
+    }
+
+    #[inline]
+    fn unlink_slot(&mut self, id: u32) {
+        let slot = self.slots[id as usize];
+        let bucket = slot.bucket;
+        if slot.prev == NONE {
+            self.heads[bucket as usize] = slot.next;
+        } else {
+            self.slots[slot.prev as usize].next = slot.next;
+        }
+        if slot.next != NONE {
+            self.slots[slot.next as usize].prev = slot.prev;
+        }
+        let s = &mut self.slots[id as usize];
+        s.prev = NONE;
+        s.next = NONE;
+        s.bucket = NONE;
+        s.bucket_start = u64::MAX;
+        if self.heads[bucket as usize] != NONE {
+            return;
+        }
+        if bucket == self.due_list() {
+            self.due_min.set(u64::MAX);
+            return;
+        }
+        self.occupied[(bucket >> 6) as usize] &= !(1u64 << (bucket & 63));
+        if bucket == self.next_bucket.get() {
+            self.stale.set(true);
+        }
+    }
+
+    fn earliest(&self, level: u32) -> Option<(u64, u32)> {
+        let words = 1usize << (self.slot_bits - 6);
+        let base = level as usize * words;
+        let shift = LEVEL_SHIFT * level;
+        let c = self.clk >> shift;
+        let start = (c.wrapping_add(1) & self.mask()) as usize;
+        let (first, bit) = (start / 64, start % 64);
+        for i in 0..=words {
+            let word = (first + i) % words;
+            let mut bits = self.occupied[base + word];
+            if i == 0 {
+                bits &= !0 << bit;
+            } else if i == words {
+                bits &= (1u64 << bit).wrapping_sub(1);
+            }
+            if bits != 0 {
+                let position = (word * 64 + bits.trailing_zeros() as usize) as u64;
+                let ahead = position.wrapping_sub(start as u64) & self.mask();
+                let start_tick = sat_shl(c.saturating_add(1).saturating_add(ahead), shift);
+                return Some((start_tick, (level << self.slot_bits) | position as u32));
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn first_bucket(&self) -> Option<(u64, u32)> {
+        if self.stale.get() {
+            let found = (0..self.levels)
+                .filter_map(|level| self.earliest(level))
+                .min_by_key(|&(start_tick, _)| start_tick);
+            let (start_tick, bucket) = found.unwrap_or((u64::MAX, NONE));
+            self.next.set(start_tick);
+            self.next_bucket.set(bucket);
+            self.stale.set(false);
+        }
+        (self.next_bucket.get() != NONE).then(|| (self.next.get(), self.next_bucket.get()))
+    }
+
+    /// Conservative O(1) lower bound on all armed socket deadlines.
+    #[inline(always)]
+    pub(crate) fn earliest_possible(&self) -> u64 {
+        let wheel_min = if !self.stale.get() {
+            let n = self.next.get();
+            if n == u64::MAX {
+                u64::MAX
+            } else {
+                sat_shl(n, self.tick_shift)
+            }
+        } else {
+            self.first_bucket()
+                .map_or(u64::MAX, |(tick, _)| sat_shl(tick, self.tick_shift))
+        };
+        self.due_min.get().min(wheel_min)
+    }
+
+    /// Advance the wheel clock while no bucket is due by `now`.
+    #[inline]
+    pub(crate) fn forward(&mut self, now: u64) {
+        let t = now >> self.tick_shift;
+        if t > self.clk
+            && self.heads[self.due_list() as usize] == NONE
+            && self.first_bucket().is_none_or(|(tick, _)| tick > t)
+        {
+            self.clk = t;
+        }
+    }
+
+    fn scan_level_for_min(&self, level: u32, best: &mut Option<(u64, usize)>) {
+        let words = 1usize << (self.slot_bits - 6);
+        let base = level as usize * words;
+        let shift = LEVEL_SHIFT * level;
+        let c = self.clk >> shift;
+        let start = (c.wrapping_add(1) & self.mask()) as usize;
+        let (first, bit) = (start / 64, start % 64);
+        for i in 0..=words {
+            let word = (first + i) % words;
+            let mut bits = self.occupied[base + word];
+            if i == 0 {
+                bits &= !0 << bit;
+            } else if i == words {
+                bits &= (1u64 << bit).wrapping_sub(1);
+            }
+            while bits != 0 {
+                let tz = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let position = (word * 64 + tz) as u64;
+                let ahead = position.wrapping_sub(start as u64) & self.mask();
+                let start_tick = sat_shl(c.saturating_add(1).saturating_add(ahead), shift);
+                let start_units = sat_shl(start_tick, self.tick_shift);
+                if let Some((best_d, _)) = *best
+                    && start_units > best_d
+                {
+                    return;
+                }
+                let bucket = (level << self.slot_bits) | position as u32;
+                let mut id = self.heads[bucket as usize];
+                while id != NONE {
+                    let s = self.slots[id as usize];
+                    if let Some(d) = s.deadline {
+                        let cand = (d, id as usize);
+                        *best = Some(best.map_or(cand, |b| b.min(cand)));
+                    }
+                    id = s.next;
+                }
+            }
+        }
+    }
+
+    /// Exact earliest live `(deadline, slot)` across all armed sockets.
+    pub(crate) fn first(&self) -> Option<(u64, usize)> {
+        let mut best: Option<(u64, usize)> = None;
+        let mut id = self.heads[self.due_list() as usize];
+        while id != NONE {
+            let s = self.slots[id as usize];
+            if let Some(d) = s.deadline {
+                let cand = (d, id as usize);
+                best = Some(best.map_or(cand, |b| b.min(cand)));
+            }
+            id = s.next;
+        }
+        for level in 0..self.levels {
+            self.scan_level_for_min(level, &mut best);
+        }
+        best
+    }
+
+    /// Drain buckets expired by `now`, re-file postponed timers, drop lazy-cancelled
+    /// timers, and peek the exact earliest live `(deadline, slot)` with `deadline <= now`.
+    pub(crate) fn due_by(&mut self, now: u64) -> Option<(u64, usize)> {
+        if now < self.earliest_possible() {
+            return None;
+        }
+        let mut refile_head = NONE;
+        while let Some((start_tick, bucket)) = self.first_bucket() {
+            if sat_shl(start_tick, self.tick_shift) > now {
+                break;
+            }
+            let mut id = core::mem::replace(&mut self.heads[bucket as usize], NONE);
+            self.occupied[(bucket >> 6) as usize] &= !(1u64 << (bucket & 63));
+            self.stale.set(true);
+            while id != NONE {
+                let next = self.slots[id as usize].next;
+                match self.slots[id as usize].deadline {
+                    None => {
+                        let s = &mut self.slots[id as usize];
+                        s.prev = NONE;
+                        s.next = NONE;
+                        s.bucket = NONE;
+                        s.bucket_start = u64::MAX;
+                    }
+                    Some(d) if d <= now => {
+                        self.link_due(id, d);
+                    }
+                    Some(_) => {
+                        let s = &mut self.slots[id as usize];
+                        s.prev = NONE;
+                        s.next = refile_head;
+                        s.bucket = NONE;
+                        s.bucket_start = u64::MAX;
+                        refile_head = id;
+                    }
+                }
+                id = next;
+            }
+        }
+        self.clk = self.clk.max(now >> self.tick_shift);
+        while refile_head != NONE {
+            let id = refile_head;
+            refile_head = self.slots[id as usize].next;
+            let d = self.slots[id as usize].deadline.unwrap();
+            self.place_and_link(id, d);
+        }
+        let mut best: Option<(u64, usize)> = None;
+        let mut new_due_min = u64::MAX;
+        let mut id = self.heads[self.due_list() as usize];
+        while id != NONE {
+            let next = self.slots[id as usize].next;
+            match self.slots[id as usize].deadline {
+                None => {
+                    self.unlink_slot(id);
+                }
+                Some(d) if d > now && (d >> self.tick_shift) > self.clk => {
+                    self.unlink_slot(id);
+                    self.place_and_link(id, d);
+                }
+                Some(d) => {
+                    new_due_min = new_due_min.min(d);
+                    if d <= now {
+                        let cand = (d, id as usize);
+                        best = Some(best.map_or(cand, |b| b.min(cand)));
+                    }
+                }
+            }
+            id = next;
+        }
+        self.due_min.set(new_due_min);
+        if best.is_none() && self.stale.get() {
+            let _ = self.first_bucket();
+        }
+        best
+    }
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -799,6 +1209,102 @@ mod tests {
                 ran += 1;
             }
             assert_eq!(ran, 2);
+        }
+    }
+
+    #[test]
+    fn socket_wheel_matches_oracle_across_geometries_lazy_rearm_and_u64_max() {
+        for g in geometries() {
+            let cap = 64usize;
+            let mut wheel = SocketWheel::new(cap, g).unwrap();
+            let mut oracle: Vec<Option<u64>> = vec![None; cap];
+            let mut rng = 0x517c_c1b7_2722_0a95u64;
+            let mut next_u64 = || {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                rng
+            };
+            let mut now = 1_000u64;
+            wheel.forward(now);
+            for step in 0..4_000 {
+                let op = next_u64() % 10;
+                if op < 6 {
+                    let slot = (next_u64() as usize) % cap;
+                    let deadline = match next_u64() % 8 {
+                        0 => None,
+                        1 => Some(u64::MAX),
+                        2 => Some(now),
+                        3 => Some(now.saturating_add(1 + (next_u64() % 32))),
+                        4 => Some(now.saturating_add(1 + (next_u64() % 500_000))),
+                        5 => Some(now.saturating_add(1 + (next_u64() % 100_000_000))),
+                        6 => Some(now.saturating_add(g.coverage.min(u64::MAX / 2))),
+                        _ => Some(now.saturating_sub(next_u64() % 100)),
+                    };
+                    wheel.set(slot, deadline);
+                    oracle[slot] = deadline;
+                } else if op == 6 {
+                    let slot = (next_u64() as usize) % cap;
+                    wheel.reclaim(slot);
+                    oracle[slot] = None;
+                } else {
+                    now = now.saturating_add(1 + (next_u64() % 10_000));
+                    while let Some((d, slot)) = wheel.due_by(now) {
+                        let expected = oracle
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, &o)| o.filter(|&t| t <= now).map(|t| (t, i)))
+                            .min();
+                        assert_eq!(Some((d, slot)), expected, "step={step} now={now}");
+                        let rearm = if next_u64() % 2 == 0 {
+                            None
+                        } else {
+                            Some(now.saturating_add(1 + (next_u64() % 100_000)))
+                        };
+                        wheel.set(slot, rearm);
+                        oracle[slot] = rearm;
+                    }
+                    let expected_none = oracle
+                        .iter()
+                        .filter_map(|&o| o)
+                        .find(|&t| t <= now);
+                    assert_eq!(expected_none, None, "missed due timer at step={step} now={now}");
+                    assert!(
+                        wheel.earliest_possible() > now,
+                        "earliest_possible={} <= now={} after drain",
+                        wheel.earliest_possible(),
+                        now
+                    );
+                }
+                let expected_first = oracle
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &o)| o.map(|t| (t, i)))
+                    .min();
+                assert_eq!(wheel.first(), expected_first, "first() mismatch at step={step}");
+                assert!(
+                    wheel.earliest_possible() <= expected_first.map_or(u64::MAX, |(d, _)| d),
+                    "earliest_possible violated at step={step}"
+                );
+            }
+            // Final u64::MAX drain.
+            wheel.set(3, Some(u64::MAX));
+            oracle[3] = Some(u64::MAX);
+            assert_eq!(
+                wheel.first(),
+                oracle
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &o)| o.map(|t| (t, i)))
+                    .min()
+            );
+            while let Some((d, slot)) = wheel.due_by(u64::MAX) {
+                assert_eq!(oracle[slot], Some(d));
+                wheel.reclaim(slot);
+                oracle[slot] = None;
+            }
+            assert_eq!(wheel.first(), None);
+            assert_eq!(wheel.earliest_possible(), u64::MAX);
         }
     }
 }

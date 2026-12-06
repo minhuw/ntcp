@@ -167,7 +167,7 @@ impl Default for PacingConfig {
 }
 
 // What a connection reads on every segment first (`Connection`'s layout).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct ConnectionConfig {
     // The initial send limit and receive window, Linux's tcp_wmem[1] and
@@ -430,7 +430,10 @@ impl ConnectionConfig {
             p.policy
                 .search_aging
                 .ticks(self.timebase.units_per_second)?;
-            p.initial_values(self.initial_path_bound(p.first_hop_mtu, ipv4), ipv4)?;
+            p.initial_values(
+                self.initial_path_bound(p.first_hop_mtu, ipv4, self.send_ip_payload_limit),
+                ipv4,
+            )?;
             if !ipv4
                 && [
                     p.route_mtu,
@@ -497,26 +500,15 @@ impl ConnectionConfig {
     //= https://www.rfc-editor.org/rfc/rfc1191#section-3.1
     //= reason=Managed connections send the MSS this paragraph describes. T13 supplies the host capacity: Host::reassembly_capacity states, per family and per Host context, EMTU_R (RFC 1122 section 3.3.2: the largest complete IP datagram, header included, that the configured, storage-backed reassembly engine accepts) and MMS_R (EMTU_R - 20 for IPv4, EMTU_R - 40 for IPv6). This paragraph calls the largest reassemblable datagram MMS_R, so its host MMS_R-40 is EMTU_R - 40, that is RFC 1122's MMS_R less TCP's 20-octet header for IPv4; the TCP payload unit (MSS) differs from both EMTU_R and MMS_R. T16 derives the managed receive MSS inside every Host factory transaction (active, Fast Open, passive child and TIME-WAIT replacement): Host::receive_ip_capability takes the least of EMTU_R (no term while reassembly is disabled), the largest live link enabled for the family at the smaller of its current MTU and physical receive capacity (the permitted maximum connected-link choice: a multi-homed Host counts its largest link, not the selected route's) and the family wire limit, less the IP and TCP base headers, so 65495 is offered exactly when an actual 65535-octet IPv4 link and matching reassembly support it; only user and advertised caps reduce it, a discovered send PMTU never does, and the offer is frozen once committed in its SYN or SYN-ACK. Host factory tests (ntcp-host src/tests/receive_capability.rs) cover both families, unequal links with per-link family enablement, link addition, removal and MTU change, new listener children after a topology change, separate contexts and source replacement, reassembly below and above the links and disabled, physical capacity below a link MTU, the 65535-octet IPv4 link and rejection without a capability. The supplied managed embeddings keep no static receive sizing: native SYN and SYN-ACK offers follow the Host's link (ntcp-socket packet_tests.rs) and tun_echo's equal Host::receive_ip_capability (tun_echo_pmtu_tests.rs). On the wire, the integration/rfc_host mss case's production-factory driver (src/bin/two_link.rs) owns two TUNs of unequal MTU with genuine reassembly and routes over the smaller: in both families the captured SYN-ACK and SYN offers over the smaller link equal the larger link's derivation, also for connections opened after real downstream PTBs lowered the send PMTU. Raw Endpoints keep their documented caller-supplied receive limits as an explicit legacy contract, on which this closure does not rest. The optional link-derived choice is not itself a required feature.
     //# in the MSS option. The MSS option should be 40 octets less than the size of the largest datagram the host is able to reassemble (MMS_R, as defined in [1]); in many cases, this will be the architectural limit of 65495 (65535 - 40) octets. A host MAY send an MSS value derived from the MTU of its connected network (the maximum MTU over its connected networks, for a multi-homed host); this should not cause problems for PMTU Discovery, and may dissuade a broken peer from sending enormous datagrams.
-    fn receive_mss_offer(&self, capability: Option<u16>) -> u16 {
-        // A managed connection's offer starts from its Host's receive
-        // capability (already an MSS); `mss` (the local send and allocation
-        // ceiling) and `receive_ip_payload_limit` keep limiting only the raw
-        // Endpoint's legacy offer. User and advertised caps apply to both.
-        capability
-            .unwrap_or_else(|| self.mss.min(self.receive_ip_payload_limit - 20))
-            .min(self.user_mss.unwrap_or(u16::MAX))
-            .min(self.advertised_mss.unwrap_or(u16::MAX))
-    }
-
     fn ack_timeout_floor(&self) -> u64 {
         self.timebase
             .ticks_from_us(self.delayed_ack_us.min(ACK_TIMEOUT_FLOOR_US))
     }
 
-    fn initial_path_bound(&self, mtu: u32, ipv4: bool) -> u32 {
+    fn initial_path_bound(&self, mtu: u32, ipv4: bool, send_ip_payload_limit: u16) -> u32 {
         let header = if ipv4 { 20 } else { 40 };
         let floor = min_mtu(ipv4);
-        mtu.min((u32::from(self.send_ip_payload_limit) + header).max(floor))
+        mtu.min((u32::from(send_ip_payload_limit) + header).max(floor))
             .min((u32::from(self.mss) + header + 20).max(floor))
     }
 
@@ -1014,6 +1006,36 @@ pub(crate) struct StreamRecord {
     received_syn_data_acked: bool,
 }
 
+pub(crate) enum FreshGroupPlanOutcome {
+    Unavailable,
+    Empty,
+    Ready(FreshGroupPlan),
+}
+
+pub(crate) struct FreshGroupPlan {
+    pub(crate) start: Seq,
+    pub(crate) end: Seq,
+    pub(crate) offset: usize,
+    pub(crate) payload_len: usize,
+    pub(crate) wire_mss: usize,
+    pub(crate) segments: usize,
+    pub(crate) header_len: usize,
+    pub(crate) header: wire::Header,
+    pub(crate) unsent: usize,
+    pub(crate) tick: u64,
+    pub(crate) tick_bytes: u32,
+    pub(crate) timestamp: bool,
+    pub(crate) idle_before_send: bool,
+    pub(crate) initial_burst: bool,
+    pub(crate) pacing_interval: Option<u128>,
+    pub(crate) data_ack: bool,
+    pub(crate) received_syn_data_acked: bool,
+    pub(crate) push_at_end: bool,
+    pub(crate) ecn: u8,
+    pub(crate) flags: u8,
+    pub(crate) window: u16,
+}
+
 impl StreamRecord {
     pub(crate) fn has_data(&self) -> bool {
         self.start != self.end
@@ -1039,7 +1061,7 @@ impl StreamRecord {
             rto: data && owner.rto_deadline.is_none(),
             rto_head: self.start == owner.snd_una,
             prior_rto_deadline: owner.prior_rto_deadline(self.start),
-            timeout_recovery: owner.sack_post_rto.is_some() || owner.consecutive_timeouts != 0,
+            timeout_recovery: owner.cold.sack_post_rto.is_some() || owner.cold.consecutive_timeouts != 0,
             ..Departure::default()
         }
     }
@@ -1059,121 +1081,298 @@ pub(crate) enum SendWriteKind {
     Shared { new_entries: usize },
 }
 
-// Laid out as Linux groups tcp_sock into cache-line groups: the fields an
-// established connection reads to take one in-order segment and send one
-// come first, by alignment, then the members of which it reads only a part
-// (that part first: `Rack`, `SendBuffer`, `ConnectionConfig`, `PtbRepair`),
-// then the cold state. At 256 connections a connection's lines no longer
-// stay cached between its requests, so every line this path touches is a
-// miss; place a new field by whether that path reads it.
-#[repr(C, align(64))]
-pub(crate) struct Connection {
-    pub(crate) last_departure: Option<Departure>,
-    rack: Rack,
-    congestion: Congestion,
-    // Cumulative ACK retirement updates these with the send-buffer head.
-    acknowledged: u64,
-    send_base: Seq,
-    snd_una: Seq,
-    send: SendBuffer,
-    // An abort, reset, timeout or hard error left the send queue and
-    // ledgers for Endpoint::refresh to free (`purge_send_queue`), which
-    // needs the owner's TxPool.
-    send_purge_pending: bool,
-    persist_interval: u64,
-    persist_deadline: Option<Instant>,
-    persist_unanswered_since: Option<Instant>,
-    tlp_deadline: Option<Instant>,
-    last_timestamp_sent_at: Option<Instant>,
-    ecn_pause: Option<Instant>,
-    // Reserved control RTT uses physical departure; sample's time still names
-    // the immutable wire TSval for ordinary RTTM echo validation.
-    sample_departure: Option<Instant>,
-    // Earliest eligible departure. Zero admits every local send instant.
-    rtt_sample_after: Instant,
-    // Unarmed RFC 6298 reference expiration, retained for PTO cap/fallback.
-    rto_deadline: Option<Instant>,
-    ack_deadline: Option<Instant>,
-    shrink_unanswered_since: Option<Instant>,
-    sws_deadline: Option<Instant>,
-    cork_deadline: Option<Instant>,
-    // Exact minimum of the selected loss, SWS and transport user timers
-    // after stream timer arming. None requests the general calculation.
-    send_deadline: Option<Option<Instant>>,
-    rcv_rtt_time: Option<Instant>,
-    keepalive_deadline: Option<Instant>,
-    local_resource: Option<LocalResource>,
-    // The boolean distinguishes the establishment seed from the first data sample.
-    ack_receive: Option<(Instant, bool)>,
-    loss_timer: Option<(LossTimer, Instant)>,
-    events: PendingEvents,
-    prr: Option<Prr>,
-    pub(crate) last_output_range: Option<TxStreamRange>,
-    rtt: RttEstimator,
-    sample: Option<(Seq, Instant)>,
-    // The usable space rounds the send limit down to a whole send quantum.
-    // Both can change independently (autotuning, negotiation and path MTU).
-    send_space: usize,
+struct SharedConfigInner {
+    refs: core::sync::atomic::AtomicUsize,
+    value: ConnectionConfig,
+}
+
+// Fallibly allocated reference-counted immutable configuration shared across
+// all connections on an Endpoint that use the same ConnectionConfig.
+pub(crate) struct SharedConfig {
+    ptr: core::ptr::NonNull<SharedConfigInner>,
+}
+
+// SAFETY: `ConnectionConfig` is `Send + Sync` and refcounts use atomic ops.
+unsafe impl Send for SharedConfig {}
+// SAFETY: `ConnectionConfig` is `Send + Sync` and refcounts use atomic ops.
+unsafe impl Sync for SharedConfig {}
+
+impl SharedConfig {
+    pub(crate) fn try_new(value: ConnectionConfig) -> Result<Self, Error> {
+        let layout = core::alloc::Layout::new::<SharedConfigInner>();
+        // SAFETY: `SharedConfigInner` is non-zero sized.
+        let raw = unsafe { alloc::alloc::alloc(layout) }.cast::<SharedConfigInner>();
+        let Some(ptr) = core::ptr::NonNull::new(raw) else {
+            return Err(Error::NoMemory);
+        };
+        // SAFETY: `ptr` is freshly allocated and properly aligned for `SharedConfigInner`.
+        unsafe {
+            ptr.as_ptr().write(SharedConfigInner {
+                refs: core::sync::atomic::AtomicUsize::new(1),
+                value,
+            });
+        }
+        Ok(Self { ptr })
+    }
+}
+
+impl Clone for SharedConfig {
+    #[inline]
+    fn clone(&self) -> Self {
+        // SAFETY: `self.ptr` stays alive while `self` exists.
+        unsafe {
+            self.ptr
+                .as_ref()
+                .refs
+                .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+        Self { ptr: self.ptr }
+    }
+}
+
+impl Drop for SharedConfig {
+    fn drop(&mut self) {
+        // SAFETY: `self.ptr` was allocated with `alloc` for `SharedConfigInner`.
+        unsafe {
+            if self
+                .ptr
+                .as_ref()
+                .refs
+                .fetch_sub(1, core::sync::atomic::Ordering::Release)
+                == 1
+            {
+                core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+                core::ptr::drop_in_place(self.ptr.as_ptr());
+                alloc::alloc::dealloc(
+                    self.ptr.as_ptr().cast::<u8>(),
+                    core::alloc::Layout::new::<SharedConfigInner>(),
+                );
+            }
+        }
+    }
+}
+
+impl core::ops::Deref for SharedConfig {
+    type Target = ConnectionConfig;
+
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        // SAFETY: `self.ptr` stays valid and immutable while shared.
+        unsafe { &self.ptr.as_ref().value }
+    }
+}
+
+#[cfg(test)]
+impl core::ops::DerefMut for SharedConfig {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        // SAFETY: if refs > 1 we clone into a unique inner before returning `&mut`.
+        unsafe {
+            if self
+                .ptr
+                .as_ref()
+                .refs
+                .load(core::sync::atomic::Ordering::Acquire)
+                != 1
+            {
+                let unique = Self::try_new(self.ptr.as_ref().value.clone())
+                    .expect("test config clone allocation failed");
+                *self = unique;
+            }
+            &mut self.ptr.as_mut().value
+        }
+    }
+}
+
+#[cfg(test)]
+impl From<SharedConfig> for ConnectionConfig {
+    fn from(shared: SharedConfig) -> Self {
+        (*shared).clone()
+    }
+}
+
+impl core::fmt::Debug for SharedConfig {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        (**self).fmt(f)
+    }
+}
+
+// Cold connection state allocated once fallibly beside the hot `Connection`.
+// Kept off the established in-order RX/TX/ACK cache lines.
+pub(crate) struct ConnectionCold {
+    repair_undo: Option<ReservationUndo>,
+    pub(crate) managed_path: Option<crate::PreparedPath>,
     pub(crate) managed_results: crate::endpoint::ManagedResults,
-    now: Instant,
-    // First clock instant at which an RTT or timestamp sample can have
-    // aged by a serial half-range. New samples can only move it later.
-    sample_review: Instant,
-    send_entries_charged: usize,
-    // Immutable peer delayed-ACK budget in caller ticks, beside the clock PTO reads.
-    peer_max_ack_delay_ticks: u64,
-    // Queue storage at the last settlement. Admission can run while the
-    // current queue still holds an unsettled frame.
-    receive_settled_storage: usize,
-    // Total receive charge in the Endpoint's budget. The excess over
-    // receive_settled_storage is the queue's prepaid forward allocation.
-    receive_charged: usize,
-    timestamp_tick: u64,
-    receive_used: usize,
-    ts_recent_at: Instant, // Last R3/handshake refresh; pending ACKs do not extend PAWS age.
-    mss: usize,
-    //= https://www.rfc-editor.org/rfc/rfc4821#section-5.2
-    //= reason=Pmtud is stored on the individual Connection, not indexed by remote network or subnet number. A paired connection test leaves the peer PMTUD-disabled while updating only the sender; no route-mask representation is used.
-    //# Network or subnet numbers MUST NOT be used as representations of a path, because
-    //# there is not a general mechanism to determine the network mask at the remote host.
+    pub(crate) last_departure: Option<Departure>,
+    scoreboard: Scoreboard,
+    ptb: PtbRepair,
     pmtud: Option<crate::pmtud::Pmtud>,
-    received_read: u64,
-    received_total: u64,
-    ack_ato: u64,
-    // Set by the Endpoint for each input with text: MAX if the entire
-    // frame fits the budget, otherwise the exact room for a trimmed frame
-    // and any prune. Only the current input may schedule against it.
-    pub(crate) receive_room: usize,
-    progress_at: Instant,
-    application_progress_at: Instant,
-    last_received: Instant,
-    last_data_received: Instant,
-    // Successful data output only; ACKs and keepalives do not restart data-idle time.
-    last_sent: Instant,
+    pub(crate) tx_timestamps: TxTimestamps,
+    pub(crate) rx_timestamps: RxTimestamps,
+    input_timestamps: RxPacketTimestamps,
+    tuple: Tuple,
+    zone: Option<ntcp_path::LinkId>,
+    pacer: Pacer,
+    pacing_deadline: Option<Instant>,
+    fast_open: Option<wire::FastOpenCookie>,
+    // A crossing SYN's locally issued response never replaces our peer cookie.
+    fast_open_response: Option<wire::FastOpenCookie>,
+    pub(crate) fast_open_learned: Option<(Option<wire::FastOpenCookie>, Option<u16>)>,
+    fast_open_retry: Option<(Seq, Seq)>,
+    fast_open_initial: usize,
+    fast_open_client_policy: crate::FastOpenClientPolicy,
+    fast_open_response_committed: bool,
+    // Physical option provenance is independent of early-send authorization.
+    fast_open_option_sent: bool,
+    pub(crate) fast_open_early: bool,
+    pub(crate) fast_open_peer_reset: bool,
+    fast_open_write_pending: bool,
+    deferred_tfo_push: bool,
+    deferred_syn: Option<DeferredSyn>,
     // First actually stored authenticated SYN byte, independent of reads and
     // active/passive open role. Its exclusive ACK is sufficient departure proof.
     received_syn_data_start: Option<Seq>,
-    sack_guard: Option<Seq>,
-    snd_up: Option<Seq>,
-    advertised_snd_up: Option<Seq>,
+    // Physical SYN acceptance, separate from attempted/queued Fast Open data.
+    syn_payload_sent: usize,
+    // When the SYN last left: the departure its acknowledgment delivers,
+    // which RACK, tracking payload only, does not record.
+    syn_sent_at: Option<Instant>,
+    // Inclusive wire TSval bounds from accepted active-open SYNs, not selection.
+    syn_timestamp_range: Option<(u32, u32)>,
+    syn_retransmissions: u32,
+    committed_syn_retransmissions: u8,
+    handshake_retransmission_limit: Option<NonZeroU8>,
+    syn_window: u16,
+    peer_mss: u16,
+    // Managed only: the MSS of the Host's receive capability derived when
+    // this connection was constructed, kept so that a user MSS set before
+    // the SYN commits composes with it.
+    receive_capability: Option<u16>,
+    receive_mss_offer: u16,
+    send_mss_limit: u16,
+    iss: Seq,
+    irs: Option<Seq>,
+    passive_open: bool,
+    syn_data_acked: bool,
+    syn_data_fully_acked: bool,
+    syn_delivered: bool,
+    syn_committed: bool,
+    syn_timed_out: bool,
+    syn_loss_detected: bool,
+    invalid_scale_reported: bool,
     fin_sequence: Option<Seq>,
-    limited_end: Option<Seq>,
-    // Explicit flush covers only bytes already queued, not future corked writes.
-    cork_flush: Option<Seq>,
-    iw_epoch: Option<IwEpoch>,
+    fin_sent_at: Option<Instant>,
+    fin_delivered: bool,
+    // Distinguish standalone FIN from data+FIN even at the same caller instant.
+    fin_standalone: bool,
+    fin_needs_separate_credit: bool,
+    time_wait_deadline: Option<Instant>,
     pending_rst: Option<(Seq, bool)>,
-    pseudo_header: wire::PseudoHeader,
-    fast_open_retry: Option<(Seq, Seq)>,
+    reset_echo: Option<u32>,
+    reset_reply: bool,
+    prr: Option<Prr>,
+    sack_recovery: Option<SackRecovery>,
+    sack_guard: Option<Seq>,
     // Retransmitted prefix and fixed data boundary at the most recent timeout.
     // Without SACK recovery the prefix is a go-back-N frontier: the timed-out
     // flight is resent in order under slow start (RFC 6582 section 4).
     sack_post_rto: Option<(Seq, Seq)>,
-    last_pmtu_output: Option<(Seq, Seq)>,
+    sack_fallback: Option<Seq>,
+    sack_omit: bool,
+    sack_data_turn: bool,
+    // Retain a retransmitted probe at equality until DSACK/duplicate ACK or
+    // an ACK beyond its end resolves the RFC 8985 section 7.4.2 ambiguity.
+    tlp_end: Option<(Seq, Seq, bool)>,
+    tlp_flight: Option<Seq>,
+    iw_epoch: Option<IwEpoch>,
+    iw_started: bool,
+    iw_fallback: bool,
+    iw_setup_loss: bool,
+    initial_pacing_open: bool,
     retransmit_burst: Option<(Seq, u32)>,
-    // The managed path's packet budget after its complete IP header.
-    managed_ip_payload_budget: u32,
-    wire_ports: u32,
-    iss: Seq,
+    limited_end: Option<Seq>,
+    limited_sent: u32,
+    // Earlier no-SACK delivery estimates, consumed only by real data ACKs.
+    // Independent of Limited Transmit grants and recovery's PRR counters.
+    growth_dupack_bytes: u32,
+    ecn_pause: Option<Instant>,
+    // Independent of RTT sampling and loss RTO backoff: (flight end, interval).
+    ecn_backoff: Option<(Seq, u64)>,
+    ecn_ce_end: Option<Seq>,
+    persist_interval: u64,
+    persist_deadline: Option<Instant>,
+    persist_unanswered_since: Option<Instant>,
+    shrink_unanswered_since: Option<Instant>,
+    keepalive_deadline: Option<Instant>,
+    keepalive_probes: u32,
+    keepalive: Option<KeepaliveConfig>,
+    sws_deadline: Option<Instant>,
+    cork_deadline: Option<Instant>,
+    // Explicit flush covers only bytes already queued, not future corked writes.
+    cork_flush: Option<Seq>,
+    challenge_ack_start: Option<Instant>,
+    challenge_ack_sent: u32,
+    snd_up: Option<Seq>,
+    advertised_snd_up: Option<Seq>,
+    rcv_up: Option<u64>,
+    local_resource: Option<LocalResource>,
+    resource_probes: u32,
+    last_pmtu_output: Option<(Seq, Seq)>,
+    // The intent of the PLPMTUD probe `last_departure` sends, if it is one.
+    pub(crate) last_discovery: Option<crate::DiscoveryIntent>,
+    // Optional timing evidence, separate from the retained output obligation.
+    reserved_ledger: Option<crate::rack::DepartureSelection>,
+    reserved_retransmit_counts: Option<crate::rack::Counts>,
+    // Reserved control RTT uses physical departure; sample's time still names
+    // the immutable wire TSval for ordinary RTTM echo validation.
+    sample_departure: Option<Instant>,
+    user_mss: Option<u16>,
+    config_mss: u16,
+    receive_ip_payload_limit: u16,
+    initial_window: InitialWindow,
+    pmtud_policy: Option<crate::PmtudPolicy>,
+    application_timeout_us: Option<u64>,
+    application_progress_at: Instant,
+    consecutive_timeouts: u32,
+    route_advice_pending: bool,
+    send_ptb_charged: usize,
+    // Loss events the endpoint has not yet taken into its LossCounters, at
+    // the connection's refresh or reclaim.
+    pub(crate) loss_events: crate::LossCounters,
+    // Segments sent carrying retransmitted sequence space, over the
+    // connection's life (`TransportInfo::total_retrans`).
+    total_retrans: u64,
+    // What the receive memory rules did, for the Endpoint to take.
+    pub(crate) receive_events: crate::memory::ReceiveMemoryEvents,
+    send_min: usize,
+    // The ceiling autotuning raises the send limit to.
+    send_max: usize,
+    // Linux's tcp_rmem[0]: receive memory always granted under pressure.
+    receive_min: usize,
+    receive_max: usize,
+    // Dynamic right-sizing, Linux's rcvq_space: the most the application
+    // read in one receiver RTT, and where (in bytes read) and when the
+    // current measure began.
+    rcvq_space: usize,
+    rcvq_seq: u64,
+    rcvq_time: Instant,
+}
+
+// Laid out as Linux groups tcp_sock into cache-line groups: the hot fields an
+// established connection reads on every in-order RX, TX, ACK, read, and write
+// come first, followed by the hot engines (`RttEstimator`, `SendBuffer`,
+// `RxQueue`, `Rack`, `Congestion`), while all cold/exceptional state lives
+// behind `cold: Box<ConnectionCold>` and immutable config is shared via
+// `config: SharedConfig`.
+#[repr(C, align(64))]
+pub(crate) struct Connection {
+    // --- Hot core state (leading cache lines) ---
+    config: SharedConfig,
+    pub(crate) cold: Box<ConnectionCold>,
+    now: Instant,
+    // Cumulative ACK retirement updates these with the send-buffer head.
+    acknowledged: u64,
+    send_base: Seq,
+    snd_una: Seq,
     snd_nxt: Seq,
     // End of the last new-data segment sent shorter than the MSS (Linux's
     // snd_sml), for Minshall's Nagle test.
@@ -1187,23 +1386,87 @@ pub(crate) struct Connection {
     max_snd_wnd: u32,
     wl1: Seq,
     wl2: Seq,
-    timestamp_offset: u32,
-    timestamp_bytes: u32,
-    ts_recent: u32,
-    ts_latest: u32,
     last_ack_sent: Seq,
     advertised_edge: Seq,
-    resource_probes: u32,
+    // Above this remaining promise a read cannot trigger a coalesced update.
+    read_window_cutoff: u32,
+    // Linux's rcv_ssthresh: the most window a tuned receive direction
+    // offers from RCV.NXT while it learns what the connection needs. It
+    // starts at the initial size and rises with the data received
+    // (`grow_window`) toward window_clamp, the limit DRS raises: here
+    // `receive_capacity`. u32::MAX for a fixed or locked direction.
+    rcv_ssthresh: u32,
+    mss: usize,
+    // The usable space rounds the send limit down to a whole send quantum.
+    // Both can change independently (autotuning, negotiation and path MTU).
+    send_space: usize,
+    send_capacity: usize,
+    receive_capacity: usize,
+    received_read: u64,
+    received_total: u64,
+    receive_used: usize,
+    // Set by the Endpoint for each input with text: MAX if the entire
+    // frame fits the budget, otherwise the exact room for a trimmed frame
+    // and any prune. Only the current input may schedule against it.
+    pub(crate) receive_room: usize,
+    send_entries_charged: usize,
+    // Queue storage at the last settlement. Admission can run while the
+    // current queue still holds an unsettled frame.
+    receive_settled_storage: usize,
+    // Total receive charge in the Endpoint's budget. The excess over
+    // receive_settled_storage is the queue's prepaid forward allocation.
+    receive_charged: usize,
+    // Source and destination are fixed for the life of the connection.
+    pub(crate) ip: IpMetadata,
+    pseudo_header: wire::PseudoHeader,
+    wire_ports: u32,
+    // The managed path's packet budget after its complete IP header.
+    managed_ip_payload_budget: u32,
+    send_ip_payload_limit: u16,
+    ip_header_len: u16,
+    input_segment_size: Option<core::num::NonZeroU16>,
+    ts_recent: u32,
+    ts_latest: u32,
+    timestamp_offset: u32,
+    timestamp_bytes: u32,
+    ts_recent_at: Instant, // Last R3/handshake refresh; pending ACKs do not extend PAWS age.
+    timestamp_tick: u64,
+    last_timestamp_sent_at: Option<Instant>,
+    last_received: Instant,
+    last_data_received: Instant,
+    // Successful data output only; ACKs and keepalives do not restart data-idle time.
+    last_sent: Instant,
+    progress_at: Instant,
+    // Immutable peer delayed-ACK budget in caller ticks, beside the clock PTO reads.
+    peer_max_ack_delay_ticks: u64,
+    user_timeout_us: u64,
+    // Caller ticks retain sub-microsecond fractions across state transitions.
+    // Busy ticks start at zero and count disjoint intervals through `self.now`.
+    // Thus adding `next - self.now` to the busy total yields at most `next`.
+    transport_ticks: [u64; 3],
+    ack_ato: u64,
     // Validated, immutable delayed-ACK bounds in the socket's caller clock.
     // Both are below half a second, even in nanosecond units.
     ack_floor: u32,
     ack_max: u32,
-    limited_sent: u32,
-    // Earlier no-SACK delivery estimates, consumed only by real data ACKs.
-    // Independent of Limited Transmit grants and recovery's PRR counters.
-    growth_dupack_bytes: u32,
-    consecutive_timeouts: u32,
     unacked_bytes: u32,
+    ack_deadline: Option<Instant>,
+    // The boolean distinguishes the establishment seed from the first data sample.
+    ack_receive: Option<(Instant, bool)>,
+    // Unarmed RFC 6298 reference expiration, retained for PTO cap/fallback.
+    rto_deadline: Option<Instant>,
+    tlp_deadline: Option<Instant>,
+    loss_timer: Option<(LossTimer, Instant)>,
+    // Exact minimum of the selected loss, SWS and transport user timers
+    // after stream timer arming. None requests the general calculation.
+    send_deadline: Option<Option<Instant>>,
+    sample: Option<(Seq, Instant)>,
+    // Earliest eligible departure. Zero admits every local send instant.
+    rtt_sample_after: Instant,
+    // First clock instant at which an RTT or timestamp sample can have
+    // aged by a serial half-range. New samples can only move it later.
+    sample_review: Instant,
+    rcv_rtt_time: Option<Instant>,
     // The receiver's RTT estimate, Linux's rcv_rtt_est: eight times the
     // smoothed microseconds, 0 before the first sample; the sequence that
     // ends the window being timed and when its timing began
@@ -1211,86 +1474,61 @@ pub(crate) struct Connection {
     rcv_rtt_us8: u32,
     rcv_rtt_seq: Seq,
     rcv_rtt_last_tsecr: u32,
-    // Linux's rcv_ssthresh: the most window a tuned receive direction
-    // offers from RCV.NXT while it learns what the connection needs. It
-    // starts at the initial size and rises with the data received
-    // (`grow_window`) toward window_clamp, the limit DRS raises: here
-    // config.receive_capacity. u32::MAX for a fixed or locked direction.
-    rcv_ssthresh: u32,
-    keepalive_probes: u32,
+    // Linux's scaling_ratio, as an exact ratio (payload, truesize) of the
+    // last in-order segment that changed the receive MSS estimate
+    // (tcp_measure_rcv_mss): how much window the receive memory backs.
+    // 1:1 until then (Linux starts at 1:2, TCP_DEFAULT_SCALING_RATIO: n0bw
+    // decision Q2, as buffer sizes are configured in window bytes, D2).
+    rcv_scaling: (u32, u32),
+    // The ratio that turns window_clamp into the receive memory limit
+    // (Linux's sk_rcvbuf, `receive_limit`): Linux's 1:2 until the same
+    // measurement sets it to `rcv_scaling` (n0bw decision Q2), so the
+    // frames of a window offered before then have room for their overhead.
+    rcv_limit_scaling: (u32, u32),
+    // Window clamp and corresponding byte limit at the measured scaling.
+    rcv_memory_limit: core::cell::Cell<(usize, usize)>,
     received_mss: crate::receive_metadata::ReceiveMss,
-    receive_mss_offer: u16,
-    send_mss_limit: u16,
-    ip_header_len: u16,
-    input_segment_size: Option<core::num::NonZeroU16>,
-    // Source and destination are fixed for the life of the connection.
-    pub(crate) ip: IpMetadata,
-    passive_open: bool,
-    syn_data_acked: bool,
-    syn_data_fully_acked: bool,
-    syn_delivered: bool,
-    fin_needs_separate_credit: bool,
-    pub(crate) fast_open_early: bool,
-    pub(crate) fast_open_peer_reset: bool,
+    pub(crate) last_output_range: Option<TxStreamRange>,
+    events: PendingEvents,
+    state: State,
+    // Why the segment input last took was discarded, for the Endpoint to
+    // take and record: Linux's tcp_rcv_state_process returns its reason.
+    pub(crate) dropped: Option<crate::DropReason>,
+    reason: Option<CloseReason>,
+    local_scale: u8,
+    peer_scale: u8,
+    ack_quick: u8,
+    duplicate_acks: u8,
+    last_output_ecn: u8,
+    unacked_segments: u8,
+    // --- Hot status & cold-gate booleans (packed contiguously) ---
     scaling: bool,
     timestamps: bool,
-    iw_started: bool,
-    iw_setup_loss: bool,
     sack_send: bool,
     sack_receive: bool,
-    tlp_fresh_rtt: bool,
-    // A retransmission voided the pending samples (Karn) and no RTT sample
-    // has been taken since; with timestamps, an advancing ACK times its echo.
-    karn_pending: bool,
-    initial_pacing_open: bool,
-    sack_omit: bool,
-    sack_data_turn: bool,
-    // A substantiated suspend left the next TSval older than what the peer
-    // may hold: no further output, and the next timeout service ends this.
-    timestamp_ambiguous: bool,
     handshake_complete: bool,
     send_issued: bool,
     shutdown: bool,
     read_closed: bool,
-    // Flags that select a control packet instead of ordinary stream output.
-    syn_pending: bool,
-    challenge_ack_pending: bool,
-    retx_pending: bool,
-    probe_pending: bool,
-    keepalive_pending: bool,
-    tlp_pending: bool,
-    ack_pending: bool,
-    // A waiting Fast Open writer can initialize ATO without stream receive history.
-    ack_engine_initialized: bool,
-    ack_interactive: bool,
-    limited_pending: bool,
-    ecn_sent_setup: bool,
-    ecn_sent_plain: bool,
-    ecn_peer_setup: bool,
-    ecn_peer_plain: bool,
-    ecn_echo: bool,
-    ecn_cwr_pending: bool,
-    pub(crate) accepted_metadata: bool,
-    // Set by the Endpoint for the input of an unaccepted passive child whose
-    // listener's accept queue is full: the ACK that would complete the
-    // handshake is dropped (TcpListenOverflow), and the child stays in
-    // SYN-RECEIVED to retransmit its SYN-ACK.
-    pub(crate) hold_establishment: bool,
-    // Set by the Endpoint for each input: whether its memory is in
-    // pressure (tcp_under_memory_pressure), which stops rcv_ssthresh growth.
-    pub(crate) memory_pressure: bool,
-    pub(crate) receive_memory_low: bool,
-    // A segment refused for memory: the next segment sent advertises a zero
-    // window, which moves no edge (Linux's ICSK_ACK_NOMEM, tcp_select_window).
-    ack_nomem: bool,
-    // `Endpoint::set_local_transmit_refusals`: fresh selections keep what a
-    // synchronous refusal must undo.
-    pub(crate) local_refusals: bool,
-    syn_timed_out: bool,
-    route_advice_pending: bool,
-    sws_override: bool,
-    cork: bool,
-    more: bool,
+    // Set where any connection state that keeps an ACK off process_ack's
+    // in-order path can begin (`in_order_state`: our FIN, SACK ranges,
+    // recovery, PRR, ECN response, a loss probe); cleared only by the
+    // in-order gate once none holds. While clear, the gate tests only the
+    // segment's own terms and the RACK ledger.
+    slow_path: bool,
+    // Set wherever this connection leaves work for Endpoint::refresh to
+    // take: the flags and counters `refresh_work_held` reads. The refresh
+    // that takes them settles it, so the refresh of a connection with
+    // nothing pending skips the walk over them.
+    refresh_work: bool,
+    // An abort, reset, timeout or hard error left the send queue and
+    // ledgers for Endpoint::refresh to free (`purge_send_queue`), which
+    // needs the owner's TxPool.
+    send_purge_pending: bool,
+    // Storage grows only on admission. An ordinary refresh needs to
+    // inspect a drained queue for reclamation only above its reserve.
+    large_send_ring: bool,
+    large_ledgers: bool,
     send_backpressured: bool,
     // Whether a write's storage growth was refused by the buffer budget or
     // the allocator, as Linux's tcp_sendmsg finds sk_wmem_schedule fail and
@@ -1307,155 +1545,72 @@ pub(crate) struct Connection {
     // (`send_max`) the endpoint may now raise (Linux's tcp_check_space
     // with SOCK_NOSPACE set).
     send_expand_pending: bool,
-    // Set wherever this connection leaves work for Endpoint::refresh to
-    // take: the flags and counters `refresh_work_held` reads. The refresh
-    // that takes them settles it, so the refresh of a connection with
-    // nothing pending skips the walk over them.
-    refresh_work: bool,
-    // Storage grows only on admission. An ordinary refresh needs to
-    // inspect a drained queue for reclamation only above its reserve.
-    large_send_ring: bool,
-    large_ledgers: bool,
     // The receive direction's limits, as the send direction's: whether it
     // is tuned and the window_clamp DRS may raise it to (tcp_rmem[2],
     // `receive_max`).
     receive_tuned: bool,
-    // Set where any connection state that keeps an ACK off process_ack's
-    // in-order path can begin (`in_order_state`: our FIN, SACK ranges,
-    // recovery, PRR, ECN response, a loss probe); cleared only by the
-    // in-order gate once none holds. While clear, the gate tests only the
-    // segment's own terms and the RACK ledger.
-    slow_path: bool,
-    reason: Option<CloseReason>,
-    state: State,
-    // Why the segment input last took was discarded, for the Endpoint to
-    // take and record: Linux's tcp_rcv_state_process returns its reason.
-    pub(crate) dropped: Option<crate::DropReason>,
-    local_scale: u8,
-    peer_scale: u8,
-    ack_quick: u8,
-    duplicate_acks: u8,
-    last_output_ecn: u8,
-    unacked_segments: u8,
+    // Set by the Endpoint for each input: whether its memory is in
+    // pressure (tcp_under_memory_pressure), which stops rcv_ssthresh growth.
+    pub(crate) memory_pressure: bool,
+    pub(crate) receive_memory_low: bool,
+    // Flags that select a control packet instead of ordinary stream output.
+    syn_pending: bool,
+    challenge_ack_pending: bool,
+    retx_pending: bool,
+    probe_pending: bool,
+    keepalive_pending: bool,
+    tlp_pending: bool,
+    ack_pending: bool,
+    // A waiting Fast Open writer can initialize ATO without stream receive history.
+    ack_engine_initialized: bool,
+    ack_interactive: bool,
+    // A segment refused for memory: the next segment sent advertises a zero
+    // window, which moves no edge (Linux's ICSK_ACK_NOMEM, tcp_select_window).
+    ack_nomem: bool,
+    limited_pending: bool,
+    ecn_sent_setup: bool,
+    ecn_sent_plain: bool,
+    ecn_peer_setup: bool,
+    ecn_peer_plain: bool,
+    ecn_echo: bool,
+    ecn_cwr_pending: bool,
+    pub(crate) accepted_metadata: bool,
+    // Set by the Endpoint for the input of an unaccepted passive child whose
+    // listener's accept queue is full: the ACK that would complete the
+    // handshake is dropped (TcpListenOverflow), and the child stays in
+    // SYN-RECEIVED to retransmit its SYN-ACK.
+    pub(crate) hold_establishment: bool,
+    // `Endpoint::set_local_transmit_refusals`: fresh selections keep what a
+    // synchronous refusal must undo.
+    pub(crate) local_refusals: bool,
+    tlp_fresh_rtt: bool,
+    // A retransmission voided the pending samples (Karn) and no RTT sample
+    // has been taken since; with timestamps, an advancing ACK times its echo.
+    karn_pending: bool,
+    // A substantiated suspend left the next TSval older than what the peer
+    // may hold: no further output, and the next timeout service ends this.
+    timestamp_ambiguous: bool,
+    sws_override: bool,
+    cork: bool,
+    more: bool,
+    nagle: bool,
+    // Inline fast-path guards so steady-state RX/TX/ACK/read/write skip `cold`.
+    pub(crate) has_tx_timestamps: bool,
+    pub(crate) has_rx_timestamps: bool,
+    has_syn_data: bool,
+    iw_open: bool,
+    cold_tx_dirty: bool,
+    pub(crate) has_receive_events: bool,
     // Set when any timer outside loss/ACK/SWS/user becomes eligible,
     // including clock-derived pacing and exhausted timestamp credit.
     // Only a deadline calculation that checks them all may clear it.
     rare_timers: core::cell::Cell<bool>,
-    ptb: PtbRepair,
-    pub(crate) tx_timestamps: TxTimestamps,
-    pub(crate) rx_timestamps: RxTimestamps,
-    // Caller ticks retain sub-microsecond fractions across state transitions.
-    // Busy ticks start at zero and count disjoint intervals through `self.now`.
-    // Thus adding `next - self.now` to the busy total yields at most `next`.
-    transport_ticks: [u64; 3],
+    // --- Hot engines ---
+    rtt: RttEstimator,
+    send: SendBuffer,
     receive: RxQueue,
-    scoreboard: Scoreboard,
-    // Optional timing evidence, separate from the retained output obligation.
-    reserved_ledger: Option<crate::rack::DepartureSelection>,
-    config: ConnectionConfig,
-    reserved_retransmit_counts: Option<crate::rack::Counts>,
-    sack_recovery: Option<SackRecovery>,
-    // Above this remaining promise a read cannot trigger a coalesced update.
-    read_window_cutoff: u32,
-    repair_undo: Option<ReservationUndo>,
-    // What the receive memory rules did, for the Endpoint to take.
-    pub(crate) receive_events: crate::memory::ReceiveMemoryEvents,
-    // The intent of the PLPMTUD probe `last_departure` sends, if it is one.
-    pub(crate) last_discovery: Option<crate::DiscoveryIntent>,
-    pub(crate) managed_path: Option<crate::PreparedPath>,
-    send_ptb_charged: usize,
-    // Exceptional paths and the less frequently accessed portions of the connection.
-    // Legacy eligibility time, or latest general-pacer wakeup. Fractional
-    // general-pacing debt lives separately and survives servicing this timer.
-    pacing_deadline: Option<Instant>,
-    // When the SYN last left: the departure its acknowledgment delivers,
-    // which RACK, tracking payload only, does not record.
-    syn_sent_at: Option<Instant>,
-    application_timeout_us: Option<u64>,
-    // Loss events the endpoint has not yet taken into its LossCounters, at
-    // the connection's refresh or reclaim.
-    pub(crate) loss_events: crate::LossCounters,
-    // The link scoping `tuple`; set by the Endpoint before insertion.
-    zone: Option<ntcp_path::LinkId>,
-    // Linux's tcp_rmem[0]: receive memory always granted under pressure.
-    receive_min: usize,
-    sack_fallback: Option<Seq>,
-    tlp_flight: Option<Seq>,
-    // Linux's scaling_ratio, as an exact ratio (payload, truesize) of the
-    // last in-order segment that changed the receive MSS estimate
-    // (tcp_measure_rcv_mss): how much window the receive memory backs.
-    // 1:1 until then (Linux starts at 1:2, TCP_DEFAULT_SCALING_RATIO: n0bw
-    // decision Q2, as buffer sizes are configured in window bytes, D2).
-    rcv_scaling: (u32, u32),
-    // Retain a retransmitted probe at equality until DSACK/duplicate ACK or
-    // an ACK beyond its end resolves the RFC 8985 section 7.4.2 ambiguity.
-    tlp_end: Option<(Seq, Seq, bool)>,
-    // Independent of RTT sampling and loss RTO backoff: (flight end, interval).
-    ecn_backoff: Option<(Seq, u64)>,
-    pub(crate) fast_open_learned: Option<(Option<wire::FastOpenCookie>, Option<u16>)>,
-    tuple: Tuple,
-    pacer: Pacer,
-    rcv_up: Option<u64>,
-    fin_sent_at: Option<Instant>,
-    input_timestamps: RxPacketTimestamps,
-    // Window clamp and corresponding byte limit at the measured scaling.
-    rcv_memory_limit: core::cell::Cell<(usize, usize)>,
-    deferred_syn: Option<DeferredSyn>,
-    fast_open_initial: usize,
-    // Physical SYN acceptance, separate from attempted/queued Fast Open data.
-    syn_payload_sent: usize,
-    // Segments sent carrying retransmitted sequence space, over the
-    // connection's life (`TransportInfo::total_retrans`).
-    total_retrans: u64,
-    send_min: usize,
-    // The ceiling autotuning raises the send limit to.
-    send_max: usize,
-    receive_max: usize,
-    // Dynamic right-sizing, Linux's rcvq_space: the most the application
-    // read in one receiver RTT, and where (in bytes read) and when the
-    // current measure began.
-    rcvq_space: usize,
-    rcvq_seq: u64,
-    rcvq_time: Instant,
-    irs: Option<Seq>,
-    reset_echo: Option<u32>,
-    ecn_ce_end: Option<Seq>,
-    // The ratio that turns window_clamp into the receive memory limit
-    // (Linux's sk_rcvbuf, `receive_limit`): Linux's 1:2 until the same
-    // measurement sets it to `rcv_scaling` (n0bw decision Q2), so the
-    // frames of a window offered before then have room for their overhead.
-    rcv_limit_scaling: (u32, u32),
-    // Inclusive wire TSval bounds from accepted active-open SYNs, not selection.
-    syn_timestamp_range: Option<(u32, u32)>,
-    syn_retransmissions: u32,
-    challenge_ack_sent: u32,
-    // Managed only: the MSS of the Host's receive capability derived when
-    // this connection was constructed, kept so that a user MSS set before
-    // the SYN commits composes with it.
-    receive_capability: Option<u16>,
-    peer_mss: u16,
-    syn_window: u16,
-    fast_open: Option<wire::FastOpenCookie>,
-    // A crossing SYN's locally issued response never replaces our peer cookie.
-    fast_open_response: Option<wire::FastOpenCookie>,
-    fast_open_response_committed: bool,
-    fast_open_client_policy: crate::FastOpenClientPolicy,
-    // Physical option provenance is independent of early-send authorization.
-    fast_open_option_sent: bool,
-    fin_delivered: bool,
-    deferred_tfo_push: bool,
-    invalid_scale_reported: bool,
-    iw_fallback: bool,
-    syn_loss_detected: bool,
-    syn_committed: bool,
-    reset_reply: bool,
-    // Distinguish standalone FIN from data+FIN even at the same caller instant.
-    fin_standalone: bool,
-    fast_open_write_pending: bool,
-    handshake_retransmission_limit: Option<NonZeroU8>,
-    committed_syn_retransmissions: u8,
-    time_wait_deadline: Option<Instant>,
-    challenge_ack_start: Option<Instant>,
+    rack: Rack,
+    congestion: Congestion,
     #[cfg(test)]
     local_tx: Option<TxPool>,
     // Sends every offered stream segment through the general planner, so a
@@ -1464,7 +1619,27 @@ pub(crate) struct Connection {
     general_plan_only: bool,
 }
 
+#[cfg(test)]
+impl core::ops::Deref for Connection {
+    type Target = ConnectionCold;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.cold
+    }
+}
+
+#[cfg(test)]
+impl core::ops::DerefMut for Connection {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.cold
+    }
+}
+
 // The production owner allocates an aligned Connection box per flow.
+// Cold state (repair_undo, scoreboard, PTB, PMTUD, timestamps, TFO, handshake,
+// recovery, managed path) lives in ConnectionCold so Connection stays compact.
 #[cfg(all(
     target_arch = "x86_64",
     target_pointer_width = "64",
@@ -1472,18 +1647,9 @@ pub(crate) struct Connection {
     not(test)
 ))]
 const _: () = {
-    use core::mem::{align_of, offset_of, size_of};
+    use core::mem::{align_of, size_of};
     assert!(align_of::<Connection>() == 64);
-    assert!(size_of::<Connection>() == 5760);
-    assert!(offset_of!(Connection, send) == 0x450);
-    // Debug builds store an extra arena ID in each ChunkRef in SendBuffer.
-    #[cfg(not(debug_assertions))]
-    {
-        assert!(
-            offset_of!(Connection, persist_interval) / 64
-                == offset_of!(Connection, persist_unanswered_since) / 64
-        );
-    }
+    assert!(size_of::<Connection>() == 2304);
 };
 
 #[cfg(test)]
@@ -1522,18 +1688,18 @@ impl Connection {
     #[cfg(test)]
     pub(crate) fn active(
         tuple: Tuple,
-        config: ConnectionConfig,
+        config: impl Into<ConnectionConfig>,
         iss: u32,
         now: Instant,
     ) -> Result<Self, Error> {
-        Self::active_with_path(tuple, config, iss, now, None, None, None)
+        Self::active_with_path(tuple, config.into(), iss, now, None, None, None)
             .map(|connection| *connection)
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn active_in_endpoint(
         tuple: Tuple,
-        config: ConnectionConfig,
+        config: SharedConfig,
         iss: u32,
         now: Instant,
         managed_path: Option<crate::PreparedPath>,
@@ -1543,6 +1709,7 @@ impl Connection {
         Self::active_with_path_inner(
             tuple,
             config,
+            None,
             iss,
             now,
             managed_path,
@@ -1573,9 +1740,11 @@ impl Connection {
         receive_capability: Option<crate::ReceiveIpCapability>,
         initial_ip_header_len: Option<u16>,
     ) -> Result<Box<Self>, Error> {
+        let shared = SharedConfig::try_new(config)?;
         Self::active_with_path_inner(
             tuple,
-            config,
+            shared,
+            None,
             iss,
             now,
             managed_path,
@@ -1588,7 +1757,8 @@ impl Connection {
     #[allow(clippy::too_many_arguments)]
     fn active_with_path_inner(
         tuple: Tuple,
-        mut config: ConnectionConfig,
+        config: SharedConfig,
+        initial_window_override: Option<InitialWindow>,
         iss: u32,
         now: Instant,
         managed_path: Option<crate::PreparedPath>,
@@ -1610,17 +1780,18 @@ impl Connection {
         let receive_capability = receive_capability.map(crate::ReceiveIpCapability::mss);
         // Non-jumbo family limits include the TCP header, not the IP header.
         let family_limit = if tuple.local.is_ipv4() { 65515 } else { 65535 };
-        config.receive_ip_payload_limit = config.receive_ip_payload_limit.min(family_limit);
-        config.send_ip_payload_limit = config.send_ip_payload_limit.min(family_limit);
+        let receive_ip_payload_limit = config.receive_ip_payload_limit.min(family_limit);
+        let mut send_ip_payload_limit = config.send_ip_payload_limit.min(family_limit);
         if !tuple.local.is_ipv4() && config.pmtud.is_none() {
             // Without discovery, a legal minimum-MTU path must carry every
             // packet. This send budget includes TCP options, but excludes the
             // supported base IPv6 header; receive offers and storage stay independent.
-            config.send_ip_payload_limit = config
-                .send_ip_payload_limit
-                .min((min_mtu(false) - 40) as u16);
+            send_ip_payload_limit = send_ip_payload_limit.min((min_mtu(false) - 40) as u16);
         }
-        let send = SendBuffer::unallocated(config.send_capacity);
+        let initial_window = initial_window_override.unwrap_or(config.initial_window);
+        let send_capacity = config.send_capacity;
+        let receive_capacity = config.receive_capacity;
+        let send = SendBuffer::unallocated(send_capacity);
         let (send_sizes, receive_sizes) = (config.send_buffer(), config.receive_buffer());
         let send_tuned = send_sizes.max > send_sizes.initial;
         let receive_tuned = receive_sizes.max > receive_sizes.initial;
@@ -1634,15 +1805,16 @@ impl Connection {
         //# is the value that the TCP would like to use for its receive
         //# window.
         let local_scale = window_scale(receive_sizes.max);
-        let syn_window = config.receive_capacity.min(65535) as u16;
+        let syn_window = receive_capacity.min(65535) as u16;
         let ip_header_len = initial_ip_header_len.unwrap_or(if tuple.local.is_ipv4() { 20 } else { 40 });
+        let pmtud_policy = config.pmtud.map(|p| p.policy);
         let pmtud = config
             .pmtud
             .map(|mut p| {
                 p.policy.ipv4_plateaus = p.policy.ipv4_plateaus.for_path(managed_path);
                 crate::pmtud::Pmtud::new(
                     p,
-                    config.initial_path_bound(p.first_hop_mtu, tuple.local.is_ipv4()),
+                    config.initial_path_bound(p.first_hop_mtu, tuple.local.is_ipv4(), send_ip_payload_limit),
                     tuple.local.is_ipv4(),
                     config.timebase.ticks_from_us(600_000_000),
                 )
@@ -1661,7 +1833,7 @@ impl Connection {
         let mss = config
             .mss
             .min(config.user_mss.unwrap_or(u16::MAX))
-            .min(config.send_ip_payload_limit - 20) as usize;
+            .min(send_ip_payload_limit - 20) as usize;
         let mss = if managed_path.is_some() {
             mss.saturating_sub(usize::from(ip_header_len) - if tuple.local.is_ipv4() { 20 } else { 40 }).max(1)
         } else { mss };
@@ -1680,7 +1852,7 @@ impl Connection {
         let congestion = Congestion::new(
             mss as u32,
             config.recovery_algorithm,
-            config.initial_window,
+            initial_window,
             Seq(iss),
         )
         .with_congestion(config.congestion_algorithm, config.timebase)
@@ -1697,6 +1869,7 @@ impl Connection {
         let rack = Rack::with_timebase(SPARE, config.timebase).map_err(|_| Error::NoMemory)?;
         let scoreboard = Scoreboard::with_capacity(0).map_err(|_| Error::NoMemory)?;
         let storage = Self::storage()?;
+        let cold_storage = Self::cold_storage()?;
         let timestamp_tick = config.timestamp_granularity.tick_in(now, config.timebase);
         let ack_ato = config.ack_timeout_floor();
         let ack_max = config.timebase.ticks_from_us(config.delayed_ack_us) as u32;
@@ -1705,257 +1878,295 @@ impl Connection {
             source: tuple.local.ip(),
             destination: tuple.remote.ip(),
         };
-        let connection = Self {
-            managed_ip_payload_budget: u32::MAX,
-            managed_path,
-            send_space: config.send_capacity,
-            managed_results: crate::endpoint::ManagedResults::new(pmtud.is_some())?,
-            tuple,
-            wire_ports: (u32::from(tuple.local.port()) << 16) | u32::from(tuple.remote.port()),
-            ip,
-            pseudo_header: wire::PseudoHeader::new(ip).map_err(Error::Wire)?,
-            zone: None,
-            peer_mss: config.mss,
-            receive_mss_offer: config.receive_mss_offer(receive_capability),
-            received_mss: crate::receive_metadata::ReceiveMss::new(config.receive_mss_offer(receive_capability)),
+        let pseudo_header = wire::PseudoHeader::new(ip).map_err(Error::Wire)?;
+        let managed_results = crate::endpoint::ManagedResults::new(pmtud.is_some())?;
+        let receive_mss_offer = Self::compute_receive_mss_offer(
+            &config,
+            config.mss,
+            receive_ip_payload_limit,
+            config.user_mss,
             receive_capability,
-            send_mss_limit: config.mss,
-            ip_header_len,
-            rare_timers: core::cell::Cell::new(pmtud.is_some() || config.pacing.is_some()),
-            pmtud,
-            sample_review: Self::sample_expiration(&config, now),
-            peer_max_ack_delay_ticks: config.timebase.ticks_from_us(config.peer_max_ack_delay_us),
+        );
+        let has_pmtud = pmtud.is_some();
+        let nagle = config.nagle;
+        let user_timeout_us = config.user_timeout_us;
+        let sample_review = Self::sample_expiration(&config, now);
+        let peer_max_ack_delay_ticks = config.timebase.ticks_from_us(config.peer_max_ack_delay_us);
+        let rare_timers = core::cell::Cell::new(has_pmtud || config.pacing.is_some());
+        let cold = Box::write(
+            cold_storage,
+            ConnectionCold {
+                repair_undo: None,
+                managed_path,
+                managed_results,
+                last_departure: None,
+                scoreboard,
+                ptb: PtbRepair::default(),
+                pmtud,
+                tx_timestamps: TxTimestamps::default(),
+                rx_timestamps: RxTimestamps::default(),
+                input_timestamps: RxPacketTimestamps::default(),
+                tuple,
+                zone: None,
+                pacer: Pacer::default(),
+                pacing_deadline: None,
+                fast_open: None,
+                fast_open_response: None,
+                fast_open_learned: None,
+                fast_open_retry: None,
+                fast_open_initial: 0,
+                fast_open_client_policy: crate::FastOpenClientPolicy::RequireCookie,
+                fast_open_response_committed: false,
+                fast_open_option_sent: false,
+                fast_open_early: false,
+                fast_open_peer_reset: false,
+                fast_open_write_pending: false,
+                deferred_tfo_push: false,
+                deferred_syn: None,
+                received_syn_data_start: None,
+                syn_payload_sent: 0,
+                syn_sent_at: None,
+                syn_timestamp_range: None,
+                syn_retransmissions: 0,
+                committed_syn_retransmissions: 0,
+                handshake_retransmission_limit: None,
+                syn_window,
+                peer_mss: config.mss,
+                receive_capability,
+                receive_mss_offer,
+                send_mss_limit: config.mss,
+                iss: Seq(iss),
+                irs: None,
+                passive_open: false,
+                syn_data_acked: false,
+                syn_data_fully_acked: false,
+                syn_delivered: false,
+                syn_committed: false,
+                syn_timed_out: false,
+                syn_loss_detected: false,
+                invalid_scale_reported: false,
+                fin_sequence: None,
+                fin_sent_at: None,
+                fin_delivered: false,
+                fin_standalone: false,
+                fin_needs_separate_credit: false,
+                time_wait_deadline: None,
+                pending_rst: None,
+                reset_echo: None,
+                reset_reply: false,
+                prr: None,
+                sack_recovery: None,
+                sack_guard: None,
+                sack_post_rto: None,
+                sack_fallback: None,
+                sack_omit: false,
+                sack_data_turn: false,
+                tlp_end: None,
+                tlp_flight: None,
+                iw_epoch: None,
+                iw_started: false,
+                iw_fallback: false,
+                iw_setup_loss: false,
+                initial_pacing_open: true,
+                retransmit_burst: None,
+                limited_end: None,
+                limited_sent: 0,
+                growth_dupack_bytes: 0,
+                ecn_pause: None,
+                ecn_backoff: None,
+                ecn_ce_end: None,
+                persist_interval: 0,
+                persist_deadline: None,
+                persist_unanswered_since: None,
+                shrink_unanswered_since: None,
+                keepalive_deadline: None,
+                keepalive_probes: 0,
+                keepalive: config.keepalive,
+                sws_deadline: None,
+                cork_deadline: None,
+                cork_flush: None,
+                challenge_ack_start: None,
+                challenge_ack_sent: 0,
+                snd_up: None,
+                advertised_snd_up: None,
+                rcv_up: None,
+                local_resource: None,
+                resource_probes: 0,
+                last_pmtu_output: None,
+                last_discovery: None,
+                reserved_ledger: None,
+                reserved_retransmit_counts: None,
+                sample_departure: None,
+                user_mss: config.user_mss,
+                config_mss: config.mss,
+                receive_ip_payload_limit,
+                initial_window,
+                pmtud_policy,
+                application_timeout_us: None,
+                application_progress_at: now,
+                consecutive_timeouts: 0,
+                route_advice_pending: false,
+                send_ptb_charged: 0,
+                loss_events: crate::LossCounters::default(),
+                total_retrans: 0,
+                receive_events: crate::memory::ReceiveMemoryEvents::default(),
+                send_min: send_sizes.min,
+                send_max: send_sizes.max,
+                receive_min: receive_sizes.min,
+                receive_max: receive_sizes.max,
+                rcvq_space: 0,
+                rcvq_seq: 0,
+                rcvq_time: now,
+            },
+        );
+        let connection = Self {
             config,
-            state: State::SynSent,
-            reason: None,
-            events: PendingEvents::default(),
+            cold,
             now,
-            send,
-            send_entries_charged: 0,
-            send_ptb_charged: 0,
-            #[cfg(test)]
-            local_tx: with_local_tx.then(TxPool::heap_default),
-            #[cfg(test)]
-            general_plan_only: false,
-            receive: RxQueue::new(Seq(0)),
-            receive_settled_storage: 0,
-            receive_charged: 0,
-            iss: Seq(iss),
-            irs: None,
-            passive_open: false,
-            fast_open: None,
-            fast_open_response: None,
-            fast_open_response_committed: false,
-            fast_open_client_policy: crate::FastOpenClientPolicy::RequireCookie,
-            fast_open_option_sent: false,
-            fast_open_initial: 0,
-            syn_payload_sent: 0,
-            syn_data_acked: false,
-            syn_data_fully_acked: false,
-            received_syn_data_start: None,
-            syn_delivered: false,
-            fin_delivered: false,
-            fin_needs_separate_credit: false,
-            deferred_tfo_push: false,
-            fast_open_retry: None,
-            fast_open_early: false,
-            fast_open_peer_reset: false,
-            fast_open_learned: None,
+            acknowledged: 0,
+            send_base: Seq(iss).wrapping_add(1),
             snd_una: Seq(iss),
             snd_nxt: Seq(iss),
             snd_sml: Seq(iss),
-            send_base: Seq(iss).wrapping_add(1),
             snd_wnd: 0,
             max_snd_wnd: 0,
             wl1: Seq(0),
             wl2: Seq(0),
-            local_scale,
-            peer_scale: 0,
-            scaling: false,
-            timestamps: false,
-            timestamp_offset: 0,
-            syn_timestamp_range: None,
-            timestamp_tick,
-            timestamp_bytes: 0,
-            invalid_scale_reported: false,
-            iw_epoch: None,
-            iw_started: false,
-            iw_fallback: false,
-            iw_setup_loss: false,
-            syn_loss_detected: false,
-            syn_retransmissions: 0,
-            handshake_retransmission_limit: None,
-            committed_syn_retransmissions: 0,
-            send_deadline: None,
-            total_retrans: 0,
-            loss_events: crate::LossCounters::default(),
-            syn_committed: false,
-            sack_send: false,
-            sack_receive: false,
-            sack_recovery: None,
-            sack_guard: None,
-            sack_post_rto: None,
-            sack_fallback: None,
-            scoreboard,
-            rack,
-            tlp_deadline: None,
-            tlp_pending: false,
-            tlp_end: None,
-            tlp_flight: None,
-            tlp_fresh_rtt: false,
-            karn_pending: false,
-            prr: None,
-            pacing_deadline: None,
-            pacer: Pacer::default(),
-            initial_pacing_open: true,
-            receive_used: 0,
-            deferred_syn: None,
-            sack_omit: false,
-            sack_data_turn: false,
-            ts_recent: 0,
-            ts_latest: 0,
-            ts_recent_at: now,
             last_ack_sent: Seq(0),
-            reset_echo: None,
-            reset_reply: false,
-            last_timestamp_sent_at: None,
-            timestamp_ambiguous: false,
-            mss,
             advertised_edge: Seq(0),
-            syn_window,
-            acknowledged: 0,
-            tx_timestamps: TxTimestamps::default(),
-            last_output_range: None,
-            last_departure: None,
-            last_discovery: None,
-            reserved_ledger: None,
-            repair_undo: None,
-            ptb: PtbRepair::default(),
-            local_resource: None,
-            resource_probes: 0,
-            reserved_retransmit_counts: None,
-            last_pmtu_output: None,
-            rx_timestamps: RxTimestamps::default(),
-            input_timestamps: RxPacketTimestamps::default(),
-            input_segment_size: None,
-            received_read: 0,
-            received_total: 0,
-            snd_up: None,
-            advertised_snd_up: None,
-            rcv_up: None,
-            handshake_complete: false,
-            send_issued: false,
-            shutdown: false,
-            read_closed: false,
-            fin_sequence: None,
-            fin_sent_at: None,
-            fin_standalone: false,
-            syn_pending: true,
-            ack_ato,
-            ack_floor: ack_ato as u32,
-            ack_max,
-            ack_receive: None,
-            ack_engine_initialized: false,
-            fast_open_write_pending: false,
-            ack_quick: 0,
-            ack_interactive: false,
-            ack_pending: false,
-            challenge_ack_pending: false,
-            challenge_ack_start: None,
-            challenge_ack_sent: 0,
-            pending_rst: None,
-            retx_pending: false,
-            duplicate_acks: 0,
-            limited_pending: false,
-            limited_sent: 0,
-            limited_end: None,
-            growth_dupack_bytes: 0,
-            probe_pending: false,
-            keepalive_pending: false,
-            rtt,
-            congestion,
-            ecn_sent_setup: false,
-            ecn_sent_plain: false,
-            ecn_peer_setup: false,
-            ecn_peer_plain: false,
-            ecn_echo: false,
-            ecn_ce_end: None,
-            ecn_cwr_pending: false,
-            ecn_pause: None,
-            ecn_backoff: None,
-            last_output_ecn: 0,
-            accepted_metadata: false,
-            hold_establishment: false,
-            local_refusals: false,
-            memory_pressure: false,
-            receive_room: usize::MAX,
-            receive_memory_low: true,
-            receive_events: crate::memory::ReceiveMemoryEvents::default(),
-            ack_nomem: false,
-            dropped: None,
-            sample: None,
-            sample_departure: None,
-            rtt_sample_after: 0,
-            syn_sent_at: None,
-            syn_timed_out: false,
-            consecutive_timeouts: 0,
-            route_advice_pending: false,
-            rto_deadline: None,
-            loss_timer: None,
-            ack_deadline: None,
-            unacked_segments: 0,
-            unacked_bytes: 0,
-            persist_deadline: None,
-            persist_interval: 0,
-            persist_unanswered_since: None,
-            shrink_unanswered_since: None,
-            sws_deadline: None,
-            sws_override: false,
-            cork: false,
-            more: false,
-            cork_deadline: None,
-            cork_flush: None,
-            time_wait_deadline: None,
-            progress_at: now,
-            application_timeout_us: None,
-            application_progress_at: now,
-            last_received: now,
-            last_data_received: now,
-            transport_ticks: [0; 3],
-            send_backpressured: false,
-            send_memory_waiting: false,
-            send_tuned,
-            send_min: send_sizes.min,
-            send_max: send_sizes.max,
-            send_expand_pending: false,
-            refresh_work: false,
-            send_purge_pending: false,
-            large_send_ring: false,
-            large_ledgers,
-            receive_tuned,
-            receive_max: receive_sizes.max,
-            receive_min: receive_sizes.min,
-            rcv_rtt_us8: 0,
-            rcv_rtt_seq: Seq(0),
-            rcv_rtt_time: None,
-            rcv_rtt_last_tsecr: 0,
-            rcvq_space: 0,
-            rcvq_seq: 0,
-            rcvq_time: now,
+            read_window_cutoff: u32::MAX,
             rcv_ssthresh: if receive_tuned {
                 receive_sizes.initial as u32
             } else {
                 u32::MAX
             },
-            read_window_cutoff: u32::MAX,
+            mss,
+            send_space: send_capacity,
+            send_capacity,
+            receive_capacity,
+            received_read: 0,
+            received_total: 0,
+            receive_used: 0,
+            receive_room: usize::MAX,
+            send_entries_charged: 0,
+            receive_settled_storage: 0,
+            receive_charged: 0,
+            ip,
+            pseudo_header,
+            wire_ports: (u32::from(tuple.local.port()) << 16) | u32::from(tuple.remote.port()),
+            managed_ip_payload_budget: u32::MAX,
+            send_ip_payload_limit,
+            ip_header_len,
+            input_segment_size: None,
+            ts_recent: 0,
+            ts_latest: 0,
+            timestamp_offset: 0,
+            timestamp_bytes: 0,
+            ts_recent_at: now,
+            timestamp_tick,
+            last_timestamp_sent_at: None,
+            last_received: now,
+            last_data_received: now,
+            last_sent: now,
+            progress_at: now,
+            peer_max_ack_delay_ticks,
+            user_timeout_us,
+            transport_ticks: [0; 3],
+            ack_ato,
+            ack_floor: ack_ato as u32,
+            ack_max,
+            unacked_bytes: 0,
+            ack_deadline: None,
+            ack_receive: None,
+            rto_deadline: None,
+            tlp_deadline: None,
+            loss_timer: None,
+            send_deadline: None,
+            sample: None,
+            rtt_sample_after: 0,
+            sample_review,
+            rcv_rtt_time: None,
+            rcv_rtt_us8: 0,
+            rcv_rtt_seq: Seq(0),
+            rcv_rtt_last_tsecr: 0,
             rcv_scaling: (1, 1),
             rcv_limit_scaling: (1, 2),
             rcv_memory_limit: core::cell::Cell::new(RCV_MEMORY_LIMIT_UNSET),
-            last_sent: now,
-            retransmit_burst: None,
-            keepalive_deadline: None,
-            keepalive_probes: 0,
+            received_mss: crate::receive_metadata::ReceiveMss::new(receive_mss_offer),
+            last_output_range: None,
+            events: PendingEvents::default(),
+            state: State::SynSent,
+            dropped: None,
+            reason: None,
+            local_scale,
+            peer_scale: 0,
+            ack_quick: 0,
+            duplicate_acks: 0,
+            last_output_ecn: 0,
+            unacked_segments: 0,
+            scaling: false,
+            timestamps: false,
+            sack_send: false,
+            sack_receive: false,
+            handshake_complete: false,
+            send_issued: false,
+            shutdown: false,
+            read_closed: false,
             slow_path: true,
+            refresh_work: false,
+            send_purge_pending: false,
+            large_send_ring: false,
+            large_ledgers,
+            send_backpressured: false,
+            send_memory_waiting: false,
+            send_tuned,
+            send_expand_pending: false,
+            receive_tuned,
+            memory_pressure: false,
+            receive_memory_low: true,
+            syn_pending: true,
+            challenge_ack_pending: false,
+            retx_pending: false,
+            probe_pending: false,
+            keepalive_pending: false,
+            tlp_pending: false,
+            ack_pending: false,
+            ack_engine_initialized: false,
+            ack_interactive: false,
+            ack_nomem: false,
+            limited_pending: false,
+            ecn_sent_setup: false,
+            ecn_sent_plain: false,
+            ecn_peer_setup: false,
+            ecn_peer_plain: false,
+            ecn_echo: false,
+            ecn_cwr_pending: false,
+            accepted_metadata: false,
+            hold_establishment: false,
+            local_refusals: false,
+            tlp_fresh_rtt: false,
+            karn_pending: false,
+            timestamp_ambiguous: false,
+            sws_override: false,
+            cork: false,
+            more: false,
+            nagle,
+            has_tx_timestamps: false,
+            has_rx_timestamps: false,
+            has_syn_data: false,
+            iw_open: initial_window == InitialWindow::Iw10,
+            cold_tx_dirty: false,
+            has_receive_events: false,
+            rare_timers,
+            rtt,
+            send,
+            receive: RxQueue::new(Seq(0)),
+            rack,
+            congestion,
+            #[cfg(test)]
+            local_tx: with_local_tx.then(TxPool::heap_default),
+            #[cfg(test)]
+            general_plan_only: false,
         };
         let mut connection = Box::write(storage, connection);
         connection.refresh_managed_ip_payload_budget();
@@ -1964,7 +2175,20 @@ impl Connection {
         Ok(connection)
     }
 
-    // A connection's heap home. The ~10 KB value is copied into it once, and
+    fn compute_receive_mss_offer(
+        config: &ConnectionConfig,
+        config_mss: u16,
+        receive_ip_payload_limit: u16,
+        user_mss: Option<u16>,
+        receive_capability: Option<u16>,
+    ) -> u16 {
+        receive_capability
+            .unwrap_or_else(|| config_mss.min(receive_ip_payload_limit - 20))
+            .min(user_mss.unwrap_or(u16::MAX))
+            .min(config.advertised_mss.unwrap_or(u16::MAX))
+    }
+
+    // A connection's heap home. The value is copied into it once, and
     // from then on only the pointer moves: through the endpoint's
     // constructors into its slot and out at reclaim. Fallible, as every
     // other allocation of a connection is: Box::new aborts when memory runs
@@ -1981,17 +2205,29 @@ impl Connection {
         Ok(unsafe { Box::from_raw(pointer) })
     }
 
+    fn cold_storage() -> Result<Box<MaybeUninit<ConnectionCold>>, Error> {
+        let layout = core::alloc::Layout::new::<ConnectionCold>();
+        // SAFETY: ConnectionCold is not zero-sized.
+        let pointer = unsafe { alloc::alloc::alloc(layout) }.cast::<MaybeUninit<ConnectionCold>>();
+        if pointer.is_null() {
+            return Err(Error::NoMemory);
+        }
+        // SAFETY: allocated by the global allocator with the layout Box uses
+        // for this type; a MaybeUninit needs no initialization.
+        Ok(unsafe { Box::from_raw(pointer) })
+    }
+
     #[cfg(test)]
     pub(crate) fn passive(
         tuple: Tuple,
-        config: ConnectionConfig,
+        config: impl Into<ConnectionConfig>,
         iss: u32,
         now: Instant,
         syn: &Segment<'_>,
     ) -> Result<Self, Error> {
         Self::passive_with_receive(
             tuple,
-            config,
+            config.into(),
             iss,
             now,
             syn,
@@ -2039,7 +2275,7 @@ impl Connection {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn passive_in_endpoint(
         tuple: Tuple,
-        config: ConnectionConfig,
+        config: SharedConfig,
         iss: u32,
         now: Instant,
         syn: &Segment<'_>,
@@ -2081,9 +2317,10 @@ impl Connection {
         receive_capability: Option<crate::ReceiveIpCapability>,
         initial_ip_header_len: Option<u16>,
     ) -> Result<Box<Self>, Error> {
+        let shared = SharedConfig::try_new(config)?;
         Self::passive_with_path_inner(
             tuple,
-            config,
+            shared,
             iss,
             now,
             syn,
@@ -2100,7 +2337,7 @@ impl Connection {
     #[allow(clippy::too_many_arguments)]
     fn passive_with_path_inner(
         tuple: Tuple,
-        config: ConnectionConfig,
+        config: SharedConfig,
         iss: u32,
         now: Instant,
         syn: &Segment<'_>,
@@ -2120,13 +2357,11 @@ impl Connection {
         // conservative RFC5681 startup profile even if ordinary opens opt in
         // to IW10. Select it before constructing the actual controller so MSS
         // negotiation, pacing and every output path share the same authority.
-        let mut config = config;
-        if early_authorized {
-            config.initial_window = InitialWindow::Rfc5681;
-        }
+        let initial_window_override = early_authorized.then_some(InitialWindow::Rfc5681);
         let mut connection = Self::active_with_path_inner(
             tuple,
             config,
+            initial_window_override,
             iss,
             now,
             managed_path,
@@ -2134,16 +2369,17 @@ impl Connection {
             initial_ip_header_len,
             with_local_tx,
         )?;
-        connection.rx_timestamps = rx_timestamps;
-        connection.input_timestamps = timestamps;
-        connection.passive_open = true;
+        connection.has_rx_timestamps = rx_timestamps.enabled();
+        connection.cold.rx_timestamps = rx_timestamps;
+        connection.cold.input_timestamps = timestamps;
+        connection.cold.passive_open = true;
         // Listener policy authorizes an early child even for a server-first
         // exchange. Payload presence separately controls readable data.
-        connection.fast_open_early = early_authorized;
+        connection.cold.fast_open_early = early_authorized;
         if connection.learn_syn(syn, early_authorized) {
             return Err(Error::NoMemory);
         }
-        connection.input_timestamps = RxPacketTimestamps::default();
+        connection.cold.input_timestamps = RxPacketTimestamps::default();
         connection.state = State::SynReceived;
         // SYN data the queue holds is charged from the open.
         connection.receive_settled_storage = connection.receive.storage();
@@ -2173,12 +2409,20 @@ impl Connection {
     // max_buffer_bytes.
     pub(crate) fn buffer_charge(&self) -> usize {
         self.send_entries_charged
-            + self.send_ptb_charged
+            + self.cold.send_ptb_charged
             + self.receive_charged
-            + self.scoreboard.storage_bytes()
+            + self.cold.scoreboard.storage_bytes()
             + self.rack.allocation_bytes()
-            + self.tx_timestamps.storage_bytes()
-            + self.rx_timestamps.storage_bytes()
+            + if self.has_tx_timestamps {
+                self.cold.tx_timestamps.storage_bytes()
+            } else {
+                0
+            }
+            + if self.has_rx_timestamps {
+                self.cold.rx_timestamps.storage_bytes()
+            } else {
+                0
+            }
     }
 
     #[inline]
@@ -2195,10 +2439,10 @@ impl Connection {
     #[inline]
     pub(crate) fn settle_send_ptb_charge(&mut self) -> Option<(usize, usize)> {
         let storage = self.send.ptb_storage_bytes();
-        if storage == self.send_ptb_charged {
+        if storage == self.cold.send_ptb_charged {
             return None;
         }
-        let old = core::mem::replace(&mut self.send_ptb_charged, storage);
+        let old = core::mem::replace(&mut self.cold.send_ptb_charged, storage);
         Some((old, storage))
     }
 
@@ -2385,7 +2629,7 @@ impl Connection {
     }
 
     pub(crate) fn buffer_capacities(&self) -> (usize, usize) {
-        (self.send.capacity(), self.config.receive_capacity)
+        (self.send.capacity(), self.receive_capacity)
     }
 
     // Shorthand for tests: both setters. The charge limit is left from
@@ -2424,7 +2668,7 @@ impl Connection {
         self.receive_tuned = false;
         // A locked direction offers its whole window, as a fixed one.
         self.rcv_ssthresh = u32::MAX;
-        self.config.receive_capacity = receive;
+        self.receive_capacity = receive;
         //= https://www.rfc-editor.org/rfc/rfc7323#section-2.1
         //= reason=A receive size locked before the SYN reaches the wire sets the window scale from that size, as Linux clamps window_clamp to a locked SO_RCVBUF before tcp_select_initial_window; once the SYN has left, the scale stays as sent.
         //# In a typical modern
@@ -2432,22 +2676,22 @@ impl Connection {
         //# be overridden by a user program before a TCP connection is opened.
         //# This determines the scale factor, and therefore no new user interface
         //# is needed for window scaling.
-        if self.handshake_pending() && self.snd_nxt == self.iss {
+        if self.handshake_pending() && self.snd_nxt == self.cold.iss {
             // No local SYN has reached the wire, including after failed output.
             self.local_scale = window_scale(receive);
-            self.syn_window = if self.receive.eof() {
+            self.cold.syn_window = if self.receive.eof() {
                 0
             } else {
                 receive
                     .min(65535)
-                    .saturating_sub(if self.deferred_syn.is_some() {
+                    .saturating_sub(if self.cold.deferred_syn.is_some() {
                         0
                     } else {
                         self.receive_used
                     }) as u16
             };
-            if self.irs.is_some() {
-                self.advertised_edge = self.receive.next().wrapping_add(self.syn_window as u32);
+            if self.cold.irs.is_some() {
+                self.advertised_edge = self.receive.next().wrapping_add(self.cold.syn_window as u32);
             }
         }
         self.refresh_read_window_cutoff();
@@ -2474,16 +2718,16 @@ impl Connection {
     }
 
     pub(crate) fn tuple(&self) -> Tuple {
-        self.tuple
+        self.cold.tuple
     }
     pub(crate) fn scoped_tuple(&self) -> ScopedTuple {
         ScopedTuple {
-            tuple: self.tuple,
-            zone: self.zone,
+            tuple: self.cold.tuple,
+            zone: self.cold.zone,
         }
     }
     pub(crate) fn set_zone(&mut self, zone: Option<ntcp_path::LinkId>) {
-        self.zone = zone;
+        self.cold.zone = zone;
     }
     pub(crate) fn state(&self) -> State {
         self.state
@@ -2525,7 +2769,7 @@ impl Connection {
         initial: &[u8],
         max_additional: usize,
     ) -> Result<usize, Error> {
-        self.fast_open = Some(cached.map_or(wire::FastOpenCookie::request(), |c| c.cookie));
+        self.cold.fast_open = Some(cached.map_or(wire::FastOpenCookie::request(), |c| c.cookie));
         let Some(cached) = cached else {
             return Ok(0);
         };
@@ -2549,7 +2793,7 @@ impl Connection {
         initial: &[u8],
         max_additional: usize,
     ) -> Result<usize, Error> {
-        self.fast_open = Some(cookie);
+        self.cold.fast_open = Some(cookie);
         self.prepare_fast_open_data_in(pool, peer_mss, initial, max_additional)
     }
 
@@ -2574,7 +2818,7 @@ impl Connection {
         initial: &[u8],
         max_additional: usize,
     ) -> Result<usize, Error> {
-        self.fast_open_client_policy = crate::FastOpenClientPolicy::ApplicationProtected;
+        self.cold.fast_open_client_policy = crate::FastOpenClientPolicy::ApplicationProtected;
         self.prepare_fast_open_data_in(pool, peer_mss, initial, max_additional)
     }
 
@@ -2588,7 +2832,7 @@ impl Connection {
         initial: &[u8],
         max_additional: usize,
     ) -> Result<usize, Error> {
-        self.peer_mss = peer_mss.unwrap_or(if self.tuple.remote.is_ipv4() {
+        self.cold.peer_mss = peer_mss.unwrap_or(if self.cold.tuple.remote.is_ipv4() {
             536
         } else {
             1220
@@ -2598,18 +2842,18 @@ impl Connection {
         // advmss unless tcp_fastopen_cache_get has an MSS). The actual peer
         // MSS defaults above stay for a SYN-ACK without the option.
         self.refresh_send_space();
-        let admission_mss = peer_mss.unwrap_or(self.receive_mss_offer);
+        let admission_mss = peer_mss.unwrap_or(self.cold.receive_mss_offer);
         // Reserve the entire option budget (MAX_TCP_OPTION_SPACE), including
         // cookies up to 16 bytes. A changed path may clip the SYN further;
         // all accepted bytes remain queued.
         let limit = usize::from(
             admission_mss
-                .min(self.config.mss)
-                .min(self.config.user_mss.unwrap_or(u16::MAX)),
+                .min(self.cold.config_mss)
+                .min(self.cold.user_mss.unwrap_or(u16::MAX)),
         )
         .saturating_sub(40)
         .min(self.path_payload_limit().saturating_sub(60))
-        .min(usize::from(self.config.mss));
+        .min(usize::from(self.cold.config_mss));
         let count = initial.len().min(limit).min(self.send_space_remaining());
         if count == 0 {
             return Ok(0);
@@ -2632,8 +2876,8 @@ impl Connection {
             }
             Err(err) => return Err(err),
         };
-        self.fast_open_initial = count;
-        self.deferred_tfo_push = true;
+        self.cold.fast_open_initial = count;
+        self.cold.deferred_tfo_push = true;
         Ok(count)
     }
 
@@ -2641,7 +2885,7 @@ impl Connection {
         if pending && self.state != State::SynSent {
             return Err(Error::InvalidState);
         }
-        self.fast_open_write_pending = pending;
+        self.cold.fast_open_write_pending = pending;
         Ok(())
     }
 
@@ -2654,19 +2898,20 @@ impl Connection {
     //= https://www.rfc-editor.org/rfc/rfc7413#section-4.2.2
     //# 6. Advance to the SYN-RCVD state.
     pub(crate) fn passive_fast_open(&mut self, cookie: Option<wire::FastOpenCookie>, early: bool) {
-        self.fast_open = cookie;
-        self.fast_open_early = early;
+        self.cold.fast_open = cookie;
+        self.cold.fast_open_early = early;
         if early {
             let readable = self.receive.readable() != 0;
             self.events.set(Signal::Readable, readable);
             if readable {
-                self.received_syn_data_start = self.irs.map(|irs| irs.wrapping_add(1));
+                self.cold.received_syn_data_start = self.cold.irs.map(|irs| irs.wrapping_add(1));
+                self.has_syn_data = self.cold.received_syn_data_start.is_some();
             }
         }
     }
 
     pub(crate) fn reset_pending(&self) -> bool {
-        self.state == State::Closed && self.pending_rst.is_some()
+        self.state == State::Closed && self.cold.pending_rst.is_some()
     }
 
     fn handshake_pending(&self) -> bool {
@@ -2684,15 +2929,15 @@ impl Connection {
     //= reason=Selected default withholding defense; explicit early-response opt-in accepts the described security tradeoff. Rejected erratum 6239 is not applied.
     //# The best defense is for the server not to respond with data until the handshake finishes.
     fn early_response_eligible(&self) -> bool {
-        self.passive_open
-            && self.fast_open_early
+        self.cold.passive_open
+            && self.cold.fast_open_early
             && self.handshake_pending()
             && self.config.fast_open_early_response
-            && self.syn_committed
+            && self.cold.syn_committed
     }
 
     pub(crate) fn time_wait_valid(&self, now: Instant) -> bool {
-        self.state == State::TimeWait && self.time_wait_deadline.is_some_and(|end| now < end)
+        self.state == State::TimeWait && self.cold.time_wait_deadline.is_some_and(|end| now < end)
     }
 
     //= https://www.rfc-editor.org/rfc/rfc6191#section-2
@@ -2787,9 +3032,9 @@ impl Connection {
             ts_latest: self.ts_latest,
             ts_recent_at: self.ts_recent_at,
             last_timestamp_sent_at: self.last_timestamp_sent_at,
-            deadline: self.time_wait_deadline?,
-            challenge_start: self.challenge_ack_start,
-            challenge_sent: self.challenge_ack_sent,
+            deadline: self.cold.time_wait_deadline?,
+            challenge_start: self.cold.challenge_ack_start,
+            challenge_sent: self.cold.challenge_ack_sent,
             ack_pending: false,
             challenge_pending: false,
             hop_limit,
@@ -2810,9 +3055,9 @@ impl Connection {
     pub(crate) fn end_time_wait(&mut self) {
         debug_assert_eq!(self.state, State::TimeWait);
         self.state = State::Closed;
-        self.pacing_deadline = None;
-        self.pacer = Pacer::default();
-        self.time_wait_deadline = None;
+        self.cold.pacing_deadline = None;
+        self.cold.pacer = Pacer::default();
+        self.cold.time_wait_deadline = None;
         self.ack_pending = false;
     }
 
@@ -2824,14 +3069,14 @@ impl Connection {
     // Read-only sampling also covers dormant connections whose clock lags Endpoint.
     pub(crate) fn transport_info_at(&self, now: Instant) -> TransportInfo {
         let counts = self
-            .reserved_retransmit_counts
+            .cold.reserved_retransmit_counts
             .unwrap_or_else(|| self.rack.diagnostic_packet_counts());
         let ticks = self.transport_ticks_at(now);
         TransportInfo {
             state: self.state,
             recovery: self.congestion.in_recovery(),
             ecn_response: self.congestion.in_ecn_response(self.snd_una),
-            loss: self.sack_post_rto.is_some() || self.consecutive_timeouts != 0,
+            loss: self.cold.sack_post_rto.is_some() || self.cold.consecutive_timeouts != 0,
             ledger_valid: self.rack.valid(),
             timestamps_negotiated: self.timestamps,
             sack_negotiated: self.sack_send,
@@ -2839,22 +3084,22 @@ impl Connection {
             send_window_scale: if self.scaling { self.peer_scale } else { 0 },
             receive_window_scale: if self.scaling { self.local_scale } else { 0 },
             ecn_negotiated: self.ecn_send(),
-            syn_data_acked: self.syn_data_acked,
-            syn_data_fully_acked: self.syn_data_fully_acked,
+            syn_data_acked: self.cold.syn_data_acked,
+            syn_data_fully_acked: self.cold.syn_data_fully_acked,
             delivered_segments: self
                 .rack
                 .delivered_segments
-                .saturating_add(u64::from(self.syn_delivered) + u64::from(self.fin_delivered)),
+                .saturating_add(u64::from(self.cold.syn_delivered) + u64::from(self.cold.fin_delivered)),
             delivered_segments_valid: self.rack.delivered_segments_valid,
             unacked: counts.unacked,
             sacked: counts.sacked,
             lost: counts.lost,
             retransmitted: counts.retransmitted,
-            total_retrans: self.total_retrans,
+            total_retrans: self.cold.total_retrans,
             reordering: self.rack.reordering,
             reordering_events: self.rack.reordering_events,
-            resource_probes: self.resource_probes,
-            rto_backoff: self.consecutive_timeouts,
+            resource_probes: self.cold.resource_probes,
+            rto_backoff: self.cold.consecutive_timeouts,
             cwnd: self.congestion.cwnd(),
             ssthresh: self.congestion.ssthresh(),
             mss: self.mss as u32,
@@ -2882,10 +3127,10 @@ impl Connection {
             rwnd_limited_us: self.config.timebase.us_from_ticks(ticks[1]),
             sndbuf_limited_us: self.config.timebase.us_from_ticks(ticks[2]),
             send_used: self.send_usage(),
-            send_capacity: self.config.send_capacity,
+            send_capacity: self.send_capacity,
             send_space: self.send_space(),
             receive_used: self.receive_used,
-            receive_capacity: self.config.receive_capacity,
+            receive_capacity: self.receive_capacity,
             buffer_charge: self.buffer_charge(),
         }
     }
@@ -2914,7 +3159,7 @@ impl Connection {
     fn transport_busy(&self) -> bool {
         !matches!(self.state, State::Closed | State::TimeWait)
             && (self.send.len() != 0
-                || self.shutdown && self.fin_sequence.is_none_or(|fin| !self.snd_una.after(fin)))
+                || self.shutdown && self.cold.fin_sequence.is_none_or(|fin| !self.snd_una.after(fin)))
     }
 
     #[inline]
@@ -2945,10 +3190,10 @@ impl Connection {
         // payload cwnd credit. Match transmit's PRR/recovery admission.
         let standalone_fin = unsent == 0
             && self.shutdown
-            && self.fin_sequence.is_none()
+            && self.cold.fin_sequence.is_none()
             && matches!(self.state, State::Established | State::CloseWait)
-            && self.prr.is_none_or(|prr| {
-                self.sack_recovery.map_or_else(
+            && self.cold.prr.is_none_or(|prr| {
+                self.cold.sack_recovery.map_or_else(
                     || prr.credit() != 0,
                     |recovery| {
                         !recovery.entry_pending
@@ -2978,7 +3223,7 @@ impl Connection {
     //# here as in [RFC6675], Section 3).
     fn rack_enabled(&self) -> bool {
         self.config.rack & self.sack_receive & self.sack_send
-            && self.sack_fallback.is_none()
+            && self.cold.sack_fallback.is_none()
             && self.rack.valid()
     }
 
@@ -2988,14 +3233,14 @@ impl Connection {
         // first); the composite rack_enabled and synchronized last.
         if !(self.config.tlp
             && (STREAM || self.flight() != 0 && self.snd_wnd != 0)
-            && self.consecutive_timeouts == 0
+            && self.cold.consecutive_timeouts == 0
             && (STREAM || !self.retx_pending)
             && self.rack.deadline.is_none()
             // A clear slow_path leaves only the ledger's validity of these.
             && (!self.slow_path && self.rack.valid()
-                || (STREAM || self.sack_post_rto.is_none())
+                || (STREAM || self.cold.sack_post_rto.is_none())
                     && !self.congestion.in_recovery()
-                    && self.ecn_pause.is_none_or(|deadline| self.now >= deadline)
+                    && self.cold.ecn_pause.is_none_or(|deadline| self.now >= deadline)
                     && self.rack_enabled())
             // A loss probe must not bypass the PTB Restart allowance or
             // ordinary admission of known-dropped ranges.
@@ -3028,7 +3273,7 @@ impl Connection {
             Some((LossTimer::Rack, deadline))
         } else if let Some(deadline) = self.tlp_deadline {
             Some((LossTimer::Pto, deadline))
-        } else if let Some(deadline) = self.persist_deadline {
+        } else if let Some(deadline) = self.cold.persist_deadline {
             Some((LossTimer::Zwp, deadline))
         } else {
             self.rto_deadline.map(|deadline| (LossTimer::Rto, deadline))
@@ -3042,7 +3287,7 @@ impl Connection {
             Some((LossTimer::Rack, deadline))
         } else if let Some(deadline) = self.tlp_deadline {
             Some((LossTimer::Pto, deadline))
-        } else if let Some(deadline) = self.persist_deadline {
+        } else if let Some(deadline) = self.cold.persist_deadline {
             Some((LossTimer::Zwp, deadline))
         } else {
             self.rto_deadline.map(|deadline| (LossTimer::Rto, deadline))
@@ -3131,8 +3376,8 @@ impl Connection {
     fn tlp_flight_packets(&self, data_packets: u32) -> u32 {
         // A standalone FIN, or the FIN left after its data was acknowledged,
         // counts as one more packet than the data ledger reports.
-        let fin_packet = self.fin_sequence.is_some_and(|fin| {
-            fin.at_or_after(self.snd_una) && (self.fin_standalone || fin == self.snd_una)
+        let fin_packet = self.cold.fin_sequence.is_some_and(|fin| {
+            fin.at_or_after(self.snd_una) && (self.cold.fin_standalone || fin == self.snd_una)
         });
         data_packets + u32::from(fin_packet)
     }
@@ -3193,8 +3438,8 @@ impl Connection {
     fn reset_tlp(&mut self) {
         self.tlp_deadline = None;
         self.tlp_pending = false;
-        self.tlp_end = None;
-        self.tlp_flight = None;
+        self.cold.tlp_end = None;
+        self.cold.tlp_flight = None;
         // Do not manufacture the fresh RTT sample required since the last probe.
     }
 
@@ -3227,10 +3472,10 @@ impl Connection {
         blocks: &[Option<(u32, u32)>; 4],
         duplicate: bool,
     ) -> bool {
-        if self.tlp_flight.is_some_and(|end| ack.at_or_after(end)) {
-            self.tlp_flight = None;
+        if self.cold.tlp_flight.is_some_and(|end| ack.at_or_after(end)) {
+            self.cold.tlp_flight = None;
         }
-        let Some((start, end, retransmit)) = self.tlp_end else {
+        let Some((start, end, retransmit)) = self.cold.tlp_end else {
             return false;
         };
         if !ack.at_or_after(end) {
@@ -3245,7 +3490,7 @@ impl Connection {
             || repaired
             || (!advancing && duplicate && blocks.iter().all(Option::is_none))
         {
-            self.tlp_end = None;
+            self.cold.tlp_end = None;
         }
         repaired
     }
@@ -3286,7 +3531,7 @@ impl Connection {
         } else {
             // Outstanding PTB copies committed above HighRxt are in transit
             // too, though SetPipe's HighRxt term does not see them.
-            self.scoreboard
+            self.cold.scoreboard
                 .pipe(self.snd_una, self.data_high(), high_rxt, self.mss as u32)
                 + self.ptb_copy_pipe()
         }
@@ -3297,7 +3542,7 @@ impl Connection {
     //# At any given time, a connection MUST
     //# NOT send data if inflight (see below) matches or exceeds cwnd.
     fn recovery_credit(&self, recovery: SackRecovery) -> u32 {
-        self.prr.map_or_else(
+        self.cold.prr.map_or_else(
             || self.congestion.cwnd().saturating_sub(recovery.pipe),
             |prr| self.prr_bytes(prr),
         )
@@ -3385,13 +3630,13 @@ impl Connection {
     //# window (cwnd) and the target volume of in-flight data during that
     //# reduction is a fixed value given by ssthresh.
     fn start_sack_recovery(&mut self) -> bool {
-        let probe = self.pmtud.as_ref().and_then(|p| p.eligible_probe_loss());
-        if self.sack_guard.is_some()
-            || self.sack_recovery.is_some()
+        let probe = self.cold.pmtud.as_ref().and_then(|p| p.eligible_probe_loss());
+        if self.cold.sack_guard.is_some()
+            || self.cold.sack_recovery.is_some()
             || !self.data_high().after(self.snd_una)
             || !self.congestion.on_sack_recovery_with_probe(
                 self.snd_una,
-                self.data_flight().saturating_sub(self.limited_sent),
+                self.data_flight().saturating_sub(self.cold.limited_sent),
                 self.data_high(),
                 probe,
             )
@@ -3399,11 +3644,11 @@ impl Connection {
             return false;
         }
         self.slow_path = true;
-        self.loss_events.sack_recoveries += 1;
+        self.cold.loss_events.sack_recoveries += 1;
         self.refresh_work = true;
         self.note_iw_loss(self.snd_una);
         self.reset_tlp();
-        self.sack_recovery = Some(SackRecovery {
+        self.cold.sack_recovery = Some(SackRecovery {
             recovery_point: self.data_high(),
             high_rxt: self.snd_una,
             rescue_rxt: None,
@@ -3411,7 +3656,7 @@ impl Connection {
             pipe: self.recovery_pipe(self.snd_una),
         });
         if self.config.prr && self.sack_send && self.rack.valid() {
-            self.prr = Some(Prr::new(self.prr_unsacked()));
+            self.cold.prr = Some(Prr::new(self.prr_unsacked()));
         }
         self.retx_pending = false;
         self.limited_pending = false;
@@ -3472,13 +3717,13 @@ impl Connection {
         let old_pipe = self.rack.pipe();
         let retransmission_lost = self.rack.detect(
             self.now,
-            self.sack_recovery.is_some() || self.sack_post_rto.is_some(),
+            self.cold.sack_recovery.is_some() || self.cold.sack_post_rto.is_some(),
             self.rtt.srtt(),
         );
         // RFC 8985 section 9.3 requires an additional response in the absence
         // of PRR, not merely when PRR is disabled in configuration. Active PRR
         // handles fresh loss through pipe and SafeACK (RFC 9937 section 6.2).
-        let new_response = retransmission_lost && self.prr.is_none();
+        let new_response = retransmission_lost && self.cold.prr.is_none();
         if retransmission_lost {
             self.note_probe_loss(self.snd_una, true);
         }
@@ -3491,9 +3736,9 @@ impl Connection {
             self.note_iw_loss(start);
             self.start_sack_recovery();
         }
-        if let Some(mut recovery) = self.sack_recovery {
+        if let Some(mut recovery) = self.cold.sack_recovery {
             recovery.pipe = self.rack.pipe();
-            self.sack_recovery = Some(recovery);
+            self.cold.sack_recovery = Some(recovery);
         }
         (new_response, further_loss)
     }
@@ -3508,14 +3753,14 @@ impl Connection {
         push: bool,
         limit: Seq,
     ) -> crate::rx_queue::ReceiveOutcome {
-        if !self.rx_timestamps.enabled() || self.input_timestamps == RxPacketTimestamps::default() {
+        if !self.has_rx_timestamps || self.cold.input_timestamps == RxPacketTimestamps::default() {
             return self
                 .receive
                 .insert_segment::<IN_ORDER>(sequence, payload, fin, push, limit, |_, _| {});
         }
         let base = self.received_read;
-        let timestamps = self.input_timestamps;
-        let metadata = &mut self.rx_timestamps;
+        let timestamps = self.cold.input_timestamps;
+        let metadata = &mut self.cold.rx_timestamps;
         self.receive
             .insert_segment::<IN_ORDER>(sequence, payload, fin, push, limit, |start, end| {
                 if let (Some(start), Some(end)) =
@@ -3529,7 +3774,7 @@ impl Connection {
     }
 
     pub(crate) fn send_capacity(&self) -> usize {
-        self.config.send_capacity
+        self.send_capacity
     }
 
     pub(crate) fn queued_end(&self) -> u64 {
@@ -3576,7 +3821,11 @@ impl Connection {
         *out = Some(RxReadTimestamps {
             start: self.received_read,
             end,
-            timestamps: self.rx_timestamps.at(end - 1),
+            timestamps: if self.has_rx_timestamps {
+                self.cold.rx_timestamps.at(end - 1)
+            } else {
+                RxPacketTimestamps::default()
+            },
         });
         Ok(())
     }
@@ -3632,24 +3881,24 @@ impl Connection {
             && metadata.timestamps.software.is_none()
             && metadata.timestamps.hardware.is_none()
         {
-            debug_assert_eq!(self.input_timestamps, RxPacketTimestamps::default());
+            debug_assert_eq!(self.cold.input_timestamps, RxPacketTimestamps::default());
             debug_assert!(self.input_segment_size.is_none());
             return self
                 .input_with_traffic_class_in(pool, now, traffic_class, segment)
                 .map(|()| false);
         }
-        self.input_timestamps = metadata.timestamps;
+        self.cold.input_timestamps = metadata.timestamps;
         self.input_segment_size = metadata.tcp_segment_size;
-        let was_early = self.fast_open_early;
+        let was_early = self.cold.fast_open_early;
         let authorized = authorization.is_some();
         let result = if authorized {
             self.input_authorized(pool, now, traffic_class, segment, authorization, None)
         } else {
             self.input_with_traffic_class_in(pool, now, traffic_class, segment)
         };
-        self.input_timestamps = RxPacketTimestamps::default();
+        self.cold.input_timestamps = RxPacketTimestamps::default();
         self.input_segment_size = None;
-        result.map(|()| authorized && !was_early && self.fast_open_early)
+        result.map(|()| authorized && !was_early && self.cold.fast_open_early)
     }
 
     pub(crate) fn acknowledged(&self) -> u64 {
@@ -3662,7 +3911,7 @@ impl Connection {
         self.snd_una.0
     }
     pub(crate) fn events_pending(&self) -> bool {
-        !self.events.is_empty() || self.tx_timestamps.signalled()
+        !self.events.is_empty() || (self.has_tx_timestamps && self.cold.tx_timestamps.signalled())
     }
     #[cfg(test)]
     pub(crate) fn take_events(&mut self) -> ConnectionEvents {
@@ -3671,8 +3920,8 @@ impl Connection {
 
     #[inline]
     pub(crate) fn take_reported_events(&mut self, errors: bool) -> Option<ConnectionEvents> {
-        self.events
-            .take(self.acknowledged, self.tx_timestamps.take_signal(), errors)
+        let tx_signal = self.has_tx_timestamps && self.cold.tx_timestamps.take_signal();
+        self.events.take(self.acknowledged, tx_signal, errors)
     }
 
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.5
@@ -3680,12 +3929,12 @@ impl Connection {
     //# how much urgent data remains to be read from the connection, or at least to
     //# determine whether more urgent data remains to be read [19].
     pub(crate) fn urgent_remaining(&self) -> u64 {
-        if self.handshake_pending() && !self.fast_open_early
+        if self.handshake_pending() && !self.cold.fast_open_early
             || self.state == State::Closed && self.reason != Some(CloseReason::Normal)
         {
             return 0;
         }
-        self.rcv_up.unwrap_or(0).saturating_sub(self.received_read)
+        self.cold.rcv_up.unwrap_or(0).saturating_sub(self.received_read)
     }
 
     pub(crate) fn readable_bytes(&self) -> usize {
@@ -3699,7 +3948,7 @@ impl Connection {
     }
 
     pub(crate) fn open_readable_bytes(&self) -> usize {
-        if self.read_closed || self.handshake_pending() && !self.fast_open_early {
+        if self.read_closed || self.handshake_pending() && !self.cold.fast_open_early {
             0
         } else {
             self.receive.readable()
@@ -3708,7 +3957,7 @@ impl Connection {
 
     pub(crate) fn terminal_readable_bytes(&self) -> usize {
         if self.state == State::Closed
-            && (self.handshake_complete || self.fast_open_early)
+            && (self.handshake_complete || self.cold.fast_open_early)
             && !self.read_closed
         {
             self.receive.readable()
@@ -3739,18 +3988,41 @@ impl Connection {
         };
         self.receive_used -= count;
         self.received_read = self.received_read.saturating_add(count as u64);
-        self.rx_timestamps.consumed(self.received_read);
+        if self.has_rx_timestamps {
+            self.cold.rx_timestamps.consumed(self.received_read);
+        }
         // Terminal draining never schedules ACKs or window updates.
         Ok(count)
     }
 
+    pub(crate) fn read_frames_terminal(
+        &mut self,
+        out: &mut [Option<crate::RxFrame>],
+    ) -> Result<(usize, usize), Error> {
+        if self.state != State::Closed {
+            return Err(Error::InvalidState);
+        }
+        let (frames, count) = if self.terminal_readable_bytes() != 0 {
+            let (frames, count, _storage) = self.receive.read_frames_with_storage(out);
+            (frames, count)
+        } else {
+            (0, 0)
+        };
+        self.receive_used -= count;
+        self.received_read = self.received_read.saturating_add(count as u64);
+        if self.has_rx_timestamps {
+            self.cold.rx_timestamps.consumed(self.received_read);
+        }
+        Ok((frames, count))
+    }
+
     #[cfg(debug_assertions)]
     pub(crate) fn route_advice_pending(&self) -> bool {
-        self.route_advice_pending
+        self.cold.route_advice_pending
     }
 
     pub(crate) fn take_route_advice(&mut self) -> bool {
-        core::mem::take(&mut self.route_advice_pending)
+        core::mem::take(&mut self.cold.route_advice_pending)
     }
 
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.4
@@ -3766,10 +4038,10 @@ impl Connection {
         if keepalive.is_some_and(|k| k.idle_us == 0 || k.interval_us == 0 || k.probes < 2) {
             return Err(Error::InvalidArgument);
         }
-        self.config.keepalive = keepalive;
-        self.keepalive_probes = 0;
+        self.cold.keepalive = keepalive;
+        self.cold.keepalive_probes = 0;
         self.keepalive_pending = false;
-        self.keepalive_deadline =
+        self.cold.keepalive_deadline =
             if self.state == State::Established && self.send.len() == 0 && self.flight() == 0 {
                 keepalive.map(|k| {
                     self.now
@@ -3791,7 +4063,7 @@ impl Connection {
             return Err(Error::InvalidArgument);
         }
         self.send_deadline = None;
-        self.config.user_timeout_us = timeout_us;
+        self.user_timeout_us = timeout_us;
         Ok(())
     }
 
@@ -3799,7 +4071,7 @@ impl Connection {
         if timeout_us == Some(0) {
             return Err(Error::InvalidArgument);
         }
-        self.application_timeout_us = timeout_us;
+        self.cold.application_timeout_us = timeout_us;
         if timeout_us.is_some() {
             self.rare_timers.set(true);
         } else if self.rare_timers.get() {
@@ -3809,29 +4081,29 @@ impl Connection {
     }
 
     pub(crate) fn application_timeout(&self) -> Option<u64> {
-        self.application_timeout_us
+        self.cold.application_timeout_us
     }
 
     pub(crate) fn set_handshake_retransmission_limit(&mut self, limit: Option<NonZeroU8>) {
-        self.handshake_retransmission_limit = limit;
+        self.cold.handshake_retransmission_limit = limit;
     }
 
     pub(crate) fn handshake_retransmission_limit(&self) -> Option<NonZeroU8> {
-        self.handshake_retransmission_limit
+        self.cold.handshake_retransmission_limit
     }
 
     fn record_syn_departure(&mut self, timestamp: Option<u32>) {
-        if !self.passive_open
+        if !self.cold.passive_open
             && let Some(value) = timestamp
         {
-            let first = self.syn_timestamp_range.map_or(value, |(first, _)| first);
-            self.syn_timestamp_range = Some((first, value));
+            let first = self.cold.syn_timestamp_range.map_or(value, |(first, _)| first);
+            self.cold.syn_timestamp_range = Some((first, value));
         }
-        if self.syn_committed {
-            self.committed_syn_retransmissions =
-                self.committed_syn_retransmissions.saturating_add(1);
+        if self.cold.syn_committed {
+            self.cold.committed_syn_retransmissions =
+                self.cold.committed_syn_retransmissions.saturating_add(1);
         }
-        self.syn_committed = true;
+        self.cold.syn_committed = true;
     }
 
     //= https://www.rfc-editor.org/rfc/rfc5927#section-5.2
@@ -3888,7 +4160,7 @@ impl Connection {
         //# TCP implementation MUST NOT abort the connection (MUST-56), and it
         //# SHOULD make the information available to the application (SHLD-25).
         self.events.network_error(error);
-        if let Some(p) = &mut self.pmtud {
+        if let Some(p) = &mut self.cold.pmtud {
             p.network_error();
         }
         //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.2.2
@@ -3930,16 +4202,16 @@ impl Connection {
     //# computed by the classical Path MTU Discovery algorithm.
 
     fn path_bound(&self, link: u32) -> u32 {
-        let base = if self.tuple.local.is_ipv4() { 20 } else { 40 };
-        let floor = min_mtu(self.tuple.local.is_ipv4());
+        let base = if self.cold.tuple.local.is_ipv4() { 20 } else { 40 };
+        let floor = min_mtu(self.cold.tuple.local.is_ipv4());
         // A tiny peer/allocation ceiling limits packetization, not the IP
         // family's minimum legal path estimate. Such flows cannot size-probe.
         link.min(
-            (u32::from(self.config.send_ip_payload_limit) + u32::from(self.ip_header_len))
+            (u32::from(self.send_ip_payload_limit) + u32::from(self.ip_header_len))
                 .max(floor),
         )
-        .min((u32::from(self.peer_mss.min(self.send_mss_limit)) + base + 20).max(floor))
-        .min((u32::from(self.config.mss) + base + 20).max(floor))
+        .min((u32::from(self.cold.peer_mss.min(self.cold.send_mss_limit)) + base + 20).max(floor))
+        .min((u32::from(self.cold.config_mss) + base + 20).max(floor))
     }
 
     //= https://www.rfc-editor.org/rfc/rfc1191#section-6.4
@@ -4006,21 +4278,21 @@ impl Connection {
     // `repair` selects whether an MSS decrease schedules the generic head
     // retry (non-PTB causes) or only updates the packet budget.
     fn refresh_path_mss_with(&mut self, repair: bool) {
-        let Some(link) = self.pmtud.as_ref().map(|p| p.info.first_hop_mtu) else {
-            if self.managed_path.is_some() {
-                let base = if self.tuple.local.is_ipv4() { 20 } else { 40 };
+        let Some(link) = self.cold.pmtud.as_ref().map(|p| p.info.first_hop_mtu) else {
+            if self.cold.managed_path.is_some() {
+                let base = if self.cold.tuple.local.is_ipv4() { 20 } else { 40 };
                 let options = usize::from(self.ip_header_len - base) + if self.timestamps { 12 } else { 0 };
-                let effective = usize::from(self.peer_mss.min(self.send_mss_limit)
-                    .min(self.config.user_mss.unwrap_or(u16::MAX)))
-                    .min(usize::from(self.config.mss)).saturating_sub(options).max(1)
+                let effective = usize::from(self.cold.peer_mss.min(self.cold.send_mss_limit)
+                    .min(self.cold.user_mss.unwrap_or(u16::MAX)))
+                    .min(usize::from(self.cold.config_mss)).saturating_sub(options).max(1)
                     .min(self.path_payload_limit().saturating_sub(20 + if self.timestamps { 12 } else { 0 }).max(1));
                 self.update_path_mss(effective, repair);
             }
             return;
         };
         let bound = self.path_bound(link);
-        let p = self.pmtud.as_mut().unwrap();
-        if self.managed_path.is_some() {
+        let p = self.cold.pmtud.as_mut().unwrap();
+        if self.cold.managed_path.is_some() {
             p.constrain_network(bound);
         } else {
             p.constrain(bound);
@@ -4032,17 +4304,17 @@ impl Connection {
                 u32::from(self.ip_header_len) + 20 + if self.timestamps { 12 } else { 0 },
             )
             .max(1) as usize;
-        let base = if self.tuple.local.is_ipv4() { 20 } else { 40 };
+        let base = if self.cold.tuple.local.is_ipv4() { 20 } else { 40 };
         let options = usize::from(self.ip_header_len - base) + if self.timestamps { 12 } else { 0 };
         let ceiling = usize::from(
-            self.peer_mss
-                .min(self.send_mss_limit)
-                .min(self.config.user_mss.unwrap_or(u16::MAX)),
+            self.cold.peer_mss
+                .min(self.cold.send_mss_limit)
+                .min(self.cold.user_mss.unwrap_or(u16::MAX)),
         )
-        .min(usize::from(self.config.mss))
+        .min(usize::from(self.cold.config_mss))
         .saturating_sub(options)
         .max(1);
-        let budget = (self.config.send_ip_payload_limit as usize)
+        let budget = (self.send_ip_payload_limit as usize)
             .saturating_sub(20 + if self.timestamps { 12 } else { 0 })
             .max(1);
         self.update_path_mss(
@@ -4059,7 +4331,7 @@ impl Connection {
         if d.interval.is_some() {
             self.general_pacing_deadline(now)
         } else if d.legacy_rate.is_some() {
-            self.pacing_deadline.filter(|&deadline| now < deadline)
+            self.cold.pacing_deadline.filter(|&deadline| now < deadline)
         } else {
             None
         }
@@ -4081,7 +4353,7 @@ impl Connection {
         }
         if d.stream
             && count != 0
-            && let Some(selection) = self.reserved_ledger
+            && let Some(selection) = self.cold.reserved_ledger
         {
             let start = Seq(d.start).wrapping_add(u32::from(d.syn) + offset as u32);
             if !self.rack.validate_departure(
@@ -4108,7 +4380,7 @@ impl Connection {
     ) -> Result<(), Error> {
         let s = d.segmentation.ok_or(Error::InvalidArgument)?;
         self.validate_reserved_output(now, d, offset, bytes)?;
-        if let Some(selection) = self.reserved_ledger
+        if let Some(selection) = self.cold.reserved_ledger
             && !self.rack.validate_departure_group(
                 selection,
                 Seq(d.start).wrapping_add(offset as u32),
@@ -4123,7 +4395,7 @@ impl Connection {
     }
 
     fn record_fin_departure(&mut self, start: Seq, payload: usize) {
-        self.fin_needs_separate_credit = payload == 0
+        self.cold.fin_needs_separate_credit = payload == 0
             || self
                 .rack
                 .record_fin_payload(start, start.wrapping_add(payload as u32));
@@ -4166,7 +4438,7 @@ impl Connection {
     // the owner. A new data packet with a ledger selection just appended
     // exactly one interval. A control-only packet has no interval to check.
     pub(crate) fn can_submit_immediate(&self, now: Instant) -> Option<Departure> {
-        let d = self.last_departure?;
+        let d = self.cold.last_departure?;
         if d.segmentation.is_some() {
             return None;
         }
@@ -4194,17 +4466,17 @@ impl Connection {
     // records and the RACK ledger untouched.
     // Returns whether the submitted stream exhausted both queued data and ACK work.
     pub(crate) fn submit_immediate_stream_in(&mut self, now: Instant, r: StreamRecord) -> bool {
-        debug_assert!(self.now == now && self.pmtud.is_none());
+        debug_assert!(self.now == now && self.cold.pmtud.is_none());
         if !r.has_data() {
             // Selection settled the advertised window and idle timers.
             // This ACK consumes no send sequence space or RACK entry.
             self.ack_departed(r.data_ack, false, r.received_syn_data_acked);
             return !self.ack_pending;
         }
-        debug_assert!(self.repair_undo.is_none() && self.reserved_retransmit_counts.is_none());
+        debug_assert!(self.cold.repair_undo.is_none() && self.cold.reserved_retransmit_counts.is_none());
         // The backend already owns this packet. No reservation can
         // present its token to validate or commit it a second time.
-        debug_assert!(self.reserved_ledger.is_none());
+        debug_assert!(self.cold.reserved_ledger.is_none());
         if self.rto_deadline.is_none() {
             // A non-head departure keeps the oldest outstanding packet's
             // timer (`prior_rto_deadline`).
@@ -4221,8 +4493,8 @@ impl Connection {
         self.congestion.on_startup_sent(self.snd_nxt, false);
         self.rack
             .record_submitted_original(r.start, r.end, now, true);
-        if let Some(resource) = self.local_resource.take() {
-            self.application_progress_at = resource.epoch.unwrap_or(now);
+        if let Some(resource) = self.cold.local_resource.take() {
+            self.cold.application_progress_at = resource.epoch.unwrap_or(now);
         }
         self.ack_departed(r.data_ack, true, r.received_syn_data_acked);
         // The submitted original is sampled by its RACK interval.
@@ -4273,7 +4545,7 @@ impl Connection {
         debug_assert!(self.validate_reserved_output(now, d, offset, count).is_ok());
         let whole_packet = if d.stream
             && count != 0
-            && let Some(selection) = self.reserved_ledger
+            && let Some(selection) = self.cold.reserved_ledger
         {
             let start = Seq(d.start).wrapping_add(u32::from(d.syn) + offset as u32);
             // Validated; nothing since changed the intervals.
@@ -4318,13 +4590,14 @@ impl Connection {
         bytes: usize,
         finished: bool,
     ) {
-        let size = d.segmentation.unwrap().segment_payload_len;
+        let s = d.segmentation.unwrap();
+        let size = s.segment_payload_len;
         let segments = bytes.div_ceil(size);
         let whole = !(d.syn || d.retransmission || d.ptb_repair);
         debug_assert!(self.validate_reserved_group(now, d, offset, bytes).is_ok());
         if whole
             && d.stream
-            && let Some(selection) = self.reserved_ledger
+            && let Some(selection) = self.cold.reserved_ledger
         {
             self.rack.commit_validated_group(
                 selection,
@@ -4333,6 +4606,109 @@ impl Connection {
                 bytes,
                 now,
             );
+        }
+        // Collapse O(N) per-segment departure updates into one O(1) pass for
+        // fresh stream GSO groups (same `now`, additive pacer/PRR, RACK already
+        // committed above).
+        if whole
+            && d.stream
+            && bytes != 0
+            && !d.keepalive
+            && !d.persist
+            && !d.shrink
+            && !d.loss_probe
+            && d.legacy_rate.is_none()
+        {
+            self.cold.repair_undo = None;
+            if let Some(resource) = self.cold.local_resource.take() {
+                self.cold.application_progress_at = resource.epoch.unwrap_or(now);
+            }
+            self.cold.reserved_retransmit_counts = None;
+            if finished && d.defer_push {
+                self.send.collapse_push(
+                    pool,
+                    Seq(d.start).distance_from(self.send_base) as usize,
+                    d.payload,
+                );
+                self.large_send_ring = self.send.entries_storage_bytes() > SEND_RING_RESERVE;
+                d.defer_push = false;
+            }
+            if let Some(p) = &mut self.cold.pmtud {
+                for n in 0..segments {
+                    let (at, count) = (offset + n * size, size.min(bytes - n * size));
+                    let start = Seq(d.start).wrapping_add(at as u32);
+                    p.sent(
+                        start,
+                        start.wrapping_add(count as u32),
+                        (count + s.tcp_header_len) as u32 + u32::from(self.ip_header_len),
+                        self.ip_header_len,
+                        false,
+                    );
+                    if self.cold.managed_path.is_some() {
+                        p.defer_proof_latest();
+                    }
+                }
+            }
+            if d.deferred_fresh && !finished {
+                self.cold.reserved_retransmit_counts = Some(self.rack.diagnostic_packet_counts());
+                self.cold_tx_dirty = true;
+            }
+            debug_assert!(self.check_time(now).is_ok());
+            self.commit_checked_time(now);
+            if let Some(prr) = &mut self.cold.prr
+                && prr.timer_repair()
+            {
+                prr.sent(segments as u32);
+                if finished {
+                    prr.finish_timer_repair();
+                }
+            }
+            self.ack_departed(d.data_ack, d.fresh_data, d.received_syn_data_acked);
+            d.data_ack = false;
+            let end = Seq(d.start).wrapping_add(d.payload as u32 + u32::from(d.fin));
+            if d.payload != 0 && self.sample.is_some_and(|(edge, _)| edge == end) {
+                self.sample = None;
+            }
+            self.last_sent = now;
+            if let Some(interval) = d.interval {
+                if d.initial_burst {
+                    let burst = self.config.pacing.unwrap().max_burst_segments * self.mss as u32;
+                    self.cold.pacer.startup_sent(now, bytes, interval, burst);
+                } else {
+                    self.cold.pacer.sent(now, bytes, interval);
+                }
+                self.cold.pacing_deadline = self.general_pacing_deadline(now);
+                self.rare_timers.set(true);
+            }
+            if d.fin && finished {
+                let last_offset = offset + (segments - 1) * size;
+                let last_count = bytes - (segments - 1) * size;
+                self.record_fin_departure(
+                    Seq(d.start).wrapping_add(last_offset as u32),
+                    last_count,
+                );
+                self.cold.fin_sent_at = Some(now);
+            }
+            if d.rto {
+                self.rto_deadline = if d.rto_head {
+                    Some(now.saturating_add(self.rto()))
+                } else {
+                    Some(
+                        d.prior_rto_deadline
+                            .unwrap_or(d.selected_at.saturating_add(self.rto())),
+                    )
+                };
+                d.rto = false;
+            }
+            if d.tlp {
+                if self.rto_deadline.is_some_and(|deadline| deadline <= now) {
+                    self.tlp_deadline = None;
+                } else {
+                    self.arm_tlp(self.tlp_arm_packets::<false>());
+                }
+            }
+            self.select_loss_timer();
+            return;
         }
         for n in 0..segments {
             let (at, count) = (offset + n * size, size.min(bytes - n * size));
@@ -4347,6 +4723,148 @@ impl Connection {
             // Only PTB repairs withdraw a suffix; GSO selects fresh data.
             debug_assert!(!withdrawn);
         }
+    }
+
+    /// O(1) synchronous commit for a freshly offered multi-segment GSO group
+    /// (`Endpoint::offer_fresh_transmit_group`). Returns whether the owner is
+    /// now completely drained (`unsent == 0 && !ack_pending`).
+    pub(crate) fn submit_immediate_group_in(
+        &mut self,
+        pool: &mut TxPool,
+        now: Instant,
+        plan: FreshGroupPlan,
+        _receipt: crate::PhysicalReceipt,
+    ) -> bool {
+        debug_assert!(self.cold.pmtud.is_none());
+        debug_assert!(self.cold.repair_undo.is_none() && self.cold.reserved_retransmit_counts.is_none());
+        debug_assert!(self.cold.reserved_ledger.is_none());
+        if self.cold_tx_dirty {
+            self.clear_cold_tx_state();
+        }
+        if plan.idle_before_send {
+            self.congestion.restart_after_idle(self.restart_window());
+        }
+        if self.rto_deadline.is_none() {
+            let rto = self.rto();
+            let head = if plan.start == self.snd_una {
+                None
+            } else {
+                self.rack.head_transmission(self.snd_una)
+            };
+            self.rto_deadline = Some(head.map_or(now, |(_, sent)| sent).saturating_add(rto));
+        }
+        self.commit_ack_window(plan.window, false, false);
+        let start_pos = self.acknowledged + plan.offset as u64;
+        let range = TxStreamRange {
+            start: start_pos,
+            end: start_pos + plan.payload_len as u64,
+        };
+        if self.has_tx_timestamps && !self.cold.tx_timestamps.is_empty() {
+            self.cold.tx_timestamps.observe(
+                range,
+                TxTimestampStage::Scheduled,
+                TxTimestampSource::Software,
+                now,
+                TxTimestampClock::CallerTicks(self.config.timebase),
+            );
+        }
+        self.last_output_range = Some(range);
+        if self.iw_open {
+            if !self.cold.iw_started {
+                self.cold.iw_epoch = Some(IwEpoch {
+                    start: plan.start,
+                    end: plan.start,
+                    fresh_start: None,
+                    bytes: 0,
+                    open: true,
+                    lost: false,
+                });
+                self.cold.iw_started = true;
+            }
+            if let Some(epoch) = &mut self.cold.iw_epoch
+                && epoch.open
+            {
+                epoch.end = plan.end;
+                epoch.bytes = epoch.bytes.saturating_add(plan.payload_len as u32);
+                epoch.fresh_start.get_or_insert(plan.start);
+                if epoch.lost && epoch.bytes > 4_096 {
+                    self.cold.iw_fallback = true;
+                }
+            } else {
+                self.iw_open = false;
+            }
+        }
+        if plan.timestamp {
+            self.timestamp_tick = plan.tick;
+            self.set_timestamp_bytes(plan.tick_bytes + plan.payload_len as u32);
+            self.last_timestamp_sent_at = Some(now);
+        }
+        if !plan.push_at_end {
+            self.send.collapse_push(pool, plan.offset, plan.payload_len);
+            self.large_send_ring = self.send.entries_storage_bytes() > SEND_RING_RESERVE;
+        }
+        self.commit_checked_time(now);
+        self.last_output_ecn = plan.ecn;
+        if plan.flags & CWR != 0 {
+            self.ecn_cwr_pending = false;
+        }
+        self.refresh_work |= self.receive.commit_report();
+        self.syn_pending = false;
+        if plan.end.after(self.snd_nxt) {
+            self.send_deadline = None;
+            self.snd_nxt = plan.end;
+        }
+        let last_len = plan.payload_len - (plan.segments - 1) * plan.wire_mss;
+        if last_len < plan.wire_mss {
+            self.snd_sml = plan.end;
+        }
+        self.send_deadline = None;
+        self.cold.sws_deadline = None;
+        self.sws_override = false;
+        self.account_data_flight(true, now, plan.unsent);
+        self.congestion.on_startup_sent(
+            self.snd_nxt,
+            plan.pacing_interval.is_some() && !plan.initial_burst,
+        );
+        // PHASE 2 HOOK (`impl-bulk-algo` #119/#125): replace the two lines below with
+        // `self.rack.record_submitted_group(plan.start, plan.end, plan.wire_mss as u32, now, true);`
+        self.rack
+            .record_transmission(plan.start, plan.end, now, false, true);
+        if let Some(selection) = self.rack.departure_selection() {
+            self.rack.commit_validated_group(
+                selection,
+                plan.start,
+                plan.wire_mss as u32,
+                plan.payload_len,
+                now,
+            );
+        }
+        if !self.rack.valid() {
+            self.congestion.end_ecn_prr();
+            self.cold.prr = None;
+        }
+        if let Some(interval) = plan.pacing_interval {
+            if plan.initial_burst {
+                let burst = self.config.pacing.unwrap().max_burst_segments * self.mss as u32;
+                self.cold
+                    .pacer
+                    .startup_sent(now, plan.payload_len, interval, burst);
+            } else {
+                self.cold.pacer.sent(now, plan.payload_len, interval);
+            }
+            self.cold.pacing_deadline = self.general_pacing_deadline(now);
+            self.rare_timers.set(true);
+        }
+        if let Some(resource) = self.cold.local_resource.take() {
+            self.cold.application_progress_at = resource.epoch.unwrap_or(now);
+        }
+        self.ack_departed(plan.data_ack, true, plan.received_syn_data_acked);
+        if self.sample.is_some_and(|(edge, _)| edge == plan.end) {
+            self.sample = None;
+        }
+        self.last_sent = now;
+        self.arm_submitted_stream(plan.unsent as u32);
+        plan.unsent == 0 && !self.ack_pending
     }
 
     // The rest of `accept_reserved_output`, once RACK has the departure and
@@ -4365,14 +4883,14 @@ impl Connection {
         let syn = d.syn;
         let fin = d.fin;
         let selected_rto = self.rto_deadline;
-        if data || matches!(self.repair_undo, Some(ReservationUndo::Control(_))) {
-            self.repair_undo = None;
+        if data || matches!(self.cold.repair_undo, Some(ReservationUndo::Control(_))) {
+            self.cold.repair_undo = None;
         }
         if data {
-            if let Some(resource) = self.local_resource.take() {
-                self.application_progress_at = resource.epoch.unwrap_or(now);
+            if let Some(resource) = self.cold.local_resource.take() {
+                self.cold.application_progress_at = resource.epoch.unwrap_or(now);
             }
-            self.reserved_retransmit_counts = None;
+            self.cold.reserved_retransmit_counts = None;
         }
         if finished && d.defer_push {
             self.send.collapse_push(
@@ -4385,7 +4903,7 @@ impl Connection {
         }
         if data
             && (d.segmentation.is_some() || d.deferred_fresh)
-            && let Some(p) = &mut self.pmtud
+            && let Some(p) = &mut self.cold.pmtud
         {
             // An aggregate is not a physical packet or PMTU observation. Record
             // only the actual accepted segment, including any reduced-MTU split.
@@ -4401,20 +4919,21 @@ impl Connection {
                 self.ip_header_len,
                 false,
             );
-            if self.managed_path.is_some() {
+            if self.cold.managed_path.is_some() {
                 p.defer_proof_latest();
             }
         }
         if d.deferred_fresh && data && !finished {
             // The unsubmitted suffix is reserved sequence space, not another
             // physical packet. Keep partial-acceptance diagnostics truthful.
-            self.reserved_retransmit_counts = Some(self.rack.diagnostic_packet_counts());
+            self.cold.reserved_retransmit_counts = Some(self.rack.diagnostic_packet_counts());
+            self.cold_tx_dirty = true;
         }
         debug_assert!(self.check_time(now).is_ok());
         self.commit_checked_time(now);
         if d.stream
             && !d.ptb_repair
-            && let Some(prr) = &mut self.prr
+            && let Some(prr) = &mut self.cold.prr
             && prr.timer_repair()
         {
             prr.sent(u32::from(data)); // One accepted fragment.
@@ -4440,12 +4959,12 @@ impl Connection {
         });
         if syn {
             if finished {
-                self.fast_open_option_sent |= d.fast_open_option;
-                self.fast_open_response_committed |= d.simultaneous_response;
+                self.cold.fast_open_option_sent |= d.fast_open_option;
+                self.cold.fast_open_response_committed |= d.simultaneous_response;
                 self.record_syn_departure(d.syn_timestamp);
-                self.syn_sent_at = Some(now);
+                self.cold.syn_sent_at = Some(now);
             }
-            self.syn_payload_sent = self.syn_payload_sent.max(count);
+            self.cold.syn_payload_sent = self.cold.syn_payload_sent.max(count);
             self.rack.record_syn_payload(
                 Seq(d.start).wrapping_add(1),
                 Seq(d.start).wrapping_add(1 + count as u32),
@@ -4457,7 +4976,8 @@ impl Connection {
             if d.payload != 0 && !syn {
                 self.sample = None;
             } else if syn || (fin && finished) {
-                self.sample_departure = Some(now);
+                self.cold.sample_departure = Some(now);
+                self.cold_tx_dirty = true;
             }
         }
         let sequence = data || syn || (fin && finished);
@@ -4466,19 +4986,19 @@ impl Connection {
             if let Some(interval) = d.interval {
                 if d.initial_burst {
                     let burst = self.config.pacing.unwrap().max_burst_segments * self.mss as u32;
-                    self.pacer.startup_sent(now, count, interval, burst);
+                    self.cold.pacer.startup_sent(now, count, interval, burst);
                 } else {
-                    self.pacer.sent(now, count, interval);
+                    self.cold.pacer.sent(now, count, interval);
                 }
-                self.pacing_deadline = self.general_pacing_deadline(now);
+                self.cold.pacing_deadline = self.general_pacing_deadline(now);
                 self.rare_timers.set(true);
             } else if let Some((rtt, cwnd)) = d.legacy_rate {
                 let spacing = (count as u128 * rtt as u128)
                     .div_ceil(cwnd as u128)
                     .clamp(1, u64::MAX as u128) as u64;
                 // Bypass probes cannot erase debt belonging to earlier output.
-                self.pacing_deadline = Some(
-                    self.pacing_deadline
+                self.cold.pacing_deadline = Some(
+                    self.cold.pacing_deadline
                         .unwrap_or(now)
                         .max(now)
                         .saturating_add(spacing),
@@ -4488,7 +5008,7 @@ impl Connection {
         }
         if fin && finished {
             self.record_fin_departure(Seq(d.start).wrapping_add(offset as u32), count);
-            self.fin_sent_at = Some(now);
+            self.cold.fin_sent_at = Some(now);
         }
         // Accepted PTB repair coverage consumes the Restart allowance. In
         // Restart a split repair ends at its first accepted fragment.
@@ -4511,7 +5031,7 @@ impl Connection {
         }
         // The probe's first accepted sequence-bearing segment sends it.
         if sequence && d.loss_probe {
-            self.loss_events.loss_probes += 1;
+            self.cold.loss_events.loss_probes += 1;
             self.refresh_work = true;
             d.loss_probe = false;
         }
@@ -4541,18 +5061,18 @@ impl Connection {
             d.rto = false;
         }
         if sequence && d.shrink {
-            self.shrink_unanswered_since = Some(now);
+            self.cold.shrink_unanswered_since = Some(now);
             d.shrink = false;
         }
         if d.persist && (sequence || finished) {
             if self.snd_wnd == 0 {
                 if d.unanswered {
-                    self.persist_unanswered_since = Some(now);
+                    self.cold.persist_unanswered_since = Some(now);
                 }
                 if self.flight() != 0 {
-                    self.rto_deadline = Some(now.saturating_add(self.persist_interval));
+                    self.rto_deadline = Some(now.saturating_add(self.cold.persist_interval));
                 } else {
-                    self.persist_deadline = Some(now.saturating_add(self.persist_interval));
+                    self.cold.persist_deadline = Some(now.saturating_add(self.cold.persist_interval));
                 }
             } else if sequence && self.flight() != 0 {
                 // A real data retry accepted after reopening rejoins normal
@@ -4563,8 +5083,8 @@ impl Connection {
             d.persist = false;
         }
         if d.keepalive {
-            self.keepalive_deadline = self
-                .config
+            self.cold.keepalive_deadline = self
+                .cold
                 .keepalive
                 .map(|k| now.saturating_add(self.config.timebase.ticks_from_us(k.interval_us)));
             self.rare_timers.set(true);
@@ -4597,25 +5117,25 @@ impl Connection {
 
     // One accepted segment carried retransmitted sequence space.
     fn count_retransmitted_segment(&mut self, timeout_recovery: bool) {
-        self.total_retrans += 1;
-        self.loss_events.retransmitted_segments += 1;
-        self.loss_events.timeout_retransmitted_segments += u64::from(timeout_recovery);
+        self.cold.total_retrans += 1;
+        self.cold.loss_events.retransmitted_segments += 1;
+        self.cold.loss_events.timeout_retransmitted_segments += u64::from(timeout_recovery);
         self.refresh_work = true;
     }
 
     pub(crate) fn abandon_reserved_output(&mut self) {
         self.reject_reserved_output();
-        self.pending_rst = None;
-        self.reset_echo = None;
-        self.reset_reply = false;
-        self.repair_undo = None;
-        self.reserved_retransmit_counts = None;
+        self.cold.pending_rst = None;
+        self.cold.reset_echo = None;
+        self.cold.reset_reply = false;
+        self.cold.repair_undo = None;
+        self.cold.reserved_retransmit_counts = None;
         self.terminal(CloseReason::Aborted);
     }
 
     pub(crate) fn reject_reserved_output(&mut self) {
-        if let Some((start, end)) = self.last_pmtu_output.take()
-            && let Some(p) = &mut self.pmtud
+        if let Some((start, end)) = self.cold.last_pmtu_output.take()
+            && let Some(p) = &mut self.cold.pmtud
         {
             p.reject_latest(start, end);
         }
@@ -4623,18 +5143,18 @@ impl Connection {
     }
 
     fn configured_path_payload_limit(&self) -> usize {
-        self.managed_ip_payload_budget.min(u32::from(self.config.send_ip_payload_limit)) as usize
+        self.managed_ip_payload_budget.min(u32::from(self.send_ip_payload_limit)) as usize
     }
 
     pub(crate) fn path_payload_limit(&self) -> usize {
         let limit = self.configured_path_payload_limit();
-        self.pmtud.as_ref().map_or(limit, |p| {
+        self.cold.pmtud.as_ref().map_or(limit, |p| {
             limit.min(p.info.current_mtu.saturating_sub(u32::from(self.ip_header_len)) as usize)
         })
     }
 
     fn managed_payload_mss(&self) -> usize {
-        self.managed_path.as_ref().map_or(usize::MAX, |_| {
+        self.cold.managed_path.as_ref().map_or(usize::MAX, |_| {
             self.managed_ip_payload_budget
                 .saturating_sub(20 + if self.timestamps { 12 } else { 0 })
                 .max(1) as usize
@@ -4642,10 +5162,10 @@ impl Connection {
     }
 
     fn refresh_managed_ip_payload_budget(&mut self) {
-        self.managed_ip_payload_budget = self.managed_path.as_ref().map_or(u32::MAX, |path| {
+        self.managed_ip_payload_budget = self.cold.managed_path.as_ref().map_or(u32::MAX, |path| {
             let mut budget = path.snapshot.ip_packet_budget().unwrap_or(0);
             // With discovery off the IPv6 minimum includes any Segment Routing Header.
-            if self.pmtud.is_none() && !self.tuple.local.is_ipv4() {
+            if self.cold.pmtud.is_none() && !self.cold.tuple.local.is_ipv4() {
                 budget = budget.min(min_mtu(false));
             }
             budget.saturating_sub(u32::from(self.ip_header_len))
@@ -4656,7 +5176,7 @@ impl Connection {
     // IPv4 header with options, or the path's IPv6 header (the base header
     // and an SR route's Segment Routing Header).
     fn path_ip_header_len(&self, path: &crate::PreparedPath) -> u16 {
-        if self.tuple.local.is_ipv4() {
+        if self.cold.tuple.local.is_ipv4() {
             self.ip_header_len
         } else {
             path.snapshot.ip_header_len() as u16
@@ -4676,7 +5196,7 @@ impl Connection {
     /// Read-only check that `apply_managed_budget(path)` succeeds (the same
     /// binding authority).
     pub(crate) fn check_managed_budget(&self, path: &crate::PreparedPath) -> Result<(), Error> {
-        let old = self.managed_path.as_ref().ok_or(Error::InvalidState)?;
+        let old = self.cold.managed_path.as_ref().ok_or(Error::InvalidState)?;
         if path.snapshot.status() != ntcp_path::PathStatus::Valid
             || old.snapshot.key().context() != path.snapshot.key().context()
             || old.snapshot.key().source_address() != path.snapshot.key().source_address()
@@ -4697,7 +5217,7 @@ impl Connection {
         path: crate::PreparedPath,
     ) -> Result<bool, Error> {
         self.check_managed_budget(&path)?;
-        let old = self.managed_path.as_ref().unwrap();
+        let old = self.cold.managed_path.as_ref().unwrap();
         if *old == path {
             return Ok(false);
         }
@@ -4705,8 +5225,14 @@ impl Connection {
         let rebound = old.client != path.client;
         let negative = old.snapshot.negative_revision() != path.snapshot.negative_revision();
         let bound = self.path_bound(path.snapshot.first_hop_mtu());
-        if let Some(p) = &mut self.pmtud {
-            p.set_plateaus(self.config.pmtud.unwrap().policy.ipv4_plateaus.for_path(Some(path)));
+        if let Some(p) = &mut self.cold.pmtud {
+            p.set_plateaus(
+                self.cold
+                    .pmtud_policy
+                    .unwrap()
+                    .ipv4_plateaus
+                    .for_path(Some(path)),
+            );
             p.network_link_bound(path.snapshot.first_hop_mtu(), bound);
             if replaced {
                 p.replace_network_authority();
@@ -4728,28 +5254,28 @@ impl Connection {
         }
         if replaced || rebound {
             // Results and provenance describe only the binding they arose on.
-            self.managed_results.clear();
+            self.cold.managed_results.clear();
         } else if negative {
             // Newer negative evidence makes earlier delivery proof stale. An
             // applied decrease stays: the Host discards it once subsumed.
-            self.managed_results.clear_probe();
+            self.cold.managed_results.clear_probe();
         }
-        self.managed_path = Some(path);
+        self.cold.managed_path = Some(path);
         // A replacement route may add, change or drop a Segment Routing
         // Header: every later packet is sized for the new path's header.
         self.ip_header_len = self.path_ip_header_len(&path);
         self.refresh_managed_ip_payload_budget();
         self.refresh_send_space();
-        let base = if self.tuple.local.is_ipv4() { 20 } else { 40 };
+        let base = if self.cold.tuple.local.is_ipv4() { 20 } else { 40 };
         let options = usize::from(self.ip_header_len - base) + if self.timestamps { 12 } else { 0 };
-        let local = self.pmtud.as_ref().map_or(usize::MAX, |p| {
+        let local = self.cold.pmtud.as_ref().map_or(usize::MAX, |p| {
             p.info.current_mtu.saturating_sub(u32::from(self.ip_header_len) + 20
                 + if self.timestamps { 12 } else { 0 }).max(1) as usize
         });
-        let effective = usize::from(self.peer_mss.min(self.send_mss_limit)
-            .min(self.config.user_mss.unwrap_or(u16::MAX)))
-            .min(usize::from(self.config.mss)).saturating_sub(options).max(1)
-            .min(self.config.send_ip_payload_limit as usize - 20 - if self.timestamps { 12 } else { 0 })
+        let effective = usize::from(self.cold.peer_mss.min(self.cold.send_mss_limit)
+            .min(self.cold.user_mss.unwrap_or(u16::MAX)))
+            .min(usize::from(self.cold.config_mss)).saturating_sub(options).max(1)
+            .min(self.send_ip_payload_limit as usize - 20 - if self.timestamps { 12 } else { 0 })
             .min(local).min(self.managed_payload_mss());
         self.set_path_mss_budget(effective);
         Ok(true)
@@ -4760,10 +5286,10 @@ impl Connection {
     /// Convert exactly identified Pmtud events into unpublished results and
     /// drop provenance or receipts whose report or probe no longer exists.
     fn observe_pmtud_results(&mut self) {
-        let Some(p) = &mut self.pmtud else {
+        let Some(p) = &mut self.cold.pmtud else {
             return;
         };
-        let Some(results) = self.managed_results.active_mut() else {
+        let Some(results) = self.cold.managed_results.active_mut() else {
             return;
         };
         if let Some((id, mtu)) = p.take_applied_pending()
@@ -4805,9 +5331,9 @@ impl Connection {
         count: usize,
         receipt: crate::PhysicalReceipt,
     ) {
-        if let Some(p) = &mut self.pmtud {
+        if let Some(p) = &mut self.cold.pmtud {
             let (start, end) = departure.submitted_range(offset, count);
-            let unfragmented = receipt.dont_fragment || !self.tuple.local.is_ipv4();
+            let unfragmented = receipt.dont_fragment || !self.cold.tuple.local.is_ipv4();
             p.certify(start, end, receipt.ip_packet_len, unfragmented);
         }
     }
@@ -4819,7 +5345,7 @@ impl Connection {
         intent: crate::DiscoveryIntent,
         receipt: crate::PhysicalReceipt,
     ) {
-        let (Some(p), Some(binding)) = (&self.pmtud, self.managed_path) else {
+        let (Some(p), Some(binding)) = (&self.cold.pmtud, self.cold.managed_path) else {
             return;
         };
         let selected = intent.binding.snapshot;
@@ -4827,13 +5353,13 @@ impl Connection {
             && probe.0 == start
             && probe.2 == intent.ip_packet_len
             && receipt.ip_packet_len == intent.ip_packet_len
-            && (receipt.dont_fragment || !self.tuple.local.is_ipv4())
+            && (receipt.dont_fragment || !self.cold.tuple.local.is_ipv4())
             && intent.binding.client == binding.client
             && selected.path() == binding.snapshot.path()
             && selected.negative_revision() == binding.snapshot.negative_revision()
             && intent.selected_at >= binding.snapshot.retry_not_before()
         {
-            self.managed_results.set_receipt((probe, intent, receipt));
+            self.cold.managed_results.set_receipt((probe, intent, receipt));
         }
     }
 
@@ -4847,11 +5373,11 @@ impl Connection {
     }
 
     pub(crate) fn administrative_search(&self) -> Option<crate::AdministrativeSearch> {
-        self.pmtud.as_ref().and_then(|p| p.administrative_search())
+        self.cold.pmtud.as_ref().and_then(|p| p.administrative_search())
     }
 
     pub(crate) fn path_mtu_info(&self) -> Option<crate::PathMtuInfo> {
-        self.pmtud.as_ref().map(|p| p.info)
+        self.cold.pmtud.as_ref().map(|p| p.info)
     }
 
     pub(crate) fn validate_pmtud_policy(
@@ -4860,7 +5386,7 @@ impl Connection {
         policy: crate::PmtudPolicy,
     ) -> Result<(), Error> {
         self.check_time(now)?;
-        if self.pmtud.is_none() {
+        if self.cold.pmtud.is_none() {
             return Err(Error::InvalidArgument);
         }
         policy
@@ -4871,7 +5397,7 @@ impl Connection {
 
     /// The connection's creation (or last set) PLPMTUD policy, if enabled.
     pub(crate) fn pmtud_policy(&self) -> Option<crate::PmtudPolicy> {
-        self.config.pmtud.map(|p| p.policy)
+        self.cold.pmtud_policy
     }
 
     pub(crate) fn set_pmtud_policy(
@@ -4885,18 +5411,18 @@ impl Connection {
             .ticks(self.config.timebase.units_per_second)?;
         self.update_time(now)?;
         let mut effective = policy;
-        effective.ipv4_plateaus = policy.ipv4_plateaus.for_path(self.managed_path);
-        self.pmtud.as_mut().unwrap().set_policy(now, effective, aging);
-        self.config.pmtud.as_mut().unwrap().policy = policy;
+        effective.ipv4_plateaus = policy.ipv4_plateaus.for_path(self.cold.managed_path);
+        self.cold.pmtud.as_mut().unwrap().set_policy(now, effective, aging);
+        self.cold.pmtud_policy = Some(policy);
         self.arm_work();
         Ok(())
     }
 
     pub(crate) fn validate_route_mtu(&self, now: Instant, mtu: Option<u32>) -> Result<(), Error> {
         self.check_time(now)?;
-        let ipv4 = self.tuple.local.is_ipv4();
+        let ipv4 = self.cold.tuple.local.is_ipv4();
         let range = self.config.packetization_mtu_floor(ipv4)..=if ipv4 { 65535 } else { 65575 };
-        if self.pmtud.is_none() || mtu.is_some_and(|mtu| !range.contains(&mtu)) {
+        if self.cold.pmtud.is_none() || mtu.is_some_and(|mtu| !range.contains(&mtu)) {
             return Err(Error::InvalidArgument);
         }
         Ok(())
@@ -4905,8 +5431,7 @@ impl Connection {
     pub(crate) fn set_route_mtu(&mut self, now: Instant, mtu: Option<u32>) -> Result<(), Error> {
         self.validate_route_mtu(now, mtu)?;
         self.update_time(now)?;
-        self.pmtud.as_mut().unwrap().set_route_mtu(mtu);
-        self.config.pmtud.as_mut().unwrap().route_mtu = mtu;
+        self.cold.pmtud.as_mut().unwrap().set_route_mtu(mtu);
         self.refresh_path_mss();
         self.arm_work();
         Ok(())
@@ -4914,12 +5439,12 @@ impl Connection {
 
     pub(crate) fn validate_first_hop_mtu(&self, now: Instant, mtu: u32) -> Result<(), Error> {
         self.check_time(now)?;
-        let range = if self.tuple.local.is_ipv4() {
+        let range = if self.cold.tuple.local.is_ipv4() {
             68..=65535
         } else {
             1280..=65575
         };
-        if !range.contains(&mtu) || self.pmtud.is_none() {
+        if !range.contains(&mtu) || self.cold.pmtud.is_none() {
             return Err(Error::InvalidArgument);
         }
         Ok(())
@@ -4943,7 +5468,7 @@ impl Connection {
         self.validate_first_hop_mtu(now, mtu)?;
         let bound = self.path_bound(mtu);
         self.update_time(now)?;
-        self.pmtud.as_mut().unwrap().link(mtu, bound, now);
+        self.cold.pmtud.as_mut().unwrap().link(mtu, bound, now);
         self.refresh_path_mss();
         self.arm_work();
         Ok(())
@@ -5015,14 +5540,14 @@ impl Connection {
             return Ok(false);
         }
         let Some(span) = self
-            .pmtud
+            .cold.pmtud
             .as_ref()
             .and_then(|p| p.quoted_span(Seq(seq), size, header, mtu))
         else {
             return Ok(false);
         };
         let outcome = self
-            .pmtud
+            .cold.pmtud
             .as_mut()
             .unwrap()
             .legacy_report(now, Seq(seq), size, header, mtu);
@@ -5059,7 +5584,7 @@ impl Connection {
         if matches!(self.state, State::Closed | State::TimeWait) || !self.quote_in_window(start) {
             return Ok(rejected);
         }
-        let Some(p) = &mut self.pmtud else {
+        let Some(p) = &mut self.cold.pmtud else {
             return Ok(rejected);
         };
         let outcome = p.correlated_feedback(
@@ -5074,11 +5599,11 @@ impl Connection {
             report.path_estimate,
         );
         let id = p.pending_id();
-        if id != self.managed_results.pending.map(|(id, _)| id) {
+        if id != self.cold.managed_results.pending.map(|(id, _)| id) {
             // This report replaced the pending one (or none is pending): only
             // its own provenance, never the replaced report's, may describe it.
-            self.managed_results.set_pending(
-                match (outcome.feedback, id, host_estimate, self.managed_path) {
+            self.cold.managed_results.set_pending(
+                match (outcome.feedback, id, host_estimate, self.cold.managed_path) {
                     (
                         crate::PmtuFeedback::Deferred,
                         Some(id),
@@ -5127,7 +5652,7 @@ impl Connection {
         // existing handshake retry, which falls back to a regular SYN. As for
         // stream bytes, only a never-retransmitted SYN is eligible: a minimal
         // quote cannot name the copy, so duplicates never amplify retries.
-        if self.quote_covers_syn(span.0, span.1) && self.committed_syn_retransmissions == 0 {
+        if self.quote_covers_syn(span.0, span.1) && self.cold.committed_syn_retransmissions == 0 {
             self.syn_pending = true;
         }
         self.note_ptb_drop(span.0, span.1);
@@ -5136,7 +5661,7 @@ impl Connection {
     }
 
     fn note_probe_loss(&mut self, start: Seq, multiple: bool) {
-        if let Some(p) = &mut self.pmtud {
+        if let Some(p) = &mut self.cold.pmtud {
             p.loss(start, multiple);
             if self.congestion.pending_probe_response().is_some()
                 && self.congestion.pending_probe_response() != p.eligible_probe_loss()
@@ -5157,10 +5682,10 @@ impl Connection {
     //# take place.
 
     fn resolve_probe_response(&mut self) {
-        if let Some(p) = &mut self.pmtud {
+        if let Some(p) = &mut self.cold.pmtud {
             if !self.congestion.in_recovery()
-                && self.sack_recovery.is_none()
-                && self.prr.is_none()
+                && self.cold.sack_recovery.is_none()
+                && self.cold.prr.is_none()
                 && let Some(outcome) = p.take_probe_outcome(self.snd_una)
             {
                 if outcome.isolated {
@@ -5208,17 +5733,17 @@ impl Connection {
     }
 
     pub(crate) fn user_mss(&self) -> Option<u16> {
-        self.config.user_mss
+        self.cold.user_mss
     }
 
     pub(crate) fn transport_ceilings(&self) -> crate::TransportCeilings {
         crate::TransportCeilings {
-            peer_mss: self.peer_mss,
-            user_mss: self.config.user_mss,
-            local_mss: self.send_mss_limit,
-            allocation: usize::from(self.config.mss),
-            send_ip_payload_limit: self.config.send_ip_payload_limit,
-            destination_mtu: self.pmtud.as_ref().and_then(|p| p.info.route_mtu),
+            peer_mss: self.cold.peer_mss,
+            user_mss: self.cold.user_mss,
+            local_mss: self.cold.send_mss_limit,
+            allocation: usize::from(self.cold.config_mss),
+            send_ip_payload_limit: self.send_ip_payload_limit,
+            destination_mtu: self.cold.pmtud.as_ref().and_then(|p| p.info.route_mtu),
             effective_mss: self.mss,
         }
     }
@@ -5227,37 +5752,43 @@ impl Connection {
         if mss == Some(0) {
             return Err(Error::InvalidArgument);
         }
-        if self.config.user_mss == mss {
+        if self.cold.user_mss == mss {
             return Ok(());
         }
-        self.config.user_mss = mss;
+        self.cold.user_mss = mss;
         // An application can limit future sends after establishment, but cannot
         // retroactively change the receive capability advertised in its SYN.
-        if !self.syn_committed {
-            self.receive_mss_offer = self.config.receive_mss_offer(self.receive_capability);
+        if !self.cold.syn_committed {
+            self.cold.receive_mss_offer = Self::compute_receive_mss_offer(
+                &self.config,
+                self.cold.config_mss,
+                self.cold.receive_ip_payload_limit,
+                self.cold.user_mss,
+                self.cold.receive_capability,
+            );
         }
-        if self.pmtud.is_some() {
+        if self.cold.pmtud.is_some() {
             self.refresh_path_mss();
         } else {
             let effective = self
-                .peer_mss
-                .min(self.send_mss_limit)
+                .cold.peer_mss
+                .min(self.cold.send_mss_limit)
                 .min(mss.unwrap_or(u16::MAX))
                 .saturating_sub(if self.timestamps { 12 } else { 0 })
                 .max(1)
-                .min(self.config.send_ip_payload_limit - 20 - if self.timestamps { 12 } else { 0 });
+                .min(self.send_ip_payload_limit - 20 - if self.timestamps { 12 } else { 0 });
             self.set_path_mss(usize::from(effective));
         }
         Ok(())
     }
 
     pub(crate) fn lower_mss(&mut self, mss: u16) -> Result<(), Error> {
-        if self.pmtud.is_some() {
+        if self.cold.pmtud.is_some() {
             // Administrative reductions are independent of the transient path MSS.
-            if mss == 0 || mss > self.send_mss_limit {
+            if mss == 0 || mss > self.cold.send_mss_limit {
                 return Err(Error::InvalidArgument);
             }
-            self.send_mss_limit = self.send_mss_limit.min(mss);
+            self.cold.send_mss_limit = self.cold.send_mss_limit.min(mss);
             self.refresh_path_mss();
             return Ok(());
         }
@@ -5271,10 +5802,10 @@ impl Connection {
             return Ok(());
         }
         // Legacy explicit MSS override retains its original SYN behavior.
-        self.config.mss = self.config.mss.min(mss);
-        self.receive_capability = self.receive_capability.map(|c| c.min(mss));
-        self.receive_mss_offer = self.receive_mss_offer.min(mss);
-        self.send_mss_limit = self.send_mss_limit.min(mss);
+        self.cold.config_mss = self.cold.config_mss.min(mss);
+        self.cold.receive_capability = self.cold.receive_capability.map(|c| c.min(mss));
+        self.cold.receive_mss_offer = self.cold.receive_mss_offer.min(mss);
+        self.cold.send_mss_limit = self.cold.send_mss_limit.min(mss);
         self.set_path_mss(effective as usize);
         Ok(())
     }
@@ -5287,7 +5818,7 @@ impl Connection {
             && self.congestion.unsuppressed_cwnd() != self.congestion.ssthresh()
         {
             self.congestion.end_ecn_prr();
-            self.prr = None;
+            self.cold.prr = None;
         }
     }
 
@@ -5322,15 +5853,15 @@ impl Connection {
                 !self.shutdown && matches!(self.state, State::Established | State::CloseWait),
             );
         }
-        if self.pmtud.is_some() || self.managed_path.is_some() {
+        if self.cold.pmtud.is_some() || self.cold.managed_path.is_some() {
             self.congestion.set_path_mss(effective as u32);
         } else {
             self.congestion.set_mss(effective as u32);
         }
         self.cancel_divergent_ecn_prr();
-        if let Some(mut recovery) = self.sack_recovery {
+        if let Some(mut recovery) = self.cold.sack_recovery {
             recovery.pipe = self.recovery_pipe(recovery.high_rxt);
-            self.sack_recovery = Some(recovery);
+            self.cold.sack_recovery = Some(recovery);
         }
         // An increase is not evidence of loss. Leave existing retry work alone;
         // only a decrease may require repacketizing outstanding bytes.
@@ -5339,7 +5870,7 @@ impl Connection {
         if repair && decreased && self.flight() != 0 {
             if self.handshake_pending() {
                 self.syn_pending = true;
-            } else if self.synchronized() && self.snd_wnd != 0 && self.sack_recovery.is_none() {
+            } else if self.synchronized() && self.snd_wnd != 0 && self.cold.sack_recovery.is_none() {
                 self.retx_pending = true;
             }
         }
@@ -5436,9 +5967,9 @@ impl Connection {
                 self.rack.abandon(self.data_high());
                 // The exact reserved bytes/timers survive, but acceptance must
                 // not require or recreate this discarded timestamp evidence.
-                self.reserved_ledger = None;
+                self.cold.reserved_ledger = None;
                 self.congestion.end_ecn_prr();
-                self.prr = None;
+                self.cold.prr = None;
             }
         }
         let oldest = self
@@ -5657,18 +6188,18 @@ impl Connection {
     }
 
     fn learn_fast_open_response(&mut self, segment: &Segment<'_>) {
-        if self.fast_open_option_sent
-            || self.fast_open_client_policy == crate::FastOpenClientPolicy::ApplicationProtected
-                && self.syn_payload_sent != 0
+        if self.cold.fast_open_option_sent
+            || self.cold.fast_open_client_policy == crate::FastOpenClientPolicy::ApplicationProtected
+                && self.cold.syn_payload_sent != 0
         {
             let cookie = self
-                .fast_open_option_sent
+                .cold.fast_open_option_sent
                 .then_some(segment.options.fast_open)
                 .flatten()
                 .filter(|cookie| !cookie.as_bytes().is_empty());
             // A family default is not an observed MSS. Pure crossing SYNs
             // never reach this path: their credential was issued locally.
-            self.fast_open_learned = Some((cookie, segment.options.mss));
+            self.cold.fast_open_learned = Some((cookie, segment.options.mss));
             self.refresh_work = true;
         }
     }
@@ -5718,27 +6249,27 @@ impl Connection {
             self.ts_latest = self.ts_recent;
             self.ts_recent_at = self.now;
         }
-        self.irs = Some(Seq(syn.header.sequence));
+        self.cold.irs = Some(Seq(syn.header.sequence));
         let start = Seq(syn.header.sequence).wrapping_add(1);
         self.receive
             .reset_start(start)
             .expect("handshake receive buffer is empty");
-        self.advertised_edge = start.wrapping_add(self.syn_window as u32);
+        self.advertised_edge = start.wrapping_add(self.cold.syn_window as u32);
         self.last_ack_sent = start;
         self.scaling = syn.options.window_scale.is_some();
         self.refresh_read_window_cutoff();
         self.peer_scale = syn.options.window_scale.unwrap_or(0);
         if let Some(scale) = syn.options.invalid_window_scale
-            && !self.invalid_scale_reported
+            && !self.cold.invalid_scale_reported
         {
             self.events.invalid_scale(scale);
-            self.invalid_scale_reported = true;
+            self.cold.invalid_scale_reported = true;
         }
         //= https://www.rfc-editor.org/rfc/rfc9293#section-3.7.1
         //# If an MSS Option is not received at connection setup, TCP implementations
         //# MUST assume a default send MSS of 536 (576 - 40) for IPv4 or 1220 (1280 -
         //# 60) for IPv6 (MUST-15).
-        let default_mss = if self.tuple.remote.is_ipv4() {
+        let default_mss = if self.cold.tuple.remote.is_ipv4() {
             536
         } else {
             1220
@@ -5751,22 +6282,22 @@ impl Connection {
         //# (that reflects the available reassembly buffer size at the remote
         //# host, the EMTU_R [19]) and the largest transmission size permitted by
         //# the IP layer (EMTU_S [19]):
-        self.peer_mss = syn.options.mss.unwrap_or(default_mss).max(1);
+        self.cold.peer_mss = syn.options.mss.unwrap_or(default_mss).max(1);
         self.mss = syn
             .options
             .mss
             .unwrap_or(default_mss)
             .max(1)
-            .min(self.config.mss)
-            .min(self.config.user_mss.unwrap_or(u16::MAX))
+            .min(self.cold.config_mss)
+            .min(self.cold.user_mss.unwrap_or(u16::MAX))
             .saturating_sub(if self.timestamps { 12 } else { 0 })
             .max(1)
-            .min(self.config.send_ip_payload_limit - 20 - if self.timestamps { 12 } else { 0 })
+            .min(self.send_ip_payload_limit - 20 - if self.timestamps { 12 } else { 0 })
             as usize;
         self.refresh_send_space();
         self.refresh_path_mss();
         self.congestion
-            .set_initial_mss(self.mss as u32, self.syn_loss_detected);
+            .set_initial_mss(self.mss as u32, self.cold.syn_loss_detected);
         //= https://www.rfc-editor.org/rfc/rfc9293#section-3.1
         //# The window size MUST be treated as an unsigned number, or else large window
         //# sizes will appear like negative windows and TCP will not work (MUST-1).
@@ -5774,8 +6305,8 @@ impl Connection {
         self.max_snd_wnd = self.snd_wnd;
         self.wl1 = Seq(syn.header.sequence);
         self.wl2 = Seq(syn.header.acknowledgment);
-        let count = syn.payload.len().min(self.syn_window as usize);
-        let fin = syn.header.flags & FIN != 0 && syn.payload.len() < self.syn_window as usize;
+        let count = syn.payload.len().min(self.cold.syn_window as usize);
+        let fin = syn.header.flags & FIN != 0 && syn.payload.len() < self.cold.syn_window as usize;
         let urgent = (syn.header.flags & URG != 0 && syn.header.urgent_pointer > 1)
             .then(|| (syn.header.urgent_pointer - 1) as u64);
         if !early_authorized {
@@ -5802,10 +6333,10 @@ impl Connection {
             // Keep first-arrival metadata in its existing bounded store. It is
             // unreadable until promotion, but still constrains metadata resize.
             if count != 0 {
-                self.rx_timestamps
-                    .insert(0, count as u64, self.input_timestamps);
+                self.cold.rx_timestamps
+                    .insert(0, count as u64, self.cold.input_timestamps);
             }
-            self.deferred_syn = Some(DeferredSyn {
+            self.cold.deferred_syn = Some(DeferredSyn {
                 received_at: self.now,
                 urgent,
             });
@@ -5817,7 +6348,7 @@ impl Connection {
             RxPayload::Borrowed(&syn.payload[..count]),
             fin,
             syn.header.flags & PSH != 0 && count == syn.payload.len(),
-            start.wrapping_add(u32::from(self.syn_window)),
+            start.wrapping_add(u32::from(self.cold.syn_window)),
         );
         if outcome.refused {
             return true;
@@ -5828,11 +6359,11 @@ impl Connection {
             self.last_data_received = self.now;
         }
         if outcome.fin {
-            self.syn_window = 0;
+            self.cold.syn_window = 0;
         } else {
-            self.syn_window -= count as u16;
+            self.cold.syn_window -= count as u16;
         }
-        self.rcv_up = urgent;
+        self.cold.rcv_up = urgent;
         false
     }
 
@@ -5845,7 +6376,7 @@ impl Connection {
     fn rto(&self) -> u64 {
         self.rtt
             .rto()
-            .max(if self.syn_timed_out && self.syn_delivered {
+            .max(if self.cold.syn_timed_out && self.cold.syn_delivered {
                 self.config.timebase.ticks_from_us(3_000_000)
             } else {
                 0
@@ -5955,21 +6486,21 @@ impl Connection {
     //= reason=Validated nonzero per-connection count/interval tunables; caller-clock fixed windows, bounded successful-output counters, coalescing and transactional encode. No shared challenge counter; held erratum 4772 is considered, not treated as verified normative text.
     //# 1) The system administrator can configure the number of challenge ACKs that can be sent out in a given interval. For example, in any 5 second window, no more than 10 challenge ACKs should be sent.
     fn refresh_challenge_budget(&mut self, now: Instant) {
-        if self.challenge_ack_start.is_none_or(|start| {
+        if self.cold.challenge_ack_start.is_none_or(|start| {
             now.saturating_sub(start)
                 >= self
                     .config
                     .timebase
                     .ticks_from_us(self.config.challenge_ack_interval_us)
         }) {
-            self.challenge_ack_start = Some(now);
-            self.challenge_ack_sent = 0;
+            self.cold.challenge_ack_start = Some(now);
+            self.cold.challenge_ack_sent = 0;
         }
     }
 
     fn challenge_ack(&mut self) {
         self.refresh_challenge_budget(self.now);
-        if self.challenge_ack_sent < self.config.challenge_ack_limit {
+        if self.cold.challenge_ack_sent < self.config.challenge_ack_limit {
             self.challenge_ack_pending = true;
         }
     }
@@ -5994,15 +6525,14 @@ impl Connection {
         }
         // It also starts the first DRS measure, from the initial window,
         // at most ten segments (rcvq_space.space).
-        self.rcvq_time = self.now;
-        self.rcvq_seq = self.received_read;
-        self.rcvq_space = self
-            .config
+        self.cold.rcvq_time = self.now;
+        self.cold.rcvq_seq = self.received_read;
+        self.cold.rcvq_space = self
             .receive_capacity
             .min(10 * usize::from(self.advertised_payload_mss()));
-        if self.deferred_tfo_push {
-            self.deferred_tfo_push = false;
-            let end = self.iss.wrapping_add(1 + self.fast_open_initial as u32);
+        if self.cold.deferred_tfo_push {
+            self.cold.deferred_tfo_push = false;
+            let end = self.cold.iss.wrapping_add(1 + self.cold.fast_open_initial as u32);
             let remaining = end.distance_from(self.send_base) as usize;
             // ACK processing has already reclaimed accepted SYN data. Promote
             // only its still-buffered original endpoint, not later queued data.
@@ -6010,11 +6540,11 @@ impl Connection {
                 self.send.finish_send(pool, remaining - 1, true, false);
             }
         }
-        if self.fast_open_initial != 0 && self.snd_nxt.after(self.snd_una) {
-            self.fast_open_retry = Some((self.snd_una, self.snd_nxt));
+        if self.cold.fast_open_initial != 0 && self.snd_nxt.after(self.snd_una) {
+            self.cold.fast_open_retry = Some((self.snd_una, self.snd_nxt));
         }
         self.handshake_complete = true;
-        self.ack_engine_initialized = core::mem::take(&mut self.fast_open_write_pending);
+        self.ack_engine_initialized = core::mem::take(&mut self.cold.fast_open_write_pending);
         if self.config.adaptive_ack {
             self.ack_receive = Some((self.now, false));
             if self.ack_engine_initialized {
@@ -6023,10 +6553,10 @@ impl Connection {
             }
         }
         self.last_data_received = self.now;
-        if let Some(deferred) = self.deferred_syn.take() {
+        if let Some(deferred) = self.cold.deferred_syn.take() {
             let count = self.receive.promote_syn().expect("staged SYN prefix");
             self.received_total = count as u64;
-            self.rcv_up = deferred.urgent;
+            self.cold.rcv_up = deferred.urgent;
             if count != 0 {
                 self.last_data_received = deferred.received_at;
             }
@@ -6051,9 +6581,9 @@ impl Connection {
             .raise_if(Signal::Pushed, self.receive.take_push());
         // An admitted active opener already published its urgent endpoint with
         // the early receive prefix. Establishment must not notify it again.
-        if self.passive_open || !self.fast_open_early {
+        if self.cold.passive_open || !self.cold.fast_open_early {
             self.events
-                .urgent(if self.read_closed { None } else { self.rcv_up });
+                .urgent(if self.read_closed { None } else { self.cold.rcv_up });
         }
         if self.receive.eof() {
             self.events.raise(Signal::HalfClosed);
@@ -6085,10 +6615,10 @@ impl Connection {
     //= reason=Terminal entry disables receive/send ECN commitment and clears echo/CWR; TIME-WAIT/CLOSED tests assert ignored negotiation and fresh same-tuple connections require new setup.
     //# When a TCP host enters TIME-WAIT or CLOSED state, it should ignore any previous state about the negotiation of ECN for that connection.
     fn terminal(&mut self, reason: CloseReason) {
-        if self.deferred_syn.take().is_some() {
+        if self.cold.deferred_syn.take().is_some() {
             let next = self.receive.next();
             self.receive.clear();
-            self.rx_timestamps.clear();
+            self.cold.rx_timestamps.clear();
             self.receive
                 .reset_start(next)
                 .expect("cleared receive buffer");
@@ -6097,38 +6627,38 @@ impl Connection {
             self.refresh_work = true;
         }
         self.state = State::Closed;
-        self.local_resource = None;
-        self.repair_undo = None;
+        self.cold.local_resource = None;
+        self.cold.repair_undo = None;
         self.abandon_ptb();
         self.congestion.commit_probe_response();
-        if let Some(p) = &mut self.pmtud {
+        if let Some(p) = &mut self.cold.pmtud {
             p.terminal();
         }
-        self.tx_timestamps.cancel_from(0);
-        self.pacing_deadline = None;
-        self.pacer = Pacer::default();
+        self.cold.tx_timestamps.cancel_from(0);
+        self.cold.pacing_deadline = None;
+        self.cold.pacer = Pacer::default();
         self.reset_tlp();
         self.rack.deadline = None;
         self.congestion.end_ecn_prr();
-        self.prr = None;
-        self.sack_recovery = None;
-        self.sack_guard = None;
-        self.sack_post_rto = None;
-        self.sack_fallback = None;
-        self.scoreboard.clear();
-        self.growth_dupack_bytes = 0;
+        self.cold.prr = None;
+        self.cold.sack_recovery = None;
+        self.cold.sack_guard = None;
+        self.cold.sack_post_rto = None;
+        self.cold.sack_fallback = None;
+        self.cold.scoreboard.clear();
+        self.cold.growth_dupack_bytes = 0;
         self.ecn_echo = false;
         self.ecn_cwr_pending = false;
-        self.ecn_pause = None;
-        self.ecn_backoff = None;
+        self.cold.ecn_pause = None;
+        self.cold.ecn_backoff = None;
         self.ecn_sent_setup = false;
-        self.fast_open_retry = None;
-        self.deferred_tfo_push = false;
+        self.cold.fast_open_retry = None;
+        self.cold.deferred_tfo_push = false;
         self.reason = Some(reason);
         self.send.release_shared();
         self.events.closed(reason);
         if reason != CloseReason::Aborted {
-            self.pending_rst = None;
+            self.cold.pending_rst = None;
         }
         // Only a normal close keeps its send queue until release, as
         // Linux's tcp_done and tcp_close do; the queue is empty there but
@@ -6143,7 +6673,7 @@ impl Connection {
         self.ack_pending = false;
         self.ack_receive = None;
         self.ack_engine_initialized = false;
-        self.fast_open_write_pending = false;
+        self.cold.fast_open_write_pending = false;
         self.ack_interactive = false;
         self.ack_quick = 0;
         self.ack_ato = u64::from(self.ack_floor);
@@ -6155,13 +6685,13 @@ impl Connection {
         self.send_deadline = Some(None);
         self.loss_timer = None;
         self.ack_deadline = None;
-        self.persist_deadline = None;
-        self.shrink_unanswered_since = None;
-        self.sws_deadline = None;
-        self.cork_deadline = None;
-        self.cork_flush = None;
-        self.time_wait_deadline = None;
-        self.keepalive_deadline = None;
+        self.cold.persist_deadline = None;
+        self.cold.shrink_unanswered_since = None;
+        self.cold.sws_deadline = None;
+        self.cold.cork_deadline = None;
+        self.cold.cork_flush = None;
+        self.cold.time_wait_deadline = None;
+        self.cold.keepalive_deadline = None;
     }
 
     // Lingers for the configured time_wait_us rather than RFC 9293's 2xMSL
@@ -6170,7 +6700,7 @@ impl Connection {
     fn time_wait(&mut self) {
         self.terminal(CloseReason::Normal);
         self.state = State::TimeWait;
-        self.time_wait_deadline = Some(
+        self.cold.time_wait_deadline = Some(
             self.now
                 .saturating_add(self.config.timebase.ticks_from_us(self.config.time_wait_us)),
         );
@@ -6184,9 +6714,9 @@ impl Connection {
         self.config
             .timebase
             .ticks_from_us(if self.handshake_pending() {
-                self.config.user_timeout_us.max(180_000_000)
+                self.user_timeout_us.max(180_000_000)
             } else {
-                self.config.user_timeout_us
+                self.user_timeout_us
             })
     }
 
@@ -6196,7 +6726,7 @@ impl Connection {
             || (self.synchronized()
                 && (self.send.len() != 0
                     || self.flight() != 0
-                    || self.shutdown && self.fin_sequence.is_none()))
+                    || self.shutdown && self.cold.fin_sequence.is_none()))
     }
 
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.6.1
@@ -6236,16 +6766,16 @@ impl Connection {
             }
             let pending = self.send.len() != 0
                 || self.flight() != 0
-                || self.shutdown && self.fin_sequence.is_none();
+                || self.shutdown && self.cold.fin_sequence.is_none();
             if !pending && self.state != State::FinWait2 {
                 return None;
             }
             if self.snd_wnd == 0 && pending {
                 // Persist backoff is not evidence of peer failure. Only start the
                 // liveness timeout once a probe has actually gone unanswered.
-                self.persist_unanswered_since?
+                self.cold.persist_unanswered_since?
             } else if self.flight() > self.snd_wnd {
-                self.shrink_unanswered_since?
+                self.cold.shrink_unanswered_since?
             } else {
                 self.progress_at
             }
@@ -6260,15 +6790,15 @@ impl Connection {
             || (self.synchronized()
                 && (self.send.len() != 0
                     || self.flight() != 0
-                    || self.shutdown && self.fin_sequence.is_none()))
+                    || self.shutdown && self.cold.fin_sequence.is_none()))
     }
 
     pub(crate) fn application_deadline(&self) -> Option<Instant> {
-        self.application_timeout_us
+        self.cold.application_timeout_us
             .filter(|_| self.application_timer_needed())
             .and_then(|timeout| {
-                self.local_resource
-                    .map_or(Some(self.application_progress_at), |r| r.epoch)
+                self.cold.local_resource
+                    .map_or(Some(self.cold.application_progress_at), |r| r.epoch)
                     .map(|epoch| epoch.saturating_add(self.config.timebase.ticks_from_us(timeout)))
             })
     }
@@ -6303,8 +6833,8 @@ impl Connection {
             self.tlp_pending = false;
             self.clear_persist();
             self.update_cork_flush();
-            self.cork_deadline = None;
-            self.sws_deadline = None;
+            self.cold.cork_deadline = None;
+            self.cold.sws_deadline = None;
             self.sws_override = false;
             self.arm_idle_keepalive();
             self.select_loss_timer();
@@ -6331,38 +6861,38 @@ impl Connection {
         }
         let pending = queued != 0
             || flight != 0
-            || self.shutdown && self.fin_sequence.is_none();
+            || self.shutdown && self.cold.fin_sequence.is_none();
         //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.6
         //# If the window shrinks to zero, the TCP implementation MUST probe it in the
         //# standard way (described below) (MUST-35).
         // Early response coalescing is live, but loss/persist timing stays SYN-owned.
         if !early_response && self.snd_wnd == 0 && pending {
-            if self.prr.is_some() {
+            if self.cold.prr.is_some() {
                 // Complete the PRR episode before zero-window probes.
                 self.congestion.complete_prr();
-                self.sack_guard = self.sack_recovery.map(|r| r.recovery_point);
-                self.sack_recovery = None;
+                self.cold.sack_guard = self.cold.sack_recovery.map(|r| r.recovery_point);
+                self.cold.sack_recovery = None;
                 self.congestion.end_ecn_prr();
-                self.prr = None;
+                self.cold.prr = None;
                 self.congestion.cancel_prr_recovery();
                 self.reset_limited_transmit();
             }
             self.rack.deadline = None;
-            if self.persist_interval == 0 {
-                self.persist_interval = self.rto();
+            if self.cold.persist_interval == 0 {
+                self.cold.persist_interval = self.rto();
             }
             if flight == 0 {
-                if self.persist_deadline.is_none() && !self.probe_pending {
-                    self.persist_deadline = Some(self.now.saturating_add(self.persist_interval));
+                if self.cold.persist_deadline.is_none() && !self.probe_pending {
+                    self.cold.persist_deadline = Some(self.now.saturating_add(self.cold.persist_interval));
                 }
                 self.rto_deadline = None;
             } else {
                 // Outstanding bytes use RTO, including the required post-PTO
                 // fallback. Unsent-only work uses ZWP; both expirations probe
                 // a closed window with the same exponential backoff.
-                self.persist_deadline = None;
+                self.cold.persist_deadline = None;
                 if self.rto_deadline.is_none() && !self.probe_pending {
-                    self.rto_deadline = Some(self.now.saturating_add(self.persist_interval));
+                    self.rto_deadline = Some(self.now.saturating_add(self.cold.persist_interval));
                 }
             }
         } else if !early_response {
@@ -6379,7 +6909,7 @@ impl Connection {
         if idle {
             self.arm_idle_keepalive();
         } else {
-            self.keepalive_deadline = None;
+            self.cold.keepalive_deadline = None;
             self.keepalive_pending = false;
         }
         if restart_probe {
@@ -6397,33 +6927,33 @@ impl Connection {
             && (self.cork || self.more)
             && !self.shutdown
             && self
-                .cork_flush
+                .cold.cork_flush
                 .is_none_or(|end| self.send_base.wrapping_add(self.send.len() as u32).after(end))
         {
             // Linux tcp(7): corking has a 200ms ceiling. Like all timers this
             // is caller-clock time, and does not override transport admission.
-            if self.cork_deadline.is_none() {
-                self.cork_deadline = Some(
+            if self.cold.cork_deadline.is_none() {
+                self.cold.cork_deadline = Some(
                     self.now
                         .saturating_add(self.config.timebase.ticks_from_us(200_000)),
                 );
                 self.rare_timers.set(true);
             }
         } else {
-            self.cork_deadline = None;
+            self.cold.cork_deadline = None;
         }
         //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.2
         //= reason=SWS override, retransmission and user deadlines require driver servicing.
         //# MUST NOT buffer data indefinitely (MUST-60),
         if unsent && self.snd_wnd != 0 {
-            if self.sws_deadline.is_none() && !self.sws_override {
-                self.sws_deadline = Some(
+            if self.cold.sws_deadline.is_none() && !self.sws_override {
+                self.cold.sws_deadline = Some(
                     self.now
                         .saturating_add(self.config.timebase.ticks_from_us(SWS_OVERRIDE_US)),
                 );
             }
         } else {
-            self.sws_deadline = None;
+            self.cold.sws_deadline = None;
             self.sws_override = false;
         }
     }
@@ -6435,19 +6965,19 @@ impl Connection {
     fn arm_submitted_stream(&mut self, unsent: u32) {
         debug_assert_eq!(self.state, State::Established);
         debug_assert!(self.flight() != 0 && self.snd_wnd != 0 && self.rto_deadline.is_some());
-        debug_assert!(self.stream_output_only() && self.pmtud.is_none());
+        debug_assert!(self.stream_output_only() && self.cold.pmtud.is_none());
         self.clear_persist();
         let sws = if unsent == 0 {
             // Selection already cleared SWS. Only the cork flush boundary
             // and its timer need settling when the last queued byte leaves.
             self.update_cork_flush();
-            self.cork_deadline = None;
+            self.cold.cork_deadline = None;
             None
         } else {
             self.arm_send_queue(true);
-            self.sws_deadline
+            self.cold.sws_deadline
         };
-        self.keepalive_deadline = None;
+        self.cold.keepalive_deadline = None;
         if let Some(rto) = self.rto_deadline
             && rto > self.now
             && let Some(packets) = self.tlp_arm_packets::<true>()
@@ -6474,13 +7004,13 @@ impl Connection {
     #[cfg(debug_assertions)]
     fn assert_arm_submitted_stream_invariants(&self) {
         debug_assert!(!self.early_response_eligible() && self.synchronized());
-        debug_assert!(!self.keepalive_pending && self.keepalive_deadline.is_none());
+        debug_assert!(!self.keepalive_pending && self.cold.keepalive_deadline.is_none());
         debug_assert!(!self.tlp_pending);
         debug_assert!(
             !self.probe_pending
-                && self.persist_interval == 0
-                && self.persist_unanswered_since.is_none()
-                && self.persist_deadline.is_none(),
+                && self.cold.persist_interval == 0
+                && self.cold.persist_unanswered_since.is_none()
+                && self.cold.persist_deadline.is_none(),
             "submitted stream left stale persist state"
         );
         let expected_packets = self.tlp_arm_packets::<false>();
@@ -6500,8 +7030,8 @@ impl Connection {
     fn arm_after_write(&mut self, was_idle: bool) {
         if self.state != State::Established
             || self.snd_wnd == 0
-            || self.pmtud.is_some()
-            || self.persist_interval != 0
+            || self.cold.pmtud.is_some()
+            || self.cold.persist_interval != 0
             || self.flight() != 0 && self.rto_deadline.is_none()
         {
             self.arm_work();
@@ -6517,18 +7047,18 @@ impl Connection {
         let send = if was_idle {
             // SWS was armed no later than now + SWS_OVERRIDE_US. The
             // user epoch just began, so only a shorter timeout can win.
-            let queue = match self.sws_deadline {
-                Some(at) if self.config.user_timeout_us >= SWS_OVERRIDE_US => Some(at),
+            let queue = match self.cold.sws_deadline {
+                Some(at) if self.user_timeout_us >= SWS_OVERRIDE_US => Some(at),
                 sws => first_timer(sws, Some(self.progress_deadline())),
             };
             first_timer(self.loss_timer.map(|(_, at)| at), queue)
         } else if let Some(old) = self.send_deadline {
-            first_timer(old, self.sws_deadline)
+            first_timer(old, self.cold.sws_deadline)
         } else {
             self.active_send_deadline()
         };
         self.send_deadline = Some(send);
-        self.keepalive_deadline = None;
+        self.cold.keepalive_deadline = None;
         self.keepalive_pending = false;
         #[cfg(debug_assertions)]
         self.assert_arm_after_write_invariants();
@@ -6540,19 +7070,19 @@ impl Connection {
         let user = if self.flight() <= self.snd_wnd {
             Some(self.progress_deadline())
         } else {
-            self.shrink_unanswered_since.map(|epoch| {
-                epoch.saturating_add(self.config.timebase.ticks_from_us(self.config.user_timeout_us))
+            self.cold.shrink_unanswered_since.map(|epoch| {
+                epoch.saturating_add(self.config.timebase.ticks_from_us(self.user_timeout_us))
             })
         };
         first_timer(
-            first_timer(self.loss_timer.map(|(_, at)| at), self.sws_deadline),
+            first_timer(self.loss_timer.map(|(_, at)| at), self.cold.sws_deadline),
             user,
         )
     }
 
     fn progress_deadline(&self) -> Instant {
         self.progress_at
-            .saturating_add(self.config.timebase.ticks_from_us(self.config.user_timeout_us))
+            .saturating_add(self.config.timebase.ticks_from_us(self.user_timeout_us))
     }
 
     // Pure `&self` verification that `arm_work()` would make no further state
@@ -6567,9 +7097,9 @@ impl Connection {
         );
         debug_assert!(
             !self.probe_pending
-                && self.persist_interval == 0
-                && self.persist_unanswered_since.is_none()
-                && self.persist_deadline.is_none(),
+                && self.cold.persist_interval == 0
+                && self.cold.persist_unanswered_since.is_none()
+                && self.cold.persist_deadline.is_none(),
             "write left stale persist state"
         );
         debug_assert!(
@@ -6589,23 +7119,23 @@ impl Connection {
 
     fn clear_persist(&mut self) {
         self.probe_pending = false;
-        self.persist_interval = 0;
-        self.persist_unanswered_since = None;
-        self.persist_deadline = None;
+        self.cold.persist_interval = 0;
+        self.cold.persist_unanswered_since = None;
+        self.cold.persist_deadline = None;
     }
 
     fn update_cork_flush(&mut self) {
-        if self.cork_flush.is_some_and(|end| !end.after(self.snd_nxt)) {
-            self.cork_flush = None;
+        if self.cold.cork_flush.is_some_and(|end| !end.after(self.snd_nxt)) {
+            self.cold.cork_flush = None;
         }
     }
 
     fn arm_idle_keepalive(&mut self) {
-        if let Some(keepalive) = self.config.keepalive
-            && self.keepalive_deadline.is_none()
+        if let Some(keepalive) = self.cold.keepalive
+            && self.cold.keepalive_deadline.is_none()
             && !self.keepalive_pending
         {
-            self.keepalive_deadline = Some(
+            self.cold.keepalive_deadline = Some(
                 self.last_received
                     .saturating_add(self.config.timebase.ticks_from_us(keepalive.idle_us)),
             );
@@ -6678,12 +7208,13 @@ impl Connection {
         if !data.is_empty() {
             // No fallible operation follows write acceptance: these slots are
             // already allocated, and this exclusive borrow reserves admission.
-            self.tx_timestamps.admit(request)?;
+            self.cold.tx_timestamps.admit(request)?;
         }
         let count = self.write_with_options_and_notsent_lowat(data, more, end_of_record, lowat)?;
         if count != 0 {
             let target = self.acknowledged + self.send.len() as u64 - 1;
-            self.tx_timestamps.insert(request, target);
+            self.cold.tx_timestamps.insert(request, target);
+            self.has_tx_timestamps = true;
         }
         Ok(count)
     }
@@ -6710,7 +7241,7 @@ impl Connection {
         {
             return Err(Error::InvalidState);
         }
-        self.tx_timestamps.admit(request)?;
+        self.cold.tx_timestamps.admit(request)?;
         let room = self.admission_room(lowat, space);
         if room == 0 {
             Err(Error::WouldBlock)
@@ -6777,9 +7308,9 @@ impl Connection {
     pub(crate) fn ledgers_reclaimable(&self) -> bool {
         debug_assert_eq!(
             self.large_ledgers,
-            self.rack.allocation_bytes() + self.scoreboard.storage_bytes() > LEDGER_RESERVE
+            self.rack.allocation_bytes() + self.cold.scoreboard.storage_bytes() > LEDGER_RESERVE
         );
-        self.large_ledgers && self.send.len() == 0 && self.rack.len() == 0 && self.scoreboard.is_empty()
+        self.large_ledgers && self.send.len() == 0 && self.rack.len() == 0 && self.cold.scoreboard.is_empty()
     }
 
     // Whether the send ring holds more than SEND_RING_RESERVE with nothing
@@ -6813,7 +7344,7 @@ impl Connection {
 
     #[cfg(test)]
     pub(crate) fn ledger_bytes(&self) -> usize {
-        self.rack.allocation_bytes() + self.scoreboard.storage_bytes()
+        self.rack.allocation_bytes() + self.cold.scoreboard.storage_bytes()
     }
 
     // Whether a terminal other than a normal close left the send queue and
@@ -6835,7 +7366,7 @@ impl Connection {
         self.send.clear_chunks(pool);
         self.send.release();
         self.rack.purge();
-        self.scoreboard.release();
+        self.cold.scoreboard.release();
         self.large_ledgers = false;
     }
 
@@ -6843,7 +7374,7 @@ impl Connection {
     // allocates, and the next write grows them again.
     pub(crate) fn reclaim_ledgers(&mut self) {
         self.rack.release();
-        self.scoreboard.release();
+        self.cold.scoreboard.release();
         self.large_ledgers = false;
     }
 
@@ -6853,7 +7384,7 @@ impl Connection {
     fn split_bound(&self) -> SplitBound {
         SplitBound {
             queued: self.send.len(),
-            limit: self.config.send_capacity,
+            limit: self.send_capacity,
         }
     }
 
@@ -6906,12 +7437,12 @@ impl Connection {
 
     fn refresh_work_held(&self) -> bool {
         self.send_expand_pending
-            || self.loss_events != crate::LossCounters::default()
+            || self.cold.loss_events != crate::LossCounters::default()
             || self.rack.split_refusals != 0
-            || self.fast_open_learned.is_some()
-            || self.fast_open_peer_reset
-            || self.iw_setup_loss
-            || self.route_advice_pending
+            || self.cold.fast_open_learned.is_some()
+            || self.cold.fast_open_peer_reset
+            || self.cold.iw_setup_loss
+            || self.cold.route_advice_pending
     }
 
     pub(crate) fn take_split_refusals(&mut self) -> u64 {
@@ -6958,7 +7489,7 @@ impl Connection {
     // Entries both ledgers hold allocated: the RACK ledger's, as far as the
     // scoreboard has a range for every two.
     fn ledger_capacity(&self) -> usize {
-        self.rack.capacity().min(self.scoreboard.admitted_entries())
+        self.rack.capacity().min(self.cold.scoreboard.admitted_entries())
     }
 
     // Entries the RACK ledger holds once `live` queued bytes have all been
@@ -6995,7 +7526,7 @@ impl Connection {
     fn ledger_growth(&self, live: usize) -> (usize, usize) {
         let entries = self.ledger_entries(live);
         let needed = entries.saturating_add(SPARE);
-        let ceiling = SplitBound::entries(self.config.send_capacity).saturating_add(SPARE);
+        let ceiling = SplitBound::entries(self.send_capacity).saturating_add(SPARE);
         let doubled = entries.max(LEDGER_INITIAL_SEGMENTS).saturating_mul(2).saturating_add(SPARE);
         let wanted = doubled.max(needed).min(ceiling);
         let target = doubled
@@ -7031,7 +7562,7 @@ impl Connection {
     // sk_wmem_queued is below tcp_wmem[0] allocate under pressure
     // (__sk_mem_raise_allocated), so that RFC 7323 still works.
     pub(crate) fn send_below_min(&self) -> bool {
-        self.send.len() < self.send_min
+        self.send.len() < self.cold.send_min
     }
 
     // A tuned send limit falls to what is queued, but not below its floor:
@@ -7046,8 +7577,8 @@ impl Connection {
             return;
         }
         let limit = (self.send.len() + self.allocated_send_room_in(pool).max(approved))
-            .max(self.send_min);
-        if limit < self.config.send_capacity {
+            .max(self.cold.send_min);
+        if limit < self.send_capacity {
             self.set_send_limit(limit);
         }
     }
@@ -7064,8 +7595,8 @@ impl Connection {
         let segments = (self.congestion.cwnd() as usize / mss)
             .max(10)
             .max(self.rack.reordering as usize + 1);
-        let limit = segments.saturating_mul(2 * mss).min(self.send_max);
-        if limit > self.config.send_capacity {
+        let limit = segments.saturating_mul(2 * mss).min(self.cold.send_max);
+        if limit > self.send_capacity {
             self.set_send_limit(limit);
         }
     }
@@ -7119,16 +7650,16 @@ impl Connection {
     // timestamps and the user, local and path ceilings. Fast Open installs
     // a cached or default peer MSS before the SYN-ACK updates `mss`.
     fn set_send_limit(&mut self, limit: usize) {
-        self.config.send_capacity = limit;
+        self.send_capacity = limit;
         self.send.set_limit(limit);
         self.refresh_send_space();
     }
 
     fn send_quantum(&self) -> usize {
-        let base = if self.tuple.local.is_ipv4() { 20 } else { 40 };
+        let base = if self.cold.tuple.local.is_ipv4() { 20 } else { 40 };
         let options = usize::from(self.ip_header_len - base) + if self.timestamps { 12 } else { 0 };
         self.mss
-            .min(usize::from(self.peer_mss).saturating_sub(options).max(1))
+            .min(usize::from(self.cold.peer_mss).saturating_sub(options).max(1))
     }
 
     //= https://www.rfc-editor.org/rfc/rfc1191#section-6.4
@@ -7161,10 +7692,10 @@ impl Connection {
     }
 
     fn calculate_send_space(&self) -> usize {
-        if self.managed_path.is_some() {
-            rounded_send_space(self.config.send_capacity, self.send_quantum())
+        if self.cold.managed_path.is_some() {
+            rounded_send_space(self.send_capacity, self.send_quantum())
         } else {
-            self.config.send_capacity
+            self.send_capacity
         }
     }
 
@@ -7261,7 +7792,7 @@ impl Connection {
             )
             && self.stream_writable(lowat)
             && self.acknowledged < u64::MAX - self.send.len() as u64
-            && self.tx_timestamps.admit(request).is_ok()
+            && self.cold.tx_timestamps.admit(request).is_ok()
     }
 
     // Fresh payload a managed connection may newly transmit: C less the
@@ -7270,7 +7801,7 @@ impl Connection {
     // flight, no new payload leaves until ACK progress reopens it. A raw
     // Endpoint keeps its legacy output, bounded by its windows alone.
     fn fresh_send_allowance(&self) -> usize {
-        if self.managed_path.is_none() {
+        if self.cold.managed_path.is_none() {
             return usize::MAX;
         }
         self.send_space()
@@ -7368,7 +7899,7 @@ impl Connection {
             return Ok(0);
         }
         if let Some(request) = timestamp {
-            self.tx_timestamps.admit(request)?;
+            self.cold.tx_timestamps.admit(request)?;
         }
         // What the write would take with memory to grow: a refused write
         // tries again.
@@ -7418,7 +7949,7 @@ impl Connection {
         let fits = if live <= self.mss
             && held < LEDGER_INITIAL_SEGMENTS
             && self.rack.capacity() >= INITIAL_WANTED
-            && self.scoreboard.admits_entries(INITIAL_WANTED)
+            && self.cold.scoreboard.admits_entries(INITIAL_WANTED)
         {
             true
         } else {
@@ -7435,7 +7966,7 @@ impl Connection {
                     let bytes = free.saturating_mul(self.mss.max(1));
                     live <= bytes || self.notsent_bytes().saturating_add(accepted) <= bytes
                 }
-            } || capacity >= SplitBound::entries(self.config.send_capacity).saturating_add(SPARE)
+            } || capacity >= SplitBound::entries(self.send_capacity).saturating_add(SPARE)
         };
         debug_assert_eq!(fits, self.ledger_growth(live).0 <= self.ledger_capacity());
         fits
@@ -7530,7 +8061,7 @@ impl Connection {
         } else {
             self.rack.growth_bytes(target)?
         };
-        let scoreboard = if self.scoreboard.admits_entries(wanted) {
+        let scoreboard = if self.cold.scoreboard.admits_entries(wanted) {
             0
         } else {
             Scoreboard::allocation_bytes(target)?
@@ -7577,7 +8108,7 @@ impl Connection {
         };
         let grow_entries = !self.send.has_entry_room(needed_entries);
         let grow_rack = self.rack.capacity() < wanted;
-        let grow_scoreboard = !self.scoreboard.admits_entries(wanted);
+        let grow_scoreboard = !self.cold.scoreboard.admits_entries(wanted);
         if chunk_cost == 0 && !grow_entries && !grow_rack && !grow_scoreboard {
             return Ok(());
         }
@@ -7593,7 +8124,7 @@ impl Connection {
             None
         };
         let scoreboard = if grow_scoreboard {
-            Some(self.scoreboard.grown(target).map_err(|_| staged)?)
+            Some(self.cold.scoreboard.grown(target).map_err(|_| staged)?)
         } else {
             None
         };
@@ -7623,10 +8154,10 @@ impl Connection {
             self.rack.commit_growth(rack, target);
         }
         if let Some(scoreboard) = scoreboard {
-            self.scoreboard = scoreboard;
+            self.cold.scoreboard = scoreboard;
         }
         self.large_ledgers =
-            self.rack.allocation_bytes() + self.scoreboard.storage_bytes() > LEDGER_RESERVE;
+            self.rack.allocation_bytes() + self.cold.scoreboard.storage_bytes() > LEDGER_RESERVE;
         Ok(())
     }
 
@@ -7686,7 +8217,7 @@ impl Connection {
         self.send.finish_append(!more, end_of_record);
         if application_idle {
             self.progress_at = self.now;
-            self.application_progress_at = self.now;
+            self.cold.application_progress_at = self.now;
         }
         self.arm_after_write(application_idle);
         Ok(accepted)
@@ -7783,7 +8314,8 @@ impl Connection {
         let count = self.enqueue_prepared_in(pool, data, None, push, more, end_of_record, room)?;
         if let Some(request) = request {
             let target = self.acknowledged + self.send.len() as u64 - 1;
-            self.tx_timestamps.insert(request, target);
+            self.cold.tx_timestamps.insert(request, target);
+            self.has_tx_timestamps = true;
         }
         Ok(count)
     }
@@ -7828,7 +8360,7 @@ impl Connection {
         self.send.finish_append(push, end_of_record);
         if application_idle {
             self.progress_at = self.now;
-            self.application_progress_at = self.now;
+            self.cold.application_progress_at = self.now;
         }
         self.arm_after_write(application_idle);
         Ok(accepted)
@@ -7850,7 +8382,7 @@ impl Connection {
     ) -> Result<usize, Error> {
         let count = self.write_prepared_in(pool, data, true, false, false, room, None)?;
         if count != 0 {
-            self.snd_up = Some(self.send_base.wrapping_add(self.send.len() as u32));
+            self.cold.snd_up = Some(self.send_base.wrapping_add(self.send.len() as u32));
         }
         Ok(count)
     }
@@ -7866,7 +8398,7 @@ impl Connection {
             //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.5
             //# The urgent pointer MUST point to the sequence number of the octet
             //# following the urgent data (MUST-62).
-            self.snd_up = Some(self.send_base.wrapping_add(self.send.len() as u32));
+            self.cold.snd_up = Some(self.send_base.wrapping_add(self.send.len() as u32));
         }
         Ok(count)
     }
@@ -7896,7 +8428,7 @@ impl Connection {
         // An on-wire urgent endpoint cannot be retracted: retain even unsent
         // bytes covered by it beyond the offered window.
         let advertised = self
-            .advertised_snd_up
+            .cold.advertised_snd_up
             .map_or(0, |end| end.distance_from(self.send_base) as usize);
         // FLUSH discards only to the right of the offered send window, not
         // all unsent data (which may merely be waiting for congestion control).
@@ -7908,24 +8440,24 @@ impl Connection {
         };
         let retained = sent.max(advertised).max(window_prefix).min(self.send.len());
         let discarded = self.send.len() - retained;
-        if self.deferred_tfo_push {
-            let end = self.iss.wrapping_add(1 + self.fast_open_initial as u32);
+        if self.cold.deferred_tfo_push {
+            let end = self.cold.iss.wrapping_add(1 + self.cold.fast_open_initial as u32);
             let remaining = end.distance_from(self.send_base) as usize;
             // Discarding the original mark must not let replacement bytes at
             // the same sequence numbers inherit the deferred PUSH.
             if end.after(self.send_base) && remaining > retained && remaining <= self.send.len() {
-                self.deferred_tfo_push = false;
+                self.cold.deferred_tfo_push = false;
             }
         }
-        self.tx_timestamps
+        self.cold.tx_timestamps
             .cancel_from(self.acknowledged + retained as u64);
         self.send.truncate(pool, retained);
         let end = self.send_base.wrapping_add(retained as u32);
-        if self.cork_flush.is_some_and(|flush| flush.after(end)) {
-            self.cork_flush = Some(end);
+        if self.cold.cork_flush.is_some_and(|flush| flush.after(end)) {
+            self.cold.cork_flush = Some(end);
         }
-        if self.snd_up.is_some_and(|up| up.after(end)) {
-            self.snd_up = (retained != 0).then_some(end);
+        if self.cold.snd_up.is_some_and(|up| up.after(end)) {
+            self.cold.snd_up = (retained != 0).then_some(end);
         }
         if discarded != 0 && self.stream_writable(None) {
             self.send_backpressured = false;
@@ -7999,7 +8531,7 @@ impl Connection {
         if out.is_empty() {
             return Err(Error::InvalidArgument);
         }
-        if self.handshake_pending() && !self.fast_open_early {
+        if self.handshake_pending() && !self.cold.fast_open_early {
             return Err(Error::WouldBlock);
         }
         let count = self.receive.peek(out);
@@ -8050,7 +8582,7 @@ impl Connection {
         //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.3
         //# If there are other controls or text in the segment, queue them for
         //# processing after the ESTABLISHED state has been reached, return.
-        if self.handshake_pending() && !self.fast_open_early {
+        if self.handshake_pending() && !self.cold.fast_open_early {
             return Err(Error::WouldBlock);
         }
         if self.receive.readable() == 0 && !self.receive.eof() {
@@ -8066,9 +8598,55 @@ impl Connection {
         let (count, storage) = self.receive.read_with_storage(out);
         self.receive_used -= count;
         self.received_read = self.received_read.saturating_add(count as u64);
-        self.rx_timestamps.consumed(self.received_read);
+        if self.has_rx_timestamps {
+            self.cold.rx_timestamps.consumed(self.received_read);
+        }
         let update = count != 0 && self.read_window_update();
         (count, update, storage)
+    }
+
+    pub(crate) fn peek_frames_bytes(&self, max_frames: usize) -> usize {
+        self.receive.peek_frames_bytes(max_frames)
+    }
+
+    #[inline(always)]
+    pub(crate) fn read_frames_stream(
+        &mut self,
+        out: &mut [Option<crate::RxFrame>],
+    ) -> Result<(usize, usize, bool, usize), Error> {
+        if self.read_closed {
+            return Err(Error::InvalidState);
+        }
+        if out.is_empty() {
+            return Err(Error::InvalidArgument);
+        }
+        if self.state == State::Closed
+            && (self.reason != Some(CloseReason::Normal) || !self.receive.eof())
+        {
+            return Err(Error::InvalidState);
+        }
+        if self.handshake_pending() && !self.cold.fast_open_early {
+            return Err(Error::WouldBlock);
+        }
+        if self.receive.readable() == 0 && !self.receive.eof() {
+            return Err(Error::WouldBlock);
+        }
+        Ok(self.consume_frames_stream(out))
+    }
+
+    #[inline(always)]
+    pub(crate) fn consume_frames_stream(
+        &mut self,
+        out: &mut [Option<crate::RxFrame>],
+    ) -> (usize, usize, bool, usize) {
+        let (frames, count, storage) = self.receive.read_frames_with_storage(out);
+        self.receive_used -= count;
+        self.received_read = self.received_read.saturating_add(count as u64);
+        if self.has_rx_timestamps {
+            self.cold.rx_timestamps.consumed(self.received_read);
+        }
+        let update = count != 0 && self.read_window_update();
+        (frames, count, update, storage)
     }
 
     // A read made room: ACK now if the window it opens is worth an update.
@@ -8106,7 +8684,7 @@ impl Connection {
 
     #[cfg(test)]
     pub(crate) fn receive_space(&self) -> usize {
-        self.rcvq_space
+        self.cold.rcvq_space
     }
 
     // Linux's tcp_rcv_rtt_update: a sample of `sample` microseconds. A
@@ -8190,7 +8768,7 @@ impl Connection {
         } else {
             rtt_us
         };
-        self.now.saturating_sub(self.rcvq_time) >= rtt_ticks
+        self.now.saturating_sub(self.cold.rcvq_time) >= rtt_ticks
     }
 
     // Linux's tcp_rcv_space_adjust, after a read: once a receiver RTT has
@@ -8201,14 +8779,14 @@ impl Connection {
     // Linux reads the cached tcp_mstamp.
     #[inline(never)]
     fn receive_space_adjust(&mut self) {
-        let copied = (self.received_read - self.rcvq_seq) as i64 - self.receive.readable() as i64;
-        let target = if copied > self.rcvq_space as i64 {
+        let copied = (self.received_read - self.cold.rcvq_seq) as i64 - self.receive.readable() as i64;
+        let target = if copied > self.cold.rcvq_space as i64 {
             self.rcvbuf_grow(copied as usize)
         } else {
             None
         };
-        self.rcvq_seq = self.received_read;
-        self.rcvq_time = self.now;
+        self.cold.rcvq_seq = self.received_read;
+        self.cold.rcvq_time = self.now;
         if let Some(target) = target {
             self.raise_receive_clamp(target);
         }
@@ -8223,8 +8801,8 @@ impl Connection {
     // window_clamp, a limit in window bytes, where Linux's rcvbuf counts
     // skb truesize (tcp_space_from_win).
     fn rcvbuf_grow(&mut self, copied: usize) -> Option<usize> {
-        let old = self.rcvq_space.max(1) as u64;
-        self.rcvq_space = copied;
+        let old = self.cold.rcvq_space.max(1) as u64;
+        self.cold.rcvq_space = copied;
         let copied = copied as u64;
         let mut window = 2 * copied;
         let rtt = u64::from(self.rcv_rtt_us8 >> 3);
@@ -8236,8 +8814,8 @@ impl Connection {
         if let Some(end) = self.receive.out_of_order_end() {
             window += u64::from(end.distance_from(self.receive.next()));
         }
-        let target = window.min(self.receive_max as u64) as usize;
-        (target > self.config.receive_capacity).then_some(target)
+        let target = window.min(self.cold.receive_max as u64) as usize;
+        (target > self.receive_capacity).then_some(target)
     }
 
     // Raises window_clamp to the `target` DRS asked for, as Linux's
@@ -8249,7 +8827,7 @@ impl Connection {
     //# A TCP receiver SHOULD NOT shrink the window, i.e., move the right window
     //# edge to the left (SHLD-14).
     fn raise_receive_clamp(&mut self, target: usize) {
-        self.config.receive_capacity = target;
+        self.receive_capacity = target;
         self.refresh_read_window_cutoff();
     }
 
@@ -8271,8 +8849,7 @@ impl Connection {
     // window_clamp is configured in window bytes (n0bw D2), so this is
     // win_from_space(sk_rcvbuf - sk_rmem_alloc) without double rounding.
     fn receive_free(&self) -> usize {
-        self.config
-            .receive_capacity
+        self.receive_capacity
             .saturating_sub(self.win_from_space(self.receive.rmem()))
     }
 
@@ -8341,7 +8918,7 @@ impl Connection {
     // segment whose halved cost fits its payload earns 2 * rcv_mss.
     fn grow_window_slow(&self, len: usize, truesize: usize) -> u32 {
         let mut truesize = self.win_from_space(truesize) >> 1;
-        let mut window = (self.receive_max.min(u32::MAX as usize) as u32) >> 1;
+        let mut window = (self.cold.receive_max.min(u32::MAX as usize) as u32) >> 1;
         while self.rcv_ssthresh <= window {
             if truesize <= len {
                 return 2 * u32::from(self.received_mss.value(self.receive_mss()));
@@ -8359,7 +8936,7 @@ impl Connection {
     // one 2 KiB skb (TCP_SKB_MIN_TRUESIZE, 2048 + 256 on x86_64), to which
     // Linux clamps every SO_RCVBUF.
     pub(crate) fn receive_limit(&self) -> usize {
-        let capacity = self.config.receive_capacity;
+        let capacity = self.receive_capacity;
         let (clamp, limit) = self.rcv_memory_limit.get();
         if clamp == capacity {
             return limit;
@@ -8374,7 +8951,7 @@ impl Connection {
     // Whether receive memory below tcp_rmem[0] (always granted under
     // pressure, as __sk_mem_raise_allocated guarantees SK_MEM_RECV).
     pub(crate) fn receive_below_min(&self) -> bool {
-        self.receive.rmem() < self.receive_min
+        self.receive.rmem() < self.cold.receive_min
     }
 
     // Linux's tcp_try_rmem_schedule for the accepted `count` bytes at
@@ -8442,9 +9019,9 @@ impl Connection {
         if pruned.frames == 0 {
             return false;
         }
-        self.receive_events.ofo_pruned += 1;
-        self.receive_events.pruned_frames += u64::from(pruned.frames);
-        self.receive_events.pruned_bytes += pruned.bytes as u64;
+        self.cold.receive_events.ofo_pruned += 1;
+        self.cold.receive_events.pruned_frames += u64::from(pruned.frames);
+        self.cold.receive_events.pruned_bytes += pruned.bytes as u64;
         self.refresh_work = true;
         true
     }
@@ -8458,7 +9035,8 @@ impl Connection {
     // direction: a fixed or locked one keeps offering its whole window, as
     // nothing would raise it again (grow_window runs on tuned ones only).
     fn prune_queue(&mut self, seq: Seq) -> bool {
-        self.receive_events.prune_called += 1;
+        self.cold.receive_events.prune_called += 1;
+        self.has_receive_events = true;
         let advmss = u32::from(self.advertised_payload_mss());
         if self.receive.rmem() >= self.receive_limit() {
             self.clamp_window();
@@ -8476,7 +9054,7 @@ impl Connection {
         if self.receive.readable() != 0 {
             collapsed += self.receive.collapse_inorder(win);
         }
-        self.receive_events.rcv_collapsed += u64::from(collapsed);
+        self.cold.receive_events.rcv_collapsed += u64::from(collapsed);
         if self.receive.rmem() <= self.receive_limit() {
             return true;
         }
@@ -8484,7 +9062,7 @@ impl Connection {
         if self.receive.rmem() <= self.receive_limit() {
             return true;
         }
-        self.receive_events.rcv_pruned += 1;
+        self.cold.receive_events.rcv_pruned += 1;
         false
     }
 
@@ -8503,16 +9081,16 @@ impl Connection {
         if self.receive_tuned
             && !self.memory_pressure
             && self.receive_memory_low
-            && self.config.receive_capacity < self.receive_max
+            && self.receive_capacity < self.cold.receive_max
         {
             let (len, truesize) = self.rcv_limit_scaling;
             let held = ((self.receive.rmem() as u64 * u64::from(len) / u64::from(truesize))
                 as usize)
-                .min(self.receive_max);
-            self.config.receive_capacity = self.config.receive_capacity.max(held);
+                .min(self.cold.receive_max);
+            self.receive_capacity = self.receive_capacity.max(held);
         }
         if self.receive_tuned && self.receive.rmem() > self.receive_limit() {
-            self.rcv_ssthresh = (self.config.receive_capacity.min(u32::MAX as usize) as u32)
+            self.rcv_ssthresh = (self.receive_capacity.min(u32::MAX as usize) as u32)
                 .min(2 * u32::from(self.advertised_payload_mss()));
         }
         self.refresh_read_window_cutoff();
@@ -8528,8 +9106,8 @@ impl Connection {
             window: self.receive_window(),
             rcv_mss: usize::from(self.received_mss.value(self.receive_mss())),
             advmss: u32::from(self.advertised_payload_mss()),
-            clamp: self.config.receive_capacity,
-            receive_max: self.receive_max,
+            clamp: self.receive_capacity,
+            receive_max: self.cold.receive_max,
             rcv_ssthresh: self.rcv_ssthresh,
             tuned: self.receive_tuned,
             pressure: self.memory_pressure,
@@ -8577,7 +9155,7 @@ impl Connection {
             self.progress_at = self.now;
         }
         if !self.application_timer_needed() {
-            self.application_progress_at = self.now;
+            self.cold.application_progress_at = self.now;
         }
         self.shutdown = true;
         //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.4
@@ -8611,7 +9189,7 @@ impl Connection {
     //# notification.  Delete the TCB, enter CLOSED state, and return.
     pub(crate) fn abort(&mut self) {
         if self.state != State::Closed {
-            self.pending_rst = matches!(
+            self.cold.pending_rst = matches!(
                 self.state,
                 State::SynReceived
                     | State::Established
@@ -8623,13 +9201,13 @@ impl Connection {
                 self.snd_nxt,
                 // An early-accepted peer can still be SYN-SENT: its reset
                 // validation requires an ACK covering the original SYN.
-                self.fast_open_early && self.handshake_pending()
+                self.cold.fast_open_early && self.handshake_pending()
                     || self.config.abort_with_ack && self.handshake_complete && self.synchronized(),
             ));
             // This replaces any reactive reset; its TSval=0 echo override
             // must not escape on the newly scheduled local-abort reset.
-            self.reset_echo = None;
-            self.reset_reply = false;
+            self.cold.reset_echo = None;
+            self.cold.reset_reply = false;
             self.terminal(CloseReason::Aborted);
         }
     }
@@ -8648,14 +9226,14 @@ impl Connection {
     }
 
     pub(crate) fn unsubmitted_active_open(&self) -> bool {
-        self.state == State::SynSent && !self.syn_committed
+        self.state == State::SynSent && !self.cold.syn_committed
     }
 
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.7.4
     //# However, there MUST be a way for an application to disable the Nagle algorithm
     //# on an individual connection (MUST-17).
     pub(crate) fn set_nagle(&mut self, enabled: bool) {
-        self.config.nagle = enabled;
+        self.nagle = enabled;
         // Linux tcp(7): explicitly setting NODELAY flushes currently queued
         // output even under CORK; CORK still applies to subsequent writes.
         if !enabled {
@@ -8709,9 +9287,9 @@ impl Connection {
 
     fn release_corked(&mut self) {
         if self.send.len() > self.snd_nxt.distance_from(self.send_base) as usize {
-            self.cork_flush = Some(self.send_base.wrapping_add(self.send.len() as u32));
+            self.cold.cork_flush = Some(self.send_base.wrapping_add(self.send.len() as u32));
         }
-        self.cork_deadline = None;
+        self.cold.cork_deadline = None;
     }
 
     #[cfg(test)]
@@ -8898,6 +9476,258 @@ impl Connection {
         self.input_authorized(pool, now, traffic_class, segment, None, backing)
     }
 
+    /// Direct zero-copy backed ingress preserving HW LRO/GRO `tcp_segment_size`
+    /// without going through `with_input_lend` (hits `RxQueue::append_backed`).
+    pub(crate) fn input_backed_gro_in(
+        &mut self,
+        pool: &mut TxPool,
+        now: Instant,
+        traffic_class: u8,
+        segment: &Segment<'_>,
+        tcp_segment_size: Option<core::num::NonZeroU16>,
+        backing: Option<&mut Option<crate::RxFrame>>,
+    ) -> Result<(), Error> {
+        self.input_segment_size = tcp_segment_size;
+        let result = self.input_authorized(pool, now, traffic_class, segment, None, backing);
+        self.input_segment_size = None;
+        result
+    }
+
+    /// Whether consecutive in-order pure ACKs for this connection can be
+    /// compressed in `Endpoint::input_batch`. Disabled during slow start /
+    /// active HyStart++ (RFC 9406 §4.3 / RFC 3465 ABC), loss recovery,
+    /// zero-window, TX timestamps, or PMTUD probing.
+    #[inline]
+    pub(crate) fn batch_pure_ack_eligible(&self) -> bool {
+        self.state == State::Established
+            && !self.slow_path
+            && !self.congestion.in_recovery()
+            && !self.congestion.hystart_active()
+            && self.congestion.in_congestion_avoidance()
+            && !self.has_tx_timestamps
+            && self.cold.pmtud.is_none()
+            && self.snd_wnd != 0
+            && self.rack.valid()
+            && self.cold.scoreboard.is_empty()
+            && self.receive.can_append()
+    }
+
+    /// Maximum SW TCP GRO coalescing run length for an in-order data burst on
+    /// this connection (`0` if ineligible, `2` while `ack_quick` is active in
+    /// slow start per RFC 5681 §4.2, otherwise up to `32`).
+    #[inline]
+    pub(crate) fn batch_gro_max_segments(&self) -> usize {
+        if self.state != State::Established
+            || self.read_closed
+            || self.has_rx_timestamps
+            || !self.receive.can_append()
+        {
+            return 0;
+        }
+        if self.config.adaptive_ack && self.ack_quick != 0 && !self.ack_interactive {
+            2
+        } else {
+            32
+        }
+    }
+
+    #[inline]
+    pub(crate) fn batch_rcv_nxt(&self) -> Seq {
+        self.receive.next()
+    }
+
+    #[inline]
+    pub(crate) fn batch_snd_edges(&self) -> (Seq, Seq, u32) {
+        (self.snd_una, self.snd_nxt, self.max_snd_wnd)
+    }
+
+    #[inline]
+    pub(crate) fn batch_receive_window(&self) -> u32 {
+        self.receive_window()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn batch_test_snapshot(&self, now: Instant) -> (u32, u32, u32, u32, u32, u32) {
+        (
+            self.snd_una.0,
+            self.snd_nxt.0,
+            self.receive.next().0,
+            self.ts_recent,
+            self.flight(),
+            self.timestamp_value(now),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn batch_test_set_ack_quick(&mut self, value: u8) {
+        self.ack_quick = value;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn batch_test_hystart_active(&self) -> bool {
+        self.congestion.hystart_active()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn batch_test_enter_ca(&mut self) {
+        self.congestion.on_loss_test_enter_ca_for_batch();
+    }
+
+    #[inline]
+    pub(crate) fn batch_timestamps_ok(&self, options: &wire::Options) -> Option<Option<(u32, u32)>> {
+        if !self.timestamps {
+            return Some(None);
+        }
+        let (ts, echo) = options.timestamps?;
+        (Seq(ts).at_or_after(Seq(self.ts_recent)) && Seq(ts).at_or_after(Seq(self.ts_latest)))
+            .then_some(Some((ts, echo)))
+    }
+
+    /// Deliver a pre-validated contiguous in-order SW TCP GRO data run in one
+    /// TCP state/ACK/timer pass, taking backed `RxFrame`s zero-copy or merging
+    /// unbacked slices into one allocation. Returns `Ok(true)` on fast GRO
+    /// commit, `Ok(false)` if memory scheduling/allocation refused so the caller
+    /// falls back cleanly to per-segment delivery without mutating state.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn input_gro_run_in(
+        &mut self,
+        pool: &mut TxPool,
+        now: Instant,
+        first_segment: &Segment<'_>,
+        seg_size: usize,
+        payloads: &[&[u8]],
+        total_bytes: usize,
+        ts_first_last: Option<(u32, u32)>,
+        last_push: bool,
+        mut backed_frames: Option<&mut [Option<crate::RxFrame>]>,
+    ) -> Result<bool, Error> {
+        let run_segs = payloads.len();
+        debug_assert!(run_segs >= 2 && total_bytes != 0);
+        let h = first_segment.header;
+        let seq = Seq(h.sequence);
+        let ack = Seq(h.acknowledgment);
+        debug_assert_eq!(self.state, State::Established);
+        debug_assert_eq!(seq, self.receive.next());
+        debug_assert!(self.receive.can_append() && !self.read_closed);
+        self.check_time(now)?;
+
+        // Check memory admission BEFORE mutating any connection state so
+        // pressure/OOM falls back cleanly to per-segment delivery.
+        let need_charge = if let Some(frames) = backed_frames.as_deref() {
+            let mut sum = 0usize;
+            for f in frames {
+                let Some(frame) = f.as_ref() else {
+                    return Ok(false);
+                };
+                sum = sum.saturating_add(frame.truesize());
+            }
+            sum.saturating_add(run_segs.saturating_mul(crate::rx_queue::RX_ENTRY_TRUESIZE))
+        } else {
+            total_bytes.saturating_add(crate::rx_queue::RX_ENTRY_TRUESIZE)
+        };
+        if self.receive.rmem().saturating_add(need_charge) > self.receive_limit()
+            || need_charge > self.receive_room
+        {
+            return Ok(false);
+        }
+
+        // Append frames into RxQueue BEFORE committing ACK/timestamp state so an
+        // allocator refusal still leaves the connection untouched.
+        let outcome = if let Some(frames) = backed_frames.as_deref_mut() {
+            let Some(o) = self.receive.append_gro_backed(frames, payloads, last_push) else {
+                return Ok(false);
+            };
+            if o.refused {
+                return Ok(false);
+            }
+            o
+        } else {
+            let o = self.receive.append_gro_merged(payloads, total_bytes, last_push);
+            if o.refused {
+                return Ok(false);
+            }
+            o
+        };
+        debug_assert_eq!(outcome.new_bytes, total_bytes);
+
+        let window = self.receive_window();
+        self.accepted_metadata = false;
+        self.commit_checked_time(now);
+        self.receive.clear_dsack();
+        self.cold.retransmit_burst = None;
+        if let Some((ts_first, ts_last)) = ts_first_last {
+            self.ts_latest = ts_last;
+            // RFC 7323 §4.3: TS.Recent takes the TSval of the segment covering
+            // `last_ack_sent` (the first segment of the run), not later ones.
+            if self.last_ack_sent.at_or_after(seq) {
+                self.ts_recent = ts_first;
+                self.ts_recent_at = now;
+            }
+        }
+        self.accepted_metadata = true;
+        self.last_received = now;
+        if self.cold.keepalive.is_some() {
+            self.cold.keepalive_probes = 0;
+            self.keepalive_pending = false;
+            self.cold.keepalive_deadline = None;
+        }
+        let advancing = ack.after(self.snd_una);
+        let _ = self.process_ack::<true>(pool, first_segment, false, false, advancing);
+
+        if self.receive_tuned
+            && self.timestamps
+            && let Some((_, echo)) = first_segment.options.timestamps
+            && echo != self.rcv_rtt_last_tsecr
+        {
+            self.rcv_rtt_measure_ts(echo, seg_size);
+        }
+
+        self.receive_used += outcome.new_bytes;
+        if self.receive_tuned {
+            self.rcv_rtt_measure();
+        }
+        self.measure_receive_scaling(seg_size, outcome.new_bytes, outcome.truesize);
+        if self.receive_tuned && total_bytes >= 128 {
+            self.grow_window(total_bytes, outcome.truesize);
+        }
+        self.last_data_received = self.now;
+        let offer = self.receive_mss();
+        self.received_mss.observe(seg_size, false, offer);
+        self.received_mss.observe(seg_size, false, offer);
+        if self.config.adaptive_ack {
+            self.adaptive_receive();
+        }
+        self.events
+            .raise_if(Signal::Pushed, self.receive.take_push());
+        self.received_total = self.received_total.saturating_add(outcome.new_bytes as u64);
+        self.events.set(Signal::Readable, true);
+
+        self.unacked_bytes = self.unacked_bytes.saturating_add(outcome.new_bytes as u32);
+        self.unacked_segments = self
+            .unacked_segments
+            .saturating_add(run_segs.min(usize::from(u8::MAX)) as u8);
+        // At least 2 full/contiguous segments arrived -> schedule ACK now.
+        if outcome.new_bytes as u32 >= window
+            || self.unacked_segments >= 2
+            || self.unacked_bytes >= 2 * u32::from(offer)
+            || self.config.delayed_ack_us == 0
+            || (self.config.adaptive_ack && self.ack_quick != 0 && !self.ack_interactive)
+        {
+            self.immediate_ack();
+        } else if !self.ack_pending && self.ack_deadline.is_none() {
+            self.ack_deadline = Some(self.now.saturating_add(if self.config.adaptive_ack {
+                self.ack_ato
+            } else {
+                u64::from(self.ack_max)
+            }));
+        }
+        if advancing && self.more && !self.cork && (!self.nagle || !self.minshall_check()) {
+            self.release_corked();
+        }
+        self.arm_work_with_probe(advancing);
+        Ok(true)
+    }
+
     //= https://www.rfc-editor.org/rfc/rfc7413#section-4.2.2
     //= reason=Explicit live local ListenerId selection authorizes only the first acceptable crossing SYN using current finite listener credentials, protected policy and shared pending/reset-debt limits. Active identity, RFC5681 construction, early reads and frozen rejection remain independent of outgoing cookies; local SYN-ACK cookies require actual departure and never train client request provenance. Two actual Endpoint listeners issue asymmetric credentials, and core/native PacketIo and public-fd tests complete both streams through fallback, expiry, wrap, duplicates, loss and reserved output without false connect completion.
     //# A special case is simultaneous open where the SYN receiver is a client in SYN-SENT state. The protocol remains the same because [RFC793] already supports both data in the SYN and simultaneous open.
@@ -8916,7 +9746,7 @@ impl Connection {
         // is later dropped. Endpoint rejects checksum-invalid packets before
         // this boundary; output failure alone must not consume the report.
         self.receive.clear_dsack();
-        self.retransmit_burst = None;
+        self.cold.retransmit_burst = None;
 
         // An ordinary in-order ACK or data segment passes the sequence,
         // state and PAWS checks below. Limit prediction to text that fits
@@ -8988,12 +9818,12 @@ impl Connection {
             //# other cases the receiver MUST silently discard the segment.
             // Actor/condition: TCP endpoint; SYN-SENT reset validation.
             let valid_ack =
-                h.flags & ACK != 0 && ack.after(self.iss) && self.snd_nxt.at_or_after(ack);
+                h.flags & ACK != 0 && ack.after(self.cold.iss) && self.snd_nxt.at_or_after(ack);
             if h.flags & ACK != 0 && !valid_ack {
                 if h.flags & RST == 0 {
-                    self.pending_rst = Some((ack, false));
-                    self.reset_echo = segment.options.timestamps.map(|ts| ts.0);
-                    self.reset_reply = true;
+                    self.cold.pending_rst = Some((ack, false));
+                    self.cold.reset_echo = segment.options.timestamps.map(|ts| ts.0);
+                    self.cold.reset_reply = true;
                 }
                 self.dropped = Some(DropReason::TcpInvalidAckSequence);
                 return Ok(());
@@ -9023,12 +9853,12 @@ impl Connection {
                 && let Some((_, echo)) = segment.options.timestamps
                 && echo != 0
                 && self
-                    .syn_timestamp_range
+                    .cold.syn_timestamp_range
                     .is_none_or(|(first, last)| echo.wrapping_sub(first) > last.wrapping_sub(first))
             {
-                self.pending_rst = Some((ack, false));
-                self.reset_echo = None;
-                self.reset_reply = true;
+                self.cold.pending_rst = Some((ack, false));
+                self.cold.reset_echo = None;
+                self.cold.reset_reply = true;
                 self.dropped = Some(DropReason::TcpRfc7323Paws);
                 return Ok(());
             }
@@ -9057,8 +9887,8 @@ impl Connection {
                 self.dropped = Some(DropReason::ProtoMem);
             }
             if !valid_ack {
-                self.fast_open_response = response;
-                self.fast_open_early = early;
+                self.cold.fast_open_response = response;
+                self.cold.fast_open_early = early;
                 if early {
                     self.events.set(
                         Signal::Readable,
@@ -9068,9 +9898,10 @@ impl Connection {
                         .raise_if(Signal::Pushed, self.receive.take_push());
                     self.events.set(Signal::HalfClosed, self.receive.eof());
                     self.events
-                        .urgent(if self.read_closed { None } else { self.rcv_up });
+                        .urgent(if self.read_closed { None } else { self.cold.rcv_up });
                     if self.receive.readable() != 0 {
-                        self.received_syn_data_start = self.irs.map(|irs| irs.wrapping_add(1));
+                        self.cold.received_syn_data_start = self.cold.irs.map(|irs| irs.wrapping_add(1));
+                self.has_syn_data = self.cold.received_syn_data_start.is_some();
                     }
                 }
             }
@@ -9234,9 +10065,9 @@ impl Connection {
         // classify it as a conflicting SYN. Rejected TFO text stays rejected;
         // a retry only repeats our existing SYN-ACK and receive commitment.
         if self.handshake_pending()
-            && self.irs == Some(seq)
+            && self.cold.irs == Some(seq)
             && h.flags & (SYN | ACK | RST) == SYN
-            && (h.flags & FIN == 0 || self.deferred_syn.is_some() || self.fast_open_early)
+            && (h.flags & FIN == 0 || self.cold.deferred_syn.is_some() || self.cold.fast_open_early)
         {
             self.learn_ecn(h.flags);
             self.sack_send |= self.config.sack && segment.options.sack_permitted;
@@ -9249,18 +10080,18 @@ impl Connection {
         // Simultaneous open: the SYN has already consumed receive sequence
         // space. Only the identical SYN+ACK can finish this handshake here.
         if self.handshake_pending()
-            && !self.passive_open
-            && self.irs == Some(seq)
+            && !self.cold.passive_open
+            && self.cold.irs == Some(seq)
             && h.flags & (SYN | ACK | RST | FIN) == (SYN | ACK)
-            && (ack == self.iss.wrapping_add(1)
-                || self.fast_open_initial != 0 && ack.after(self.iss))
+            && (ack == self.cold.iss.wrapping_add(1)
+                || self.cold.fast_open_initial != 0 && ack.after(self.cold.iss))
             && self.snd_nxt.at_or_after(ack)
         {
             if self.timestamps
                 && let Some((_, echo)) = segment.options.timestamps
                 && echo != 0
                 && self
-                    .syn_timestamp_range
+                    .cold.syn_timestamp_range
                     .is_none_or(|(first, last)| echo.wrapping_sub(first) > last.wrapping_sub(first))
             {
                 self.dropped = Some(DropReason::TcpRfc7323Paws);
@@ -9303,7 +10134,7 @@ impl Connection {
                 // Linux-compatible D-SACK of the repeated SYN sequence only,
                 // not rejected Fast Open text. Preserve any payload D-SACK.
                 self.receive.record_duplicate(seq, 1);
-                self.sack_omit = false;
+                self.cold.sack_omit = false;
             }
             self.arm_work();
             return Ok(());
@@ -9327,7 +10158,7 @@ impl Connection {
                 self.ts_latest = value;
             }
             self.immediate_ack();
-            self.time_wait_deadline = Some(
+            self.cold.time_wait_deadline = Some(
                 now.saturating_add(self.config.timebase.ticks_from_us(self.config.time_wait_us)),
             );
             self.rare_timers.set(true);
@@ -9435,11 +10266,11 @@ impl Connection {
                 )
             {
                 self.receive.record_duplicate(seq, segment.payload.len());
-                self.sack_omit = false;
+                self.cold.sack_omit = false;
             }
             if h.flags & RST == 0 {
                 // A repeated handshake SYN is answered again, not discarded.
-                if self.handshake_pending() && h.flags & SYN != 0 && self.irs == Some(seq) {
+                if self.handshake_pending() && h.flags & SYN != 0 && self.cold.irs == Some(seq) {
                     self.syn_pending = true;
                     return Ok(());
                 }
@@ -9478,11 +10309,11 @@ impl Connection {
         //# prescribed below according to the connection state.
         if h.flags & RST != 0 {
             if seq == next {
-                self.fast_open_peer_reset = self.handshake_pending() && self.fast_open_early;
-                self.refresh_work |= self.fast_open_peer_reset;
+                self.cold.fast_open_peer_reset = self.handshake_pending() && self.cold.fast_open_early;
+                self.refresh_work |= self.cold.fast_open_peer_reset;
                 // Preserve earlier path-failure evidence without adding any for RST.
                 let passive =
-                    self.handshake_pending() && self.passive_open && !self.fast_open_early;
+                    self.handshake_pending() && self.cold.passive_open && !self.cold.fast_open_early;
                 self.terminal(CloseReason::Reset);
                 if passive {
                     self.events.clear();
@@ -9502,11 +10333,11 @@ impl Connection {
         //# o  After sending the acknowledgment, TCP implementations MUST
         //# drop the unacceptable segment and stop processing further.
         if h.flags & SYN != 0 {
-            if self.handshake_pending() && self.passive_open {
+            if self.handshake_pending() && self.cold.passive_open {
                 // Ordinary unaccepted children close silently; authenticated
                 // early children may already be application-owned.
                 self.terminal(CloseReason::Reset);
-                if !self.fast_open_early {
+                if !self.cold.fast_open_early {
                     self.events.clear();
                 }
             } else {
@@ -9632,10 +10463,10 @@ impl Connection {
             self.ts_recent_at = now;
         }
         let response_handshake = self.handshake_pending()
-            && self.passive_open
-            && self.fast_open_early
+            && self.cold.passive_open
+            && self.cold.fast_open_early
             && self.data_flight() != 0;
-        let split_response_ack = response_handshake && ack.after(self.iss.wrapping_add(1));
+        let split_response_ack = response_handshake && ack.after(self.cold.iss.wrapping_add(1));
         if response_handshake {
             // This wire ACK may be processed as SYN then payload internally.
             // Preserve its actual cumulative advance for RFC6582 section4.1.
@@ -9643,9 +10474,9 @@ impl Connection {
         }
         if self.handshake_pending() {
             if !ack.after(self.snd_una) {
-                self.pending_rst = Some((ack, false));
-                self.reset_echo = segment.options.timestamps.map(|ts| ts.0);
-                self.reset_reply = true;
+                self.cold.pending_rst = Some((ack, false));
+                self.cold.reset_echo = segment.options.timestamps.map(|ts| ts.0);
+                self.cold.reset_reply = true;
                 self.dropped = Some(DropReason::TcpInvalidAckSequence);
                 return Ok(());
             }
@@ -9653,7 +10484,7 @@ impl Connection {
             self.accept_ack(
                 pool,
                 if split_response_ack {
-                    self.iss.wrapping_add(1)
+                    self.cold.iss.wrapping_add(1)
                 } else {
                     ack
                 },
@@ -9695,10 +10526,10 @@ impl Connection {
         let ack = Seq(h.acknowledgment);
         self.accepted_metadata = true;
         self.last_received = now;
-        if self.config.keepalive.is_some() {
-            self.keepalive_probes = 0;
+        if self.cold.keepalive.is_some() {
+            self.cold.keepalive_probes = 0;
             self.keepalive_pending = false;
-            self.keepalive_deadline = None;
+            self.cold.keepalive_deadline = None;
         }
         debug_assert!(!IN_ORDER || (!response_handshake && h.flags & !PSH == ACK));
         //= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.1
@@ -9751,10 +10582,10 @@ impl Connection {
         if (!IN_ORDER || traffic_class & 3 == 3) && self.ecn_feedback() {
             if !IN_ORDER
                 && h.flags & CWR != 0
-                && self.ecn_ce_end.is_none_or(|end| seq.at_or_after(end))
+                && self.cold.ecn_ce_end.is_none_or(|end| seq.at_or_after(end))
             {
                 self.ecn_echo = false;
-                self.ecn_ce_end = None;
+                self.cold.ecn_ce_end = None;
             }
             //= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.6
             //= reason=Validated exact-sequence zero-window ACK probes latch CE and return ECE without admitting payload or granting receive credit; boundary tests assert invalid sequence/ACK rejection, ECN-off, failed output and unchanged receive stream. Sender probes remain Not-ECT without CWR.
@@ -9770,8 +10601,8 @@ impl Connection {
                 } else {
                     segment.payload.len() as u32
                 });
-                if self.ecn_ce_end.is_none_or(|old| end.after(old)) {
-                    self.ecn_ce_end = Some(end);
+                if self.cold.ecn_ce_end.is_none_or(|old| end.after(old)) {
+                    self.cold.ecn_ce_end = Some(end);
                 }
                 self.immediate_ack();
             }
@@ -9784,7 +10615,7 @@ impl Connection {
         // MSG_MORE is a per-call hint, unlike persistent TCP_CORK. Linux's
         // ACK-driven output uses socket Nagle policy, releasing a MORE tail
         // without inventing PUSH: once Nagle (Minshall) no longer holds it.
-        if advancing && self.more && !self.cork && (!self.config.nagle || !self.minshall_check()) {
+        if advancing && self.more && !self.cork && (!self.nagle || !self.minshall_check()) {
             self.release_corked();
         }
         self.arm_work_with_probe(advancing);
@@ -9834,14 +10665,14 @@ impl Connection {
         {
             // An invalid ledger holds no entry, so in_order_ack refuses it.
             debug_assert!(self.in_order_state());
-            self.scoreboard.acknowledge_empty(ack);
+            self.cold.scoreboard.acknowledge_empty(ack);
             if advancing {
                 let echo = segment.options.timestamps.map(|ts| ts.1);
                 self.rack.acknowledge_in_order(
                     admitted,
                     ack,
                     high,
-                    &mut self.scoreboard,
+                    &mut self.cold.scoreboard,
                     now,
                     echo.map(|ts| ts.wrapping_sub(self.timestamp_offset)),
                     self.timestamps.then_some(self.config.timestamp_granularity),
@@ -9856,7 +10687,7 @@ impl Connection {
             } else {
                 self.congestion.observe_ack(ack);
                 debug_assert_eq!(admitted.count(), 0);
-                self.rack.acknowledge_unchanged(ack, &mut self.scoreboard);
+                self.rack.acknowledge_unchanged(ack, &mut self.cold.scoreboard);
                 self.reset_limited_transmit();
                 self.congestion.reset_duplicate_acks();
             }
@@ -9889,18 +10720,18 @@ impl Connection {
     // sack flags only ever turn on; the rest begin only where slow_path
     // is set.
     fn in_order_state(&self) -> bool {
-        self.fin_sequence.is_none()
+        self.cold.fin_sequence.is_none()
             && self.rack_enabled()
-            && self.scoreboard.is_empty()
-            && self.sack_recovery.is_none()
-            && self.sack_post_rto.is_none()
-            && self.prr.is_none()
+            && self.cold.scoreboard.is_empty()
+            && self.cold.sack_recovery.is_none()
+            && self.cold.sack_post_rto.is_none()
+            && self.cold.prr.is_none()
             && !self.congestion.in_recovery()
             && self.congestion.ecn_prr_end().is_none()
-            && self.ecn_backoff.is_none()
-            && self.ecn_pause.is_none()
-            && self.tlp_flight.is_none()
-            && self.tlp_end.is_none()
+            && self.cold.ecn_backoff.is_none()
+            && self.cold.ecn_pause.is_none()
+            && self.cold.tlp_flight.is_none()
+            && self.cold.tlp_end.is_none()
     }
 
     // Clears slow_path once in_order_state holds. SACK splits, refused
@@ -9938,7 +10769,7 @@ impl Connection {
             was_blocked,
         } = window;
         let send_window = if window_update { new_window } else { old_window };
-        let prr_window_before = self.prr.map(|_| self.congestion.cwnd());
+        let prr_window_before = self.cold.prr.map(|_| self.congestion.cwnd());
         let ecn_one = ece
             && self.flight() != 0
             && (if self.congestion.ecn_prr_end().is_some() {
@@ -9946,15 +10777,15 @@ impl Connection {
             } else {
                 self.congestion.cwnd()
             }) <= self.mss as u32
-            && self.ecn_backoff.is_none_or(|(end, _)| ack.after(end));
+            && self.cold.ecn_backoff.is_none_or(|(end, _)| ack.after(end));
         // A duplicate or reordered no-ECE ACK does not prove congestion ended.
         // Require new cumulative data delivery beyond the last marked flight.
         if advancing
             && !ece
             && self.data_flight() != 0
-            && self.ecn_backoff.is_some_and(|(end, _)| ack.after(end))
+            && self.cold.ecn_backoff.is_some_and(|(end, _)| ack.after(end))
         {
-            self.ecn_backoff = None;
+            self.cold.ecn_backoff = None;
         }
         let ecn_reduced = ece
             && self.flight() != 0
@@ -9963,7 +10794,7 @@ impl Connection {
                 .on_ecn(ack, self.data_flight(), self.snd_nxt);
         if ecn_reduced {
             self.ecn_cwr_pending = true;
-            self.growth_dupack_bytes = 0;
+            self.cold.growth_dupack_bytes = 0;
             self.reset_limited_transmit();
         }
         // Snapshot before ACK removal; start only after old loss recovery exits
@@ -9983,15 +10814,15 @@ impl Connection {
         let ecn_prr_was_active = self.congestion.ecn_prr_end().is_some();
         // Snapshot before this ACK: if it enters recovery, its entire current
         // delta belongs to the new epoch. Timer entry has no current ACK.
-        let prr_was_active = self.prr.is_some();
-        let ordinary_prr = prr_was_active && !ecn_prr_was_active && self.sack_recovery.is_none();
+        let prr_was_active = self.cold.prr.is_some();
+        let ordinary_prr = prr_was_active && !ecn_prr_was_active && self.cold.sack_recovery.is_none();
         let mut further_loss = false;
         let unacked_before = self.rack.diagnostic_packet_counts().unacked;
         let unsacked_before = self.prr_unsacked();
         let mut dsack = false;
         let mut reo_grew = false;
         let tlp_flight = self.data_flight();
-        let had_sack_advice = !self.scoreboard.is_empty();
+        let had_sack_advice = !self.cold.scoreboard.is_empty();
         //= https://www.rfc-editor.org/rfc/rfc3042#section-2
         //= reason=Scoreboard update must add previously unknown sent bytes without overflow. Empty/repeated SACK grants no new credit; fresh SACK including duplex ACK is asserted by sack_limited_transmit_requires_new_evidence_including_duplex_ack.
         //# Note: If the connection is using selective acknowledgments [RFC2018], the data sender MUST
@@ -10002,7 +10833,7 @@ impl Connection {
         // fresh SACK evidence, but cannot move the cumulative edge backwards.
         let live_ack = if advancing { ack } else { self.snd_una };
         let sack_allowed =
-            self.sack_receive && self.sack_fallback.is_none_or(|end| ack.at_or_after(end));
+            self.sack_receive && self.cold.sack_fallback.is_none_or(|end| ack.at_or_after(end));
         // Snapshot before SACK/cumulative retirement removes earlier delivery.
         // SYN/FIN sequence space never contributes data growth credit.
         let growth_discount = if advancing {
@@ -10020,26 +10851,26 @@ impl Connection {
             } else {
                 [None; 4]
             };
-            let update = self.scoreboard.update_with_packet_ack(
+            let update = self.cold.scoreboard.update_with_packet_ack(
                 live_ack,
                 ack,
                 self.data_high(),
                 &segment.options.sack_blocks,
             );
             dsack = update.dsack;
-            self.loss_events.dsack_received += u64::from(update.dsack);
+            self.cold.loss_events.dsack_received += u64::from(update.dsack);
             self.refresh_work |= update.dsack;
             if update.overflow {
                 // SACK advice exhaustion disables inference, never timestamp
                 // retention: normal RTO still needs each latest wire boundary.
                 self.rack.deadline = None;
                 self.congestion.end_ecn_prr();
-                self.prr = None;
+                self.cold.prr = None;
                 let boundary = self.data_high();
-                self.sack_fallback = Some(boundary);
-                self.sack_guard = Some(boundary);
-                self.sack_recovery = None;
-                self.sack_post_rto = None;
+                self.cold.sack_fallback = Some(boundary);
+                self.cold.sack_guard = Some(boundary);
+                self.cold.sack_recovery = None;
+                self.cold.sack_post_rto = None;
                 self.congestion.cancel_sack_recovery();
                 self.reset_limited_transmit();
             }
@@ -10047,7 +10878,7 @@ impl Connection {
             self.rack.acknowledge_within(
                 live_ack,
                 self.data_high(),
-                &mut self.scoreboard,
+                &mut self.cold.scoreboard,
                 now,
                 segment
                     .options
@@ -10067,12 +10898,12 @@ impl Connection {
             // cannot retain a PRR epoch based on the discarded scoreboard.
             if !self.rack.valid() {
                 self.congestion.end_ecn_prr();
-                self.prr = None;
+                self.cold.prr = None;
             }
             if !self.rack_enabled() {
                 further_loss |= self
                     .rack
-                    .mark_scoreboard_losses(&self.scoreboard, self.mss as u32);
+                    .mark_scoreboard_losses(&self.cold.scoreboard, self.mss as u32);
                 if let Some((start, _)) = self.rack.lowest_lost(self.mss as u32) {
                     self.note_probe_loss(start, self.rack.packet_counts().lost > 1);
                 }
@@ -10099,7 +10930,7 @@ impl Connection {
         } else {
             false
         };
-        let tlp_loss_start = self.tlp_end.map(|(start, _, _)| start);
+        let tlp_loss_start = self.cold.tlp_end.map(|(start, _, _)| start);
         let tlp_repaired = self.tlp_ack(
             ack,
             advancing,
@@ -10113,7 +10944,7 @@ impl Connection {
         // RFC 8985 section 7.4.2: an ACK beyond a retransmitted probe without
         // duplicate-delivery evidence needs the same loss/ECN epoch guards as
         // fast recovery, but no retransmission (the probe repaired the loss).
-        self.loss_events.loss_probe_recoveries += u64::from(tlp_repaired);
+        self.cold.loss_events.loss_probe_recoveries += u64::from(tlp_repaired);
         self.refresh_work |= tlp_repaired;
         let tlp_reduced =
             tlp_repaired && self.congestion.on_tlp_repair(ack, tlp_flight, self.snd_nxt);
@@ -10124,7 +10955,7 @@ impl Connection {
             self.ecn_cwr_pending |= self.ecn_feedback();
         }
         self.cancel_divergent_ecn_prr();
-        let was_rto_recovery = self.sack_post_rto.is_some();
+        let was_rto_recovery = self.cold.sack_post_rto.is_some();
         let mut recovery_exited = false;
         if advancing {
             // Do not grow cwnd on the ACK that just triggered a loss reduction.
@@ -10144,29 +10975,29 @@ impl Connection {
             .is_some_and(|end| self.snd_una.at_or_after(end))
         {
             self.congestion.complete_prr();
-            self.prr = None;
+            self.cold.prr = None;
         }
-        if let Some(mut recovery) = self.sack_recovery {
+        if let Some(mut recovery) = self.cold.sack_recovery {
             if self.snd_una.at_or_after(recovery.recovery_point) {
-                if self.prr.is_some() {
+                if self.cold.prr.is_some() {
                     self.congestion.complete_prr();
                 }
-                self.sack_recovery = None;
+                self.cold.sack_recovery = None;
                 self.congestion.end_ecn_prr();
-                self.prr = None;
+                self.cold.prr = None;
                 recovery_exited = true;
             } else {
                 recovery.pipe = self.recovery_pipe(recovery.high_rxt);
-                self.sack_recovery = Some(recovery);
+                self.cold.sack_recovery = Some(recovery);
             }
         }
         if ordinary_prr && !self.congestion.in_fast_recovery() {
             self.congestion.complete_prr();
             self.congestion.end_ecn_prr();
-            self.prr = None;
+            self.cold.prr = None;
             recovery_exited = true;
         }
-        if recovery_exited || was_rto_recovery && self.sack_post_rto.is_none() {
+        if recovery_exited || was_rto_recovery && self.cold.sack_post_rto.is_none() {
             self.rack.recovery_exit(reo_grew);
         }
         //= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.2
@@ -10193,20 +11024,20 @@ impl Connection {
         //# retransmission while congestion persists.
         if ecn_one {
             let interval = self
-                .ecn_backoff
+                .cold.ecn_backoff
                 .map_or(self.rto(), |(_, interval)| {
                     interval.saturating_mul(2).max(self.rto())
                 })
                 .min(self.config.timebase.ticks_from_us(60_000_000));
-            self.ecn_backoff = Some((self.snd_nxt, interval));
-            self.ecn_pause = Some(now.saturating_add(interval));
+            self.cold.ecn_backoff = Some((self.snd_nxt, interval));
+            self.cold.ecn_pause = Some(now.saturating_add(interval));
             self.rare_timers.set(true);
             // PTO must not clock out another packet during the ECN pause.
             self.reset_tlp();
         }
         // Partial advancing ACKs may restart the ordinary RTO earlier, but
         // cannot shorten the current ECN pause or postpone it on duplicates.
-        if let Some(deadline) = self.ecn_pause
+        if let Some(deadline) = self.cold.ecn_pause
             && self.flight() != 0
         {
             self.rto_deadline = Some(self.rto_deadline.map_or(deadline, |rto| rto.max(deadline)));
@@ -10232,25 +11063,25 @@ impl Connection {
             && !self.sack_receive
             && !ece
             && !self.congestion.in_recovery()
-            && self.prr.is_none()
+            && self.cold.prr.is_none()
             && self.config.congestion_algorithm == CongestionAlgorithm::Cubic
         {
             // Duplicate ACKs are only bounded evidence of delivery. They grant
             // no cwnd growth; their estimates discount later cumulative growth.
-            self.growth_dupack_bytes = self
-                .growth_dupack_bytes
+            self.cold.growth_dupack_bytes = self
+                .cold.growth_dupack_bytes
                 .saturating_add(self.mss as u32)
                 .min(self.data_flight());
         }
         // SACK evidence first: an ACK with none and no advice held (the
         // common case) tests nothing else.
-        if (!self.scoreboard.is_empty()
-            || self.sack_recovery.is_some()
+        if (!self.cold.scoreboard.is_empty()
+            || self.cold.sack_recovery.is_some()
             || segment.carries_sack())
             && self.sack_recovery_enabled()
             && !self.congestion.in_fast_recovery()
         {
-            if sack_evidence && self.sack_recovery.is_none() {
+            if sack_evidence && self.cold.sack_recovery.is_none() {
                 if !had_sack_advice {
                     // Fresh SACK starts the RFC6675 evidence counter, not an
                     // accumulation of earlier bare duplicate ACKs.
@@ -10258,13 +11089,13 @@ impl Connection {
                     self.congestion.reset_duplicate_acks();
                 }
                 self.duplicate_acks = self.duplicate_acks.saturating_add(1);
-                self.limited_pending = self.duplicate_acks <= 2 && self.sack_guard.is_none();
+                self.limited_pending = self.duplicate_acks <= 2 && self.cold.sack_guard.is_none();
                 if !self.rack_enabled()
                     && (self.duplicate_acks >= 3
-                        || self.scoreboard.is_lost(self.snd_una, self.mss as u32))
+                        || self.cold.scoreboard.is_lost(self.snd_una, self.mss as u32))
                 {
                     self.rack
-                        .mark_scoreboard_losses(&self.scoreboard, self.mss as u32);
+                        .mark_scoreboard_losses(&self.cold.scoreboard, self.mss as u32);
                     self.note_probe_loss(self.snd_una, self.rack.packet_counts().lost > 1);
                     self.start_sack_recovery();
                 }
@@ -10284,15 +11115,15 @@ impl Connection {
             if self.duplicate_acks == 3 {
                 self.note_probe_loss(self.snd_una, false);
             }
-            let probe = self.pmtud.as_ref().and_then(|p| p.eligible_probe_loss());
+            let probe = self.cold.pmtud.as_ref().and_then(|p| p.eligible_probe_loss());
             if self.congestion.on_duplicate_ack_with_probe(
                 ack,
-                self.data_flight().saturating_sub(self.limited_sent),
+                self.data_flight().saturating_sub(self.cold.limited_sent),
                 self.data_high(),
                 ece,
                 probe,
             ) {
-                self.loss_events.reno_recoveries += 1;
+                self.cold.loss_events.reno_recoveries += 1;
                 self.refresh_work = true;
                 if self.config.prr {
                     let mut prr = Prr::new(self.rack.diagnostic_packet_counts().unacked);
@@ -10302,7 +11133,7 @@ impl Connection {
                             u32::from(self.duplicate_acks).saturating_sub(1),
                         );
                     }
-                    self.prr = Some(prr);
+                    self.cold.prr = Some(prr);
                 }
                 self.note_iw_loss(self.snd_una);
                 self.note_probe_loss(self.snd_una, false);
@@ -10315,8 +11146,8 @@ impl Connection {
             self.congestion.reset_duplicate_acks();
         }
         let (new_response, rack_loss) = self.detect_rack();
-        if self.congestion.in_recovery() || self.prr.is_some() || tlp_reduced {
-            self.growth_dupack_bytes = 0;
+        if self.congestion.in_recovery() || self.cold.prr.is_some() || tlp_reduced {
+            self.cold.growth_dupack_bytes = 0;
         }
         let ecn_loss_takeover = ecn_prr_was_active
             && self.congestion.ecn_prr_end().is_none()
@@ -10327,7 +11158,7 @@ impl Connection {
         if let Some((end, flight, target, target_mss)) = ecn_prr_entry
             && !self.congestion.in_recovery()
             && self.rack.valid()
-            && self.sack_fallback.is_none()
+            && self.cold.sack_fallback.is_none()
             && self
                 .congestion
                 .start_ecn_prr(end, self.data_flight(), target, target_mss)
@@ -10335,9 +11166,9 @@ impl Connection {
             // The ending ACK is excluded even when it also caused the event.
             if self.snd_una.at_or_after(end) {
                 self.congestion.complete_prr();
-                self.prr = None;
+                self.cold.prr = None;
             } else {
-                self.prr = Some(Prr::new(flight));
+                self.cold.prr = Some(Prr::new(flight));
                 started_ecn_prr = true;
             }
         }
@@ -10353,7 +11184,7 @@ impl Connection {
         //# PRR does not modify
         //# the congestion control cwnd increase or decrease mechanisms outside
         //# of congestion control response episodes.
-        if let Some(mut prr) = self.prr {
+        if let Some(mut prr) = self.cold.prr {
             // Whole packets, as Linux's tcp_newly_delivered: a packet counts
             // once all of it is cumulatively acknowledged or SACKed.
             let sack_accounting = self.sack_recovery_enabled();
@@ -10369,17 +11200,17 @@ impl Connection {
             if sack_accounting && !started_ecn_prr && (!prr_was_active || new_response) {
                 prr.include_entry_delivery(delivered);
             }
-            if self.sack_recovery.is_none() && self.retx_pending {
+            if self.cold.sack_recovery.is_none() && self.retx_pending {
                 self.rack.mark_head_lost();
             }
-            let pipe = if self.sack_recovery.is_none() {
+            let pipe = if self.cold.sack_recovery.is_none() {
                 prr.non_sack_pipe(self.prr_in_flight())
             } else {
                 self.prr_in_flight()
             };
             // RFC6675 rescue selection is itself evidence of further loss.
             let rescue_indicated = !self.rack_enabled()
-                && self.sack_recovery.is_some_and(|r| {
+                && self.cold.sack_recovery.is_some_and(|r| {
                     !r.entry_pending
                         && self
                             .next_seg_hole(r.high_rxt, self.mss as u32, false)
@@ -10387,10 +11218,10 @@ impl Connection {
                         && !(self.send.len() > self.snd_nxt.distance_from(self.send_base) as usize
                             && self.snd_wnd > self.flight()
                             && self.fresh_send_allowance() != 0
-                            && self.ecn_pause.is_none_or(|deadline| now >= deadline))
+                            && self.cold.ecn_pause.is_none_or(|deadline| now >= deadline))
                         && r.rescue_rxt.is_none_or(|end| self.snd_una.after(end))
                         && self
-                            .scoreboard
+                            .cold.scoreboard
                             .tail_hole(self.snd_una, self.data_high(), self.mss as u32)
                             .is_some()
                 });
@@ -10412,7 +11243,7 @@ impl Connection {
                 // PRR's window on a zero-delivery ACK (including capped estimates).
                 self.congestion.prr_window(window);
             }
-            self.prr = Some(prr);
+            self.cold.prr = Some(prr);
         }
         true
     }
@@ -10447,18 +11278,18 @@ impl Connection {
         self.max_snd_wnd = self.max_snd_wnd.max(self.snd_wnd);
         self.wl1 = seq;
         self.wl2 = ack;
-        self.shrink_unanswered_since = None;
+        self.cold.shrink_unanswered_since = None;
         // Only current, acceptable ACK/window feedback proves responsiveness.
         // Old ACKs, stale window updates and rejected controls cannot prolong
         // persist or shrink liveness. Reopening also gets a fresh timeout.
         if blocked_before_or_after {
             self.progress_at = self.now;
-            self.persist_unanswered_since = None;
+            self.cold.persist_unanswered_since = None;
         }
     }
 
     fn data_high(&self) -> Seq {
-        self.fin_sequence.unwrap_or(self.snd_nxt)
+        self.cold.fin_sequence.unwrap_or(self.snd_nxt)
     }
 
     fn ack_growth_discount(&mut self, ack: Seq, sack_allowed: bool) -> u32 {
@@ -10478,13 +11309,13 @@ impl Connection {
             // A SACKed tail beyond a historical full flight is irrelevant.
             eligible
                 - self
-                    .scoreboard
+                    .cold.scoreboard
                     .unsacked_bytes(start, start.wrapping_add(eligible))
         } else if !self.sack_receive {
             // Consume estimates by bytes, even on divided ACKs or when growth
             // is disallowed. Unknown delivery positions are treated conservatively.
-            let estimated = cumulative.min(self.growth_dupack_bytes);
-            self.growth_dupack_bytes -= estimated;
+            let estimated = cumulative.min(self.cold.growth_dupack_bytes);
+            self.cold.growth_dupack_bytes -= estimated;
             eligible.min(estimated)
         } else {
             0 // SACK fallback does not invent duplicate-ACK delivery estimates.
@@ -10521,8 +11352,8 @@ impl Connection {
     fn reset_limited_transmit(&mut self) {
         self.duplicate_acks = 0;
         self.limited_pending = false;
-        self.limited_sent = 0;
-        self.limited_end = None;
+        self.cold.limited_sent = 0;
+        self.cold.limited_end = None;
     }
 
     // ponytail: one update per causal RTT, not per packet. Fixed RFC6298 weights
@@ -10709,18 +11540,18 @@ impl Connection {
             !DRAINED
                 || (self.state == State::Established
                     && self.snd_nxt == ack
-                    && self.fin_sequence.is_none()
+                    && self.cold.fin_sequence.is_none()
                     && self.rack.empty_valid())
         );
         if !response_handshake {
             self.congestion.observe_ack_advance(self.snd_una, ack);
         }
-        let syn_ack = !DRAINED && self.snd_una == self.iss && self.handshake_pending();
+        let syn_ack = !DRAINED && self.snd_una == self.cold.iss && self.handshake_pending();
         // A split handshake ACK owns one PMTU observation, at its actual full ACK.
-        if self.pmtud.is_some() && !(response_handshake && syn_ack) {
+        if self.cold.pmtud.is_some() && !(response_handshake && syn_ack) {
             let cooldown = self.pmtu_cooldown();
             let rto = self.rto();
-            self.pmtud
+            self.cold.pmtud
                 .as_mut()
                 .unwrap()
                 .ack(ack, self.now, cooldown, rto);
@@ -10732,24 +11563,24 @@ impl Connection {
         // count that same transmission again on its later cumulative ACK.
         let startup_scalar_allowed = !DRAINED && !self.rack.valid();
         if syn_ack {
-            self.syn_delivered = true;
-            self.syn_data_acked |=
-                self.syn_payload_sent != 0 && ack.after(self.iss.wrapping_add(1));
-            self.syn_data_fully_acked |= self.syn_payload_sent != 0
-                && ack.at_or_after(self.iss.wrapping_add(1 + self.syn_payload_sent as u32));
+            self.cold.syn_delivered = true;
+            self.cold.syn_data_acked |=
+                self.cold.syn_payload_sent != 0 && ack.after(self.cold.iss.wrapping_add(1));
+            self.cold.syn_data_fully_acked |= self.cold.syn_payload_sent != 0
+                && ack.at_or_after(self.cold.iss.wrapping_add(1 + self.cold.syn_payload_sent as u32));
         }
         if !DRAINED
-            && self.fin_needs_separate_credit
-            && self.fin_sequence.is_some_and(|fin| ack.after(fin))
+            && self.cold.fin_needs_separate_credit
+            && self.cold.fin_sequence.is_some_and(|fin| ack.after(fin))
         {
-            self.fin_delivered = true;
+            self.cold.fin_delivered = true;
         }
         if !DRAINED && (!self.sack_receive || self.handshake_pending()) {
             let bound = self.split_bound();
             self.rack.acknowledge_within(
                 ack,
                 self.data_high(),
-                &mut self.scoreboard,
+                &mut self.cold.scoreboard,
                 self.now,
                 echo.map(|value| value.wrapping_sub(self.timestamp_offset)),
                 self.timestamps.then_some(self.config.timestamp_granularity),
@@ -10765,21 +11596,22 @@ impl Connection {
             self.rack.trim_cumulative(ack);
         }
         let limited = self
-            .limited_end
+            .cold.limited_end
             .filter(|&end| !DRAINED && self.sack_recovery_enabled() && end.after(ack))
-            .map(|end| (end, self.limited_sent.min(end.distance_from(ack))));
+            .map(|end| (end, self.cold.limited_sent.min(end.distance_from(ack))));
         self.reset_limited_transmit();
         if let Some((end, bytes)) = limited {
-            self.limited_end = Some(end);
-            self.limited_sent = bytes;
+            self.cold.limited_end = Some(end);
+            self.cold.limited_sent = bytes;
         }
         if !syn_ack
-            && let Some(epoch) = &mut self.iw_epoch
+            && let Some(epoch) = &mut self.cold.iw_epoch
             && epoch.fresh_start.is_some_and(|start| ack.after(start))
         {
             // Only cumulative progress into ordinary fresh data validates
             // this burst; a probe-only ACK leaves its accounting open.
             epoch.open = false;
+            self.iw_open = false;
         }
         let distance = ack.distance_from(self.send_base);
         let bytes = if DRAINED {
@@ -10794,7 +11626,7 @@ impl Connection {
         };
         self.ptb_acknowledged::<DRAINED>(ack, bytes as usize);
         if DRAINED || bytes != 0 {
-            self.initial_pacing_open = false;
+            self.cold.initial_pacing_open = false;
             self.send
                 .acknowledge(pool, bytes as usize)
                 .expect("ACK is bounded by sent sequence space");
@@ -10810,8 +11642,8 @@ impl Connection {
             };
             self.acknowledged = self.acknowledged.saturating_add(bytes as u64);
             self.events.raise(Signal::Acknowledged);
-            if !self.tx_timestamps.is_empty() {
-                self.tx_timestamps.observe(
+            if !self.cold.tx_timestamps.is_empty() {
+                self.cold.tx_timestamps.observe(
                     TxStreamRange {
                         start: 0,
                         end: self.acknowledged,
@@ -10838,43 +11670,43 @@ impl Connection {
         }
         self.send_deadline = None;
         self.snd_una = ack;
-        if let Some((start, end)) = self.fast_open_retry {
-            self.fast_open_retry = if ack.at_or_after(end) {
+        if let Some((start, end)) = self.cold.fast_open_retry {
+            self.cold.fast_open_retry = if ack.at_or_after(end) {
                 None
             } else {
                 Some((if ack.after(start) { ack } else { start }, end))
             };
         }
-        if self.sack_guard.is_some_and(|end| ack.at_or_after(end)) {
-            self.sack_guard = None;
-            self.sack_post_rto = None;
+        if self.cold.sack_guard.is_some_and(|end| ack.at_or_after(end)) {
+            self.cold.sack_guard = None;
+            self.cold.sack_post_rto = None;
         }
         if !DRAINED
             && !self.sack_recovery_enabled()
             && self
-                .sack_post_rto
+                .cold.sack_post_rto
                 .is_some_and(|(_, boundary)| ack.at_or_after(boundary))
         {
-            self.sack_post_rto = None;
+            self.cold.sack_post_rto = None;
         }
-        if !DRAINED && self.sack_fallback.is_some_and(|end| ack.at_or_after(end)) {
-            self.sack_fallback = None;
+        if !DRAINED && self.cold.sack_fallback.is_some_and(|end| ack.at_or_after(end)) {
+            self.cold.sack_fallback = None;
         }
 
-        if self.snd_up.is_some_and(|end| ack.at_or_after(end)) {
-            self.snd_up = None;
+        if self.cold.snd_up.is_some_and(|end| ack.at_or_after(end)) {
+            self.cold.snd_up = None;
         }
         if self
-            .advertised_snd_up
+            .cold.advertised_snd_up
             .is_some_and(|end| ack.at_or_after(end))
         {
-            self.advertised_snd_up = None;
+            self.cold.advertised_snd_up = None;
         }
         self.progress_at = self.now;
-        self.application_progress_at = self.now;
-        self.resource_probes = 0;
-        self.local_resource = None;
-        self.consecutive_timeouts = 0;
+        self.cold.application_progress_at = self.now;
+        self.cold.resource_probes = 0;
+        self.cold.local_resource = None;
+        self.cold.consecutive_timeouts = 0;
         self.retx_pending = false;
         let mut startup_rtt = None;
         if let Some((end, sent)) = self.sample
@@ -10898,12 +11730,12 @@ impl Connection {
             {
                 let sample = self
                     .now
-                    .saturating_sub(self.sample_departure.unwrap_or(sent));
+                    .saturating_sub(self.cold.sample_departure.unwrap_or(sent));
                 startup_rtt = Some(sample);
                 let updated = self.update_rtt(sample);
                 self.rack.sample(sample, self.now);
                 if updated && !syn_ack {
-                    self.syn_timed_out = false;
+                    self.cold.syn_timed_out = false;
                 }
             }
             self.sample = None;
@@ -10919,7 +11751,7 @@ impl Connection {
             if let Some(sample) = self.rack.ack_sample
                 && self.update_rtt(sample)
             {
-                self.syn_timed_out = false;
+                self.cold.syn_timed_out = false;
             } else if self.karn_pending
                 && let Some(sample) = echo
                     .filter(|&tsecr| tsecr != 0)
@@ -10937,7 +11769,7 @@ impl Connection {
                 //# removes the ambiguity regarding which instance of the data segment triggered the
                 //# acknowledgment.
                 self.take_rtt(sample);
-                self.syn_timed_out = false;
+                self.cold.syn_timed_out = false;
             }
         }
         let retransmit = if syn_ack {
@@ -10980,7 +11812,7 @@ impl Connection {
                     snd_nxt: self.snd_nxt,
                     paced: self.pacing_enabled(),
                 });
-            if DRAINED && self.pmtud.is_none() {
+            if DRAINED && self.cold.pmtud.is_none() {
                 // The ordinary ACK path already excluded loss and ECN
                 // recovery. Without PMTU feedback these have not changed.
                 self.congestion.on_drained_ack(ack, bytes, startup_ack)
@@ -10995,8 +11827,8 @@ impl Connection {
             self.retx_pending = true;
         }
         self.rto_deadline = if DRAINED || self.flight() == 0 {
-            if self.snd_wnd == 0 && self.persist_interval != 0 {
-                self.persist_deadline = self.rto_deadline;
+            if self.snd_wnd == 0 && self.cold.persist_interval != 0 {
+                self.cold.persist_deadline = self.rto_deadline;
             }
             None
         } else {
@@ -11005,7 +11837,7 @@ impl Connection {
         //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4
         //# if the FIN segment is now acknowledged, then enter FIN- WAIT-2 and continue
         //# processing in that state.
-        if !DRAINED && self.fin_sequence.is_some_and(|fin| ack.after(fin)) {
+        if !DRAINED && self.cold.fin_sequence.is_some_and(|fin| ack.after(fin)) {
             match self.state {
                 State::FinWait1 => self.state = State::FinWait2,
                 //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4
@@ -11156,7 +11988,7 @@ impl Connection {
             backing.is_none()
                 || IN_ORDER
                     && !self.read_closed
-                    && self.input_timestamps == RxPacketTimestamps::default()
+                    && self.cold.input_timestamps == RxPacketTimestamps::default()
         );
         let payload = segment.payload;
         let flags = segment.header.flags & !SYN;
@@ -11227,14 +12059,14 @@ impl Connection {
             };
             if let Some(end) = absolute
                 && end > self.received_read
-                && self.rcv_up.is_none_or(|old| end > old)
+                && self.cold.rcv_up.is_none_or(|old| end > old)
             {
                 //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.5
                 //# A TCP implementation MUST (MUST-32) inform the application layer
                 //# asynchronously whenever it receives an urgent pointer and there was
                 //# previously no pending urgent data, or whenever the urgent pointer
                 //# advances in the data stream.
-                self.rcv_up = Some(end);
+                self.cold.rcv_up = Some(end);
                 self.events.urgent(Some(end));
             }
         }
@@ -11268,7 +12100,7 @@ impl Connection {
             } else {
                 debug_assert!(!self.receive.has_sack_blocks());
             }
-            self.sack_omit = false;
+            self.cold.sack_omit = false;
         }
         // Receive memory, in Linux's order (tcp_data_queue,
         // tcp_data_queue_ofo): schedule, prune, then refuse.
@@ -11276,7 +12108,7 @@ impl Connection {
             if !self.try_rmem_schedule(start, count, backing.as_deref().and_then(Option::as_ref)) {
                 if offset != 0 {
                     // tcp_data_queue_ofo: TCPOFODrop.
-                    self.receive_events.ofo_drops += 1;
+                    self.cold.receive_events.ofo_drops += 1;
                     self.dropped = Some(DropReason::ProtoMem);
                     return;
                 }
@@ -11288,7 +12120,7 @@ impl Connection {
                 self.ack_nomem = true;
                 self.immediate_ack();
                 if self.receive.readable() != 0 {
-                    self.receive_events.rcv_queue_drops += 1;
+                    self.cold.receive_events.rcv_queue_drops += 1;
                     self.dropped = Some(DropReason::ProtoMem);
                     return;
                 }
@@ -11352,7 +12184,8 @@ impl Connection {
             }
         }
         if !IN_ORDER && outcome.sack_overflow && self.sack_send {
-            self.sack_omit = true;
+            self.cold.sack_omit = true;
+            self.cold_tx_dirty = true;
             self.receive.clear_dsack();
         }
         if self.read_closed && outcome.new_bytes != 0 {
@@ -11365,12 +12198,12 @@ impl Connection {
             // PAWS, sequence, controls, handshake and ACK bounds were checked
             // before receive_text; use SEG.ACK (3.5.2) rather than SND.NXT so
             // an unacknowledged FIN does not shift the peer's reset sequence.
-            self.pending_rst = Some((Seq(segment.header.acknowledgment), false));
+            self.cold.pending_rst = Some((Seq(segment.header.acknowledgment), false));
             // RFC 7323 5.2: reactive RST uses TSval=0, TSecr=SEG.TSval.
-            self.reset_echo = segment.options.timestamps.map(|ts| ts.0);
-            self.reset_reply = true;
+            self.cold.reset_echo = segment.options.timestamps.map(|ts| ts.0);
+            self.cold.reset_reply = true;
             self.receive.clear();
-            self.rx_timestamps.clear();
+            self.cold.rx_timestamps.clear();
             self.receive
                 .reset_start(next)
                 .expect("cleared receive buffer");
@@ -11559,8 +12392,8 @@ impl Connection {
     #[inline]
     fn ack_departed(&mut self, data_ack: bool, fresh_data: bool, syn_data: bool) {
         self.adaptive_departure(data_ack, fresh_data);
-        self.syn_data_acked |= syn_data;
-        self.syn_data_fully_acked |= syn_data;
+        self.cold.syn_data_acked |= syn_data;
+        self.cold.syn_data_fully_acked |= syn_data;
     }
 
     fn adaptive_quick_budget(&self) -> u8 {
@@ -11570,7 +12403,7 @@ impl Connection {
     }
 
     fn receive_mss(&self) -> u16 {
-        self.receive_mss_offer
+        self.cold.receive_mss_offer
     }
 
     // Linux's tp->advmss once established: the MSS offered, less the
@@ -11584,11 +12417,11 @@ impl Connection {
 
     fn window_threshold(&self) -> u32 {
         // RFC 9293 section 3.8.6.2.2: min(Fr * RCV.BUFF, Eff.snd.MSS), Fr = 1/2.
-        (self.config.receive_capacity / 2).max(1).min(self.mss) as u32
+        (self.receive_capacity / 2).max(1).min(self.mss) as u32
     }
 
     fn read_window_ceiling(&self) -> u32 {
-        self.config.receive_capacity.min(self.rcv_ssthresh as usize) as u32
+        self.receive_capacity.min(self.rcv_ssthresh as usize) as u32
     }
 
     fn refresh_read_window_cutoff(&mut self) {
@@ -11654,7 +12487,7 @@ impl Connection {
     //# A TCP MAY keep its offered receive window closed indefinitely.
     fn advertised_window(&self, syn: bool) -> u16 {
         if syn {
-            return self.syn_window;
+            return self.cold.syn_window;
         }
         let shift = if self.scaling { self.local_scale } else { 0 };
         self.select_receive_window(self.receive_window(), shift)
@@ -11707,7 +12540,7 @@ impl Connection {
         if self.rack_enabled() {
             return self.rack.pipe();
         }
-        let Some((high_rxt, boundary)) = self.sack_post_rto else {
+        let Some((high_rxt, boundary)) = self.cold.sack_post_rto else {
             return 0;
         };
         // RFC 6675 §5.1: fill fresh holes under slow start, not SetPipe.
@@ -11719,7 +12552,7 @@ impl Connection {
             high_rxt
         };
         let retransmitted = if retransmitted_end.after(self.snd_una) {
-            self.scoreboard
+            self.cold.scoreboard
                 .unsacked_bytes(self.snd_una, retransmitted_end)
         } else {
             0
@@ -11729,7 +12562,7 @@ impl Connection {
         } else {
             self.snd_una
         };
-        retransmitted + self.scoreboard.unsacked_bytes(new_start, self.data_high())
+        retransmitted + self.cold.scoreboard.unsacked_bytes(new_start, self.data_high())
     }
 
     // Pure planning shared by cumulative RTO/Reno, SACK/RACK and TLP data.
@@ -11744,7 +12577,7 @@ impl Connection {
         // Keep probe repairs within the original gap even after PTB cancels
         // the probe's search result; trailing bytes may already be delivered.
         let proposed = self
-            .pmtud
+            .cold.pmtud
             .as_ref()
             .map_or(proposed, |p| p.repair_limit(seq, proposed));
         let window = self.snd_wnd.saturating_sub(seq.distance_from(self.snd_una));
@@ -12282,14 +13115,15 @@ impl Connection {
             && self.stream_output_only()
             && !self.shutdown
             && !self.limited_pending
-            && self.pmtud.is_none()
+            && self.cold.pmtud.is_none()
             && !self.receive.has_sack_blocks()
     }
 
     pub(crate) fn finish_offered_record(&mut self, record: StreamRecord) {
         let departure = record.departure(self, self.now);
         if !record.has_data() {
-            self.last_departure = Some(departure);
+            self.cold.last_departure = Some(departure);
+        self.cold_tx_dirty = true;
             return;
         }
         if self.sample.is_none() {
@@ -12297,10 +13131,11 @@ impl Connection {
         }
         self.settle_offered_stream(&record);
         self.last_sent = self.now;
-        self.last_departure = Some(departure);
+        self.cold.last_departure = Some(departure);
+        self.cold_tx_dirty = true;
         self.rack
             .record_transmission(record.start, record.end, self.now, false, true);
-        self.reserved_ledger = self.rack.departure_selection();
+        self.cold.reserved_ledger = self.rack.departure_selection();
         self.arm_work_with_probe(true);
     }
 
@@ -12381,9 +13216,9 @@ impl Connection {
     pub(crate) fn output_idle(&self) -> bool {
         self.stream_queue_drained()
             && self.stream_output_only()
-            && !(self.shutdown && self.fin_sequence.is_none())
+            && !(self.shutdown && self.cold.fin_sequence.is_none())
             && self
-                .pmtud
+                .cold.pmtud
                 .as_ref()
                 .is_none_or(|p| p.administrative_target().is_none())
     }
@@ -12405,7 +13240,7 @@ impl Connection {
         if unsent == 0 {
             return false;
         }
-        let has_sack = self.sack_send && !self.sack_omit && self.receive.has_sack_blocks();
+        let has_sack = self.sack_send && !self.cold.sack_omit && self.receive.has_sack_blocks();
         let min_wire_mss = || {
             let ts_len = if self.timestamps { 12 } else { 0 };
             let sack_max = if has_sack {
@@ -12420,9 +13255,9 @@ impl Connection {
         // timestamp-only header (select_output asserts it), so without SACK
         // blocks or a PMTU probe the smallest segment is the MSS itself.
         let fits = if !has_sack
-            && self.managed_path.is_some()
+            && self.cold.managed_path.is_some()
             && self.mss > 1
-            && self.pmtud.as_ref().is_none_or(|p| p.probe.is_none())
+            && self.cold.pmtud.as_ref().is_none_or(|p| p.probe.is_none())
         {
             debug_assert_eq!(self.mss, min_wire_mss());
             unsent <= self.mss
@@ -12430,22 +13265,330 @@ impl Connection {
             unsent <= min_wire_mss()
         };
         !(fits
-            || self.pending_rst.is_some()
+            || self.cold.pending_rst.is_some()
             || self.challenge_ack_pending
             || self.syn_pending
             || self.retx_pending
             || self.tlp_pending
             || self.probe_pending
             || self.limited_pending
-            || self.pacing_enabled()
+            || self.legacy_pacing_only()
+            || self.config.pacing.is_some_and(|p| p.max_burst_segments < 2)
             || !self.rack.valid())
+    }
+
+    /// Pure read-only GSO planner + single-pass zero-checksum TCP TSO header
+    /// encoder for synchronous `Endpoint::offer_fresh_transmit_group`.
+    /// Mutates ZERO connection state so a callback refusal leaves the
+    /// connection untouched without capturing an `OutputReservation`.
+    pub(crate) fn plan_fresh_group(
+        &self,
+        now: Instant,
+        limits: crate::TransmitGroupLimits,
+        out: &mut [u8],
+    ) -> Result<FreshGroupPlanOutcome, Error> {
+        self.check_time(now)?;
+        if self.cold.local_resource.is_some_and(|r| r.retry_at.is_some()) || self.timestamp_ambiguous
+        {
+            return Ok(FreshGroupPlanOutcome::Unavailable);
+        }
+        if !self.selects_stream()
+            || self.local_refusals
+            || now >= self.sample_review
+            || !self.rack.valid()
+            || self.legacy_pacing_only()
+            || self.cold.snd_up.is_some()
+            || self.cold.ecn_pause.is_some_and(|deadline| now < deadline)
+        {
+            return Ok(FreshGroupPlanOutcome::Unavailable);
+        }
+        if self.stream_queue_drained() {
+            return Ok(FreshGroupPlanOutcome::Empty);
+        }
+        if limits.max_segments < 2 || limits.max_bytes < 2 {
+            return Ok(FreshGroupPlanOutcome::Unavailable);
+        }
+        if self.timestamps && !limits.allow_options {
+            return Ok(FreshGroupPlanOutcome::Unavailable);
+        }
+        if self.ecn_cwr_pending && !limits.allow_cwr {
+            return Ok(FreshGroupPlanOutcome::Unavailable);
+        }
+        if self.config.pacing.is_some() && self.general_pacing_deadline(now).is_some() {
+            return Ok(FreshGroupPlanOutcome::Unavailable);
+        }
+
+        let option_len = if self.timestamps { 12 } else { 0 };
+        let header_len = 20 + option_len;
+        if out.len() < header_len {
+            return Err(Error::OutputTooSmall);
+        }
+        let wire_mss = self
+            .mss
+            .min(self.path_payload_limit().saturating_sub(header_len));
+        if wire_mss == 0 {
+            return Ok(FreshGroupPlanOutcome::Unavailable);
+        }
+        let offset = self.snd_nxt.distance_from(self.send_base) as usize;
+        let unsent = self.send.len().saturating_sub(offset);
+        if unsent <= wire_mss {
+            return Ok(FreshGroupPlanOutcome::Unavailable);
+        }
+
+        let tick = self
+            .config
+            .timestamp_granularity
+            .tick_in(now, self.config.timebase);
+        let tick_bytes = if tick == self.timestamp_tick {
+            self.timestamp_bytes
+        } else {
+            0
+        };
+        let timestamp_credit = if self.timestamps {
+            self.config
+                .timestamp_bytes_per_tick
+                .saturating_sub(tick_bytes)
+        } else {
+            u32::MAX
+        };
+        if (timestamp_credit as usize) <= wire_mss {
+            return Ok(FreshGroupPlanOutcome::Unavailable);
+        }
+
+        let idle_before_send =
+            self.flight() == 0 && now.saturating_sub(self.last_sent) >= self.rto();
+        let cwnd = if idle_before_send {
+            self.congestion.cwnd().min(self.restart_window())
+        } else {
+            self.congestion.cwnd()
+        };
+        let mut usable = self.snd_wnd.min(cwnd).saturating_sub(self.flight()) as usize;
+        let startup_room = self.initial_pacing_room();
+        if startup_room != 0 {
+            usable = usable.min(startup_room as usize);
+        }
+        let allowance = if self.cold.managed_path.is_some() {
+            self.send_space().saturating_sub(offset)
+        } else {
+            self.fresh_send_allowance()
+        };
+        usable = usable.min(allowance).min(self.fresh_entry_room());
+        if usable <= wire_mss {
+            return Ok(FreshGroupPlanOutcome::Unavailable);
+        }
+
+        let position = self.acknowledged + offset as u64;
+        let stamp_room = if self.has_tx_timestamps {
+            match self.cold.tx_timestamps.pending_transmit_from(position) {
+                Some(target) => {
+                    let before = usize::try_from(target - position).unwrap_or(usize::MAX);
+                    before / wire_mss * wire_mss
+                }
+                None => usize::MAX,
+            }
+        } else {
+            usize::MAX
+        };
+        if stamp_room <= wire_mss {
+            return Ok(FreshGroupPlanOutcome::Unavailable);
+        }
+
+        let mut group_limit = limits.max_segments;
+        if let Some(pacing) = self.config.pacing {
+            group_limit = group_limit.min(self.paced_gso_segment_cap(pacing, cwnd, wire_mss));
+        } else if self.config.output_group_flush {
+            let rtt_us = self
+                .config
+                .timebase
+                .us_from_ticks(self.rtt.srtt().unwrap_or(self.rtt.rto()))
+                .max(1);
+            let gain = if cwnd < self.congestion.ssthresh() {
+                200u128
+            } else {
+                120
+            };
+            let bytes = u128::from(cwnd.max(self.data_flight())) * gain * 1000
+                / (u128::from(rtt_us) * 100);
+            let target = usize::try_from(bytes / wire_mss as u128)
+                .unwrap_or(usize::MAX)
+                .max(2);
+            group_limit = group_limit.min(target.min((cwnd as usize / wire_mss / 2).max(1)));
+        }
+        // PHASE 2 HOOK (`impl-bulk-algo` #119/#125): replace `self.rack.fresh_room()` with
+        // `self.rack.fresh_group_segments(wire_mss as u32, group_limit)`
+        let limit = group_limit.min(self.rack.fresh_room());
+        if limit < 2 {
+            return Ok(FreshGroupPlanOutcome::Unavailable);
+        }
+
+        let bounded = unsent
+            .min(usable)
+            .min(timestamp_credit as usize)
+            .min(limits.max_bytes)
+            .min(stamp_room);
+        let record = self.send.record_len_within(offset, bounded);
+        let full = (record / wire_mss).min(limit);
+        if full == 0 {
+            return Ok(FreshGroupPlanOutcome::Unavailable);
+        }
+        let flush_credit = self
+            .cold
+            .cork_flush
+            .filter(|&end| end.after(self.snd_nxt))
+            .map_or(0, |end| end.distance_from(self.snd_nxt) as usize);
+        let sent = full * wire_mss;
+        let tail_avail = record - sent;
+        let flush = flush_credit > sent;
+        let tail_sendable = tail_avail != 0
+            && (record < bounded
+                || record == unsent
+                    && !(self.nagle && !flush && self.minshall_check())
+                    && (flush || self.sws_override || self.send.pushed(offset + sent, tail_avail))
+                    && (!(self.cork || self.more)
+                        || flush_credit.saturating_sub(sent) >= tail_avail));
+        let tail = if full == record / wire_mss && full < limit && tail_sendable {
+            tail_avail
+        } else {
+            0
+        };
+        let mut segments = full + usize::from(tail != 0);
+        let mut total = sent + tail;
+
+        let startup_flush = !self.congestion.in_recovery()
+            && self.congestion.ecn_prr_end().is_none()
+            && cwnd < self.congestion.ssthresh();
+        let edge = (self.snd_wnd.min(cwnd).saturating_sub(self.flight())) as usize;
+        if (!self.config.output_group_flush || startup_flush)
+            && edge < total
+            && edge >= wire_mss
+            && edge.is_multiple_of(wire_mss)
+            && self
+                .send
+                .pushed(offset + edge - wire_mss, unsent - edge + wire_mss)
+        {
+            segments = edge / wire_mss;
+            total = edge;
+        }
+        if segments >= 2
+            && let Some(first) = self.send.first_pushed_segment(offset, wire_mss, segments - 1)
+        {
+            segments = first + 1;
+            total = segments * wire_mss;
+        }
+        if segments < 2 {
+            return Ok(FreshGroupPlanOutcome::Unavailable);
+        }
+
+        let application_push = self.send.pushed(offset, total);
+        let burst_push = (!self.config.output_group_flush || startup_flush)
+            && self.flight().saturating_add(total as u32) == self.snd_wnd.min(cwnd)
+            && self.send.push_after(offset);
+        let mut flags = ACK;
+        if application_push || burst_push {
+            if !limits.allow_psh {
+                if segments <= 2 {
+                    return Ok(FreshGroupPlanOutcome::Unavailable);
+                }
+                // Drop final pushed segment so PSH stays on a scalar tail.
+                segments -= 1;
+                total = segments * wire_mss;
+                if self.send.pushed(offset, total) {
+                    return Ok(FreshGroupPlanOutcome::Unavailable);
+                }
+            } else {
+                flags |= PSH;
+            }
+        }
+        if self.ecn_echo {
+            flags |= ECE;
+        }
+        if self.ecn_cwr_pending {
+            flags |= CWR;
+        }
+        let ecn = if self.ecn_send() { 2 } else { 0 };
+        let window = if self.ack_nomem {
+            0
+        } else {
+            self.advertised_window(false)
+        };
+        let seq = self.snd_nxt;
+        let end = seq.wrapping_add(total as u32);
+        let ack_num = self.receive.next().0;
+        let header = Header {
+            source_port: (self.wire_ports >> 16) as u16,
+            destination_port: self.wire_ports as u16,
+            sequence: seq.0,
+            acknowledgment: ack_num,
+            flags,
+            window,
+            urgent_pointer: 0,
+        };
+
+        // Single-pass zero-checksum TCP TSO template header encode.
+        out[..4].copy_from_slice(&self.wire_ports.to_be_bytes());
+        out[4..8].copy_from_slice(&seq.0.to_be_bytes());
+        out[8..12].copy_from_slice(&ack_num.to_be_bytes());
+        out[12] = ((header_len / 4) as u8) << 4;
+        out[13] = flags;
+        out[14..16].copy_from_slice(&window.to_be_bytes());
+        out[16..18].fill(0);
+        out[18..20].fill(0);
+        if self.timestamps {
+            let ts_val = self.timestamp_value_at(tick);
+            out[20..24].copy_from_slice(&[1, 1, 8, 10]);
+            out[24..28].copy_from_slice(&ts_val.to_be_bytes());
+            out[28..32].copy_from_slice(&self.ts_recent.to_be_bytes());
+        }
+
+        let received_syn_data_acked = self.has_syn_data
+            && self
+                .cold
+                .received_syn_data_start
+                .is_some_and(|start| Seq(ack_num).after(start));
+        let data_ack =
+            self.unacked_segments != 0 || (received_syn_data_acked && !self.cold.syn_data_acked);
+        let push_at_end = self.send.push_at_end(offset, total);
+        let initial_burst = startup_room >= total as u32;
+        let pacing_interval = self.config.pacing.map(|pacing| {
+            Pacer::interval(
+                self.rtt.srtt().unwrap_or(self.rtt.rto()),
+                cwnd,
+                pacing.rate_gain_percent,
+                pacing.max_bytes_per_second,
+                self.config.timebase.units_per_second,
+            )
+        });
+
+        Ok(FreshGroupPlanOutcome::Ready(FreshGroupPlan {
+            start: seq,
+            end,
+            offset,
+            payload_len: total,
+            wire_mss,
+            segments,
+            header_len,
+            header,
+            unsent: unsent - total,
+            tick,
+            tick_bytes,
+            timestamp: self.timestamps,
+            idle_before_send,
+            initial_burst,
+            pacing_interval,
+            data_ack,
+            received_syn_data_acked,
+            push_at_end,
+            ecn,
+            flags,
+            window,
+        }))
     }
 
     // The smallest payload a fresh stream segment can carry: the MSS less
     // the largest SACK option and any downward PMTU probe's lower bound.
     fn gso_min_wire_mss(&self, ts_len: usize, sack_max: usize) -> usize {
         let option_len = ts_len + sack_max;
-        let ordinary_mss = if let Some(p) = self.pmtud.as_ref().filter(|p| {
+        let ordinary_mss = if let Some(p) = self.cold.pmtud.as_ref().filter(|p| {
             p.probe
                 .is_some_and(|probe| probe.size <= p.info.current_mtu)
         }) {
@@ -12476,11 +13619,11 @@ impl Connection {
             u16::from_ne_bytes([self.keepalive_pending as u8, self.tlp_pending as u8]);
         syn_through_persist == 0
             && keepalive_and_tlp == 0
-            && self.pending_rst.is_none()
-            && self.fast_open_retry.is_none()
-            && self.sack_recovery.is_none()
-            && self.prr.is_none()
-            && self.sack_post_rto.is_none()
+            && self.cold.pending_rst.is_none()
+            && self.cold.fast_open_retry.is_none()
+            && self.cold.sack_recovery.is_none()
+            && self.cold.prr.is_none()
+            && self.cold.sack_post_rto.is_none()
             && self.ptb_idle()
     }
 
@@ -12529,7 +13672,7 @@ impl Connection {
         selected: &mut Option<SelectedOutput>,
     ) -> Result<(), Error> {
         self.check_time(now)?;
-        if self.local_resource.is_some_and(|r| r.retry_at.is_some()) || self.timestamp_ambiguous {
+        if self.cold.local_resource.is_some_and(|r| r.retry_at.is_some()) || self.timestamp_ambiguous {
             return Ok(()); // Owner must service the timer first.
         }
         let mode = OutputMode {
@@ -12690,17 +13833,16 @@ impl Connection {
             keepalive_garbage: false,
         });
 
-        self.repair_undo = None;
-        self.reserved_retransmit_counts = None;
-        self.reserved_ledger = None;
-        if self.last_discovery.is_some() {
-            self.last_discovery = None;
+        if self.cold_tx_dirty {
+            self.clear_cold_tx_state();
         }
-        let received_syn_data_acked = self
-            .received_syn_data_start
-            .is_some_and(|start| Seq(header.acknowledgment).after(start));
+        let received_syn_data_acked = self.has_syn_data
+            && self
+                .cold
+                .received_syn_data_start
+                .is_some_and(|start| Seq(header.acknowledgment).after(start));
         let data_ack =
-            self.unacked_segments != 0 || (received_syn_data_acked && !self.syn_data_acked);
+            self.unacked_segments != 0 || (received_syn_data_acked && !self.cold.syn_data_acked);
         let end = seq.wrapping_add(count as u32);
         debug_assert!(
             seq.distance_from(self.snd_una) < self.snd_wnd
@@ -12715,17 +13857,13 @@ impl Connection {
             window,
             received_syn_data_acked,
         });
-        if self.last_departure.is_some() {
-            self.last_departure = None;
-        }
-        self.last_pmtu_output = None;
         let start = self.acknowledged + u64::from(seq.distance_from(self.send_base));
         let range = TxStreamRange {
             start,
             end: start + count as u64,
         };
-        if !self.tx_timestamps.is_empty() {
-            self.tx_timestamps.observe(
+        if self.has_tx_timestamps && !self.cold.tx_timestamps.is_empty() {
+            self.cold.tx_timestamps.observe(
                 range,
                 TxTimestampStage::Scheduled,
                 TxTimestampSource::Software,
@@ -12734,9 +13872,9 @@ impl Connection {
             );
         }
         self.last_output_range = Some(range);
-        if self.config.initial_window == InitialWindow::Iw10 {
-            if !self.iw_started {
-                self.iw_epoch = Some(IwEpoch {
+        if self.iw_open {
+            if !self.cold.iw_started {
+                self.cold.iw_epoch = Some(IwEpoch {
                     start: seq,
                     end: seq,
                     fresh_start: None,
@@ -12744,17 +13882,19 @@ impl Connection {
                     open: true,
                     lost: false,
                 });
-                self.iw_started = true;
+                self.cold.iw_started = true;
             }
-            if let Some(epoch) = &mut self.iw_epoch
+            if let Some(epoch) = &mut self.cold.iw_epoch
                 && epoch.open
             {
                 epoch.end = end;
                 epoch.bytes = epoch.bytes.saturating_add(count as u32);
                 epoch.fresh_start.get_or_insert(seq);
                 if epoch.lost && epoch.bytes > 4_096 {
-                    self.iw_fallback = true;
+                    self.cold.iw_fallback = true;
                 }
+            } else {
+                self.iw_open = false;
             }
         }
         if timestamp.is_some() {
@@ -12762,7 +13902,6 @@ impl Connection {
             self.set_timestamp_bytes(plan.tick_bytes + timestamp_cost);
             self.last_timestamp_sent_at = Some(now);
         }
-        self.retransmit_burst = None;
         if !push_at_end {
             self.send.collapse_push(pool, offset, count);
             self.large_send_ring = self.send.entries_storage_bytes() > SEND_RING_RESERVE;
@@ -12772,13 +13911,8 @@ impl Connection {
         if flags & CWR != 0 {
             self.ecn_cwr_pending = false;
         }
-        self.sack_data_turn = false;
         self.refresh_work |= self.receive.commit_report();
-        self.sack_omit = false;
         self.syn_pending = false;
-        if self.sample.is_none() {
-            self.sample_departure = None;
-        }
         if end.after(self.snd_nxt) {
             self.send_deadline = None;
             self.snd_nxt = end;
@@ -12787,7 +13921,7 @@ impl Connection {
             self.snd_sml = end;
         }
         self.send_deadline = None;
-        self.sws_deadline = None;
+        self.cold.sws_deadline = None;
         self.sws_override = false;
         Ok(())
     }
@@ -12866,10 +14000,10 @@ impl Connection {
         if unsent == 0
             || unsent > self.mss
             || self.cork | self.more
-            || self.config.nagle && self.minshall_check()
+            || self.nagle && self.minshall_check()
             || !self.send.push_after(offset)
-            || self.snd_up.is_some()
-            || self.ecn_pause.is_some_and(|deadline| now < deadline)
+            || self.cold.snd_up.is_some()
+            || self.cold.ecn_pause.is_some_and(|deadline| now < deadline)
             || flight == 0 && now.saturating_sub(self.last_sent) >= self.rto()
         {
             return None;
@@ -12902,13 +14036,13 @@ impl Connection {
         let payload_mss = self
             .mss
             .min(self.configured_path_payload_limit().saturating_sub(20 + option_len));
-        let wire_mss = if self.managed_path.is_some() && self.mss > 1 {
+        let wire_mss = if self.cold.managed_path.is_some() && self.mss > 1 {
             self.mss
         } else {
             payload_mss
         };
         let window = self.snd_wnd.min(self.congestion.cwnd());
-        let allowance = if self.managed_path.is_some() {
+        let allowance = if self.cold.managed_path.is_some() {
             self.send_space().saturating_sub(offset)
         } else {
             self.fresh_send_allowance()
@@ -12972,6 +14106,25 @@ impl Connection {
     #[allow(clippy::too_many_arguments)]
     #[cold]
     #[inline(never)]
+    fn clear_cold_tx_state(&mut self) {
+        self.cold.repair_undo = None;
+        self.cold.reserved_retransmit_counts = None;
+        self.cold.reserved_ledger = None;
+        self.cold.last_discovery = None;
+        self.cold.last_departure = None;
+        self.cold.last_pmtu_output = None;
+        self.cold.retransmit_burst = None;
+        self.cold.sack_data_turn = false;
+        self.cold.sack_omit = false;
+        if self.sample.is_none() {
+            self.cold.sample_departure = None;
+        }
+        self.cold_tx_dirty = false;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[cold]
+    #[inline(never)]
     fn plan_output(
         &mut self,
         mode: OutputMode,
@@ -12994,7 +14147,7 @@ impl Connection {
         let mut startup_room = 0;
         // Plan entirely before encode. Even timer/clock/accounting changes
         // are committed only once the adapter has sufficient output space.
-        let reset = if STREAM { None } else { self.pending_rst };
+        let reset = if STREAM { None } else { self.cold.pending_rst };
         let challenge = !STREAM && reset.is_none() && self.challenge_ack_pending;
         let syn = !STREAM && reset.is_none() && !challenge && self.syn_pending;
         let live = STREAM || self.synchronized() && !challenge;
@@ -13011,14 +14164,14 @@ impl Connection {
             // A saturated deadline still blocks at Instant::MAX.
             self.general_pacing_deadline(now).is_some()
         } else {
-            self.pacing_enabled() && self.pacing_deadline.is_some_and(|deadline| now < deadline)
+            self.pacing_enabled() && self.cold.pacing_deadline.is_some_and(|deadline| now < deadline)
         };
         let data_live = live && !pacing_blocked;
         let retransmit = !STREAM
             && reset.is_none()
             && !syn
             && live
-            && (!pacing_blocked || self.consecutive_timeouts != 0 && self.prr.is_none())
+            && (!pacing_blocked || self.cold.consecutive_timeouts != 0 && self.cold.prr.is_none())
             && self.retx_pending
             && self.flight() != 0;
         let probe = !STREAM && reset.is_none() && !syn && live && self.probe_pending;
@@ -13028,12 +14181,12 @@ impl Connection {
         // Compare the encodable pointer edge so long urgent runs stay bounded.
         let urgent_probe = probe
             && self.flight() == 0
-            && self.snd_up.is_some_and(|end| {
+            && self.cold.snd_up.is_some_and(|end| {
                 let distance = end.distance_from(self.snd_una);
                 let edge = self.snd_una.wrapping_add(distance.min(u16::MAX as u32));
                 distance != 0
                     && distance < 1 << 31
-                    && self.advertised_snd_up.is_none_or(|old| edge.after(old))
+                    && self.cold.advertised_snd_up.is_none_or(|old| edge.after(old))
             });
         let tlp = !STREAM
             && reset.is_none()
@@ -13041,8 +14194,8 @@ impl Connection {
             && live
             && self.tlp_pending
             && self.tlp_eligible()
-            && self.tlp_end.is_none()
-            && self.tlp_flight.is_none()
+            && self.cold.tlp_end.is_none()
+            && self.cold.tlp_flight.is_none()
             && self.tlp_fresh_rtt;
         let keepalive = !STREAM && reset.is_none() && !syn && live && self.keepalive_pending;
         //= https://www.rfc-editor.org/rfc/rfc9293#section-3.7.1
@@ -13139,8 +14292,8 @@ impl Connection {
         //= reason=Approved timestamp frequency policy exception: default1ms is within the quoted chosen1ms..1s range; explicit opt-in1us is outside it, like Linux tcp_usec_ts at pinned22430ae5d90ab288b0ee2ad99ae941f4a666b694 include/net/tcp.h. No literal range compliance is claimed for microseconds. Independent2147s peer PAWS expiry remains; native monotonicity comes from the characterized CLOCK_BOOTTIME provider; physical rate/precision and actual network MSL are not measured or declared resolution gates, and other embedders' clocks remain caller obligations.
         //# Based upon these considerations, we choose a timestamp clock
         //# frequency in the range 1 ms to 1 sec per tick.
-        let timestamp = if reset.is_some() && self.reset_echo.is_some() {
-            self.reset_echo.map(|echo| (0, echo))
+        let timestamp = if reset.is_some() && self.cold.reset_echo.is_some() {
+            self.cold.reset_echo.map(|echo| (0, echo))
         } else if self.timestamps || syn && self.state == State::SynSent && self.config.timestamps {
             Some((
                 self.timestamp_value_at(tick),
@@ -13242,13 +14395,13 @@ impl Connection {
         //# retransmitting the SYN without data or cookie options after the initial SYN timeout.
         //= https://www.rfc-editor.org/rfc/rfc7413#section-9
         //# Current and new implementations SHOULD use option (34).
-        let response_syn = syn && !self.passive_open && self.state != State::SynSent;
+        let response_syn = syn && !self.cold.passive_open && self.state != State::SynSent;
         let candidate_cookie = if response_syn {
-            (!self.fast_open_response_committed)
-                .then_some(self.fast_open_response)
+            (!self.cold.fast_open_response_committed)
+                .then_some(self.cold.fast_open_response)
                 .flatten()
-        } else if syn && self.snd_nxt == self.iss && !self.syn_timed_out {
-            self.fast_open
+        } else if syn && self.snd_nxt == self.cold.iss && !self.cold.syn_timed_out {
+            self.cold.fast_open
         } else {
             None
         };
@@ -13274,17 +14427,17 @@ impl Connection {
             && !syn
             && live
             && self.sack_send
-            && !self.sack_omit
+            && !self.cold.sack_omit
             && self.receive.has_sack_blocks()
         {
             let control_payload = usize::from(
-                probe || keepalive && self.config.keepalive.is_some_and(|k| k.send_garbage),
+                probe || keepalive && self.cold.keepalive.is_some_and(|k| k.send_garbage),
             );
             let available = (40 - option_len)
                 .min((self.path_payload_limit()).saturating_sub(20 + option_len + control_payload))
                 // Pure ACK options are independent of MSS. Once reported, limit
                 // piggybacked SACKs to leave room for data on the next poll.
-                .min(if self.ack_pending && !self.sack_data_turn {
+                .min(if self.ack_pending && !self.cold.sack_data_turn {
                     40
                 } else {
                     self.mss.saturating_sub(1)
@@ -13327,7 +14480,7 @@ impl Connection {
         // Repair copies use the smaller search floor so a failed large
         // probe can still be delivered and classified.
         let repair_mss = self
-            .pmtud
+            .cold.pmtud
             .as_ref()
             .filter(|p| p.probe.is_some())
             .map_or(self.mss, |p| {
@@ -13361,7 +14514,7 @@ impl Connection {
         // baseline: keep its surrounding packets at the safe lower bound.
         // Larger ordinary packets could otherwise invalidate an isolated
         // probe-loss inference. Upward probes need no such reduction.
-        let ordinary_mss = if self.pmtud.as_ref().is_some_and(|p| {
+        let ordinary_mss = if self.cold.pmtud.as_ref().is_some_and(|p| {
             p.probe
                 .is_some_and(|probe| probe.size <= p.info.current_mtu)
         }) {
@@ -13374,7 +14527,7 @@ impl Connection {
         // timestamp-only stream header is the one used for that calculation.
         // A one-byte MSS can also represent a path whose residual budget
         // rounded up to the minimum, so compute its actual available space.
-        let wire_mss = if STREAM && self.managed_path.is_some() && self.mss > 1 {
+        let wire_mss = if STREAM && self.cold.managed_path.is_some() && self.mss > 1 {
             debug_assert_eq!(self.mss, payload_mss(ordinary_mss));
             self.mss
         } else {
@@ -13403,10 +14556,10 @@ impl Connection {
             && !retransmit
             && !probe
             && !keepalive
-            && let Some(recovery) = self.sack_recovery
+            && let Some(recovery) = self.cold.sack_recovery
         {
             if self.rack_enabled() {
-                let credit = if recovery.entry_pending && self.prr.is_none() {
+                let credit = if recovery.entry_pending && self.cold.prr.is_none() {
                     self.mss as u32
                 } else {
                     self.recovery_credit(recovery)
@@ -13431,8 +14584,8 @@ impl Connection {
                     ),
                 ));
                 sack_segment = range.map(|(left, right)| (left, right, false, true));
-            } else if self.prr.is_some_and(|prr| prr.credit() != 0)
-                || self.prr.is_none() && self.recovery_credit(recovery) >= self.mss as u32
+            } else if self.cold.prr.is_some_and(|prr| prr.credit() != 0)
+                || self.cold.prr.is_none() && self.recovery_credit(recovery) >= self.mss as u32
             {
                 //= https://www.rfc-editor.org/rfc/rfc6675#section-4
                 //= reason=Negotiated non-RACK/non-PRR SACK; full-budget and piggybacked-SACK regressions exercise lost/new/speculative/rescue priority. IsLost uses SMSS independently of output clipping; markers commit only after encoding.
@@ -13444,7 +14597,7 @@ impl Connection {
                 let new_allowed = unsent
                     && self.snd_wnd > self.flight()
                     && self.fresh_send_allowance() != 0
-                    && self.ecn_pause.is_none_or(|deadline| now >= deadline);
+                    && self.cold.ecn_pause.is_none_or(|deadline| now >= deadline);
                 if let Some((left, right)) = lost {
                     sack_segment = Some((left, right, false, false));
                 } else if !new_allowed {
@@ -13457,7 +14610,7 @@ impl Connection {
                         .is_none_or(|end| self.snd_una.after(end))
                     {
                         sack_segment = self
-                            .scoreboard
+                            .cold.scoreboard
                             .tail_hole(self.snd_una, self.data_high(), repair_packet_mss as u32)
                             .map(|(left, right)| {
                                 let offset = self.send.tail_record_offset(
@@ -13486,8 +14639,8 @@ impl Connection {
             && !retransmit
             && !probe
             && !keepalive
-            && self.sack_recovery.is_none()
-            && let Some(prr) = self.prr
+            && self.cold.sack_recovery.is_none()
+            && let Some(prr) = self.cold.prr
             && prr.credit() != 0
         {
             sack_segment = self
@@ -13505,8 +14658,8 @@ impl Connection {
             && !retransmit
             && !probe
             && !keepalive
-            && self.sack_fallback.is_none()
-            && let Some((high_rxt, boundary)) = self.sack_post_rto
+            && self.cold.sack_fallback.is_none()
+            && let Some((high_rxt, boundary)) = self.cold.sack_post_rto
             && self.congestion.cwnd().saturating_sub(self.post_rto_pipe())
                 >= (self.mss as u32).min(self.congestion.cwnd())
         {
@@ -13522,7 +14675,7 @@ impl Connection {
             };
             if self.rack_enabled() {
                 self.rack.lowest_lost(repair_packet_mss as u32)
-            } else if !self.sack_recovery_enabled() || self.scoreboard.is_empty() {
+            } else if !self.sack_recovery_enabled() || self.cold.scoreboard.is_empty() {
                 // Without SACKed data above SND.UNA no hole is reported and
                 // every byte below the timeout's boundary is unacknowledged:
                 // resend it in order under slow start, as without SACK,
@@ -13537,7 +14690,7 @@ impl Connection {
                     (left, left.wrapping_add(count))
                 })
             } else {
-                self.scoreboard.lowest_hole(
+                self.cold.scoreboard.lowest_hole(
                     high_rxt,
                     self.data_high(),
                     repair_packet_mss as u32,
@@ -13559,7 +14712,7 @@ impl Connection {
             && !keepalive
             && sack_segment.is_none()
             && post_rto_segment.is_none()
-            && self.fast_open_retry.is_none()
+            && self.cold.fast_open_retry.is_none()
         {
             self.ptb_segment(repair_packet_mss)
         } else {
@@ -13576,25 +14729,25 @@ impl Connection {
             seq = reset_seq;
             flags = RST | if with_ack { ACK } else { 0 };
         } else if syn {
-            seq = self.iss;
-            flags = SYN | if self.irs.is_some() { ACK } else { 0 };
-            retransmitted = self.snd_nxt != self.iss;
+            seq = self.cold.iss;
+            flags = SYN | if self.cold.irs.is_some() { ACK } else { 0 };
+            retransmitted = self.snd_nxt != self.cold.iss;
             if self.state == State::SynSent
                 && !retransmitted
                 && (fast_open_option.is_some()
-                    || self.fast_open_client_policy
+                    || self.cold.fast_open_client_policy
                         == crate::FastOpenClientPolicy::ApplicationProtected)
             {
                 // fast_open_initial already fits the MSS SYN data was
                 // admitted for, less the whole option budget.
                 let limit = self
-                    .fast_open_initial
+                    .cold.fast_open_initial
                     .min(packet_mss)
                     .min(timestamp_credit.saturating_sub(1) as usize)
                     .min(
                         usize::from(
-                            self.send_mss_limit
-                                .min(self.config.user_mss.unwrap_or(u16::MAX)),
+                            self.cold.send_mss_limit
+                                .min(self.cold.user_mss.unwrap_or(u16::MAX)),
                         )
                         .saturating_sub(option_len),
                     )
@@ -13618,7 +14771,7 @@ impl Connection {
             seq = left;
             let credit = self.retry_limit(seq, right.distance_from(left));
             let credit = self
-                .prr
+                .cold.prr
                 .map_or(credit, |prr| credit.min(self.prr_bytes(prr)));
             count = self.send.plan_len(
                 seq.distance_from(self.send_base) as usize,
@@ -13650,8 +14803,8 @@ impl Connection {
                 .min(self.fresh_entry_room());
             if unsent != 0 && credit >= unsent.min(packet_mss) {
                 count = self.send.plan_len(offset, unsent.min(packet_mss));
-            } else if let Some(fin) = self.fin_sequence.filter(|&fin| {
-                fin.at_or_after(self.snd_una) && (self.fin_standalone || fin == self.snd_una)
+            } else if let Some(fin) = self.cold.fin_sequence.filter(|&fin| {
+                fin.at_or_after(self.snd_una) && (self.cold.fin_standalone || fin == self.snd_una)
             }) {
                 // RFC8985 section7.3 selects the highest-sequence *segment*,
                 // including a standalone FIN (RFC9293 section3.4). Keep FIN
@@ -13669,14 +14822,14 @@ impl Connection {
                     .plan_len(seq.distance_from(self.send_base) as usize, limit);
                 retransmitted = count != 0;
                 if count != 0
-                    && self.fin_sequence == Some(seq.wrapping_add(count as u32))
+                    && self.cold.fin_sequence == Some(seq.wrapping_add(count as u32))
                     && seq.distance_from(self.snd_una).saturating_add(count as u32) < self.snd_wnd
                 {
                     flags |= FIN;
                 }
             }
-        } else if !STREAM && data_live && self.fast_open_retry.is_some() && !retransmit && !probe {
-            let (start, end) = self.fast_open_retry.unwrap();
+        } else if !STREAM && data_live && self.cold.fast_open_retry.is_some() && !retransmit && !probe {
+            let (start, end) = self.cold.fast_open_retry.unwrap();
             seq = start;
             let limit = end.distance_from(start) as usize;
             // The SYN flight may exceed the newly negotiated cwnd. Bound the
@@ -13686,9 +14839,9 @@ impl Connection {
                 .snd_wnd
                 .min(self.congestion.cwnd())
                 .saturating_sub(start.distance_from(self.snd_una));
-            if let Some(prr) = self.prr {
+            if let Some(prr) = self.cold.prr {
                 credit = credit.min(self.prr_bytes(prr));
-            } else if let Some(recovery) = self.sack_recovery {
+            } else if let Some(recovery) = self.cold.sack_recovery {
                 credit = credit.min(self.recovery_credit(recovery));
             }
             count = self.send.plan_len(
@@ -13737,7 +14890,7 @@ impl Connection {
                 //# window by less than 2^Rcv.Wind.Shift, then do normal
                 //# retransmission(s) without regard to the receiver window as long
                 //# as the original segment was in window when it was sent.
-                let boundary = if self.consecutive_timeouts != 0 {
+                let boundary = if self.cold.consecutive_timeouts != 0 {
                     self.rack
                         .head_transmission(seq)
                         .map_or(self.flight(), |(end, _)| end.distance_from(seq))
@@ -13749,19 +14902,19 @@ impl Connection {
             let limit = if probe {
                 limit
             } else {
-                self.prr
+                self.cold.prr
                     .map_or(limit, |prr| limit.min(self.prr_bytes(prr) as usize))
             };
             count = self.send.plan_len(offset, limit);
             retransmitted = seq != self.snd_nxt;
-            if self.fin_sequence == Some(seq.wrapping_add(count as u32))
+            if self.cold.fin_sequence == Some(seq.wrapping_add(count as u32))
                 && !probe
-                && (self.consecutive_timeouts == 0
+                && (self.cold.consecutive_timeouts == 0
                     || count == 0
                     || self
                         .rack
                         .head_transmission(seq)
-                        .is_some_and(|(_, sent)| self.fin_sent_at.is_some_and(|fin| fin <= sent)))
+                        .is_some_and(|(_, sent)| self.cold.fin_sent_at.is_some_and(|fin| fin <= sent)))
                 && self.snd_wnd > count as u32
             {
                 flags |= FIN;
@@ -13780,7 +14933,7 @@ impl Connection {
             //# it MAY be configurable to send a keep-alive segment containing one
             //# garbage octet (MAY-6), for compatibility with erroneous TCP implementations.
             if self
-                .config
+                .cold
                 .keepalive
                 .is_some_and(|config| config.send_garbage)
             {
@@ -13797,10 +14950,10 @@ impl Connection {
             && self.shutdown
             && !self.send_issued
             && self.send.len() == 0
-            && self.fin_sequence.is_none()
+            && self.cold.fin_sequence.is_none()
             && self.snd_wnd.min(self.congestion.cwnd()) > self.flight()
         {
-            seq = self.iss.wrapping_add(1);
+            seq = self.cold.iss.wrapping_add(1);
             flags |= FIN;
             new_fin = true;
         } else if !ACK_ONLY
@@ -13862,13 +15015,13 @@ impl Connection {
                     .saturating_sub(self.flight())
                     .min(cwnd.min(initial).saturating_sub(self.data_flight()))
                     as usize
-            } else if self.sack_recovery.is_none()
-                && let Some(prr) = self.prr
+            } else if self.cold.sack_recovery.is_none()
+                && let Some(prr) = self.cold.prr
             {
                 self.snd_wnd
                     .saturating_sub(self.flight())
                     .min(self.prr_bytes(prr)) as usize
-            } else if let Some(recovery) = self.sack_recovery {
+            } else if let Some(recovery) = self.cold.sack_recovery {
                 if recovery.entry_pending || self.recovery_credit(recovery) < self.mss as u32 {
                     0
                 } else {
@@ -13876,8 +15029,8 @@ impl Connection {
                         .saturating_sub(self.flight())
                         .min(self.recovery_credit(recovery)) as usize
                 }
-            } else if self.sack_post_rto.is_some()
-                && self.sack_fallback.is_none()
+            } else if self.cold.sack_post_rto.is_some()
+                && self.cold.sack_fallback.is_none()
                 && self.sack_recovery_enabled()
             {
                 let pipe = self.post_rto_pipe();
@@ -13922,12 +15075,12 @@ impl Connection {
             // Keep peer-window admission and the existing PRR gate.
             let fin_admissible = !STREAM
                 && self.shutdown
-                && self.fin_sequence.is_none()
+                && self.cold.fin_sequence.is_none()
                 && self.snd_wnd.saturating_sub(self.flight()) as usize > unsent
-                && (usable > unsent || unsent == 0 && self.prr.is_none())
+                && (usable > unsent || unsent == 0 && self.cold.prr.is_none())
                 && matches!(self.state, State::Established | State::CloseWait);
             // FIN consumes no send space; payload, probes and GSO totals do.
-            let allowance = if STREAM && self.managed_path.is_some() {
+            let allowance = if STREAM && self.cold.managed_path.is_some() {
                 // All selected sequence space is stream payload. The send
                 // head's offset already counts exactly the outstanding bytes.
                 debug_assert_eq!(self.data_flight() as usize, offset);
@@ -13947,7 +15100,7 @@ impl Connection {
             // The administrative target (armed once per administrative value)
             // passes every existing admission condition; when it does not
             // leave, the blocking precondition is recorded.
-            let discovery = if STREAM { None } else { self.pmtud.as_ref() };
+            let discovery = if STREAM { None } else { self.cold.pmtud.as_ref() };
             let admin_target = discovery.and_then(|p| p.administrative_target());
             let mut admin_deferral = None;
             // A probe needs its payload and three trailing segments. When
@@ -13957,7 +15110,7 @@ impl Connection {
             let probe_room = trailing.is_some_and(|n| usable.min(unsent) > n);
             let discovery = discovery.filter(|_| admin_target.is_some() || probe_room);
             let candidate = discovery.and_then(|p| {
-                let target = if let Some(path) = &self.managed_path {
+                let target = if let Some(path) = &self.cold.managed_path {
                     if p.discovery_disabled() {
                         admin_deferral = Some(crate::pmtud::AdministrativeDeferral::DiscoveryDisabled);
                         return None;
@@ -13975,15 +15128,15 @@ impl Connection {
                 }
                 target
             }).filter(|&size| {
-                self.managed_path
+                self.cold.managed_path
                     .as_ref()
                     .is_none_or(|path| size <= path.snapshot.first_hop_mtu())
             }).filter(|_| {
                 let recovering = self.congestion.in_recovery()
-                    || self.sack_recovery.is_some()
-                    || self.sack_post_rto.is_some()
-                    || self.prr.is_some()
-                    || self.consecutive_timeouts != 0
+                    || self.cold.sack_recovery.is_some()
+                    || self.cold.sack_post_rto.is_some()
+                    || self.cold.prr.is_some()
+                    || self.cold.consecutive_timeouts != 0
                     || self.rack.counts().lost != 0
                     || self.retx_pending
                     || self.limited_pending;
@@ -13995,7 +15148,7 @@ impl Connection {
                     && !pacing_blocked
                     && !recovering
                     && !self.shutdown
-                    && self.ecn_pause.is_none()
+                    && self.cold.ecn_pause.is_none()
                     && !self.cork
                     && !self.more
             });
@@ -14004,19 +15157,19 @@ impl Connection {
             let candidate = candidate.and_then(|size| {
                 // Pmtud::target yields the armed administrative target first.
                 let targeted = admin_target.is_some()
-                    && self.pmtud.as_ref().and_then(|p| p.target()) == Some(size);
+                    && self.cold.pmtud.as_ref().and_then(|p| p.target()) == Some(size);
                 if !targeted {
                     return Some(size);
                 }
-                let base = if self.tuple.local.is_ipv4() { 20 } else { 40 };
+                let base = if self.cold.tuple.local.is_ipv4() { 20 } else { 40 };
                 let transport = (u32::from(
-                    self.peer_mss
-                        .min(self.send_mss_limit)
-                        .min(self.config.user_mss.unwrap_or(u16::MAX)),
+                    self.cold.peer_mss
+                        .min(self.cold.send_mss_limit)
+                        .min(self.cold.user_mss.unwrap_or(u16::MAX)),
                 ) + base + 20)
-                    .min(u32::from(self.config.send_ip_payload_limit) + u32::from(self.ip_header_len))
-                    .min(u32::from(self.config.mss) + u32::from(self.ip_header_len) + 20 + option_len as u32);
-                let low = self.pmtud.as_ref().map_or(0, |p| p.info.search_low);
+                    .min(u32::from(self.send_ip_payload_limit) + u32::from(self.ip_header_len))
+                    .min(u32::from(self.cold.config_mss) + u32::from(self.ip_header_len) + 20 + option_len as u32);
+                let low = self.cold.pmtud.as_ref().map_or(0, |p| p.info.search_low);
                 if size <= transport {
                     Some(size)
                 } else {
@@ -14065,23 +15218,23 @@ impl Connection {
                 let needed = payload.checked_add(trailing)?;
                 let paced = self.config.pacing.is_none_or(|p| {
                     let burst = p.max_burst_segments * self.mss as u32;
-                    self.pacer
+                    self.cold.pacer
                         .deadline(now, burst, payload.min(burst as usize))
                         .is_none()
                 });
-                let base = if self.tuple.local.is_ipv4() { 20 } else { 40 };
+                let base = if self.cold.tuple.local.is_ipv4() { 20 } else { 40 };
                 let ceiling = u32::from(
-                    self.peer_mss
-                        .min(self.send_mss_limit)
-                        .min(self.config.user_mss.unwrap_or(u16::MAX)),
+                    self.cold.peer_mss
+                        .min(self.cold.send_mss_limit)
+                        .min(self.cold.user_mss.unwrap_or(u16::MAX)),
                 ) + base
                     + 20;
                 (size <= ceiling
                     && size
-                        <= u32::from(self.config.send_ip_payload_limit)
+                        <= u32::from(self.send_ip_payload_limit)
                             + u32::from(self.ip_header_len)
                     && payload > 0
-                    && payload <= usize::from(self.config.mss)
+                    && payload <= usize::from(self.cold.config_mss)
                     && payload <= output_limit.saturating_sub(20 + option_len)
                     && usable >= needed
                     && paced
@@ -14105,22 +15258,22 @@ impl Connection {
             pmtu_probe = candidate.filter(|(_, payload, _)| count == *payload);
             if admin_target.is_some()
                 && pmtu_probe.is_none()
-                && let Some(p) = &mut self.pmtud
+                && let Some(p) = &mut self.cold.pmtud
             {
                 p.defer_administrative(
                     admin_deferral.unwrap_or(crate::pmtud::AdministrativeDeferral::DataOrWindow),
                 );
             }
             let flush_credit = self
-                .cork_flush
+                .cold.cork_flush
                 .filter(|&end| end.after(self.snd_nxt))
                 .map_or(0, |end| end.distance_from(self.snd_nxt) as usize);
             // Linux's non-tail EOR buffers can be emitted independently. This
             // local coalescing constraint does not expose TCP record framing.
             let complete_record = record < unsent && count == record;
             let flushing = flush_credit != 0 || complete_record;
-            let urgent = self.snd_up.is_some_and(|end| end.after(seq));
-            if count < packet_mss && !urgent && self.sack_recovery.is_none() {
+            let urgent = self.cold.snd_up.is_some_and(|end| end.after(seq));
+            if count < packet_mss && !urgent && self.cold.sack_recovery.is_none() {
                 //= https://www.rfc-editor.org/rfc/rfc9293#section-3.7.4
                 //# A TCP implementation SHOULD implement the Nagle algorithm to
                 //# coalesce short segments (SHLD-7).
@@ -14134,7 +15287,7 @@ impl Connection {
                 // so a short tail after full segments leaves at once.
                 let final_fin =
                     fin_admissible && count == unsent && (count as u32) < timestamp_credit;
-                let nagle = !flushing && !final_fin && self.config.nagle && self.minshall_check();
+                let nagle = !flushing && !final_fin && self.nagle && self.minshall_check();
                 //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.6.2.1
                 //# A TCP implementation MUST include a SWS avoidance algorithm in the
                 //# sender (MUST-38).
@@ -14150,7 +15303,7 @@ impl Connection {
                 let sws = !descriptor_limited
                     && !self.sws_override
                     && count < record
-                    && (self.managed_path.is_none() || count < self.send_space())
+                    && (self.cold.managed_path.is_none() || count < self.send_space())
                     && count < (self.max_snd_wnd / 2) as usize;
                 //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.2
                 //# When an application issues a series of SEND calls without setting
@@ -14174,14 +15327,14 @@ impl Connection {
             {
                 count = count.min(flush_credit);
             }
-            if self.ecn_pause.is_some_and(|deadline| now < deadline) {
+            if self.cold.ecn_pause.is_some_and(|deadline| now < deadline) {
                 count = 0;
             }
             // Startup retains the window-exhaustion flush boundary: ACK
             // progress is needed to release the next flight. After congestion
             // reduction, a singleton is not an extra aggregation group; avoid
             // forcing its flush unless the application requested PUSH.
-            let startup_flush = self.prr.is_none()
+            let startup_flush = self.cold.prr.is_none()
                 && !self.congestion.in_recovery()
                 && self.congestion.ecn_prr_end().is_none()
                 && cwnd < self.congestion.ssthresh();
@@ -14203,7 +15356,7 @@ impl Connection {
             // the request to the one segment holding the byte instead), so
             // a group ends before that segment, which leaves scalar.
             let position = self.acknowledged + offset as u64;
-            let stamp_room = match self.tx_timestamps.pending_transmit_from(position) {
+            let stamp_room = match self.cold.tx_timestamps.pending_transmit_from(position) {
                 Some(target) => {
                     let before = usize::try_from(target - position).unwrap_or(usize::MAX);
                     before / wire_mss.max(1) * wire_mss
@@ -14222,7 +15375,8 @@ impl Connection {
                 && candidate.is_none()
                 && self.rack.valid()
                 && !self.limited_pending
-                && !self.pacing_enabled()
+                && !self.legacy_pacing_only()
+                && self.config.pacing.is_none_or(|p| p.max_burst_segments >= 2)
                 && stamp_room != 0
                 //= https://www.rfc-editor.org/rfc/rfc2883#section-4
                 //# (2) Each duplicate contiguous sequence of data received is reported
@@ -14239,7 +15393,9 @@ impl Connection {
                     .min(timestamp_credit as usize)
                     .min(limits.max_bytes)
                     .min(stamp_room);
-                let group_limit = if self.config.output_group_flush {
+                let group_limit = if let Some(pacing) = self.config.pacing {
+                    self.paced_gso_segment_cap(pacing, cwnd, wire_mss)
+                } else if self.config.output_group_flush {
                     // Aim for at most 1ms of estimated send work per group.
                     // Rate estimation sizes batches even when pacing is off;
                     // it never marks this flight as paced or grants credit.
@@ -14272,7 +15428,7 @@ impl Connection {
                     .max_segments
                     .min(group_limit)
                     .min(self.rack.fresh_room())
-                    .min(self.prr.map_or(usize::MAX, |prr| prr.credit() as usize));
+                    .min(self.cold.prr.map_or(usize::MAX, |prr| prr.credit() as usize));
                 let full = (record / wire_mss).min(limit);
                 // A short last segment ends the group, as it may end a Linux
                 // TSO skb (tcp_mss_split_point), exactly when scalar selection
@@ -14288,14 +15444,14 @@ impl Connection {
                 let tail_fin = fin_admissible && ((sent + tail) as u32) < timestamp_credit;
                 // SACK-based recovery admits a segment only with a full
                 // SMSS of credit left (RFC 6675 section 5, rule C).
-                let credit_left = !(self.sack_recovery.is_some()
-                    || self.sack_post_rto.is_some()
+                let credit_left = !(self.cold.sack_recovery.is_some()
+                    || self.cold.sack_post_rto.is_some()
                     || self.limited_pending)
                     || usable.saturating_sub(sent) >= self.mss;
                 let tail_sendable = credit_left
                     && (record < bounded
                         || record == unsent
-                            && !(self.config.nagle
+                            && !(self.nagle
                                 && !flush
                                 && !tail_fin
                                 && self.minshall_check())
@@ -14429,6 +15585,7 @@ impl Connection {
         plan: OutputPlan,
         source: PlanSource,
     ) -> Result<(), Error> {
+        self.cold_tx_dirty = true;
         #[allow(non_snake_case)]
         let OutputMode {
             stream: STREAM,
@@ -14494,7 +15651,7 @@ impl Connection {
             new_fin = false;
         }
         let retransmit_burst = (retransmitted && count != 0 && !probe && !keepalive).then(|| {
-            let previous = self.retransmit_burst.filter(|&(end, _)| end == seq);
+            let previous = self.cold.retransmit_burst.filter(|&(end, _)| end == seq);
             (
                 seq.wrapping_add(count as u32),
                 previous
@@ -14510,7 +15667,7 @@ impl Connection {
             let queued_end = self.send_base.wrapping_add(self.send.len() as u32);
             // Flush the final multi-segment recovery burst, analogous to Linux's
             // GSO PUSH policy. Single-segment repairs retain their original marks.
-            burst_push = self.scoreboard.unsacked_bytes(end, queued_end) == 0
+            burst_push = self.cold.scoreboard.unsacked_bytes(end, queued_end) == 0
                 && self.send.push_after(offset);
         }
         let offset = seq
@@ -14554,7 +15711,7 @@ impl Connection {
             && !challenge
             && reset.is_none()
             && !syn
-            && let Some(end) = self.snd_up
+            && let Some(end) = self.cold.snd_up
         {
             let distance = end.distance_from(seq);
             if distance != 0 && distance < 1 << 31 {
@@ -14572,7 +15729,7 @@ impl Connection {
         }
         let setup = syn
             && self.config.ecn
-            && !self.syn_timed_out
+            && !self.cold.syn_timed_out
             && !self.ecn_sent_plain
             && (self.state == State::SynSent && self.config.ecn_initiate
                 || self.ecn_peer_setup && !self.ecn_peer_plain);
@@ -14734,7 +15891,7 @@ impl Connection {
         }
         // Reactive resets carry no receive credit or unused ACK value;
         // local ABORT retains its existing default/opt-in wire format.
-        let reset_reply = reset.is_some() && self.reset_reply;
+        let reset_reply = reset.is_some() && self.cold.reset_reply;
         // After a refusal for memory, one segment offers a zero window,
         // which moves no edge (the edge only moves forward).
         let window = if reset_reply || self.ack_nomem && !syn {
@@ -14960,7 +16117,7 @@ impl Connection {
         // A reserved PTB repair charges nothing per byte before acceptance.
         // Cleared in place and captured into the field: most outputs keep
         // none, and an empty one built aside would still be copied in whole.
-        self.repair_undo = None;
+        self.cold.repair_undo = None;
         if reserve
             && retransmitted
             && !ptb_repair
@@ -14969,7 +16126,7 @@ impl Connection {
             && !tlp
             && !keepalive
             && flags & (FIN | URG) == 0
-            && self.prr.is_some_and(|p| p.timer_repair())
+            && self.cold.prr.is_some_and(|p| p.timer_repair())
         {
             RepairUndo::capture(self, seq, count);
         } else if !OFFERED
@@ -14993,7 +16150,7 @@ impl Connection {
         // Cleared in place: most outputs keep none, and an empty one built
         // aside would still be copied in whole.
         if reserve
-            && self.repair_undo.is_none()
+            && self.cold.repair_undo.is_none()
             && count == 0
             && flags & (SYN | FIN) != 0
             && flags & RST == 0
@@ -15004,27 +16161,27 @@ impl Connection {
             && !keepalive
             && pmtu_probe.is_none()
         {
-            self.repair_undo = Some(ReservationUndo::Control(ControlUndo::capture(self)));
+            self.cold.repair_undo = Some(ReservationUndo::Control(ControlUndo::capture(self)));
         }
         let deferred_fresh = self
-            .repair_undo
+            .cold.repair_undo
             .as_ref()
             .and_then(ReservationUndo::data)
             .is_some_and(RepairUndo::is_fresh);
-        self.reserved_retransmit_counts =
+        self.cold.reserved_retransmit_counts =
             (reserve && (retransmitted || deferred_fresh) && !syn && !probe && !keepalive)
                 .then(|| self.rack.diagnostic_packet_counts());
         let received_syn_data_acked = flags & ACK != 0
             && self
-                .received_syn_data_start
+                .cold.received_syn_data_start
                 .is_some_and(|start| Seq(header.acknowledgment).after(start));
         let data_ack = flags & ACK != 0
-            && (self.unacked_segments != 0 || (received_syn_data_acked && !self.syn_data_acked));
+            && (self.unacked_segments != 0 || (received_syn_data_acked && !self.cold.syn_data_acked));
         if !reserve {
-            self.syn_data_acked |= received_syn_data_acked;
-            self.syn_data_fully_acked |= received_syn_data_acked;
+            self.cold.syn_data_acked |= received_syn_data_acked;
+            self.cold.syn_data_fully_acked |= received_syn_data_acked;
         }
-        self.reserved_ledger = None;
+        self.cold.reserved_ledger = None;
         let initial_burst = fresh_data
             && count != 0
             && pmtu_probe.is_none()
@@ -15033,9 +16190,9 @@ impl Connection {
             } else {
                 self.initial_pacing_room()
             }) >= count as u32;
-        let timeout_recovery = self.sack_post_rto.is_some() || self.consecutive_timeouts != 0;
+        let timeout_recovery = self.cold.sack_post_rto.is_some() || self.cold.consecutive_timeouts != 0;
         let discovery = pmtu_probe.filter(|_| reserve).and_then(|(size, _, _)| {
-            self.managed_path.map(|binding| crate::DiscoveryIntent {
+            self.cold.managed_path.map(|binding| crate::DiscoveryIntent {
                 binding,
                 ip_packet_len: size,
                 selected_at: now,
@@ -15050,14 +16207,14 @@ impl Connection {
         let compact = staged || offered_ack;
         // A previous full selection can leave its metadata on the owner.
         // Compact offers only need to clear it on the transition to None.
-        if !compact || discovery.is_some() || self.last_discovery.is_some() {
-            self.last_discovery = discovery;
+        if !compact || discovery.is_some() || self.cold.last_discovery.is_some() {
+            self.cold.last_discovery = discovery;
         }
         let departure = if reserve && (!compact || cfg!(debug_assertions)) {
             Some(Departure {
                 initial_burst,
                 data_ack,
-                defer_push: matches!(self.repair_undo, Some(ReservationUndo::Data(_)))
+                defer_push: matches!(self.cold.repair_undo, Some(ReservationUndo::Data(_)))
                     && flags & PSH != 0
                     && (application_push || !group_push),
                 fresh_data,
@@ -15073,7 +16230,7 @@ impl Connection {
                 fast_open_option: syn
                     && !response_syn
                     && fast_open_option.is_some()
-                    && !self.passive_open,
+                    && !self.cold.passive_open,
                 simultaneous_response: response_syn,
                 fin: flags & FIN != 0,
                 rto: !keepalive
@@ -15088,10 +16245,10 @@ impl Connection {
                 persist: probe && !urgent_probe,
                 keepalive,
                 shrink: retransmit
-                    && self.shrink_unanswered_since.is_none()
+                    && self.cold.shrink_unanswered_since.is_none()
                     && self.snd_wnd != 0
                     && self.flight() > self.snd_wnd,
-                unanswered: probe && !urgent_probe && self.persist_unanswered_since.is_none(),
+                unanswered: probe && !urgent_probe && self.cold.persist_unanswered_since.is_none(),
                 retransmission: retransmitted && !keepalive,
                 fin_retransmission: flags & FIN != 0 && !new_fin,
                 ptb_repair,
@@ -15099,7 +16256,7 @@ impl Connection {
                     || tlp
                     || keepalive
                     || syn
-                    || (retransmit && self.consecutive_timeouts != 0 && self.prr.is_none()),
+                    || (retransmit && self.cold.consecutive_timeouts != 0 && self.cold.prr.is_none()),
                 ..Departure::default()
             })
         } else {
@@ -15130,29 +16287,29 @@ impl Connection {
             debug_assert_eq!(Some(record.departure(self, now)), departure);
             debug_assert!(!staged || self.rack.fresh_room() != 0);
             *offered.unwrap() = Some(record);
-            if self.last_departure.is_some() {
-                self.last_departure = None;
+            if self.cold.last_departure.is_some() {
+                self.cold.last_departure = None;
             }
         } else {
-            self.last_departure = departure;
+            self.cold.last_departure = departure;
         }
         // Protocol payload/probes must not reopen an ordinary startup epoch.
         if !STREAM
             && count != 0
             && (!fresh_data || pmtu_probe.is_some() || !self.handshake_complete())
         {
-            self.initial_pacing_open = false;
+            self.cold.initial_pacing_open = false;
         }
-        self.last_pmtu_output = None;
+        self.cold.last_pmtu_output = None;
         if !STREAM
-            && let Some(p) = &mut self.pmtud
+            && let Some(p) = &mut self.cold.pmtud
         {
             if let Some((size, payload, trailing)) = pmtu_probe {
                 p.start_probe(seq, payload as u32, trailing as u32, size);
             }
             let length = count as u32 + u32::from(flags & SYN != 0) + u32::from(flags & FIN != 0);
             if length != 0 && !keepalive && segmentation.is_none() && !deferred_fresh {
-                self.last_pmtu_output = Some((seq, seq.wrapping_add(length)));
+                self.cold.last_pmtu_output = Some((seq, seq.wrapping_add(length)));
                 p.sent(
                     seq,
                     seq.wrapping_add(length),
@@ -15162,7 +16319,7 @@ impl Connection {
                 );
                 // A managed embedding may rewrite reserved bytes (DF) before
                 // submission: only the Host's receipt can prove their size.
-                if reserve && self.managed_path.is_some() {
+                if reserve && self.cold.managed_path.is_some() {
                     p.defer_proof_latest();
                 }
             }
@@ -15191,8 +16348,8 @@ impl Connection {
                 start,
                 end: start + count as u64,
             };
-            if !self.tx_timestamps.is_empty() {
-                self.tx_timestamps.observe(
+            if !self.cold.tx_timestamps.is_empty() {
+                self.cold.tx_timestamps.observe(
                     range,
                     TxTimestampStage::Scheduled,
                     TxTimestampSource::Software,
@@ -15205,15 +16362,15 @@ impl Connection {
             None
         };
         if syn && retransmitted {
-            self.syn_retransmissions = self.syn_retransmissions.saturating_add(1);
-            if self.config.initial_window == InitialWindow::Iw10 && self.syn_retransmissions > 1 {
-                self.syn_loss_detected = true;
+            self.cold.syn_retransmissions = self.cold.syn_retransmissions.saturating_add(1);
+            if self.cold.initial_window == InitialWindow::Iw10 && self.cold.syn_retransmissions > 1 {
+                self.cold.syn_loss_detected = true;
                 self.congestion.limit_restart(self.mss as u32);
             }
         }
-        if self.config.initial_window == InitialWindow::Iw10 && fresh_data {
-            if !self.iw_started || idle_restart {
-                self.iw_epoch = Some(IwEpoch {
+        if self.cold.initial_window == InitialWindow::Iw10 && fresh_data {
+            if !self.cold.iw_started || idle_restart {
+                self.cold.iw_epoch = Some(IwEpoch {
                     start: seq,
                     end: seq,
                     fresh_start: None,
@@ -15221,9 +16378,9 @@ impl Connection {
                     open: true,
                     lost: false,
                 });
-                self.iw_started = true;
+                self.cold.iw_started = true;
             }
-            if let Some(epoch) = &mut self.iw_epoch
+            if let Some(epoch) = &mut self.cold.iw_epoch
                 && epoch.open
             {
                 epoch.end = seq.wrapping_add(count as u32);
@@ -15233,7 +16390,7 @@ impl Connection {
                     epoch.fresh_start.get_or_insert(seq);
                 }
                 if epoch.lost && epoch.bytes > 4_096 {
-                    self.iw_fallback = true;
+                    self.cold.iw_fallback = true;
                 }
             }
         }
@@ -15242,21 +16399,21 @@ impl Connection {
             self.set_timestamp_bytes(tick_bytes + timestamp_cost);
         }
         if !challenge {
-            self.retransmit_burst = retransmit_burst;
+            self.cold.retransmit_burst = retransmit_burst;
         }
         // Commit only the encoded (possibly clamped) urgent coverage, and only
         // after successful output. Retransmissions must not move it backwards.
         if flags & URG != 0 {
             let end = seq.wrapping_add(urgent_pointer as u32);
-            if self.advertised_snd_up.is_none_or(|old| end.after(old)) {
-                self.advertised_snd_up = Some(end);
+            if self.cold.advertised_snd_up.is_none_or(|old| end.after(old)) {
+                self.cold.advertised_snd_up = Some(end);
             }
         }
         // Commit the on-wire endpoint only after output succeeds. A partial ACK
         // past an earlier collapsed mark must not lose PSH on retransmission.
         // Opt-in batch-only hints are transient, not application PUSH requests.
         if (!push_at_end || syn)
-            && !matches!(self.repair_undo, Some(ReservationUndo::Data(_)))
+            && !matches!(self.cold.repair_undo, Some(ReservationUndo::Data(_)))
             && flags & PSH != 0
             && (application_push || !group_push)
         {
@@ -15287,9 +16444,9 @@ impl Connection {
             self.ecn_cwr_pending = false;
         }
         if reset.is_some() {
-            self.pending_rst = None;
-            self.reset_echo = None;
-            self.reset_reply = false;
+            self.cold.pending_rst = None;
+            self.cold.reset_echo = None;
+            self.cold.reset_reply = false;
             return Ok(());
         }
         //= https://www.rfc-editor.org/rfc/rfc2883#section-4
@@ -15302,13 +16459,13 @@ impl Connection {
             self.receive.commit_sack(sack_first.unwrap());
         }
         if flags & ACK != 0 {
-            self.sack_data_turn = count == 0 && sack_option_len >= self.mss;
+            self.cold.sack_data_turn = count == 0 && sack_option_len >= self.mss;
             if !sack_limited {
                 // A report anchor taken frees its map entry: returned at
                 // the next refresh.
                 self.refresh_work |= self.receive.commit_report();
             }
-            self.sack_omit = false;
+            self.cold.sack_omit = false;
         }
         // A reserved PTB repair defers its per-coverage charges (PRR, RACK
         // copy, SACK pipe and HighRxt, post-RTO frontier, retransmission
@@ -15322,7 +16479,7 @@ impl Connection {
             if !STREAM
                 && !probe
                 && !deferred_ptb
-                && let Some(prr) = &mut self.prr
+                && let Some(prr) = &mut self.cold.prr
             {
                 // Timer-entry credit belongs to this lost-head repair only.
                 // Reservations account actual accepted fragments, not selection.
@@ -15336,7 +16493,7 @@ impl Connection {
             }
             let end = seq.wrapping_add(count as u32);
             if deferred_ptb {
-                self.reserved_ledger = None;
+                self.cold.reserved_ledger = None;
             } else {
                 let in_window = !retransmitted
                     && !probe
@@ -15349,7 +16506,7 @@ impl Connection {
                         self.rack.commit_retry_span(seq, end);
                     }
                     if reserve {
-                        self.reserved_ledger = self.rack.departure_selection();
+                        self.cold.reserved_ledger = self.rack.departure_selection();
                     } else if let Some(selection) = self.rack.departure_selection() {
                         if fresh_data {
                             self.rack.commit_new_packet(selection);
@@ -15362,13 +16519,13 @@ impl Connection {
             }
             if !self.rack.valid() {
                 self.congestion.end_ecn_prr();
-                self.prr = None;
+                self.cold.prr = None;
             }
         }
         if !STREAM
             && count != 0
             && !deferred_ptb
-            && let Some(mut recovery) = self.sack_recovery
+            && let Some(mut recovery) = self.cold.sack_recovery
         {
             if let Some((_, _, rescue, entry)) = sack_segment {
                 let end = seq.wrapping_add(count as u32);
@@ -15397,19 +16554,19 @@ impl Connection {
             } else {
                 recovery.pipe.saturating_add(count as u32)
             };
-            self.sack_recovery = Some(recovery);
+            self.cold.sack_recovery = Some(recovery);
         }
         if retransmitted
             && !syn
             && !probe
             && count != 0
             && !deferred_ptb
-            && let Some((old, boundary)) = self.sack_post_rto
+            && let Some((old, boundary)) = self.cold.sack_post_rto
             && (!ptb_repair || self.ptb_extends_frontier(old, seq))
         {
             let end = seq.wrapping_add(count as u32);
             if end.after(old) {
-                self.sack_post_rto = Some((end, boundary));
+                self.cold.sack_post_rto = Some((end, boundary));
             }
         }
         //= https://www.rfc-editor.org/rfc/rfc5681#section-4.1
@@ -15430,7 +16587,7 @@ impl Connection {
         }
         if challenge {
             self.refresh_challenge_budget(now);
-            self.challenge_ack_sent += 1;
+            self.cold.challenge_ack_sent += 1;
             self.challenge_ack_pending = false;
             if timestamp.is_some() {
                 self.last_timestamp_sent_at = Some(now);
@@ -15443,11 +16600,11 @@ impl Connection {
         //# 2. Advance to SYN-SENT state and update SND.NXT to include the data accordingly.
         let length = count as u32 + u32::from(flags & SYN != 0) + u32::from(flags & FIN != 0);
         if syn && !reserve {
-            self.fast_open_option_sent |=
-                !response_syn && fast_open_option.is_some() && !self.passive_open;
-            self.fast_open_response_committed |= response_syn;
+            self.cold.fast_open_option_sent |=
+                !response_syn && fast_open_option.is_some() && !self.cold.passive_open;
+            self.cold.fast_open_response_committed |= response_syn;
             self.record_syn_departure(timestamp.map(|(value, _)| value));
-            self.syn_payload_sent = self.syn_payload_sent.max(count);
+            self.cold.syn_payload_sent = self.cold.syn_payload_sent.max(count);
             self.rack
                 .record_syn_payload(seq.wrapping_add(1), seq.wrapping_add(1 + count as u32));
         }
@@ -15474,7 +16631,7 @@ impl Connection {
                 if !staged {
                     self.sample = Some((if syn { seq.wrapping_add(1) } else { end }, now));
                 }
-                self.sample_departure = None;
+                self.cold.sample_departure = None;
             }
             if end.after(self.snd_nxt) {
                 self.send_deadline = None;
@@ -15505,7 +16662,7 @@ impl Connection {
         }
         if tlp && length != 0 {
             if !reserve {
-                self.loss_events.loss_probes += 1;
+                self.cold.loss_events.loss_probes += 1;
                 self.refresh_work = true;
             }
             // A probe is not Limited Transmit: it must neither earn its
@@ -15513,8 +16670,8 @@ impl Connection {
             self.limited_pending = false;
             self.tlp_pending = false;
             self.slow_path = true;
-            self.tlp_end = Some((seq, seq.wrapping_add(length), retransmitted));
-            self.tlp_flight = Some(self.snd_nxt);
+            self.cold.tlp_end = Some((seq, seq.wrapping_add(length), retransmitted));
+            self.cold.tlp_flight = Some(self.snd_nxt);
             self.tlp_fresh_rtt = false;
             self.tlp_deadline = None;
             self.rto_deadline = Some(now.saturating_add(self.rto()));
@@ -15526,12 +16683,12 @@ impl Connection {
             if !reserve {
                 self.record_fin_departure(seq, count);
             }
-            self.fin_sent_at = Some(now);
+            self.cold.fin_sent_at = Some(now);
         }
         if new_fin {
             self.slow_path = true;
-            self.fin_standalone = count == 0;
-            self.fin_sequence = Some(seq.wrapping_add(count as u32));
+            self.cold.fin_standalone = count == 0;
+            self.cold.fin_sequence = Some(seq.wrapping_add(count as u32));
             self.state = if self.state == State::CloseWait {
                 State::LastAck
             } else {
@@ -15541,11 +16698,11 @@ impl Connection {
         if !STREAM
             && !syn
             && count != 0
-            && let Some((start, end)) = self.fast_open_retry
+            && let Some((start, end)) = self.cold.fast_open_retry
             && seq == start
         {
             let next = seq.wrapping_add(count as u32);
-            self.fast_open_retry = if next.at_or_after(end) {
+            self.cold.fast_open_retry = if next.at_or_after(end) {
                 None
             } else {
                 Some((next, end))
@@ -15556,13 +16713,13 @@ impl Connection {
             if self.snd_wnd != 0 && self.flight() > self.snd_wnd {
                 // Commit only after encode succeeds; retries cannot postpone
                 // the deadline for the oldest still-unanswered retransmission.
-                self.shrink_unanswered_since.get_or_insert(now);
+                self.cold.shrink_unanswered_since.get_or_insert(now);
             }
         }
         if probe && !urgent_probe {
             self.probe_pending = false;
             if !reserve {
-                self.persist_unanswered_since.get_or_insert(now);
+                self.cold.persist_unanswered_since.get_or_insert(now);
             }
             //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.6.1
             //= reason=arm_work starts at the current RTO; each emitted probe doubles the interval up to the timer cap.
@@ -15570,29 +16727,29 @@ impl Connection {
             //# zero window has existed for the retransmission timeout period (SHLD-
             //# 29) (Section 3.8.1), and SHOULD increase exponentially the interval
             //# between successive probes (SHLD-30).
-            self.persist_interval = self
-                .persist_interval
+            self.cold.persist_interval = self
+                .cold.persist_interval
                 .saturating_mul(2)
                 .min(self.config.timebase.ticks_from_us(60_000_000));
             if self.flight() != 0 {
-                self.rto_deadline = Some(now.saturating_add(self.persist_interval));
+                self.rto_deadline = Some(now.saturating_add(self.cold.persist_interval));
             } else {
-                self.persist_deadline = Some(now.saturating_add(self.persist_interval));
+                self.cold.persist_deadline = Some(now.saturating_add(self.cold.persist_interval));
             }
         }
         if keepalive {
             self.keepalive_pending = false;
-            self.keepalive_probes = self.keepalive_probes.saturating_add(1);
-            self.keepalive_deadline = self
-                .config
+            self.cold.keepalive_probes = self.cold.keepalive_probes.saturating_add(1);
+            self.cold.keepalive_deadline = self
+                .cold
                 .keepalive
                 .map(|k| now.saturating_add(self.config.timebase.ticks_from_us(k.interval_us)));
             self.rare_timers.set(true);
         }
         if count != 0 && !keepalive {
             if !STREAM && self.limited_pending && !retransmit && !probe {
-                self.limited_sent = self.limited_sent.saturating_add(count as u32);
-                self.limited_end = Some(seq.wrapping_add(count as u32));
+                self.cold.limited_sent = self.cold.limited_sent.saturating_add(count as u32);
+                self.cold.limited_end = Some(seq.wrapping_add(count as u32));
                 // RFC 6675 repeats SetPipe across output polls for this ACK.
                 // Reno and the RACK/PRR profiles retain one-packet credit.
                 self.limited_pending = self.sack_recovery_enabled()
@@ -15607,7 +16764,7 @@ impl Connection {
                     && self.snd_wnd > self.flight();
             }
             self.send_deadline = None;
-            self.sws_deadline = None;
+            self.cold.sws_deadline = None;
             self.sws_override = false;
         }
         if !staged && count != 0 && !syn && !keepalive {
@@ -15639,20 +16796,20 @@ impl Connection {
                 pacing.max_bytes_per_second,
                 self.config.timebase.units_per_second,
             );
-            if let Some(departure) = &mut self.last_departure {
+            if let Some(departure) = &mut self.cold.last_departure {
                 departure.interval = Some(interval);
             } else {
                 if initial_burst {
-                    self.pacer.startup_sent(
+                    self.cold.pacer.startup_sent(
                         now,
                         count,
                         interval,
                         pacing.max_burst_segments * self.mss as u32,
                     );
                 } else {
-                    self.pacer.sent(now, count, interval);
+                    self.cold.pacer.sent(now, count, interval);
                 }
-                self.pacing_deadline = self.general_pacing_deadline(now);
+                self.cold.pacing_deadline = self.general_pacing_deadline(now);
                 self.rare_timers.set(true);
             }
         } else if !OFFERED && count != 0 && !syn && !keepalive && self.pacing_enabled() {
@@ -15662,10 +16819,10 @@ impl Connection {
             let spacing = (count as u128 * rtt as u128)
                 .div_ceil(self.congestion.cwnd().max(1) as u128)
                 .clamp(1, u64::MAX as u128) as u64;
-            if let Some(departure) = &mut self.last_departure {
+            if let Some(departure) = &mut self.cold.last_departure {
                 departure.legacy_rate = Some((rtt, self.congestion.cwnd().max(1)));
             } else {
-                self.pacing_deadline = Some(now.saturating_add(spacing));
+                self.cold.pacing_deadline = Some(now.saturating_add(spacing));
                 self.rare_timers.set(true);
             }
         }
@@ -15745,8 +16902,38 @@ impl Connection {
         self.config.pacing.is_some() || (self.config.prr && self.config.prr_pacing)
     }
 
+    fn legacy_pacing_only(&self) -> bool {
+        self.config.pacing.is_none() && self.config.prr && self.config.prr_pacing
+    }
+
+    // Linux `tcp_tso_autosize`-style paced GSO cap: min(max_burst_segments,
+    // cwnd / (2 * wire_mss), ~1 ms pacing quantum).
+    fn paced_gso_segment_cap(
+        &self,
+        pacing: crate::PacingConfig,
+        cwnd: u32,
+        wire_mss: usize,
+    ) -> usize {
+        let interval = Pacer::interval(
+            self.rtt.srtt().unwrap_or(self.rtt.rto()),
+            cwnd,
+            pacing.rate_gain_percent,
+            pacing.max_bytes_per_second,
+            self.config.timebase.units_per_second,
+        );
+        let ticks_per_ms = u128::from(self.config.timebase.ticks_from_us(1_000).max(1));
+        let bytes_per_ms = (ticks_per_ms << 32) / interval.max(1);
+        let quantum_segs = usize::try_from(bytes_per_ms / wire_mss.max(1) as u128)
+            .unwrap_or(usize::MAX)
+            .max(1);
+        let half_cwnd = (cwnd as usize / (2 * wire_mss.max(1))).max(1);
+        (pacing.max_burst_segments as usize)
+            .min(half_cwnd)
+            .min(quantum_segs)
+    }
+
     fn initial_pacing_room(&self) -> u32 {
-        if !self.initial_pacing_open
+        if !self.cold.initial_pacing_open
             || !self
                 .config
                 .pacing
@@ -15756,15 +16943,15 @@ impl Connection {
             || self.congestion.in_recovery()
             || self.congestion.in_ecn_response(self.snd_una)
             || self.congestion.ecn_prr_end().is_some()
-            || self.prr.is_some()
-            || self.sack_recovery.is_some()
-            || self.sack_post_rto.is_some()
+            || self.cold.prr.is_some()
+            || self.cold.sack_recovery.is_some()
+            || self.cold.sack_post_rto.is_some()
             || self.limited_pending
             || self.retx_pending
             || self.probe_pending
             || self.tlp_pending
-            || self.consecutive_timeouts != 0
-            || self.pmtud.as_ref().is_some_and(|p| p.probe.is_some())
+            || self.cold.consecutive_timeouts != 0
+            || self.cold.pmtud.as_ref().is_some_and(|p| p.probe.is_some())
         {
             return 0;
         }
@@ -15772,7 +16959,7 @@ impl Connection {
         // payload, including any already selected immutable reservation.
         self.initial_window()
             .min(self.congestion.cwnd())
-            .saturating_sub(self.snd_nxt.distance_from(self.iss.wrapping_add(1)))
+            .saturating_sub(self.snd_nxt.distance_from(self.cold.iss.wrapping_add(1)))
     }
 
     //= https://www.rfc-editor.org/rfc/rfc9937#section-6.4
@@ -15784,26 +16971,26 @@ impl Connection {
             return None;
         }
         self.config.pacing.and_then(|p| {
-            self.pacer
+            self.cold.pacer
                 .deadline(now, p.max_burst_segments * self.mss as u32, self.mss)
         })
     }
 
     pub(crate) fn iw_setup_loss(&self) -> bool {
-        self.iw_setup_loss
+        self.cold.iw_setup_loss
     }
 
     fn note_iw_loss(&mut self, start: Seq) {
-        self.initial_pacing_open = false;
-        if let Some(epoch) = &mut self.iw_epoch
+        self.cold.initial_pacing_open = false;
+        if let Some(epoch) = &mut self.cold.iw_epoch
             && start.at_or_after(epoch.start)
             && epoch.end.after(start)
         {
             epoch.lost = true;
-            self.iw_setup_loss = true;
+            self.cold.iw_setup_loss = true;
             self.refresh_work = true;
             if epoch.bytes > 4_096 {
-                self.iw_fallback = true;
+                self.cold.iw_fallback = true;
             }
         }
     }
@@ -15812,7 +16999,7 @@ impl Connection {
     //= reason=Initial/restart epoch retains original byte range and bytes sent before first advancing data ACK. RTO, Reno/SACK/RACK loss and TLP repair latch inferred loss; >4096 bytes selects future RFC3390 restart bound without increasing cwnd. Wrap, initial/restart, fast/RTO, 4096/4097 and actual future burst tests cover fallback.
     //# Furthermore, to limit any negative effect that a larger initial window may have on links with limited bandwidth or buffer space, implementations SHOULD fall back to RFC 3390 for the restart window (RW) if any packet loss is detected during either the initial window or a restart window, and more than 4 KB of data is sent.
     fn restart_window(&self) -> u32 {
-        if self.iw_fallback {
+        if self.cold.iw_fallback {
             InitialWindow::Rfc5681.bytes(self.mss as u32)
         } else {
             self.initial_window()
@@ -15853,8 +17040,8 @@ impl Connection {
     // write that leaves data unsent) and user timers can be armed.
     pub(crate) fn next_deadline(&self) -> Option<Instant> {
         if !self.rare_timers.get()
-            && self.pmtud.is_none()
-            && self.application_timeout_us.is_none()
+            && self.cold.pmtud.is_none()
+            && self.cold.application_timeout_us.is_none()
             && !self.deadline_uses_clock()
         {
             let mut earliest = self.loss_timer.map(|(_, at)| at);
@@ -15864,7 +17051,7 @@ impl Connection {
                 }
             };
             include(self.ack_deadline);
-            include(self.sws_deadline);
+            include(self.cold.sws_deadline);
             include(self.user_deadline());
             debug_assert_eq!(earliest, self.every_deadline());
             return earliest;
@@ -15874,15 +17061,15 @@ impl Connection {
     }
 
     fn recheck_rare_timers(&self) {
-        if self.pmtud.is_none()
-            && self.application_timeout_us.is_none()
+        if self.cold.pmtud.is_none()
+            && self.cold.application_timeout_us.is_none()
             && !self.deadline_uses_clock()
-            && self.pacing_deadline.is_none()
-            && self.ecn_pause.is_none()
-            && self.cork_deadline.is_none()
-            && self.time_wait_deadline.is_none()
-            && self.keepalive_deadline.is_none()
-            && self.local_resource.is_none()
+            && self.cold.pacing_deadline.is_none()
+            && self.cold.ecn_pause.is_none()
+            && self.cold.cork_deadline.is_none()
+            && self.cold.time_wait_deadline.is_none()
+            && self.cold.keepalive_deadline.is_none()
+            && self.cold.local_resource.is_none()
         {
             self.rare_timers.set(false);
         }
@@ -15900,12 +17087,12 @@ impl Connection {
                     .tick_in(self.now, self.config.timebase)
             && (self.syn_pending
                 || self.retx_pending
-                || self.fast_open_retry.is_some()
+                || self.cold.fast_open_retry.is_some()
                 || self.probe_pending
                 || self.keepalive_pending
                 || (self.synchronized() || self.early_response_eligible())
                     && (self.send.len() > self.snd_nxt.distance_from(self.send_base) as usize
-                        || self.shutdown && self.fin_sequence.is_none())))
+                        || self.shutdown && self.cold.fin_sequence.is_none())))
         .then(|| {
             self.timestamp_tick.saturating_add(1).saturating_mul(
                 self.config
@@ -15927,22 +17114,22 @@ impl Connection {
             self.general_pacing_deadline(self.now)
                 .filter(|&deadline| deadline > self.now)
         } else {
-            self.pacing_deadline
+            self.cold.pacing_deadline
         });
         include(timestamp_wakeup);
         include(self.timestamp_ambiguous.then_some(self.now));
         // Unlike pacing, tick consumes even a saturated due deadline.
         // Input may advance now before Endpoint services that timer.
-        include(self.pmtud.as_ref().and_then(|p| p.next_deadline()));
-        include(self.ecn_pause);
+        include(self.cold.pmtud.as_ref().and_then(|p| p.next_deadline()));
+        include(self.cold.ecn_pause);
         include(self.ack_deadline);
-        include(self.sws_deadline);
-        include(self.cork_deadline);
-        include(self.time_wait_deadline);
-        include(self.keepalive_deadline);
+        include(self.cold.sws_deadline);
+        include(self.cold.cork_deadline);
+        include(self.cold.time_wait_deadline);
+        include(self.cold.keepalive_deadline);
         include(self.user_deadline());
         include(self.application_deadline());
-        include(self.local_resource.and_then(|r| r.retry_at));
+        include(self.cold.local_resource.and_then(|r| r.retry_at));
         earliest
     }
 
@@ -16053,13 +17240,13 @@ impl Connection {
     //# recorded in the variable recover.
     pub(crate) fn timeout(&mut self, now: Instant) -> Result<(), Error> {
         self.update_time(now)?;
-        if let Some(p) = &mut self.pmtud {
+        if let Some(p) = &mut self.cold.pmtud {
             p.tick(now);
         }
-        if due(self.pacing_deadline, now) {
-            self.pacing_deadline = None;
+        if due(self.cold.pacing_deadline, now) {
+            self.cold.pacing_deadline = None;
         }
-        self.retransmit_burst = None;
+        self.cold.retransmit_burst = None;
         let expired_loss = self
             .loss_timer
             .filter(|&(_, deadline)| now >= deadline)
@@ -16068,7 +17255,7 @@ impl Connection {
         //= reason=Closes protocol state here; terminal handle storage is reclaimed on release.
         //# If the time-wait timeout expires on a connection, delete the TCB, enter the
         //# CLOSED state, and return.
-        if due(self.time_wait_deadline, now) {
+        if due(self.cold.time_wait_deadline, now) {
             self.end_time_wait();
             return Ok(());
         }
@@ -16085,12 +17272,12 @@ impl Connection {
             self.terminal(CloseReason::TimedOut);
             return Ok(());
         }
-        if let Some(resource) = &mut self.local_resource
+        if let Some(resource) = &mut self.cold.local_resource
             && due(resource.retry_at, now)
         {
             resource.retry_at = None;
             resource.epoch.get_or_insert(now);
-            self.resource_probes = self.resource_probes.saturating_add(1);
+            self.cold.resource_probes = self.cold.resource_probes.saturating_add(1);
         }
         //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.3
         //= reason=R1 raises route advice at three RTOs; user_deadline implements R2 closure.
@@ -16101,18 +17288,18 @@ impl Connection {
         //# For any state if the retransmission timeout expires on a segment in the
         //# retransmission queue, send the segment at the front of the retransmission
         //# queue again, reinitialize the retransmission timer, and return.
-        if due(self.ecn_pause, now) {
-            self.ecn_pause = None;
+        if due(self.cold.ecn_pause, now) {
+            self.cold.ecn_pause = None;
         }
         if expired_loss == Some(LossTimer::Rack) {
-            let fresh_episode = self.prr.is_none() && self.sack_recovery.is_none();
+            let fresh_episode = self.cold.prr.is_none() && self.cold.sack_recovery.is_none();
             self.detect_rack();
-            let fresh_entry = fresh_episode && self.sack_recovery.is_some_and(|r| r.entry_pending);
-            if let Some(mut prr) = self.prr
+            let fresh_entry = fresh_episode && self.cold.sack_recovery.is_some_and(|r| r.entry_pending);
+            if let Some(mut prr) = self.cold.prr
                 && fresh_entry
             {
                 prr.admit_timer_repair();
-                self.prr = Some(prr);
+                self.cold.prr = Some(prr);
                 // Timer entry has its own first-repair grant. Represent that
                 // allowance like ACK-driven PRR, without changing its fixed
                 // congestion target or inventing delivery. Later timers keep
@@ -16126,8 +17313,8 @@ impl Connection {
             self.tlp_deadline = None;
             self.tlp_pending = self.tlp_eligible()
                 && self.tlp_fresh_rtt
-                && self.tlp_end.is_none()
-                && self.tlp_flight.is_none();
+                && self.cold.tlp_end.is_none()
+                && self.cold.tlp_flight.is_none();
             if self.flight() != 0 {
                 self.rto_deadline = Some(now.saturating_add(self.rto()));
             }
@@ -16137,8 +17324,8 @@ impl Connection {
             .head_transmission(self.snd_una)
             .map(|(_, sent)| sent)
             .or_else(|| {
-                (self.fin_sequence == Some(self.snd_una))
-                    .then_some(self.fin_sent_at)
+                (self.cold.fin_sequence == Some(self.snd_una))
+                    .then_some(self.cold.fin_sent_at)
                     .flatten()
             });
         if expired_loss == Some(LossTimer::Rto) && self.synchronized() && self.snd_wnd == 0 {
@@ -16146,30 +17333,30 @@ impl Connection {
             // probes the closed window without treating flow control as loss.
             self.rto_deadline = None;
             self.probe_pending = true;
-            if self.persist_interval == 0 {
-                self.persist_interval = self.rto();
+            if self.cold.persist_interval == 0 {
+                self.cold.persist_interval = self.rto();
             }
         } else if expired_loss == Some(LossTimer::Rto)
             && head_sent.is_some_and(|sent| now.saturating_sub(sent) < self.rto())
         {
             self.rto_deadline = head_sent.map(|sent| sent.saturating_add(self.rto()));
         } else if expired_loss == Some(LossTimer::Rto) {
-            self.loss_events.timeouts += 1;
+            self.cold.loss_events.timeouts += 1;
             self.refresh_work = true;
-            self.growth_dupack_bytes = 0;
+            self.cold.growth_dupack_bytes = 0;
             self.congestion.disarm_initial_ack_heuristic();
             // Explicit application give-up budget, not the default SYN R2 policy.
             if self.handshake_pending()
                 && self
-                    .handshake_retransmission_limit
-                    .is_some_and(|limit| self.committed_syn_retransmissions >= limit.get())
+                    .cold.handshake_retransmission_limit
+                    .is_some_and(|limit| self.cold.committed_syn_retransmissions >= limit.get())
             {
                 self.terminal(CloseReason::TimedOut);
                 return Ok(());
             }
             self.reset_tlp();
             self.congestion.end_ecn_prr();
-            self.prr = None;
+            self.cold.prr = None;
             let early_response = self.early_response_eligible();
             if !early_response {
                 self.rack.rto(now, self.snd_una, self.rtt.srtt());
@@ -16179,11 +17366,11 @@ impl Connection {
             //= reason=Timeout discards advisory ranges and guards a fresh recovery phase until its exclusive data boundary is covered.
             //# RecoveryPoint MUST be set to HighData.
             if !early_response && self.sack_recovery_enabled() {
-                self.scoreboard.clear();
-                self.sack_recovery = None;
-                self.sack_guard = Some(self.data_high());
+                self.cold.scoreboard.clear();
+                self.cold.sack_recovery = None;
+                self.cold.sack_guard = Some(self.data_high());
                 self.slow_path = true;
-                self.sack_post_rto = Some((self.snd_una, self.data_high()));
+                self.cold.sack_post_rto = Some((self.snd_una, self.data_high()));
                 self.congestion.cancel_sack_recovery();
             } else if !early_response && !self.handshake_pending() {
                 // Without SACK the timed-out flight is resent in order from
@@ -16193,19 +17380,19 @@ impl Connection {
                 // backed-off RTO. recover = highest sent keeps the resulting
                 // duplicate ACKs from starting fast retransmit.
                 self.slow_path = true;
-                self.sack_post_rto = Some((self.snd_una, self.data_high()));
+                self.cold.sack_post_rto = Some((self.snd_una, self.data_high()));
             }
             self.reset_limited_transmit();
             self.rto_deadline = None;
             self.sample = None;
             self.rtt.backoff();
-            self.initial_pacing_open = false;
-            self.consecutive_timeouts = self.consecutive_timeouts.saturating_add(1);
+            self.cold.initial_pacing_open = false;
+            self.cold.consecutive_timeouts = self.cold.consecutive_timeouts.saturating_add(1);
             let cooldown = self.pmtu_cooldown();
             // Byte window and segment size before this timeout's path step.
             let (window, mss) = (self.congestion.cwnd(), self.mss);
-            if let Some(p) = &mut self.pmtud {
-                p.timeout(now, self.snd_una, self.consecutive_timeouts, cooldown);
+            if let Some(p) = &mut self.cold.pmtud {
+                p.timeout(now, self.snd_una, self.cold.consecutive_timeouts, cooldown);
             }
             self.observe_pmtud_results();
             self.refresh_path_mss();
@@ -16217,9 +17404,9 @@ impl Connection {
             //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.3
             //# The value of R1 SHOULD correspond to at least 3 retransmissions, at the
             //# current RTO (SHLD-10).
-            if self.consecutive_timeouts == 3 {
+            if self.cold.consecutive_timeouts == 3 {
                 self.events.raise(Signal::RetransmissionWarning);
-                self.route_advice_pending = true;
+                self.cold.route_advice_pending = true;
                 self.refresh_work = true;
             }
             //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.2
@@ -16230,9 +17417,9 @@ impl Connection {
             if self.handshake_pending() {
                 // First SYN timeout may be spurious. More than one is the RFC6928
                 // conservative trigger, not proof of physical packet loss.
-                self.syn_loss_detected = self.config.initial_window != InitialWindow::Iw10
-                    || self.syn_retransmissions > 1;
-                if self.syn_loss_detected {
+                self.cold.syn_loss_detected = self.cold.initial_window != InitialWindow::Iw10
+                    || self.cold.syn_retransmissions > 1;
+                if self.cold.syn_loss_detected {
                     self.congestion.on_timeout(self.data_flight(), self.snd_nxt);
                 }
             } else {
@@ -16250,7 +17437,7 @@ impl Connection {
             //# for data retransmissions, including notification of the application
             //# layer.
             if self.handshake_pending() {
-                self.syn_timed_out = true;
+                self.cold.syn_timed_out = true;
                 self.syn_pending = true;
             } else {
                 self.retx_pending = self.flight() != 0;
@@ -16264,28 +17451,28 @@ impl Connection {
             self.immediate_ack();
         }
         if expired_loss == Some(LossTimer::Zwp) {
-            self.persist_deadline = None;
+            self.cold.persist_deadline = None;
             self.probe_pending = true;
         }
-        if due(self.cork_deadline, now) {
+        if due(self.cold.cork_deadline, now) {
             self.release_corked();
             // Automatic flush supplies PUSH independently of EOR. Explicit
             // NODELAY/uncork leave the application's existing PUSH unchanged.
             self.send.mark_push();
         }
-        if due(self.sws_deadline, now) {
-            self.sws_deadline = None;
+        if due(self.cold.sws_deadline, now) {
+            self.cold.sws_deadline = None;
             self.sws_override = true;
         }
         //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.4
         //# Consequently, if a keep-alive mechanism is implemented it MUST NOT interpret
         //# failure to respond to any specific probe as a dead connection (MUST-29).
-        if due(self.keepalive_deadline, now) {
-            self.keepalive_deadline = None;
+        if due(self.cold.keepalive_deadline, now) {
+            self.cold.keepalive_deadline = None;
             if self
-                .config
+                .cold
                 .keepalive
-                .is_some_and(|k| self.keepalive_probes >= k.probes)
+                .is_some_and(|k| self.cold.keepalive_probes >= k.probes)
             {
                 self.terminal(CloseReason::TimedOut);
             } else {
@@ -16322,7 +17509,7 @@ impl Connection {
             || !self.handshake_complete
             || self.shutdown
             || self.read_closed
-            || self.zone.is_some()
+            || self.cold.zone.is_some()
             || self.ip_header_len != 20
         {
             return None;
@@ -16346,40 +17533,40 @@ impl Connection {
             || self.receive.has_pending_report()
             || self.rack.len() != 0
             || !self.rack.valid()
-            || !self.scoreboard.is_empty()
+            || !self.cold.scoreboard.is_empty()
             || !self.stream_output_only()
-            || self.fin_sequence.is_some()
-            || self.pending_rst.is_some()
-            || self.sack_recovery.is_some()
-            || self.sack_post_rto.is_some()
-            || self.prr.is_some()
+            || self.cold.fin_sequence.is_some()
+            || self.cold.pending_rst.is_some()
+            || self.cold.sack_recovery.is_some()
+            || self.cold.sack_post_rto.is_some()
+            || self.cold.prr.is_some()
             || self.congestion.in_recovery()
             || self.congestion.ecn_prr_end().is_some()
-            || self.ecn_backoff.is_some()
-            || self.ecn_pause.is_some()
+            || self.cold.ecn_backoff.is_some()
+            || self.cold.ecn_pause.is_some()
             || self.ecn_send()
             || self.ecn_feedback()
             || self.ecn_echo
             || self.ecn_cwr_pending
-            || self.tlp_flight.is_some()
-            || self.tlp_end.is_some()
-            || self.consecutive_timeouts != 0
-            || self.snd_up.is_some()
-            || self.advertised_snd_up.is_some()
-            || self.rcv_up.is_some()
-            || self.pmtud.is_some()
+            || self.cold.tlp_flight.is_some()
+            || self.cold.tlp_end.is_some()
+            || self.cold.consecutive_timeouts != 0
+            || self.cold.snd_up.is_some()
+            || self.cold.advertised_snd_up.is_some()
+            || self.cold.rcv_up.is_some()
+            || self.cold.pmtud.is_some()
             || self.config.pacing.is_some()
             || self.pacing_enabled()
-            || self.config.keepalive.is_some()
+            || self.cold.keepalive.is_some()
             || self.cork
             || self.more
-            || !self.tx_timestamps.is_empty()
-            || self.rx_timestamps.enabled()
+            || !self.cold.tx_timestamps.is_empty()
+            || self.cold.rx_timestamps.enabled()
             || self.timestamp_ambiguous
             || self.ack_nomem
             || self.send_backpressured
             || self.send_memory_waiting
-            || self.local_resource.is_some()
+            || self.cold.local_resource.is_some()
             || self.local_refusals
             || self.memory_pressure
             || self.ack_quick != 0
@@ -16546,14 +17733,14 @@ impl Connection {
             let step = tx_acked_delta.min(u64::from(hot.mss.max(1))) as u32;
             self.congestion
                 .observe_ack_advance(Seq(hot.snd_una.wrapping_sub(step)), Seq(hot.snd_una));
-            self.initial_pacing_open = false;
+            self.cold.initial_pacing_open = false;
             self.send_backpressured = false;
-            self.consecutive_timeouts = 0;
-            if let Some(ep) = &mut self.iw_epoch {
+            self.cold.consecutive_timeouts = 0;
+            if let Some(ep) = &mut self.cold.iw_epoch {
                 ep.open = false;
             }
             self.progress_at = self.progress_at.max(active_now);
-            self.application_progress_at = self.application_progress_at.max(active_now);
+            self.cold.application_progress_at = self.cold.application_progress_at.max(active_now);
         }
 
         // Advance the empty cold receive queue frontier to match fast-path RX.
@@ -16673,7 +17860,7 @@ impl Connection {
         }
         self.last_sent = last_tx_instant;
         self.progress_at = self.progress_at.max(last_tx_instant);
-        self.application_progress_at = self.application_progress_at.max(last_tx_instant);
+        self.cold.application_progress_at = self.cold.application_progress_at.max(last_tx_instant);
         let in_window = (written as u32) <= self.snd_wnd;
         self.rack
             .record_submitted_original(Seq(snd_una), Seq(snd_nxt), last_tx_instant, in_window);
@@ -17557,7 +18744,7 @@ mod fast_path_differential_tests {
             let k_vals = [0u32, 1, 2, 10, 65534, 65535];
 
             for &cap in &capacities {
-                c.config.receive_capacity = cap;
+                c.receive_capacity = cap;
                 for &ssthresh in &ssthresh_vals {
                     c.rcv_ssthresh = ssthresh;
                     for &k in &k_vals {
@@ -17603,12 +18790,12 @@ mod fast_path_differential_tests {
         let (mut c, _) = established_pair(config, 1_000, 2_000);
 
         // R6 regression: before any call to receive_limit(), sentinel must NOT match capacity == 0.
-        c.config.receive_capacity = 0;
+        c.receive_capacity = 0;
         assert_eq!(c.receive_limit(), SOCK_MIN_RCVBUF);
 
         // And after invalidation via measure_receive_scaling, capacity == 0 still returns SOCK_MIN_RCVBUF.
         c.measure_receive_scaling(2000, 1460, 2048);
-        c.config.receive_capacity = 0;
+        c.receive_capacity = 0;
         assert_eq!(c.receive_limit(), SOCK_MIN_RCVBUF);
 
         // Randomized parity check over (capacity, len, truesize).
@@ -17621,7 +18808,7 @@ mod fast_path_differential_tests {
             };
             let len = 1 + rng.usize(65535);
             let truesize = len + rng.usize(4096);
-            c.config.receive_capacity = cap;
+            c.receive_capacity = cap;
             if rng.usize(3) == 0 {
                 c.measure_receive_scaling(
                     usize::from(c.received_mss.value(c.receive_mss())) + 1,

@@ -531,6 +531,410 @@ impl RpcDemuxTable {
     }
 }
 
+/// One 64-byte cache-line-aligned 4-way associative bucket for ordinary IPv4
+/// TCP demux. Stores four packed 64-bit `(remote_ipv4_be, wire_ports)` keys at
+/// bytes `0..32` for single-instruction AVX2 comparison, four `local_ipv4_be`
+/// discriminators at `32..48` for multi-homed hosts, and four full `u32` slot
+/// indices at `48..64` (eliminating `u16` truncation above 32,768 flows).
+#[repr(C, align(64))]
+#[derive(Clone, Copy, Debug)]
+struct Ipv4FlowBucket {
+    keys: [u64; 4],
+    local_ips: [u32; 4],
+    slots: [u32; 4],
+}
+
+impl Default for Ipv4FlowBucket {
+    fn default() -> Self {
+        Self {
+            keys: [0; 4],
+            local_ips: [0; 4],
+            slots: [RPC_DEMUX_EMPTY; 4],
+        }
+    }
+}
+
+impl Ipv4FlowBucket {
+    #[inline(always)]
+    fn occupied_count(&self) -> usize {
+        if self.slots[3] != RPC_DEMUX_EMPTY {
+            4
+        } else if self.slots[2] != RPC_DEMUX_EMPTY {
+            3
+        } else if self.slots[1] != RPC_DEMUX_EMPTY {
+            2
+        } else if self.slots[0] != RPC_DEMUX_EMPTY {
+            1
+        } else {
+            0
+        }
+    }
+
+    #[inline(always)]
+    fn is_full(&self) -> bool {
+        self.slots[3] != RPC_DEMUX_EMPTY
+    }
+
+    #[inline(always)]
+    fn find_lane(&self, key_u64: u64, local_ip_be: u32) -> Option<usize> {
+        let mut m = match_keys_4(&self.keys, key_u64);
+        while m != 0 {
+            let lane = m.trailing_zeros() as usize;
+            if self.local_ips[lane] == local_ip_be && self.slots[lane] != RPC_DEMUX_EMPTY {
+                return Some(lane);
+            }
+            m &= m - 1;
+        }
+        None
+    }
+
+    #[inline(always)]
+    fn remove_compact(&mut self, lane: usize) -> bool {
+        let count = self.occupied_count();
+        debug_assert!(lane < count);
+        let last = count - 1;
+        if lane != last {
+            self.keys[lane] = self.keys[last];
+            self.local_ips[lane] = self.local_ips[last];
+            self.slots[lane] = self.slots[last];
+        }
+        self.keys[last] = 0;
+        self.local_ips[last] = 0;
+        self.slots[last] = RPC_DEMUX_EMPTY;
+        count == 4
+    }
+}
+
+const _: () = {
+    use core::mem::{align_of, offset_of, size_of};
+    assert!(size_of::<Ipv4FlowBucket>() == 64);
+    assert!(align_of::<Ipv4FlowBucket>() == 64);
+    assert!(offset_of!(Ipv4FlowBucket, keys) == 0);
+    assert!(offset_of!(Ipv4FlowBucket, local_ips) == 32);
+    assert!(offset_of!(Ipv4FlowBucket, slots) == 48);
+};
+
+#[inline(always)]
+pub(crate) fn pack_ipv4_flow_key(remote_ip_be: u32, wire_ports: u32) -> u64 {
+    u64::from(remote_ip_be) | (u64::from(wire_ports) << 32)
+}
+
+#[inline(always)]
+fn mix_ipv4_flow_hash(key_u64: u64, local_ip_be: u32, seed: u64) -> usize {
+    let x = key_u64 ^ seed ^ u64::from(local_ip_be).rotate_left(17);
+    let prod = u128::from(x).wrapping_mul(MIX_MUL);
+    let folded = (prod as u64) ^ ((prod >> 64) as u64);
+    folded as usize
+}
+
+/// Primary 64-byte-aligned 4-way SIMD hash table for ordinary unscoped IPv4
+/// TCP flows, plus an optional 4-way direct-mapped NIC `rss_hash` cache with
+/// O(1) exact slot invalidation.
+pub(crate) struct Ipv4FlowDemux {
+    buckets: Vec<Ipv4FlowBucket>,
+    mask: usize,
+    seed: u64,
+    // Direct-mapped 4-way SIMD cache indexed by NIC `rss_hash & rss_mask`.
+    rss_buckets: Vec<Ipv4FlowBucket>,
+    rss_mask: usize,
+    // For each slot index, the `rss_buckets` index that currently caches it
+    // (or `RPC_DEMUX_EMPTY` if uncached), so `remove`/`replace` invalidate O(1).
+    rss_slot_bucket: Vec<u32>,
+}
+
+impl Ipv4FlowDemux {
+    pub(crate) fn try_new(capacity: usize, seed: u64) -> Result<Self, ()> {
+        // 50% max load factor across 4-way buckets (at least 1 bucket).
+        let bucket_count = capacity
+            .saturating_mul(2)
+            .div_ceil(4)
+            .max(1)
+            .checked_next_power_of_two()
+            .ok_or(())?;
+        let mut buckets = Vec::new();
+        buckets.try_reserve_exact(bucket_count).map_err(|_| ())?;
+        buckets.resize(bucket_count, Ipv4FlowBucket::default());
+
+        let mut rss_buckets = Vec::new();
+        rss_buckets
+            .try_reserve_exact(bucket_count)
+            .map_err(|_| ())?;
+        rss_buckets.resize(bucket_count, Ipv4FlowBucket::default());
+
+        let mut rss_slot_bucket = Vec::new();
+        rss_slot_bucket
+            .try_reserve_exact(capacity)
+            .map_err(|_| ())?;
+        rss_slot_bucket.resize(capacity, RPC_DEMUX_EMPTY);
+
+        Ok(Self {
+            buckets,
+            mask: bucket_count - 1,
+            seed: if seed == 0 { DEFAULT_SEED } else { seed },
+            rss_buckets,
+            rss_mask: bucket_count - 1,
+            rss_slot_bucket,
+        })
+    }
+
+    #[inline(always)]
+    fn home(&self, key_u64: u64, local_ip_be: u32) -> usize {
+        mix_ipv4_flow_hash(key_u64, local_ip_be, self.seed) & self.mask
+    }
+
+    /// 1-CL 4-way SIMD lookup in the primary table (used when `rss_hash == 0`
+    /// or after an `rss_cache` miss).
+    #[inline(always)]
+    pub(crate) fn lookup(&self, local_ip_be: u32, remote_ip_be: u32, wire_ports: u32) -> Option<usize> {
+        let key_u64 = pack_ipv4_flow_key(remote_ip_be, wire_ports);
+        let mask = self.mask;
+        let start = self.home(key_u64, local_ip_be);
+        let max_steps = (mask + 1).min(MAX_PROBE_BUCKETS);
+        for step in 0..max_steps {
+            let b = &self.buckets[(start + step) & mask];
+            if let Some(lane) = b.find_lane(key_u64, local_ip_be) {
+                return Some(b.slots[lane] as usize);
+            }
+            if !b.is_full() {
+                return None;
+            }
+        }
+        None
+    }
+
+    /// Lookup using a NIC-supplied `rss_hash` when non-zero: checks the single
+    /// 64 B `rss_buckets[rss_hash & rss_mask]` cache line first; on miss,
+    /// probes the primary 4-way SIMD table and populates the cache line.
+    #[inline(always)]
+    pub(crate) fn lookup_with_rss(
+        &mut self,
+        local_ip_be: u32,
+        remote_ip_be: u32,
+        wire_ports: u32,
+        rss_hash: u32,
+    ) -> Option<usize> {
+        let key_u64 = pack_ipv4_flow_key(remote_ip_be, wire_ports);
+        if rss_hash != 0 {
+            let rb_idx = (rss_hash as usize) & self.rss_mask;
+            let rb = &self.rss_buckets[rb_idx];
+            if let Some(lane) = rb.find_lane(key_u64, local_ip_be) {
+                return Some(rb.slots[lane] as usize);
+            }
+            let slot = self.lookup(local_ip_be, remote_ip_be, wire_ports)?;
+            self.cache_rss_entry(rb_idx, key_u64, local_ip_be, slot);
+            return Some(slot);
+        }
+        self.lookup(local_ip_be, remote_ip_be, wire_ports)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn cache_rss_entry(&mut self, rb_idx: usize, key_u64: u64, local_ip_be: u32, slot: usize) {
+        if slot >= self.rss_slot_bucket.len() {
+            return;
+        }
+        let prev = self.rss_slot_bucket[slot];
+        if prev != RPC_DEMUX_EMPTY && prev as usize != rb_idx {
+            self.evict_slot_from_rss_bucket(prev as usize, slot as u32);
+        }
+        let rb = &mut self.rss_buckets[rb_idx];
+        let count = rb.occupied_count();
+        let lane = if count < 4 {
+            count
+        } else {
+            // Rotate-evict lane 0..3 deterministically using the key bits.
+            let victim = ((key_u64 >> 32) as usize) & 3;
+            let old_slot = rb.slots[victim] as usize;
+            if old_slot < self.rss_slot_bucket.len() && self.rss_slot_bucket[old_slot] == rb_idx as u32 {
+                self.rss_slot_bucket[old_slot] = RPC_DEMUX_EMPTY;
+            }
+            victim
+        };
+        rb.keys[lane] = key_u64;
+        rb.local_ips[lane] = local_ip_be;
+        rb.slots[lane] = slot as u32;
+        self.rss_slot_bucket[slot] = rb_idx as u32;
+    }
+
+    #[inline]
+    fn evict_slot_from_rss_bucket(&mut self, rb_idx: usize, slot_u32: u32) {
+        let rb = &mut self.rss_buckets[rb_idx];
+        let count = rb.occupied_count();
+        for lane in 0..count {
+            if rb.slots[lane] == slot_u32 {
+                rb.remove_compact(lane);
+                return;
+            }
+        }
+    }
+
+    #[inline]
+    fn invalidate_rss_slot(&mut self, slot: usize) {
+        if slot < self.rss_slot_bucket.len() {
+            let rb_idx = core::mem::replace(&mut self.rss_slot_bucket[slot], RPC_DEMUX_EMPTY);
+            if rb_idx != RPC_DEMUX_EMPTY {
+                self.evict_slot_from_rss_bucket(rb_idx as usize, slot as u32);
+            }
+        }
+    }
+
+    pub(crate) fn insert(
+        &mut self,
+        local_ip_be: u32,
+        remote_ip_be: u32,
+        wire_ports: u32,
+        slot: usize,
+    ) -> bool {
+        let Ok(slot_u32) = u32::try_from(slot) else {
+            return false;
+        };
+        if slot_u32 == RPC_DEMUX_EMPTY {
+            return false;
+        }
+        self.invalidate_rss_slot(slot);
+        let key_u64 = pack_ipv4_flow_key(remote_ip_be, wire_ports);
+        let mask = self.mask;
+        let start = self.home(key_u64, local_ip_be);
+        let max_steps = (mask + 1).min(MAX_PROBE_BUCKETS);
+        for step in 0..max_steps {
+            let b = &mut self.buckets[(start + step) & mask];
+            if let Some(lane) = b.find_lane(key_u64, local_ip_be) {
+                let old = b.slots[lane] as usize;
+                b.slots[lane] = slot_u32;
+                if old != slot {
+                    self.invalidate_rss_slot(old);
+                }
+                return true;
+            }
+            let count = b.occupied_count();
+            if count < 4 {
+                b.keys[count] = key_u64;
+                b.local_ips[count] = local_ip_be;
+                b.slots[count] = slot_u32;
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(crate) fn replace(
+        &mut self,
+        local_ip_be: u32,
+        remote_ip_be: u32,
+        wire_ports: u32,
+        old: usize,
+        new: usize,
+    ) -> bool {
+        let Ok(new_u32) = u32::try_from(new) else {
+            return false;
+        };
+        if new_u32 == RPC_DEMUX_EMPTY {
+            return false;
+        }
+        let key_u64 = pack_ipv4_flow_key(remote_ip_be, wire_ports);
+        let mask = self.mask;
+        let start = self.home(key_u64, local_ip_be);
+        let max_steps = (mask + 1).min(MAX_PROBE_BUCKETS);
+        for step in 0..max_steps {
+            let b = &mut self.buckets[(start + step) & mask];
+            if let Some(lane) = b.find_lane(key_u64, local_ip_be)
+                && b.slots[lane] as usize == old
+            {
+                b.slots[lane] = new_u32;
+                self.invalidate_rss_slot(old);
+                self.invalidate_rss_slot(new);
+                return true;
+            }
+            if !b.is_full() {
+                return false;
+            }
+        }
+        false
+    }
+
+    /// Zero-tombstone delete with bucket-level backward-shift compaction.
+    pub(crate) fn remove(
+        &mut self,
+        local_ip_be: u32,
+        remote_ip_be: u32,
+        wire_ports: u32,
+        owner: usize,
+    ) -> bool {
+        self.invalidate_rss_slot(owner);
+        let key_u64 = pack_ipv4_flow_key(remote_ip_be, wire_ports);
+        let mask = self.mask;
+        let start = self.home(key_u64, local_ip_be);
+        let max_steps = (mask + 1).min(MAX_PROBE_BUCKETS);
+        let mut found_bucket = None;
+        let mut was_full = false;
+        for step in 0..max_steps {
+            let idx = (start + step) & mask;
+            let b = &mut self.buckets[idx];
+            if let Some(lane) = b.find_lane(key_u64, local_ip_be)
+                && b.slots[lane] as usize == owner
+            {
+                was_full = b.remove_compact(lane);
+                found_bucket = Some(idx);
+                break;
+            }
+            if !b.is_full() {
+                return false;
+            }
+        }
+        let Some(mut hole) = found_bucket else {
+            return false;
+        };
+        if !was_full {
+            return true;
+        }
+        // Backward-shift any displaced entry whose home distance shrinks.
+        let mut cur = (hole + 1) & mask;
+        for _ in 0..max_steps {
+            if cur == hole {
+                break;
+            }
+            let cur_used = self.buckets[cur].occupied_count();
+            if cur_used == 0 {
+                break;
+            }
+            let mut move_lane = None;
+            for lane in 0..cur_used {
+                let k = self.buckets[cur].keys[lane];
+                let lip = self.buckets[cur].local_ips[lane];
+                let h = self.home(k, lip);
+                let dist_cur = cur.wrapping_sub(h) & mask;
+                let dist_hole = hole.wrapping_sub(h) & mask;
+                if dist_hole < dist_cur {
+                    move_lane = Some(lane);
+                    break;
+                }
+            }
+            if let Some(lane) = move_lane {
+                let k = self.buckets[cur].keys[lane];
+                let lip = self.buckets[cur].local_ips[lane];
+                let s = self.buckets[cur].slots[lane];
+                let cur_was_full = self.buckets[cur].remove_compact(lane);
+                let h_slot = self.buckets[hole].occupied_count();
+                debug_assert!(h_slot < 4);
+                self.buckets[hole].keys[h_slot] = k;
+                self.buckets[hole].local_ips[h_slot] = lip;
+                self.buckets[hole].slots[h_slot] = s;
+                if !cur_was_full {
+                    break;
+                }
+                hole = cur;
+                cur = (cur + 1) & mask;
+            } else {
+                if cur_used < 4 {
+                    break;
+                }
+                cur = (cur + 1) & mask;
+            }
+        }
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -665,6 +1069,49 @@ mod tests {
         for i in 0..200u32 {
             let k = key(0x0a01_0000 + i, 8000, 10000 + i as u16);
             assert_eq!(table.lookup(0, k), (i % 2 == 1).then_some(i));
+        }
+    }
+
+    #[test]
+    fn ipv4_flow_demux_handles_large_slots_multihomed_rss_replace_and_delete() {
+        let mut demux = Ipv4FlowDemux::try_new(64, 0x1234_5678_9abc_def0).unwrap();
+        let local_a = u32::from_be_bytes([10, 0, 0, 1]);
+        let local_b = u32::from_be_bytes([10, 0, 0, 2]);
+        let peer = u32::from_be_bytes([10, 0, 1, 1]);
+        let ports = (40000u32 << 16) | 80u32;
+
+        // Slot indices well beyond u16::MAX (no truncation).
+        let big_a = 100_005usize;
+        let big_b = 250_009usize;
+        assert!(demux.insert(local_a, peer, ports, big_a));
+        assert!(demux.insert(local_b, peer, ports, big_b));
+        assert_eq!(demux.lookup(local_a, peer, ports), Some(big_a));
+        assert_eq!(demux.lookup(local_b, peer, ports), Some(big_b));
+
+        // NIC rss_hash lookup caches and invalidates cleanly on replace/remove.
+        assert!(demux.insert(local_a, peer + 1, ports, 7));
+        assert_eq!(demux.lookup_with_rss(local_a, peer + 1, ports, 0xdead_beef), Some(7));
+        assert_eq!(demux.lookup_with_rss(local_a, peer + 1, ports, 0xdead_beef), Some(7));
+        assert!(demux.replace(local_a, peer + 1, ports, 7, 11));
+        assert_eq!(demux.lookup_with_rss(local_a, peer + 1, ports, 0xdead_beef), Some(11));
+        assert!(demux.remove(local_a, peer + 1, ports, 11));
+        assert_eq!(demux.lookup_with_rss(local_a, peer + 1, ports, 0xdead_beef), None);
+        assert_eq!(demux.lookup(local_a, peer + 1, ports), None);
+
+        // Zero-tombstone churn across colliding keys.
+        for i in 0..40usize {
+            assert!(demux.insert(local_a, peer + 100 + i as u32, ports + i as u32, i));
+        }
+        for i in (0..40usize).step_by(2) {
+            assert!(demux.remove(local_a, peer + 100 + i as u32, ports + i as u32, i));
+        }
+        for i in 0..40usize {
+            let expected = (i % 2 == 1).then_some(i);
+            assert_eq!(demux.lookup(local_a, peer + 100 + i as u32, ports + i as u32), expected);
+            assert_eq!(
+                demux.lookup_with_rss(local_a, peer + 100 + i as u32, ports + i as u32, (i as u32) + 1),
+                expected
+            );
         }
     }
 }

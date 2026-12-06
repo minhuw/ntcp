@@ -221,7 +221,7 @@ fn early_response_rfc5681_controller_matrix_and_ordinary_controls() {
                 c.tlp = rack;
                 let (peer, mut early, _) = opening(c.clone(), u32::MAX - 100, true, b"request");
                 assert_eq!(peer.config.initial_window, InitialWindow::Iw10);
-                assert_eq!(early.config.initial_window, InitialWindow::Rfc5681);
+                assert_eq!(early.initial_window, InitialWindow::Rfc5681);
                 assert_eq!(early.config.congestion_algorithm, growth);
                 assert_eq!(early.config.recovery_algorithm, recovery);
                 assert_eq!(

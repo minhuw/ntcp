@@ -644,8 +644,7 @@ impl Endpoint {
         }
         if neigh_id == RPC_NONE_U16 {
             let _ = self.rpc_sync_to_cold_slot(idx);
-            self.rpc_cold_meta[idx].neigh_id = RPC_NONE_U16;
-            self.rpc_cold_meta[idx].path_mtu_payload = 0;
+            self.rpc_set_meta_egress(idx, RPC_NONE_U16, 0);
             self.hot_rpc[idx].neigh_id = RPC_NONE_U16;
             return;
         }
@@ -660,8 +659,7 @@ impl Endpoint {
         if self.hot_rpc[idx].fast_ok() {
             let _ = self.rpc_sync_to_cold_slot(idx);
         }
-        self.rpc_cold_meta[idx].neigh_id = neigh_id;
-        self.rpc_cold_meta[idx].path_mtu_payload = path_mtu_payload;
+        self.rpc_set_meta_egress(idx, neigh_id, path_mtu_payload);
         self.rpc_try_arm_slot(idx, true);
     }
 
@@ -669,12 +667,7 @@ impl Endpoint {
     /// route, PMTU, or address-policy changes).
     #[inline]
     pub fn rpc_invalidate_fast_all(&mut self) {
-        if self.rpc_fast_active == 0 && self.rpc_demux.is_empty() {
-            // Still clear any dormant cached neigh_ids if slots were ever armed.
-            for meta in &mut self.rpc_cold_meta {
-                meta.neigh_id = RPC_NONE_U16;
-                meta.path_mtu_payload = 0;
-            }
+        if self.rpc_fast_active == 0 && self.rpc_egress_armed == 0 && self.rpc_demux.is_empty() {
             return;
         }
         self.rpc_invalidate_fast_all_slow();
@@ -688,8 +681,7 @@ impl Endpoint {
         let sync = self.rpc_sync_to_cold_slot(idx)?;
         // Explicit invalidation keeps the slot off the fast path until
         // `rpc_set_fast_egress` re-validates its egress path.
-        self.rpc_cold_meta[idx].neigh_id = RPC_NONE_U16;
-        self.rpc_cold_meta[idx].path_mtu_payload = 0;
+        self.rpc_set_meta_egress(idx, RPC_NONE_U16, 0);
         self.hot_rpc[idx].neigh_id = RPC_NONE_U16;
         Some(sync)
     }
@@ -922,16 +914,31 @@ impl Endpoint {
         }
     }
 
+    #[inline(always)]
+    fn rpc_set_meta_egress(&mut self, idx: usize, neigh_id: u16, path_mtu_payload: u16) {
+        let was_armed = self.rpc_cold_meta[idx].neigh_id != RPC_NONE_U16;
+        let now_armed = neigh_id != RPC_NONE_U16;
+        self.rpc_cold_meta[idx].neigh_id = neigh_id;
+        self.rpc_cold_meta[idx].path_mtu_payload = path_mtu_payload;
+        if !was_armed && now_armed {
+            self.rpc_egress_armed += 1;
+        } else if was_armed && !now_armed {
+            self.rpc_egress_armed = self.rpc_egress_armed.saturating_sub(1);
+        }
+    }
+
     /// Drop a slot's cached egress prefix (e.g., DSCP/TTL/route/PMTU changed)
     /// and synchronize to cold if currently fast-armed.
     #[inline]
     pub(crate) fn rpc_drop_slot_egress(&mut self, index: usize) {
+        if self.rpc_egress_armed == 0 && self.rpc_fast_active == 0 {
+            return;
+        }
         if index < self.rpc_cold_meta.len() {
             if self.hot_rpc[index].fast_ok() {
                 self.rpc_sync_to_cold_slot_cold(index);
             }
-            self.rpc_cold_meta[index].neigh_id = RPC_NONE_U16;
-            self.rpc_cold_meta[index].path_mtu_payload = 0;
+            self.rpc_set_meta_egress(index, RPC_NONE_U16, 0);
             self.hot_rpc[index].neigh_id = RPC_NONE_U16;
         }
     }
@@ -1092,11 +1099,16 @@ impl Endpoint {
     /// Clear all fast-path and demux state when a slot is reclaimed or unmapped.
     #[inline]
     pub(crate) fn rpc_clear_slot(&mut self, index: usize) {
-        if index >= self.hot_rpc.len() {
+        if (self.rpc_fast_active == 0 && self.rpc_egress_armed == 0 && self.rpc_demux.is_empty())
+            || index >= self.hot_rpc.len()
+        {
             return;
         }
         if self.hot_rpc[index].fast_ok() {
             self.rpc_fast_active = self.rpc_fast_active.saturating_sub(1);
+        }
+        if self.rpc_cold_meta[index].neigh_id != RPC_NONE_U16 {
+            self.rpc_egress_armed = self.rpc_egress_armed.saturating_sub(1);
         }
         self.hot_rpc[index] = HotRpcConn::default();
         if let Some(old_key) = self.rpc_cold_meta[index].demux_key.take() {
@@ -1117,6 +1129,7 @@ impl Endpoint {
             self.rpc_cold_meta[idx].path_mtu_payload = 0;
             self.hot_rpc[idx].neigh_id = RPC_NONE_U16;
         }
+        self.rpc_egress_armed = 0;
     }
 
     /// Exact live 64-bit acknowledged byte count for a slot (accounting for

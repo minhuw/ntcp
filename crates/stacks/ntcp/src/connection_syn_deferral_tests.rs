@@ -72,6 +72,7 @@ fn ordinary_syn_deferral_window_controls_overlap_time_and_output_matrix() {
                                 .unwrap()
                             } else {
                                 let mut c = Connection::active(tuple(), cfg, 100, 0).unwrap();
+                                c.has_rx_timestamps = metadata.enabled();
                                 c.rx_timestamps = metadata;
                                 output(&mut c, 0, reserved);
                                 c.input_with_timestamps(10, 0, &initial, stamps(111))

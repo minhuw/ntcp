@@ -272,7 +272,7 @@ fn timer_repair_failed_selection_short_commit_and_episode_end() {
             strict_ack(&mut a, now + scale, 0, &[(7000, 8000)]);
             assert_eq!(a.prr.unwrap().counters(), (9, 0, 0));
             assert_eq!(a.prr.unwrap().credit(), 1); // Zero ACK preserves, not mints.
-            a.config.send_ip_payload_limit = 270;
+            a.send_ip_payload_limit = 270;
             let bytes = packet(&mut a, now + scale);
             let segment = wire::parse(ip(tuple()), &bytes).unwrap();
             assert_eq!(

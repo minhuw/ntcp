@@ -101,16 +101,16 @@ impl ControlUndo {
             state: RepairUndo::capture_state(a, SelectionUndo::Fresh(FreshState::capture(a))),
             connection_state: a.state,
             syn_pending: a.syn_pending,
-            syn_retransmissions: a.syn_retransmissions,
-            syn_loss_detected: a.syn_loss_detected,
+            syn_retransmissions: a.cold.syn_retransmissions,
+            syn_loss_detected: a.cold.syn_loss_detected,
             sack_receive: a.sack_receive,
             ecn_sent_setup: a.ecn_sent_setup,
             ecn_sent_plain: a.ecn_sent_plain,
             ecn_cwr_pending: a.ecn_cwr_pending,
-            initial_pacing_open: a.initial_pacing_open,
-            fin_sequence: a.fin_sequence,
-            fin_standalone: a.fin_standalone,
-            fin_sent_at: a.fin_sent_at,
+            initial_pacing_open: a.cold.initial_pacing_open,
+            fin_sequence: a.cold.fin_sequence,
+            fin_standalone: a.cold.fin_standalone,
+            fin_sent_at: a.cold.fin_sent_at,
         }
     }
 }
@@ -120,18 +120,18 @@ impl FreshState {
         Self {
             snd_nxt: a.snd_nxt,
             snd_sml: a.snd_sml,
-            iw_epoch: a.iw_epoch,
-            iw_started: a.iw_started,
-            iw_fallback: a.iw_fallback,
+            iw_epoch: a.cold.iw_epoch,
+            iw_started: a.cold.iw_started,
+            iw_fallback: a.cold.iw_fallback,
             tlp_deadline: a.tlp_deadline,
-            tlp_end: a.tlp_end,
-            tlp_flight: a.tlp_flight,
+            tlp_end: a.cold.tlp_end,
+            tlp_flight: a.cold.tlp_flight,
             tlp_fresh_rtt: a.tlp_fresh_rtt,
             last_output_ecn: a.last_output_ecn,
-            last_pmtu_output: a.last_pmtu_output,
-            cork_flush: a.cork_flush,
-            cork_deadline: a.cork_deadline,
-            keepalive_deadline: a.keepalive_deadline,
+            last_pmtu_output: a.cold.last_pmtu_output,
+            cork_flush: a.cold.cork_flush,
+            cork_deadline: a.cold.cork_deadline,
+            keepalive_deadline: a.cold.keepalive_deadline,
         }
     }
 }
@@ -144,7 +144,8 @@ impl RepairUndo {
     // the common output without an undo copies nothing.
     pub(super) fn capture(a: &mut Connection, start: Seq, count: usize) {
         if let Some(rack) = a.rack.retry_undo(start, start.wrapping_add(count as u32)) {
-            a.repair_undo = Some(ReservationUndo::Data(Self::capture_state(
+            a.cold_tx_dirty = true;
+            a.cold.repair_undo = Some(ReservationUndo::Data(Self::capture_state(
                 a,
                 SelectionUndo::Retry(rack),
             )));
@@ -154,22 +155,23 @@ impl RepairUndo {
     pub(super) fn capture_fresh(a: &mut Connection) {
         if a.flight() != 0
             || !a.rack.empty_valid()
-            || a.prr.is_some()
+            || a.cold.prr.is_some()
             || a.congestion.in_recovery()
             || a.congestion.ecn_prr_end().is_some()
-            || a.sack_recovery.is_some()
-            || a.sack_post_rto.is_some()
-            || a.sack_fallback.is_some()
+            || a.cold.sack_recovery.is_some()
+            || a.cold.sack_post_rto.is_some()
+            || a.cold.sack_fallback.is_some()
             || a.limited_pending
             || a.pacing_enabled()
-            || !a.tx_timestamps.is_empty()
-            || a.fast_open_retry.is_some()
-            || a.pmtud.as_ref().is_some_and(|p| p.probe.is_some())
+            || !a.cold.tx_timestamps.is_empty()
+            || a.cold.fast_open_retry.is_some()
+            || a.cold.pmtud.as_ref().is_some_and(|p| p.probe.is_some())
         {
             return;
         }
         let fresh = FreshState::capture(a);
-        a.repair_undo = Some(ReservationUndo::Data(Self::capture_state(
+        a.cold_tx_dirty = true;
+            a.cold.repair_undo = Some(ReservationUndo::Data(Self::capture_state(
             a,
             SelectionUndo::Fresh(fresh),
         )));
@@ -181,10 +183,10 @@ impl RepairUndo {
             mss: a.mss,
             receive: a.receive.output_undo(),
             congestion: a.congestion.clone(),
-            prr: a.prr,
-            sack_recovery: a.sack_recovery,
+            prr: a.cold.prr,
+            sack_recovery: a.cold.sack_recovery,
             sample: a.sample,
-            sample_departure: a.sample_departure,
+            sample_departure: a.cold.sample_departure,
             rto_deadline: a.rto_deadline,
             loss_timer: a.loss_timer,
             last_sent: a.last_sent,
@@ -195,18 +197,18 @@ impl RepairUndo {
             unacked_segments: a.unacked_segments,
             unacked_bytes: a.unacked_bytes,
             advertised_edge: a.advertised_edge,
-            advertised_snd_up: a.advertised_snd_up,
+            advertised_snd_up: a.cold.advertised_snd_up,
             timestamp_tick: a.timestamp_tick,
             timestamp_bytes: a.timestamp_bytes,
             last_timestamp_sent_at: a.last_timestamp_sent_at,
-            retransmit_burst: a.retransmit_burst,
-            sws_deadline: a.sws_deadline,
+            retransmit_burst: a.cold.retransmit_burst,
+            sws_deadline: a.cold.sws_deadline,
             sws_override: a.sws_override,
             retx_pending: a.retx_pending,
-            shrink_unanswered_since: a.shrink_unanswered_since,
-            fast_open_retry: a.fast_open_retry,
-            sack_omit: a.sack_omit,
-            sack_data_turn: a.sack_data_turn,
+            shrink_unanswered_since: a.cold.shrink_unanswered_since,
+            fast_open_retry: a.cold.fast_open_retry,
+            sack_omit: a.cold.sack_omit,
+            sack_data_turn: a.cold.sack_data_turn,
         }
     }
 }
@@ -217,11 +219,11 @@ impl Connection {
     // would undo that call's changes, so the reserved selection can no
     // longer be restored, only released or kept.
     pub(crate) fn forget_reserved_undo(&mut self) {
-        self.repair_undo = None;
+        self.cold.repair_undo = None;
     }
 
     pub(crate) fn cancel_reserved_repair(&mut self) -> bool {
-        matches!(self.repair_undo.as_ref().and_then(ReservationUndo::data), Some(u) if !u.is_fresh())
+        matches!(self.cold.repair_undo.as_ref().and_then(ReservationUndo::data), Some(u) if !u.is_fresh())
             && self.cancel_reserved_local()
     }
 
@@ -229,7 +231,7 @@ impl Connection {
         self.check_time(now)?;
         let expired = due(self.application_deadline(), now);
         if !self
-            .repair_undo
+            .cold.repair_undo
             .as_ref()
             .and_then(ReservationUndo::data)
             .is_some_and(RepairUndo::is_fresh)
@@ -246,7 +248,7 @@ impl Connection {
             return Ok(true);
         }
         let retry_at =
-            if self.local_resource.is_some() {
+            if self.cold.local_resource.is_some() {
                 now.saturating_add(self.config.timebase.ticks_from_us(500_000))
             } else {
                 // Resource retry has a separate startup clock; this does not change
@@ -258,8 +260,8 @@ impl Connection {
                     )),
                 )
             };
-        let epoch = self.local_resource.and_then(|r| r.epoch);
-        self.local_resource = Some(LocalResource {
+        let epoch = self.cold.local_resource.and_then(|r| r.epoch);
+        self.cold.local_resource = Some(LocalResource {
             retry_at: Some(retry_at),
             epoch,
         });
@@ -311,11 +313,11 @@ impl Connection {
         let expired = due(self.application_deadline(), now);
         self.update_time(now)?;
         self.reject_reserved_output();
-        self.repair_undo = None;
-        self.reserved_retransmit_counts = None;
-        self.last_departure = None;
-        self.last_discovery = None;
-        self.reserved_ledger = None;
+        self.cold.repair_undo = None;
+        self.cold.reserved_retransmit_counts = None;
+        self.cold.last_departure = None;
+        self.cold.last_discovery = None;
+        self.cold.reserved_ledger = None;
         self.last_output_range = None;
         // A never-departed copy times nothing (RFC 6298 section 3, Karn).
         if let Some(d) = departure {
@@ -326,7 +328,7 @@ impl Connection {
             });
             if self.sample.is_some_and(|(edge, _)| edge == end) {
                 self.sample = None;
-                self.sample_departure = None;
+                self.cold.sample_departure = None;
             }
         }
         if expired {
@@ -334,7 +336,7 @@ impl Connection {
             return Ok(());
         }
         // Outstanding sequence space always has a retransmission timer.
-        if self.flight() != 0 && self.rto_deadline.is_none() && self.persist_deadline.is_none() {
+        if self.flight() != 0 && self.rto_deadline.is_none() && self.cold.persist_deadline.is_none() {
             self.rto_deadline = Some(now.saturating_add(self.rto()));
         }
         self.unsubmitted_retry(now);
@@ -354,8 +356,8 @@ impl Connection {
                     .saturating_add(self.config.timebase.ticks_from_us(self.config.rto_min_us)),
             ),
         );
-        let epoch = self.local_resource.and_then(|r| r.epoch);
-        self.local_resource = Some(LocalResource {
+        let epoch = self.cold.local_resource.and_then(|r| r.epoch);
+        self.cold.local_resource = Some(LocalResource {
             retry_at: Some(retry_at),
             epoch,
         });
@@ -364,35 +366,35 @@ impl Connection {
     }
 
     fn cancel_reserved_control(&mut self) -> bool {
-        let Some(ReservationUndo::Control(undo)) = &self.repair_undo else {
+        let Some(ReservationUndo::Control(undo)) = &self.cold.repair_undo else {
             return false;
         };
         // A concurrent path-MSS update must not be undone with old units.
         if self.mss != undo.state.mss {
             return false;
         }
-        let Some(ReservationUndo::Control(undo)) = self.repair_undo.take() else {
+        let Some(ReservationUndo::Control(undo)) = self.cold.repair_undo.take() else {
             return false;
         };
         self.reject_reserved_output();
         self.restore_selection(undo.state);
         self.state = undo.connection_state;
         self.syn_pending = undo.syn_pending;
-        self.syn_retransmissions = undo.syn_retransmissions;
-        self.syn_loss_detected = undo.syn_loss_detected;
+        self.cold.syn_retransmissions = undo.syn_retransmissions;
+        self.cold.syn_loss_detected = undo.syn_loss_detected;
         self.sack_receive = undo.sack_receive;
         self.slow_path = true;
         self.ecn_sent_setup = undo.ecn_sent_setup;
         self.ecn_sent_plain = undo.ecn_sent_plain;
         self.ecn_cwr_pending = undo.ecn_cwr_pending;
-        self.initial_pacing_open = undo.initial_pacing_open;
-        self.fin_sequence = undo.fin_sequence;
-        self.fin_standalone = undo.fin_standalone;
-        self.fin_sent_at = undo.fin_sent_at;
-        self.reserved_retransmit_counts = None;
-        self.last_departure = None;
-        self.last_discovery = None;
-        self.reserved_ledger = None;
+        self.cold.initial_pacing_open = undo.initial_pacing_open;
+        self.cold.fin_sequence = undo.fin_sequence;
+        self.cold.fin_standalone = undo.fin_standalone;
+        self.cold.fin_sent_at = undo.fin_sent_at;
+        self.cold.reserved_retransmit_counts = None;
+        self.cold.last_departure = None;
+        self.cold.last_discovery = None;
+        self.cold.reserved_ledger = None;
         self.last_output_range = None;
         self.resolve_probe_response();
         self.select_loss_timer();
@@ -400,10 +402,10 @@ impl Connection {
     }
 
     fn cancel_reserved_local(&mut self) -> bool {
-        let Some(ReservationUndo::Data(undo)) = &self.repair_undo else {
+        let Some(ReservationUndo::Data(undo)) = &self.cold.repair_undo else {
             return false;
         };
-        let Some(selection) = self.reserved_ledger else {
+        let Some(selection) = self.cold.reserved_ledger else {
             return false;
         };
         // A concurrent path-MSS update must not be undone with old CC units.
@@ -418,14 +420,14 @@ impl Connection {
             return false;
         }
         self.reject_reserved_output();
-        let Some(ReservationUndo::Data(undo)) = self.repair_undo.take() else {
+        let Some(ReservationUndo::Data(undo)) = self.cold.repair_undo.take() else {
             return false;
         };
         self.restore_selection(undo);
-        self.reserved_retransmit_counts = None;
-        self.last_departure = None;
-        self.last_discovery = None;
-        self.reserved_ledger = None;
+        self.cold.reserved_retransmit_counts = None;
+        self.cold.last_departure = None;
+        self.cold.last_discovery = None;
+        self.cold.reserved_ledger = None;
         self.last_output_range = None;
         // Withdrawing the PMTU attempt cancels its classification. Restoring
         // admission/PRR must not resurrect a provisional congestion exemption
@@ -441,13 +443,13 @@ impl Connection {
         self.refresh_work |= self.receive.restore_output(undo.receive);
         self.congestion = undo.congestion;
         self.slow_path = true;
-        self.prr = undo.prr;
-        self.sack_recovery = undo.sack_recovery;
+        self.cold.prr = undo.prr;
+        self.cold.sack_recovery = undo.sack_recovery;
         // An older selection-time sample can precede the last time the
         // live samples were reviewed. Recheck it at the next clock advance.
         self.sample_review = 0;
         self.sample = undo.sample;
-        self.sample_departure = undo.sample_departure;
+        self.cold.sample_departure = undo.sample_departure;
         self.rto_deadline = undo.rto_deadline;
         self.send_deadline = None;
         self.loss_timer = undo.loss_timer;
@@ -459,34 +461,34 @@ impl Connection {
         self.unacked_segments = undo.unacked_segments;
         self.unacked_bytes = undo.unacked_bytes;
         self.advertised_edge = undo.advertised_edge;
-        self.advertised_snd_up = undo.advertised_snd_up;
+        self.cold.advertised_snd_up = undo.advertised_snd_up;
         self.timestamp_tick = undo.timestamp_tick;
         self.set_timestamp_bytes(undo.timestamp_bytes);
         self.last_timestamp_sent_at = undo.last_timestamp_sent_at;
-        self.retransmit_burst = undo.retransmit_burst;
-        self.sws_deadline = undo.sws_deadline;
+        self.cold.retransmit_burst = undo.retransmit_burst;
+        self.cold.sws_deadline = undo.sws_deadline;
         self.sws_override = undo.sws_override;
         self.retx_pending = undo.retx_pending;
-        self.shrink_unanswered_since = undo.shrink_unanswered_since;
-        self.fast_open_retry = undo.fast_open_retry;
-        self.sack_omit = undo.sack_omit;
-        self.sack_data_turn = undo.sack_data_turn;
+        self.cold.shrink_unanswered_since = undo.shrink_unanswered_since;
+        self.cold.fast_open_retry = undo.fast_open_retry;
+        self.cold.sack_omit = undo.sack_omit;
+        self.cold.sack_data_turn = undo.sack_data_turn;
         if let SelectionUndo::Fresh(fresh) = undo.selection {
             self.snd_nxt = fresh.snd_nxt;
             self.snd_sml = fresh.snd_sml;
-            self.iw_epoch = fresh.iw_epoch;
-            self.iw_started = fresh.iw_started;
-            self.iw_fallback = fresh.iw_fallback;
+            self.cold.iw_epoch = fresh.iw_epoch;
+            self.cold.iw_started = fresh.iw_started;
+            self.cold.iw_fallback = fresh.iw_fallback;
             self.tlp_deadline = fresh.tlp_deadline;
-            self.tlp_end = fresh.tlp_end;
-            self.tlp_flight = fresh.tlp_flight;
+            self.cold.tlp_end = fresh.tlp_end;
+            self.cold.tlp_flight = fresh.tlp_flight;
             self.tlp_fresh_rtt = fresh.tlp_fresh_rtt;
             self.last_output_ecn = fresh.last_output_ecn;
-            self.last_pmtu_output = fresh.last_pmtu_output;
-            self.cork_flush = fresh.cork_flush;
-            self.cork_deadline = fresh.cork_deadline;
-            self.keepalive_deadline = fresh.keepalive_deadline;
-            if self.cork_deadline.is_some() || self.keepalive_deadline.is_some() {
+            self.cold.last_pmtu_output = fresh.last_pmtu_output;
+            self.cold.cork_flush = fresh.cork_flush;
+            self.cold.cork_deadline = fresh.cork_deadline;
+            self.cold.keepalive_deadline = fresh.keepalive_deadline;
+            if self.cold.cork_deadline.is_some() || self.cold.keepalive_deadline.is_some() {
                 self.rare_timers.set(true);
             }
         }

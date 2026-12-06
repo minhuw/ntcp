@@ -702,7 +702,14 @@ fn gso_conservative_fallbacks_keep_scalar_paths() {
             2 => a.retx_pending = true,
             3 => a.probe_pending = true,
             4 => a.tlp_pending = true,
-            6 => a.config.pacing = Some(crate::PacingConfig::default()),
+            6 => {
+                // General pacing with max_burst_segments >= 2 now admits paced
+                // GSO groups; max_burst_segments == 1 keeps the scalar path.
+                a.config.pacing = Some(crate::PacingConfig {
+                    max_burst_segments: 1,
+                    ..crate::PacingConfig::default()
+                });
+            }
             7 => {
                 a.config.prr = true;
                 a.config.prr_pacing = true;
@@ -727,6 +734,7 @@ fn gso_conservative_fallbacks_keep_scalar_paths() {
         let (mut a, _) = pair(cfg.clone(), 0);
         a.write(&[1; 1000]).unwrap();
         a.tx_timestamps.resize(1, usize::MAX).unwrap();
+        a.has_tx_timestamps = true;
         a.tx_timestamps.insert(
             crate::TxTimestampRequest {
                 cookie: 1,

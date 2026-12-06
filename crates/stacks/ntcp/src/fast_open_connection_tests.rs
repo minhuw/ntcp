@@ -207,7 +207,7 @@ fn option_lengths_small_path_and_timestamp_credit() {
     assert_eq!(a.send.len(), 12);
     assert_eq!(a.snd_nxt, Seq(101));
     let mut a = client(100, 12);
-    a.config.send_ip_payload_limit = 44;
+    a.send_ip_payload_limit = 44;
     let bytes = packet(&mut a, 0);
     let syn = wire::parse(ip(tuple()), &bytes).unwrap();
     assert!(syn.payload.is_empty());
@@ -502,7 +502,7 @@ fn deferred_tfo_push_stays_at_original_end_after_ack_and_later_writes() {
         for reserved in [false, true] {
             for acked in [0, 3, 12] {
                 let mut a = client(iss, 12);
-                a.config.nagle = false;
+                a.nagle = false;
                 a.write_with_push(b"later", false).unwrap();
                 let mut now = 0;
                 let bytes = selected_packet(&mut a, &mut now, reserved).unwrap();
@@ -541,7 +541,7 @@ fn deferred_tfo_push_survives_clipping_eor_resize_and_flush_of_only_later_data()
     for iss in [100, u32::MAX - 4] {
         for clipped in [false, true] {
             let mut a = client(iss, 12);
-            a.config.nagle = false;
+            a.nagle = false;
             a.finish_send(12, true, true, false); // EOR alone must not PUSH the SYN.
             if clipped {
                 a.config.timestamp_bytes_per_tick = 7;
