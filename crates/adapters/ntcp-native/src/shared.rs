@@ -188,8 +188,8 @@ impl SharedNeighbors {
     pub fn counters(&self) -> ArpCounters {
         self.shared.lock().cache.counters()
     }
-    // A new member with `owners` output owners and room for `front`
-    // mappings in its front cache.
+    // A member can confirm any peer on the port. Keep room for every shared
+    // entry in its front cache, including when its own limit is smaller.
     pub(crate) fn join(&self, owners: usize, front: usize) -> Result<Member> {
         let mut table = self.shared.lock();
         let index = table
@@ -211,7 +211,7 @@ impl SharedNeighbors {
             .map_err(|_| Error::Capacity)?;
         let mut cache = Vec::new();
         cache
-            .try_reserve_exact(front)
+            .try_reserve_exact(front.max(table.entries))
             .map_err(|_| Error::Capacity)?;
         table.members[index] = Some(Record {
             addresses: Vec::new(),
@@ -1005,8 +1005,9 @@ mod tests {
         )
         .unwrap();
 
+        // Member A resolves two peers with a configured local limit of one.
         let (mut host_a, mut ep_a, cfg_a, link_a, foreign) =
-            build_host(77, LOCAL_A, shared.join(4, 4).unwrap());
+            build_host(77, LOCAL_A, shared.join(4, 1).unwrap());
         let (mut host_b, _ep_b, _cfg_b, link_b, _) =
             build_host(78, LOCAL_B, shared.join(4, 4).unwrap());
 
@@ -1151,6 +1152,10 @@ mod tests {
         let now = expiry + 10_000 * SECOND;
         let member = member_mut(&mut host_a);
         assert!(member.confirm(link_a, PEER, 35, now, Some(&mut entropy)).unwrap());
+        // After resolving the static peer, the learned peer still has a front
+        // entry. Its next confirmation only advances the member's local time.
+        assert!(member.confirm(link_a, PEER, now, now + 1, None).unwrap());
+        assert_eq!(shared.shared.lock().latest, now);
         let renewal = member.usable(PEER, now).unwrap().until - member.shared.delay_first_probe;
         assert!(!needs_confirmation(member, renewal - 1));
         assert!(needs_confirmation(member, renewal));
