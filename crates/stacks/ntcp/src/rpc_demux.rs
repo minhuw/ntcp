@@ -889,10 +889,7 @@ impl Ipv4FlowDemux {
         }
         // Backward-shift any displaced entry whose home distance shrinks.
         let mut cur = (hole + 1) & mask;
-        for _ in 0..max_steps {
-            if cur == hole {
-                break;
-            }
+        while cur != hole {
             let cur_used = self.buckets[cur].occupied_count();
             if cur_used == 0 {
                 break;
