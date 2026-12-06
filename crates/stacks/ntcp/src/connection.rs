@@ -4728,6 +4728,7 @@ impl Connection {
     /// O(1) synchronous commit for a freshly offered multi-segment GSO group
     /// (`Endpoint::offer_fresh_transmit_group`). Returns whether the owner is
     /// now completely drained (`unsent == 0 && !ack_pending`).
+    #[inline(never)]
     pub(crate) fn submit_immediate_group_in(
         &mut self,
         pool: &mut TxPool,
@@ -13266,10 +13267,32 @@ impl Connection {
             || !self.rack.valid())
     }
 
+    /// Fast O(1) pre-check for `plan_fresh_group`: returns `true` only when
+    /// this connection has more than one wire-MSS of unsent fresh payload bytes
+    /// ready (so a `<= MSS` write or pure ACK bails in hot-field instructions
+    /// with zero `self.cold` dereference on the common path).
+    #[inline(always)]
+    pub(crate) fn has_multi_segment_fresh(&self) -> bool {
+        let offset = self.snd_nxt.distance_from(self.send_base) as usize;
+        let unsent = self.send.len().saturating_sub(offset);
+        if unsent <= 1 {
+            return false;
+        }
+        let header_len = if self.timestamps { 32 } else { 20 };
+        let limit = if self.rare_timers.get() {
+            self.path_payload_limit()
+        } else {
+            self.configured_path_payload_limit()
+        };
+        let wire_mss = self.mss.min(limit.saturating_sub(header_len));
+        wire_mss != 0 && unsent > wire_mss
+    }
+
     /// Pure read-only GSO planner + single-pass zero-checksum TCP TSO header
     /// encoder for synchronous `Endpoint::offer_fresh_transmit_group`.
     /// Mutates ZERO connection state so a callback refusal leaves the
     /// connection untouched without capturing an `OutputReservation`.
+    #[inline(never)]
     pub(crate) fn plan_fresh_group(
         &self,
         now: Instant,

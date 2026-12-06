@@ -9192,20 +9192,38 @@ impl Endpoint {
         self.timer_wheel.lateness_bound(duration)
     }
 
+    #[inline]
     pub fn next_deadline(&self) -> Option<Instant> {
+        let mut earliest = self.deadlines.first().map(|(time, _)| time);
+        if self.time_wait.len() != 0
+            && let Some(tw) = self.wheel.next_expiry()
+        {
+            earliest = Some(earliest.map_or(tw, |best| best.min(tw)));
+        }
         // Only a held slot without a current attempt can wait for pacing.
-        self.first_connection_deadline()
-            .map(|(time, _)| time)
-            .into_iter()
-            .chain(self.wheel.next_expiry())
-            .chain(self.unattempted_reservations.iter().filter_map(|index| {
-                let r = self.reservations[index].current.as_ref()?;
-                self.retained_slot(r.packet.connection?)
-                    .ok()?
-                    .connection
-                    .reserved_pacing_deadline(self.now, r.departure.as_ref()?)
-            }))
-            .min()
+        if !self.unattempted_reservations.is_empty() {
+            earliest = self.next_unattempted_reservation_deadline(earliest);
+        }
+        earliest
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn next_unattempted_reservation_deadline(
+        &self,
+        mut earliest: Option<Instant>,
+    ) -> Option<Instant> {
+        for index in self.unattempted_reservations.iter() {
+            if let Some(r) = self.reservations[index].current.as_ref()
+                && let Some(id) = r.packet.connection
+                && let Ok(slot) = self.retained_slot(id)
+                && let Some(departure) = r.departure.as_ref()
+                && let Some(d) = slot.connection.reserved_pacing_deadline(self.now, departure)
+            {
+                earliest = Some(earliest.map_or(d, |best| best.min(d)));
+            }
+        }
+        earliest
     }
 
     /// Whether a selected transmission is still held by the caller. Input
@@ -10278,6 +10296,25 @@ impl Endpoint {
     /// zero TCP state is mutated and [`FreshGroupPoll::Unavailable`] is
     /// returned so the caller can fall back to `offer_fresh_transmit` or the
     /// reserved scheduler.
+    /// Fast O(1) pre-check for [`Self::offer_fresh_transmit_group`]: returns
+    /// `true` only when `id` is an output-ready connection with more than one
+    /// wire-MSS of unsent fresh payload bytes ready (so `<= MSS` writes and
+    /// pure ACKs skip GSO route/group setup in a handful of instructions).
+    #[inline(always)]
+    pub fn has_multi_segment_fresh(&self, id: ConnectionId) -> bool {
+        let Ok(slot) = id.retained_slot(&self.slots) else {
+            return false;
+        };
+        let index = id.slot;
+        if !self.cleanup.is_empty()
+            || !self.output.contains(index)
+            || (self.has_output_reservations() && self.reservation_owners[index].is_some())
+        {
+            return false;
+        }
+        slot.connection.has_multi_segment_fresh()
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn offer_fresh_transmit_group(
         &mut self,
@@ -10331,7 +10368,8 @@ impl Endpoint {
                 more_work: self.has_pending_output(),
             });
         }
-        if !slot.steady()
+        if !slot.connection.has_multi_segment_fresh()
+            || !slot.steady()
             || slot.connection.refresh_work()
             || slot.connection.cold.last_discovery.is_some()
         {
@@ -19347,5 +19385,97 @@ mod route2_bulk_tests {
         assert_eq!(b.rpc_egress_armed, 1);
         b.rpc_invalidate_fast_all();
         assert_eq!(b.rpc_egress_armed, 0);
+    }
+
+    #[test]
+    fn has_multi_segment_fresh_fast_bails_small_writes_and_passes_bulk_writes() {
+        let now = 1_000_000;
+        let (mut a, mut b, cid, sid) = establish_pair(
+            bulk_config(true, None),
+            bulk_config(true, None),
+            now,
+        );
+        let mss = a.transport_info(cid).unwrap().mss as usize;
+        // Idle connection (0 unsent): false.
+        assert!(!a.has_multi_segment_fresh(cid));
+
+        // 64 B small write (<= MSS): false, and offer_fresh_transmit_group bails Unavailable.
+        assert_eq!(a.write(cid, &[0x42u8; 64]), Ok(64));
+        assert!(!a.has_multi_segment_fresh(cid));
+        let mut hdr_buf = [0u8; 128];
+        let mut called = false;
+        let polled = a
+            .offer_fresh_transmit_group(
+                now + 10,
+                cid,
+                group_limits(),
+                &mut hdr_buf,
+                34,
+                false,
+                |_| {
+                    called = true;
+                    None
+                },
+            )
+            .unwrap();
+        assert!(matches!(polled, FreshGroupPoll::Unavailable));
+        assert!(!called);
+        exchange_all(&mut a, &mut b, now + 20);
+        let mut sink = vec![0u8; mss * 2];
+        assert_eq!(b.read(sid, &mut sink), Ok(64));
+        exchange_all(&mut a, &mut b, now + 30);
+
+        // Exact 1 MSS write: still single segment -> false, bails Unavailable.
+        let one_mss = vec![0x43u8; mss];
+        assert_eq!(a.write(cid, &one_mss), Ok(mss));
+        assert!(!a.has_multi_segment_fresh(cid));
+        let polled = a
+            .offer_fresh_transmit_group(
+                now + 40,
+                cid,
+                group_limits(),
+                &mut hdr_buf,
+                34,
+                false,
+                |_| {
+                    called = true;
+                    None
+                },
+            )
+            .unwrap();
+        assert!(matches!(polled, FreshGroupPoll::Unavailable));
+        assert!(!called);
+        exchange_all(&mut a, &mut b, now + 50);
+        assert_eq!(b.read(sid, &mut sink), Ok(mss));
+        exchange_all(&mut a, &mut b, now + 60);
+
+        // Multi-segment write (2 * MSS): true, and group offer submits 2 segments.
+        let two_mss = vec![0x45u8; mss * 2];
+        assert_eq!(a.write(cid, &two_mss), Ok(two_mss.len()));
+        assert!(a.has_multi_segment_fresh(cid));
+        let polled = a
+            .offer_fresh_transmit_group(
+                now + 70,
+                cid,
+                group_limits(),
+                &mut hdr_buf,
+                34,
+                false,
+                |group| {
+                    assert_eq!(group.segment_count(), 2);
+                    assert_eq!(group.payload_len(), mss * 2);
+                    Some(PhysicalReceipt {
+                        ip_packet_len: (20 + group.header_len() + group.segment_payload_len())
+                            as u32,
+                        dont_fragment: true,
+                    })
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            polled,
+            FreshGroupPoll::Submitted { segments: 2, .. }
+        ));
+        assert!(!a.has_multi_segment_fresh(cid));
     }
 }

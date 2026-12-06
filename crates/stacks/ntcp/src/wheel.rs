@@ -527,10 +527,15 @@ pub(crate) struct SocketWheel {
     heads: Vec<u32>,
     occupied: Vec<u64>,
     slots: Vec<SocketTimerSlot>,
+    armed_count: u32,
+    level_mask: u16,
     due_min: Cell<u64>,
     next: Cell<u64>,
     next_bucket: Cell<u32>,
     stale: Cell<bool>,
+    first_valid: Cell<bool>,
+    first_deadline: Cell<u64>,
+    first_slot: Cell<u32>,
 }
 
 impl SocketWheel {
@@ -556,10 +561,15 @@ impl SocketWheel {
             heads,
             occupied,
             slots,
+            armed_count: 0,
+            level_mask: 0,
             due_min: Cell::new(u64::MAX),
             next: Cell::new(u64::MAX),
             next_bucket: Cell::new(NONE),
             stale: Cell::new(false),
+            first_valid: Cell::new(true),
+            first_deadline: Cell::new(u64::MAX),
+            first_slot: Cell::new(NONE),
         })
     }
 
@@ -573,6 +583,55 @@ impl SocketWheel {
         self.levels << self.slot_bits
     }
 
+    #[inline(always)]
+    fn clear_level_mask_if_empty(&mut self, level: u32) {
+        if self.slot_bits == 6 {
+            if self.occupied[level as usize] == 0 {
+                self.level_mask &= !(1u16 << level);
+            }
+            return;
+        }
+        let words = 1usize << (self.slot_bits - 6);
+        let base = level as usize * words;
+        if self.occupied[base..base + words].iter().all(|&w| w == 0) {
+            self.level_mask &= !(1u16 << level);
+        }
+    }
+
+    #[inline(always)]
+    fn update_first_cache(&self, id: u32, deadline: Option<u64>) {
+        if self.armed_count == 0 {
+            self.first_valid.set(true);
+            self.first_deadline.set(u64::MAX);
+            self.first_slot.set(NONE);
+            return;
+        }
+        if let Some(d) = deadline {
+            if self.armed_count == 1 {
+                self.first_valid.set(true);
+                self.first_deadline.set(d);
+                self.first_slot.set(id);
+                return;
+            }
+            if self.first_valid.get() {
+                let cur_d = self.first_deadline.get();
+                let cur_s = self.first_slot.get();
+                if id == cur_s {
+                    if d <= cur_d {
+                        self.first_deadline.set(d);
+                    } else {
+                        self.first_valid.set(false);
+                    }
+                } else if d < cur_d || (d == cur_d && id < cur_s) {
+                    self.first_deadline.set(d);
+                    self.first_slot.set(id);
+                }
+            }
+        } else if self.first_valid.get() && self.first_slot.get() == id {
+            self.first_valid.set(false);
+        }
+    }
+
     /// Arm, lazily re-arm, or lazily cancel socket `index`'s deadline.
     #[inline(always)]
     pub(crate) fn set(&mut self, index: usize, deadline: Option<u64>) {
@@ -580,22 +639,31 @@ impl SocketWheel {
         let tick_shift = self.tick_shift;
         let clk = self.clk;
         let slot = &mut self.slots[index];
-        if slot.deadline == deadline {
+        let prev = slot.deadline;
+        if prev == deadline {
             return;
         }
         slot.deadline = deadline;
+        let bucket = slot.bucket;
+        let bucket_start = slot.bucket_start;
+        match (prev.is_some(), deadline.is_some()) {
+            (false, true) => self.armed_count += 1,
+            (true, false) => self.armed_count -= 1,
+            _ => {}
+        }
+        self.update_first_cache(index as u32, deadline);
         let Some(d) = deadline else {
             return;
         };
-        if slot.bucket != NONE {
-            if slot.bucket == due_list {
+        if bucket != NONE {
+            if bucket == due_list {
                 if (d >> tick_shift) <= clk {
                     if d < self.due_min.get() {
                         self.due_min.set(d);
                     }
                     return;
                 }
-            } else if slot.bucket_start <= d {
+            } else if bucket_start <= d {
                 return;
             }
         }
@@ -605,7 +673,10 @@ impl SocketWheel {
     /// Eagerly unlink a reclaimed socket slot so closed entries do not linger.
     #[inline]
     pub(crate) fn reclaim(&mut self, index: usize) {
-        self.slots[index].deadline = None;
+        if self.slots[index].deadline.take().is_some() {
+            self.armed_count -= 1;
+            self.update_first_cache(index as u32, None);
+        }
         if self.slots[index].bucket != NONE {
             self.unlink_slot(index as u32);
         }
@@ -636,6 +707,7 @@ impl SocketWheel {
         debug_assert!(start_tick > self.clk && start_units <= d);
         self.link_bucket(id, bucket, start_units);
         self.occupied[(bucket >> 6) as usize] |= 1u64 << (bucket & 63);
+        self.level_mask |= 1u16 << level;
         if start_tick < self.next.get() {
             self.next.set(start_tick);
             self.next_bucket.set(bucket);
@@ -689,7 +761,11 @@ impl SocketWheel {
             self.due_min.set(u64::MAX);
             return;
         }
-        self.occupied[(bucket >> 6) as usize] &= !(1u64 << (bucket & 63));
+        let word = (bucket >> 6) as usize;
+        self.occupied[word] &= !(1u64 << (bucket & 63));
+        if self.occupied[word] == 0 {
+            self.clear_level_mask_if_empty(bucket >> self.slot_bits);
+        }
         if bucket == self.next_bucket.get() {
             self.stale.set(true);
         }
@@ -723,9 +799,17 @@ impl SocketWheel {
     #[inline]
     fn first_bucket(&self) -> Option<(u64, u32)> {
         if self.stale.get() {
-            let found = (0..self.levels)
-                .filter_map(|level| self.earliest(level))
-                .min_by_key(|&(start_tick, _)| start_tick);
+            let mut found: Option<(u64, u32)> = None;
+            let mut mask = self.level_mask;
+            while mask != 0 {
+                let level = mask.trailing_zeros();
+                mask &= mask - 1;
+                if let Some(cand) = self.earliest(level)
+                    && found.is_none_or(|best| cand.0 < best.0)
+                {
+                    found = Some(cand);
+                }
+            }
             let (start_tick, bucket) = found.unwrap_or((u64::MAX, NONE));
             self.next.set(start_tick);
             self.next_bucket.set(bucket);
@@ -737,6 +821,9 @@ impl SocketWheel {
     /// Conservative O(1) lower bound on all armed socket deadlines.
     #[inline(always)]
     pub(crate) fn earliest_possible(&self) -> u64 {
+        if self.first_valid.get() {
+            return self.first_deadline.get();
+        }
         let wheel_min = if !self.stale.get() {
             let n = self.next.get();
             if n == u64::MAX {
@@ -805,7 +892,25 @@ impl SocketWheel {
     }
 
     /// Exact earliest live `(deadline, slot)` across all armed sockets.
+    ///
+    /// O(1) cached field load on the common path (always hit on 1-flow postpones
+    /// and N-flow non-winner updates); lazily rescans only occupied wheel levels
+    /// via `level_mask` after the current winner moves later or cancels.
+    #[inline(always)]
     pub(crate) fn first(&self) -> Option<(u64, usize)> {
+        if !self.first_valid.get() {
+            self.recompute_first();
+        }
+        let slot = self.first_slot.get();
+        if slot == NONE {
+            None
+        } else {
+            Some((self.first_deadline.get(), slot as usize))
+        }
+    }
+
+    #[inline(never)]
+    fn recompute_first(&self) {
         let mut best: Option<(u64, usize)> = None;
         let mut id = self.heads[self.due_list() as usize];
         while id != NONE {
@@ -816,10 +921,23 @@ impl SocketWheel {
             }
             id = s.next;
         }
-        for level in 0..self.levels {
+        let mut mask = self.level_mask;
+        while mask != 0 {
+            let level = mask.trailing_zeros();
+            mask &= mask - 1;
             self.scan_level_for_min(level, &mut best);
         }
-        best
+        match best {
+            Some((d, slot)) => {
+                self.first_deadline.set(d);
+                self.first_slot.set(slot as u32);
+            }
+            None => {
+                self.first_deadline.set(u64::MAX);
+                self.first_slot.set(NONE);
+            }
+        }
+        self.first_valid.set(true);
     }
 
     /// Drain buckets expired by `now`, re-file postponed timers, drop lazy-cancelled
@@ -834,7 +952,11 @@ impl SocketWheel {
                 break;
             }
             let mut id = core::mem::replace(&mut self.heads[bucket as usize], NONE);
-            self.occupied[(bucket >> 6) as usize] &= !(1u64 << (bucket & 63));
+            let word = (bucket >> 6) as usize;
+            self.occupied[word] &= !(1u64 << (bucket & 63));
+            if self.occupied[word] == 0 {
+                self.clear_level_mask_if_empty(bucket >> self.slot_bits);
+            }
             self.stale.set(true);
             while id != NONE {
                 let next = self.slots[id as usize].next;
@@ -892,7 +1014,11 @@ impl SocketWheel {
             id = next;
         }
         self.due_min.set(new_due_min);
-        if best.is_none() && self.stale.get() {
+        if let Some((d, slot)) = best {
+            self.first_deadline.set(d);
+            self.first_slot.set(slot as u32);
+            self.first_valid.set(true);
+        } else if self.stale.get() {
             let _ = self.first_bucket();
         }
         best
@@ -1281,6 +1407,8 @@ mod tests {
                     .enumerate()
                     .filter_map(|(i, &o)| o.map(|t| (t, i)))
                     .min();
+                let expected_armed = oracle.iter().filter(|o| o.is_some()).count() as u32;
+                assert_eq!(wheel.armed_count, expected_armed, "armed_count mismatch at step={step}");
                 assert_eq!(wheel.first(), expected_first, "first() mismatch at step={step}");
                 assert!(
                     wheel.earliest_possible() <= expected_first.map_or(u64::MAX, |(d, _)| d),
@@ -1304,7 +1432,54 @@ mod tests {
                 oracle[slot] = None;
             }
             assert_eq!(wheel.first(), None);
+            assert_eq!(wheel.armed_count, 0);
+            assert_eq!(wheel.level_mask, 0);
             assert_eq!(wheel.earliest_possible(), u64::MAX);
         }
+    }
+
+    #[test]
+    fn socket_wheel_first_cache_stays_valid_on_single_flow_postpones_and_non_winner_updates() {
+        let g = TimerWheel::Internet.geometry(1_000_000).unwrap();
+        let mut wheel = SocketWheel::new(16, g).unwrap();
+        assert!(wheel.first_valid.get());
+        assert_eq!(wheel.first(), None);
+
+        // Single-flow Bulk TX pattern: repeated postpones keep cache valid in O(1).
+        for step in 1..=256u64 {
+            wheel.set(0, Some(step * 1_000));
+            assert!(wheel.first_valid.get(), "1-flow postpone invalidated cache at step={step}");
+            assert_eq!(wheel.first(), Some((step * 1_000, 0)));
+            assert_eq!(wheel.earliest_possible(), step * 1_000);
+        }
+
+        // Multi-flow: non-winner updates and cancellations never invalidate cache.
+        wheel.set(1, Some(500_000));
+        assert!(wheel.first_valid.get());
+        assert_eq!(wheel.first(), Some((256_000, 0)));
+        wheel.set(2, Some(256_000)); // Tie at same deadline with higher slot -> slot 0 stays winner.
+        assert!(wheel.first_valid.get());
+        assert_eq!(wheel.first(), Some((256_000, 0)));
+        wheel.set(1, Some(100_000)); // Earlier non-winner takes over in O(1).
+        assert!(wheel.first_valid.get());
+        assert_eq!(wheel.first(), Some((100_000, 1)));
+        wheel.set(2, None); // Cancel non-winner -> cache stays valid.
+        assert!(wheel.first_valid.get());
+        assert_eq!(wheel.first(), Some((100_000, 1)));
+
+        // Postponing current winner with armed_count > 1 invalidates lazily and recomputes cleanly.
+        wheel.set(1, Some(300_000));
+        assert!(!wheel.first_valid.get());
+        assert_eq!(wheel.first(), Some((256_000, 0)));
+        assert!(wheel.first_valid.get());
+
+        // Cancelling down to 0 restores valid empty cache.
+        wheel.reclaim(0);
+        assert!(!wheel.first_valid.get());
+        assert_eq!(wheel.first(), Some((300_000, 1)));
+        wheel.set(1, None);
+        assert!(wheel.first_valid.get());
+        assert_eq!(wheel.first(), None);
+        assert_eq!(wheel.armed_count, 0);
     }
 }
