@@ -98,7 +98,8 @@ pub(crate) enum TxRelease {
     /// rte_eth_tx_done_cleanup frees what the device has sent.
     Cleanup,
     /// Sent mbufs are freed on a later burst; a completion poll frees only
-    /// some of them, so payload leases are copied (`lease_zero_copy_error`).
+    /// those whose CQE has landed (e.g., mlx5 requests a CQE every 32 elts),
+    /// so up to 31 descriptors of external buffers can stay held while TX is idle.
     LaterBurst,
 }
 
@@ -154,8 +155,9 @@ impl Dpdk {
     /// This may reclaim already completed packets. The host keeps port/queue
     /// configuration unchanged; no offload is enabled here. The error names
     /// the check that failed, with its errno. Where the driver frees sent
-    /// mbufs on a later burst (mlx5), chunks go by reference but payload
-    /// leases are copied (`lease_zero_copy_error`).
+    /// mbufs on a later burst (mlx5), both chunks and payload leases go by
+    /// reference, though external buffers on an idle queue can wait for the
+    /// next CQE threshold or port teardown to release.
     pub fn enable_zero_copy(&mut self) -> io::Result<()> {
         // SAFETY: EAL is live and the port valid, as from_borrowed requires.
         let driver =
@@ -191,11 +193,12 @@ impl Dpdk {
         self.lease_zero_copy = None;
         Ok(())
     }
-    /// Why payload leases (`transmit_zero_copy`, `TxPart::Shared`) are
-    /// copied although zero-copy TX is on: the driver frees sent mbufs on a
-    /// later burst, so a lease could stay held, its completion withheld,
-    /// for as long as TX is idle. None where leases go by reference, and
-    /// while zero-copy TX is off.
+    /// Error explaining why payload leases (`transmit_zero_copy`,
+    /// `TxPart::Shared`) fall back to copying although zero-copy TX is on, if
+    /// a backend disables zero-copy leases. Currently `None` whenever
+    /// zero-copy TX is enabled (including `LaterBurst` drivers such as mlx5,
+    /// where leases go by reference and release on the next CQE or teardown)
+    /// and while zero-copy TX is off.
     pub fn lease_zero_copy_error(&self) -> Option<&io::Error> {
         self.lease_zero_copy.as_ref()
     }

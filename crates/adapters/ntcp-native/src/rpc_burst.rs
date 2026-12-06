@@ -2075,7 +2075,7 @@ impl<P: PacketIo> Network<P> {
             // compression), falling back to single-slot promotion otherwise.
             core::hint::cold_path();
             let consumed = self.deliver_burst_slow_run(&slots[..received], i, now, true)?;
-            if consumed >= 2 {
+            if consumed != 0 {
                 if let Some(rpc) = self.rpc.as_deref_mut() {
                     rpc.egress_valid = false;
                 }
@@ -2871,6 +2871,8 @@ mod tests {
         rx_release_calls: Cell<usize>,
         rx_released_slots: Cell<usize>,
         rx_promote_calls: Cell<usize>,
+        duplicate_promote_calls: Cell<usize>,
+        fail_promote_slot: Cell<Option<u32>>,
         tx_staged_calls: Cell<usize>,
         tx_flush_calls: Cell<usize>,
         tso_calls: Cell<usize>,
@@ -2887,6 +2889,8 @@ mod tests {
                 rx_release_calls: Cell::new(0),
                 rx_released_slots: Cell::new(0),
                 rx_promote_calls: Cell::new(0),
+                duplicate_promote_calls: Cell::new(0),
+                fail_promote_slot: Cell::new(None),
                 tx_staged_calls: Cell::new(0),
                 tx_flush_calls: Cell::new(0),
                 tso_calls: Cell::new(0),
@@ -3116,8 +3120,20 @@ mod tests {
                 return Ok(None);
             };
             let Some(bytes) = slot.take() else {
+                self.stats
+                    .duplicate_promote_calls
+                    .set(self.stats.duplicate_promote_calls.get() + 1);
                 return Ok(None);
             };
+            if self.stats.fail_promote_slot.get() == Some(slot_token) {
+                self.stats.fail_promote_slot.set(None);
+                // Dropping `bytes` here mirrors `shim.c:432` freeing the mbuf on error.
+                drop(bytes);
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "injected promotion failure",
+                ));
+            }
             Ok(Some(RxFrame::copy_from_slice(&bytes)))
         }
         fn transmit_rpc_copy_staged(
@@ -4802,5 +4818,281 @@ mod tests {
             server.try_read_frames(s, &mut out_frames).unwrap(),
             crate::ReadFramesOutcome::Eof
         );
+    }
+
+    fn build_eth_ipv4_tcp_data_frame(
+        src_mac: [u8; 6],
+        dst_mac: [u8; 6],
+        src_ip: [u8; 4],
+        dst_ip: [u8; 4],
+        src_port: u16,
+        dst_port: u16,
+        seq: u32,
+        ack: u32,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let mut frame = vec![0u8; 14 + 20 + 20 + payload.len()];
+        frame[0..6].copy_from_slice(&dst_mac);
+        frame[6..12].copy_from_slice(&src_mac);
+        frame[12..14].copy_from_slice(&ntcp_ethernet::ETHERTYPE_IPV4.to_be_bytes());
+        let ip_len = (20 + 20 + payload.len()) as u16;
+        frame[14] = 0x45;
+        frame[16..18].copy_from_slice(&ip_len.to_be_bytes());
+        frame[20] = 0x40; // DF
+        frame[22] = 64; // TTL
+        frame[23] = 6; // TCP
+        frame[26..30].copy_from_slice(&src_ip);
+        frame[30..34].copy_from_slice(&dst_ip);
+        let ip_hdr: &[u8; 20] = frame[14..34].try_into().unwrap();
+        let ip_csum = ipv4_header_checksum_20b(ip_hdr);
+        frame[24..26].copy_from_slice(&ip_csum.to_be_bytes());
+        let tcp = 34;
+        frame[tcp..tcp + 2].copy_from_slice(&src_port.to_be_bytes());
+        frame[tcp + 2..tcp + 4].copy_from_slice(&dst_port.to_be_bytes());
+        frame[tcp + 4..tcp + 8].copy_from_slice(&seq.to_be_bytes());
+        frame[tcp + 8..tcp + 12].copy_from_slice(&ack.to_be_bytes());
+        frame[tcp + 12] = 5 << 4;
+        frame[tcp + 13] = 0x10; // ACK (no PSH)
+        frame[tcp + 14..tcp + 16].copy_from_slice(&65_535u16.to_be_bytes());
+        frame[tcp + 20..].copy_from_slice(payload);
+        let addrs = ntcp::IpMetadata {
+            source: IpAddr::from(src_ip),
+            destination: IpAddr::from(dst_ip),
+        };
+        let tcp_csum = ntcp::wire::checksum(addrs, &frame[tcp..]).unwrap();
+        frame[tcp + 16..tcp + 18].copy_from_slice(&tcp_csum.to_be_bytes());
+        frame
+    }
+
+    fn build_eth_ipv6_tcp_data_frame(
+        src_mac: [u8; 6],
+        dst_mac: [u8; 6],
+        src_ip: std::net::Ipv6Addr,
+        dst_ip: std::net::Ipv6Addr,
+        src_port: u16,
+        dst_port: u16,
+        seq: u32,
+        ack: u32,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let mut frame = vec![0u8; 14 + 40 + 20 + payload.len()];
+        frame[0..6].copy_from_slice(&dst_mac);
+        frame[6..12].copy_from_slice(&src_mac);
+        frame[12..14].copy_from_slice(&ntcp_ethernet::ETHERTYPE_IPV6.to_be_bytes());
+        frame[14] = 0x60;
+        let payload_len = (20 + payload.len()) as u16;
+        frame[18..20].copy_from_slice(&payload_len.to_be_bytes());
+        frame[20] = 6; // TCP
+        frame[21] = 64; // Hop limit
+        frame[22..38].copy_from_slice(&src_ip.octets());
+        frame[38..54].copy_from_slice(&dst_ip.octets());
+        let tcp = 54;
+        frame[tcp..tcp + 2].copy_from_slice(&src_port.to_be_bytes());
+        frame[tcp + 2..tcp + 4].copy_from_slice(&dst_port.to_be_bytes());
+        frame[tcp + 4..tcp + 8].copy_from_slice(&seq.to_be_bytes());
+        frame[tcp + 8..tcp + 12].copy_from_slice(&ack.to_be_bytes());
+        frame[tcp + 12] = 5 << 4;
+        frame[tcp + 13] = 0x10; // ACK (no PSH)
+        frame[tcp + 14..tcp + 16].copy_from_slice(&65_535u16.to_be_bytes());
+        frame[tcp + 20..].copy_from_slice(payload);
+        let addrs = ntcp::IpMetadata {
+            source: IpAddr::V6(src_ip),
+            destination: IpAddr::V6(dst_ip),
+        };
+        let tcp_csum = ntcp::wire::checksum(addrs, &frame[tcp..]).unwrap();
+        frame[tcp + 16..tcp + 18].copy_from_slice(&tcp_csum.to_be_bytes());
+        frame
+    }
+
+    #[test]
+    fn deliver_burst_slow_run_foreign_dst_ip_never_revisits_or_double_promotes() {
+        let (_client, mut server, _c, _s, server_stats, to_server, _) = make_pair_with_tso(false);
+        let now = server.now() + us_to_ticks(&server, 1_000);
+        let seg0 = build_eth_ipv4_tcp_data_frame(
+            [0x02, 0, 0, 0, 0, 1],
+            [0x02, 0, 0, 0, 0, 2],
+            [10, 0, 0, 1],
+            [10, 0, 0, 99], // foreign dst IP
+            40_000,
+            8080,
+            1_000,
+            1,
+            &[0xaa; 64],
+        );
+        let seg1 = build_eth_ipv4_tcp_data_frame(
+            [0x02, 0, 0, 0, 0, 1],
+            [0x02, 0, 0, 0, 0, 2],
+            [10, 0, 0, 1],
+            [10, 0, 0, 99], // foreign dst IP
+            40_000,
+            8080,
+            1_064,
+            1,
+            &[0xbb; 64],
+        );
+
+        // Subtest A: `drive_rx_burst` (`Network::drive`)
+        server.set_rpc_fast_config(RpcFastConfig {
+            enabled: false,
+            ..RpcFastConfig::default()
+        });
+        let promotes_before = server_stats.rx_promote_calls.get();
+        let drops_before = server.counters().discarded;
+        to_server.borrow_mut().push_back(seg0.clone());
+        to_server.borrow_mut().push_back(seg1.clone());
+        let report = server.drive(now, BUDGET).unwrap();
+        assert_eq!(report.received, 2);
+        assert_eq!(server_stats.rx_promote_calls.get() - promotes_before, 2);
+        assert_eq!(server_stats.duplicate_promote_calls.get(), 0);
+        assert_eq!(server.counters().discarded - drops_before, 2);
+
+        // Subtest B: `drive_rpc_fast`
+        server.set_rpc_fast_config(RpcFastConfig {
+            enabled: true,
+            ..RpcFastConfig::default()
+        });
+        let promotes_before = server_stats.rx_promote_calls.get();
+        let drops_before = server.counters().discarded;
+        let received_before = server.counters().received;
+        to_server.borrow_mut().push_back(seg0);
+        to_server.borrow_mut().push_back(seg1);
+        let mut ready = [RpcReadyEvent::EMPTY; 8];
+        let summary = server.drive_rpc_fast(now, 8, &mut ready).unwrap();
+        server.finish_rpc_rx_burst().unwrap();
+        assert_eq!(summary.fast_ready, 0);
+        assert_eq!(summary.rx_packets, 2);
+        assert_eq!(summary.slow_packets, 2);
+        assert_eq!(server.counters().received - received_before, 2);
+        assert_eq!(server_stats.rx_promote_calls.get() - promotes_before, 2);
+        assert_eq!(server_stats.duplicate_promote_calls.get(), 0);
+        assert_eq!(server.counters().discarded - drops_before, 2);
+
+        // Subtest C: IPv6 foreign dst IP contiguous data frames via `drive_rx_burst`
+        let v6_in: Queue = Rc::new(RefCell::new(VecDeque::new()));
+        let v6_out: Queue = Rc::new(RefCell::new(VecDeque::new()));
+        let v6_stats = BurstStats::new();
+        let v6_io = MockBurstIo::new(&v6_in, &v6_out, v6_stats.clone());
+        let s_ip6: std::net::Ipv6Addr = "2001:db8::2".parse().unwrap();
+        let mut s_cfg = NetworkConfig::new(IpAddr::V6(s_ip6), 1500);
+        s_cfg.link = Link::Ethernet {
+            local_mac: [0x02, 0, 0, 0, 0, 2],
+            next_hop: EthernetNextHop::Fixed([0x02, 0, 0, 0, 0, 1]),
+        };
+        let mut v6_server = Network::new(s_cfg, v6_io, [3u8; 32], 1_000_000).unwrap();
+        let src6: std::net::Ipv6Addr = "2001:db8::1".parse().unwrap();
+        let foreign6: std::net::Ipv6Addr = "2001:db8::99".parse().unwrap();
+        v6_in.borrow_mut().push_back(build_eth_ipv6_tcp_data_frame(
+            [0x02, 0, 0, 0, 0, 1],
+            [0x02, 0, 0, 0, 0, 2],
+            src6,
+            foreign6,
+            40_001,
+            8080,
+            2_000,
+            1,
+            &[0xcc; 64],
+        ));
+        v6_in.borrow_mut().push_back(build_eth_ipv6_tcp_data_frame(
+            [0x02, 0, 0, 0, 0, 1],
+            [0x02, 0, 0, 0, 0, 2],
+            src6,
+            foreign6,
+            40_001,
+            8080,
+            2_064,
+            1,
+            &[0xdd; 64],
+        ));
+        let report6 = v6_server.drive(1_001_000, BUDGET).unwrap();
+        assert_eq!(report6.received, 2);
+        assert_eq!(v6_stats.rx_promote_calls.get(), 2);
+        assert_eq!(v6_stats.duplicate_promote_calls.get(), 0);
+        assert_eq!(v6_server.counters().discarded, 2);
+    }
+
+    #[test]
+    fn deliver_burst_slow_run_mid_run_promote_error_flushes_and_skips_freed_slot() {
+        let (mut client, mut server, c, s, server_stats, to_server, _) = make_pair_with_tso(false);
+        let mut now = server.now() + us_to_ticks(&server, 1_000);
+
+        // Subtest A: mid-run promotion error on slot 1 in `drive_rx_burst`.
+        server.set_rpc_fast_config(RpcFastConfig {
+            enabled: false,
+            ..RpcFastConfig::default()
+        });
+        let chunk_len = 1448usize;
+        let payload: Vec<u8> = (0..(chunk_len * 3))
+            .map(|i| ((i * 31 + 7) & 0xff) as u8)
+            .collect();
+        client
+            .try_write(c, &payload, WriteOptions::default())
+            .unwrap();
+        client.push(c, now).unwrap();
+        client.drive(now, BUDGET).unwrap();
+        assert_eq!(
+            to_server.borrow().len(),
+            3,
+            "expected 3 contiguous MSS segments queued for SW GRO"
+        );
+
+        let promotes_before = server_stats.rx_promote_calls.get();
+        let drops_before = server.counters().discarded;
+        server_stats.fail_promote_slot.set(Some(1));
+        let report = server.drive(now, BUDGET).unwrap();
+        assert_eq!(report.received, 3);
+        assert_eq!(server_stats.rx_promote_calls.get() - promotes_before, 3);
+        assert_eq!(server_stats.duplicate_promote_calls.get(), 0);
+        assert_eq!(server.counters().discarded - drops_before, 1);
+
+        // Segment 0 was flushed before returning `Ok(2)`, so its bytes are readable now.
+        let mut got = vec![0u8; chunk_len * 3];
+        let n = match server.try_read(s, &mut got).unwrap() {
+            crate::ReadOutcome::Data { len, .. } => len,
+            other => panic!("expected ReadOutcome::Data, got {other:?}"),
+        };
+        assert_eq!(n, chunk_len);
+        assert_eq!(&got[..n], &payload[..chunk_len]);
+
+        // Subtest B: slot-0 promotion error (`admitted == 0 -> Ok(1)`) in `drive_rpc_fast`.
+        server.set_rpc_fast_config(RpcFastConfig {
+            enabled: true,
+            ..RpcFastConfig::default()
+        });
+        now += us_to_ticks(&server, 1_000);
+        let seg_a = build_eth_ipv4_tcp_data_frame(
+            [0x02, 0, 0, 0, 0, 1],
+            [0x02, 0, 0, 0, 0, 2],
+            [10, 0, 0, 1],
+            [10, 0, 0, 2],
+            55_555,
+            8080,
+            9_000,
+            1,
+            &[0x11; 64],
+        );
+        let seg_b = build_eth_ipv4_tcp_data_frame(
+            [0x02, 0, 0, 0, 0, 1],
+            [0x02, 0, 0, 0, 0, 2],
+            [10, 0, 0, 1],
+            [10, 0, 0, 2],
+            55_555,
+            8080,
+            9_064,
+            1,
+            &[0x22; 64],
+        );
+        to_server.borrow_mut().push_back(seg_a);
+        to_server.borrow_mut().push_back(seg_b);
+        let promotes_before = server_stats.rx_promote_calls.get();
+        let drops_before = server.counters().discarded;
+        server_stats.fail_promote_slot.set(Some(0));
+        let mut ready = [RpcReadyEvent::EMPTY; 8];
+        let summary = server.drive_rpc_fast(now, 8, &mut ready).unwrap();
+        server.finish_rpc_rx_burst().unwrap();
+        assert_eq!(summary.rx_packets, 2);
+        assert_eq!(summary.slow_packets, 2);
+        assert_eq!(server_stats.rx_promote_calls.get() - promotes_before, 2);
+        assert_eq!(server_stats.duplicate_promote_calls.get(), 0);
+        assert!(server.counters().discarded > drops_before);
     }
 }

@@ -2463,7 +2463,7 @@ impl<P: PacketIo> Network<P> {
             let mut i = 0usize;
             while i < received {
                 let consumed = self.deliver_burst_slow_run(&slots[..received], i, now, false)?;
-                if consumed >= 2 {
+                if consumed != 0 {
                     *receive_work += consumed;
                     report.received += consumed;
                     i += consumed;
@@ -2565,7 +2565,22 @@ impl<P: PacketIo> Network<P> {
     /// pure-ACK or contiguous SW-GRO data segments starting at `slots[start]`
     /// through `Endpoint::input_batch` + `Host::take_endpoint_progress`.
     ///
-    /// Returns `Ok(0)` when `slots[start]` should be handled individually.
+    /// Returns `Ok(0)` when `slots[start]` was neither promoted nor delivered
+    /// and should be handled individually. Any nonzero return `k` certifies
+    /// that `slots[start..start + k]` have already been consumed (delivered,
+    /// promoted and dropped, or freed on promotion error) and MUST NOT be
+    /// dereferenced or re-promoted by the caller.
+    #[inline]
+    fn flush_input_batch(&mut self, now: Instant, batch: &mut [ntcp::BatchSegment<'_>]) {
+        if batch.is_empty() {
+            return;
+        }
+        if let Err(error) = self.endpoint.input_batch(now, batch) {
+            self.input_failed(&Error::Tcp(error), &[]);
+        }
+        self.host.take_endpoint_progress(&mut self.endpoint);
+    }
+
     pub(crate) fn deliver_burst_slow_run(
         &mut self,
         slots: &[RxBurstSlot],
@@ -2685,10 +2700,7 @@ impl<P: PacketIo> Network<P> {
                 if count < 2 {
                     return Ok(0);
                 }
-                if let Err(error) = self.endpoint.input_batch(now, &mut batch[..count]) {
-                    self.input_failed(&Error::Tcp(error), ip0);
-                }
-                self.host.take_endpoint_progress(&mut self.endpoint);
+                self.flush_input_batch(now, &mut batch[..count]);
                 return Ok(count);
             }
 
@@ -2771,15 +2783,19 @@ impl<P: PacketIo> Network<P> {
                 let (mut frame, mut packet) =
                     match self.io.promote_rx_slot_with_metadata(slot.slot_token) {
                         Ok(Some(pair)) => pair,
-                        Ok(None) => break,
+                        Ok(None) => {
+                            self.flush_input_batch(now, &mut batch[..admitted]);
+                            return Ok(admitted + 1);
+                        }
                         Err(e)
                             if matches!(
                                 e.kind(),
                                 io::ErrorKind::InvalidData | io::ErrorKind::Unsupported
                             ) =>
                         {
+                            self.flush_input_batch(now, &mut batch[..admitted]);
                             self.drop_received(DropReason::DevHdr, &[]);
-                            break;
+                            return Ok(admitted + 1);
                         }
                         Err(e) => return Err(Error::Backend(e)),
                     };
@@ -2792,24 +2808,21 @@ impl<P: PacketIo> Network<P> {
                 // underlying buffer never moves or frees while `batch` is live.
                 let fbytes = unsafe { core::slice::from_raw_parts(frame.as_ptr(), frame.len()) };
                 let Some((_, ip)) = fbytes.split_first_chunk::<14>() else {
-                    break;
+                    self.flush_input_batch(now, &mut batch[..admitted]);
+                    self.drop_received(DropReason::DevHdr, &[]);
+                    return Ok(admitted + 1);
                 };
                 let Some(tcp) = ntcp_ip::PlainTcp::parse(ip) else {
-                    break;
+                    self.flush_input_batch(now, &mut batch[..admitted]);
+                    self.drop_received(DropReason::DevHdr, &[]);
+                    return Ok(admitted + 1);
                 };
                 let metadata = self.receive_metadata(&packet);
                 if let Err(error) =
                     self.host
                         .admit_plain_tcp(&self.endpoint, self.ingress, now, tcp, metadata)
                 {
-                    if admitted != 0 {
-                        if let Err(batch_err) =
-                            self.endpoint.input_batch(now, &mut batch[..admitted])
-                        {
-                            self.input_failed(&Error::Tcp(batch_err), &[]);
-                        }
-                        self.host.take_endpoint_progress(&mut self.endpoint);
-                    }
+                    self.flush_input_batch(now, &mut batch[..admitted]);
                     self.input_failed(&error.into(), ip);
                     return Ok(admitted + 1);
                 }
@@ -2823,12 +2836,7 @@ impl<P: PacketIo> Network<P> {
                 };
                 admitted += 1;
             }
-            if admitted != 0 {
-                if let Err(error) = self.endpoint.input_batch(now, &mut batch[..admitted]) {
-                    self.input_failed(&Error::Tcp(error), &[]);
-                }
-                self.host.take_endpoint_progress(&mut self.endpoint);
-            }
+            self.flush_input_batch(now, &mut batch[..admitted]);
             return Ok(admitted);
         }
 
@@ -2930,15 +2938,19 @@ impl<P: PacketIo> Network<P> {
                     let (mut frame, mut packet) =
                         match self.io.promote_rx_slot_with_metadata(slot.slot_token) {
                             Ok(Some(pair)) => pair,
-                            Ok(None) => break,
+                            Ok(None) => {
+                                self.flush_input_batch(now, &mut batch[..admitted]);
+                                return Ok(admitted + 1);
+                            }
                             Err(e)
                                 if matches!(
                                     e.kind(),
                                     io::ErrorKind::InvalidData | io::ErrorKind::Unsupported
                                 ) =>
                             {
+                                self.flush_input_batch(now, &mut batch[..admitted]);
                                 self.drop_received(DropReason::DevHdr, &[]);
-                                break;
+                                return Ok(admitted + 1);
                             }
                             Err(e) => return Err(Error::Backend(e)),
                         };
@@ -2950,24 +2962,21 @@ impl<P: PacketIo> Network<P> {
                     let fbytes =
                         unsafe { core::slice::from_raw_parts(frame.as_ptr(), frame.len()) };
                     let Some((_, ip)) = fbytes.split_first_chunk::<14>() else {
-                        break;
+                        self.flush_input_batch(now, &mut batch[..admitted]);
+                        self.drop_received(DropReason::DevHdr, &[]);
+                        return Ok(admitted + 1);
                     };
                     let Some(tcp6) = ntcp_ip6::PlainTcp6::parse(ip) else {
-                        break;
+                        self.flush_input_batch(now, &mut batch[..admitted]);
+                        self.drop_received(DropReason::DevHdr, &[]);
+                        return Ok(admitted + 1);
                     };
                     let metadata = self.receive_metadata(&packet);
                     if let Err(error) =
                         self.host
                             .admit_plain_tcp6(&self.endpoint, self.ingress, now, tcp6, metadata)
                     {
-                        if admitted != 0 {
-                            if let Err(batch_err) =
-                                self.endpoint.input_batch(now, &mut batch[..admitted])
-                            {
-                                self.input_failed(&Error::Tcp(batch_err), &[]);
-                            }
-                            self.host.take_endpoint_progress(&mut self.endpoint);
-                        }
+                        self.flush_input_batch(now, &mut batch[..admitted]);
                         self.input_failed(&error.into(), ip);
                         return Ok(admitted + 1);
                     }
@@ -2982,12 +2991,10 @@ impl<P: PacketIo> Network<P> {
                     admitted += 1;
                 }
             }
-            if admitted != 0 {
-                if let Err(error) = self.endpoint.input_batch(now, &mut batch[..admitted]) {
-                    self.input_failed(&Error::Tcp(error), &[]);
-                }
-                self.host.take_endpoint_progress(&mut self.endpoint);
+            if pure_ack && admitted < 2 {
+                return Ok(0);
             }
+            self.flush_input_batch(now, &mut batch[..admitted]);
             return Ok(admitted);
         }
 
