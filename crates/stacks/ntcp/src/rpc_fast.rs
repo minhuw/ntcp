@@ -252,7 +252,7 @@ impl Default for RpcFastConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            min_pto_us: 2_000,
+            min_pto_us: 40_000,
             idle_sweep_us: 1_800_000_000,
         }
     }
@@ -313,18 +313,24 @@ impl Default for RpcSlotMeta {
 }
 
 impl RpcSlotMeta {
-    /// Reconstruct a 64-bit caller `Instant` from a 32-bit microsecond clock
-    /// value anchored at `enter_now_us64`.
+    /// Reconstruct a 64-bit microsecond timestamp from a 32-bit microsecond
+    /// clock value anchored at `enter_now_us64`.
     #[inline]
-    pub(crate) fn instant_from_us32(&self, us32: u32, timebase: crate::CallerTimebase) -> Instant {
+    pub(crate) fn us64_from_us32(&self, us32: u32) -> u64 {
         let delta = us32.wrapping_sub(self.enter_now_us64 as u32);
-        let us64 = if delta < 0x8000_0000 {
+        if delta < 0x8000_0000 {
             self.enter_now_us64.saturating_add(u64::from(delta))
         } else {
             self.enter_now_us64
                 .saturating_sub(u64::from(0u32.wrapping_sub(delta)))
-        };
-        timebase.ticks_from_us(us64)
+        }
+    }
+
+    /// Reconstruct a 64-bit caller `Instant` from a 32-bit microsecond clock
+    /// value anchored at `enter_now_us64`.
+    #[inline]
+    pub(crate) fn instant_from_us32(&self, us32: u32, timebase: crate::CallerTimebase) -> Instant {
+        timebase.ticks_from_us(self.us64_from_us32(us32))
     }
 
     #[inline]
@@ -471,6 +477,7 @@ impl Endpoint {
         // SRTT/RTTVAR/RTO + exact 1 us RACK min_rtt (RFC 8985 §6.2).
         let mut retired_tx_slot = RPC_NONE_U16;
         let mut tx_wrapped = false;
+        let mut cold_rtt_us = 0u32;
         if (hot_flags & RPC_FLAG_HAS_FLIGHT) != 0 {
             retired_tx_slot = hot.tx_slot;
             hot.tx_slot = RPC_NONE_U16;
@@ -500,9 +507,12 @@ impl Endpoint {
                 let rto_16us = rto_us.div_ceil(16).max(u32::from(self.rpc_rto_min_16us));
                 hot.rto_16us = rto_16us.min(u32::from(u16::MAX)) as u16;
 
-                // RFC 8985 §6.2: exact 1 us min_rtt tracking (0..65.534 ms).
+                // RFC 8985 §6.2: exact 1 us min_rtt tracking (0..65.534 ms);
+                // rare WAN RTTs >= 65.535 ms sample directly into Rack.
                 if rtt_us < u32::from(hot.min_rtt_us) {
                     hot.min_rtt_us = rtt_us as u16;
+                } else if rtt_us >= u32::from(RPC_MIN_RTT_COLD) {
+                    cold_rtt_us = rtt_us;
                 }
             }
         }
@@ -527,9 +537,14 @@ impl Endpoint {
             }
         };
 
-        // 4 GiB wrap-hi guards (cold branch taken at most once every 4 GiB).
-        if tx_wrapped | rx_wrapped {
-            self.rpc_record_wrap_hi(idx, tx_wrapped, rx_wrapped);
+        // 4 GiB wrap-hi guards and rare >=65.535 ms WAN min_rtt sampling.
+        if tx_wrapped | rx_wrapped | (cold_rtt_us != 0) {
+            if tx_wrapped | rx_wrapped {
+                self.rpc_record_wrap_hi(idx, tx_wrapped, rx_wrapped);
+            }
+            if cold_rtt_us != 0 {
+                self.rpc_record_cold_min_rtt(idx, cold_rtt_us, burst_now_us);
+            }
         }
 
         outcome
@@ -586,17 +601,27 @@ impl Endpoint {
             tcp_hdr_out[28..32].copy_from_slice(&hot.ts_recent.to_be_bytes());
         }
 
+        let prev_tx_us = hot.last_tx_us;
         let replaced_tx_slot = hot.tx_slot;
+        let neigh_id = hot.neigh_id;
+        let ipv4_dst_be = hot.ipv4_dst;
         hot.snd_nxt = seq.wrapping_add(u32::from(reply_len));
         hot.last_tx_us = burst_now_us;
         hot.hot_flags =
             (hot_flags | RPC_FLAG_HAS_FLIGHT) & !(RPC_FLAG_ACK_PENDING | RPC_FLAG_ACK_DELAYED);
         hot.tx_slot = new_tx_slot;
 
+        // Every 2^23 us (~8.39 s), flush the current window's `min_rtt_us` into
+        // `Rack`'s 300 s sliding window (RFC 8985 §6.2) and re-anchor
+        // `enter_now_us64` so long-lived fast flows never age out or wrap.
+        if ((burst_now_us ^ prev_tx_us) >> 23) != 0 {
+            self.rpc_roll_min_rtt_window(idx, burst_now_us);
+        }
+
         RpcTxOutcome::Fast {
             tcp_header_len,
-            neigh_id: hot.neigh_id,
-            ipv4_dst_be: hot.ipv4_dst,
+            neigh_id,
+            ipv4_dst_be,
             replaced_tx_slot,
         }
     }
@@ -697,6 +722,46 @@ impl Endpoint {
         Some(hot)
     }
 
+    /// Effective single-flight PTO interval (microseconds) for `slot`, matching
+    /// `Connection::single_tlp_interval(1)` capped by `RTO` (RFC 8985 §7.2:
+    /// `min(2 * SRTT + peer_max_ack_delay_us, RTO)` once SRTT is sampled, else
+    /// `min(1_000_000, RTO)`).
+    #[inline]
+    pub fn rpc_effective_pto_us(&self, slot: u32) -> u32 {
+        let cfg = &self.config.connection;
+        let peer_delay_us = cfg.peer_max_ack_delay_us;
+        let fallback_rto_us = cfg.rto_min_us.max(1_000);
+        let Some(hot) = self.hot_rpc.get(slot as usize) else {
+            return fallback_rto_us.min(u64::from(u32::MAX)) as u32;
+        };
+        let rto_us = if hot.rto_16us != 0 {
+            u64::from(hot.rto_16us) * 16
+        } else {
+            fallback_rto_us
+        };
+        let pto_us = if hot.srtt_us8 != 0 {
+            let srtt_us = u64::from(hot.srtt_us8 >> 3);
+            srtt_us.saturating_mul(2).saturating_add(peer_delay_us)
+        } else {
+            1_000_000
+        };
+        pto_us.min(rto_us).max(1).min(u64::from(u32::MAX)) as u32
+    }
+
+    /// Endpoint-wide lower bound (microseconds) on any single-flight PTO timer
+    /// (RFC 8985 §7.2: `min(peer_max_ack_delay_us, rto_min_us)` when peer ACK
+    /// delay is configured, else `min(40_000, rto_min_us)`).
+    #[inline]
+    pub fn rpc_default_min_pto_us(&self) -> u32 {
+        let cfg = &self.config.connection;
+        let bound = if cfg.peer_max_ack_delay_us != 0 {
+            cfg.peer_max_ack_delay_us.min(cfg.rto_min_us).min(1_000_000)
+        } else {
+            cfg.rto_min_us.min(40_000)
+        };
+        bound.max(1).min(u64::from(u32::MAX)) as u32
+    }
+
     /// Promote a lingering in-flight RPC connection from the O(1) FIFO ring
     /// into the general loss timer (`wheel.rs`) and cold recovery path.
     ///
@@ -793,6 +858,57 @@ impl Endpoint {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn rpc_roll_min_rtt_window(&mut self, idx: usize, burst_now_us: u32) {
+        let timebase = self.config.connection.timebase;
+        let now_us64 = self.rpc_cold_meta[idx].us64_from_us32(burst_now_us);
+        self.rpc_cold_meta[idx].enter_now_us64 = now_us64;
+        let min_rtt_us = self.hot_rpc[idx].min_rtt_us;
+        if min_rtt_us != RPC_MIN_RTT_COLD {
+            self.hot_rpc[idx].min_rtt_us = RPC_MIN_RTT_COLD;
+            if let Some(s) = self.slots.get_mut(idx).and_then(Option::as_mut) {
+                let min_ticks = timebase.ticks_from_us(u64::from(min_rtt_us));
+                let now_instant = timebase.ticks_from_us(now_us64);
+                s.connection.rpc_sample_min_rtt(min_ticks, now_instant);
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn rpc_record_cold_min_rtt(&mut self, idx: usize, rtt_us: u32, burst_now_us: u32) {
+        let timebase = self.config.connection.timebase;
+        let now_instant = self.rpc_cold_meta[idx].instant_from_us32(burst_now_us, timebase);
+        if let Some(s) = self.slots.get_mut(idx).and_then(Option::as_mut) {
+            s.connection
+                .rpc_sample_min_rtt(timebase.ticks_from_us(u64::from(rtt_us)), now_instant);
+        }
+    }
+
+    /// Evict active fast-path connections when the endpoint enters memory
+    /// pressure so receive windows and pruning match the ordinary path exactly.
+    #[inline(always)]
+    pub(crate) fn rpc_check_memory_pressure(&mut self) {
+        if self.rpc_fast_active != 0 && self.memory_pressure() {
+            self.rpc_sync_fast_for_pressure();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn rpc_sync_fast_for_pressure(&mut self) {
+        let len = self.hot_rpc.len();
+        for idx in 0..len {
+            if self.hot_rpc[idx].fast_ok() {
+                let _ = self.rpc_sync_to_cold_slot(idx);
+                if let Some(s) = self.slots.get_mut(idx).and_then(Option::as_mut) {
+                    s.connection.memory_pressure = true;
+                }
+            }
+        }
+    }
+
     /// Synchronize one slot from `HotRpcConn` back to cold `Connection` before
     /// any slow-path inspection or mutation. Single predicted-not-taken check
     /// when no connections are active on the fast path.
@@ -862,6 +978,7 @@ impl Endpoint {
         meta.tx_wrap_hi = 0;
 
         self.hot_rpc[index].hot_flags &= !RPC_FAST_OK;
+        self.hot_rpc[index].min_rtt_us = RPC_MIN_RTT_COLD;
         self.rpc_fast_active = self.rpc_fast_active.saturating_sub(1);
 
         Some(RpcSlowSync {
@@ -897,7 +1014,7 @@ impl Endpoint {
         };
         let neigh_id = meta.neigh_id;
         let path_mtu_payload = meta.path_mtu_payload;
-        if neigh_id == RPC_NONE_U16 {
+        if neigh_id == RPC_NONE_U16 || self.memory_pressure() {
             return false;
         }
         if self.hot_rpc[index].fast_ok() || self.hot_rpc[index].has_flight() {
@@ -906,7 +1023,7 @@ impl Endpoint {
         if self.slot_output_reserved(index) {
             return false;
         }
-        let Some(s) = self.slots.get(index).and_then(Option::as_ref) else {
+        let Some(s) = self.slots.get_mut(index).and_then(Option::as_mut) else {
             return false;
         };
         if !s.mapped
@@ -917,6 +1034,9 @@ impl Endpoint {
         {
             return false;
         }
+        // Pressure has cleared (`!self.budget.under_pressure()` above); refresh
+        // the connection's cached pressure flag before checking eligibility.
+        s.connection.memory_pressure = false;
         let Some(hot) = s.connection.rpc_fast_candidate(
             neigh_id,
             path_mtu_payload,
@@ -1073,27 +1193,18 @@ mod tests {
 
     /// Establish a real IPv4 TCP connection between `client` and `server` and
     /// return `(client_ep, server_ep, client_id, server_id, now)`.
-    fn establish_pair(
-        timestamps: bool,
-        offload: bool,
+    fn establish_pair_with_cfg(
+        client_cfg: EndpointConfig,
+        server_cfg: EndpointConfig,
     ) -> (Endpoint, Endpoint, ConnectionId, ConnectionId, Instant) {
         let client_addr = SocketAddr::new(IpAddr::V4(CLIENT_IP), CLIENT_PORT);
         let server_addr = SocketAddr::new(IpAddr::V4(SERVER_IP), SERVER_PORT);
+        let offload = server_cfg.connection.tcp_checksum_offload;
 
-        let mut client = Endpoint::for_local_address(
-            rpc_endpoint_config(timestamps, false),
-            [1; 32],
-            1_000,
-            IpAddr::V4(CLIENT_IP),
-        )
-        .unwrap();
-        let mut server = Endpoint::for_local_address(
-            rpc_endpoint_config(timestamps, offload),
-            [2; 32],
-            1_000,
-            IpAddr::V4(SERVER_IP),
-        )
-        .unwrap();
+        let mut client =
+            Endpoint::for_local_address(client_cfg, [1; 32], 1_000, IpAddr::V4(CLIENT_IP)).unwrap();
+        let mut server =
+            Endpoint::for_local_address(server_cfg, [2; 32], 1_000, IpAddr::V4(SERVER_IP)).unwrap();
 
         let listener = server.listen(server_addr, 8).unwrap();
         let cid = client.connect(1_000, client_addr, server_addr).unwrap();
@@ -1120,6 +1231,16 @@ mod tests {
         assert_eq!(server.state(sid).unwrap(), State::Established);
         assert_eq!(client.state(cid).unwrap(), State::Established);
         (client, server, cid, sid, 1_150)
+    }
+
+    fn establish_pair(
+        timestamps: bool,
+        offload: bool,
+    ) -> (Endpoint, Endpoint, ConnectionId, ConnectionId, Instant) {
+        establish_pair_with_cfg(
+            rpc_endpoint_config(timestamps, false),
+            rpc_endpoint_config(timestamps, offload),
+        )
     }
 
     fn server_key() -> RpcDemuxKey {
@@ -2030,5 +2151,492 @@ mod tests {
         let ack_seg = wire::parse_unchecked(server_to_client_ip(), &delayed_ack_pkts[0].1).unwrap();
         assert_eq!(ack_seg.header.acknowledgment, c_seq);
         assert!(ack_seg.payload.is_empty());
+    }
+
+    #[test]
+    fn promoted_flight_matches_ordinary_tlp_and_rto_deadlines_after_long_fast_run() {
+        // Use peer_max_ack_delay_us = 40 ms (< rto_min_us = 200 ms) so TLP PTO
+        // (~40 ms) and RTO (200 ms) are distinct and both verified to the tick.
+        let mut s_cfg = rpc_endpoint_config(true, true);
+        s_cfg.connection.peer_max_ack_delay_us = 40_000;
+        let (_client, mut server, _cid, sid, _now) =
+            establish_pair_with_cfg(rpc_endpoint_config(true, false), s_cfg);
+        let slot = sid.index() as u32;
+        let key = server_key();
+        server.rpc_set_fast_egress(sid, 1, 1480);
+        assert_eq!(server.rpc_default_min_pto_us(), 40_000);
+
+        let hot0 = *server.rpc_slot_hot(slot).unwrap();
+        let peer_wnd = (hot0.pred_flags & 0xffff) as u16;
+        let mut c_seq = hot0.rcv_nxt;
+        let mut c_ack = hot0.snd_nxt;
+        let mut c_ts = hot0.ts_recent.wrapping_add(1);
+        let mut hdr = [0u8; 32];
+
+        // Advance wall clock by 20 seconds across fast-path rounds so cold
+        // `Connection::now` would be 20s stale if `rpc_sync_from_hot` failed to
+        // advance it! (Step every 100ms < 200ms RTO, 200 us RTT.)
+        let mut t = 2_000u64;
+        for i in 0..200u32 {
+            let req = b"ping";
+            let pkt = build_client_segment(
+                c_seq,
+                c_ack,
+                ACK | PSH,
+                peer_wnd,
+                Some((c_ts, 0)),
+                req,
+            );
+            assert!(matches!(
+                server.rpc_rx_accept(slot, t as u32, key, &pkt),
+                RpcRxOutcome::FastData { .. }
+            ));
+            c_seq = c_seq.wrapping_add(req.len() as u32);
+            c_ts = c_ts.wrapping_add(1);
+
+            let reply = b"pong";
+            assert!(matches!(
+                server.rpc_tx_reply(slot, t as u32, (t / 1000) as u32, reply.len() as u16, (i % 64) as u16, &mut hdr),
+                RpcTxOutcome::Fast { .. }
+            ));
+            c_ack = c_ack.wrapping_add(reply.len() as u32);
+
+            // Ack reply 200 us later via pure ACK so RTT converges to 200 us.
+            t += 200;
+            let ack = build_client_segment(c_seq, c_ack, ACK, peer_wnd, Some((c_ts, 0)), &[]);
+            assert!(matches!(
+                server.rpc_rx_accept(slot, t as u32, key, &ack),
+                RpcRxOutcome::FastPureAck { .. }
+            ));
+            c_ts = c_ts.wrapping_add(1);
+            t += 99_800;
+        }
+        assert!(t > 20_000_000);
+
+        // Send a reply at `t_tx` (~20 s), advance Endpoint clock to `t_tx + 1 ms`,
+        // and evict the flight via `rpc_retire_evicted_slot` WITHOUT calling
+        // `rpc_promote_timeout` (exact RpcRetxRing eviction scenario!).
+        let t_tx = t;
+        let reply = b"evicted-after-20s-fast-run";
+        assert!(matches!(
+            server.rpc_tx_reply(slot, t_tx as u32, (t_tx / 1000) as u32, reply.len() as u16, 7, &mut hdr),
+            RpcTxOutcome::Fast { .. }
+        ));
+        let expected_pto = u64::from(server.rpc_effective_pto_us(slot));
+        assert!(
+            expected_pto >= 40_000 && expected_pto <= 41_000,
+            "expected single-flight PTO ~40.4ms, got {expected_pto} us"
+        );
+
+        server.on_timeout(t_tx + 1_000, 16).unwrap();
+        assert!(server.rpc_retire_evicted_slot(slot, reply));
+
+        let (tlp_dl, rto_dl) = server.slots[slot as usize]
+            .as_ref()
+            .unwrap()
+            .connection
+            .rpc_test_loss_deadlines();
+        assert_eq!(
+            tlp_dl,
+            Some(t_tx + expected_pto),
+            "TLP deadline must anchor to last_tx_instant + PTO, not stale pre-graduation now"
+        );
+        assert_eq!(rto_dl, Some(t_tx + 200_000));
+
+        // Advancing 5 ms later must emit ZERO spurious TLP probes or RTO timeouts!
+        server.on_timeout(t_tx + 5_000, 16).unwrap();
+        assert!(drain_tx(&mut server, t_tx + 5_000).is_empty());
+        assert_eq!(server.loss_counters().loss_probes, 0);
+        assert_eq!(server.loss_counters().timeouts, 0);
+
+        // Calling `rpc_promote_timeout` must NOT push the anchored TLP deadline forward.
+        assert!(server.rpc_promote_timeout(slot, t_tx + 5_000));
+        let (tlp_after_promote, rto_after_promote) = server.slots[slot as usize]
+            .as_ref()
+            .unwrap()
+            .connection
+            .rpc_test_loss_deadlines();
+        assert_eq!(tlp_after_promote, tlp_dl);
+        assert_eq!(rto_after_promote, rto_dl);
+
+        // At exact `t_tx + expected_pto`, real TLP fires once (retransmitting `reply`).
+        let t_tlp = t_tx + expected_pto;
+        server.on_timeout(t_tlp, 16).unwrap();
+        let tlp_pkts = drain_tx(&mut server, t_tlp);
+        assert_eq!(tlp_pkts.len(), 1);
+        assert_eq!(server.loss_counters().loss_probes, 1);
+        assert_eq!(server.loss_counters().timeouts, 0);
+
+        // Deliver cumulative ACK + 2-byte post-TLP fresh turn -> cleanly re-graduates.
+        c_ack = c_ack.wrapping_add(reply.len() as u32);
+        let ack_pkt = build_client_segment(c_seq, c_ack, ACK, peer_wnd, Some((c_ts, 0)), &[]);
+        server.input(t_tlp + 200, client_to_server_ip(), &ack_pkt).unwrap();
+        server.write(sid, b"ok").unwrap();
+        let post = drain_tx(&mut server, t_tlp + 300);
+        assert_eq!(post.len(), 1);
+        c_ack = c_ack.wrapping_add(2);
+        let ack_post =
+            build_client_segment(c_seq, c_ack, ACK, peer_wnd, Some((c_ts.wrapping_add(1), 0)), &[]);
+        server.input(t_tlp + 500, client_to_server_ip(), &ack_post).unwrap();
+        assert!(server.rpc_slot_hot(slot).unwrap().fast_ok());
+    }
+
+    #[test]
+    fn adaptive_ack_quick_budget_gates_graduation_until_exhausted() {
+        let mut s_cfg = rpc_endpoint_config(true, true);
+        s_cfg.connection.adaptive_ack = true;
+        s_cfg.connection.delayed_ack_us = 40_000;
+        let (mut client, mut server, cid, sid, mut now) =
+            establish_pair_with_cfg(rpc_endpoint_config(true, false), s_cfg);
+        let slot = sid.index() as u32;
+
+        // With `adaptive_ack = true`, the connection must NOT graduate before
+        // initializing and exhausting its initial `ack_quick` budget.
+        server.rpc_set_fast_egress(sid, 2, 1480);
+        assert!(
+            !server.rpc_slot_hot(slot).unwrap().fast_ok(),
+            "adaptive_ack connection must stay off fast path until ack_quick drains to 0"
+        );
+
+        // Run interactive ping-pong turns through client <-> server until `ack_quick == 0`.
+        let mut buf = [0u8; 64];
+        let mut saw_quick_ack = false;
+        for round in 0..24u32 {
+            assert_eq!(client.write(cid, b"req").unwrap(), 3);
+            now += 100;
+            for (ip, pkt) in drain_tx(&mut client, now) {
+                server.input(now, ip, &pkt).unwrap();
+            }
+            let quick = server.slots[slot as usize]
+                .as_ref()
+                .unwrap()
+                .connection
+                .rpc_test_ack_quick();
+            if round == 0 {
+                assert!(quick > 0, "first segment must initialize ack_quick budget");
+                saw_quick_ack = true;
+            }
+            if quick > 0 {
+                assert!(
+                    !server.rpc_slot_hot(slot).unwrap().fast_ok(),
+                    "must not graduate while ack_quick == {quick} > 0"
+                );
+            }
+            // Drain any immediate quick-ACK before reading/replying.
+            for (ip, mut seg) in drain_tx(&mut server, now) {
+                seg[16] = 0;
+                seg[17] = 0;
+                let full = wire::checksum(ip, &seg).unwrap();
+                seg[16..18].copy_from_slice(&full.to_be_bytes());
+                client.input(now, ip, &seg).unwrap();
+            }
+            assert_eq!(server.read(sid, &mut buf).unwrap(), 3);
+            if server.rpc_slot_hot(slot).unwrap().fast_ok() {
+                assert_eq!(
+                    server.slots[slot as usize]
+                        .as_ref()
+                        .unwrap()
+                        .connection
+                        .rpc_test_ack_quick(),
+                    0
+                );
+                break;
+            }
+            assert_eq!(server.write(sid, b"rsp").unwrap(), 3);
+            now += 100;
+            for (ip, mut seg) in drain_tx(&mut server, now) {
+                seg[16] = 0;
+                seg[17] = 0;
+                let full = wire::checksum(ip, &seg).unwrap();
+                seg[16..18].copy_from_slice(&full.to_be_bytes());
+                client.input(now, ip, &seg).unwrap();
+            }
+            assert_eq!(client.read(cid, &mut buf).unwrap(), 3);
+            now += 100;
+            for (ip, pkt) in drain_tx(&mut client, now) {
+                server.input(now, ip, &pkt).unwrap();
+            }
+        }
+        assert!(saw_quick_ack);
+        assert!(
+            server.rpc_slot_hot(slot).unwrap().fast_ok(),
+            "connection must automatically graduate once ack_quick reaches 0"
+        );
+    }
+
+    #[test]
+    fn min_rtt_sliding_window_ages_out_across_long_fast_path_run() {
+        let mut s_cfg = rpc_endpoint_config(true, true);
+        s_cfg.connection.rto_min_us = 1_000_000;
+        let (_client, mut server, _cid, sid, _now) =
+            establish_pair_with_cfg(rpc_endpoint_config(true, false), s_cfg);
+        let slot = sid.index() as u32;
+        let key = server_key();
+        server.rpc_set_fast_egress(sid, 1, 1480);
+
+        let hot0 = *server.rpc_slot_hot(slot).unwrap();
+        let peer_wnd = (hot0.pred_flags & 0xffff) as u16;
+        let mut c_seq = hot0.rcv_nxt;
+        let mut c_ack = hot0.snd_nxt;
+        let mut c_ts = hot0.ts_recent.wrapping_add(1);
+        let mut hdr = [0u8; 32];
+
+        // Phase 1 (t = 1s): observe a fast 20 us RTT on the fast path.
+        let mut t = 1_000_000u64;
+        let pkt = build_client_segment(c_seq, c_ack, ACK | PSH, peer_wnd, Some((c_ts, 0)), b"a");
+        assert!(matches!(
+            server.rpc_rx_accept(slot, t as u32, key, &pkt),
+            RpcRxOutcome::FastData { .. }
+        ));
+        c_seq = c_seq.wrapping_add(1);
+        c_ts = c_ts.wrapping_add(1);
+        assert!(matches!(
+            server.rpc_tx_reply(slot, t as u32, (t / 1000) as u32, 1, 1, &mut hdr),
+            RpcTxOutcome::Fast { .. }
+        ));
+        c_ack = c_ack.wrapping_add(1);
+        t += 20;
+        let ack = build_client_segment(c_seq, c_ack, ACK, peer_wnd, Some((c_ts, 0)), &[]);
+        assert!(matches!(
+            server.rpc_rx_accept(slot, t as u32, key, &ack),
+            RpcRxOutcome::FastPureAck { .. }
+        ));
+        c_ts = c_ts.wrapping_add(1);
+        assert_eq!(server.rpc_slot_hot(slot).unwrap().min_rtt_us, 20);
+
+        // Phase 2: path migrates to 500 us RTT and stays on the fast path for
+        // 450 seconds (> 300s..400s RACK sliding window). Step by 0.5s (< 1s RTO).
+        for step in 0..900u32 {
+            t += 500_000;
+            let req = build_client_segment(
+                c_seq,
+                c_ack,
+                ACK | PSH,
+                peer_wnd,
+                Some((c_ts, 0)),
+                b"m",
+            );
+            assert!(matches!(
+                server.rpc_rx_accept(slot, t as u32, key, &req),
+                RpcRxOutcome::FastData { .. }
+            ));
+            c_seq = c_seq.wrapping_add(1);
+            c_ts = c_ts.wrapping_add(1);
+            assert!(matches!(
+                server.rpc_tx_reply(slot, t as u32, (t / 1000) as u32, 1, (step % 64) as u16, &mut hdr),
+                RpcTxOutcome::Fast { .. }
+            ));
+            c_ack = c_ack.wrapping_add(1);
+            t += 500;
+            let ack = build_client_segment(c_seq, c_ack, ACK, peer_wnd, Some((c_ts, 0)), &[]);
+            assert!(matches!(
+                server.rpc_rx_accept(slot, t as u32, key, &ack),
+                RpcRxOutcome::FastPureAck { .. }
+            ));
+            c_ts = c_ts.wrapping_add(1);
+        }
+
+        // Sync to cold and verify the ancient 20 us minimum expired cleanly!
+        server.on_timeout(t, 16).unwrap();
+        server.rpc_invalidate_slot(slot).unwrap();
+        assert_eq!(
+            server.transport_info(sid).unwrap().min_rtt_us,
+            Some(500),
+            "20 us min_rtt must expire from Rack's 300s sliding window across long fast runs"
+        );
+    }
+
+    #[test]
+    fn memory_pressure_invalidates_fast_path_and_blocks_rearm_until_cleared() {
+        let mut s_cfg = rpc_endpoint_config(true, true);
+        s_cfg.max_buffer_bytes = 64 * 1024;
+        s_cfg.buffer_pressure_bytes = Some(16 * 1024);
+        s_cfg.buffer_low_bytes = Some(8 * 1024);
+        let c_cfg = rpc_endpoint_config(true, false);
+
+        let mut server =
+            Endpoint::for_local_address(s_cfg, [0x51; 32], 1_000, IpAddr::V4(SERVER_IP)).unwrap();
+        let mut client =
+            Endpoint::for_local_address(c_cfg, [0x52; 32], 1_000, IpAddr::V4(CLIENT_IP)).unwrap();
+        let listener = server
+            .listen(SocketAddr::new(IpAddr::V4(SERVER_IP), SERVER_PORT), 4)
+            .unwrap();
+
+        let mut now = 1_000u64;
+        let establish_one = |client: &mut Endpoint, server: &mut Endpoint, cport: u16, now: &mut u64| {
+            let cid = client
+                .connect(
+                    *now,
+                    SocketAddr::new(IpAddr::V4(CLIENT_IP), cport),
+                    SocketAddr::new(IpAddr::V4(SERVER_IP), SERVER_PORT),
+                )
+                .unwrap();
+            let mut sid = None;
+            for _ in 0..8 {
+                for (ip, pkt) in drain_tx(client, *now) {
+                    server.input(*now, ip, &pkt).unwrap();
+                }
+                if sid.is_none() {
+                    sid = server.accept(listener).ok();
+                }
+                *now += 100;
+                for (ip, mut seg) in drain_tx(server, *now) {
+                    seg[16] = 0;
+                    seg[17] = 0;
+                    let full = wire::checksum(ip, &seg).unwrap();
+                    seg[16..18].copy_from_slice(&full.to_be_bytes());
+                    client.input(*now, ip, &seg).unwrap();
+                }
+                *now += 100;
+                if sid.is_some()
+                    && server.state(sid.unwrap()).unwrap() == State::Established
+                    && client.state(cid).unwrap() == State::Established
+                {
+                    break;
+                }
+            }
+            (cid, sid.unwrap())
+        };
+
+        let (_cid_a, sid_a) = establish_one(&mut client, &mut server, CLIENT_PORT, &mut now);
+        let (cid_b, sid_b) = establish_one(&mut client, &mut server, CLIENT_PORT + 1, &mut now);
+        let slot_a = sid_a.index() as u32;
+
+        // Graduate connection A onto RPC_FAST_OK while outside memory pressure.
+        server.rpc_set_fast_egress(sid_a, 1, 1480);
+        assert!(server.rpc_slot_hot(slot_a).unwrap().fast_ok());
+        assert!(!server.memory_pressure());
+
+        // Write 24 KiB on connection B to push the endpoint over its 16 KiB
+        // memory-pressure threshold.
+        let big = vec![0x5a; 24 * 1024];
+        assert_eq!(server.write(sid_b, &big).unwrap(), big.len());
+        assert!(server.memory_pressure());
+        assert!(
+            !server.rpc_slot_hot(slot_a).unwrap().fast_ok(),
+            "entering memory pressure must immediately evict active fast-path slots"
+        );
+
+        // Attempting to re-arm while still under memory pressure must be rejected.
+        server.rpc_set_fast_egress(sid_a, 1, 1480);
+        assert!(!server.rpc_slot_hot(slot_a).unwrap().fast_ok());
+
+        // Drain & acknowledge connection B so buffer usage drops below low watermark.
+        now += 100;
+        let mut read_buf = vec![0u8; 32 * 1024];
+        for _ in 0..8 {
+            for (ip, mut seg) in drain_tx(&mut server, now) {
+                seg[16] = 0;
+                seg[17] = 0;
+                let full = wire::checksum(ip, &seg).unwrap();
+                seg[16..18].copy_from_slice(&full.to_be_bytes());
+                client.input(now, ip, &seg).unwrap();
+            }
+            let _ = client.read(cid_b, &mut read_buf);
+            now += 100;
+            for (ip, pkt) in drain_tx(&mut client, now) {
+                server.input(now, ip, &pkt).unwrap();
+            }
+            if !server.memory_pressure() {
+                break;
+            }
+        }
+        assert!(!server.memory_pressure());
+        server.rpc_set_fast_egress(sid_a, 1, 1480);
+        assert!(
+            server.rpc_slot_hot(slot_a).unwrap().fast_ok(),
+            "connection must cleanly re-graduate once memory pressure clears"
+        );
+    }
+
+    #[test]
+    fn fast_path_ooo_dsack_window_shrink_and_large_write_handoff() {
+        let (_client, mut server, _cid, sid, _now) = establish_pair(true, true);
+        let slot = sid.index() as u32;
+        let key = server_key();
+        server.rpc_set_fast_egress(sid, 4, 1480);
+
+        let hot0 = *server.rpc_slot_hot(slot).unwrap();
+        let peer_wnd = (hot0.pred_flags & 0xffff) as u16;
+        let mut c_seq = hot0.rcv_nxt;
+        let mut c_ack = hot0.snd_nxt;
+        let mut c_ts = hot0.ts_recent.wrapping_add(1);
+        let mut read_buf = [0u8; 64];
+
+        // 1. Out-of-order segment (`seq = c_seq + 4`) -> SlowPath -> SACK -> gap fill -> re-arm.
+        let ooo = build_client_segment(
+            c_seq.wrapping_add(4),
+            c_ack,
+            ACK | PSH,
+            peer_wnd,
+            Some((c_ts, 0)),
+            b"TAIL",
+        );
+        assert_eq!(server.rpc_rx_accept(slot, 10_000, key, &ooo), RpcRxOutcome::SlowPath);
+        server.input(10_000, client_to_server_ip(), &ooo).unwrap();
+        assert!(!server.rpc_slot_hot(slot).unwrap().fast_ok());
+        assert_eq!(drain_tx(&mut server, 10_000).len(), 1); // SACK dup-ACK
+
+        let gap = build_client_segment(
+            c_seq,
+            c_ack,
+            ACK | PSH,
+            peer_wnd,
+            Some((c_ts.wrapping_add(1), 0)),
+            b"HEAD",
+        );
+        server.input(10_100, client_to_server_ip(), &gap).unwrap();
+        let _ = drain_tx(&mut server, 10_100);
+        assert_eq!(server.read(sid, &mut read_buf).unwrap(), 8);
+        assert_eq!(&read_buf[..8], b"HEADTAIL");
+        c_seq = c_seq.wrapping_add(8);
+        c_ts = c_ts.wrapping_add(2);
+        assert!(server.rpc_slot_hot(slot).unwrap().fast_ok());
+
+        // 2. Duplicate segment (old `seq = c_seq - 8`) -> SlowPath -> DSACK -> still re-arms.
+        let dup = build_client_segment(
+            c_seq.wrapping_sub(8),
+            c_ack,
+            ACK | PSH,
+            peer_wnd,
+            Some((c_ts, 0)),
+            b"HEAD",
+        );
+        assert_eq!(server.rpc_rx_accept(slot, 10_200, key, &dup), RpcRxOutcome::SlowPath);
+        server.input(10_200, client_to_server_ip(), &dup).unwrap();
+        let dsack_pkts = drain_tx(&mut server, 10_200);
+        assert_eq!(dsack_pkts.len(), 1);
+        assert!(server.rpc_slot_hot(slot).unwrap().fast_ok());
+
+        // 3. Peer window shrink to 0 -> SlowPath -> reopen -> re-arms.
+        c_ts = c_ts.wrapping_add(1);
+        let zwin = build_client_segment(c_seq, c_ack, ACK, 0, Some((c_ts, 0)), &[]);
+        assert_eq!(server.rpc_rx_accept(slot, 10_300, key, &zwin), RpcRxOutcome::SlowPath);
+        server.input(10_300, client_to_server_ip(), &zwin).unwrap();
+        assert!(!server.rpc_slot_hot(slot).unwrap().fast_ok());
+        c_ts = c_ts.wrapping_add(1);
+        let open = build_client_segment(c_seq, c_ack, ACK, peer_wnd, Some((c_ts, 0)), &[]);
+        server.input(10_400, client_to_server_ip(), &open).unwrap();
+        assert!(server.rpc_slot_hot(slot).unwrap().fast_ok());
+
+        // 4. Large >MSS write (4096 B) -> `rpc_tx_reply` rejects -> cold segmentation -> ACK -> re-arms!
+        let mut hdr = [0u8; 32];
+        assert_eq!(
+            server.rpc_tx_reply(slot, 10_500, 10, 4096, 1, &mut hdr),
+            RpcTxOutcome::SlowPath
+        );
+        let large = vec![0x42; 4096];
+        assert_eq!(server.write(sid, &large).unwrap(), 4096);
+        assert!(!server.rpc_slot_hot(slot).unwrap().fast_ok());
+        let segs = drain_tx(&mut server, 10_500);
+        assert_eq!(segs.len(), 3, "4096 B with 1448 B MSS must emit 3 segments");
+        c_ack = c_ack.wrapping_add(4096);
+        c_ts = c_ts.wrapping_add(1);
+        let ack_large = build_client_segment(c_seq, c_ack, ACK, peer_wnd, Some((c_ts, 0)), &[]);
+        server.input(10_600, client_to_server_ip(), &ack_large).unwrap();
+        assert!(
+            server.rpc_slot_hot(slot).unwrap().fast_ok(),
+            "connection must re-graduate after >MSS slow write is acknowledged"
+        );
     }
 }

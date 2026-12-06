@@ -16381,6 +16381,9 @@ impl Connection {
             || self.send_memory_waiting
             || self.local_resource.is_some()
             || self.local_refusals
+            || self.memory_pressure
+            || self.ack_quick != 0
+            || (self.config.adaptive_ack && !self.ack_engine_initialized)
             || self.unacked_segments > 1
             || (self.ack_pending
                 && (!defer_pending_ack
@@ -16448,17 +16451,10 @@ impl Connection {
         let doff: u32 = if self.timestamps { 8 } else { 5 };
         let pred_flags = (doff << 28) | (u32::from(ACK) << 16) | u32::from(peer_wnd_wire);
 
-        let min_rtt_us = match self.rack.min_rtt() {
-            Some(ticks) => {
-                let us = timebase.us_from_ticks(ticks);
-                if us < u64::from(RPC_MIN_RTT_COLD) {
-                    us as u16
-                } else {
-                    RPC_MIN_RTT_COLD
-                }
-            }
-            None => RPC_MIN_RTT_COLD,
-        };
+        // Track only fresh fast-path RTT samples observed in the current fast
+        // window (<= 8.39s before rolling into `Rack`'s sliding window), so old
+        // cold `rack.min_rtt()` values are never re-injected as fresh samples.
+        let min_rtt_us = RPC_MIN_RTT_COLD;
 
         let eff_local_scale = if self.scaling { self.local_scale } else { 0 };
         let eff_peer_scale = if self.scaling { self.peer_scale } else { 0 };
@@ -16532,15 +16528,19 @@ impl Connection {
         self.snd_sml = Seq(hot.snd_una);
         if !hot.has_flight() {
             self.snd_nxt = Seq(hot.snd_nxt);
-            self.rto_deadline = None;
-            self.tlp_deadline = None;
-            self.sample = None;
         } else {
             // Advance cold `snd_nxt` up to `hot.snd_una` (the end of any prior
             // fast-path rounds already retired) so `rpc_inject_fast_flight` can
             // append the live single-flight span `[snd_una, snd_nxt)` cleanly.
             self.snd_nxt = Seq(hot.snd_una);
         }
+        self.rto_deadline = None;
+        self.tlp_deadline = None;
+        self.sample = None;
+        // Advance cold `self.now` to `active_now` while `flight() == 0` so
+        // subsequent timer arming (e.g. `rpc_inject_fast_flight`) never anchors
+        // TLP/RTO deadlines to a stale pre-graduation timestamp.
+        self.commit_checked_time(active_now);
         self.acknowledged = self.acknowledged.saturating_add(tx_acked_delta);
         if tx_acked_delta > 0 {
             let step = tx_acked_delta.min(u64::from(hot.mss.max(1))) as u32;
@@ -16585,6 +16585,9 @@ impl Connection {
         }
         if rx_bytes_delta > 0 {
             self.last_data_received = self.last_data_received.max(active_now);
+            if self.config.adaptive_ack {
+                self.ack_receive = Some((active_now, true));
+            }
         }
         if last_tx_updated {
             self.last_sent = last_tx_instant;
@@ -16669,6 +16672,8 @@ impl Connection {
             self.snd_sml = Seq(snd_nxt);
         }
         self.last_sent = last_tx_instant;
+        self.progress_at = self.progress_at.max(last_tx_instant);
+        self.application_progress_at = self.application_progress_at.max(last_tx_instant);
         let in_window = (written as u32) <= self.snd_wnd;
         self.rack
             .record_submitted_original(Seq(snd_una), Seq(snd_nxt), last_tx_instant, in_window);
@@ -16677,11 +16682,40 @@ impl Connection {
         } else {
             self.sample = Some((Seq(snd_nxt), last_tx_instant));
         }
-        self.rto_deadline = Some(last_tx_instant.saturating_add(self.rto()));
+        let rto = last_tx_instant.saturating_add(self.rto());
+        self.rto_deadline = Some(rto);
         self.send_deadline = None;
         self.arm_work_with_probe(true);
+        // Anchor TLP PTO to the original departure `last_tx_instant` (matching
+        // ordinary `arm_submitted_stream` to the exact tick, even when evicted
+        // or promoted later).
+        self.rpc_anchor_tlp_to(last_tx_instant, rto);
         let new_charge = self.buffer_charge();
         Ok((old_charge, new_charge))
+    }
+
+    /// Re-anchor an armed TLP deadline to `sent_at` capped by `rto`, matching
+    /// ordinary single-flight departure timing.
+    fn rpc_anchor_tlp_to(&mut self, sent_at: Instant, rto: Instant) {
+        if self.tlp_deadline.is_some()
+            && let Some(data_packets) = self.tlp_arm_packets::<false>()
+        {
+            let packets = self.tlp_flight_packets(data_packets);
+            let pto = self
+                .single_tlp_interval(packets)
+                .unwrap_or_else(|| self.other_tlp_interval(packets));
+            self.tlp_deadline = Some(sent_at.saturating_add(pto).min(rto));
+            self.select_loss_timer();
+            if self.state == State::Established && self.snd_wnd != 0 {
+                self.send_deadline = Some(self.active_send_deadline());
+            }
+        }
+    }
+
+    /// Feed a windowed fast-path RTT minimum directly into `Rack`'s 300-second
+    /// sliding `min_rtt` filter (RFC 8985 §6.2).
+    pub(crate) fn rpc_sample_min_rtt(&mut self, rtt_ticks: u64, now: Instant) {
+        self.rack.sample(rtt_ticks, now);
     }
 
     /// Arm cold loss/delayed-ACK timers when promoting a fast-path slot to the
@@ -16692,8 +16726,12 @@ impl Connection {
             if self.rto_deadline.is_none() && !self.retx_pending {
                 self.rto_deadline = Some(self.last_sent.saturating_add(self.rto()));
             }
+            let had_tlp = self.tlp_deadline.is_some();
             self.send_deadline = None;
-            self.arm_work_with_probe(true);
+            self.arm_work_with_probe(!had_tlp);
+            if !had_tlp && let Some(rto) = self.rto_deadline {
+                self.rpc_anchor_tlp_to(self.last_sent, rto);
+            }
         } else if self.ack_pending {
             if self.ack_deadline.is_none() && self.config.delayed_ack_us != 0 {
                 let ato = if self.ack_ato != 0 {
@@ -16748,6 +16786,16 @@ impl Connection {
     #[cfg(test)]
     pub(crate) fn rpc_test_received_counts(&self) -> (u64, u64) {
         (self.received_read, self.received_total)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rpc_test_loss_deadlines(&self) -> (Option<Instant>, Option<Instant>) {
+        (self.tlp_deadline, self.rto_deadline)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rpc_test_ack_quick(&self) -> u8 {
+        self.ack_quick
     }
 }
 

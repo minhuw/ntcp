@@ -2356,6 +2356,7 @@ impl Endpoint {
     pub(crate) fn clock(&mut self, now: Instant) -> Result<(), EndpointError> {
         self.check_clock(now)?;
         self.now = now;
+        self.rpc_check_memory_pressure();
         Ok(())
     }
 
@@ -2880,6 +2881,7 @@ impl Endpoint {
     fn charge(&mut self, bytes: usize) {
         let memory = self.memory();
         self.budget.raise(bytes, self.now, memory);
+        self.rpc_check_memory_pressure();
     }
 
     // Return `bytes` to the budget. Every return wakes the writers waiting
@@ -2898,6 +2900,8 @@ impl Endpoint {
     pub(crate) fn recharge(&mut self, old: usize, new: usize) {
         if Self::adjust_charge(&mut self.budget, &self.config, self.now, old, new) {
             self.wake_memory_waiters();
+        } else if new > old {
+            self.rpc_check_memory_pressure();
         }
     }
 
@@ -6373,6 +6377,7 @@ impl Endpoint {
             }
         };
         let WriteInput::Copy { write: copy, finish } = input else {
+            self.rpc_check_memory_pressure();
             return Ok((checked, room));
         };
         let result = writer.slot.connection.write_prepared_in(
@@ -6422,6 +6427,7 @@ impl Endpoint {
         } else {
             self.refresh_in_turn(index, finish);
         }
+        self.rpc_check_memory_pressure();
         Ok((checked, count))
     }
 
@@ -8268,6 +8274,7 @@ impl Endpoint {
     /// exceeded `EndpointConfig::buffer_memory().pressure`, until they fell
     /// to at most its `low` (`__sk_mem_raise_allocated`,
     /// `__sk_mem_reduce_allocated`).
+    #[inline(always)]
     pub fn memory_pressure(&self) -> bool {
         self.budget.under_pressure()
     }
@@ -8285,6 +8292,7 @@ impl Endpoint {
     ) -> Result<(), EndpointError> {
         let own = self.config.buffer_memory();
         self.budget.share(shared, owner, own, self.now)?;
+        self.rpc_check_memory_pressure();
         if !self.memory_waiters.is_empty() {
             self.budget.set_waiting(true);
         }
