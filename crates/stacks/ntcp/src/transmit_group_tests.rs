@@ -1294,7 +1294,20 @@ fn group_after_a_pmtu_probe_records_what_scalar_acceptance_records() {
     assert!(!groups.is_empty());
     assert!(probe(&a, id).is_some());
     assert_eq!(rest, scalar(&mut b, bid, 2));
-    assert_eq!(snapshot(&a, id), snapshot(&b, bid));
+    // Super-segment RACK keeps each GSO group in one interval rather than one
+    // per MSS, so `send_used` genuinely charges fewer excess ledger entries
+    // while every other protocol, PMTU, RACK, timer, and TransportInfo field
+    // matches scalar acceptance identically.
+    let a_used = a.transport_info(id).unwrap().send_used;
+    let b_used = b.transport_info(bid).unwrap().send_used;
+    assert!(a_used <= b_used, "gso send_used {a_used} > scalar {b_used}");
+    assert_eq!(
+        snapshot(&a, id).replace(
+            &alloc::format!("send_used: {a_used},"),
+            &alloc::format!("send_used: {b_used},"),
+        ),
+        snapshot(&b, bid)
+    );
     wire.extend(rest);
     let acks = deliver(&mut peer, &wire, 3);
     for (ip, ack) in &acks {

@@ -4826,19 +4826,8 @@ impl Connection {
             self.snd_nxt,
             plan.pacing_interval.is_some() && !plan.initial_burst,
         );
-        // PHASE 2 HOOK (`impl-bulk-algo` #119/#125): replace the two lines below with
-        // `self.rack.record_submitted_group(plan.start, plan.end, plan.wire_mss as u32, now, true);`
         self.rack
-            .record_transmission(plan.start, plan.end, now, false, true);
-        if let Some(selection) = self.rack.departure_selection() {
-            self.rack.commit_validated_group(
-                selection,
-                plan.start,
-                plan.wire_mss as u32,
-                plan.payload_len,
-                now,
-            );
-        }
+            .record_submitted_group(plan.start, plan.end, plan.wire_mss as u32, now, true);
         if !self.rack.valid() {
             self.congestion.end_ecn_prr();
             self.cold.prr = None;
@@ -13414,9 +13403,7 @@ impl Connection {
                 .max(2);
             group_limit = group_limit.min(target.min((cwnd as usize / wire_mss / 2).max(1)));
         }
-        // PHASE 2 HOOK (`impl-bulk-algo` #119/#125): replace `self.rack.fresh_room()` with
-        // `self.rack.fresh_group_segments(wire_mss as u32, group_limit)`
-        let limit = group_limit.min(self.rack.fresh_room());
+        let limit = self.rack.fresh_group_segments(wire_mss as u32, group_limit);
         if limit < 2 {
             return Ok(FreshGroupPlanOutcome::Unavailable);
         }
