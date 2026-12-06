@@ -641,7 +641,8 @@ pub(crate) struct RpcBurstState {
     pub(crate) delack_ring: RpcDelayedAckRing,
     /// Current live `RpcDelayedAckRing` slot per endpoint `core_slot`, or `RPC_NONE_U16`.
     pub(crate) conn_delack_slot: Vec<u16>,
-    /// Promotion delay (microseconds) for unreplied fast-RX delayed ACKs.
+    /// Endpoint-wide lower bound (microseconds) for unreplied fast-RX delayed-ACK
+    /// promotion (`Endpoint::rpc_default_delayed_ack_us()`).
     pub(crate) delayed_ack_promote_us: u32,
     /// Flat 32 B `core_slot -> native` hot side table (A1).
     pub(crate) core_to_native: Vec<FastCoreMeta>,
@@ -712,9 +713,9 @@ impl RpcBurstState {
         max_connections: usize,
         conn_cfg: &ntcp::ConnectionConfig,
         default_min_pto_us: u32,
+        default_delayed_ack_us: u32,
     ) -> Result<Self> {
         let tx_ipv4_offload = conn_cfg.tcp_checksum_offload;
-        let delayed_ack_us = u32::try_from(conn_cfg.delayed_ack_us).unwrap_or(u32::MAX);
         let retx_ring = RpcRetxRing::try_new()?;
         let delack_ring = RpcDelayedAckRing::try_new()?;
         let mut conn_tx_slot = Vec::new();
@@ -771,11 +772,7 @@ impl RpcBurstState {
             .map_err(|_| Error::Capacity)?;
         pending_fast_rx.resize_with(max_connections, || None);
 
-        let delayed_ack_promote_us = if delayed_ack_us == 0 {
-            0
-        } else {
-            (delayed_ack_us / 2).max(1)
-        };
+        let delayed_ack_promote_us = default_delayed_ack_us;
 
         Ok(Self {
             retx_ring,
@@ -1393,6 +1390,14 @@ impl<P: PacketIo> Network<P> {
         let core_meta = rpc.core_to_native[core_slot];
         if core_meta.active {
             let conn_slot = core_meta.conn_slot as usize;
+            if rpc.active_fast_rx_live != 0
+                && rpc.fast_rx_slots[conn_slot].is_active()
+                && rpc.fast_rx_slots[conn_slot].generation == core_meta.generation
+            {
+                core::hint::cold_path();
+                let _ = self.promote_single_fast_rx_slot(conn_slot);
+                return;
+            }
             rpc.mark_burst_conn_done(conn_slot);
             self.flush_fast_conn_meta(conn_slot);
         }
@@ -2319,26 +2324,38 @@ impl<P: PacketIo> Network<P> {
         }
 
         // Rare partial read: copy prefix into `out`, promote remaining tail
-        // into an owned `RxFrame`, and sync the connection to cold TCP.
+        // into cold `Connection::receive` (preserving pinned frame truesize
+        // for exact receive-window parity), and fall back to `pending_fast_rx`
+        // only if cold injection refuses.
         core::hint::cold_path();
         let take = out.len();
         out.copy_from_slice(&src[..take]);
-        let tail = RxFrame::copy_from_slice(&src[take..]);
+        let mut tail = RxFrame::copy_from_slice(src);
+        tail.advance(take);
         let core_slot = slot.core_slot;
         meta.read_cursor_delta += take as u64;
         slot.clear();
         rpc.active_fast_rx_live -= 1;
         rpc.mark_burst_conn_done(id.slot);
-        debug_assert!(rpc.pending_fast_rx[id.slot].is_none());
-        rpc.pending_fast_rx[id.slot] = Some(tail);
-        rpc.pending_fast_rx_count += 1;
         self.flush_fast_conn_meta(id.slot);
+        self.retire_rpc_tx_slot_only(core_slot);
+        let mut tail_opt = Some(tail);
+        if self
+            .endpoint
+            .rpc_inject_unread_rx(core_slot, &mut tail_opt, self.now)
+        {
+            self.collect_core_events();
+        } else if let Some(tail) = tail_opt {
+            let rpc = self.rpc.as_deref_mut().unwrap();
+            debug_assert!(rpc.pending_fast_rx[id.slot].is_none());
+            rpc.pending_fast_rx[id.slot] = Some(tail);
+            rpc.pending_fast_rx_count += 1;
+        }
         if let Some(conn) = self.connections[id.slot].value.as_mut() {
             conn.pending_events |= READABLE;
             self.ready.push(id.slot);
         }
         self.clear_empty_reader_slot(id.slot);
-        self.retire_rpc_tx_slot_only(core_slot);
         self.invalidate_rpc_slot(core_slot);
         Some(take)
     }
@@ -2351,8 +2368,11 @@ impl<P: PacketIo> Network<P> {
     /// auto-flushing every `tx_flush_threshold` replies (default 8).
     ///
     /// Returns:
-    /// - `None` (zero mutation) when the reply or connection is ineligible for
-    ///   the fast path — caller falls back cleanly to `write_turn`.
+    /// - `None` when the reply or connection is ineligible for the fast path
+    ///   (including when unread fast-RX bytes exist for `id`, which are first
+    ///   promoted into cold `Connection::receive` so the fallback `write_turn`
+    ///   deducts unread bytes from the advertised receive window identically to
+    ///   normal TCP).
     /// - `Some(Ok(data.len()))` when the reply was accepted on the fast path.
     /// - `Some(Err(err))` on a fatal backend error (which stops the network).
     pub fn try_write_rpc_fast(
@@ -2391,6 +2411,27 @@ impl<P: PacketIo> Network<P> {
             }
             meta.core_slot
         };
+        // Write-before-read window parity: if unread fast-RX bytes exist for
+        // this connection, promote any active slot into cold `Connection::receive`
+        // and fall back cleanly to the general write path so `select_receive_window`
+        // deducts the unread bytes identically to normal TCP.
+        let (has_active_fast_rx, has_pending_fast_rx) = {
+            let rpc = self.rpc.as_ref().unwrap();
+            let active = rpc.active_fast_rx_live != 0
+                && rpc.fast_rx_slots[id.slot].is_active()
+                && rpc.fast_rx_slots[id.slot].generation == id.generation;
+            let pending = rpc.pending_fast_rx_count != 0 && rpc.pending_fast_rx[id.slot].is_some();
+            (active, pending)
+        };
+        if has_active_fast_rx || has_pending_fast_rx {
+            core::hint::cold_path();
+            if has_active_fast_rx {
+                if let Err(err) = self.promote_single_fast_rx_slot(id.slot) {
+                    return Some(Err(err));
+                }
+            }
+            return None;
+        }
         if now != self.now
             && advance_clock(
                 &mut self.endpoint,
@@ -2705,7 +2746,9 @@ impl<P: PacketIo> Network<P> {
         Ok(())
     }
 
-    /// Promote one unconsumed active `FastRxSlot` into `pending_fast_rx[conn_slot]`.
+    /// Promote one unconsumed active `FastRxSlot` into cold `Connection::receive`
+    /// via `Endpoint::rpc_inject_unread_rx` (falling back to `pending_fast_rx`
+    /// only if cold injection refuses).
     #[cold]
     #[inline(never)]
     fn promote_single_fast_rx_slot(&mut self, conn_slot: usize) -> Result<()> {
@@ -2724,7 +2767,7 @@ impl<P: PacketIo> Network<P> {
         // Try zero-copy promotion from the backend's RX burst first; fall back
         // to copying the payload slice if the backend returns `None` (e.g., if
         // the slot was already detached).
-        let frame_opt = match self.io.promote_rx_slot(slot.slot_token) {
+        let mut frame_opt = match self.io.promote_rx_slot(slot.slot_token) {
             Ok(Some(mut frame)) => {
                 let off = usize::from(slot.frame_payload_off);
                 let len = usize::from(slot.payload_len);
@@ -2748,24 +2791,35 @@ impl<P: PacketIo> Network<P> {
             Err(error) => return Err(self.stop_with_error(error)),
         };
 
-        if let Some(frame) = frame_opt
-            && !frame.is_empty()
+        self.flush_fast_conn_meta(conn_slot);
+        self.retire_rpc_tx_slot_only(slot.core_slot);
+
+        let live = frame_opt.as_ref().is_some_and(|f| !f.is_empty())
             && self.connections[conn_slot].generation == slot.generation
-            && let Some(conn) = self.connections[conn_slot].value.as_mut()
-            && !conn.close_requested
-            && !conn.abort_requested
-            && !conn.released
-        {
-            let rpc = self.rpc.as_deref_mut().unwrap();
-            debug_assert!(rpc.pending_fast_rx[conn_slot].is_none());
-            rpc.pending_fast_rx[conn_slot] = Some(frame);
-            rpc.pending_fast_rx_count += 1;
-            conn.pending_events |= READABLE;
-            self.ready.push(conn_slot);
+            && self.connections[conn_slot]
+                .value
+                .as_ref()
+                .is_some_and(|c| !c.close_requested && !c.abort_requested && !c.released);
+
+        if live {
+            if self
+                .endpoint
+                .rpc_inject_unread_rx(slot.core_slot, &mut frame_opt, self.now)
+            {
+                self.collect_core_events();
+            } else if let Some(frame) = frame_opt {
+                let rpc = self.rpc.as_deref_mut().unwrap();
+                debug_assert!(rpc.pending_fast_rx[conn_slot].is_none());
+                rpc.pending_fast_rx[conn_slot] = Some(frame);
+                rpc.pending_fast_rx_count += 1;
+            }
+            if let Some(conn) = self.connections[conn_slot].value.as_mut() {
+                conn.pending_events |= READABLE;
+                self.ready.push(conn_slot);
+            }
             self.clear_empty_reader_slot(conn_slot);
         }
 
-        self.retire_rpc_tx_slot_only(slot.core_slot);
         self.invalidate_rpc_slot(slot.core_slot);
         Ok(())
     }
@@ -3246,8 +3300,9 @@ mod tests {
         }
     }
 
-    fn make_pair_with_tso(
+    fn make_pair_with_server_cfg(
         server_tso: bool,
+        configure_server: impl FnOnce(&mut NetworkConfig),
     ) -> (
         Network<MockBurstIo>,
         Network<MockBurstIo>,
@@ -3283,18 +3338,14 @@ mod tests {
             0,
         )
         .unwrap();
+        let mut server_cfg = make_cfg([10, 99, 0, 2], SERVER_MAC, CLIENT_MAC);
+        configure_server(&mut server_cfg);
         let server_io = if server_tso {
             MockBurstIo::new(&to_server, &to_client, server_stats.clone()).with_tso(dpdk_tso_caps())
         } else {
             MockBurstIo::new(&to_server, &to_client, server_stats.clone())
         };
-        let mut server = Network::new(
-            make_cfg([10, 99, 0, 2], SERVER_MAC, CLIENT_MAC),
-            server_io,
-            [4; 32],
-            0,
-        )
-        .unwrap();
+        let mut server = Network::new(server_cfg, server_io, [4; 32], 0).unwrap();
         assert!(server.rpc_fast_supported());
         let listener = server.listen(7000, 8).unwrap();
         let c = client.connect(SocketAddr::from(([10, 99, 0, 2], 7000))).unwrap();
@@ -3315,6 +3366,20 @@ mod tests {
         while client.drain_events(&mut init_events).more {}
         while server.drain_events(&mut init_events).more {}
         (client, server, c, s, server_stats, to_server, to_client)
+    }
+
+    fn make_pair_with_tso(
+        server_tso: bool,
+    ) -> (
+        Network<MockBurstIo>,
+        Network<MockBurstIo>,
+        ConnId,
+        ConnId,
+        Rc<BurstStats>,
+        Queue,
+        Queue,
+    ) {
+        make_pair_with_server_cfg(server_tso, |_| {})
     }
 
     /// Drain initial `adaptive_ack` quick-ACK rounds naturally through the real
@@ -3678,6 +3743,7 @@ mod tests {
         server.set_nodelay(s, true).unwrap();
         now += 1_000;
         server.push(s, now).unwrap();
+        let core_slot = server.connections[s.slot()].value.as_ref().unwrap().core.index() as u32;
 
         client
             .try_write(c, b"one-way-no-reply", WriteOptions::default())
@@ -3685,6 +3751,7 @@ mod tests {
         now += 1_000;
         client.push(c, now).unwrap();
 
+        let rx_at = now;
         let mut ready = [RpcReadyEvent::EMPTY; 8];
         let summary = server.drive_rpc_fast(now, 8, &mut ready).unwrap();
         assert_eq!(summary.fast_ready, 1);
@@ -3693,31 +3760,205 @@ mod tests {
         server.finish_rpc_rx_burst().unwrap();
         assert_eq!(server.rpc.as_ref().unwrap().delack_ring.live_count(), 1);
 
-        // App does NOT reply. Advance past delayed-ACK promotion threshold (20 ms + cold ato).
+        // App does NOT reply. Promotion threshold is the exact endpoint-wide
+        // lower bound (`Endpoint::rpc_default_delayed_ack_us()`, 40 ms for
+        // adaptive_ack with delayed_ack_us = 200 ms — never hardcoded 100 ms).
         let promote_us = server.rpc.as_ref().unwrap().delayed_ack_promote_us as u64;
-        let step_ticks = match server.config.tcp.connection.timebase.units_per_second {
-            1_000_000 => promote_us + 1_000,
-            1_000_000_000 => (promote_us + 1_000) * 1_000,
-            u => (promote_us + 1_000) * (u / 1_000_000),
-        };
-        now += step_ticks;
+        assert_eq!(promote_us, server.endpoint.rpc_default_delayed_ack_us() as u64);
+        assert_eq!(promote_us, 40_000);
+        let exact_ato_us = server.endpoint.rpc_delayed_ack_us(core_slot) as u64;
+        assert!(exact_ato_us >= promote_us);
+
+        now = rx_at + us_to_ticks(&server, promote_us);
         let summary2 = server.drive_rpc_fast(now, 8, &mut ready).unwrap();
         assert_eq!(summary2.timeouts_promoted, 1);
         assert_eq!(server.rpc_fast_stats().delack_promotions, 1);
         assert!(summary2.slow_work_pending);
         assert_eq!(server.rpc.as_ref().unwrap().delack_ring.live_count(), 0);
 
-        // Advance past cold delayed-ACK timer with receive=0 budget so cold ACK leaves.
-        let cold_wait = match server.config.tcp.connection.timebase.units_per_second {
-            1_000_000 => 100_000,
-            1_000_000_000 => 100_000_000,
-            u => 100_000 * (u / 1_000_000),
-        };
-        now += cold_wait;
         let slow_budget = WorkBudget::new(0, 16, 16, 16);
+        if exact_ato_us > promote_us {
+            // Early promotion at the lower bound must NEVER fire a premature ACK.
+            server.drive(now, slow_budget).unwrap();
+            client.drive(now, BUDGET).unwrap();
+            assert!(
+                client.transport_info(c).unwrap().unacked > 0,
+                "delayed ACK fired before exact ato ({exact_ato_us} us)"
+            );
+            now = rx_at + us_to_ticks(&server, exact_ato_us);
+        }
         server.drive(now, slow_budget).unwrap();
         client.drive(now, BUDGET).unwrap();
         assert_eq!(client.transport_info(c).unwrap().unacked, 0);
+    }
+
+    #[test]
+    fn fast_rx_delayed_ack_parity_adaptive_floor_custom_fixed_and_zero() {
+        let slow_budget = WorkBudget::new(0, 16, 16, 16);
+        let mut ready = [RpcReadyEvent::EMPTY; 8];
+        let mut buf = [0u8; 64];
+
+        // 1. Adaptive ACK (`delayed_ack_us = 200_000`) converged to 40 ms floor:
+        //    must promote and emit ACK at exact 40 ms (NOT 100 ms!).
+        {
+            let (mut client, mut server, c, s, _stats, _, _) =
+                make_pair_with_server_cfg(false, |cfg| {
+                    cfg.tcp.connection.adaptive_ack = true;
+                    cfg.tcp.connection.delayed_ack_us = 200_000;
+                });
+            let mut now = server.now();
+            graduate_adaptive_ack(&mut client, &mut server, c, s, &mut now);
+            let core_slot =
+                server.connections[s.slot()].value.as_ref().unwrap().core.index() as u32;
+            // Rapid 1 ms RPC exchanges converge `ack_ato` to exact 40 ms floor.
+            for _ in 0..8 {
+                client
+                    .try_write(c, b"ping", WriteOptions::default())
+                    .unwrap();
+                now += us_to_ticks(&server, 1_000);
+                client.push(c, now).unwrap();
+                let sum = server.drive_rpc_fast(now, 8, &mut ready).unwrap();
+                if sum.fast_ready == 1 {
+                    assert_eq!(server.try_read_fast_rx(s, &mut buf), Some(4));
+                    assert_eq!(
+                        server.try_write_rpc_fast(s, b"pong", now).unwrap().unwrap(),
+                        4
+                    );
+                } else {
+                    server.finish_rpc_rx_burst().unwrap();
+                    assert_eq!(server.try_read_len(s, &mut buf).unwrap(), 4);
+                    server.write_turn(s, b"pong", true, || now).unwrap();
+                }
+                server.finish_rpc_rx_burst().unwrap();
+                now += us_to_ticks(&server, 1_000);
+                client.drive(now, BUDGET).unwrap();
+                assert_eq!(client.try_read_len(c, &mut buf).unwrap(), 4);
+                // Let client ACK return via next request or drive.
+            }
+            // Wait for client's ACK of last reply so server has no TX flight.
+            now += us_to_ticks(&server, 5_000);
+            client.drive(now, BUDGET).unwrap();
+            let _ = server.drive_rpc_fast(now, 8, &mut ready).unwrap();
+            server.finish_rpc_rx_burst().unwrap();
+            assert_eq!(server.rpc.as_ref().unwrap().delayed_ack_promote_us, 40_000);
+            assert_eq!(server.endpoint.rpc_delayed_ack_us(core_slot), 40_000);
+            assert!(
+                server
+                    .endpoint
+                    .rpc_slot_hot(core_slot)
+                    .is_some_and(|h| h.fast_ok())
+            );
+
+            // Send one-way fast-RX request without reply.
+            client
+                .try_write(c, b"no-reply-40ms", WriteOptions::default())
+                .unwrap();
+            now += us_to_ticks(&server, 1_000);
+            client.push(c, now).unwrap();
+            let rx_at = now;
+            let sum = server.drive_rpc_fast(now, 8, &mut ready).unwrap();
+            assert_eq!(sum.fast_ready, 1);
+            assert_eq!(server.try_read_fast_rx(s, &mut buf), Some(13));
+            server.finish_rpc_rx_burst().unwrap();
+            assert_eq!(server.rpc.as_ref().unwrap().delack_ring.live_count(), 1);
+
+            // At rx_at + 39 ms: NOT promoted yet, no ACK sent.
+            now = rx_at + us_to_ticks(&server, 39_000);
+            let s39 = server.drive_rpc_fast(now, 8, &mut ready).unwrap();
+            assert_eq!(s39.timeouts_promoted, 0);
+            assert_eq!(server.rpc.as_ref().unwrap().delack_ring.live_count(), 1);
+            assert!(client.transport_info(c).unwrap().unacked > 0);
+
+            // At exact rx_at + 40 ms: promoted AND ACK emitted immediately (no 100 ms wait).
+            now = rx_at + us_to_ticks(&server, 40_000);
+            let s40 = server.drive_rpc_fast(now, 8, &mut ready).unwrap();
+            assert_eq!(s40.timeouts_promoted, 1);
+            assert_eq!(server.rpc_fast_stats().delack_promotions, 1);
+            assert!(s40.slow_work_pending);
+            server.drive(now, slow_budget).unwrap();
+            client.drive(now, BUDGET).unwrap();
+            assert_eq!(client.transport_info(c).unwrap().unacked, 0);
+        }
+
+        // 2 & 3. Fixed non-adaptive delayed_ack_us = 60 ms and 200 ms:
+        //        must promote & ACK at exact 60 ms / 200 ms (never 30 ms or 100 ms!).
+        for (fixed_us, check_before_us) in [(60_000u64, 59_000u64), (200_000u64, 100_000u64)] {
+            let (mut client, mut server, c, s, _stats, _, _) =
+                make_pair_with_server_cfg(false, |cfg| {
+                    cfg.tcp.connection.adaptive_ack = false;
+                    cfg.tcp.connection.delayed_ack_us = fixed_us;
+                });
+            let mut now = server.now();
+            graduate_adaptive_ack(&mut client, &mut server, c, s, &mut now);
+            let core_slot =
+                server.connections[s.slot()].value.as_ref().unwrap().core.index() as u32;
+            assert_eq!(
+                server.rpc.as_ref().unwrap().delayed_ack_promote_us,
+                fixed_us as u32
+            );
+            assert_eq!(server.endpoint.rpc_delayed_ack_us(core_slot), fixed_us as u32);
+
+            client
+                .try_write(c, b"fixed-delack", WriteOptions::default())
+                .unwrap();
+            now += us_to_ticks(&server, 1_000);
+            client.push(c, now).unwrap();
+            let rx_at = now;
+            let sum = server.drive_rpc_fast(now, 8, &mut ready).unwrap();
+            assert_eq!(sum.fast_ready, 1);
+            assert_eq!(server.try_read_fast_rx(s, &mut buf), Some(12));
+            server.finish_rpc_rx_burst().unwrap();
+
+            // Must NOT promote at check_before_us (e.g. 100 ms for 200 ms config).
+            now = rx_at + us_to_ticks(&server, check_before_us);
+            let s_mid = server.drive_rpc_fast(now, 8, &mut ready).unwrap();
+            assert_eq!(s_mid.timeouts_promoted, 0);
+            assert_eq!(server.rpc.as_ref().unwrap().delack_ring.live_count(), 1);
+            assert!(
+                server
+                    .endpoint
+                    .rpc_slot_hot(core_slot)
+                    .is_some_and(|h| h.fast_ok())
+            );
+
+            // At exact rx_at + fixed_us: promotes and emits ACK immediately.
+            now = rx_at + us_to_ticks(&server, fixed_us);
+            let s_due = server.drive_rpc_fast(now, 8, &mut ready).unwrap();
+            assert_eq!(s_due.timeouts_promoted, 1);
+            assert_eq!(server.rpc_fast_stats().delack_promotions, 1);
+            server.drive(now, slow_budget).unwrap();
+            client.drive(now, BUDGET).unwrap();
+            assert_eq!(client.transport_info(c).unwrap().unacked, 0);
+        }
+
+        // 4. Disabled delayed ACK (`delayed_ack_us = 0`): promotes immediately on next poll.
+        {
+            let (mut client, mut server, c, s, _stats, _, _) =
+                make_pair_with_server_cfg(false, |cfg| {
+                    cfg.tcp.connection.adaptive_ack = false;
+                    cfg.tcp.connection.delayed_ack_us = 0;
+                });
+            let mut now = server.now();
+            graduate_adaptive_ack(&mut client, &mut server, c, s, &mut now);
+            assert_eq!(server.rpc.as_ref().unwrap().delayed_ack_promote_us, 0);
+
+            client
+                .try_write(c, b"imm-delack", WriteOptions::default())
+                .unwrap();
+            now += us_to_ticks(&server, 1_000);
+            client.push(c, now).unwrap();
+            let sum = server.drive_rpc_fast(now, 8, &mut ready).unwrap();
+            assert_eq!(sum.fast_ready, 1);
+            assert_eq!(server.try_read_fast_rx(s, &mut buf), Some(10));
+            server.finish_rpc_rx_burst().unwrap();
+
+            // Next drive_rpc_fast at the same timestamp promotes immediately.
+            let s_imm = server.drive_rpc_fast(now, 8, &mut ready).unwrap();
+            assert_eq!(s_imm.timeouts_promoted, 1);
+            server.drive(now, slow_budget).unwrap();
+            client.drive(now, BUDGET).unwrap();
+            assert_eq!(client.transport_info(c).unwrap().unacked, 0);
+        }
     }
 
     #[test]
@@ -5249,5 +5490,176 @@ mod tests {
             slot_of(&v4_a),
             slot_of(&v6_a)
         ));
+    }
+
+    #[test]
+    fn fast_rx_write_before_read_window_parity_matches_normal_path() {
+        fn tcp_window_from_eth_ipv4(frame: &[u8]) -> u16 {
+            assert!(frame.len() >= 14 + 20 + 20, "frame too short: {}", frame.len());
+            assert_eq!(&frame[12..14], &[0x08, 0x00], "expected IPv4 ethertype");
+            let ihl = usize::from(frame[14] & 0x0f) * 4;
+            let tcp_off = 14 + ihl;
+            assert!(frame.len() >= tcp_off + 20);
+            u16::from_be_bytes([frame[tcp_off + 14], frame[tcp_off + 15]])
+        }
+
+        // Cases with `receive_capacity = 262_144` (`local_scale = 7`, `2048 << 7`):
+        // - 64 B (< window_threshold): scaled floor `2047` (not `2048`!).
+        // - 1448 B (full MSS >= window_threshold): `2036` (not reopened to `2048`!).
+        // - 1448 B with 1000 B partial read before write: `2036` (pinned frame truesize).
+        // - 1448 B with direct `write_turn` (skipping `try_write_rpc_fast`): `2036`.
+        let cases = [
+            (64usize, 0usize, true, 2047u16),
+            (1448usize, 0usize, true, 2036u16),
+            (1448usize, 1000usize, true, 2036u16),
+            (1448usize, 0usize, false, 2036u16),
+        ];
+
+        for (req_len, pre_read, via_try_write_fast, expected_wire_wnd) in cases {
+            let setup = || {
+                make_pair_with_server_cfg(false, |cfg| {
+                    // Negotiate exact `local_scale = 7` (`65535 << 7`) on SYN-ACK.
+                    cfg.tcp.connection.receive_capacity = 262_144;
+                    cfg.tcp.connection.receive_capacity_max = 65_535 << 7;
+                    cfg.tcp.connection.adaptive_ack = false;
+                    cfg.tcp.connection.delayed_ack_us = 200_000;
+                })
+            };
+            let (mut cf, mut sf, id_cf, id_sf, _st_f, _to_sf, to_cf) = setup();
+            let (mut cn, mut sn, id_cn, id_sn, _st_n, _to_sn, to_cn) = setup();
+            // Lock both servers at exact `262_144` (`2048 << 7`) so DRS does not alter ceiling.
+            sf.set_receive_buffer(id_sf, 262_144).unwrap();
+            sn.set_receive_buffer(id_sn, 262_144).unwrap();
+            let mut now_f = sf.now();
+            let mut now_n = sn.now();
+
+            // Graduate the fast server via identical warmup rounds, and run the
+            // exact same warmup on the normal server with RPC fast path disabled.
+            graduate_adaptive_ack(&mut cf, &mut sf, id_cf, id_sf, &mut now_f);
+            sn.set_rpc_fast_config(RpcFastConfig {
+                enabled: false,
+                ..RpcFastConfig::default()
+            });
+            // Run one normal round on `sn` to match warmup state and keep `to_cn` drained.
+            let mut sink = [0u8; 64];
+            cn.try_write(id_cn, b"w", WriteOptions::default()).unwrap();
+            now_n += us_to_ticks(&sn, 1_000);
+            cn.push(id_cn, now_n).unwrap();
+            sn.drive(now_n, BUDGET).unwrap();
+            assert_eq!(sn.try_read_len(id_sn, &mut sink).unwrap(), 1);
+            sn.write_turn(id_sn, b"k", true, || now_n).unwrap();
+            now_n += us_to_ticks(&sn, 1_000);
+            cn.drive(now_n, BUDGET).unwrap();
+            assert_eq!(cn.try_read_len(id_cn, &mut sink).unwrap(), 1);
+            now_n += us_to_ticks(&sn, 250_000);
+            cn.drive(now_n, BUDGET).unwrap();
+            sn.drive(now_n, BUDGET).unwrap();
+
+            // Verify fast server is armed on `RPC_FAST_OK` with clean `to_cf` / `to_cn`.
+            let core_slot_f = sf.connections[id_sf.slot()]
+                .value
+                .as_ref()
+                .unwrap()
+                .core
+                .index() as u32;
+            assert!(
+                sf.endpoint
+                    .rpc_slot_hot(core_slot_f)
+                    .is_some_and(|h| h.fast_ok()),
+                "fast server should be armed on RPC_FAST_OK"
+            );
+            assert!(to_cf.borrow().is_empty());
+            assert!(to_cn.borrow().is_empty());
+
+            // Client sends `req_len`-byte request to both servers.
+            let req: Vec<u8> = (0..req_len)
+                .map(|i| (i as u8).wrapping_mul(31).wrapping_add(7))
+                .collect();
+            cf.try_write(id_cf, &req, WriteOptions::default()).unwrap();
+            now_f += us_to_ticks(&sf, 1_000);
+            cf.push(id_cf, now_f).unwrap();
+
+            cn.try_write(id_cn, &req, WriteOptions::default()).unwrap();
+            now_n += us_to_ticks(&sn, 1_000);
+            cn.push(id_cn, now_n).unwrap();
+
+            let mut ready = [RpcReadyEvent::EMPTY; 8];
+            let sum_f = sf.drive_rpc_fast(now_f, 8, &mut ready).unwrap();
+            assert_eq!(
+                sum_f.fast_ready, 1,
+                "expected fast-RX admission for req_len={req_len}"
+            );
+            sn.drive(now_n, BUDGET).unwrap();
+
+            if pre_read != 0 {
+                let mut part_f = vec![0u8; pre_read];
+                let mut part_n = vec![0u8; pre_read];
+                assert_eq!(sf.try_read_fast_rx(id_sf, &mut part_f), Some(pre_read));
+                assert_eq!(sn.try_read_len(id_sn, &mut part_n).unwrap(), pre_read);
+                assert_eq!(part_f, req[..pre_read]);
+                assert_eq!(part_n, req[..pre_read]);
+            }
+
+            // Write reply BEFORE draining the remaining unread request bytes.
+            if via_try_write_fast {
+                assert!(
+                    sf.try_write_rpc_fast(id_sf, b"reply", now_f).is_none(),
+                    "try_write_rpc_fast must fall back when unread fast-RX bytes exist \
+                     (req_len={req_len}, pre_read={pre_read})"
+                );
+            }
+            let (wf, push_f) = sf.write_turn(id_sf, b"reply", true, || now_f).unwrap();
+            assert_eq!(wf, 5);
+            push_f.unwrap().1.unwrap();
+
+            let (wn, push_n) = sn.write_turn(id_sn, b"reply", true, || now_n).unwrap();
+            assert_eq!(wn, 5);
+            push_n.unwrap().1.unwrap();
+
+            sf.finish_rpc_rx_burst().unwrap();
+
+            // Inspect emitted reply TCP window on the wire: must match normal path bit-for-bit!
+            assert_eq!(to_cf.borrow().len(), 1);
+            assert_eq!(to_cn.borrow().len(), 1);
+            let fast_wnd = tcp_window_from_eth_ipv4(&to_cf.borrow()[0]);
+            let norm_wnd = tcp_window_from_eth_ipv4(&to_cn.borrow()[0]);
+            assert_eq!(
+                fast_wnd, norm_wnd,
+                "write-before-read wire window mismatch for req_len={req_len} \
+                 pre_read={pre_read} via_try_write_fast={via_try_write_fast}"
+            );
+            assert_eq!(
+                fast_wnd, expected_wire_wnd,
+                "expected exact wire window {expected_wire_wnd} for req_len={req_len} \
+                 pre_read={pre_read} via_try_write_fast={via_try_write_fast}"
+            );
+
+            // Unread byte accounting in `Connection` must match normal path before reading.
+            let expected_unread = req_len - pre_read;
+            assert_eq!(sf.transport_info(id_sf).unwrap().receive_used, expected_unread);
+            assert_eq!(sn.transport_info(id_sn).unwrap().receive_used, expected_unread);
+
+            // Subsequent ordinary read must receive the exact remaining bytes intact.
+            let mut rest_f = vec![0u8; req_len];
+            let mut rest_n = vec![0u8; req_len];
+            let nf = sf.try_read_len(id_sf, &mut rest_f).unwrap();
+            let nn = sn.try_read_len(id_sn, &mut rest_n).unwrap();
+            assert_eq!(nf, expected_unread);
+            assert_eq!(nn, expected_unread);
+            assert_eq!(&rest_f[..nf], &req[pre_read..]);
+            assert_eq!(&rest_n[..nn], &req[pre_read..]);
+            assert_eq!(sf.transport_info(id_sf).unwrap().receive_used, 0);
+
+            // Clients receive the reply cleanly.
+            now_f += us_to_ticks(&sf, 1_000);
+            cf.drive(now_f, BUDGET).unwrap();
+            assert_eq!(cf.try_read_len(id_cf, &mut sink).unwrap(), 5);
+            assert_eq!(&sink[..5], b"reply");
+
+            now_n += us_to_ticks(&sn, 1_000);
+            cn.drive(now_n, BUDGET).unwrap();
+            assert_eq!(cn.try_read_len(id_cn, &mut sink).unwrap(), 5);
+            assert_eq!(&sink[..5], b"reply");
+        }
     }
 }

@@ -1314,10 +1314,12 @@ impl<P: PacketIo> Network<P> {
                 .rpc_default_min_pto_us()
                 .min(ntcp::RpcFastConfig::default().min_pto_us)
                 .max(1);
+            let default_delayed_ack_us = endpoint.rpc_default_delayed_ack_us();
             Some(Box::new(rpc_burst::RpcBurstState::try_new(
                 config.tcp.max_connections,
                 &config.tcp.connection,
                 default_min_pto_us,
+                default_delayed_ack_us,
             )?))
         } else {
             None
