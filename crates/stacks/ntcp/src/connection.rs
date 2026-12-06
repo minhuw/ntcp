@@ -949,6 +949,13 @@ pub(crate) struct SelectedOutput {
     pub keepalive_garbage: bool,
 }
 
+#[derive(Clone, Copy)]
+struct OutputMode {
+    stream: bool,
+    offered: bool,
+    ack_only: bool,
+}
+
 enum PlanSource {
     General,
     // The entire nonempty unsent tail fits the path and contains a PUSH mark.
@@ -4210,7 +4217,7 @@ impl Connection {
             self.rto_deadline = Some(head.map_or(now, |(_, sent)| sent).saturating_add(rto));
         }
         self.commit_ack_window(r.window, false, false);
-        self.account_data_flight::<true>(now, r.unsent as usize);
+        self.account_data_flight(true, now, r.unsent as usize);
         self.congestion.on_startup_sent(self.snd_nxt, false);
         self.rack
             .record_submitted_original(r.start, r.end, now, true);
@@ -12525,6 +12532,11 @@ impl Connection {
         if self.local_resource.is_some_and(|r| r.retry_at.is_some()) || self.timestamp_ambiguous {
             return Ok(()); // Owner must service the timer first.
         }
+        let mode = OutputMode {
+            stream: STREAM,
+            offered: OFFERED,
+            ack_only: ACK_ONLY,
+        };
         if STREAM
             && OFFERED
             && !ACK_ONLY
@@ -12535,7 +12547,8 @@ impl Connection {
             // repair and PMTU deferral never plan stream output.
             debug_assert_eq!(
                 plan,
-                self.plan_output::<STREAM, OFFERED, ACK_ONLY>(
+                self.plan_output(
+                    mode,
                     now,
                     out.len(),
                     packet_limit,
@@ -12545,9 +12558,20 @@ impl Connection {
                 ),
                 "the single-segment plan differs from the general one"
             );
-            // Committed at a call of its own, which the compiler
-            // specializes for this plan's constant fields.
-            return self.commit_output::<STREAM, OFFERED, ACK_ONLY>(
+            if reserve && shared.is_none() && let Some(offered_slot) = offered {
+                return self.commit_single_pushed_tail(
+                    pool,
+                    now,
+                    out,
+                    packet_limit,
+                    gather,
+                    offered_slot,
+                    selected,
+                    plan,
+                );
+            }
+            return self.commit_output(
+                mode,
                 pool,
                 now,
                 out,
@@ -12561,16 +12585,221 @@ impl Connection {
                 PlanSource::SinglePushedTail,
             );
         }
-        self.select_planned_output_into::<STREAM, OFFERED, ACK_ONLY>(
-            pool, now, out, packet_limit, gather, reserve, gso, shared, offered, selected,
+        self.select_planned_output_into(
+            mode, pool, now, out, packet_limit, gather, reserve, gso, shared, offered, selected,
         )
     }
 
-    // Keep the general plan and its commit together, outside the single-segment offer.
+    // Tiny dedicated leaf for the common offered single-segment pushed tail.
+    // Keeps the 2,680-line general plan/commit path out of the hot TX icache.
     #[allow(clippy::too_many_arguments)]
-    #[inline(never)]
-    fn select_planned_output_into<const STREAM: bool, const OFFERED: bool, const ACK_ONLY: bool>(
+    fn commit_single_pushed_tail(
         &mut self,
+        pool: &mut TxPool,
+        now: Instant,
+        out: &mut [u8],
+        packet_limit: usize,
+        gather: bool,
+        offered: &mut Option<StreamRecord>,
+        selected: &mut Option<SelectedOutput>,
+        plan: OutputPlan,
+    ) -> Result<(), Error> {
+        let count = plan.count;
+        let seq = plan.seq;
+        let offset = seq.distance_from(self.send_base) as usize;
+        let push_at_end = self.send.push_at_end(offset, count);
+        let option_len = plan.option_len;
+        let timestamp = plan.timestamp;
+        let timestamp_cost = count as u32;
+        if timestamp_cost > plan.timestamp_credit {
+            return Err(Error::TimestampBudgetExceeded);
+        }
+        debug_assert!(20 + option_len + count <= self.path_payload_limit());
+        let header_len = 20 + option_len;
+        let total_len = header_len + count;
+        let required_out = if gather { total_len } else { header_len };
+        if total_len > packet_limit || out.len() < required_out {
+            return Err(Error::OutputTooSmall);
+        }
+
+        let mut flags = ACK | PSH;
+        let ecn = if self.ecn_send() { 2 } else { 0 };
+        if self.ecn_echo {
+            flags |= ECE;
+        }
+        if self.ecn_cwr_pending {
+            flags |= CWR;
+        }
+        let window = if self.ack_nomem {
+            0
+        } else {
+            self.advertised_window(false)
+        };
+        let header = Header {
+            source_port: (self.wire_ports >> 16) as u16,
+            destination_port: self.wire_ports as u16,
+            sequence: seq.0,
+            acknowledgment: self.receive.next().0,
+            flags,
+            window,
+            urgent_pointer: 0,
+        };
+
+        let partial = self.config.tcp_checksum_offload;
+        let slice = if partial && !gather {
+            Some(&[][..])
+        } else {
+            self.send.single_tx_slice(pool.arena(), offset, count)
+        };
+        let encoded = if let Some(slice) = slice {
+            wire::encode_stream_slice(
+                self.pseudo_header,
+                self.wire_ports,
+                header,
+                timestamp,
+                slice,
+                count,
+                out,
+                partial,
+                gather,
+            )
+        } else {
+            self.encode_stream_multi_parts(
+                pool.arena(),
+                offset,
+                count,
+                header,
+                timestamp,
+                out,
+                partial,
+                gather,
+            )
+        };
+        let written_len = encoded.map_err(|error| {
+            if error == wire::WireError::OutputTooSmall {
+                Error::OutputTooSmall
+            } else {
+                Error::Wire(error)
+            }
+        })?;
+        *selected = Some(SelectedOutput {
+            total_len,
+            written_len,
+            payload_offset: offset,
+            payload_len: count,
+            keepalive_garbage: false,
+        });
+
+        self.repair_undo = None;
+        self.reserved_retransmit_counts = None;
+        self.reserved_ledger = None;
+        if self.last_discovery.is_some() {
+            self.last_discovery = None;
+        }
+        let received_syn_data_acked = self
+            .received_syn_data_start
+            .is_some_and(|start| Seq(header.acknowledgment).after(start));
+        let data_ack =
+            self.unacked_segments != 0 || (received_syn_data_acked && !self.syn_data_acked);
+        let end = seq.wrapping_add(count as u32);
+        debug_assert!(
+            seq.distance_from(self.snd_una) < self.snd_wnd
+                && end.distance_from(self.snd_una) <= self.snd_wnd
+        );
+        debug_assert!(self.rack.fresh_room() != 0);
+        *offered = Some(StreamRecord {
+            start: seq,
+            end,
+            unsent: 0,
+            data_ack,
+            window,
+            received_syn_data_acked,
+        });
+        if self.last_departure.is_some() {
+            self.last_departure = None;
+        }
+        self.last_pmtu_output = None;
+        let start = self.acknowledged + u64::from(seq.distance_from(self.send_base));
+        let range = TxStreamRange {
+            start,
+            end: start + count as u64,
+        };
+        if !self.tx_timestamps.is_empty() {
+            self.tx_timestamps.observe(
+                range,
+                TxTimestampStage::Scheduled,
+                TxTimestampSource::Software,
+                now,
+                TxTimestampClock::CallerTicks(self.config.timebase),
+            );
+        }
+        self.last_output_range = Some(range);
+        if self.config.initial_window == InitialWindow::Iw10 {
+            if !self.iw_started {
+                self.iw_epoch = Some(IwEpoch {
+                    start: seq,
+                    end: seq,
+                    fresh_start: None,
+                    bytes: 0,
+                    open: true,
+                    lost: false,
+                });
+                self.iw_started = true;
+            }
+            if let Some(epoch) = &mut self.iw_epoch
+                && epoch.open
+            {
+                epoch.end = end;
+                epoch.bytes = epoch.bytes.saturating_add(count as u32);
+                epoch.fresh_start.get_or_insert(seq);
+                if epoch.lost && epoch.bytes > 4_096 {
+                    self.iw_fallback = true;
+                }
+            }
+        }
+        if timestamp.is_some() {
+            self.timestamp_tick = plan.tick;
+            self.set_timestamp_bytes(plan.tick_bytes + timestamp_cost);
+            self.last_timestamp_sent_at = Some(now);
+        }
+        self.retransmit_burst = None;
+        if !push_at_end {
+            self.send.collapse_push(pool, offset, count);
+            self.large_send_ring = self.send.entries_storage_bytes() > SEND_RING_RESERVE;
+        }
+        self.commit_checked_time(now);
+        self.last_output_ecn = ecn;
+        if flags & CWR != 0 {
+            self.ecn_cwr_pending = false;
+        }
+        self.sack_data_turn = false;
+        self.refresh_work |= self.receive.commit_report();
+        self.sack_omit = false;
+        self.syn_pending = false;
+        if self.sample.is_none() {
+            self.sample_departure = None;
+        }
+        if end.after(self.snd_nxt) {
+            self.send_deadline = None;
+            self.snd_nxt = end;
+        }
+        if count < plan.wire_mss {
+            self.snd_sml = end;
+        }
+        self.send_deadline = None;
+        self.sws_deadline = None;
+        self.sws_override = false;
+        Ok(())
+    }
+
+    // Keep the general plan and its commit together as a single non-generic
+    // cold slow path outside the single-segment offer.
+    #[allow(clippy::too_many_arguments)]
+    #[cold]
+    #[inline(never)]
+    fn select_planned_output_into(
+        &mut self,
+        mode: OutputMode,
         pool: &mut TxPool,
         now: Instant,
         out: &mut [u8],
@@ -12582,7 +12811,8 @@ impl Connection {
         offered: Option<&mut Option<StreamRecord>>,
         selected: &mut Option<SelectedOutput>,
     ) -> Result<(), Error> {
-        let plan = self.plan_output::<STREAM, OFFERED, ACK_ONLY>(
+        let plan = self.plan_output(
+            mode,
             now,
             out.len(),
             packet_limit,
@@ -12590,7 +12820,8 @@ impl Connection {
             gso,
             shared.is_some(),
         );
-        self.commit_output::<STREAM, OFFERED, ACK_ONLY>(
+        self.commit_output(
+            mode,
             pool,
             now,
             out,
@@ -12738,9 +12969,12 @@ impl Connection {
 
     // Chooses everything the next output will be; commit_output encodes it
     // and commits its effects.
-    #[inline(always)]
-    fn plan_output<const STREAM: bool, const OFFERED: bool, const ACK_ONLY: bool>(
+    #[allow(clippy::too_many_arguments)]
+    #[cold]
+    #[inline(never)]
+    fn plan_output(
         &mut self,
+        mode: OutputMode,
         now: Instant,
         out_len: usize,
         packet_limit: usize,
@@ -12748,6 +12982,12 @@ impl Connection {
         gso: Option<crate::GsoLimits>,
         shared: bool,
     ) -> OutputPlan {
+        #[allow(non_snake_case)]
+        let OutputMode {
+            stream: STREAM,
+            offered: OFFERED,
+            ack_only: ACK_ONLY,
+        } = mode;
         let mut segmentation = None;
         let mut keepalive_garbage = false;
         let mut idle_before_send = false;
@@ -14172,9 +14412,11 @@ impl Connection {
     // Encodes a planned output and, once it is encoded, commits it: the
     // one commit every selection shares.
     #[allow(clippy::too_many_arguments)]
-    #[inline(always)]
-    fn commit_output<const STREAM: bool, const OFFERED: bool, const ACK_ONLY: bool>(
+    #[cold]
+    #[inline(never)]
+    fn commit_output(
         &mut self,
+        mode: OutputMode,
         pool: &mut TxPool,
         now: Instant,
         out: &mut [u8],
@@ -14187,6 +14429,12 @@ impl Connection {
         plan: OutputPlan,
         source: PlanSource,
     ) -> Result<(), Error> {
+        #[allow(non_snake_case)]
+        let OutputMode {
+            stream: STREAM,
+            offered: OFFERED,
+            ack_only: ACK_ONLY,
+        } = mode;
         let pushed_tail = matches!(source, PlanSource::SinglePushedTail);
         let OutputPlan {
             mut segmentation,
@@ -15368,7 +15616,7 @@ impl Connection {
                     .send
                     .len()
                     .saturating_sub(self.snd_nxt.distance_from(self.send_base) as usize);
-                self.account_data_flight::<STREAM>(now, unsent);
+                self.account_data_flight(STREAM, now, unsent);
             }
             self.congestion.on_startup_sent(
                 self.snd_nxt,
@@ -15459,10 +15707,10 @@ impl Connection {
         }
     }
 
-    fn account_data_flight<const STREAM: bool>(&mut self, now: Instant, unsent: usize) {
+    fn account_data_flight(&mut self, stream: bool, now: Instant, unsent: usize) {
         // Successful encode only: failed polls cannot start/advance CUBIC's
         // clock or validate an application-limited flight for growth.
-        let flight = if STREAM {
+        let flight = if stream {
             debug_assert_eq!(self.flight(), self.data_flight());
             self.flight()
         } else {
@@ -15485,7 +15733,7 @@ impl Connection {
             self.rto_deadline = Some(self.now.saturating_add(self.rto()));
         }
         self.commit_ack_window(r.window, false, false);
-        self.account_data_flight::<true>(self.now, r.unsent as usize);
+        self.account_data_flight(true, self.now, r.unsent as usize);
         self.congestion.on_startup_sent(self.snd_nxt, false);
     }
 
@@ -16046,6 +16294,407 @@ impl Connection {
         }
         self.select_loss_timer();
         Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // Tier A/B 1-CL RPC fast-path eligibility and cold-state synchronization
+    // -------------------------------------------------------------------------
+
+    /// Evaluate all RPC fast-path eligibility invariants and build a 64-byte
+    /// [`crate::HotRpcConn`] snapshot when eligible.
+    pub(crate) fn rpc_fast_candidate(
+        &self,
+        neigh_id: u16,
+        path_mtu_payload: u16,
+        generation: u16,
+        now: Instant,
+        rto_min_16us: u16,
+    ) -> Option<crate::HotRpcConn> {
+        use crate::rpc_fast::{
+            HotRpcConn, RPC_FAST_OK, RPC_FLAG_HAS_COLD, RPC_FLAG_SCALING, RPC_FLAG_TIMESTAMPS,
+            RPC_FLAG_TX_CSUM_OFFLOAD, RPC_LOCAL_SCALE_SHIFT, RPC_MIN_RTT_COLD, RPC_NONE_U16,
+            RPC_PEER_SCALE_SHIFT, RPC_STATE_SHIFT,
+        };
+
+        if neigh_id == RPC_NONE_U16
+            || self.state != State::Established
+            || !self.handshake_complete
+            || self.shutdown
+            || self.read_closed
+            || self.zone.is_some()
+            || self.ip_header_len != 20
+        {
+            return None;
+        }
+        let (core::net::IpAddr::V4(_), core::net::IpAddr::V4(peer_v4)) =
+            (self.ip.source, self.ip.destination)
+        else {
+            return None;
+        };
+        // Empty send/receive queues, zero flight, and no active recovery, SACK,
+        // OOO, URG, ECN, PMTUD, PTB, pacing, keepalive, cork, timestamps, or
+        // pending control work.
+        if self.send.len() != 0
+            || self.snd_una != self.snd_nxt
+            || self.send_base != self.snd_una
+            || self.receive.has_data()
+            || self.receive.has_held_frames()
+            || self.receive.eof()
+            || self.receive.has_sack_blocks()
+            || self.receive.dsack_pending()
+            || self.receive.has_pending_report()
+            || self.rack.len() != 0
+            || !self.rack.valid()
+            || !self.scoreboard.is_empty()
+            || !self.stream_output_only()
+            || self.fin_sequence.is_some()
+            || self.pending_rst.is_some()
+            || self.sack_recovery.is_some()
+            || self.sack_post_rto.is_some()
+            || self.prr.is_some()
+            || self.congestion.in_recovery()
+            || self.congestion.ecn_prr_end().is_some()
+            || self.ecn_backoff.is_some()
+            || self.ecn_pause.is_some()
+            || self.ecn_send()
+            || self.ecn_feedback()
+            || self.ecn_echo
+            || self.ecn_cwr_pending
+            || self.tlp_flight.is_some()
+            || self.tlp_end.is_some()
+            || self.consecutive_timeouts != 0
+            || self.snd_up.is_some()
+            || self.advertised_snd_up.is_some()
+            || self.rcv_up.is_some()
+            || self.pmtud.is_some()
+            || self.config.pacing.is_some()
+            || self.pacing_enabled()
+            || self.config.keepalive.is_some()
+            || self.cork
+            || self.more
+            || !self.tx_timestamps.is_empty()
+            || self.rx_timestamps.enabled()
+            || self.timestamp_ambiguous
+            || self.ack_nomem
+            || self.send_backpressured
+            || self.send_memory_waiting
+            || self.local_resource.is_some()
+            || self.local_refusals
+            || self.ack_pending
+            || self.last_ack_sent != self.receive.next()
+            || self.config.rto_min_us > u64::from(u16::MAX) * 16
+        {
+            return None;
+        }
+
+        let timebase = self.config.timebase;
+        let now_us = timebase.us_from_ticks(now);
+        let last_sent_us = timebase.us_from_ticks(self.last_sent);
+        if now_us.saturating_sub(last_sent_us) >= (1u64 << 31) {
+            return None;
+        }
+        let rto_us = timebase.us_from_ticks(self.rto());
+        if rto_us > u64::from(u16::MAX) * 16 {
+            return None;
+        }
+        let (srtt_us8, rttvar_us4) = match self.rtt.srtt() {
+            Some(srtt_ticks) => {
+                let srtt_us = timebase.us_from_ticks(srtt_ticks);
+                let var_us = timebase.us_from_ticks(self.rtt.variance());
+                if srtt_us >= (1u64 << 29) || var_us >= (1u64 << 30) {
+                    return None;
+                }
+                ((srtt_us as u32) << 3, (var_us as u32) << 2)
+            }
+            None => (0, 0),
+        };
+        let rto_16us = (rto_us.div_ceil(16).max(u64::from(rto_min_16us)))
+            .min(u64::from(u16::MAX)) as u16;
+        if rto_16us == 0 {
+            return None;
+        }
+
+        let opt_len: u16 = if self.timestamps { 12 } else { 0 };
+        let configured_limit = self
+            .configured_path_payload_limit()
+            .saturating_sub(20 + usize::from(opt_len));
+        let path_limit = usize::from(path_mtu_payload.saturating_sub(20 + opt_len));
+        let eff_mss = self
+            .mss
+            .min(configured_limit)
+            .min(path_limit)
+            .min(usize::from(u16::MAX)) as u16;
+        if eff_mss == 0
+            || self.snd_wnd < u32::from(eff_mss)
+            || self.congestion.cwnd() < u32::from(eff_mss)
+            || self.send.capacity() < usize::from(eff_mss)
+            || (self.timestamps
+                && self.config.timestamp_bytes_per_tick < u32::from(eff_mss).saturating_mul(2))
+        {
+            return None;
+        }
+
+        let rcv_wnd_wire = self.advertised_window(false);
+        let local_shift = if self.scaling { self.local_scale } else { 0 };
+        if (u32::from(rcv_wnd_wire) << local_shift) < u32::from(eff_mss) {
+            return None;
+        }
+        let peer_shift = if self.scaling { self.peer_scale } else { 0 };
+        let peer_wnd_wire = (self.snd_wnd >> peer_shift).min(u32::from(u16::MAX)) as u16;
+        let doff: u32 = if self.timestamps { 8 } else { 5 };
+        let pred_flags = (doff << 28) | (u32::from(ACK) << 16) | u32::from(peer_wnd_wire);
+
+        let min_rtt_us = match self.rack.min_rtt() {
+            Some(ticks) => {
+                let us = timebase.us_from_ticks(ticks);
+                if us < u64::from(RPC_MIN_RTT_COLD) {
+                    us as u16
+                } else {
+                    RPC_MIN_RTT_COLD
+                }
+            }
+            None => RPC_MIN_RTT_COLD,
+        };
+
+        let mut hot_flags = RPC_FAST_OK
+            | RPC_FLAG_HAS_COLD
+            | ((4u32 & 0xF) << RPC_STATE_SHIFT)
+            | ((u32::from(self.local_scale) & 0xF) << RPC_LOCAL_SCALE_SHIFT)
+            | ((u32::from(self.peer_scale) & 0xF) << RPC_PEER_SCALE_SHIFT);
+        if self.timestamps {
+            hot_flags |= RPC_FLAG_TIMESTAMPS;
+        }
+        if self.scaling {
+            hot_flags |= RPC_FLAG_SCALING;
+        }
+        if self.config.tcp_checksum_offload {
+            hot_flags |= RPC_FLAG_TX_CSUM_OFFLOAD;
+        }
+
+        Some(HotRpcConn {
+            wire_ports: self.wire_ports,
+            ipv4_dst: u32::from_ne_bytes(peer_v4.octets()),
+            pred_flags,
+            hot_flags,
+            snd_una: self.snd_una.0,
+            snd_nxt: self.snd_nxt.0,
+            rcv_nxt: self.receive.next().0,
+            ts_recent: self.ts_recent,
+            ts_offset: self.timestamp_offset,
+            last_tx_us: last_sent_us as u32,
+            srtt_us8,
+            rttvar_us4,
+            rto_16us,
+            min_rtt_us,
+            mss: eff_mss,
+            rcv_wnd_wire,
+            pseudo_sum: self.pseudo_header.address_protocol_sum(),
+            neigh_id,
+            tx_slot: RPC_NONE_U16,
+            generation,
+        })
+    }
+
+    /// Synchronize 1-CL fast-path progress back into cold `Connection` state.
+    pub(crate) fn rpc_sync_from_hot(
+        &mut self,
+        hot: &crate::HotRpcConn,
+        rx_bytes_delta: u64,
+        tx_acked_delta: u64,
+        last_tx_instant: Instant,
+        last_tx_updated: bool,
+        endpoint_now: Instant,
+    ) {
+        use crate::rpc_fast::{
+            RPC_FLAG_ACK_DELAYED, RPC_FLAG_ACK_PENDING, RPC_FLAG_TIMESTAMPS, RPC_MIN_RTT_COLD,
+        };
+
+        let timebase = self.config.timebase;
+        let active_now = self.now.max(endpoint_now);
+
+        self.send_base = Seq(hot.snd_una);
+        self.snd_una = Seq(hot.snd_una);
+        if !hot.has_flight() {
+            self.snd_nxt = Seq(hot.snd_nxt);
+            self.rto_deadline = None;
+            self.tlp_deadline = None;
+            self.sample = None;
+        }
+        self.acknowledged = self.acknowledged.saturating_add(tx_acked_delta);
+        if tx_acked_delta > 0 {
+            let step = tx_acked_delta.min(u64::from(hot.mss.max(1))) as u32;
+            self.congestion
+                .observe_ack_advance(Seq(hot.snd_una.wrapping_sub(step)), Seq(hot.snd_una));
+            self.initial_pacing_open = false;
+            self.send_backpressured = false;
+            self.consecutive_timeouts = 0;
+            if let Some(ep) = &mut self.iw_epoch {
+                ep.open = false;
+            }
+            self.progress_at = self.progress_at.max(active_now);
+            self.application_progress_at = self.application_progress_at.max(active_now);
+        }
+
+        // Advance the empty cold receive queue frontier to match fast-path RX.
+        let _ = self.receive.reset_start(Seq(hot.rcv_nxt));
+        self.received_read = self.received_read.saturating_add(rx_bytes_delta);
+        self.received_total = self.received_total.saturating_add(rx_bytes_delta);
+        let local_shift = if self.scaling { self.local_scale } else { 0 };
+        let adv_edge = Seq(hot.rcv_nxt).wrapping_add(u32::from(hot.rcv_wnd_wire) << local_shift);
+        if adv_edge.after(self.advertised_edge) {
+            self.advertised_edge = adv_edge;
+        }
+
+        // RFC 9293 §3.10.7.4: keep WL1 = RCV.NXT, WL2 = SND.UNA so stale
+        // segments cannot bypass slow-path window admission.
+        self.wl1 = Seq(hot.rcv_nxt);
+        self.wl2 = Seq(hot.snd_una);
+
+        if (hot.hot_flags & RPC_FLAG_TIMESTAMPS) != 0 {
+            self.ts_recent = hot.ts_recent;
+            self.ts_latest = hot.ts_recent;
+        }
+        if rx_bytes_delta > 0 || tx_acked_delta > 0 {
+            self.last_received = self.last_received.max(active_now);
+            self.ts_recent_at = self.ts_recent_at.max(active_now);
+        }
+        if rx_bytes_delta > 0 {
+            self.last_data_received = self.last_data_received.max(active_now);
+        }
+        if last_tx_updated {
+            self.last_sent = last_tx_instant;
+            if (hot.hot_flags & RPC_FLAG_TIMESTAMPS) != 0 {
+                self.last_timestamp_sent_at = Some(last_tx_instant);
+            }
+        }
+
+        if (hot.hot_flags & RPC_FLAG_ACK_PENDING) != 0 {
+            self.ack_pending = true;
+            self.unacked_segments = self.unacked_segments.max(1);
+            self.last_ack_sent = if (hot.hot_flags & RPC_FLAG_ACK_DELAYED) != 0 {
+                Seq(hot.rcv_nxt.wrapping_sub(1))
+            } else {
+                Seq(hot.rcv_nxt)
+            };
+            if self.ack_deadline.is_none() && self.config.delayed_ack_us != 0 {
+                let ato = if self.ack_ato != 0 {
+                    self.ack_ato
+                } else {
+                    u64::from(self.ack_max)
+                };
+                self.ack_deadline = Some(active_now.saturating_add(ato));
+            }
+        } else {
+            self.ack_pending = false;
+            self.ack_deadline = None;
+            self.unacked_segments = 0;
+            self.unacked_bytes = 0;
+            self.last_ack_sent = Seq(hot.rcv_nxt);
+        }
+
+        if hot.srtt_us8 != 0 {
+            let srtt_ticks = timebase.ticks_from_us(u64::from(hot.srtt_us8 >> 3));
+            let var_ticks = timebase.ticks_from_us(u64::from(hot.rttvar_us4 >> 2));
+            let rto_ticks = timebase.ticks_from_us(u64::from(hot.rto_16us) * 16);
+            self.rtt.sync_from_fast(srtt_ticks, var_ticks, rto_ticks);
+            self.tlp_fresh_rtt = true;
+            self.karn_pending = false;
+        }
+        if hot.min_rtt_us != RPC_MIN_RTT_COLD {
+            let min_ticks = timebase.ticks_from_us(u64::from(hot.min_rtt_us));
+            self.rack.sample(min_ticks, active_now.max(last_tx_instant));
+        }
+
+        self.send_deadline = None;
+        self.arm_work();
+    }
+
+    /// Inject an unacknowledged single-flight fast-path reply payload into cold
+    /// `SendBuffer` + `Rack` so normal loss recovery can retransmit or retire it.
+    pub(crate) fn rpc_inject_fast_flight(
+        &mut self,
+        pool: &mut TxPool,
+        max_additional_budget: usize,
+        unacked_payload: &[u8],
+        snd_una: u32,
+        snd_nxt: u32,
+        last_tx_instant: Instant,
+    ) -> Result<(usize, usize), ()> {
+        let len = unacked_payload.len();
+        if len == 0
+            || len != Seq(snd_nxt).distance_from(Seq(snd_una)) as usize
+            || self.send.len() != 0
+            || self.send_base != Seq(snd_una)
+            || self.snd_una != Seq(snd_una)
+            || self.snd_nxt != Seq(snd_una)
+        {
+            return Err(());
+        }
+        let old_charge = self.buffer_charge();
+        self.grow_send_storage_in(pool, len, SendWriteKind::Copy, max_additional_budget)
+            .map_err(|_| ())?;
+        let written = self.send.append(pool, unacked_payload);
+        if written != len {
+            self.send.truncate(pool, 0);
+            return Err(());
+        }
+        self.send.finish_append(true, false);
+        self.snd_nxt = Seq(snd_nxt);
+        if written < self.mss {
+            self.snd_sml = Seq(snd_nxt);
+        }
+        self.last_sent = last_tx_instant;
+        let in_window = (written as u32) <= self.snd_wnd;
+        self.rack
+            .record_submitted_original(Seq(snd_una), Seq(snd_nxt), last_tx_instant, in_window);
+        if self.rack.valid() {
+            self.sample = None;
+        } else {
+            self.sample = Some((Seq(snd_nxt), last_tx_instant));
+        }
+        self.rto_deadline = Some(last_tx_instant.saturating_add(self.rto()));
+        self.send_deadline = None;
+        self.arm_work_with_probe(true);
+        let new_charge = self.buffer_charge();
+        Ok((old_charge, new_charge))
+    }
+
+    /// Arm cold loss/delayed-ACK timers when promoting a fast-path slot to the
+    /// general timer wheel.
+    pub(crate) fn rpc_arm_timeout_recovery(&mut self, now: Instant) {
+        let _ = self.update_time(now);
+        if self.flight() != 0 {
+            if self.rto_deadline.is_none() && !self.retx_pending {
+                self.rto_deadline = Some(self.last_sent.saturating_add(self.rto()));
+            }
+            self.send_deadline = None;
+            self.arm_work_with_probe(true);
+        } else if self.ack_pending {
+            if self.ack_deadline.is_none() && self.config.delayed_ack_us != 0 {
+                let ato = if self.ack_ato != 0 {
+                    self.ack_ato
+                } else {
+                    u64::from(self.ack_max)
+                };
+                self.ack_deadline = Some(self.now.saturating_add(ato));
+            }
+            self.arm_work();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rpc_test_snd_wnd(&self) -> u32 {
+        self.snd_wnd
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rpc_test_receive_next(&self) -> Seq {
+        self.receive.next()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rpc_test_received_counts(&self) -> (u64, u64) {
+        (self.received_read, self.received_total)
     }
 }
 

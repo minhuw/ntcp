@@ -163,6 +163,14 @@ impl RttEstimator {
     pub(crate) fn backoff(&mut self) {
         self.rto = self.rto.saturating_mul(2).min(self.maximum);
     }
+
+    /// Synchronize RFC 6298 estimator state computed on the 1-CL RPC fast path
+    /// back into the general `RttEstimator` on fast-path exit.
+    pub(crate) fn sync_from_fast(&mut self, srtt_ticks: u64, variance_ticks: u64, rto_ticks: u64) {
+        self.srtt = Some(srtt_ticks);
+        self.variance = variance_ticks;
+        self.rto = rto_ticks.clamp(self.minimum, self.maximum);
+    }
 }
 
 // Fast recovery behavior; both choices share slow start and congestion avoidance.

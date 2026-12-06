@@ -85,6 +85,7 @@ impl Endpoint {
         id: ConnectionId,
         operation: impl FnOnce(&mut Self, bool) -> R,
     ) -> R {
+        self.rpc_ensure_cold_slot(id.slot);
         let previous = self.timer_turn;
         let scope;
         let (endpoint, finish) = match previous {

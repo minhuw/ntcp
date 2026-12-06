@@ -1376,12 +1376,12 @@ impl TupleTable {
 // rule; at 224 bytes and 32-byte alignment, a slot's first 154 take three
 // cache lines wherever it starts.
 #[repr(C, align(32))]
-struct Slot {
+pub(crate) struct Slot {
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.5
     //# Note that a TCP implementation MUST keep track of whether a
     //# connection has reached SYN-RECEIVED state as the result of a passive
     //# OPEN or an active OPEN (MUST-11).
-    listener: Option<ListenerId>,
+    pub(crate) listener: Option<ListenerId>,
     // Independent of accept-queue ownership: early accept must not free quota.
     fast_open_owner: Option<ListenerId>,
     // While the connection waits for memory (`memory_waiters`), when it
@@ -1390,19 +1390,19 @@ struct Slot {
     // Boxed, so a table of `max_connections` slots holds pointers rather
     // than ~10 KB connections, and a connection moves into and out of its
     // slot by pointer.
-    connection: Box<Connection>,
-    generation: u64,
+    pub(crate) connection: Box<Connection>,
+    pub(crate) generation: u64,
     mark: u32,
     received_dscp: Option<u8>,
-    ipv4_options: OutgoingIpv4Options,
+    pub(crate) ipv4_options: OutgoingIpv4Options,
     accepted_ready: bool,
-    released: bool,
+    pub(crate) released: bool,
     closed_output_drained: bool,
     // The last refresh either found no output or queued the owner. A
     // selection that produced nothing removes the hint until a change
     // (including a read) asks the scheduler to try again.
     output_checked: bool,
-    mapped: bool,
+    pub(crate) mapped: bool,
     // The connection's state was TIME-WAIT at its last refresh: counted in
     // `time_wait_connections`.
     time_wait: bool,
@@ -1751,7 +1751,7 @@ pub struct Endpoint {
     // since a preflight reads only, and the Endpoint is !Sync anyway).
     preflighted: core::cell::Cell<Option<(crate::TransmitAttempt, Instant)>>,
     address_policy: AddressPolicy,
-    config: EndpointConfig,
+    pub(crate) config: EndpointConfig,
     routes: Vec<(IpAddr, crate::RoutePolicy)>,
     // HMAC-SHA256 keyed with the endpoint's secret, before any input: the
     // key's inner and outer pad blocks are hashed once here, not again for
@@ -1760,11 +1760,18 @@ pub struct Endpoint {
     // SipHash key of the connection-table hash (`hash`), derived from the
     // secret.
     lookup_key: [u8; 16],
-    now: Instant,
+    pub(crate) now: Instant,
     timestamp_jump: u64,
     isn_clock: u32,
     last_isn_time: Instant,
-    slots: Vec<Option<Slot>>,
+    pub(crate) slots: Vec<Option<Slot>>,
+    // Tier A/B 1-CL (64 B) RPC fast-path parallel slab, cold anchor metadata,
+    // and 4-way SIMD demux table (preallocated with `slots`, zero per-conn alloc).
+    pub(crate) hot_rpc: Vec<crate::HotRpcConn>,
+    pub(crate) rpc_cold_meta: Vec<crate::rpc_fast::RpcSlotMeta>,
+    pub(crate) rpc_demux: crate::RpcDemuxTable,
+    pub(crate) rpc_fast_active: usize,
+    pub(crate) rpc_rto_min_16us: u16,
     // The occupied `slots`, for counts over live connections.
     occupied: ReadyQueue,
     free: Vec<ConnectionId>,
@@ -1863,7 +1870,7 @@ pub struct Endpoint {
     // it: the segment borrows its bytes until that input returns.
     ingress: Option<RxFrame>,
     // Per-owner shared transmit chunk pool and its last settled budget charge.
-    tx_pool: TxPool,
+    pub(crate) tx_pool: TxPool,
     tx_pool_charged: usize,
     // The bytes of the frame `input_frame` is processing, for the check
     // that no connection holding it is reclaimed before the input returns.
@@ -2043,6 +2050,22 @@ impl Endpoint {
         let budget = crate::memory::Budget::new();
         let mut slots = reserved_vec(count)?;
         slots.resize_with(count, || None);
+        let mut hot_rpc = reserved_vec(count)?;
+        hot_rpc.resize(count, crate::HotRpcConn::default());
+        let mut rpc_cold_meta = reserved_vec(count)?;
+        rpc_cold_meta.resize(count, crate::rpc_fast::RpcSlotMeta::default());
+        let lookup_key: [u8; 16] = keyed_mac(&secret, b"ntcp lookup key")
+            .finalize()
+            .into_bytes()[..16]
+            .try_into()
+            .unwrap();
+        let rpc_demux_seed = u64::from_ne_bytes(lookup_key[..8].try_into().unwrap());
+        let rpc_demux = crate::RpcDemuxTable::try_new(count.saturating_mul(2), rpc_demux_seed)?;
+        let rpc_rto_min_16us = config
+            .connection
+            .rto_min_us
+            .div_ceil(16)
+            .min(u64::from(u16::MAX)) as u16;
         let mut free = reserved_vec(count)?;
         free.extend((0..count).rev().map(|slot| ConnectionId {
             slot,
@@ -2137,16 +2160,17 @@ impl Endpoint {
             isn_clock: (now / config.connection.timebase.ticks_from_us(4)) as u32,
             config,
             routes: Vec::new(),
-            lookup_key: keyed_mac(&secret, b"ntcp lookup key")
-                .finalize()
-                .into_bytes()[..16]
-                .try_into()
-                .unwrap(),
+            lookup_key,
             keyed: Hmac::<Sha256>::new_from_slice(&secret).expect("HMAC accepts a 32-byte key"),
             setup_loss_cache,
             now,
             last_isn_time: now,
             slots,
+            hot_rpc,
+            rpc_cold_meta,
+            rpc_demux,
+            rpc_fast_active: 0,
+            rpc_rto_min_16us,
             free,
             listeners,
             listener_generations,
@@ -2231,6 +2255,7 @@ impl Endpoint {
             self.routes.try_reserve(1).map_err(|_| Error::NoMemory)?;
         }
         self.clock(now)?;
+        self.rpc_invalidate_fast_all();
         if old != new {
             for i in 0..self.slots.len() {
                 if self.slots[i]
@@ -2323,7 +2348,7 @@ impl Endpoint {
         Ok(())
     }
 
-    fn clock(&mut self, now: Instant) -> Result<(), EndpointError> {
+    pub(crate) fn clock(&mut self, now: Instant) -> Result<(), EndpointError> {
         self.check_clock(now)?;
         self.now = now;
         Ok(())
@@ -2351,6 +2376,7 @@ impl Endpoint {
             .try_reserve_exact(self.time_wait.len())
             .map_err(|_| Error::NoMemory)?;
         self.now = now;
+        self.rpc_invalidate_fast_all();
         for index in 0..self.slots.len() {
             let reserved = self.slot_output_reserved(index);
             let Some(slot) = self.slots[index].as_mut() else {
@@ -2446,7 +2472,7 @@ impl Endpoint {
         let tag = self.digest(b"ntcp timestamp offset", tuple);
         u32::from_be_bytes(tag[..4].try_into().unwrap())
     }
-    fn id(&self, slot: usize) -> ConnectionId {
+    pub(crate) fn id(&self, slot: usize) -> ConnectionId {
         ConnectionId {
             slot,
             generation: self.slots[slot].as_ref().expect("connection ID of a live slot").generation,
@@ -2477,6 +2503,7 @@ impl Endpoint {
         id: ConnectionId,
         invalidate_undo: bool,
     ) -> Result<&mut Slot, EndpointError> {
+        self.rpc_ensure_cold_slot(id.slot);
         let reserved = self.is_output_reserved(id);
         let now = self.now;
         let slot = id.retained_slot_mut(&mut self.slots)?;
@@ -2863,7 +2890,7 @@ impl Endpoint {
 
     // Storage charged `old` bytes now holds `new`. A return also wakes the
     // FIFO, which may visit the owner of the storage as well as other slots.
-    fn recharge(&mut self, old: usize, new: usize) {
+    pub(crate) fn recharge(&mut self, old: usize, new: usize) {
         if Self::adjust_charge(&mut self.budget, &self.config, self.now, old, new) {
             self.wake_memory_waiters();
         }
@@ -3215,7 +3242,7 @@ impl Endpoint {
     }
 
     #[inline]
-    fn settle_tx_pool_charge(&mut self) {
+    pub(crate) fn settle_tx_pool_charge(&mut self) {
         let storage = self.tx_pool.storage_bytes();
         if self.tx_pool_charged != storage {
             let old = core::mem::replace(&mut self.tx_pool_charged, storage);
@@ -3343,6 +3370,7 @@ impl Endpoint {
             Some(Target::Connection(old)) => {
                 // The application sees it CLOSED, as a Linux socket is once
                 // tcp_time_wait has handed its TIME-WAIT on.
+                self.rpc_clear_slot(old);
                 let slot = self.slots[old].as_mut().unwrap();
                 slot.mapped = false;
                 slot.connection.end_time_wait();
@@ -3351,6 +3379,7 @@ impl Endpoint {
             Some(Target::TimeWait(old)) => self.remove_time_wait(old),
             None => {}
         }
+        self.rpc_clear_slot(index);
         self.free.pop();
         self.occupied.push(index);
         self.budget.open_socket();
@@ -4468,6 +4497,7 @@ impl Endpoint {
     fn reclaim(&mut self, index: usize) {
         let id = self.id(index);
         debug_assert!(!self.is_output_reserved(id));
+        self.rpc_clear_slot(index);
         let slot = self.slots[index].take().unwrap();
         // The lend of a frame `input_frame` is processing ends with the
         // connection's input (`input_admitted`), so a reclaim during the
@@ -4658,7 +4688,7 @@ impl Endpoint {
     // pending (`Connection::refresh_work`) needs only its timer, events,
     // output and managed results: the walk would find nothing else to do,
     // as Linux does that work where it arises, not on every pass.
-    fn refresh(&mut self, index: usize) {
+    pub(crate) fn refresh(&mut self, index: usize) {
         self.refresh_in_turn(index, false);
     }
 
@@ -4686,6 +4716,11 @@ impl Endpoint {
             self.events.push(index);
         }
         slot.queue_output(&mut self.output, index);
+        if self.rpc_cold_meta[index].neigh_id != crate::RPC_NONE_U16
+            && !self.hot_rpc[index].fast_ok()
+        {
+            self.rpc_try_arm_slot(index);
+        }
     }
 
     // Keep the full walk's frame off the steady path. The walk can reclaim
@@ -4695,6 +4730,11 @@ impl Endpoint {
         self.refresh_walk(index, finish);
         if let Some(slot) = self.slots[index].as_mut() {
             slot.connection.settle_refresh_work();
+            if self.rpc_cold_meta[index].neigh_id != crate::RPC_NONE_U16
+                && !self.hot_rpc[index].fast_ok()
+            {
+                self.rpc_try_arm_slot(index);
+            }
         }
     }
 
@@ -7238,6 +7278,7 @@ impl Endpoint {
     #[inline]
     pub fn stream_io(&mut self, id: ConnectionId) -> Result<StreamIo<'_>, EndpointError> {
         self.slot(id)?;
+        self.rpc_ensure_cold_slot(id.slot);
         let reserved = self.has_output_reservations() && self.reservation_owners[id.slot].is_some();
         debug_assert_eq!(reserved, self.is_output_reserved(id));
         Ok(StreamIo {
@@ -7506,6 +7547,7 @@ impl Endpoint {
         self.reject_if_output_reserved(id)?;
         self.slot(id)?.connection.validate_route_mtu(now, mtu)?;
         self.clock(now)?;
+        self.rpc_drop_slot_egress(id.slot);
         self.slot_mut(id)?.connection.set_route_mtu(now, mtu)?;
         self.refresh(id.slot);
         Ok(())
@@ -7557,6 +7599,7 @@ impl Endpoint {
             slot.connection.validate_first_hop_mtu(now, mtu)?;
         }
         self.clock(now)?;
+        self.rpc_invalidate_fast_all();
         for index in 0..self.slots.len() {
             let reserved = self.slot_output_reserved(index);
             if let Some(slot) = &mut self.slots[index] {
@@ -7761,6 +7804,7 @@ impl Endpoint {
         if hop_limit == 0 {
             return Err(Error::InvalidArgument.into());
         }
+        self.rpc_drop_slot_egress(id.slot);
         self.slot_mut(id)?.hop_limit = hop_limit;
         Ok(())
     }
@@ -7785,6 +7829,7 @@ impl Endpoint {
         //# It is not required, but the
         //# application SHOULD be able to change the Differentiated Services
         //# field during the connection lifetime (SHLD-21).
+        self.rpc_drop_slot_egress(id.slot);
         self.slot_mut(id)?.dscp = dscp;
         Ok(())
     }
@@ -7866,7 +7911,8 @@ impl Endpoint {
     }
 
     pub fn acknowledged(&self, id: ConnectionId) -> Result<u64, EndpointError> {
-        Ok(self.slot(id)?.connection.acknowledged())
+        let cold = self.slot(id)?.connection.acknowledged();
+        Ok(self.rpc_live_acknowledged(id.slot, cold))
     }
     pub fn release(&mut self, id: ConnectionId) -> Result<(), EndpointError> {
         self.reject_if_output_reserved(id)?;
@@ -8942,7 +8988,7 @@ impl Endpoint {
 
     // Reservation owners are indexed by slot. A held reservation keeps
     // its connection in that slot until the attempt is released.
-    fn slot_output_reserved(&self, index: usize) -> bool {
+    pub(crate) fn slot_output_reserved(&self, index: usize) -> bool {
         self.has_output_reservations() && self.reservation_owners[index].is_some()
     }
 
@@ -9494,6 +9540,9 @@ impl Endpoint {
         mut shared: Option<&mut Vec<crate::Payload>>,
         reply: ReplyHeader<'_>,
     ) -> Result<Polled, EndpointError> {
+        if let Some(id) = selected {
+            self.rpc_ensure_cold_slot(id.slot);
+        }
         if self.reservations.is_empty() {
             return Err(Error::InvalidArgument.into());
         }
@@ -10465,6 +10514,7 @@ impl Endpoint {
         shared: Option<&mut Vec<crate::Payload>>,
     ) -> Result<Option<(Transmit, SelectedOutput)>, EndpointError> {
         let index = id.slot;
+        self.rpc_ensure_cold_slot(index);
         let slot = self.slots[index].as_mut().unwrap();
         let output = if let Some(parts) = shared {
             slot.connection.transmit_shared_selected_in(
