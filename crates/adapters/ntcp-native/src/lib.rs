@@ -20,7 +20,7 @@ pub use flows::{DEFAULT_FLOW_KEY, FlowOwnership, SharedFlowLimits, SharedFlows};
 pub use ntcp_host::{IcmpOutputCounters, IcmpRateLimits, ReassemblyCounters};
 pub use rpc_burst::{
     RPC_RETX_SLOT_BYTES, RPC_RETX_SLOTS, RPC_TX_AUTO_FLUSH_THRESHOLD, RpcDriveSummary,
-    RpcReadyEvent,
+    RpcFastStats, RpcReadyEvent,
 };
 pub use shared::{SharedNeighborLimits, SharedNeighbors};
 pub use types::*;
@@ -1292,10 +1292,14 @@ impl<P: PacketIo> Network<P> {
             }
         }
         let rpc = if Self::should_enable_rpc_burst(&config, &io) {
+            let default_min_pto_us = endpoint
+                .rpc_default_min_pto_us()
+                .min(ntcp::RpcFastConfig::default().min_pto_us)
+                .max(1);
             Some(Box::new(rpc_burst::RpcBurstState::try_new(
                 config.tcp.max_connections,
-                config.tcp.connection.tcp_checksum_offload,
-                u32::try_from(config.tcp.connection.delayed_ack_us).unwrap_or(u32::MAX),
+                &config.tcp.connection,
+                default_min_pto_us,
             )?))
         } else {
             None
@@ -2801,7 +2805,9 @@ impl<P: PacketIo> Network<P> {
         c.read_waiting = false;
         c.write_waiting = None;
         self.clear_empty_reader(id);
-        self.clear_rpc_conn_state(id.slot, core);
+        // Defer synchronous hardware rte_flow_destroy until slot reclamation so
+        // graceful close bursts emit FIN+ACK immediately without FW stalls.
+        self.clear_rpc_conn_state(id.slot, core, false);
         self.touch(id.slot);
         Ok(())
     }
@@ -2814,7 +2820,7 @@ impl<P: PacketIo> Network<P> {
         c.read_waiting = false;
         c.write_waiting = None;
         self.clear_empty_reader(id);
-        self.clear_rpc_conn_state(id.slot, core);
+        self.clear_rpc_conn_state(id.slot, core, true);
         self.touch(id.slot);
         Ok(())
     }

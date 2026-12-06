@@ -588,45 +588,47 @@ unsafe fn rpc_burst_io_and_ipv4_offload(mut io: Dpdk) {
         Err(TransmitError::Unsupported)
     ));
 
-    // PRIVATE fixture opt-in: verify fast_free_rpc + IPv4 + TCP csum metadata.
+    // Verify staged RPC TX works on BOTH TSO/multi-seg queues (`fast_free_rpc = false`)
+    // AND optional `fast_free_rpc = true` queues with HW IPv4 + TCP csum metadata.
     io.tx_ipv4_checksum = true;
     io.tx_checksum = true;
-    io.fast_free_rpc = true;
-
-    for _ in 0..4 {
-        assert_eq!(
-            io.transmit_rpc_copy_staged(
-                &hdr,
-                payload,
-                RpcTxFlags {
-                    ipv4_checksum_offload: true,
-                    tcp_checksum_offload: true,
-                },
-            )
-            .unwrap(),
-            TxOutcome::Submitted
-        );
-    }
-    assert_eq!(io.tx_staged(), 4);
-    assert_eq!(io.flush_rpc_staged().unwrap(), 0);
-    assert_eq!(io.tx_staged(), 0);
-    for _ in 0..4 {
-        let mut info = TestTxInfo::default();
-        let mut segs = [TestTxSeg::default(); 4];
-        let m = unsafe { ntcp_test_tx_dequeue(&mut info, segs.as_mut_ptr(), 4) };
-        assert!(!m.is_null());
-        assert_eq!(info.pkt_len as usize, hdr.len() + payload.len());
-        assert_eq!(info.nb_segs, 1);
-        assert_eq!(info.l2_len, 14);
-        assert_eq!(info.l3_len, 20);
-        // RTE_MBUF_F_TX_IPV4 (1<<55) | RTE_MBUF_F_TX_IP_CKSUM (1<<54) | RTE_MBUF_F_TX_TCP_CKSUM (1<<52)
-        let expected_ol = (1u64 << 55) | (1u64 << 54) | (1u64 << 52);
-        assert_eq!(info.ol_flags, expected_ol);
-        let mut got = [0u8; 128];
-        let got_len = unsafe { ntcp_test_tx_read(m, got.as_mut_ptr(), 128) } as usize;
-        assert_eq!(&got[..hdr.len()], &hdr);
-        assert_eq!(&got[hdr.len()..got_len], payload);
-        unsafe { ntcp_test_tx_free(m) };
+    for fast_free in [false, true] {
+        io.fast_free_rpc = fast_free;
+        for _ in 0..4 {
+            assert_eq!(
+                io.transmit_rpc_copy_staged(
+                    &hdr,
+                    payload,
+                    RpcTxFlags {
+                        ipv4_checksum_offload: true,
+                        tcp_checksum_offload: true,
+                    },
+                )
+                .unwrap(),
+                TxOutcome::Submitted
+            );
+        }
+        assert_eq!(io.tx_staged(), 4);
+        assert_eq!(io.flush_rpc_staged().unwrap(), 0);
+        assert_eq!(io.tx_staged(), 0);
+        for _ in 0..4 {
+            let mut info = TestTxInfo::default();
+            let mut segs = [TestTxSeg::default(); 4];
+            let m = unsafe { ntcp_test_tx_dequeue(&mut info, segs.as_mut_ptr(), 4) };
+            assert!(!m.is_null());
+            assert_eq!(info.pkt_len as usize, hdr.len() + payload.len());
+            assert_eq!(info.nb_segs, 1);
+            assert_eq!(info.l2_len, 14);
+            assert_eq!(info.l3_len, 20);
+            // RTE_MBUF_F_TX_IPV4 (1<<55) | RTE_MBUF_F_TX_IP_CKSUM (1<<54) | RTE_MBUF_F_TX_TCP_CKSUM (1<<52)
+            let expected_ol = (1u64 << 55) | (1u64 << 54) | (1u64 << 52);
+            assert_eq!(info.ol_flags, expected_ol);
+            let mut got = [0u8; 128];
+            let got_len = unsafe { ntcp_test_tx_read(m, got.as_mut_ptr(), 128) } as usize;
+            assert_eq!(&got[..hdr.len()], &hdr);
+            assert_eq!(&got[hdr.len()..got_len], payload);
+            unsafe { ntcp_test_tx_free(m) };
+        }
     }
 
     // 3. Scalar transmit_packet with ipv4_checksum_offload: true.

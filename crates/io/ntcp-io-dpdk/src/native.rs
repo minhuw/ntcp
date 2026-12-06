@@ -41,7 +41,7 @@ const TX_ALLOC_CACHE_LEN: usize = 32;
 // NTCP_DPDK_COPY: ntcp_dpdk_receive_meta leaves an mbuf to be copied.
 const COPY: i32 = 2;
 // Bounded cap on per-queue hardware 24-bit rte_flow MARK rules installed on
-// fast_free_rpc queues (falls back transparently to RpcDemuxTable above cap).
+// RPC burst queues (falls back transparently to RpcDemuxTable above cap).
 const RPC_FLOW_MARK_LIMIT: usize = 4096;
 
 const _: () = {
@@ -2102,7 +2102,7 @@ impl PacketIo for Dpdk {
         remote_port: u16,
         mark: u32,
     ) -> Option<u64> {
-        if !self.fast_free_rpc
+        if self.rx_timestamp.is_some()
             || self.rpc_flow_marks_disabled
             || mark == 0
             || mark > 0x00ff_ffff

@@ -3405,6 +3405,7 @@ impl<P: PacketIo> Network<P> {
                 self.endpoint.release(core)?;
                 c.released = true;
                 self.clear_empty_reader_slot(index);
+                self.remove_rpc_flow_mark_for_slot(core.index() as u32);
             }
         }
         // The released connections the endpoint reclaimed since the last

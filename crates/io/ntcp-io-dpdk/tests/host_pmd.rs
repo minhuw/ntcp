@@ -134,6 +134,7 @@ fn hosted_ring_ports() {
     receive_pool_exhausted(eal);
     held_frames(eal);
     hosted_network_e2e(eal);
+    rpc_burst_tso_and_fast_free_ports(eal);
     outstanding_mbufs_retain_pool(eal);
 }
 
@@ -968,6 +969,62 @@ fn hosted_network_e2e(eal: &'static Eal) {
     drop((q0, q1, port));
     assert_eq!(port_named("net_ring_e2e"), None);
     assert_eq!(pools(), (0, 0));
+}
+
+// Both general-purpose `tcp_segmentation = true` (TSO=ON) and optional
+// `fast_free_rpc = true` hosted ports expose the full RPC burst RX/TX path
+// cleanly and fall back gracefully when the PMD lacks rte_flow MARK.
+fn rpc_burst_tso_and_fast_free_ports(eal: &'static Eal) {
+    for (name, tcp_segmentation, fast_free_rpc) in [
+        ("net_ring_rpc_tso", true, false),
+        ("net_ring_rpc_ff", false, true),
+    ] {
+        let mut config = PortConfig::new(name);
+        config.queues = 1;
+        config.rx_desc = 64;
+        config.tx_desc = 64;
+        config.mbufs_per_queue = 511;
+        config.tcp_segmentation = tcp_segmentation;
+        config.fast_free_rpc = fast_free_rpc;
+        let port = Port::start(eal, config).unwrap();
+        let mut q = port.take_queue(0).unwrap().attach().unwrap();
+        assert!(q.rpc_burst_supported());
+        // Ring PMD has no rte_flow MARK; must return None cleanly without error.
+        assert_eq!(
+            q.install_rpc_flow_mark(
+                Ipv4Addr::new(10, 0, 0, 1),
+                Ipv4Addr::new(10, 0, 0, 2),
+                2117,
+                40000,
+                1,
+            ),
+            None
+        );
+
+        let hdr = frame(0x42, 54);
+        let payload = b"tso-and-fast-free-rpc";
+        assert_eq!(
+            q.transmit_rpc_copy_staged(&hdr, payload, ntcp_io::RpcTxFlags::default())
+                .unwrap(),
+            TxOutcome::Submitted
+        );
+        assert_eq!(q.flush_rpc_staged().unwrap(), 0);
+
+        let mut slots = [ntcp_io::RxBurstSlot::default(); 8];
+        let n = q.receive_rx_burst(&mut slots).unwrap();
+        assert_eq!(n, 1);
+        assert!(!slots[0].data.is_null());
+        assert_eq!(slots[0].len as usize, hdr.len() + payload.len());
+        // SAFETY: active burst slot owns `slots[0].len` initialized bytes until release.
+        let rx = unsafe { std::slice::from_raw_parts(slots[0].data, usize::from(slots[0].len)) };
+        assert_eq!(&rx[..hdr.len()], hdr.as_slice());
+        assert_eq!(&rx[hdr.len()..], payload);
+        q.release_rx_burst(n);
+        drop(q);
+        drop(port);
+        assert_eq!(port_named(name), None);
+        assert_eq!(pools(), (0, 0));
+    }
 }
 
 // Last: a pool whose mbuf is lost inside the ring PMD is retained, not freed
