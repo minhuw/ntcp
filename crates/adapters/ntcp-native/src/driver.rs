@@ -3208,6 +3208,7 @@ impl<P: PacketIo> Network<P> {
         let idx = cs as usize;
         if self.endpoint.rpc_slot_hot(cs).is_some_and(|h| h.fast_ok())
             || rpc.is_handoff_pending(cs)
+            || rpc.conn_has_pending_tx(cs)
             || rpc
                 .conn_tx_fifo
                 .get(idx)
