@@ -33,10 +33,10 @@ use ntcp_io::{
 };
 use ntcp_rpc_fast::{
     ConnTxFifo, HandoffOutcome, HandoffTracker, LazyRpcDelayedAckRing, LazyRpcRetxRing,
-    PendingFastRx, RPC_DELACK_MAX_SLOTS, RpcClockCache, complete_tcp_checksum_from_pseudo,
-    copy_small_slice, ipv4_header_checksum_20b, prefetch_t0, promoted_tcp_is_pure_ack,
-    raw_eth_ipv4_tcp_demux_key, raw_ipv4_icmp_quoted_tcp_demux_key, raw_ipv4_tcp_demux_key,
-    sync_core_slot_to_cold, ticks_from_us,
+    PendingFastRx, PendingIcmpPtb, RPC_DELACK_MAX_SLOTS, RpcClockCache,
+    complete_tcp_checksum_from_pseudo, copy_small_slice, ipv4_header_checksum_20b, prefetch_t0,
+    promoted_tcp_is_pure_ack, raw_eth_ipv4_tcp_demux_key, raw_ipv4_icmp_quoted_tcp_demux_key,
+    raw_ipv4_tcp_demux_key, sync_core_slot_to_cold, ticks_from_us,
 };
 pub use ntcp_rpc_fast::{RPC_RETX_MAX_SLOTS as RPC_RETX_SLOTS, RPC_RETX_SLOT_BYTES};
 use std::{io, net::IpAddr, ptr};
@@ -80,28 +80,6 @@ const _: () = {
     assert!(RPC_PENDING_TX_SLOTS == RPC_PENDING_TX_WORDS * 64);
     assert!(RPC_PENDING_TX_SLOTS < u8::MAX as usize);
 };
-
-/// Parse a `NTCP_RPC_FAST` env var value: `"0"`, `"false"`, `"off"`
-/// (case-insensitive, trimmed) disable the RPC fast path.
-#[inline]
-pub(crate) fn parse_rpc_fast_disabled(val: &str) -> bool {
-    matches!(
-        val.trim().to_ascii_lowercase().as_str(),
-        "0" | "false" | "off"
-    )
-}
-
-/// Diagnostic runtime opt-out via `NTCP_RPC_FAST=0|false|off` (case-insensitive).
-/// Defaults to `false` (RPC fast path ON).
-pub(crate) fn rpc_fast_env_disabled() -> bool {
-    let Some(val) = std::env::var_os("NTCP_RPC_FAST") else {
-        return false;
-    };
-    let Some(s) = val.to_str() else {
-        return false;
-    };
-    parse_rpc_fast_disabled(s)
-}
 
 /// Internal outcome of emitting one fast-path RPC TX packet so standard
 /// `write_turn()` and `push()` can distinguish submitted vs clean pre-commit
@@ -350,17 +328,6 @@ pub(crate) struct ActiveFastRx {
     pub(crate) core_slot: u32,
 }
 
-/// Retained incoming ICMPv4 Packet Too Big datagram for a connection whose cold
-/// handoff was OOM-blocked (`#297` §2.1), keeping the smallest reported MTU per
-/// blocked `core_slot` and replaying immediately once handoff succeeds.
-pub(crate) struct PendingIcmpPtb {
-    pub(crate) core_slot: u32,
-    pub(crate) next_hop_mtu: u16,
-    pub(crate) envelope: ntcp_host::ProcessedEnvelope,
-    pub(crate) metadata: ntcp::RxPacketMetadata,
-    pub(crate) datagram: Vec<u8>,
-}
-
 /// Per-network state for the Tier A atomic RPC burst bypass.
 pub(crate) struct RpcBurstState {
     pub(crate) retx_ring: LazyRpcRetxRing,
@@ -455,9 +422,6 @@ pub(crate) struct RpcBurstState {
     /// cold write hit `WouldBlock` / `NoMemory`, drained atomically in
     /// `sync_conn_fast_state_to_cold_at` right after `conn_tx_fifo` injection.
     pub(crate) pending_tx_spill: Vec<(ConnId, u32, Box<[u8]>)>,
-    /// Retained smallest-MTU ICMPv4 PTB datagrams per OOM-blocked `core_slot`
-    /// (`#297` §2.1), replayed into `Host::input_icmp_datagram` once handoff succeeds.
-    pub(crate) pending_ptb: Vec<PendingIcmpPtb>,
     /// Persistent lazily-allocated scratch buffers reused across
     /// `try_graduate_with_cold_flights` calls (zero per-call `malloc`/`memset`/`free`).
     pub(crate) extract_flights_scratch: Vec<RpcExtractedFlight>,
@@ -599,7 +563,6 @@ impl RpcBurstState {
             pending_tx_bufs: pending_tx_bufs.into_boxed_slice(),
             conn_send_cap,
             pending_tx_spill: Vec::new(),
-            pending_ptb: Vec::new(),
             extract_flights_scratch: Vec::new(),
             extract_payload_scratch: Vec::new(),
             min_pto_us: default_min_pto_us,
@@ -851,9 +814,6 @@ pub(crate) fn clear_rpc_reclaimed_slot<P: PacketIo>(
         *entry = 0;
     }
     let _ = rpc.clear_handoff_pending(core_slot);
-    if !rpc.pending_ptb.is_empty() {
-        rpc.pending_ptb.retain(|p| p.core_slot != core_slot);
-    }
     if let Some(entry) = rpc.conn_rpc_flags.get_mut(cidx) {
         if (*entry & RPC_CONN_SMALL_SEEN) != 0 {
             rpc.small_rpc_conns = rpc.small_rpc_conns.saturating_sub(1);
@@ -1023,7 +983,6 @@ impl<P: PacketIo> Network<P> {
                     || r.pending_fast_rx_count != 0
                     || !r.handoff.is_empty()
                     || !r.pending_tx_spill.is_empty()
-                    || !r.pending_ptb.is_empty()
             });
             if !still_pending {
                 self.endpoint.rpc_invalidate_fast_all();
@@ -1648,24 +1607,33 @@ impl<P: PacketIo> Network<P> {
         self.rpc_fast_state_unsynced(core_slot)
     }
 
-    /// Cold guard for ICMPv4 ingress (`dispatch_processed`, `#270` #2 & `#297` §2.1):
-    /// parses the quoted outbound IPv4+TCP 4-tuple from ICMPv4 error payloads and
-    /// syncs any fast-armed / `sync_pending` target connection to cold (replaying
-    /// live flights into `pmtud.sent` and updating cold `snd_una..snd_nxt`) BEFORE
-    /// `Host::input_icmp_datagram` runs.
+    /// Cold guard for ICMPv4 ingress (`dispatch_processed`, `#270` #2, `#297` §2.1,
+    /// `#306` P1): parses the quoted outbound IPv4+TCP 4-tuple and validates RFC 5927
+    /// §4.1 sequence window (`SND.UNA <= q_seq <= SND.NXT`, skipping RFC 6633 Type 4
+    /// Source Quench) before syncing any fast-armed / `sync_pending` target connection
+    /// to cold (replaying live flights into `pmtud.sent` and updating cold
+    /// `snd_una..snd_nxt`) ahead of `Host::input_icmp_datagram`.
     ///
-    /// If memory pressure blocks cold handoff, retains the smallest-MTU incoming
-    /// ICMPv4 Packet Too Big (`type == 3 && code == 4`) per blocked `core_slot`
-    /// and replays it into `Host::input_icmp_datagram` immediately once handoff
-    /// succeeds (never silently dropping a PTB under OOM!).
+    /// Out-of-window spoofed ICMPv4 errors for a live fast connection are consumed
+    /// (`true`) without demoting `RPC_FAST_OK`, touching stale cold state, or
+    /// overwriting a legitimately retained OOM-blocked PTB.
+    ///
+    /// If memory pressure blocks cold handoff on a valid in-window ICMPv4 Packet Too
+    /// Big (`type == 3 && code == 4`), retains the smallest positive `next_hop_mtu`
+    /// datagram in `HandoffTracker` (bounded by `MAX_PENDING_PTB_BYTES`, fallible
+    /// allocation) and replays it immediately once handoff succeeds.
     #[cold]
     #[inline(never)]
     pub(crate) fn rpc_sync_or_retain_cold_icmpv4(
         &mut self,
         processed: ntcp_host::Processed<'_>,
-        metadata: ntcp::RxPacketMetadata,
     ) -> bool {
         let icmp_payload = processed.packet().payload;
+        // RFC 6633: Source Quench (type 4) is deprecated and discarded by `Host`
+        // without touching TCP state; never demote a fast connection for it.
+        if icmp_payload.len() < 8 + 20 + 8 || icmp_payload[0] == 4 {
+            return false;
+        }
         let Some(key) = raw_ipv4_icmp_quoted_tcp_demux_key(icmp_payload) else {
             return false;
         };
@@ -1675,38 +1643,40 @@ impl<P: PacketIo> Network<P> {
         if !self.rpc_fast_state_unsynced(core_slot) && !self.is_rpc_handoff_pending(core_slot) {
             return false;
         }
+        // RFC 5927 §4.1 / `Connection::quote_in_window`: require quoted TCP seq
+        // within `[hot.snd_una, hot.snd_nxt]` before demoting or retaining PTB.
+        let quoted = &icmp_payload[8..];
+        let q_ihl = usize::from(quoted[0] & 0x0f) * 4;
+        if quoted.len() < q_ihl + 8 {
+            return false;
+        }
+        let q_seq = u32::from_be_bytes([
+            quoted[q_ihl + 4],
+            quoted[q_ihl + 5],
+            quoted[q_ihl + 6],
+            quoted[q_ihl + 7],
+        ]);
+        let in_window = self.endpoint.rpc_slot_hot(core_slot).is_none_or(|hot| {
+            (!hot.fast_ok() && !hot.has_flight())
+                || q_seq.wrapping_sub(hot.snd_una) <= hot.snd_nxt.wrapping_sub(hot.snd_una)
+        });
+        if !in_window {
+            // Silently ignore out-of-window spoofed/stale ICMPv4 error without
+            // demoting the live fast flow, exposing stale cold `snd_una..snd_nxt`,
+            // or overwriting a legitimately retained in-window PTB.
+            return true;
+        }
         let _ = self.sync_conn_fast_state_to_cold_at(core_slot, self.now);
         if self.rpc_fast_state_unsynced(core_slot) {
-            if icmp_payload.len() >= 8 && icmp_payload[0] == 3 && icmp_payload[1] == 4 {
+            if icmp_payload[0] == 3 && icmp_payload[1] == 4 {
                 let next_hop_mtu = u16::from_be_bytes([icmp_payload[6], icmp_payload[7]]);
-                let max_conns = self.config.tcp.max_connections.max(1);
                 if let Some(rpc) = self.rpc.as_deref_mut() {
-                    if let Some(existing) = rpc
-                        .pending_ptb
-                        .iter_mut()
-                        .find(|p| p.core_slot == core_slot)
-                    {
-                        let replace = if existing.next_hop_mtu == 0 {
-                            next_hop_mtu != 0
-                        } else {
-                            next_hop_mtu != 0 && next_hop_mtu < existing.next_hop_mtu
-                        };
-                        if replace {
-                            existing.next_hop_mtu = next_hop_mtu;
-                            existing.envelope = processed.envelope();
-                            existing.metadata = metadata;
-                            existing.datagram.clear();
-                            existing.datagram.extend_from_slice(processed.bytes());
-                        }
-                    } else if rpc.pending_ptb.len() < max_conns {
-                        rpc.pending_ptb.push(PendingIcmpPtb {
-                            core_slot,
-                            next_hop_mtu,
-                            envelope: processed.envelope(),
-                            metadata,
-                            datagram: processed.bytes().to_vec(),
-                        });
-                    }
+                    let _ = rpc.handoff.record_pending_ptb_with_envelope(
+                        core_slot,
+                        next_hop_mtu,
+                        Some(processed.envelope()),
+                        processed.bytes(),
+                    );
                 }
             }
             return true;
@@ -1720,13 +1690,16 @@ impl<P: PacketIo> Network<P> {
     #[inline(never)]
     fn replay_pending_icmp_ptb(&mut self, ptb: PendingIcmpPtb, now: Instant) {
         let effective_now = self.now.max(now);
-        if let Some(replayed) = ptb.envelope.datagram(&ptb.datagram) {
+        if let Some(replayed) = ptb
+            .envelope
+            .and_then(|env| env.datagram(&ptb.datagram))
+        {
             match self
                 .host
                 .input_icmp_datagram(&mut self.endpoint, effective_now, replayed)
             {
                 Ok(ntcp_host::IcmpDispatch::Deferred(icmp)) => {
-                    let _ = self.retain_deferred_icmp(icmp, ptb.metadata);
+                    let _ = self.retain_deferred_icmp(icmp, ntcp::RxPacketMetadata::default());
                 }
                 Ok(ntcp_host::IcmpDispatch::Completed(_)) => {}
                 Err(error) => self.input_failed(&Error::Host(error), &ptb.datagram),
@@ -1757,7 +1730,6 @@ impl<P: PacketIo> Network<P> {
                 && r.pending_fast_rx_count == 0
                 && r.handoff.is_empty()
                 && r.pending_tx_spill.is_empty()
-                && r.pending_ptb.is_empty()
         }) {
             self.endpoint.rpc_invalidate_fast_all();
             self.drop_rpc_burst();
@@ -2017,21 +1989,19 @@ impl<P: PacketIo> Network<P> {
             return Ok((false, promoted_in_sync));
         }
 
+        // `#297` §2.1: take any retained ICMPv4 PTB BEFORE `clear_handoff_pending`
+        // (which clears `HandoffTracker`'s per-slot PTB entry) and immediately
+        // replay it now that live flights are synced into cold `pmtud.sent`/`snd_nxt`.
+        let retained_ptb = self
+            .rpc
+            .as_deref_mut()
+            .and_then(|rpc| rpc.handoff.take_pending_ptb(core_slot));
         let _ = self
             .rpc
             .as_deref_mut()
             .unwrap()
             .clear_handoff_pending(core_slot);
 
-        // `#297` §2.1: immediately replay any retained ICMPv4 PTB for this slot
-        // now that live flights are synced into cold `pmtud.sent` / `snd_nxt`.
-        let retained_ptb = self.rpc.as_deref_mut().and_then(|rpc| {
-            let pos = rpc
-                .pending_ptb
-                .iter()
-                .position(|p| p.core_slot == core_slot)?;
-            Some(rpc.pending_ptb.swap_remove(pos))
-        });
         if let Some(ptb) = retained_ptb {
             self.replay_pending_icmp_ptb(ptb, now);
         }
@@ -2168,9 +2138,6 @@ impl<P: PacketIo> Network<P> {
             rpc.clear_delack_slot(core_slot);
             rpc.discard_pending_tx_for_core(core_slot);
             let _ = rpc.clear_handoff_pending(core_slot);
-    if !rpc.pending_ptb.is_empty() {
-        rpc.pending_ptb.retain(|p| p.core_slot != core_slot);
-    }
             if let Some(fifo) = rpc.conn_tx_fifo.get_mut(core_slot as usize)
                 && !fifo.is_empty()
                 && let Some(ring) = rpc.retx_ring.as_mut()
@@ -2896,7 +2863,6 @@ impl<P: PacketIo> Network<P> {
             let burst_len = rpc.active_rx_burst_len;
             rpc.clear_all_pending_tx();
             rpc.pending_tx_spill.clear();
-            rpc.pending_ptb.clear();
             rpc.active_fast_rx_count = 0;
             rpc.active_fast_rx_live = 0;
             rpc.active_rx_burst_len = 0;
@@ -15611,16 +15577,16 @@ mod tests {
 
     #[test]
     fn audit_297_1_stats_coalescing_ratio_and_lazy_enable_zero_alloc_off() {
-        // 1. Verify `NTCP_RPC_FAST` env value parser (case-insensitive opt-out).
-        assert!(parse_rpc_fast_disabled("0"));
-        assert!(parse_rpc_fast_disabled("false"));
-        assert!(parse_rpc_fast_disabled("FALSE"));
-        assert!(parse_rpc_fast_disabled(" Off "));
-        assert!(parse_rpc_fast_disabled("off"));
-        assert!(!parse_rpc_fast_disabled("1"));
-        assert!(!parse_rpc_fast_disabled("true"));
-        assert!(!parse_rpc_fast_disabled("on"));
-        assert!(!parse_rpc_fast_disabled(""));
+        // 1. Verify shared `ntcp_rpc_fast::parse_rpc_fast_env_disabled` parser.
+        assert!(ntcp_rpc_fast::parse_rpc_fast_env_disabled("0"));
+        assert!(ntcp_rpc_fast::parse_rpc_fast_env_disabled("false"));
+        assert!(ntcp_rpc_fast::parse_rpc_fast_env_disabled("FALSE"));
+        assert!(ntcp_rpc_fast::parse_rpc_fast_env_disabled(" Off "));
+        assert!(ntcp_rpc_fast::parse_rpc_fast_env_disabled("off"));
+        assert!(!ntcp_rpc_fast::parse_rpc_fast_env_disabled("1"));
+        assert!(!ntcp_rpc_fast::parse_rpc_fast_env_disabled("true"));
+        assert!(!ntcp_rpc_fast::parse_rpc_fast_env_disabled("on"));
+        assert!(!ntcp_rpc_fast::parse_rpc_fast_env_disabled(""));
 
         // 2. Verify `RpcFastStats` ring capacity/peak/live + coalescing write/wire counts.
         let to_client = Queue::default();
@@ -15934,11 +15900,9 @@ mod tests {
 
         assert!(server.is_rpc_handoff_pending(core_slot));
         assert_eq!(server.rpc.as_ref().unwrap().retx_ring.live_count(), 1);
-        assert_eq!(server.rpc.as_ref().unwrap().pending_ptb.len(), 1);
-        assert_eq!(
-            server.rpc.as_ref().unwrap().pending_ptb[0].next_hop_mtu,
-            1280,
-            "smallest non-zero PTB MTU must be retained across OOM handoff refusal"
+        assert!(
+            server.rpc.as_ref().unwrap().handoff.has_pending_ptb(core_slot),
+            "smallest non-zero PTB MTU must be retained in HandoffTracker across OOM handoff refusal"
         );
         assert_eq!(
             server
@@ -15958,7 +15922,7 @@ mod tests {
         server.drive(now, BUDGET).unwrap();
 
         assert!(!server.is_rpc_handoff_pending(core_slot));
-        assert!(server.rpc.as_ref().unwrap().pending_ptb.is_empty());
+        assert!(!server.rpc.as_ref().unwrap().handoff.has_pending_ptb(core_slot));
         assert_eq!(server.rpc.as_ref().unwrap().retx_ring.live_count(), 0);
         assert_eq!(
             server
@@ -16995,6 +16959,250 @@ mod tests {
             server.drive(now, BUDGET).unwrap();
         }
         assert_eq!(got, expected);
-        assert!(saw_eof, "client must observe clean Eof strictly after full payload");
+        assert!(
+            saw_eof,
+            "client must observe clean Eof strictly after full payload"
+        );
+    }
+
+    #[test]
+    fn audit_306_spoofed_out_of_window_icmpv4_ptb_ignored_and_never_overwrites_retained_ptb() {
+        let to_server = Queue::default();
+        let to_client = Queue::default();
+        let client_stats = BurstStats::new();
+        let server_stats = BurstStats::new();
+        let make_cfg = |ip: [u8; 4], local_mac: [u8; 6], peer_mac: [u8; 6]| {
+            let mut cfg = NetworkConfig::new(IpAddr::from(ip), 1500);
+            cfg.tcp.max_connections = 8;
+            cfg.tcp.max_listeners = 2;
+            cfg.tcp.connection.receive_capacity = 66_048;
+            cfg.tcp.connection.adaptive_ack = false;
+            cfg.link = Link::Ethernet {
+                local_mac,
+                next_hop: EthernetNextHop::Fixed(peer_mac),
+            };
+            cfg
+        };
+        let mut server_cfg = make_cfg([10, 99, 0, 2], SERVER_MAC, CLIENT_MAC);
+        let mut pmtud = ntcp::PmtudConfig::new(1500);
+        pmtud.policy.search_aging = ntcp::SearchAging::Infinity;
+        server_cfg.tcp.connection.pmtud = Some(pmtud);
+
+        let mut client = Network::new(
+            make_cfg([10, 99, 0, 1], CLIENT_MAC, SERVER_MAC),
+            MockBurstIo::new(&to_client, &to_server, client_stats),
+            [81; 32],
+            0,
+        )
+        .unwrap();
+        let mut server = Network::new(
+            server_cfg,
+            MockBurstIo::new(&to_server, &to_client, server_stats),
+            [82; 32],
+            0,
+        )
+        .unwrap();
+        enable_rpc_fast(&mut client);
+        enable_rpc_fast(&mut server);
+
+        let listener = server.listen(7204, 8).unwrap();
+        let c = client
+            .connect(SocketAddr::from(([10, 99, 0, 2], 7204)))
+            .unwrap();
+        let mut now = 0u64;
+        let s = loop {
+            now += 1_000;
+            client.drive(now, BUDGET).unwrap();
+            server.drive(now, BUDGET).unwrap();
+            if let Ok(s) = server.accept(listener) {
+                break s;
+            }
+            assert!(now < 1_000_000);
+        };
+        now += 1_000;
+        client.drive(now, BUDGET).unwrap();
+        server.drive(now, BUDGET).unwrap();
+
+        // Graduate with zero prior cold TX chunks so `SharedBufferMemory` saturation
+        // cleanly blocks cold `SendBuffer` handoff allocation.
+        let mut ready = [RpcReadyEvent::EMPTY; 8];
+        let mut b = [0u8; 32];
+        client.try_write(c, b"w", WriteOptions::default()).unwrap();
+        now += us_to_ticks(&server, 1_000);
+        client.push(c, now).unwrap();
+        let _ = server.drive_rpc_fast(now, 8, &mut ready).unwrap();
+        server.finish_rpc_rx_burst().unwrap();
+        assert_eq!(server.try_read_len(s, &mut b).unwrap(), 1);
+        let _ = server.drive_rpc_fast(now, 8, &mut ready).unwrap();
+        server.finish_rpc_rx_burst().unwrap();
+        assert_eq!(
+            server.try_write_rpc_fast(s, b"ok", now).unwrap().unwrap(),
+            2
+        );
+        server.flush_rpc_tx().unwrap();
+        now += us_to_ticks(&server, 1_000);
+        client.drive(now, BUDGET).unwrap();
+        assert_eq!(client.try_read_len(c, &mut b).unwrap(), 2);
+        now += us_to_ticks(&server, 250_000);
+        client.drive(now, BUDGET).unwrap();
+        let _ = server.drive_rpc_fast(now, 8, &mut ready).unwrap();
+        server.finish_rpc_rx_burst().unwrap();
+        server
+            .drive(now, WorkBudget::new(0, 16, 16, 16))
+            .unwrap();
+        to_client.borrow_mut().clear();
+
+        let core_id = server.connections[s.slot()].value.as_ref().unwrap().core;
+        let core_slot = core_id.index() as u32;
+        assert!(
+            server
+                .endpoint
+                .rpc_slot_hot(core_slot)
+                .is_some_and(|h| h.fast_ok())
+        );
+
+        // Emit one 1,400 B fast flight, capture its exact wire frame, and drop it.
+        let payload = [0x42u8; 1_400];
+        let _ = server.drive_rpc_fast(now, 8, &mut ready).unwrap();
+        server.finish_rpc_rx_burst().unwrap();
+        assert_eq!(
+            server.try_write_rpc_fast(s, &payload, now).unwrap().unwrap(),
+            payload.len()
+        );
+        server.flush_rpc_tx().unwrap();
+        let dropped_wire = to_client.borrow_mut().pop_front().unwrap();
+
+        // Build a spoofed copy of `dropped_wire` with an out-of-window TCP seq (`seq + 100_000`).
+        let mut spoofed_wire = dropped_wire.clone();
+        let q_ihl = usize::from(spoofed_wire[14] & 0x0f) * 4;
+        let tcp_seq_off = 14 + q_ihl + 4;
+        let orig_seq = u32::from_be_bytes([
+            spoofed_wire[tcp_seq_off],
+            spoofed_wire[tcp_seq_off + 1],
+            spoofed_wire[tcp_seq_off + 2],
+            spoofed_wire[tcp_seq_off + 3],
+        ]);
+        spoofed_wire[tcp_seq_off..tcp_seq_off + 4]
+            .copy_from_slice(&orig_seq.wrapping_add(100_000).to_be_bytes());
+
+        // 1. Off-path spoofed out-of-window PTB (MTU 68) on an active fast flow:
+        //    MUST NOT demote `RPC_FAST_OK` or lower `current_mtu`!
+        let spoofed_ptb_68 = build_eth_icmpv4_ptb_frame(
+            SERVER_MAC,
+            CLIENT_MAC,
+            [10, 99, 0, 254],
+            [10, 99, 0, 2],
+            68,
+            &spoofed_wire,
+        );
+        to_server.borrow_mut().push_back(spoofed_ptb_68.clone());
+
+        // Also inject an RFC 6633 ICMPv4 Type 4 (Source Quench) quoting the real
+        // in-window flight: MUST NOT demote `RPC_FAST_OK`!
+        let mut source_quench = build_eth_icmpv4_ptb_frame(
+            SERVER_MAC,
+            CLIENT_MAC,
+            [10, 99, 0, 254],
+            [10, 99, 0, 2],
+            0,
+            &dropped_wire,
+        );
+        source_quench[34] = 4; // ICMP Type 4 = Source Quench
+        source_quench[35] = 0;
+        source_quench[36] = 0;
+        source_quench[37] = 0;
+        let sq_csum = ipv4_checksum_generic(&source_quench[34..]);
+        source_quench[36..38].copy_from_slice(&sq_csum.to_be_bytes());
+        to_server.borrow_mut().push_back(source_quench);
+
+        now += us_to_ticks(&server, 1_000);
+        server.drive(now, BUDGET).unwrap();
+        assert!(
+            server
+                .endpoint
+                .rpc_slot_hot(core_slot)
+                .is_some_and(|h| h.fast_ok() && h.has_flight()),
+            "spoofed out-of-window PTB and RFC 6633 Source Quench must NOT demote active RPC_FAST_OK flow"
+        );
+        assert_eq!(
+            server
+                .endpoint
+                .path_mtu_info(core_id)
+                .unwrap()
+                .unwrap()
+                .current_mtu,
+            1500
+        );
+
+        // 2. Saturate `SharedBufferMemory` -> inject legitimate in-window PTB (1280)
+        //    followed by spoofed out-of-window PTB with SMALLER MTU (68):
+        //    spoofed MTU 68 MUST NOT overwrite the legitimately retained 1280 PTB!
+        let base_bytes = server.endpoint.buffer_bytes();
+        let tight = ntcp::BufferMemory {
+            low: base_bytes + 512,
+            pressure: base_bytes + 1_024,
+            high: base_bytes + 2_048,
+        };
+        let shared = ntcp::SharedBufferMemory::new(2, Some(tight), 1).unwrap();
+        server.endpoint.share_buffer_memory(&shared, 0).unwrap();
+
+        let valid_ptb_1280 = build_eth_icmpv4_ptb_frame(
+            SERVER_MAC,
+            CLIENT_MAC,
+            [10, 99, 0, 254],
+            [10, 99, 0, 2],
+            1280,
+            &dropped_wire,
+        );
+        to_server.borrow_mut().push_back(valid_ptb_1280);
+        to_server.borrow_mut().push_back(spoofed_ptb_68);
+
+        now += us_to_ticks(&server, 1_000);
+        server.drive(now, BUDGET).unwrap();
+        assert!(server.is_rpc_handoff_pending(core_slot));
+        assert!(server.rpc.as_ref().unwrap().handoff.has_pending_ptb(core_slot));
+        assert_eq!(
+            server
+                .endpoint
+                .path_mtu_info(core_id)
+                .unwrap()
+                .unwrap()
+                .current_mtu,
+            1500
+        );
+
+        // 3. Release memory pressure -> retry replays the legitimate 1280 PTB
+        //    (NOT overwritten by spoofed MTU 68!), lowering current_mtu to 1280!
+        server.endpoint.leave_buffer_memory();
+        now += us_to_ticks(&server, 1_000);
+        server.drive(now, BUDGET).unwrap();
+        assert!(!server.is_rpc_handoff_pending(core_slot));
+        assert!(!server.rpc.as_ref().unwrap().handoff.has_pending_ptb(core_slot));
+        assert_eq!(
+            server
+                .endpoint
+                .path_mtu_info(core_id)
+                .unwrap()
+                .unwrap()
+                .current_mtu,
+            1280,
+            "spoofed out-of-window MTU 68 must never overwrite legitimate retained 1280 PTB"
+        );
+    }
+
+    fn ipv4_checksum_generic(bytes: &[u8]) -> u16 {
+        let mut sum: u32 = 0;
+        let mut i = 0;
+        while i + 1 < bytes.len() {
+            sum += u32::from(u16::from_be_bytes([bytes[i], bytes[i + 1]]));
+            i += 2;
+        }
+        if i < bytes.len() {
+            sum += u32::from(bytes[i]) << 8;
+        }
+        while (sum >> 16) != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        !(sum as u16)
     }
 }

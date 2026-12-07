@@ -3814,7 +3814,7 @@ impl<P: PacketIo> Network<P> {
         if packet.protocol == 1 || packet.protocol == 58 {
             if packet.protocol == 1 && self.rpc_active_fast {
                 core::hint::cold_path();
-                if self.rpc_sync_or_retain_cold_icmpv4(processed, metadata) {
+                if self.rpc_sync_or_retain_cold_icmpv4(processed) {
                     return Ok(());
                 }
             }

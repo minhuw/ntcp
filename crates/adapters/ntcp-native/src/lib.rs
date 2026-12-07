@@ -1318,7 +1318,7 @@ impl<P: PacketIo> Network<P> {
             }
         }
         let rpc = if Self::should_enable_rpc_burst(&config, &io)
-            && !rpc_burst::rpc_fast_env_disabled()
+            && !ntcp_rpc_fast::rpc_fast_env_disabled()
         {
             let rx_frame_truesize = io.rx_frame_truesize().unwrap_or(0);
             if rx_frame_truesize != 0 {
