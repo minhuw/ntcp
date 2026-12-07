@@ -3153,17 +3153,28 @@ impl<P: PacketIo> Network<P> {
         let Some(rpc) = self.rpc.as_ref() else {
             return false;
         };
-        if rpc.retx_ring.live_count() != 0 {
-            return true;
-        }
         let key = ntcp::RpcDemuxKey {
             peer_ipv4_be: u32::from_ne_bytes(src_ip.octets()),
             wire_ports: u32::from_be_bytes(wire_ports_be).rotate_left(16),
         };
-        self.endpoint
+        let Some(cs) = self
+            .endpoint
             .rpc_demux_lookup(slot.fdir_mark, slot.rss_hash, key)
-            .and_then(|cs| self.endpoint.rpc_slot_hot(cs))
-            .is_some_and(|h| h.fast_ok())
+        else {
+            return false;
+        };
+        let idx = cs as usize;
+        if self.endpoint.rpc_slot_hot(cs).is_some_and(|h| h.fast_ok())
+            || rpc
+                .conn_tx_fifo
+                .get(idx)
+                .is_some_and(|f| f.head != ntcp::RPC_NONE_U16)
+        {
+            return true;
+        }
+        rpc.core_to_native
+            .get(idx)
+            .is_some_and(|cmeta| cmeta.active && self.has_rpc_rx_slot(cmeta.conn_slot as usize))
     }
     // `fragment`: a member of shared flows keyed the packet as a fragment.
     // `held`: the frame `frame` lies in, if the backend handed one over.

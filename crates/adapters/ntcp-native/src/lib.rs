@@ -18,6 +18,7 @@ mod toeplitz;
 mod types;
 pub use config::{EthernetNextHop, Link, NetworkConfig};
 pub use flows::{DEFAULT_FLOW_KEY, FlowOwnership, SharedFlowLimits, SharedFlows};
+pub use ntcp::{RPC_MAX_PIPE_FLIGHT, RpcRxFallbackReason, RpcTxFallbackReason};
 pub use ntcp_host::{IcmpOutputCounters, IcmpRateLimits, ReassemblyCounters};
 pub use rpc_burst::{
     RPC_RETX_SLOT_BYTES, RPC_RETX_SLOTS, RPC_TX_AUTO_FLUSH_THRESHOLD, RpcDriveSummary,
@@ -2183,7 +2184,13 @@ impl<P: PacketIo> Network<P> {
         if c.released {
             return Err(Error::InvalidHandle);
         }
-        Ok(self.endpoint.transport_info(c.core)?)
+        let mut info = self.endpoint.transport_info(c.core)?;
+        if self.has_any_rpc_rx() {
+            info.receive_used = info
+                .receive_used
+                .saturating_add(self.rpc_unread_rx_bytes(id.slot));
+        }
+        Ok(info)
     }
     /// Queues `data` on connection `id`, PUSH on its last byte; it is sent
     /// by the next `push(id, now)`, where Linux's sendmsg ends, or else by
@@ -2443,35 +2450,42 @@ impl<P: PacketIo> Network<P> {
                 return Ok(ReadFramesOutcome::EmptyBuffer);
             }
             if let Some(frame) = self.take_rpc_rx_frame(id)? {
-                let fast_len = frame.len();
+                let mut frames = 1usize;
+                let mut total = frame.len();
                 out[0] = Some(frame);
+                while frames < out.len() {
+                    let Some(next_frame) = self.take_rpc_rx_frame(id)? else {
+                        break;
+                    };
+                    total += next_frame.len();
+                    out[frames] = Some(next_frame);
+                    frames += 1;
+                }
                 self.flush_fast_read_cursor(id.slot);
                 let more_fast = self.has_rpc_rx_slot(id.slot);
                 let core = self.connections[id.slot].value.as_ref().unwrap().core;
-                if !more_fast
-                    && self
-                        .endpoint
-                        .rpc_slot_hot(core.index() as u32)
-                        .is_some_and(|h| h.fast_ok())
+                if self
+                    .endpoint
+                    .rpc_slot_hot(core.index() as u32)
+                    .is_some_and(|h| h.fast_ok())
                 {
                     let c = self.connections[id.slot].value.as_mut().unwrap();
                     let end = c.read_cursor;
                     c.read_waiting = true;
-                    c.pending_events &= !READABLE;
+                    c.pending_events =
+                        (c.pending_events & !READABLE) | (u8::from(more_fast) * READABLE);
                     if c.pending_events != 0 || c.write_waiting.is_some() {
                         self.ready.push(id.slot);
                     }
                     return Ok(ReadFramesOutcome::Data {
-                        frames: 1,
-                        bytes: fast_len,
+                        frames,
+                        bytes: total,
                         range: TxStreamRange {
-                            start: end - fast_len as u64,
+                            start: end - total as u64,
                             end,
                         },
                     });
                 }
-                let mut frames = 1usize;
-                let mut total = fast_len;
                 let mut core_available = 0usize;
                 let mut core_state = self.connections[id.slot].value.as_ref().unwrap().state;
                 let mut core_reason = self.connections[id.slot].value.as_ref().unwrap().reason;
@@ -2630,11 +2644,14 @@ impl<P: PacketIo> Network<P> {
             if self.rpc_burst_active()
                 && err.is_none()
                 && total > 0
-                && total <= rpc_burst::RPC_RETX_SLOT_BYTES
                 && !unread
                 && state == State::Established
             {
-                self.note_small_rpc_activity(core);
+                if total <= rpc_burst::RPC_RETX_SLOT_BYTES {
+                    self.note_small_rpc_activity(core);
+                } else {
+                    self.maybe_graduate_rpc_fast(core);
+                }
             }
             return match err {
                 Some(error) => Err(error),
@@ -2684,11 +2701,10 @@ impl<P: PacketIo> Network<P> {
                 self.flush_fast_read_cursor(id.slot);
                 let more_fast = self.has_rpc_rx_slot(id.slot);
                 let core = self.connections[id.slot].value.as_ref().unwrap().core;
-                if !more_fast
-                    && self
-                        .endpoint
-                        .rpc_slot_hot(core.index() as u32)
-                        .is_some_and(|h| h.fast_ok())
+                if self
+                    .endpoint
+                    .rpc_slot_hot(core.index() as u32)
+                    .is_some_and(|h| h.fast_ok())
                 {
                     // `RPC_FAST_OK` guarantees cold receive is empty and the
                     // connection is Established with no FIN/RST. Return without
@@ -2696,7 +2712,8 @@ impl<P: PacketIo> Network<P> {
                     let c = self.connections[id.slot].value.as_mut().unwrap();
                     let cursor = c.read_cursor;
                     c.read_waiting = true;
-                    c.pending_events &= !READABLE;
+                    c.pending_events =
+                        (c.pending_events & !READABLE) | (u8::from(more_fast) * READABLE);
                     if c.pending_events != 0 || c.write_waiting.is_some() {
                         self.ready.push(id.slot);
                     }
@@ -2878,11 +2895,14 @@ impl<P: PacketIo> Network<P> {
             if self.rpc_burst_active()
                 && error.is_none()
                 && len > 0
-                && len <= rpc_burst::RPC_RETX_SLOT_BYTES
                 && !unread
                 && state == State::Established
             {
-                self.note_small_rpc_activity(core);
+                if len <= rpc_burst::RPC_RETX_SLOT_BYTES {
+                    self.note_small_rpc_activity(core);
+                } else {
+                    self.maybe_graduate_rpc_fast(core);
+                }
             }
             return match error {
                 Some(error) => Err(error),
