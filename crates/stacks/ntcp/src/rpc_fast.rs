@@ -3043,17 +3043,20 @@ impl Endpoint {
         meta.pipe_flights.clear();
 
         // If `HotRpcConn` took ownership of a single-segment unacked request's
-        // pending ACK (so the upcoming `rpc_tx_reply` can piggyback it), remove
-        // the slot from the slow output queue and keep a delayed-ACK safety
-        // timer in `deadlines` in case the application does not reply in time.
+        // pending ACK (so the upcoming `rpc_tx_reply` can piggyback it), arm a
+        // delayed-ACK safety timer in `deadlines`. In all cases, every
+        // `rpc_fast_candidate` precondition guarantees cold output is now idle,
+        // so unconditionally clear any stale `self.output` membership (e.g. left
+        // behind from prior SACK loss recovery) so `has_pending_output()` stays
+        // false and the next `poll_transmit` never tears down `RPC_FAST_OK`.
         if (hot.hot_flags & RPC_FLAG_ACK_PENDING) != 0 {
             let now = self.now;
             let slot = self.slots[index].as_mut().unwrap();
             if slot.connection.rpc_defer_pending_ack_to_fast(now) {
-                self.output.remove(index);
                 self.deadlines.set(index, slot.deadline());
             }
         }
+        self.output.remove(index);
 
         self.hot_rpc[index] = hot;
         self.rpc_fast_active += 1;
@@ -6952,5 +6955,46 @@ mod tests {
         assert_eq!(fast_retx_payload.payload, norm_retx_payload.payload);
         assert_eq!(fast_retx_payload.payload, &[992u16 as u8; 64]);
         let _ = (&mut dup_sack_hdr_f, &mut dup_sack_hdr_n);
+
+        // Regression test (#199): once the final cumulative pure ACK retires all
+        // recovery flight, `rpc_try_arm_slot` MUST clear any stale `self.output`
+        // entry so `has_pending_output()` is false and a subsequent `poll_transmit`
+        // never tears down `RPC_FAST_OK` via `retire_empty_output`.
+        t += 500;
+        let final_ack_f = build_client_segment(
+            c_seq_f,
+            pipe_ends_f[1023],
+            ACK,
+            peer_wnd,
+            Some((c_ts_f.wrapping_add(10), 0)),
+            &[],
+        );
+        fast_srv.input(t, client_to_server_ip(), &final_ack_f).unwrap();
+        assert!(
+            fast_srv.rpc_slot_hot(slot_f).unwrap().fast_ok(),
+            "connection must re-arm RPC_FAST_OK immediately after recovery drains"
+        );
+        assert!(
+            !fast_srv.has_pending_output(),
+            "re-armed RPC_FAST_OK slot must not leave stale membership in Endpoint::output"
+        );
+        assert!(drain_tx(&mut fast_srv, t + 10).is_empty());
+        assert!(
+            fast_srv.rpc_slot_hot(slot_f).unwrap().fast_ok(),
+            "poll_transmit after recovery drain must preserve RPC_FAST_OK"
+        );
+
+        // Also verify `retire_empty_output` directly re-arms `RPC_FAST_OK` if a
+        // slot with cached fast egress ever retires empty out of `Endpoint::output`.
+        assert!(fast_srv.rpc_sync_to_cold_slot(slot_f as usize).is_some());
+        assert!(!fast_srv.rpc_slot_hot(slot_f).unwrap().fast_ok());
+        fast_srv.output.push(slot_f as usize);
+        assert!(fast_srv.has_pending_output());
+        assert!(drain_tx(&mut fast_srv, t + 20).is_empty());
+        assert!(!fast_srv.has_pending_output());
+        assert!(
+            fast_srv.rpc_slot_hot(slot_f).unwrap().fast_ok(),
+            "retire_empty_output must re-arm RPC_FAST_OK when cached egress is valid"
+        );
     }
 }

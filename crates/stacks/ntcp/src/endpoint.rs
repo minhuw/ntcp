@@ -11806,6 +11806,12 @@ impl Endpoint {
         } else {
             let next = slot.deadline();
             self.deadlines.set(index, next);
+            if self.rpc_egress_armed != 0
+                && self.rpc_cold_meta[index].neigh_id != crate::RPC_NONE_U16
+                && !self.hot_rpc[index].fast_ok()
+            {
+                self.rpc_try_arm_slot(index, false);
+            }
         }
     }
 
