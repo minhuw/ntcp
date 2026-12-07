@@ -3256,7 +3256,7 @@ impl Endpoint {
 
     // Remaining endpoint buffer budget, before any caller-specific credit:
     // its own, or its group's as it sees it.
-    fn buffer_room(&self) -> usize {
+    pub(crate) fn buffer_room(&self) -> usize {
         self.budget
             .high(self.config.max_buffer_bytes)
             .saturating_sub(self.budget.allocated())

@@ -539,6 +539,10 @@ pub(crate) struct RpcSlotMeta {
     pub(crate) rtt_sample_after: Instant,
     pub(crate) rcv_wnd_deficit_u32: u32,
     pub(crate) pipe_mode: bool,
+    /// Set when `rpc_inject_fast_flights` / `rpc_retire_evicted_slot` cleared
+    /// `RPC_FAST_OK` after a storage/budget refusal while keeping cold
+    /// `Connection` clean and `HotRpcConn` intact for a subsequent retry.
+    pub(crate) sync_pending: bool,
     pub(crate) pipe_flights: alloc::collections::VecDeque<RpcPipeFlightMeta>,
 }
 
@@ -568,6 +572,7 @@ impl Default for RpcSlotMeta {
             rtt_sample_after: 0,
             rcv_wnd_deficit_u32: 0,
             pipe_mode: false,
+            sync_pending: false,
             pipe_flights: alloc::collections::VecDeque::new(),
         }
     }
@@ -1780,7 +1785,12 @@ impl Endpoint {
         let Some(slot) = self.slots.get(idx).and_then(Option::as_ref) else {
             return false;
         };
-        if slot.generation != id.generation() || slot.released || self.hot_rpc[idx].fast_ok() {
+        if slot.generation != id.generation()
+            || slot.released
+            || self.hot_rpc[idx].fast_ok()
+            || self.hot_rpc[idx].has_flight()
+            || self.rpc_cold_meta[idx].sync_pending
+        {
             return false;
         }
         slot.connection.rpc_fast_eligible_quick()
@@ -1963,8 +1973,13 @@ impl Endpoint {
         if self.slots.get(idx).and_then(Option::as_ref).is_none() {
             return false;
         }
-        if self.hot_rpc[idx].fast_ok() {
-            let _ = self.rpc_sync_to_cold_slot(idx);
+        // Do not advance cold recovery timers while unacked fast-path flights
+        // are still awaiting cold injection after a prior memory refusal.
+        if self.hot_rpc[idx].has_flight() && self.rpc_cold_meta[idx].sync_pending {
+            return false;
+        }
+        if self.hot_rpc[idx].fast_ok() || self.rpc_cold_meta[idx].sync_pending {
+            let _ = self.rpc_sync_to_cold_slot_inner(idx);
         }
         let effective_now = now.max(self.now);
         let _ = self.clock(effective_now);
@@ -1975,8 +1990,11 @@ impl Endpoint {
         true
     }
 
-    /// Lazily evict an unacked reply out of a wrapping `RpcRetxRing` / direct
-    /// TX SQ into cold `SendBuffer` storage and clear `RPC_FAST_OK`.
+    /// Lazily evict an unacked single-flight reply out of a wrapping
+    /// `RpcRetxRing` / direct TX SQ into cold `SendBuffer` storage and clear
+    /// `RPC_FAST_OK`. Strictly atomic on `BufferMemory` or allocator refusal:
+    /// returns `false` leaving cold `Connection` clean and `HotRpcConn` intact
+    /// (with `RPC_FAST_OK` cleared) so a later retry succeeds verbatim.
     #[inline]
     pub fn rpc_retire_evicted_slot(&mut self, slot: u32, unacked_payload: &[u8]) -> bool {
         let idx = slot as usize;
@@ -1985,50 +2003,26 @@ impl Endpoint {
         }
         let hot_snapshot = self.hot_rpc[idx];
         if !hot_snapshot.has_flight() {
-            if hot_snapshot.fast_ok() {
-                let _ = self.rpc_sync_to_cold_slot(idx);
+            if hot_snapshot.fast_ok() || self.rpc_cold_meta[idx].sync_pending {
+                let _ = self.rpc_sync_to_cold_slot_inner(idx);
             }
             return false;
         }
         if unacked_payload.is_empty()
             || unacked_payload.len() != hot_snapshot.flight_bytes() as usize
         {
-            if hot_snapshot.fast_ok() {
-                let _ = self.rpc_sync_to_cold_slot(idx);
-            }
             return false;
         }
-
-        // Sync any accumulated hot RX/TX/RTT/wl1/wl2 state to cold first and
-        // clear RPC_FAST_OK (keeping `hot.has_flight()` until payload injection
-        // succeeds below).
-        if hot_snapshot.fast_ok() {
-            let _ = self.rpc_sync_to_cold_slot(idx);
-        }
-
         let timebase = self.config.connection.timebase;
-        let last_tx_instant = self.rpc_cold_meta[idx].instant_from_us32(hot_snapshot.last_tx_us, timebase);
-        let injected = {
-            let s = self.slots[idx].as_mut().unwrap();
-            s.connection.rpc_inject_fast_flight(
-                &mut self.tx_pool,
-                usize::MAX,
-                unacked_payload,
-                hot_snapshot.snd_una,
-                hot_snapshot.snd_nxt,
-                last_tx_instant,
-            )
-        };
-        let Ok((old_charge, new_charge)) = injected else {
-            return false;
-        };
-        self.recharge(old_charge, new_charge);
-        self.settle_tx_pool_charge();
-
-        self.hot_rpc[idx].hot_flags &= !RPC_FLAG_HAS_FLIGHT;
-        self.hot_rpc[idx].tx_slot = RPC_NONE_U16;
-        self.refresh(idx);
-        true
+        let last_tx_instant =
+            self.rpc_cold_meta[idx].instant_from_us32(hot_snapshot.last_tx_us, timebase);
+        let slice = [RpcFlightSlice {
+            seq_start: hot_snapshot.snd_una,
+            seq_end: hot_snapshot.snd_nxt,
+            payload: unacked_payload,
+            tx_instant: last_tx_instant,
+        }];
+        self.rpc_inject_fast_flights(slot, &slice)
     }
 
     /// Synchronize a fast-path slot to cold and inject an already-trimmed unread
@@ -2056,10 +2050,14 @@ impl Endpoint {
         if s.released || frame.as_ref().is_none_or(crate::RxFrame::is_empty) {
             return false;
         }
+        // Keep cold `Connection` clean until pending unacked flights finish handoff.
+        if self.hot_rpc[idx].has_flight() && self.rpc_cold_meta[idx].sync_pending {
+            return false;
+        }
         let effective_now = now.max(self.now);
         let _ = self.clock(effective_now);
-        if self.hot_rpc[idx].fast_ok() {
-            let _ = self.rpc_sync_to_cold_slot(idx);
+        if self.hot_rpc[idx].fast_ok() || self.rpc_cold_meta[idx].sync_pending {
+            let _ = self.rpc_sync_to_cold_slot_inner(idx);
         }
         let injected = self.slots[idx]
             .as_mut()
@@ -2080,6 +2078,16 @@ impl Endpoint {
     /// unacknowledged pipelined fast-TX reply slices (`1..=RPC_MAX_PIPE_FLIGHT`)
     /// into cold `SendBuffer` + `Rack` with exact per-flight departure
     /// timestamps so normal loss recovery takes over verbatim.
+    ///
+    /// Strictly atomic on `BufferMemory` / `SharedBufferMemory` or allocator
+    /// refusal: pre-checks and stages ALL required storage (`TxPool` chunks,
+    /// `SendBuffer` entries, `Rack` + `Scoreboard` sized for `flights.len()`)
+    /// BEFORE mutating cold `Connection` TCP state. On failure, clears
+    /// `RPC_FAST_OK` (blocking new fast TX/RX), preserves `HotRpcConn` and
+    /// `rpc_cold_meta` intact (marking `sync_pending = true`), leaves cold
+    /// `Connection` clean with zero leaked buffer charge, and returns `false`
+    /// so a later retry succeeds verbatim with exact original bytes and
+    /// departure timestamps.
     #[cold]
     #[inline(never)]
     pub fn rpc_inject_fast_flights(&mut self, slot: u32, flights: &[RpcFlightSlice<'_>]) -> bool {
@@ -2088,37 +2096,42 @@ impl Endpoint {
             return false;
         }
         let hot_snapshot = self.hot_rpc[idx];
+        let sync_needed = hot_snapshot.fast_ok() || self.rpc_cold_meta[idx].sync_pending;
         if flights.is_empty() {
-            if hot_snapshot.fast_ok() {
-                let _ = self.rpc_sync_to_cold_slot(idx);
+            if hot_snapshot.has_flight() {
+                if hot_snapshot.fast_ok() {
+                    self.hot_rpc[idx].hot_flags &= !RPC_FAST_OK;
+                    self.rpc_fast_active = self.rpc_fast_active.saturating_sub(1);
+                    self.rpc_cold_meta[idx].sync_pending = true;
+                }
+                return false;
             }
-            return !hot_snapshot.has_flight();
+            if sync_needed {
+                let _ = self.rpc_sync_to_cold_slot_inner(idx);
+            }
+            return true;
         }
         if !hot_snapshot.has_flight() {
-            if hot_snapshot.fast_ok() {
-                let _ = self.rpc_sync_to_cold_slot(idx);
+            if sync_needed {
+                let _ = self.rpc_sync_to_cold_slot_inner(idx);
             }
             return false;
         }
-        // Validate exact continuity against `[snd_una, snd_nxt)` before sync.
+        // Validate exact continuity against `[snd_una, snd_nxt)` before staging.
         let mut expect_seq = hot_snapshot.snd_una;
         let mut total_bytes = 0usize;
         for f in flights {
             let flen = f.payload.len();
             if flen == 0
                 || f.seq_start != expect_seq
-                || flen != crate::seq::Seq(f.seq_end).distance_from(crate::seq::Seq(f.seq_start)) as usize
+                || flen
+                    != crate::seq::Seq(f.seq_end).distance_from(crate::seq::Seq(f.seq_start))
+                        as usize
             {
-                if hot_snapshot.fast_ok() {
-                    let _ = self.rpc_sync_to_cold_slot(idx);
-                }
                 return false;
             }
             expect_seq = f.seq_end;
             let Some(next_total) = total_bytes.checked_add(flen) else {
-                if hot_snapshot.fast_ok() {
-                    let _ = self.rpc_sync_to_cold_slot(idx);
-                }
                 return false;
             };
             total_bytes = next_total;
@@ -2126,35 +2139,56 @@ impl Endpoint {
         if expect_seq != hot_snapshot.snd_nxt
             || total_bytes != hot_snapshot.flight_bytes() as usize
         {
-            if hot_snapshot.fast_ok() {
-                let _ = self.rpc_sync_to_cold_slot(idx);
-            }
             return false;
         }
 
-        if hot_snapshot.fast_ok() {
-            let _ = self.rpc_sync_to_cold_slot(idx);
-        }
-        let cc_already_recorded = !self.rpc_cold_meta[idx].pipe_flights.is_empty();
-        let injected = {
+        // Phase 1 (fallible, strictly atomic): enforce real `BufferMemory` room
+        // and stage all chunks/entries/ledgers + payload bytes BEFORE mutating
+        // cold TCP state or clearing fast-path tracking metadata.
+        let room = self.buffer_room();
+        let staged = {
             let s = self.slots[idx].as_mut().unwrap();
-            s.connection.rpc_inject_fast_flights(
+            s.connection.rpc_stage_fast_flights(
                 &mut self.tx_pool,
-                usize::MAX,
+                room,
                 flights,
-                cc_already_recorded,
+                !sync_needed,
             )
         };
-        let Ok((old_charge, new_charge)) = injected else {
-            return false;
+        let (old_charge, new_charge) = match staged {
+            Ok(charges) => charges,
+            Err((old_c, cur_c)) => {
+                if old_c != cur_c {
+                    self.recharge(old_c, cur_c);
+                }
+                self.settle_tx_pool_charge();
+                if hot_snapshot.fast_ok() {
+                    self.hot_rpc[idx].hot_flags &= !RPC_FAST_OK;
+                    self.rpc_fast_active = self.rpc_fast_active.saturating_sub(1);
+                    self.rpc_cold_meta[idx].sync_pending = true;
+                }
+                return false;
+            }
         };
-        self.recharge(old_charge, new_charge);
-        self.settle_tx_pool_charge();
 
+        // Phase 2 (infallible): all payload bytes and ledger slots are staged!
+        let cc_already_recorded = !self.rpc_cold_meta[idx].pipe_flights.is_empty();
+        if sync_needed {
+            let _ = self.rpc_sync_to_cold_slot_inner(idx);
+        }
+        {
+            let s = self.slots[idx].as_mut().unwrap();
+            s.connection
+                .rpc_commit_staged_fast_flights(flights, cc_already_recorded);
+        }
         self.hot_rpc[idx].hot_flags &= !RPC_FLAG_HAS_FLIGHT;
         self.hot_rpc[idx].tx_slot = RPC_NONE_U16;
         self.rpc_cold_meta[idx].pipe_flights.clear();
         self.rpc_cold_meta[idx].pipe_mode = false;
+        self.rpc_cold_meta[idx].sync_pending = false;
+
+        self.recharge(old_charge, new_charge);
+        self.settle_tx_pool_charge();
         self.refresh(idx);
         true
     }
@@ -2178,10 +2212,14 @@ impl Endpoint {
         if s.released || frames.is_empty() {
             return 0;
         }
+        // Keep cold `Connection` clean until pending unacked flights finish handoff.
+        if self.hot_rpc[idx].has_flight() && self.rpc_cold_meta[idx].sync_pending {
+            return 0;
+        }
         let effective_now = now.max(self.now);
         let _ = self.clock(effective_now);
-        if self.hot_rpc[idx].fast_ok() {
-            let _ = self.rpc_sync_to_cold_slot(idx);
+        if self.hot_rpc[idx].fast_ok() || self.rpc_cold_meta[idx].sync_pending {
+            let _ = self.rpc_sync_to_cold_slot_inner(idx);
         }
         let injected = self.slots[idx]
             .as_mut()
@@ -2844,6 +2882,15 @@ impl Endpoint {
         if !hot.fast_ok() {
             return None;
         }
+        self.rpc_sync_to_cold_slot_inner(index)
+    }
+
+    fn rpc_sync_to_cold_slot_inner(&mut self, index: usize) -> Option<RpcSlowSync> {
+        let hot = *self.hot_rpc.get(index)?;
+        let was_fast_ok = hot.fast_ok();
+        if !was_fast_ok && !self.rpc_cold_meta[index].sync_pending {
+            return None;
+        }
         let s = self.slots.get_mut(index)?.as_mut()?;
         let meta = &mut self.rpc_cold_meta[index];
         let timebase = self.config.connection.timebase;
@@ -2928,6 +2975,7 @@ impl Endpoint {
         meta.rcv_wnd_deficit_u32 = 0;
         meta.unacked_rx_segs = 0;
         meta.unacked_rx_bytes = 0;
+        meta.sync_pending = false;
         if !hot.has_flight() {
             meta.pipe_flights.clear();
             meta.pipe_mode = false;
@@ -2935,7 +2983,9 @@ impl Endpoint {
 
         self.hot_rpc[index].hot_flags &= !RPC_FAST_OK;
         self.hot_rpc[index].min_rtt_us = RPC_MIN_RTT_COLD;
-        self.rpc_fast_active = self.rpc_fast_active.saturating_sub(1);
+        if was_fast_ok {
+            self.rpc_fast_active = self.rpc_fast_active.saturating_sub(1);
+        }
 
         Some(RpcSlowSync {
             snd_una: hot.snd_una,
@@ -2973,7 +3023,10 @@ impl Endpoint {
         if neigh_id == RPC_NONE_U16 || self.memory_pressure() {
             return false;
         }
-        if self.hot_rpc[index].fast_ok() || self.hot_rpc[index].has_flight() {
+        if self.hot_rpc[index].fast_ok()
+            || self.hot_rpc[index].has_flight()
+            || self.rpc_cold_meta[index].sync_pending
+        {
             return false;
         }
         if self.slot_output_reserved(index) {
@@ -3040,6 +3093,7 @@ impl Endpoint {
         meta.rtt_sample_after = cand.rtt_sample_after;
         meta.rcv_wnd_deficit_u32 = cand.rcv_wnd_deficit_u32;
         meta.pipe_mode = false;
+        meta.sync_pending = false;
         meta.pipe_flights.clear();
 
         // If `HotRpcConn` took ownership of a single-segment unacked request's
@@ -3103,9 +3157,9 @@ impl Endpoint {
     /// fast-path progress not yet synced to cold).
     #[inline]
     pub(crate) fn rpc_live_acknowledged(&self, index: usize, cold_acknowledged: u64) -> u64 {
-        if self.rpc_fast_active != 0
+        if (self.rpc_fast_active != 0 || self.rpc_egress_armed != 0)
             && let Some(hot) = self.hot_rpc.get(index)
-            && hot.fast_ok()
+            && (hot.fast_ok() || self.rpc_cold_meta[index].sync_pending)
         {
             cold_acknowledged.saturating_add(self.rpc_cold_meta[index].tx_acked_delta(hot.snd_una))
         } else {
@@ -6996,5 +7050,357 @@ mod tests {
             fast_srv.rpc_slot_hot(slot_f).unwrap().fast_ok(),
             "retire_empty_output must re-arm RPC_FAST_OK when cached egress is valid"
         );
+    }
+
+    #[test]
+    fn p0_atomic_fast_flight_handoff_failure_and_retry_1_flight() {
+        let mut client_cfg = rpc_endpoint_config(true, false);
+        client_cfg.connection.sack = true;
+        client_cfg.connection.receive_capacity = 262_144;
+
+        let (_c, mut srv, _cid, sid, now) =
+            establish_pair_with_cfg(client_cfg, cubic_hystart_server_cfg(true));
+        let slot = sid.index() as u32;
+        let key = server_key();
+        let mut t = now + 10_000;
+
+        srv.rpc_set_fast_egress(sid, 1, 1480);
+        let hot0 = *srv.rpc_slot_hot(slot).unwrap();
+        assert!(hot0.fast_ok());
+        let peer_wnd = hot0.peer_wnd_wire;
+        let mut c_seq = hot0.rcv_nxt;
+        let mut c_ack = hot0.snd_nxt;
+        let mut c_ts = hot0.ts_recent.wrapping_add(1);
+        let mut hdr_out = [0u8; 32];
+
+        // Complete 1 warmup fast-path exchange so `rx_bytes_delta`, `tx_acked_delta`,
+        // and `srtt` are non-zero before triggering the failed handoff.
+        let req1 = build_client_segment(c_seq, c_ack, ACK | PSH, peer_wnd, Some((c_ts, 0)), b"req1");
+        assert!(matches!(
+            srv.rpc_rx_accept_pipelined(slot, t as u32, key, &req1),
+            RpcPipeRxOutcome::FastData { payload_len: 4, .. }
+        ));
+        c_seq = c_seq.wrapping_add(4);
+        c_ts = c_ts.wrapping_add(1);
+        let RpcPipeTxOutcome::Fast { seq_end: end1, .. } =
+            srv.rpc_tx_reply_pipelined(slot, t as u32, (t / 1000) as u32, 8, 0, 0, &mut hdr_out)
+        else {
+            panic!("warmup fast TX failed");
+        };
+        t += 45;
+        c_ack = end1;
+        let ack1 = build_client_segment(c_seq, c_ack, ACK, peer_wnd, Some((c_ts, 0)), &[]);
+        assert!(matches!(
+            srv.rpc_rx_accept_pipelined(slot, t as u32, key, &ack1),
+            RpcPipeRxOutcome::FastPureAck { acked_bytes: 8, in_flight_segs: 0, .. }
+        ));
+
+        // Send 1 unacked reply at exact departure timestamp `t_tx`.
+        t += 120;
+        let t_tx = t;
+        let reply_payload = [0x5au8; 64];
+        let RpcPipeTxOutcome::Fast {
+            seq_start,
+            seq_end,
+            in_flight_segs: 1,
+            ..
+        } = srv.rpc_tx_reply_pipelined(
+            slot,
+            t_tx as u32,
+            (t_tx / 1000) as u32,
+            reply_payload.len() as u16,
+            0,
+            0,
+            &mut hdr_out,
+        )
+        else {
+            panic!("single-flight fast TX failed");
+        };
+        let slice = [RpcFlightSlice {
+            seq_start,
+            seq_end,
+            payload: &reply_payload,
+            tx_instant: t_tx,
+        }];
+
+        // Saturate real `SharedBufferMemory` so `server` cannot grow `TxPool`
+        // chunks to hold the reply during cold handoff.
+        let base_bytes = srv.buffer_bytes();
+        let tight = crate::BufferMemory {
+            low: base_bytes + 512,
+            pressure: base_bytes + 1_024,
+            high: base_bytes + 2_048,
+        };
+        let shared = crate::SharedBufferMemory::new(2, Some(tight), 1).unwrap();
+        srv.share_buffer_memory(&shared, 0).unwrap();
+
+        let pre_cold_snd_una = srv.slots[sid.index()].as_ref().unwrap().connection.rpc_test_pipe_state().5;
+        let pre_cold_rcv_nxt = srv.slots[sid.index()].as_ref().unwrap().connection.rpc_test_pipe_state().7;
+        let pre_buf_bytes = srv.buffer_bytes();
+
+        // Attempt 1: MUST fail atomically without mutating cold `Connection` or losing flight state!
+        assert!(!srv.rpc_inject_fast_flights(slot, &slice));
+        // Legacy single-flight wrapper MUST also fail atomically!
+        assert!(!srv.rpc_retire_evicted_slot(slot, &reply_payload));
+
+        let hot_after_fail = *srv.rpc_slot_hot(slot).unwrap();
+        assert!(!hot_after_fail.fast_ok(), "RPC_FAST_OK must be cleared on handoff refusal");
+        assert!(hot_after_fail.has_flight(), "unacked flight must stay tracked for retry");
+        assert_eq!(hot_after_fail.snd_una, seq_start);
+        assert_eq!(hot_after_fail.snd_nxt, seq_end);
+        assert!(!srv.rpc_fast_candidate_quick(sid));
+        assert!(!srv.rpc_promote_timeout(slot, t_tx + 500_000));
+        assert_eq!(
+            srv.rpc_tx_reply_pipelined(slot, (t_tx + 10) as u32, ((t_tx + 10) / 1000) as u32, 64, 0, 0, &mut hdr_out),
+            RpcPipeTxOutcome::SlowPath(RpcTxFallbackReason::SlotNotFast)
+        );
+        // Cold Connection remains completely clean and buffer charge unchanged.
+        let (_, _, cold_slen, cold_rlen, _, cold_una, _, cold_rcv, _) =
+            srv.slots[sid.index()].as_ref().unwrap().connection.rpc_test_pipe_state();
+        assert_eq!(cold_slen, 0);
+        assert_eq!(cold_rlen, 0);
+        assert_eq!(cold_una, pre_cold_snd_una);
+        assert_eq!(cold_rcv, pre_cold_rcv_nxt);
+        assert_eq!(srv.buffer_bytes(), pre_buf_bytes);
+
+        // Lift memory pressure -> also verify allocator OOM fails atomically!
+        srv.leave_buffer_memory();
+        let oom_ok = crate::allocation_tests::fail_after(0, || {
+            srv.rpc_inject_fast_flights(slot, &slice)
+        });
+        assert!(!oom_ok, "allocator OOM during cold handoff must fail atomically");
+        assert!(srv.rpc_slot_hot(slot).unwrap().has_flight());
+        assert_eq!(
+            srv.slots[sid.index()].as_ref().unwrap().connection.rpc_test_pipe_state().2,
+            0
+        );
+
+        // Attempt 2 with memory available: MUST succeed verbatim with exact original bytes & tx_instant!
+        assert!(srv.rpc_inject_fast_flights(slot, &slice));
+        let hot_after_ok = *srv.rpc_slot_hot(slot).unwrap();
+        assert!(!hot_after_ok.fast_ok());
+        assert!(!hot_after_ok.has_flight());
+
+        let (_, _, cold_slen, cold_rlen, cold_min_rtt, cold_una, cold_nxt, cold_rcv, _) =
+            srv.slots[sid.index()].as_ref().unwrap().connection.rpc_test_pipe_state();
+        assert_eq!(cold_slen, 64);
+        assert_eq!(cold_rlen, 1);
+        assert_eq!(cold_una, Seq(seq_start));
+        assert_eq!(cold_nxt, Seq(seq_end));
+        assert_eq!(cold_rcv, Seq(c_seq));
+        assert_eq!(cold_min_rtt, Some(45));
+
+        // Verify RTO deadline is anchored to the exact original `t_tx`, and
+        // firing RTO retransmits the exact original 64 payload bytes!
+        let rto = srv.slots[sid.index()].as_ref().unwrap().connection.rpc_test_rtt_state().2;
+        let expected_rto_at = t_tx + rto;
+        let (rto_dl, rack_head) = srv.slots[sid.index()]
+            .as_ref()
+            .unwrap()
+            .connection
+            .rpc_test_flight_timers();
+        assert_eq!(
+            rto_dl,
+            Some(expected_rto_at),
+            "RTO must be anchored to exact original departure instant t_tx"
+        );
+        assert_eq!(rack_head, Some((Seq(seq_end), t_tx)));
+        srv.on_timeout(expected_rto_at, 16).unwrap();
+        let retx = drain_tx(&mut srv, expected_rto_at);
+        let retx_pkt = retx
+            .iter()
+            .filter_map(|(ip, b)| wire::parse_unchecked(*ip, b).ok())
+            .find(|p| !p.payload.is_empty())
+            .expect("RTO must retransmit the injected fast-path reply");
+        assert_eq!(retx_pkt.header.sequence, seq_start);
+        assert_eq!(retx_pkt.payload, &reply_payload);
+    }
+
+    #[test]
+    fn p0_atomic_fast_flight_handoff_failure_and_retry_1024_flights() {
+        let mut client_cfg = rpc_endpoint_config(true, false);
+        client_cfg.connection.sack = true;
+        client_cfg.connection.receive_capacity = 524_288;
+        client_cfg.connection.send_capacity = 524_288;
+
+        let (_c, mut srv, _cid, sid, now) =
+            establish_pair_with_cfg(client_cfg, cubic_hystart_server_cfg(true));
+        let slot = sid.index() as u32;
+        let key = server_key();
+        let mut t = now + 20_000;
+
+        srv.rpc_set_fast_egress(sid, 1, 1480);
+        let hot0 = *srv.rpc_slot_hot(slot).unwrap();
+        assert!(hot0.fast_ok());
+        let mss = usize::from(hot0.mss);
+        let peer_wnd = hot0.peer_wnd_wire;
+        let c_seq = hot0.rcv_nxt;
+        let mut c_ack = hot0.snd_nxt;
+        let mut c_ts = hot0.ts_recent.wrapping_add(1);
+        let mut hdr_out = [0u8; 32];
+
+        // Grow cwnd naturally via 4 slow-start rounds so all 1,024 x 64 B replies fit in cwnd.
+        for _ in 0..4 {
+            let cwnd = srv.slots[sid.index()].as_ref().unwrap().connection.rpc_test_pipe_state().0;
+            let segs = (cwnd as usize / mss).clamp(1, 64);
+            for _ in 0..segs {
+                let RpcPipeTxOutcome::Fast { seq_end, .. } = srv.rpc_tx_reply_pipelined(
+                    slot,
+                    t as u32,
+                    (t / 1000) as u32,
+                    mss as u16,
+                    0,
+                    0,
+                    &mut hdr_out,
+                ) else {
+                    panic!("warmup TX failed");
+                };
+                c_ack = seq_end;
+            }
+            t += 500;
+            let ack = build_client_segment(c_seq, c_ack, ACK, peer_wnd, Some((c_ts, 0)), &[]);
+            assert!(matches!(
+                srv.rpc_rx_accept_pipelined(slot, t as u32, key, &ack),
+                RpcPipeRxOutcome::FastPureAck { in_flight_segs: 0, .. }
+            ));
+            c_ts = c_ts.wrapping_add(1);
+            t += 100;
+        }
+
+        // Transmit 1,024 concurrent 64-byte pipelined replies with distinct
+        // payloads and staggered exact departure timestamps!
+        let mut payloads: Vec<[u8; 64]> = Vec::with_capacity(1024);
+        let mut starts = Vec::with_capacity(1024);
+        let mut ends = Vec::with_capacity(1024);
+        let mut tx_instants = Vec::with_capacity(1024);
+        let first_tx = t;
+        for i in 0..1024usize {
+            let tx_t = first_tx + (i as u64) * 3;
+            let RpcPipeTxOutcome::Fast {
+                seq_start,
+                seq_end,
+                in_flight_segs,
+                ..
+            } = srv.rpc_tx_reply_pipelined(
+                slot,
+                tx_t as u32,
+                (tx_t / 1000) as u32,
+                64,
+                0,
+                0,
+                &mut hdr_out,
+            )
+            else {
+                panic!("pipelined TX #{i} failed");
+            };
+            assert_eq!(in_flight_segs as usize, i + 1);
+            let mut body = [0u8; 64];
+            body[0] = (i & 0xff) as u8;
+            body[1] = (i >> 8) as u8;
+            for b in &mut body[2..] {
+                *b = ((i * 7 + 3) & 0xff) as u8;
+            }
+            payloads.push(body);
+            starts.push(seq_start);
+            ends.push(seq_end);
+            tx_instants.push(tx_t);
+        }
+        let slices: Vec<RpcFlightSlice<'_>> = (0..1024)
+            .map(|i| RpcFlightSlice {
+                seq_start: starts[i],
+                seq_end: ends[i],
+                payload: &payloads[i],
+                tx_instant: tx_instants[i],
+            })
+            .collect();
+
+        // Saturate real `SharedBufferMemory` so the combined 64 KiB payload +
+        // 1,024-entry Rack + Scoreboard growth exceeds `buffer_room()`.
+        let base_bytes = srv.buffer_bytes();
+        let tight = crate::BufferMemory {
+            low: base_bytes + 4_096,
+            pressure: base_bytes + 8_192,
+            high: base_bytes + 16_384,
+        };
+        let shared = crate::SharedBufferMemory::new(2, Some(tight), 1).unwrap();
+        srv.share_buffer_memory(&shared, 0).unwrap();
+
+        let pre_buf_bytes = srv.buffer_bytes();
+        // Attempt 1: MUST fail atomically, keeping all 1,024 flights intact and cold clean!
+        assert!(!srv.rpc_inject_fast_flights(slot, &slices));
+
+        let hot_fail = *srv.rpc_slot_hot(slot).unwrap();
+        assert!(!hot_fail.fast_ok());
+        assert!(hot_fail.has_flight());
+        assert_eq!(hot_fail.flight_bytes(), 1024 * 64);
+        assert_eq!(srv.rpc_cold_meta[slot as usize].pipe_flights.len(), 1024);
+        assert!(!srv.rpc_fast_candidate_quick(sid));
+        assert_eq!(srv.buffer_bytes(), pre_buf_bytes);
+        let (_, _, cold_slen, cold_rlen, _, _, _, _, _) =
+            srv.slots[sid.index()].as_ref().unwrap().connection.rpc_test_pipe_state();
+        assert_eq!(cold_slen, 0);
+        assert_eq!(cold_rlen, 0);
+
+        // Unread RX batch injection must also refuse non-destructively while
+        // flight handoff is still pending (leaving caller frames untouched!).
+        let mut pending_rx = [Some(crate::RxFrame::from_vec(vec![0x99u8; 32]))];
+        assert_eq!(srv.rpc_inject_unread_rx_batch(slot, &mut pending_rx, first_tx + 4_000), 0);
+        assert!(pending_rx[0].is_some());
+
+        // Release memory pressure -> Attempt 2 retries ALL 1,024 flights -> MUST succeed!
+        srv.leave_buffer_memory();
+        assert!(srv.rpc_inject_fast_flights(slot, &slices));
+        assert!(!srv.rpc_slot_hot(slot).unwrap().has_flight());
+
+        let (_, _, cold_slen, cold_rlen, _, cold_una, cold_nxt, _, _) =
+            srv.slots[sid.index()].as_ref().unwrap().connection.rpc_test_pipe_state();
+        assert_eq!(cold_slen, 1024 * 64);
+        assert_eq!(cold_rlen, 1024);
+        assert_eq!(cold_una, Seq(starts[0]));
+        assert_eq!(cold_nxt, Seq(ends[1023]));
+
+        // Verify exact original `tx_instant` of Flight 0 in BOTH Rack and RTO deadline!
+        let conn = &srv.slots[sid.index()].as_ref().unwrap().connection;
+        let rto = conn.rpc_test_rtt_state().2;
+        let (rto_dl, rack_head) = conn.rpc_test_flight_timers();
+        assert_eq!(rto_dl, Some(first_tx + rto));
+        assert_eq!(
+            rack_head,
+            Some((Seq(ends[0]), tx_instants[0])),
+            "Rack head must retain exact original tx_instant of flight #0"
+        );
+
+        // Trigger SACK loss recovery (Flight 0 dropped, Flights 1..1023 SACKed) and
+        // verify normal TCP retransmits Flight 0's exact original 64 payload bytes!
+        let loss_t = tx_instants[1023] + 500;
+        let dup_hdr = Header {
+            source_port: CLIENT_PORT,
+            destination_port: SERVER_PORT,
+            sequence: c_seq,
+            acknowledgment: starts[0],
+            flags: ACK,
+            window: peer_wnd,
+            urgent_pointer: 0,
+        };
+        for d in 0..3u32 {
+            let sack = Options {
+                timestamps: Some((c_ts.wrapping_add(d), 0)),
+                sack_blocks: [Some((starts[1], ends[1023])), None, None, None],
+                ..Options::default()
+            };
+            let mut opts = [0u8; 40];
+            let opt_len = wire::write_options(&sack, &mut opts);
+            let mut raw = vec![0u8; 20 + opt_len];
+            let len = wire::encode(client_to_server_ip(), dup_hdr, &opts[..opt_len], &[], &mut raw).unwrap();
+            srv.input(loss_t + u64::from(d) * 50, client_to_server_ip(), &raw[..len]).unwrap();
+        }
+        let retx = drain_tx(&mut srv, loss_t + 200);
+        let retx_pkt = retx
+            .iter()
+            .filter_map(|(ip, b)| wire::parse_unchecked(*ip, b).ok())
+            .find(|p| !p.payload.is_empty())
+            .expect("SACK recovery must retransmit dropped flight #0 after retry injection");
+        assert_eq!(retx_pkt.header.sequence, starts[0]);
+        assert_eq!(retx_pkt.payload, &payloads[0]);
     }
 }

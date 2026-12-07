@@ -4724,8 +4724,11 @@ impl Connection {
             && d.legacy_rate.is_none()
         {
             self.cold.repair_undo = None;
-            if let Some(resource) = self.cold.local_resource.take() {
-                self.application_progress_at = resource.epoch.unwrap_or(now);
+            if self.local_resource_active() {
+                if let Some(resource) = self.cold.local_resource.take() {
+                    self.application_progress_at = resource.epoch.unwrap_or(now);
+                }
+                self.has_local_resource = false;
             }
             self.cold.reserved_retransmit_counts = None;
             if finished && d.defer_push {
@@ -4984,8 +4987,11 @@ impl Connection {
             self.cold.repair_undo = None;
         }
         if data {
-            if let Some(resource) = self.cold.local_resource.take() {
-                self.application_progress_at = resource.epoch.unwrap_or(now);
+            if self.local_resource_active() {
+                if let Some(resource) = self.cold.local_resource.take() {
+                    self.application_progress_at = resource.epoch.unwrap_or(now);
+                }
+                self.has_local_resource = false;
             }
             self.cold.reserved_retransmit_counts = None;
         }
@@ -18483,86 +18489,29 @@ impl Connection {
         self.arm_work();
     }
 
-    /// Inject an unacknowledged single-flight fast-path reply payload into cold
-    /// `SendBuffer` + `Rack` so normal loss recovery can retransmit or retire it.
-    pub(crate) fn rpc_inject_fast_flight(
-        &mut self,
-        pool: &mut TxPool,
-        max_additional_budget: usize,
-        unacked_payload: &[u8],
-        snd_una: u32,
-        snd_nxt: u32,
-        last_tx_instant: Instant,
-    ) -> Result<(usize, usize), ()> {
-        let len = unacked_payload.len();
-        if len == 0
-            || len != Seq(snd_nxt).distance_from(Seq(snd_una)) as usize
-            || self.send.len() != 0
-            || self.send_base != Seq(snd_una)
-            || self.snd_una != Seq(snd_una)
-            || self.snd_nxt != Seq(snd_una)
-        {
-            return Err(());
-        }
-        let old_charge = self.buffer_charge();
-        self.grow_send_storage_in(pool, len, SendWriteKind::Copy, max_additional_budget)
-            .map_err(|_| ())?;
-        let written = self.send.append(pool, unacked_payload);
-        if written != len {
-            self.send.truncate(pool, 0);
-            return Err(());
-        }
-        self.send.finish_append(true, false);
-        self.snd_nxt = Seq(snd_nxt);
-        if written < self.mss {
-            self.snd_sml = Seq(snd_nxt);
-        }
-        self.last_sent = last_tx_instant;
-        self.progress_at = self.progress_at.max(last_tx_instant);
-        self.application_progress_at = self.application_progress_at.max(last_tx_instant);
-        let in_window = (written as u32) <= self.snd_wnd;
-        self.rack
-            .record_submitted_original(Seq(snd_una), Seq(snd_nxt), last_tx_instant, in_window);
-        self.congestion
-            .on_startup_sent(Seq(snd_nxt), self.pacing_enabled());
-        self.congestion.on_data_sent(
-            last_tx_instant,
-            written as u32,
-            Seq(snd_nxt),
-            (written as u32) >= self.congestion.cwnd(),
-        );
-        if self.rack.valid() {
-            self.sample = None;
-        } else {
-            self.sample = Some((Seq(snd_nxt), last_tx_instant));
-        }
-        let rto = last_tx_instant.saturating_add(self.rto());
-        self.rto_deadline = Some(rto);
-        self.send_deadline = None;
-        self.arm_work_with_probe(true);
-        // Anchor TLP PTO to the original departure `last_tx_instant` (matching
-        // ordinary `arm_submitted_stream` to the exact tick, even when evicted
-        // or promoted later).
-        self.rpc_anchor_tlp_to(last_tx_instant, rto);
-        let new_charge = self.buffer_charge();
-        Ok((old_charge, new_charge))
-    }
-
-    /// Inject a contiguous sequence of unacknowledged multi-in-flight fast-path
-    /// replies into cold `SendBuffer` + `Rack` (with exact per-flight departure
-    /// timestamps), growing `Rack` and `Scoreboard` capacity as needed so up to
-    /// `RPC_MAX_PIPE_FLIGHT` replies replay verbatim into normal loss recovery.
+    /// Phase 1 (fallible, strictly atomic on budget refusal) of cold handoff for
+    /// 1..=`RPC_MAX_PIPE_FLIGHT` unacknowledged fast-path replies.
+    ///
+    /// Pre-checks the combined `BufferMemory` budget (`TxPool` chunks +
+    /// `SendBuffer` entries + `Rack` + `Scoreboard` sized for both total bytes
+    /// and `flights.len() + SPARE`), allocates ledgers/entries, and copies all
+    /// flight payloads into `self.send` BEFORE any cold TCP state (`snd_una`,
+    /// `snd_nxt`, `rcv_nxt`, `rtt`, `Rack` entries) is mutated. On error, rolls
+    /// back `self.send` to empty and returns `Err((old_charge, current_charge))`
+    /// so `Endpoint` keeps buffer accounting exact and leaves cold TCP state
+    /// completely clean for a later retry.
     #[cold]
     #[inline(never)]
-    pub(crate) fn rpc_inject_fast_flights(
+    pub(crate) fn rpc_stage_fast_flights(
         &mut self,
         pool: &mut TxPool,
         max_additional_budget: usize,
         flights: &[crate::RpcFlightSlice<'_>],
-        cc_already_recorded: bool,
-    ) -> Result<(usize, usize), ()> {
+        expect_cold_aligned: bool,
+    ) -> Result<(usize, usize), (usize, usize)> {
+        let old_charge = self.buffer_charge();
         let Some(first) = flights.first() else {
-            return Err(());
+            return Err((old_charge, old_charge));
         };
         let last = flights.last().unwrap();
         let mut total_bytes = 0usize;
@@ -18573,61 +18522,142 @@ impl Connection {
                 || f.seq_start != expect_seq
                 || flen != Seq(f.seq_end).distance_from(Seq(f.seq_start)) as usize
             {
-                return Err(());
+                return Err((old_charge, old_charge));
             }
             expect_seq = f.seq_end;
-            total_bytes = total_bytes.checked_add(flen).ok_or(())?;
+            let Some(next_total) = total_bytes.checked_add(flen) else {
+                return Err((old_charge, old_charge));
+            };
+            total_bytes = next_total;
         }
         if total_bytes == 0
             || total_bytes > self.send.capacity()
             || total_bytes != Seq(last.seq_end).distance_from(Seq(first.seq_start)) as usize
             || self.send.len() != 0
-            || self.send_base != Seq(first.seq_start)
-            || self.snd_una != Seq(first.seq_start)
-            || self.snd_nxt != Seq(first.seq_start)
+            || (expect_cold_aligned
+                && (self.send_base != Seq(first.seq_start)
+                    || self.snd_una != Seq(first.seq_start)
+                    || self.snd_nxt != Seq(first.seq_start)))
         {
-            return Err(());
+            return Err((old_charge, old_charge));
         }
-        let old_charge = self.buffer_charge();
-        self.grow_send_storage_in(
-            pool,
-            total_bytes,
-            SendWriteKind::Copy,
-            max_additional_budget,
-        )
-        .map_err(|_| ())?;
-        // Ensure `Rack` and `Scoreboard` have capacity for every individual
-        // flight entry (e.g., up to 1024 small pipelined replies) + SPARE.
-        let needed_ledgers = flights.len().saturating_add(SPARE);
-        let target_ledgers = needed_ledgers
-            .checked_next_power_of_two()
-            .unwrap_or(needed_ledgers);
-        let rack_growth = if self.rack.capacity() < needed_ledgers {
-            Some(self.rack.prepare_growth(target_ledgers).map_err(|_| ())?)
-        } else {
-            None
-        };
-        let sb_growth = if !self.scoreboard.admits_entries(needed_ledgers) {
-            Some(self.scoreboard.grown(target_ledgers).map_err(|_| ())?)
-        } else {
-            None
-        };
-        if let Some(g) = rack_growth {
-            self.rack.commit_growth(g, target_ledgers);
+
+        // Combined ledger requirement: cover BOTH byte-based ledger growth AND
+        // every individual fast-path flight entry (up to 1024 small replies) + SPARE.
+        let (byte_wanted, byte_target) = self.ledger_growth(total_bytes);
+        let flight_needed = flights.len().saturating_add(SPARE);
+        let wanted_ledgers = byte_wanted.max(flight_needed);
+        let target_ledgers = byte_target.max(
+            flight_needed
+                .checked_next_power_of_two()
+                .unwrap_or(flight_needed),
+        );
+        let chunk_cost = pool.growth_bytes(total_bytes);
+        let needed_entries = self.send.needed_entries_for_copy(pool, total_bytes);
+        let grow_entries = !self.send.has_entry_room(needed_entries);
+        let grow_rack = self.rack.capacity() < wanted_ledgers;
+        let grow_scoreboard = !self.scoreboard.admits_entries(wanted_ledgers);
+
+        if chunk_cost != 0 || grow_entries || grow_rack || grow_scoreboard {
+            let Some(entries_est) = (if grow_entries {
+                self.send.entry_growth_bytes(needed_entries)
+            } else {
+                Some(0)
+            }) else {
+                return Err((old_charge, old_charge));
+            };
+            let Some(rack_est) = (if grow_rack {
+                self.rack.growth_bytes(target_ledgers)
+            } else {
+                Some(0)
+            }) else {
+                return Err((old_charge, old_charge));
+            };
+            let Some(sb_est) = (if grow_scoreboard {
+                Scoreboard::allocation_bytes(target_ledgers)
+            } else {
+                Some(0)
+            }) else {
+                return Err((old_charge, old_charge));
+            };
+            let Some(staged) = chunk_cost
+                .checked_add(entries_est)
+                .and_then(|v| v.checked_add(rack_est))
+                .and_then(|v| v.checked_add(sb_est))
+            else {
+                return Err((old_charge, old_charge));
+            };
+            if staged > max_additional_budget {
+                return Err((old_charge, old_charge));
+            }
+            let rack_growth = if grow_rack {
+                let Ok(g) = self.rack.prepare_growth(target_ledgers) else {
+                    return Err((old_charge, old_charge));
+                };
+                Some(g)
+            } else {
+                None
+            };
+            let sb_growth = if grow_scoreboard {
+                let Ok(sb) = self.scoreboard.grown(target_ledgers) else {
+                    return Err((old_charge, old_charge));
+                };
+                Some(sb)
+            } else {
+                None
+            };
+            let actual = rack_growth
+                .as_ref()
+                .map_or(0, |g| g.allocation_bytes())
+                .saturating_add(sb_growth.as_ref().map_or(0, Scoreboard::storage_bytes))
+                .saturating_add(entries_est)
+                .saturating_add(chunk_cost);
+            if actual > max_additional_budget {
+                return Err((old_charge, old_charge));
+            }
+            if grow_entries {
+                if self.send.reserve_entries(needed_entries).is_err() {
+                    return Err((old_charge, old_charge));
+                }
+                self.send_entries_charged = self.send.entries_storage_bytes();
+                self.large_send_ring = self.send_entries_charged > SEND_RING_RESERVE;
+            }
+            if let Some(g) = rack_growth {
+                self.rack.commit_growth(g, target_ledgers);
+            }
+            if let Some(sb) = sb_growth {
+                self.scoreboard = sb;
+            }
+            self.large_ledgers =
+                self.rack.allocation_bytes() + self.scoreboard.storage_bytes() > LEDGER_RESERVE;
         }
-        if let Some(sb) = sb_growth {
-            self.scoreboard = sb;
-        }
-        self.large_ledgers =
-            self.rack.allocation_bytes() + self.scoreboard.storage_bytes() > LEDGER_RESERVE;
 
         for f in flights {
             let written = self.send.append(pool, f.payload);
             if written != f.payload.len() {
                 self.send.truncate(pool, 0);
-                return Err(());
+                return Err((old_charge, self.buffer_charge()));
             }
         }
+        Ok((old_charge, self.buffer_charge()))
+    }
+
+    /// Phase 2 (infallible) of cold handoff for fast-path replies previously
+    /// staged via [`Connection::rpc_stage_fast_flights`] after hot state has
+    /// been synchronized into cold `Connection`.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn rpc_commit_staged_fast_flights(
+        &mut self,
+        flights: &[crate::RpcFlightSlice<'_>],
+        cc_already_recorded: bool,
+    ) {
+        let first = flights.first().expect("staged flights non-empty");
+        let last = flights.last().expect("staged flights non-empty");
+        debug_assert_eq!(self.send_base, Seq(first.seq_start));
+        debug_assert_eq!(self.snd_una, Seq(first.seq_start));
+        debug_assert_eq!(self.snd_nxt, Seq(first.seq_start));
+
         self.send.finish_append(true, false);
 
         let mut running_flight = 0u32;
@@ -18669,8 +18699,6 @@ impl Connection {
         self.send_deadline = None;
         self.arm_work_with_probe(true);
         self.rpc_anchor_tlp_to(last.tx_instant, rto);
-        let new_charge = self.buffer_charge();
-        Ok((old_charge, new_charge))
     }
 
     /// Rewind `receive` and `received_read` by the total length of `frames`
@@ -18963,6 +18991,11 @@ impl Connection {
             self.receive.next(),
             self.advertised_window(false),
         )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rpc_test_flight_timers(&self) -> (Option<Instant>, Option<(Seq, Instant)>) {
+        (self.rto_deadline, self.rack.head_transmission(self.snd_una))
     }
 
     #[cfg(test)]
