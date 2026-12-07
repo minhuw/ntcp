@@ -1850,7 +1850,7 @@ fn live_buffer_resize_is_atomic_and_preserves_recovery_and_window_promises() {
     let next = b.receive.next();
     let before_rack = alloc::format!("{:?}", a.rack);
     let (snd_una, data_high, base) = (a.snd_una, a.data_high(), a.send_base.0);
-    a.cold.scoreboard.update(
+    a.scoreboard.update(
         snd_una,
         data_high,
         &[
@@ -18663,6 +18663,7 @@ fn timestamps_lower_mss_probe_garbage_keepalive_abort_and_simultaneous_open() {
         send_garbage: true,
         ..KeepaliveConfig::default()
     });
+    a.has_keepalive = true;
     a.keepalive_pending = true;
     assert_eq!(packet(&mut a, 1_000).len(), 33);
     a.abort();

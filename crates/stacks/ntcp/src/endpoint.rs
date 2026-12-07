@@ -2136,19 +2136,14 @@ pub struct Endpoint {
     // secret.
     lookup_key: [u8; 16],
     pub(crate) now: Instant,
+    // Kept adjacent to `now` so `Endpoint::clock` / `refresh_in_turn` /
+    // `rpc_ensure_cold_slot` never pull an extra cache line on the normal path.
+    pub(crate) rpc_fast_active: usize,
+    pub(crate) rpc_egress_armed: usize,
     timestamp_jump: u64,
     isn_clock: u32,
     last_isn_time: Instant,
     pub(crate) slots: Vec<Option<Slot>>,
-    // Tier A/B 1-CL (64 B) RPC fast-path parallel slab, cold anchor metadata,
-    // and 4-way SIMD demux table (preallocated with `slots`, zero per-conn alloc).
-    pub(crate) hot_rpc: Vec<crate::HotRpcConn>,
-    pub(crate) rpc_cold_meta: Vec<crate::rpc_fast::RpcSlotMeta>,
-    pub(crate) rpc_demux: crate::RpcDemuxTable,
-    pub(crate) rpc_fast_active: usize,
-    pub(crate) rpc_egress_armed: usize,
-    pub(crate) rpc_rto_min_16us: u16,
-    pub(crate) rpc_ack_floor_quarter_us: u32,
     // The occupied `slots`, for counts over live connections.
     occupied: ReadyQueue,
     free: Vec<ConnectionId>,
@@ -2252,6 +2247,14 @@ pub struct Endpoint {
     // that no connection holding it is reclaimed before the input returns.
     #[cfg(debug_assertions)]
     ingress_bytes: Option<core::ops::Range<usize>>,
+    // Tier A/B 1-CL (64 B) RPC fast-path parallel slab, cold anchor metadata,
+    // and 4-way SIMD demux table (placed at tail so normal-path hot fields keep
+    // compact leading cache lines).
+    pub(crate) hot_rpc: Vec<crate::HotRpcConn>,
+    pub(crate) rpc_cold_meta: Vec<crate::rpc_fast::RpcSlotMeta>,
+    pub(crate) rpc_demux: crate::RpcDemuxTable,
+    pub(crate) rpc_rto_min_16us: u16,
+    pub(crate) rpc_ack_floor_quarter_us: u32,
 }
 
 // A member of shared buffer memory that goes leaves its group
@@ -10410,7 +10413,7 @@ impl Endpoint {
         if !slot.connection.has_multi_segment_fresh()
             || !slot.steady()
             || slot.connection.refresh_work()
-            || slot.connection.cold.last_discovery.is_some()
+            || (slot.connection.pmtud_active() && slot.connection.cold.last_discovery.is_some())
         {
             return Ok(FreshGroupPoll::Unavailable);
         }
@@ -10578,7 +10581,10 @@ impl Endpoint {
         slot.closed_output_drained = slot.connection.state() == State::Closed;
         ep.control_turn = true;
         let c = &slot.connection;
-        if !slot.steady() || c.refresh_work() || c.cold.last_discovery.is_some() {
+        if !slot.steady()
+            || c.refresh_work()
+            || (c.pmtud_active() && c.cold.last_discovery.is_some())
+        {
             return Ok(offer.capture_unsubmitted());
         }
         let departure = if offer.record.is_none() {

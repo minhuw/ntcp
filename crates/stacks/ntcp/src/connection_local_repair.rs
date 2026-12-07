@@ -107,7 +107,7 @@ impl ControlUndo {
             ecn_sent_setup: a.ecn_sent_setup,
             ecn_sent_plain: a.ecn_sent_plain,
             ecn_cwr_pending: a.ecn_cwr_pending,
-            initial_pacing_open: a.cold.initial_pacing_open,
+            initial_pacing_open: a.initial_pacing_open,
             fin_sequence: a.cold.fin_sequence,
             fin_standalone: a.cold.fin_standalone,
             fin_sent_at: a.cold.fin_sent_at,
@@ -129,9 +129,9 @@ impl FreshState {
             tlp_fresh_rtt: a.tlp_fresh_rtt,
             last_output_ecn: a.last_output_ecn,
             last_pmtu_output: a.cold.last_pmtu_output,
-            cork_flush: a.cold.cork_flush,
-            cork_deadline: a.cold.cork_deadline,
-            keepalive_deadline: a.cold.keepalive_deadline,
+            cork_flush: a.cork_flush,
+            cork_deadline: a.cork_deadline,
+            keepalive_deadline: a.keepalive_deadline,
         }
     }
 }
@@ -155,16 +155,16 @@ impl RepairUndo {
     pub(super) fn capture_fresh(a: &mut Connection) {
         if a.flight() != 0
             || !a.rack.empty_valid()
-            || a.cold.prr.is_some()
+            || a.prr.is_some()
             || a.congestion.in_recovery()
             || a.congestion.ecn_prr_end().is_some()
-            || a.cold.sack_recovery.is_some()
-            || a.cold.sack_post_rto.is_some()
+            || a.sack_recovery.is_some()
+            || a.sack_post_rto.is_some()
             || a.cold.sack_fallback.is_some()
             || a.limited_pending
             || a.pacing_enabled()
             || !a.cold.tx_timestamps.is_empty()
-            || a.cold.fast_open_retry.is_some()
+            || a.fast_open_retry.is_some()
             || a.cold.pmtud.as_ref().is_some_and(|p| p.probe.is_some())
         {
             return;
@@ -183,10 +183,10 @@ impl RepairUndo {
             mss: a.mss,
             receive: a.receive.output_undo(),
             congestion: a.congestion.clone(),
-            prr: a.cold.prr,
-            sack_recovery: a.cold.sack_recovery,
+            prr: a.prr,
+            sack_recovery: a.sack_recovery,
             sample: a.sample,
-            sample_departure: a.cold.sample_departure,
+            sample_departure: a.sample_departure,
             rto_deadline: a.rto_deadline,
             loss_timer: a.loss_timer,
             last_sent: a.last_sent,
@@ -197,17 +197,17 @@ impl RepairUndo {
             unacked_segments: a.unacked_segments,
             unacked_bytes: a.unacked_bytes,
             advertised_edge: a.advertised_edge,
-            advertised_snd_up: a.cold.advertised_snd_up,
+            advertised_snd_up: a.advertised_snd_up,
             timestamp_tick: a.timestamp_tick,
             timestamp_bytes: a.timestamp_bytes,
             last_timestamp_sent_at: a.last_timestamp_sent_at,
             retransmit_burst: a.cold.retransmit_burst,
-            sws_deadline: a.cold.sws_deadline,
+            sws_deadline: a.sws_deadline,
             sws_override: a.sws_override,
             retx_pending: a.retx_pending,
             shrink_unanswered_since: a.cold.shrink_unanswered_since,
-            fast_open_retry: a.cold.fast_open_retry,
-            sack_omit: a.cold.sack_omit,
+            fast_open_retry: a.fast_open_retry,
+            sack_omit: a.sack_omit,
             sack_data_turn: a.cold.sack_data_turn,
         }
     }
@@ -265,6 +265,7 @@ impl Connection {
             retry_at: Some(retry_at),
             epoch,
         });
+        self.has_local_resource = true;
         self.rare_timers.set(true);
         self.select_loss_timer();
         Ok(true)
@@ -328,7 +329,7 @@ impl Connection {
             });
             if self.sample.is_some_and(|(edge, _)| edge == end) {
                 self.sample = None;
-                self.cold.sample_departure = None;
+                self.sample_departure = None;
             }
         }
         if expired {
@@ -336,7 +337,7 @@ impl Connection {
             return Ok(());
         }
         // Outstanding sequence space always has a retransmission timer.
-        if self.flight() != 0 && self.rto_deadline.is_none() && self.cold.persist_deadline.is_none() {
+        if self.flight() != 0 && self.rto_deadline.is_none() && self.persist_deadline.is_none() {
             self.rto_deadline = Some(now.saturating_add(self.rto()));
         }
         self.unsubmitted_retry(now);
@@ -361,6 +362,7 @@ impl Connection {
             retry_at: Some(retry_at),
             epoch,
         });
+        self.has_local_resource = true;
         self.rare_timers.set(true);
         self.select_loss_timer();
     }
@@ -387,7 +389,7 @@ impl Connection {
         self.ecn_sent_setup = undo.ecn_sent_setup;
         self.ecn_sent_plain = undo.ecn_sent_plain;
         self.ecn_cwr_pending = undo.ecn_cwr_pending;
-        self.cold.initial_pacing_open = undo.initial_pacing_open;
+        self.initial_pacing_open = undo.initial_pacing_open;
         self.cold.fin_sequence = undo.fin_sequence;
         self.cold.fin_standalone = undo.fin_standalone;
         self.cold.fin_sent_at = undo.fin_sent_at;
@@ -443,13 +445,13 @@ impl Connection {
         self.refresh_work |= self.receive.restore_output(undo.receive);
         self.congestion = undo.congestion;
         self.slow_path = true;
-        self.cold.prr = undo.prr;
-        self.cold.sack_recovery = undo.sack_recovery;
+        self.prr = undo.prr;
+        self.sack_recovery = undo.sack_recovery;
         // An older selection-time sample can precede the last time the
         // live samples were reviewed. Recheck it at the next clock advance.
         self.sample_review = 0;
         self.sample = undo.sample;
-        self.cold.sample_departure = undo.sample_departure;
+        self.sample_departure = undo.sample_departure;
         self.rto_deadline = undo.rto_deadline;
         self.send_deadline = None;
         self.loss_timer = undo.loss_timer;
@@ -461,17 +463,17 @@ impl Connection {
         self.unacked_segments = undo.unacked_segments;
         self.unacked_bytes = undo.unacked_bytes;
         self.advertised_edge = undo.advertised_edge;
-        self.cold.advertised_snd_up = undo.advertised_snd_up;
+        self.advertised_snd_up = undo.advertised_snd_up;
         self.timestamp_tick = undo.timestamp_tick;
         self.set_timestamp_bytes(undo.timestamp_bytes);
         self.last_timestamp_sent_at = undo.last_timestamp_sent_at;
         self.cold.retransmit_burst = undo.retransmit_burst;
-        self.cold.sws_deadline = undo.sws_deadline;
+        self.sws_deadline = undo.sws_deadline;
         self.sws_override = undo.sws_override;
         self.retx_pending = undo.retx_pending;
         self.cold.shrink_unanswered_since = undo.shrink_unanswered_since;
-        self.cold.fast_open_retry = undo.fast_open_retry;
-        self.cold.sack_omit = undo.sack_omit;
+        self.fast_open_retry = undo.fast_open_retry;
+        self.sack_omit = undo.sack_omit;
         self.cold.sack_data_turn = undo.sack_data_turn;
         if let SelectionUndo::Fresh(fresh) = undo.selection {
             self.snd_nxt = fresh.snd_nxt;
@@ -485,10 +487,10 @@ impl Connection {
             self.tlp_fresh_rtt = fresh.tlp_fresh_rtt;
             self.last_output_ecn = fresh.last_output_ecn;
             self.cold.last_pmtu_output = fresh.last_pmtu_output;
-            self.cold.cork_flush = fresh.cork_flush;
-            self.cold.cork_deadline = fresh.cork_deadline;
-            self.cold.keepalive_deadline = fresh.keepalive_deadline;
-            if self.cold.cork_deadline.is_some() || self.cold.keepalive_deadline.is_some() {
+            self.cork_flush = fresh.cork_flush;
+            self.cork_deadline = fresh.cork_deadline;
+            self.keepalive_deadline = fresh.keepalive_deadline;
+            if self.cork_deadline.is_some() || self.keepalive_deadline.is_some() {
                 self.rare_timers.set(true);
             }
         }

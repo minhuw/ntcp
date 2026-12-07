@@ -378,6 +378,19 @@ impl RxQueue {
         self.entries != 0
     }
 
+    pub(crate) fn inorder_meta(&self, idx: usize) -> Option<(usize, usize)> {
+        let frame = if let Some(first) = &self.inorder.first {
+            if idx == 0 {
+                first
+            } else {
+                self.inorder.rest.get(idx - 1)?
+            }
+        } else {
+            self.inorder.rest.get(idx)?
+        };
+        Some((frame.len(), frame.truesize()))
+    }
+
     // Linux's sk_rmem_alloc: every held frame's truesize plus
     // RX_ENTRY_TRUESIZE.
     pub(crate) fn rmem(&self) -> usize {
@@ -1212,6 +1225,60 @@ impl RxQueue {
         } else {
             Some(self.append_frame(frame, push))
         }
+    }
+
+    // Zero-copy batch append of already-trimmed unread `RxFrame`s (used by
+    // `Endpoint::rpc_inject_unread_rx_batch` when promoting queued pipelined
+    // fast-path RX frames into the cold receive queue). Validates every slot
+    // and reserves deque capacity atomically before taking any frame so refusal
+    // leaves every caller frame and the queue untouched.
+    pub(crate) fn append_owned_frames(
+        &mut self,
+        frames: &mut [Option<RxFrame>],
+        push: bool,
+    ) -> Option<ReceiveOutcome> {
+        debug_assert!(self.can_append() && !self.eof && matches!(self.lend, Lend::None));
+        let count = frames.len();
+        if count == 0 {
+            return None;
+        }
+        for slot in frames.iter() {
+            let frame = slot.as_ref()?;
+            if frame.is_empty() {
+                return None;
+            }
+        }
+        let inline_first =
+            self.inorder.is_empty() && frames[0].as_ref().is_some_and(|f| !f.is_heap());
+        let need_deque = count.saturating_sub(usize::from(inline_first));
+        if need_deque != 0 && self.inorder.try_reserve(need_deque).is_err() {
+            return Some(ReceiveOutcome {
+                refused: true,
+                ..Default::default()
+            });
+        }
+        let mut new_bytes = 0usize;
+        let mut truesize = 0usize;
+        for (idx, slot) in frames.iter_mut().enumerate() {
+            let frame = slot.take().unwrap();
+            new_bytes += frame.len();
+            truesize += frame.truesize();
+            self.hold(&frame);
+            if idx == 0 && inline_first {
+                self.inorder.first = Some(frame);
+            } else {
+                self.inorder.push_back(frame);
+            }
+        }
+        self.readable += new_bytes;
+        self.pushed |= push;
+        self.latest = None;
+        Some(ReceiveOutcome {
+            new_bytes,
+            truesize,
+            advanced: true,
+            ..Default::default()
+        })
     }
 
     // Zero-copy batch append for a SW-GRO run of in-order backed frames.

@@ -180,7 +180,7 @@ impl Connection {
             return added;
         }
         let base = self.send_base;
-        for (left, right) in self.cold.scoreboard.unsacked(low, high) {
+        for (left, right) in self.scoreboard.unsacked(low, high) {
             let marked = change_marks(
                 &mut self.rack,
                 &mut self.send,
@@ -198,6 +198,9 @@ impl Connection {
             }
             self.cold.ptb.pending += marked;
             added |= marked != 0;
+        }
+        if added {
+            self.ptb_active = true;
         }
         if added && !self.cold.ptb.restart {
             // Later notifications during Restart never grant another packet.
@@ -245,8 +248,9 @@ impl Connection {
         last: bool,
     ) {
         let end = start.wrapping_add(count as u32);
+        self.ptb_active = true;
         if count != 0 {
-            if let Some(prr) = &mut self.cold.prr {
+            if let Some(prr) = &mut self.prr {
                 prr.sent(1); // One accepted fragment.
                 if last {
                     prr.finish_timer_repair();
@@ -260,9 +264,9 @@ impl Connection {
             }
             if !self.rack.valid() {
                 self.congestion.end_ecn_prr();
-                self.cold.prr = None;
+                self.prr = None;
             }
-            if let Some(mut recovery) = self.cold.sack_recovery {
+            if let Some(mut recovery) = self.sack_recovery {
                 if !self.rack_enabled() && self.ptb_extends_frontier(recovery.high_rxt, start) {
                     recovery.high_rxt = end;
                 }
@@ -271,13 +275,13 @@ impl Connection {
                 } else {
                     recovery.pipe.saturating_add(count as u32)
                 };
-                self.cold.sack_recovery = Some(recovery);
+                self.sack_recovery = Some(recovery);
             }
-            if let Some((old, boundary)) = self.cold.sack_post_rto
+            if let Some((old, boundary)) = self.sack_post_rto
                 && self.ptb_extends_frontier(old, start)
                 && end.after(old)
             {
-                self.cold.sack_post_rto = Some((end, boundary));
+                self.sack_post_rto = Some((end, boundary));
             }
         }
         if count != 0 || fin {
@@ -292,9 +296,9 @@ impl Connection {
     /// estimator counts them again until delivery or independent loss.
     pub(super) fn ptb_estimate(&self) -> u32 {
         let rack = self.rack_enabled();
-        let (estimate, counted) = if let Some(recovery) = self.cold.sack_recovery {
+        let (estimate, counted) = if let Some(recovery) = self.sack_recovery {
             (recovery.pipe, self.ptb_still_counted(rack))
-        } else if self.cold.sack_post_rto.is_some() && self.cold.sack_fallback.is_none() {
+        } else if self.sack_post_rto.is_some() && self.cold.sack_fallback.is_none() {
             // Old-flight bytes cannot carry work; later bytes count as
             // unsacked data in the post-RTO pipe (or RACK's estimator).
             (
@@ -335,7 +339,7 @@ impl Connection {
                 None => return self.ptb_still_counted_scan(true),
             }
         } else {
-            self.ptb_below(self.cold.scoreboard.lost_edge(self.mss as u32))
+            self.ptb_below(self.scoreboard.lost_edge(self.mss as u32))
         };
         let counted = self.cold.ptb.pending.saturating_sub(lost) as u32;
         debug_assert_eq!(counted, self.ptb_still_counted_scan(rack));
@@ -374,7 +378,7 @@ impl Connection {
                 .lost_ranges(start, end)
                 .for_each(|(l, r)| count(l, r));
         } else {
-            self.cold.scoreboard
+            self.scoreboard
                 .lost_holes(start, end, self.mss as u32)
                 .for_each(|(l, r)| count(l, r));
         }
@@ -412,8 +416,8 @@ impl Connection {
         let (base, send) = (self.send_base, &self.send);
         self.rack
             .settle_ptb(|left, right| marked(send, base, left, right));
-        self.cold.ptb.lost_edge = if self.cold.sack_recovery.is_some() && !self.rack_enabled() {
-            let edge = self.cold.scoreboard.lost_edge(self.mss as u32);
+        self.cold.ptb.lost_edge = if self.sack_recovery.is_some() && !self.rack_enabled() {
+            let edge = self.scoreboard.lost_edge(self.mss as u32);
             Some((edge, self.ptb_below(edge)))
         } else {
             None
@@ -446,7 +450,7 @@ impl Connection {
         } else {
             self.snd_una
         };
-        seq.at_or_after(from) && self.cold.scoreboard.unsacked_bytes(from, seq) == 0
+        seq.at_or_after(from) && self.scoreboard.unsacked_bytes(from, seq) == 0
     }
 
     /// RFC 6675 NextSeg rules 1 and 3: the lowest (lost, for rule 1) hole
@@ -461,7 +465,7 @@ impl Connection {
         let mut after = after;
         loop {
             let (left, right) =
-                self.cold.scoreboard
+                self.scoreboard
                     .lowest_hole(after, self.data_high(), mss, lost_only)?;
             let (Some((_, high)), true) = (self.cold.ptb.span, self.cold.ptb.copies != 0) else {
                 return Some((left, right));
@@ -526,7 +530,7 @@ impl Connection {
             None
         };
         self.ptb_sync();
-        let credit = match self.cold.prr {
+        let credit = match self.prr {
             // Whole packets (Linux's PRR): one admits the repair whole.
             Some(prr) => prr.credit().saturating_mul(packet_mss as u32),
             None if self.cold.ptb.restart => u32::MAX,
@@ -542,7 +546,7 @@ impl Connection {
             // PRR's packet admits the repair whole; otherwise wait for a full
             // segment's credit (or the whole permitted run) rather than
             // dribble bytes.
-            if count == 0 || self.cold.prr.is_none() && credit < limit.min(self.mss) {
+            if count == 0 || self.prr.is_none() && credit < limit.min(self.mss) {
                 return None;
             }
             let end = left.wrapping_add(count as u32);
@@ -558,7 +562,7 @@ impl Connection {
 
     /// Constant-time test: no PTB repair work exists.
     pub(super) fn ptb_idle(&self) -> bool {
-        self.cold.ptb.pending == 0 && !self.cold.ptb.fin_pending
+        !self.ptb_active || (self.cold.ptb.pending == 0 && !self.cold.ptb.fin_pending)
     }
 
     /// RFC 6675 pipe contribution of outstanding PTB copies that SetPipe's
@@ -616,7 +620,7 @@ impl Connection {
             // Bytes below HighRxt are already counted by SetPipe's
             // retransmission term, as is a repair contiguous with it (the
             // commit advances HighRxt over it).
-            let low = match self.cold.sack_recovery {
+            let low = match self.sack_recovery {
                 Some(r) if !self.rack_enabled() && self.ptb_extends_frontier(r.high_rxt, start) => {
                     end
                 }
@@ -659,6 +663,16 @@ impl Connection {
         {
             self.cold.ptb.rto_flight_end = None;
         }
+        if self.cold.ptb.pending == 0
+            && self.cold.ptb.copies == 0
+            && self.cold.ptb.span.is_none()
+            && !self.cold.ptb.fin_pending
+            && self.cold.ptb.rto_flight_end.is_none()
+            && !self.cold.ptb.restart
+            && self.cold.send_ptb_charged == 0
+        {
+            self.ptb_active = false;
+        }
     }
 
     /// Before a SACK update: per incoming block, the hull of the bytes inside
@@ -682,7 +696,7 @@ impl Connection {
             if !right.after(left) {
                 continue;
             }
-            let mut holes = self.cold.scoreboard.unsacked(left, right);
+            let mut holes = self.scoreboard.unsacked(left, right);
             if let Some((first, end)) = holes.next() {
                 *hull = Some((first, holes.last().map_or(end, |(_, end)| end)));
             }
@@ -698,7 +712,7 @@ impl Connection {
         for &(left, right) in hulls.iter().flatten() {
             let mut cursor = left;
             while right.after(cursor) {
-                let hole = self.cold.scoreboard.unsacked(cursor, right).next();
+                let hole = self.scoreboard.unsacked(cursor, right).next();
                 let (sacked_end, next) = hole.unwrap_or((right, right));
                 if sacked_end.after(cursor) {
                     self.ptb_release(cursor, sacked_end);
@@ -715,6 +729,7 @@ impl Connection {
         self.abandon_ptb();
         self.ptb_progress();
         self.cold.ptb.rto_flight_end = Some(self.snd_nxt);
+        self.ptb_active = true;
     }
 
     /// Discard all pending work and outstanding-copy accounting (RTO takeover
