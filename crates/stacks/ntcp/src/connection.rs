@@ -17745,13 +17745,20 @@ impl Connection {
         true
     }
 
-    /// Fast O(1) hot-only TCP eligibility pre-check allowing `0..=max_flights`
-    /// clean unacked single-segment original flights totaling at most
-    /// `max_payload_bytes` (for `Endpoint::rpc_fast_candidate_with_flights_quick`).
+    /// Fast O(1)-first TCP eligibility pre-check allowing `0..=max_flights`
+    /// clean unacked single-segment original flights each `<= max_payload_per_flight`
+    /// bytes and totaling at most `max_payload_bytes` (for
+    /// `Endpoint::rpc_fast_candidate_with_flights[_bounded]_quick`). Mirrors
+    /// every connection-side gate in `rpc_prepare_graduate_with_cold_flights`
+    /// so ineligible connections (e.g. GSO super-segments, oversized coalesced
+    /// flights, partial-ACK splits, or post-RTO `sample_floor` flights) never
+    /// trigger wasted egress lookups or graduation attempts.
     #[inline]
     pub(crate) fn rpc_fast_eligible_with_flights_quick(
         &self,
+        now: Instant,
         max_flights: u16,
+        max_payload_per_flight: u16,
         max_payload_bytes: u32,
     ) -> bool {
         if self.state != State::Established
@@ -17784,6 +17791,7 @@ impl Connection {
             || self.persist_deadline.is_some()
             || self.congestion.in_recovery()
             || self.congestion.ecn_prr_end().is_some()
+            || self.ecn_pause.is_some()
             || self.ecn_send()
             || self.ecn_feedback()
             || self.ecn_echo
@@ -17793,6 +17801,7 @@ impl Connection {
             || self.advertised_snd_up.is_some()
             || self.pmtud_active()
             || self.config.pacing.is_some()
+            || self.pacing_enabled()
             || self.keepalive_active()
             || self.cork
             || self.more
@@ -17810,21 +17819,7 @@ impl Connection {
             || (self.ack_pending
                 && (self.config.delayed_ack_us == 0
                     || self.last_ack_sent == self.receive.next()))
-        {
-            return false;
-        }
-        if flight_bytes == 0 {
-            if self.rack.len() != 0 || !self.rack.valid() {
-                return false;
-            }
-        } else if !self.rack.can_extract_clean_flights_quick(max_flights) {
-            return false;
-        }
-        let eff_mss = self.mss.min(usize::from(u16::MAX)) as u32;
-        if eff_mss == 0
-            || self.snd_wnd < eff_mss
-            || self.congestion.cwnd() < eff_mss
-            || self.send.capacity() < eff_mss as usize
+            || self.config.rto_min_us > u64::from(u16::MAX) * 16
         {
             return false;
         }
@@ -17838,7 +17833,67 @@ impl Connection {
         {
             return false;
         }
-        true
+        let timebase = self.config.timebase;
+        let ns_timebase = match timebase.units_per_second {
+            1_000_000 => false,
+            1_000_000_000 => true,
+            _ => return false,
+        };
+        let now_us = timebase.us_from_ticks(now);
+        let last_sent_us = timebase.us_from_ticks(self.last_sent);
+        if now_us.saturating_sub(last_sent_us) >= (1u64 << 31)
+            || timebase.us_from_ticks(self.rto()) > u64::from(u16::MAX) * 16
+        {
+            return false;
+        }
+        if let Some(srtt_t) = self.rtt.srtt() {
+            let max_t = if ns_timebase {
+                2_000_000_000u64
+            } else {
+                60_000_000u64
+            };
+            if srtt_t > max_t || self.rtt.variance() > max_t {
+                return false;
+            }
+        }
+        let opt_len: usize = if self.timestamps { 12 } else { 0 };
+        let configured_limit = self
+            .configured_path_payload_limit()
+            .saturating_sub(20 + opt_len);
+        let eff_mss = self
+            .mss
+            .min(configured_limit)
+            .min(usize::from(u16::MAX)) as u16;
+        let needs_cc_active = flight_bytes != 0 || self.congestion.hystart_in_round_or_css();
+        let min_cwnd = if !needs_cc_active && self.congestion.is_cubic() {
+            u32::from(eff_mss).saturating_add(1)
+        } else {
+            u32::from(eff_mss)
+        };
+        if eff_mss == 0
+            || self.snd_wnd < u32::from(eff_mss)
+            || self.congestion.cwnd() < min_cwnd
+            || self.send.capacity() < usize::from(eff_mss)
+            || (self.timestamps
+                && self.config.timestamp_bytes_per_tick < u32::from(eff_mss).saturating_mul(2))
+        {
+            return false;
+        }
+        let local_shift = if self.scaling { self.local_scale } else { 0 };
+        let candidate =
+            (self.read_window_ceiling() >> local_shift).min(u32::from(u16::MAX)) as u16;
+        let candidate_bytes = u32::from(candidate) << local_shift;
+        let old_wnd = self.receive_window();
+        if old_wnd > candidate_bytes || old_wnd < u32::from(eff_mss) {
+            return false;
+        }
+        let per_flight_limit = max_payload_per_flight.min(eff_mss);
+        self.rack.can_extract_clean_flights_quick(
+            self.snd_una,
+            self.snd_nxt,
+            max_flights,
+            per_flight_limit,
+        )
     }
 
     /// Evaluate all RPC fast-path eligibility invariants and build a 64-byte

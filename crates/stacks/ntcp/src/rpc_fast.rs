@@ -1875,15 +1875,36 @@ impl Endpoint {
         slot.connection.rpc_fast_eligible_quick()
     }
 
-    /// Fast O(1) TCP eligibility pre-check allowing `0..=max_flights` clean
-    /// unacked single-segment original flights totaling at most
-    /// `max_payload_bytes` (gate before route/neighbor/egress prep and
+    /// Fast O(1)-first TCP eligibility pre-check allowing `0..=max_flights` clean
+    /// unacked single-segment original flights (each `<= eff_mss`) totaling at
+    /// most `max_payload_bytes` (gate before route/neighbor/egress prep and
     /// [`Endpoint::rpc_graduate_with_cold_flights`]).
     #[inline]
     pub fn rpc_fast_candidate_with_flights_quick(
         &self,
         id: ConnectionId,
         max_flights: u16,
+        max_payload_bytes: u32,
+    ) -> bool {
+        self.rpc_fast_candidate_with_flights_bounded_quick(
+            id,
+            max_flights,
+            u16::MAX,
+            max_payload_bytes,
+        )
+    }
+
+    /// Exact O(1)-first TCP eligibility pre-check allowing `0..=max_flights`
+    /// clean unacked single-segment original flights each
+    /// `<= max_payload_per_flight` bytes and totaling at most `max_payload_bytes`.
+    /// Rejects GSO super-segments, oversized coalesced flights, partial-ACK
+    /// splits, and post-RTO `sample_floor` flights before route/egress lookup.
+    #[inline]
+    pub fn rpc_fast_candidate_with_flights_bounded_quick(
+        &self,
+        id: ConnectionId,
+        max_flights: u16,
+        max_payload_per_flight: u16,
         max_payload_bytes: u32,
     ) -> bool {
         let idx = id.index();
@@ -1904,8 +1925,12 @@ impl Endpoint {
         {
             return false;
         }
-        slot.connection
-            .rpc_fast_eligible_with_flights_quick(max_flights, max_payload_bytes)
+        slot.connection.rpc_fast_eligible_with_flights_quick(
+            self.now,
+            max_flights,
+            max_payload_per_flight,
+            max_payload_bytes,
+        )
     }
 
     /// Atomically graduate a live cold connection onto the pipelined RPC fast
@@ -8729,6 +8754,163 @@ mod tests {
         assert_eq!(
             rst_pkt.header.sequence, seq_end,
             "RST on sync_pending abort must carry live hot.snd_nxt ({seq_end}), not stale cold snd_nxt ({init_snd})"
+        );
+    }
+
+    #[test]
+    fn live_flight_quick_gate_rejects_oversized_gso_split_and_zero_false_positives() {
+        let mut client_cfg = rpc_endpoint_config(true, false);
+        client_cfg.connection.sack = true;
+        client_cfg.connection.receive_capacity = 262_144;
+
+        let (_c, mut srv, _cid, sid, now) =
+            establish_pair_with_cfg(client_cfg, cubic_hystart_server_cfg(true));
+        let slot = sid.index() as u32;
+        let mut t = now + 5_000;
+        let peer_wnd = 4096u16;
+        let c_seq = srv.slots[sid.index()]
+            .as_ref()
+            .unwrap()
+            .connection
+            .rpc_test_receive_next()
+            .0;
+        let mut c_ts = 10u32;
+
+        // 1. Single oversized flight (512 B): bounded quick gate MUST reject
+        //    `max_payload_per_flight = 256` and accept `1460`!
+        srv.write(sid, &[0x11u8; 512]).unwrap();
+        let sent1 = drain_tx(&mut srv, t);
+        let pkt1 = wire::parse_unchecked(sent1[0].0, &sent1[0].1).unwrap();
+        assert_eq!(pkt1.payload.len(), 512);
+        assert!(
+            !srv.rpc_fast_candidate_with_flights_bounded_quick(sid, 16, 256, 4096),
+            "single 512 B flight must fail bounded quick gate at max_payload_per_flight=256"
+        );
+        assert!(srv.rpc_fast_candidate_with_flights_bounded_quick(sid, 16, 1460, 4096));
+        assert!(srv.rpc_fast_candidate_with_flights_quick(sid, 16, 4096));
+
+        // 2. Partial-ACK split (peer ACKs 32 B of the 512 B segment): MUST reject
+        //    on BOTH quick gates (zero false positives vs `rpc_graduate_with_cold_flights`)!
+        t += 100;
+        let partial_ack = build_client_segment(
+            c_seq,
+            pkt1.header.sequence.wrapping_add(32),
+            ACK,
+            peer_wnd,
+            Some((c_ts, 0)),
+            &[],
+        );
+        c_ts = c_ts.wrapping_add(1);
+        srv.input(t, client_to_server_ip(), &partial_ack).unwrap();
+        assert!(
+            !srv.rpc_fast_candidate_with_flights_quick(sid, 16, 4096),
+            "partial-ACK split segment must fail quick gate"
+        );
+        assert!(
+            !srv.rpc_fast_candidate_with_flights_bounded_quick(sid, 16, 1460, 4096),
+            "partial-ACK split segment must fail bounded quick gate"
+        );
+        let mut extracted = [RpcExtractedFlight::default(); 16];
+        let mut pbuf = vec![0u8; 4096];
+        assert_eq!(
+            srv.rpc_graduate_with_cold_flights(sid, 1, 1480, 1460, &mut extracted, &mut pbuf),
+            None
+        );
+
+        // Drain flight 1 completely.
+        t += 100;
+        let full_ack1 = build_client_segment(
+            c_seq,
+            pkt1.header.sequence.wrapping_add(512),
+            ACK,
+            peer_wnd,
+            Some((c_ts, 0)),
+            &[],
+        );
+        c_ts = c_ts.wrapping_add(1);
+        srv.input(t, client_to_server_ip(), &full_ack1).unwrap();
+
+        // 3. Mixed 5-flight batch `[64, 64, 512, 64, 64]` (head & tail both 64 B,
+        //    total 768 B <= 5 * 256 = 1280 B, but middle flight #2 is 512 B > 256 B!):
+        //    bounded quick gate at 256 MUST reject (zero false positives!), while
+        //    bounded quick gate at 1460 accepts AND `rpc_graduate_with_cold_flights`
+        //    extracts all 5 flights cleanly!
+        let mut last_end = pkt1.header.sequence.wrapping_add(512);
+        for &len in &[64usize, 64, 512, 64, 64] {
+            t += 20;
+            srv.write(sid, &vec![0x22u8; len]).unwrap();
+            let sent = drain_tx(&mut srv, t);
+            let pkt = wire::parse_unchecked(sent[0].0, &sent[0].1).unwrap();
+            assert_eq!(pkt.payload.len(), len);
+            last_end = pkt.header.sequence.wrapping_add(len as u32);
+        }
+        assert!(
+            !srv.rpc_fast_candidate_with_flights_bounded_quick(sid, 16, 256, 4096),
+            "middle 512 B flight must fail bounded quick gate at max_payload_per_flight=256"
+        );
+        assert!(srv.rpc_fast_candidate_with_flights_bounded_quick(sid, 16, 1460, 4096));
+        let k = srv
+            .rpc_graduate_with_cold_flights(sid, 1, 1480, 1460, &mut extracted, &mut pbuf)
+            .expect("all 5 clean <=1460 B flights must graduate");
+        assert_eq!(k, 5);
+        assert_eq!(extracted[2].payload_len, 512);
+
+        // Retire all 5 flights via fast ACK and drop egress to stay cold for test #4.
+        t += 100;
+        let ack5 = build_client_segment(c_seq, last_end, ACK, peer_wnd, Some((c_ts, 0)), &[]);
+        assert!(matches!(
+            srv.rpc_rx_accept_pipelined(slot, t as u32, server_key(), &ack5),
+            RpcPipeRxOutcome::FastPureAck { in_flight_segs: 0, .. }
+        ));
+        let _ = srv.rpc_invalidate_slot(slot);
+
+        // 4. GSO super-segment (`gso_segs == 2` via `prepare_transmit_group`):
+        //    BOTH quick gates MUST reject immediately (`super_extra != 0` / `gso_segs > 1`)!
+        t += 100;
+        let mss = usize::from(srv.rpc_slot_hot(slot).unwrap().mss);
+        srv.enable_output_reservations_with_gso(
+            4,
+            crate::GsoLimits {
+                max_bytes: mss * 4,
+                max_segments: 4,
+            },
+        )
+        .unwrap();
+        srv.write(sid, &vec![0x33u8; mss * 2]).unwrap();
+        let limits = crate::TransmitGroupLimits {
+            max_bytes: mss * 4,
+            max_segments: 4,
+            allow_psh: true,
+            allow_cwr: true,
+            allow_options: true,
+        };
+        let mut out = vec![0u8; 2048];
+        let mut committed = false;
+        let (_poll, attempt) = srv
+            .poll_reserved_transmit_for(t, sid, &mut out, 16)
+            .unwrap();
+        if let Some(attempt) = attempt
+            && let Some(group) = srv.prepare_transmit_group(attempt, limits).unwrap()
+        {
+            assert!(
+                srv.transmit_group(group).unwrap().segment_count >= 2,
+                "expected multi-segment GSO group"
+            );
+            assert!(srv.accept_transmit_group(t, group).unwrap());
+            committed = true;
+        }
+        assert!(committed, "expected GSO super-segment transmission");
+        assert!(
+            !srv.rpc_fast_candidate_with_flights_quick(sid, 16, 16_384),
+            "GSO super-segment must fail quick gate (`super_extra != 0`)"
+        );
+        assert!(
+            !srv.rpc_fast_candidate_with_flights_bounded_quick(sid, 16, 1460, 16_384),
+            "GSO super-segment must fail bounded quick gate (`super_extra != 0`)"
+        );
+        assert_eq!(
+            srv.rpc_graduate_with_cold_flights(sid, 1, 1480, 1460, &mut extracted, &mut pbuf),
+            None
         );
     }
 }

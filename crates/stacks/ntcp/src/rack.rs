@@ -1301,23 +1301,137 @@ impl Rack {
         self.release();
     }
 
-    /// Fast O(1) pre-check whether `self` currently holds at most `max_flights`
-    /// clean, unsplit, non-GSO, never-retransmitted/SACKed/lost original flights.
+    #[inline(always)]
+    fn is_clean_original_interval(r: &Interval, max_payload_per_flight: u16) -> bool {
+        if r.is_super()
+            || !r.end.after(r.start)
+            || r.retransmitted
+            || r.sacked
+            || r.original_lost
+            || r.needs_retransmit
+            || r.delivered
+            || r.original_retransmitted()
+            || r.loss_response_pending()
+            || !r.departure_committed()
+            || !r.timestamp_eligible()
+            || r.ptb != Ptb::None
+            || r.successful_retries != 0
+            || (r.stats_flags
+                & (PACKET_DELIVERED
+                    | PACKET_INCLUDES_FIN
+                    | SYN_PAYLOAD
+                    | DIAGNOSTIC_RETRY
+                    | DIAGNOSTIC_LOST))
+                != 0
+            || r.start != r.original_start
+            || r.end != r.original_end
+            || r.start != r.transmission_start
+            || r.end != r.transmission_end
+        {
+            return false;
+        }
+        let seg_len = r.end.distance_from(r.start);
+        seg_len != 0 && seg_len <= u32::from(max_payload_per_flight)
+    }
+
+    /// Exact O(1)-first pre-check whether `self` currently holds at most
+    /// `max_flights` clean, unsplit, non-GSO, never-retransmitted/SACKed/lost
+    /// original single-segment flights covering `[snd_una, snd_nxt)` with every
+    /// flight `<= max_payload_per_flight` bytes. Guarantees zero false positives
+    /// against [`Rack::extract_clean_original_flights`].
     #[inline]
-    pub(crate) fn can_extract_clean_flights_quick(&self, max_flights: u16) -> bool {
-        if !self.valid() || self.deadline.is_some() || self.super_extra != 0 {
+    pub(crate) fn can_extract_clean_flights_quick(
+        &self,
+        snd_una: Seq,
+        snd_nxt: Seq,
+        max_flights: u16,
+        max_payload_per_flight: u16,
+    ) -> bool {
+        let flight_bytes = snd_nxt.distance_from(snd_una);
+        if flight_bytes == 0 {
+            return self.valid() && self.len() == 0;
+        }
+        if !self.valid()
+            || self.deadline.is_some()
+            || self.super_extra != 0
+            || max_flights == 0
+            || max_payload_per_flight == 0
+        {
             return false;
         }
         if let Some(s) = self.single() {
-            s.gso_segs == 1 && max_flights >= 1 && s.sent >= self.sample_floor
-        } else {
-            self.intervals.len() <= usize::from(max_flights)
-                && self.tally.packets.sacked == 0
-                && self.tally.packets.lost == 0
-                && self.tally.packets.retransmitted == 0
-                && self.tally.lost == 0
-                && self.tally.ptb_lost == 0
+            return s.gso_segs == 1
+                && s.start == snd_una
+                && s.end == snd_nxt
+                && s.sent >= self.sample_floor
+                && flight_bytes <= u32::from(max_payload_per_flight);
         }
+        let len = self.intervals.len();
+        if len == 0
+            || len > usize::from(max_flights)
+            || self.tally.packets.sacked != 0
+            || self.tally.packets.lost != 0
+            || self.tally.packets.retransmitted != 0
+            || self.tally.lost != 0
+            || self.tally.ptb_lost != 0
+            || u64::from(flight_bytes) > (len as u64).saturating_mul(u64::from(max_payload_per_flight))
+        {
+            return false;
+        }
+        let first = &self.intervals[0];
+        let last = &self.intervals[len - 1];
+        if first.start != snd_una
+            || last.end != snd_nxt
+            || first.sent < self.sample_floor
+            || last.sent < first.sent
+            || !Self::is_clean_original_interval(first, max_payload_per_flight)
+            || !Self::is_clean_original_interval(last, max_payload_per_flight)
+        {
+            return false;
+        }
+        if len <= 2 {
+            return len == 1 || first.end == last.start;
+        }
+        self.can_extract_clean_flights_middle(len, max_payload_per_flight)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn can_extract_clean_flights_middle(&self, len: usize, max_payload_per_flight: u16) -> bool {
+        let max_len = u32::from(max_payload_per_flight);
+        if self.intervals.originals == len && self.ptb_some_len == 0 && !self.ptb_some_all {
+            // `originals == len` and `super_extra == 0` already prove contiguity,
+            // monotonic departure times, and clean scalar flags for all intervals.
+            for r in self.intervals.range(1, len - 1) {
+                let seg_len = r.end.distance_from(r.start);
+                if seg_len == 0
+                    || seg_len > max_len
+                    || r.start != r.original_start
+                    || r.end != r.original_end
+                    || !r.timestamp_eligible()
+                    || r.loss_response_pending()
+                    || r.successful_retries != 0
+                    || r.ptb != Ptb::None
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+        let mut expect_seq = self.intervals[0].end;
+        let mut prev_sent = self.intervals[0].sent;
+        for r in self.intervals.range(1, len - 1) {
+            if r.start != expect_seq
+                || r.sent < prev_sent
+                || !Self::is_clean_original_interval(r, max_payload_per_flight)
+            {
+                return false;
+            }
+            expect_seq = r.end;
+            prev_sent = r.sent;
+        }
+        let last = &self.intervals[len - 1];
+        expect_seq == last.start && last.sent >= prev_sent
     }
 
     /// Read-only extraction of all clean live original single-segment intervals
@@ -1380,39 +1494,13 @@ impl Rack {
         let mut prev_sent = self.sample_floor;
         let mut offset = 0u32;
         for (i, r) in self.intervals.iter().enumerate() {
-            if r.is_super()
-                || r.start != expect_seq
-                || !r.end.after(r.start)
-                || r.retransmitted
-                || r.sacked
-                || r.original_lost
-                || r.needs_retransmit
-                || r.delivered
-                || r.original_retransmitted()
-                || r.loss_response_pending()
-                || !r.departure_committed()
-                || !r.timestamp_eligible()
-                || r.ptb != Ptb::None
-                || r.successful_retries != 0
-                || (r.stats_flags
-                    & (PACKET_DELIVERED
-                        | PACKET_INCLUDES_FIN
-                        | SYN_PAYLOAD
-                        | DIAGNOSTIC_RETRY
-                        | DIAGNOSTIC_LOST))
-                    != 0
-                || r.start != r.original_start
-                || r.end != r.original_end
-                || r.start != r.transmission_start
-                || r.end != r.transmission_end
+            if r.start != expect_seq
                 || r.sent < prev_sent
+                || !Self::is_clean_original_interval(r, max_payload_per_flight)
             {
                 return None;
             }
             let seg_len = r.end.distance_from(r.start);
-            if seg_len == 0 || seg_len > u32::from(max_payload_per_flight) {
-                return None;
-            }
             out[i] = crate::RpcExtractedFlight {
                 seq_start: r.start.0,
                 seq_end: r.end.0,
