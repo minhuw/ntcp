@@ -1301,6 +1301,150 @@ impl Rack {
         self.release();
     }
 
+    /// Fast O(1) pre-check whether `self` currently holds at most `max_flights`
+    /// clean, unsplit, non-GSO, never-retransmitted/SACKed/lost original flights.
+    #[inline]
+    pub(crate) fn can_extract_clean_flights_quick(&self, max_flights: u16) -> bool {
+        if !self.valid() || self.deadline.is_some() || self.super_extra != 0 {
+            return false;
+        }
+        if let Some(s) = self.single() {
+            s.gso_segs == 1 && max_flights >= 1 && s.sent >= self.sample_floor
+        } else {
+            self.intervals.len() <= usize::from(max_flights)
+                && self.tally.packets.sacked == 0
+                && self.tally.packets.lost == 0
+                && self.tally.packets.retransmitted == 0
+                && self.tally.lost == 0
+                && self.tally.ptb_lost == 0
+        }
+    }
+
+    /// Read-only extraction of all clean live original single-segment intervals
+    /// covering `[snd_una, snd_nxt)` into `out`. Returns `Some(count)` only when
+    /// every byte in `[snd_una, snd_nxt)` is represented by contiguous, unsplit,
+    /// non-GSO, non-retransmitted, non-SACKed, non-FIN/SYN/PTB original segments
+    /// each `<= max_payload_per_flight` bytes with monotonic departure instants
+    /// `>= sample_floor` and total bytes `<= max_payload_bytes`.
+    pub(crate) fn extract_clean_original_flights(
+        &self,
+        snd_una: Seq,
+        snd_nxt: Seq,
+        max_payload_per_flight: u16,
+        max_payload_bytes: usize,
+        out: &mut [crate::RpcExtractedFlight],
+    ) -> Option<usize> {
+        let flight_bytes = snd_nxt.distance_from(snd_una);
+        if flight_bytes == 0 {
+            return (self.valid() && self.len() == 0).then_some(0);
+        }
+        if !self.valid()
+            || self.deadline.is_some()
+            || self.super_extra != 0
+            || max_payload_per_flight == 0
+            || (flight_bytes as usize) > max_payload_bytes
+        {
+            return None;
+        }
+        if let Some(s) = self.single() {
+            if s.gso_segs != 1
+                || out.is_empty()
+                || s.start != snd_una
+                || s.end != snd_nxt
+                || s.sent < self.sample_floor
+                || flight_bytes > u32::from(max_payload_per_flight)
+            {
+                return None;
+            }
+            out[0] = crate::RpcExtractedFlight {
+                seq_start: s.start.0,
+                seq_end: s.end.0,
+                tx_instant: s.sent,
+                payload_offset: 0,
+                payload_len: flight_bytes as u16,
+            };
+            return Some(1);
+        }
+        let count = self.intervals.len();
+        if count == 0
+            || count > out.len()
+            || self.tally.packets.sacked != 0
+            || self.tally.packets.lost != 0
+            || self.tally.packets.retransmitted != 0
+            || self.tally.lost != 0
+            || self.tally.ptb_lost != 0
+        {
+            return None;
+        }
+        let mut expect_seq = snd_una;
+        let mut prev_sent = self.sample_floor;
+        let mut offset = 0u32;
+        for (i, r) in self.intervals.iter().enumerate() {
+            if r.is_super()
+                || r.start != expect_seq
+                || !r.end.after(r.start)
+                || r.retransmitted
+                || r.sacked
+                || r.original_lost
+                || r.needs_retransmit
+                || r.delivered
+                || r.original_retransmitted()
+                || r.loss_response_pending()
+                || !r.departure_committed()
+                || !r.timestamp_eligible()
+                || r.ptb != Ptb::None
+                || r.successful_retries != 0
+                || (r.stats_flags
+                    & (PACKET_DELIVERED
+                        | PACKET_INCLUDES_FIN
+                        | SYN_PAYLOAD
+                        | DIAGNOSTIC_RETRY
+                        | DIAGNOSTIC_LOST))
+                    != 0
+                || r.start != r.original_start
+                || r.end != r.original_end
+                || r.start != r.transmission_start
+                || r.end != r.transmission_end
+                || r.sent < prev_sent
+            {
+                return None;
+            }
+            let seg_len = r.end.distance_from(r.start);
+            if seg_len == 0 || seg_len > u32::from(max_payload_per_flight) {
+                return None;
+            }
+            out[i] = crate::RpcExtractedFlight {
+                seq_start: r.start.0,
+                seq_end: r.end.0,
+                tx_instant: r.sent,
+                payload_offset: offset,
+                payload_len: seg_len as u16,
+            };
+            offset = offset.checked_add(seg_len)?;
+            expect_seq = r.end;
+            prev_sent = r.sent;
+        }
+        if expect_seq != snd_nxt || offset != flight_bytes {
+            return None;
+        }
+        Some(count)
+    }
+
+    /// Clear live intervals when handing clean original flights over to the
+    /// pipelined RPC fast path (retaining allocated ledger capacity for cheap
+    /// cold handoff if a later loss occurs).
+    pub(crate) fn clear_for_fast_path(&mut self) {
+        self.intervals.clear();
+        self.super_extra = 0;
+        self.tally = Tally::default();
+        self.dirty_len = 0;
+        self.ptb_some_len = 0;
+        self.ptb_some_all = false;
+        self.departure.clear();
+        self.deadline = None;
+        self.verify();
+    }
+
     pub(crate) fn abandon(&mut self, boundary: Seq) {
         self.intervals.clear();
         self.super_extra = 0;

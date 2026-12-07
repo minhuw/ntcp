@@ -17745,6 +17745,102 @@ impl Connection {
         true
     }
 
+    /// Fast O(1) hot-only TCP eligibility pre-check allowing `0..=max_flights`
+    /// clean unacked single-segment original flights totaling at most
+    /// `max_payload_bytes` (for `Endpoint::rpc_fast_candidate_with_flights_quick`).
+    #[inline]
+    pub(crate) fn rpc_fast_eligible_with_flights_quick(
+        &self,
+        max_flights: u16,
+        max_payload_bytes: u32,
+    ) -> bool {
+        if self.state != State::Established
+            || !self.handshake_complete
+            || self.shutdown
+            || self.read_closed
+            || self.ip_header_len != 20
+            || !matches!(
+                (self.ip.source, self.ip.destination),
+                (core::net::IpAddr::V4(_), core::net::IpAddr::V4(_))
+            )
+        {
+            return false;
+        }
+        let flight_bytes = self.snd_nxt.distance_from(self.snd_una);
+        if flight_bytes > max_payload_bytes
+            || self.send.len() != flight_bytes as usize
+            || self.send_base != self.snd_una
+            || self.send.has_shared()
+            || self.send.has_ptb_marks()
+            || self.send.record_ends_after(0)
+            || self.receive.has_data()
+            || self.receive.has_held_frames()
+            || self.receive.eof()
+            || self.receive.has_sack_blocks()
+            || self.receive.dsack_pending()
+            || self.receive.has_pending_report()
+            || !self.scoreboard.is_empty()
+            || !self.stream_output_only()
+            || self.persist_deadline.is_some()
+            || self.congestion.in_recovery()
+            || self.congestion.ecn_prr_end().is_some()
+            || self.ecn_send()
+            || self.ecn_feedback()
+            || self.ecn_echo
+            || self.ecn_cwr_pending
+            || self.consecutive_timeouts != 0
+            || self.snd_up.is_some()
+            || self.advertised_snd_up.is_some()
+            || self.pmtud_active()
+            || self.config.pacing.is_some()
+            || self.keepalive_active()
+            || self.cork
+            || self.more
+            || self.tx_timestamps_active()
+            || self.has_rx_timestamps
+            || self.timestamp_ambiguous
+            || self.ack_nomem
+            || self.send_backpressured
+            || self.send_memory_waiting
+            || self.local_resource_active()
+            || self.local_refusals
+            || self.memory_pressure
+            || (self.config.adaptive_ack && !self.ack_engine_initialized)
+            || self.unacked_segments > 1
+            || (self.ack_pending
+                && (self.config.delayed_ack_us == 0
+                    || self.last_ack_sent == self.receive.next()))
+        {
+            return false;
+        }
+        if flight_bytes == 0 {
+            if self.rack.len() != 0 || !self.rack.valid() {
+                return false;
+            }
+        } else if !self.rack.can_extract_clean_flights_quick(max_flights) {
+            return false;
+        }
+        let eff_mss = self.mss.min(usize::from(u16::MAX)) as u32;
+        if eff_mss == 0
+            || self.snd_wnd < eff_mss
+            || self.congestion.cwnd() < eff_mss
+            || self.send.capacity() < eff_mss as usize
+        {
+            return false;
+        }
+        if self.slow_path
+            && (self.cold.fin_sequence.is_some()
+                || self.cold.tlp_flight.is_some()
+                || self.cold.tlp_end.is_some()
+                || self.cold.ecn_backoff.is_some()
+                || self.cold.zone.is_some()
+                || self.cold.rcv_up.is_some())
+        {
+            return false;
+        }
+        true
+    }
+
     /// Evaluate all RPC fast-path eligibility invariants and build a 64-byte
     /// [`crate::HotRpcConn`] snapshot plus cold graduation metadata when eligible.
     pub(crate) fn rpc_fast_candidate(
@@ -17755,6 +17851,28 @@ impl Connection {
         rto_min_16us: u16,
         ack_floor_quarter_us: u32,
         defer_pending_ack: bool,
+    ) -> Option<(crate::HotRpcConn, crate::rpc_fast::RpcCandidateMeta)> {
+        self.rpc_build_hot_candidate(
+            neigh_id,
+            path_mtu_payload,
+            now,
+            rto_min_16us,
+            ack_floor_quarter_us,
+            defer_pending_ack,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rpc_build_hot_candidate(
+        &self,
+        neigh_id: u16,
+        path_mtu_payload: u16,
+        now: Instant,
+        rto_min_16us: u16,
+        ack_floor_quarter_us: u32,
+        defer_pending_ack: bool,
+        allow_live_flights: bool,
     ) -> Option<(crate::HotRpcConn, crate::rpc_fast::RpcCandidateMeta)> {
         use crate::rpc_fast::{
             HotRpcConn, RPC_FAST_OK, RPC_FLAG_ADAPTIVE_ACK, RPC_FLAG_ATO_AT_FLOOR,
@@ -17780,20 +17898,37 @@ impl Connection {
         else {
             return None;
         };
-        // Empty send/receive queues, zero flight, and no active recovery, SACK,
-        // OOO, URG, ECN, PMTUD, PTB, pacing, keepalive, cork, timestamps,
-        // mid-round/CSS HyStart++, DRS rcv_ssthresh ramp, or pending control work.
-        if self.send.len() != 0
+        let flight_bytes = self.snd_nxt.distance_from(self.snd_una);
+        if allow_live_flights {
+            if self.send.len() != flight_bytes as usize
+                || self.send_base != self.snd_una
+                || self.send.has_shared()
+                || self.send.has_ptb_marks()
+                || self.send.record_ends_after(0)
+                || self.persist_deadline.is_some()
+                || !self.rack.valid()
+                || (flight_bytes == 0 && self.rack.len() != 0)
+            {
+                return None;
+            }
+        } else if self.send.len() != 0
             || self.snd_una != self.snd_nxt
             || self.send_base != self.snd_una
-            || self.receive.has_data()
+            || self.rack.len() != 0
+            || !self.rack.valid()
+            || self.congestion.hystart_in_round_or_css()
+            || self.ack_quick != 0
+        {
+            return None;
+        }
+        // Empty receive queue and no active recovery, SACK, OOO, URG, ECN,
+        // PMTUD, PTB, pacing, keepalive, cork, timestamps, or pending control work.
+        if self.receive.has_data()
             || self.receive.has_held_frames()
             || self.receive.eof()
             || self.receive.has_sack_blocks()
             || self.receive.dsack_pending()
             || self.receive.has_pending_report()
-            || self.rack.len() != 0
-            || !self.rack.valid()
             || !self.scoreboard.is_empty()
             || !self.stream_output_only()
             || self.pending_rst.is_some()
@@ -17801,7 +17936,6 @@ impl Connection {
             || self.sack_post_rto.is_some()
             || self.prr.is_some()
             || self.congestion.in_recovery()
-            || self.congestion.hystart_in_round_or_css()
             || self.congestion.ecn_prr_end().is_some()
             || self.ecn_pause.is_some()
             || self.ecn_send()
@@ -17826,7 +17960,6 @@ impl Connection {
             || self.local_resource_active()
             || self.local_refusals
             || self.memory_pressure
-            || self.ack_quick != 0
             || (self.config.adaptive_ack && !self.ack_engine_initialized)
             || self.unacked_segments > 1
             || (self.ack_pending
@@ -17888,9 +18021,13 @@ impl Connection {
             .min(configured_limit)
             .min(path_limit)
             .min(usize::from(u16::MAX)) as u16;
-        // Under CUBIC/HyStart++, require strictly `cwnd > eff_mss` so single-flight
-        // replies are never cwnd-limited (zero cwnd growth divergence vs normal path).
-        let min_cwnd = if self.congestion.is_cubic() {
+        // Under CUBIC/HyStart++, require strictly `cwnd > eff_mss` on the pure
+        // 1-CL single-flight path so replies are never cwnd-limited without
+        // CC tracking; pipelined live-flight graduation runs full CC via
+        // `PIPE_SLOT_CC_ACTIVE` and only needs `cwnd >= eff_mss`.
+        let needs_cc_active =
+            allow_live_flights && (flight_bytes != 0 || self.congestion.hystart_in_round_or_css());
+        let min_cwnd = if !needs_cc_active && self.congestion.is_cubic() {
             u32::from(eff_mss).saturating_add(1)
         } else {
             u32::from(eff_mss)
@@ -17971,7 +18108,8 @@ impl Connection {
         if self.config.adaptive_ack {
             hot_flags |= RPC_FLAG_ADAPTIVE_ACK | RPC_FLAG_RX_TIME_IN_META;
             let gap_to_tx = last_sent_us.saturating_sub(timebase.us_from_ticks(prev_rx_instant));
-            if self.ack_ato == u64::from(self.ack_floor)
+            if self.ack_quick == 0
+                && self.ack_ato == u64::from(self.ack_floor)
                 && gap_to_tx <= u64::from(ack_floor_quarter_us)
             {
                 hot_flags |= RPC_FLAG_ATO_AT_FLOOR;
@@ -18004,6 +18142,7 @@ impl Connection {
             last_ack_sent: self.last_ack_sent.0,
             rtt_sample_after: self.rtt_sample_after,
             rcv_wnd_deficit_u32: if hot_deficit == u16::MAX { deficit } else { 0 },
+            needs_cc_active,
         };
 
         Some((
@@ -18032,6 +18171,126 @@ impl Connection {
             },
             candidate_meta,
         ))
+    }
+
+    /// Read-only Phase 1 of live-flight RPC graduation: validate eligibility,
+    /// extract `0..=out_flights.len()` clean original single-segment flights
+    /// from `Rack`, and copy their exact contiguous payload bytes into
+    /// `payload_buf` with zero state mutation.
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn rpc_prepare_graduate_with_cold_flights(
+        &self,
+        pool: &TxPool,
+        neigh_id: u16,
+        path_mtu_payload: u16,
+        now: Instant,
+        rto_min_16us: u16,
+        ack_floor_quarter_us: u32,
+        max_payload_per_flight: u16,
+        out_flights: &mut [crate::RpcExtractedFlight],
+        payload_buf: &mut [u8],
+    ) -> Option<(crate::HotRpcConn, crate::rpc_fast::RpcCandidateMeta, usize)> {
+        let (hot, cand) = self.rpc_build_hot_candidate(
+            neigh_id,
+            path_mtu_payload,
+            now,
+            rto_min_16us,
+            ack_floor_quarter_us,
+            true,
+            true,
+        )?;
+        let flight_bytes = self.snd_nxt.distance_from(self.snd_una) as usize;
+        if flight_bytes == 0 {
+            return Some((hot, cand, 0));
+        }
+        if flight_bytes > payload_buf.len() || out_flights.is_empty() {
+            return None;
+        }
+        let max_len = max_payload_per_flight.min(hot.mss);
+        let count = self.rack.extract_clean_original_flights(
+            self.snd_una,
+            self.snd_nxt,
+            max_len,
+            payload_buf.len(),
+            out_flights,
+        )?;
+        if count == 0 || count > usize::from(crate::RPC_MAX_PIPE_FLIGHT) {
+            return None;
+        }
+        if !self
+            .send
+            .copy_exact_chunks(pool.arena(), 0, &mut payload_buf[..flight_bytes])
+        {
+            return None;
+        }
+        Some((hot, cand, count))
+    }
+
+    /// Infallible Phase 2 of live-flight RPC graduation: release cold
+    /// `SendBuffer` chunks and `Rack` intervals now owned by the fast path,
+    /// rewind cold `snd_nxt` to `snd_una`, clear cold loss timers, and return
+    /// `(old_buffer_charge, new_buffer_charge, init_ack_progress_instant)`.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn rpc_commit_graduate_with_cold_flights(
+        &mut self,
+        pool: &mut TxPool,
+    ) -> (usize, usize, Instant) {
+        let old_charge = self.buffer_charge();
+        let init_ack_progress = self
+            .rto_deadline
+            .map_or(0, |d| d.saturating_sub(self.rto()));
+        self.send.clear_chunks(pool);
+        self.rack.clear_for_fast_path();
+        self.snd_nxt = self.snd_una;
+        self.rto_deadline = None;
+        self.tlp_deadline = None;
+        self.send_deadline = None;
+        self.sample = None;
+        (old_charge, self.buffer_charge(), init_ack_progress)
+    }
+
+    /// In-place DRS receive window growth for pipelined fast-path segments
+    /// (`req_len >= 128` while `rcv_ssthresh < receive_capacity`), matching
+    /// `Connection::input_connected` (`measure_receive_scaling` -> `grow_window`
+    /// -> `received_mss.observe`) without demoting `RPC_FAST_OK`.
+    /// Returns `(new_candidate_wire, new_window_threshold, still_grow_needed)`.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn rpc_grow_window_in_place(
+        &mut self,
+        req_len: usize,
+        truesize: usize,
+    ) -> (u16, u32, bool) {
+        self.measure_receive_scaling(req_len, req_len, truesize);
+        let frame_truesize = truesize.saturating_add(RX_ENTRY_TRUESIZE);
+        let space = self
+            .receive_capacity
+            .saturating_sub(self.win_from_space(frame_truesize))
+            .min(u32::MAX as usize) as u32;
+        if self.receive_tuned && req_len >= 128 && !self.memory_pressure {
+            let room = space.saturating_sub(self.rcv_ssthresh);
+            if room != 0 {
+                let increment = if self.win_from_space(frame_truesize) <= req_len {
+                    2 * u32::from(self.advertised_payload_mss())
+                } else {
+                    self.grow_window_slow(req_len, frame_truesize)
+                };
+                if increment != 0 {
+                    self.rcv_ssthresh += room.min(increment.max(2 * req_len as u32));
+                    self.refresh_read_window_cutoff();
+                }
+            }
+        }
+        let offer = self.receive_mss();
+        self.received_mss.observe(req_len, true, offer);
+        let local_shift = if self.scaling { self.local_scale } else { 0 };
+        let candidate =
+            (self.read_window_ceiling() >> local_shift).min(u32::from(u16::MAX)) as u16;
+        let still_needed = self.receive_tuned && self.rcv_ssthresh < space;
+        (candidate, self.window_threshold(), still_needed)
     }
 
     /// Exact `select_receive_window` calculation when unread fast-path RX
@@ -18093,6 +18352,12 @@ impl Connection {
                     new_snd_una,
                     rtt_ticks,
                 );
+            }
+            if self.iw_open
+                && let Some(ep) = &mut self.cold.iw_epoch
+            {
+                ep.open = false;
+                self.iw_open = false;
             }
         }
         self.congestion.cwnd()
@@ -18158,6 +18423,13 @@ impl Connection {
                 .congestion
                 .on_ack_with_ecn(ack, acked_bytes, flight_after, false, startup_ack);
         }
+        if acked_bytes > 0
+            && self.iw_open
+            && let Some(ep) = &mut self.cold.iw_epoch
+        {
+            ep.open = false;
+            self.iw_open = false;
+        }
         self.congestion.cwnd()
     }
 
@@ -18218,13 +18490,73 @@ impl Connection {
         (false, self.ack_ato == min)
     }
 
+    /// Evaluate `Connection::adaptive_receive` in-place for the pipelined RPC
+    /// fast path, including `gap > rto_ticks` (sets `ack_quick` & clears
+    /// `ack_interactive` directly without demoting `RPC_FAST_OK`). Returns
+    /// `(need_immediate_ack, ato_at_floor_and_no_quick)`.
+    pub(crate) fn rpc_adaptive_receive_pipelined_at(
+        &mut self,
+        prev_rx: Instant,
+        at: Instant,
+        rto_ticks: u64,
+        remaining_wnd: u32,
+    ) -> (bool, bool) {
+        let min = u64::from(self.ack_floor);
+        let last = self
+            .ack_receive
+            .map(|(t, _)| t.max(prev_rx))
+            .unwrap_or(prev_rx);
+        let gap = at.saturating_sub(last);
+        if gap > rto_ticks {
+            let budget = remaining_wnd / (2 * u32::from(self.receive_mss()));
+            self.ack_quick = if budget == 0 { 2 } else { budget.min(16) as u8 };
+            self.ack_interactive = false;
+        } else if gap <= min / 2 {
+            if self.ack_ato != min {
+                self.ack_ato = (self.ack_ato / 2 + min / 2).clamp(min, u64::from(self.ack_max));
+            }
+        } else if gap < self.ack_ato {
+            self.ack_ato = (self.ack_ato / 2)
+                .saturating_add(gap)
+                .clamp(min, u64::from(self.ack_max));
+        }
+        self.ack_receive = Some((at, true));
+        self.ack_engine_initialized = true;
+        let immediate_ack = self.ack_quick != 0 && !self.ack_interactive;
+        let at_floor = self.ack_ato == min && self.ack_quick == 0;
+        (immediate_ack, at_floor)
+    }
+
+    /// Mirror `Connection::adaptive_departure` in-place for pipelined fast-path
+    /// replies and pure ACKs (`ack_quick` decrement and `ack_interactive`
+    /// restoration). Returns `true` when `ack_ato == ack_floor && ack_quick == 0`.
+    pub(crate) fn rpc_adaptive_departure_pipelined_at(
+        &mut self,
+        rx_at: Instant,
+        tx_at: Instant,
+        data_ack: bool,
+        fresh_data: bool,
+    ) -> bool {
+        self.ack_receive = Some((rx_at, true));
+        if self.config.adaptive_ack && self.reason.is_none() {
+            if data_ack {
+                self.ack_quick = self.ack_quick.saturating_sub(1);
+            }
+            if fresh_data && tx_at >= rx_at && tx_at - rx_at < self.ack_ato {
+                self.ack_interactive = true;
+            }
+        }
+        self.ack_ato == u64::from(self.ack_floor) && self.ack_quick == 0
+    }
+
     /// Record exact adaptive-ACK reply timing when reply departure is separated
     /// from request arrival (`adaptive_departure`).
     pub(crate) fn rpc_note_adaptive_reply(&mut self, rx_at: Instant, tx_at: Instant) {
         self.ack_receive = Some((rx_at, true));
         if self.config.adaptive_ack
             && self.reason.is_none()
-            && tx_at.saturating_sub(rx_at) < self.ack_ato
+            && tx_at >= rx_at
+            && tx_at - rx_at < self.ack_ato
         {
             self.ack_interactive = true;
         }
@@ -18438,7 +18770,8 @@ impl Connection {
             }
             if self.config.adaptive_ack
                 && self.reason.is_none()
-                && last_tx_instant.saturating_sub(last_rx_instant) < self.ack_ato
+                && last_tx_instant >= last_rx_instant
+                && last_tx_instant - last_rx_instant < self.ack_ato
             {
                 self.ack_interactive = true;
             }
@@ -18651,6 +18984,7 @@ impl Connection {
         &mut self,
         flights: &[crate::RpcFlightSlice<'_>],
         cc_already_recorded: bool,
+        last_ack_progress: Instant,
     ) {
         let first = flights.first().expect("staged flights non-empty");
         let last = flights.last().expect("staged flights non-empty");
@@ -18694,11 +19028,28 @@ impl Connection {
         } else {
             self.sample = Some((Seq(last.seq_end), last.tx_instant));
         }
-        let rto = first.tx_instant.saturating_add(self.rto());
+        // RFC 6298 §5.3 & RFC 8985 §7.2: advancing cumulative ACKs restart both
+        // RTO (`ack_time + RTO`) and TLP (`ack_time + PTO`). Anchoring solely to
+        // `first.tx_instant` after later advancing ACKs would arm an already-
+        // expired or premature RTO and clamp TLP to it.
+        let rto_anchor = first.tx_instant.max(last_ack_progress);
+        let rto = rto_anchor.saturating_add(self.rto());
         self.rto_deadline = Some(rto);
         self.send_deadline = None;
         self.arm_work_with_probe(true);
-        self.rpc_anchor_tlp_to(last.tx_instant, rto);
+        let tlp_anchor = last.tx_instant.max(last_ack_progress);
+        self.rpc_anchor_tlp_to(tlp_anchor, rto);
+    }
+
+    /// Advance cold `snd_nxt` up to `final_snd_nxt` immediately before `abort()`
+    /// so an active or OOM-blocked fast-path abort emits its RST with the live
+    /// sequence number (RFC 9293 §3.5.2).
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn rpc_advance_snd_nxt_for_abort(&mut self, final_snd_nxt: Seq) {
+        if final_snd_nxt.after(self.snd_nxt) {
+            self.snd_nxt = final_snd_nxt;
+        }
     }
 
     /// Rewind `receive` and `received_read` by the total length of `frames`

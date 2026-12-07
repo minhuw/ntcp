@@ -2255,6 +2255,7 @@ pub struct Endpoint {
     pub(crate) rpc_demux: crate::RpcDemuxTable,
     pub(crate) rpc_rto_min_16us: u16,
     pub(crate) rpc_ack_floor_quarter_us: u32,
+    pub(crate) rpc_rx_frame_truesize: u32,
 }
 
 // A member of shared buffer memory that goes leaves its group
@@ -2567,6 +2568,7 @@ impl Endpoint {
             rpc_egress_armed: 0,
             rpc_rto_min_16us,
             rpc_ack_floor_quarter_us,
+            rpc_rx_frame_truesize: 0,
             free,
             listeners,
             listener_generations,
@@ -8379,6 +8381,8 @@ impl Endpoint {
     //# resource management routines in the operating system.
     pub fn abort(&mut self, id: ConnectionId) -> Result<(), EndpointError> {
         self.reject_if_output_reserved(id)?;
+        let _ = self.retained_slot(id)?;
+        self.rpc_sync_for_abort(id.slot);
         self.slot_mut(id)?.connection.abort();
         self.refresh(id.slot);
         Ok(())
@@ -9474,7 +9478,10 @@ impl Endpoint {
             };
             // A cold delayed-ACK deadline that was already satisfied by a
             // fast-path piggybacked reply is cleared in place without kicking
-            // the connection off `RPC_FAST_OK`.
+            // the connection off `RPC_FAST_OK`. Likewise, while unacked
+            // fast-path flights await OOM-blocked handoff (`sync_pending`),
+            // suppress stale pre-graduation cold delayed-ACK timers so
+            // `timeout()` never emits a stale-sequence ACK.
             if self.rpc_fast_active != 0
                 && self.hot_rpc[index].fast_ok()
                 && (self.hot_rpc[index].hot_flags & crate::RPC_FLAG_ACK_PENDING) == 0
@@ -9484,6 +9491,21 @@ impl Endpoint {
                     self.deadlines.set(index, slot.deadline());
                 }
                 continue;
+            }
+            if (self.rpc_fast_active != 0 || self.rpc_egress_armed != 0)
+                && self.rpc_cold_meta.get(index).is_some_and(|m| m.sync_pending)
+            {
+                if let Some(slot) = self.slots[index].as_mut() {
+                    slot.connection.rpc_clear_satisfied_ack_deadline();
+                    let next = slot.deadline();
+                    self.deadlines.set(index, next);
+                    if next.is_none_or(|d| d > now) {
+                        continue;
+                    }
+                } else {
+                    self.deadlines.set(index, None);
+                    continue;
+                }
             }
             self.with_owner_turn(self.id(index), |endpoint, finish| -> Result<(), EndpointError> {
                 let slot = endpoint.slots[index].as_mut().unwrap();

@@ -195,6 +195,16 @@ impl SendBuffer {
         self.capacity.saturating_sub(self.len)
     }
 
+    #[inline]
+    pub(crate) fn has_shared(&self) -> bool {
+        self.shared_entries != 0
+    }
+
+    #[inline]
+    pub(crate) fn has_ptb_marks(&self) -> bool {
+        self.has_ptb
+    }
+
     pub(crate) fn set_limit(&mut self, capacity: usize) {
         self.capacity = capacity;
     }
@@ -903,7 +913,7 @@ impl SendBuffer {
 
     // Whether a byte at or past `offset` carries EOR.
     #[inline]
-    fn record_ends_after(&self, offset: usize) -> bool {
+    pub(crate) fn record_ends_after(&self, offset: usize) -> bool {
         self.eor_end > offset
     }
 
@@ -1310,6 +1320,62 @@ impl SendBuffer {
             idx += 1;
         }
         count
+    }
+
+    /// Copy `out.len()` contiguous bytes starting at `offset` strictly from
+    /// copied `TxPool` chunk storage (used for live-flight RPC graduation).
+    /// Returns `false` if out of bounds or if any non-chunk entry is present.
+    pub(crate) fn copy_exact_chunks(
+        &self,
+        arena: &ChunkArena,
+        offset: usize,
+        out: &mut [u8],
+    ) -> bool {
+        let count = out.len();
+        if self.shared_entries != 0 {
+            return false;
+        }
+        let Some(end) = offset.checked_add(count) else {
+            return false;
+        };
+        if end > self.len {
+            return false;
+        }
+        if count == 0 {
+            return true;
+        }
+        if let Some((chunk, range)) = self.front_chunk_range(offset, count) {
+            out.copy_from_slice(arena.get(chunk).bytes(range));
+            return true;
+        }
+        let Some(mut idx) = self.entry_at(offset) else {
+            return false;
+        };
+        let mut at = offset;
+        let mut written = 0usize;
+        while written < count {
+            let Some(seg) = self.entries.get(idx) else {
+                return false;
+            };
+            let rel = at - self.seg_start(seg);
+            let take = (seg.len() - rel).min(count - written);
+            match &seg.data {
+                TxSegData::Chunk {
+                    chunk,
+                    offset: chunk_off,
+                    ..
+                } => {
+                    let start = *chunk_off as usize + rel;
+                    out[written..written + take]
+                        .copy_from_slice(arena.get(chunk).bytes(start..start + take));
+                }
+                TxSegData::Shared(_) | TxSegData::Released(_) => return false,
+            }
+            at += take;
+            written += take;
+            idx += 1;
+        }
+        true
     }
 
     /// Borrow a range in the front chunk without building a scatter list.
