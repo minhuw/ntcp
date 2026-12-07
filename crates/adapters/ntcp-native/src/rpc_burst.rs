@@ -15,31 +15,31 @@
 
 use crate::driver::count_tcp_frame;
 use crate::{
-    ConnId, Error, Instant, Link, Network, PacketIo, READABLE, RecordKey, Result, advance_clock,
+    ConnId, DriveReport, Error, HELD, Instant, Link, Network, PacketIo, PushReport, READABLE,
+    Readiness, RecordKey, Result, TimedPush, TxStreamRange, WriteReceipt, advance_clock,
 };
 use ntcp::{
     CallerTimebase, RPC_FLAG_ACK_PENDING, RPC_MAX_PIPE_FLIGHT, RPC_NONE_U16, RpcDemuxKey,
-    RpcExtractedFlight, RpcFastConfig, RpcFlightSlice, RpcPipeRxOutcome, RpcPipeTxOutcome,
-    RpcRxFallbackReason, RpcTxFallbackReason,
+    RpcExtractedFlight, RpcFastConfig, RpcPipeRxOutcome, RpcPipeTxOutcome, RpcRxFallbackReason,
+    RpcTxFallbackReason,
 };
-use ntcp_host::{RPC_ETH_IPV4_LEN, emit_tx_eth_ipv4_34b, validate_rx_eth_ipv4_tcp};
+use ntcp_host::{
+    RPC_ETH_IPV4_LEN, emit_tx_eth_ipv4_34b, validate_rx_eth_ipv4_tcp,
+    validate_rx_eth_ipv4_tcp_sw_l4,
+};
 use ntcp_io::{
     PacketLayer, RX_BURST_MAX, RpcTxFlags, RxBurstSlot, RxChecksum, RxFrame, TransmitError,
     TxOutcome,
 };
-use std::{collections::VecDeque, io, net::IpAddr, ptr};
-
-/// Maximum sequential slots in [`RpcRetxRing`] (power of two, fits `u16`).
-/// `8,192` full-MSS (`1,460 B`) slots hold up to `~11.96 MiB` (8× `RPC_MAX_PIPE_FLIGHT`)
-/// of concurrently pipelined/coalesced replies without premature wrap eviction.
-pub const RPC_RETX_SLOTS: usize = 8192;
-/// Initial L2-resident active window in [`RpcRetxRing`] (`512` slots; on 68 B
-/// closed-loop RPCs only the first 2 cache lines of each slot are touched,
-/// keeping the active payload working set ~64 KiB + 12 KiB owners + 64 B bitmap).
-/// Expands infallibly on demand (`512 -> 1024 -> 2048 -> 4096 -> 8192`) on wrap
-/// collision without heap reallocation.
-const RPC_RETX_INIT_SLOTS: usize = 512;
-const RPC_RETX_BITMAP_WORDS: usize = RPC_RETX_SLOTS / 64;
+use ntcp_rpc_fast::{
+    ConnTxFifo, HandoffOutcome, HandoffTracker, LazyRpcDelayedAckRing, LazyRpcRetxRing,
+    PendingFastRx, RPC_DELACK_MAX_SLOTS, RpcClockCache, complete_tcp_checksum_from_pseudo,
+    copy_small_payload, copy_small_slice, ipv4_header_checksum_20b, prefetch_t0,
+    promoted_tcp_is_pure_ack, raw_eth_ipv4_tcp_demux_key, raw_ipv4_tcp_demux_key,
+    sync_core_slot_to_cold, ticks_from_us,
+};
+pub use ntcp_rpc_fast::{RPC_RETX_MAX_SLOTS as RPC_RETX_SLOTS, RPC_RETX_SLOT_BYTES};
+use std::{io, net::IpAddr, ptr};
 
 /// Number of concurrent per-connection fast-TX coalescing slots in one burst
 /// turn (`192 = 3 × 64` bitmask words, fitting `< u8::MAX` in `FastNativeMeta`).
@@ -49,14 +49,6 @@ const RPC_RETX_BITMAP_WORDS: usize = RPC_RETX_SLOTS / 64;
 /// so the 192 pinned connections always coalesce to full MSS.
 pub const RPC_PENDING_TX_SLOTS: usize = 192;
 const RPC_PENDING_TX_WORDS: usize = RPC_PENDING_TX_SLOTS / 64;
-
-/// Number of per-connection slots in `RpcDelayedAckRing` (`256 B` L1D bitmap).
-const RPC_DELACK_SLOTS: usize = 2048;
-const RPC_DELACK_MASK: usize = RPC_DELACK_SLOTS - 1;
-const RPC_DELACK_BITMAP_WORDS: usize = RPC_DELACK_SLOTS / 64;
-
-/// Maximum TCP reply payload stored inline per [`RpcRetxRing`] slot (full IPv4 TCP MSS).
-pub const RPC_RETX_SLOT_BYTES: usize = 1460;
 
 /// Maximum single application read/write size that qualifies a connection as a
 /// small-RPC flow for initial fast-path graduation (prevents bulk/TSO streams
@@ -78,71 +70,21 @@ const MAX_TIMEOUT_PROMOTIONS_PER_BURST: usize = 32;
 /// Mirrors `ntcp::rpc_fast::{PIPE_SLOT_CC_ACTIVE, PIPE_SLOT_COUNT_MASK}` for
 /// read-only pre-validation of `HotRpcConn::tx_slot` before TX coalescing.
 const PIPE_SLOT_CC_ACTIVE: u16 = 1 << 15;
-const PIPE_SLOT_COUNT_MASK: u16 = 0x0fff;
+pub(crate) const PIPE_SLOT_COUNT_MASK: u16 = 0x0fff;
 
 const _: () = {
-    assert!(RPC_RETX_INIT_SLOTS.is_power_of_two());
-    assert!(RPC_RETX_SLOTS.is_power_of_two());
-    assert!(RPC_RETX_INIT_SLOTS <= RPC_RETX_SLOTS);
-    assert!(RPC_RETX_SLOTS < RPC_NONE_U16 as usize);
     assert!(RPC_PENDING_TX_SLOTS == RPC_PENDING_TX_WORDS * 64);
     assert!(RPC_PENDING_TX_SLOTS < u8::MAX as usize);
-    assert!(RPC_DELACK_SLOTS.is_power_of_two());
-    assert!(RPC_DELACK_SLOTS < RPC_NONE_U16 as usize);
-    assert!(RPC_DELACK_BITMAP_WORDS * 8 == 256);
-    assert!(core::mem::size_of::<RetxOwner>() == 24);
 };
 
-#[inline(always)]
-fn prefetch_t0<T>(ptr: *const T) {
-    #[cfg(target_arch = "x86_64")]
-    {
-        #[allow(unsafe_code)]
-        // SAFETY: x86 `_mm_prefetch` is a non-faulting cache hint; null or
-        // unmapped addresses are architecturally ignored.
-        unsafe {
-            core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(
-                ptr.cast::<i8>(),
-            );
-        }
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = ptr;
-}
-
-/// Copy `src` into `dst[..src.len()]`, keeping small RPC replies (`<= 128 B`,
-/// including 68 B Masstree responses) inline without a `memcpy@PLT` call.
-#[inline(always)]
-fn copy_small_slice(dst: &mut [u8], src: &[u8]) {
-    let len = src.len();
-    debug_assert!(dst.len() >= len);
-    if len <= 128 {
-        if len >= 64 {
-            dst[..64].copy_from_slice(&src[..64]);
-            dst[len - 64..len].copy_from_slice(&src[len - 64..len]);
-        } else if len >= 32 {
-            dst[..32].copy_from_slice(&src[..32]);
-            dst[len - 32..len].copy_from_slice(&src[len - 32..len]);
-        } else if len >= 16 {
-            dst[..16].copy_from_slice(&src[..16]);
-            dst[len - 16..len].copy_from_slice(&src[len - 16..len]);
-        } else if len >= 8 {
-            dst[..8].copy_from_slice(&src[..8]);
-            dst[len - 8..len].copy_from_slice(&src[len - 8..len]);
-        } else {
-            dst[..len].copy_from_slice(src);
-        }
-    } else {
-        dst[..len].copy_from_slice(src);
-    }
-}
-
-/// Copy `src` (`<= RPC_RETX_SLOT_BYTES`) into `dst[..src.len()]`, keeping small
-/// RPC replies (`<= 128 B`, including 68 B Masstree responses) inline without a
-/// `memcpy@PLT` call.
-#[inline(always)]
-fn copy_small_payload(dst: &mut [u8; RPC_RETX_SLOT_BYTES], src: &[u8]) {
-    copy_small_slice(dst, src);
+/// Internal outcome of emitting one fast-path RPC TX packet so standard
+/// `write_turn()` and `push()` can distinguish submitted vs backpressured vs
+/// clean pre-commit fallback without mutating `HotRpcConn`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FastTxEmit {
+    Submitted,
+    BackpressuredToCold,
+    FallbackToCold,
 }
 
 /// One fast-path RPC request ready for immediate application read.
@@ -252,912 +194,6 @@ impl RpcFastStats {
     #[inline]
     pub fn total_tx_core_fallbacks(&self) -> u64 {
         self.tx_fallbacks.iter().sum()
-    }
-}
-
-/// Per-connection intrusive FIFO endpoints into [`RpcRetxRing`].
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct ConnTxFifo {
-    pub(crate) head: u16,
-    pub(crate) tail: u16,
-}
-
-impl Default for ConnTxFifo {
-    fn default() -> Self {
-        Self {
-            head: RPC_NONE_U16,
-            tail: RPC_NONE_U16,
-        }
-    }
-}
-
-impl ConnTxFifo {
-    #[inline(always)]
-    pub(crate) const fn is_empty(&self) -> bool {
-        self.head == RPC_NONE_U16
-    }
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-struct RetxOwner {
-    tx_instant: Instant,
-    core_slot: u32,
-    seq_start: u32,
-    seq_end: u32,
-    payload_len: u16,
-    next_in_conn: u16,
-}
-
-impl Default for RetxOwner {
-    fn default() -> Self {
-        Self {
-            tx_instant: 0,
-            core_slot: 0,
-            seq_start: 0,
-            seq_end: 0,
-            payload_len: 0,
-            next_in_conn: RPC_NONE_U16,
-        }
-    }
-}
-
-/// Up to 8,192 × 256 B sequential RPC retransmit ring with intrusive
-/// per-connection FIFO links (`1..=RPC_MAX_PIPE_FLIGHT` flights per connection)
-/// and a 1 KiB live bitmap. Starts with an L2-resident 1,024-slot active window
-/// (`~280 KiB` working set) and doubles infallibly (`1024 -> 2048 -> 4096 -> 8192`)
-/// on demand under pipelined wrap.
-///
-/// Closed-loop single-flight replies (`head == tail`, `in_flight == 0`) allocate
-/// sequentially and retire in 4 instructions without touching `owners`; multi-
-/// flight pipelined replies link onto `fifo.tail`, retire in O(acked) on
-/// cumulative ACKs, and hand off atomically via [`RpcFlightSlice`] on fallback,
-/// wrap eviction, or O(1) oldest-bit PTO timeout.
-pub(crate) struct RpcRetxRing {
-    /// 1 KiB bitmap of live unacknowledged TX slots.
-    live_bitmap: [u64; RPC_RETX_BITMAP_WORDS],
-    /// Active power-of-two ring mask (`RPC_RETX_INIT_SLOTS - 1` .. `RPC_RETX_SLOTS - 1`).
-    active_mask: usize,
-    /// Monotonic sequence number of the oldest possibly-live slot.
-    head_seq: u32,
-    /// Monotonic sequence number of the next slot to allocate.
-    tail_seq: u32,
-    /// Exact count of set bits in `live_bitmap` (`0..=active_cap()`).
-    live_count: u16,
-    /// Whether an in-flight cold->fast re-graduation inserted slots whose
-    /// `tx_instant` may precede earlier slots up to `out_of_order_until_seq`.
-    has_out_of_order_tx: bool,
-    out_of_order_until_seq: u32,
-    /// Metadata and intrusive per-connection FIFO links, indexed by `seq & active_mask`.
-    owners: Box<[RetxOwner; RPC_RETX_SLOTS]>,
-    /// Saved unacked reply payloads, indexed by `seq & active_mask`.
-    payloads: Box<[[u8; RPC_RETX_SLOT_BYTES]; RPC_RETX_SLOTS]>,
-}
-
-impl RpcRetxRing {
-    pub(crate) fn try_new() -> Result<Self> {
-        let mut owners_vec = Vec::new();
-        owners_vec
-            .try_reserve_exact(RPC_RETX_SLOTS)
-            .map_err(|_| Error::Capacity)?;
-        owners_vec.resize(RPC_RETX_SLOTS, RetxOwner::default());
-        let owners: Box<[RetxOwner; RPC_RETX_SLOTS]> = owners_vec
-            .into_boxed_slice()
-            .try_into()
-            .expect("exact owners length");
-
-        let mut payloads_vec = Vec::new();
-        payloads_vec
-            .try_reserve_exact(RPC_RETX_SLOTS)
-            .map_err(|_| Error::Capacity)?;
-        payloads_vec.resize(RPC_RETX_SLOTS, [0u8; RPC_RETX_SLOT_BYTES]);
-        let payloads: Box<[[u8; RPC_RETX_SLOT_BYTES]; RPC_RETX_SLOTS]> = payloads_vec
-            .into_boxed_slice()
-            .try_into()
-            .expect("exact payloads length");
-
-        Ok(Self {
-            live_bitmap: [0u64; RPC_RETX_BITMAP_WORDS],
-            active_mask: RPC_RETX_INIT_SLOTS - 1,
-            head_seq: 0,
-            tail_seq: 0,
-            live_count: 0,
-            has_out_of_order_tx: false,
-            out_of_order_until_seq: 0,
-            owners,
-            payloads,
-        })
-    }
-
-    #[inline(always)]
-    pub(crate) fn active_cap(&self) -> usize {
-        self.active_mask + 1
-    }
-
-    #[inline(always)]
-    pub(crate) fn live_count(&self) -> u16 {
-        self.live_count
-    }
-
-    #[cfg(test)]
-    #[inline(always)]
-    pub(crate) fn next_slot(&self) -> u16 {
-        ((self.tail_seq as usize) & self.active_mask) as u16
-    }
-
-    #[cfg(test)]
-    #[inline(always)]
-    pub(crate) fn is_live(&self, slot: u16) -> bool {
-        let idx = usize::from(slot);
-        if idx >= self.active_cap() {
-            return false;
-        }
-        (self.live_bitmap[idx >> 6] & (1u64 << (idx & 63))) != 0
-    }
-
-    /// Exact number of guaranteed-free sequential slots starting at `tail_seq`
-    /// without colliding with any live slot.
-    #[inline]
-    pub(crate) fn free_tail_run(&mut self) -> usize {
-        let _ = self.advance_head_to_oldest();
-        let used = self.tail_seq.wrapping_sub(self.head_seq) as usize;
-        self.active_cap().saturating_sub(used)
-    }
-
-    /// Record that slots just appended up to `tail_seq` may have `tx_instant`
-    /// older than previously allocated live slots (cold->fast re-graduation).
-    #[inline]
-    pub(crate) fn note_out_of_order_tx(&mut self) {
-        self.has_out_of_order_tx = true;
-        self.out_of_order_until_seq = self.tail_seq;
-    }
-
-    /// Double the active ring window (`1024 -> 2048 -> 4096 -> 8192`) in place
-    /// with zero heap reallocation, preserving `head_seq`, `tail_seq`, exact
-    /// FIFO links, payloads, and `tx_instant`s. Guarantees `next_slot_occupied()`
-    /// becomes `None` whenever it returns `true`.
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn expand_active_window(&mut self, conn_tx_fifo: &mut [ConnTxFifo]) -> bool {
-        let old_cap = self.active_mask + 1;
-        if old_cap >= RPC_RETX_SLOTS {
-            return false;
-        }
-        let new_cap = old_cap * 2;
-        let old_mask = self.active_mask;
-        let new_mask = new_cap - 1;
-        if self.live_count == 0 {
-            self.head_seq = self.tail_seq;
-            self.active_mask = new_mask;
-            return true;
-        }
-        let _ = self.advance_head_to_oldest();
-        let span = self.tail_seq.wrapping_sub(self.head_seq) as usize;
-        debug_assert!(span <= old_cap);
-        let mut remap = [RPC_NONE_U16; RPC_RETX_SLOTS / 2];
-        for (i, entry) in remap[..old_cap].iter_mut().enumerate() {
-            *entry = i as u16;
-        }
-        let (lo_payloads, hi_payloads) = self.payloads.split_at_mut(old_cap);
-        let mut any_moved = false;
-        for off in 0..span {
-            let seq = self.head_seq.wrapping_add(off as u32);
-            let old_idx = (seq as usize) & old_mask;
-            let old_word = old_idx >> 6;
-            let old_bit = 1u64 << (old_idx & 63);
-            if (self.live_bitmap[old_word] & old_bit) == 0 {
-                continue;
-            }
-            if (seq as usize) & old_cap != 0 {
-                let new_idx = old_idx + old_cap;
-                self.live_bitmap[old_word] &= !old_bit;
-                self.live_bitmap[new_idx >> 6] |= 1u64 << (new_idx & 63);
-                let owner = self.owners[old_idx];
-                self.owners[new_idx] = owner;
-                let len = usize::from(owner.payload_len);
-                hi_payloads[old_idx][..len].copy_from_slice(&lo_payloads[old_idx][..len]);
-                remap[old_idx] = new_idx as u16;
-                any_moved = true;
-            }
-        }
-        if any_moved {
-            for off in 0..span {
-                let seq = self.head_seq.wrapping_add(off as u32);
-                let idx = (seq as usize) & new_mask;
-                if (self.live_bitmap[idx >> 6] & (1u64 << (idx & 63))) == 0 {
-                    continue;
-                }
-                let next = self.owners[idx].next_in_conn;
-                if next != RPC_NONE_U16 {
-                    self.owners[idx].next_in_conn = remap[usize::from(next)];
-                }
-            }
-            for fifo in conn_tx_fifo.iter_mut() {
-                if fifo.head != RPC_NONE_U16 {
-                    fifo.head = remap[usize::from(fifo.head)];
-                    fifo.tail = remap[usize::from(fifo.tail)];
-                }
-            }
-        }
-        self.active_mask = new_mask;
-        true
-    }
-
-    /// If the next sequential ring slot is still live (wrap collision), returns
-    /// the owning `core_slot` so the caller can expand or evict that connection's
-    /// entire FIFO cleanly BEFORE mutating `HotRpcConn`.
-    #[inline(always)]
-    pub(crate) fn next_slot_occupied(&self) -> Option<u32> {
-        let idx = (self.tail_seq as usize) & self.active_mask;
-        let word = idx >> 6;
-        let mask = 1u64 << (idx & 63);
-        if (self.live_bitmap[word] & mask) != 0 {
-            Some(self.owners[idx].core_slot)
-        } else {
-            None
-        }
-    }
-
-    /// Retire one acknowledged TX slot in 4 instructions.
-    #[inline(always)]
-    pub(crate) fn retire(&mut self, slot: u16) {
-        if slot == RPC_NONE_U16 {
-            return;
-        }
-        let idx = usize::from(slot);
-        debug_assert!(idx < self.active_cap());
-        let word = idx >> 6;
-        let mask = 1u64 << (idx & 63);
-        let prev = self.live_bitmap[word];
-        if (prev & mask) != 0 {
-            self.live_bitmap[word] = prev & !mask;
-            self.live_count -= 1;
-            if self.live_count == 0 {
-                self.head_seq = self.tail_seq;
-                self.has_out_of_order_tx = false;
-            }
-        }
-    }
-
-    /// Retire all FIFO slots of a connection acknowledged by cumulative `acked_to`.
-    ///
-    /// On the closed-loop single-flight common path (`in_flight_segs == 0 &&
-    /// fifo.head == fifo.tail`), clears the single live bit in 4 instructions
-    /// without touching `owners`.
-    #[inline(always)]
-    pub(crate) fn retire_conn_acked(
-        &mut self,
-        fifo: &mut ConnTxFifo,
-        acked_to: u32,
-        in_flight_segs: u16,
-    ) {
-        let head = fifo.head;
-        if head == RPC_NONE_U16 {
-            return;
-        }
-        if in_flight_segs == 0 && head == fifo.tail {
-            fifo.head = RPC_NONE_U16;
-            fifo.tail = RPC_NONE_U16;
-            self.retire(head);
-            return;
-        }
-        self.retire_conn_acked_multi(fifo, acked_to);
-    }
-
-    #[inline]
-    fn retire_conn_acked_multi(&mut self, fifo: &mut ConnTxFifo, acked_to: u32) {
-        let mut cur = fifo.head;
-        while cur != RPC_NONE_U16 {
-            let idx = usize::from(cur);
-            let owner = self.owners[idx];
-            if (acked_to.wrapping_sub(owner.seq_end) as i32) >= 0 {
-                let next = owner.next_in_conn;
-                self.owners[idx].next_in_conn = RPC_NONE_U16;
-                self.retire(cur);
-                cur = next;
-            } else {
-                // Rare partial ACK within a segment: trim the already-acked
-                // prefix in place so `fifo.head` stays contiguous with
-                // `hot.snd_una` for `rpc_inject_fast_flights`.
-                let partial = acked_to.wrapping_sub(owner.seq_start) as i32;
-                if partial > 0 {
-                    let delta = partial as usize;
-                    let len = usize::from(owner.payload_len);
-                    debug_assert!(delta < len);
-                    if delta < len {
-                        self.payloads[idx].copy_within(delta..len, 0);
-                        self.owners[idx].seq_start = acked_to;
-                        self.owners[idx].payload_len = (len - delta) as u16;
-                    }
-                }
-                break;
-            }
-        }
-        fifo.head = cur;
-        if cur == RPC_NONE_U16 {
-            fifo.tail = RPC_NONE_U16;
-        }
-    }
-
-    /// Allocate the next sequential slot (must be unoccupied — checked via
-    /// [`Self::next_slot_occupied`] beforehand), copy `payload`, and append to
-    /// `fifo`.
-    #[inline(always)]
-    pub(crate) fn alloc_slot_for_conn(
-        &mut self,
-        fifo: &mut ConnTxFifo,
-        core_slot: u32,
-        tx_instant: Instant,
-        seq_start: u32,
-        seq_end: u32,
-        payload: &[u8],
-    ) -> u16 {
-        debug_assert!(payload.len() <= RPC_RETX_SLOT_BYTES);
-        let active_mask = self.active_mask;
-        let active_cap = active_mask + 1;
-        let idx = (self.tail_seq as usize) & active_mask;
-        let word = idx >> 6;
-        let mask = 1u64 << (idx & 63);
-        debug_assert!((self.live_bitmap[word] & mask) == 0);
-        // Maintain unbreakable `tail_seq - head_seq <= active_cap` invariant
-        // even when slots are retired out of order before wrap.
-        if self.tail_seq.wrapping_sub(self.head_seq) >= active_cap as u32 {
-            self.head_seq = self.tail_seq.wrapping_sub(active_cap as u32 - 1);
-        }
-        copy_small_payload(&mut self.payloads[idx], payload);
-        self.owners[idx] = RetxOwner {
-            tx_instant,
-            core_slot,
-            seq_start,
-            seq_end,
-            payload_len: payload.len() as u16,
-            next_in_conn: RPC_NONE_U16,
-        };
-        self.live_bitmap[word] |= mask;
-        self.live_count += 1;
-        self.tail_seq = self.tail_seq.wrapping_add(1);
-        debug_assert!(self.tail_seq.wrapping_sub(self.head_seq) <= active_cap as u32);
-        let slot = idx as u16;
-        if fifo.head == RPC_NONE_U16 {
-            fifo.head = slot;
-            fifo.tail = slot;
-        } else {
-            self.owners[usize::from(fifo.tail)].next_in_conn = slot;
-            fifo.tail = slot;
-        }
-        slot
-    }
-
-    /// Non-destructively peek the sole live slot when `fifo` holds a single
-    /// live flight (`head == tail`).
-    #[inline]
-    pub(crate) fn peek_single_slot(&self, fifo: &ConnTxFifo) -> Option<u16> {
-        let head = fifo.head;
-        (head != RPC_NONE_U16 && head == fifo.tail).then_some(head)
-    }
-
-    /// Non-destructively collect all live slots in `fifo` in exact FIFO order
-    /// into `out_slots`. Call [`Self::commit_detach_conn_fifo`] only after
-    /// `Endpoint::rpc_inject_fast_flights` confirms `true`.
-    pub(crate) fn collect_conn_fifo(&self, fifo: &ConnTxFifo, out_slots: &mut Vec<u16>) {
-        out_slots.clear();
-        let mut cur = fifo.head;
-        while cur != RPC_NONE_U16 {
-            out_slots.push(cur);
-            cur = self.owners[usize::from(cur)].next_in_conn;
-        }
-    }
-
-    /// Commit-detach and retire a single-flight `fifo` after
-    /// `Endpoint::rpc_inject_fast_flights` confirmed `true`.
-    #[inline]
-    pub(crate) fn commit_detach_single_slot(&mut self, fifo: &mut ConnTxFifo, slot: u16) {
-        debug_assert_eq!(fifo.head, slot);
-        debug_assert_eq!(fifo.tail, slot);
-        fifo.head = RPC_NONE_U16;
-        fifo.tail = RPC_NONE_U16;
-        self.owners[usize::from(slot)].next_in_conn = RPC_NONE_U16;
-        self.retire(slot);
-    }
-
-    /// Commit-detach and retire all live slots in `fifo` after
-    /// `Endpoint::rpc_inject_fast_flights` confirmed `true` (or on `abort()`).
-    pub(crate) fn commit_detach_conn_fifo(&mut self, fifo: &mut ConnTxFifo) {
-        let mut cur = fifo.head;
-        fifo.head = RPC_NONE_U16;
-        fifo.tail = RPC_NONE_U16;
-        while cur != RPC_NONE_U16 {
-            let idx = usize::from(cur);
-            let next = self.owners[idx].next_in_conn;
-            self.owners[idx].next_in_conn = RPC_NONE_U16;
-            self.retire(cur);
-            cur = next;
-        }
-    }
-
-    /// Non-destructively collect the unique `core_slot`s of all live slots
-    /// currently in the ring.
-    pub(crate) fn collect_live_core_slots(&self, out: &mut Vec<u32>) {
-        out.clear();
-        if self.live_count == 0 {
-            return;
-        }
-        let active_mask = self.active_mask;
-        let mut dist = self.tail_seq.wrapping_sub(self.head_seq) as usize;
-        let mut pos = (self.head_seq as usize) & active_mask;
-        while dist > 0 {
-            let word_idx = pos >> 6;
-            let bit_off = pos & 63;
-            let step = (64 - bit_off).min(dist);
-            let mask = if step == 64 {
-                u64::MAX
-            } else {
-                (1u64 << step) - 1
-            };
-            let mut bits = (self.live_bitmap[word_idx] >> bit_off) & mask;
-            while bits != 0 {
-                let tz = bits.trailing_zeros() as usize;
-                bits &= bits - 1;
-                let idx = (pos + tz) & active_mask;
-                let cs = self.owners[idx].core_slot;
-                if out.last().copied() != Some(cs) {
-                    out.push(cs);
-                }
-            }
-            pos = (pos + step) & active_mask;
-            dist -= step;
-        }
-        if out.len() > 1 {
-            out.sort_unstable();
-            out.dedup();
-        }
-    }
-
-    /// Zero-allocation detach when `fifo` holds a single live flight (unit tests).
-    #[cfg(test)]
-    #[inline]
-    pub(crate) fn detach_single_slot(&mut self, fifo: &mut ConnTxFifo) -> Option<u16> {
-        let head = self.peek_single_slot(fifo)?;
-        self.commit_detach_single_slot(fifo, head);
-        Some(head)
-    }
-
-    /// Detach and retire all live slots in `fifo` (unit tests).
-    #[cfg(test)]
-    pub(crate) fn detach_conn_fifo(&mut self, fifo: &mut ConnTxFifo, out_slots: &mut Vec<u16>) {
-        self.collect_conn_fifo(fifo, out_slots);
-        self.commit_detach_conn_fifo(fifo);
-    }
-
-    /// Borrow one detached slot as an [`RpcFlightSlice`] for `rpc_inject_fast_flights`.
-    #[inline(always)]
-    pub(crate) fn flight_slice(&self, slot: u16) -> RpcFlightSlice<'_> {
-        let idx = usize::from(slot);
-        let owner = self.owners[idx];
-        RpcFlightSlice {
-            seq_start: owner.seq_start,
-            seq_end: owner.seq_end,
-            payload: &self.payloads[idx][..usize::from(owner.payload_len)],
-            tx_instant: owner.tx_instant,
-        }
-    }
-
-    /// Read-only O(1) amortized lookup of the oldest live slot's `tx_instant`.
-    #[cfg(test)]
-    #[inline]
-    pub(crate) fn oldest_live_tx_instant(&self) -> Option<Instant> {
-        self.oldest_live_entry().map(|(_, tx_instant)| tx_instant)
-    }
-
-    /// Read-only O(1) amortized lookup of `(core_slot, tx_instant)` for the
-    /// oldest live slot.
-    #[inline]
-    pub(crate) fn oldest_live_entry(&self) -> Option<(u32, Instant)> {
-        if self.live_count == 0 {
-            return None;
-        }
-        let active_mask = self.active_mask;
-        let mut dist = self.tail_seq.wrapping_sub(self.head_seq) as usize;
-        let mut pos = (self.head_seq as usize) & active_mask;
-        while dist > 0 {
-            let word_idx = pos >> 6;
-            let bit_off = pos & 63;
-            let shifted = self.live_bitmap[word_idx] >> bit_off;
-            if shifted != 0 {
-                let tz = shifted.trailing_zeros() as usize;
-                if tz < dist {
-                    let idx = (pos + tz) & active_mask;
-                    let owner = self.owners[idx];
-                    return Some((owner.core_slot, owner.tx_instant));
-                }
-            }
-            let step = (64 - bit_off).min(dist);
-            pos = (pos + step) & active_mask;
-            dist -= step;
-        }
-        None
-    }
-
-    /// O(1) amortized pre-check for whether the oldest live slot has reached
-    /// `pto_ticks` (or an out-of-order re-graduated slot may be present).
-    #[inline(always)]
-    pub(crate) fn oldest_reached_floor(&mut self, now: Instant, pto_ticks: u64) -> bool {
-        let Some(oldest_idx) = self.advance_head_to_oldest() else {
-            return false;
-        };
-        if self.has_out_of_order_tx {
-            return true;
-        }
-        now.saturating_sub(self.owners[usize::from(oldest_idx)].tx_instant) >= pto_ticks
-    }
-
-    /// Cold scan over all live slots whose age meets `pto_ticks`, skipping
-    /// `skip(core_slot)` and consecutive duplicate `core_slot`s. Calls
-    /// `visit(core_slot)` for each candidate (returning `false` stops early).
-    /// Returns the earliest `tx_instant + pto_ticks` of any non-expired live
-    /// slot encountered.
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn scan_floor_expired(
-        &self,
-        now: Instant,
-        pto_ticks: u64,
-        mut skip: impl FnMut(u32) -> bool,
-        mut visit: impl FnMut(u32) -> bool,
-    ) -> Option<Instant> {
-        if self.live_count == 0 {
-            return None;
-        }
-        let active_mask = self.active_mask;
-        let mut dist = self.tail_seq.wrapping_sub(self.head_seq) as usize;
-        let mut cur_seq = self.head_seq;
-        let mut pos = (cur_seq as usize) & active_mask;
-        let mut last_visited = u32::MAX;
-        let mut earliest_future: Option<Instant> = None;
-        while dist > 0 {
-            let word_idx = pos >> 6;
-            let bit_off = pos & 63;
-            let step = (64 - bit_off).min(dist);
-            let mask = if step == 64 {
-                u64::MAX
-            } else {
-                (1u64 << step) - 1
-            };
-            let mut bits = (self.live_bitmap[word_idx] >> bit_off) & mask;
-            while bits != 0 {
-                let tz = bits.trailing_zeros() as usize;
-                bits &= bits - 1;
-                let idx = (pos + tz) & active_mask;
-                let seq = cur_seq.wrapping_add(tz as u32);
-                let owner = self.owners[idx];
-                if now.saturating_sub(owner.tx_instant) < pto_ticks {
-                    let due = owner.tx_instant.saturating_add(pto_ticks);
-                    earliest_future = Some(match earliest_future {
-                        Some(prev) => prev.min(due),
-                        None => due,
-                    });
-                    if !self.has_out_of_order_tx
-                        || (seq.wrapping_sub(self.out_of_order_until_seq) as i32) >= 0
-                    {
-                        return earliest_future;
-                    }
-                    continue;
-                }
-                if owner.core_slot == last_visited {
-                    continue;
-                }
-                last_visited = owner.core_slot;
-                if skip(owner.core_slot) {
-                    continue;
-                }
-                if !visit(owner.core_slot) {
-                    return None;
-                }
-            }
-            cur_seq = cur_seq.wrapping_add(step as u32);
-            pos = (pos + step) & active_mask;
-            dist -= step;
-        }
-        earliest_future
-    }
-
-    /// Cold scan over all live slots computing the earliest exact promotion
-    /// deadline via `deadline_for(core_slot, slot_tx_instant)`.
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn earliest_exact_deadline(
-        &self,
-        mut deadline_for: impl FnMut(u32, Instant) -> Option<Instant>,
-    ) -> Option<Instant> {
-        if self.live_count == 0 {
-            return None;
-        }
-        let active_mask = self.active_mask;
-        let mut dist = self.tail_seq.wrapping_sub(self.head_seq) as usize;
-        let mut pos = (self.head_seq as usize) & active_mask;
-        let mut last_cs = u32::MAX;
-        let mut best: Option<Instant> = None;
-        while dist > 0 {
-            let word_idx = pos >> 6;
-            let bit_off = pos & 63;
-            let step = (64 - bit_off).min(dist);
-            let mask = if step == 64 {
-                u64::MAX
-            } else {
-                (1u64 << step) - 1
-            };
-            let mut bits = (self.live_bitmap[word_idx] >> bit_off) & mask;
-            while bits != 0 {
-                let tz = bits.trailing_zeros() as usize;
-                bits &= bits - 1;
-                let idx = (pos + tz) & active_mask;
-                let owner = self.owners[idx];
-                if owner.core_slot == last_cs {
-                    continue;
-                }
-                last_cs = owner.core_slot;
-                if let Some(d) = deadline_for(owner.core_slot, owner.tx_instant) {
-                    best = Some(match best {
-                        Some(prev) => prev.min(d),
-                        None => d,
-                    });
-                }
-            }
-            pos = (pos + step) & active_mask;
-            dist -= step;
-        }
-        best
-    }
-
-    /// Advance `head_seq` to the oldest live bit in O(1) amortized time using
-    /// 64-bit `trailing_zeros`.
-    #[inline(always)]
-    fn advance_head_to_oldest(&mut self) -> Option<u16> {
-        if self.live_count == 0 {
-            self.head_seq = self.tail_seq;
-            self.has_out_of_order_tx = false;
-            return None;
-        }
-        let active_mask = self.active_mask;
-        let mut dist = self.tail_seq.wrapping_sub(self.head_seq) as usize;
-        let mut pos = (self.head_seq as usize) & active_mask;
-        while dist > 0 {
-            let word_idx = pos >> 6;
-            let bit_off = pos & 63;
-            let shifted = self.live_bitmap[word_idx] >> bit_off;
-            if shifted != 0 {
-                let tz = shifted.trailing_zeros() as usize;
-                if tz < dist {
-                    self.head_seq = self.head_seq.wrapping_add(tz as u32);
-                    if self.has_out_of_order_tx
-                        && (self.head_seq.wrapping_sub(self.out_of_order_until_seq) as i32) >= 0
-                    {
-                        self.has_out_of_order_tx = false;
-                    }
-                    return Some(((pos + tz) & active_mask) as u16);
-                }
-            }
-            let step = (64 - bit_off).min(dist);
-            self.head_seq = self.head_seq.wrapping_add(step as u32);
-            pos = (pos + step) & active_mask;
-            dist -= step;
-        }
-        debug_assert_eq!(self.live_count, 0);
-        None
-    }
-
-    /// Peek `(core_slot, ring_slot)` if the oldest live slot's elapsed time
-    /// since `tx_instant` meets or exceeds `pto_ticks`. The caller retires the
-    /// owning connection's entire FIFO atomically via `rpc_inject_fast_flights`.
-    #[cfg(test)]
-    #[inline(always)]
-    pub(crate) fn peek_timed_out(&mut self, now: Instant, pto_ticks: u64) -> Option<(u32, u16)> {
-        self.peek_timed_out_skipping(now, pto_ticks, |_| false)
-    }
-
-    /// Like `peek_timed_out`, keeping the exact O(1) oldest-bit fast path when
-    /// the oldest live slot is not skipped, and scanning forward only past
-    /// connections whose handoff is already pending (`skip(core_slot) == true`)
-    /// so blocked handoffs neither spin nor head-of-line block other connections.
-    #[cfg(test)]
-    #[inline(always)]
-    pub(crate) fn peek_timed_out_skipping(
-        &mut self,
-        now: Instant,
-        pto_ticks: u64,
-        mut skip: impl FnMut(u32) -> bool,
-    ) -> Option<(u32, u16)> {
-        let oldest_idx = self.advance_head_to_oldest()?;
-        let owner = self.owners[usize::from(oldest_idx)];
-        if now.saturating_sub(owner.tx_instant) < pto_ticks && !self.has_out_of_order_tx {
-            return None;
-        }
-        if now.saturating_sub(owner.tx_instant) >= pto_ticks && !skip(owner.core_slot) {
-            return Some((owner.core_slot, oldest_idx));
-        }
-        self.peek_timed_out_scan_after_head(now, pto_ticks, skip)
-    }
-
-    #[cfg(test)]
-    #[cold]
-    #[inline(never)]
-    fn peek_timed_out_scan_after_head(
-        &self,
-        now: Instant,
-        pto_ticks: u64,
-        mut skip: impl FnMut(u32) -> bool,
-    ) -> Option<(u32, u16)> {
-        let total = self.tail_seq.wrapping_sub(self.head_seq) as usize;
-        if total <= 1 {
-            return None;
-        }
-        let active_mask = self.active_mask;
-        let mut dist = total - 1;
-        let mut cur_seq = self.head_seq.wrapping_add(1);
-        let mut pos = (cur_seq as usize) & active_mask;
-        while dist > 0 {
-            let word_idx = pos >> 6;
-            let bit_off = pos & 63;
-            let step = (64 - bit_off).min(dist);
-            let mask = if step == 64 {
-                u64::MAX
-            } else {
-                (1u64 << step) - 1
-            };
-            let mut bits = (self.live_bitmap[word_idx] >> bit_off) & mask;
-            while bits != 0 {
-                let tz = bits.trailing_zeros() as usize;
-                bits &= bits - 1;
-                let idx = (pos + tz) & active_mask;
-                let seq = cur_seq.wrapping_add(tz as u32);
-                let owner = self.owners[idx];
-                if now.saturating_sub(owner.tx_instant) < pto_ticks {
-                    if !self.has_out_of_order_tx
-                        || (seq.wrapping_sub(self.out_of_order_until_seq) as i32) >= 0
-                    {
-                        return None;
-                    }
-                    continue;
-                }
-                if !skip(owner.core_slot) {
-                    return Some((owner.core_slot, idx as u16));
-                }
-            }
-            cur_seq = cur_seq.wrapping_add(step as u32);
-            pos = (pos + step) & active_mask;
-            dist -= step;
-        }
-        None
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-struct DelayedAckEntry {
-    due_at: Instant,
-    core_slot: u32,
-}
-
-/// 2,048-slot per-connection delayed-ACK tracker with a 256 B L1D live bitmap
-/// and cached O(1) earliest-deadline tracking (`min_due_at` / `min_slot`).
-/// Each unreplied fast-RX connection records its own exact `due_at` from
-/// `Endpoint::rpc_delayed_ack_us(slot)`, preventing head-of-line blocking
-/// across heterogeneous adaptive ATOs and feeding `Network::timer_deadline()`.
-pub(crate) struct RpcDelayedAckRing {
-    live_bitmap: [u64; RPC_DELACK_BITMAP_WORDS],
-    entries: Box<[DelayedAckEntry; RPC_DELACK_SLOTS]>,
-    tail: usize,
-    live_count: usize,
-    min_due_at: Instant,
-    min_slot: u16,
-}
-
-impl RpcDelayedAckRing {
-    pub(crate) fn try_new() -> Result<Self> {
-        let mut entries = Vec::new();
-        entries
-            .try_reserve_exact(RPC_DELACK_SLOTS)
-            .map_err(|_| Error::Capacity)?;
-        entries.resize(RPC_DELACK_SLOTS, DelayedAckEntry::default());
-        let entries: Box<[DelayedAckEntry; RPC_DELACK_SLOTS]> = entries
-            .into_boxed_slice()
-            .try_into()
-            .map_err(|_| Error::Capacity)?;
-        Ok(Self {
-            live_bitmap: [0; RPC_DELACK_BITMAP_WORDS],
-            entries,
-            tail: 0,
-            live_count: 0,
-            min_due_at: Instant::MAX,
-            min_slot: RPC_NONE_U16,
-        })
-    }
-
-    #[inline(always)]
-    pub(crate) fn live_count(&self) -> usize {
-        self.live_count
-    }
-
-    #[inline(always)]
-    pub(crate) fn earliest_deadline(&self) -> Option<Instant> {
-        (self.live_count != 0).then_some(self.min_due_at)
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn recompute_min(&mut self) {
-        let mut best_due = Instant::MAX;
-        let mut best_slot = RPC_NONE_U16;
-        for (word_idx, &word_val) in self.live_bitmap.iter().enumerate() {
-            let mut bits = word_val;
-            while bits != 0 {
-                let tz = bits.trailing_zeros() as usize;
-                bits &= bits - 1;
-                let idx = (word_idx << 6) | tz;
-                let due = self.entries[idx].due_at;
-                if due < best_due || (due == best_due && best_slot == RPC_NONE_U16) {
-                    best_due = due;
-                    best_slot = idx as u16;
-                }
-            }
-        }
-        self.min_due_at = best_due;
-        self.min_slot = best_slot;
-    }
-
-    #[inline(always)]
-    pub(crate) fn retire(&mut self, slot: u16) {
-        let idx = usize::from(slot);
-        debug_assert!(idx < RPC_DELACK_SLOTS);
-        let word = idx >> 6;
-        let bit = 1u64 << (idx & 63);
-        if (self.live_bitmap[word] & bit) != 0 {
-            self.live_bitmap[word] &= !bit;
-            self.live_count -= 1;
-            if self.live_count == 0 {
-                self.min_due_at = Instant::MAX;
-                self.min_slot = RPC_NONE_U16;
-            } else if slot == self.min_slot {
-                self.recompute_min();
-            }
-        }
-    }
-
-    #[inline]
-    pub(crate) fn arm(&mut self, core_slot: u32, due_at: Instant, mut on_evict: impl FnMut(u32)) -> u16 {
-        let idx = self.tail & RPC_DELACK_MASK;
-        let word = idx >> 6;
-        let bit = 1u64 << (idx & 63);
-        let mut evicted_min = false;
-        if (self.live_bitmap[word] & bit) != 0 {
-            core::hint::cold_path();
-            self.live_bitmap[word] &= !bit;
-            self.live_count -= 1;
-            evicted_min = idx as u16 == self.min_slot;
-            let evicted = self.entries[idx].core_slot;
-            on_evict(evicted);
-        }
-        self.entries[idx] = DelayedAckEntry { due_at, core_slot };
-        self.live_bitmap[word] |= bit;
-        self.live_count += 1;
-        self.tail = self.tail.wrapping_add(1);
-        if evicted_min {
-            self.recompute_min();
-        } else if self.live_count == 1 || due_at < self.min_due_at {
-            self.min_due_at = due_at;
-            self.min_slot = idx as u16;
-        }
-        idx as u16
-    }
-
-    #[inline(always)]
-    pub(crate) fn pop_due(&mut self, now: Instant) -> Option<(u32, u16)> {
-        if self.live_count == 0 || now < self.min_due_at {
-            return None;
-        }
-        let slot = self.min_slot;
-        let core_slot = self.entries[usize::from(slot)].core_slot;
-        self.retire(slot);
-        Some((core_slot, slot))
     }
 }
 
@@ -1279,73 +315,13 @@ pub(crate) struct ActiveFastRx {
     pub(crate) core_slot: u32,
 }
 
-/// Reusable per-connection FIFO overflow queue of owned unread fast-RX frames
-/// (always strictly older than `fast_rx_slots[conn_slot]`).
-///
-/// Tracks exact unread byte count and pinned frame truesize so pipelined
-/// `try_write_rpc_fast` / `rpc_tx_pure_ack_pipelined` compute bit-exact
-/// `select_receive_window` while staying on `RPC_FAST_OK`.
-#[derive(Default)]
-pub(crate) struct PendingFastRx {
-    pub(crate) frames: VecDeque<RxFrame>,
-    pub(crate) bytes: usize,
-    pub(crate) truesize: u32,
-}
-
-impl PendingFastRx {
-    #[inline(always)]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.frames.is_empty()
-    }
-
-    #[inline(always)]
-    pub(crate) fn push_back(&mut self, frame: RxFrame) {
-        self.bytes += frame.len();
-        self.truesize = self
-            .truesize
-            .saturating_add(frame.truesize().min(u32::MAX as usize) as u32);
-        self.frames.push_back(frame);
-    }
-
-    #[inline(always)]
-    pub(crate) fn pop_front(&mut self) -> Option<RxFrame> {
-        let frame = self.frames.pop_front()?;
-        self.bytes -= frame.len();
-        self.truesize = self
-            .truesize
-            .saturating_sub(frame.truesize().min(u32::MAX as usize) as u32);
-        Some(frame)
-    }
-
-    #[inline]
-    pub(crate) fn clear(&mut self) -> bool {
-        let had = !self.frames.is_empty();
-        self.frames.clear();
-        self.bytes = 0;
-        self.truesize = 0;
-        had
-    }
-
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn drain_to_options(&mut self) -> Vec<Option<RxFrame>> {
-        let mut out = Vec::with_capacity(self.frames.len());
-        while let Some(frame) = self.frames.pop_front() {
-            out.push(Some(frame));
-        }
-        self.bytes = 0;
-        self.truesize = 0;
-        out
-    }
-}
-
 /// Per-network state for the Tier A atomic RPC burst bypass.
 pub(crate) struct RpcBurstState {
-    pub(crate) retx_ring: RpcRetxRing,
+    pub(crate) retx_ring: LazyRpcRetxRing,
     /// Per-`core_slot` intrusive FIFO of live `RpcRetxRing` slots (`1..=RPC_MAX_PIPE_FLIGHT`).
     pub(crate) conn_tx_fifo: Vec<ConnTxFifo>,
     /// O(1) delayed-ACK tracker for fast-RX requests awaiting a reply.
-    pub(crate) delack_ring: RpcDelayedAckRing,
+    pub(crate) delack_ring: LazyRpcDelayedAckRing,
     /// Current live `RpcDelayedAckRing` slot per endpoint `core_slot`, or `RPC_NONE_U16`.
     pub(crate) conn_delack_slot: Vec<u16>,
     /// Flat 32 B `core_slot -> native` hot side table (A1).
@@ -1359,21 +335,30 @@ pub(crate) struct RpcBurstState {
     /// Per-`core_slot` egress epoch for which `host.rpc_prepare_fast_egress`
     /// already published `neigh_id` to `endpoint` (0 = unprepared / invalidated).
     pub(crate) conn_egress_epoch: Vec<u32>,
-    /// Per-`core_slot` graduation and handoff flags (`RPC_CONN_SMALL_SEEN`,
-    /// `RPC_CONN_FLOW_MARK_TRIED`, `RPC_CONN_HANDOFF_*`).
+    /// Per-`core_slot` graduation and Nagle flags (`RPC_CONN_SMALL_SEEN`,
+    /// `RPC_CONN_FLOW_MARK_TRIED`, `RPC_CONN_NODELAY`, `RPC_CONN_NODELAY_PUSH`).
     pub(crate) conn_rpc_flags: Vec<u8>,
+    /// Exact count of live connections with `RPC_CONN_SMALL_SEEN` set (zero on pure Bulk).
+    pub(crate) small_rpc_conns: u32,
     /// Connections whose cold handoff (`rpc_inject_fast_flights` or
     /// `rpc_inject_unread_rx_batch`) failed due to memory pressure and must be
     /// retried non-destructively before cold ingress/writes proceed.
-    pub(crate) handoff_pending_conns: Vec<u32>,
+    pub(crate) handoff: HandoffTracker,
     /// Monotonic nonzero epoch of `Host::rpc_egress_table()`; bumped on invalidation.
     pub(crate) egress_epoch: u32,
     /// Runtime enable flag controlled by `set_rpc_fast_config(RpcFastConfig::enabled)`.
     pub(crate) enabled: bool,
-    /// Latched `true` on the first `drive_rpc_fast` or `try_write_rpc_fast` call
-    /// while `enabled` is true. Stays `false` on normal `Network::drive` workloads
-    /// (`NTCP_RPC_FAST=0`) so slow paths pay zero graduation/sync overhead.
+    /// Latched `true` once any connection graduates onto `RPC_FAST_OK` or
+    /// explicit `drive_rpc_fast`/`try_write_rpc_fast` engages while `enabled`.
+    /// Stays `false` on pure Bulk workloads so Bulk pays zero graduation/sync overhead.
     pub(crate) burst_active: bool,
+    /// Whether the active burst already queued `Event::Readable` in `self.ready`
+    /// (`true` in transparent `Network::drive`, `false` in explicit `drive_rpc_fast`).
+    pub(crate) burst_signaled_readable: bool,
+    /// Guard set `true` ONLY while iterating over live `slots[..received]` inside
+    /// `drive_rpc_fast` / `drive_rx_burst_rpc` so mid-burst spills into
+    /// `pending_fast_rx` never call `io.release_rx_burst` before the loop ends.
+    pub(crate) in_rx_burst_loop: bool,
     /// Transient borrowed fast-RX slice per native `conn_slot` during an active burst.
     pub(crate) fast_rx_slots: Vec<FastRxSlot>,
     /// Deduplicated unique fast-RX connections populated in the current RX burst.
@@ -1408,10 +393,9 @@ pub(crate) struct RpcBurstState {
     pub(crate) tx_ipv4_offload: bool,
     /// Multi-connection per-turn fast-TX coalescing pool (`192 × 1,460 B` boxed
     /// so idle-direct workloads like `closed-c128` never touch a single byte).
-    /// Accumulates pipelined writes (`hot.has_flight()`) across round-robin
-    /// connection switches until full MSS, `finish_rpc_rx_burst`, or a per-conn
-    /// slow boundary (pin-and-bypass when all 192 slots are occupied so active
-    /// slots never FIFO-thrash).
+    /// Accumulates pipelined/autocorked writes (`hot.has_flight()`) across
+    /// round-robin connection switches until full MSS, `drive`, `finish_rpc_rx_burst`,
+    /// or a per-conn slow boundary (pin-and-bypass when all 192 slots are occupied).
     pub(crate) pending_tx_mask: [u64; RPC_PENDING_TX_WORDS],
     pub(crate) pending_tx_live: u8,
     pub(crate) pending_tx_meta: Box<[PendingTxMeta]>,
@@ -1436,14 +420,8 @@ pub(crate) struct RpcBurstState {
     pub(crate) pto_deferred_until: Instant,
     /// Cumulative cold-path eviction/promotion/flow-mark/fallback counters.
     pub(crate) stats: RpcFastStats,
-    /// Cached `[base, next)` window for `burst_ts_tick` to avoid per-reply `u64` division.
-    cached_ts_base: Instant,
-    cached_ts_next: Instant,
-    cached_ts_tick: u32,
-    /// Cached `[base, next)` window for `burst_now_us`.
-    cached_us_base: Instant,
-    cached_us_next: Instant,
-    cached_now_us: u32,
+    /// Cached `[base, next)` windows for `burst_now_us` and `burst_ts_tick`.
+    clock_cache: RpcClockCache,
 }
 
 impl RpcBurstState {
@@ -1454,8 +432,10 @@ impl RpcBurstState {
         rx_frame_truesize: u32,
     ) -> Result<Self> {
         let tx_ipv4_offload = conn_cfg.tcp_checksum_offload;
-        let retx_ring = RpcRetxRing::try_new()?;
-        let delack_ring = RpcDelayedAckRing::try_new()?;
+        let retx_ring = LazyRpcRetxRing::default_native();
+        let delack_ring =
+            LazyRpcDelayedAckRing::new(RPC_DELACK_MAX_SLOTS).map_err(|_| Error::Capacity)?;
+        let handoff = HandoffTracker::try_new(max_connections).map_err(|_| Error::Capacity)?;
         let mut conn_tx_fifo = Vec::new();
         conn_tx_fifo
             .try_reserve_exact(max_connections)
@@ -1540,10 +520,13 @@ impl RpcBurstState {
             flow_marks_live: 0,
             conn_egress_epoch,
             conn_rpc_flags,
-            handoff_pending_conns: Vec::new(),
+            small_rpc_conns: 0,
+            handoff,
             egress_epoch: 1,
             enabled: true,
             burst_active: false,
+            burst_signaled_readable: false,
+            in_rx_burst_loop: false,
             fast_rx_slots,
             active_fast_rx: [ActiveFastRx::default(); RX_BURST_MAX],
             active_fast_rx_count: 0,
@@ -1570,12 +553,7 @@ impl RpcBurstState {
             rx_frame_truesize,
             pto_deferred_until: 0,
             stats: RpcFastStats::default(),
-            cached_ts_base: 0,
-            cached_ts_next: 0,
-            cached_ts_tick: 0,
-            cached_us_base: 0,
-            cached_us_next: 0,
-            cached_now_us: 0,
+            clock_cache: RpcClockCache::new(),
         })
     }
 
@@ -1589,11 +567,7 @@ impl RpcBurstState {
 
     #[inline(always)]
     pub(crate) fn is_handoff_pending(&self, core_slot: u32) -> bool {
-        !self.handoff_pending_conns.is_empty()
-            && self
-                .conn_rpc_flags
-                .get(core_slot as usize)
-                .is_some_and(|&f| (f & RPC_CONN_HANDOFF_PENDING) != 0)
+        self.handoff.is_pending(core_slot)
     }
 
     #[inline(always)]
@@ -1710,48 +684,20 @@ impl RpcBurstState {
         self.pending_tx_live = 0;
     }
 
-    #[cold]
-    #[inline(never)]
+    #[inline(always)]
     pub(crate) fn mark_handoff_pending(
         &mut self,
         core_slot: u32,
         promote_timeout: bool,
         is_delack: bool,
     ) {
-        let Some(flags) = self.conn_rpc_flags.get_mut(core_slot as usize) else {
-            return;
-        };
-        if (*flags & RPC_CONN_HANDOFF_PENDING) == 0 {
-            *flags |= RPC_CONN_HANDOFF_PENDING;
-            self.handoff_pending_conns.push(core_slot);
-        }
-        if promote_timeout {
-            *flags |= RPC_CONN_HANDOFF_PTO;
-            if is_delack {
-                *flags |= RPC_CONN_HANDOFF_DELACK;
-            }
-        }
+        self.handoff
+            .mark_pending(core_slot, promote_timeout, is_delack);
     }
 
-    #[cold]
-    #[inline(never)]
+    #[inline(always)]
     pub(crate) fn clear_handoff_pending(&mut self, core_slot: u32) -> (bool, bool) {
-        let Some(flags) = self.conn_rpc_flags.get_mut(core_slot as usize) else {
-            return (false, false);
-        };
-        let was_pending = (*flags & RPC_CONN_HANDOFF_PENDING) != 0;
-        let had_pto = (*flags & RPC_CONN_HANDOFF_PTO) != 0;
-        let is_delack = (*flags & RPC_CONN_HANDOFF_DELACK) != 0;
-        *flags &= !(RPC_CONN_HANDOFF_PENDING | RPC_CONN_HANDOFF_PTO | RPC_CONN_HANDOFF_DELACK);
-        if was_pending
-            && let Some(pos) = self
-                .handoff_pending_conns
-                .iter()
-                .position(|&cs| cs == core_slot)
-        {
-            self.handoff_pending_conns.swap_remove(pos);
-        }
-        (had_pto, is_delack)
+        self.handoff.clear(core_slot)
     }
 
     #[inline(always)]
@@ -1763,7 +709,9 @@ impl RpcBurstState {
             let dslot = *entry;
             if dslot != RPC_NONE_U16 {
                 *entry = RPC_NONE_U16;
-                self.delack_ring.retire(dslot);
+                if let Some(ring) = self.delack_ring.as_mut() {
+                    ring.retire(dslot);
+                }
             }
         }
     }
@@ -1783,26 +731,7 @@ impl RpcBurstState {
 
     #[inline(always)]
     pub(crate) fn cached_now_us(&mut self, now: Instant, timebase: CallerTimebase) -> u32 {
-        if now >= self.cached_us_base && now < self.cached_us_next {
-            return self.cached_now_us;
-        }
-        self.refresh_now_us(now, timebase)
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn refresh_now_us(&mut self, now: Instant, timebase: CallerTimebase) -> u32 {
-        let step = match timebase.units_per_second {
-            1_000_000 => 1u64,
-            1_000_000_000 => 1_000u64,
-            units => (units / 1_000_000).max(1),
-        };
-        let us = burst_now_us(now, timebase);
-        let base = (now / step).saturating_mul(step);
-        self.cached_us_base = base;
-        self.cached_us_next = base.saturating_add(step);
-        self.cached_now_us = us;
-        us
+        self.clock_cache.now_us(now, timebase)
     }
 
     #[inline(always)]
@@ -1812,175 +741,16 @@ impl RpcBurstState {
         timebase: CallerTimebase,
         granularity: ntcp::TimestampGranularity,
     ) -> u32 {
-        if now >= self.cached_ts_base && now < self.cached_ts_next {
-            return self.cached_ts_tick;
-        }
-        self.refresh_ts_tick(now, timebase, granularity)
+        self.clock_cache.ts_tick(now, timebase, granularity)
     }
-
-    #[cold]
-    #[inline(never)]
-    fn refresh_ts_tick(
-        &mut self,
-        now: Instant,
-        timebase: CallerTimebase,
-        granularity: ntcp::TimestampGranularity,
-    ) -> u32 {
-        let step = match (timebase.units_per_second, granularity) {
-            (1_000_000, ntcp::TimestampGranularity::Microseconds) => 1u64,
-            (1_000_000_000, ntcp::TimestampGranularity::Milliseconds) => 1_000_000u64,
-            (1_000_000, ntcp::TimestampGranularity::Milliseconds)
-            | (1_000_000_000, ntcp::TimestampGranularity::Microseconds) => 1_000u64,
-            (units, ntcp::TimestampGranularity::Milliseconds) => (units / 1_000).max(1),
-            (units, ntcp::TimestampGranularity::Microseconds) => (units / 1_000_000).max(1),
-        };
-        let tick = burst_ts_tick(now, timebase, granularity);
-        let base = (now / step).saturating_mul(step);
-        self.cached_ts_base = base;
-        self.cached_ts_next = base.saturating_add(step);
-        self.cached_ts_tick = tick;
-        tick
-    }
-}
-
-#[inline(always)]
-pub(crate) fn ticks_from_us(timebase: CallerTimebase, us: u64) -> u64 {
-    match timebase.units_per_second {
-        1_000_000 => us,
-        1_000_000_000 => us.saturating_mul(1_000),
-        units => us.saturating_mul(units / 1_000_000),
-    }
-}
-
-#[inline(always)]
-pub(crate) fn burst_now_us(now: Instant, timebase: CallerTimebase) -> u32 {
-    let us = match timebase.units_per_second {
-        1_000_000 => now,
-        1_000_000_000 => now / 1_000,
-        units => now / (units / 1_000_000),
-    };
-    us as u32
-}
-
-#[inline(always)]
-pub(crate) fn burst_ts_tick(
-    now: Instant,
-    timebase: CallerTimebase,
-    granularity: ntcp::TimestampGranularity,
-) -> u32 {
-    let tick = match (timebase.units_per_second, granularity) {
-        (1_000_000, ntcp::TimestampGranularity::Microseconds) => now,
-        (1_000_000_000, ntcp::TimestampGranularity::Milliseconds) => now / 1_000_000,
-        (1_000_000, ntcp::TimestampGranularity::Milliseconds)
-        | (1_000_000_000, ntcp::TimestampGranularity::Microseconds) => now / 1_000,
-        (units, ntcp::TimestampGranularity::Milliseconds) => (now / (units / 1_000_000)) / 1_000,
-        (units, ntcp::TimestampGranularity::Microseconds) => now / (units / 1_000_000),
-    };
-    tick as u32
-}
-
-#[inline]
-fn fold_checksum_add(mut sum: u32, bytes: &[u8]) -> u32 {
-    let (chunks, rem) = bytes.as_chunks::<2>();
-    for chunk in chunks {
-        sum += u32::from(u16::from_be_bytes(*chunk));
-    }
-    if let Some(&last) = rem.first() {
-        sum += u32::from(last) << 8;
-    }
-    sum
-}
-
-#[inline]
-fn fold_checksum_finish(mut sum: u32) -> u16 {
-    while (sum >> 16) != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    !(sum as u16)
-}
-
-#[inline]
-fn ipv4_header_checksum_20b(ip_hdr: &[u8; 20]) -> u16 {
-    let mut sum = 0u32;
-    for chunk in ip_hdr.as_chunks::<2>().0 {
-        sum += u32::from(u16::from_be_bytes(*chunk));
-    }
-    // Subtract bytes 10..12 if caller did not zero them (fast path zeroes them).
-    sum = sum.wrapping_sub(u32::from(u16::from_be_bytes([ip_hdr[10], ip_hdr[11]])));
-    fold_checksum_finish(sum)
-}
-
-#[inline]
-fn complete_tcp_checksum_from_pseudo(tcp_hdr: &mut [u8], payload: &[u8]) {
-    // `tcp_hdr[16..18]` holds the non-inverted IPv4 pseudo-header sum emitted
-    // by `rpc_tx_reply`. Summing all words of `tcp_hdr` (including the seed at
-    // `[16..18]` once) plus `payload` and taking the 1's complement completes
-    // the wire checksum.
-    let sum = fold_checksum_add(0, tcp_hdr);
-    let sum = fold_checksum_add(sum, payload);
-    let csum = fold_checksum_finish(sum);
-    tcp_hdr[16..18].copy_from_slice(&csum.to_be_bytes());
 }
 
 /// Bit flags in `RpcBurstState::conn_rpc_flags`.
 const RPC_CONN_SMALL_SEEN: u8 = 1 << 0;
 const RPC_CONN_FLOW_MARK_TRIED: u8 = 1 << 1;
-const RPC_CONN_HANDOFF_PENDING: u8 = 1 << 2;
-const RPC_CONN_HANDOFF_PTO: u8 = 1 << 3;
-const RPC_CONN_HANDOFF_DELACK: u8 = 1 << 4;
-
-/// Returns `true` when `frame` is an Ethernet + IPv4 + TCP pure ACK carrying
-/// zero payload bytes and no SYN/FIN/RST flags. Used by `drive_rpc_slow_slot`
-/// so bulk data-bearing RX packets never trigger `maybe_graduate_rpc_fast`.
-#[inline]
-fn promoted_tcp_is_pure_ack(frame: &[u8]) -> bool {
-    if frame.len() < 54 || frame[12] != 0x08 || frame[13] != 0x00 {
-        return false;
-    }
-    let ver_ihl = frame[14];
-    if (ver_ihl >> 4) != 4 {
-        return false;
-    }
-    let ihl = usize::from(ver_ihl & 0x0f) * 4;
-    if ihl < 20 || frame[23] != 6 {
-        return false;
-    }
-    let ip_total = usize::from(u16::from_be_bytes([frame[16], frame[17]]));
-    if ip_total < ihl + 20 || 14 + ip_total > frame.len() {
-        return false;
-    }
-    let tcp = &frame[14 + ihl..14 + ip_total];
-    let tcp_hdr_len = usize::from(tcp[12] >> 4) * 4;
-    if tcp_hdr_len < 20 || tcp.len() != tcp_hdr_len {
-        return false;
-    }
-    // ACK set (0x10), SYN/FIN/RST all clear (0x07).
-    (tcp[13] & 0x17) == 0x10
-}
-
-/// Extract `(peer_ipv4_be, wire_ports)` from a raw Ethernet IPv4/TCP frame for
-/// slow-path `RpcRetxRing` retirement before cold ingress runs.
-#[inline]
-fn raw_eth_ipv4_tcp_demux_key(frame: &[u8]) -> Option<RpcDemuxKey> {
-    if frame.len() < 54 || frame[12] != 0x08 || frame[13] != 0x00 {
-        return None;
-    }
-    let ver_ihl = frame[14];
-    if (ver_ihl >> 4) != 4 {
-        return None;
-    }
-    let ihl = usize::from(ver_ihl & 0x0f) * 4;
-    if ihl < 20 || frame[23] != 6 || frame.len() < 14 + ihl + 4 {
-        return None;
-    }
-    let peer_ipv4_be = u32::from_ne_bytes([frame[26], frame[27], frame[28], frame[29]]);
-    let tcp = &frame[14 + ihl..];
-    let wire_ports = u32::from_be_bytes([tcp[0], tcp[1], tcp[2], tcp[3]]).rotate_left(16);
-    Some(RpcDemuxKey {
-        peer_ipv4_be,
-        wire_ports,
-    })
-}
+const RPC_CONN_NODELAY: u8 = 1 << 2;
+const RPC_CONN_NODELAY_PUSH: u8 = 1 << 3;
+const RPC_CONN_LARGE_SEEN: u8 = 1 << 4;
 
 /// Clear A1 side tables, fast-RX slots, pending queues, TX FIFO bits, and A6
 /// hardware flow mark when a released connection is reclaimed while `endpoint`
@@ -2001,6 +771,11 @@ pub(crate) fn clear_rpc_reclaimed_slot<P: PacketIo>(
     if rpc.fast_rx_slots[conn_slot].is_active() {
         rpc.fast_rx_slots[conn_slot].clear();
         rpc.active_fast_rx_live -= 1;
+        if !rpc.in_rx_burst_loop && rpc.active_fast_rx_live == 0 && rpc.active_rx_burst_len != 0 {
+            let burst_len = rpc.active_rx_burst_len;
+            rpc.active_rx_burst_len = 0;
+            io.release_rx_burst(burst_len);
+        }
     }
     if rpc.pending_fast_rx[conn_slot].clear() {
         rpc.pending_fast_rx_count -= 1;
@@ -2009,15 +784,9 @@ pub(crate) fn clear_rpc_reclaimed_slot<P: PacketIo>(
     rpc.discard_pending_tx_for_core(core_slot);
     if let Some(fifo) = rpc.conn_tx_fifo.get_mut(cidx)
         && !fifo.is_empty()
+        && let Some(ring) = rpc.retx_ring.as_mut()
     {
-        let mut cur = fifo.head;
-        *fifo = ConnTxFifo::default();
-        while cur != RPC_NONE_U16 {
-            let next = rpc.retx_ring.owners[usize::from(cur)].next_in_conn;
-            rpc.retx_ring.owners[usize::from(cur)].next_in_conn = RPC_NONE_U16;
-            rpc.retx_ring.retire(cur);
-            cur = next;
-        }
+        ring.commit_detach_conn_fifo(fifo);
     }
     let generation = rpc.native_to_core[conn_slot].generation;
     rpc.native_to_core[conn_slot].active = false;
@@ -2030,6 +799,9 @@ pub(crate) fn clear_rpc_reclaimed_slot<P: PacketIo>(
     }
     let _ = rpc.clear_handoff_pending(core_slot);
     if let Some(entry) = rpc.conn_rpc_flags.get_mut(cidx) {
+        if (*entry & RPC_CONN_SMALL_SEEN) != 0 {
+            rpc.small_rpc_conns = rpc.small_rpc_conns.saturating_sub(1);
+        }
         *entry = 0;
     }
     if rpc.flow_marks_live != 0
@@ -2058,8 +830,9 @@ impl<P: PacketIo> Network<P> {
     }
 
     /// Whether the RPC fast path is actively engaged on this network (`enabled`
-    /// and at least one `drive_rpc_fast` / `try_write_rpc_fast` call has latched
-    /// burst mode). Always `false` on pure `Network::drive` workloads.
+    /// and at least one small-RPC flow has graduated or `drive_rpc_fast` /
+    /// `try_write_rpc_fast` has latched burst mode). Stays `false` on pure Bulk
+    /// workloads or when disabled via [`Self::set_rpc_fast_config`].
     #[inline]
     pub fn rpc_fast_active(&self) -> bool {
         self.rpc.as_ref().is_some_and(|r| r.enabled && r.burst_active)
@@ -2104,7 +877,7 @@ impl<P: PacketIo> Network<P> {
             let still_pending = self.rpc.as_ref().is_some_and(|r| {
                 r.retx_ring.live_count() != 0
                     || r.pending_fast_rx_count != 0
-                    || !r.handoff_pending_conns.is_empty()
+                    || !r.handoff.is_empty()
                     || !r.pending_tx_spill.is_empty()
             });
             if !still_pending {
@@ -2114,6 +887,10 @@ impl<P: PacketIo> Network<P> {
                     rpc.burst_active = false;
                     rpc.egress_valid = false;
                     rpc.conn_egress_epoch.fill(0);
+                    for f in &mut rpc.conn_rpc_flags {
+                        *f &= !RPC_CONN_SMALL_SEEN;
+                    }
+                    rpc.small_rpc_conns = 0;
                 }
             } else if let Some(rpc) = self.rpc.as_deref_mut() {
                 // Keep `burst_active = true` solely so `drive()` retries the
@@ -2122,6 +899,10 @@ impl<P: PacketIo> Network<P> {
                 rpc.enabled = false;
                 rpc.egress_valid = false;
                 rpc.conn_egress_epoch.fill(0);
+                for f in &mut rpc.conn_rpc_flags {
+                    *f &= !RPC_CONN_SMALL_SEEN;
+                }
+                rpc.small_rpc_conns = 0;
             }
             return;
         }
@@ -2180,17 +961,70 @@ impl<P: PacketIo> Network<P> {
                 && rpc.fast_rx_slots[conn_slot].generation == self.connections[conn_slot].generation)
     }
 
-    /// Internal: whether native `conn_slot` has owned unread fast-RX bytes in
-    /// `pending_fast_rx` outside an active burst's `out_ready` delivery, which
-    /// must keep `READABLE` armed and queued in `self.ready`.
+    /// Internal: whether the RPC fast path is enabled on this network.
+    #[inline(always)]
+    pub(crate) fn rpc_enabled(&self) -> bool {
+        self.rpc.as_ref().is_some_and(|r| r.enabled)
+    }
+
+    /// Internal: whether standard `Network::drive` should dispatch RX bursts
+    /// through the unified RPC fast-RX + SW-GRO loop (stays `false` on pure
+    /// Bulk workloads so Bulk pays zero demux overhead).
+    #[inline(always)]
+    pub(crate) fn has_active_rpc_flows(&self) -> bool {
+        self.rpc.as_ref().is_some_and(|r| {
+            r.enabled
+                && (r.small_rpc_conns != 0
+                    || r.retx_ring.live_count() != 0
+                    || r.active_fast_rx_live != 0
+                    || r.pending_fast_rx_count != 0
+                    || !r.handoff.is_empty())
+        })
+    }
+
+    /// Internal: release the backend's active RX burst mbufs immediately once
+    /// the last borrowed `FastRxSlot` is consumed, promoted, or closed, while
+    /// keeping `active_fast_rx[..count]` / `burst_replied_mask` alive for
+    /// piggybacked reply ACK tracking until burst finish.
+    #[inline(always)]
+    pub(crate) fn maybe_release_empty_rpc_rx_burst(&mut self) {
+        let release_len = match self.rpc.as_deref_mut() {
+            Some(rpc)
+                if !rpc.in_rx_burst_loop
+                    && rpc.active_fast_rx_live == 0
+                    && rpc.active_rx_burst_len != 0 =>
+            {
+                let n = rpc.active_rx_burst_len;
+                rpc.active_rx_burst_len = 0;
+                n
+            }
+            _ => 0,
+        };
+        if release_len != 0 {
+            self.io.release_rx_burst(release_len);
+        }
+    }
+
+    /// Internal: whether native `conn_slot` has unread fast-RX bytes whose
+    /// `Event::Readable` contract must be tracked by `self.ready` (`check_ready`).
     #[inline]
     pub(crate) fn has_pending_fast_rx_slot(&self, conn_slot: usize) -> bool {
-        self.rpc.as_ref().is_some_and(|r| {
-            r.pending_fast_rx_count != 0
-                && !r.pending_fast_rx[conn_slot].is_empty()
-                && !(r.active_rx_burst_len != 0
-                    && r.native_to_core[conn_slot].burst_idx != u8::MAX)
-        })
+        let Some(r) = self.rpc.as_ref() else {
+            return false;
+        };
+        if r.active_fast_rx_live == 0 && r.pending_fast_rx_count == 0 {
+            return false;
+        }
+        if r.burst_signaled_readable {
+            return !r.pending_fast_rx[conn_slot].is_empty()
+                || (r.fast_rx_slots[conn_slot].is_active()
+                    && r.fast_rx_slots[conn_slot].generation
+                        == self.connections[conn_slot].generation);
+        }
+        r.pending_fast_rx_count != 0
+            && !r.pending_fast_rx[conn_slot].is_empty()
+            && !(r.active_fast_rx_count != 0
+                && r.native_to_core[conn_slot].burst_idx != u8::MAX)
     }
 
     /// Internal: total unread fast-RX byte count for `conn_slot` (active burst
@@ -2259,12 +1093,13 @@ impl<P: PacketIo> Network<P> {
         (truesize, segs)
     }
 
-    /// Internal: whether an RX burst from `receive_rx_burst` is still active.
+    /// Internal: whether an RX burst from `receive_rx_burst` still has borrowed
+    /// mbufs or unsettled delayed/immediate ACK tracking.
     #[inline(always)]
     pub(crate) fn has_active_rpc_rx_burst(&self) -> bool {
         self.rpc
             .as_ref()
-            .is_some_and(|r| r.active_rx_burst_len != 0)
+            .is_some_and(|r| r.active_rx_burst_len != 0 || r.active_fast_rx_count != 0)
     }
 
     /// Internal: whether any RPC TX replies are staged, buffered for coalescing,
@@ -2372,9 +1207,32 @@ impl<P: PacketIo> Network<P> {
             active: true,
         };
         rpc.conn_egress_epoch[core_slot as usize] = 0;
-        rpc.conn_rpc_flags[core_slot as usize] = 0;
+        let prev_flags = rpc.conn_rpc_flags[core_slot as usize];
+        if (prev_flags & RPC_CONN_SMALL_SEEN) != 0 {
+            rpc.small_rpc_conns = rpc.small_rpc_conns.saturating_sub(1);
+        }
+        let init_flags = if !self.config.tcp.connection.nagle {
+            RPC_CONN_NODELAY
+        } else {
+            0
+        };
+        rpc.conn_rpc_flags[core_slot as usize] = init_flags;
         if let Some(cap) = rpc.conn_send_cap.get_mut(core_slot as usize) {
             *cap = send_cap;
+        }
+    }
+
+    /// Internal: update cached Nagle / `nodelay_push` flags after `set_nodelay`.
+    #[inline]
+    pub(crate) fn set_rpc_conn_nodelay(&mut self, core: ntcp::ConnectionId, enabled: bool) {
+        if let Some(rpc) = self.rpc.as_deref_mut()
+            && let Some(flags) = rpc.conn_rpc_flags.get_mut(core.index())
+        {
+            if enabled {
+                *flags |= RPC_CONN_NODELAY | RPC_CONN_NODELAY_PUSH;
+            } else {
+                *flags &= !(RPC_CONN_NODELAY | RPC_CONN_NODELAY_PUSH);
+            }
         }
     }
 
@@ -2518,9 +1376,7 @@ impl<P: PacketIo> Network<P> {
     /// pending retry (1-branch predicted-not-taken fast check).
     #[inline(always)]
     pub(crate) fn rpc_has_handoff_pending(&self) -> bool {
-        self.rpc
-            .as_ref()
-            .is_some_and(|r| !r.handoff_pending_conns.is_empty())
+        self.rpc.as_ref().is_some_and(|r| !r.handoff.is_empty())
     }
 
     /// Whether `core_slot` currently has a memory-blocked cold handoff pending.
@@ -2564,15 +1420,15 @@ impl<P: PacketIo> Network<P> {
     }
 
     /// Cold guard for slow plain-TCP ingress (`deliver_plain_tcp_with_hash`):
-    /// if the incoming packet targets a connection whose fast TX/RX state has
-    /// not yet been handed off to cold `Endpoint`, retry handoff first and
-    /// return `true` (drop packet cleanly) ONLY while fast TX/RX/hot state is
-    /// still unsynced. When only `pending_tx_spill` remains, return `false` so
-    /// incoming ACKs reach cold `Endpoint`, free `SendBuffer`, and unblock spill
-    /// draining via `retry_pending_rpc_handoffs`.
+    /// if the incoming packet targets a connection that is still `RPC_FAST_OK`
+    /// or has unsynced fast TX/RX state or a pending cold handoff, sync it to
+    /// cold `Endpoint` first and return `true` (drop packet cleanly) ONLY while
+    /// fast TX/RX/hot state is still unsynced. When only `pending_tx_spill`
+    /// remains, return `false` so incoming ACKs reach cold `Endpoint`, free
+    /// `SendBuffer`, and unblock spill draining via `retry_pending_rpc_handoffs`.
     #[cold]
     #[inline(never)]
-    pub(crate) fn rpc_drop_if_handoff_blocked_tcp(
+    pub(crate) fn rpc_sync_or_drop_cold_tcp(
         &mut self,
         tcp: ntcp_ip::PlainTcp<'_>,
         rss_hash: u32,
@@ -2589,7 +1445,7 @@ impl<P: PacketIo> Network<P> {
         let Some(core_slot) = self.endpoint.rpc_demux_lookup(0, rss_hash, key) else {
             return false;
         };
-        if !self.is_rpc_handoff_pending(core_slot) {
+        if !self.rpc_fast_state_unsynced(core_slot) && !self.is_rpc_handoff_pending(core_slot) {
             return false;
         }
         let _ = self.sync_conn_fast_state_to_cold_at(core_slot, self.now);
@@ -2599,14 +1455,31 @@ impl<P: PacketIo> Network<P> {
     /// Cold guard for general Ethernet fallback ingress (`deliver_promoted_frame`).
     #[cold]
     #[inline(never)]
-    pub(crate) fn rpc_drop_if_handoff_blocked_raw(&mut self, frame: &[u8]) -> bool {
+    pub(crate) fn rpc_sync_or_drop_cold_raw(&mut self, frame: &[u8]) -> bool {
         let Some(key) = raw_eth_ipv4_tcp_demux_key(frame) else {
             return false;
         };
         let Some(core_slot) = self.endpoint.rpc_demux_lookup(0, 0, key) else {
             return false;
         };
-        if !self.is_rpc_handoff_pending(core_slot) {
+        if !self.rpc_fast_state_unsynced(core_slot) && !self.is_rpc_handoff_pending(core_slot) {
+            return false;
+        }
+        let _ = self.sync_conn_fast_state_to_cold_at(core_slot, self.now);
+        self.rpc_fast_state_unsynced(core_slot)
+    }
+
+    /// Cold guard for IP-layer ingress (`input` / `SharedFlows::take_handoff`).
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn rpc_sync_or_drop_cold_ip(&mut self, ip_bytes: &[u8]) -> bool {
+        let Some(key) = raw_ipv4_tcp_demux_key(ip_bytes) else {
+            return false;
+        };
+        let Some(core_slot) = self.endpoint.rpc_demux_lookup(0, 0, key) else {
+            return false;
+        };
+        if !self.rpc_fast_state_unsynced(core_slot) && !self.is_rpc_handoff_pending(core_slot) {
             return false;
         }
         let _ = self.sync_conn_fast_state_to_cold_at(core_slot, self.now);
@@ -2622,7 +1495,7 @@ impl<P: PacketIo> Network<P> {
             return Ok(0);
         }
         let effective_now = self.now.max(now);
-        let pending = self.rpc.as_ref().unwrap().handoff_pending_conns.clone();
+        let pending: Vec<u32> = self.rpc.as_ref().unwrap().handoff.pending_slots().to_vec();
         let mut completed = 0usize;
         for core_slot in pending {
             if self.sync_conn_fast_state_to_cold_at(core_slot, effective_now)? {
@@ -2634,7 +1507,7 @@ impl<P: PacketIo> Network<P> {
                 && r.burst_active
                 && r.retx_ring.live_count() == 0
                 && r.pending_fast_rx_count == 0
-                && r.handoff_pending_conns.is_empty()
+                && r.handoff.is_empty()
                 && r.pending_tx_spill.is_empty()
         }) {
             self.endpoint.rpc_invalidate_fast_all();
@@ -2659,13 +1532,10 @@ impl<P: PacketIo> Network<P> {
         now: Instant,
         is_delack: bool,
     ) -> Result<bool> {
-        let already_latched_pto = self.rpc.as_ref().is_some_and(|r| {
-            r.conn_rpc_flags
-                .get(core_slot as usize)
-                .is_some_and(|&f| (f & RPC_CONN_HANDOFF_PTO) != 0)
-        });
-        if self.sync_conn_fast_state_to_cold_at(core_slot, now)? {
-            if !already_latched_pto {
+        let (synced, promoted_in_sync) =
+            self.sync_conn_fast_state_to_cold_inner(core_slot, now)?;
+        if synced {
+            if !promoted_in_sync {
                 self.endpoint.rpc_promote_timeout(core_slot, now);
                 if let Some(rpc) = self.rpc.as_deref_mut() {
                     if is_delack {
@@ -2703,13 +1573,26 @@ impl<P: PacketIo> Network<P> {
 
     #[cold]
     #[inline(never)]
-    fn sync_conn_fast_state_to_cold_at(&mut self, core_slot: u32, now: Instant) -> Result<bool> {
+    pub(crate) fn sync_conn_fast_state_to_cold_at(
+        &mut self,
+        core_slot: u32,
+        now: Instant,
+    ) -> Result<bool> {
+        Ok(self.sync_conn_fast_state_to_cold_inner(core_slot, now)?.0)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn sync_conn_fast_state_to_cold_inner(
+        &mut self,
+        core_slot: u32,
+        now: Instant,
+    ) -> Result<(bool, bool)> {
         let idx = core_slot as usize;
-        // 0. Extract any buffered coalesced fast-TX bytes belonging to `core_slot`
-        //    non-reentrantly onto the stack (and push staged wire frames out ahead
-        //    of any subsequent cold TX) so Steps 1-5b move prior flights cleanly
-        //    and Step 6 appends these bytes strictly in FIFO order into cold
-        //    `SendBuffer` (or `pending_tx_spill` under OOM) with zero re-entrancy.
+        // 0. Extract any buffered/unpushed fast-TX bytes belonging to `core_slot`
+        //    non-reentrantly onto the stack WITHOUT emitting on the wire so Steps
+        //    1-5 move prior flights cleanly and Step 6 appends these bytes strictly
+        //    in FIFO order into cold `SendBuffer` (or `pending_tx_spill` under OOM).
         let mut pending_local = core::mem::MaybeUninit::<[u8; RPC_RETX_SLOT_BYTES]>::uninit();
         let mut pending_len = 0usize;
         let mut pending_id = RpcReadyEvent::EMPTY.conn_id;
@@ -2736,13 +1619,6 @@ impl<P: PacketIo> Network<P> {
                 );
             }
             rpc.clear_pending_tx_slot(slot_idx);
-            if self
-                .rpc
-                .as_ref()
-                .is_some_and(|r| r.tx_staged_since_flush != 0)
-            {
-                let _ = self.flush_rpc_staged_only()?;
-            }
         }
         #[allow(unsafe_code)]
         // SAFETY: `pending_local[..pending_len]` was initialized when `pending_len != 0`.
@@ -2754,7 +1630,7 @@ impl<P: PacketIo> Network<P> {
             .as_ref()
             .and_then(|r| r.core_to_native.get(idx).copied())
         else {
-            return Ok(true);
+            return Ok((true, false));
         };
         let conn_slot_opt = core_meta.active.then_some(core_meta.conn_slot as usize);
 
@@ -2773,77 +1649,9 @@ impl<P: PacketIo> Network<P> {
             self.flush_fast_conn_meta(conn_slot);
         }
 
-        // 2. Inject all live unacked TX flights from `conn_tx_fifo[core_slot]`
-        //    in exact FIFO order via `Endpoint::rpc_inject_fast_flights`
-        //    NON-DESTRUCTIVELY: detach and retire ring slots ONLY after
-        //    `rpc_inject_fast_flights` confirms `true`.
-        let had_tx = self
-            .rpc
-            .as_ref()
-            .unwrap()
-            .conn_tx_fifo
-            .get(idx)
-            .is_some_and(|f| !f.is_empty());
-        if had_tx {
-            let single_opt = {
-                let rpc = self.rpc.as_ref().unwrap();
-                rpc.retx_ring.peek_single_slot(&rpc.conn_tx_fifo[idx])
-            };
-            let injected = if let Some(single) = single_opt {
-                let rpc = self.rpc.as_ref().unwrap();
-                let slice = [rpc.retx_ring.flight_slice(single)];
-                self.endpoint.rpc_inject_fast_flights(core_slot, &slice)
-            } else {
-                let mut slots_buf = Vec::new();
-                let rpc = self.rpc.as_ref().unwrap();
-                rpc.retx_ring
-                    .collect_conn_fifo(&rpc.conn_tx_fifo[idx], &mut slots_buf);
-                let mut flights = Vec::with_capacity(slots_buf.len());
-                for &slot in &slots_buf {
-                    flights.push(rpc.retx_ring.flight_slice(slot));
-                }
-                self.endpoint.rpc_inject_fast_flights(core_slot, &flights)
-            };
-            if !injected {
-                // Atomic failure: leave every slot, byte, and original `tx_instant`
-                // untouched in `ConnTxFifo` / `RpcRetxRing` and queue for retry.
-                if pending_len != 0 {
-                    self.spill_pending_rpc_tx(pending_id, core_slot, pending_slice);
-                } else {
-                    self.rpc
-                        .as_deref_mut()
-                        .unwrap()
-                        .mark_handoff_pending(core_slot, false, false);
-                }
-                return Ok(false);
-            }
-            let rpc = self.rpc.as_deref_mut().unwrap();
-            let fifo = &mut rpc.conn_tx_fifo[idx];
-            if let Some(single) = single_opt {
-                rpc.retx_ring.commit_detach_single_slot(fifo, single);
-            } else {
-                rpc.retx_ring.commit_detach_conn_fifo(fifo);
-            }
-            rpc.clear_delack_slot(core_slot);
-            // If an earlier PTO/delack attempt was latched while TX handoff was
-            // blocked, arm cold loss timers immediately now that flights landed.
-            if let Some(flags) = rpc.conn_rpc_flags.get_mut(idx)
-                && (*flags & RPC_CONN_HANDOFF_PTO) != 0
-            {
-                let is_delack = (*flags & RPC_CONN_HANDOFF_DELACK) != 0;
-                *flags &= !(RPC_CONN_HANDOFF_PTO | RPC_CONN_HANDOFF_DELACK);
-                if is_delack {
-                    rpc.stats.delack_promotions += 1;
-                } else {
-                    rpc.stats.pto_promotions += 1;
-                }
-                self.endpoint.rpc_promote_timeout(core_slot, now);
-            }
-        }
-
-        // 3. Inject all queued unread fast-RX frames from `pending_fast_rx[conn_slot]`
-        //    atomically into cold `Connection::receive` via `rpc_inject_unread_rx_batch`.
-        if let Some(conn_slot) = conn_slot_opt {
+        // Discard unread fast-RX frames of a closed/aborted/stale connection
+        // before invoking the shared atomic handoff state machine.
+        let (rx_conn_slot, had_live_pending_rx) = if let Some(conn_slot) = conn_slot_opt {
             let has_pending = self.rpc.as_ref().unwrap().pending_fast_rx_count != 0
                 && !self.rpc.as_ref().unwrap().pending_fast_rx[conn_slot].is_empty();
             if has_pending {
@@ -2852,95 +1660,89 @@ impl<P: PacketIo> Network<P> {
                         .value
                         .as_ref()
                         .is_some_and(|c| !c.close_requested && !c.abort_requested && !c.released);
-                let mut frames_vec = {
+                if live {
+                    (Some(conn_slot), true)
+                } else {
                     let rpc = self.rpc.as_deref_mut().unwrap();
-                    let q = &mut rpc.pending_fast_rx[conn_slot];
-                    let v = q.drain_to_options();
-                    rpc.pending_fast_rx_count -= 1;
-                    v
-                };
-                if live && !frames_vec.is_empty() {
-                    let injected = self.endpoint.rpc_inject_unread_rx_batch(
-                        core_slot,
-                        &mut frames_vec,
-                        self.now,
-                    );
-                    if injected == frames_vec.len() {
-                        self.collect_core_events();
-                        if let Some(conn) = self.connections[conn_slot].value.as_mut() {
-                            conn.pending_events |= READABLE;
-                            self.ready.push(conn_slot);
-                        }
-                        self.clear_empty_reader_slot(conn_slot);
-                    } else {
-                        // Refused (atomic: every frame untouched): restore into
-                        // `pending_fast_rx`, keep `READABLE`, and mark pending so
-                        // slow RX does not overtake unread fast-RX frames.
-                        let rpc = self.rpc.as_deref_mut().unwrap();
-                        let q = &mut rpc.pending_fast_rx[conn_slot];
-                        let was_empty = q.is_empty();
-                        for frame in frames_vec.into_iter().flatten() {
-                            q.push_back(frame);
-                        }
-                        if was_empty && !q.is_empty() {
-                            rpc.pending_fast_rx_count += 1;
-                        }
-                        if pending_len != 0 {
-                            self.spill_pending_rpc_tx(pending_id, core_slot, pending_slice);
-                        } else {
-                            rpc.mark_handoff_pending(core_slot, false, false);
-                        }
-                        if let Some(conn) = self.connections[conn_slot].value.as_mut() {
-                            conn.pending_events |= READABLE;
-                            self.ready.push(conn_slot);
-                        }
-                        self.clear_empty_reader_slot(conn_slot);
-                        return Ok(false);
+                    if rpc.pending_fast_rx[conn_slot].clear() {
+                        rpc.pending_fast_rx_count -= 1;
                     }
+                    (None, false)
                 }
+            } else {
+                (None, false)
             }
-        }
+        } else {
+            (None, false)
+        };
 
-        // 4. Clear any pending delayed-ACK tracker entry.
-        self.rpc.as_deref_mut().unwrap().clear_delack_slot(core_slot);
+        // 2-5. Shared audited atomic handoff (`ntcp-rpc-fast::sync_core_slot_to_cold`):
+        //      injects live TX flights, unread fast-RX frames, clears delack, syncs
+        //      `HotRpcConn` to cold, and fires any latched PTO/delack promotion.
+        let outcome = {
+            let rpc = self.rpc.as_deref_mut().unwrap();
+            let retx_ring = rpc.retx_ring.as_mut();
+            let fifo = rpc.conn_tx_fifo.get_mut(idx);
+            let pending_rx = rx_conn_slot.map(|cs| &mut rpc.pending_fast_rx[cs]);
+            let delack_ring = rpc.delack_ring.as_mut();
+            let conn_delack_slot = rpc.conn_delack_slot.get_mut(idx);
+            sync_core_slot_to_cold(
+                &mut self.endpoint,
+                retx_ring,
+                fifo,
+                pending_rx,
+                delack_ring,
+                conn_delack_slot,
+                &mut rpc.handoff,
+                core_slot,
+                now,
+            )
+        };
 
-        // 5. If `HotRpcConn` is still `fast_ok()` (0 flights and 0 unread RX),
-        //    sync hot state to cold and clear `RPC_FAST_OK` without wiping
-        //    `meta.neigh_id`.
-        if self
-            .endpoint
-            .rpc_slot_hot(core_slot)
-            .is_some_and(|hot| hot.fast_ok())
-        {
-            if !self.endpoint.rpc_inject_fast_flights(core_slot, &[]) {
+        let promoted_in_sync = match outcome {
+            HandoffOutcome::Blocked => {
+                if had_live_pending_rx && let Some(conn_slot) = rx_conn_slot {
+                    if let Some(conn) = self.connections[conn_slot].value.as_mut() {
+                        conn.pending_events |= READABLE;
+                        self.ready.push(conn_slot);
+                    }
+                    self.clear_empty_reader_slot(conn_slot);
+                }
                 if pending_len != 0 {
                     self.spill_pending_rpc_tx(pending_id, core_slot, pending_slice);
-                } else {
-                    self.rpc
-                        .as_deref_mut()
-                        .unwrap()
-                        .mark_handoff_pending(core_slot, false, false);
                 }
-                return Ok(false);
+                return Ok((false, false));
             }
-        }
-
-        // 5b. Cold `Endpoint` now owns 100% of fast TX flights, unread fast-RX,
-        //     and `HotRpcConn` state. Fire any latched PTO/delack promotion now
-        //     so cold timers never stall behind `pending_tx_spill`.
-        if let Some(flags) = self.rpc.as_deref_mut().unwrap().conn_rpc_flags.get_mut(idx)
-            && (*flags & RPC_CONN_HANDOFF_PTO) != 0
-        {
-            let is_delack = (*flags & RPC_CONN_HANDOFF_DELACK) != 0;
-            *flags &= !(RPC_CONN_HANDOFF_PTO | RPC_CONN_HANDOFF_DELACK);
-            let rpc = self.rpc.as_deref_mut().unwrap();
-            if is_delack {
-                rpc.stats.delack_promotions += 1;
-            } else {
-                rpc.stats.pto_promotions += 1;
+            HandoffOutcome::Synced {
+                rx_injected,
+                pto_promoted,
+                delack_promoted,
+                ..
+            } => {
+                let rpc = self.rpc.as_deref_mut().unwrap();
+                if had_live_pending_rx
+                    && let Some(conn_slot) = rx_conn_slot
+                    && rpc.pending_fast_rx[conn_slot].is_empty()
+                {
+                    rpc.pending_fast_rx_count -= 1;
+                }
+                if pto_promoted {
+                    rpc.stats.pto_promotions += 1;
+                }
+                if delack_promoted {
+                    rpc.stats.delack_promotions += 1;
+                }
+                if rx_injected && let Some(conn_slot) = rx_conn_slot {
+                    self.collect_core_events();
+                    if let Some(conn) = self.connections[conn_slot].value.as_mut() {
+                        conn.pending_events |= READABLE;
+                        self.ready.push(conn_slot);
+                    }
+                    self.clear_empty_reader_slot(conn_slot);
+                }
+                pto_promoted || delack_promoted
             }
-            self.endpoint.rpc_promote_timeout(core_slot, now);
-        }
+        };
 
         // 6. Drain any older cold-spilled coalesced TX bytes strictly AFTER fast
         //    TX/RX and `HotRpcConn` state are synced into cold `Endpoint`, then
@@ -2959,12 +1761,12 @@ impl<P: PacketIo> Network<P> {
                     .unwrap()
                     .mark_handoff_pending(core_slot, false, false);
             }
-            return Ok(false);
+            return Ok((false, promoted_in_sync));
         }
         if pending_len != 0
             && !self.write_pending_tx_to_cold_or_spill(pending_id, core_slot, pending_slice)
         {
-            return Ok(false);
+            return Ok((false, promoted_in_sync));
         }
 
         let _ = self
@@ -2973,7 +1775,7 @@ impl<P: PacketIo> Network<P> {
             .unwrap()
             .clear_handoff_pending(core_slot);
 
-        Ok(true)
+        Ok((true, promoted_in_sync))
     }
 
     /// Internal: retire any live `RpcRetxRing` flights and unread fast-RX
@@ -3044,18 +1846,6 @@ impl<P: PacketIo> Network<P> {
             return;
         }
         let core_slot = core.index() as u32;
-        if !is_abort {
-            // Graceful close: flush any buffered coalesced fast-TX bytes BEFORE
-            // clearing active side-table mappings or queuing FIN on cold `Endpoint`.
-            let _ = self.flush_pending_rpc_tx_for_core(core_slot);
-            if self
-                .rpc
-                .as_ref()
-                .is_some_and(|r| r.tx_staged_since_flush != 0)
-            {
-                let _ = self.flush_rpc_staged_only();
-            }
-        }
         self.flush_fast_conn_meta(conn_slot);
         if let Some(rpc) = self.rpc.as_deref_mut() {
             rpc.mark_burst_conn_done(conn_slot);
@@ -3066,6 +1856,45 @@ impl<P: PacketIo> Network<P> {
             if rpc.pending_fast_rx[conn_slot].clear() {
                 rpc.pending_fast_rx_count -= 1;
             }
+        }
+        // `#263` §3.3: release active RX burst mbufs immediately if the last
+        // borrowed slot just cleared.
+        self.maybe_release_empty_rpc_rx_burst();
+
+        if !is_abort {
+            // `#263` §3.2: graceful close MUST NOT emit wire TX from `close()`.
+            // Sync any unpushed/autocorked `pending_tx` and live `conn_tx_fifo`
+            // flights into cold `SendBuffer` non-destructively BEFORE clearing
+            // side-table mappings so the next `drive()` emits data + FIN cleanly.
+            let synced = self.sync_rpc_conn_to_cold(core);
+            if let Some(rpc) = self.rpc.as_deref_mut() {
+                let generation = rpc.native_to_core[conn_slot].generation;
+                rpc.native_to_core[conn_slot].active = false;
+                let cmeta = &mut rpc.core_to_native[core_slot as usize];
+                if cmeta.conn_slot == conn_slot as u32 && cmeta.generation == generation {
+                    cmeta.active = false;
+                }
+                if let Some(entry) = rpc.conn_egress_epoch.get_mut(core_slot as usize) {
+                    *entry = 0;
+                }
+                if let Some(entry) = rpc.conn_rpc_flags.get_mut(core_slot as usize) {
+                    if (*entry & RPC_CONN_SMALL_SEEN) != 0 {
+                        rpc.small_rpc_conns = rpc.small_rpc_conns.saturating_sub(1);
+                    }
+                    if synced {
+                        *entry = 0;
+                    } else {
+                        *entry &= !RPC_CONN_SMALL_SEEN;
+                    }
+                }
+            }
+            if synced {
+                self.invalidate_rpc_slot(core_slot);
+            }
+            return;
+        }
+
+        if let Some(rpc) = self.rpc.as_deref_mut() {
             let generation = rpc.native_to_core[conn_slot].generation;
             rpc.native_to_core[conn_slot].active = false;
             let cmeta = &mut rpc.core_to_native[core_slot as usize];
@@ -3075,62 +1904,72 @@ impl<P: PacketIo> Network<P> {
             if let Some(entry) = rpc.conn_egress_epoch.get_mut(core_slot as usize) {
                 *entry = 0;
             }
-            if is_abort {
-                rpc.clear_delack_slot(core_slot);
-                rpc.discard_pending_tx_for_core(core_slot);
-                let _ = rpc.clear_handoff_pending(core_slot);
-                if let Some(fifo) = rpc.conn_tx_fifo.get_mut(core_slot as usize)
-                    && !fifo.is_empty()
-                {
-                    rpc.retx_ring.commit_detach_conn_fifo(fifo);
-                }
-                if let Some(entry) = rpc.conn_rpc_flags.get_mut(core_slot as usize) {
-                    *entry = 0;
-                }
-            }
-        }
-        if is_abort {
-            self.remove_rpc_flow_mark_for_slot(core_slot);
-            self.invalidate_rpc_slot(core_slot);
-            return;
-        }
-        // Graceful close: hand off any live unacked TX flights non-destructively.
-        if self.sync_rpc_conn_to_cold(core) {
-            if let Some(rpc) = self.rpc.as_deref_mut()
-                && let Some(entry) = rpc.conn_rpc_flags.get_mut(core_slot as usize)
+            rpc.clear_delack_slot(core_slot);
+            rpc.discard_pending_tx_for_core(core_slot);
+            let _ = rpc.clear_handoff_pending(core_slot);
+            if let Some(fifo) = rpc.conn_tx_fifo.get_mut(core_slot as usize)
+                && !fifo.is_empty()
+                && let Some(ring) = rpc.retx_ring.as_mut()
             {
+                ring.commit_detach_conn_fifo(fifo);
+            }
+            if let Some(entry) = rpc.conn_rpc_flags.get_mut(core_slot as usize) {
+                if (*entry & RPC_CONN_SMALL_SEEN) != 0 {
+                    rpc.small_rpc_conns = rpc.small_rpc_conns.saturating_sub(1);
+                }
                 *entry = 0;
             }
-            self.invalidate_rpc_slot(core_slot);
         }
+        self.remove_rpc_flow_mark_for_slot(core_slot);
+        self.invalidate_rpc_slot(core_slot);
     }
 
     /// Internal: record that `core` exchanged a small RPC payload
-    /// (`<= RPC_RETX_SLOT_BYTES`) while burst RPC mode is active.
+    /// (`<= RPC_SMALL_GRADUATE_BYTES`) while RPC fast mode is enabled.
     /// Returns `true` if `RPC_CONN_SMALL_SEEN` was newly set.
     #[inline]
     pub(crate) fn mark_small_rpc_conn(&mut self, core: ntcp::ConnectionId) -> bool {
         if let Some(rpc) = self.rpc.as_deref_mut()
             && rpc.enabled
-            && rpc.burst_active
             && let Some(flags) = rpc.conn_rpc_flags.get_mut(core.index())
         {
+            *flags &= !RPC_CONN_LARGE_SEEN;
             let was_set = (*flags & RPC_CONN_SMALL_SEEN) != 0;
-            *flags |= RPC_CONN_SMALL_SEEN;
+            if !was_set {
+                *flags |= RPC_CONN_SMALL_SEEN;
+                rpc.small_rpc_conns += 1;
+            }
             return !was_set;
         }
         false
+    }
+
+    /// Internal: 2-step Bulk hysteresis — an occasional large (> 1,460 B) reply
+    /// on an RPC connection sets `RPC_CONN_LARGE_SEEN` while preserving
+    /// `RPC_CONN_SMALL_SEEN` so the connection re-graduates immediately after
+    /// one large value; a second consecutive large op clears `RPC_CONN_SMALL_SEEN`
+    /// so sustained Bulk flows stop retrying graduation.
+    #[inline]
+    pub(crate) fn clear_small_rpc_conn(&mut self, core: ntcp::ConnectionId) {
+        if let Some(rpc) = self.rpc.as_deref_mut()
+            && rpc.small_rpc_conns != 0
+            && let Some(flags) = rpc.conn_rpc_flags.get_mut(core.index())
+            && (*flags & RPC_CONN_SMALL_SEEN) != 0
+        {
+            if (*flags & RPC_CONN_LARGE_SEEN) != 0 {
+                *flags &= !(RPC_CONN_SMALL_SEEN | RPC_CONN_LARGE_SEEN);
+                rpc.small_rpc_conns -= 1;
+            } else {
+                *flags |= RPC_CONN_LARGE_SEEN;
+            }
+        }
     }
 
     /// Internal: mark `core` as a small-RPC connection and attempt one-time
     /// fast-egress graduation.
     #[inline]
     pub(crate) fn note_small_rpc_activity(&mut self, core: ntcp::ConnectionId) {
-        if !self
-            .rpc
-            .as_ref()
-            .is_some_and(|r| r.enabled && r.burst_active)
-        {
+        if !self.rpc.as_ref().is_some_and(|r| r.enabled) {
             return;
         }
         self.mark_small_rpc_conn(core);
@@ -3140,17 +1979,16 @@ impl<P: PacketIo> Network<P> {
     /// Internal: prepare/graduate an established small-RPC connection onto
     /// `RPC_FAST_OK` and install an optional A6 hardware `rte_flow` MARK rule.
     ///
-    /// No-ops immediately when `NTCP_RPC_FAST` burst mode is inactive, when
-    /// the connection has never exchanged a small (`<= 256 B`) RPC payload
-    /// (preventing Bulk RX/TX thrash), or when fast egress was already
-    /// published under the current valid egress epoch (`Endpoint` auto-arms
-    /// `RPC_FAST_OK` internally on `read()` / `refresh_in_turn()`).
+    /// No-ops immediately when RPC fast mode is disabled, when the connection
+    /// has never exchanged a small (`<= 256 B`) RPC payload (preventing Bulk
+    /// RX/TX thrash), or when fast egress was already published under the
+    /// current valid egress epoch.
     #[inline]
     pub(crate) fn maybe_graduate_rpc_fast(&mut self, core: ntcp::ConnectionId) {
         let Some(rpc) = self.rpc.as_ref() else {
             return;
         };
-        if !rpc.enabled || !rpc.burst_active {
+        if !rpc.enabled {
             return;
         }
         let core_slot = core.index() as u32;
@@ -3163,8 +2001,11 @@ impl<P: PacketIo> Network<P> {
             .rpc_slot_hot(core_slot)
             .is_some_and(|hot| hot.fast_ok())
         {
-            if rpc.conn_flow_mark[idx] == 0
-                && (rpc.conn_rpc_flags[idx] & RPC_CONN_FLOW_MARK_TRIED) == 0
+            if !rpc.burst_active {
+                self.rpc.as_deref_mut().unwrap().burst_active = true;
+            }
+            if self.rpc.as_ref().unwrap().conn_flow_mark[idx] == 0
+                && (self.rpc.as_ref().unwrap().conn_rpc_flags[idx] & RPC_CONN_FLOW_MARK_TRIED) == 0
             {
                 self.maybe_install_rpc_flow_mark(core, core_slot);
             }
@@ -3181,6 +2022,9 @@ impl<P: PacketIo> Network<P> {
         // completely while the connection is recovering or otherwise ineligible
         // (~612 cyc/req saved on cold pipelined paths).
         if self.endpoint.rpc_fast_candidate_quick(core) {
+            if self.rpc.as_deref_mut().unwrap().retx_ring.get_or_init().is_err() {
+                return;
+            }
             if self.host.rpc_egress_table().is_none() {
                 self.rpc.as_deref_mut().unwrap().bump_egress_epoch();
             }
@@ -3198,6 +2042,7 @@ impl<P: PacketIo> Network<P> {
                     .rpc_slot_hot(core_slot)
                     .is_some_and(|hot| hot.fast_ok())
                 {
+                    self.rpc.as_deref_mut().unwrap().burst_active = true;
                     self.maybe_install_rpc_flow_mark(core, core_slot);
                 }
             }
@@ -3235,12 +2080,15 @@ impl<P: PacketIo> Network<P> {
         // or scratch buffers so a full ring skips graduation cleanly in O(1).
         let free_run = {
             let rpc = self.rpc.as_deref_mut().unwrap();
-            let mut run = rpc.retx_ring.free_tail_run();
-            while run < RPC_GRADUATE_MAX_FLIGHTS && rpc.retx_ring.active_cap() < RPC_RETX_SLOTS {
-                if !rpc.retx_ring.expand_active_window(&mut rpc.conn_tx_fifo) {
+            let Ok(ring) = rpc.retx_ring.get_or_init() else {
+                return;
+            };
+            let mut run = ring.free_tail_run();
+            while run < RPC_GRADUATE_MAX_FLIGHTS && ring.active_cap() < RPC_RETX_SLOTS {
+                if !ring.expand_active_window(&mut rpc.conn_tx_fifo) {
                     break;
                 }
-                run = rpc.retx_ring.free_tail_run();
+                run = ring.free_tail_run();
             }
             run.min(RPC_GRADUATE_MAX_FLIGHTS)
         };
@@ -3265,6 +2113,7 @@ impl<P: PacketIo> Network<P> {
             .rpc_slot_hot(core_slot)
             .is_some_and(|hot| hot.fast_ok())
         {
+            self.rpc.as_deref_mut().unwrap().burst_active = true;
             self.maybe_install_rpc_flow_mark(core, core_slot);
             return;
         }
@@ -3319,14 +2168,15 @@ impl<P: PacketIo> Network<P> {
             && count != 0
         {
             let rpc = self.rpc.as_deref_mut().unwrap();
-            let had_other_live = rpc.retx_ring.live_count() != 0;
+            let ring = rpc.retx_ring.as_mut().expect("initialized above");
+            let had_other_live = ring.live_count() != 0;
             let fifo = &mut rpc.conn_tx_fifo[idx];
             debug_assert!(fifo.is_empty());
             for f in &out_flights[..count] {
                 let off = f.payload_offset as usize;
                 let len = usize::from(f.payload_len);
-                debug_assert!(rpc.retx_ring.next_slot_occupied().is_none());
-                let _ = rpc.retx_ring.alloc_slot_for_conn(
+                debug_assert!(ring.next_slot_occupied().is_none());
+                let _ = ring.alloc_slot_for_conn(
                     fifo,
                     core_slot,
                     f.tx_instant,
@@ -3336,7 +2186,7 @@ impl<P: PacketIo> Network<P> {
                 );
             }
             if had_other_live {
-                rpc.retx_ring.note_out_of_order_tx();
+                ring.note_out_of_order_tx();
             }
             rpc.pto_deferred_until = 0;
         }
@@ -3346,37 +2196,44 @@ impl<P: PacketIo> Network<P> {
             rpc.extract_payload_scratch = payload_buf;
         }
         if count_opt.is_some() {
+            self.rpc.as_deref_mut().unwrap().burst_active = true;
             self.maybe_install_rpc_flow_mark(core, core_slot);
         }
     }
 
-    /// Internal: prepare before a slow `Network::drive(now, budget)` call.
-    /// Finishes any active fast RX burst and, when `budget.receive != 0`,
-    /// retires all live `RpcRetxRing` flights and queued `pending_fast_rx`
-    /// frames into cold `Endpoint` so slow ingress preserves exact byte order
-    /// and receive-window accounting on hot->cold transitions.
+    /// Internal: settle any previous RPC RX burst or coalesced/staged fast-TX
+    /// at the beginning of `Network::drive(now, budget)` (after `advance_time`
+    /// and `tx_epoch += 1`).
+    ///
+    /// When `rpc.enabled == true`, keeps all healthy `RPC_FAST_OK` connections
+    /// hot on the fast path (transparently served by `drive_rx_burst_rpc`).
+    /// Only when `rpc.enabled == false` with lingering state (`burst_active`)
+    /// does `receive_budget != 0` retire remaining fast connections to cold.
+    ///
+    /// Returns the number of wire frames transmitted during this settle pass
+    /// (already counted in `self.counters.transmitted`; caller adds to
+    /// `DriveReport.transmitted` without double-counting `self.counters`).
     #[inline(always)]
-    pub(crate) fn prepare_slow_drive(&mut self, receive_budget: usize) -> Result<()> {
+    pub(crate) fn prepare_drive_rpc(&mut self, receive_budget: usize) -> Result<usize> {
         if !self.rpc.as_ref().is_some_and(|r| r.burst_active) {
-            return Ok(());
+            return Ok(0);
         }
-        self.prepare_slow_drive_active(receive_budget)
+        self.prepare_drive_rpc_active(receive_budget)
     }
 
-    #[cold]
     #[inline(never)]
-    fn prepare_slow_drive_active(&mut self, receive_budget: usize) -> Result<()> {
+    fn prepare_drive_rpc_active(&mut self, receive_budget: usize) -> Result<usize> {
+        let tx_before = self.counters.transmitted;
         if self.has_active_rpc_rx_burst() {
             self.finish_rpc_rx_burst()?;
+        } else {
+            self.flush_pending_rpc_tx_if_any()?;
+            let _ = self.flush_rpc_staged_only()?;
         }
-        self.flush_pending_rpc_tx_if_any()?;
-        self.rpc.as_deref_mut().unwrap().egress_valid = false;
-        // Only retire all live fast connections when slow `drive()` will
-        // actually consume ingress (`receive_budget != 0`). Egress/timer-only
-        // `drive(now, receive=0)` calls never touch `self.retained` or
-        // `self.inlet` and MUST NOT demote unrelated healthy `RPC_FAST_OK`
-        // connections!
-        if receive_budget != 0 {
+        let rpc = self.rpc.as_deref_mut().unwrap();
+        rpc.egress_valid = false;
+        let disabled = !rpc.enabled;
+        if disabled && receive_budget != 0 {
             if self
                 .rpc
                 .as_ref()
@@ -3392,44 +2249,75 @@ impl<P: PacketIo> Network<P> {
                 self.flush_all_pending_fast_rx_to_cold();
             }
         }
-        Ok(())
+        Ok((self.counters.transmitted - tx_before) as usize)
     }
 
-    /// Internal: earliest fast-path timer deadline (delayed ACK or TX PTO) for
-    /// `Network::timer_deadline()`. Returns `None` immediately when `!burst_active`.
+    /// Internal: earliest fast-path timer deadline (delayed ACK, active-burst
+    /// unreplied delayed ACK, or TX PTO) for `Network::timer_deadline()`.
+    /// Returns `None` immediately when `!burst_active`.
     #[inline]
     pub(crate) fn rpc_timer_deadline(&self) -> Option<Instant> {
         let rpc = self.rpc.as_ref()?;
         if !rpc.burst_active {
             return None;
         }
-        let delack = rpc.delack_ring.earliest_deadline();
-        let retx = self.rpc_retx_timer_deadline(rpc);
-        match (delack, retx) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
+        let mut best = rpc.delack_ring.earliest_deadline();
+        if let Some(burst_delack) = self.rpc_active_burst_delack_deadline(rpc) {
+            best = Some(best.map_or(burst_delack, |b| b.min(burst_delack)));
         }
+        if let Some(retx) = self.rpc_retx_timer_deadline(rpc) {
+            best = Some(best.map_or(retx, |b| b.min(retx)));
+        }
+        best
+    }
+
+    #[inline]
+    fn rpc_active_burst_delack_deadline(&self, rpc: &RpcBurstState) -> Option<Instant> {
+        let count = rpc.active_fast_rx_count;
+        if count == 0 {
+            return None;
+        }
+        let full_mask = if count >= 32 {
+            u32::MAX
+        } else {
+            (1u32 << count) - 1
+        };
+        let mut unreplied = full_mask & !rpc.burst_replied_mask;
+        if unreplied == 0 {
+            return None;
+        }
+        let timebase = self.config.tcp.connection.timebase;
+        let rx_instant = rpc.burst_now_instant;
+        let mut best: Option<Instant> = None;
+        while unreplied != 0 {
+            let idx = unreplied.trailing_zeros() as usize;
+            unreplied &= unreplied - 1;
+            let core_slot = rpc.active_fast_rx[idx].core_slot;
+            if !rpc.core_to_native[core_slot as usize].active {
+                continue;
+            }
+            if !self
+                .endpoint
+                .rpc_slot_hot(core_slot)
+                .is_some_and(|h| h.fast_ok())
+            {
+                continue;
+            }
+            let delay_us = self.endpoint.rpc_delayed_ack_us(core_slot);
+            let due_at = rx_instant.saturating_add(ticks_from_us(timebase, u64::from(delay_us)));
+            best = Some(best.map_or(due_at, |b| b.min(due_at)));
+        }
+        best
     }
 
     #[inline]
     fn rpc_retx_timer_deadline(&self, rpc: &RpcBurstState) -> Option<Instant> {
-        if rpc.retx_ring.live_count() == 0 {
+        let ring = rpc.retx_ring.as_ref()?;
+        if ring.live_count() == 0 {
             return None;
         }
         let pto_ticks = ticks_from_us(self.config.tcp.connection.timebase, u64::from(rpc.min_pto_us));
-        if rpc.retx_ring.live_count() == 1 && !rpc.retx_ring.has_out_of_order_tx {
-            let (cs, tx_at) = rpc.retx_ring.oldest_live_entry()?;
-            if rpc.is_handoff_pending(cs) {
-                return None;
-            }
-            let floor = tx_at.saturating_add(pto_ticks);
-            return Some(
-                self.endpoint
-                    .rpc_flight_pto_deadline(cs)
-                    .map_or(floor, |d| d.max(floor)),
-            );
-        }
-        rpc.retx_ring.earliest_exact_deadline(|cs, tx_at| {
+        ring.earliest_exact_deadline(|cs, tx_at| {
             if rpc.is_handoff_pending(cs) {
                 return None;
             }
@@ -3460,18 +2348,15 @@ impl<P: PacketIo> Network<P> {
         let mut min_deferred: Option<Instant> = None;
         let earliest_future = {
             let rpc = self.rpc.as_ref().unwrap();
-            let flags = &rpc.conn_rpc_flags;
-            let has_pending = !rpc.handoff_pending_conns.is_empty();
+            let Some(ring) = rpc.retx_ring.as_ref() else {
+                return Ok((0, false));
+            };
+            let handoff = &rpc.handoff;
             let endpoint = &self.endpoint;
-            rpc.retx_ring.scan_floor_expired(
+            ring.scan_floor_expired(
                 now,
                 pto_ticks,
-                |cs| {
-                    has_pending
-                        && flags
-                            .get(cs as usize)
-                            .is_some_and(|&f| (f & RPC_CONN_HANDOFF_PENDING) != 0)
-                },
+                |cs| handoff.is_pending(cs),
                 |cs| {
                     if let Some(deadline) = endpoint.rpc_flight_pto_deadline(cs)
                         && now < deadline
@@ -3516,33 +2401,42 @@ impl<P: PacketIo> Network<P> {
         Ok((promoted, blocked))
     }
 
-    /// Internal: promote any due fast-path delayed-ACK or TX PTO entries at `now`
-    /// into cold `Endpoint` timers (called from `Network::drive_inner` when
-    /// `burst_active`, so waking at `Network::next_deadline()` and running
-    /// `Network::drive(now, receive=0)` fires fast-path timers cleanly).
+    /// Inline 2-branch pre-RX timer check for `Network::drive_inner`: retries
+    /// memory-blocked handoffs and promotes any due fast-path delayed ACKs.
+    #[inline(always)]
+    pub(crate) fn drive_promote_due_rpc_delacks(&mut self, now: Instant) {
+        let needs_work = self.rpc.as_ref().is_some_and(|r| {
+            r.burst_active
+                && (!r.handoff.is_empty()
+                    || r.delack_ring
+                        .earliest_deadline()
+                        .is_some_and(|d| d <= now))
+        });
+        if needs_work {
+            core::hint::cold_path();
+            self.promote_due_rpc_delacks_cold(now);
+        }
+    }
+
     #[cold]
     #[inline(never)]
-    pub(crate) fn promote_due_rpc_timers(&mut self, now: Instant) {
-        let timebase = self.config.tcp.connection.timebase;
-        if self.rpc.is_none() {
-            return;
-        }
+    fn promote_due_rpc_delacks_cold(&mut self, now: Instant) {
         if self.rpc_has_handoff_pending() {
             let _ = self.retry_pending_rpc_handoffs(now);
         }
         if self
             .rpc
             .as_ref()
-            .unwrap()
-            .delack_ring
-            .earliest_deadline()
-            .is_some_and(|d| d <= now)
+            .is_some_and(|r| r.delack_ring.earliest_deadline().is_some_and(|d| d <= now))
         {
             let mut promoted = 0usize;
             while promoted < MAX_TIMEOUT_PROMOTIONS_PER_BURST {
                 let popped = {
                     let rpc = self.rpc.as_deref_mut().unwrap();
-                    let Some((core_slot, dslot)) = rpc.delack_ring.pop_due(now) else {
+                    let Some(ring) = rpc.delack_ring.as_mut() else {
+                        break;
+                    };
+                    let Some((core_slot, dslot)) = ring.pop_due(now) else {
                         break;
                     };
                     if let Some(entry) = rpc.conn_delack_slot.get_mut(core_slot as usize)
@@ -3564,35 +2458,56 @@ impl<P: PacketIo> Network<P> {
                 }
             }
         }
-        if self.rpc.as_ref().unwrap().retx_ring.live_count() != 0 {
-            let pto_ticks = ticks_from_us(timebase, u64::from(self.rpc.as_ref().unwrap().min_pto_us));
-            let needs_check = self
-                .rpc
-                .as_deref_mut()
-                .unwrap()
-                .retx_ring
-                .oldest_reached_floor(now, pto_ticks);
-            if needs_check {
-                let _ = self.promote_due_rpc_retx_timeouts(
-                    now,
-                    pto_ticks,
-                    MAX_TIMEOUT_PROMOTIONS_PER_BURST,
-                );
+    }
+
+    /// Inline O(1) post-RX PTO check for `Network::drive_inner`: runs AFTER
+    /// `drive_receive` so incoming ACKs retire `RpcRetxRing` flights first!
+    /// Returns `true` if any fast-TX flight was promoted to cold timers so
+    /// `drive_inner` runs `endpoint.on_timeout` before `drive_egress` and
+    /// emits the retransmit in the same `drive()`.
+    #[inline(always)]
+    pub(crate) fn drive_promote_due_rpc_pto(&mut self, now: Instant) -> bool {
+        let has_flights = self
+            .rpc
+            .as_ref()
+            .is_some_and(|r| r.burst_active && r.retx_ring.live_count() != 0);
+        if !has_flights {
+            return false;
+        }
+        let timebase = self.config.tcp.connection.timebase;
+        let pto_ticks = ticks_from_us(timebase, u64::from(self.rpc.as_ref().unwrap().min_pto_us));
+        let needs_check = {
+            let rpc = self.rpc.as_deref_mut().unwrap();
+            now >= rpc.pto_deferred_until
+                && rpc
+                    .retx_ring
+                    .as_mut()
+                    .is_some_and(|ring| ring.oldest_reached_floor(now, pto_ticks))
+        };
+        if needs_check {
+            core::hint::cold_path();
+            if let Ok((promoted, _)) = self.promote_due_rpc_retx_timeouts(
+                now,
+                pto_ticks,
+                MAX_TIMEOUT_PROMOTIONS_PER_BURST,
+            ) {
+                return promoted != 0;
             }
         }
+        false
     }
 
     #[cold]
     #[inline(never)]
     fn retire_all_rpc_tx_to_cold(&mut self) {
-        let Some(rpc) = self.rpc.as_ref() else {
+        let Some(ring) = self.rpc.as_ref().and_then(|r| r.retx_ring.as_ref()) else {
             return;
         };
-        if rpc.retx_ring.live_count() == 0 {
+        if ring.live_count() == 0 {
             return;
         }
         let mut live_conns = Vec::new();
-        rpc.retx_ring.collect_live_core_slots(&mut live_conns);
+        ring.collect_live_core_slots(&mut live_conns);
         for core_slot in live_conns {
             if self
                 .rpc
@@ -3645,12 +2560,14 @@ impl<P: PacketIo> Network<P> {
             let burst_len = rpc.active_rx_burst_len;
             rpc.clear_all_pending_tx();
             rpc.pending_tx_spill.clear();
+            rpc.active_fast_rx_count = 0;
+            rpc.active_fast_rx_live = 0;
+            rpc.active_rx_burst_len = 0;
+            rpc.burst_replied_mask = 0;
+            rpc.burst_immediate_ack_mask = 0;
+            rpc.burst_signaled_readable = false;
+            rpc.in_rx_burst_loop = false;
             if burst_len != 0 {
-                rpc.active_fast_rx_count = 0;
-                rpc.active_fast_rx_live = 0;
-                rpc.active_rx_burst_len = 0;
-                rpc.burst_replied_mask = 0;
-                rpc.burst_immediate_ack_mask = 0;
                 self.io.release_rx_burst(burst_len);
             }
         }
@@ -3722,8 +2639,14 @@ impl<P: PacketIo> Network<P> {
                 let bytes = unsafe { core::slice::from_raw_parts(slot.payload_ptr, payload_len) };
                 RxFrame::copy_from_slice(bytes)
             }
-            Err(error) => return Err(self.stop_with_error(error)),
+            Err(error) => {
+                self.maybe_release_empty_rpc_rx_burst();
+                return Err(self.stop_with_error(error));
+            }
         };
+        // `#263` §3.3: release active RX burst mbufs immediately once the last
+        // borrowed slot is promoted/copied out of the burst.
+        self.maybe_release_empty_rpc_rx_burst();
         if let Some(rpc) = self.rpc.as_deref_mut() {
             rpc.native_to_core[id.slot].read_cursor_delta += frame.len() as u64;
         }
@@ -3855,7 +2778,10 @@ impl<P: PacketIo> Network<P> {
             while summary.timeouts_promoted < MAX_TIMEOUT_PROMOTIONS_PER_BURST {
                 let core_slot = {
                     let rpc = self.rpc.as_deref_mut().unwrap();
-                    let Some((cs, dslot)) = rpc.delack_ring.pop_due(now) else {
+                    let Some(ring) = rpc.delack_ring.as_mut() else {
+                        break;
+                    };
+                    let Some((cs, dslot)) = ring.pop_due(now) else {
                         break;
                     };
                     if let Some(entry) = rpc.conn_delack_slot.get_mut(cs as usize)
@@ -3899,6 +2825,8 @@ impl<P: PacketIo> Network<P> {
             rpc.burst_now_instant = now;
             rpc.burst_replied_mask = 0;
             rpc.burst_immediate_ack_mask = 0;
+            rpc.burst_signaled_readable = false;
+            rpc.in_rx_burst_loop = true;
         }
 
         let Link::Ethernet { local_mac, .. } = self.config.link else {
@@ -3911,6 +2839,7 @@ impl<P: PacketIo> Network<P> {
 
         // 3. Process each packet in the burst with 2-ahead RX data prefetch and
         //    1-ahead `HotRpcConn` / `RpcDemuxTable` prefetch (A2).
+        let loop_res: Result<()> = (|| {
         let mut i = 0usize;
         while i < received {
             if i + 2 < received {
@@ -3971,13 +2900,19 @@ impl<P: PacketIo> Network<P> {
                 // or `promote_rx_slot`, neither of which has run for `slot.slot_token`.
                 let frame = unsafe { core::slice::from_raw_parts(slot.data, usize::from(slot.len)) };
 
-                if let Some(l2l3) = validate_rx_eth_ipv4_tcp(
-                    frame,
-                    local_mac,
-                    local_ipv4_be,
-                    slot.l3_good,
-                    slot.l4_good,
-                ) && l2l3.tcp_bytes.len() >= 20
+                let l2l3_opt = if slot.l4_good {
+                    validate_rx_eth_ipv4_tcp(frame, local_mac, local_ipv4_be, slot.l3_good, true)
+                } else {
+                    validate_rx_eth_ipv4_tcp_sw_l4(
+                        frame,
+                        local_mac,
+                        local_ipv4_be,
+                        slot.l3_good,
+                        false,
+                    )
+                };
+                if let Some(l2l3) = l2l3_opt
+                    && l2l3.tcp_bytes.len() >= 20
                 {
                     let wire_ports = u32::from_be_bytes([
                         l2l3.tcp_bytes[0],
@@ -4048,11 +2983,13 @@ impl<P: PacketIo> Network<P> {
                                             let rpc = self.rpc.as_deref_mut().unwrap();
                                             let fifo =
                                                 &mut rpc.conn_tx_fifo[accepted_slot as usize];
-                                            rpc.retx_ring.retire_conn_acked(
-                                                fifo,
-                                                acked_to,
-                                                in_flight_segs,
-                                            );
+                                            if let Some(ring) = rpc.retx_ring.as_mut() {
+                                                ring.retire_conn_acked(
+                                                    fifo,
+                                                    acked_to,
+                                                    in_flight_segs,
+                                                );
+                                            }
                                         }
                                         // Pipelined multi-segment RX within one burst:
                                         // spill the older active slot to `pending_fast_rx`
@@ -4139,11 +3076,13 @@ impl<P: PacketIo> Network<P> {
                                             let rpc = self.rpc.as_deref_mut().unwrap();
                                             let fifo =
                                                 &mut rpc.conn_tx_fifo[accepted_slot as usize];
-                                            rpc.retx_ring.retire_conn_acked(
-                                                fifo,
-                                                acked_to,
-                                                in_flight_segs,
-                                            );
+                                            if let Some(ring) = rpc.retx_ring.as_mut() {
+                                                ring.retire_conn_acked(
+                                                    fifo,
+                                                    acked_to,
+                                                    in_flight_segs,
+                                                );
+                                            }
                                         }
                                         summary.fast_acks += 1;
                                         i += 1;
@@ -4179,6 +3118,28 @@ impl<P: PacketIo> Network<P> {
             }
             i += self.drive_rpc_slow_from_burst(&slots[..received], i, now, &mut summary)?;
         }
+        Ok(())
+        })();
+        if received != 0 {
+            self.rpc.as_deref_mut().unwrap().in_rx_burst_loop = false;
+        }
+        if let Err(err) = loop_res {
+            let release_len = {
+                let rpc = self.rpc.as_deref_mut().unwrap();
+                let n = rpc.active_rx_burst_len;
+                rpc.active_fast_rx_count = 0;
+                rpc.active_fast_rx_live = 0;
+                rpc.active_rx_burst_len = 0;
+                rpc.burst_replied_mask = 0;
+                rpc.burst_immediate_ack_mask = 0;
+                rpc.burst_signaled_readable = false;
+                n
+            };
+            if release_len != 0 {
+                self.io.release_rx_burst(release_len);
+            }
+            return Err(err);
+        }
 
         // 4. O(1) FIFO oldest-bit TX PTO timeout check over `RpcRetxRing` after
         //    draining the RX burst so already-arrived ACKs retire first.
@@ -4188,8 +3149,11 @@ impl<P: PacketIo> Network<P> {
             let pto_ticks = ticks_from_us(timebase, u64::from(self.rpc.as_ref().unwrap().min_pto_us));
             let needs_check = {
                 let rpc = self.rpc.as_deref_mut().unwrap();
-                rpc.retx_ring.oldest_reached_floor(now, pto_ticks)
-                    && now >= rpc.pto_deferred_until
+                now >= rpc.pto_deferred_until
+                    && rpc
+                        .retx_ring
+                        .as_mut()
+                        .is_some_and(|ring| ring.oldest_reached_floor(now, pto_ticks))
             };
             if needs_check {
                 core::hint::cold_path();
@@ -4217,7 +3181,11 @@ impl<P: PacketIo> Network<P> {
             rpc.active_rx_burst_len = 0;
             rpc.burst_replied_mask = 0;
             rpc.burst_immediate_ack_mask = 0;
-            self.io.release_rx_burst(burst_len);
+            rpc.burst_signaled_readable = false;
+            rpc.in_rx_burst_loop = false;
+            if burst_len != 0 {
+                self.io.release_rx_burst(burst_len);
+            }
         }
 
         if summary.slow_packets != 0 {
@@ -4470,6 +3438,9 @@ impl<P: PacketIo> Network<P> {
             meta.read_cursor_delta += payload_len as u64;
             slot.clear();
             rpc.active_fast_rx_live -= 1;
+            // `#263` §3.3: release active RX burst mbufs immediately once the
+            // last borrowed slot is copied out.
+            self.maybe_release_empty_rpc_rx_burst();
             self.clear_empty_reader_slot(id.slot);
             return Some(payload_len);
         }
@@ -4498,9 +3469,14 @@ impl<P: PacketIo> Network<P> {
         };
         let in_burst = {
             let rpc = self.rpc.as_ref().unwrap();
-            rpc.active_rx_burst_len != 0 && rpc.native_to_core[id.slot].burst_idx != u8::MAX
+            rpc.active_fast_rx_count != 0
+                && !rpc.burst_signaled_readable
+                && rpc.native_to_core[id.slot].burst_idx != u8::MAX
         };
         let tail = self.promote_partial_fast_rx_frame(slot, take);
+        // `#263` §3.3: release active RX burst mbufs AFTER `promote_partial_fast_rx_frame`
+        // finishes reading/promoting `slot`.
+        self.maybe_release_empty_rpc_rx_burst();
         if let Some(frame) = tail
             && !frame.is_empty()
         {
@@ -4572,9 +3548,12 @@ impl<P: PacketIo> Network<P> {
                 if payload_len <= rem {
                     out[copied..copied + payload_len].copy_from_slice(src);
                     copied += payload_len;
-                    let rpc = self.rpc.as_deref_mut().unwrap();
-                    rpc.fast_rx_slots[id.slot].clear();
-                    rpc.active_fast_rx_live -= 1;
+                    {
+                        let rpc = self.rpc.as_deref_mut().unwrap();
+                        rpc.fast_rx_slots[id.slot].clear();
+                        rpc.active_fast_rx_live -= 1;
+                    }
+                    self.maybe_release_empty_rpc_rx_burst();
                 } else {
                     out[copied..copied + rem].copy_from_slice(&src[..rem]);
                     copied += rem;
@@ -4583,7 +3562,9 @@ impl<P: PacketIo> Network<P> {
                         rpc.fast_rx_slots[id.slot].clear();
                         rpc.active_fast_rx_live -= 1;
                     }
-                    if let Some(tail) = self.promote_partial_fast_rx_frame(slot, rem)
+                    let tail = self.promote_partial_fast_rx_frame(slot, rem);
+                    self.maybe_release_empty_rpc_rx_burst();
+                    if let Some(tail) = tail
                         && !tail.is_empty()
                     {
                         let rpc = self.rpc.as_deref_mut().unwrap();
@@ -4607,8 +3588,9 @@ impl<P: PacketIo> Network<P> {
             let unread = !rpc.pending_fast_rx[id.slot].is_empty()
                 || (rpc.fast_rx_slots[id.slot].is_active()
                     && rpc.fast_rx_slots[id.slot].generation == id.generation);
-            let burst =
-                rpc.active_rx_burst_len != 0 && rpc.native_to_core[id.slot].burst_idx != u8::MAX;
+            let burst = rpc.active_fast_rx_count != 0
+                && !rpc.burst_signaled_readable
+                && rpc.native_to_core[id.slot].burst_idx != u8::MAX;
             (unread, burst)
         };
         if !in_burst
@@ -4875,7 +3857,14 @@ impl<P: PacketIo> Network<P> {
 
         // Pre-check `RpcRetxRing` wrap collision BEFORE committing bytes into
         // the coalescing pool or mutating `HotRpcConn`.
-        if let Some(evicted_core_slot) = self.rpc.as_ref().unwrap().retx_ring.next_slot_occupied() {
+        if let Some(evicted_core_slot) = self
+            .rpc
+            .as_ref()
+            .unwrap()
+            .retx_ring
+            .as_ref()
+            .and_then(|r| r.next_slot_occupied())
+        {
             core::hint::cold_path();
             if !self.handle_retx_ring_wrap_eviction(evicted_core_slot, core_slot) {
                 return None;
@@ -4917,6 +3906,24 @@ impl<P: PacketIo> Network<P> {
         data: &[u8],
         now: Instant,
     ) -> Option<Result<usize>> {
+        match self.emit_rpc_fast_tx_outcome(id, core_slot, data, now) {
+            Ok(FastTxEmit::Submitted | FastTxEmit::BackpressuredToCold) => Some(Ok(data.len())),
+            Ok(FastTxEmit::FallbackToCold) => None,
+            Err(err) => Some(Err(err)),
+        }
+    }
+
+    /// Core fast-TX emitter returning the exact [`FastTxEmit`] outcome so
+    /// transparent `write_turn` / `push` callers know whether 1 wire frame was
+    /// transmitted, backpressured into cold TCP, or declined before mutating
+    /// `HotRpcConn`.
+    fn emit_rpc_fast_tx_outcome(
+        &mut self,
+        id: ConnId,
+        core_slot: u32,
+        data: &[u8],
+        now: Instant,
+    ) -> Result<FastTxEmit> {
         if !self.rpc.as_ref().unwrap().egress_valid {
             core::hint::cold_path();
             let valid = self.host.rpc_egress_table().is_some();
@@ -4924,16 +3931,35 @@ impl<P: PacketIo> Network<P> {
             rpc.egress_valid = valid;
             if !valid {
                 rpc.stats.tx_egress_not_ready += 1;
-                return None;
+                return Ok(FastTxEmit::FallbackToCold);
             }
+        }
+        // Ensure `RpcRetxRing` is allocated BEFORE mutating `HotRpcConn`.
+        if self
+            .rpc
+            .as_deref_mut()
+            .unwrap()
+            .retx_ring
+            .get_or_init()
+            .is_err()
+        {
+            core::hint::cold_path();
+            return Ok(FastTxEmit::FallbackToCold);
         }
         // Pre-check `RpcRetxRing` wrap collision BEFORE mutating `HotRpcConn`:
         // evicts any other connection's full FIFO cleanly, or falls back safely
         // if the ring wrapped onto this same connection's still-live flight.
-        if let Some(evicted_core_slot) = self.rpc.as_ref().unwrap().retx_ring.next_slot_occupied() {
+        if let Some(evicted_core_slot) = self
+            .rpc
+            .as_ref()
+            .unwrap()
+            .retx_ring
+            .as_ref()
+            .and_then(|r| r.next_slot_occupied())
+        {
             core::hint::cold_path();
             if !self.handle_retx_ring_wrap_eviction(evicted_core_slot, core_slot) {
-                return None;
+                return Ok(FastTxEmit::FallbackToCold);
             }
         }
 
@@ -4980,11 +4006,11 @@ impl<P: PacketIo> Network<P> {
             if let RpcPipeTxOutcome::SlowPath(reason) = outcome {
                 self.rpc.as_deref_mut().unwrap().stats.tx_fallbacks[reason.index()] += 1;
             }
-            return None;
+            return Ok(FastTxEmit::FallbackToCold);
         };
 
         // From this point on, `HotRpcConn` has advanced `snd_nxt` by `data.len()`.
-        // Never return `None` (which would cause the caller to write `data` twice).
+        // Never return `FallbackToCold` (which would cause the caller to write `data` twice).
         {
             let rpc = self.rpc.as_deref_mut().unwrap();
             // A3: mark burst slot replied; skip `delack_ring` unless nonempty.
@@ -4993,7 +4019,8 @@ impl<P: PacketIo> Network<P> {
                 rpc.clear_delack_slot(core_slot);
             }
             let fifo = &mut rpc.conn_tx_fifo[core_slot as usize];
-            let _slot = rpc.retx_ring.alloc_slot_for_conn(
+            let ring = rpc.retx_ring.as_mut().expect("initialized above");
+            let _slot = ring.alloc_slot_for_conn(
                 fifo,
                 core_slot,
                 now,
@@ -5011,7 +4038,7 @@ impl<P: PacketIo> Network<P> {
             core::hint::cold_path();
             self.rpc.as_deref_mut().unwrap().stats.tx_egress_not_ready += 1;
             self.retire_failed_rpc_tx(core_slot, now);
-            return Some(Ok(data.len()));
+            return Ok(FastTxEmit::BackpressuredToCold);
         };
 
         let ip_total_len = (20 + tcp_len + data.len()) as u16;
@@ -5076,11 +4103,9 @@ impl<P: PacketIo> Network<P> {
                     rpc.tx_staged_since_flush >= rpc.tx_flush_threshold
                 };
                 if should_flush {
-                    if let Err(err) = self.flush_rpc_staged_only() {
-                        return Some(Err(err));
-                    }
+                    let _ = self.flush_rpc_staged_only()?;
                 }
-                Some(Ok(data.len()))
+                Ok(FastTxEmit::Submitted)
             }
             Ok(TxOutcome::WouldBlock | TxOutcome::Rejected)
             | Err(TransmitError::Unsupported | TransmitError::InvalidInput) => {
@@ -5088,12 +4113,12 @@ impl<P: PacketIo> Network<P> {
                 self.counters.backend_backpressure += 1;
                 self.rpc.as_deref_mut().unwrap().stats.tx_ring_would_block += 1;
                 self.retire_failed_rpc_tx(core_slot, now);
-                Some(Ok(data.len()))
+                Ok(FastTxEmit::BackpressuredToCold)
             }
             Err(TransmitError::Other(io_err)) => {
                 core::hint::cold_path();
                 self.retire_failed_rpc_tx(core_slot, now);
-                Some(Err(self.stop_with_error(io_err)))
+                Err(self.stop_with_error(io_err))
             }
         }
     }
@@ -5103,20 +4128,6 @@ impl<P: PacketIo> Network<P> {
     pub(crate) fn flush_pending_rpc_tx_if_any(&mut self) -> Result<()> {
         if self.rpc.as_ref().is_some_and(|r| r.pending_tx_live != 0) {
             return self.flush_all_pending_rpc_tx();
-        }
-        Ok(())
-    }
-
-    /// Inline O(1) guard: flush the buffered coalesced fast-TX slot belonging to
-    /// `core_slot`, if any.
-    #[inline(always)]
-    pub(crate) fn flush_pending_rpc_tx_for_core(&mut self, core_slot: u32) -> Result<()> {
-        if let Some(slot_idx) = self
-            .rpc
-            .as_ref()
-            .and_then(|r| r.pending_tx_slot_for_core(core_slot))
-        {
-            return self.flush_pending_rpc_tx_slot(slot_idx);
         }
         Ok(())
     }
@@ -5145,19 +4156,24 @@ impl<P: PacketIo> Network<P> {
     /// never inflates `try_write_rpc_fast`'s stack frame on idle-direct calls.
     #[inline(never)]
     fn flush_pending_rpc_tx_slot(&mut self, slot_idx: usize) -> Result<()> {
+        self.flush_pending_rpc_tx_slot_outcome(slot_idx).map(|_| ())
+    }
+
+    #[inline(never)]
+    fn flush_pending_rpc_tx_slot_outcome(&mut self, slot_idx: usize) -> Result<FastTxEmit> {
         let mut local = core::mem::MaybeUninit::<[u8; RPC_RETX_SLOT_BYTES]>::uninit();
         let (id, core_slot, len, pending_now) = {
             let Some(rpc) = self.rpc.as_deref_mut() else {
-                return Ok(());
+                return Ok(FastTxEmit::FallbackToCold);
             };
             if (rpc.pending_tx_mask[slot_idx >> 6] & (1u64 << (slot_idx & 63))) == 0 {
-                return Ok(());
+                return Ok(FastTxEmit::FallbackToCold);
             }
             let pmeta = rpc.pending_tx_meta[slot_idx];
             let len = usize::from(pmeta.len);
             if len == 0 {
                 rpc.clear_pending_tx_slot(slot_idx);
-                return Ok(());
+                return Ok(FastTxEmit::FallbackToCold);
             }
             let id = ConnId {
                 instance: self.instance,
@@ -5182,7 +4198,7 @@ impl<P: PacketIo> Network<P> {
             (id, core_slot, len, pending_now)
         };
         if self.stopped {
-            return Ok(());
+            return Ok(FastTxEmit::FallbackToCold);
         }
         #[allow(unsafe_code)]
         // SAFETY: `local[..len]` was just initialized above.
@@ -5204,14 +4220,32 @@ impl<P: PacketIo> Network<P> {
             ) {
                 return Err(self.stop_with_cause(error));
             }
-            return self.flush_pending_rpc_tx_cold_fallback(id, core_slot, payload, self.now);
+            self.flush_pending_rpc_tx_cold_fallback(id, core_slot, payload, self.now)?;
+            return Ok(FastTxEmit::FallbackToCold);
         }
-        match self.emit_rpc_fast_tx(id, core_slot, payload, tx_now) {
-            Some(Ok(_)) => Ok(()),
-            Some(Err(err)) => Err(err),
-            None => {
+        // `#263` §3.1 P0 defensive Nagle guard (RFC 896): never emit a sub-MSS
+        // segment while unacked data is in flight when Nagle is enabled; hand
+        // off cleanly to cold `SendBuffer` so cold Nagle holds until ACK/MSS.
+        let nagle_blocks = {
+            let rpc = self.rpc.as_ref().unwrap();
+            (rpc.conn_rpc_flags[core_slot as usize] & RPC_CONN_NODELAY) == 0
+                && self
+                    .endpoint
+                    .rpc_slot_hot(core_slot)
+                    .is_some_and(|h| h.has_flight() && len < usize::from(h.mss))
+        };
+        if nagle_blocks {
+            core::hint::cold_path();
+            self.flush_pending_rpc_tx_cold_fallback(id, core_slot, payload, tx_now)?;
+            return Ok(FastTxEmit::FallbackToCold);
+        }
+        match self.emit_rpc_fast_tx_outcome(id, core_slot, payload, tx_now)? {
+            FastTxEmit::Submitted => Ok(FastTxEmit::Submitted),
+            FastTxEmit::BackpressuredToCold => Ok(FastTxEmit::BackpressuredToCold),
+            FastTxEmit::FallbackToCold => {
                 core::hint::cold_path();
-                self.flush_pending_rpc_tx_cold_fallback(id, core_slot, payload, tx_now)
+                self.flush_pending_rpc_tx_cold_fallback(id, core_slot, payload, tx_now)?;
+                Ok(FastTxEmit::FallbackToCold)
             }
         }
     }
@@ -5367,10 +4401,11 @@ impl<P: PacketIo> Network<P> {
     ) -> bool {
         {
             let rpc = self.rpc.as_deref_mut().unwrap();
-            if rpc.retx_ring.active_cap() < RPC_RETX_SLOTS
-                && rpc.retx_ring.expand_active_window(&mut rpc.conn_tx_fifo)
+            if let Some(ring) = rpc.retx_ring.as_mut()
+                && ring.active_cap() < RPC_RETX_SLOTS
+                && ring.expand_active_window(&mut rpc.conn_tx_fifo)
             {
-                debug_assert!(rpc.retx_ring.next_slot_occupied().is_none());
+                debug_assert!(ring.next_slot_occupied().is_none());
                 return true;
             }
         }
@@ -5392,7 +4427,8 @@ impl<P: PacketIo> Network<P> {
                 .as_ref()
                 .unwrap()
                 .retx_ring
-                .next_slot_occupied()
+                .as_ref()
+                .and_then(|r| r.next_slot_occupied())
                 .is_some()
         {
             let stats = &mut self.rpc.as_deref_mut().unwrap().stats;
@@ -5468,11 +4504,15 @@ impl<P: PacketIo> Network<P> {
     /// 4. Release all unpromoted RX burst mbufs in one bulk call via
     ///    [`PacketIo::release_rx_burst`].
     pub fn finish_rpc_rx_burst(&mut self) -> Result<()> {
-        let Some(burst_len) = self.rpc.as_ref().map(|r| r.active_rx_burst_len) else {
+        let Some((burst_len, fast_count)) = self
+            .rpc
+            .as_ref()
+            .map(|r| (r.active_rx_burst_len, r.active_fast_rx_count))
+        else {
             return Ok(());
         };
         self.flush_pending_rpc_tx_if_any()?;
-        if burst_len == 0 {
+        if burst_len == 0 && fast_count == 0 {
             let _ = self.flush_rpc_staged_only()?;
             return Ok(());
         }
@@ -5504,13 +4544,20 @@ impl<P: PacketIo> Network<P> {
             }
         }
         let _ = self.flush_rpc_staged_only()?;
-        let rpc = self.rpc.as_deref_mut().unwrap();
-        rpc.active_fast_rx_count = 0;
-        rpc.active_fast_rx_live = 0;
-        rpc.active_rx_burst_len = 0;
-        rpc.burst_replied_mask = 0;
-        rpc.burst_immediate_ack_mask = 0;
-        self.io.release_rx_burst(burst_len);
+        let rem_burst_len = {
+            let rpc = self.rpc.as_deref_mut().unwrap();
+            let rem = rpc.active_rx_burst_len;
+            rpc.active_fast_rx_count = 0;
+            rpc.active_fast_rx_live = 0;
+            rpc.active_rx_burst_len = 0;
+            rpc.burst_replied_mask = 0;
+            rpc.burst_immediate_ack_mask = 0;
+            rpc.burst_signaled_readable = false;
+            rem
+        };
+        if rem_burst_len != 0 {
+            self.io.release_rx_burst(rem_burst_len);
+        }
         Ok(())
     }
 
@@ -5697,11 +4744,18 @@ impl<P: PacketIo> Network<P> {
                     if rpc.delack_ring.live_count() != 0 {
                         rpc.clear_delack_slot(core_slot);
                     }
+                    let Ok(ring) = rpc.delack_ring.get_or_init() else {
+                        if evicted_len < evicted_slots.len() {
+                            evicted_slots[evicted_len] = core_slot;
+                            evicted_len += 1;
+                        }
+                        continue;
+                    };
                     let delay_us = self.endpoint.rpc_delayed_ack_us(core_slot);
                     let due_at =
                         rx_instant.saturating_add(ticks_from_us(timebase, u64::from(delay_us)));
                     let conn_delack_slot = &mut rpc.conn_delack_slot;
-                    let dslot = rpc.delack_ring.arm(core_slot, due_at, |evicted_slot| {
+                    let dslot = ring.arm(core_slot, due_at, |evicted_slot| {
                         if let Some(e) = conn_delack_slot.get_mut(evicted_slot as usize) {
                             *e = RPC_NONE_U16;
                         }
@@ -5760,8 +4814,14 @@ impl<P: PacketIo> Network<P> {
                 };
                 Some(RxFrame::copy_from_slice(bytes))
             }
-            Err(error) => return Err(self.stop_with_error(error)),
+            Err(error) => {
+                self.maybe_release_empty_rpc_rx_burst();
+                return Err(self.stop_with_error(error));
+            }
         };
+        // `#263` §3.3: release active RX burst mbufs AFTER `promote_rx_slot` and
+        // any `slot.payload_ptr` copy finish.
+        self.maybe_release_empty_rpc_rx_burst();
 
         if let Some(frame) = frame_opt
             && !frame.is_empty()
@@ -5791,14 +4851,19 @@ impl<P: PacketIo> Network<P> {
     #[cold]
     #[inline(never)]
     fn promote_unconsumed_fast_rx_slots(&mut self) -> Result<()> {
-        let count = self.rpc.as_ref().unwrap().active_fast_rx_count;
+        let (count, already_signaled) = {
+            let rpc = self.rpc.as_ref().unwrap();
+            (rpc.active_fast_rx_count, rpc.burst_signaled_readable)
+        };
         for i in 0..count {
             let conn_slot = self.rpc.as_ref().unwrap().active_fast_rx[i].conn_slot as usize;
             if self.rpc.as_ref().unwrap().fast_rx_slots[conn_slot].is_active() {
                 self.move_active_fast_rx_to_pending(conn_slot)?;
             }
             if !self.rpc.as_ref().unwrap().pending_fast_rx[conn_slot].is_empty() {
-                if let Some(conn) = self.connections[conn_slot].value.as_mut() {
+                if let Some(conn) = self.connections[conn_slot].value.as_mut()
+                    && (!already_signaled || conn.read_waiting)
+                {
                     conn.pending_events |= READABLE;
                     self.ready.push(conn_slot);
                 }
@@ -5806,6 +4871,1104 @@ impl<P: PacketIo> Network<P> {
             }
         }
         Ok(())
+    }
+
+    // =========================================================================
+    // Transparent always-on RPC fast path for standard Network APIs
+    // (`drive`, `try_read*`, `try_write`, `push`, `write_turn`, `readiness`)
+    // =========================================================================
+
+    /// Unified RX burst loop for standard [`Network::drive`] when at least one
+    /// small-RPC flow is active (`has_active_rpc_flows()`).
+    ///
+    /// - Fast-path packets (`FastData` / `FastPureAck`) bypass `RxFrame`,
+    ///   `RxQueue`, `SlotQueue`, and cold `Connection` completely, leaving
+    ///   borrowed `FastRxSlot`s ready for zero-copy `try_read` / `try_read_len`
+    ///   and signaling `Event::Readable` directly onto `self.ready`.
+    /// - Slow / Bulk / non-fast / IPv6 / ARP / SYN / FIN / LRO / foreign-flow
+    ///   packets fall through seamlessly to `deliver_burst_slow_run` (SW GRO +
+    ///   pure-ACK batching) or `drive_rpc_slow_slot`.
+    /// - Immediate pure ACKs (`need_immediate_ack`) are emitted and flushed
+    ///   before returning so wire timing matches cold `drive_receive` ->
+    ///   `drive_egress` 1:1.
+    ///
+    /// Returns `(received_packets, fast_tx_frames_emitted)`. `report.received`
+    /// and `receive_work` are incremented here (NOT `self.counters.received`,
+    /// which `Network::drive` updates once at the end); `fast_tx_frames_emitted`
+    /// were already counted in `self.counters.transmitted` so `Network::drive`
+    /// adds them to `report.transmitted` without double-counting counters.
+    #[inline(never)]
+    pub(crate) fn drive_rx_burst_rpc(
+        &mut self,
+        now: Instant,
+        cap: usize,
+        receive_work: &mut usize,
+        report: &mut DriveReport,
+    ) -> Result<(usize, usize)> {
+        let mut fast_tx = 0usize;
+        if self.has_active_rpc_rx_burst() {
+            let tx_before = self.counters.transmitted;
+            self.finish_rpc_rx_burst()?;
+            fast_tx += (self.counters.transmitted - tx_before) as usize;
+        }
+        let burst_cap = cap.min(RX_BURST_MAX);
+        if burst_cap == 0 {
+            return Ok((0, fast_tx));
+        }
+        let mut slots = [RxBurstSlot::default(); RX_BURST_MAX];
+        let received = match self.io.receive_rx_burst(&mut slots[..burst_cap]) {
+            Ok(0) => return Ok((0, fast_tx)),
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok((0, fast_tx)),
+            Err(e) => return Err(Error::Backend(e)),
+        };
+
+        let timebase = self.config.tcp.connection.timebase;
+        let granularity = self.config.tcp.connection.timestamp_granularity;
+        let now_us = {
+            let egress_ok = self.host.rpc_egress_table().is_some();
+            let rpc = self.rpc.as_deref_mut().unwrap();
+            if !egress_ok && rpc.egress_valid {
+                rpc.bump_egress_epoch();
+            }
+            rpc.egress_valid = egress_ok;
+            rpc.active_rx_burst_len = received;
+            rpc.active_fast_rx_count = 0;
+            rpc.active_fast_rx_live = 0;
+            rpc.burst_now_instant = now;
+            rpc.burst_replied_mask = 0;
+            rpc.burst_immediate_ack_mask = 0;
+            rpc.burst_signaled_readable = true;
+            rpc.in_rx_burst_loop = true;
+            let us = rpc.cached_now_us(now, timebase);
+            let _ = rpc.cached_ts_tick(now, timebase, granularity);
+            us
+        };
+
+        let Link::Ethernet { local_mac, .. } = self.config.link else {
+            unreachable!("RPC fast path requires Ethernet link")
+        };
+        let IpAddr::V4(local_ipv4) = self.config.local_address else {
+            unreachable!("RPC fast path requires IPv4 address")
+        };
+        let local_ipv4_be = u32::from_ne_bytes(local_ipv4.octets());
+
+        let result: Result<()> = (|| {
+            let mut i = 0usize;
+            while i < received {
+                if i + 2 < received {
+                    let ahead = slots[i + 2].data;
+                    if !ahead.is_null() {
+                        prefetch_t0(ahead);
+                    }
+                }
+                if i + 1 < received {
+                    let next = slots[i + 1];
+                    if next.fdir_mark != 0 {
+                        let next_slot = next.fdir_mark - 1;
+                        self.endpoint.rpc_prefetch_hot(next_slot);
+                        if let Some(meta) = self
+                            .rpc
+                            .as_ref()
+                            .unwrap()
+                            .core_to_native
+                            .get(next_slot as usize)
+                        {
+                            prefetch_t0(meta);
+                        }
+                    } else if !next.data.is_null() && next.len >= (RPC_ETH_IPV4_LEN + 20) as u16 {
+                        #[allow(unsafe_code)]
+                        // SAFETY: `receive_rx_burst` guarantees `next.data` has
+                        // `next.len >= 54` initialized bytes valid for this burst.
+                        let next_hdr =
+                            unsafe { core::slice::from_raw_parts(next.data, RPC_ETH_IPV4_LEN + 4) };
+                        let next_key = RpcDemuxKey {
+                            peer_ipv4_be: u32::from_ne_bytes([
+                                next_hdr[26],
+                                next_hdr[27],
+                                next_hdr[28],
+                                next_hdr[29],
+                            ]),
+                            wire_ports: u32::from_be_bytes([
+                                next_hdr[34],
+                                next_hdr[35],
+                                next_hdr[36],
+                                next_hdr[37],
+                            ])
+                            .rotate_left(16),
+                        };
+                        self.endpoint
+                            .rpc_prefetch_demux(next_key, next.rss_hash, 0);
+                    }
+                }
+
+                let slot = slots[i];
+                let mut rx_classified = false;
+
+                if !slot.data.is_null() && slot.len >= (RPC_ETH_IPV4_LEN + 20) as u16 {
+                    #[allow(unsafe_code)]
+                    // SAFETY: `receive_rx_burst` guarantees `slot.data` points to
+                    // `slot.len` initialized frame bytes valid until `release_rx_burst`
+                    // or `promote_rx_slot`, neither of which has run for `slot.slot_token`.
+                    let frame =
+                        unsafe { core::slice::from_raw_parts(slot.data, usize::from(slot.len)) };
+
+                    let l2l3_opt = if slot.l4_good {
+                        validate_rx_eth_ipv4_tcp(
+                            frame,
+                            local_mac,
+                            local_ipv4_be,
+                            slot.l3_good,
+                            true,
+                        )
+                    } else {
+                        validate_rx_eth_ipv4_tcp_sw_l4(
+                            frame,
+                            local_mac,
+                            local_ipv4_be,
+                            slot.l3_good,
+                            false,
+                        )
+                    };
+                    if let Some(l2l3) = l2l3_opt
+                        && l2l3.tcp_bytes.len() >= 20
+                    {
+                        let wire_ports = u32::from_be_bytes([
+                            l2l3.tcp_bytes[0],
+                            l2l3.tcp_bytes[1],
+                            l2l3.tcp_bytes[2],
+                            l2l3.tcp_bytes[3],
+                        ])
+                        .rotate_left(16);
+                        let key = RpcDemuxKey {
+                            peer_ipv4_be: l2l3.peer_ipv4_be,
+                            wire_ports,
+                        };
+                        if let Some(core_slot) =
+                            self.endpoint
+                                .rpc_demux_lookup(slot.fdir_mark, slot.rss_hash, key)
+                        {
+                            rx_classified = true;
+                            let core_meta =
+                                self.rpc.as_ref().unwrap().core_to_native[core_slot as usize];
+                            if !core_meta.active {
+                                core::hint::cold_path();
+                                self.rpc.as_deref_mut().unwrap().stats.rx_slot_fallback += 1;
+                            } else {
+                                let conn_slot = core_meta.conn_slot as usize;
+                                let queue_full = {
+                                    let rpc = self.rpc.as_ref().unwrap();
+                                    rpc.pending_fast_rx_count != 0
+                                        && rpc.pending_fast_rx[conn_slot].frames.len()
+                                            >= usize::from(RPC_MAX_PIPE_FLIGHT)
+                                };
+                                if queue_full {
+                                    core::hint::cold_path();
+                                    self.rpc.as_deref_mut().unwrap().stats.rx_fallbacks
+                                        [RpcRxFallbackReason::RxQueueDepthLimit.index()] += 1;
+                                    if !self.sync_conn_fast_state_to_cold_at(core_slot, now)?
+                                        && self.rpc_fast_state_unsynced(core_slot)
+                                    {
+                                        *receive_work += 1;
+                                        report.received += 1;
+                                        i += 1;
+                                        continue;
+                                    }
+                                } else {
+                                    match self.endpoint.rpc_rx_accept_pipelined(
+                                        core_slot,
+                                        now_us,
+                                        key,
+                                        l2l3.tcp_bytes,
+                                    ) {
+                                        RpcPipeRxOutcome::FastData {
+                                            slot: accepted_slot,
+                                            payload_offset,
+                                            payload_len,
+                                            acked_to,
+                                            acked_bytes,
+                                            in_flight_segs,
+                                            need_immediate_ack,
+                                        } => {
+                                            let frame_payload_off =
+                                                RPC_ETH_IPV4_LEN + usize::from(payload_offset);
+                                            debug_assert!(
+                                                frame_payload_off + usize::from(payload_len)
+                                                    <= usize::from(slot.len)
+                                            );
+                                            let generation = core_meta.generation;
+                                            if acked_bytes != 0 {
+                                                let rpc = self.rpc.as_deref_mut().unwrap();
+                                                let fifo =
+                                                    &mut rpc.conn_tx_fifo[accepted_slot as usize];
+                                                if let Some(ring) = rpc.retx_ring.as_mut() {
+                                                    ring.retire_conn_acked(
+                                                        fifo,
+                                                        acked_to,
+                                                        in_flight_segs,
+                                                    );
+                                                }
+                                            }
+                                            if self.rpc.as_ref().unwrap().fast_rx_slots[conn_slot]
+                                                .is_active()
+                                            {
+                                                core::hint::cold_path();
+                                                self.move_active_fast_rx_to_pending(conn_slot)?;
+                                            }
+                                            {
+                                                let rpc = self.rpc.as_deref_mut().unwrap();
+                                                if rpc.delack_ring.live_count() != 0 {
+                                                    rpc.clear_delack_slot(accepted_slot);
+                                                }
+                                                rpc.fast_rx_slots[conn_slot] = FastRxSlot {
+                                                    payload_ptr: slot
+                                                        .data
+                                                        .wrapping_add(frame_payload_off),
+                                                    generation,
+                                                    slot_token: slot.slot_token,
+                                                    payload_len,
+                                                    frame_payload_off: frame_payload_off as u16,
+                                                };
+                                                rpc.active_fast_rx_live += 1;
+                                                let existing_bidx =
+                                                    rpc.native_to_core[conn_slot].burst_idx;
+                                                let bidx = if existing_bidx == u8::MAX {
+                                                    let b = rpc.active_fast_rx_count;
+                                                    rpc.active_fast_rx[b] = ActiveFastRx {
+                                                        conn_slot: conn_slot as u32,
+                                                        core_slot: accepted_slot,
+                                                    };
+                                                    rpc.native_to_core[conn_slot].burst_idx =
+                                                        b as u8;
+                                                    rpc.active_fast_rx_count = b + 1;
+                                                    b
+                                                } else {
+                                                    usize::from(existing_bidx)
+                                                };
+                                                if need_immediate_ack {
+                                                    rpc.burst_immediate_ack_mask |= 1u32 << bidx;
+                                                }
+                                            }
+                                            if let Some(conn) =
+                                                self.connections[conn_slot].value.as_mut()
+                                            {
+                                                conn.pending_events |= READABLE;
+                                                self.ready.push(conn_slot);
+                                            }
+                                            self.clear_empty_reader_slot(conn_slot);
+                                            *receive_work += 1;
+                                            report.received += 1;
+                                            i += 1;
+                                            continue;
+                                        }
+                                        RpcPipeRxOutcome::FastPureAck {
+                                            slot: accepted_slot,
+                                            acked_to,
+                                            acked_bytes,
+                                            in_flight_segs,
+                                        } => {
+                                            if acked_bytes != 0 {
+                                                let rpc = self.rpc.as_deref_mut().unwrap();
+                                                let fifo =
+                                                    &mut rpc.conn_tx_fifo[accepted_slot as usize];
+                                                if let Some(ring) = rpc.retx_ring.as_mut() {
+                                                    ring.retire_conn_acked(
+                                                        fifo,
+                                                        acked_to,
+                                                        in_flight_segs,
+                                                    );
+                                                }
+                                                if self.connections[conn_slot]
+                                                    .value
+                                                    .as_ref()
+                                                    .is_some_and(|c| c.write_waiting.is_some())
+                                                {
+                                                    self.ready.push(conn_slot);
+                                                }
+                                            }
+                                            *receive_work += 1;
+                                            report.received += 1;
+                                            i += 1;
+                                            continue;
+                                        }
+                                        RpcPipeRxOutcome::SlowPath(reason) => {
+                                            core::hint::cold_path();
+                                            self.rpc.as_deref_mut().unwrap().stats.rx_fallbacks
+                                                [reason.index()] += 1;
+                                            if !self
+                                                .sync_conn_fast_state_to_cold_at(core_slot, now)?
+                                                && self.rpc_fast_state_unsynced(core_slot)
+                                            {
+                                                *receive_work += 1;
+                                                report.received += 1;
+                                                i += 1;
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                core::hint::cold_path();
+                if !rx_classified {
+                    self.rpc.as_deref_mut().unwrap().stats.rx_native_non_fast += 1;
+                }
+                let consumed =
+                    self.drive_rpc_slow_from_burst_for_drive(&slots[..received], i, now)?;
+                *receive_work += consumed;
+                report.received += consumed;
+                i += consumed;
+            }
+
+            // All slots[..received] have been processed: clear `in_rx_burst_loop`
+            // BEFORE emitting immediate ACKs or returning so early mbuf release
+            // may run once the loop is complete.
+            self.rpc.as_deref_mut().unwrap().in_rx_burst_loop = false;
+
+            // Emit any immediate pure ACKs (RFC 5681 §4.2 / delayed_ack_us == 0)
+            // before returning from `drive()` so wire timing matches cold TCP.
+            let imm_mask = {
+                let rpc = self.rpc.as_deref_mut().unwrap();
+                let m = rpc.burst_immediate_ack_mask;
+                if m != 0 {
+                    rpc.burst_immediate_ack_mask = 0;
+                    rpc.burst_replied_mask |= m;
+                }
+                m
+            };
+            if imm_mask != 0 {
+                core::hint::cold_path();
+                let tx_before = self.counters.transmitted;
+                self.emit_immediate_burst_acks(imm_mask)?;
+                let _ = self.flush_rpc_staged_only()?;
+                fast_tx += (self.counters.transmitted - tx_before) as usize;
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = result {
+            let release_len = {
+                let rpc = self.rpc.as_deref_mut().unwrap();
+                let n = rpc.active_rx_burst_len;
+                rpc.active_fast_rx_count = 0;
+                rpc.active_fast_rx_live = 0;
+                rpc.active_rx_burst_len = 0;
+                rpc.burst_replied_mask = 0;
+                rpc.burst_immediate_ack_mask = 0;
+                rpc.burst_signaled_readable = false;
+                rpc.in_rx_burst_loop = false;
+                n
+            };
+            if release_len != 0 {
+                self.io.release_rx_burst(release_len);
+            }
+            return Err(err);
+        }
+
+        // Release burst mbufs immediately if the burst held no live borrowed
+        // `FastRxSlot`s (pure ACKs / slow packets only).
+        if self.rpc.as_ref().is_some_and(|r| r.active_fast_rx_live == 0) {
+            let release_len = {
+                let rpc = self.rpc.as_deref_mut().unwrap();
+                let n = rpc.active_rx_burst_len;
+                rpc.active_rx_burst_len = 0;
+                if rpc.active_fast_rx_count == 0 {
+                    rpc.burst_replied_mask = 0;
+                    rpc.burst_immediate_ack_mask = 0;
+                    rpc.burst_signaled_readable = false;
+                }
+                n
+            };
+            if release_len != 0 {
+                self.io.release_rx_burst(release_len);
+            }
+        }
+        Ok((received, fast_tx))
+    }
+
+    /// Out-of-line slow/bulk RX fallback for [`Self::drive_rx_burst_rpc`]:
+    /// preserves SW GRO / pure-ACK batching (`deliver_burst_slow_run`) and
+    /// returns the number of burst slots consumed without touching
+    /// `self.counters.received`.
+    #[cold]
+    #[inline(never)]
+    fn drive_rpc_slow_from_burst_for_drive(
+        &mut self,
+        slots: &[RxBurstSlot],
+        index: usize,
+        now: Instant,
+    ) -> Result<usize> {
+        if index + 1 < slots.len()
+            && crate::driver::burst_pair_may_batch(slots[index], slots[index + 1])
+        {
+            let first_slot = slots[index];
+            let pure_ack_grad = if !first_slot.data.is_null() {
+                #[allow(unsafe_code)]
+                // SAFETY: `slots[index]` is live and unpromoted prior to
+                // `deliver_burst_slow_run`.
+                let raw0 = unsafe {
+                    core::slice::from_raw_parts(first_slot.data, usize::from(first_slot.len))
+                };
+                if promoted_tcp_is_pure_ack(raw0) {
+                    raw_eth_ipv4_tcp_demux_key(raw0)
+                        .map(|key| (key, first_slot.fdir_mark, first_slot.rss_hash))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let consumed = self.deliver_burst_slow_run(slots, index, now, true)?;
+            if consumed != 0 {
+                if let Some(rpc) = self.rpc.as_deref_mut() {
+                    rpc.egress_valid = false;
+                }
+                if let Some((key, fdir_mark, rss_hash)) = pure_ack_grad {
+                    let target_core_slot =
+                        self.endpoint.rpc_demux_lookup(fdir_mark, rss_hash, key);
+                    self.maybe_graduate_pure_ack_flow(target_core_slot, Some(key));
+                }
+                return Ok(consumed);
+            }
+        }
+        self.drive_rpc_slow_slot(slots[index], now)?;
+        Ok(1)
+    }
+
+    /// Transparent fast-path buffering for [`Network::try_write`] (unmodified
+    /// `try_write` + `push` callers such as `xylem`).
+    ///
+    /// Buffers `data` in the 192-slot `pending_tx` pool WITHOUT transmitting on
+    /// the wire, returning an exact 64-bit [`WriteReceipt`] derived from
+    /// `Endpoint::rpc_tx_stream_end`. Enforces RFC 896 Nagle (`#263` §3.1) and
+    /// `SO_SNDBUF` capacity; returns `None` to fall back cleanly to cold
+    /// `try_write` on any ineligible or tight case.
+    #[inline]
+    pub(crate) fn try_write_rpc_buffered(
+        &mut self,
+        id: ConnId,
+        data: &[u8],
+    ) -> Option<Result<WriteReceipt>> {
+        if self.stopped
+            || data.is_empty()
+            || data.len() > RPC_RETX_SLOT_BYTES
+            || id.instance != self.instance
+        {
+            return None;
+        }
+        let rpc = self.rpc.as_ref()?;
+        if !rpc.enabled {
+            return None;
+        }
+        let meta = rpc.native_to_core.get(id.slot)?;
+        if !meta.active || meta.generation != id.generation {
+            return None;
+        }
+        let core_slot = meta.core_slot;
+        let pending_idx = meta.pending_tx_idx;
+        let hot = self.endpoint.rpc_slot_hot(core_slot)?;
+        if !hot.fast_ok() || rpc.is_handoff_pending(core_slot) {
+            return None;
+        }
+        let max_coalesce = usize::from(hot.mss).min(RPC_RETX_SLOT_BYTES);
+        let pend_len = if pending_idx != u8::MAX {
+            usize::from(rpc.pending_tx_meta[usize::from(pending_idx)].len)
+        } else {
+            0
+        };
+        let new_len = pend_len + data.len();
+        // `#263` §3.1 P0 Nagle guard: fall back to cold Nagle when Nagle is ON
+        // and unacked data is in flight with a sub-MSS pending payload.
+        let nodelay = (rpc.conn_rpc_flags[core_slot as usize] & RPC_CONN_NODELAY) != 0;
+        if !nodelay && hot.has_flight() && new_len < usize::from(hot.mss) {
+            return None;
+        }
+        if new_len > max_coalesce {
+            return None;
+        }
+        let send_cap = rpc.conn_send_cap[core_slot as usize] as usize;
+        if (hot.flight_bytes() as usize).saturating_add(new_len) > send_cap {
+            return None;
+        }
+        let stream_end = self.endpoint.rpc_tx_stream_end(core_slot)?;
+
+        let rpc = self.rpc.as_deref_mut().unwrap();
+        if pending_idx != u8::MAX {
+            let slot_idx = usize::from(pending_idx);
+            let start = stream_end.wrapping_add(pend_len as u64);
+            copy_small_slice(&mut rpc.pending_tx_bufs[slot_idx][pend_len..new_len], data);
+            let pmeta = &mut rpc.pending_tx_meta[slot_idx];
+            pmeta.len = new_len as u16;
+            pmeta.max_len = pmeta.max_len.max(max_coalesce as u16);
+            pmeta.last_now = pmeta.last_now.max(self.now);
+            return Some(Ok(WriteReceipt {
+                accepted: data.len(),
+                range: TxStreamRange {
+                    start,
+                    end: start + data.len() as u64,
+                },
+            }));
+        }
+        let slot_idx = rpc.alloc_free_pending_tx_slot()?;
+        let start = stream_end;
+        copy_small_payload(&mut rpc.pending_tx_bufs[slot_idx], data);
+        rpc.pending_tx_meta[slot_idx] = PendingTxMeta {
+            generation: id.generation,
+            last_now: self.now,
+            conn_slot: id.slot as u32,
+            core_slot,
+            len: data.len() as u16,
+            max_len: max_coalesce as u16,
+        };
+        rpc.pending_tx_mask[slot_idx >> 6] |= 1u64 << (slot_idx & 63);
+        rpc.pending_tx_live += 1;
+        rpc.native_to_core[id.slot].pending_tx_idx = slot_idx as u8;
+        Some(Ok(WriteReceipt {
+            accepted: data.len(),
+            range: TxStreamRange {
+                start,
+                end: start + data.len() as u64,
+            },
+        }))
+    }
+
+    /// Transparent fast-path [`Network::push`] for `RPC_FAST_OK` connections.
+    ///
+    /// - Enforces RFC 896 Nagle (`#263` §3.1).
+    /// - Enforces locked autocorking policy (`#267` §1): holds pipelined
+    ///   sub-MSS writes while a prior frame is still in the device on
+    ///   `NextPoll`/`Counter` backends (`transmitted: 0, more_work: true`,
+    ///   `counters.autocorked += 1` once per hold), and flushes immediately on
+    ///   idle-direct, `Synchronous`, `!autocorking`, `nodelay_push`, or full MSS.
+    pub(crate) fn push_rpc_fast(&mut self, id: ConnId, now: Instant) -> Option<Result<PushReport>> {
+        if self.stopped
+            || id.instance != self.instance
+            || self.tx_pending != 0
+            || self.host.output_changes_pending()
+        {
+            return None;
+        }
+        let rpc = self.rpc.as_ref()?;
+        if !rpc.enabled {
+            return None;
+        }
+        let meta = rpc.native_to_core.get(id.slot)?;
+        if !meta.active || meta.generation != id.generation {
+            return None;
+        }
+        let core_slot = meta.core_slot;
+        let pending_idx = meta.pending_tx_idx;
+        let hot = self.endpoint.rpc_slot_hot(core_slot)?;
+        if !hot.fast_ok() || rpc.is_handoff_pending(core_slot) {
+            return None;
+        }
+        if now < self.now {
+            return Some(Err(Error::TimeWentBackwards));
+        }
+
+        if pending_idx == u8::MAX {
+            if now != self.now {
+                match advance_clock(
+                    &mut self.endpoint,
+                    &mut self.empty_reader,
+                    &mut self.now,
+                    now,
+                ) {
+                    Ok(()) => {}
+                    Err(
+                        error @ Error::Tcp(ntcp::EndpointError::Connection(
+                            ntcp::Error::AmbiguousTimeJump,
+                        )),
+                    ) => {
+                        return Some(Err(self.stop_with_cause(error)));
+                    }
+                    Err(error) => return Some(Err(error)),
+                }
+            }
+            self.rpc.as_deref_mut().unwrap().conn_rpc_flags[core_slot as usize] &=
+                !RPC_CONN_NODELAY_PUSH;
+            if self.has_staged_rpc_tx() {
+                if let Err(err) = self.flush_rpc_staged_only() {
+                    return Some(Err(err));
+                }
+            }
+            return Some(Ok(PushReport {
+                transmitted: 0,
+                tx_blocked: false,
+                more: false,
+                more_work: self.tx_staged != 0 || self.has_staged_rpc_tx(),
+            }));
+        }
+
+        let slot_idx = usize::from(pending_idx);
+        let pend_len = usize::from(rpc.pending_tx_meta[slot_idx].len);
+        let flags = rpc.conn_rpc_flags[core_slot as usize];
+        let nodelay = (flags & RPC_CONN_NODELAY) != 0;
+        let has_flight = hot.has_flight();
+        let hot_mss = usize::from(hot.mss);
+        let max_coalesce = hot_mss.min(RPC_RETX_SLOT_BYTES);
+        // `#263` §3.1 P0 Nagle guard: fall back to cold Nagle.
+        if !nodelay && has_flight && pend_len < hot_mss {
+            return None;
+        }
+
+        if now != self.now {
+            match advance_clock(
+                &mut self.endpoint,
+                &mut self.empty_reader,
+                &mut self.now,
+                now,
+            ) {
+                Ok(()) => {}
+                Err(
+                    error @ Error::Tcp(ntcp::EndpointError::Connection(
+                        ntcp::Error::AmbiguousTimeJump,
+                    )),
+                ) => {
+                    return Some(Err(self.stop_with_cause(error)));
+                }
+                Err(error) => return Some(Err(error)),
+            }
+        }
+
+        let had_nodelay_push = {
+            let f = &mut self.rpc.as_deref_mut().unwrap().conn_rpc_flags[core_slot as usize];
+            let had = (*f & RPC_CONN_NODELAY_PUSH) != 0;
+            *f &= !RPC_CONN_NODELAY_PUSH;
+            had
+        };
+        let in_device = match self.tx_completion {
+            ntcp_io::TxCompletion::Synchronous => false,
+            ntcp_io::TxCompletion::Counter => {
+                let mark = self.rpc.as_ref().unwrap().native_to_core[id.slot].tx_mark & !HELD;
+                mark > self.io.tx_submissions_completed()
+            }
+            ntcp_io::TxCompletion::NextPoll => {
+                let mark = self.rpc.as_ref().unwrap().native_to_core[id.slot].tx_mark & !HELD;
+                mark == self.tx_epoch
+            }
+        };
+        let should_autocork = self.config.tcp.autocorking
+            && !had_nodelay_push
+            && in_device
+            && has_flight
+            && pend_len < max_coalesce;
+        if should_autocork {
+            let rpc = self.rpc.as_deref_mut().unwrap();
+            rpc.pending_tx_meta[slot_idx].last_now =
+                rpc.pending_tx_meta[slot_idx].last_now.max(now);
+            let nmeta = &mut rpc.native_to_core[id.slot];
+            if (nmeta.tx_mark & HELD) == 0 {
+                nmeta.tx_mark |= HELD;
+                nmeta.fast_tx_dirty = true;
+                self.counters.autocorked += 1;
+            }
+            return Some(Ok(PushReport {
+                transmitted: 0,
+                tx_blocked: false,
+                more: false,
+                more_work: true,
+            }));
+        }
+
+        self.rpc.as_deref_mut().unwrap().pending_tx_meta[slot_idx].last_now = now;
+        match self.flush_pending_rpc_tx_slot_outcome(slot_idx) {
+            Ok(FastTxEmit::Submitted) => match self.flush_rpc_staged_only() {
+                Ok(rem) => Some(Ok(PushReport {
+                    transmitted: 1,
+                    tx_blocked: false,
+                    more: false,
+                    more_work: rem != 0 || self.tx_staged != 0 || self.has_staged_rpc_tx(),
+                })),
+                Err(err) => Some(Err(err)),
+            },
+            Ok(FastTxEmit::BackpressuredToCold) => Some(Ok(PushReport {
+                transmitted: 0,
+                tx_blocked: true,
+                more: false,
+                more_work: true,
+            })),
+            Ok(FastTxEmit::FallbackToCold) => {
+                if had_nodelay_push
+                    && let Some(c) = self.connections[id.slot].value.as_mut()
+                {
+                    c.nodelay_push = true;
+                }
+                None
+            }
+            Err(err) => Some(Err(err)),
+        }
+    }
+
+    /// Transparent fast-path [`Network::write_turn`] for unmodified callers
+    /// (e.g. `stackbench main` mux).
+    ///
+    /// Validates every pre-write gate BEFORE calling `now()` so returning `None`
+    /// never consumes the `FnOnce() -> Instant` closure. Once `now()` is sampled,
+    /// always finishes on the fast path or hands off cleanly to cold `push` using
+    /// the already-sampled timestamp.
+    pub(crate) fn write_turn_rpc_fast<F: FnOnce() -> Instant>(
+        &mut self,
+        id: ConnId,
+        data: &[u8],
+        now: &mut Option<F>,
+    ) -> Option<Result<(usize, Option<TimedPush>)>> {
+        if self.stopped
+            || data.is_empty()
+            || data.len() > RPC_RETX_SLOT_BYTES
+            || id.instance != self.instance
+            || self.tx_pending != 0
+            || self.host.output_changes_pending()
+        {
+            return None;
+        }
+        let (core_slot, pending_idx) = {
+            let rpc = self.rpc.as_ref()?;
+            if !rpc.enabled {
+                return None;
+            }
+            let meta = rpc.native_to_core.get(id.slot)?;
+            if !meta.active || meta.generation != id.generation {
+                return None;
+            }
+            (meta.core_slot, meta.pending_tx_idx)
+        };
+        let hot = *self.endpoint.rpc_slot_hot(core_slot)?;
+        if !hot.fast_ok()
+            || hot.neigh_id == RPC_NONE_U16
+            || self.rpc.as_ref().unwrap().is_handoff_pending(core_slot)
+        {
+            return None;
+        }
+        if !self.rpc.as_ref().unwrap().egress_valid {
+            core::hint::cold_path();
+            let valid = self.host.rpc_egress_table().is_some();
+            let rpc = self.rpc.as_deref_mut().unwrap();
+            rpc.egress_valid = valid;
+            if !valid {
+                return None;
+            }
+        }
+        let max_coalesce = usize::from(hot.mss).min(RPC_RETX_SLOT_BYTES);
+        let pend_len = if pending_idx != u8::MAX {
+            usize::from(self.rpc.as_ref().unwrap().pending_tx_meta[usize::from(pending_idx)].len)
+        } else {
+            0
+        };
+        let new_len = pend_len + data.len();
+        if new_len > max_coalesce {
+            return None;
+        }
+        let flags = self.rpc.as_ref().unwrap().conn_rpc_flags[core_slot as usize];
+        let nodelay = (flags & RPC_CONN_NODELAY) != 0;
+        // `#263` §3.1 P0 Nagle guard BEFORE sampling `now()`.
+        if !nodelay && hot.has_flight() && new_len < usize::from(hot.mss) {
+            return None;
+        }
+        let send_cap = self.rpc.as_ref().unwrap().conn_send_cap[core_slot as usize] as usize;
+        let flight_bytes = hot.flight_bytes() as usize;
+        if flight_bytes.saturating_add(new_len) > send_cap {
+            return None;
+        }
+        if hot.has_flight() {
+            let in_flight = if hot.tx_slot == RPC_NONE_U16 {
+                1
+            } else {
+                hot.tx_slot & PIPE_SLOT_COUNT_MASK
+            };
+            if in_flight >= RPC_MAX_PIPE_FLIGHT {
+                return None;
+            }
+            let peer_shift = (hot.hot_flags >> ntcp::RPC_PEER_SCALE_SHIFT) & 0xF;
+            let snd_wnd = (u32::from(hot.peer_wnd_wire) << peer_shift) as usize;
+            if flight_bytes.saturating_add(new_len) > snd_wnd {
+                return None;
+            }
+        }
+        if self
+            .rpc
+            .as_deref_mut()
+            .unwrap()
+            .retx_ring
+            .get_or_init()
+            .is_err()
+        {
+            return None;
+        }
+        if let Some(evicted_core_slot) = self
+            .rpc
+            .as_ref()
+            .unwrap()
+            .retx_ring
+            .as_ref()
+            .and_then(|r| r.next_slot_occupied())
+            && !self.handle_retx_ring_wrap_eviction(evicted_core_slot, core_slot)
+        {
+            return None;
+        }
+
+        let had_nodelay_push = (flags & RPC_CONN_NODELAY_PUSH) != 0;
+        let in_device = match self.tx_completion {
+            ntcp_io::TxCompletion::Synchronous => false,
+            ntcp_io::TxCompletion::Counter => {
+                let mark = self.rpc.as_ref().unwrap().native_to_core[id.slot].tx_mark & !HELD;
+                mark > self.io.tx_submissions_completed()
+            }
+            ntcp_io::TxCompletion::NextPoll => {
+                let mark = self.rpc.as_ref().unwrap().native_to_core[id.slot].tx_mark & !HELD;
+                mark == self.tx_epoch
+            }
+        };
+        let should_autocork = self.config.tcp.autocorking
+            && !had_nodelay_push
+            && in_device
+            && hot.has_flight()
+            && new_len < max_coalesce;
+        if should_autocork
+            && pending_idx == u8::MAX
+            && usize::from(self.rpc.as_ref().unwrap().pending_tx_live) >= RPC_PENDING_TX_SLOTS
+        {
+            return None;
+        }
+
+        // All pre-write gates passed: sample `now()` once and never return `None`.
+        let t = (now.take().expect("clock closure available"))();
+        if t < self.now {
+            core::hint::cold_path();
+            self.buffer_fast_or_cold_after_clock_err(id, core_slot, data, max_coalesce);
+            return Some(Ok((data.len(), Some((t, Err(Error::TimeWentBackwards))))));
+        }
+        if t != self.now {
+            match advance_clock(
+                &mut self.endpoint,
+                &mut self.empty_reader,
+                &mut self.now,
+                t,
+            ) {
+                Ok(()) => {}
+                Err(
+                    error @ Error::Tcp(ntcp::EndpointError::Connection(
+                        ntcp::Error::AmbiguousTimeJump,
+                    )),
+                ) => {
+                    core::hint::cold_path();
+                    self.buffer_fast_or_cold_after_clock_err(id, core_slot, data, max_coalesce);
+                    let err = self.stop_with_cause(error);
+                    return Some(Ok((data.len(), Some((t, Err(err))))));
+                }
+                Err(error) => {
+                    core::hint::cold_path();
+                    self.buffer_fast_or_cold_after_clock_err(id, core_slot, data, max_coalesce);
+                    return Some(Ok((data.len(), Some((t, Err(error))))));
+                }
+            }
+        }
+
+        if should_autocork {
+            let rpc = self.rpc.as_deref_mut().unwrap();
+            if pending_idx != u8::MAX {
+                let slot_idx = usize::from(pending_idx);
+                copy_small_slice(&mut rpc.pending_tx_bufs[slot_idx][pend_len..new_len], data);
+                let pmeta = &mut rpc.pending_tx_meta[slot_idx];
+                pmeta.len = new_len as u16;
+                pmeta.max_len = pmeta.max_len.max(max_coalesce as u16);
+                pmeta.last_now = pmeta.last_now.max(t);
+            } else {
+                let slot_idx = rpc
+                    .alloc_free_pending_tx_slot()
+                    .expect("checked pending_tx_live < RPC_PENDING_TX_SLOTS above");
+                copy_small_payload(&mut rpc.pending_tx_bufs[slot_idx], data);
+                rpc.pending_tx_meta[slot_idx] = PendingTxMeta {
+                    generation: id.generation,
+                    last_now: t,
+                    conn_slot: id.slot as u32,
+                    core_slot,
+                    len: data.len() as u16,
+                    max_len: max_coalesce as u16,
+                };
+                rpc.pending_tx_mask[slot_idx >> 6] |= 1u64 << (slot_idx & 63);
+                rpc.pending_tx_live += 1;
+                rpc.native_to_core[id.slot].pending_tx_idx = slot_idx as u8;
+            }
+            let nmeta = &mut rpc.native_to_core[id.slot];
+            if (nmeta.tx_mark & HELD) == 0 {
+                nmeta.tx_mark |= HELD;
+                nmeta.fast_tx_dirty = true;
+                self.counters.autocorked += 1;
+            }
+            return Some(Ok((
+                data.len(),
+                Some((
+                    t,
+                    Ok(PushReport {
+                        transmitted: 0,
+                        tx_blocked: false,
+                        more: false,
+                        more_work: true,
+                    }),
+                )),
+            )));
+        }
+
+        if had_nodelay_push {
+            self.rpc.as_deref_mut().unwrap().conn_rpc_flags[core_slot as usize] &=
+                !RPC_CONN_NODELAY_PUSH;
+        }
+
+        let emit_res = if pending_idx == u8::MAX {
+            self.emit_rpc_fast_tx_outcome(id, core_slot, data, t)
+        } else {
+            let slot_idx = usize::from(pending_idx);
+            {
+                let rpc = self.rpc.as_deref_mut().unwrap();
+                copy_small_slice(&mut rpc.pending_tx_bufs[slot_idx][pend_len..new_len], data);
+                let pmeta = &mut rpc.pending_tx_meta[slot_idx];
+                pmeta.len = new_len as u16;
+                pmeta.last_now = t;
+            }
+            self.flush_pending_rpc_tx_slot_outcome(slot_idx)
+        };
+
+        match emit_res {
+            Ok(FastTxEmit::Submitted) => match self.flush_rpc_staged_only() {
+                Ok(rem) => Some(Ok((
+                    data.len(),
+                    Some((
+                        t,
+                        Ok(PushReport {
+                            transmitted: 1,
+                            tx_blocked: false,
+                            more: false,
+                            more_work: rem != 0 || self.tx_staged != 0 || self.has_staged_rpc_tx(),
+                        }),
+                    )),
+                ))),
+                Err(err) => Some(Ok((data.len(), Some((t, Err(err)))))),
+            },
+            Ok(FastTxEmit::BackpressuredToCold) => Some(Ok((
+                data.len(),
+                Some((
+                    t,
+                    Ok(PushReport {
+                        transmitted: 0,
+                        tx_blocked: true,
+                        more: false,
+                        more_work: true,
+                    }),
+                )),
+            ))),
+            Ok(FastTxEmit::FallbackToCold) => {
+                core::hint::cold_path();
+                if pending_idx == u8::MAX {
+                    if let Err(err) = self.flush_pending_rpc_tx_cold_fallback(id, core_slot, data, t) {
+                        return Some(Ok((data.len(), Some((t, Err(err))))));
+                    }
+                }
+                if had_nodelay_push
+                    && let Some(c) = self.connections[id.slot].value.as_mut()
+                {
+                    c.nodelay_push = true;
+                }
+                let push_res = self.push(id, t);
+                Some(Ok((data.len(), Some((t, push_res)))))
+            }
+            Err(err) => Some(Ok((data.len(), Some((t, Err(err)))))),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn buffer_fast_or_cold_after_clock_err(
+        &mut self,
+        id: ConnId,
+        core_slot: u32,
+        data: &[u8],
+        max_coalesce: usize,
+    ) {
+        let pending_idx = self.rpc.as_ref().unwrap().native_to_core[id.slot].pending_tx_idx;
+        if pending_idx != u8::MAX {
+            let rpc = self.rpc.as_deref_mut().unwrap();
+            let slot_idx = usize::from(pending_idx);
+            let pend_len = usize::from(rpc.pending_tx_meta[slot_idx].len);
+            let new_len = pend_len + data.len();
+            if new_len <= RPC_RETX_SLOT_BYTES {
+                copy_small_slice(&mut rpc.pending_tx_bufs[slot_idx][pend_len..new_len], data);
+                rpc.pending_tx_meta[slot_idx].len = new_len as u16;
+                return;
+            }
+        } else if let Some(slot_idx) = self
+            .rpc
+            .as_deref_mut()
+            .unwrap()
+            .alloc_free_pending_tx_slot()
+        {
+            let rpc = self.rpc.as_deref_mut().unwrap();
+            copy_small_payload(&mut rpc.pending_tx_bufs[slot_idx], data);
+            rpc.pending_tx_meta[slot_idx] = PendingTxMeta {
+                generation: id.generation,
+                last_now: self.now,
+                conn_slot: id.slot as u32,
+                core_slot,
+                len: data.len() as u16,
+                max_len: max_coalesce as u16,
+            };
+            rpc.pending_tx_mask[slot_idx >> 6] |= 1u64 << (slot_idx & 63);
+            rpc.pending_tx_live += 1;
+            rpc.native_to_core[id.slot].pending_tx_idx = slot_idx as u8;
+            return;
+        }
+        let _ = self.flush_pending_rpc_tx_cold_fallback(id, core_slot, data, self.now);
+    }
+
+    /// Transparent fast-path [`Network::readiness`] for `RPC_FAST_OK`
+    /// connections: zero wire TX (`#263` §3.2) and zero cold `stream_state`
+    /// touch on the common writable case. Falls back to cold `readiness`
+    /// (syncing fast state without wire TX) on the rare tight-send-buffer
+    /// `!writable` case so `write_waiting` / `Event::Writable` / `check_ready`
+    /// remain 100% exact.
+    #[inline]
+    pub(crate) fn readiness_rpc_fast(&mut self, id: ConnId) -> Option<Readiness> {
+        let rpc = self.rpc.as_ref()?;
+        if !rpc.burst_active {
+            return None;
+        }
+        let meta = rpc.native_to_core.get(id.slot)?;
+        if !meta.active || meta.generation != id.generation {
+            return None;
+        }
+        let core_slot = meta.core_slot;
+        let hot = self.endpoint.rpc_slot_hot(core_slot)?;
+        if !hot.fast_ok() {
+            return None;
+        }
+        let space = rpc.conn_send_cap[core_slot as usize] as usize;
+        let usage = (hot.flight_bytes() as usize)
+            .saturating_add(self.rpc_pending_tx_bytes(id, core_slot));
+        let writable = if usage == 0 {
+            space != 0
+        } else {
+            usage < space && space - usage >= usage / 2
+        };
+        if !writable {
+            core::hint::cold_path();
+            let _ = self.sync_conn_fast_state_to_cold(core_slot);
+            return None;
+        }
+        let readable = self.has_rpc_rx_slot(id.slot);
+        if !readable
+            && let Some(c) = self.connections[id.slot].value.as_mut()
+        {
+            c.read_waiting = true;
+        }
+        Some(Readiness {
+            readable,
+            writable: true,
+            read_closed: false,
+            closed: false,
+        })
     }
 }
 
@@ -5815,6 +5978,7 @@ mod tests {
     use crate::{
         BlockReason, EthernetNextHop, Event, NetworkConfig, ReadOutcome, WorkBudget, WriteOptions,
     };
+    use ntcp_rpc_fast::{RPC_RETX_INIT_SLOTS, RpcRetxRing, burst_now_us, burst_ts_tick};
     use std::{
         cell::{Cell, RefCell},
         collections::VecDeque,
@@ -5882,12 +6046,15 @@ mod tests {
         // Wrap slot 1 (STILL LIVE -> `next_slot_occupied` reports owner 1 so caller
         // detaches owner 1's entire FIFO cleanly BEFORE overwriting!).
         assert_eq!(ring.next_slot_occupied(), Some(1));
-        let evicted_slot = ring.detach_single_slot(&mut fifos[1]).unwrap();
+        let evicted_slot = ring.peek_single_slot(&fifos[1]).unwrap();
         assert_eq!(evicted_slot, 1);
-        let evicted_slice = ring.flight_slice(evicted_slot);
-        assert_eq!(evicted_slice.payload, &[1, 0, 0xAA, 0x55]);
-        assert_eq!(evicted_slice.seq_start, 1000);
-        assert_eq!(evicted_slice.seq_end, 1004);
+        {
+            let evicted_slice = ring.flight_slice(evicted_slot);
+            assert_eq!(evicted_slice.payload, &[1, 0, 0xAA, 0x55]);
+            assert_eq!(evicted_slice.seq_start, 1000);
+            assert_eq!(evicted_slice.seq_end, 1004);
+        }
+        ring.commit_detach_single_slot(&mut fifos[1], evicted_slot);
         assert_eq!(ring.next_slot_occupied(), None);
 
         let s1 = ring.alloc_slot_for_conn(
@@ -5899,9 +6066,10 @@ mod tests {
             b"wrapped1",
         );
         assert_eq!(s1, 1);
-        let detached = ring.detach_single_slot(&mut fifos[RPC_RETX_SLOTS + 1]).unwrap();
+        let detached = ring.peek_single_slot(&fifos[RPC_RETX_SLOTS + 1]).unwrap();
         assert_eq!(detached, 1);
         assert_eq!(ring.flight_slice(detached).payload, b"wrapped1");
+        ring.commit_detach_single_slot(&mut fifos[RPC_RETX_SLOTS + 1], detached);
         assert!(!ring.is_live(1));
     }
 
@@ -5948,8 +6116,9 @@ mod tests {
         // At base + 1_800, elapsed for s_b is 2_000 >= 2_000 -> promotes s_b ONLY!
         let (c_b, idx_b) = ring.peek_timed_out(base + 1_800, 2_000).unwrap();
         assert_eq!((c_b, idx_b), (11, (start + 1) as u16));
-        let det_b = ring.detach_single_slot(&mut fifos[1]).unwrap();
+        let det_b = ring.peek_single_slot(&fifos[1]).unwrap();
         assert_eq!(ring.flight_slice(det_b).payload, b"slotB");
+        ring.commit_detach_single_slot(&mut fifos[1], det_b);
         assert_eq!(ring.live_count(), 2);
         assert_eq!(ring.oldest_live_tx_instant(), Some(base + 500));
 
@@ -5959,15 +6128,17 @@ mod tests {
         // Advance to base + 2_500 -> s_d (base + 500, elapsed 2_000) promotes across wrap!
         let (c_d, idx_d) = ring.peek_timed_out(base + 2_500, 2_000).unwrap();
         assert_eq!((c_d, idx_d), (13, 0));
-        let det_d = ring.detach_single_slot(&mut fifos[3]).unwrap();
+        let det_d = ring.peek_single_slot(&fifos[3]).unwrap();
         assert_eq!(ring.flight_slice(det_d).payload, b"slotD");
+        ring.commit_detach_single_slot(&mut fifos[3], det_d);
         assert_eq!(ring.peek_timed_out(base + 2_500, 2_000), None);
 
         // Advance to base + 2_900 -> s_e (base + 900, elapsed 2_000) promotes; ring empty.
         let (c_e, idx_e) = ring.peek_timed_out(base + 2_900, 2_000).unwrap();
         assert_eq!((c_e, idx_e), (14, 1));
-        let det_e = ring.detach_single_slot(&mut fifos[4]).unwrap();
+        let det_e = ring.peek_single_slot(&fifos[4]).unwrap();
         assert_eq!(ring.flight_slice(det_e).payload, b"slotE");
+        ring.commit_detach_single_slot(&mut fifos[4], det_e);
         assert_eq!(ring.live_count(), 0);
         assert_eq!(ring.oldest_live_tx_instant(), None);
         assert_eq!(ring.peek_timed_out(base + 10_000, 2_000), None);
@@ -6093,6 +6264,9 @@ mod tests {
         stats: Rc<BurstStats>,
         tx_ipv4_csum: bool,
         tx_tcp_csum: bool,
+        rx_l3_good: bool,
+        rx_l4_good: bool,
+        tx_completion: ntcp_io::TxCompletion,
         tso: Option<ntcp_io::TcpSegmentationCapabilities>,
         rx_frame_truesize: Option<u32>,
         flow_marks: Vec<MockFlowRule>,
@@ -6109,6 +6283,9 @@ mod tests {
                 stats,
                 tx_ipv4_csum: true,
                 tx_tcp_csum: false,
+                rx_l3_good: true,
+                rx_l4_good: true,
+                tx_completion: ntcp_io::TxCompletion::Synchronous,
                 tso: None,
                 rx_frame_truesize: None,
                 flow_marks: Vec::new(),
@@ -6123,6 +6300,19 @@ mod tests {
 
         fn with_rx_frame_truesize(mut self, truesize: u32) -> Self {
             self.rx_frame_truesize = Some(truesize);
+            self
+        }
+
+        fn with_tx_completion(mut self, completion: ntcp_io::TxCompletion) -> Self {
+            self.tx_completion = completion;
+            self
+        }
+
+        fn with_af_packet_sw_csum(mut self) -> Self {
+            self.rx_l3_good = false;
+            self.rx_l4_good = false;
+            self.tx_ipv4_csum = false;
+            self.tx_tcp_csum = false;
             self
         }
 
@@ -6156,6 +6346,9 @@ mod tests {
         }
         fn tcp_checksum_offload(&self) -> bool {
             self.tx_tcp_csum
+        }
+        fn tx_completion(&self) -> ntcp_io::TxCompletion {
+            self.tx_completion
         }
         fn tcp_segmentation_capabilities(&self) -> Option<ntcp_io::TcpSegmentationCapabilities> {
             self.tso
@@ -6262,8 +6455,8 @@ mod tests {
                 out[n] = RxBurstSlot {
                     data: boxed.as_ptr(),
                     len: boxed.len() as u16,
-                    l3_good: true,
-                    l4_good: true,
+                    l3_good: self.rx_l3_good,
+                    l4_good: self.rx_l4_good,
                     slot_token: n as u32,
                     rss_hash: 0,
                     fdir_mark,
@@ -7286,8 +7479,14 @@ mod tests {
         assert_eq!(server.transport_info(s1).unwrap().unacked, 1);
         assert_eq!(server.transport_info(s1).unwrap().send_used, 6);
 
-        // Calling slow `drive` with nonzero receive budget drains remaining live ring entries.
+        // Under transparent always-on mode (`enabled == true`), standard `drive()`
+        // before `s2`'s PTO deadline keeps healthy `s2` hot in `retx_ring`, and
+        // `drive(pto2, BUDGET)` promotes `s2` automatically via post-RX PTO check!
         server.drive(pto1 + 1_000, BUDGET).unwrap();
+        assert_eq!(server.rpc.as_ref().unwrap().retx_ring.live_count(), 1);
+        assert!(!server.rpc.as_ref().unwrap().conn_tx_fifo[core_slot2 as usize].is_empty());
+
+        server.drive(pto2, BUDGET).unwrap();
         assert_eq!(server.rpc.as_ref().unwrap().retx_ring.live_count(), 0);
         assert!(server.rpc.as_ref().unwrap().conn_tx_fifo[core_slot2 as usize].is_empty());
         assert_eq!(server.transport_info(s2).unwrap().unacked, 1);
@@ -7820,11 +8019,16 @@ mod tests {
     #[test]
     fn normal_path_without_rpc_burst_never_graduates_or_installs_flow_mark() {
         let (mut client, mut server, c, s, server_stats, _) = make_pair();
+        server.set_rpc_fast_config(RpcFastConfig {
+            enabled: false,
+            ..RpcFastConfig::default()
+        });
         let mut now = server.now();
         let core_slot = server.connections[s.slot()].value.as_ref().unwrap().core.index();
         let mut buf = [0u8; 64];
 
-        // 10 normal `drive` + `write_turn` round-trips WITHOUT ever calling `drive_rpc_fast`.
+        // 10 normal `drive` + `write_turn` round-trips with `enabled = false`
+        // must never latch `burst_active`, allocate `retx_ring`, graduate, or install flow marks.
         for i in 0..10u8 {
             let req = [b'a' + i; 16];
             let rep = [b'A' + i; 16];
@@ -8955,8 +9159,8 @@ mod tests {
         assert!(server.rpc_fast_supported());
         assert!(!server.rpc_fast_active());
 
-        // Ordinary `Network::drive` traffic leaves `rpc_fast_active() == false`
-        // (zero fast-path overhead for `main` mux).
+        // Ordinary `Network::drive` traffic on a small RPC transparently
+        // activates the fast path (`enabled == true && active == true`).
         let mut now = server.now() + us_to_ticks(&server, 1_000);
         client.try_write(c, b"hi", WriteOptions::default()).unwrap();
         client.push(c, now).unwrap();
@@ -8964,21 +9168,29 @@ mod tests {
         let mut buf = [0u8; 16];
         assert_eq!(server.try_read_len(s, &mut buf).unwrap(), 2);
         assert!(server.rpc_fast_enabled());
-        assert!(!server.rpc_fast_active());
+        assert!(server.rpc_fast_active());
 
-        // Calling `drive_rpc_fast` activates fast path (`enabled == true && active == true`).
+        // Calling `drive_rpc_fast` stays active (`enabled == true && active == true`).
         let mut ready = [RpcReadyEvent::EMPTY; 4];
         now += us_to_ticks(&server, 1_000);
         server.drive_rpc_fast(now, 4, &mut ready).unwrap();
         assert!(server.rpc_fast_enabled());
         assert!(server.rpc_fast_active());
 
-        // Disabling via `set_rpc_fast_config` clears both `enabled` and `active`.
+        // Disabling via `set_rpc_fast_config` clears both `enabled` and `active`
+        // and keeps subsequent ordinary `drive()` inactive.
         server.set_rpc_fast_config(RpcFastConfig {
             enabled: false,
             ..RpcFastConfig::default()
         });
         assert!(!server.rpc_fast_enabled());
+        assert!(!server.rpc_fast_active());
+        client.set_nodelay(c, true).unwrap();
+        client.try_write(c, b"yo", WriteOptions::default()).unwrap();
+        now += us_to_ticks(&server, 1_000);
+        client.push(c, now).unwrap();
+        server.drive(now, BUDGET).unwrap();
+        assert_eq!(server.try_read_len(s, &mut buf).unwrap(), 2);
         assert!(!server.rpc_fast_active());
     }
 
@@ -9358,7 +9570,8 @@ mod tests {
         assert_eq!((fifo.head, fifo.tail), (s1, s2));
 
         let mut detached = Vec::new();
-        ring.detach_conn_fifo(&mut fifo, &mut detached);
+        ring.collect_conn_fifo(&fifo, &mut detached);
+        ring.commit_detach_conn_fifo(&mut fifo);
         assert_eq!(detached, vec![s1, s2]);
         assert!(fifo.is_empty());
         assert_eq!(ring.live_count(), 0);
@@ -9395,18 +9608,18 @@ mod tests {
         // way around to collide with `s`'s own live slot 0!
         {
             let rpc = server.rpc.as_deref_mut().unwrap();
-            while rpc.retx_ring.active_cap() < RPC_RETX_SLOTS {
-                assert!(rpc.retx_ring.expand_active_window(&mut rpc.conn_tx_fifo));
+            let ring = rpc.retx_ring.get_or_init().unwrap();
+            while ring.active_cap() < RPC_RETX_SLOTS {
+                assert!(ring.expand_active_window(&mut rpc.conn_tx_fifo));
             }
             let mut dummy_fifo = ConnTxFifo::default();
             for i in 1..RPC_RETX_SLOTS {
-                let sl = rpc
-                    .retx_ring
-                    .alloc_slot_for_conn(&mut dummy_fifo, 9999, now, i as u32, i as u32 + 1, b"x");
-                rpc.retx_ring.retire_conn_acked(&mut dummy_fifo, i as u32 + 1, 0);
-                assert!(!rpc.retx_ring.is_live(sl));
+                let sl =
+                    ring.alloc_slot_for_conn(&mut dummy_fifo, 9999, now, i as u32, i as u32 + 1, b"x");
+                ring.retire_conn_acked(&mut dummy_fifo, i as u32 + 1, 0);
+                assert!(!ring.is_live(sl));
             }
-            assert_eq!(rpc.retx_ring.next_slot_occupied(), Some(core_slot));
+            assert_eq!(ring.next_slot_occupied(), Some(core_slot));
         }
 
         // Next `try_write_rpc_fast` on `s` collides with its own live slot ->
@@ -10190,7 +10403,15 @@ mod tests {
         assert_ne!(orig_slot, RPC_NONE_U16);
         assert_eq!(server.rpc.as_ref().unwrap().retx_ring.live_count(), 1);
         assert_eq!(
-            server.rpc.as_ref().unwrap().retx_ring.flight_slice(orig_slot).tx_instant,
+            server
+                .rpc
+                .as_ref()
+                .unwrap()
+                .retx_ring
+                .as_ref()
+                .unwrap()
+                .flight_slice(orig_slot)
+                .tx_instant,
             t_tx
         );
 
@@ -10220,7 +10441,14 @@ mod tests {
         assert_eq!(server.rpc.as_ref().unwrap().retx_ring.live_count(), 1);
         assert_eq!(server.rpc.as_ref().unwrap().conn_tx_fifo[core_slot1 as usize].head, orig_slot);
         {
-            let slice = server.rpc.as_ref().unwrap().retx_ring.flight_slice(orig_slot);
+            let slice = server
+                .rpc
+                .as_ref()
+                .unwrap()
+                .retx_ring
+                .as_ref()
+                .unwrap()
+                .flight_slice(orig_slot);
             assert_eq!(slice.payload, &reply0);
             assert_eq!(slice.tx_instant, t_tx);
         }
@@ -10243,17 +10471,29 @@ mod tests {
 
         // 5. Ring-wrap eviction at max capacity against `orig_slot`: MUST refuse
         //    overwrite and keep `s1` 100% intact!
-        let saved_tail = {
+        {
             let rpc = server.rpc.as_deref_mut().unwrap();
-            while rpc.retx_ring.active_cap() < RPC_RETX_SLOTS {
-                assert!(rpc.retx_ring.expand_active_window(&mut rpc.conn_tx_fifo));
+            let ring = rpc.retx_ring.get_or_init().unwrap();
+            while ring.active_cap() < RPC_RETX_SLOTS {
+                assert!(ring.expand_active_window(&mut rpc.conn_tx_fifo));
             }
-            let ring = &mut rpc.retx_ring;
-            let saved = ring.tail_seq;
-            ring.tail_seq = ring.head_seq.wrapping_add(RPC_RETX_SLOTS as u32);
+            let mut dummy_fifo = ConnTxFifo::default();
+            let mut steps = 0usize;
+            while ring.next_slot_occupied().is_none() && steps < RPC_RETX_SLOTS {
+                let sl = ring.alloc_slot_for_conn(
+                    &mut dummy_fifo,
+                    9999,
+                    now,
+                    steps as u32,
+                    steps as u32 + 1,
+                    b"x",
+                );
+                ring.retire_conn_acked(&mut dummy_fifo, steps as u32 + 1, 0);
+                assert!(!ring.is_live(sl));
+                steps += 1;
+            }
             assert_eq!(ring.next_slot_occupied(), Some(core_slot1));
-            saved
-        };
+        }
         assert!(server.try_write_rpc_fast(s2, b"wrap-probe", now).is_none());
         assert_eq!(server.rpc_fast_stats().tx_retx_ring_full, 1);
         assert_eq!(
@@ -10263,9 +10503,15 @@ mod tests {
             1
         );
         assert_eq!(server.rpc_fast_stats().retx_ring_evictions, 0);
-        server.rpc.as_deref_mut().unwrap().retx_ring.tail_seq = saved_tail;
         {
-            let slice = server.rpc.as_ref().unwrap().retx_ring.flight_slice(orig_slot);
+            let slice = server
+                .rpc
+                .as_ref()
+                .unwrap()
+                .retx_ring
+                .as_ref()
+                .unwrap()
+                .flight_slice(orig_slot);
             assert_eq!(slice.payload, &reply0);
             assert_eq!(slice.tx_instant, t_tx);
         }
@@ -10520,12 +10766,12 @@ mod tests {
         assert_eq!(server.rpc.as_ref().unwrap().retx_ring.live_count(), PIPE_DEPTH as u16);
         {
             let rpc = server.rpc.as_ref().unwrap();
+            let ring = rpc.retx_ring.as_ref().unwrap();
             let mut slots = Vec::new();
-            rpc.retx_ring
-                .collect_conn_fifo(&rpc.conn_tx_fifo[core_slot as usize], &mut slots);
+            ring.collect_conn_fifo(&rpc.conn_tx_fifo[core_slot as usize], &mut slots);
             assert_eq!(slots.len(), PIPE_DEPTH);
             for (k, &slot) in slots.iter().enumerate() {
-                let slice = rpc.retx_ring.flight_slice(slot);
+                let slice = ring.flight_slice(slot);
                 assert_eq!(slice.payload, &make_reply(k));
                 assert_eq!(slice.tx_instant, base_tx + (k as u64) * step_10us);
             }
@@ -12104,7 +12350,10 @@ mod tests {
             now += us_to_ticks(&server, 500);
             client.push(c, now).unwrap();
             client.drive(now, BUDGET).unwrap();
-            // Deliver via slow `drive` so `s` is cold (`!hot.fast_ok()`) with 2,501 B in cold RX.
+            // Hand `s` off to cold so the 2,501 B lands in cold `Connection::receive`
+            // with `!hot.fast_ok()`.
+            let core = server.connections[s.slot()].value.as_ref().unwrap().core;
+            assert!(server.sync_rpc_conn_to_cold(core));
             server.drive(now, BUDGET).unwrap();
             assert!(
                 !server
@@ -12123,7 +12372,7 @@ mod tests {
                 rpc.burst_active = true;
                 let fifo = &mut rpc.conn_tx_fifo[core_slot as usize];
                 let hot_nxt = server.endpoint.rpc_slot_hot(core_slot).unwrap().snd_nxt;
-                let _ = rpc.retx_ring.alloc_slot_for_conn(
+                let _ = rpc.retx_ring.get_or_init().unwrap().alloc_slot_for_conn(
                     fifo,
                     core_slot,
                     now,
@@ -12176,6 +12425,10 @@ mod tests {
             }
             assert_eq!(got_req, req_blob);
             assert_eq!(server.transport_info(s).unwrap().receive_used, 0);
+            // `#263` §3.2: read MUST NOT emit wire TX (`pending_tx` stays buffered
+            // until explicit `push` / `flush_rpc_tx` / `drive`).
+            assert_eq!(server.rpc.as_ref().unwrap().pending_tx_live, 1);
+            server.flush_rpc_tx().unwrap();
             assert_eq!(server.rpc.as_ref().unwrap().pending_tx_live, 0);
         }
     }
@@ -12427,5 +12680,880 @@ mod tests {
         let mut rx_buf = [0u8; 64];
         assert_eq!(server.try_read_len(s, &mut rx_buf).unwrap(), 10);
         assert_eq!(&rx_buf[..10], b"unread-req");
+    }
+
+    // =========================================================================
+    // 3. Transparent always-on RPC fast path tests (`#262` + `#263` + `#267`)
+    // =========================================================================
+
+    #[test]
+    fn transparent_drive_write_turn_unmodified_mux_pattern() {
+        // Exercises the exact unmodified `stackbench main` mux API: ONLY
+        // `drive` + `drain_record_events` + `try_read_len` + `write_turn` +
+        // `readiness` — NEVER calls `drive_rpc_fast` / `try_read_fast_rx` /
+        // `try_write_rpc_fast` / `finish_rpc_rx_burst`.
+        let (mut client, mut server, c, s, server_stats, _to_server, to_client) =
+            make_pair_with_server_cfg(false, |cfg| {
+                cfg.tcp.connection.adaptive_ack = false;
+                cfg.tcp.connection.delayed_ack_us = 40_000;
+            });
+        let key = RecordKey {
+            index: 7,
+            generation: 3,
+        };
+        server.bind_record(s, key).unwrap();
+        client.set_nodelay(c, true).unwrap();
+        server.set_nodelay(s, true).unwrap();
+
+        let mut now = server.now();
+        let mut buf = [0u8; 256];
+        let mut ev = [Event::<crate::RecordTarget>::NetworkStopped; 8];
+
+        // Track exact cumulative reports vs `server.counters()` from the very start
+        // (zero double-counting on either fast or slow frames!).
+        let mut expected_rx = server.counters().received;
+        let mut expected_tx = server.counters().transmitted;
+
+        // Warmup round 0 over standard APIs graduates both client & server automatically.
+        client
+            .try_write(c, b"GET warmup", WriteOptions::default())
+            .unwrap();
+        now += us_to_ticks(&server, 1_000);
+        client.push(c, now).unwrap();
+        let rep0 = server.drive(now, BUDGET).unwrap();
+        expected_rx += rep0.received as u64;
+        expected_tx += rep0.transmitted as u64;
+        assert_eq!(server.try_read_len(s, &mut buf).unwrap(), 10);
+        let (_, tp0) = server.write_turn(s, b"VAL warmup", true, || now).unwrap();
+        let pr0 = tp0.unwrap().1.unwrap();
+        expected_tx += pr0.transmitted as u64;
+        now += us_to_ticks(&server, 1_000);
+        client.drive(now, BUDGET).unwrap();
+        assert_eq!(client.try_read_len(c, &mut buf).unwrap(), 10);
+
+        let core_slot = server.connections[s.slot()].value.as_ref().unwrap().core.index() as u32;
+        assert!(server.rpc_fast_active());
+        assert!(
+            server
+                .endpoint
+                .rpc_slot_hot(core_slot)
+                .is_some_and(|h| h.fast_ok()),
+            "server must graduate automatically via standard drive + write_turn"
+        );
+
+        let promotes_before = server_stats.rx_promote_calls.get();
+        let staged_before = server_stats.tx_staged_calls.get();
+
+        // 10 steady-state closed-loop RPC rounds using ONLY standard mux APIs!
+        for round in 0u8..10 {
+            let req = format!("GET key-{round:02}");
+            let rep = format!("VAL val-{round:02}");
+            let (cw, ctp) = client.write_turn(c, req.as_bytes(), true, || now).unwrap();
+            assert_eq!(cw, req.len());
+            assert_eq!(ctp.unwrap().1.unwrap().transmitted, 1);
+
+            now += us_to_ticks(&server, 1_000);
+            let releases_before = server_stats.rx_release_calls.get();
+            let drep = server.drive(now, BUDGET).unwrap();
+            expected_rx += drep.received as u64;
+            expected_tx += drep.transmitted as u64;
+            assert!(drep.events_pending);
+
+            // `drain_record_events` delivers bound `RecordKey` on fast RX.
+            let drained = server.drain_record_events(&mut ev);
+            assert!(
+                ev[..drained.written]
+                    .iter()
+                    .any(|e| matches!(e, Event::Readable(crate::RecordTarget::Bound(k)) if *k == key)),
+                "expected bound RecordKey Event::Readable on round {round}"
+            );
+
+            // `readiness()` reports readable + writable with ZERO wire TX (`#263` §3.2).
+            let wire_before = to_client.borrow().len();
+            let rdy = server.readiness(s).unwrap();
+            assert_eq!(
+                rdy,
+                Readiness {
+                    readable: true,
+                    writable: true,
+                    read_closed: false,
+                    closed: false,
+                }
+            );
+            assert_eq!(to_client.borrow().len(), wire_before);
+
+            // `try_read_len` drains borrowed `FastRxSlot` AND triggers `#263` §3.3
+            // immediate early mbuf release BEFORE the next `drive()`!
+            let n = server.try_read_len(s, &mut buf).unwrap();
+            assert_eq!(&buf[..n], req.as_bytes());
+            assert_eq!(
+                server_stats.rx_release_calls.get(),
+                releases_before + 1,
+                "last fast-RX read must release burst mbufs immediately (#263 §3.3)"
+            );
+            assert_eq!(server.rpc.as_ref().unwrap().active_rx_burst_len, 0);
+
+            // `write_turn` emits & flushes immediately on the fast TX path!
+            let (sw, stp) = server.write_turn(s, rep.as_bytes(), true, || now).unwrap();
+            assert_eq!(sw, rep.len());
+            let pr = stp.unwrap().1.unwrap();
+            assert_eq!(pr.transmitted, 1);
+            assert!(!pr.tx_blocked);
+            assert!(!pr.more);
+            assert!(!pr.more_work);
+            expected_tx += pr.transmitted as u64;
+
+            now += us_to_ticks(&server, 1_000);
+            client.drive(now, BUDGET).unwrap();
+            let cn = client.try_read_len(c, &mut buf).unwrap();
+            assert_eq!(&buf[..cn], rep.as_bytes());
+        }
+
+        assert_eq!(
+            server_stats.rx_promote_calls.get(),
+            promotes_before,
+            "hot transparent RPC rounds must perform zero promote_rx_slot calls"
+        );
+        assert_eq!(
+            server_stats.tx_staged_calls.get(),
+            staged_before + 10,
+            "all 10 replies must go through fast staged TX"
+        );
+        assert_eq!(
+            server.counters().received,
+            expected_rx,
+            "counters.received must match sum(DriveReport.received) with zero double-counting"
+        );
+        assert_eq!(
+            server.counters().transmitted,
+            expected_tx,
+            "counters.transmitted must match sum(DriveReport + PushReport) with zero double-counting"
+        );
+    }
+
+    #[test]
+    fn transparent_try_write_push_xylem_pattern_and_nextpoll_autocorking() {
+        // Exercises unmodified `try_write` + `push` + `readiness` + `try_read` +
+        // `next_deadline` + `close` on a `TxCompletion::NextPoll` backend.
+        let to_client = Queue::default();
+        let to_server = Queue::default();
+        let client_stats = BurstStats::new();
+        let server_stats = BurstStats::new();
+
+        let make_cfg = |ip: [u8; 4], local_mac: [u8; 6], peer_mac: [u8; 6]| {
+            let mut cfg = NetworkConfig::new(IpAddr::from(ip), 1500);
+            cfg.tcp.max_connections = 8;
+            cfg.tcp.max_listeners = 2;
+            cfg.tcp.connection.adaptive_ack = false;
+            cfg.tcp.connection.delayed_ack_us = 40_000;
+            cfg.link = Link::Ethernet {
+                local_mac,
+                next_hop: EthernetNextHop::Fixed(peer_mac),
+            };
+            cfg
+        };
+
+        let mut client = Network::new(
+            make_cfg([10, 0, 0, 1], CLIENT_MAC, SERVER_MAC),
+            MockBurstIo::new(&to_client, &to_server, client_stats),
+            [1u8; 32],
+            1_000_000,
+        )
+        .unwrap();
+        let mut server = Network::new(
+            make_cfg([10, 0, 0, 2], SERVER_MAC, CLIENT_MAC),
+            MockBurstIo::new(&to_server, &to_client, server_stats.clone())
+                .with_tx_completion(ntcp_io::TxCompletion::NextPoll),
+            [2u8; 32],
+            1_000_000,
+        )
+        .unwrap();
+
+        let listener = server.listen(8080, 8).unwrap();
+        let mut now = 1_000_000u64;
+        let c = client
+            .connect(SocketAddr::new(IpAddr::from([10, 0, 0, 2]), 8080))
+            .unwrap();
+        let mut s_opt = None;
+        for _ in 0..8 {
+            client.drive(now, BUDGET).unwrap();
+            server.drive(now, BUDGET).unwrap();
+            if s_opt.is_none()
+                && let Ok(accepted) = server.accept(listener)
+            {
+                s_opt = Some(accepted);
+            }
+            now += us_to_ticks(&server, 500);
+        }
+        let s = s_opt.expect("accepted");
+        client.set_nodelay(c, true).unwrap();
+        server.set_nodelay(s, true).unwrap();
+
+        // Warmup round to graduate `server` transparently onto `RPC_FAST_OK`.
+        let mut buf = [0u8; 512];
+        client.try_write(c, b"init", WriteOptions::default()).unwrap();
+        now += us_to_ticks(&server, 1_000);
+        client.push(c, now).unwrap();
+        server.drive(now, BUDGET).unwrap();
+        assert_eq!(server.try_read_len(s, &mut buf).unwrap(), 4);
+        let r0 = server.try_write(s, b"okey", WriteOptions::default()).unwrap();
+        assert_eq!(r0.accepted, 4);
+        assert_eq!(r0.range, TxStreamRange { start: 0, end: 4 });
+        assert_eq!(server.push(s, now).unwrap().transmitted, 1);
+        now += us_to_ticks(&server, 1_000);
+        client.drive(now, BUDGET).unwrap();
+        assert_eq!(client.try_read_len(c, &mut buf).unwrap(), 4);
+        // Settle client ACK so server starts idle on `RPC_FAST_OK`.
+        now += us_to_ticks(&server, 45_000);
+        client.drive(now, BUDGET).unwrap();
+        server.drive(now, BUDGET).unwrap();
+        let core_slot = server.connections[s.slot()].value.as_ref().unwrap().core.index() as u32;
+        assert!(
+            server
+                .endpoint
+                .rpc_slot_hot(core_slot)
+                .is_some_and(|h| h.fast_ok())
+        );
+
+        // 1. `try_write` buffers WITHOUT wire TX and reports exact 64-bit stream range!
+        to_client.borrow_mut().clear();
+        let w1 = server
+            .try_write(s, &[0x11u8; 32], WriteOptions::default())
+            .unwrap();
+        assert_eq!(w1.accepted, 32);
+        assert_eq!(w1.range, TxStreamRange { start: 4, end: 36 });
+        assert!(to_client.borrow().is_empty(), "try_write MUST NOT emit wire TX");
+
+        // `#263` §3.2: `readiness()` and `try_read()` MUST NOT emit wire TX!
+        let _ = server.readiness(s).unwrap();
+        assert!(matches!(
+            server.try_read(s, &mut buf),
+            Err(Error::WouldBlock(BlockReason::Receive))
+        ));
+        assert!(
+            to_client.borrow().is_empty(),
+            "readiness() / try_read() MUST NOT flush pending_tx onto wire (#263 §3.2)"
+        );
+
+        // 2. First `push()` while idle transmits immediately (marks tx_epoch in-device).
+        let p1 = server.push(s, now).unwrap();
+        assert_eq!(p1.transmitted, 1);
+        assert!(!p1.more_work);
+        assert_eq!(to_client.borrow().len(), 1);
+
+        // 3. Second & third `try_write` + `push` in the SAME `tx_epoch` (still
+        //    in-device + flight > 0) MUST autocork-coalesce (`counters.autocorked == 1`,
+        //    `more_work == true`, `next_deadline() == Some(now)`)!
+        let w2 = server
+            .try_write(s, &[0x22u8; 32], WriteOptions::default())
+            .unwrap();
+        assert_eq!(w2.range, TxStreamRange { start: 36, end: 68 });
+        let p2 = server.push(s, now).unwrap();
+        assert_eq!(p2.transmitted, 0);
+        assert!(p2.more_work);
+        assert_eq!(server.counters().autocorked, 1);
+        assert_eq!(server.next_deadline(), Some(now));
+        assert_eq!(to_client.borrow().len(), 1);
+
+        let w3 = server
+            .try_write(s, &[0x33u8; 32], WriteOptions::default())
+            .unwrap();
+        assert_eq!(w3.range, TxStreamRange { start: 68, end: 100 });
+        let p3 = server.push(s, now).unwrap();
+        assert_eq!(p3.transmitted, 0);
+        assert!(p3.more_work);
+        assert_eq!(
+            server.counters().autocorked,
+            1,
+            "repeated holds before TX submission must increment autocorked only once"
+        );
+        assert_eq!(to_client.borrow().len(), 1);
+
+        // 4. Next `drive()` bumps `tx_epoch` and flushes coalesced 64 B in ONE wire packet!
+        now += us_to_ticks(&server, 100);
+        let drep = server.drive(now, BUDGET).unwrap();
+        assert_eq!(drep.transmitted, 1);
+        assert_eq!(to_client.borrow().len(), 2);
+        assert_eq!(server.rpc.as_ref().unwrap().pending_tx_live, 0);
+
+        // Client receives all 96 bytes (`[0x11; 32] || [0x22; 32] || [0x33; 32]`) in exact order!
+        now += us_to_ticks(&server, 100);
+        client.drive(now, BUDGET).unwrap();
+        let mut got = Vec::new();
+        while let Ok(n) = client.try_read_len(c, &mut buf) {
+            if n == 0 {
+                break;
+            }
+            got.extend_from_slice(&buf[..n]);
+        }
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&[0x11u8; 32]);
+        expected.extend_from_slice(&[0x22u8; 32]);
+        expected.extend_from_slice(&[0x33u8; 32]);
+        assert_eq!(got, expected);
+
+        // 5. `#263` §3.2: graceful `close()` while `pending_tx` is buffered MUST NOT
+        //    emit wire TX inside `close()`; next `drive()` sends the buffered data + FIN!
+        let w4 = server
+            .try_write(s, b"goodbye-fast", WriteOptions::default())
+            .unwrap();
+        assert_eq!(w4.range, TxStreamRange { start: 100, end: 112 });
+        let wire_before_close = to_client.borrow().len();
+        server.close(s).unwrap();
+        assert_eq!(
+            to_client.borrow().len(),
+            wire_before_close,
+            "graceful close() MUST NOT emit wire TX (#263 §3.2)"
+        );
+        now += us_to_ticks(&server, 500);
+        server.drive(now, BUDGET).unwrap();
+        client.drive(now, BUDGET).unwrap();
+        let mut tail = Vec::new();
+        loop {
+            match client.try_read(c, &mut buf).unwrap() {
+                ReadOutcome::Data { len, .. } => tail.extend_from_slice(&buf[..len]),
+                ReadOutcome::Eof => break,
+                ReadOutcome::EmptyBuffer => unreachable!(),
+            }
+        }
+        assert_eq!(tail.as_slice(), b"goodbye-fast");
+    }
+
+    #[test]
+    fn transparent_nagle_guard_blocks_sub_mss_while_in_flight_rfc896() {
+        // `#263` §3.1 P0: with Nagle ON (default `!nodelay`), neither `try_write`+`push`,
+        // `write_turn`, nor `drive()` may emit a sub-MSS packet while unacked data is in flight!
+        let (mut client, mut server, c, s, _stats, _to_server, to_client) =
+            make_pair_with_server_cfg(false, |cfg| {
+                cfg.tcp.connection.nagle = true;
+                cfg.tcp.connection.adaptive_ack = false;
+                cfg.tcp.connection.delayed_ack_us = 40_000;
+            });
+        let mut now = server.now();
+        let mut buf = [0u8; 256];
+
+        // Graduate server transparently with Nagle still ON!
+        client.try_write(c, b"req0", WriteOptions::default()).unwrap();
+        now += us_to_ticks(&server, 1_000);
+        client.push(c, now).unwrap();
+        server.drive(now, BUDGET).unwrap();
+        assert_eq!(server.try_read_len(s, &mut buf).unwrap(), 4);
+        server.write_turn(s, b"rep0", true, || now).unwrap();
+        now += us_to_ticks(&server, 1_000);
+        client.drive(now, BUDGET).unwrap();
+        assert_eq!(client.try_read_len(c, &mut buf).unwrap(), 4);
+        now += us_to_ticks(&server, 45_000);
+        client.drive(now, BUDGET).unwrap();
+        server.drive(now, BUDGET).unwrap();
+        let core_slot = server.connections[s.slot()].value.as_ref().unwrap().core.index() as u32;
+        assert!(
+            server
+                .endpoint
+                .rpc_slot_hot(core_slot)
+                .is_some_and(|h| h.fast_ok())
+        );
+        assert_eq!(
+            server.rpc.as_ref().unwrap().conn_rpc_flags[core_slot as usize] & RPC_CONN_NODELAY,
+            0
+        );
+
+        // Write #1 (32 B, idle) emits immediately onto wire.
+        to_client.borrow_mut().clear();
+        let (w1, tp1) = server.write_turn(s, &[0xA1u8; 32], true, || now).unwrap();
+        assert_eq!(w1, 32);
+        assert_eq!(tp1.unwrap().1.unwrap().transmitted, 1);
+        assert_eq!(to_client.borrow().len(), 1);
+
+        // Write #2 (`try_write` 32 B) + `push` + `drive` while Write #1 is STILL
+        // unacked MUST be held by Nagle (0 wire packets emitted)!
+        server
+            .try_write(s, &[0xB2u8; 32], WriteOptions::default())
+            .unwrap();
+        now += us_to_ticks(&server, 200);
+        assert_eq!(server.push(s, now).unwrap().transmitted, 0);
+        assert_eq!(server.drive(now, BUDGET).unwrap().transmitted, 0);
+        assert_eq!(
+            to_client.borrow().len(),
+            1,
+            "Nagle MUST NOT emit sub-MSS packet #2 while packet #1 is unacked (#263 §3.1)"
+        );
+
+        // Write #3 (`write_turn` 32 B) while still in flight MUST ALSO be held by Nagle!
+        now += us_to_ticks(&server, 200);
+        let (w3, tp3) = server.write_turn(s, &[0xC3u8; 32], true, || now).unwrap();
+        assert_eq!(w3, 32);
+        assert_eq!(tp3.unwrap().1.unwrap().transmitted, 0);
+        assert_eq!(to_client.borrow().len(), 1);
+
+        // Once client receives packet #1 and ACKs it (delayed ACK at +45 ms),
+        // server immediately transmits the coalesced 64 B (`[0xB2; 32] || [0xC3; 32]`)!
+        now += us_to_ticks(&server, 45_000);
+        client.drive(now, BUDGET).unwrap();
+        let n1 = client.try_read_len(c, &mut buf).unwrap();
+        assert_eq!(&buf[..n1], &[0xA1u8; 32]);
+        now += us_to_ticks(&server, 45_000);
+        client.drive(now, BUDGET).unwrap();
+        let drep = server.drive(now, BUDGET).unwrap();
+        assert_eq!(drep.transmitted, 1);
+
+        client.drive(now, BUDGET).unwrap();
+        let n2 = client.try_read_len(c, &mut buf).unwrap();
+        let mut expected_tail = Vec::new();
+        expected_tail.extend_from_slice(&[0xB2u8; 32]);
+        expected_tail.extend_from_slice(&[0xC3u8; 32]);
+        assert_eq!(&buf[..n2], expected_tail.as_slice());
+    }
+
+    #[test]
+    fn transparent_mid_flight_loss_pto_recovery_and_regraduation() {
+        // Pure standard APIs (`drive` + `try_read_len` + `write_turn`):
+        // drop a fast reply mid-flight -> standard `drive(pto)` promotes &
+        // retransmits in the same drive -> ACK arrives -> auto-regraduates
+        // back onto `RPC_FAST_OK`!
+        let (mut client, mut server, c, s, server_stats, _to_server, to_client) =
+            make_pair_with_server_cfg(false, |cfg| {
+                cfg.tcp.connection.adaptive_ack = false;
+                cfg.tcp.connection.delayed_ack_us = 40_000;
+            });
+        client.set_nodelay(c, true).unwrap();
+        server.set_nodelay(s, true).unwrap();
+        let mut now = server.now();
+        let mut buf = [0u8; 256];
+
+        // Warmup round over standard APIs -> graduates server onto `RPC_FAST_OK`.
+        client.write_turn(c, b"warm", true, || now).unwrap();
+        now += us_to_ticks(&server, 1_000);
+        server.drive(now, BUDGET).unwrap();
+        assert_eq!(server.try_read_len(s, &mut buf).unwrap(), 4);
+        server.write_turn(s, b"wrep", true, || now).unwrap();
+        now += us_to_ticks(&server, 1_000);
+        client.drive(now, BUDGET).unwrap();
+        assert_eq!(client.try_read_len(c, &mut buf).unwrap(), 4);
+
+        let core_slot = server.connections[s.slot()].value.as_ref().unwrap().core.index() as u32;
+        assert!(
+            server
+                .endpoint
+                .rpc_slot_hot(core_slot)
+                .is_some_and(|h| h.fast_ok())
+        );
+
+        // Send request + fast reply, then DROP the server's reply on the wire!
+        now += us_to_ticks(&server, 1_000);
+        client.write_turn(c, b"req-loss", true, || now).unwrap();
+        server.drive(now, BUDGET).unwrap();
+        assert_eq!(server.try_read_len(s, &mut buf).unwrap(), 8);
+        to_client.borrow_mut().clear();
+        let (_, tp) = server.write_turn(s, b"rep-lost-1", true, || now).unwrap();
+        assert_eq!(tp.unwrap().1.unwrap().transmitted, 1);
+        assert_eq!(to_client.borrow().len(), 1);
+        to_client.borrow_mut().clear(); // DROP!
+
+        // Advance to PTO deadline and call standard `drive()` -> promotes AND
+        // retransmits in the SAME `drive()`!
+        let pto = server
+            .endpoint
+            .rpc_flight_pto_deadline(core_slot)
+            .unwrap()
+            .max(now + us_to_ticks(&server, 25_000));
+        now = pto;
+        let drep = server.drive(now, BUDGET).unwrap();
+        assert!(
+            drep.transmitted >= 1 && !to_client.borrow().is_empty(),
+            "standard drive(pto) must promote & retransmit dropped fast reply in same drive"
+        );
+        assert_eq!(server.rpc_fast_stats().pto_promotions, 1);
+
+        // Client receives retransmitted reply and sends ACK.
+        now += us_to_ticks(&server, 1_000);
+        client.drive(now, BUDGET).unwrap();
+        let n = client.try_read_len(c, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"rep-lost-1");
+        now += us_to_ticks(&server, 45_000);
+        client.drive(now, BUDGET).unwrap();
+        server.drive(now, BUDGET).unwrap();
+        assert_eq!(server.transport_info(s).unwrap().unacked, 0);
+
+        // One post-TLP standard RPC round advances `ack > tlp_end` (RFC 8985 §7.4),
+        // completing tail-loss detection and automatically re-graduating `s` onto
+        // `RPC_FAST_OK` via standard `drive` + `write_turn`!
+        now += us_to_ticks(&server, 1_000);
+        client.write_turn(c, b"confirm-tlp", true, || now).unwrap();
+        server.drive(now, BUDGET).unwrap();
+        assert_eq!(server.try_read_len(s, &mut buf).unwrap(), 11);
+        server.write_turn(s, b"confirmed", true, || now).unwrap();
+        now += us_to_ticks(&server, 1_000);
+        client.drive(now, BUDGET).unwrap();
+        assert_eq!(client.try_read_len(c, &mut buf).unwrap(), 9);
+        now += us_to_ticks(&server, 45_000);
+        client.drive(now, BUDGET).unwrap();
+        server.drive(now, BUDGET).unwrap();
+        assert!(
+            server
+                .endpoint
+                .rpc_slot_hot(core_slot)
+                .is_some_and(|h| h.fast_ok()),
+            "server must automatically re-graduate onto RPC_FAST_OK after PTO/TLP recovery"
+        );
+
+        // Verify next request hits the fast RX path with zero `promote_rx_slot`!
+        let promotes_before = server_stats.rx_promote_calls.get();
+        now += us_to_ticks(&server, 1_000);
+        client.write_turn(c, b"after-recov", true, || now).unwrap();
+        server.drive(now, BUDGET).unwrap();
+        let n2 = server.try_read_len(s, &mut buf).unwrap();
+        assert_eq!(&buf[..n2], b"after-recov");
+        assert_eq!(server_stats.rx_promote_calls.get(), promotes_before);
+    }
+
+    #[test]
+    fn transparent_af_packet_sw_checksum_and_padded_pure_ack_and_bad_csum() {
+        // Mirrors `ntcp-io-af-packet` burst (`l3_good = false`, `l4_good = false`,
+        // `tcp_checksum_offload = false`): SW L3+L4 verification on RX (including
+        // 60 B Ethernet-padded pure ACK), SW IPv4+TCP csum on TX, and bad-csum drop!
+        let to_client = Queue::default();
+        let to_server = Queue::default();
+        let client_stats = BurstStats::new();
+        let server_stats = BurstStats::new();
+
+        let make_cfg = |ip: [u8; 4], local_mac: [u8; 6], peer_mac: [u8; 6]| {
+            let mut cfg = NetworkConfig::new(IpAddr::from(ip), 1500);
+            cfg.tcp.max_connections = 8;
+            cfg.tcp.max_listeners = 2;
+            cfg.tcp.connection.tcp_checksum_offload = false;
+            cfg.tcp.connection.adaptive_ack = false;
+            cfg.tcp.connection.delayed_ack_us = 40_000;
+            cfg.link = Link::Ethernet {
+                local_mac,
+                next_hop: EthernetNextHop::Fixed(peer_mac),
+            };
+            cfg
+        };
+
+        let mut client = Network::new(
+            make_cfg([10, 0, 0, 1], CLIENT_MAC, SERVER_MAC),
+            MockBurstIo::new(&to_client, &to_server, client_stats).with_af_packet_sw_csum(),
+            [3u8; 32],
+            1_000_000,
+        )
+        .unwrap();
+        let mut server = Network::new(
+            make_cfg([10, 0, 0, 2], SERVER_MAC, CLIENT_MAC),
+            MockBurstIo::new(&to_server, &to_client, server_stats.clone()).with_af_packet_sw_csum(),
+            [4u8; 32],
+            1_000_000,
+        )
+        .unwrap();
+
+        let listener = server.listen(8080, 8).unwrap();
+        let mut now = 1_000_000u64;
+        let c = client
+            .connect(SocketAddr::new(IpAddr::from([10, 0, 0, 2]), 8080))
+            .unwrap();
+        let mut s_opt = None;
+        for _ in 0..8 {
+            client.drive(now, BUDGET).unwrap();
+            server.drive(now, BUDGET).unwrap();
+            if s_opt.is_none()
+                && let Ok(accepted) = server.accept(listener)
+            {
+                s_opt = Some(accepted);
+            }
+            now += us_to_ticks(&server, 500);
+        }
+        let s = s_opt.expect("accepted");
+        client.set_nodelay(c, true).unwrap();
+        server.set_nodelay(s, true).unwrap();
+
+        // Warmup round graduates both sides with SW checksums.
+        let mut buf = [0u8; 256];
+        client.write_turn(c, b"sw-init", true, || now).unwrap();
+        now += us_to_ticks(&server, 1_000);
+        server.drive(now, BUDGET).unwrap();
+        assert_eq!(server.try_read_len(s, &mut buf).unwrap(), 7);
+        server.write_turn(s, b"sw-okay", true, || now).unwrap();
+        now += us_to_ticks(&server, 1_000);
+        client.drive(now, BUDGET).unwrap();
+        assert_eq!(client.try_read_len(c, &mut buf).unwrap(), 7);
+
+        let core_slot = server.connections[s.slot()].value.as_ref().unwrap().core.index() as u32;
+        assert!(
+            server
+                .endpoint
+                .rpc_slot_hot(core_slot)
+                .is_some_and(|h| h.fast_ok())
+        );
+
+        // 1. Valid fast RX + fast TX with `!l3_good && !l4_good` takes fast path (0 promotes)!
+        let promotes_before = server_stats.rx_promote_calls.get();
+        now += us_to_ticks(&server, 1_000);
+        client.write_turn(c, b"sw-fast-req", true, || now).unwrap();
+        server.drive(now, BUDGET).unwrap();
+        assert_eq!(
+            server_stats.rx_promote_calls.get(),
+            promotes_before,
+            "valid SW-checksum packet must take fast RX path without promote_rx_slot"
+        );
+        assert_eq!(server.try_read_len(s, &mut buf).unwrap(), 11);
+        assert_eq!(&buf[..11], b"sw-fast-req");
+        server.write_turn(s, b"sw-fast-rep", true, || now).unwrap();
+
+        // 2. Client receives SW-checksummed reply and emits a pure ACK; pad the
+        //    pure ACK frame to 60 B (Ethernet min frame padding) and verify fast
+        //    `FastPureAck` retires server's flight with zero `promote_rx_slot`!
+        now += us_to_ticks(&server, 1_000);
+        client.drive(now, BUDGET).unwrap();
+        assert_eq!(client.try_read_len(c, &mut buf).unwrap(), 11);
+        assert_eq!(&buf[..11], b"sw-fast-rep");
+        now += us_to_ticks(&server, 45_000);
+        client.drive(now, BUDGET).unwrap();
+        {
+            let mut q = to_server.borrow_mut();
+            assert_eq!(q.len(), 1);
+            let ack = q.front_mut().unwrap();
+            if ack.len() < 60 {
+                ack.resize(60, 0x00);
+            }
+            assert!(ack.len() >= 60);
+        }
+        server.drive(now, BUDGET).unwrap();
+        assert_eq!(
+            server_stats.rx_promote_calls.get(),
+            promotes_before,
+            "Ethernet-padded pure ACK with !l4_good must retire on fast path"
+        );
+        assert_eq!(server.rpc.as_ref().unwrap().retx_ring.live_count(), 0);
+
+        // 3. Corrupted TCP checksum with `!l4_good` MUST be rejected (never delivered)!
+        now += us_to_ticks(&server, 1_000);
+        client.write_turn(c, b"corrupt-me!", true, || now).unwrap();
+        {
+            let mut q = to_server.borrow_mut();
+            let pkt = q.back_mut().unwrap();
+            // Flip a byte in the TCP payload without updating the TCP checksum!
+            let last = pkt.len() - 1;
+            pkt[last] ^= 0xff;
+        }
+        let drep = server.drive(now, BUDGET).unwrap();
+        assert!(drep.discarded >= 1, "bad SW TCP checksum must be discarded");
+        assert!(matches!(
+            server.try_read_len(s, &mut buf),
+            Err(Error::WouldBlock(BlockReason::Receive))
+        ));
+    }
+
+    #[test]
+    fn transparent_drive_zero_receive_with_unread_fast_rx_no_duplicate_readable() {
+        // After transparent `drive()` delivers `FastData` and caller drains
+        // `Event::Readable` (WITHOUT reading yet), a subsequent `drive(receive=0)`
+        // promotes the unread borrowed slot into `pending_fast_rx` and MUST NOT
+        // emit a spurious duplicate `Event::Readable`!
+        let (mut client, mut server, c, s, _stats, _to_server, _to_client) =
+            make_pair_with_server_cfg(false, |cfg| {
+                cfg.tcp.connection.adaptive_ack = false;
+                cfg.tcp.connection.delayed_ack_us = 40_000;
+            });
+        client.set_nodelay(c, true).unwrap();
+        server.set_nodelay(s, true).unwrap();
+        let mut now = server.now();
+        let mut buf = [0u8; 128];
+        let mut ev = [Event::NetworkStopped; 8];
+
+        // Warmup to graduate server transparently.
+        client.write_turn(c, b"warm", true, || now).unwrap();
+        now += us_to_ticks(&server, 1_000);
+        server.drive(now, BUDGET).unwrap();
+        let _ = server.drain_events(&mut ev);
+        assert_eq!(server.try_read_len(s, &mut buf).unwrap(), 4);
+        server.write_turn(s, b"wrep", true, || now).unwrap();
+        now += us_to_ticks(&server, 1_000);
+        client.drive(now, BUDGET).unwrap();
+        assert_eq!(client.try_read_len(c, &mut buf).unwrap(), 4);
+
+        // Deliver fast-RX request via standard `drive()` and drain `Event::Readable`,
+        // leaving the borrowed `FastRxSlot` UNREAD!
+        now += us_to_ticks(&server, 1_000);
+        client.write_turn(c, b"stay-unread", true, || now).unwrap();
+        server.drive(now, BUDGET).unwrap();
+        assert_eq!(server.rpc.as_ref().unwrap().active_fast_rx_live, 1);
+        let d1 = server.drain_events(&mut ev);
+        assert_eq!(
+            ev[..d1.written]
+                .iter()
+                .filter(|e| matches!(e, Event::Readable(id) if *id == s))
+                .count(),
+            1
+        );
+
+        // Call `drive(receive = 0)`: promotes borrowed slot -> `pending_fast_rx`
+        // and releases burst mbufs, with ZERO duplicate `Event::Readable`!
+        now += us_to_ticks(&server, 500);
+        let drep = server.drive(now, WorkBudget::new(0, 64, 64, 64)).unwrap();
+        assert!(!drep.events_pending);
+        let d2 = server.drain_events(&mut ev);
+        assert_eq!(
+            d2.written, 0,
+            "drive(receive=0) promoting unread fast-RX after drain_events must not emit duplicate Readable"
+        );
+        assert_eq!(server.rpc.as_ref().unwrap().active_fast_rx_live, 0);
+        assert_eq!(server.rpc.as_ref().unwrap().pending_fast_rx_count, 1);
+
+        // Preserved bytes still read out cleanly via standard `try_read_len`!
+        let n = server.try_read_len(s, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"stay-unread");
+    }
+
+    #[test]
+    fn transparent_mixed_bulk_and_rpc_coexistence_and_pure_bulk_zero_latch() {
+        // Part A: Pure Bulk (TSO + SW GRO) over standard `drive`/`try_write`/`push`
+        // MUST leave `rpc_fast_active() == false`, `retx_ring` unallocated, and
+        // `small_rpc_conns == 0` (zero Bulk overhead!).
+        let (mut client, mut server, c_bulk, s_bulk, server_stats, _, _) = make_pair_with_tso(true);
+        let mut now = server.now();
+        let listener = server.listen(8081, 8).unwrap();
+        let c_rpc = client
+            .connect(SocketAddr::new(server.config.local_address, 8081))
+            .unwrap();
+        let mut s_rpc_opt = None;
+        for _ in 0..8 {
+            client.drive(now, BUDGET).unwrap();
+            server.drive(now, BUDGET).unwrap();
+            if s_rpc_opt.is_none()
+                && let Ok(accepted) = server.accept(listener)
+            {
+                s_rpc_opt = Some(accepted);
+            }
+            now += us_to_ticks(&server, 500);
+        }
+        let s_rpc = s_rpc_opt.expect("accepted rpc conn");
+
+        let bulk_blob: Vec<u8> = (0..24_576usize).map(|i| ((i * 17 + 3) & 0xff) as u8).collect();
+        let mut sent_bulk = 0usize;
+        let mut got_bulk = Vec::with_capacity(bulk_blob.len());
+        let mut buf = [0u8; 8192];
+        for _ in 0..40 {
+            if sent_bulk < bulk_blob.len() {
+                if let Ok(w) = server.try_write(s_bulk, &bulk_blob[sent_bulk..], WriteOptions::default()) {
+                    sent_bulk += w.accepted;
+                }
+                let _ = server.push(s_bulk, now);
+            }
+            server.drive(now, BUDGET).unwrap();
+            client.drive(now, BUDGET).unwrap();
+            while let Ok(n) = client.try_read_len(c_bulk, &mut buf) {
+                if n == 0 {
+                    break;
+                }
+                got_bulk.extend_from_slice(&buf[..n]);
+            }
+            if sent_bulk == bulk_blob.len() && got_bulk.len() == bulk_blob.len() {
+                break;
+            }
+            now += us_to_ticks(&server, 2_000);
+        }
+        assert_eq!(got_bulk, bulk_blob);
+        assert!(server_stats.tso_calls.get() >= 1);
+        assert!(
+            !server.rpc_fast_active(),
+            "pure Bulk traffic must NEVER latch rpc_fast_active"
+        );
+        assert!(
+            !server.rpc.as_ref().unwrap().retx_ring.is_allocated(),
+            "pure Bulk traffic must leave LazyRpcRetxRing unallocated"
+        );
+        assert_eq!(server.rpc.as_ref().unwrap().small_rpc_conns, 0);
+
+        // Part B: Same `Network` now runs small RPC on `s_rpc` concurrently with
+        // a second 24 KiB Bulk TSO transfer on `s_bulk`!
+        client.set_nodelay(c_rpc, true).unwrap();
+        server.set_nodelay(s_rpc, true).unwrap();
+        // Warmup small RPC -> graduates `s_rpc` while keeping `s_bulk` cold TSO.
+        client.write_turn(c_rpc, b"rpc-warm", true, || now).unwrap();
+        now += us_to_ticks(&server, 1_000);
+        server.drive(now, BUDGET).unwrap();
+        assert_eq!(server.try_read_len(s_rpc, &mut buf).unwrap(), 8);
+        server.write_turn(s_rpc, b"rpc-wrep", true, || now).unwrap();
+        now += us_to_ticks(&server, 1_000);
+        client.drive(now, BUDGET).unwrap();
+        assert_eq!(client.try_read_len(c_rpc, &mut buf).unwrap(), 8);
+
+        let rpc_core = server.connections[s_rpc.slot()].value.as_ref().unwrap().core.index() as u32;
+        let bulk_core = server.connections[s_bulk.slot()].value.as_ref().unwrap().core.index() as u32;
+        assert!(server.rpc_fast_active());
+        assert!(
+            server
+                .endpoint
+                .rpc_slot_hot(rpc_core)
+                .is_some_and(|h| h.fast_ok())
+        );
+        assert!(
+            !server
+                .endpoint
+                .rpc_slot_hot(bulk_core)
+                .is_some_and(|h| h.fast_ok())
+        );
+
+        // Interleave 4 small RPC round-trips with a 24 KiB Bulk TSO transfer on the same Network!
+        let tso_before = server_stats.tso_calls.get();
+        let mut sent2 = 0usize;
+        let mut got2 = Vec::with_capacity(bulk_blob.len());
+        let mut rpc_done = 0usize;
+        for step in 0..50usize {
+            if sent2 < bulk_blob.len() {
+                if let Ok(w) = server.try_write(s_bulk, &bulk_blob[sent2..], WriteOptions::default()) {
+                    sent2 += w.accepted;
+                }
+                let _ = server.push(s_bulk, now);
+            }
+            if rpc_done < 4 && step % 2 == 0 {
+                let req = format!("rpc-mix-{rpc_done}");
+                client
+                    .write_turn(c_rpc, req.as_bytes(), true, || now)
+                    .unwrap();
+            }
+            now += us_to_ticks(&server, 1_000);
+            server.drive(now, BUDGET).unwrap();
+            if let Ok(n) = server.try_read_len(s_rpc, &mut buf)
+                && n > 0
+            {
+                let expected_req = format!("rpc-mix-{rpc_done}");
+                assert_eq!(&buf[..n], expected_req.as_bytes());
+                let rep = format!("rep-mix-{rpc_done}");
+                server
+                    .write_turn(s_rpc, rep.as_bytes(), true, || now)
+                    .unwrap();
+            }
+            now += us_to_ticks(&server, 1_000);
+            client.drive(now, BUDGET).unwrap();
+            while let Ok(n) = client.try_read_len(c_bulk, &mut buf) {
+                if n == 0 {
+                    break;
+                }
+                got2.extend_from_slice(&buf[..n]);
+            }
+            if let Ok(n) = client.try_read_len(c_rpc, &mut buf)
+                && n > 0
+            {
+                let expected_rep = format!("rep-mix-{rpc_done}");
+                assert_eq!(&buf[..n], expected_rep.as_bytes());
+                rpc_done += 1;
+            }
+            if sent2 == bulk_blob.len() && got2.len() == bulk_blob.len() && rpc_done == 4 {
+                break;
+            }
+        }
+        assert_eq!(got2, bulk_blob);
+        assert_eq!(rpc_done, 4);
+        assert!(
+            server_stats.tso_calls.get() > tso_before,
+            "Bulk connection must keep using TSO while RPC connection runs fast path"
+        );
+        assert!(
+            server
+                .endpoint
+                .rpc_slot_hot(rpc_core)
+                .is_some_and(|h| h.fast_ok()),
+            "RPC connection must remain RPC_FAST_OK alongside concurrent Bulk TSO"
+        );
     }
 }

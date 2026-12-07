@@ -532,7 +532,6 @@ impl<P: PacketIo> Network<P> {
         if now < self.now {
             return Err(Error::TimeWentBackwards);
         }
-        self.prepare_slow_drive(budget.receive)?;
         // A NextPoll device has completed what was submitted before this
         // drive (autocorking, `Network::push`).
         self.tx_epoch += 1;
@@ -555,12 +554,14 @@ impl<P: PacketIo> Network<P> {
             Err(error) => return Err(error),
         }
         let mut report = DriveReport::default();
+        let mut fast_tx_total = self.prepare_drive_rpc(budget.receive)?;
+        report.transmitted += fast_tx_total;
         let discarded = self.drop_total();
-        let result = self.drive_inner(now, budget, &mut report);
+        let result = self.drive_inner(now, budget, &mut report, &mut fast_tx_total);
         report.discarded = (self.drop_total() - discarded) as usize;
         self.wake_members_for_memory();
         self.counters.received += report.received as u64;
-        self.counters.transmitted += report.transmitted as u64;
+        self.counters.transmitted += report.transmitted.saturating_sub(fast_tx_total) as u64;
         if let Err(error) = result {
             return Err(match error {
                 Error::Backend(error) => self.stop_with_error(error),
@@ -629,6 +630,9 @@ impl<P: PacketIo> Network<P> {
     /// connection released, closed or aborted, nothing done; any other
     /// stops the network first.
     pub fn push(&mut self, id: ConnId, now: Instant) -> Result<PushReport> {
+        if let Some(result) = self.push_rpc_fast(id, now) {
+            return result;
+        }
         self.with_stream_turn(move |net| {
             let (_, report) = net.push_turn(
                 id,
@@ -814,7 +818,7 @@ impl<P: PacketIo> Network<P> {
             }
         };
         self.account_push(report.transmitted);
-        if self.rpc_burst_active()
+        if self.rpc_enabled()
             && !more
             && !report.tx_blocked
             && self.tx_pending == 0
@@ -1360,12 +1364,11 @@ impl<P: PacketIo> Network<P> {
         now: Instant,
         budget: WorkBudget,
         report: &mut DriveReport,
+        fast_tx_total: &mut usize,
     ) -> Result<()> {
         begin_member(&mut self.host, &mut self.member_probe);
         self.maintain_connections()?;
-        if self.rpc_burst_active() {
-            self.promote_due_rpc_timers(now);
-        }
+        self.drive_promote_due_rpc_delacks(now);
         report.more_work |= self.endpoint.on_timeout(now, budget.timers)?;
         let changes = self.host.service_changes(&mut self.endpoint, now)?;
         if let Some(error) = changes.first_error {
@@ -1380,7 +1383,8 @@ impl<P: PacketIo> Network<P> {
             // borrowed across protocol input, and keep it for the burst.
             let mut rx = None;
             let mut completed = None;
-            let received = self.drive_receive(now, budget, &mut rx, &mut completed, report);
+            let received =
+                self.drive_receive(now, budget, &mut rx, &mut completed, report, fast_tx_total);
             if let Some(rx) = rx {
                 self.rx = rx;
             }
@@ -1388,6 +1392,13 @@ impl<P: PacketIo> Network<P> {
                 self.completed = completed;
             }
             received?;
+        }
+        // Check TX PTO timeouts AFTER RX so already-arrived ACKs retire live
+        // `RpcRetxRing` flights first, and BEFORE `quiet`/`drive_egress` so
+        // promoted cold retransmits leave in this same `drive()`.
+        if self.drive_promote_due_rpc_pto(now) {
+            core::hint::cold_path();
+            report.more_work |= self.endpoint.on_timeout(now, budget.timers)?;
         }
         // With no endpoint or ICMP output, only a pending resolution
         // or a neighbor wake can give egress work. Poll the shared table
@@ -1435,6 +1446,7 @@ impl<P: PacketIo> Network<P> {
         report.tx_blocked |= self.tx_pending != 0;
         // A held frame's reservation waits for its wake, not for a poll.
         if self.tx_staged != 0
+            || self.has_staged_rpc_tx()
             || if self.tx_held == 0 {
                 self.endpoint.has_pending_output()
             } else {
@@ -1528,6 +1540,7 @@ impl<P: PacketIo> Network<P> {
         rx: &mut Option<Vec<u8>>,
         completed: &mut Option<Vec<u8>>,
         report: &mut DriveReport,
+        fast_tx_total: &mut usize,
     ) -> Result<()> {
         let (mut receive_work, _) = self.replay_retained_inputs(now, budget.receive);
         // Packets other members of shared flows handed over, within the
@@ -1571,6 +1584,16 @@ impl<P: PacketIo> Network<P> {
                 let cap = (budget.receive - receive_work)
                     .min(self.receive_free.len())
                     .min(RX_BURST_MAX);
+                if self.has_active_rpc_flows() {
+                    let (received, fast_tx) =
+                        self.drive_rx_burst_rpc(now, cap, &mut receive_work, report)?;
+                    report.transmitted += fast_tx;
+                    *fast_tx_total += fast_tx;
+                    if received < cap {
+                        break;
+                    }
+                    continue;
+                }
                 if cap >= 2 {
                     match self.io.rx_next_batch_hint(cap) {
                         None => break,
@@ -1588,6 +1611,7 @@ impl<P: PacketIo> Network<P> {
             }
             if let Some(local_mac) = borrowed_mac
                 && !self.endpoint.has_output_reservations()
+                && !self.rpc_burst_active()
             {
                 let borrowed = self
                     .io
@@ -2561,9 +2585,9 @@ impl<P: PacketIo> Network<P> {
         metadata: ntcp::RxPacketMetadata,
         rss_hash: u32,
     ) {
-        if self.rpc_has_handoff_pending() {
+        if self.rpc_burst_active() {
             core::hint::cold_path();
-            if self.rpc_drop_if_handoff_blocked_tcp(tcp, rss_hash) {
+            if self.rpc_sync_or_drop_cold_tcp(tcp, rss_hash) {
                 let _ = arrival.take();
                 return;
             }
@@ -3209,10 +3233,7 @@ impl<P: PacketIo> Network<P> {
         if self.endpoint.rpc_slot_hot(cs).is_some_and(|h| h.fast_ok())
             || rpc.is_handoff_pending(cs)
             || rpc.conn_has_pending_tx(cs)
-            || rpc
-                .conn_tx_fifo
-                .get(idx)
-                .is_some_and(|f| f.head != ntcp::RPC_NONE_U16)
+            || rpc.conn_tx_fifo.get(idx).is_some_and(|f| !f.is_empty())
         {
             return true;
         }
@@ -3230,6 +3251,13 @@ impl<P: PacketIo> Network<P> {
         completed: &mut [u8],
         held: &mut Option<RxFrame>,
     ) -> Result<()> {
+        if self.rpc_burst_active() {
+            core::hint::cold_path();
+            if self.rpc_sync_or_drop_cold_ip(frame) {
+                let _ = held.take();
+                return Ok(());
+            }
+        }
         let metadata = self.receive_metadata(packet);
         if !fragment {
             if self
@@ -3482,6 +3510,13 @@ impl<P: PacketIo> Network<P> {
                 None => self.input(bytes, &packet, handoff.fragment, completed, held),
             };
         };
+        if self.rpc_burst_active() {
+            core::hint::cold_path();
+            if self.rpc_sync_or_drop_cold_ip(bytes) {
+                let _ = held.take();
+                return Ok(());
+            }
+        }
         let metadata = self.receive_metadata(&packet);
         let datagram = envelope.datagram(bytes).ok_or(Error::Unsupported(
             "a handed-over datagram of another length",
@@ -3617,9 +3652,9 @@ impl<P: PacketIo> Network<P> {
                 return Ok(());
             }
         }
-        if self.rpc_has_handoff_pending() {
+        if self.rpc_burst_active() {
             core::hint::cold_path();
-            if self.rpc_drop_if_handoff_blocked_raw(bytes) {
+            if self.rpc_sync_or_drop_cold_raw(bytes) {
                 let _ = arrival.take();
                 return Ok(());
             }

@@ -255,6 +255,7 @@ dependencies = [
  "ntcp-io-tun",
  "ntcp-ip",
  "ntcp-ip6",
+ "ntcp-rpc-fast",
  "sha2",
 ]
 

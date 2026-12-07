@@ -2134,8 +2134,8 @@ impl<P: PacketIo> Network<P> {
             return Err(Error::InvalidHandle);
         }
         let core = c.core;
-        if self.rpc_burst_active() {
-            self.flush_pending_rpc_tx_for_core(core.index() as u32)?;
+        if let Some(r) = self.readiness_rpc_fast(id) {
+            return Ok(r);
         }
         let stream = self.endpoint.stream_state(core)?;
         let state = stream.state();
@@ -2199,9 +2199,21 @@ impl<P: PacketIo> Network<P> {
                 .saturating_add(self.rpc_unread_rx_bytes(id.slot));
         }
         if self.rpc_burst_active() {
+            let core_slot = c.core.index() as u32;
             info.send_used = info
                 .send_used
-                .saturating_add(self.rpc_pending_tx_bytes(id, c.core.index() as u32));
+                .saturating_add(self.rpc_pending_tx_bytes(id, core_slot));
+            if let Some(hot) = self.endpoint.rpc_slot_hot(core_slot)
+                && hot.fast_ok()
+                && hot.has_flight()
+            {
+                let fast_unacked = if hot.tx_slot == ntcp::RPC_NONE_U16 {
+                    1
+                } else {
+                    u32::from(hot.tx_slot & rpc_burst::PIPE_SLOT_COUNT_MASK)
+                };
+                info.unacked = info.unacked.saturating_add(fast_unacked);
+            }
         }
         Ok(info)
     }
@@ -2222,6 +2234,13 @@ impl<P: PacketIo> Network<P> {
             return Err(Error::Unsupported("native backend transmit timestamps"));
         }
         self.running()?;
+        if options.timestamps == TxTimestampRequest::default()
+            && !data.is_empty()
+            && data.len() <= rpc_burst::RPC_RETX_SLOT_BYTES
+            && let Some(res) = self.try_write_rpc_buffered(id, data)
+        {
+            return res;
+        }
         if self.rpc_burst_active()
             && let Ok(core) = self.open_core(id)
             && !self.sync_rpc_conn_to_cold(core)
@@ -2237,12 +2256,12 @@ impl<P: PacketIo> Network<P> {
                 options.timestamps,
                 |stream| stream.queued_end(),
             )?;
-        if self.rpc_burst_active()
-            && accepted > 0
-            && accepted <= rpc_burst::RPC_SMALL_GRADUATE_BYTES
-            && let Ok(core) = self.open_core(id)
-        {
-            self.mark_small_rpc_conn(core);
+        if self.rpc_enabled() && let Ok(core) = self.open_core(id) {
+            if accepted > 0 && accepted <= rpc_burst::RPC_SMALL_GRADUATE_BYTES {
+                self.mark_small_rpc_conn(core);
+            } else if accepted > rpc_burst::RPC_RETX_SLOT_BYTES {
+                self.clear_small_rpc_conn(core);
+            }
         }
         Ok(WriteReceipt {
             accepted,
@@ -2266,6 +2285,14 @@ impl<P: PacketIo> Network<P> {
         push_short: bool,
         now: impl FnOnce() -> Instant,
     ) -> Result<(usize, Option<TimedPush>)> {
+        let mut now = Some(now);
+        if !data.is_empty()
+            && data.len() <= rpc_burst::RPC_RETX_SLOT_BYTES
+            && let Some(res) = self.write_turn_rpc_fast(id, data, &mut now)
+        {
+            return res;
+        }
+        let now = now.expect("write_turn_rpc_fast leaves clock unread on None");
         // Keep the result in the caller so adapters can fill their output directly.
         self.with_stream_turn(
             #[inline(always)]
@@ -2281,19 +2308,23 @@ impl<P: PacketIo> Network<P> {
                     let push = accepted != 0 && (accepted == data.len() || push_short);
                     Ok((accepted, push.then(now)))
                 });
-                if net.rpc_burst_active()
+                if net.rpc_enabled()
                     && let Ok((accepted, pushed)) = &res
-                    && *accepted > 0
-                    && *accepted <= rpc_burst::RPC_SMALL_GRADUATE_BYTES
                     && let Ok(core) = net.open_core(id)
-                    && net.mark_small_rpc_conn(core)
-                    && let Some((_, Ok(report))) = pushed
-                    && !report.more
-                    && !report.tx_blocked
-                    && net.tx_pending == 0
-                    && net.tx_held == 0
                 {
-                    net.maybe_graduate_rpc_fast(core);
+                    if *accepted > 0 && *accepted <= rpc_burst::RPC_SMALL_GRADUATE_BYTES {
+                        if net.mark_small_rpc_conn(core)
+                            && let Some((_, Ok(report))) = pushed
+                            && !report.more
+                            && !report.tx_blocked
+                            && net.tx_pending == 0
+                            && net.tx_held == 0
+                        {
+                            net.maybe_graduate_rpc_fast(core);
+                        }
+                    } else if *accepted > rpc_burst::RPC_RETX_SLOT_BYTES {
+                        net.clear_small_rpc_conn(core);
+                    }
                 }
                 res
             },
@@ -2387,6 +2418,13 @@ impl<P: PacketIo> Network<P> {
         let end = start + accepted as u64;
         if unpushed {
             self.endpoint.finish_send(core, end, false, false, false)?;
+        }
+        if self.rpc_enabled() {
+            if accepted > rpc_burst::RPC_RETX_SLOT_BYTES {
+                self.clear_small_rpc_conn(core);
+            } else if accepted > 0 && accepted <= rpc_burst::RPC_SMALL_GRADUATE_BYTES {
+                self.mark_small_rpc_conn(core);
+            }
         }
         Ok(WriteReceipt {
             accepted,
@@ -2512,7 +2550,6 @@ impl<P: PacketIo> Network<P> {
                 let mut core_reason = self.connections[id.slot].value.as_ref().unwrap().reason;
                 let mut core_read = false;
                 if !more_fast && frames < out.len() {
-                    self.flush_pending_rpc_tx_for_core(core.index() as u32)?;
                     if let Ok(StreamReadFrames::Read {
                         state,
                         available,
@@ -2610,7 +2647,6 @@ impl<P: PacketIo> Network<P> {
         }
         if self.rpc_burst_active() {
             self.flush_fast_read_cursor(id.slot);
-            self.flush_pending_rpc_tx_for_core(core.index() as u32)?;
         }
         let error = 'read: {
             let read = self.endpoint.read_frames_with_state(core, out, None);
@@ -2668,16 +2704,15 @@ impl<P: PacketIo> Network<P> {
                 self.ready.push(id.slot);
             }
             let end = c.read_cursor;
-            if self.rpc_burst_active()
-                && err.is_none()
-                && total > 0
-                && !unread
-                && state == State::Established
-            {
-                if total <= rpc_burst::RPC_SMALL_GRADUATE_BYTES {
-                    self.note_small_rpc_activity(core);
-                } else {
-                    self.maybe_graduate_rpc_fast(core);
+            if self.rpc_enabled() && err.is_none() && total > 0 && state == State::Established {
+                if total > rpc_burst::RPC_RETX_SLOT_BYTES {
+                    self.clear_small_rpc_conn(core);
+                } else if !unread {
+                    if total <= rpc_burst::RPC_SMALL_GRADUATE_BYTES {
+                        self.note_small_rpc_activity(core);
+                    } else {
+                        self.maybe_graduate_rpc_fast(core);
+                    }
                 }
             }
             return match err {
@@ -2753,7 +2788,6 @@ impl<P: PacketIo> Network<P> {
                 let mut core_reason = self.connections[id.slot].value.as_ref().unwrap().reason;
                 let mut core_read = false;
                 if !more_fast && total < out.len() {
-                    self.flush_pending_rpc_tx_for_core(core.index() as u32)?;
                     let timestamps =
                         (self.config.rx_timestamp_ranges != 0).then_some(&mut metadata);
                     if let Ok(StreamRead::Read {
@@ -2857,7 +2891,6 @@ impl<P: PacketIo> Network<P> {
         }
         if self.rpc_burst_active() {
             self.flush_fast_read_cursor(id.slot);
-            self.flush_pending_rpc_tx_for_core(core.index() as u32)?;
         }
         let c = self.connections[id.slot].value.as_mut().unwrap();
         let mut metadata = None;
@@ -2923,16 +2956,15 @@ impl<P: PacketIo> Network<P> {
             }
             let cursor = c.read_cursor;
             let core = c.core;
-            if self.rpc_burst_active()
-                && error.is_none()
-                && len > 0
-                && !unread
-                && state == State::Established
-            {
-                if len <= rpc_burst::RPC_SMALL_GRADUATE_BYTES {
-                    self.note_small_rpc_activity(core);
-                } else {
-                    self.maybe_graduate_rpc_fast(core);
+            if self.rpc_enabled() && error.is_none() && len > 0 && state == State::Established {
+                if len > rpc_burst::RPC_RETX_SLOT_BYTES {
+                    self.clear_small_rpc_conn(core);
+                } else if !unread {
+                    if len <= rpc_burst::RPC_SMALL_GRADUATE_BYTES {
+                        self.note_small_rpc_activity(core);
+                    } else {
+                        self.maybe_graduate_rpc_fast(core);
+                    }
                 }
             }
             return match error {
@@ -2985,6 +3017,9 @@ impl<P: PacketIo> Network<P> {
         *payload = payload
             .slice(accepted..payload.len())
             .expect("accepted payload prefix");
+        if self.rpc_enabled() && accepted > rpc_burst::RPC_RETX_SLOT_BYTES {
+            self.clear_small_rpc_conn(core);
+        }
         Ok(WriteReceipt {
             accepted,
             range: TxStreamRange {
@@ -3003,6 +3038,7 @@ impl<P: PacketIo> Network<P> {
             return Err(Error::NoMemory);
         }
         self.endpoint.set_nagle(core, !enabled)?;
+        self.set_rpc_conn_nodelay(core, enabled);
         if enabled {
             self.conn_mut(id)?.nodelay_push = true;
         }

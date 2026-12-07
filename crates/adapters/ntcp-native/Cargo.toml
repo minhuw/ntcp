@@ -11,6 +11,7 @@ description = "Caller-driven native Rust TCP connection groups"
 ntcp = { path = "../../stacks/ntcp", version = "0.0.1" }
 ntcp-host = { path = "../../stacks/ntcp-host", version = "0.0.1" }
 ntcp-io = { path = "../../io/ntcp-io", version = "0.0.1" }
+ntcp-rpc-fast = { path = "../ntcp-rpc-fast", version = "0.0.1" }
 ntcp-ip = { path = "../../stacks/ntcp-ip", version = "0.0.1" }
 ntcp-ip6 = { path = "../../stacks/ntcp-ip6", version = "0.0.1" }
 ntcp-icmp = { path = "../../stacks/ntcp-icmp", version = "0.0.1" }
