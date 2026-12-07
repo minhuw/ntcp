@@ -4019,6 +4019,34 @@ impl Endpoint {
             cold_acknowledged
         }
     }
+
+    /// Exact live [`crate::SendProgress`] for a slot (accounting for fast-path
+    /// TX progress, in-flight bytes, and 4 GiB sequence wraps not yet synced to
+    /// cold).
+    #[inline]
+    pub(crate) fn rpc_live_send_progress(
+        &self,
+        index: usize,
+        cold: crate::SendProgress,
+    ) -> crate::SendProgress {
+        if (self.rpc_fast_active != 0 || self.rpc_sync_pending != 0)
+            && let Some(hot) = self.hot_rpc.get(index)
+            && (hot.fast_ok() || self.rpc_cold_meta[index].sync_pending)
+        {
+            let acknowledged = cold
+                .acknowledged
+                .saturating_add(self.rpc_cold_meta[index].tx_acked_delta(hot.snd_una));
+            let flight_bytes = u64::from(hot.flight_bytes());
+            crate::SendProgress {
+                acknowledged,
+                queued_end: acknowledged.saturating_add(flight_bytes),
+                unacknowledged_sequence: hot.snd_una,
+                next_write_sequence: hot.snd_nxt,
+            }
+        } else {
+            cold
+        }
+    }
 }
 
 #[cfg(test)]
@@ -9940,5 +9968,265 @@ mod tests {
         assert!(srv.rpc_inject_fast_flights(slot, &slices));
         assert_eq!(srv.rpc_tx_stream_end(slot), Some(184));
         assert_eq!(srv.stream_state(sid).unwrap().queued_end(), 184);
+    }
+
+    #[test]
+    fn send_progress_matches_cold_across_fast_pipelined_sync_pending_and_wrap() {
+        let (_c, mut srv, _cid, sid, now) = establish_pair_with_cfg(
+            rpc_endpoint_config(true, false),
+            rpc_endpoint_config(true, false),
+        );
+        let slot = sid.index() as u32;
+        let key = server_key();
+        let mut t = now + 5_000;
+        let mut hdr_out = [0u8; 32];
+
+        // 1. Cold state: `Endpoint::send_progress` matches `stream_state().send_progress()`.
+        let cold0 = srv.send_progress(sid).unwrap();
+        assert_eq!(cold0, srv.stream_state(sid).unwrap().send_progress());
+        let base_seq = cold0.unacknowledged_sequence;
+        assert_eq!(cold0.acknowledged, 0);
+        assert_eq!(cold0.queued_end, 0);
+        assert_eq!(cold0.next_write_sequence, base_seq);
+
+        // 2. Graduate and transmit 3 pipelined fast replies (32 + 48 + 64 = 144 B).
+        srv.rpc_set_fast_egress(sid, 1, 1480);
+        assert!(srv.rpc_slot_hot(slot).unwrap().fast_ok());
+        let mut flights = Vec::new();
+        let mut expected_end = 0u64;
+        for &len in &[32u16, 48, 64] {
+            t += 20;
+            let RpcPipeTxOutcome::Fast {
+                seq_start, seq_end, ..
+            } = srv.rpc_tx_reply_pipelined(
+                slot,
+                t as u32,
+                (t / 1_000) as u32,
+                len,
+                0,
+                0,
+                &mut hdr_out,
+            )
+            else {
+                panic!("expected fast reply len={len}");
+            };
+            expected_end += u64::from(len);
+            flights.push((seq_start, seq_end, t, vec![0x42u8; usize::from(len)]));
+            assert_eq!(
+                srv.send_progress(sid).unwrap(),
+                crate::SendProgress {
+                    acknowledged: 0,
+                    queued_end: expected_end,
+                    unacknowledged_sequence: base_seq,
+                    next_write_sequence: seq_end,
+                }
+            );
+        }
+
+        // 3. ACK flight #1 (32 B): `acknowledged` and `unacknowledged_sequence` advance live.
+        t += 50;
+        let c_seq = srv.rpc_slot_hot(slot).unwrap().rcv_nxt;
+        let ack1 = build_client_segment(c_seq, flights[0].1, ACK, 1024, Some((11, 0)), &[]);
+        assert!(matches!(
+            srv.rpc_rx_accept_pipelined(slot, t as u32, key, &ack1),
+            RpcPipeRxOutcome::FastPureAck {
+                in_flight_segs: 2,
+                ..
+            }
+        ));
+        let expected_after_ack1 = crate::SendProgress {
+            acknowledged: 32,
+            queued_end: 144,
+            unacknowledged_sequence: flights[0].1,
+            next_write_sequence: flights[2].1,
+        };
+        assert_eq!(srv.send_progress(sid).unwrap(), expected_after_ack1);
+
+        // 4. Park in `sync_pending` while flights #2 & #3 remain: `send_progress` stays exact!
+        srv.rpc_invalidate_fast_all();
+        assert!(!srv.rpc_slot_hot(slot).unwrap().fast_ok());
+        assert!(srv.rpc_cold_meta[slot as usize].sync_pending);
+        assert_eq!(srv.send_progress(sid).unwrap(), expected_after_ack1);
+
+        // 5. Simulate 4 GiB sequence wrap in `tx_wrap_hi`: 64-bit cursors stay exact!
+        srv.rpc_cold_meta[slot as usize].tx_wrap_hi += 1u64 << 32;
+        assert_eq!(
+            srv.send_progress(sid).unwrap(),
+            crate::SendProgress {
+                acknowledged: 32 + (1u64 << 32),
+                queued_end: 144 + (1u64 << 32),
+                unacknowledged_sequence: flights[0].1,
+                next_write_sequence: flights[2].1,
+            }
+        );
+        srv.rpc_cold_meta[slot as usize].tx_wrap_hi -= 1u64 << 32;
+
+        // 6. Complete atomic handoff -> cold `send_progress` matches pre-handoff bit-for-bit!
+        let slices: Vec<RpcFlightSlice<'_>> = flights[1..]
+            .iter()
+            .map(|(s, e, tx_t, buf)| RpcFlightSlice {
+                seq_start: *s,
+                seq_end: *e,
+                payload: buf,
+                tx_instant: *tx_t,
+            })
+            .collect();
+        assert!(srv.rpc_inject_fast_flights(slot, &slices));
+        assert_eq!(srv.send_progress(sid).unwrap(), expected_after_ack1);
+        assert_eq!(
+            srv.stream_state(sid).unwrap().send_progress(),
+            expected_after_ack1
+        );
+    }
+
+    #[test]
+    fn unmanaged_network_error_and_pmtu_feedback_sync_and_drop_fast_egress() {
+        // Part A: unmanaged `Endpoint::network_error` syncs fast-path `snd_una..snd_nxt`
+        // and drops cached egress, while SourceQuench/ClockRegressed leave fast state intact.
+        let (_c, mut srv, _cid, sid, now) = establish_pair_with_cfg(
+            rpc_endpoint_config(true, false),
+            rpc_endpoint_config(true, false),
+        );
+        let slot = sid.index() as u32;
+        let tuple = srv.tuple(sid).unwrap();
+        let key = server_key();
+        let mut t = now + 5_000;
+        let mut hdr_out = [0u8; 32];
+
+        srv.rpc_set_fast_egress(sid, 1, 1480);
+        assert!(srv.rpc_slot_hot(slot).unwrap().fast_ok());
+
+        // Complete 1 fast reply + ACK so live `snd_una`/`snd_nxt` move ahead of cold state.
+        let RpcPipeTxOutcome::Fast { seq_end: r1_end, .. } = srv.rpc_tx_reply_pipelined(
+            slot,
+            t as u32,
+            (t / 1_000) as u32,
+            128,
+            0,
+            0,
+            &mut hdr_out,
+        ) else {
+            panic!("expected fast reply");
+        };
+        t += 100;
+        let c_seq = srv.rpc_slot_hot(slot).unwrap().rcv_nxt;
+        let ack1 = build_client_segment(c_seq, r1_end, ACK, 1024, Some((10, 0)), &[]);
+        assert!(matches!(
+            srv.rpc_rx_accept_pipelined(slot, t as u32, key, &ack1),
+            RpcPipeRxOutcome::FastPureAck {
+                in_flight_segs: 0,
+                ..
+            }
+        ));
+
+        // SourceQuench and ClockRegressed are no-ops/errors and MUST NOT disarm `RPC_FAST_OK`.
+        assert_eq!(
+            srv.network_error(t, tuple, r1_end, crate::NetworkError::SourceQuench),
+            Ok(false)
+        );
+        assert!(srv.rpc_slot_hot(slot).unwrap().fast_ok());
+        assert_eq!(
+            srv.network_error(now, tuple, r1_end, crate::NetworkError::SoftUnreachable),
+            Err(crate::EndpointError::Connection(crate::Error::TimeWentBackwards))
+        );
+        assert!(srv.rpc_slot_hot(slot).unwrap().fast_ok());
+
+        // Real ICMP error quoting the NEW fast-path `r1_end` (which is out-of-window for
+        // stale pre-graduation cold `snd_una..snd_nxt`) MUST sync cold, drop cached egress,
+        // and be accepted cleanly (`Ok(true)`).
+        assert_eq!(
+            srv.network_error(t, tuple, r1_end, crate::NetworkError::SoftUnreachable),
+            Ok(true)
+        );
+        assert!(!srv.rpc_slot_hot(slot).unwrap().fast_ok());
+        assert_eq!(srv.rpc_slot_hot(slot).unwrap().neigh_id, RPC_NONE_U16);
+        assert_eq!(srv.rpc_cold_meta[slot as usize].neigh_id, RPC_NONE_U16);
+
+        // Part B: unmanaged `Endpoint::pmtu_feedback` drops fast egress and shrinks PMTU
+        // on a fast-armed quiescent-PMTUD flow (both in-flight graduated and idle-synced)!
+        let mut pmtu_cfg = rpc_endpoint_config(true, false);
+        pmtu_cfg.connection.pmtud = Some(crate::PmtudConfig::new(1500));
+        let (_c2, mut srv2, _cid2, sid2, now2) =
+            establish_pair_with_cfg(rpc_endpoint_config(true, false), pmtu_cfg);
+        let slot2 = sid2.index() as u32;
+        let tuple2 = srv2.tuple(sid2).unwrap();
+        let mut t2 = now2 + 5_000;
+
+        // First confirm an idle fast-armed quiescent-PMTUD flow syncs fast progress
+        // (`search_low = 1252`) and drops cached egress when `pmtu_feedback` is called.
+        srv2.rpc_set_fast_egress(sid2, 1, 1480);
+        assert!(srv2.rpc_slot_hot(slot2).unwrap().fast_ok());
+        let RpcPipeTxOutcome::Fast {
+            seq_end: fast_end, ..
+        } = srv2.rpc_tx_reply_pipelined(
+            slot2,
+            t2 as u32,
+            (t2 / 1_000) as u32,
+            1200,
+            0,
+            0,
+            &mut hdr_out,
+        ) else {
+            panic!("expected fast reply on srv2");
+        };
+        t2 += 100;
+        let c2_seq = srv2.rpc_slot_hot(slot2).unwrap().rcv_nxt;
+        let ack_fast = build_client_segment(c2_seq, fast_end, ACK, 4096, Some((12, 0)), &[]);
+        assert!(matches!(
+            srv2.rpc_rx_accept_pipelined(slot2, t2 as u32, key, &ack_fast),
+            RpcPipeRxOutcome::FastPureAck {
+                in_flight_segs: 0,
+                ..
+            }
+        ));
+        assert_eq!(
+            srv2.pmtu_feedback(now2 - 1, tuple2, fast_end, 1452, 20, 1280),
+            Err(crate::EndpointError::Connection(
+                crate::Error::TimeWentBackwards
+            ))
+        );
+        assert!(srv2.rpc_slot_hot(slot2).unwrap().fast_ok());
+        // Calling unmanaged `pmtu_feedback` while idle fast-armed syncs `search_low` to 1252
+        // and drops `RPC_FAST_OK` + `neigh_id`.
+        assert_eq!(
+            srv2.pmtu_feedback(t2, tuple2, fast_end, 1452, 20, 1280),
+            Ok(false)
+        );
+        assert!(!srv2.rpc_slot_hot(slot2).unwrap().fast_ok());
+        assert_eq!(srv2.rpc_slot_hot(slot2).unwrap().neigh_id, RPC_NONE_U16);
+        assert_eq!(srv2.path_mtu_info(sid2).unwrap().unwrap().search_low, 1252);
+
+        // Now send an unacked 1400 B cold segment (`ip_len = 1452`, recorded in `pmtud.sent`),
+        // graduate with the live cold flight onto `RPC_FAST_OK`, and deliver a matching PTB:
+        // `pmtu_feedback` MUST drop cached egress (`neigh_id = RPC_NONE_U16`, `sync_pending`),
+        // accept the quote (`Ok(true)`), and decrease `current_mtu` to 1280!
+        t2 += 100;
+        srv2.write(sid2, &[0x99u8; 1400]).unwrap();
+        let cold_pkts = drain_tx(&mut srv2, t2);
+        let parsed = wire::parse_unchecked(cold_pkts[0].0, &cold_pkts[0].1).unwrap();
+        let sent_seq = parsed.header.sequence;
+        let mut extracted = [RpcExtractedFlight::default(); 4];
+        let mut payload_buf = vec![0u8; 4096];
+        assert_eq!(
+            srv2.rpc_graduate_with_cold_flights(
+                sid2,
+                1,
+                1480,
+                1460,
+                &mut extracted,
+                &mut payload_buf
+            ),
+            Some(1)
+        );
+        assert!(srv2.rpc_slot_hot(slot2).unwrap().fast_ok());
+        assert_eq!(
+            srv2.pmtu_feedback(t2, tuple2, sent_seq, 1452, 20, 1280),
+            Ok(true)
+        );
+        assert!(!srv2.rpc_slot_hot(slot2).unwrap().fast_ok());
+        assert!(srv2.rpc_cold_meta[slot2 as usize].sync_pending);
+        assert_eq!(srv2.rpc_slot_hot(slot2).unwrap().neigh_id, RPC_NONE_U16);
+        assert_eq!(srv2.rpc_cold_meta[slot2 as usize].neigh_id, RPC_NONE_U16);
+        assert_eq!(srv2.path_mtu_info(sid2).unwrap().unwrap().current_mtu, 1280);
     }
 }

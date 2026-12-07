@@ -7782,7 +7782,8 @@ impl Endpoint {
     }
 
     pub fn send_progress(&self, id: ConnectionId) -> Result<SendProgress, EndpointError> {
-        Ok(self.slot(id)?.connection.send_progress())
+        let cold = self.slot(id)?.connection.send_progress();
+        Ok(self.rpc_live_send_progress(id.slot, cold))
     }
 
     /// Configured send buffer capacity of one connection, without sampling
@@ -8421,6 +8422,7 @@ impl Endpoint {
         if error == crate::NetworkError::SourceQuench {
             return Ok(false);
         }
+        self.rpc_drop_slot_egress(index);
         self.deliver_network_error(index, now, quoted_sequence, error)
     }
     // Shared by the tuple-routed and the Host-correlated entrypoints, after
@@ -8487,6 +8489,7 @@ impl Endpoint {
         };
         self.reject_if_output_reserved(self.id(index))?;
         self.clock(now)?;
+        self.rpc_drop_slot_egress(index);
         let accepted = self.slots[index]
             .as_mut()
             .unwrap()

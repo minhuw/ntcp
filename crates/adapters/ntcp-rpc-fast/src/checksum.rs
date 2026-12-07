@@ -164,3 +164,42 @@ pub fn raw_ipv4_tcp_demux_key(datagram: &[u8]) -> Option<RpcDemuxKey> {
         wire_ports,
     })
 }
+
+/// Extract the outbound [`RpcDemuxKey`] (`peer_ipv4_be`, `wire_ports`) from an
+/// IPv4 ICMP error payload (`type` 3/4/11/12) quoting a TCP segment.
+///
+/// Because the quoted IPv4 packet was transmitted *outbound* from local to
+/// peer, `peer_ipv4_be` is the quoted IPv4 destination (`quoted[16..20]`) and
+/// `wire_ports` is `(quoted_src_port << 16) | quoted_dst_port` (already in
+/// `HotRpcConn::wire_ports` order, directly matching
+/// `Endpoint::rpc_demux_lookup`).
+#[cold]
+#[inline]
+pub fn raw_ipv4_icmp_quoted_tcp_demux_key(icmp_payload: &[u8]) -> Option<RpcDemuxKey> {
+    if icmp_payload.len() < 8 + 20 + 4 {
+        return None;
+    }
+    if !matches!(icmp_payload[0], 3 | 4 | 11 | 12) {
+        return None;
+    }
+    let quoted = &icmp_payload[8..];
+    let ver_ihl = quoted[0];
+    if (ver_ihl >> 4) != 4 {
+        return None;
+    }
+    let ihl = usize::from(ver_ihl & 0x0f) * 4;
+    let frag_off = u16::from_be_bytes([quoted[6], quoted[7]]) & 0x1fff;
+    if ihl < 20 || frag_off != 0 || quoted[9] != 6 || quoted.len() < ihl + 4 {
+        return None;
+    }
+    let peer_ipv4_be = u32::from_ne_bytes([quoted[16], quoted[17], quoted[18], quoted[19]]);
+    let tcp = &quoted[ihl..];
+    let wire_ports = u32::from_be_bytes([tcp[0], tcp[1], tcp[2], tcp[3]]);
+    if (wire_ports >> 16) == 0 || (wire_ports & 0xffff) == 0 {
+        return None;
+    }
+    Some(RpcDemuxKey {
+        peer_ipv4_be,
+        wire_ports,
+    })
+}

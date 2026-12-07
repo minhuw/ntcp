@@ -7338,7 +7338,7 @@ impl Connection {
             self.cold.tx_timestamps.admit(request)?;
         }
         let count = self.write_with_options_and_notsent_lowat(data, more, end_of_record, lowat)?;
-        if count != 0 {
+        if count != 0 && request.any() {
             let target = self.acknowledged + self.send.len() as u64 - 1;
             self.cold.tx_timestamps.insert(request, target);
             self.has_tx_timestamps = true;
@@ -8439,7 +8439,9 @@ impl Connection {
             return Ok(0);
         }
         let count = self.enqueue_prepared_in(pool, data, None, push, more, end_of_record, room)?;
-        if let Some(request) = request {
+        if let Some(request) = request
+            && request.any()
+        {
             let target = self.acknowledged + self.send.len() as u64 - 1;
             self.cold.tx_timestamps.insert(request, target);
             self.has_tx_timestamps = true;

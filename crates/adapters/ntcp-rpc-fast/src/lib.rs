@@ -24,7 +24,8 @@ pub mod rx;
 pub use checksum::{
     complete_tcp_checksum_from_pseudo, fold_checksum_add, fold_checksum_finish,
     ipv4_header_checksum_20b, promoted_ipv4_tcp_is_pure_ack, promoted_tcp_is_pure_ack,
-    raw_eth_ipv4_tcp_demux_key, raw_ipv4_tcp_demux_key, verify_tcp_checksum_from_pseudo,
+    raw_eth_ipv4_tcp_demux_key, raw_ipv4_icmp_quoted_tcp_demux_key, raw_ipv4_tcp_demux_key,
+    verify_tcp_checksum_from_pseudo,
 };
 pub use delack::{
     LazyRpcDelayedAckRing, RPC_DELACK_MAX_SLOTS, RPC_DELACK_MIN_SLOTS, RpcDelayedAckRing,

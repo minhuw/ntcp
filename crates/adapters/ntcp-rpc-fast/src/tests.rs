@@ -306,6 +306,104 @@ fn checksum_and_header_helpers_and_clock_cache() {
 }
 
 #[test]
+fn raw_ipv4_icmp_quoted_tcp_demux_key_matches_outbound_and_rejects_invalid() {
+    let local = Ipv4Addr::new(10, 0, 0, 2);
+    let peer = Ipv4Addr::new(10, 0, 0, 1);
+    let local_port = 8080u16;
+    let peer_port = 40_000u16;
+    let expected = RpcDemuxKey {
+        peer_ipv4_be: u32::from_ne_bytes(peer.octets()),
+        wire_ports: (u32::from(local_port) << 16) | u32::from(peer_port),
+    };
+
+    // Build an inbound IPv4/TCP packet from peer -> local and confirm keys match identically.
+    let mut inbound = [0u8; 40];
+    inbound[0] = 0x45;
+    inbound[2..4].copy_from_slice(&40u16.to_be_bytes());
+    inbound[9] = 6;
+    inbound[12..16].copy_from_slice(&peer.octets());
+    inbound[16..20].copy_from_slice(&local.octets());
+    inbound[20..22].copy_from_slice(&peer_port.to_be_bytes());
+    inbound[22..24].copy_from_slice(&local_port.to_be_bytes());
+    assert_eq!(raw_ipv4_tcp_demux_key(&inbound), Some(expected));
+
+    // Build an ICMPv4 error payload quoting the outbound local -> peer TCP segment.
+    let build_icmp = |icmp_type: u8, icmp_code: u8, ihl_words: u8| {
+        let ihl = usize::from(ihl_words) * 4;
+        let mut icmp = vec![0u8; 8 + ihl + 8];
+        icmp[0] = icmp_type;
+        icmp[1] = icmp_code;
+        let q = &mut icmp[8..];
+        q[0] = 0x40 | ihl_words;
+        q[2..4].copy_from_slice(&((ihl + 20) as u16).to_be_bytes());
+        q[6] = 0x40; // DF=1, frag_off=0
+        q[9] = 6; // TCP
+        q[12..16].copy_from_slice(&local.octets());
+        q[16..20].copy_from_slice(&peer.octets());
+        q[ihl..ihl + 2].copy_from_slice(&local_port.to_be_bytes());
+        q[ihl + 2..ihl + 4].copy_from_slice(&peer_port.to_be_bytes());
+        icmp
+    };
+
+    // Dest Unreachable / PTB (3,4), Time Exceeded (11,0), Param Problem (12,0), Source Quench (4,0),
+    // both 20B optionless and 28B optioned quoted IPv4 headers.
+    for (ty, code, ihl_w) in [
+        (3u8, 4u8, 5u8),
+        (3, 1, 5),
+        (3, 4, 7),
+        (11, 0, 5),
+        (12, 0, 5),
+        (4, 0, 5),
+    ] {
+        let icmp = build_icmp(ty, code, ihl_w);
+        assert_eq!(
+            raw_ipv4_icmp_quoted_tcp_demux_key(&icmp),
+            Some(expected),
+            "type={ty} code={code} ihl={ihl_w}"
+        );
+        // Minimum 4-byte quoted TCP port slice (8 + ihl + 4) is sufficient.
+        assert_eq!(
+            raw_ipv4_icmp_quoted_tcp_demux_key(&icmp[..icmp.len() - 4]),
+            Some(expected)
+        );
+        // Truncated below 4 TCP port bytes MUST fail.
+        assert_eq!(
+            raw_ipv4_icmp_quoted_tcp_demux_key(&icmp[..icmp.len() - 5]),
+            None
+        );
+    }
+
+    // Reject non-error ICMP types (Echo Request/Reply) even if payload resembles IPv4/TCP.
+    assert_eq!(raw_ipv4_icmp_quoted_tcp_demux_key(&build_icmp(8, 0, 5)), None);
+    assert_eq!(raw_ipv4_icmp_quoted_tcp_demux_key(&build_icmp(0, 0, 5)), None);
+
+    // Reject non-IPv4 quoted header, short IHL, non-zero fragment offset, non-TCP protocol, zero ports.
+    let mut bad_ver = build_icmp(3, 4, 5);
+    bad_ver[8] = 0x65;
+    assert_eq!(raw_ipv4_icmp_quoted_tcp_demux_key(&bad_ver), None);
+
+    let mut bad_ihl = build_icmp(3, 4, 5);
+    bad_ihl[8] = 0x44;
+    assert_eq!(raw_ipv4_icmp_quoted_tcp_demux_key(&bad_ihl), None);
+
+    let mut bad_frag = build_icmp(3, 4, 5);
+    bad_frag[8 + 7] = 1;
+    assert_eq!(raw_ipv4_icmp_quoted_tcp_demux_key(&bad_frag), None);
+
+    let mut bad_proto = build_icmp(3, 4, 5);
+    bad_proto[8 + 9] = 17; // UDP
+    assert_eq!(raw_ipv4_icmp_quoted_tcp_demux_key(&bad_proto), None);
+
+    let mut zero_src_port = build_icmp(3, 4, 5);
+    zero_src_port[8 + 20..8 + 22].copy_from_slice(&0u16.to_be_bytes());
+    assert_eq!(raw_ipv4_icmp_quoted_tcp_demux_key(&zero_src_port), None);
+
+    let mut zero_dst_port = build_icmp(3, 4, 5);
+    zero_dst_port[8 + 22..8 + 24].copy_from_slice(&0u16.to_be_bytes());
+    assert_eq!(raw_ipv4_icmp_quoted_tcp_demux_key(&zero_dst_port), None);
+}
+
+#[test]
 fn atomic_sync_core_slot_to_cold_handles_oom_block_and_retries_cleanly() {
     let client_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
     let server_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));

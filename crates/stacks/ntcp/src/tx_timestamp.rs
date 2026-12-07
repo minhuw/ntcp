@@ -110,6 +110,11 @@ pub(crate) struct TxTimestamps {
 }
 
 impl TxTimestampRequest {
+    #[inline]
+    pub(crate) fn any(self) -> bool {
+        self.scheduled || self.software_transmit || self.hardware_transmit || self.acknowledged
+    }
+
     fn phases(self) -> [(bool, TxTimestampStage, TxTimestampSource); 4] {
         use TxTimestampSource::{Hardware, Software};
         use TxTimestampStage::{Acknowledged, Scheduled, Transmit};
