@@ -1902,7 +1902,7 @@ impl Slot {
         self.listener.is_none() && !self.released && self.connection.events_pending()
     }
 
-    fn queue_output(&mut self, output: &mut ReadyQueue, index: usize) {
+    pub(crate) fn queue_output(&mut self, output: &mut ReadyQueue, index: usize) {
         self.output_checked = true;
         if self.mapped && !output.contains(index) && !self.connection.output_idle() {
             output.push(index);
@@ -2140,6 +2140,7 @@ pub struct Endpoint {
     // `rpc_ensure_cold_slot` never pull an extra cache line on the normal path.
     pub(crate) rpc_fast_active: usize,
     pub(crate) rpc_egress_armed: usize,
+    pub(crate) rpc_sync_pending: usize,
     timestamp_jump: u64,
     isn_clock: u32,
     last_isn_time: Instant,
@@ -2566,6 +2567,7 @@ impl Endpoint {
             rpc_demux,
             rpc_fast_active: 0,
             rpc_egress_armed: 0,
+            rpc_sync_pending: 0,
             rpc_rto_min_16us,
             rpc_ack_floor_quarter_us,
             rpc_rx_frame_truesize: 0,
@@ -9476,15 +9478,42 @@ impl Endpoint {
                 drained = true;
                 break;
             };
-            // A cold delayed-ACK deadline that was already satisfied by a
-            // fast-path piggybacked reply is cleared in place without kicking
-            // the connection off `RPC_FAST_OK`. Likewise, while unacked
-            // fast-path flights await OOM-blocked handoff (`sync_pending`),
-            // suppress stale pre-graduation cold delayed-ACK timers so
-            // `timeout()` never emits a stale-sequence ACK.
-            if self.rpc_fast_active != 0
-                && self.hot_rpc[index].fast_ok()
-                && (self.hot_rpc[index].hot_flags & crate::RPC_FLAG_ACK_PENDING) == 0
+            // Fast-path timer suppression:
+            // 1. A pre-graduation cold delayed-ACK deadline is stale once the
+            //    fast path has satisfied it (`!ACK_PENDING`), advanced RX past
+            //    graduation (`rcv_nxt != enter_rcv_nxt`, where the fast path
+            //    owns any fresh delayed-ACK timer), OR while unacked fast
+            //    flights (`has_flight()`) live outside cold `SendBuffer`/`Rack`.
+            // 2. While a slot is parked in `sync_pending` (unacked fast flights
+            //    awaiting cold handoff after memory pressure or OOM refusal),
+            //    suppress stale pre-graduation cold deadlines even if cached
+            //    egress was invalidated (`rpc_egress_armed == 0`).
+            if self.rpc_fast_active != 0 && self.hot_rpc[index].fast_ok() {
+                let hot = self.hot_rpc[index];
+                let meta = &self.rpc_cold_meta[index];
+                let suppress = (hot.hot_flags & crate::RPC_FLAG_ACK_PENDING) == 0
+                    || hot.has_flight()
+                    || hot.rcv_nxt != meta.enter_rcv_nxt;
+                if suppress {
+                    if let Some(slot) = self.slots[index].as_mut() {
+                        slot.connection.rpc_clear_satisfied_ack_deadline();
+                        let next = slot.deadline();
+                        self.deadlines.set(index, next);
+                        if next.is_none_or(|d| d > now) {
+                            continue;
+                        }
+                    } else {
+                        self.deadlines.set(index, None);
+                        continue;
+                    }
+                    if hot.has_flight() {
+                        self.deadlines.set(index, None);
+                        continue;
+                    }
+                }
+            }
+            if self.rpc_sync_pending != 0
+                && self.rpc_cold_meta.get(index).is_some_and(|m| m.sync_pending)
             {
                 if let Some(slot) = self.slots[index].as_mut() {
                     slot.connection.rpc_clear_satisfied_ack_deadline();
@@ -9497,18 +9526,7 @@ impl Endpoint {
                     self.deadlines.set(index, None);
                     continue;
                 }
-            }
-            if (self.rpc_fast_active != 0 || self.rpc_egress_armed != 0)
-                && self.rpc_cold_meta.get(index).is_some_and(|m| m.sync_pending)
-            {
-                if let Some(slot) = self.slots[index].as_mut() {
-                    slot.connection.rpc_clear_satisfied_ack_deadline();
-                    let next = slot.deadline();
-                    self.deadlines.set(index, next);
-                    if next.is_none_or(|d| d > now) {
-                        continue;
-                    }
-                } else {
+                if self.hot_rpc[index].has_flight() {
                     self.deadlines.set(index, None);
                     continue;
                 }

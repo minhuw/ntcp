@@ -2322,8 +2322,8 @@ impl Endpoint {
             return false;
         }
         // Do not advance cold recovery timers while unacked fast-path flights
-        // are still awaiting cold injection after a prior memory refusal.
-        if self.hot_rpc[idx].has_flight() && self.rpc_cold_meta[idx].sync_pending {
+        // are still live outside cold `SendBuffer`/`Rack`.
+        if self.hot_rpc[idx].has_flight() {
             return false;
         }
         if self.hot_rpc[idx].fast_ok() || self.rpc_cold_meta[idx].sync_pending {
@@ -2398,8 +2398,8 @@ impl Endpoint {
         if s.released || frame.as_ref().is_none_or(crate::RxFrame::is_empty) {
             return false;
         }
-        // Keep cold `Connection` clean until pending unacked flights finish handoff.
-        if self.hot_rpc[idx].has_flight() && self.rpc_cold_meta[idx].sync_pending {
+        // Keep cold `Connection` clean until all unacked fast-path flights finish handoff.
+        if self.hot_rpc[idx].has_flight() {
             return false;
         }
         let effective_now = now.max(self.now);
@@ -2447,11 +2447,7 @@ impl Endpoint {
         let sync_needed = hot_snapshot.fast_ok() || self.rpc_cold_meta[idx].sync_pending;
         if flights.is_empty() {
             if hot_snapshot.has_flight() {
-                if hot_snapshot.fast_ok() {
-                    self.hot_rpc[idx].hot_flags &= !RPC_FAST_OK;
-                    self.rpc_fast_active = self.rpc_fast_active.saturating_sub(1);
-                    self.rpc_cold_meta[idx].sync_pending = true;
-                }
+                self.rpc_park_slot_sync_pending(idx);
                 return false;
             }
             if sync_needed {
@@ -2510,11 +2506,7 @@ impl Endpoint {
                     self.recharge(old_c, cur_c);
                 }
                 self.settle_tx_pool_charge();
-                if hot_snapshot.fast_ok() {
-                    self.hot_rpc[idx].hot_flags &= !RPC_FAST_OK;
-                    self.rpc_fast_active = self.rpc_fast_active.saturating_sub(1);
-                    self.rpc_cold_meta[idx].sync_pending = true;
-                }
+                self.rpc_park_slot_sync_pending(idx);
                 return false;
             }
         };
@@ -2537,8 +2529,8 @@ impl Endpoint {
         self.hot_rpc[idx].tx_slot = RPC_NONE_U16;
         self.rpc_cold_meta[idx].pipe_flights.clear();
         self.rpc_cold_meta[idx].pipe_mode = false;
-        self.rpc_cold_meta[idx].sync_pending = false;
         self.rpc_cold_meta[idx].last_ack_progress_instant = 0;
+        self.rpc_set_sync_pending(idx, false);
 
         self.recharge(old_charge, new_charge);
         self.settle_tx_pool_charge();
@@ -2565,8 +2557,8 @@ impl Endpoint {
         if s.released || frames.is_empty() {
             return 0;
         }
-        // Keep cold `Connection` clean until pending unacked flights finish handoff.
-        if self.hot_rpc[idx].has_flight() && self.rpc_cold_meta[idx].sync_pending {
+        // Keep cold `Connection` clean until all unacked fast-path flights finish handoff.
+        if self.hot_rpc[idx].has_flight() {
             return 0;
         }
         let effective_now = now.max(self.now);
@@ -3347,6 +3339,38 @@ impl Endpoint {
         }
     }
 
+    #[inline(always)]
+    fn rpc_set_sync_pending(&mut self, index: usize, value: bool) {
+        let flag = &mut self.rpc_cold_meta[index].sync_pending;
+        if *flag != value {
+            *flag = value;
+            if value {
+                self.rpc_sync_pending += 1;
+            } else {
+                self.rpc_sync_pending = self.rpc_sync_pending.saturating_sub(1);
+            }
+        }
+    }
+
+    /// Disarm `RPC_FAST_OK` on a slot that still holds live unacked fast-path
+    /// TX flights outside cold `SendBuffer`/`Rack`, parking it in `sync_pending`
+    /// without rewinding cold `snd_nxt` or mutating cold TCP state until
+    /// `rpc_inject_fast_flights` (or `rpc_sync_for_abort`) completes atomically.
+    #[cold]
+    #[inline(never)]
+    fn rpc_park_slot_sync_pending(&mut self, index: usize) {
+        if self.hot_rpc[index].fast_ok() {
+            self.hot_rpc[index].hot_flags &= !RPC_FAST_OK;
+            self.rpc_fast_active = self.rpc_fast_active.saturating_sub(1);
+        }
+        self.rpc_set_sync_pending(index, true);
+        if let Some(slot) = self.slots.get_mut(index).and_then(Option::as_mut) {
+            slot.connection.rpc_clear_satisfied_ack_deadline();
+            let next = slot.deadline();
+            self.deadlines.set(index, next);
+        }
+    }
+
     #[cold]
     #[inline(never)]
     fn rpc_sync_to_cold_slot_cold(&mut self, index: usize) {
@@ -3355,16 +3379,34 @@ impl Endpoint {
 
     /// Exact `HotRpcConn` -> cold `Connection` synchronization.
     ///
-    /// Syncs `wl1 = rcv_nxt`, `wl2 = snd_una` (RFC 9293 §3.10.7.4), `snd_una`,
-    /// `snd_nxt` (when `!has_flight`), `rcv_nxt`, `ts_recent`, `srtt`/`rttvar`/
-    /// `rto`/`min_rtt`, 64-bit `acknowledged`/`received_read`/`received_total`,
-    /// delayed-ACK state, and clears `RPC_FAST_OK`.
+    /// When `hot.has_flight()` is set (unacked fast-path replies still reside
+    /// only in the adapter's retransmit ring), parks the slot in `sync_pending`
+    /// with `RPC_FAST_OK` cleared instead of mutating cold `Connection` with a
+    /// rewound `snd_nxt`, preserving atomic handoff via `rpc_inject_fast_flights`.
+    /// Otherwise syncs `wl1 = rcv_nxt`, `wl2 = snd_una` (RFC 9293 §3.10.7.4),
+    /// `snd_una`, `snd_nxt`, `rcv_nxt`, `ts_recent`, `srtt`/`rttvar`/`rto`/
+    /// `min_rtt`, 64-bit `acknowledged`/`received_read`/`received_total`,
+    /// delayed-ACK state, clears `RPC_FAST_OK`, and publishes cold deadlines
+    /// and output readiness.
     pub(crate) fn rpc_sync_to_cold_slot(&mut self, index: usize) -> Option<RpcSlowSync> {
         let hot = *self.hot_rpc.get(index)?;
         if !hot.fast_ok() {
             return None;
         }
-        self.rpc_sync_to_cold_slot_inner(index)
+        if hot.has_flight() {
+            self.rpc_park_slot_sync_pending(index);
+            return None;
+        }
+        let synced = self.rpc_sync_to_cold_slot_inner(index)?;
+        let reserved = self.slot_output_reserved(index);
+        if let Some(s) = self.slots.get_mut(index).and_then(Option::as_mut) {
+            let next = if reserved { None } else { s.deadline() };
+            self.deadlines.set(index, next);
+            if !reserved {
+                s.queue_output(&mut self.output, index);
+            }
+        }
+        Some(synced)
     }
 
     fn rpc_sync_to_cold_slot_inner(&mut self, index: usize) -> Option<RpcSlowSync> {
@@ -3457,12 +3499,12 @@ impl Endpoint {
         meta.rcv_wnd_deficit_u32 = 0;
         meta.unacked_rx_segs = 0;
         meta.unacked_rx_bytes = 0;
-        meta.sync_pending = false;
         if !hot.has_flight() {
             meta.pipe_flights.clear();
             meta.pipe_mode = false;
             meta.last_ack_progress_instant = 0;
         }
+        self.rpc_set_sync_pending(index, false);
 
         self.hot_rpc[index].hot_flags &= !RPC_FAST_OK;
         self.hot_rpc[index].min_rtt_us = RPC_MIN_RTT_COLD;
@@ -3607,11 +3649,9 @@ impl Endpoint {
     /// (RFC 9293 §3.5.2) and clearing fast-path flight metadata cleanly.
     #[inline]
     pub(crate) fn rpc_sync_for_abort(&mut self, index: usize) {
-        if (self.rpc_fast_active == 0 && self.rpc_egress_armed == 0)
-            && !self
-                .rpc_cold_meta
-                .get(index)
-                .is_some_and(|m| m.sync_pending)
+        if self.rpc_fast_active == 0
+            && self.rpc_egress_armed == 0
+            && self.rpc_sync_pending == 0
             && !self.hot_rpc.get(index).is_some_and(HotRpcConn::has_flight)
         {
             return;
@@ -3646,14 +3686,17 @@ impl Endpoint {
         let meta = &mut self.rpc_cold_meta[index];
         meta.pipe_flights.clear();
         meta.pipe_mode = false;
-        meta.sync_pending = false;
         meta.last_ack_progress_instant = 0;
+        self.rpc_set_sync_pending(index, false);
     }
 
     /// Clear all fast-path and demux state when a slot is reclaimed or unmapped.
     #[inline]
     pub(crate) fn rpc_clear_slot(&mut self, index: usize) {
-        if (self.rpc_fast_active == 0 && self.rpc_egress_armed == 0 && self.rpc_demux.is_empty())
+        if (self.rpc_fast_active == 0
+            && self.rpc_egress_armed == 0
+            && self.rpc_sync_pending == 0
+            && self.rpc_demux.is_empty())
             || index >= self.hot_rpc.len()
         {
             return;
@@ -3663,6 +3706,9 @@ impl Endpoint {
         }
         if self.rpc_cold_meta[index].neigh_id != RPC_NONE_U16 {
             self.rpc_egress_armed = self.rpc_egress_armed.saturating_sub(1);
+        }
+        if self.rpc_cold_meta[index].sync_pending {
+            self.rpc_sync_pending = self.rpc_sync_pending.saturating_sub(1);
         }
         self.hot_rpc[index] = HotRpcConn::default();
         if let Some(old_key) = self.rpc_cold_meta[index].demux_key.take() {
@@ -3690,7 +3736,7 @@ impl Endpoint {
     /// fast-path progress not yet synced to cold).
     #[inline]
     pub(crate) fn rpc_live_acknowledged(&self, index: usize, cold_acknowledged: u64) -> u64 {
-        if (self.rpc_fast_active != 0 || self.rpc_egress_armed != 0)
+        if (self.rpc_fast_active != 0 || self.rpc_sync_pending != 0)
             && let Some(hot) = self.hot_rpc.get(index)
             && (hot.fast_ok() || self.rpc_cold_meta[index].sync_pending)
         {
@@ -5315,9 +5361,10 @@ mod tests {
                 t += 100;
             }
 
-            // Sync fast connection to cold and verify exact advertised_window & advertised_edge delta.
+            // Retire the final in-flight reply into cold state and verify exact
+            // advertised_window & advertised_edge delta.
             fast_srv.on_timeout(t, 16).unwrap();
-            let _ = fast_srv.rpc_invalidate_slot(slot_f).unwrap();
+            assert!(fast_srv.rpc_retire_evicted_slot(slot_f, reply));
             let (f_adv, f_edge, f_cap, f_ssthresh) = fast_srv.slots[sid_f.index()]
                 .as_ref()
                 .unwrap()
@@ -8912,5 +8959,322 @@ mod tests {
             srv.rpc_graduate_with_cold_flights(sid, 1, 1480, 1460, &mut extracted, &mut pbuf),
             None
         );
+    }
+
+    #[test]
+    fn stale_pregrad_delack_does_not_demote_or_emit_stale_seq_while_pipelined_has_flight() {
+        let mut srv_cfg = rpc_endpoint_config(true, false);
+        srv_cfg.connection.delayed_ack_us = 40_000;
+        let (_c, mut srv, _cid, sid, now) =
+            establish_pair_with_cfg(rpc_endpoint_config(true, false), srv_cfg);
+        let slot = sid.index() as u32;
+        let key = server_key();
+        let t = now + 5_000;
+        let mut hdr_out = [0u8; 32];
+
+        // Cold request arms pre-graduation `ack_deadline`, then `read` + `rpc_set_fast_egress`
+        // graduates with `RPC_FLAG_ACK_PENDING` deferred to fast.
+        let init_rcv = srv.slots[sid.index()]
+            .as_ref()
+            .unwrap()
+            .connection
+            .rpc_test_receive_next()
+            .0;
+        let init_snd = srv.slots[sid.index()]
+            .as_ref()
+            .unwrap()
+            .connection
+            .rpc_test_pipe_state()
+            .6
+            .0;
+        let req0 = build_client_segment(init_rcv, init_snd, ACK | PSH, 1024, Some((10, 0)), b"cold");
+        srv.input(t, client_to_server_ip(), &req0).unwrap();
+        let mut rbuf = [0u8; 16];
+        assert_eq!(srv.read(sid, &mut rbuf).unwrap(), 4);
+        let stale_delack_due = srv.slots[sid.index()]
+            .as_ref()
+            .unwrap()
+            .connection
+            .rpc_test_ack_state()
+            .1
+            .expect("cold ack_deadline must be armed before graduation");
+        srv.rpc_set_fast_egress(sid, 1, 1480);
+        assert!(srv.rpc_slot_hot(slot).unwrap().fast_ok());
+
+        // Fast reply #1 piggybacks the ACK for `req0` and puts 64 B in flight (`has_flight = true`).
+        let t_tx = t + 100;
+        let RpcPipeTxOutcome::Fast { seq_start, seq_end, .. } =
+            srv.rpc_tx_reply_pipelined(slot, t_tx as u32, (t_tx / 1000) as u32, 64, 0, 0, &mut hdr_out)
+        else {
+            panic!("fast reply #1 failed");
+        };
+        assert_eq!(seq_start, init_snd);
+        assert_eq!(seq_end, init_snd.wrapping_add(64));
+
+        // Fresh pipelined requests #2 and #3 arrive right before the stale 40 ms pre-grad
+        // `ack_deadline` expires, re-setting `RPC_FLAG_ACK_PENDING` while reply #1 is still in flight!
+        let mut c_seq = init_rcv.wrapping_add(4);
+        for k in 0..2u32 {
+            let t_rx = stale_delack_due - 20 + u64::from(k) * 5;
+            let req = build_client_segment(
+                c_seq,
+                init_snd,
+                ACK | PSH,
+                1024,
+                Some((11 + k, 0)),
+                b"pipe-req",
+            );
+            assert!(matches!(
+                srv.rpc_rx_accept_pipelined(slot, t_rx as u32, key, &req),
+                RpcPipeRxOutcome::FastData { .. }
+            ));
+            c_seq = c_seq.wrapping_add(8);
+        }
+        assert!(srv.rpc_slot_hot(slot).unwrap().fast_ok());
+        assert!(srv.rpc_slot_hot(slot).unwrap().has_flight());
+        assert_ne!(
+            srv.rpc_slot_hot(slot).unwrap().hot_flags & RPC_FLAG_ACK_PENDING,
+            0
+        );
+
+        // Passing `stale_delack_due` via `on_timeout` MUST suppress & clear the stale
+        // pre-graduation `ack_deadline`, keep `RPC_FAST_OK` + `has_flight` intact, and
+        // emit ZERO stale-SEQ ACKs (`SEG.SEQ = init_snd < seq_end`)!
+        srv.on_timeout(stale_delack_due + 1_000, 16).unwrap();
+        let tx = drain_tx(&mut srv, stale_delack_due + 1_000);
+        assert!(
+            tx.is_empty(),
+            "stale pre-graduation ack_deadline must never emit a stale-SEQ ACK while pipelined fast path is active"
+        );
+        let hot_after = *srv.rpc_slot_hot(slot).unwrap();
+        assert!(hot_after.fast_ok());
+        assert!(hot_after.has_flight());
+        assert_eq!(hot_after.snd_nxt, seq_end);
+        assert_eq!(hot_after.rcv_nxt, c_seq);
+    }
+
+    #[test]
+    fn memory_pressure_and_invalidate_park_live_flight_in_sync_pending_without_rewinding_cold_snd_nxt() {
+        let mut s_cfg = rpc_endpoint_config(true, true);
+        s_cfg.max_buffer_bytes = 64 * 1024;
+        s_cfg.buffer_pressure_bytes = Some(16 * 1024);
+        s_cfg.buffer_low_bytes = Some(8 * 1024);
+        s_cfg.connection.delayed_ack_us = 40_000;
+        let c_cfg = rpc_endpoint_config(true, false);
+
+        let mut server =
+            Endpoint::for_local_address(s_cfg, [0x61; 32], 1_000, IpAddr::V4(SERVER_IP)).unwrap();
+        let mut client =
+            Endpoint::for_local_address(c_cfg, [0x62; 32], 1_000, IpAddr::V4(CLIENT_IP)).unwrap();
+        let listener = server
+            .listen(SocketAddr::new(IpAddr::V4(SERVER_IP), SERVER_PORT), 4)
+            .unwrap();
+
+        let mut now = 1_000u64;
+        let establish_one =
+            |client: &mut Endpoint, server: &mut Endpoint, cport: u16, now: &mut u64| {
+                let cid = client
+                    .connect(
+                        *now,
+                        SocketAddr::new(IpAddr::V4(CLIENT_IP), cport),
+                        SocketAddr::new(IpAddr::V4(SERVER_IP), SERVER_PORT),
+                    )
+                    .unwrap();
+                let mut sid = None;
+                for _ in 0..8 {
+                    for (ip, pkt) in drain_tx(client, *now) {
+                        server.input(*now, ip, &pkt).unwrap();
+                    }
+                    if sid.is_none() {
+                        sid = server.accept(listener).ok();
+                    }
+                    *now += 100;
+                    for (ip, mut seg) in drain_tx(server, *now) {
+                        seg[16] = 0;
+                        seg[17] = 0;
+                        let full = wire::checksum(ip, &seg).unwrap();
+                        seg[16..18].copy_from_slice(&full.to_be_bytes());
+                        client.input(*now, ip, &seg).unwrap();
+                    }
+                    *now += 100;
+                    if sid.is_some()
+                        && server.state(sid.unwrap()).unwrap() == State::Established
+                        && client.state(cid).unwrap() == State::Established
+                    {
+                        break;
+                    }
+                }
+                (cid, sid.unwrap())
+            };
+
+        let (_cid_a, sid_a) = establish_one(&mut client, &mut server, CLIENT_PORT, &mut now);
+        let (cid_b, sid_b) = establish_one(&mut client, &mut server, CLIENT_PORT + 1, &mut now);
+        let slot_a = sid_a.index() as u32;
+        let key_a = server_key();
+
+        server.rpc_set_fast_egress(sid_a, 1, 1480);
+        let hot0 = *server.rpc_slot_hot(slot_a).unwrap();
+        assert!(hot0.fast_ok());
+
+        // Round 1 completes (so `tx_acked_delta = 32` is live in `HotRpcConn`),
+        // then Round 2 puts 64 B in flight (`has_flight = true`), followed by 2
+        // unacked fast requests (`ACK_PENDING` + `unacked_rx_segs >= 2`).
+        let mut c_seq = hot0.rcv_nxt;
+        let mut c_ack = hot0.snd_nxt;
+        let mut c_ts = hot0.ts_recent.wrapping_add(1);
+        let mut hdr_out = [0u8; 32];
+
+        now += 100;
+        let req1 = build_client_segment(c_seq, c_ack, ACK | PSH, hot0.peer_wnd_wire, Some((c_ts, 0)), b"req1");
+        assert!(matches!(
+            server.rpc_rx_accept_pipelined(slot_a, now as u32, key_a, &req1),
+            RpcPipeRxOutcome::FastData { .. }
+        ));
+        c_seq = c_seq.wrapping_add(4);
+        c_ts = c_ts.wrapping_add(1);
+        let RpcPipeTxOutcome::Fast { seq_end: r1_end, .. } =
+            server.rpc_tx_reply_pipelined(slot_a, now as u32, (now / 1000) as u32, 32, 0, 0, &mut hdr_out)
+        else {
+            panic!("round 1 tx failed");
+        };
+        c_ack = r1_end;
+
+        now += 50;
+        let req2 = build_client_segment(c_seq, c_ack, ACK | PSH, hot0.peer_wnd_wire, Some((c_ts, 0)), b"req2");
+        assert!(matches!(
+            server.rpc_rx_accept_pipelined(slot_a, now as u32, key_a, &req2),
+            RpcPipeRxOutcome::FastData { acked_bytes: 32, .. }
+        ));
+        c_seq = c_seq.wrapping_add(4);
+        c_ts = c_ts.wrapping_add(1);
+
+        let reply2 = [0x42u8; 64];
+        let t_tx2 = now;
+        let RpcPipeTxOutcome::Fast {
+            seq_start: r2_start,
+            seq_end: r2_end,
+            ..
+        } = server.rpc_tx_reply_pipelined(
+            slot_a,
+            t_tx2 as u32,
+            (t_tx2 / 1000) as u32,
+            reply2.len() as u16,
+            0,
+            0,
+            &mut hdr_out,
+        )
+        else {
+            panic!("round 2 tx failed");
+        };
+
+        // Two unacked pipelined requests arrive while `reply2` is in flight.
+        for k in 0..2u32 {
+            now += 10;
+            let req = build_client_segment(
+                c_seq,
+                c_ack,
+                ACK | PSH,
+                hot0.peer_wnd_wire,
+                Some((c_ts.wrapping_add(k), 0)),
+                b"pipe",
+            );
+            assert!(matches!(
+                server.rpc_rx_accept_pipelined(slot_a, now as u32, key_a, &req),
+                RpcPipeRxOutcome::FastData { .. }
+            ));
+            c_seq = c_seq.wrapping_add(4);
+        }
+
+        // Connection B pushes the endpoint into memory pressure -> `rpc_sync_fast_for_pressure`!
+        let big = vec![0x5au8; 24 * 1024];
+        assert_eq!(server.write(sid_b, &big).unwrap(), big.len());
+        assert!(server.memory_pressure());
+
+        // Connection A MUST be parked in `sync_pending` with `RPC_FAST_OK` cleared and
+        // `has_flight` intact — NEVER rewound to cold `snd_nxt = r2_start` with stale ACKs!
+        let hot_parked = *server.rpc_slot_hot(slot_a).unwrap();
+        assert!(!hot_parked.fast_ok());
+        assert!(hot_parked.has_flight());
+        assert!(server.rpc_cold_meta[slot_a as usize].sync_pending);
+        assert_eq!(server.rpc_sync_pending, 1);
+        assert_eq!(server.acknowledged(sid_a).unwrap(), 32);
+        assert!(!server.rpc_promote_timeout(slot_a, now + 50_000));
+        let mut unread = Some(crate::RxFrame::copy_from_slice(b"pipe"));
+        assert!(!server.rpc_inject_unread_rx(slot_a, &mut unread, now));
+        assert!(unread.is_some());
+
+        // Invalidating slot A's egress drops `rpc_egress_armed` to 0, yet `rpc_sync_pending`
+        // MUST keep `sync_pending` protected and live `acknowledged` exact!
+        assert_eq!(server.rpc_invalidate_slot(slot_a), None);
+        assert_eq!(server.rpc_egress_armed, 0);
+        assert_eq!(server.rpc_sync_pending, 1);
+        assert_eq!(server.acknowledged(sid_a).unwrap(), 32);
+
+        // Drain connection B's traffic + run `on_timeout`: connection A must emit ZERO
+        // stale-SEQ packets while `sync_pending == true`!
+        now += 50_000;
+        server.on_timeout(now, 16).unwrap();
+        let mut read_buf = vec![0u8; 32 * 1024];
+        for _ in 0..10 {
+            for (ip, mut seg) in drain_tx(&mut server, now) {
+                let parsed = wire::parse_unchecked(ip, &seg).unwrap();
+                assert_ne!(
+                    parsed.header.destination_port, CLIENT_PORT,
+                    "connection A must emit ZERO packets while parked in sync_pending (got seq={})",
+                    parsed.header.sequence
+                );
+                seg[16] = 0;
+                seg[17] = 0;
+                let full = wire::checksum(ip, &seg).unwrap();
+                seg[16..18].copy_from_slice(&full.to_be_bytes());
+                client.input(now, ip, &seg).unwrap();
+            }
+            let _ = client.read(cid_b, &mut read_buf);
+            now += 100;
+            for (ip, pkt) in drain_tx(&mut client, now) {
+                server.input(now, ip, &pkt).unwrap();
+            }
+            if !server.memory_pressure() {
+                break;
+            }
+        }
+        assert!(!server.memory_pressure());
+        assert!(server.rpc_cold_meta[slot_a as usize].sync_pending);
+        assert_eq!(server.rpc_sync_pending, 1);
+
+        // Now atomic flight handoff succeeds verbatim! Cold `snd_nxt` MUST equal live `r2_end`
+        // and any cold immediate ACK MUST carry `SEG.SEQ == r2_end` (NEVER stale `r2_start`)!
+        let slice = [RpcFlightSlice {
+            seq_start: r2_start,
+            seq_end: r2_end,
+            payload: &reply2,
+            tx_instant: t_tx2,
+        }];
+        assert!(server.rpc_inject_fast_flights(slot_a, &slice));
+        assert!(!server.rpc_slot_hot(slot_a).unwrap().has_flight());
+        assert!(!server.rpc_cold_meta[slot_a as usize].sync_pending);
+        assert_eq!(server.rpc_sync_pending, 0);
+        let (_, _, cold_slen, _, _, cold_una, cold_nxt, cold_rcv, _) = server.slots[sid_a.index()]
+            .as_ref()
+            .unwrap()
+            .connection
+            .rpc_test_pipe_state();
+        assert_eq!(cold_slen, 64);
+        assert_eq!(cold_una, Seq(r2_start));
+        assert_eq!(cold_nxt, Seq(r2_end));
+        assert_eq!(cold_rcv, Seq(c_seq));
+
+        let tx_a = drain_tx(&mut server, now);
+        assert!(!tx_a.is_empty(), "expected cold immediate ACK after handoff");
+        for (ip, seg) in tx_a {
+            let parsed = wire::parse_unchecked(ip, &seg).unwrap();
+            if parsed.header.destination_port == CLIENT_PORT {
+                assert_eq!(
+                    parsed.header.sequence, r2_end,
+                    "post-handoff ACK must carry live snd_nxt ({r2_end}), not rewound {r2_start}"
+                );
+                assert_eq!(parsed.header.acknowledgment, c_seq);
+            }
+        }
     }
 }
