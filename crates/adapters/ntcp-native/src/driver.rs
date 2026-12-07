@@ -639,11 +639,16 @@ impl<P: PacketIo> Network<P> {
         {
             return result;
         }
+        if self.rpc_active_fast {
+            core::hint::cold_path();
+            if let Some(report) = self.sync_rpc_conn_for_push(id, now)? {
+                return Ok(report);
+            }
+        }
         self.with_stream_turn(move |net| {
             let (_, report) = net.push_turn(
                 id,
                 || Error::InvalidHandle,
-                false,
                 |_, _, _| Ok(((), Some(now))),
             )?;
             let (_, pushed) = report.expect("standalone push supplies a time");
@@ -658,7 +663,6 @@ impl<P: PacketIo> Network<P> {
         &mut self,
         id: ConnId,
         closing: impl FnOnce() -> Error,
-        blocked_is_write: bool,
         prepare: impl FnOnce(
             &mut ConnectionTurn<'_>,
             &mut Endpoint,
@@ -666,15 +670,9 @@ impl<P: PacketIo> Network<P> {
         ) -> Result<(R, Option<Instant>)>,
     ) -> Result<(R, Option<TimedPush>)> {
         self.running()?;
-        if self.rpc_burst_active()
-            && let Ok(core) = self.open_core(id)
-            && !self.sync_rpc_conn_to_cold(core)
-        {
-            return Err(if blocked_is_write {
-                Error::WouldBlock(BlockReason::SendBuffer)
-            } else {
-                Error::NoMemory
-            });
+        if self.rpc_active_fast {
+            core::hint::cold_path();
+            self.sync_rpc_conn_for_write(id)?;
         }
         let mut owner = id.turn(self.instance, &mut self.connections, closing)?;
         let (written, time) = prepare(

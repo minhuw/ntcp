@@ -258,7 +258,7 @@ impl ConnId {
     }
 }
 
-#[inline]
+#[inline(always)]
 fn advance_clock(
     endpoint: &mut Endpoint,
     empty_reader: &mut Option<ConnId>,
@@ -298,25 +298,58 @@ struct ConnectionTurn<'a> {
 }
 
 impl ConnectionTurn<'_> {
-    #[inline]
-    fn write<R>(
+    /// Non-generic plain write shared by `write_turn` and non-timestamped
+    /// `try_write` so `Endpoint::write_stream_checked` is monomorphized ONCE
+    /// instead of four times (`write<()>`/`write<u64>` × `{closure#0}`/`{closure#1}`).
+    #[inline(never)]
+    fn write_plain(
+        &mut self,
+        endpoint: &mut Endpoint,
+        data: &[u8],
+        want_cursor: bool,
+    ) -> Result<(u64, usize)> {
+        let result = endpoint.write_stream_checked(
+            self.connection.core,
+            data,
+            None,
+            #[inline(always)]
+            |stream| {
+                check_write_state(stream)?;
+                Ok(if want_cursor { stream.queued_end() } else { 0 })
+            },
+        );
+        match result {
+            Ok((cursor, accepted)) => {
+                if accepted < data.len() {
+                    self.connection.write_waiting = Some(TxTimestampRequest::default());
+                }
+                Ok((cursor, accepted))
+            }
+            Err(Error::Tcp(EndpointError::Connection(ntcp::Error::WouldBlock))) => {
+                self.connection.write_waiting = Some(TxTimestampRequest::default());
+                Err(Error::WouldBlock(BlockReason::SendBuffer))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn write_timestamped(
         &mut self,
         endpoint: &mut Endpoint,
         phase_capacity: usize,
         data: &[u8],
         request: TxTimestampRequest,
-        cursor: impl FnOnce(ntcp::StreamState<'_>) -> R,
-    ) -> Result<(R, usize)> {
+    ) -> Result<(u64, usize)> {
         let phases = usize::from(request.scheduled) + usize::from(request.acknowledged);
-        let inspect = |stream: ntcp::StreamState<'_>| {
-            check_write_state(stream)?;
-            Ok(cursor(stream))
-        };
-        let result = if phases == 0 {
-            endpoint.write_stream_checked(self.connection.core, data, None, inspect)
-        } else {
-            endpoint.write_stream_checked(self.connection.core, data, Some(request), |stream| {
-                let cursor = inspect(stream)?;
+        let result = endpoint.write_stream_checked(
+            self.connection.core,
+            data,
+            Some(request),
+            |stream| {
+                check_write_state(stream)?;
+                let cursor = stream.queued_end();
                 if !data.is_empty() {
                     if phases > phase_capacity {
                         return Err(Error::Unsupported(
@@ -329,8 +362,8 @@ impl ConnectionTurn<'_> {
                     }
                 }
                 Ok(cursor)
-            })
-        };
+            },
+        );
         match result {
             Ok((cursor, accepted)) => {
                 if !data.is_empty() && phases != 0 {
@@ -2279,27 +2312,24 @@ impl<P: PacketIo> Network<P> {
         {
             return res;
         }
-        if self.rpc_active_fast
-            && let Ok(core) = self.open_core(id)
-            && !self.sync_rpc_conn_to_cold(core)
-        {
-            return Err(Error::WouldBlock(BlockReason::SendBuffer));
+        if self.rpc_active_fast {
+            core::hint::cold_path();
+            self.sync_rpc_conn_for_write(id)?;
         }
-        let (start, accepted) = id
-            .turn(self.instance, &mut self.connections, write_closed)?
-            .write(
+        let mut turn = id.turn(self.instance, &mut self.connections, write_closed)?;
+        let (start, accepted) = if options.timestamps == TxTimestampRequest::default() {
+            turn.write_plain(&mut self.endpoint, data, true)?
+        } else {
+            turn.write_timestamped(
                 &mut self.endpoint,
                 self.config.tx_timestamp_phases,
                 data,
                 options.timestamps,
-                |stream| stream.queued_end(),
-            )?;
-        if self.rpc_enabled_fast && let Ok(core) = self.open_core(id) {
-            if accepted > 0 && accepted <= rpc_burst::RPC_SMALL_GRADUATE_BYTES {
-                self.mark_small_rpc_conn(core);
-            } else if accepted > rpc_burst::RPC_RETX_SLOT_BYTES {
-                self.clear_small_rpc_conn(core);
-            }
+            )?
+        };
+        if self.rpc_enabled_fast {
+            core::hint::cold_path();
+            self.note_write_turn_rpc_graduation(id, accepted, false);
         }
         Ok(WriteReceipt {
             accepted,
@@ -2336,22 +2366,20 @@ impl<P: PacketIo> Network<P> {
         self.with_stream_turn(
             #[inline(always)]
             move |net| {
-                let res = net.push_turn(id, write_closed, true, move |owner, endpoint, phase_capacity| {
-                    let ((), accepted) = owner.write(
-                        endpoint,
-                        phase_capacity,
-                        data,
-                        TxTimestampRequest::default(),
-                        |_| (),
-                    )?;
+                let res = net.push_turn(id, write_closed, move |owner, endpoint, _| {
+                    let (_, accepted) = owner.write_plain(endpoint, data, false)?;
                     let push = accepted != 0 && (accepted == data.len() || push_short);
                     Ok((accepted, push.then(now)))
-                });
+                })?;
                 if net.rpc_enabled_fast {
                     core::hint::cold_path();
-                    net.note_write_turn_rpc_graduation(id, &res);
+                    let pushed_clean = matches!(
+                        res.1,
+                        Some((_, Ok(ref report))) if !report.more && !report.tx_blocked
+                    );
+                    net.note_write_turn_rpc_graduation(id, res.0, pushed_clean);
                 }
-                res
+                Ok(res)
             },
         )
     }
@@ -2394,11 +2422,9 @@ impl<P: PacketIo> Network<P> {
         id: ConnId,
         bufs: &[std::io::IoSlice<'_>],
     ) -> Result<WriteReceipt> {
-        if self.rpc_burst_active()
-            && let Ok(core) = self.open_core(id)
-            && !self.sync_rpc_conn_to_cold(core)
-        {
-            return Err(Error::WouldBlock(BlockReason::SendBuffer));
+        if self.rpc_active_fast {
+            core::hint::cold_path();
+            self.sync_rpc_conn_for_write(id)?;
         }
         let connection = id.writer(self.instance, &mut self.connections)?;
         let core = connection.core;
@@ -2932,8 +2958,9 @@ impl<P: PacketIo> Network<P> {
             return Err(Error::InvalidHandle);
         }
         if out.is_empty() {
-            if self.rpc_burst_active() {
-                self.flush_fast_read_cursor(id.slot);
+            if self.rpc_active_fast {
+                core::hint::cold_path();
+                self.flush_fast_read_cursor_cold(id.slot);
             }
             let cursor = self.connections[id.slot].value.as_ref().unwrap().read_cursor;
             return Ok(report(0, cursor, None));
@@ -2953,8 +2980,9 @@ impl<P: PacketIo> Network<P> {
             c.pending_events &= !READABLE;
             return Err(Error::WouldBlock(BlockReason::Receive));
         }
-        if self.rpc_burst_active() {
-            self.flush_fast_read_cursor(id.slot);
+        if self.rpc_active_fast {
+            core::hint::cold_path();
+            self.flush_fast_read_cursor_cold(id.slot);
         }
         let c = self.connections[id.slot].value.as_mut().unwrap();
         let mut metadata = None;
@@ -3045,11 +3073,9 @@ impl<P: PacketIo> Network<P> {
     // may still copy it; the remaining suffix stays in the caller's Payload.
     pub fn try_write_shared(&mut self, id: ConnId, payload: &mut Payload) -> Result<WriteReceipt> {
         self.running()?;
-        if self.rpc_burst_active()
-            && let Ok(core) = self.open_core(id)
-            && !self.sync_rpc_conn_to_cold(core)
-        {
-            return Err(Error::WouldBlock(BlockReason::SendBuffer));
+        if self.rpc_active_fast {
+            core::hint::cold_path();
+            self.sync_rpc_conn_for_write(id)?;
         }
         let connection = id.writer(self.instance, &mut self.connections)?;
         let core = connection.core;
