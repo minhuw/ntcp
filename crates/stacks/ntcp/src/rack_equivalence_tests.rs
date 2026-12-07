@@ -2239,3 +2239,571 @@ fn full_capacity_interior_gso_segment_drop_recovers_single_mss_packet_by_packet(
         check_parity(&rack, &reference, "B:drained");
     }
 }
+
+/// Real end-to-end RACK full-capacity interior GSO segment drop test (§3.1):
+/// drives a real `Endpoint` / `Connection` normal transmitter (`offer_fresh_transmit_group`
+/// for GSO super-segments + `poll_transmit` / `plan_output` -> `commit_output` ->
+/// `MockBackend` recorder for scalar TX & recovery) with `Rack` filled to 100% capacity
+/// (`rack.len() == rack.capacity() == 32`, zero free slots, zero `SPARE`), drops ONLY a
+/// single interior segment (`seg 10`) from a 15-segment GSO super-segment (`segs 2..17`),
+/// feeds real wire TCP SACKs from a peer `Endpoint`, and asserts that the normal
+/// transmitter itself selects and submits ONLY that single missing interior MSS segment
+/// (zero redundant retransmits of adjacent already-sent segments).
+#[test]
+fn e2e_normal_sender_full_capacity_interior_gso_drop_retransmits_only_single_mss() {
+    use crate::{
+        ConnectionConfig, ConnectionId, Endpoint, EndpointConfig, FreshGroupPoll, InitialWindow,
+        IpMetadata, PhysicalReceipt, State, TransmitGroupLimits, wire,
+    };
+    use core::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    struct RecordedTx {
+        ip: IpMetadata,
+        seq: Seq,
+        payload: Vec<u8>,
+        raw: Vec<u8>,
+    }
+
+    struct MockBackend {
+        submitted: Vec<RecordedTx>,
+    }
+
+    impl MockBackend {
+        fn new() -> Self {
+            Self {
+                submitted: Vec::new(),
+            }
+        }
+
+        fn split_gso_to_wire(
+            ip: IpMetadata,
+            header: wire::Header,
+            options: &[u8],
+            payload: &[u8],
+            seg_size: usize,
+        ) -> Vec<RecordedTx> {
+            let mut out = Vec::new();
+            let total = payload.len();
+            let segs = total.div_ceil(seg_size);
+            for i in 0..segs {
+                let start = i * seg_size;
+                let end = (start + seg_size).min(total);
+                let mut h = header;
+                h.sequence = h.sequence.wrapping_add(start as u32);
+                if i + 1 != segs {
+                    h.flags &= !(wire::PSH | wire::FIN);
+                }
+                if i != 0 {
+                    h.flags &= !wire::CWR;
+                }
+                let mut pkt = alloc::vec![0u8; 60 + (end - start)];
+                let len = wire::encode(ip, h, options, &payload[start..end], &mut pkt).unwrap();
+                pkt.truncate(len);
+                out.push(RecordedTx {
+                    ip,
+                    seq: Seq(h.sequence),
+                    payload: payload[start..end].to_vec(),
+                    raw: pkt,
+                });
+            }
+            out
+        }
+
+        fn submit_gso_group(
+            &mut self,
+            ep: &mut Endpoint,
+            cid: ConnectionId,
+            now: u64,
+            max_segments: usize,
+        ) -> Vec<RecordedTx> {
+            let limits = TransmitGroupLimits {
+                max_bytes: 65_535,
+                max_segments,
+                allow_psh: true,
+                allow_cwr: true,
+                allow_options: true,
+            };
+            let headroom = 34;
+            let mut hdr_buf = [0u8; 128];
+            let mut captured_payload = Vec::new();
+            let mut captured_hdr = None;
+            let mut captured_opts = Vec::new();
+            let mut captured_ip = None;
+            let mut captured_seg_len = 0usize;
+            let polled = ep
+                .offer_fresh_transmit_group(
+                    now,
+                    cid,
+                    limits,
+                    &mut hdr_buf,
+                    headroom,
+                    true,
+                    |group| {
+                        let view = group.view();
+                        captured_hdr = Some(view.header);
+                        captured_opts = view.options.to_vec();
+                        captured_ip = Some(view.packet.ip);
+                        captured_seg_len = view.segment_payload_len;
+                        group.with_tx_parts(|parts| {
+                            for p in parts {
+                                captured_payload.extend_from_slice(p.bytes());
+                            }
+                        });
+                        Some(PhysicalReceipt {
+                            ip_packet_len: (20 + group.header_len() + group.segment_payload_len())
+                                as u32,
+                            dont_fragment: true,
+                        })
+                    },
+                )
+                .unwrap();
+            assert!(
+                matches!(polled, FreshGroupPoll::Submitted { segments, .. } if segments >= 2),
+                "expected multi-segment GSO submission"
+            );
+            let wire_pkts = Self::split_gso_to_wire(
+                captured_ip.unwrap(),
+                captured_hdr.unwrap(),
+                &captured_opts,
+                &captured_payload,
+                captured_seg_len,
+            );
+            for pkt in &wire_pkts {
+                self.submitted.push(RecordedTx {
+                    ip: pkt.ip,
+                    seq: pkt.seq,
+                    payload: pkt.payload.clone(),
+                    raw: pkt.raw.clone(),
+                });
+            }
+            wire_pkts
+        }
+
+        fn drain_tx(&mut self, ep: &mut Endpoint, now: u64) -> Vec<RecordedTx> {
+            let mut out = Vec::new();
+            let mut buf = [0u8; 2048];
+            for _ in 0..64 {
+                let polled = ep.poll_transmit(now, &mut buf, 16).unwrap();
+                let Some(pkt) = polled.packet else {
+                    break;
+                };
+                let raw = buf[..pkt.len].to_vec();
+                let seg = wire::parse(pkt.ip, &raw).unwrap();
+                let rec = RecordedTx {
+                    ip: pkt.ip,
+                    seq: Seq(seg.header.sequence),
+                    payload: seg.payload.to_vec(),
+                    raw,
+                };
+                self.submitted.push(RecordedTx {
+                    ip: rec.ip,
+                    seq: rec.seq,
+                    payload: rec.payload.clone(),
+                    raw: rec.raw.clone(),
+                });
+                out.push(rec);
+                if !polled.more_work {
+                    break;
+                }
+            }
+            out
+        }
+    }
+
+    let addr =
+        |host: u8, port: u16| SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, host)), port);
+    let deliver = |dst: &mut Endpoint, now: u64, pkts: &[RecordedTx]| {
+        for pkt in pkts {
+            let _ = dst.input(now, pkt.ip, &pkt.raw).unwrap();
+        }
+    };
+
+    // Exact ledger allocation bytes when Rack capacity == 32 (and Rack capacity == 64).
+    let cap_32_ledger_bytes = Rack::with_capacity(32).unwrap().allocation_bytes()
+        + Scoreboard::allocation_bytes(32).unwrap();
+    let cap_64_ledger_bytes = Rack::with_capacity(64).unwrap().allocation_bytes()
+        + Scoreboard::allocation_bytes(64).unwrap();
+    assert!(cap_64_ledger_bytes > cap_32_ledger_bytes);
+
+    let make_cfg = |max_buffer_bytes: usize| -> EndpointConfig {
+        let mut cfg = EndpointConfig {
+            max_connections: 4,
+            max_listeners: 2,
+            max_buffer_bytes,
+            connection: ConnectionConfig {
+                mss: 1460,
+                send_capacity: 256 * 1024,
+                receive_capacity: 256 * 1024,
+                timestamps: true,
+                sack: true,
+                rack: true,
+                tlp: true,
+                nagle: false,
+                prr: true,
+                prr_pacing: false,
+                pacing: None,
+                initial_window: InitialWindow::Iw10,
+                ..ConnectionConfig::default()
+            },
+            ..EndpointConfig::default()
+        };
+        cfg.connection.delayed_ack_us = 40_000;
+        cfg
+    };
+
+    // Size sender's `max_buffer_bytes` for zero-copy `write_shared` (`chunk_cost == 0`):
+    // Rack(32) + Scoreboard(32) (2,208 B) + send/rx entry rings fit cleanly, while
+    // doubling Rack from 32 -> 64 (+4,384 B staged) is refused (pinning cap = 32).
+    let sender_budget = cap_32_ledger_bytes + 3_072;
+    let mut now = 1_000_000u64;
+    let mut sender = Endpoint::new(make_cfg(sender_budget), [0x41; 32], now, |_| true).unwrap();
+    let mut receiver =
+        Endpoint::new(make_cfg(16 * 1024 * 1024), [0x42; 32], now, |_| true).unwrap();
+    let mut backend = MockBackend::new();
+
+    let listener = receiver.listen(addr(2, 80), 4).unwrap();
+    let cid = sender.connect(now, addr(1, 40000), addr(2, 80)).unwrap();
+    let syn = backend.drain_tx(&mut sender, now);
+    now += 5_000;
+    deliver(&mut receiver, now, &syn);
+    let synack = backend.drain_tx(&mut receiver, now);
+    now += 5_000;
+    deliver(&mut sender, now, &synack);
+    let ack = backend.drain_tx(&mut sender, now);
+    now += 5_000;
+    deliver(&mut receiver, now, &ack);
+    let sid = receiver.accept(listener).unwrap();
+    assert_eq!(sender.state(cid).unwrap(), State::Established);
+    assert_eq!(receiver.state(sid).unwrap(), State::Established);
+
+    let mss = sender.transport_info(cid).unwrap().mss as usize;
+    assert_eq!(mss, 1448);
+
+    let write_shared = |ep: &mut Endpoint, id: ConnectionId, bytes: &[u8]| {
+        ep.write_shared(
+            id,
+            crate::Payload::from_vec(bytes.to_vec()),
+            false,
+            false,
+            None,
+        )
+    };
+
+    // Prime RTT (10 ms), cwnd (>= 40 * mss), and Rack(32) via normal 10-MSS GSO
+    // bursts delivered in 2-MSS ACKed pairs (10*2+2 <= 32 -> cap stays 32).
+    while (sender.transport_info(cid).unwrap().cwnd as usize) < 40 * mss {
+        let segs = 10usize;
+        let prime = alloc::vec![0x11u8; segs * mss];
+        assert_eq!(write_shared(&mut sender, cid, &prime).unwrap(), prime.len());
+        let gso = backend.submit_gso_group(&mut sender, cid, now, segs);
+        assert_eq!(gso.len(), segs);
+        let mut sink = alloc::vec![0u8; 2 * mss];
+        let mut all_acks = Vec::new();
+        for pair in gso.chunks(2) {
+            deliver(&mut receiver, now + 5_000, pair);
+            let _ = receiver.read(sid, &mut sink);
+            all_acks.extend(backend.drain_tx(&mut receiver, now + 5_000));
+        }
+        now += 10_000;
+        deliver(&mut sender, now, &all_acks);
+    }
+    // Also prime receiver -> sender RX ring with 2 bytes so its 4 KiB page is allocated.
+    assert_eq!(receiver.write(sid, b"XY").unwrap(), 2);
+    let rx_prime = backend.drain_tx(&mut receiver, now);
+    now += 5_000;
+    deliver(&mut sender, now, &rx_prime);
+    let mut rx_sink = [0u8; 2];
+    assert_eq!(sender.read(cid, &mut rx_sink).unwrap(), 2);
+    let rx_ack = backend.drain_tx(&mut sender, now);
+    now += 5_000;
+    deliver(&mut receiver, now, &rx_ack);
+
+    let info_before = sender.transport_info(cid).unwrap();
+    assert!(
+        info_before.cwnd as usize >= 36 * mss,
+        "cwnd={}",
+        info_before.cwnd
+    );
+    assert_eq!(info_before.unacked, 0);
+    assert_eq!(
+        sender.slots[cid.index()]
+            .as_ref()
+            .unwrap()
+            .connection
+            .ledger_bytes(),
+        cap_32_ledger_bytes,
+        "Rack must start pinned at capacity=32"
+    );
+
+    // Build 30 distinct MSS segments (each tagged by segment index for exact byte checks).
+    let total_segs = 30usize;
+    let mut all_payload = Vec::with_capacity(total_segs * mss);
+    for seg_idx in 0..total_segs {
+        let byte = (seg_idx as u8).wrapping_mul(7).wrapping_add(1);
+        all_payload.extend(core::iter::repeat_n(byte, mss));
+    }
+
+    // Step 1: Transmit 30 full MSS segments filling Rack to 30/32 (fresh_room() == 0):
+    //   - seg 0, seg 1 (2 scalar segments at t = t0; held back to be split on recovery)
+    //   - Group 1: segs 2..17 (15-segment GSO super-segment at t = t0 + 1ms)
+    //   - Group 2: segs 17..30 (13-segment GSO super-segment at t = t0 + 5ms)
+    let t0 = now;
+    assert_eq!(
+        write_shared(&mut sender, cid, &all_payload[0..mss]).unwrap(),
+        mss
+    );
+    let seg0_tx = backend.drain_tx(&mut sender, t0);
+    assert_eq!(seg0_tx.len(), 1);
+
+    assert_eq!(
+        write_shared(&mut sender, cid, &all_payload[mss..2 * mss]).unwrap(),
+        mss
+    );
+    let seg1_tx = backend.drain_tx(&mut sender, t0);
+    assert_eq!(seg1_tx.len(), 1);
+
+    // Group 1 (15-seg GSO super-segment [seg 2..seg 17)): drop ONLY interior seg 10!
+    let t_group1 = t0 + 1_000;
+    assert_eq!(
+        write_shared(&mut sender, cid, &all_payload[2 * mss..17 * mss]).unwrap(),
+        15 * mss
+    );
+    let group1_tx = backend.submit_gso_group(&mut sender, cid, t_group1, 15);
+    assert_eq!(group1_tx.len(), 15);
+    let dropped_interior_seq = group1_tx[8].seq; // seg 10 = index 8 inside [seg 2..17)
+    let dropped_interior_payload = group1_tx[8].payload.clone();
+    assert_eq!(dropped_interior_payload, &all_payload[10 * mss..11 * mss]);
+
+    // Group 2 (13-seg GSO super-segment [seg 17..seg 30)): stays in flight (sent at t0+5ms).
+    let t_group2 = t0 + 5_000;
+    assert_eq!(
+        write_shared(&mut sender, cid, &all_payload[17 * mss..30 * mss]).unwrap(),
+        13 * mss
+    );
+    let group2_tx = backend.submit_gso_group(&mut sender, cid, t_group2, 13);
+    assert_eq!(group2_tx.len(), 13);
+
+    // Verify Rack is pinned at capacity=32 with 30/32 reserved (fresh_room() == 0).
+    let info_s1 = sender.transport_info(cid).unwrap();
+    assert!(info_s1.ledger_valid);
+    assert_eq!(info_s1.unacked, 30);
+    assert_eq!(
+        sender.slots[cid.index()]
+            .as_ref()
+            .unwrap()
+            .connection
+            .ledger_bytes(),
+        cap_32_ledger_bytes,
+        "Rack capacity must stay 32 (no growth to 64)"
+    );
+    // Confirm fresh_room() == 0: attempting another write cannot fit any new ledger entry.
+    assert!(
+        matches!(
+            write_shared(&mut sender, cid, &[0xFF; 64]),
+            Err(crate::EndpointError::Connection(crate::Error::WouldBlock))
+        ),
+        "Rack must be at fresh-output limit (30/32, fresh_room == 0)"
+    );
+
+    // Step 2: Consume the final SPARE = 2 entries so Rack reaches TRUE 100% capacity
+    // (`rack.len() == rack.capacity() == 32`, zero free slots):
+    //   1) Receiver sends 2 single-byte packets [b'A', b'B']; we hold b'A' and deliver
+    //      ONLY b'B' to sender so sender emits a 12-byte SACK option on outgoing packets
+    //      (temporarily reducing repair_packet_mss from 1448 -> 1436).
+    //   2) Deliver Group 1 segs BEFORE dropped interior seg 10 (segs 2..10 = 8 segs)
+    //      packet-by-packet to receiver and feed receiver's SACKs to sender at t0 + 15ms ->
+    //      RACK marks seg 0 and seg 1 lost (sent at t0, expired at t0 + 15ms).
+    //   3) Sender retransmits seg 0 (1436 + 12 -> +1 split = 31/32) and seg 1
+    //      (1436 + 12 -> +1 split = 32/32 == 100% FULL CAPACITY!), all stamped at t0 + 15ms.
+    assert_eq!(receiver.write(sid, b"A").unwrap(), 1);
+    let pkt_a = backend.drain_tx(&mut receiver, t0 + 6_000);
+    assert_eq!(pkt_a.len(), 1);
+    assert_eq!(receiver.write(sid, b"B").unwrap(), 1);
+    let pkt_b = backend.drain_tx(&mut receiver, t0 + 6_000);
+    assert_eq!(pkt_b.len(), 1);
+    deliver(&mut sender, t0 + 12_000, &pkt_b);
+    let _ = backend.drain_tx(&mut sender, t0 + 12_000); // drain duplex SACK ACK
+
+    // Deliver segs 2..10 (indices 0..8 of group1_tx) packet-by-packet so receiver emits
+    // one real wire SACK ACK per segment, granting PRR credit for all 4 split pieces of
+    // seg 0 (1436 + 12 -> +1 split = 31/32) and seg 1 (1436 + 12 -> +1 split = 32/32).
+    let t_retx01 = t0 + 15_000;
+    let mut seg01_retx = Vec::new();
+    for (idx, pkt) in group1_tx[0..8].iter().enumerate() {
+        let t_rx = t0 + 10_000 + (idx as u64) * 100;
+        let t_tx = t_retx01 + (idx as u64) * 100;
+        deliver(&mut receiver, t_rx, core::slice::from_ref(pkt));
+        let acks = backend.drain_tx(&mut receiver, t_rx);
+        assert!(!acks.is_empty());
+        deliver(&mut sender, t_tx, &acks);
+        seg01_retx.extend(backend.drain_tx(&mut sender, t_tx));
+    }
+    // Seg 0 splits into 1436 + 12 (+1 Rack entry -> 31/32), seg 1 splits into 1436 + 12 (+1 -> 32/32)!
+    let seg01_payload_lens: Vec<usize> = seg01_retx
+        .iter()
+        .filter(|p| !p.payload.is_empty())
+        .map(|p| p.payload.len())
+        .collect();
+    assert_eq!(
+        seg01_payload_lens,
+        alloc::vec![1436, 12, 1436, 12],
+        "expected seg 0 and seg 1 to split 1436+12 each, consuming both SPARE slots to reach 32/32"
+    );
+
+    // Fill receiver->sender duplex hole (deliver pkt_a) so outgoing SACK option clears
+    // and full 1448-byte MSS resumes before interior seg 10 recovery; drain the pure ACK.
+    deliver(&mut sender, t_retx01 + 1_000, &pkt_a);
+    let mut ab = [0u8; 2];
+    assert_eq!(sender.read(cid, &mut ab).unwrap(), 2);
+    assert_eq!(&ab, b"AB");
+    let pure_ack = backend.drain_tx(&mut sender, t_retx01 + 1_000);
+    assert!(pure_ack.iter().all(|p| p.payload.is_empty()));
+
+    // Confirm TRUE 100% capacity (`30` original segs + `2` verified sub-MSS splits == 32 == cap)
+    // with ledger still valid and all 4 split pieces of seg 0/1 freshly retransmitted.
+    let info_full = sender.transport_info(cid).unwrap();
+    assert!(
+        info_full.ledger_valid,
+        "Rack must remain valid at 32/32 full capacity"
+    );
+    assert_eq!(info_full.unacked, 32);
+    assert_eq!(info_full.retransmitted, 4);
+    let lost_before_interior_drop = info_full.lost;
+    assert_eq!(
+        sender.slots[cid.index()]
+            .as_ref()
+            .unwrap()
+            .connection
+            .ledger_bytes(),
+        cap_32_ledger_bytes
+    );
+    assert_eq!(
+        sender.slots[cid.index()]
+            .as_ref()
+            .unwrap()
+            .connection
+            .split_refusals(),
+        0
+    );
+
+    // Step 3: Deliver Group 1 segs AFTER dropped interior seg 10 (segs 11..17 = indices 9..15)
+    // to receiver, and feed receiver's real wire SACKs ([seg 11, seg 17) + [seg 2, seg 10))
+    // to sender at t0 + 20ms (still well before seg 0/1's t0 + 15ms retransmits expire,
+    // while interior seg 10 sent at t0 + 1ms expires RACK!).
+    deliver(&mut receiver, t0 + 17_000, &group1_tx[9..15]);
+    let sack_after_drop = backend.drain_tx(&mut receiver, t0 + 17_000);
+    assert!(!sack_after_drop.is_empty());
+
+    let t_detect = t0 + 20_000;
+    deliver(&mut sender, t_detect, &sack_after_drop);
+
+    // Verify BEFORE driving normal transmitter: Rack stayed valid at 100% capacity (32/32)
+    // with ZERO split refusals, and marked ONLY the single dropped interior seg 10 lost!
+    let info_detected = sender.transport_info(cid).unwrap();
+    assert!(
+        info_detected.ledger_valid,
+        "segment-aligned interior GSO SACK split must never abandon a 100% full Rack"
+    );
+    assert_eq!(
+        sender.slots[cid.index()]
+            .as_ref()
+            .unwrap()
+            .connection
+            .split_refusals(),
+        0
+    );
+    assert_eq!(
+        sender.slots[cid.index()]
+            .as_ref()
+            .unwrap()
+            .connection
+            .ledger_bytes(),
+        cap_32_ledger_bytes
+    );
+    assert_eq!(
+        info_detected.unacked, 32,
+        "Rack must hold all 32 entries at 100% capacity with zero entry growth"
+    );
+    assert_eq!(
+        info_detected.lost,
+        lost_before_interior_drop + 1,
+        "ONLY the single dropped interior GSO segment may be newly marked lost"
+    );
+
+    // Step 4: Drive the REAL Endpoint normal transmitter (`poll_transmit` -> `plan_output`
+    // -> `commit_output` -> `MockBackend`) and assert it selects and submits ONLY that
+    // single missing interior MSS segment (zero redundant retransmits!).
+    let submitted_before = backend.submitted.len();
+    let recovery_tx = backend.drain_tx(&mut sender, t_detect);
+    let new_submissions = &backend.submitted[submitted_before..];
+    assert_eq!(
+        new_submissions.len(),
+        1,
+        "normal transmitter must submit ONLY 1 segment for the single dropped interior GSO segment, got {} packets",
+        new_submissions.len()
+    );
+    assert_eq!(recovery_tx.len(), 1);
+    assert_eq!(
+        new_submissions[0].seq, dropped_interior_seq,
+        "normal transmitter selected wrong sequence number"
+    );
+    assert_eq!(
+        new_submissions[0].payload.len(),
+        mss,
+        "normal transmitter must retransmit exactly 1 MSS"
+    );
+    assert_eq!(
+        new_submissions[0].payload, dropped_interior_payload,
+        "retransmitted interior segment payload mismatch"
+    );
+
+    let info_after_retx = sender.transport_info(cid).unwrap();
+    assert!(info_after_retx.ledger_valid);
+    assert_eq!(info_after_retx.unacked, 32);
+    assert_eq!(info_after_retx.retransmitted, 5);
+    assert_eq!(
+        info_after_retx.total_retrans,
+        info_detected.total_retrans + 1
+    );
+    assert!(
+        backend.drain_tx(&mut sender, t_detect).is_empty(),
+        "normal transmitter must emit zero additional packets after the single interior MSS retry"
+    );
+    assert_eq!(
+        sender.slots[cid.index()]
+            .as_ref()
+            .unwrap()
+            .connection
+            .split_refusals(),
+        0
+    );
+
+    // Step 5: Deliver the remaining in-flight segments in TSval order so RFC 7323 PAWS
+    // accepts every segment: Group 2 (t0+5ms), seg 0/1 pieces (t0+15ms), and the single
+    // retransmitted interior seg 10 (t0+20ms) -> verify 100% lossless ordered stream
+    // delivery and clean flight drain on sender.
+    let t_deliver = t_detect + 5_000;
+    deliver(&mut receiver, t_deliver, &group2_tx);
+    deliver(&mut receiver, t_deliver, &seg01_retx);
+    deliver(&mut receiver, t_deliver, &recovery_tx);
+
+    let mut received = Vec::with_capacity(all_payload.len());
+    let mut chunk = [0u8; 4096];
+    loop {
+        match receiver.read(sid, &mut chunk) {
+            Ok(0) => break,
+            Ok(n) => received.extend_from_slice(&chunk[..n]),
+            Err(crate::EndpointError::Connection(crate::Error::WouldBlock)) => break,
+            Err(e) => panic!("unexpected read error: {e:?}"),
+        }
+    }
+    assert_eq!(received.len(), all_payload.len());
+    assert_eq!(received, all_payload);
+
+    let final_acks = backend.drain_tx(&mut receiver, t_deliver);
+    deliver(&mut sender, t_deliver + 5_000, &final_acks);
+    let info_done = sender.transport_info(cid).unwrap();
+    assert_eq!(info_done.unacked, 0);
+    assert_eq!(info_done.lost, 0);
+    assert!(info_done.ledger_valid);
+}
