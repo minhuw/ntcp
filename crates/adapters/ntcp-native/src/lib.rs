@@ -2239,7 +2239,7 @@ impl<P: PacketIo> Network<P> {
             )?;
         if self.rpc_burst_active()
             && accepted > 0
-            && accepted <= rpc_burst::RPC_RETX_SLOT_BYTES
+            && accepted <= rpc_burst::RPC_SMALL_GRADUATE_BYTES
             && let Ok(core) = self.open_core(id)
         {
             self.mark_small_rpc_conn(core);
@@ -2284,7 +2284,7 @@ impl<P: PacketIo> Network<P> {
                 if net.rpc_burst_active()
                     && let Ok((accepted, pushed)) = &res
                     && *accepted > 0
-                    && *accepted <= rpc_burst::RPC_RETX_SLOT_BYTES
+                    && *accepted <= rpc_burst::RPC_SMALL_GRADUATE_BYTES
                     && let Ok(core) = net.open_core(id)
                     && net.mark_small_rpc_conn(core)
                     && let Some((_, Ok(report))) = pushed
@@ -2594,7 +2594,15 @@ impl<P: PacketIo> Network<P> {
             return Ok(ReadFramesOutcome::EmptyBuffer);
         }
         let core = c.core;
-        if self.rpc_burst_active() && self.rpc_fast_state_unsynced(core.index() as u32) {
+        if self.rpc_burst_active()
+            && self
+                .endpoint
+                .rpc_slot_hot(core.index() as u32)
+                .is_some_and(|h| h.fast_ok())
+        {
+            // `RPC_FAST_OK` guarantees cold `Connection::receive` is empty and
+            // Established with no FIN/RST. Never gate cold reads on fast-TX
+            // state (`pending_tx`/`conn_tx_fifo`/`has_flight`) once `!fast_ok()`.
             let c = self.connections[id.slot].value.as_mut().unwrap();
             c.read_waiting = true;
             c.pending_events &= !READABLE;
@@ -2666,7 +2674,7 @@ impl<P: PacketIo> Network<P> {
                 && !unread
                 && state == State::Established
             {
-                if total <= rpc_burst::RPC_RETX_SLOT_BYTES {
+                if total <= rpc_burst::RPC_SMALL_GRADUATE_BYTES {
                     self.note_small_rpc_activity(core);
                 } else {
                     self.maybe_graduate_rpc_fast(core);
@@ -2833,9 +2841,15 @@ impl<P: PacketIo> Network<P> {
             return Ok(report(0, cursor, None));
         }
         let core = c.core;
-        if self.rpc_burst_active() && self.rpc_fast_state_unsynced(core.index() as u32) {
-            // Fast-path or unsynced handoff-pending connection has no unread fast-RX bytes
-            // (checked above) and empty cold receive. Avoid touching cold `Endpoint`.
+        if self.rpc_burst_active()
+            && self
+                .endpoint
+                .rpc_slot_hot(core.index() as u32)
+                .is_some_and(|h| h.fast_ok())
+        {
+            // `RPC_FAST_OK` guarantees cold `Connection::receive` is empty and
+            // Established with no FIN/RST. Never gate cold reads on fast-TX
+            // state (`pending_tx`/`conn_tx_fifo`/`has_flight`) once `!fast_ok()`.
             let c = self.connections[id.slot].value.as_mut().unwrap();
             c.read_waiting = true;
             c.pending_events &= !READABLE;
@@ -2915,7 +2929,7 @@ impl<P: PacketIo> Network<P> {
                 && !unread
                 && state == State::Established
             {
-                if len <= rpc_burst::RPC_RETX_SLOT_BYTES {
+                if len <= rpc_burst::RPC_SMALL_GRADUATE_BYTES {
                     self.note_small_rpc_activity(core);
                 } else {
                     self.maybe_graduate_rpc_fast(core);

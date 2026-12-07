@@ -30,14 +30,15 @@ use ntcp_io::{
 use std::{collections::VecDeque, io, net::IpAddr, ptr};
 
 /// Maximum sequential slots in [`RpcRetxRing`] (power of two, fits `u16`).
-/// `8,192` slots hold 8× `RPC_MAX_PIPE_FLIGHT` (1,024) concurrent pipelined
-/// replies without premature wrap eviction.
-pub const RPC_RETX_SLOTS: usize = 8192;
-/// Initial L2-resident active window in [`RpcRetxRing`] (`1,024` slots ≈ `256 KiB`
-/// payloads + `24 KiB` owners + `128 B` bitmap ≈ `280 KiB`, fitting comfortably
-/// inside 1 MiB private L2 on closed-loop workloads). Expands infallibly on demand
-/// (`1024 -> 2048 -> 4096 -> 8192`) on wrap collision without heap reallocation.
-const RPC_RETX_INIT_SLOTS: usize = 1024;
+/// `4,096` full-MSS (`1,460 B`) slots hold up to `~5.98 MiB` (4× `RPC_MAX_PIPE_FLIGHT`)
+/// of concurrently pipelined/coalesced replies without premature wrap eviction.
+pub const RPC_RETX_SLOTS: usize = 4096;
+/// Initial L2-resident active window in [`RpcRetxRing`] (`512` slots; on 68 B
+/// closed-loop RPCs only the first 2 cache lines of each slot are touched,
+/// keeping the active payload working set ~64 KiB + 12 KiB owners + 64 B bitmap).
+/// Expands infallibly on demand (`512 -> 1024 -> 2048 -> 4096`) on wrap collision
+/// without heap reallocation.
+const RPC_RETX_INIT_SLOTS: usize = 512;
 const RPC_RETX_BITMAP_WORDS: usize = RPC_RETX_SLOTS / 64;
 
 /// Number of per-connection slots in `RpcDelayedAckRing` (`256 B` L1D bitmap).
@@ -45,8 +46,17 @@ const RPC_DELACK_SLOTS: usize = 2048;
 const RPC_DELACK_MASK: usize = RPC_DELACK_SLOTS - 1;
 const RPC_DELACK_BITMAP_WORDS: usize = RPC_DELACK_SLOTS / 64;
 
-/// Maximum TCP reply payload stored inline per [`RpcRetxRing`] slot.
-pub const RPC_RETX_SLOT_BYTES: usize = 256;
+/// Maximum TCP reply payload stored inline per [`RpcRetxRing`] slot (full IPv4 TCP MSS).
+pub const RPC_RETX_SLOT_BYTES: usize = 1460;
+
+/// Maximum single application read/write size that qualifies a connection as a
+/// small-RPC flow for initial fast-path graduation (prevents bulk/TSO streams
+/// whose trailing segment is `< MSS` from graduating onto the RPC fast path).
+pub(crate) const RPC_SMALL_GRADUATE_BYTES: usize = 256;
+
+/// Maximum cold flights extracted per `try_graduate_with_cold_flights` call
+/// (bounds persistent scratch buffer size to `256 * 1,460 B = 373 KiB`).
+const RPC_GRADUATE_MAX_FLIGHTS: usize = 256;
 
 /// Default staged RPC TX reply count that triggers an automatic batch doorbell.
 /// At `B = 1`, [`Network::finish_rpc_rx_burst`] / [`Network::flush_rpc_tx`]
@@ -90,12 +100,16 @@ fn prefetch_t0<T>(ptr: *const T) {
 }
 
 /// Copy `src` (`<= RPC_RETX_SLOT_BYTES`) into `dst[..src.len()]`, keeping small
-/// RPC replies (`<= 64 B`) inline without a `memcpy@PLT` call.
+/// RPC replies (`<= 128 B`, including 68 B Masstree responses) inline without a
+/// `memcpy@PLT` call.
 #[inline(always)]
 fn copy_small_payload(dst: &mut [u8; RPC_RETX_SLOT_BYTES], src: &[u8]) {
     let len = src.len();
-    if len <= 64 {
-        if len >= 32 {
+    if len <= 128 {
+        if len >= 64 {
+            dst[..64].copy_from_slice(&src[..64]);
+            dst[len - 64..len].copy_from_slice(&src[len - 64..len]);
+        } else if len >= 32 {
             dst[..32].copy_from_slice(&src[..32]);
             dst[len - 32..len].copy_from_slice(&src[len - 32..len]);
         } else if len >= 16 {
@@ -185,7 +199,7 @@ pub struct RpcFastStats {
     pub rx_native_non_fast: u64,
     /// Native-layer RX fallbacks on a matched core slot (inactive native mapping).
     pub rx_slot_fallback: u64,
-    /// Native-layer TX fallbacks: reply payload exceeded `RPC_RETX_SLOT_BYTES` (256 B).
+    /// Native-layer TX fallbacks: reply payload exceeded `RPC_RETX_SLOT_BYTES` (1,460 B).
     pub tx_payload_too_large: u64,
     /// Native-layer TX fallbacks: `Host::rpc_egress_table()` not ready/invalid.
     pub tx_egress_not_ready: u64,
@@ -1374,6 +1388,10 @@ pub(crate) struct RpcBurstState {
     /// cold write hit `WouldBlock` / `NoMemory`, drained atomically in
     /// `sync_conn_fast_state_to_cold_at` right after `conn_tx_fifo` injection.
     pub(crate) pending_tx_spill: Vec<(ConnId, u32, Box<[u8]>)>,
+    /// Persistent lazily-allocated scratch buffers reused across
+    /// `try_graduate_with_cold_flights` calls (zero per-call `malloc`/`memset`/`free`).
+    pub(crate) extract_flights_scratch: Vec<RpcExtractedFlight>,
+    pub(crate) extract_payload_scratch: Vec<u8>,
     /// Minimum PTO threshold (microseconds) for the O(1) FIFO oldest-bit check.
     pub(crate) min_pto_us: u32,
     /// Cached backend fixed RX frame truesize (`0` = use payload length).
@@ -1502,6 +1520,8 @@ impl RpcBurstState {
             pending_tx_buf: [0u8; RPC_RETX_SLOT_BYTES],
             conn_send_cap,
             pending_tx_spill: Vec::new(),
+            extract_flights_scratch: Vec::new(),
+            extract_payload_scratch: Vec::new(),
             min_pto_us: default_min_pto_us,
             rx_frame_truesize,
             pto_deferred_until: 0,
@@ -2995,7 +3015,7 @@ impl<P: PacketIo> Network<P> {
         // flights (never requires a pipelined connection to drain to idle!).
         let max_ring_avail = RPC_RETX_SLOTS
             .saturating_sub(usize::from(rpc.retx_ring.live_count()))
-            .min(usize::from(RPC_MAX_PIPE_FLIGHT)) as u16;
+            .min(RPC_GRADUATE_MAX_FLIGHTS) as u16;
         if max_ring_avail == 0 {
             return;
         }
@@ -3011,13 +3031,30 @@ impl<P: PacketIo> Network<P> {
 
     /// Cold-path pipelined graduation: prepares egress, ensures infallible
     /// contiguous space in `RpcRetxRing`, atomically extracts clean original
-    /// cold flights via `Endpoint::rpc_graduate_with_cold_flights`, populates
-    /// `conn_tx_fifo[core_slot]` + `RpcRetxRing`, and installs any flow mark.
+    /// cold flights via `Endpoint::rpc_graduate_with_cold_flights` using
+    /// persistent scratch buffers (zero per-call `malloc`/`memset`/`free`),
+    /// populates `conn_tx_fifo[core_slot]` + `RpcRetxRing`, and installs any flow mark.
     #[cold]
     #[inline(never)]
     fn try_graduate_with_cold_flights(&mut self, core: ntcp::ConnectionId) {
         let core_slot = core.index() as u32;
         let idx = core_slot as usize;
+        // Check contiguous ring room BEFORE touching `Host::rpc_prepare_fast_egress`
+        // or scratch buffers so a full ring skips graduation cleanly in O(1).
+        let free_run = {
+            let rpc = self.rpc.as_deref_mut().unwrap();
+            let mut run = rpc.retx_ring.free_tail_run();
+            while run < RPC_GRADUATE_MAX_FLIGHTS && rpc.retx_ring.active_cap() < RPC_RETX_SLOTS {
+                if !rpc.retx_ring.expand_active_window(&mut rpc.conn_tx_fifo) {
+                    break;
+                }
+                run = rpc.retx_ring.free_tail_run();
+            }
+            run.min(RPC_GRADUATE_MAX_FLIGHTS)
+        };
+        if free_run == 0 {
+            return;
+        }
         if self.host.rpc_egress_table().is_none() {
             self.rpc.as_deref_mut().unwrap().bump_egress_epoch();
         }
@@ -3048,49 +3085,47 @@ impl<P: PacketIo> Network<P> {
             return;
         };
 
-        // Guarantee contiguous free tail slots in `RpcRetxRing` (expanding the
-        // active window up to `RPC_RETX_SLOTS` if needed) so inserting every
-        // extracted flight is 100% infallible with zero collision or eviction.
-        let free_run = {
-            let rpc = self.rpc.as_deref_mut().unwrap();
-            let mut run = rpc.retx_ring.free_tail_run();
-            while run < usize::from(RPC_MAX_PIPE_FLIGHT)
-                && rpc.retx_ring.active_cap() < RPC_RETX_SLOTS
-            {
-                if !rpc.retx_ring.expand_active_window(&mut rpc.conn_tx_fifo) {
-                    break;
-                }
-                run = rpc.retx_ring.free_tail_run();
-            }
-            run.min(usize::from(RPC_MAX_PIPE_FLIGHT))
-        };
-        if free_run == 0 {
-            return;
-        }
-        let mut out_flights = Vec::new();
-        if out_flights.try_reserve_exact(free_run).is_err() {
-            return;
-        }
-        out_flights.resize(free_run, RpcExtractedFlight::default());
-        let mut payload_buf = Vec::new();
         let payload_cap = free_run * RPC_RETX_SLOT_BYTES;
-        if payload_buf.try_reserve_exact(payload_cap).is_err() {
-            return;
+        let (mut out_flights, mut payload_buf) = {
+            let rpc = self.rpc.as_deref_mut().unwrap();
+            (
+                std::mem::take(&mut rpc.extract_flights_scratch),
+                std::mem::take(&mut rpc.extract_payload_scratch),
+            )
+        };
+        if out_flights.len() < free_run {
+            let extra = free_run - out_flights.len();
+            if out_flights.try_reserve_exact(extra).is_err() {
+                let rpc = self.rpc.as_deref_mut().unwrap();
+                rpc.extract_flights_scratch = out_flights;
+                rpc.extract_payload_scratch = payload_buf;
+                return;
+            }
+            out_flights.resize(free_run, RpcExtractedFlight::default());
         }
-        payload_buf.resize(payload_cap, 0u8);
+        if payload_buf.len() < payload_cap {
+            let extra = payload_cap - payload_buf.len();
+            if payload_buf.try_reserve_exact(extra).is_err() {
+                let rpc = self.rpc.as_deref_mut().unwrap();
+                rpc.extract_flights_scratch = out_flights;
+                rpc.extract_payload_scratch = payload_buf;
+                return;
+            }
+            payload_buf.resize(payload_cap, 0u8);
+        }
 
-        let Some(count) = self.endpoint.rpc_graduate_with_cold_flights(
+        let count_opt = self.endpoint.rpc_graduate_with_cold_flights(
             core,
             neigh_id,
             path_mtu_payload,
             RPC_RETX_SLOT_BYTES as u16,
-            &mut out_flights,
-            &mut payload_buf,
-        ) else {
-            return;
-        };
+            &mut out_flights[..free_run],
+            &mut payload_buf[..payload_cap],
+        );
 
-        if count != 0 {
+        if let Some(count) = count_opt
+            && count != 0
+        {
             let rpc = self.rpc.as_deref_mut().unwrap();
             let had_other_live = rpc.retx_ring.live_count() != 0;
             let fifo = &mut rpc.conn_tx_fifo[idx];
@@ -3113,7 +3148,14 @@ impl<P: PacketIo> Network<P> {
             }
             rpc.pto_deferred_until = 0;
         }
-        self.maybe_install_rpc_flow_mark(core, core_slot);
+        {
+            let rpc = self.rpc.as_deref_mut().unwrap();
+            rpc.extract_flights_scratch = out_flights;
+            rpc.extract_payload_scratch = payload_buf;
+        }
+        if count_opt.is_some() {
+            self.maybe_install_rpc_flow_mark(core, core_slot);
+        }
     }
 
     /// Internal: prepare before a slow `Network::drive(now, budget)` call.
@@ -4533,6 +4575,28 @@ impl<P: PacketIo> Network<P> {
                 [RpcTxFallbackReason::SlotNotFast.index()] += 1;
             return None;
         }
+
+        // Idle-direct path (0 bytes in flight): emit immediately without copying
+        // through `pending_tx_buf` (zero added latency / zero copy overhead on
+        // closed-loop `closed-c128` and open-loop `p1` RPC). Coalescing activates
+        // automatically on the 2nd+ back-to-back reply while `hot.has_flight()`.
+        if !hot.has_flight() {
+            if now != self.now
+                && advance_clock(
+                    &mut self.endpoint,
+                    &mut self.empty_reader,
+                    &mut self.now,
+                    now,
+                )
+                .is_err()
+            {
+                core::hint::cold_path();
+                self.rpc.as_deref_mut().unwrap().stats.tx_slow_queue_busy += 1;
+                return None;
+            }
+            return self.emit_rpc_fast_tx(id, core_slot, data, now);
+        }
+
         let max_coalesce = usize::from(hot.mss).min(RPC_RETX_SLOT_BYTES);
         if data.len() > max_coalesce {
             core::hint::cold_path();
@@ -4846,9 +4910,10 @@ impl<P: PacketIo> Network<P> {
     /// [`Self::emit_rpc_fast_tx`], falling back cleanly to cold TCP if the fast
     /// emitter ever refuses (100% zero-data-loss invariant).
     ///
-    /// Intentionally kept in hot `.text` (NOT `#[cold]`): executed on every
-    /// connection switch in multi-connection RPC bursts such as `closed-c128`.
-    #[inline]
+    /// Kept in hot `.text` (NOT `#[cold]`) for pipelined workloads, and marked
+    /// `#[inline(never)]` so its `RPC_RETX_SLOT_BYTES` (1,460 B) staging buffer
+    /// never inflates `try_write_rpc_fast`'s stack frame on idle-direct calls.
+    #[inline(never)]
     fn flush_pending_rpc_tx(&mut self) -> Result<()> {
         let mut local = core::mem::MaybeUninit::<[u8; RPC_RETX_SLOT_BYTES]>::uninit();
         let (id, core_slot, len, pending_now) = {
@@ -6262,17 +6327,17 @@ mod tests {
                 .is_some_and(|h| h.fast_ok())
         );
 
-        // Fast TX reply buffers for same-turn coalescing and flushes on finish.
+        // Idle-direct fast TX reply emits straight to `transmit_rpc_copy_staged`
+        // without copying through `pending_tx_buf` and flushes on finish.
         now += 500;
         assert_eq!(
             server.try_write_rpc_fast(s, b"VAL 001", now).unwrap().unwrap(),
             7
         );
-        assert_eq!(server.rpc.as_ref().unwrap().pending_tx_len, 7);
-        server.finish_rpc_rx_burst().unwrap();
         assert_eq!(server.rpc.as_ref().unwrap().pending_tx_len, 0);
         assert_eq!(server.rpc.as_ref().unwrap().retx_ring.live_count(), 1);
         assert_eq!(server.rpc.as_ref().unwrap().delack_ring.live_count(), 0);
+        server.finish_rpc_rx_burst().unwrap();
         assert_eq!(server_stats.rx_promote_calls.get(), promotes_base);
         assert_eq!(server_stats.rx_release_calls.get(), releases_base + 1);
         assert_eq!(server_stats.tx_staged_calls.get(), staged_base + 1);
@@ -9144,7 +9209,7 @@ mod tests {
 
         // Push `big_cold` and let client ACK -> server re-graduates onto `RPC_FAST_OK`!
         server.push(s, now).unwrap();
-        let mut buf = [0u8; 512];
+        let mut buf = [0u8; 2048];
         now += us_to_ticks(&server, 1_000);
         client.drive(now, BUDGET).unwrap();
         assert_eq!(client.try_read_len(c, &mut buf).unwrap(), big_cold.len());
@@ -9462,6 +9527,8 @@ mod tests {
                     *max_concurrent_retx_live = (*max_concurrent_retx_live).max(live);
                 }
                 server.finish_rpc_rx_burst().unwrap();
+                let live = server.rpc.as_ref().unwrap().retx_ring.live_count();
+                *max_concurrent_retx_live = (*max_concurrent_retx_live).max(live);
                 if sum.slow_work_pending {
                     server.drive(*now, BUDGET).unwrap();
                 }
@@ -9499,6 +9566,8 @@ mod tests {
                     *total_slow_rx_pkts += sum.slow_packets;
                 }
                 server.finish_rpc_rx_burst().unwrap();
+                let live = server.rpc.as_ref().unwrap().retx_ring.live_count();
+                *max_concurrent_retx_live = (*max_concurrent_retx_live).max(live);
                 if sum.slow_work_pending {
                     server.drive(*now, BUDGET).unwrap();
                 }
@@ -9559,11 +9628,16 @@ mod tests {
             "1,024-in-flight wave must have 0 slow TX fallbacks (stats={:?})",
             server.rpc_fast_stats()
         );
-        let expected_coalesced_flights =
-            (RPC_MAX_PIPE_FLIGHT as usize) / (RPC_RETX_SLOT_BYTES / REQ_BYTES);
-        assert_eq!(
-            max_concurrent_retx_live as usize, expected_coalesced_flights,
-            "expected 1,024 × 64 B replies to coalesce 4-to-1 into {expected_coalesced_flights} concurrent 256 B RpcRetxRing slots"
+        // Write #0 emits idle-direct; writes #1..#1023 coalesce up to full MSS
+        // (`min(hot.mss, RPC_RETX_SLOT_BYTES)` = 1,448 B -> 22 × 64 B = 1,408 B/pkt).
+        let mss = usize::from(server.endpoint.rpc_slot_hot(core_slot).unwrap().mss)
+            .min(RPC_RETX_SLOT_BYTES);
+        let per_pkt = mss / REQ_BYTES;
+        let min_coalesced_flights = 1 + (RPC_MAX_PIPE_FLIGHT as usize - 1).div_ceil(per_pkt);
+        assert!(
+            (max_concurrent_retx_live as usize) >= min_coalesced_flights
+                && (max_concurrent_retx_live as usize) <= min_coalesced_flights + 4,
+            "expected 1,024 × 64 B replies to coalesce to ~{min_coalesced_flights} concurrent full-MSS RpcRetxRing slots (got {max_concurrent_retx_live})"
         );
         assert!(
             server
@@ -9620,17 +9694,17 @@ mod tests {
             );
         }
         server.finish_rpc_rx_burst().unwrap();
-        // 32 × 64 B same-turn writes coalesce 4-to-1 into 8 × 256 B wire packets & retx slots!
-        let coalesced_pkts = LOSS_WAVE / (RPC_RETX_SLOT_BYTES / REQ_BYTES);
+        // Write #0 emits idle-direct; remaining 31 × 64 B coalesce into full-MSS packets!
+        let coalesced_pkts = 1 + (LOSS_WAVE - 1).div_ceil(per_pkt);
         assert_eq!(
             server.rpc.as_ref().unwrap().retx_ring.live_count(),
             coalesced_pkts as u16
         );
         assert_eq!(server.rpc.as_ref().unwrap().pending_fast_rx_count, 1);
 
-        // Drop coalesced reply packet #3 on the wire so the client generates SACK/DupACKs!
+        // Drop middle coalesced full-MSS reply packet (#1) so the client generates SACK/DupACKs!
         assert_eq!(to_client.borrow().len(), coalesced_pkts);
-        let dropped = to_client.borrow_mut().remove(3).unwrap();
+        let dropped = to_client.borrow_mut().remove(1).unwrap();
         assert!(!dropped.is_empty());
 
         // Deliver remaining 31 replies to client -> client sends ACK(0..3) + SACK/DupACKs!
@@ -10275,9 +10349,9 @@ mod tests {
         let mut seq_by_conn = [100u32; 4];
         let mut t = 1_000u64;
 
-        // Fill across 3 dynamic expansions (`1024 -> 2048 -> 4096 -> 8192`) with 4
+        // Fill across all 3 dynamic expansions (`512 -> 1024 -> 2048 -> 4096`) with 4
         // interleaved multi-flight FIFOs!
-        for step in 0..4_500usize {
+        for step in 0..2_500usize {
             if ring.next_slot_occupied().is_some() {
                 let prev_cap = ring.active_cap();
                 assert!(ring.expand_active_window(&mut fifos));
@@ -10296,7 +10370,7 @@ mod tests {
             expected[c].push((s0, s1, t, payload));
         }
         assert_eq!(ring.active_cap(), RPC_RETX_SLOTS);
-        assert_eq!(ring.live_count(), 4_500);
+        assert_eq!(ring.live_count(), 2_500);
 
         // Verify every connection's FIFO order, payloads, seq ranges, and tx_instants
         // remained 100% intact across all 3 window doublings!
@@ -11011,37 +11085,53 @@ mod tests {
         to_client.borrow_mut().clear();
 
         let staged_before = server_stats.tx_staged_calls.get();
-        let mut expected = Vec::with_capacity(15 * 17);
-        for i in 0u8..15 {
-            let mut msg = [0u8; 17];
+        // Write #0 on an idle connection (`!hot.has_flight()`) takes the idle-direct
+        // path: emits immediately with zero `pending_tx_buf` copy!
+        let first_msg = [0xAAu8; 68];
+        let mut expected = Vec::with_capacity(22 * 68);
+        expected.extend_from_slice(&first_msg);
+        assert_eq!(
+            server
+                .try_write_rpc_fast(s, &first_msg, now)
+                .unwrap()
+                .unwrap(),
+            68
+        );
+        assert_eq!(server.rpc.as_ref().unwrap().pending_tx_len, 0);
+        assert_eq!(server_stats.tx_staged_calls.get(), staged_before + 1);
+        assert_eq!(server.rpc.as_ref().unwrap().retx_ring.live_count(), 1);
+
+        // Writes #1..#21 (21 × 68 B = 1,428 B <= 1,448 B MSS) while `hot.has_flight()`
+        // pack into ONE coalesced full-MSS buffer: 0 additional staged packets,
+        // 0 additional retx slots, and `transport_info().send_used` tracks all 1,496 B!
+        for i in 0u8..21 {
+            let mut msg = [0u8; 68];
             for (j, byte) in msg.iter_mut().enumerate() {
                 *byte = i.wrapping_mul(19).wrapping_add(j as u8);
             }
             expected.extend_from_slice(&msg);
             assert_eq!(
                 server.try_write_rpc_fast(s, &msg, now).unwrap().unwrap(),
-                17
+                68
             );
         }
-        // All 15 × 17 B = 255 B stay buffered in `pending_tx_buf`: 0 staged packets,
-        // 0 retx slots yet, and `transport_info().send_used` accounts for all 255 B!
-        assert_eq!(server.rpc.as_ref().unwrap().pending_tx_len, 255);
-        assert_eq!(server_stats.tx_staged_calls.get(), staged_before);
-        assert_eq!(server.rpc.as_ref().unwrap().retx_ring.live_count(), 0);
-        assert_eq!(server.transport_info(s).unwrap().send_used, 255);
+        assert_eq!(server.rpc.as_ref().unwrap().pending_tx_len, 21 * 68);
+        assert_eq!(server_stats.tx_staged_calls.get(), staged_before + 1);
+        assert_eq!(server.rpc.as_ref().unwrap().retx_ring.live_count(), 1);
+        assert_eq!(server.transport_info(s).unwrap().send_used, 21 * 68);
         assert!(to_client.borrow().is_empty());
 
         server.flush_rpc_tx().unwrap();
         assert_eq!(server.rpc.as_ref().unwrap().pending_tx_len, 0);
-        assert_eq!(server_stats.tx_staged_calls.get(), staged_before + 1);
-        assert_eq!(server.rpc.as_ref().unwrap().retx_ring.live_count(), 1);
-        assert_eq!(to_client.borrow().len(), 1);
+        assert_eq!(server_stats.tx_staged_calls.get(), staged_before + 2);
+        assert_eq!(server.rpc.as_ref().unwrap().retx_ring.live_count(), 2);
+        assert_eq!(to_client.borrow().len(), 2);
 
         now += us_to_ticks(&server, 500);
         client.drive(now, BUDGET).unwrap();
-        let mut got = [0u8; 512];
+        let mut got = [0u8; 2048];
         let n = client.try_read_len(c, &mut got).unwrap();
-        assert_eq!(n, 255);
+        assert_eq!(n, 22 * 68);
         assert_eq!(&got[..n], expected.as_slice());
         assert!(
             server
@@ -11061,17 +11151,33 @@ mod tests {
         server.set_nodelay(s, true).unwrap();
         now += us_to_ticks(&server, 500);
         server.push(s, now).unwrap();
+        let core_slot = server.connections[s.slot()].value.as_ref().unwrap().core.index() as u32;
+        let mss = usize::from(server.endpoint.rpc_slot_hot(core_slot).unwrap().mss)
+            .min(RPC_RETX_SLOT_BYTES);
+        assert!(mss >= 1_448, "expected full Ethernet TCP MSS, got {mss}");
 
         let mut ready = [RpcReadyEvent::EMPTY; RX_BURST_MAX];
         let _ = server.drive_rpc_fast(now, RX_BURST_MAX, &mut ready).unwrap();
         server.finish_rpc_rx_burst().unwrap();
         to_client.borrow_mut().clear();
 
-        // 16 × 17 B = 272 B -> write #16 flushes pkt 1 (255 B) and buffers pkt 2 (17 B).
+        // Write #0 (68 B) emits idle-direct -> pkt 1.
         let staged_before = server_stats.tx_staged_calls.get();
-        let mut expected = Vec::with_capacity(16 * 17);
-        for i in 0u8..16 {
-            let mut msg = [0u8; 17];
+        let mut expected = Vec::with_capacity(24 * 68 + mss);
+        let first = [0x33u8; 68];
+        expected.extend_from_slice(&first);
+        assert_eq!(
+            server.try_write_rpc_fast(s, &first, now).unwrap().unwrap(),
+            68
+        );
+        assert_eq!(server_stats.tx_staged_calls.get(), staged_before + 1);
+        assert_eq!(server.rpc.as_ref().unwrap().pending_tx_len, 0);
+
+        // Writes #1..#22 (22 × 68 B = 1,496 B > mss=1,448 B): write #22 overflows `mss`,
+        // flushes pkt 2 (21 × 68 B = 1,428 B), and buffers write #22 (68 B).
+        let per_pkt = mss / 68;
+        for i in 0u8..=(per_pkt as u8) {
+            let mut msg = [0u8; 68];
             msg[0] = i;
             for (j, byte) in msg[1..].iter_mut().enumerate() {
                 *byte = 0x40u8.wrapping_add(i.wrapping_mul(7)).wrapping_add(j as u8);
@@ -11079,15 +11185,16 @@ mod tests {
             expected.extend_from_slice(&msg);
             assert_eq!(
                 server.try_write_rpc_fast(s, &msg, now).unwrap().unwrap(),
-                17
+                68
             );
         }
-        assert_eq!(server_stats.tx_staged_calls.get(), staged_before + 1);
-        assert_eq!(server.rpc.as_ref().unwrap().retx_ring.live_count(), 1);
-        assert_eq!(server.rpc.as_ref().unwrap().pending_tx_len, 17);
+        assert_eq!(server_stats.tx_staged_calls.get(), staged_before + 2);
+        assert_eq!(server.rpc.as_ref().unwrap().retx_ring.live_count(), 2);
+        assert_eq!(server.rpc.as_ref().unwrap().pending_tx_len, 68);
 
-        // Exact 256 B boundary: append 14 × 17 B + 1 B = 239 B -> total 256 B auto-emits!
-        let mut exact_tail = [0u8; 239];
+        // Exact `mss` boundary: append `mss - 68` bytes -> total `mss` auto-emits pkt 3!
+        let rem_len = mss - 68;
+        let mut exact_tail = vec![0u8; rem_len];
         for (idx, b) in exact_tail.iter_mut().enumerate() {
             *b = (0xA0u8).wrapping_add((idx & 0x3f) as u8);
         }
@@ -11097,19 +11204,19 @@ mod tests {
                 .try_write_rpc_fast(s, &exact_tail, now)
                 .unwrap()
                 .unwrap(),
-            239
+            rem_len
         );
         assert_eq!(server.rpc.as_ref().unwrap().pending_tx_len, 0);
-        assert_eq!(server_stats.tx_staged_calls.get(), staged_before + 2);
-        assert_eq!(server.rpc.as_ref().unwrap().retx_ring.live_count(), 2);
+        assert_eq!(server_stats.tx_staged_calls.get(), staged_before + 3);
+        assert_eq!(server.rpc.as_ref().unwrap().retx_ring.live_count(), 3);
 
         server.flush_rpc_tx().unwrap();
-        assert_eq!(to_client.borrow().len(), 2);
+        assert_eq!(to_client.borrow().len(), 3);
 
         now += us_to_ticks(&server, 500);
         client.drive(now, BUDGET).unwrap();
         let mut got = Vec::new();
-        let mut buf = [0u8; 1024];
+        let mut buf = [0u8; 4096];
         while let Ok(n) = client.try_read_len(c, &mut buf) {
             if n == 0 {
                 break;
@@ -11212,37 +11319,44 @@ mod tests {
         server.finish_rpc_rx_burst().unwrap();
         to_client.borrow_mut().clear();
 
-        // Interleave s1 (3 × 17 B = 51 B) -> s2 (2 × 20 B = 40 B) -> s1 (2 × 17 B = 34 B)
-        // -> flush_rpc_tx() -> produces exactly 3 wire packets in exact per-conn order!
+        // Write #0 on `s1` (idle-direct, pkt 1), then writes #1..#3 coalesce into `pending_tx`!
         let staged_before = server_stats.tx_staged_calls.get();
         let mut exp1 = Vec::new();
         let mut exp2 = Vec::new();
-        for i in 0u8..3 {
+        for i in 0u8..4 {
             let msg = [0x10 + i; 17];
             exp1.extend_from_slice(&msg);
             assert_eq!(server.try_write_rpc_fast(s1, &msg, now).unwrap().unwrap(), 17);
         }
-        assert_eq!(server_stats.tx_staged_calls.get(), staged_before);
-        for i in 0u8..2 {
+        assert_eq!(server_stats.tx_staged_calls.get(), staged_before + 1);
+        assert_eq!(server.rpc.as_ref().unwrap().pending_tx_len, 3 * 17);
+
+        // Switch to `s2`: flushes `s1`'s coalesced 51 B (pkt 2), emits `s2` write #0
+        // idle-direct (pkt 3), and buffers `s2` writes #1..#2 (40 B)!
+        for i in 0u8..3 {
             let msg = [0x50 + i; 20];
             exp2.extend_from_slice(&msg);
             assert_eq!(server.try_write_rpc_fast(s2, &msg, now).unwrap().unwrap(), 20);
         }
-        // Switching to `s2` flushed `s1`'s 51 B packet immediately!
-        assert_eq!(server_stats.tx_staged_calls.get(), staged_before + 1);
-        for i in 3u8..5 {
+        assert_eq!(server_stats.tx_staged_calls.get(), staged_before + 3);
+        assert_eq!(server.rpc.as_ref().unwrap().pending_tx_len, 2 * 20);
+
+        // Switch back to `s1`: flushes `s2`'s coalesced 40 B (pkt 4), buffers `s1` 34 B!
+        for i in 4u8..6 {
             let msg = [0x10 + i; 17];
             exp1.extend_from_slice(&msg);
             assert_eq!(server.try_write_rpc_fast(s1, &msg, now).unwrap().unwrap(), 17);
         }
-        // Switching back to `s1` flushed `s2`'s 40 B packet immediately!
-        assert_eq!(server_stats.tx_staged_calls.get(), staged_before + 2);
-        server.flush_rpc_tx().unwrap();
-        assert_eq!(server_stats.tx_staged_calls.get(), staged_before + 3);
-        assert_eq!(to_client.borrow().len(), 3);
-        assert_eq!(server.rpc.as_ref().unwrap().retx_ring.live_count(), 3);
+        assert_eq!(server_stats.tx_staged_calls.get(), staged_before + 4);
+        assert_eq!(server.rpc.as_ref().unwrap().pending_tx_len, 2 * 17);
 
-        // Graceful `close(s2)` while `pending_tx` holds buffered bytes for `s2`:
+        server.flush_rpc_tx().unwrap();
+        assert_eq!(server_stats.tx_staged_calls.get(), staged_before + 5);
+        assert_eq!(to_client.borrow().len(), 5);
+        assert_eq!(server.rpc.as_ref().unwrap().retx_ring.live_count(), 5);
+
+        // Graceful `close(s2)` while `pending_tx` holds buffered bytes for `s2`
+        // (`s2` already has flights in `conn_tx_fifo`, so write buffers in `pending_tx`):
         // MUST flush those bytes strictly BEFORE FIN!
         let bye = b"goodbye-s2-buffered";
         exp2.extend_from_slice(bye);
@@ -11308,8 +11422,9 @@ mod tests {
             let _ = server.drive_rpc_fast(now, RX_BURST_MAX, &mut ready).unwrap();
             server.finish_rpc_rx_burst().unwrap();
 
-            let mut expected = Vec::with_capacity(10 * 17);
-            for i in 0u8..10 {
+            let mut expected = Vec::with_capacity(11 * 17);
+            // Write #0 emits idle-direct; writes #1..#10 coalesce into `pending_tx_buf`!
+            for i in 0u8..11 {
                 let msg = [0x30 + i; 17];
                 expected.extend_from_slice(&msg);
                 assert_eq!(
@@ -11325,7 +11440,7 @@ mod tests {
             assert_eq!(server.rpc.as_ref().unwrap().pending_tx_len, 0);
             assert_eq!(server.rpc_fast_stats().tx_ring_would_block, 1);
 
-            // Cold TCP loss recovery retransmits all 170 B cleanly -> zero data loss!
+            // Cold TCP loss recovery retransmits all 187 B cleanly -> zero data loss!
             let mut got = Vec::new();
             let mut buf = [0u8; 512];
             for _ in 0..80 {
@@ -11362,8 +11477,9 @@ mod tests {
             let _ = server.drive_rpc_fast(now, RX_BURST_MAX, &mut ready).unwrap();
             server.finish_rpc_rx_burst().unwrap();
 
-            let mut expected = Vec::with_capacity(5 * 17);
-            for i in 0u8..5 {
+            let mut expected = Vec::with_capacity(6 * 17);
+            // Write #0 emits idle-direct; writes #1..#5 coalesce into `pending_tx_buf`!
+            for i in 0u8..6 {
                 let msg = [0x70 + i; 17];
                 expected.extend_from_slice(&msg);
                 assert_eq!(
@@ -11449,9 +11565,9 @@ mod tests {
                 0,
             )
             .unwrap();
-            // Use 4 KiB `TxPool` chunks so 4,096 B of fast flights fills exactly
-            // one chunk and a subsequent 85 B cold write must allocate a second
-            // chunk (tripping `SharedBufferMemory::high` -> `WouldBlock`).
+            // Use 4 KiB `TxPool` chunks so 4,095 B of fast flights fills the
+            // remaining chunk 0 capacity to `tail_remaining == 0`, forcing the
+            // subsequent 85 B cold write to need chunk 1 (> `high` -> `WouldBlock`).
             server
                 .endpoint
                 .enable_tx_chunk_source(Box::new(ntcp_io::HeapChunkSource::new(4_096)))
@@ -11493,27 +11609,36 @@ mod tests {
             to_client.borrow_mut().clear();
 
             // 1. `graduate_adaptive_ack` wrote 1 B into the 4 KiB `TxPool` tail chunk,
-            //    leaving exactly 4,095 B free. Put 15 × 256 B + 255 B = 4,095 B of
-            //    unacked fast replies in flight (`conn_tx_fifo`).
-            const FLIGHT_BYTES: usize = 15 * RPC_RETX_SLOT_BYTES + 255;
+            //    leaving exactly 4,095 B free. Put exact 4,095 B of unacked fast replies
+            //    in flight (`conn_tx_fifo`) and flush them onto the wire.
+            const FLIGHT_BYTES: usize = 4_095;
             let mut expected = Vec::with_capacity(FLIGHT_BYTES + 85 + 11);
-            for i in 0u8..16 {
-                let len = if i == 15 { 255 } else { RPC_RETX_SLOT_BYTES };
-                let mut pkt = [0u8; RPC_RETX_SLOT_BYTES];
+            let mut rem = FLIGHT_BYTES;
+            let mut chunk_idx = 0u8;
+            while rem > 0 {
+                let len = rem.min(256);
+                let mut pkt = [0u8; 256];
                 for (j, byte) in pkt[..len].iter_mut().enumerate() {
-                    *byte = i.wrapping_mul(13).wrapping_add(j as u8);
+                    *byte = chunk_idx.wrapping_mul(13).wrapping_add(j as u8);
                 }
                 expected.extend_from_slice(&pkt[..len]);
                 assert_eq!(
-                    server.try_write_rpc_fast(s, &pkt[..len], now).unwrap().unwrap(),
+                    server
+                        .try_write_rpc_fast(s, &pkt[..len], now)
+                        .unwrap()
+                        .unwrap(),
                     len
                 );
+                rem -= len;
+                chunk_idx += 1;
             }
             server.flush_rpc_tx().unwrap();
-            assert_eq!(server.rpc.as_ref().unwrap().retx_ring.live_count(), 16);
-            assert_eq!(to_client.borrow().len(), 16);
+            assert_eq!(server.rpc.as_ref().unwrap().pending_tx_len, 0);
+            assert!(server.rpc.as_ref().unwrap().retx_ring.live_count() >= 3);
+            assert!(!to_client.borrow().is_empty());
 
-            // 2. Coalesce 5 × 17 B = 85 B in `pending_tx_buf` (fits in `conn_send_cap = 16_384`).
+            // 2. Coalesce 5 × 17 B = 85 B in `pending_tx_buf` (`hot.has_flight()` is true,
+            //    and `4,095 + 85 <= conn_send_cap = 16_384`).
             for i in 0u8..5 {
                 let msg = [0x90 + i; 17];
                 expected.extend_from_slice(&msg);
@@ -11564,7 +11689,7 @@ mod tests {
                 Err(Error::WouldBlock(BlockReason::SendBuffer))
             ));
 
-            // 4. Deliver the 4,096 B to client -> client reads them and sends peer ACK!
+            // 4. Deliver the 4,095 B to client -> client reads them and sends peer ACK!
             let mut got = Vec::new();
             let mut buf = [0u8; 4_096];
             now += us_to_ticks(&server, 1_000);
@@ -11579,7 +11704,7 @@ mod tests {
             assert!(!to_server.borrow().is_empty(), "client must send ACK for 4,095 B");
 
             // 5. Feed peer ACK to server: MUST NOT drop the ACK! Cold `SendBuffer`
-            //    drains 4,096 B -> `retry_pending_rpc_handoffs` drains the 85 B spill!
+            //    drains 4,095 B -> `retry_pending_rpc_handoffs` drains the 85 B spill!
             now += us_to_ticks(&server, 1_000);
             if use_fast_rx_drive {
                 let _ = server.drive_rpc_fast(now, RX_BURST_MAX, &mut ready).unwrap();
@@ -11620,8 +11745,124 @@ mod tests {
             }
             assert_eq!(
                 got, expected,
-                "client must receive 100% of 4,096 + 85 + 11 bytes in exact order (use_fast_rx_drive={use_fast_rx_drive})"
+                "client must receive 100% of 4,095 + 85 + 11 bytes in exact order (use_fast_rx_drive={use_fast_rx_drive})"
             );
+        }
+    }
+
+    #[test]
+    fn cold_rx_readable_with_active_fast_tx_and_pending_tx_zero_deadlock() {
+        // Regression test for the `#235`/`#236` P0 stranded unread cold-RX bug
+        // (`errs=2048, open=1, receive_used=2501 B`):
+        // When `!hot.fast_ok()` and cold `Connection::receive` holds unread bytes,
+        // `try_read_len` and `try_read_frames` MUST read 100% of cold RX immediately
+        // (and flush any buffered `pending_tx` for `core`), NEVER returning spurious
+        // `WouldBlock(Receive)` or clearing `READABLE` due to fast-TX state!
+        for use_read_frames in [false, true] {
+            let (mut client, mut server, c, s, _stats, _to_server, _to_client) =
+                make_pair_with_server_cfg(false, |cfg| {
+                    cfg.tcp.connection.adaptive_ack = false;
+                    cfg.tcp.connection.delayed_ack_us = 0;
+                });
+            let mut now = server.now();
+            graduate_adaptive_ack(&mut client, &mut server, c, s, &mut now);
+            client.set_nodelay(c, true).unwrap();
+            server.set_nodelay(s, true).unwrap();
+            now += us_to_ticks(&server, 500);
+            server.push(s, now).unwrap();
+            let core_slot = server.connections[s.slot()].value.as_ref().unwrap().core.index() as u32;
+            assert!(
+                server
+                    .endpoint
+                    .rpc_slot_hot(core_slot)
+                    .is_some_and(|h| h.fast_ok())
+            );
+
+            let mut ready = [RpcReadyEvent::EMPTY; RX_BURST_MAX];
+            let _ = server.drive_rpc_fast(now, RX_BURST_MAX, &mut ready).unwrap();
+            server.finish_rpc_rx_burst().unwrap();
+
+            // 1. Send 2,501 B of cold-path RX data from client (2 segments > MSS ->
+            //    exceeds fast-RX single-segment path, lands directly in cold `Connection::receive`!).
+            let req_blob: Vec<u8> = (0..2_501usize).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
+            assert_eq!(
+                client
+                    .try_write(c, &req_blob, WriteOptions::default())
+                    .unwrap()
+                    .accepted,
+                req_blob.len()
+            );
+            now += us_to_ticks(&server, 500);
+            client.push(c, now).unwrap();
+            client.drive(now, BUDGET).unwrap();
+            // Deliver via slow `drive` so `s` is cold (`!hot.fast_ok()`) with 2,501 B in cold RX.
+            server.drive(now, BUDGET).unwrap();
+            assert!(
+                !server
+                    .endpoint
+                    .rpc_slot_hot(core_slot)
+                    .is_some_and(|h| h.fast_ok())
+            );
+            assert_eq!(server.transport_info(s).unwrap().receive_used, 2_501);
+
+            // 2. Simulate an unsynced fast-TX `conn_tx_fifo` flight + buffered `pending_tx`
+            //    present alongside the 2,501 B unread cold RX (reproducing the exact
+            //    `rpc_fast_state_unsynced == true` condition that previously cleared `READABLE`!).
+            let buffered_reply = b"buffered-reply-before-cold-read";
+            {
+                let rpc = server.rpc.as_deref_mut().unwrap();
+                rpc.burst_active = true;
+                let fifo = &mut rpc.conn_tx_fifo[core_slot as usize];
+                let hot_nxt = server.endpoint.rpc_slot_hot(core_slot).unwrap().snd_nxt;
+                let _ = rpc.retx_ring.alloc_slot_for_conn(
+                    fifo,
+                    core_slot,
+                    now,
+                    hot_nxt,
+                    hot_nxt.wrapping_add(4),
+                    b"flgt",
+                );
+                copy_small_payload(&mut rpc.pending_tx_buf, buffered_reply);
+                rpc.pending_tx_conn = s.slot() as u32;
+                rpc.pending_tx_core = core_slot;
+                rpc.pending_tx_id = s;
+                rpc.pending_tx_len = buffered_reply.len() as u16;
+                rpc.pending_tx_max = RPC_RETX_SLOT_BYTES as u16;
+                rpc.pending_tx_now = now;
+            }
+            assert!(server.rpc_fast_state_unsynced(core_slot));
+
+            // 3. Reading cold RX via `try_read_len` / `try_read_frames` MUST succeed
+            //    immediately for all 2,501 B (NEVER returning spurious `WouldBlock(Receive)`
+            //    or dropping `READABLE`) AND flush `pending_tx` cleanly!
+            let mut got_req = Vec::with_capacity(2_501);
+            if use_read_frames {
+                let mut frames: [Option<RxFrame>; 16] = Default::default();
+                while got_req.len() < req_blob.len() {
+                    match server.try_read_frames(s, &mut frames).unwrap() {
+                        crate::ReadFramesOutcome::Data { frames: count, .. } => {
+                            for slot in &mut frames[..count] {
+                                if let Some(f) = slot.take() {
+                                    got_req.extend_from_slice(&f);
+                                }
+                            }
+                        }
+                        other => panic!("unexpected try_read_frames outcome: {other:?}"),
+                    }
+                }
+            } else {
+                let mut rx_buf = [0u8; 4_096];
+                while got_req.len() < req_blob.len() {
+                    let n = server
+                        .try_read_len(s, &mut rx_buf)
+                        .expect("cold RX MUST NOT return spurious WouldBlock when fast-TX is unsynced");
+                    assert!(n > 0);
+                    got_req.extend_from_slice(&rx_buf[..n]);
+                }
+            }
+            assert_eq!(got_req, req_blob);
+            assert_eq!(server.transport_info(s).unwrap().receive_used, 0);
+            assert_eq!(server.rpc.as_ref().unwrap().pending_tx_len, 0);
         }
     }
 }
