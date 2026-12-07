@@ -9488,9 +9488,15 @@ impl Endpoint {
             {
                 if let Some(slot) = self.slots[index].as_mut() {
                     slot.connection.rpc_clear_satisfied_ack_deadline();
-                    self.deadlines.set(index, slot.deadline());
+                    let next = slot.deadline();
+                    self.deadlines.set(index, next);
+                    if next.is_none_or(|d| d > now) {
+                        continue;
+                    }
+                } else {
+                    self.deadlines.set(index, None);
+                    continue;
                 }
-                continue;
             }
             if (self.rpc_fast_active != 0 || self.rpc_egress_armed != 0)
                 && self.rpc_cold_meta.get(index).is_some_and(|m| m.sync_pending)

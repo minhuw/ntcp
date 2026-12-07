@@ -18249,6 +18249,8 @@ impl Connection {
         self.tlp_deadline = None;
         self.send_deadline = None;
         self.sample = None;
+        self.select_loss_timer();
+        self.arm_work();
         (old_charge, self.buffer_charge(), init_ack_progress)
     }
 

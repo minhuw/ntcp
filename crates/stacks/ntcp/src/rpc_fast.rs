@@ -8442,6 +8442,22 @@ mod tests {
             .expect("clean live cold flights must graduate onto pipelined fast path");
         assert_eq!(k, 8);
         assert!(!srv.has_pending_output());
+        // Must clear `loss_timer` (`select_loss_timer` + `arm_work`) so no stale
+        // pre-graduation RTO/TLP deadline lingers in `Endpoint::deadlines`!
+        assert_eq!(
+            srv.slots[sid.index()]
+                .as_ref()
+                .unwrap()
+                .connection
+                .next_deadline(),
+            None,
+            "live-flight graduation must clear stale cold loss_timer/next_deadline"
+        );
+        assert_eq!(
+            srv.next_deadline(),
+            None,
+            "Endpoint::next_deadline must not retain stale cold loss_timer after graduation"
+        );
 
         let hot_after = *srv.rpc_slot_hot(slot).unwrap();
         assert!(hot_after.fast_ok());
