@@ -1769,6 +1769,14 @@ impl PacketIo for HostedQueue {
         self.io.rpc_burst_supported()
     }
     #[inline]
+    fn rx_next_batch_hint(&mut self, max: usize) -> Option<usize> {
+        self.io.rx_next_batch_hint(max)
+    }
+    #[inline]
+    fn rx_frame_truesize(&self) -> Option<u32> {
+        self.io.rx_frame_truesize()
+    }
+    #[inline]
     fn receive_rx_burst(&mut self, out: &mut [RxBurstSlot]) -> io::Result<usize> {
         self.io.receive_rx_burst(out)
     }

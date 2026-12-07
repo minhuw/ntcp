@@ -529,6 +529,9 @@ impl<P: PacketIo> Network<P> {
     ///   invariant of the stack, which debug builds assert.
     pub fn drive(&mut self, now: Instant, budget: WorkBudget) -> Result<DriveReport> {
         self.running()?;
+        if now < self.now {
+            return Err(Error::TimeWentBackwards);
+        }
         self.prepare_slow_drive(budget.receive)?;
         // A NextPoll device has completed what was submitted before this
         // drive (autocorking, `Network::push`).
@@ -1302,6 +1305,7 @@ impl<P: PacketIo> Network<P> {
             .endpoint
             .next_deadline()
             .into_iter()
+            .chain(self.rpc_timer_deadline())
             .chain(self.host.next_reassembly_deadline())
             .chain(self.time_wait_flows.next_due())
             .min();
@@ -1344,6 +1348,9 @@ impl<P: PacketIo> Network<P> {
     ) -> Result<()> {
         begin_member(&mut self.host, &mut self.member_probe);
         self.maintain_connections()?;
+        if self.rpc_burst_active() {
+            self.promote_due_rpc_timers(now);
+        }
         report.more_work |= self.endpoint.on_timeout(now, budget.timers)?;
         let changes = self.host.service_changes(&mut self.endpoint, now)?;
         if let Some(error) = changes.first_error {
@@ -1531,11 +1538,18 @@ impl<P: PacketIo> Network<P> {
                     .min(self.receive_free.len())
                     .min(RX_BURST_MAX);
                 if cap >= 2 {
-                    let received = self.drive_rx_burst(now, cap, &mut receive_work, report)?;
-                    if received == 0 {
-                        break;
+                    match self.io.rx_next_batch_hint(cap) {
+                        None => break,
+                        Some(run) if run >= 2 => {
+                            let received =
+                                self.drive_rx_burst(now, run, &mut receive_work, report)?;
+                            if received == 0 {
+                                break;
+                            }
+                            continue;
+                        }
+                        Some(_) => {}
                     }
-                    continue;
                 }
             }
             if let Some(local_mac) = borrowed_mac
@@ -2504,7 +2518,7 @@ impl<P: PacketIo> Network<P> {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn deliver_plain_tcp_with_hash(
         &mut self,
         now: Instant,

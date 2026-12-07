@@ -903,6 +903,29 @@ pub trait PacketIo {
     // Remove a hardware ingress flow mark rule previously installed by
     // `install_rpc_flow_mark`.
     fn remove_rpc_flow_mark(&mut self, _handle: u64) {}
+
+    /// Hint how many consecutive queued RX frames (at most `max`) starting at
+    /// the front of the queue share a TCP flow and should be drained together
+    /// via [`Self::receive_rx_burst`] for SW-GRO / pure-ACK batching:
+    /// - `None`: the receive queue was observed empty (caller stops polling).
+    /// - `Some(1)`: front packet is single/mixed-flow (or annotated/LRO) —
+    ///   caller uses direct `consume_unannotated_frame_with_rss` +
+    ///   `receive_frame_into` without burst-slot conversion or promotion cost.
+    /// - `Some(k)` (`k >= 2`): `k` consecutive same-flow direct frames are
+    ///   ready for `receive_rx_burst` batching.
+    #[inline]
+    fn rx_next_batch_hint(&mut self, max: usize) -> Option<usize> {
+        let _ = max;
+        Some(1)
+    }
+
+    /// Truesize (bytes) of one direct RX frame handed over by reference on this
+    /// backend (e.g., DPDK pktmbuf pool element size), or `None` for copying
+    /// backends.
+    #[inline]
+    fn rx_frame_truesize(&self) -> Option<u32> {
+        None
+    }
 }
 
 #[cfg(test)]

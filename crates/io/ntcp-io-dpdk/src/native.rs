@@ -516,6 +516,8 @@ pub struct Dpdk {
     // Active direct RX burst owned by `receive_rx_burst` until `release_rx_burst`
     // or slot promotion via `promote_rx_slot`.
     rpc_rx_packets: [*mut c_void; RX_BURST_MAX],
+    rpc_rx_views: [RxView; RX_BURST_MAX],
+    rpc_rx_views_valid: bool,
     rpc_rx_count: usize,
     // Submitted frames the PMD has not taken yet (`flush_transmit`).
     tx_stage: TxStage,
@@ -757,6 +759,8 @@ impl Dpdk {
             rx_next: 0,
             rx_count: 0,
             rpc_rx_packets: [ptr::null_mut(); RX_BURST_MAX],
+            rpc_rx_views: [RxView::default(); RX_BURST_MAX],
+            rpc_rx_views_valid: false,
             rpc_rx_count: 0,
             tx_stage: TxStage {
                 count: 0,
@@ -873,6 +877,7 @@ impl Dpdk {
                 view.data = ptr::null_mut();
             }
         }
+        self.rpc_rx_views_valid = false;
     }
 
     fn mark_rx_checksum_enabled(&mut self) {
@@ -923,6 +928,59 @@ impl Dpdk {
         let index = self.rx_next;
         self.rx_next += 1;
         Some(index)
+    }
+
+    // Transfer `take` prefetched mbufs from `rx_packets[rx_next..]` into the
+    // active `rpc_rx_packets` burst, reusing `self.rx_views` directly in pure
+    // Rust when available (eliminating redundant C FFI `ntcp_dpdk_fill_rpc_slots`
+    // and `ntcp_dpdk_promote_rpc_slot` calls).
+    #[inline]
+    fn take_prefetched_rpc_burst(&mut self, take: usize, out: &mut [RxBurstSlot]) -> usize {
+        let start = self.rx_next;
+        self.rpc_rx_packets[..take].copy_from_slice(&self.rx_packets[start..start + take]);
+        self.rx_next = start + take;
+        if let Some(views) = self.rx_views.as_ref() {
+            let l3_enabled = self.rx_ipv4_checksum;
+            let l4_enabled = self.rx_checksum;
+            for i in 0..take {
+                let v = views[start + i];
+                self.rpc_rx_views[i] = v;
+                if !v.data.is_null() && v.tcp_segment_size == 0 {
+                    out[i] = RxBurstSlot {
+                        data: v.data.cast::<u8>(),
+                        len: v.length,
+                        l3_good: l3_enabled && v.l3_status == 1,
+                        l4_good: l4_enabled && v.l4_status == 1,
+                        rss_hash: v.rss_hash,
+                        fdir_mark: v.fdir_mark,
+                        slot_token: i as u32,
+                    };
+                } else {
+                    out[i] = RxBurstSlot {
+                        slot_token: i as u32,
+                        ..RxBurstSlot::default()
+                    };
+                }
+            }
+            self.rpc_rx_views_valid = true;
+            self.rpc_rx_count = take;
+            return take;
+        }
+        self.rpc_rx_views_valid = false;
+        // SAFETY: `rpc_rx_packets[..take]` holds owned mbufs; `self.pool` is live;
+        // `out[..take]` is writable.
+        unsafe {
+            ntcp_dpdk_fill_rpc_slots(
+                self.rpc_rx_packets.as_ptr(),
+                take as u16,
+                self.pool.as_ptr(),
+                i32::from(self.rx_ipv4_checksum),
+                i32::from(self.rx_checksum),
+                out.as_mut_ptr(),
+            );
+        }
+        self.rpc_rx_count = take;
+        take
     }
 
     // `packet` copied into `out` and freed, as receive_with_metadata
@@ -1431,6 +1489,7 @@ impl Dpdk {
             self.rpc_rx_count = 0;
         }
         self.rx_views = None;
+        self.rpc_rx_views_valid = false;
         self.rx_timestamp = Some(TimestampConfig {
             clock,
             offset,
@@ -1488,6 +1547,51 @@ pub(crate) unsafe fn pool_geometry(pool: *const c_void) -> (u32, u32, u32) {
     // SAFETY: as the caller guarantees; outputs are writable.
     unsafe { ntcp_dpdk_pool_geometry(pool, &mut element, &mut cache, &mut size) };
     (element, cache, size)
+}
+
+#[inline(always)]
+fn rx_views_pair_same_tcp_flow(a: RxView, b: RxView) -> bool {
+    if a.data.is_null() || b.data.is_null() || a.tcp_segment_size != 0 || b.tcp_segment_size != 0 {
+        return false;
+    }
+    // Fast mixed-flow rejection on NIC RSS hash without touching packet bytes.
+    if a.rss_valid != 0 && b.rss_valid != 0 && a.rss_hash != b.rss_hash {
+        return false;
+    }
+    let la = usize::from(a.length);
+    let lb = usize::from(b.length);
+    if la < 54 || lb < 54 {
+        return false;
+    }
+    // SAFETY: `ntcp_dpdk_receive_burst` validated direct, single-segment mbufs
+    // of `length` initialized bytes at `data`.
+    let (fa, fb) = unsafe {
+        (
+            std::slice::from_raw_parts(a.data.cast::<u8>(), la),
+            std::slice::from_raw_parts(b.data.cast::<u8>(), lb),
+        )
+    };
+    let eth = [fa[12], fa[13]];
+    if eth != [fb[12], fb[13]] {
+        return false;
+    }
+    if eth == [0x08, 0x00] {
+        fa[14] == 0x45
+            && fb[14] == 0x45
+            && fa[23] == 6
+            && fb[23] == 6
+            && fa[34..38] == fb[34..38]
+            && fa[26..34] == fb[26..34]
+    } else if eth == [0x86, 0xdd] {
+        la >= 74
+            && lb >= 74
+            && fa[20] == 6
+            && fb[20] == 6
+            && fa[54..58] == fb[54..58]
+            && fa[22..54] == fb[22..54]
+    } else {
+        false
+    }
 }
 
 // Keep the default Unsupported TX timestamp methods: SEND_ON_TIMESTAMP is
@@ -2034,6 +2138,35 @@ impl PacketIo for Dpdk {
     }
 
     #[inline]
+    fn rx_frame_truesize(&self) -> Option<u32> {
+        Some(self.frame_truesize)
+    }
+
+    #[inline]
+    fn rx_next_batch_hint(&mut self, max: usize) -> Option<usize> {
+        if max < 2 || self.rx_views.is_none() {
+            return Some(1);
+        }
+        if self.rx_next == self.rx_count && !self.refill_rx_burst() {
+            return None;
+        }
+        let avail = (self.rx_count - self.rx_next).min(max);
+        if avail < 2 {
+            return Some(1);
+        }
+        let views = self.rx_views.as_ref().expect("rx_views checked");
+        let first = views[self.rx_next];
+        if !rx_views_pair_same_tcp_flow(first, views[self.rx_next + 1]) {
+            return Some(1);
+        }
+        let mut run = 2usize;
+        while run < avail && rx_views_pair_same_tcp_flow(first, views[self.rx_next + run]) {
+            run += 1;
+        }
+        Some(run)
+    }
+
+    #[inline]
     fn receive_rx_burst(&mut self, out: &mut [RxBurstSlot]) -> io::Result<usize> {
         if self.rx_timestamp.is_some() {
             return Ok(0);
@@ -2047,23 +2180,7 @@ impl PacketIo for Dpdk {
         }
         if self.rx_next < self.rx_count {
             let take = (self.rx_count - self.rx_next).min(cap);
-            self.rpc_rx_packets[..take]
-                .copy_from_slice(&self.rx_packets[self.rx_next..self.rx_next + take]);
-            self.rx_next += take;
-            // SAFETY: `rpc_rx_packets[..take]` holds owned mbufs transferred from
-            // `rx_packets`; `self.pool` is live; `out[..take]` is writable.
-            unsafe {
-                ntcp_dpdk_fill_rpc_slots(
-                    self.rpc_rx_packets.as_ptr(),
-                    take as u16,
-                    self.pool.as_ptr(),
-                    i32::from(self.rx_ipv4_checksum),
-                    i32::from(self.rx_checksum),
-                    out.as_mut_ptr(),
-                );
-            }
-            self.rpc_rx_count = take;
-            return Ok(take);
+            return Ok(self.take_prefetched_rpc_burst(take, out));
         }
         if cap.is_multiple_of(8) {
             #[cfg(feature = "rx-poll-window")]
@@ -2092,6 +2209,7 @@ impl PacketIo for Dpdk {
                 }
                 window.full_bursts += u64::from(received == cap);
             }
+            self.rpc_rx_views_valid = false;
             self.rpc_rx_count = received;
             return Ok(received);
         }
@@ -2101,21 +2219,7 @@ impl PacketIo for Dpdk {
             return Ok(0);
         }
         let take = self.rx_count.min(cap);
-        self.rpc_rx_packets[..take].copy_from_slice(&self.rx_packets[..take]);
-        self.rx_next = take;
-        // SAFETY: `rpc_rx_packets[..take]` holds owned mbufs; `out[..take]` is writable.
-        unsafe {
-            ntcp_dpdk_fill_rpc_slots(
-                self.rpc_rx_packets.as_ptr(),
-                take as u16,
-                self.pool.as_ptr(),
-                i32::from(self.rx_ipv4_checksum),
-                i32::from(self.rx_checksum),
-                out.as_mut_ptr(),
-            );
-        }
-        self.rpc_rx_count = take;
-        Ok(take)
+        Ok(self.take_prefetched_rpc_burst(take, out))
     }
 
     #[inline]
@@ -2132,6 +2236,7 @@ impl PacketIo for Dpdk {
                 self.rpc_rx_count as u16,
             );
         }
+        self.rpc_rx_views_valid = false;
         self.rpc_rx_count = 0;
     }
 
@@ -2155,6 +2260,33 @@ impl PacketIo for Dpdk {
         }
         // Transfer ownership out of the active burst before inspecting/freeing.
         self.rpc_rx_packets[index] = ptr::null_mut();
+        if self.rpc_rx_views_valid {
+            let view = self.rpc_rx_views[index];
+            if let Some(data) = NonNull::new(view.data) {
+                self.last_rx_rss_hash = (view.rss_valid != 0).then_some(view.rss_hash);
+                let meta = self.metadata(
+                    usize::from(view.length),
+                    0,
+                    0,
+                    i32::from(view.l4_status),
+                    view.tcp_segment_size,
+                );
+                self.frames_taken += 1;
+                // SAFETY: `ntcp_dpdk_receive_burst` validated a direct, single-segment,
+                // refcnt-1 mbuf of `self.pool`; ownership transfers to `RxFrame`.
+                let frame = unsafe {
+                    RxFrame::from_raw_parts(
+                        data,
+                        u32::from(view.length),
+                        self.frame_truesize,
+                        &MBUF_FRAME,
+                        self.frames.as_ptr().cast(),
+                        packet.expose_provenance(),
+                    )
+                };
+                return Ok(Some((frame, meta)));
+            }
+        }
         let mut received = RxMeta::default();
         // SAFETY: `packet` is an owned mbuf dequeued on this queue; `self.pool` is live.
         let status = unsafe {
