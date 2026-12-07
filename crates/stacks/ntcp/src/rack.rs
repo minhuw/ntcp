@@ -778,7 +778,12 @@ impl Rack {
         if let Some(s) = self.single() {
             usize::from(s.gso_segs)
         } else {
-            self.intervals.len() + self.super_extra as usize
+            let len = self.intervals.len();
+            if len == 0 {
+                0
+            } else {
+                len + self.super_extra as usize
+            }
         }
     }
 
@@ -2607,6 +2612,7 @@ impl Rack {
     // An original submitted at the instant of selection. It can be
     // appended with its final wire bounds, timestamp and delivery-unit
     // boundary in one write.
+    #[inline]
     pub(crate) fn record_submitted_original(
         &mut self,
         start: Seq,
@@ -2614,6 +2620,30 @@ impl Rack {
         now: u64,
         originally_in_window: bool,
     ) -> bool {
+        // Fast path for the steady 1-in-flight request/response case: empty
+        // valid ledger records directly into `Single` without touching cold
+        // tail fields (`super_extra`) or outlining `record::<true>`.
+        if !self.departure.is_single()
+            && self.intervals.is_empty()
+            && self.fallback.is_none()
+            && self.capacity != 0
+            && let Some(generation) = self.departure.generation.checked_add(1)
+        {
+            self.departure = RecordedDeparture {
+                generation,
+                start,
+                end,
+                selected: now,
+                kind: DepartureKind::Single {
+                    originally_in_window,
+                    gso_segs: 1,
+                    gso_size: 0,
+                },
+            };
+            self.mark_dirty(start, end);
+            self.verify();
+            return true;
+        }
         self.record::<true>(start, end, now, false, originally_in_window)
     }
 

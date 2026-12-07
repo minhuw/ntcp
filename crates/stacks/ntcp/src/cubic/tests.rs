@@ -807,3 +807,117 @@ fn curve_target_cache_hits_within_horizon_and_invalidates_on_state_change() {
     c.restart();
     assert!(!c.flag(FLAG_CACHE_VALID));
 }
+
+// Merge-gate §6.8: verify every cache invalidation edge (including startup_exit,
+// 1-tick RTT changes, mss > u16::MAX non-caching, and app/receiver pauses) AND
+// replay a 600-ACK multi-RTT CA epoch against an uncached RFC 9438 Cubic instance
+// confirming monotonic conservativeness (never overshoots) and tight curve tracking.
+#[test]
+fn cached_cubic_matches_uncached_rfc9438_and_invalidates_every_edge() {
+    // Part 1: Verify remaining invalidation / non-caching edges (`startup_exit`,
+    // 1-tick RTT delta, mss change in grow, and mss > u16::MAX).
+    let mut edge = state(400_000, 1448);
+    edge.w_est = 0;
+    edge.elapsed = 500_000;
+    edge.rtt = 20_000;
+    edge.acked = 1448;
+    let _ = edge.grow(400_000, 1448);
+    assert!(edge.flag(FLAG_CACHE_VALID));
+
+    // startup_exit starts a fresh epoch and invalidates cache.
+    edge.startup_exit(400_000, 1448);
+    assert!(!edge.flag(FLAG_CACHE_VALID));
+
+    // Populate again, then verify a 1-tick RTT delta invalidates immediately.
+    edge.acked = 1448;
+    let _ = edge.grow(400_000, 1448);
+    assert!(edge.flag(FLAG_CACHE_VALID));
+    edge.limited_end = Some(Seq(100_000));
+    edge.prepare_ack(600_000, Some(20_001), Seq(1448), 1448, true);
+    assert!(!edge.flag(FLAG_CACHE_VALID));
+
+    // Changing mss directly in grow() misses the cache and refreshes last_mss.
+    edge.acked = 1448;
+    let _ = edge.grow(400_000, 1448);
+    assert_eq!(edge.last_mss, 1448);
+    let _ = edge.grow(400_000, 1200);
+    assert_eq!(edge.last_mss, 1200);
+
+    // Oversized mss (> u16::MAX) never caches and never hits a prior cached entry.
+    edge.invalidate_cache();
+    let _ = edge.grow(400_000, u32::from(u16::MAX) + 1);
+    assert!(!edge.flag(FLAG_CACHE_VALID));
+
+    // Part 2: 600-ACK multi-RTT CA replay across concave + convex regions,
+    // sub-2ms ACK bursts, RTT steps, and an app-limited pause.
+    let mss = 1448u32;
+    let mut cached = Cubic::new(CallerTimebase::default());
+    let mut uncached = Cubic::new(CallerTimebase::default());
+    cached.congestion(2_000_000);
+    uncached.congestion(2_000_000);
+    let mut cwnd_c = 1_400_000u32;
+    let mut cwnd_u = 1_400_000u32;
+    let mut now = 1_000_000u64;
+    let mut rtt = 25_000u64;
+    let mut seq = Seq(10_000);
+    let mut cache_hits = 0usize;
+
+    for step in 0..600u32 {
+        // Alternate dense sub-2ms ACK bursts (200 us apart, hitting the 2048 us cache)
+        // with inter-burst gaps (5 ms) and RTT step updates every 150 ACKs.
+        if step > 0 && step % 150 == 0 {
+            rtt = if step == 150 {
+                40_000
+            } else if step == 300 {
+                12_000
+            } else {
+                30_000
+            };
+        }
+        // App-limited pause at step 250 for 200 ms: curve clock must freeze cleanly.
+        if step == 250 {
+            cached.receiver_limited(now);
+            uncached.receiver_limited(now);
+            assert!(!cached.flag(FLAG_CACHE_VALID));
+            now += 200_000;
+        }
+        let dt = if step % 20 == 0 { 5_000 } else { 200 };
+        now += dt;
+        let end = seq.wrapping_add(mss);
+        cached.sent(now, cwnd_c, cwnd_c, end, false, true);
+        uncached.sent(now, cwnd_u, cwnd_u, end, false, true);
+        cached.prepare_ack(now, Some(rtt), end, mss, true);
+        uncached.prepare_ack(now, Some(rtt), end, mss, true);
+
+        let before_elapsed = cached.last_elapsed;
+        let was_valid = cached.flag(FLAG_CACHE_VALID);
+        let cwnd_before = cwnd_c;
+        cwnd_c = cached.grow(cwnd_c, mss);
+        if was_valid
+            && cached.flag(FLAG_CACHE_VALID)
+            && cached.last_elapsed == before_elapsed
+            && cwnd_c == cwnd_before
+        {
+            cache_hits += 1;
+        }
+        uncached.invalidate_cache();
+        cwnd_u = uncached.grow(cwnd_u, mss);
+
+        // Caching monotonic W_cubic(t) is strictly conservative (never overshoots
+        // uncached RFC 9438) and stays within 1 MSS across the entire 600-ACK replay.
+        assert!(
+            cwnd_c <= cwnd_u,
+            "step {step}: cached cwnd {cwnd_c} overshot uncached {cwnd_u}"
+        );
+        assert!(
+            cwnd_u - cwnd_c <= mss,
+            "step {step}: cached cwnd {cwnd_c} drifted > 1 MSS from uncached {cwnd_u}"
+        );
+        seq = end;
+    }
+    assert!(
+        cache_hits > 100,
+        "expected >100 cache hits, got {cache_hits}"
+    );
+    assert!(cwnd_c > 1_400_000, "cwnd should grow across 600 CA ACKs");
+}

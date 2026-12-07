@@ -1888,3 +1888,354 @@ fn randomized_super_segment_groups_match_reference() {
         assert!(group_commits > 10, "seed {seed} too few groups");
     }
 }
+
+// Merge-gate §6.1: fill Rack to 100% capacity with a multi-segment GSO
+// super-segment group, drop ONE interior GSO segment, deliver SACKs for the
+// segments before and after it packet-by-packet while Rack stays at 100%
+// capacity, and verify bit-for-bit against scalar Reference that ONLY that
+// single dropped interior MSS segment is marked lost and retransmitted.
+#[test]
+fn full_capacity_interior_gso_segment_drop_recovers_single_mss_packet_by_packet() {
+    let mss: u32 = 1448;
+    let base = Seq(u32::MAX - 5 * mss); // cross 32-bit sequence wraparound
+    let seg = |k: u32| base.wrapping_add(k * mss);
+
+    let check_parity = |rack: &Rack, reference: &Reference, label: &str| {
+        let expected: Vec<Interval> = reference.intervals.iter().copied().collect();
+        assert_eq!(materialize(rack), expected, "{label}: intervals");
+        assert_eq!(rack.pipe(), reference.pipe(), "{label}: pipe");
+        assert_eq!(
+            format!("{:?}", rack.packet_counts()),
+            format!("{:?}", reference.packet_counts()),
+            "{label}: packet_counts"
+        );
+        assert_eq!(
+            format!("{:?}", rack.diagnostic_packet_counts()),
+            format!("{:?}", reference.diagnostic_packet_counts()),
+            "{label}: diagnostic_packet_counts"
+        );
+        assert_eq!(
+            rack.delivered_segments, reference.delivered_segments,
+            "{label}: delivered_segments"
+        );
+        assert_eq!(
+            rack.lowest_lost(mss),
+            reference.lowest_lost(mss),
+            "{label}: lowest_lost"
+        );
+        assert_eq!(rack.deadline, reference.deadline, "{label}: deadline");
+        assert_eq!(rack.split_refusals, 0, "{label}: split_refusals");
+    };
+
+    let commit_ref_group = |reference: &mut Reference, start_k: u32, count: u32, now: u64| {
+        let start = seg(start_k);
+        let end = seg(start_k + count);
+        reference.transmit(start, end, now, false);
+        reference.commit_original_window(start, end, true);
+        let sel = reference.departure_selection().unwrap();
+        for k in 0..count {
+            assert!(reference.commit_departure(sel, seg(start_k + k), seg(start_k + k + 1), now));
+        }
+    };
+
+    // Scenario A: Single 8-segment GSO group [seg0..seg8) fills capacity=8 to 100%.
+    // Drop ONLY interior segment 4 ([seg4, seg5)). Seg 0 is delayed while segs
+    // before seg 4 (segs 1, 2, 3) AND segs after seg 4 (segs 5, 6, 7) are SACKed
+    // packet-by-packet at 100% full capacity (rack.len() == 8 == capacity throughout).
+    // Then seg 0 arrives (advancing cumACK to seg 4), a 4-seg Group 2 refills Rack
+    // back to 100% capacity (8 == 8), and RACK detect() marks ONLY interior seg 4 lost.
+    {
+        let mut rack = Rack::with_capacity(8).unwrap();
+        let mut reference = Reference::with_capacity(8).unwrap();
+        let mut sb_r = Scoreboard::new();
+        let mut sb_o = Scoreboard::new();
+
+        // Transmit 8-seg GSO super-segment at t=1000 -> 100% full (8/8), 1 physical entry.
+        assert!(rack.record_submitted_group(seg(0), seg(8), mss, 1_000, true));
+        commit_ref_group(&mut reference, 0, 8, 1_000);
+        assert_eq!(rack.len(), 8);
+        assert_eq!(rack.len(), rack.capacity());
+        assert_eq!(rack.physical_len(), 1);
+        check_parity(&rack, &reference, "A:tx_group1");
+
+        // Packet-by-packet SACKs BEFORE dropped interior seg 4: seg 1, seg 2, seg 3.
+        for k in 1..=3u32 {
+            let now = 1_020 + u64::from(k);
+            let blocks = [Some((seg(1).0, seg(k + 1).0)), None, None, None];
+            sb_r.update(seg(0), seg(8), &blocks);
+            sb_o.update(seg(0), seg(8), &blocks);
+            let dr = rack.acknowledge(seg(0), seg(8), &mut sb_r, now, None, None, mss, false);
+            let do_ = reference.acknowledge(seg(0), seg(8), &mut sb_o, now, None, None, mss, false);
+            assert_eq!(dr, do_);
+            assert_eq!(dr, mss);
+            assert_eq!(rack.len(), rack.capacity()); // stays 100% full (8/8)
+            check_parity(&rack, &reference, "A:sack_before_drop");
+        }
+        // Packet-by-packet SACKs split only the arrived segments (segs 1, 2, 3), leaving
+        // the untouched tail [seg4..seg8) compressed as a single 4-segment super-segment.
+        assert_eq!(rack.physical_len(), 5);
+
+        // Packet-by-packet SACKs AFTER dropped interior seg 4: seg 5, seg 6, seg 7.
+        for k in 5..=7u32 {
+            let now = 1_025 + u64::from(k);
+            let blocks = [
+                Some((seg(1).0, seg(4).0)),
+                Some((seg(5).0, seg(k + 1).0)),
+                None,
+                None,
+            ];
+            sb_r.update(seg(0), seg(8), &blocks);
+            sb_o.update(seg(0), seg(8), &blocks);
+            let dr = rack.acknowledge(seg(0), seg(8), &mut sb_r, now, None, None, mss, false);
+            let do_ = reference.acknowledge(seg(0), seg(8), &mut sb_o, now, None, None, mss, false);
+            assert_eq!(dr, do_);
+            assert_eq!(dr, mss);
+            assert_eq!(rack.len(), rack.capacity()); // STILL 100% full (8/8)!
+            check_parity(&rack, &reference, "A:sack_after_drop");
+        }
+        // All 8 segments fit cleanly in capacity=8 with zero split refusals.
+        assert_eq!(rack.physical_len(), 8);
+        assert_eq!(rack.packet_counts().sacked, 6);
+        assert_eq!(rack.pipe(), 2 * mss);
+
+        // Delayed seg 0 arrives at t=1040 -> cumACK advances to seg 4 (retiring segs 0..4).
+        let blocks = [Some((seg(5).0, seg(8).0)), None, None, None];
+        sb_r.update(seg(4), seg(8), &blocks);
+        sb_o.update(seg(4), seg(8), &blocks);
+        assert_eq!(
+            rack.acknowledge(seg(4), seg(8), &mut sb_r, 1_040, None, None, mss, false),
+            reference.acknowledge(seg(4), seg(8), &mut sb_o, 1_040, None, None, mss, false),
+        );
+        check_parity(&rack, &reference, "A:seg0_arrives");
+
+        // Refill Rack back to 100% capacity (8/8) with a 4-seg GSO Group 2 [seg8..seg12) at t=1045.
+        // Because segs 5..7 are already SACKed, intervals.originals != intervals.len(), so
+        // record_submitted_group commits Group 2 via the general O(1) super-segment path and
+        // returns false (meaning non-pure-originals path) while keeping Rack valid.
+        assert!(!rack.record_submitted_group(seg(8), seg(12), mss, 1_045, true));
+        assert!(rack.valid());
+        commit_ref_group(&mut reference, 8, 4, 1_045);
+        assert_eq!(rack.len(), 8);
+        assert_eq!(rack.len(), rack.capacity()); // 100% full!
+        assert_eq!(rack.physical_len(), 5); // seg4, seg5, seg6, seg7, [seg8..12) 4-seg super
+        check_parity(&rack, &reference, "A:refill_group2");
+
+        // Run RACK loss detection at t=1055 (after seg 4 expires rtt+reo_wnd; Group 2 at t=1045
+        // was sent after rack.xmit_ts=1000 so it remains in flight).
+        // ONLY the single dropped interior segment [seg4, seg5) is marked lost!
+        assert_eq!(
+            rack.detect(1_055, false, Some(40)),
+            reference.detect(1_055, false, Some(40))
+        );
+        assert_eq!(rack.packet_counts().lost, 1);
+        assert_eq!(rack.tally.lost, 1);
+        assert_eq!(rack.lowest_lost(mss), Some((seg(4), seg(5))));
+        assert_eq!(
+            rack.lost_ranges(seg(4), seg(12)).collect::<Vec<_>>(),
+            alloc::vec![(seg(4), seg(5))]
+        );
+        assert_eq!(rack.pipe(), 4 * mss); // Group 2 stays wholly in flight!
+        check_parity(&rack, &reference, "A:detect_single_interior_loss");
+
+        // Retransmit ONLY the single dropped interior segment [seg4, seg5) at 100% full capacity!
+        rack.transmit(seg(4), seg(5), 1_065, true);
+        reference.transmit(seg(4), seg(5), 1_065, true);
+        let sr = rack.departure_selection().unwrap();
+        let so = reference.departure_selection().unwrap();
+        assert!(rack.commit_departure(sr, seg(4), seg(5), 1_065));
+        assert!(reference.commit_departure(so, seg(4), seg(5), 1_065));
+        assert_eq!(rack.len(), rack.capacity()); // STILL 100% full (8/8)!
+        assert_eq!(rack.packet_counts().retransmitted, 1);
+        assert_eq!(rack.tally.lost, 0);
+        assert_eq!(rack.pipe(), 5 * mss);
+        check_parity(&rack, &reference, "A:retransmit_single_interior");
+
+        // Retransmitted seg 4 arrives -> cumACK jumps across sacked [seg5..8) to seg 8!
+        sb_r.update(seg(8), seg(12), &[None; 4]);
+        sb_o.update(seg(8), seg(12), &[None; 4]);
+        assert_eq!(
+            rack.acknowledge(seg(8), seg(12), &mut sb_r, 1_100, None, None, mss, false),
+            reference.acknowledge(seg(8), seg(12), &mut sb_o, 1_100, None, None, mss, false),
+        );
+        assert_eq!(rack.physical_len(), 1); // Group 2 [seg8..12) still compressed!
+        assert_eq!(rack.len(), 4);
+        assert_eq!(rack.pipe(), 4 * mss);
+        check_parity(&rack, &reference, "A:recover_group1");
+
+        // Group 2 acknowledged -> ledger drains cleanly.
+        sb_r.update(seg(12), seg(12), &[None; 4]);
+        sb_o.update(seg(12), seg(12), &[None; 4]);
+        assert_eq!(
+            rack.acknowledge(seg(12), seg(12), &mut sb_r, 1_120, None, None, mss, false),
+            reference.acknowledge(seg(12), seg(12), &mut sb_o, 1_120, None, None, mss, false),
+        );
+        assert_eq!(rack.len(), 0);
+        assert_eq!(rack.pipe(), 0);
+        check_parity(&rack, &reference, "A:drained");
+    }
+
+    // Scenario C: Coalesced SACK blocks around dropped interior seg 4 at 100% full capacity
+    // keep the surrounding [seg1..4) and [seg5..8) runs compressed as super-segments while
+    // isolating ONLY single MSS seg 4 for RACK loss detection and retransmission.
+    {
+        let mut rack = Rack::with_capacity(8).unwrap();
+        let mut reference = Reference::with_capacity(8).unwrap();
+        let mut sb_r = Scoreboard::new();
+        let mut sb_o = Scoreboard::new();
+
+        assert!(rack.record_submitted_group(seg(0), seg(8), mss, 3_000, true));
+        commit_ref_group(&mut reference, 0, 8, 3_000);
+        assert_eq!(rack.len(), rack.capacity());
+        assert_eq!(rack.physical_len(), 1);
+
+        // One ACK carries coalesced SACK blocks [seg1..4) and [seg5..8) around dropped seg 4.
+        let blocks = [
+            Some((seg(1).0, seg(4).0)),
+            Some((seg(5).0, seg(8).0)),
+            None,
+            None,
+        ];
+        sb_r.update(seg(0), seg(8), &blocks);
+        sb_o.update(seg(0), seg(8), &blocks);
+        assert_eq!(
+            rack.acknowledge(seg(0), seg(8), &mut sb_r, 3_025, None, None, mss, false),
+            reference.acknowledge(seg(0), seg(8), &mut sb_o, 3_025, None, None, mss, false),
+        );
+        assert_eq!(rack.len(), rack.capacity()); // 100% full (8/8)
+        assert_eq!(rack.physical_len(), 4); // seg0, [seg1..4) super, seg4, [seg5..8) super
+        check_parity(&rack, &reference, "C:coalesced_sacks_around_drop");
+
+        // Delayed seg 0 arrives -> cumACK advances to seg 4; [seg5..8) stays compressed!
+        let blocks = [Some((seg(5).0, seg(8).0)), None, None, None];
+        sb_r.update(seg(4), seg(8), &blocks);
+        sb_o.update(seg(4), seg(8), &blocks);
+        assert_eq!(
+            rack.acknowledge(seg(4), seg(8), &mut sb_r, 3_040, None, None, mss, false),
+            reference.acknowledge(seg(4), seg(8), &mut sb_o, 3_040, None, None, mss, false),
+        );
+        assert_eq!(rack.physical_len(), 2); // seg4 + [seg5..8) 3-seg super
+        // Refill to 8/8 with a 4-seg Group 2 [seg8..12).
+        assert!(!rack.record_submitted_group(seg(8), seg(12), mss, 3_045, true));
+        assert!(rack.valid());
+        commit_ref_group(&mut reference, 8, 4, 3_045);
+        assert_eq!(rack.len(), rack.capacity()); // 8/8 full
+        assert_eq!(rack.physical_len(), 3); // seg4 + [seg5..8) super + [seg8..12) super
+
+        // RACK detect() marks ONLY interior seg 4 lost; both super-segments stay compressed.
+        assert_eq!(
+            rack.detect(3_055, false, Some(40)),
+            reference.detect(3_055, false, Some(40))
+        );
+        assert_eq!(rack.physical_len(), 3);
+        assert_eq!(rack.packet_counts().lost, 1);
+        assert_eq!(rack.lowest_lost(mss), Some((seg(4), seg(5))));
+        assert_eq!(
+            rack.lost_ranges(seg(4), seg(12)).collect::<Vec<_>>(),
+            alloc::vec![(seg(4), seg(5))]
+        );
+        check_parity(&rack, &reference, "C:detect_compressed");
+
+        // Retransmit ONLY seg 4 at 100% capacity, then recover Group 1 cleanly.
+        rack.transmit(seg(4), seg(5), 3_065, true);
+        reference.transmit(seg(4), seg(5), 3_065, true);
+        let sr = rack.departure_selection().unwrap();
+        let so = reference.departure_selection().unwrap();
+        assert!(rack.commit_departure(sr, seg(4), seg(5), 3_065));
+        assert!(reference.commit_departure(so, seg(4), seg(5), 3_065));
+        assert_eq!(rack.len(), rack.capacity());
+        assert_eq!(rack.physical_len(), 3);
+        check_parity(&rack, &reference, "C:retransmit_compressed");
+    }
+
+    // Scenario B: Cumulative ACKs for segments BEFORE dropped interior seg 3 (segs 0..3),
+    // refill to 100% capacity with Group 2, then SACKs AFTER dropped seg 3 (segs 4..8)
+    // trigger RFC 6675 mark_scoreboard_losses() at 100% full capacity: ONLY seg 3 is lost.
+    {
+        let mut rack = Rack::with_capacity(8).unwrap();
+        let mut reference = Reference::with_capacity(8).unwrap();
+        let mut sb_r = Scoreboard::new();
+        let mut sb_o = Scoreboard::new();
+
+        assert!(rack.record_submitted_group(seg(0), seg(8), mss, 2_000, true));
+        commit_ref_group(&mut reference, 0, 8, 2_000);
+        assert_eq!(rack.len(), rack.capacity()); // 8/8 full
+
+        // Segs 0, 1, 2 arrive in order -> cumACK advances to seg 3.
+        for k in 1..=3u32 {
+            let now = 2_020 + u64::from(k);
+            let fast = rack
+                .in_order_ack(seg(k - 1), seg(k), seg(8), true, false)
+                .expect("segment-aligned partial ACK takes in-order fast path");
+            let dr = rack.acknowledge_in_order(
+                fast,
+                seg(k),
+                seg(8),
+                &mut sb_r,
+                now,
+                None,
+                None,
+                mss,
+                false,
+            );
+            sb_o.update(seg(k), seg(8), &[None; 4]);
+            let do_ = reference.acknowledge(seg(k), seg(8), &mut sb_o, now, None, None, mss, false);
+            assert_eq!(dr, do_);
+            assert_eq!(rack.physical_len(), 1);
+            check_parity(&rack, &reference, "B:cumack_before_drop");
+        }
+
+        // Refill back to 100% capacity (8/8) with a 3-seg GSO Group 2 [seg8..seg11).
+        assert!(rack.record_submitted_group(seg(8), seg(11), mss, 2_030, true));
+        commit_ref_group(&mut reference, 8, 3, 2_030);
+        assert_eq!(rack.len(), 8);
+        assert_eq!(rack.len(), rack.capacity()); // 100% full!
+        assert_eq!(rack.physical_len(), 2);
+
+        // Deliver SACKs AFTER dropped interior seg 3: seg 4, seg 5, seg 6, seg 7 one-by-one.
+        for k in 4..=7u32 {
+            let now = 2_040 + u64::from(k);
+            let blocks = [Some((seg(4).0, seg(k + 1).0)), None, None, None];
+            sb_r.update(seg(3), seg(11), &blocks);
+            sb_o.update(seg(3), seg(11), &blocks);
+            let dr = rack.acknowledge(seg(3), seg(11), &mut sb_r, now, None, None, mss, false);
+            let do_ =
+                reference.acknowledge(seg(3), seg(11), &mut sb_o, now, None, None, mss, false);
+            assert_eq!(dr, do_);
+            assert_eq!(rack.len(), rack.capacity()); // STILL 100% full (8/8)!
+            check_parity(&rack, &reference, "B:sack_after_drop");
+        }
+
+        // RFC 6675 scoreboard loss marking at 100% capacity marks ONLY interior seg 3!
+        assert!(rack.mark_scoreboard_losses(&sb_r, mss));
+        assert!(reference.mark_scoreboard_losses(&sb_o, mss));
+        assert_eq!(rack.packet_counts().lost, 1);
+        assert_eq!(rack.tally.lost, 1);
+        assert_eq!(rack.lowest_lost(mss), Some((seg(3), seg(4))));
+        assert_eq!(
+            rack.lost_ranges(seg(3), seg(11)).collect::<Vec<_>>(),
+            alloc::vec![(seg(3), seg(4))]
+        );
+        check_parity(&rack, &reference, "B:scoreboard_single_interior_loss");
+
+        // Retransmit ONLY seg 3, confirm recovery completes cleanly.
+        rack.transmit(seg(3), seg(4), 2_060, true);
+        reference.transmit(seg(3), seg(4), 2_060, true);
+        let sr = rack.departure_selection().unwrap();
+        let so = reference.departure_selection().unwrap();
+        assert!(rack.commit_departure(sr, seg(3), seg(4), 2_060));
+        assert!(reference.commit_departure(so, seg(3), seg(4), 2_060));
+        assert_eq!(rack.packet_counts().retransmitted, 1);
+        assert_eq!(rack.tally.lost, 0);
+        check_parity(&rack, &reference, "B:retransmit_single_interior");
+
+        sb_r.update(seg(11), seg(11), &[None; 4]);
+        sb_o.update(seg(11), seg(11), &[None; 4]);
+        assert_eq!(
+            rack.acknowledge(seg(11), seg(11), &mut sb_r, 2_100, None, None, mss, false),
+            reference.acknowledge(seg(11), seg(11), &mut sb_o, 2_100, None, None, mss, false),
+        );
+        assert_eq!(rack.len(), 0);
+        assert_eq!(rack.pipe(), 0);
+        check_parity(&rack, &reference, "B:drained");
+    }
+}

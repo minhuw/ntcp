@@ -416,4 +416,133 @@ mod tests {
             }
         }
     }
+
+    // Merge-gate §6.8: drive Pacer side-by-side against an exact u128 rational
+    // leaky-bucket oracle across 200 dynamic rate updates, startup bursts,
+    // fractional sub-tick rates, exact wakeup boundaries, and idle clamps,
+    // asserting 100% bit-for-bit equality (0 early ticks, 0 late ticks, 0 ULP).
+    #[test]
+    fn pacer_matches_exact_u128_oracle_across_dynamic_rate_updates() {
+        #[derive(Clone, Copy, Default)]
+        struct ExactOracle {
+            debt: u128,
+            at: Instant,
+            interval: u128,
+        }
+        impl ExactOracle {
+            fn debt_at(self, now: Instant) -> u128 {
+                let dt = now.saturating_sub(self.at);
+                if dt == 0 || self.debt == 0 {
+                    return self.debt;
+                }
+                let drained = (u128::from(dt) * SQUARED) / self.interval.max(1);
+                self.debt.saturating_sub(drained)
+            }
+            fn deadline(self, now: Instant, burst: u32, mss: usize) -> Option<Instant> {
+                let excess = self
+                    .debt_at(now)
+                    .saturating_sub((burst as u128 - mss as u128) * FRACTION);
+                (excess != 0).then(|| {
+                    let ticks = excess.saturating_mul(self.interval).div_ceil(SQUARED);
+                    now.saturating_add(ticks.min(u64::MAX as u128) as u64)
+                })
+            }
+            fn sent(&mut self, now: Instant, bytes: usize, interval: u128) {
+                self.debt = self.debt_at(now).saturating_add(bytes as u128 * FRACTION);
+                self.at = now;
+                self.interval = interval;
+            }
+            fn startup_sent(&mut self, now: Instant, bytes: usize, interval: u128, burst: u32) {
+                self.sent(now, bytes, interval);
+                self.debt = self.debt.min(u128::from(burst) * FRACTION);
+            }
+        }
+
+        let rates = [
+            Pacer::interval(25_000, 144_800, 200, None, 1_000_000), // fast startup us
+            Pacer::interval(50_000, 2_000_000, 120, Some(5_000_000_000), 1_000_000_000), // 40G ns
+            Pacer::interval(100_000, 14_480, 125, None, 1_000_000), // 144 KB/s
+            3u128,                                                  // ultra-fast non-power-of-2
+            FRACTION / 3,                                           // sub-tick fractional
+            3 * FRACTION + 19,                                      // slow non-power-of-2
+            Pacer::interval(30_000, 500_000, 120, None, 1_000_000), // steady CA
+            (1u128 << 64) + 77_777,                                 // > 2^64 interval
+            u128::MAX - 5,                                          // extreme slow saturation
+            Pacer::interval(15_000, 4_194_304, 120, None, 1_000_000_000), // back to high-BDP ns
+        ];
+
+        let mut pacer = Pacer::default();
+        let mut oracle = ExactOracle::default();
+        let mut now = 10_000u64;
+        let mss = 1448usize;
+        let burst = 2896u32;
+
+        for step in 0..200usize {
+            let interval = rates[(step / 7) % rates.len()];
+            let bytes = match step % 5 {
+                0 => 1448,
+                1 => 2896,
+                2 => 65_160, // 45-seg TSO group
+                3 => 512,
+                _ => 11_584,
+            };
+            let prev_cached = pacer.cached_rate;
+            let prev_interval = pacer.interval;
+
+            if step < 12 {
+                pacer.startup_sent(now, bytes, interval, burst);
+                oracle.startup_sent(now, bytes, interval, burst);
+            } else {
+                pacer.sent(now, bytes, interval);
+                oracle.sent(now, bytes, interval);
+            }
+            if step > 0 && interval == prev_interval && prev_cached != 0 {
+                assert_eq!(
+                    pacer.cached_rate, prev_cached,
+                    "step {step}: rate unchanged must reuse cached reciprocal"
+                );
+            }
+            assert_eq!(pacer.debt, oracle.debt, "step {step}: debt");
+            assert_eq!(pacer.interval, oracle.interval, "step {step}: interval");
+
+            let d_pacer = pacer.deadline(now, burst, mss);
+            let d_oracle = oracle.deadline(now, burst, mss);
+            assert_eq!(d_pacer, d_oracle, "step {step}: immediate deadline");
+
+            // Probe exact wakeup boundary (wake-1, wake, wake+1) and intermediate ticks.
+            if let Some(wake) = d_oracle
+                && wake < u64::MAX
+            {
+                for probe in [
+                    now,
+                    now.saturating_add(1),
+                    wake.saturating_sub(1),
+                    wake,
+                    wake.saturating_add(1),
+                ] {
+                    assert_eq!(
+                        pacer.debt_at(probe),
+                        oracle.debt_at(probe),
+                        "step {step} probe {probe}: debt_at"
+                    );
+                    assert_eq!(
+                        pacer.deadline(probe, burst, mss),
+                        oracle.deadline(probe, burst, mss),
+                        "step {step} probe {probe}: deadline"
+                    );
+                }
+                assert_eq!(pacer.deadline(wake, burst, mss), None);
+            }
+
+            // Advance clock: mix sub-deadline, exact-deadline, and long idle gaps.
+            now = match step % 4 {
+                0 => now.saturating_add(1),
+                1 => now.saturating_add(500),
+                2 => d_oracle
+                    .filter(|&w| w < now.saturating_add(1_000_000))
+                    .unwrap_or_else(|| now.saturating_add(10_000)),
+                _ => now.saturating_add(5_000_000),
+            };
+        }
+    }
 }
