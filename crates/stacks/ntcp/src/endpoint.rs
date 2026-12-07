@@ -7312,8 +7312,7 @@ impl Endpoint {
         kind: SendWriteKind,
     ) -> Result<usize, EndpointError> {
         let index = id.slot;
-        let reserved = self.has_output_reservations() && self.reservation_owners[index].is_some();
-        debug_assert_eq!(reserved, self.is_output_reserved(id));
+        let reserved = self.is_output_reserved(id);
         let defer_deadline = self.timer_turn == TimerTurn::Owner(id);
         let mut writer = self.write_slot(id)?;
         let connection = &mut writer.slot.connection;
@@ -7438,8 +7437,7 @@ impl Endpoint {
         finish: bool,
     ) -> Result<usize, EndpointError> {
         let index = id.slot;
-        let reserved = self.has_output_reservations() && self.reservation_owners[index].is_some();
-        debug_assert_eq!(reserved, self.is_output_reserved(id));
+        let reserved = self.is_output_reserved(id);
         let defer_deadline = self.timer_turn == TimerTurn::Owner(id);
         let mut writer = self.write_slot(id)?;
         let len = copy.bytes.len();
@@ -20049,5 +20047,45 @@ mod route2_bulk_tests {
             "HW LRO >= 2 segments must arm immediate ACK"
         );
         assert_eq!(lro_backed.next_deadline(), lro_plain.next_deadline());
+    }
+
+    #[test]
+    fn prepare_write_metadata_rejects_oob_and_stale_handles_with_reservations_enabled() {
+        let now = 10_000u64;
+        let (mut client, _server, cid, _sid) = establish_pair(
+            EndpointConfig::default(),
+            EndpointConfig::default(),
+            now,
+        );
+        // Queue data and hold an active output reservation on `cid.slot` so
+        // `has_output_reservations()` and `reservation_owners[cid.slot]` are both live.
+        assert_eq!(client.write(cid, b"reserved-flight").unwrap(), 15);
+        let mut wire = [0u8; 2048];
+        let polled = client
+            .poll_reserved_any(now + 10, &mut wire, 1, false, None)
+            .unwrap();
+        assert!(polled.attempt.is_some());
+        assert!(client.is_output_reserved(cid));
+
+        let oob = ConnectionId {
+            slot: client.slots.len() + 16,
+            generation: 1,
+        };
+        let stale = ConnectionId {
+            slot: cid.slot,
+            generation: cid.generation.wrapping_add(1),
+        };
+        for bad in [oob, stale] {
+            assert_eq!(
+                client.write_urgent(bad, b"u"),
+                Err(EndpointError::InvalidHandle),
+                "write_urgent must return InvalidHandle for {bad:?}"
+            );
+            assert_eq!(
+                client.write_shared(bad, crate::Payload::from_vec(Vec::new()), false, false, None),
+                Err(EndpointError::InvalidHandle),
+                "empty write_shared must return InvalidHandle for {bad:?}"
+            );
+        }
     }
 }
