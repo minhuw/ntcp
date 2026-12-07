@@ -388,10 +388,10 @@ pub(crate) struct RpcBurstState {
     pub(crate) burst_now_instant: Instant,
     /// Bitmask of `active_fast_rx` indices already replied to (or promoted/closed)
     /// during the current burst so `finish_rpc_rx_burst` skips ACK handling (A3).
-    pub(crate) burst_replied_mask: u32,
+    pub(crate) burst_replied_mask: u64,
     /// Bitmask of `active_fast_rx` indices that require an immediate fast pure
     /// ACK (RFC 5681 §4.2) at `finish_rpc_rx_burst` if unreplied.
-    pub(crate) burst_immediate_ack_mask: u32,
+    pub(crate) burst_immediate_ack_mask: u64,
     /// Owned unread fast-RX overflow queues per native `conn_slot` (strictly
     /// older than `fast_rx_slots[conn_slot]` and drained ahead of cold `RxQueue`).
     pub(crate) pending_fast_rx: Vec<PendingFastRx>,
@@ -737,7 +737,7 @@ impl RpcBurstState {
         if let Some(meta) = self.native_to_core.get_mut(conn_slot) {
             let bidx = meta.burst_idx;
             if bidx != u8::MAX {
-                let bit = 1u32 << bidx;
+                let bit = 1u64 << bidx;
                 self.burst_replied_mask |= bit;
                 self.burst_immediate_ack_mask &= !bit;
                 meta.burst_idx = u8::MAX;
@@ -1222,14 +1222,15 @@ impl<P: PacketIo> Network<P> {
     }
 
     /// Internal: whether any RPC TX replies are staged, buffered for coalescing,
-    /// and unflushed.
+    /// or waiting on a deferred async immediate ACK (`#328` §1.2).
     #[inline(always)]
     pub(crate) fn has_staged_rpc_tx(&self) -> bool {
         self.rpc_active_fast
-            && self
-                .rpc
-                .as_ref()
-                .is_some_and(|r| r.tx_staged_since_flush != 0 || r.pending_tx_live != 0)
+            && self.rpc.as_ref().is_some_and(|r| {
+                r.tx_staged_since_flush != 0
+                    || r.pending_tx_live != 0
+                    || (r.burst_immediate_ack_mask & !r.burst_replied_mask) != 0
+            })
     }
 
     /// Internal: total buffered fast-TX coalescing + spill bytes for `id`
@@ -2628,10 +2629,13 @@ impl<P: PacketIo> Network<P> {
         if count == 0 {
             return None;
         }
-        let full_mask = if count >= 32 {
-            u32::MAX
+        if (rpc.burst_immediate_ack_mask & !rpc.burst_replied_mask) != 0 {
+            return Some(self.now);
+        }
+        let full_mask = if count >= 64 {
+            u64::MAX
         } else {
-            (1u32 << count) - 1
+            (1u64 << count) - 1
         };
         let mut unreplied = full_mask & !rpc.burst_replied_mask;
         if unreplied == 0 {
@@ -3379,13 +3383,13 @@ impl<P: PacketIo> Network<P> {
                                                     bidx as u8;
                                                 rpc.active_fast_rx_count = bidx + 1;
                                                 if need_immediate_ack {
-                                                    rpc.burst_immediate_ack_mask |= 1u32 << bidx;
+                                                    rpc.burst_immediate_ack_mask |= 1u64 << bidx;
                                                 }
                                                 Ok(bidx)
                                             } else {
                                                 let bidx = usize::from(existing_bidx);
                                                 if need_immediate_ack {
-                                                    rpc.burst_immediate_ack_mask |= 1u32 << bidx;
+                                                    rpc.burst_immediate_ack_mask |= 1u64 << bidx;
                                                 }
                                                 Err(bidx)
                                             }
@@ -4951,10 +4955,10 @@ impl<P: PacketIo> Network<P> {
         }
         let count = self.rpc.as_ref().unwrap().active_fast_rx_count;
         if count != 0 {
-            let full_mask = if count >= 32 {
-                u32::MAX
+            let full_mask = if count >= 64 {
+                u64::MAX
             } else {
-                (1u32 << count) - 1
+                (1u64 << count) - 1
             };
             let rpc_ref = self.rpc.as_ref().unwrap();
             let unreplied = full_mask & !rpc_ref.burst_replied_mask;
@@ -4998,7 +5002,7 @@ impl<P: PacketIo> Network<P> {
     #[inline(never)]
     fn emit_immediate_burst_acks_budgeted(
         &mut self,
-        mut imm_mask: u32,
+        mut imm_mask: u64,
         max_tx: usize,
     ) -> Result<usize> {
         let timebase = self.config.tcp.connection.timebase;
@@ -5161,7 +5165,7 @@ impl<P: PacketIo> Network<P> {
 
     #[cold]
     #[inline(never)]
-    fn arm_unreplied_burst_delacks(&mut self, mut unreplied: u32) {
+    fn arm_unreplied_burst_delacks(&mut self, mut unreplied: u64) {
         let mut evicted_slots = [0u32; RX_BURST_MAX];
         let mut evicted_len = 0usize;
         let timebase = self.config.tcp.connection.timebase;
@@ -5590,7 +5594,7 @@ impl<P: PacketIo> Network<P> {
                                                     usize::from(existing_bidx)
                                                 };
                                                 if need_immediate_ack {
-                                                    rpc.burst_immediate_ack_mask |= 1u32 << bidx;
+                                                    rpc.burst_immediate_ack_mask |= 1u64 << bidx;
                                                 }
                                             }
                                             if let Some(conn) =
@@ -5672,25 +5676,38 @@ impl<P: PacketIo> Network<P> {
             // may run once the loop is complete.
             self.rpc.as_deref_mut().unwrap().in_rx_burst_loop = false;
 
-            // Emit any immediate pure ACKs (RFC 5681 §4.2 / delayed_ack_us == 0)
-            // before returning from `drive()` so wire timing matches cold TCP.
-            let imm_mask = {
-                let rpc = self.rpc.as_deref_mut().unwrap();
-                let m = rpc.burst_immediate_ack_mask;
-                if m != 0 {
-                    rpc.burst_immediate_ack_mask = 0;
-                    rpc.burst_replied_mask |= m;
+            // Emit immediate pure ACKs (RFC 5681 §4.2 / delayed_ack_us == 0)
+            // inline on Synchronous backends, and defer on async backends
+            // (`NextPoll` / `Counter`) so replies written in the same poll turn
+            // piggyback the ACK for free (`#327` §1(a) / `#328` §1.2). Any
+            // unreplied connection reports `more_work = true` and
+            // `next_deadline() == Some(now)` and emits in `prepare_drive_rpc`
+            // on the next `drive()`.
+            if self.tx_completion == ntcp_io::TxCompletion::Synchronous {
+                let imm_mask = {
+                    let rpc = self.rpc.as_deref_mut().unwrap();
+                    let m = rpc.burst_immediate_ack_mask;
+                    if m != 0 {
+                        rpc.burst_immediate_ack_mask = 0;
+                        rpc.burst_replied_mask |= m;
+                    }
+                    m
+                };
+                if imm_mask != 0 {
+                    core::hint::cold_path();
+                    let tx_before = self.counters.transmitted;
+                    let emitted = self.emit_immediate_burst_acks_budgeted(imm_mask, rem_tx_budget)?;
+                    if emitted != 0 {
+                        let _ = self.flush_rpc_staged_only()?;
+                    }
+                    fast_tx += (self.counters.transmitted - tx_before) as usize;
                 }
-                m
-            };
-            if imm_mask != 0 {
-                core::hint::cold_path();
-                let tx_before = self.counters.transmitted;
-                let emitted = self.emit_immediate_burst_acks_budgeted(imm_mask, rem_tx_budget)?;
-                if emitted != 0 {
-                    let _ = self.flush_rpc_staged_only()?;
-                }
-                fast_tx += (self.counters.transmitted - tx_before) as usize;
+            } else if self
+                .rpc
+                .as_ref()
+                .is_some_and(|r| (r.burst_immediate_ack_mask & !r.burst_replied_mask) != 0)
+            {
+                report.more_work = true;
             }
             Ok(())
         })();
@@ -6826,7 +6843,7 @@ mod tests {
 
         // Advance to base + 2_500 -> s_d (base + 500, elapsed 2_000) promotes across wrap!
         let (c_d, idx_d) = ring.peek_timed_out(base + 2_500, 2_000).unwrap();
-        assert_eq!((c_d, idx_d), (13, 0));
+        assert_eq!((c_d, idx_d), (13, s_d));
         let det_d = ring.peek_single_slot(&fifos[3]).unwrap();
         assert_eq!(ring.flight_slice(det_d).payload, b"slotD");
         ring.commit_detach_single_slot(&mut fifos[3], det_d);
@@ -6834,7 +6851,7 @@ mod tests {
 
         // Advance to base + 2_900 -> s_e (base + 900, elapsed 2_000) promotes; ring empty.
         let (c_e, idx_e) = ring.peek_timed_out(base + 2_900, 2_000).unwrap();
-        assert_eq!((c_e, idx_e), (14, 1));
+        assert_eq!((c_e, idx_e), (14, s_e));
         let det_e = ring.peek_single_slot(&fifos[4]).unwrap();
         assert_eq!(ring.flight_slice(det_e).payload, b"slotE");
         ring.commit_detach_single_slot(&mut fifos[4], det_e);
@@ -10302,14 +10319,14 @@ mod tests {
 
         let mut detached = Vec::new();
         ring.collect_conn_fifo(&fifo, &mut detached);
-        ring.commit_detach_conn_fifo(&mut fifo);
         assert_eq!(detached, vec![s1, s2]);
-        assert!(fifo.is_empty());
-        assert_eq!(ring.live_count(), 0);
         let f1 = ring.flight_slice(s1);
         assert_eq!((f1.seq_start, f1.seq_end, f1.payload), (1014, 1020, b"efghij".as_slice()));
         let f2 = ring.flight_slice(s2);
         assert_eq!((f2.seq_start, f2.seq_end, f2.payload), (1020, 1025, b"VWXYZ".as_slice()));
+        ring.commit_detach_conn_fifo(&mut fifo);
+        assert!(fifo.is_empty());
+        assert_eq!(ring.live_count(), 0);
 
         // Part B: End-to-end self-wrap eviction on `try_write_rpc_fast` records
         // `retx_ring_evictions`, `tx_retx_ring_full`, and `tx_fallbacks[RetxRingFull]`
@@ -15020,14 +15037,14 @@ mod tests {
 
     #[test]
     fn perf_275_1_drive_receive_breaks_after_single_fast_rx_burst_with_more_work() {
-        const CONNS: usize = 36;
+        const CONNS: usize = RX_BURST_MAX + 4;
         let to_client = Queue::default();
         let to_server = Queue::default();
         let client_stats = BurstStats::new();
         let server_stats = BurstStats::new();
         let make_cfg = |ip: [u8; 4], local_mac: [u8; 6], peer_mac: [u8; 6]| {
             let mut cfg = NetworkConfig::new(IpAddr::from(ip), 1500);
-            cfg.tcp.max_connections = 64;
+            cfg.tcp.max_connections = 128;
             cfg.tcp.max_listeners = 2;
             cfg.tcp.connection.receive_capacity = 66_048;
             cfg.link = Link::Ethernet {
@@ -15043,8 +15060,10 @@ mod tests {
             0,
         )
         .unwrap();
+        let mut server_cfg = make_cfg([10, 99, 0, 2], SERVER_MAC, CLIENT_MAC);
+        server_cfg.tcp.connection.adaptive_ack = false;
         let mut server = Network::new(
-            make_cfg([10, 99, 0, 2], SERVER_MAC, CLIENT_MAC),
+            server_cfg,
             MockBurstIo::new(&to_server, &to_client, server_stats.clone())
                 .with_tx_completion(ntcp_io::TxCompletion::NextPoll),
             [22; 32],
@@ -15054,7 +15073,7 @@ mod tests {
         enable_rpc_fast(&mut client);
         enable_rpc_fast(&mut server);
 
-        let listener = server.listen(7061, 64).unwrap();
+        let listener = server.listen(7061, 128).unwrap();
         let mut clients = Vec::with_capacity(CONNS);
         for _ in 0..CONNS {
             clients.push(
@@ -15103,11 +15122,15 @@ mod tests {
             pairs.push((cid, sid));
         }
         now += us_to_ticks(&server, 250_000);
-        client.drive(now, BUDGET).unwrap();
-        server.drive(now, BUDGET).unwrap();
+        client
+            .drive(now, WorkBudget::new(128, 128, 128, 128))
+            .unwrap();
+        server
+            .drive(now, WorkBudget::new(128, 128, 128, 128))
+            .unwrap();
         to_client.borrow_mut().clear();
 
-        // Enqueue 36 fast-RX requests (exceeding `RX_BURST_MAX = 32`).
+        // Enqueue `RX_BURST_MAX + 4` fast-RX requests (exceeding `RX_BURST_MAX = 64`).
         for (i, &(cid, _)) in pairs.iter().enumerate() {
             let msg = format!("r{i:03}");
             client.write_turn(cid, msg.as_bytes(), true, || now).unwrap();
@@ -15116,10 +15139,10 @@ mod tests {
 
         let rx_burst_before = server_stats.rx_burst_calls.get();
         let rep = server
-            .drive(now, WorkBudget::new(64, 64, 64, 64))
+            .drive(now, WorkBudget::new(128, 128, 128, 128))
             .unwrap();
-        // P0 Perf #1: `drive(budget.receive=64)` MUST break after 1 32-pkt burst
-        // with all 32 borrowed slots live (0 promoted, 0 delack armed) and `more_work == true`!
+        // P0 Perf #1: `drive(budget.receive=128)` MUST break after 1 `RX_BURST_MAX`-pkt
+        // burst with all borrowed slots live (0 promoted, 0 delack armed) and `more_work == true`!
         assert_eq!(server_stats.rx_burst_calls.get(), rx_burst_before + 1);
         assert_eq!(server.rpc.as_ref().unwrap().active_fast_rx_live, RX_BURST_MAX);
         assert_eq!(server.rpc.as_ref().unwrap().pending_fast_rx_count, 0);
@@ -15127,7 +15150,7 @@ mod tests {
         assert!(rep.more_work);
         assert_eq!(to_server.borrow().len(), CONNS - RX_BURST_MAX);
 
-        // Drain all 32 borrowed slots zero-copy, then next `drive` delivers the remaining 4!
+        // Drain all borrowed slots zero-copy, then next `drive` delivers the remaining 4!
         let mut read_count = 0usize;
         for &(_, sid) in &pairs {
             if let Ok(n) = server.try_read_len(sid, &mut buf)
@@ -15140,7 +15163,7 @@ mod tests {
         assert_eq!(server.rpc.as_ref().unwrap().active_fast_rx_live, 0);
 
         let rep2 = server
-            .drive(now, WorkBudget::new(64, 64, 64, 64))
+            .drive(now, WorkBudget::new(128, 128, 128, 128))
             .unwrap();
         assert_eq!(
             server.rpc.as_ref().unwrap().active_fast_rx_live,
@@ -17438,5 +17461,86 @@ mod tests {
             }
         }
         assert_eq!(got, &flight);
+    }
+
+    #[test]
+    fn audit_328_async_deferred_immediate_ack_piggybacks_on_reply_and_emits_if_unreplied() {
+        let (mut client, mut server, c, s, _to_server, to_client, mut now) =
+            make_graduated_eth_pair(|_| {}, |_| {}, true, 7228);
+        let core_slot = server.connections[s.slot()].value.as_ref().unwrap().core.index() as u32;
+        assert!(
+            server
+                .endpoint
+                .rpc_slot_hot(core_slot)
+                .is_some_and(|h| h.fast_ok())
+        );
+        let imm_before = server.rpc_fast_stats().fast_immediate_acks;
+        let mut buf = [0u8; 256];
+
+        // --- Part A: Async (`NextPoll`) reply piggybacks immediate ACK (0 pure ACKs!) ---
+        client.write_turn(c, b"pipe-1", true, || now).unwrap();
+        client.write_turn(c, b"pipe-2", true, || now).unwrap();
+        now += us_to_ticks(&server, 500);
+        let rep = server.drive(now, BUDGET).unwrap();
+        // Deferred on async device: 0 wire TX during `drive()`, `more_work == true`,
+        // `next_deadline() == Some(now)`, and `fast_immediate_acks` unchanged!
+        assert_eq!(rep.received, 2);
+        assert_eq!(rep.transmitted, 0);
+        assert!(to_client.borrow().is_empty());
+        assert!(rep.more_work);
+        assert_eq!(server.next_deadline(), Some(server.now()));
+        assert_eq!(server.rpc_fast_stats().fast_immediate_acks, imm_before);
+
+        // Read both requests and write a reply in the same poll turn: reply piggybacks ACK!
+        assert_eq!(server.try_read_len(s, &mut buf).unwrap(), 12);
+        assert_eq!(&buf[..12], b"pipe-1pipe-2");
+        let (w, pushed) = server.write_turn(s, b"piggy-ok", true, || now).unwrap();
+        assert_eq!(w, 8);
+        assert_eq!(pushed.unwrap().1.unwrap().transmitted, 1);
+        assert_eq!(to_client.borrow().len(), 1);
+        // Next `drive()` emits ZERO standalone pure ACKs because the reply cleared the bit!
+        let rep_after_reply = server.drive(now, BUDGET).unwrap();
+        assert_eq!(rep_after_reply.transmitted, 0);
+        assert_eq!(server.rpc_fast_stats().fast_immediate_acks, imm_before);
+
+        // Client receives the reply and sees BOTH pipelined requests acknowledged!
+        now += us_to_ticks(&server, 500);
+        client.drive(now, BUDGET).unwrap();
+        assert_eq!(client.try_read_len(c, &mut buf).unwrap(), 8);
+        assert_eq!(&buf[..8], b"piggy-ok");
+        assert_eq!(client.transport_info(c).unwrap().unacked, 0);
+        // Drain client ACK so server returns to idle fast state.
+        now += us_to_ticks(&server, 20_000);
+        client.drive(now, BUDGET).unwrap();
+        server.drive(now, BUDGET).unwrap();
+        to_client.borrow_mut().clear();
+
+        // --- Part B: Async unidirectional receiver (reads without replying) ---
+        // MUST report `more_work == true` + `next_deadline() == Some(now)` and emit
+        // the RFC 5681 §4.2 pure ACK immediately on the next `drive()`!
+        client.write_turn(c, b"uni-01", true, || now).unwrap();
+        client.write_turn(c, b"uni-02", true, || now).unwrap();
+        now += us_to_ticks(&server, 500);
+        let rep_u1 = server.drive(now, BUDGET).unwrap();
+        assert_eq!(rep_u1.received, 2);
+        assert_eq!(rep_u1.transmitted, 0);
+        assert!(to_client.borrow().is_empty());
+        assert!(rep_u1.more_work);
+        assert_eq!(server.next_deadline(), Some(server.now()));
+        assert_eq!(server.rpc_fast_stats().fast_immediate_acks, imm_before);
+
+        // Application reads data without replying; `next_deadline()` stays `Some(now)`.
+        assert_eq!(server.try_read_len(s, &mut buf).unwrap(), 12);
+        assert_eq!(&buf[..12], b"uni-01uni-02");
+        assert_eq!(server.next_deadline(), Some(server.now()));
+
+        // Next `drive()` immediately emits the standalone RFC 5681 §4.2 pure ACK!
+        let rep_u2 = server.drive(now, BUDGET).unwrap();
+        assert_eq!(rep_u2.transmitted, 1);
+        assert_eq!(to_client.borrow().len(), 1);
+        assert_eq!(server.rpc_fast_stats().fast_immediate_acks, imm_before + 1);
+        now += us_to_ticks(&server, 500);
+        client.drive(now, BUDGET).unwrap();
+        assert_eq!(client.transport_info(c).unwrap().unacked, 0);
     }
 }

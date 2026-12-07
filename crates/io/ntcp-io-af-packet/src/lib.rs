@@ -4,9 +4,9 @@ mod timestamp;
 mod vnet;
 use ntcp_io::linux::{received, transmitted};
 use ntcp_io::{
-    PacketIo, PacketLayer, PacketTimestamps, RX_BURST_MAX, ReceivedPacket, RpcTxFlags,
-    RxBurstSlot, RxFrame, TimestampCapabilities, TransmitError, TransmitRequest, TxOutcome,
-    TxPacket, TxTimestampCompletion, TxTimestampRequest,
+    PacketIo, PacketLayer, PacketTimestamps, ReceivedPacket, RpcTxFlags, RxBurstSlot, RxFrame,
+    TimestampCapabilities, TransmitError, TransmitRequest, TxOutcome, TxPacket,
+    TxTimestampCompletion, TxTimestampRequest,
 };
 use std::{
     io,
@@ -16,8 +16,8 @@ use std::{
 pub use timestamp::TimestampConfig;
 use timestamp::{Control, State};
 
-const BURST_MAX: usize = RX_BURST_MAX;
-const BURST_TX_CAP: usize = RX_BURST_MAX;
+const BURST_MAX: usize = 32;
+const BURST_TX_CAP: usize = 32;
 const DEFAULT_BURST_SLOT_CAP: usize = 2048;
 /// Largest interface IP MTU admitted for fixed-slot `recvmmsg` burst reception
 /// (covers 9000 B jumbo frames with 14 B Ethernet + 4 B VLAN headroom while
@@ -1132,6 +1132,7 @@ impl AsRawFd for AfPacket {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use ntcp_io::RX_BURST_MAX;
 
     pub(crate) fn backpressure(a: &mut impl PacketIo, b: &mut impl PacketIo) {
         let mut out = [0; 1024];

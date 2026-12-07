@@ -1027,6 +1027,7 @@ impl<P: PacketIo> FreshEgress<'_, P> {
     // back to scalar `offer_fresh_transmit` or the reserved scheduler.
     // Returns `Ok(Some(res))` when the group submitted or the owner was empty,
     // `Ok(None)` when unavailable (zero TCP state mutated).
+    #[cold]
     #[inline(never)]
     fn try_offer_fresh_group(
         &mut self,

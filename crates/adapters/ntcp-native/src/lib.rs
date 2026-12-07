@@ -301,7 +301,7 @@ impl ConnectionTurn<'_> {
     /// Non-generic plain write shared by `write_turn` and non-timestamped
     /// `try_write` so `Endpoint::write_stream_checked` is monomorphized ONCE
     /// instead of four times (`write<()>`/`write<u64>` × `{closure#0}`/`{closure#1}`).
-    #[inline(never)]
+    #[inline]
     fn write_plain(
         &mut self,
         endpoint: &mut Endpoint,

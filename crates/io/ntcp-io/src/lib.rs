@@ -313,7 +313,7 @@ pub enum BorrowedFrame {
 }
 
 /// Maximum packets returned in one burst RX call.
-pub const RX_BURST_MAX: usize = 32;
+pub const RX_BURST_MAX: usize = 64;
 
 /// One packet slot borrowed directly from a backend's active RX burst ring.
 ///
