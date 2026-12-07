@@ -812,60 +812,107 @@ impl Host {
         metadata: RxPacketMetadata,
     ) -> Result<(), Error> {
         let bytes = tcp.bytes();
-        let (_, destination) = tcp.addresses();
-        let lro = metadata.tcp_segment_size.is_some();
-        let local = crate::LocalDestination {
-            link: context.link,
-            address: destination,
-            revision: self.paths.revision(),
+        let Some(header) = bytes.first_chunk::<{ ntcp_ip::IPV4_HEADER }>() else {
+            return Err(Error::Codec(ntcp_ip::Error::Truncated));
         };
-        let uncached = if let Some((key, port)) = self.plain_ingress
-            && key == local
-            && (!lro || port.gro)
-            && bytes.len()
-                <= if lro {
-                    usize::from(u16::MAX)
-                } else {
-                    port.max_ip_packet
-                }
+        let destination =
+            core::net::Ipv4Addr::from([header[16], header[17], header[18], header[19]]);
+        self.admit_plain_tcp_inner(endpoint, context, now, bytes, destination, metadata)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn invalid_context_err() -> Result<(), Error> {
+        Err(Error::InvalidContext)
+    }
+
+    #[inline]
+    fn admit_plain_tcp_inner(
+        &mut self,
+        endpoint: &ntcp::Endpoint,
+        context: IngressContext,
+        now: Instant,
+        bytes: &[u8],
+        destination: core::net::Ipv4Addr,
+        metadata: RxPacketMetadata,
+    ) -> Result<(), Error> {
+        let revision = self.paths.revision();
+        if let Some(cached) = self.plain_ingress
+            && cached.matches(context.link, destination, revision)
         {
-            None
-        } else {
-            let port = self.port(context.link)?.receive;
-            let max_len = if lro && port.gro {
-                usize::from(u16::MAX)
+            let max_len = if metadata.tcp_segment_size.is_none() {
+                cached.max_ip_packet
             } else {
-                port.max_ip_packet
+                cached.max_lro_packet
             };
-            if bytes.len() > max_len {
-                return Err(Error::Unsupported);
+            if bytes.len() <= usize::from(max_len) {
+                // A cached entry identifies a link on this host.
+                debug_assert_eq!(context.context(), self.paths.context());
+                if endpoint.managed_context() == Some(context.context()) {
+                    return Ok(());
+                }
+                return Self::invalid_context_err();
             }
-            if port.ipv4.source_routes().is_none() {
-                return Err(self.version_refused(now, bytes, DropReason::UnhandledProto));
-            }
-            let ip_destination = core::net::IpAddr::V4(destination);
-            let owned = crate::LocalDestination {
-                link: local.link,
-                address: ip_destination,
-                revision: local.revision,
-            };
-            if self.local.get() != Some(owned) {
-                self.owned_in_context(context, ip_destination)?;
-            }
-            Some(port)
+        }
+        self.admit_plain_tcp_slow(
+            endpoint,
+            context,
+            now,
+            bytes,
+            destination,
+            revision,
+            metadata.tcp_segment_size.is_some(),
+        )
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn admit_plain_tcp_slow(
+        &mut self,
+        endpoint: &ntcp::Endpoint,
+        context: IngressContext,
+        now: Instant,
+        bytes: &[u8],
+        destination: core::net::Ipv4Addr,
+        revision: u64,
+        lro: bool,
+    ) -> Result<(), Error> {
+        let port = self.port(context.link)?.receive;
+        let max_len = if lro && port.gro {
+            usize::from(u16::MAX)
+        } else {
+            port.max_ip_packet
         };
-        // Both the current cache entry and port lookup identify this host's link.
+        if bytes.len() > max_len {
+            return Err(Error::Unsupported);
+        }
+        if port.ipv4.source_routes().is_none() {
+            return Err(self.version_refused(now, bytes, DropReason::UnhandledProto));
+        }
+        let ip_destination = core::net::IpAddr::V4(destination);
+        let owned = crate::LocalDestination {
+            link: context.link,
+            address: ip_destination,
+            revision,
+        };
+        if self.local.get() != Some(owned) {
+            self.owned_in_context(context, ip_destination)?;
+        }
         debug_assert_eq!(context.context(), self.paths.context());
         if endpoint.managed_context() != Some(context.context()) {
             return Err(Error::InvalidContext);
         }
-        if let Some(port) = uncached {
-            self.owned_on_link(context, destination.into())?;
-            if lro && !port.gro {
-                return Err(Error::Unsupported);
-            }
-            self.plain_ingress = Some((local, port));
+        self.owned_on_link(context, ip_destination)?;
+        if lro && !port.gro {
+            return Err(Error::Unsupported);
         }
+        self.plain_ingress = Some(crate::PlainIngressV4::from_port(
+            context.link,
+            destination,
+            revision,
+            port,
+        ));
         Ok(())
     }
 
@@ -883,16 +930,23 @@ impl Host {
         metadata: RxPacketMetadata,
         outgoing_dscp: u8,
     ) -> Result<InputDisposition, Error> {
-        self.admit_plain_tcp(endpoint, context, now, tcp, metadata)?;
-        let (source, destination) = tcp.addresses();
+        let bytes = tcp.bytes();
+        let Some((header, payload)) = bytes.split_first_chunk::<{ ntcp_ip::IPV4_HEADER }>() else {
+            return Err(Error::Codec(ntcp_ip::Error::Truncated));
+        };
+        let source = core::net::Ipv4Addr::from([header[12], header[13], header[14], header[15]]);
+        let destination =
+            core::net::Ipv4Addr::from([header[16], header[17], header[18], header[19]]);
+        let traffic_class = header[1];
+        self.admit_plain_tcp_inner(endpoint, context, now, bytes, destination, metadata)?;
         self.make_binding_room(endpoint)?;
         let disposition = endpoint.input_plain_ipv4_tcp_backed(
             now,
             context.link,
             source,
             destination,
-            tcp.traffic_class(),
-            tcp.payload(),
+            traffic_class,
+            payload,
             frame,
             metadata,
             outgoing_dscp,
@@ -915,57 +969,101 @@ impl Host {
         tcp: ntcp_ip6::PlainTcp6<'_>,
         metadata: RxPacketMetadata,
     ) -> Result<(), Error> {
-        const MAX_IPV6_LRO: usize = ntcp_ip6::IPV6_HEADER + u16::MAX as usize;
         let bytes = tcp.bytes();
-        let (_, destination) = tcp.addresses();
-        let lro = metadata.tcp_segment_size.is_some();
-        let local = crate::LocalDestination {
-            link: context.link,
-            address: destination,
-            revision: self.paths.revision(),
+        let Some(header) = bytes.first_chunk::<{ ntcp_ip6::IPV6_HEADER }>() else {
+            return Err(Error::Codec(ntcp_ip::Error::Truncated));
         };
-        let uncached = if let Some((key, port)) = self.plain_ingress6
-            && key == local
-            && (!lro || port.gro)
-            && bytes.len() <= if lro { MAX_IPV6_LRO } else { port.max_ip_packet }
+        let destination = core::net::Ipv6Addr::from(<[u8; 16]>::try_from(&header[24..40]).unwrap());
+        self.admit_plain_tcp6_inner(endpoint, context, now, bytes, destination, metadata)
+    }
+
+    #[inline]
+    fn admit_plain_tcp6_inner(
+        &mut self,
+        endpoint: &ntcp::Endpoint,
+        context: IngressContext,
+        now: Instant,
+        bytes: &[u8],
+        destination: core::net::Ipv6Addr,
+        metadata: RxPacketMetadata,
+    ) -> Result<(), Error> {
+        let revision = self.paths.revision();
+        if let Some(cached) = self.plain_ingress6
+            && cached.matches(context.link, destination, revision)
         {
-            None
-        } else {
-            let port = self.port(context.link)?.receive;
-            let max_len = if lro && port.gro {
-                MAX_IPV6_LRO
+            let max_len = if metadata.tcp_segment_size.is_none() {
+                cached.max_ip_packet
             } else {
-                port.max_ip_packet
+                cached.max_lro_packet
             };
-            if bytes.len() > max_len {
-                return Err(Error::Unsupported);
+            if bytes.len() <= max_len as usize {
+                debug_assert_eq!(context.context(), self.paths.context());
+                if endpoint.managed_context() == Some(context.context()) {
+                    return Ok(());
+                }
+                return Self::invalid_context_err();
             }
-            if port.ipv6 == crate::Ipv6Receive::Disabled {
-                return Err(self.version_refused(now, bytes, DropReason::Ipv6Disabled));
-            }
-            let ip_destination = core::net::IpAddr::V6(destination);
-            let owned = crate::LocalDestination {
-                link: local.link,
-                address: ip_destination,
-                revision: local.revision,
-            };
-            if self.local.get() != Some(owned) {
-                self.owned_in_context(context, ip_destination)?;
-            }
-            Some(port)
+        }
+        self.admit_plain_tcp6_slow(
+            endpoint,
+            context,
+            now,
+            bytes,
+            destination,
+            revision,
+            metadata.tcp_segment_size.is_some(),
+        )
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn admit_plain_tcp6_slow(
+        &mut self,
+        endpoint: &ntcp::Endpoint,
+        context: IngressContext,
+        now: Instant,
+        bytes: &[u8],
+        destination: core::net::Ipv6Addr,
+        revision: u64,
+        lro: bool,
+    ) -> Result<(), Error> {
+        const MAX_IPV6_LRO: usize = ntcp_ip6::IPV6_HEADER + u16::MAX as usize;
+        let port = self.port(context.link)?.receive;
+        let max_len = if lro && port.gro {
+            MAX_IPV6_LRO
+        } else {
+            port.max_ip_packet
         };
-        // Both the current cache entry and port lookup identify this host's link.
+        if bytes.len() > max_len {
+            return Err(Error::Unsupported);
+        }
+        if port.ipv6 == crate::Ipv6Receive::Disabled {
+            return Err(self.version_refused(now, bytes, DropReason::Ipv6Disabled));
+        }
+        let ip_destination = core::net::IpAddr::V6(destination);
+        let owned = crate::LocalDestination {
+            link: context.link,
+            address: ip_destination,
+            revision,
+        };
+        if self.local.get() != Some(owned) {
+            self.owned_in_context(context, ip_destination)?;
+        }
         debug_assert_eq!(context.context(), self.paths.context());
         if endpoint.managed_context() != Some(context.context()) {
             return Err(Error::InvalidContext);
         }
-        if let Some(port) = uncached {
-            self.owned_on_link(context, destination.into())?;
-            if lro && !port.gro {
-                return Err(Error::Unsupported);
-            }
-            self.plain_ingress6 = Some((local, port));
+        self.owned_on_link(context, ip_destination)?;
+        if lro && !port.gro {
+            return Err(Error::Unsupported);
         }
+        self.plain_ingress6 = Some(crate::PlainIngressV6::from_port(
+            context.link,
+            destination,
+            revision,
+            port,
+        ));
         Ok(())
     }
 
@@ -984,15 +1082,25 @@ impl Host {
         metadata: RxPacketMetadata,
         outgoing_dscp: u8,
     ) -> Result<InputDisposition, Error> {
-        self.admit_plain_tcp6(endpoint, context, now, tcp, metadata)?;
+        let bytes = tcp.bytes();
+        let Some((header, payload)) = bytes.split_first_chunk::<{ ntcp_ip6::IPV6_HEADER }>() else {
+            return Err(Error::Codec(ntcp_ip::Error::Truncated));
+        };
+        let source = core::net::Ipv6Addr::from(<[u8; 16]>::try_from(&header[8..24]).unwrap());
+        let destination = core::net::Ipv6Addr::from(<[u8; 16]>::try_from(&header[24..40]).unwrap());
+        let traffic_class = (header[0] << 4) | (header[1] >> 4);
+        self.admit_plain_tcp6_inner(endpoint, context, now, bytes, destination, metadata)?;
         self.make_binding_room(endpoint)?;
         let disposition = endpoint.input_backed_with_path_provider(
             now,
             context.link,
-            tcp.ip(),
-            tcp.traffic_class(),
+            IpMetadata {
+                source: IpAddr::V6(source),
+                destination: IpAddr::V6(destination),
+            },
+            traffic_class,
             None,
-            tcp.payload(),
+            payload,
             frame,
             metadata,
             outgoing_dscp,

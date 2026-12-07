@@ -773,32 +773,117 @@ struct LocalDestination<A = IpAddr> {
     address: A,
     revision: u64,
 }
-// A connected send reads the end of `dst` and most of what follows it, six
-// cache lines of a line-aligned binding; `registration` and `ports` are
-// cold.
+// Cached option-free IPv4 TCP ingress admission (`Host::plain_ingress`).
+// Packed to 40 bytes (using `LinkId`'s `NonZeroU64` generation niche for
+// `Option`) so `plain_ingress` and `free_bindings` (24 bytes) share
+// Cache Line 0 of `Host`.
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub(crate) struct PlainIngressV4 {
+    pub(crate) link: LinkId,
+    pub(crate) revision: u64,
+    pub(crate) address: core::net::Ipv4Addr,
+    pub(crate) max_ip_packet: u16,
+    // `u16::MAX` when the cached port advertises `gro`, else `0` (so any
+    // validated `PlainTcp` >= 20 B fails `bytes.len() <= max_lro_packet`
+    // and falls back to `admit_plain_tcp_slow`).
+    pub(crate) max_lro_packet: u16,
+}
+impl PlainIngressV4 {
+    #[inline]
+    pub(crate) fn from_port(
+        link: LinkId,
+        address: core::net::Ipv4Addr,
+        revision: u64,
+        port: ReceiveCapabilities,
+    ) -> Self {
+        Self {
+            link,
+            revision,
+            address,
+            // Every validated IPv4 `PlainTcp` datagram has wire length <= u16::MAX,
+            // so saturating at u16::MAX preserves `bytes.len() <= port.max_ip_packet`.
+            max_ip_packet: port.max_ip_packet.min(u16::MAX as usize) as u16,
+            max_lro_packet: if port.gro { u16::MAX } else { 0 },
+        }
+    }
+
+    #[inline]
+    pub(crate) fn matches(
+        self,
+        link: LinkId,
+        address: core::net::Ipv4Addr,
+        revision: u64,
+    ) -> bool {
+        self.revision == revision && self.link == link && self.address == address
+    }
+}
+// Cached extension-free IPv6 TCP ingress admission (`Host::plain_ingress6`).
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub(crate) struct PlainIngressV6 {
+    pub(crate) link: LinkId,
+    pub(crate) revision: u64,
+    pub(crate) address: core::net::Ipv6Addr,
+    pub(crate) max_ip_packet: u32,
+    // `IPV6_HEADER + u16::MAX` when the cached port advertises `gro`, else `0`.
+    pub(crate) max_lro_packet: u32,
+}
+impl PlainIngressV6 {
+    #[inline]
+    pub(crate) fn from_port(
+        link: LinkId,
+        address: core::net::Ipv6Addr,
+        revision: u64,
+        port: ReceiveCapabilities,
+    ) -> Self {
+        const MAX_IPV6_LRO: u32 = (ntcp_ip6::IPV6_HEADER + u16::MAX as usize) as u32;
+        Self {
+            link,
+            revision,
+            address,
+            max_ip_packet: port.max_ip_packet.min(u32::MAX as usize) as u32,
+            max_lro_packet: if port.gro { MAX_IPV6_LRO } else { 0 },
+        }
+    }
+
+    #[inline]
+    pub(crate) fn matches(
+        self,
+        link: LinkId,
+        address: core::net::Ipv6Addr,
+        revision: u64,
+    ) -> bool {
+        self.revision == revision && self.link == link && self.address == address
+    }
+}
+const _: () = assert!(core::mem::size_of::<Option<PlainIngressV4>>() == 40);
+// Hot connected-TX fields (`egress`, `owner`, `ports`, `hop_limit`, `ecn`)
+// occupy Cache Line 0 of a line-aligned binding, followed immediately by
+// `neighbor`, `moved`, and `prepared`; `dst` and `registration` stay cold.
 #[derive(Clone, Copy)]
 #[repr(C, align(64))]
 struct Binding {
-    registration: Option<Registration>,
+    // What `connected_frame` last checked in full for `dst`.
+    egress: Option<Egress>,
+    owner: Option<ConnectionId>,
     // The connection's local and remote ports, which with its path's
     // addresses name it in a quote (`redirected_path`).
     ports: (u16, u16),
     // Most recently observed connection IPv4 hop limit and ECN bits (packed
-    // into the padding bytes following `ports`, keeping `Binding` size unchanged).
+    // into Cache Line 0 right after `ports`).
     hop_limit: u8,
     ecn: u8,
-    // The egress decision `refresh` last checked in full for `prepared`.
-    dst: Option<Dst>,
-    owner: Option<ConnectionId>,
     // The next hop's link-layer address `resolve_neighbor` last found
     // connected.
     neighbor: Option<NeighborDst>,
-    prepared: PreparedPath,
     // When the binding last moved to another path incarnation: data its
     // owner sent until then left on another path.
     moved: Option<Instant>,
-    // What `connected_frame` last checked in full for `dst`.
-    egress: Option<Egress>,
+    prepared: PreparedPath,
+    // The egress decision `refresh` last checked in full for `prepared`.
+    dst: Option<Dst>,
+    registration: Option<Registration>,
 }
 impl Binding {
     fn rebind(&mut self, prepared: PreparedPath, now: Instant) {
@@ -906,44 +991,52 @@ struct Lease {
 /// No socket/peer limits or TCP delivery evidence enter the shared service.
 /// All tables are allocated fallibly once; packet/factory operations allocate
 /// only through the Endpoint's independently bounded transport allocator.
+#[repr(C, align(64))]
 pub struct Host {
+    // --- Cache Line 0 (0x00..0x3f): hot plain-TCP RX (`receive_plain_tcp`) ---
+    // A registered port's receive profile is immutable over its link
+    // generation. A matching destination and path revision also retain
+    // the source-ownership checks made for an option-free TCP datagram.
+    plain_ingress: Option<PlainIngressV4>,
+    // The unoccupied `bindings` records, taken from the end: checked on every
+    // plain-TCP receive (`make_binding_room`) and placed alongside
+    // `plain_ingress` in Cache Line 0.
+    free_bindings: Vec<usize>,
+    // --- Cache Line 1 (0x40..0x7f): hot connected TX (`connected_frame`) ---
+    // Per endpoint connection slot (`ConnectionId::index`), the binding its
+    // owner generation committed, if any; sized when attached.
+    owner_bindings: Vec<Option<usize>>,
+    bindings: Vec<Option<Binding>>,
+    // Latest caller time seen by a submission or collection; only used to
+    // skip burying history that has already expired.
+    now: Instant,
+    // The endpoint's reclaim count when the last collection completed.
+    reclaimed: u64,
+    // --- Cache Line 2+: shared hot neighbor/path state ---
+    ipv4_neighbors: arp::Ipv4Backend,
+    paths: PathService,
+    // --- Cold / secondary host state ---
+    plain_ingress6: Option<PlainIngressV6>,
     // Process-unique identity binding issued administration capabilities.
     instance: u64,
     // Owner search aging (RFC 4821 section 7.3, RFC 1191/8201 aging
     // timer) for every TCP connection with PLPMTUD; None until set.
     search_aging: Option<ntcp::SearchAging>,
-    paths: PathService,
     ports: Vec<Option<Port>>,
     // The destination last found to be a source owned on a link, and the
     // path revision it was found at (`owned_on_link`).
     local: Cell<Option<LocalDestination>>,
-    // A registered port's receive profile is immutable over its link
-    // generation. A matching destination and path revision also retain
-    // the source-ownership checks made for an option-free TCP datagram.
-    plain_ingress: Option<(LocalDestination<core::net::Ipv4Addr>, ReceiveCapabilities)>,
-    plain_ingress6: Option<(LocalDestination<core::net::Ipv6Addr>, ReceiveCapabilities)>,
-    bindings: Vec<Option<Binding>>,
     // Occupied `bindings` records: what service and collection passes and
     // owner lookups visit.
     live_bindings: Live,
-    // The unoccupied `bindings` records, taken from the end, and the
-    // occupied ones no connection has committed yet: a factory finds its
-    // record, and a commit or cancel its own, without a pass over the
-    // bindings.
-    free_bindings: Vec<usize>,
+    // Occupied `bindings` records no connection has committed yet: a factory
+    // finds its record, and a commit or cancel its own, without a pass over
+    // the bindings.
     provisional: Live,
-    // Per endpoint connection slot (`ConnectionId::index`), the binding its
-    // owner generation committed, if any; sized when attached.
-    owner_bindings: Vec<Option<usize>>,
     // Committed bindings yet to adopt the owner search aging, and those
     // whose owners hold results to publish.
     unaged: Live,
     unpublished: Live,
-    // The endpoint's reclaim count when the last collection completed.
-    reclaimed: u64,
-    // Reclaimed connections and bindings collection has looked at.
-    #[cfg(test)]
-    collect_visits: u64,
     // Per PathService client slot (`ClientId::index`), the binding or
     // datagram flow it serves, which a change service pass brings a dirty
     // client taken from the service's queue to.
@@ -962,14 +1055,10 @@ pub struct Host {
     identifiers: Allocator,
     adjunct: Adjunct,
     neighbors: NdTables<discovery::HeldOutput>,
-    ipv4_neighbors: arp::Ipv4Backend,
     // Addresses ND ingress found duplicate since the last
     // `service_neighbors` report, which carries them to the owner.
     unreported_duplicates: usize,
     entropy: Option<Entropy>,
-    // Latest caller time seen by a submission or collection; only used to
-    // skip burying history that has already expired.
-    now: Instant,
     timebase: ntcp::CallerTimebase,
     attached: bool,
     // `ipv4_header_errors`.
@@ -980,7 +1069,21 @@ pub struct Host {
     rpc_egress_endpoint_dirty: bool,
     // What this Host discarded without returning an error, by reason.
     pub(crate) drops: ntcp::DropRecorder,
+    // Reclaimed connections and bindings collection has looked at.
+    #[cfg(test)]
+    collect_visits: u64,
 }
+const _: () = {
+    assert!(core::mem::offset_of!(Host, plain_ingress) == 0);
+    assert!(core::mem::offset_of!(Host, free_bindings) == 40);
+    assert!(core::mem::offset_of!(Host, owner_bindings) == 64);
+    assert!(core::mem::offset_of!(Host, bindings) == 88);
+    assert!(core::mem::offset_of!(Host, now) == 112);
+    assert!(core::mem::offset_of!(Host, reclaimed) == 120);
+    assert!(core::mem::offset_of!(Binding, egress) == 0);
+    assert!(core::mem::size_of::<Option<Egress>>() == 32);
+    assert!(core::mem::offset_of!(Binding, owner) == 32);
+};
 
 /// The IP header plan of output on one path (`Host::header_plan`).
 #[derive(Clone, Copy, Debug)]
@@ -2294,6 +2397,8 @@ impl Host {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     fn apply_progress(&mut self, endpoint: &mut Endpoint) {
         while let Some(progress) = endpoint.next_managed_progress() {
             let Some(index) = self.binding_index(progress.owner) else {
@@ -2688,15 +2793,22 @@ impl Host {
         Ok(disposition)
     }
 
-    fn make_binding_room(&mut self, endpoint: &mut Endpoint) -> Result<(), Error> {
+    #[inline]
+    fn make_binding_room(&mut self, endpoint: &Endpoint) -> Result<(), Error> {
         // Bindings cover every Endpoint slot plus one provisional factory,
         // so a full table can only hold generations this embedding has not
         // yet collected. Reclaim them before a factory needs one, rather
         // than reporting admissible input as a capacity failure.
         if self.free_bindings.is_empty() {
-            self.collect(endpoint)?;
+            return self.collect_binding_room(endpoint);
         }
         Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn collect_binding_room(&mut self, endpoint: &Endpoint) -> Result<(), Error> {
+        self.collect(endpoint)
     }
 
     /// The single ICMP classification/dispatch path. The error is admitted on
@@ -3350,16 +3462,17 @@ impl Host {
         else {
             return self.checked_frame::<LIVE>(index, ip, dscp, destination, now, matches, fits);
         };
-        let dst = binding.dst.as_ref().unwrap();
         let snapshot = &binding.prepared.snapshot;
         #[cfg(debug_assertions)]
         {
+            let dst = binding.dst.as_ref().unwrap();
             let held = self.held_matching_dst(binding, matches);
             debug_assert!(held.is_some_and(|held| held.route == dst.route));
         }
         #[cfg(not(debug_assertions))]
         let _ = matches;
         let on_route = || {
+            let dst = binding.dst.as_ref().unwrap();
             ip.destination == dst.route.forwarding_destination
                 && packet_on_path(snapshot, *ip, dscp)
         };
@@ -5126,7 +5239,7 @@ mod commit7_cache_tests {
         let (mut a, mut b, c, s) = connect_pair();
 
         // Handshake already populated `b.0.plain_ingress` for (b.2.link(), B_IP, rev).
-        let (cached_key, _) = b.0.plain_ingress.expect("plain_ingress should be populated");
+        let cached_key = b.0.plain_ingress.expect("plain_ingress should be populated");
         assert_eq!(cached_key.link, b.2.link());
         assert_eq!(cached_key.address, B_IP);
         assert_eq!(cached_key.revision, b.0.paths.revision());
@@ -6804,7 +6917,7 @@ mod commit7_cache_tests {
         }
         let server = b.1.accept(listener).unwrap();
         // Handshake populated plain_ingress6 cache for B.
-        let (cached, _) = b.0.plain_ingress6.expect("plain_ingress6 populated");
+        let cached = b.0.plain_ingress6.expect("plain_ingress6 populated");
         assert_eq!(cached.link, b.2.link());
         assert_eq!(cached.address, V6_B);
 
