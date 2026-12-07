@@ -7423,11 +7423,11 @@ impl Endpoint {
         }
     }
 
-    /// Single non-generic compiled copy-write body shared by every generic
-    /// `write_copy_checked<T, E, F>` instantiation (`ConnectionTurn::write<()>` /
-    /// `<u64>`, `write_copy`, `write_with_options`, etc.), keeping cold growth,
-    /// clock-advance, and waiter paths out of the hot L1i footprint.
-    #[inline(never)]
+    /// Non-generic copy-write body shared by `write_copy_checked<T, E, F>`
+    /// instantiations, with all cold growth, clock-advance, and waiter paths
+    /// outlined (`#[cold] #[inline(never)]`) so hot normal writes stay
+    /// contiguous in L1i.
+    #[inline]
     fn write_copy_body(
         &mut self,
         id: ConnectionId,

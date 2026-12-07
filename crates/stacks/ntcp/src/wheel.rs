@@ -598,7 +598,7 @@ impl SocketWheel {
         }
     }
 
-    #[inline]
+    #[inline(never)]
     fn update_first_cache(&self, id: u32, deadline: Option<u64>) {
         if self.armed_count == 0 {
             self.first_valid.set(true);
@@ -633,8 +633,8 @@ impl SocketWheel {
     }
 
     /// Arm, lazily re-arm, or lazily cancel socket `index`'s deadline.
-    /// Keep only the unchanged no-op check inline so hot callers (`TimerTurn::refresh`,
-    /// `offer_fresh_in_turn`, `write_copy_body`, `refresh_in_turn`) stay compact in L1i.
+    /// Keep `set_changed` inline so hot deadline updates stay contiguous in L1i
+    /// while `update_first_cache` and `refile_slot` stay out of line.
     #[inline]
     pub(crate) fn set(&mut self, index: usize, deadline: Option<u64>) {
         if self.slots[index].deadline != deadline {
@@ -642,7 +642,7 @@ impl SocketWheel {
         }
     }
 
-    #[inline(never)]
+    #[inline]
     fn set_changed(&mut self, index: usize, deadline: Option<u64>) {
         let due_list = self.due_list();
         let tick_shift = self.tick_shift;
