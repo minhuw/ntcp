@@ -31,8 +31,8 @@ pub use delack::{
     LazyRpcDelayedAckRing, RPC_DELACK_MAX_SLOTS, RPC_DELACK_MIN_SLOTS, RpcDelayedAckRing,
 };
 pub use handoff::{
-    HandoffOutcome, HandoffTracker, inject_conn_tx_fifo_to_cold, inject_pending_fast_rx_to_cold,
-    sync_core_slot_to_cold,
+    HandoffOutcome, HandoffTracker, MAX_PENDING_PTB_BYTES, PendingIcmpPtb,
+    inject_conn_tx_fifo_to_cold, inject_pending_fast_rx_to_cold, sync_core_slot_to_cold,
 };
 pub use retx::{
     ConnTxFifo, LazyRpcRetxRing, RPC_RETX_INIT_SLOTS, RPC_RETX_MAX_SLOTS, RPC_RETX_MIN_SLOTS,
@@ -41,6 +41,26 @@ pub use retx::{
 pub use rx::PendingFastRx;
 
 use ntcp::{CallerTimebase, Instant, TimestampGranularity};
+
+/// Parse a diagnostic `NTCP_RPC_FAST` environment variable value.
+/// Returns `true` when explicitly disabled (`"0"`, `"false"`, or `"off"`,
+/// ASCII case-insensitive after trimming whitespace); all other values keep
+/// the RPC fast path enabled (`false`).
+#[inline]
+pub fn parse_rpc_fast_env_disabled(value: &str) -> bool {
+    let v = value.trim();
+    v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off")
+}
+
+/// Returns `true` when the diagnostic runtime switch `NTCP_RPC_FAST`
+/// explicitly disables the RPC fast path (`"0"`, `"false"`, or `"off"`,
+/// case-insensitive). Unset or any other value keeps the fast path ON.
+#[inline]
+pub fn rpc_fast_env_disabled() -> bool {
+    std::env::var_os("NTCP_RPC_FAST")
+        .and_then(|v| v.to_str().map(parse_rpc_fast_env_disabled))
+        .unwrap_or(false)
+}
 
 /// Fallible allocation or invalid-capacity error returned by ring constructors.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

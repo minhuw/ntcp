@@ -18,7 +18,7 @@ use ntcp_host::{
 use ntcp_io::{RpcTxFlags, RxBurstSlot, RxFrame, TransmitError, TxOutcome};
 use ntcp_rpc_fast::{
     ConnTxFifo, HandoffOutcome, HandoffTracker, LazyRpcDelayedAckRing, LazyRpcRetxRing,
-    PendingFastRx, RPC_RETX_SLOT_BYTES, RpcClockCache, RpcDelayedAckRing,
+    PendingFastRx, PendingIcmpPtb, RPC_RETX_SLOT_BYTES, RpcClockCache, RpcDelayedAckRing,
     complete_tcp_checksum_from_pseudo, copy_small_slice, sync_core_slot_to_cold, ticks_from_us,
 };
 
@@ -559,8 +559,12 @@ impl Owner {
                 // `Owner::socket_fast_eligible` (SO_MARK, IP_PMTUDISC_DONT,
                 // TCP_NOTSENT_LOWAT, SO_TIMESTAMPING, read window ACKs).
                 let _ = self.endpoint.rpc_invalidate_slot(core_slot);
+                let pending_ptb = self.fast.handoff.take_pending_ptb(core_slot);
                 self.fast.handoff.clear(core_slot);
                 self.fast.stats.fast_handoffs += 1;
+                if let Some(ptb) = pending_ptb {
+                    self.replay_pending_ptb(ptb, now);
+                }
                 if let Some(cid) = self.endpoint.rpc_connection_id(core_slot)
                     && let Some(sock_id) = self.connection_socket(cid)
                 {
@@ -569,6 +573,37 @@ impl Owner {
                 true
             }
             HandoffOutcome::Blocked => false,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn replay_pending_ptb(&mut self, ptb: PendingIcmpPtb, now: u64) {
+        if let (Some(env), Some(host)) = (ptb.envelope, self.host.as_mut()) {
+            if let Some(datagram) = env.datagram(&ptb.datagram) {
+                let _ = host.input_icmp_datagram(&mut self.endpoint, now, datagram);
+                if host.rpc_egress_table().is_none() && self.fast.has_live_state() {
+                    let _ = self.sync_all_fast_to_cold(now);
+                }
+            }
+            return;
+        }
+        if let Ok(feedback) = ntcp_icmp::decode_icmp(&ptb.datagram)
+            && feedback.kind == ntcp_icmp::FeedbackKind::PacketTooBig
+        {
+            let q = feedback.quoted;
+            let tuple = ntcp::Tuple {
+                local: SocketAddr::new(q.ip.source, q.source_port),
+                remote: SocketAddr::new(q.ip.destination, q.destination_port),
+            };
+            let _ = self.endpoint.pmtu_feedback(
+                now,
+                tuple,
+                q.sequence,
+                q.ip_packet_len,
+                q.ip_header_len,
+                feedback.candidate_mtu.unwrap_or(0),
+            );
         }
     }
 
@@ -591,7 +626,12 @@ impl Owner {
 
     #[cold]
     #[inline(never)]
-    pub(super) fn sync_fast_for_icmp_bytes(&mut self, ip_bytes: &[u8], now: u64) -> bool {
+    pub(super) fn sync_fast_for_icmp_bytes(
+        &mut self,
+        ip_bytes: &[u8],
+        envelope: Option<ntcp_host::ProcessedEnvelope>,
+        now: u64,
+    ) -> bool {
         if !self.fast.initialized || ip_bytes.len() < 28 || (ip_bytes[0] >> 4) != 4 {
             return true;
         }
@@ -600,6 +640,7 @@ impl Owner {
             return true;
         }
         let icmp_type = ip_bytes[ihl];
+        let icmp_code = ip_bytes[ihl + 1];
         // Echo Request (8), Echo Reply (0), and RFC 6633 Source Quench (4)
         // MUST NOT alter TCP connection state.
         if icmp_type == 8 || icmp_type == 0 || icmp_type == 4 {
@@ -613,8 +654,9 @@ impl Owner {
         // validate quoted IPv4+TCP 4-tuple and RFC 5927 §4.1 sequence window
         // before syncing only the matching connection (never demote unrelated
         // connections on foreign/uncorrelated ICMP traffic). Returns `false`
-        // if handoff is OOM-blocked so callers drop the ICMP rather than
-        // evaluating it against stale cold state.
+        // if handoff is OOM-blocked; for ICMPv4 PTB (type 3, code 4) retains
+        // the tightest next_hop_mtu datagram on `HandoffTracker` so retry
+        // replays it through `Host::input_icmp_datagram` without dropping PMTUD.
         let quoted = &ip_bytes[ihl + 8..];
         if quoted.len() >= 28 && (quoted[0] >> 4) == 4 {
             let q_ihl = usize::from(quoted[0] & 0x0f) * 4;
@@ -642,13 +684,26 @@ impl Owner {
                     let core_slot = cid.index() as u32;
                     // Match `Connection::quote_in_window` / Linux `tcp_v4_err`:
                     // accept `SND.UNA <= seq <= SND.NXT` (including 0-flight pure
-                    // ACKs quoting `seq == snd_nxt`).
+                    // ACKs quoting `seq == snd_nxt`, and live blocked flights).
                     let in_window = self.endpoint.rpc_slot_hot(core_slot).is_none_or(|hot| {
-                        !hot.fast_ok()
+                        (!hot.fast_ok() && !hot.has_flight())
                             || q_seq.wrapping_sub(hot.snd_una) <= hot.snd_nxt.wrapping_sub(hot.snd_una)
                     });
                     if in_window {
-                        return self.sync_fast_conn_to_cold(cid, now);
+                        if !self.sync_fast_conn_to_cold(cid, now) {
+                            if icmp_type == 3 && icmp_code == 4 {
+                                let next_hop_mtu =
+                                    u16::from_be_bytes([ip_bytes[ihl + 6], ip_bytes[ihl + 7]]);
+                                self.fast.handoff.record_pending_ptb_with_envelope(
+                                    core_slot,
+                                    next_hop_mtu,
+                                    envelope,
+                                    ip_bytes,
+                                );
+                            }
+                            return false;
+                        }
+                        return true;
                     }
                 }
             }

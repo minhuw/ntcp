@@ -334,6 +334,7 @@ fn make_eth_owner(
 ) -> (Owner, Arc<Mutex<MockEthWire>>) {
     let wire = Arc::new(Mutex::new(MockEthWire::default()));
     let mut cfg = SocketConfig::new("eth0", local_ip);
+    cfg.socket.rpc_fast = true;
     cfg.io.prefix = Some(24);
     cfg.io.next_hop_mac = fixed_peer_mac;
     if let Some((peer_ip, peer_mac)) = static_neighbor {
@@ -1122,10 +1123,11 @@ fn posix_linger_abort_graceful_close_unread_rx_and_option_gates() {
 
 #[test]
 fn rpc_fast_config_parse_and_default_on() {
-    assert!(crate::SocketPolicy::default().rpc_fast);
+    let expected_default = !ntcp_rpc_fast::rpc_fast_env_disabled();
+    assert_eq!(crate::SocketPolicy::default().rpc_fast, expected_default);
     let base = "io.interface = tun0\nio.address = 192.0.2.1\n";
     let default_cfg = SocketConfig::parse(base).unwrap();
-    assert!(default_cfg.socket.rpc_fast);
+    assert_eq!(default_cfg.socket.rpc_fast, expected_default);
     let off_cfg = SocketConfig::parse(&format!("{base}socket.rpc_fast = false\n")).unwrap();
     assert!(!off_cfg.socket.rpc_fast);
     let on_cfg = SocketConfig::parse(&format!("{base}socket.rpc_fast = true\n")).unwrap();
@@ -1159,7 +1161,7 @@ fn rpc_fast_opt_out_and_ipv6_allocate_zero_rings() {
     assert_eq!(b.fast.rings_allocated(), (false, false));
 
     // IPv6 with `rpc_fast = true` also allocates zero rings.
-    let v6_a = Owner::packet_with_options(
+    let mut v6_a = Owner::packet_with_options(
         (
             std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1),
             Profile::Upstream(UpstreamOptions::default()),
@@ -1167,7 +1169,11 @@ fn rpc_fast_opt_out_and_ipv6_allocate_zero_rings() {
         Options::default(),
     )
     .unwrap();
-    assert!(v6_a.socket_policy.rpc_fast);
+    assert_eq!(
+        v6_a.socket_policy.rpc_fast,
+        !ntcp_rpc_fast::rpc_fast_env_disabled()
+    );
+    v6_a.socket_policy.rpc_fast = true;
     assert!(!v6_a.fast_enabled());
     assert!(!v6_a.fast.is_initialized());
     assert_eq!(v6_a.fast.rings_allocated(), (false, false));
@@ -1720,4 +1726,376 @@ fn bulk_two_strike_hysteresis_suppresses_thrash_and_small_rpc_resets() {
         "small <= 256 B write must reset Bulk hysteresis and re-graduate"
     );
     assert_eq!(a.fast.stats.graduations, grad_suppressed + 1);
+}
+
+// ---------------------------------------------------------------------------
+// 9. #297 acceptance checklist: NTCP_RPC_FAST env switch, OOM-blocked ICMP PTB
+//    retention & replay, and close() FIN ordering after pending bytes
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "packet-test")]
+#[test]
+fn ntcp_rpc_fast_env_switch_controls_default_policy_and_packet_owner() {
+    const CHILD: &str = "NTCP_RPC_FAST_ENV_SWITCH_CHILD";
+    if let Some(expect) = std::env::var_os(CHILD) {
+        let expect_on = expect == "on";
+        assert_eq!(crate::SocketPolicy::default().rpc_fast, expect_on);
+        let owner = Owner::packet_with_options(
+            (
+                std::net::Ipv4Addr::new(192, 0, 2, 1),
+                Profile::Upstream(UpstreamOptions::default()),
+            ),
+            Options::default(),
+        )
+        .unwrap();
+        assert_eq!(owner.socket_policy.rpc_fast, expect_on);
+        assert_eq!(owner.fast_enabled(), expect_on);
+        return;
+    }
+    let exe = std::env::current_exe().unwrap();
+    for (env_val, expect) in [
+        (None, "on"),
+        (Some("1"), "on"),
+        (Some("true"), "on"),
+        (Some("0"), "off"),
+        (Some("false"), "off"),
+        (Some("OFF"), "off"),
+    ] {
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.arg("--exact")
+            .arg("runtime_fast_tests::ntcp_rpc_fast_env_switch_controls_default_policy_and_packet_owner")
+            .arg("--nocapture")
+            .env(CHILD, expect)
+            .env_remove("NTCP_RPC_FAST");
+        if let Some(val) = env_val {
+            cmd.env("NTCP_RPC_FAST", val);
+        }
+        let status = cmd.status().unwrap();
+        assert!(
+            status.success(),
+            "child check failed for NTCP_RPC_FAST={env_val:?} (expected {expect})"
+        );
+    }
+}
+
+#[cfg(feature = "packet-test")]
+#[test]
+fn icmp_ptb_oom_blocked_handoff_retained_and_replayed_on_retry() {
+    let profile = Profile::Upstream(UpstreamOptions {
+        pmtud1500: true,
+        ..UpstreamOptions::default()
+    });
+    let (mut a, mut b, client, server, cid_a, _cid_b) = connect_ip_pair(profile, true);
+    let slot_a = cid_a.index() as u32;
+    // Drain `a`'s quick-ACK ramp using server->client writes ONLY so `a` graduates
+    // onto `RPC_FAST_OK` without allocating any cold `TxPool` chunk on `a`.
+    let mut now = a.now().max(b.now());
+    for i in 0..32u8 {
+        if a.endpoint.rpc_slot_hot(slot_a).is_some_and(HotRpcConn::fast_ok) {
+            break;
+        }
+        now += 100;
+        a.test_now = Some(now);
+        b.test_now = Some(now);
+        assert_eq!(send_slice(&mut b, server, &[i; 32], 0).unwrap(), 32);
+        exchange_ip(&mut a, &mut b);
+        assert_eq!(a.execute(client, Op::Read(64)).unwrap().bytes.len(), 32);
+        a.events();
+        b.events();
+    }
+    if let Some(d) = a.next_deadline(now).into_iter().chain(b.next_deadline(now)).min() {
+        now = d;
+        a.test_now = Some(now);
+        b.test_now = Some(now);
+        a.on_timeout(now, BUDGET).unwrap();
+        b.on_timeout(now, BUDGET).unwrap();
+        exchange_ip(&mut a, &mut b);
+    }
+    assert!(a.endpoint.rpc_slot_hot(slot_a).unwrap().fast_ok());
+
+    // Emit a live 1400 B fast-path flight (1452 B IPv4 packet > 1100 B PTB MTU).
+    now += 100;
+    a.test_now = Some(now);
+    b.test_now = Some(now);
+    let tx_before = a.fast.stats.fast_tx_replies;
+    let payload = [0x6Au8; 1400];
+    assert_eq!(send_slice(&mut a, client, &payload, 0).unwrap(), 1400);
+    assert_eq!(a.fast.stats.fast_tx_replies, tx_before + 1);
+    assert!(a.endpoint.rpc_slot_hot(slot_a).unwrap().has_flight());
+    let wire = a.execute(0, Op::Capture(65535)).unwrap().bytes;
+    assert_eq!(wire.len(), 1452);
+
+    // Force OOM handoff refusal via tight SharedBufferMemory (`a` has zero TxPool chunks).
+    let used = a.endpoint.buffer_bytes().max(1);
+    let tight = ntcp::SharedBufferMemory::new(
+        1,
+        Some(ntcp::BufferMemory {
+            low: used - 1,
+            pressure: used,
+            high: used,
+        }),
+        1,
+    )
+    .unwrap();
+    a.endpoint.share_buffer_memory(&tight, 0).unwrap();
+
+    // Inject 3 ICMPv4 PTBs (1300 -> 1100 -> 1200) while handoff is OOM-blocked.
+    // The tightest MTU (1100) MUST be retained instead of dropped!
+    for mtu in [1300u16, 1100, 1200] {
+        let ptb = build_ipv4_icmp_ptb(&wire, mtu);
+        a.execute(0, Op::Inject(ptb)).unwrap();
+        step_rx(&mut a);
+    }
+    assert!(
+        a.fast.is_handoff_pending(slot_a),
+        "OOM must keep handoff pending"
+    );
+    assert!(
+        a.fast.handoff.has_pending_ptb(slot_a),
+        "OOM-blocked ICMP PTB must be retained on HandoffTracker"
+    );
+    let mss_while_blocked = a.endpoint.transport_info(cid_a).unwrap().mss;
+    assert!(
+        mss_while_blocked > 1160,
+        "MSS stays unlowered while handoff is OOM-blocked (got {mss_while_blocked})"
+    );
+
+    // Free memory pressure and retry via `on_timeout` (`retry_fast_handoffs`).
+    a.endpoint.leave_buffer_memory();
+    now += 100;
+    a.test_now = Some(now);
+    b.test_now = Some(now);
+    a.on_timeout(now, BUDGET).unwrap();
+
+    assert!(!a.fast.is_handoff_pending(slot_a));
+    assert!(!a.fast.handoff.has_pending_ptb(slot_a));
+    assert!(!a.endpoint.rpc_slot_hot(slot_a).unwrap().fast_ok());
+    let mss_after = a.endpoint.transport_info(cid_a).unwrap().mss;
+    assert!(
+        mss_after <= 1060,
+        "replayed tightest PTB (MTU=1100) must lower MSS to <=1060 (got {mss_after})"
+    );
+
+    // Verify the 1400 B flight is retransmitted cleanly under the reduced MTU.
+    let mut got = Vec::new();
+    for _ in 0..16 {
+        exchange_ip(&mut a, &mut b);
+        if let Ok(r) = b.execute(server, Op::Read(4096)) {
+            got.extend_from_slice(&r.bytes);
+        }
+        if got.len() >= payload.len() {
+            break;
+        }
+        if let Some(d) = a
+            .next_deadline(now)
+            .into_iter()
+            .chain(b.next_deadline(now))
+            .min()
+        {
+            now = d;
+            a.test_now = Some(now);
+            b.test_now = Some(now);
+            a.on_timeout(now, BUDGET).unwrap();
+            b.on_timeout(now, BUDGET).unwrap();
+        }
+    }
+    assert_eq!(got, payload);
+}
+
+#[cfg(feature = "packet-test")]
+#[test]
+fn close_with_pending_fast_and_cold_bytes_orders_fin_strictly_after_payload() {
+    let parse_ipv4_tcp = |pkt: &[u8]| -> (u32, u8, usize) {
+        let ihl = usize::from(pkt[0] & 0x0f) * 4;
+        let tcp = &pkt[ihl..];
+        let seq = u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]);
+        let doff = usize::from(tcp[12] >> 4) * 4;
+        let flags = tcp[13];
+        let payload_len = tcp.len() - doff;
+        (seq, flags, payload_len)
+    };
+
+    // Case A: Normal close() with live fast flights + extra cold queued bytes (MSG_MORE).
+    {
+        let (mut a, mut b, client, server, cid_a, cid_b) =
+            connect_ip_pair(Profile::Upstream(UpstreamOptions::default()), true);
+        let slot_a = cid_a.index() as u32;
+        // Enable TCP_NODELAY before warmup so both sub-MSS writes emit on the pipelined fast path.
+        a.execute(client, Op::Set(libc::IPPROTO_TCP, libc::TCP_NODELAY, 1))
+            .unwrap();
+        let mut now = warmup_until_fast(&mut a, &mut b, client, server, cid_a, cid_b);
+        assert!(a.endpoint.rpc_slot_hot(slot_a).unwrap().fast_ok());
+
+        let base_seq = a.endpoint.rpc_slot_hot(slot_a).unwrap().snd_nxt;
+        let fast1 = vec![0xA1u8; 300];
+        let fast2 = vec![0xB2u8; 400];
+        let cold_more = vec![0xC3u8; 250];
+        let expected_total: Vec<u8> = [fast1.as_slice(), fast2.as_slice(), cold_more.as_slice()].concat();
+
+        now += 50;
+        a.test_now = Some(now);
+        b.test_now = Some(now);
+        let tx_before = a.fast.stats.fast_tx_replies;
+        assert_eq!(send_slice(&mut a, client, &fast1, 0).unwrap(), 300);
+        assert_eq!(send_slice(&mut a, client, &fast2, 0).unwrap(), 400);
+        assert_eq!(a.fast.stats.fast_tx_replies, tx_before + 2);
+        // MSG_MORE forces cold handoff while fast1+fast2 are still unacked, and queues cold_more.
+        assert_eq!(
+            send_slice(&mut a, client, &cold_more, libc::MSG_MORE).unwrap(),
+            250
+        );
+        // Now close() immediately while all 950 B are live/queued!
+        a.execute(client, Op::Close).unwrap();
+
+        let mut fin_seq: Option<u32> = None;
+        let mut max_data_end = base_seq;
+        let mut got = Vec::new();
+        let mut got_eof = false;
+        for _ in 0..16 {
+            a.service_egress().unwrap();
+            a.events();
+            while let Ok(pkt) = a.execute(0, Op::Capture(65535)) {
+                let (seq, flags, plen) = parse_ipv4_tcp(&pkt.bytes);
+                if plen != 0 {
+                    let end = seq.wrapping_add(plen as u32);
+                    if end.wrapping_sub(max_data_end) < (1u32 << 31) {
+                        max_data_end = end;
+                    }
+                }
+                if flags & 0x01 != 0 {
+                    // FIN occupies the sequence number right after any piggybacked data.
+                    let this_fin = seq.wrapping_add(plen as u32);
+                    assert_eq!(
+                        this_fin,
+                        base_seq.wrapping_add(expected_total.len() as u32),
+                        "FIN must follow ALL 950 B of fast+cold payload on the wire"
+                    );
+                    fin_seq = Some(this_fin);
+                }
+                b.execute(0, Op::Inject(pkt.bytes)).unwrap();
+                step_rx(&mut b);
+            }
+            b.service_egress().unwrap();
+            b.events();
+            while let Ok(pkt) = b.execute(0, Op::Capture(65535)) {
+                a.execute(0, Op::Inject(pkt.bytes)).unwrap();
+                step_rx(&mut a);
+            }
+            while let Ok(r) = b.execute(server, Op::Read(4096)) {
+                if r.bytes.is_empty() {
+                    got_eof = true;
+                    break;
+                }
+                got.extend_from_slice(&r.bytes);
+            }
+            if got_eof && fin_seq.is_some() {
+                break;
+            }
+            now = a
+                .next_deadline(now)
+                .into_iter()
+                .chain(b.next_deadline(now))
+                .min()
+                .unwrap_or(now + 1000);
+            a.test_now = Some(now);
+            b.test_now = Some(now);
+            a.on_timeout(now, BUDGET).unwrap();
+            b.on_timeout(now, BUDGET).unwrap();
+        }
+        assert_eq!(max_data_end, base_seq.wrapping_add(expected_total.len() as u32));
+        assert_eq!(fin_seq, Some(base_seq.wrapping_add(expected_total.len() as u32)));
+        assert_eq!(got, expected_total);
+        assert!(got_eof, "peer must observe clean EOF after all 950 B");
+    }
+
+    // Case B: OOM-deferred close() on live fast flight -> FIN held until retry succeeds,
+    // then strictly ordered after the flight payload!
+    {
+        let (mut a, mut b, client, server, cid_a, _cid_b) = connect_ip_pair(Profile::Pipeline, true);
+        let slot_a = cid_a.index() as u32;
+        let mut now = 20_000u64;
+        a.test_now = Some(now);
+        b.test_now = Some(now);
+        assert!(a.endpoint.rpc_slot_hot(slot_a).unwrap().fast_ok());
+
+        let base_seq = a.endpoint.rpc_slot_hot(slot_a).unwrap().snd_nxt;
+        let payload = vec![0xD4u8; 512];
+        assert_eq!(send_slice(&mut a, client, &payload, 0).unwrap(), 512);
+        assert!(a.endpoint.rpc_slot_hot(slot_a).unwrap().has_flight());
+
+        // Block cold handoff with tight SharedBufferMemory before close() (`a` has zero TxPool chunks).
+        let used = a.endpoint.buffer_bytes().max(1);
+        let tight = ntcp::SharedBufferMemory::new(
+            1,
+            Some(ntcp::BufferMemory {
+                low: used - 1,
+                pressure: used,
+                high: used,
+            }),
+            1,
+        )
+        .unwrap();
+        a.endpoint.share_buffer_memory(&tight, 0).unwrap();
+        a.execute(client, Op::Close).unwrap();
+        assert!(a.fast.is_deferred_close(cid_a));
+
+        // Release OOM pressure and let retry finalize close() + emit FIN after payload.
+        a.endpoint.leave_buffer_memory();
+        now += 50;
+        a.test_now = Some(now);
+        b.test_now = Some(now);
+        a.on_timeout(now, BUDGET).unwrap();
+        assert!(!a.fast.is_deferred_close(cid_a));
+
+        let mut fin_seq = None;
+        let mut got = Vec::new();
+        let mut got_eof = false;
+        for _ in 0..16 {
+            a.service_egress().unwrap();
+            a.events();
+            while let Ok(pkt) = a.execute(0, Op::Capture(65535)) {
+                let (seq, flags, plen) = parse_ipv4_tcp(&pkt.bytes);
+                if flags & 0x01 != 0 {
+                    let this_fin = seq.wrapping_add(plen as u32);
+                    assert_eq!(
+                        this_fin,
+                        base_seq.wrapping_add(payload.len() as u32),
+                        "OOM-deferred close FIN must follow all 512 B on the wire"
+                    );
+                    fin_seq = Some(this_fin);
+                }
+                b.execute(0, Op::Inject(pkt.bytes)).unwrap();
+                step_rx(&mut b);
+            }
+            b.service_egress().unwrap();
+            b.events();
+            while let Ok(pkt) = b.execute(0, Op::Capture(65535)) {
+                a.execute(0, Op::Inject(pkt.bytes)).unwrap();
+                step_rx(&mut a);
+            }
+            while let Ok(r) = b.execute(server, Op::Read(4096)) {
+                if r.bytes.is_empty() {
+                    got_eof = true;
+                    break;
+                }
+                got.extend_from_slice(&r.bytes);
+            }
+            if got_eof && fin_seq.is_some() {
+                break;
+            }
+            now = a
+                .next_deadline(now)
+                .into_iter()
+                .chain(b.next_deadline(now))
+                .min()
+                .unwrap_or(now + 1000);
+            a.test_now = Some(now);
+            b.test_now = Some(now);
+            a.on_timeout(now, BUDGET).unwrap();
+            b.on_timeout(now, BUDGET).unwrap();
+        }
+        assert_eq!(fin_seq, Some(base_seq.wrapping_add(payload.len() as u32)));
+        assert_eq!(got, payload);
+        assert!(got_eof);
+    }
 }

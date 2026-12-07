@@ -116,7 +116,7 @@ impl Default for SocketPolicy {
             notsent_lowat: u32::MAX,
             fast_open_client_enabled: true,
             fast_open_client_policy: ntcp::FastOpenClientPolicy::RequireCookie,
-            rpc_fast: true,
+            rpc_fast: !ntcp_rpc_fast::rpc_fast_env_disabled(),
         }
     }
 }

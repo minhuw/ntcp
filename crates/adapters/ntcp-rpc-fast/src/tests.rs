@@ -616,3 +616,53 @@ fn atomic_sync_core_slot_to_cold_handles_oom_block_and_retries_cleanly() {
     assert_eq!(server.rpc_tx_stream_end(slot), Some(96));
     let _ = cid;
 }
+
+#[test]
+fn parse_rpc_fast_env_disabled_recognizes_zero_false_off_case_insensitive() {
+    for disabled in ["0", "false", "FALSE", "False", "off", "OFF", "Off", " 0 ", "\tfalse\n"] {
+        assert!(
+            parse_rpc_fast_env_disabled(disabled),
+            "expected `{disabled:?}` to disable fast path"
+        );
+    }
+    for enabled in ["", "1", "true", "TRUE", "on", "ON", "yes", "maybe", "00"] {
+        assert!(
+            !parse_rpc_fast_env_disabled(enabled),
+            "expected `{enabled:?}` to keep fast path enabled"
+        );
+    }
+}
+
+#[test]
+fn handoff_tracker_retains_smallest_pending_ptb_per_slot_and_clears_on_abort() {
+    let mut tracker = HandoffTracker::try_new(8).unwrap();
+    assert!(!tracker.has_pending_ptb(2));
+    assert!(tracker.take_pending_ptb(2).is_none());
+
+    // First PTB (MTU=1300), then tighter PTB (MTU=1100), then looser PTB (MTU=1200) -> keeps 1100.
+    assert!(tracker.record_pending_ptb(2, 1300, &[0x45, 1, 3, 0]));
+    assert!(tracker.record_pending_ptb(2, 1100, &[0x45, 1, 1, 0]));
+    assert!(tracker.record_pending_ptb(2, 1200, &[0x45, 1, 2, 0]));
+    assert!(tracker.record_pending_ptb(2, 0, &[0x45, 0, 0, 0]));
+    assert!(tracker.has_pending_ptb(2));
+
+    // Legacy MTU=0 replaced by explicit MTU=1280 on slot 5, then cleared on abort.
+    assert!(tracker.record_pending_ptb(5, 0, &[0x45, 0, 0, 5]));
+    assert!(tracker.record_pending_ptb(5, 1280, &[0x45, 1, 2, 8]));
+    assert!(tracker.has_pending_ptb(5));
+    tracker.clear(5);
+    assert!(!tracker.has_pending_ptb(5));
+    assert!(tracker.take_pending_ptb(5).is_none());
+
+    // Slot 2's tightest PTB (1100) survives slot 5's clear and consumes once.
+    let ptb = tracker.take_pending_ptb(2).expect("slot 2 PTB retained");
+    assert_eq!(ptb.next_hop_mtu, 1100);
+    assert_eq!(ptb.datagram, vec![0x45, 1, 1, 0]);
+    assert!(!tracker.has_pending_ptb(2));
+    assert!(tracker.take_pending_ptb(2).is_none());
+
+    // Out-of-bounds slot or oversized datagram rejected cleanly.
+    assert!(!tracker.record_pending_ptb(99, 1200, &[0x45; 32]));
+    assert!(!tracker.record_pending_ptb(1, 1200, &[]));
+    assert!(!tracker.record_pending_ptb(1, 1200, &[0u8; MAX_PENDING_PTB_BYTES + 1]));
+}

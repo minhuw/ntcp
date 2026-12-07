@@ -9,6 +9,20 @@ const FLAG_PENDING: u8 = 1 << 0;
 const FLAG_PTO: u8 = 1 << 1;
 const FLAG_DELACK: u8 = 1 << 2;
 
+/// Maximum raw IPv4+ICMP Packet Too Big datagram size retained during an
+/// OOM-blocked fast-to-cold handoff (covers RFC 1812 576 B and full 1500 B
+/// Ethernet IPv4 frames while bounding per-slot heap use).
+pub const MAX_PENDING_PTB_BYTES: usize = 2048;
+
+/// Retained ICMPv4 Packet Too Big (Type 3, Code 4) datagram captured while a
+/// connection's fast-to-cold handoff is temporarily OOM-blocked.
+#[derive(Clone, Debug)]
+pub struct PendingIcmpPtb {
+    pub next_hop_mtu: u16,
+    pub envelope: Option<ntcp_host::ProcessedEnvelope>,
+    pub datagram: Vec<u8>,
+}
+
 /// Tracks connections whose atomic cold handoff (`rpc_inject_fast_flights` or
 /// `rpc_inject_unread_rx_batch`) was refused under memory pressure and must be
 /// retried non-destructively before cold ingress/writes proceed.
@@ -16,6 +30,7 @@ const FLAG_DELACK: u8 = 1 << 2;
 pub struct HandoffTracker {
     flags: Vec<u8>,
     pending: Vec<u32>,
+    pending_ptb: Vec<(u32, PendingIcmpPtb)>,
 }
 
 impl HandoffTracker {
@@ -28,6 +43,7 @@ impl HandoffTracker {
         Ok(Self {
             flags,
             pending: Vec::new(),
+            pending_ptb: Vec::new(),
         })
     }
 
@@ -83,9 +99,102 @@ impl HandoffTracker {
         Some(is_delack)
     }
 
+    #[inline]
+    fn ptb_replaces(existing_mtu: u16, new_mtu: u16) -> bool {
+        (existing_mtu == 0 && new_mtu != 0) || (new_mtu != 0 && new_mtu < existing_mtu)
+    }
+
+    /// Retain an incoming ICMPv4 Packet Too Big datagram for an OOM-blocked
+    /// `core_slot`, keeping only the smallest positive `next_hop_mtu` per slot.
+    #[cold]
+    #[inline(never)]
+    pub fn record_pending_ptb(
+        &mut self,
+        core_slot: u32,
+        next_hop_mtu: u16,
+        datagram: &[u8],
+    ) -> bool {
+        self.record_pending_ptb_with_envelope(core_slot, next_hop_mtu, None, datagram)
+    }
+
+    /// Retain an incoming ICMPv4 Packet Too Big datagram (and optional
+    /// pre-processed `ntcp_host::ProcessedEnvelope`) for an OOM-blocked
+    /// `core_slot`, keeping only the smallest positive `next_hop_mtu` per slot.
+    #[cold]
+    #[inline(never)]
+    pub fn record_pending_ptb_with_envelope(
+        &mut self,
+        core_slot: u32,
+        next_hop_mtu: u16,
+        envelope: Option<ntcp_host::ProcessedEnvelope>,
+        datagram: &[u8],
+    ) -> bool {
+        if (core_slot as usize) >= self.flags.len()
+            || datagram.is_empty()
+            || datagram.len() > MAX_PENDING_PTB_BYTES
+        {
+            return false;
+        }
+        if let Some((_, existing)) = self
+            .pending_ptb
+            .iter_mut()
+            .find(|(cs, _)| *cs == core_slot)
+        {
+            if !Self::ptb_replaces(existing.next_hop_mtu, next_hop_mtu) {
+                return true;
+            }
+            let mut copy = Vec::new();
+            if copy.try_reserve_exact(datagram.len()).is_err() {
+                return false;
+            }
+            copy.extend_from_slice(datagram);
+            existing.next_hop_mtu = next_hop_mtu;
+            existing.envelope = envelope;
+            existing.datagram = copy;
+            return true;
+        }
+        let mut copy = Vec::new();
+        if copy.try_reserve_exact(datagram.len()).is_err()
+            || self.pending_ptb.try_reserve(1).is_err()
+        {
+            return false;
+        }
+        copy.extend_from_slice(datagram);
+        self.pending_ptb.push((
+            core_slot,
+            PendingIcmpPtb {
+                next_hop_mtu,
+                envelope,
+                datagram: copy,
+            },
+        ));
+        true
+    }
+
+    #[inline(always)]
+    pub fn has_pending_ptb(&self, core_slot: u32) -> bool {
+        !self.pending_ptb.is_empty() && self.pending_ptb.iter().any(|(cs, _)| *cs == core_slot)
+    }
+
+    /// Take any retained ICMPv4 Packet Too Big datagram for `core_slot` so the
+    /// caller can replay it immediately after cold handoff succeeds.
+    #[inline]
+    pub fn take_pending_ptb(&mut self, core_slot: u32) -> Option<PendingIcmpPtb> {
+        if self.pending_ptb.is_empty() {
+            return None;
+        }
+        let pos = self.pending_ptb.iter().position(|(cs, _)| *cs == core_slot)?;
+        Some(self.pending_ptb.swap_remove(pos).1)
+    }
+
     #[cold]
     #[inline(never)]
     pub fn clear(&mut self, core_slot: u32) -> (bool, bool) {
+        if !self.pending_ptb.is_empty()
+            && let Some(pos) = self.pending_ptb.iter().position(|(cs, _)| *cs == core_slot)
+        {
+            self.pending_ptb.swap_remove(pos);
+        }
         let Some(f) = self.flags.get_mut(core_slot as usize) else {
             return (false, false);
         };

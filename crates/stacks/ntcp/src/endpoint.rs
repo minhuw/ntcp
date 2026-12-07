@@ -2,6 +2,7 @@ extern crate alloc;
 
 #[path = "endpoint_timer_turn.rs"]
 mod timer_turn;
+use timer_turn::TimerTurn;
 
 #[cfg(all(test, feature = "tfo-linux-cookie"))]
 #[path = "mac_cost_tests.rs"]
@@ -310,8 +311,9 @@ impl StreamIo<'_> {
                 Ok(ok) => ok,
                 Err(error) => {
                     if !self.reserved {
-                        let next = slot.deadline();
-                        endpoint.deadlines.set(index, next);
+                        endpoint
+                            .timer_turn
+                            .refresh(&mut endpoint.deadlines, index, slot, false, finish);
                     }
                     return Err(error.into());
                 }
@@ -487,11 +489,15 @@ impl ReadUpdate {
     ) {
         if let Some(update) = update {
             update.apply(endpoint, index, finish);
+        } else if finish && matches!(read, StreamRead::Connecting | StreamRead::Empty) {
+            endpoint.timer_turn = TimerTurn::Open;
         } else if let StreamRead::Read { result: Err(_), .. } = read
             && !endpoint.slot_output_reserved(index)
         {
-            let next = endpoint.slots[index].as_ref().unwrap().deadline();
-            endpoint.deadlines.set(index, next);
+            let slot = endpoint.slots[index].as_ref().unwrap();
+            endpoint
+                .timer_turn
+                .refresh(&mut endpoint.deadlines, index, slot, false, finish);
         }
     }
 
@@ -505,11 +511,20 @@ impl ReadUpdate {
     ) {
         if let Some(update) = update {
             update.apply(endpoint, index, finish);
+        } else if finish
+            && matches!(
+                read,
+                StreamReadFrames::Connecting | StreamReadFrames::Empty
+            )
+        {
+            endpoint.timer_turn = TimerTurn::Open;
         } else if let StreamReadFrames::Read { result: Err(_), .. } = read
             && !endpoint.slot_output_reserved(index)
         {
-            let next = endpoint.slots[index].as_ref().unwrap().deadline();
-            endpoint.deadlines.set(index, next);
+            let slot = endpoint.slots[index].as_ref().unwrap();
+            endpoint
+                .timer_turn
+                .refresh(&mut endpoint.deadlines, index, slot, false, finish);
         }
     }
 
@@ -522,6 +537,9 @@ impl ReadUpdate {
         if settled {
             // The previous entry still names the exact same deadline after
             // this quiet read.
+            if finish {
+                endpoint.timer_turn = TimerTurn::Open;
+            }
             if !self.output_checked {
                 let slot = endpoint.slots[index].as_mut().unwrap();
                 slot.queue_output(&mut endpoint.output, index);
@@ -2178,6 +2196,7 @@ pub struct Endpoint {
     // their refresh and reclaim.
     ledger_split_refusals: u64,
     pub(crate) deadlines: SocketWheel,
+    timer_turn: TimerTurn,
     // The owner's timer wheel geometry: how far ahead a timer may be set.
     timer_wheel: crate::TimerWheelGeometry,
     // The owner's timer wheel: TIME-WAIT records' timers.
@@ -2530,6 +2549,7 @@ impl Endpoint {
                 wheel.forward(now);
                 wheel
             },
+            timer_turn: TimerTurn::Outside,
             timer_wheel: config.timer_wheel_geometry()?,
             wheel: {
                 let mut wheel = crate::wheel::Wheel::new(config.timer_wheel_geometry()?)
@@ -2754,7 +2774,6 @@ impl Endpoint {
     pub(crate) fn clock(&mut self, now: Instant) -> Result<(), EndpointError> {
         self.check_clock(now)?;
         self.now = now;
-        self.deadlines.forward(now);
         self.rpc_check_memory_pressure();
         Ok(())
     }
@@ -2920,7 +2939,8 @@ impl Endpoint {
                 slot.connection.forget_reserved_undo();
             }
         } else if !slot.connection.at_time(now) {
-            let publish = !slot.connection.quiet_advance(now);
+            let publish = self.timer_turn != TimerTurn::Owner(id)
+                && !slot.connection.quiet_advance(now);
             slot.connection.update_time(now)?;
             if publish {
                 self.deadlines.set(id.slot, slot.deadline());
@@ -4950,6 +4970,9 @@ impl Endpoint {
         self.advice.remove(index);
         self.progress.remove(index);
         self.stop_memory_wait(index);
+        if self.timer_turn == TimerTurn::Owner(id) {
+            self.timer_turn = TimerTurn::Open;
+        }
         self.deadlines.reclaim(index);
         if slot.time_wait {
             self.time_wait_slots -= 1;
@@ -5119,7 +5142,10 @@ impl Endpoint {
         };
         #[cfg(debug_assertions)]
         self.check_refresh_steady(index);
-        if self.managed_context.is_some() && slot.connection.cold.managed_results.unpublished() {
+        if self.managed_context.is_some()
+            && slot.connection.pmtud_active()
+            && slot.connection.cold.managed_results.unpublished()
+        {
             self.progress.push(index);
         }
         // A held reservation owns this slot until it is released, including
@@ -5127,8 +5153,8 @@ impl Endpoint {
         let reserved = self.slot_output_reserved(index);
         debug_assert_eq!(reserved, self.is_output_reserved(self.id(index)));
         let slot = self.slots[index].as_mut().unwrap();
-        let next = if reserved { None } else { slot.deadline() };
-        self.deadlines.set(index, next);
+        self.timer_turn
+            .refresh(&mut self.deadlines, index, slot, reserved, finish);
         if reserved {
             return;
         }
@@ -5214,7 +5240,7 @@ impl Endpoint {
     //# timeouts.
     //= https://www.rfc-editor.org/rfc/rfc7413#section-4.2.1
     //# 3. If the SYN-ACK has a Fast Open option with a cookie, the client replaces the cookie and other information as described in the "Client Cookie Handling" section (Section 4.1.3). Otherwise, if the SYN-ACK is first seen and not a (spurious) retransmission, the client MAY remove the server information from the cookie cache. If the SYN-ACK is a spurious retransmission, the client does nothing to the cookie cache for the reasons below.
-    fn refresh_walk(&mut self, index: usize, _finish: bool) {
+    fn refresh_walk(&mut self, index: usize, finish: bool) {
         // RFC 7413 §5.1: retain recent remote resets in admission accounting.
         // Sixty seconds and latest-reset batch retention are local policy.
         let reset_cooldown = self.config.connection.timebase.ticks_from_us(60_000_000);
@@ -5333,12 +5359,18 @@ impl Endpoint {
         // the reservation.
         if self.managed_context.is_some()
             && let Some(slot) = &self.slots[index]
+            && slot.connection.pmtud_active()
             && slot.connection.cold.managed_results.unpublished()
         {
             self.progress.push(index);
         }
         if self.slot_output_reserved(index) {
-            self.deadlines.set(index, None);
+            if let Some(slot) = &self.slots[index] {
+                self.timer_turn
+                    .refresh(&mut self.deadlines, index, slot, true, finish);
+            } else {
+                self.deadlines.set(index, None);
+            }
             return;
         }
         if let Some(slot) = &self.slots[index]
@@ -5428,7 +5460,8 @@ impl Endpoint {
             }
         }
         let slot = self.slots[index].as_ref().unwrap();
-        self.deadlines.set(index, slot.deadline());
+        self.timer_turn
+            .refresh(&mut self.deadlines, index, slot, false, finish);
         if slot.listener.is_none() && !slot.released && slot.connection.events_pending() {
             self.events.push(index);
         }
@@ -7304,6 +7337,7 @@ impl Endpoint {
     ) -> Result<(T, usize), E> {
         let index = id.slot;
         let reserved = self.is_output_reserved(id);
+        let defer_deadline = self.timer_turn == TimerTurn::Owner(id);
         let mut writer = self.write_slot(id)?;
         let checked = check(StreamState {
             connection: &writer.slot.connection,
@@ -7326,7 +7360,7 @@ impl Endpoint {
                 .update_time(writer.now)
                 .map_err(EndpointError::from)?;
         }
-        if clock_moved_deadline {
+        if clock_moved_deadline && !defer_deadline {
             let next = writer.slot.deadline();
             self.deadlines.set(index, next);
             writer = self.write_slot(id)?;
@@ -7413,13 +7447,15 @@ impl Endpoint {
             && slot.connection.state() == State::Established
             && slot.steady()
             && !slot.connection.refresh_after_write()
-            && !slot.connection.cold.managed_results.unpublished()
+            && (!slot.connection.pmtud_active()
+                || !slot.connection.cold.managed_results.unpublished())
         {
             debug_assert!(!slot.connection.output_idle());
             let events = slot.application_events_pending();
             if finish {
                 let next = slot.deadline();
                 self.deadlines.set(index, next);
+                self.timer_turn = TimerTurn::Open;
             }
             if events {
                 self.events.push(index);
@@ -7562,12 +7598,9 @@ impl Endpoint {
             slot.memory_retry = Some(retry);
             // A write refused whole refreshes nothing.
             let reserved = self.slot_output_reserved(index);
-            let next = if reserved {
-                None
-            } else {
-                self.slots[index].as_ref().unwrap().deadline()
-            };
-            self.deadlines.set(index, next);
+            let slot = self.slots[index].as_ref().unwrap();
+            self.timer_turn
+                .refresh(&mut self.deadlines, index, slot, reserved, false);
         }
     }
 
@@ -9250,7 +9283,7 @@ impl Endpoint {
 
     #[inline]
     pub fn next_deadline(&self) -> Option<Instant> {
-        let mut earliest = self.deadlines.first().map(|(time, _)| time);
+        let mut earliest = self.first_connection_deadline().map(|(time, _)| time);
         if self.time_wait.len() != 0
             && let Some(tw) = self.wheel.next_expiry()
         {
@@ -9437,7 +9470,10 @@ impl Endpoint {
             return self.on_timeout_pass(now, budget);
         }
         // O(1) idle fast check against the wheel's conservative lower bound.
-        if now < self.deadlines.earliest_possible() && self.time_wait.len() == 0 {
+        if !matches!(self.timer_turn, TimerTurn::Owner(_))
+            && now < self.deadlines.earliest_possible()
+            && self.time_wait.len() == 0
+        {
             debug_assert!(self.wheel.next_expiry().is_none());
             return Ok(false);
         }
@@ -9446,6 +9482,7 @@ impl Endpoint {
 
     #[inline(never)]
     fn on_timeout_at_clock(&mut self, now: Instant, budget: usize) -> Result<bool, EndpointError> {
+        self.publish_timer_turn();
         if self.deadlines.due_by(now).is_none() {
             if self.time_wait.len() == 0 {
                 debug_assert!(self.wheel.next_expiry().is_none());
@@ -9462,6 +9499,7 @@ impl Endpoint {
     #[inline(never)]
     fn on_timeout_pass(&mut self, now: Instant, budget: usize) -> Result<bool, EndpointError> {
         self.clock(now)?;
+        self.publish_timer_turn();
         let mut drained = false;
         for _ in 0..budget {
             let connection = self.deadlines.due_by(now);
@@ -9565,9 +9603,13 @@ impl Endpoint {
         }
         // Every bucket up to `now` ran: timers filed from now on are placed
         // against it.
-        if drained && self.time_wait.len() != 0 {
-            self.wheel.finish(now);
+        if drained {
+            self.deadlines.forward(now);
+            if self.time_wait.len() != 0 {
+                self.wheel.finish(now);
+            }
         }
+        self.publish_timer_turn();
         Ok(self.deadlines.due_by(now).is_some()
             || self.wheel.next_expiry().is_some_and(|at| at <= now))
     }
@@ -10528,8 +10570,11 @@ impl Endpoint {
         if slot.application_events_pending() {
             self.events.push(index);
         }
-        let next = slot.deadline();
-        self.deadlines.set(index, next);
+        if drained || !finish_owner {
+            let next = slot.deadline();
+            self.deadlines.set(index, next);
+            self.timer_turn = TimerTurn::Open;
+        }
         if drained {
             self.output.remove(index);
         }
@@ -10712,8 +10757,11 @@ impl Endpoint {
             // This submission ends the push when it drains the owner or uses
             // the last frame. Publish from the slot still borrowed here. A
             // further selection in the same push would only replace this wake.
-            let next = slot.deadline();
-            ep.deadlines.set(index, next);
+            if drained || !finish_owner {
+                let next = slot.deadline();
+                ep.deadlines.set(index, next);
+                ep.timer_turn = TimerTurn::Open;
+            }
             if drained {
                 ep.output.remove(index);
             }
@@ -11858,8 +11906,9 @@ impl Endpoint {
         if reclaim {
             self.reclaim(index);
         } else {
-            let next = slot.deadline();
-            self.deadlines.set(index, next);
+            let slot = self.slots[index].as_ref().unwrap();
+            self.timer_turn
+                .refresh(&mut self.deadlines, index, slot, false, false);
             if self.rpc_egress_armed != 0
                 && self.rpc_cold_meta[index].neigh_id != crate::RPC_NONE_U16
                 && !self.hot_rpc[index].fast_ok()
@@ -17186,6 +17235,10 @@ mod deferred_timer_model_tests {
     }
 
     fn assert_timer_oracle(ep: &Endpoint, label: &str) {
+        assert!(
+            ep.timer_turn == TimerTurn::Outside,
+            "{label}: unfinished timer turn"
+        );
         let brute = brute_force_connection_deadline(ep);
         assert!(ep.deadlines.earliest_possible() <= brute.map_or(Instant::MAX, |(at, _)| at));
         assert_eq!(
@@ -17280,7 +17333,7 @@ mod deferred_timer_model_tests {
             |ep| {
                 ep.with_owner_turn(one, |ep, _| {
                     ep.set_keepalive(one, keepalive(500)).unwrap();
-                    assert_eq!(ep.deadlines.first(), Some((now + 500, one.slot)));
+                    assert_eq!(ep.deadlines.first(), None);
                     assert_eq!(ep.next_deadline(), Some(now + 500));
                     ep.with_owner_turn(two, |ep, _| {
                         ep.set_keepalive(two, keepalive(100)).unwrap();

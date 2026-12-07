@@ -13,6 +13,28 @@ pub const RPC_NONE_U16: u16 = u16::MAX;
 /// pipelined RPC fast path.
 pub const RPC_MAX_PIPE_FLIGHT: u16 = 1024;
 
+/// Maximum per-flight payload size (bytes) supported by the fast-path
+/// retransmit ring (standard 1500 B Ethernet IPv4 MSS = 1500 - 20 - 20).
+pub(crate) const RPC_RETX_SLOT_BYTES: u16 = 1460;
+
+/// Unified per-flight payload upper bound shared by the quick graduation
+/// pre-check (`rpc_fast_eligible_with_flights_quick` /
+/// `Rack::can_extract_clean_flights_quick`) and formal graduation
+/// (`rpc_prepare_graduate_with_cold_flights` /
+/// `rpc_graduate_with_cold_flights`): `min(eff_mss, RPC_RETX_SLOT_BYTES, caller_limit)`.
+#[inline(always)]
+pub(crate) const fn rpc_flight_payload_limit(eff_mss: u16, max_payload_per_flight: u16) -> u16 {
+    let mut cap = if eff_mss < RPC_RETX_SLOT_BYTES {
+        eff_mss
+    } else {
+        RPC_RETX_SLOT_BYTES
+    };
+    if max_payload_per_flight < cap {
+        cap = max_payload_per_flight;
+    }
+    cap
+}
+
 /// Internal `HotRpcConn::tx_slot` packing for the pipelined fast path
 /// (bit 14 is always 0 so `RPC_NONE_U16 = 0xFFFF` remains unambiguously unset).
 const PIPE_SLOT_CC_ACTIVE: u16 = 1 << 15;
@@ -2071,9 +2093,9 @@ impl Endpoint {
     }
 
     /// Fast O(1)-first TCP eligibility pre-check allowing `0..=max_flights` clean
-    /// unacked single-segment original flights (each `<= eff_mss`) totaling at
-    /// most `max_payload_bytes` (gate before route/neighbor/egress prep and
-    /// [`Endpoint::rpc_graduate_with_cold_flights`]).
+    /// unacked single-segment original flights (each `<= min(eff_mss, 1460)`)
+    /// totaling at most `max_payload_bytes` (gate before route/neighbor/egress
+    /// prep and [`Endpoint::rpc_graduate_with_cold_flights`]).
     #[inline]
     pub fn rpc_fast_candidate_with_flights_quick(
         &self,
@@ -2084,7 +2106,7 @@ impl Endpoint {
         self.rpc_fast_candidate_with_flights_bounded_quick(
             id,
             max_flights,
-            u16::MAX,
+            RPC_RETX_SLOT_BYTES,
             max_payload_bytes,
         )
     }
@@ -2304,6 +2326,7 @@ impl Endpoint {
         }
         let next_deadline = self.slots[idx].as_ref().unwrap().deadline();
         self.deadlines.set(idx, next_deadline);
+        self.clear_timer_turn_if_owner(idx);
         self.output.remove(idx);
 
         self.hot_rpc[idx] = hot;
@@ -2964,7 +2987,10 @@ impl Endpoint {
             }
         }
         if let Some(tx_inst) = newest {
-            let rtt_us = timebase.us_from_ticks(now_instant.saturating_sub(tx_inst));
+            if now_instant < tx_inst {
+                return false;
+            }
+            let rtt_us = timebase.us_from_ticks(now_instant - tx_inst);
             rtt_us <= u64::from(max_fast_rtt_us)
         } else {
             true
@@ -3020,6 +3046,13 @@ impl Endpoint {
             flight1_tx_instant
         };
         if let Some(s) = self.slots.get_mut(idx).and_then(Option::as_mut) {
+            if hot.min_rtt_us != RPC_MIN_RTT_COLD {
+                s.connection.rpc_sample_rack_min_rtt(
+                    timebase.ticks_from_us(u64::from(hot.min_rtt_us)),
+                    ack_instant,
+                );
+                self.hot_rpc[idx].min_rtt_us = RPC_MIN_RTT_COLD;
+            }
             meta.cwnd = s.connection.rpc_flush_single_flight_cc(
                 crate::seq::Seq(prev_synced),
                 crate::seq::Seq(hot.snd_una),
@@ -3148,7 +3181,9 @@ impl Endpoint {
             updated_flags |= RPC_FLAG_HAS_FLIGHT;
         }
 
-        let mut cold_rtt_us = 0u32;
+        let prior_min_rtt_us = hot.min_rtt_us;
+        hot.min_rtt_us = RPC_MIN_RTT_COLD;
+        let cold_rtt_us = 0u32;
         let mut raw_rtt_ticks: Option<u64> = None;
         let mut rtt_updated = false;
         if let Some(retired) = newest_completed {
@@ -3189,11 +3224,6 @@ impl Endpoint {
                 hot.rto_16us = rto_16us.min(u32::from(u16::MAX)).max(1) as u16;
                 rtt_updated = true;
             }
-            if rtt_us < u32::from(hot.min_rtt_us) {
-                hot.min_rtt_us = rtt_us as u16;
-            } else if rtt_us >= u32::from(RPC_MIN_RTT_COLD) {
-                cold_rtt_us = rtt_us;
-            }
             meta.last_rtt_us = rtt_us;
             meta.last_rtt_ack_us = burst_now_us;
             updated_flags |= RPC_FLAG_LAST_RTT_IN_META;
@@ -3211,6 +3241,12 @@ impl Endpoint {
             .then_some((u64::from(hot.srtt_ticks), u64::from(hot.rttvar_ticks)));
         let rtt_sample_after = meta.rtt_sample_after;
         if let Some(s) = self.slots.get_mut(idx).and_then(Option::as_mut) {
+            if prior_min_rtt_us != RPC_MIN_RTT_COLD {
+                s.connection.rpc_sample_rack_min_rtt(
+                    timebase.ticks_from_us(u64::from(prior_min_rtt_us)),
+                    now_instant,
+                );
+            }
             meta.cwnd = s.connection.rpc_on_pipelined_ack(
                 now_instant,
                 crate::seq::Seq(old_snd_una),
@@ -3631,6 +3667,7 @@ impl Endpoint {
             slot.connection.rpc_clear_satisfied_ack_deadline();
             let next = slot.deadline();
             self.deadlines.set(index, next);
+            self.clear_timer_turn_if_owner(index);
         }
     }
 
@@ -3662,6 +3699,7 @@ impl Endpoint {
             if !reserved {
                 s.queue_output(&mut self.output, index);
             }
+            self.clear_timer_turn_if_owner(index);
         }
     }
 
@@ -3743,6 +3781,11 @@ impl Endpoint {
 
         let max_sent_ip_len = meta.max_sent_ip_len;
         let max_acked_ip_len = meta.max_acked_ip_len;
+        let last_flight_rtt_ticks = if cc_already_synced {
+            None
+        } else {
+            last_flight_rtt_us.map(|us| timebase.ticks_from_us(u64::from(us)))
+        };
         s.connection.rpc_sync_from_hot(
             &hot,
             rx_bytes_delta,
@@ -3751,7 +3794,7 @@ impl Endpoint {
             last_tx_updated,
             last_rx_instant,
             rtt_sampled,
-            last_flight_rtt_us.map(|us| timebase.ticks_from_us(u64::from(us))),
+            last_flight_rtt_ticks,
             last_rtt_ack_instant,
             self.now,
             rcv_wnd_deficit,
@@ -3918,6 +3961,7 @@ impl Endpoint {
             let slot = self.slots[index].as_mut().unwrap();
             if slot.connection.rpc_defer_pending_ack_to_fast(now) {
                 self.deadlines.set(index, slot.deadline());
+                self.clear_timer_turn_if_owner(index);
             }
         }
         self.output.remove(index);
@@ -10331,5 +10375,644 @@ mod tests {
             parsed_imm.header.acknowledgment,
             hot1.rcv_nxt.wrapping_add(16)
         );
+    }
+
+    #[test]
+    fn unified_graduation_limit_rejects_jumbo_flight_over_1460_identically() {
+        let mut client_cfg = rpc_endpoint_config(false, false);
+        client_cfg.connection.mss = 4000;
+        client_cfg.connection.receive_capacity = 262_144;
+        client_cfg.connection.send_capacity = 262_144;
+        let mut srv_cfg = rpc_endpoint_config(false, true);
+        srv_cfg.connection.mss = 4000;
+        srv_cfg.connection.receive_capacity = 262_144;
+        srv_cfg.connection.send_capacity = 262_144;
+
+        let (_c, mut srv, _cid, sid, now) = establish_pair_with_cfg(client_cfg, srv_cfg);
+        let mut t = now + 5_000;
+        let c_seq = srv.slots[sid.index()]
+            .as_ref()
+            .unwrap()
+            .connection
+            .rpc_test_receive_next()
+            .0;
+
+        // 1. Jumbo 2000 B live flight (<= MSS 4000, > RPC_RETX_SLOT_BYTES 1460):
+        //    quick pre-check, bounded quick pre-check (even with u16::MAX), and
+        //    formal graduation MUST all reject identically!
+        srv.write(sid, &[0x41u8; 2000]).unwrap();
+        let sent1 = drain_tx(&mut srv, t);
+        assert_eq!(sent1.len(), 1);
+        let pkt1 = wire::parse_unchecked(sent1[0].0, &sent1[0].1).unwrap();
+        assert_eq!(pkt1.payload.len(), 2000);
+        assert!(!srv.rpc_fast_candidate_with_flights_quick(sid, 16, 16_384));
+        assert!(!srv.rpc_fast_candidate_with_flights_bounded_quick(sid, 16, u16::MAX, 16_384));
+        let mut extracted = [RpcExtractedFlight::default(); 16];
+        let mut pbuf = vec![0u8; 16_384];
+        assert_eq!(
+            srv.rpc_graduate_with_cold_flights(sid, 1, 9000, u16::MAX, &mut extracted, &mut pbuf),
+            None
+        );
+
+        // Drain the 2000 B flight.
+        t += 100;
+        let ack1 = build_client_segment(
+            c_seq,
+            pkt1.header.sequence.wrapping_add(2000),
+            ACK,
+            4096,
+            None,
+            &[],
+        );
+        srv.input(t, client_to_server_ip(), &ack1).unwrap();
+
+        // 2. Exact 1460 B live flight (== min(4000, 1460)): all three MUST accept identically!
+        t += 100;
+        srv.write(sid, &[0x42u8; 1460]).unwrap();
+        let sent2 = drain_tx(&mut srv, t);
+        assert_eq!(sent2.len(), 1);
+        let pkt2 = wire::parse_unchecked(sent2[0].0, &sent2[0].1).unwrap();
+        assert_eq!(pkt2.payload.len(), 1460);
+        assert!(srv.rpc_fast_candidate_with_flights_quick(sid, 16, 16_384));
+        assert!(srv.rpc_fast_candidate_with_flights_bounded_quick(sid, 16, u16::MAX, 16_384));
+        let count = srv
+            .rpc_graduate_with_cold_flights(sid, 1, 9000, u16::MAX, &mut extracted, &mut pbuf)
+            .expect("1460 B flight must graduate on jumbo MSS");
+        assert_eq!(count, 1);
+        assert_eq!(extracted[0].payload_len, 1460);
+    }
+
+    #[test]
+    fn hystart_multi_flight_css_entry_and_both_exits_match_normal() {
+        let mut client_cfg = rpc_endpoint_config(true, false);
+        client_cfg.connection.sack = true;
+        client_cfg.connection.receive_capacity = 524_288;
+        client_cfg.connection.send_capacity = 524_288;
+
+        let (_cf, mut fast_srv, _cid_f, sid_f, now_f) =
+            establish_pair_with_cfg(client_cfg.clone(), cubic_hystart_server_cfg(true));
+        let (_cn, mut norm_srv, _cid_n, sid_n, now_n) =
+            establish_pair_with_cfg(client_cfg, cubic_hystart_server_cfg(false));
+        assert_eq!(now_f, now_n);
+
+        let slot_f = sid_f.index() as u32;
+        let key = server_key();
+        let mut t = now_f + 20_000;
+
+        fast_srv.rpc_set_fast_egress(sid_f, 1, 1480);
+        let hot0 = *fast_srv.rpc_slot_hot(slot_f).unwrap();
+        assert!(hot0.fast_ok());
+        let mss = usize::from(hot0.mss);
+        assert_eq!(mss, 1448);
+
+        let peer_wnd = hot0.peer_wnd_wire;
+        let c_seq_f = hot0.rcv_nxt;
+        let mut c_ts_f = hot0.ts_recent.wrapping_add(1);
+        let (_, _, n_rcv_nxt, n_ts_recent, _, _) = norm_srv.slots[sid_n.index()]
+            .as_ref()
+            .unwrap()
+            .connection
+            .batch_test_snapshot(t);
+        let c_seq_n = n_rcv_nxt;
+        let mut c_ts_n = n_ts_recent.wrapping_add(1);
+
+        let seg_payload = vec![0x6du8; mss];
+        let mut hdr_out = [0u8; 32];
+        // Round RTT trace (us):
+        //  0: 2_000 us baseline -> last_min = 2_000
+        //  1: 8_000 us spike -> ENTERS CSS (baseline = 8_000, css_rounds = 1)
+        //  2: 9_000 us -> stays in CSS (css_rounds = 2)
+        //  3: 3_000 us RTT drop (< 8_000) -> EXITS CSS BACK TO SLOW START!
+        //  4: 3_000 us -> stays in full Slow Start (last_min = 3_000)
+        //  5: 9_000 us spike (>= 3_000 + 4_000) -> RE-ENTERS CSS (css_rounds = 1)
+        //  6..=9: 9_000 us -> 5 CSS rounds -> EXITS CSS INTO CUBIC CA on round 9!
+        //  10: 9_000 us -> CUBIC Congestion Avoidance!
+        let round_rtts_us: [u64; 11] = [
+            2_000, 8_000, 9_000, 3_000, 3_000, 9_000, 9_000, 9_000, 9_000, 9_000, 9_000,
+        ];
+        let mut fast_css1_round = None;
+        let mut norm_css1_round = None;
+        let mut fast_css_to_ss_round = None;
+        let mut norm_css_to_ss_round = None;
+        let mut fast_css2_round = None;
+        let mut norm_css2_round = None;
+        let mut fast_ca_round = None;
+        let mut norm_ca_round = None;
+
+        for (round, &rtt_us) in round_rtts_us.iter().enumerate() {
+            let (cwnd_f, ..) =
+                fast_srv.slots[sid_f.index()].as_ref().unwrap().connection.rpc_test_pipe_state();
+            let (cwnd_n, ..) =
+                norm_srv.slots[sid_n.index()].as_ref().unwrap().connection.rpc_test_pipe_state();
+            assert_eq!(cwnd_f, cwnd_n, "pre-round {round} cwnd mismatch");
+            let segs = (cwnd_f as usize / mss).clamp(8, 32);
+
+            let tx_time = t;
+            let mut fast_ends = Vec::with_capacity(segs);
+            let mut norm_ends = Vec::with_capacity(segs);
+            for s_idx in 0..segs {
+                let RpcPipeTxOutcome::Fast { seq_end, .. } = fast_srv.rpc_tx_reply_pipelined(
+                    slot_f,
+                    tx_time as u32,
+                    (tx_time / 1000) as u32,
+                    mss as u16,
+                    0,
+                    0,
+                    &mut hdr_out,
+                ) else {
+                    panic!("round {round} seg {s_idx}: expected Fast TX");
+                };
+                fast_ends.push(seq_end);
+
+                assert_eq!(norm_srv.write(sid_n, &seg_payload).unwrap(), mss);
+                let tx_n = drain_tx(&mut norm_srv, tx_time);
+                assert_eq!(tx_n.len(), 1);
+                let parsed_n = wire::parse_unchecked(tx_n[0].0, &tx_n[0].1).unwrap();
+                norm_ends.push(parsed_n.header.sequence.wrapping_add(mss as u32));
+            }
+
+            let ack_base_t = tx_time + rtt_us;
+            for s_idx in 0..segs {
+                let ack_t = ack_base_t + (s_idx as u64) * 5;
+                c_ts_f = c_ts_f.wrapping_add(1);
+                c_ts_n = c_ts_n.wrapping_add(1);
+
+                let pkt_f = build_client_segment(
+                    c_seq_f,
+                    fast_ends[s_idx],
+                    ACK,
+                    peer_wnd,
+                    Some((c_ts_f, 0)),
+                    &[],
+                );
+                assert!(matches!(
+                    fast_srv.rpc_rx_accept_pipelined(slot_f, ack_t as u32, key, &pkt_f),
+                    RpcPipeRxOutcome::FastPureAck { .. }
+                ));
+
+                let pkt_n = build_client_segment(
+                    c_seq_n,
+                    norm_ends[s_idx],
+                    ACK,
+                    peer_wnd,
+                    Some((c_ts_n, 0)),
+                    &[],
+                );
+                norm_srv.input(ack_t, client_to_server_ip(), &pkt_n).unwrap();
+
+                let hs_f = fast_srv.slots[sid_f.index()]
+                    .as_ref()
+                    .unwrap()
+                    .connection
+                    .rpc_test_hystart_full();
+                let hs_n = norm_srv.slots[sid_n.index()]
+                    .as_ref()
+                    .unwrap()
+                    .connection
+                    .rpc_test_hystart_full();
+                if fast_css1_round.is_none() && hs_f.is_some_and(|h| h.5.is_some()) {
+                    fast_css1_round = Some(round);
+                }
+                if norm_css1_round.is_none() && hs_n.is_some_and(|h| h.5.is_some()) {
+                    norm_css1_round = Some(round);
+                }
+                if fast_css1_round.is_some()
+                    && fast_css_to_ss_round.is_none()
+                    && hs_f.is_some_and(|h| h.5.is_none())
+                {
+                    fast_css_to_ss_round = Some(round);
+                }
+                if norm_css1_round.is_some()
+                    && norm_css_to_ss_round.is_none()
+                    && hs_n.is_some_and(|h| h.5.is_none())
+                {
+                    norm_css_to_ss_round = Some(round);
+                }
+                if fast_css_to_ss_round.is_some()
+                    && fast_css2_round.is_none()
+                    && hs_f.is_some_and(|h| h.5.is_some())
+                {
+                    fast_css2_round = Some(round);
+                }
+                if norm_css_to_ss_round.is_some()
+                    && norm_css2_round.is_none()
+                    && hs_n.is_some_and(|h| h.5.is_some())
+                {
+                    norm_css2_round = Some(round);
+                }
+            }
+
+            let hs_f = fast_srv.slots[sid_f.index()]
+                .as_ref()
+                .unwrap()
+                .connection
+                .rpc_test_hystart_full();
+            let hs_n = norm_srv.slots[sid_n.index()]
+                .as_ref()
+                .unwrap()
+                .connection
+                .rpc_test_hystart_full();
+            assert_eq!(
+                hs_f.map(|h| (h.0.is_some(), h.1.is_some(), h.2, h.3, h.4, h.5, h.6, h.7)),
+                hs_n.map(|h| (h.0.is_some(), h.1.is_some(), h.2, h.3, h.4, h.5, h.6, h.7)),
+                "HyStart++ diverged at end of round {round}"
+            );
+            let (cwnd_f, ssthresh_f, ..) =
+                fast_srv.slots[sid_f.index()].as_ref().unwrap().connection.rpc_test_pipe_state();
+            let (cwnd_n, ssthresh_n, ..) =
+                norm_srv.slots[sid_n.index()].as_ref().unwrap().connection.rpc_test_pipe_state();
+            assert_eq!(cwnd_f, cwnd_n, "cwnd mismatch at round {round}");
+            assert_eq!(ssthresh_f, ssthresh_n, "ssthresh mismatch at round {round}");
+            assert!(fast_srv.rpc_slot_hot(slot_f).unwrap().fast_ok());
+
+            if fast_ca_round.is_none() && hs_f.is_none() {
+                fast_ca_round = Some(round);
+            }
+            if norm_ca_round.is_none() && hs_n.is_none() {
+                norm_ca_round = Some(round);
+            }
+            t = ack_base_t + (segs as u64) * 5 + 1_000;
+        }
+
+        assert_eq!(fast_css1_round, Some(1));
+        assert_eq!(fast_css1_round, norm_css1_round);
+        assert_eq!(fast_css_to_ss_round, Some(3));
+        assert_eq!(fast_css_to_ss_round, norm_css_to_ss_round);
+        assert_eq!(fast_css2_round, Some(5));
+        assert_eq!(fast_css2_round, norm_css2_round);
+        assert_eq!(fast_ca_round, Some(9));
+        assert_eq!(fast_ca_round, norm_ca_round);
+
+        let _ = fast_srv.rpc_invalidate_slot(slot_f);
+        assert_eq!(
+            fast_srv.slots[sid_f.index()].as_ref().unwrap().connection.rpc_test_rtt_state(),
+            norm_srv.slots[sid_n.index()].as_ref().unwrap().connection.rpc_test_rtt_state(),
+        );
+    }
+
+    #[test]
+    fn coalesced_multi_reply_segment_parity_rtt_rack_and_partial_ack() {
+        let mut client_cfg = rpc_endpoint_config(true, false);
+        client_cfg.connection.sack = true;
+        client_cfg.connection.receive_capacity = 262_144;
+
+        let (_cf, mut fast_srv, _cid_f, sid_f, now_f) =
+            establish_pair_with_cfg(client_cfg.clone(), cubic_hystart_server_cfg(true));
+        let (_cn, mut norm_srv, _cid_n, sid_n, now_n) =
+            establish_pair_with_cfg(client_cfg, cubic_hystart_server_cfg(false));
+        assert_eq!(now_f, now_n);
+
+        let slot_f = sid_f.index() as u32;
+        let key = server_key();
+        fast_srv.rpc_set_fast_egress(sid_f, 1, 1480);
+        let hot0 = *fast_srv.rpc_slot_hot(slot_f).unwrap();
+        assert!(hot0.fast_ok());
+
+        let peer_wnd = hot0.peer_wnd_wire;
+        let c_seq_f = hot0.rcv_nxt;
+        let mut c_ts_f = hot0.ts_recent.wrapping_add(1);
+        let (_, _, n_rcv_nxt, n_ts_recent, _, _) = norm_srv.slots[sid_n.index()]
+            .as_ref()
+            .unwrap()
+            .connection
+            .batch_test_snapshot(now_n);
+        let c_seq_n = n_rcv_nxt;
+        let mut c_ts_n = n_ts_recent.wrapping_add(1);
+
+        let mut hdr_out = [0u8; 32];
+        let mut t = now_f + 10_000;
+
+        // Emit 3 coalesced multi-reply segments on both servers:
+        //  seg 1: 4 x 68 B = 272 B at t1
+        //  seg 2: 5 x 68 B = 340 B at t2 = t1 + 15 us
+        //  seg 3: 6 x 68 B = 408 B at t3 = t1 + 30 us
+        let make_payload = |tag: u8, replies: usize| -> Vec<u8> {
+            let mut v = Vec::with_capacity(replies * 68);
+            for r in 0..replies {
+                v.extend(core::iter::repeat_n(tag.wrapping_add(r as u8), 68));
+            }
+            v
+        };
+        let p1 = make_payload(0x10, 4);
+        let p2 = make_payload(0x30, 5);
+        let p3 = make_payload(0x50, 6);
+
+        let emit_coalesced = |fast_srv: &mut Endpoint,
+                              norm_srv: &mut Endpoint,
+                              at: u64,
+                              payload: &[u8],
+                              replies: usize,
+                              hdr_out: &mut [u8; 32]|
+         -> (u32, u32, u32) {
+            let RpcPipeTxOutcome::Fast {
+                seq_start: f_start,
+                seq_end: f_end,
+                ..
+            } = fast_srv.rpc_tx_reply_pipelined(
+                slot_f,
+                at as u32,
+                (at / 1_000) as u32,
+                payload.len() as u16,
+                0,
+                0,
+                hdr_out,
+            )
+            else {
+                panic!("expected Fast TX for coalesced segment");
+            };
+            // On normal server, coalesce `replies` separate 68 B writes into one wire segment.
+            for r in 0..replies {
+                let slice = &payload[r * 68..(r + 1) * 68];
+                let more = r + 1 < replies;
+                assert_eq!(
+                    norm_srv.write_with_options(sid_n, slice, more, false).unwrap(),
+                    68
+                );
+            }
+            let tx_n = drain_tx(norm_srv, at);
+            assert_eq!(tx_n.len(), 1, "normal TCP must emit 1 coalesced segment");
+            let parsed_n = wire::parse_unchecked(tx_n[0].0, &tx_n[0].1).unwrap();
+            assert_eq!(parsed_n.payload, payload);
+            (
+                f_start,
+                f_end,
+                parsed_n.header.sequence.wrapping_add(payload.len() as u32),
+            )
+        };
+
+        let t1 = t;
+        let (_f1_s, f1_e, n1_e) = emit_coalesced(&mut fast_srv, &mut norm_srv, t1, &p1, 4, &mut hdr_out);
+        let t2 = t1 + 15;
+        let (f2_s, f2_e, n2_e) = emit_coalesced(&mut fast_srv, &mut norm_srv, t2, &p2, 5, &mut hdr_out);
+        let t3 = t1 + 30;
+        let (f3_s, f3_e, n3_e) = emit_coalesced(&mut fast_srv, &mut norm_srv, t3, &p3, 6, &mut hdr_out);
+
+        // 1. ACK coalesced seg 1 (272 B) at t1 + 45 us on fast path -> verify RTT parity.
+        t = t1 + 45;
+        c_ts_f = c_ts_f.wrapping_add(1);
+        c_ts_n = c_ts_n.wrapping_add(1);
+        let ack1_f = build_client_segment(c_seq_f, f1_e, ACK, peer_wnd, Some((c_ts_f, 0)), &[]);
+        assert!(matches!(
+            fast_srv.rpc_rx_accept_pipelined(slot_f, t as u32, key, &ack1_f),
+            RpcPipeRxOutcome::FastPureAck {
+                acked_bytes: 272,
+                in_flight_segs: 2,
+                ..
+            }
+        ));
+        let ack1_n = build_client_segment(c_seq_n, n1_e, ACK, peer_wnd, Some((c_ts_n, 0)), &[]);
+        norm_srv.input(t, client_to_server_ip(), &ack1_n).unwrap();
+
+        // 2. Hand off remaining coalesced flights (340 B + 408 B) to cold RACK ledger.
+        let flights = [
+            RpcFlightSlice {
+                seq_start: f2_s,
+                seq_end: f2_e,
+                tx_instant: t2,
+                payload: &p2,
+            },
+            RpcFlightSlice {
+                seq_start: f3_s,
+                seq_end: f3_e,
+                tx_instant: t3,
+                payload: &p3,
+            },
+        ];
+        assert!(fast_srv.rpc_inject_fast_flights(slot_f, &flights));
+        assert!(!fast_srv.rpc_slot_hot(slot_f).unwrap().fast_ok());
+        assert_eq!(
+            fast_srv.slots[sid_f.index()].as_ref().unwrap().connection.rpc_test_rtt_state(),
+            norm_srv.slots[sid_n.index()].as_ref().unwrap().connection.rpc_test_rtt_state(),
+            "RTT/RACK state must match identically right after coalesced cold handoff"
+        );
+        assert_eq!(
+            fast_srv.slots[sid_f.index()].as_ref().unwrap().connection.rpc_test_pipe_state(),
+            norm_srv.slots[sid_n.index()].as_ref().unwrap().connection.rpc_test_pipe_state(),
+            "cwnd/flight/RACK ledger count must match identically right after cold handoff"
+        );
+
+        // 3. Partial ACK trimming: ACK only 136 B (2 of 5 replies) of the 340 B coalesced seg!
+        t += 35;
+        c_ts_f = c_ts_f.wrapping_add(1);
+        c_ts_n = c_ts_n.wrapping_add(1);
+        let rtt_before_partial = fast_srv.slots[sid_f.index()]
+            .as_ref()
+            .unwrap()
+            .connection
+            .rpc_test_rtt_state();
+        let part_f = build_client_segment(
+            c_seq_f,
+            f2_s.wrapping_add(136),
+            ACK,
+            peer_wnd,
+            Some((c_ts_f, 0)),
+            &[],
+        );
+        let part_n = build_client_segment(
+            c_seq_n,
+            n1_e.wrapping_add(136),
+            ACK,
+            peer_wnd,
+            Some((c_ts_n, 0)),
+            &[],
+        );
+        fast_srv.input(t, client_to_server_ip(), &part_f).unwrap();
+        norm_srv.input(t, client_to_server_ip(), &part_n).unwrap();
+        // Neither side may sample RTT from an incomplete trimmed segment, and both
+        // must leave exact 204 + 408 = 612 B in flight across 2 RACK intervals.
+        assert_eq!(
+            fast_srv.slots[sid_f.index()].as_ref().unwrap().connection.rpc_test_rtt_state(),
+            rtt_before_partial
+        );
+        assert_eq!(
+            fast_srv.slots[sid_f.index()].as_ref().unwrap().connection.rpc_test_rtt_state(),
+            norm_srv.slots[sid_n.index()].as_ref().unwrap().connection.rpc_test_rtt_state(),
+        );
+        assert_eq!(
+            fast_srv.slots[sid_f.index()].as_ref().unwrap().connection.rpc_test_pipe_state(),
+            norm_srv.slots[sid_n.index()].as_ref().unwrap().connection.rpc_test_pipe_state(),
+        );
+
+        // 4. Complete the trimmed 204 B tail of seg 2, then seg 3 (408 B).
+        t += 40;
+        c_ts_f = c_ts_f.wrapping_add(1);
+        c_ts_n = c_ts_n.wrapping_add(1);
+        let tail_f = build_client_segment(c_seq_f, f2_e, ACK, peer_wnd, Some((c_ts_f, 0)), &[]);
+        let tail_n = build_client_segment(c_seq_n, n2_e, ACK, peer_wnd, Some((c_ts_n, 0)), &[]);
+        fast_srv.input(t, client_to_server_ip(), &tail_f).unwrap();
+        norm_srv.input(t, client_to_server_ip(), &tail_n).unwrap();
+        assert_eq!(
+            fast_srv.slots[sid_f.index()].as_ref().unwrap().connection.rpc_test_rtt_state(),
+            norm_srv.slots[sid_n.index()].as_ref().unwrap().connection.rpc_test_rtt_state(),
+        );
+
+        t += 50;
+        c_ts_f = c_ts_f.wrapping_add(1);
+        c_ts_n = c_ts_n.wrapping_add(1);
+        let end_f = build_client_segment(c_seq_f, f3_e, ACK, peer_wnd, Some((c_ts_f, 0)), &[]);
+        let end_n = build_client_segment(c_seq_n, n3_e, ACK, peer_wnd, Some((c_ts_n, 0)), &[]);
+        fast_srv.input(t, client_to_server_ip(), &end_f).unwrap();
+        norm_srv.input(t, client_to_server_ip(), &end_n).unwrap();
+        assert_eq!(
+            fast_srv.slots[sid_f.index()].as_ref().unwrap().connection.rpc_test_rtt_state(),
+            norm_srv.slots[sid_n.index()].as_ref().unwrap().connection.rpc_test_rtt_state(),
+        );
+        assert_eq!(
+            fast_srv.slots[sid_f.index()].as_ref().unwrap().connection.rpc_test_pipe_state(),
+            norm_srv.slots[sid_n.index()].as_ref().unwrap().connection.rpc_test_pipe_state(),
+        );
+    }
+
+    #[test]
+    fn sub_microsecond_rtt_parity_matches_normal_bit_for_bit() {
+        for rto_min_us in [1u64, 200_000u64] {
+            let make_cfg = |offload: bool| {
+                let mut cfg = rpc_endpoint_config(true, offload);
+                cfg.connection.timebase = crate::CallerTimebase {
+                    units_per_second: 1_000_000_000,
+                    ..Default::default()
+                };
+                cfg.connection.rto_min_us = rto_min_us;
+                cfg.connection.nagle = false;
+                cfg.connection.sack = true;
+                cfg
+            };
+            let (_cf, mut fast_srv, _cid_f, sid_f, now_f) =
+                establish_pair_with_cfg(make_cfg(false), make_cfg(true));
+            let (_cn, mut norm_srv, _cid_n, sid_n, now_n) =
+                establish_pair_with_cfg(make_cfg(false), make_cfg(false));
+            assert_eq!(now_f, now_n);
+
+            let slot_f = sid_f.index() as u32;
+            let key = server_key();
+            let c_seq_f = fast_srv.slots[sid_f.index()]
+                .as_ref()
+                .unwrap()
+                .connection
+                .rpc_test_receive_next()
+                .0;
+            let c_seq_n = norm_srv.slots[sid_n.index()]
+                .as_ref()
+                .unwrap()
+                .connection
+                .rpc_test_receive_next()
+                .0;
+            let mut c_ts_f = 100u32;
+            let mut c_ts_n = 100u32;
+            let peer_wnd = 4096u16;
+            let mut extracted = [RpcExtractedFlight::default(); 8];
+            let mut pbuf = vec![0u8; 4096];
+
+            // Part A: Live-graduated sub-us RTTs (900 ns, 500 ns, 200 ns) retired on
+            // the pipelined fast path — `srtt`, `rttvar`, `min_rtt`, `rto`, and
+            // `rtt_sample_after` MUST match normal TCP bit-for-bit!
+            // Advance past the 400 s 4-bucket RACK min-RTT window so the 100-tick
+            // handshake sample expires and `min_rtt` directly observes our 200 ns sample.
+            let mut base_us = (now_f / 1_000) + 405_000_000;
+            for &rtt_ns in &[900u64, 500, 200] {
+                let ack_ns = (base_us + 1) * 1_000;
+                let tx_ns = ack_ns - rtt_ns;
+                let reply = b"sub-us-reply";
+                assert_eq!(fast_srv.write(sid_f, reply).unwrap(), reply.len());
+                let tx_f = drain_tx(&mut fast_srv, tx_ns);
+                assert_eq!(tx_f.len(), 1);
+                let pf = wire::parse_unchecked(tx_f[0].0, &tx_f[0].1).unwrap();
+                let f_end = pf.header.sequence.wrapping_add(reply.len() as u32);
+
+                assert_eq!(norm_srv.write(sid_n, reply).unwrap(), reply.len());
+                let tx_n = drain_tx(&mut norm_srv, tx_ns);
+                assert_eq!(tx_n.len(), 1);
+                let pn = wire::parse_unchecked(tx_n[0].0, &tx_n[0].1).unwrap();
+                let n_end = pn.header.sequence.wrapping_add(reply.len() as u32);
+
+                let k = fast_srv
+                    .rpc_graduate_with_cold_flights(sid_f, 1, 1480, 1460, &mut extracted, &mut pbuf)
+                    .expect("sub-us cold flight must graduate");
+                assert_eq!(k, 1);
+                assert_eq!(extracted[0].tx_instant, tx_ns);
+
+                c_ts_f = c_ts_f.wrapping_add(1);
+                c_ts_n = c_ts_n.wrapping_add(1);
+                let ack_f =
+                    build_client_segment(c_seq_f, f_end, ACK, peer_wnd, Some((c_ts_f, 0)), &[]);
+                assert!(matches!(
+                    fast_srv.rpc_rx_accept_pipelined(slot_f, (ack_ns / 1_000) as u32, key, &ack_f),
+                    RpcPipeRxOutcome::FastPureAck { in_flight_segs: 0, .. }
+                ));
+                let ack_n =
+                    build_client_segment(c_seq_n, n_end, ACK, peer_wnd, Some((c_ts_n, 0)), &[]);
+                norm_srv.input(ack_ns, client_to_server_ip(), &ack_n).unwrap();
+
+                let _ = fast_srv.rpc_invalidate_slot(slot_f);
+                assert_eq!(
+                    fast_srv.slots[sid_f.index()].as_ref().unwrap().connection.rpc_test_rtt_state(),
+                    norm_srv.slots[sid_n.index()].as_ref().unwrap().connection.rpc_test_rtt_state(),
+                    "sub-us pipelined RTT mismatch for rtt_ns={rtt_ns}, rto_min_us={rto_min_us}"
+                );
+                base_us += 100;
+            }
+            // Verify `min_rtt` retained exact 200 ns (never truncated to 0 ns!).
+            assert_eq!(
+                fast_srv.slots[sid_f.index()].as_ref().unwrap().connection.rpc_test_rtt_state().4,
+                Some(200),
+                "min_rtt must retain exact 200 ns ticks (rto_min_us={rto_min_us})"
+            );
+
+            // Part B: Same-microsecond sub-us ACK (`tx = base + 200 ns`, `ack = base + 700 ns`,
+            // `burst_now_us` quantized to `base < tx`) MUST fall back cleanly with
+            // `RttRangeOrClock` and cold handoff (`rpc_inject_fast_flights` preserving exact
+            // `tx_instant`) MUST match normal TCP bit-for-bit on `500 ns`!
+            let tx_ns = base_us * 1_000 + 200;
+            let ack_ns = base_us * 1_000 + 700; // 500 ns RTT, same us!
+            let payload = b"sub-us-handoff";
+            assert_eq!(fast_srv.write(sid_f, payload).unwrap(), payload.len());
+            let tx_f = drain_tx(&mut fast_srv, tx_ns);
+            let pf = wire::parse_unchecked(tx_f[0].0, &tx_f[0].1).unwrap();
+            let f_start = pf.header.sequence;
+            let f_end = f_start.wrapping_add(payload.len() as u32);
+
+            assert_eq!(norm_srv.write(sid_n, payload).unwrap(), payload.len());
+            let tx_n = drain_tx(&mut norm_srv, tx_ns);
+            let pn = wire::parse_unchecked(tx_n[0].0, &tx_n[0].1).unwrap();
+            let n_end = pn.header.sequence.wrapping_add(payload.len() as u32);
+
+            assert_eq!(
+                fast_srv.rpc_graduate_with_cold_flights(
+                    sid_f,
+                    1,
+                    1480,
+                    1460,
+                    &mut extracted,
+                    &mut pbuf
+                ),
+                Some(1)
+            );
+            c_ts_f = c_ts_f.wrapping_add(1);
+            c_ts_n = c_ts_n.wrapping_add(1);
+            let ack_f =
+                build_client_segment(c_seq_f, f_end, ACK, peer_wnd, Some((c_ts_f, 0)), &[]);
+            assert_eq!(
+                fast_srv.rpc_rx_accept_pipelined(slot_f, (ack_ns / 1_000) as u32, key, &ack_f),
+                RpcPipeRxOutcome::SlowPath(RpcRxFallbackReason::RttRangeOrClock)
+            );
+            assert!(fast_srv.rpc_inject_fast_flights(
+                slot_f,
+                &[RpcFlightSlice {
+                    seq_start: f_start,
+                    seq_end: f_end,
+                    tx_instant: tx_ns,
+                    payload,
+                }],
+            ));
+            fast_srv.input(ack_ns, client_to_server_ip(), &ack_f).unwrap();
+            let ack_n =
+                build_client_segment(c_seq_n, n_end, ACK, peer_wnd, Some((c_ts_n, 0)), &[]);
+            norm_srv.input(ack_ns, client_to_server_ip(), &ack_n).unwrap();
+            assert_eq!(
+                fast_srv.slots[sid_f.index()].as_ref().unwrap().connection.rpc_test_rtt_state(),
+                norm_srv.slots[sid_n.index()].as_ref().unwrap().connection.rpc_test_rtt_state(),
+                "sub-us cold handoff RTT mismatch for rto_min_us={rto_min_us}"
+            );
+        }
     }
 }

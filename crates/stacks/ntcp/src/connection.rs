@@ -1564,6 +1564,8 @@ pub(crate) struct Connection {
     has_syn_data: bool,
     iw_open: bool,
     cold_tx_dirty: bool,
+    has_retransmit_burst: bool,
+    has_shrink_unanswered: bool,
     pub(crate) has_receive_events: bool,
     pub(crate) has_pmtud: bool,
     has_keepalive: bool,
@@ -2131,6 +2133,8 @@ impl Connection {
             has_syn_data: false,
             iw_open: initial_window == InitialWindow::Iw10,
             cold_tx_dirty: false,
+            has_retransmit_burst: false,
+            has_shrink_unanswered: false,
             has_receive_events: false,
             has_pmtud,
             has_keepalive,
@@ -5175,6 +5179,7 @@ impl Connection {
         }
         if sequence && d.shrink {
             self.cold.shrink_unanswered_since = Some(now);
+            self.has_shrink_unanswered = true;
             d.shrink = false;
         }
         if d.persist && (sequence || finished) {
@@ -6810,7 +6815,7 @@ impl Connection {
         self.loss_timer = None;
         self.ack_deadline = None;
         self.persist_deadline = None;
-        self.cold.shrink_unanswered_since = None;
+        self.clear_shrink_unanswered();
         self.sws_deadline = None;
         self.cork_deadline = None;
         self.cork_flush = None;
@@ -7154,7 +7159,7 @@ impl Connection {
     fn arm_after_write(&mut self, was_idle: bool) {
         if self.state != State::Established
             || self.snd_wnd == 0
-            || self.cold.pmtud.is_some()
+            || self.pmtud_active()
             || self.persist_interval != 0
             || self.flight() != 0 && self.rto_deadline.is_none()
         {
@@ -7368,7 +7373,9 @@ impl Connection {
         {
             return Err(Error::InvalidState);
         }
-        self.cold.tx_timestamps.admit(request)?;
+        if request.any() {
+            self.cold.tx_timestamps.admit(request)?;
+        }
         let room = self.admission_room(lowat, space);
         if room == 0 {
             Err(Error::WouldBlock)
@@ -7819,7 +7826,7 @@ impl Connection {
     }
 
     fn calculate_send_space(&self) -> usize {
-        if self.cold.managed_path.is_some() {
+        if self.managed_path_active() {
             rounded_send_space(self.send_capacity, self.send_quantum())
         } else {
             self.send_capacity
@@ -7919,7 +7926,7 @@ impl Connection {
             )
             && self.stream_writable(lowat)
             && self.acknowledged < u64::MAX - self.send.len() as u64
-            && self.cold.tx_timestamps.admit(request).is_ok()
+            && (!request.any() || self.cold.tx_timestamps.admit(request).is_ok())
     }
 
     // Fresh payload a managed connection may newly transmit: C less the
@@ -7928,7 +7935,7 @@ impl Connection {
     // flight, no new payload leaves until ACK progress reopens it. A raw
     // Endpoint keeps its legacy output, bounded by its windows alone.
     fn fresh_send_allowance(&self) -> usize {
-        if self.cold.managed_path.is_none() {
+        if !self.managed_path_active() {
             return usize::MAX;
         }
         self.send_space()
@@ -8025,7 +8032,9 @@ impl Connection {
         if bytes == 0 {
             return Ok(0);
         }
-        if let Some(request) = timestamp {
+        if let Some(request) = timestamp
+            && request.any()
+        {
             self.cold.tx_timestamps.admit(request)?;
         }
         // What the write would take with memory to grow: a refused write
@@ -9792,7 +9801,7 @@ impl Connection {
         self.accepted_metadata = false;
         self.commit_checked_time(now);
         self.receive.clear_dsack();
-        self.cold.retransmit_burst = None;
+        self.clear_retransmit_burst();
         if let Some((ts_first, ts_last)) = ts_first_last {
             self.ts_latest = ts_last;
             // RFC 7323 §4.3: TS.Recent takes the TSval of the segment covering
@@ -9895,7 +9904,7 @@ impl Connection {
         // is later dropped. Endpoint rejects checksum-invalid packets before
         // this boundary; output failure alone must not consume the report.
         self.receive.clear_dsack();
-        self.cold.retransmit_burst = None;
+        self.clear_retransmit_burst();
 
         // An ordinary in-order ACK or data segment passes the sequence,
         // state and PAWS checks below. Limit prediction to text that fits
@@ -11427,7 +11436,7 @@ impl Connection {
         self.max_snd_wnd = self.max_snd_wnd.max(self.snd_wnd);
         self.wl1 = seq;
         self.wl2 = ack;
-        self.cold.shrink_unanswered_since = None;
+        self.clear_shrink_unanswered();
         // Only current, acceptable ACK/window feedback proves responsiveness.
         // Old ACKs, stale window updates and rejected controls cannot prolong
         // persist or shrink liveness. Reopening also gets a fresh timeout.
@@ -13277,7 +13286,7 @@ impl Connection {
             && self.stream_output_only()
             && !self.shutdown
             && !self.limited_pending
-            && self.cold.pmtud.is_none()
+            && !self.pmtud_active()
             && !self.receive.has_sack_blocks()
     }
 
@@ -13379,10 +13388,12 @@ impl Connection {
         self.stream_queue_drained()
             && self.stream_output_only()
             && !(self.shutdown && self.cold.fin_sequence.is_none())
-            && self
-                .cold.pmtud
-                .as_ref()
-                .is_none_or(|p| p.administrative_target().is_none())
+            && (!self.pmtud_active()
+                || self
+                    .cold
+                    .pmtud
+                    .as_ref()
+                    .is_none_or(|p| p.administrative_target().is_none()))
     }
 
     pub(crate) fn stream_queue_drained(&self) -> bool {
@@ -13551,7 +13562,7 @@ impl Connection {
         if startup_room != 0 {
             usable = usable.min(startup_room as usize);
         }
-        let allowance = if self.cold.managed_path.is_some() {
+        let allowance = if self.managed_path_active() {
             self.send_space().saturating_sub(offset)
         } else {
             self.fresh_send_allowance()
@@ -14285,6 +14296,26 @@ impl Connection {
         })
     }
 
+    #[inline(always)]
+    fn clear_retransmit_burst(&mut self) {
+        if self.has_retransmit_burst {
+            self.cold.retransmit_burst = None;
+            if self.cold.repair_undo.is_none() {
+                self.has_retransmit_burst = false;
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn clear_shrink_unanswered(&mut self) {
+        if self.has_shrink_unanswered {
+            self.cold.shrink_unanswered_since = None;
+            if self.cold.repair_undo.is_none() {
+                self.has_shrink_unanswered = false;
+            }
+        }
+    }
+
     // Chooses everything the next output will be; commit_output encodes it
     // and commits its effects.
     #[allow(clippy::too_many_arguments)]
@@ -14297,7 +14328,7 @@ impl Connection {
         self.cold.last_discovery = None;
         self.cold.last_departure = None;
         self.cold.last_pmtu_output = None;
-        self.cold.retransmit_burst = None;
+        self.clear_retransmit_burst();
         self.cold.sack_data_turn = false;
         self.sack_omit = false;
         if self.sample.is_none() {
@@ -15835,7 +15866,11 @@ impl Connection {
             new_fin = false;
         }
         let retransmit_burst = (retransmitted && count != 0 && !probe && !keepalive).then(|| {
-            let previous = self.cold.retransmit_burst.filter(|&(end, _)| end == seq);
+            let previous = if self.has_retransmit_burst {
+                self.cold.retransmit_burst.filter(|&(end, _)| end == seq)
+            } else {
+                None
+            };
             (
                 seq.wrapping_add(count as u32),
                 previous
@@ -16532,7 +16567,7 @@ impl Connection {
                 start,
                 end: start + count as u64,
             };
-            if !self.cold.tx_timestamps.is_empty() {
+            if self.tx_timestamps_active() && !self.cold.tx_timestamps.is_empty() {
                 self.cold.tx_timestamps.observe(
                     range,
                     TxTimestampStage::Scheduled,
@@ -16552,7 +16587,10 @@ impl Connection {
                 self.congestion.limit_restart(self.mss as u32);
             }
         }
-        if self.cold.initial_window == InitialWindow::Iw10 && fresh_data {
+        if (self.iw_open || idle_restart)
+            && self.cold.initial_window == InitialWindow::Iw10
+            && fresh_data
+        {
             if !self.cold.iw_started || idle_restart {
                 self.cold.iw_epoch = Some(IwEpoch {
                     start: seq,
@@ -16584,7 +16622,12 @@ impl Connection {
             self.set_timestamp_bytes(tick_bytes + timestamp_cost);
         }
         if !challenge {
-            self.cold.retransmit_burst = retransmit_burst;
+            if retransmit_burst.is_some() {
+                self.cold.retransmit_burst = retransmit_burst;
+                self.has_retransmit_burst = true;
+            } else {
+                self.clear_retransmit_burst();
+            }
         }
         // Commit only the encoded (possibly clamped) urgent coverage, and only
         // after successful output. Retransmissions must not move it backwards.
@@ -16899,6 +16942,7 @@ impl Connection {
                 // Commit only after encode succeeds; retries cannot postpone
                 // the deadline for the oldest still-unanswered retransmission.
                 self.cold.shrink_unanswered_since.get_or_insert(now);
+                self.has_shrink_unanswered = true;
             }
         }
         if probe && !urgent_probe {
@@ -17431,7 +17475,7 @@ impl Connection {
         if due(self.cold.pacing_deadline, now) {
             self.cold.pacing_deadline = None;
         }
-        self.cold.retransmit_burst = None;
+        self.clear_retransmit_burst();
         let expired_loss = self
             .loss_timer
             .filter(|&(_, deadline)| now >= deadline)
@@ -17897,7 +17941,8 @@ impl Connection {
         if old_wnd > candidate_bytes || old_wnd < u32::from(eff_mss) {
             return false;
         }
-        let per_flight_limit = max_payload_per_flight.min(eff_mss);
+        let per_flight_limit =
+            crate::rpc_fast::rpc_flight_payload_limit(eff_mss, max_payload_per_flight);
         self.rack.can_extract_clean_flights_quick(
             self.snd_una,
             self.snd_nxt,
@@ -18272,7 +18317,7 @@ impl Connection {
         if flight_bytes > payload_buf.len() || out_flights.is_empty() {
             return None;
         }
-        let max_len = max_payload_per_flight.min(hot.mss);
+        let max_len = crate::rpc_fast::rpc_flight_payload_limit(hot.mss, max_payload_per_flight);
         let count = self.rack.extract_clean_original_flights(
             self.snd_una,
             self.snd_nxt,
@@ -18468,6 +18513,9 @@ impl Connection {
             self.tlp_fresh_rtt = true;
             self.karn_pending = false;
         }
+        if let Some(rtt_ticks) = raw_rtt_ticks {
+            self.rack.sample(rtt_ticks, now);
+        }
         self.congestion.observe_ack_advance(old_snd_una, ack);
         self.congestion
             .prepare_ack(now, self.rtt.srtt(), ack, acked_bytes, send_window);
@@ -18497,6 +18545,14 @@ impl Connection {
             self.iw_open = false;
         }
         self.congestion.cwnd()
+    }
+
+    /// Record a fast-path minimum RTT sample directly into RACK's sliding window
+    /// (used when flushing single-flight `HotRpcConn::min_rtt_us` on transition
+    /// into pipelined mode so `Rack` becomes authoritative with tick precision).
+    #[inline]
+    pub(crate) fn rpc_sample_rack_min_rtt(&mut self, rtt_ticks: u64, now: Instant) {
+        self.rack.sample(rtt_ticks, now);
     }
 
     /// Notify CUBIC of a peer window update that became receiver-limited
@@ -19598,7 +19654,7 @@ mod fast_path_differential_tests {
         c.accepted_metadata = false;
         c.update_time(now)?;
         c.receive.clear_dsack();
-        c.retransmit_burst = None;
+        c.clear_retransmit_burst();
         c.with_local_tx(|c, pool| {
             c.with_input_lend(backing, |c| c.input_slow(pool, now, traffic_class, segment, None))
         })
@@ -19613,7 +19669,7 @@ mod fast_path_differential_tests {
         c.accepted_metadata = false;
         c.update_time(now)?;
         c.receive.clear_dsack();
-        c.retransmit_burst = None;
+        c.clear_retransmit_burst();
         let h = segment.header;
         let seq = Seq(h.sequence);
         let ack = Seq(h.acknowledgment);
@@ -20402,6 +20458,7 @@ mod fast_path_differential_tests {
         c.apply_send_window(c.wl1, c.snd_una, 1, c.flight() > 1);
         assert_eq!(c.scheduled_deadline(), c.next_deadline());
         c.shrink_unanswered_since = Some(c.now);
+        c.has_shrink_unanswered = true;
         assert_eq!(c.scheduled_deadline(), c.next_deadline());
         c.apply_send_window(c.wl1, c.snd_una, saved_wnd, true);
 

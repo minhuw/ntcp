@@ -1182,7 +1182,7 @@ impl Owner {
             return None;
         }
         let now = self.clock().ok()?;
-        if !self.sync_fast_for_icmp_bytes(datagram.bytes(), now) {
+        if !self.sync_fast_for_icmp_bytes(datagram.bytes(), Some(datagram.envelope()), now) {
             return None;
         }
         let deferred = match self
@@ -1398,7 +1398,7 @@ impl Owner {
             let Ok(now) = self.clock() else {
                 return;
             };
-            if !self.sync_fast_for_icmp_bytes(bytes, now) {
+            if !self.sync_fast_for_icmp_bytes(bytes, None, now) {
                 return;
             }
             let q = feedback.quoted;
