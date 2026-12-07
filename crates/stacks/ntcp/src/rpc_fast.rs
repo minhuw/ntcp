@@ -2592,6 +2592,7 @@ impl Endpoint {
         if !hot_snapshot.has_flight() {
             if hot_snapshot.fast_ok() || self.rpc_cold_meta[idx].sync_pending {
                 let _ = self.rpc_sync_to_cold_slot_inner(idx);
+                self.rpc_publish_cold_slot(idx);
             }
             return false;
         }
@@ -2691,12 +2692,14 @@ impl Endpoint {
             }
             if sync_needed {
                 let _ = self.rpc_sync_to_cold_slot_inner(idx);
+                self.rpc_publish_cold_slot(idx);
             }
             return true;
         }
         if !hot_snapshot.has_flight() {
             if sync_needed {
                 let _ = self.rpc_sync_to_cold_slot_inner(idx);
+                self.rpc_publish_cold_slot(idx);
             }
             return false;
         }
@@ -3648,6 +3651,20 @@ impl Endpoint {
     /// `min_rtt`, 64-bit `acknowledged`/`received_read`/`received_total`,
     /// delayed-ACK state, clears `RPC_FAST_OK`, and publishes cold deadlines
     /// and output readiness.
+    /// Publish cold deadlines and output readiness for `index` after syncing
+    /// from fast state without auto-rearming `RPC_FAST_OK`.
+    #[inline]
+    fn rpc_publish_cold_slot(&mut self, index: usize) {
+        let reserved = self.slot_output_reserved(index);
+        if let Some(s) = self.slots.get_mut(index).and_then(Option::as_mut) {
+            let next = if reserved { None } else { s.deadline() };
+            self.deadlines.set(index, next);
+            if !reserved {
+                s.queue_output(&mut self.output, index);
+            }
+        }
+    }
+
     pub(crate) fn rpc_sync_to_cold_slot(&mut self, index: usize) -> Option<RpcSlowSync> {
         let hot = *self.hot_rpc.get(index)?;
         if !hot.fast_ok() {
@@ -3658,14 +3675,7 @@ impl Endpoint {
             return None;
         }
         let synced = self.rpc_sync_to_cold_slot_inner(index)?;
-        let reserved = self.slot_output_reserved(index);
-        if let Some(s) = self.slots.get_mut(index).and_then(Option::as_mut) {
-            let next = if reserved { None } else { s.deadline() };
-            self.deadlines.set(index, next);
-            if !reserved {
-                s.queue_output(&mut self.output, index);
-            }
-        }
+        self.rpc_publish_cold_slot(index);
         Some(synced)
     }
 
@@ -10228,5 +10238,98 @@ mod tests {
         assert_eq!(srv2.rpc_slot_hot(slot2).unwrap().neigh_id, RPC_NONE_U16);
         assert_eq!(srv2.rpc_cold_meta[slot2 as usize].neigh_id, RPC_NONE_U16);
         assert_eq!(srv2.path_mtu_info(sid2).unwrap().unwrap().current_mtu, 1280);
+    }
+
+    #[test]
+    fn empty_flight_rpc_inject_publishes_pending_delayed_and_immediate_ack() {
+        let (_c, mut srv, _cid, sid, now) = establish_pair_with_cfg(
+            rpc_endpoint_config(true, false),
+            rpc_endpoint_config(true, false),
+        );
+        let slot = sid.index() as u32;
+        let key = server_key();
+        let mut t = now + 5_000;
+
+        // Case 1: single unreplied fast-RX segment -> pending delayed ACK MUST appear in
+        // `Endpoint::next_deadline()` immediately after empty-flight `rpc_inject_fast_flights`.
+        srv.rpc_set_fast_egress(sid, 1, 1480);
+        assert!(srv.rpc_slot_hot(slot).unwrap().fast_ok());
+        let hot0 = *srv.rpc_slot_hot(slot).unwrap();
+        let req1 = build_client_segment(
+            hot0.rcv_nxt,
+            hot0.snd_una,
+            ACK | PSH,
+            1024,
+            Some((10, 0)),
+            b"hello-1!",
+        );
+        assert!(matches!(
+            srv.rpc_rx_accept_pipelined(slot, t as u32, key, &req1),
+            RpcPipeRxOutcome::FastData { payload_len: 8, .. }
+        ));
+        assert_eq!(srv.next_deadline(), None);
+        assert!(srv.rpc_inject_fast_flights(slot, &[]));
+        assert!(!srv.rpc_slot_hot(slot).unwrap().fast_ok());
+        let delack_due = srv
+            .next_deadline()
+            .expect("empty-flight handoff with pending delayed ACK must publish deadline");
+        assert!(delack_due >= t);
+        srv.on_timeout(delack_due, 8).unwrap();
+        let tx_delack = drain_tx(&mut srv, delack_due);
+        assert_eq!(tx_delack.len(), 1);
+        let parsed_delack = wire::parse_unchecked(tx_delack[0].0, &tx_delack[0].1).unwrap();
+        assert_eq!(
+            parsed_delack.header.acknowledgment,
+            hot0.rcv_nxt.wrapping_add(8)
+        );
+
+        // Case 2: 2 back-to-back unreplied fast-RX segments -> immediate ACK MUST be queued
+        // in `Endpoint::output` immediately after empty-flight `rpc_inject_fast_flights`!
+        t = delack_due + 1_000;
+        srv.rpc_set_fast_egress(sid, 1, 1480);
+        assert!(srv.rpc_slot_hot(slot).unwrap().fast_ok());
+        let hot1 = *srv.rpc_slot_hot(slot).unwrap();
+        let req2a = build_client_segment(
+            hot1.rcv_nxt,
+            hot1.snd_una,
+            ACK,
+            1024,
+            Some((11, 0)),
+            b"seg-2a!!",
+        );
+        assert!(matches!(
+            srv.rpc_rx_accept_pipelined(slot, t as u32, key, &req2a),
+            RpcPipeRxOutcome::FastData { payload_len: 8, .. }
+        ));
+        t += 10;
+        let req2b = build_client_segment(
+            hot1.rcv_nxt.wrapping_add(8),
+            hot1.snd_una,
+            ACK,
+            1024,
+            Some((12, 0)),
+            b"seg-2b!!",
+        );
+        assert!(matches!(
+            srv.rpc_rx_accept_pipelined(slot, t as u32, key, &req2b),
+            RpcPipeRxOutcome::FastData {
+                payload_len: 8,
+                need_immediate_ack: true,
+                ..
+            }
+        ));
+        assert!(srv.rpc_inject_fast_flights(slot, &[]));
+        assert!(!srv.rpc_slot_hot(slot).unwrap().fast_ok());
+        let tx_imm = drain_tx(&mut srv, t);
+        assert_eq!(
+            tx_imm.len(),
+            1,
+            "empty-flight handoff with immediate ACK must queue output immediately"
+        );
+        let parsed_imm = wire::parse_unchecked(tx_imm[0].0, &tx_imm[0].1).unwrap();
+        assert_eq!(
+            parsed_imm.header.acknowledgment,
+            hot1.rcv_nxt.wrapping_add(16)
+        );
     }
 }
