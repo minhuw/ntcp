@@ -2367,11 +2367,45 @@ impl<P: PacketIo> Network<P> {
             .is_some_and(|r| r.is_handoff_pending(core_slot))
     }
 
+    /// Whether `core_slot` still holds unsynced fast-path TCP state (`pending_tx`,
+    /// `conn_tx_fifo`, active/queued fast-RX, or `HotRpcConn::{fast_ok,has_flight}`),
+    /// as distinct from `pending_tx_spill` (cold-spilled TX bytes waiting only on
+    /// cold `SendBuffer` room, which MUST NOT cause incoming ACKs to be dropped).
+    #[inline]
+    pub(crate) fn rpc_fast_state_unsynced(&self, core_slot: u32) -> bool {
+        if self
+            .endpoint
+            .rpc_slot_hot(core_slot)
+            .is_some_and(|h| h.fast_ok() || h.has_flight())
+        {
+            return true;
+        }
+        let Some(rpc) = self.rpc.as_ref() else {
+            return false;
+        };
+        let idx = core_slot as usize;
+        if rpc.pending_tx_len != 0 && rpc.pending_tx_core == core_slot {
+            return true;
+        }
+        if rpc.conn_tx_fifo.get(idx).is_some_and(|f| !f.is_empty()) {
+            return true;
+        }
+        if let Some(cmeta) = rpc.core_to_native.get(idx)
+            && cmeta.active
+            && self.has_rpc_rx_slot(cmeta.conn_slot as usize)
+        {
+            return true;
+        }
+        false
+    }
+
     /// Cold guard for slow plain-TCP ingress (`deliver_plain_tcp_with_hash`):
     /// if the incoming packet targets a connection whose fast TX/RX state has
     /// not yet been handed off to cold `Endpoint`, retry handoff first and
-    /// return `true` (drop packet cleanly) if handoff is still blocked so an
-    /// unsynced cold `Connection` is never mutated out-of-order.
+    /// return `true` (drop packet cleanly) ONLY while fast TX/RX/hot state is
+    /// still unsynced. When only `pending_tx_spill` remains, return `false` so
+    /// incoming ACKs reach cold `Endpoint`, free `SendBuffer`, and unblock spill
+    /// draining via `retry_pending_rpc_handoffs`.
     #[cold]
     #[inline(never)]
     pub(crate) fn rpc_drop_if_handoff_blocked_tcp(
@@ -2394,9 +2428,8 @@ impl<P: PacketIo> Network<P> {
         if !self.is_rpc_handoff_pending(core_slot) {
             return false;
         }
-        !self
-            .sync_conn_fast_state_to_cold_at(core_slot, self.now)
-            .unwrap_or(false)
+        let _ = self.sync_conn_fast_state_to_cold_at(core_slot, self.now);
+        self.rpc_fast_state_unsynced(core_slot)
     }
 
     /// Cold guard for general Ethernet fallback ingress (`deliver_promoted_frame`).
@@ -2412,9 +2445,8 @@ impl<P: PacketIo> Network<P> {
         if !self.is_rpc_handoff_pending(core_slot) {
             return false;
         }
-        !self
-            .sync_conn_fast_state_to_cold_at(core_slot, self.now)
-            .unwrap_or(false)
+        let _ = self.sync_conn_fast_state_to_cold_at(core_slot, self.now);
+        self.rpc_fast_state_unsynced(core_slot)
     }
 
     /// Retry all connections whose cold handoff was previously blocked by memory
@@ -2614,21 +2646,6 @@ impl<P: PacketIo> Network<P> {
             }
         }
 
-        // 2b. Drain any cold OOM-spilled coalesced TX bytes strictly AFTER
-        //     `conn_tx_fifo` flights landed so TCP stream ordering stays exact.
-        if self
-            .rpc
-            .as_ref()
-            .is_some_and(|r| !r.pending_tx_spill.is_empty())
-            && !self.drain_pending_tx_spill(core_slot)
-        {
-            self.rpc
-                .as_deref_mut()
-                .unwrap()
-                .mark_handoff_pending(core_slot, false, false);
-            return Ok(false);
-        }
-
         // 3. Inject all queued unread fast-RX frames from `pending_fast_rx[conn_slot]`
         //    atomically into cold `Connection::receive` via `rpc_inject_unread_rx_batch`.
         if let Some(conn_slot) = conn_slot_opt {
@@ -2705,21 +2722,44 @@ impl<P: PacketIo> Network<P> {
             }
         }
 
-        let (had_pto, is_delack) = self
+        // 5b. Cold `Endpoint` now owns 100% of fast TX flights, unread fast-RX,
+        //     and `HotRpcConn` state. Fire any latched PTO/delack promotion now
+        //     so cold timers never stall behind `pending_tx_spill`.
+        if let Some(flags) = self.rpc.as_deref_mut().unwrap().conn_rpc_flags.get_mut(idx)
+            && (*flags & RPC_CONN_HANDOFF_PTO) != 0
+        {
+            let is_delack = (*flags & RPC_CONN_HANDOFF_DELACK) != 0;
+            *flags &= !(RPC_CONN_HANDOFF_PTO | RPC_CONN_HANDOFF_DELACK);
+            let rpc = self.rpc.as_deref_mut().unwrap();
+            if is_delack {
+                rpc.stats.delack_promotions += 1;
+            } else {
+                rpc.stats.pto_promotions += 1;
+            }
+            self.endpoint.rpc_promote_timeout(core_slot, now);
+        }
+
+        // 6. Drain any cold-spilled coalesced TX bytes strictly AFTER fast TX/RX
+        //    and `HotRpcConn` state are synced into cold `Endpoint` so a full
+        //    `SendBuffer` never stalls Steps 3-5 or drops incoming ACKs.
+        if self
+            .rpc
+            .as_ref()
+            .is_some_and(|r| !r.pending_tx_spill.is_empty())
+            && !self.drain_pending_tx_spill(core_slot)
+        {
+            self.rpc
+                .as_deref_mut()
+                .unwrap()
+                .mark_handoff_pending(core_slot, false, false);
+            return Ok(false);
+        }
+
+        let _ = self
             .rpc
             .as_deref_mut()
             .unwrap()
             .clear_handoff_pending(core_slot);
-        if had_pto {
-            if let Some(rpc) = self.rpc.as_deref_mut() {
-                if is_delack {
-                    rpc.stats.delack_promotions += 1;
-                } else {
-                    rpc.stats.pto_promotions += 1;
-                }
-            }
-            self.endpoint.rpc_promote_timeout(core_slot, now);
-        }
 
         Ok(true)
     }
@@ -3740,7 +3780,9 @@ impl<P: PacketIo> Network<P> {
                                 core::hint::cold_path();
                                 self.rpc.as_deref_mut().unwrap().stats.rx_fallbacks
                                     [RpcRxFallbackReason::RxQueueDepthLimit.index()] += 1;
-                                if !self.sync_conn_fast_state_to_cold_at(core_slot, now)? {
+                                if !self.sync_conn_fast_state_to_cold_at(core_slot, now)?
+                                    && self.rpc_fast_state_unsynced(core_slot)
+                                {
                                     summary.slow_work_pending = true;
                                     i += 1;
                                     continue;
@@ -3878,7 +3920,9 @@ impl<P: PacketIo> Network<P> {
                                         core::hint::cold_path();
                                         self.rpc.as_deref_mut().unwrap().stats.rx_fallbacks
                                             [reason.index()] += 1;
-                                        if !self.sync_conn_fast_state_to_cold_at(core_slot, now)? {
+                                        if !self.sync_conn_fast_state_to_cold_at(core_slot, now)?
+                                            && self.rpc_fast_state_unsynced(core_slot)
+                                        {
                                             // Cold handoff blocked (e.g., memory pressure):
                                             // never feed an unsynced cold `Connection`.
                                             summary.slow_work_pending = true;
@@ -3945,6 +3989,10 @@ impl<P: PacketIo> Network<P> {
 
         if summary.slow_packets != 0 {
             self.collect_core_events();
+            if self.rpc_has_handoff_pending() {
+                core::hint::cold_path();
+                let _ = self.retry_pending_rpc_handoffs(now)?;
+            }
             self.maintain_connections()?;
         }
         summary.slow_work_pending |= self.rpc_slow_work_pending(now);
@@ -4056,7 +4104,10 @@ impl<P: PacketIo> Network<P> {
                             .get(idx)
                             .is_some_and(|m| m.active && self.has_rpc_rx_slot(m.conn_slot as usize))
                 });
-            if needs_sync && !self.sync_conn_fast_state_to_cold_at(core_slot, now)? {
+            if needs_sync
+                && !self.sync_conn_fast_state_to_cold_at(core_slot, now)?
+                && self.rpc_fast_state_unsynced(core_slot)
+            {
                 // Cold handoff blocked: drop the incoming frame rather than
                 // delivering it to an unsynced cold `Connection`.
                 return Ok(());
@@ -11353,6 +11404,224 @@ mod tests {
                 }
             }
             assert_eq!(got, expected);
+        }
+    }
+
+    #[test]
+    fn fast_tx_coalescing_pending_tx_spill_unblocks_on_peer_ack_zero_deadlock() {
+        // Exercises BOTH slow `drive()` (`rpc_drop_if_handoff_blocked_tcp`) and
+        // `drive_rpc_fast()` (`SlowPath` / `drive_rpc_slow_slot`) when
+        // `flush_pending_rpc_tx_cold_fallback` hits `WouldBlock` on a full
+        // `SendBuffer` and spills committed coalesced bytes to `pending_tx_spill`:
+        // incoming peer ACKs MUST NOT be dropped, MUST drain cold `SendBuffer`,
+        // and MUST unblock `pending_tx_spill` + subsequent slow writes in exact order.
+        for use_fast_rx_drive in [false, true] {
+            let to_client = Queue::default();
+            let to_server = Queue::default();
+            let client_stats = BurstStats::new();
+            let server_stats = BurstStats::new();
+
+            let make_cfg = |ip: [u8; 4], local_mac: [u8; 6], peer_mac: [u8; 6]| {
+                let mut cfg = NetworkConfig::new(IpAddr::from(ip), 1500);
+                cfg.tcp.max_connections = 8;
+                cfg.tcp.max_listeners = 2;
+                cfg.tcp.connection.send_capacity = 16_384;
+                cfg.tcp.connection.send_capacity_min = 4_096;
+                cfg.tcp.connection.adaptive_ack = false;
+                cfg.tcp.connection.delayed_ack_us = 0;
+                cfg.link = Link::Ethernet {
+                    local_mac,
+                    next_hop: EthernetNextHop::Fixed(peer_mac),
+                };
+                cfg
+            };
+            let mut client = Network::new(
+                make_cfg([10, 99, 0, 1], CLIENT_MAC, SERVER_MAC),
+                MockBurstIo::new(&to_client, &to_server, client_stats),
+                [21; 32],
+                0,
+            )
+            .unwrap();
+            let mut server = Network::new(
+                make_cfg([10, 99, 0, 2], SERVER_MAC, CLIENT_MAC),
+                MockBurstIo::new(&to_server, &to_client, server_stats),
+                [22; 32],
+                0,
+            )
+            .unwrap();
+            // Use 4 KiB `TxPool` chunks so 4,096 B of fast flights fills exactly
+            // one chunk and a subsequent 85 B cold write must allocate a second
+            // chunk (tripping `SharedBufferMemory::high` -> `WouldBlock`).
+            server
+                .endpoint
+                .enable_tx_chunk_source(Box::new(ntcp_io::HeapChunkSource::new(4_096)))
+                .unwrap();
+
+            let listener = server.listen(7000, 8).unwrap();
+            let c = client
+                .connect(SocketAddr::from(([10, 99, 0, 2], 7000)))
+                .unwrap();
+            let mut now = 0u64;
+            let s = loop {
+                now += 1_000;
+                client.drive(now, BUDGET).unwrap();
+                server.drive(now, BUDGET).unwrap();
+                if let Ok(s) = server.accept(listener) {
+                    break s;
+                }
+                assert!(now < 1_000_000);
+            };
+            now += 1_000;
+            client.drive(now, BUDGET).unwrap();
+            server.drive(now, BUDGET).unwrap();
+            graduate_adaptive_ack(&mut client, &mut server, c, s, &mut now);
+            client.set_nodelay(c, true).unwrap();
+            server.set_nodelay(s, true).unwrap();
+            now += us_to_ticks(&server, 500);
+            server.push(s, now).unwrap();
+            let core_slot = server.connections[s.slot()].value.as_ref().unwrap().core.index() as u32;
+            assert!(
+                server
+                    .endpoint
+                    .rpc_slot_hot(core_slot)
+                    .is_some_and(|h| h.fast_ok())
+            );
+
+            let mut ready = [RpcReadyEvent::EMPTY; RX_BURST_MAX];
+            let _ = server.drive_rpc_fast(now, RX_BURST_MAX, &mut ready).unwrap();
+            server.finish_rpc_rx_burst().unwrap();
+            to_client.borrow_mut().clear();
+
+            // 1. `graduate_adaptive_ack` wrote 1 B into the 4 KiB `TxPool` tail chunk,
+            //    leaving exactly 4,095 B free. Put 15 × 256 B + 255 B = 4,095 B of
+            //    unacked fast replies in flight (`conn_tx_fifo`).
+            const FLIGHT_BYTES: usize = 15 * RPC_RETX_SLOT_BYTES + 255;
+            let mut expected = Vec::with_capacity(FLIGHT_BYTES + 85 + 11);
+            for i in 0u8..16 {
+                let len = if i == 15 { 255 } else { RPC_RETX_SLOT_BYTES };
+                let mut pkt = [0u8; RPC_RETX_SLOT_BYTES];
+                for (j, byte) in pkt[..len].iter_mut().enumerate() {
+                    *byte = i.wrapping_mul(13).wrapping_add(j as u8);
+                }
+                expected.extend_from_slice(&pkt[..len]);
+                assert_eq!(
+                    server.try_write_rpc_fast(s, &pkt[..len], now).unwrap().unwrap(),
+                    len
+                );
+            }
+            server.flush_rpc_tx().unwrap();
+            assert_eq!(server.rpc.as_ref().unwrap().retx_ring.live_count(), 16);
+            assert_eq!(to_client.borrow().len(), 16);
+
+            // 2. Coalesce 5 × 17 B = 85 B in `pending_tx_buf` (fits in `conn_send_cap = 16_384`).
+            for i in 0u8..5 {
+                let msg = [0x90 + i; 17];
+                expected.extend_from_slice(&msg);
+                assert_eq!(
+                    server.try_write_rpc_fast(s, &msg, now).unwrap().unwrap(),
+                    17
+                );
+            }
+            assert_eq!(server.rpc.as_ref().unwrap().pending_tx_len, 85);
+
+            // 3. Cap `SharedBufferMemory` at `base_bytes` (zero new TxChunks allowed):
+            //    `rpc_inject_fast_flights` (4,095 B) fills the remaining 4,095 B of
+            //    chunk 0 (`tail_remaining == 0`) with 0 new chunks and succeeds, while
+            //    `write_stream_checked(85 B)` needs chunk 1 (> `high`) and returns
+            //    `WouldBlock`, spilling 85 B cleanly into `pending_tx_spill`!
+            let base_bytes = server.endpoint.buffer_bytes();
+            let tight = ntcp::BufferMemory {
+                low: base_bytes / 2,
+                pressure: base_bytes,
+                high: base_bytes,
+            };
+            let shared = ntcp::SharedBufferMemory::new(2, Some(tight), 1).unwrap();
+            server.endpoint.share_buffer_memory(&shared, 0).unwrap();
+
+            // Trigger `flush_pending_rpc_tx_cold_fallback` via `IdleRestart`.
+            now += us_to_ticks(&server, 5_000_000);
+            server.advance_time(now).unwrap();
+            server.flush_rpc_tx().unwrap();
+
+            assert_eq!(server.rpc.as_ref().unwrap().pending_tx_len, 0);
+            assert_eq!(server.rpc.as_ref().unwrap().retx_ring.live_count(), 0);
+            assert!(
+                !server
+                    .endpoint
+                    .rpc_slot_hot(core_slot)
+                    .is_some_and(|h| h.fast_ok())
+            );
+            assert!(
+                !server.rpc_fast_state_unsynced(core_slot),
+                "fast TX/RX/hot state must be 100% synced even when pending_tx_spill waits on SendBuffer"
+            );
+            assert!(server.is_rpc_handoff_pending(core_slot));
+            assert_eq!(server.rpc_pending_tx_bytes(s, core_slot), 85);
+
+            // Slow writes MUST stay blocked ahead of `pending_tx_spill` (exact byte order!).
+            assert!(matches!(
+                server.try_write(s, b"after-spill", WriteOptions::default()),
+                Err(Error::WouldBlock(BlockReason::SendBuffer))
+            ));
+
+            // 4. Deliver the 4,096 B to client -> client reads them and sends peer ACK!
+            let mut got = Vec::new();
+            let mut buf = [0u8; 4_096];
+            now += us_to_ticks(&server, 1_000);
+            client.drive(now, BUDGET).unwrap();
+            while let Ok(n) = client.try_read_len(c, &mut buf) {
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&buf[..n]);
+            }
+            assert_eq!(got.len(), FLIGHT_BYTES);
+            assert!(!to_server.borrow().is_empty(), "client must send ACK for 4,095 B");
+
+            // 5. Feed peer ACK to server: MUST NOT drop the ACK! Cold `SendBuffer`
+            //    drains 4,096 B -> `retry_pending_rpc_handoffs` drains the 85 B spill!
+            now += us_to_ticks(&server, 1_000);
+            if use_fast_rx_drive {
+                let _ = server.drive_rpc_fast(now, RX_BURST_MAX, &mut ready).unwrap();
+                server.finish_rpc_rx_burst().unwrap();
+            } else {
+                server.drive(now, BUDGET).unwrap();
+            }
+            assert!(
+                !server.is_rpc_handoff_pending(core_slot),
+                "peer ACK must unblock pending_tx_spill (use_fast_rx_drive={use_fast_rx_drive})"
+            );
+            assert_eq!(server.rpc_pending_tx_bytes(s, core_slot), 0);
+
+            // Now slow write succeeds strictly AFTER the 85 B spill!
+            let after = b"after-spill";
+            expected.extend_from_slice(after);
+            assert_eq!(
+                server
+                    .try_write(s, after, WriteOptions::default())
+                    .unwrap()
+                    .accepted,
+                after.len()
+            );
+
+            for _ in 0..24 {
+                now += us_to_ticks(&server, 1_000);
+                server.drive(now, BUDGET).unwrap();
+                client.drive(now, BUDGET).unwrap();
+                while let Ok(n) = client.try_read_len(c, &mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    got.extend_from_slice(&buf[..n]);
+                }
+                if got.len() >= expected.len() {
+                    break;
+                }
+            }
+            assert_eq!(
+                got, expected,
+                "client must receive 100% of 4,096 + 85 + 11 bytes in exact order (use_fast_rx_drive={use_fast_rx_drive})"
+            );
         }
     }
 }

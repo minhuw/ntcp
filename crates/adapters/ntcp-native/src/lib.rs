@@ -2593,19 +2593,13 @@ impl<P: PacketIo> Network<P> {
             }
             return Ok(ReadFramesOutcome::EmptyBuffer);
         }
-        if self.rpc.as_ref().is_some_and(|r| {
-            r.burst_active
-                && (self
-                    .endpoint
-                    .rpc_slot_hot(c.core.index() as u32)
-                    .is_some_and(|h| h.fast_ok())
-                    || r.is_handoff_pending(c.core.index() as u32))
-        }) {
+        let core = c.core;
+        if self.rpc_burst_active() && self.rpc_fast_state_unsynced(core.index() as u32) {
+            let c = self.connections[id.slot].value.as_mut().unwrap();
             c.read_waiting = true;
             c.pending_events &= !READABLE;
             return Err(Error::WouldBlock(BlockReason::Receive));
         }
-        let core = self.connections[id.slot].value.as_ref().unwrap().core;
         if self.rpc_burst_active() {
             self.flush_fast_read_cursor(id.slot);
             self.flush_pending_rpc_tx_for_core(core.index() as u32)?;
@@ -2838,21 +2832,15 @@ impl<P: PacketIo> Network<P> {
             let cursor = self.connections[id.slot].value.as_ref().unwrap().read_cursor;
             return Ok(report(0, cursor, None));
         }
-        if self.rpc.as_ref().is_some_and(|r| {
-            r.burst_active
-                && (self
-                    .endpoint
-                    .rpc_slot_hot(c.core.index() as u32)
-                    .is_some_and(|h| h.fast_ok())
-                    || r.is_handoff_pending(c.core.index() as u32))
-        }) {
-            // Fast-path or handoff-pending connection has no unread fast-RX bytes
+        let core = c.core;
+        if self.rpc_burst_active() && self.rpc_fast_state_unsynced(core.index() as u32) {
+            // Fast-path or unsynced handoff-pending connection has no unread fast-RX bytes
             // (checked above) and empty cold receive. Avoid touching cold `Endpoint`.
+            let c = self.connections[id.slot].value.as_mut().unwrap();
             c.read_waiting = true;
             c.pending_events &= !READABLE;
             return Err(Error::WouldBlock(BlockReason::Receive));
         }
-        let core = self.connections[id.slot].value.as_ref().unwrap().core;
         if self.rpc_burst_active() {
             self.flush_fast_read_cursor(id.slot);
             self.flush_pending_rpc_tx_for_core(core.index() as u32)?;
