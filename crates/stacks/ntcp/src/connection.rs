@@ -1204,7 +1204,7 @@ pub(crate) struct ConnectionCold {
     pub(crate) managed_results: crate::endpoint::ManagedResults,
     pub(crate) last_departure: Option<Departure>,
     ptb: PtbRepair,
-    pmtud: Option<crate::pmtud::Pmtud>,
+    pub(crate) pmtud: Option<crate::pmtud::Pmtud>,
     pub(crate) tx_timestamps: TxTimestamps,
     pub(crate) rx_timestamps: RxTimestamps,
     input_timestamps: RxPacketTimestamps,
@@ -2426,6 +2426,16 @@ impl Connection {
         {
             self.cold.pmtud.is_some()
         }
+    }
+
+    #[inline]
+    pub(crate) fn pmtud_blocks_fast_path(&self) -> bool {
+        self.pmtud_active()
+            && self
+                .cold
+                .pmtud
+                .as_ref()
+                .is_some_and(|p| p.blocks_fast_path())
     }
 
     #[inline(always)]
@@ -17701,7 +17711,7 @@ impl Connection {
             || self.consecutive_timeouts != 0
             || self.snd_up.is_some()
             || self.advertised_snd_up.is_some()
-            || self.pmtud_active()
+            || self.pmtud_blocks_fast_path()
             || self.config.pacing.is_some()
             || self.keepalive_active()
             || self.cork
@@ -17713,7 +17723,6 @@ impl Connection {
             || self.send_backpressured
             || self.send_memory_waiting
             || self.local_resource_active()
-            || self.local_refusals
             || self.memory_pressure
             || self.ack_quick != 0
             || (self.config.adaptive_ack && !self.ack_engine_initialized)
@@ -17799,7 +17808,7 @@ impl Connection {
             || self.consecutive_timeouts != 0
             || self.snd_up.is_some()
             || self.advertised_snd_up.is_some()
-            || self.pmtud_active()
+            || self.pmtud_blocks_fast_path()
             || self.config.pacing.is_some()
             || self.pacing_enabled()
             || self.keepalive_active()
@@ -17812,7 +17821,6 @@ impl Connection {
             || self.send_backpressured
             || self.send_memory_waiting
             || self.local_resource_active()
-            || self.local_refusals
             || self.memory_pressure
             || (self.config.adaptive_ack && !self.ack_engine_initialized)
             || self.unacked_segments > 1
@@ -18000,7 +18008,7 @@ impl Connection {
             || self.consecutive_timeouts != 0
             || self.snd_up.is_some()
             || self.advertised_snd_up.is_some()
-            || self.pmtud_active()
+            || self.pmtud_blocks_fast_path()
             || self.config.pacing.is_some()
             || self.pacing_enabled()
             || self.keepalive_active()
@@ -18013,7 +18021,6 @@ impl Connection {
             || self.send_backpressured
             || self.send_memory_waiting
             || self.local_resource_active()
-            || self.local_refusals
             || self.memory_pressure
             || (self.config.adaptive_ack && !self.ack_engine_initialized)
             || self.unacked_segments > 1
@@ -18697,6 +18704,8 @@ impl Connection {
         unacked_rx_segs: u16,
         unacked_rx_bytes: u32,
         exact_last_ack_sent: Option<u32>,
+        max_sent_ip_len: u16,
+        max_acked_ip_len: u16,
     ) {
         use crate::rpc_fast::{
             RPC_FLAG_ACK_DELAYED, RPC_FLAG_ACK_PENDING, RPC_FLAG_TIMESTAMPS,
@@ -18875,6 +18884,15 @@ impl Connection {
             self.last_ack_sent = Seq(hot.rcv_nxt);
         }
 
+        if let Some(p) = &mut self.cold.pmtud {
+            p.observe_fast_progress(
+                Seq(hot.snd_una),
+                u32::from(max_sent_ip_len),
+                u32::from(max_acked_ip_len),
+                active_now,
+            );
+        }
+
         self.send_deadline = None;
         self.arm_work();
     }
@@ -19051,6 +19069,7 @@ impl Connection {
 
         self.send.finish_append(true, false);
 
+        let tcp_hdr_len = if self.timestamps { 32u32 } else { 20u32 };
         let mut running_flight = 0u32;
         for f in flights {
             let flen = f.payload.len() as u32;
@@ -19062,6 +19081,15 @@ impl Connection {
                 f.tx_instant,
                 in_window,
             );
+            if let Some(p) = &mut self.cold.pmtud {
+                let ip_len = u32::from(self.ip_header_len) + tcp_hdr_len + flen;
+                p.record_fast_flight_if_absent(
+                    Seq(f.seq_start),
+                    Seq(f.seq_end),
+                    ip_len,
+                    self.ip_header_len,
+                );
+            }
             if !cc_already_recorded {
                 self.congestion
                     .on_startup_sent(Seq(f.seq_end), self.pacing_enabled());

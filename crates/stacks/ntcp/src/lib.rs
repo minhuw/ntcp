@@ -78,8 +78,9 @@ pub use rpc_fast::{
     RPC_FLAG_TIMESTAMPS, RPC_FLAG_TX_CSUM_OFFLOAD, RPC_LOCAL_SCALE_MASK, RPC_LOCAL_SCALE_SHIFT,
     RPC_MAX_PIPE_FLIGHT, RPC_MIN_RTT_COLD, RPC_NONE_U16, RPC_PEER_SCALE_MASK,
     RPC_PEER_SCALE_SHIFT, RPC_STATE_MASK, RPC_STATE_SHIFT, RpcDemuxKey, RpcExtractedFlight,
-    RpcFastConfig, RpcFlightSlice, RpcPipeRxOutcome, RpcPipeTxOutcome, RpcRxFallbackReason,
-    RpcRxOutcome, RpcSlowSync, RpcTxFallbackReason, RpcTxOutcome,
+    RpcFastConfig, RpcFlightSlice, RpcPipeAckPrepared, RpcPipeRxOutcome, RpcPipeTxOutcome,
+    RpcPipeTxPrepared, RpcRxFallbackReason, RpcRxOutcome, RpcSlowSync, RpcTxFallbackReason,
+    RpcTxOutcome,
 };
 mod sack;
 mod schedule;

@@ -2255,6 +2255,7 @@ pub struct Endpoint {
     pub(crate) rpc_cold_meta: Vec<crate::rpc_fast::RpcSlotMeta>,
     pub(crate) rpc_demux: crate::RpcDemuxTable,
     pub(crate) rpc_rto_min_16us: u16,
+    pub(crate) rpc_has_pmtud: bool,
     pub(crate) rpc_ack_floor_quarter_us: u32,
     pub(crate) rpc_rx_frame_truesize: u32,
 }
@@ -2450,6 +2451,7 @@ impl Endpoint {
         } else {
             0
         };
+        let rpc_has_pmtud = config.connection.pmtud.is_some();
         let mut free = reserved_vec(count)?;
         free.extend((0..count).rev().map(|slot| ConnectionId {
             slot,
@@ -2569,6 +2571,7 @@ impl Endpoint {
             rpc_egress_armed: 0,
             rpc_sync_pending: 0,
             rpc_rto_min_16us,
+            rpc_has_pmtud,
             rpc_ack_floor_quarter_us,
             rpc_rx_frame_truesize: 0,
             free,
@@ -8511,6 +8514,7 @@ impl Endpoint {
             .validate_pmtud_policy(now, policy)?;
         self.aging_in_reach(policy.search_aging)?;
         self.clock(now)?;
+        self.rpc_ensure_cold_slot(id.slot);
         self.slot_mut(id)?
             .connection
             .set_pmtud_policy(now, policy)?;
@@ -8607,6 +8611,7 @@ impl Endpoint {
     ) -> Result<(), EndpointError> {
         self.slot(id)?.connection.validate_first_hop_mtu(now, mtu)?;
         self.clock(now)?;
+        self.rpc_drop_slot_egress(id.slot);
         if self.is_output_reserved(id) {
             self.slot_mut(id)?
                 .connection

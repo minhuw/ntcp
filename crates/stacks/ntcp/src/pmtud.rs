@@ -1724,6 +1724,98 @@ impl DiscoveryState {
             .min()
     }
 
+    /// Whether active PLPMTUD probing, PTB holdoff/deferred updates, aging
+    /// timers, or an unsearched MTU gap prevent graduating onto the RPC fast
+    /// path. Healthy fixed-MTU links (`current_mtu >= search_high`, no active
+    /// probe/PTB/verification/timer) return `false` and stay eligible.
+    #[inline]
+    pub(crate) fn blocks_fast_path(&self) -> bool {
+        self.probe.is_some()
+            || self.pending.is_some()
+            || self.repair_range.is_some()
+            || self.outcome.is_some()
+            || self.verification.is_some()
+            || self.admin_target.is_some()
+            || self.deadline.is_some()
+            || self.periodic_deadline.is_some()
+            || self.success.is_some()
+            || self.applied_pending.is_some()
+            || self.icmp_since_progress
+            || self.fallback_taken
+            || self.reset_search
+            || (!self.disabled
+                && self.info.current_mtu < self.info.search_high
+                && self.info.search_low < self.info.search_high)
+    }
+
+    /// Apply RFC 4821 / RFC 5927 §7.4 size evidence accumulated while the
+    /// connection operated on the RPC fast path (`DF=1`, unfragmented).
+    pub(crate) fn observe_fast_progress(
+        &mut self,
+        ack: Seq,
+        max_sent_ip_len: u32,
+        max_acked_ip_len: u32,
+        now: Instant,
+    ) {
+        if max_sent_ip_len != 0 {
+            self.max_sent = self.max_sent.max(max_sent_ip_len);
+        }
+        let mut effective_acked = max_acked_ip_len;
+        // Retire any pre-fast `sent` records now cumulatively acknowledged by `ack`.
+        for entry in &mut self.sent {
+            if let Some(packet) = entry
+                && ack.at_or_after(packet.end)
+            {
+                if !packet.ambiguous && packet.proven && packet.policy == self.policy {
+                    effective_acked = effective_acked.max(packet.size);
+                }
+                *entry = None;
+            }
+        }
+        if effective_acked != 0 {
+            self.max_acked = self.max_acked.max(effective_acked);
+            self.icmp_since_progress = false;
+            self.fallback_taken = false;
+            if !self.disabled
+                && effective_acked
+                    <= self
+                        .info
+                        .current_mtu
+                        .min(self.info.search_high)
+                        .min(self.bound)
+                && self.probe.is_none()
+            {
+                self.info.search_low = self.info.search_low.max(effective_acked);
+                if self.info.search_low >= self.info.search_high {
+                    self.schedule_aging(now);
+                }
+            }
+        }
+    }
+
+    /// Record one live unacknowledged fast-path flight into the exact `sent`
+    /// ledger on cold handoff (so a subsequent ICMP PTB quoting it finds exact
+    /// DF-set provenance without duplicating entries preserved across live-
+    /// flight graduation).
+    pub(crate) fn record_fast_flight_if_absent(
+        &mut self,
+        start: Seq,
+        end: Seq,
+        size: u32,
+        header: u16,
+    ) {
+        let exists = self.sent.iter().flatten().any(|p| {
+            p.start == start
+                && p.end == end
+                && p.size == size
+                && p.header == header
+                && !p.ambiguous
+        });
+        if !exists {
+            self.sent(start, end, size, header, false);
+        }
+    }
+
     //= https://www.rfc-editor.org/rfc/rfc1191#section-6.3
     //= reason=Reviewed 0030a96: PmtudPolicy exposes SearchAging::Seconds (validated >=300 with checked caller-timebase conversion) and Infinity through creation and live Endpoint::set_pmtud_policy. Tests exercise finite rearming, disabled periodic aging and both families retaining independent mandatory 600-second PTB hold and failure cooldown. The Host owner applies the same SearchAging to existing TCP connections at once and to future ones through Host::admin_set_search_aging (Host::admin_search_aging reads it) with the Host-instance-bound Administration capability, without shortening the mandatory holds, and the ntcp-pathctl utility's aging command reaches it through the opt-in local control socket of the native runtime and tun_echo (ntcp-host test plateau_and_search_aging_operations_reach_existing_and_future_users, ntcp-path-control tests/control.rs). No native configuration key sets it.
     //# Note: an implementation should provide a means for changing the timeout

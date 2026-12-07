@@ -302,6 +302,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ntcp-rpc-fast"
+version = "0.0.1"
+dependencies = [
+ "ntcp",
+ "ntcp-host",
+ "ntcp-io",
+]
+
+[[package]]
 name = "ntcp-socket"
 version = "0.0.1"
 dependencies = [
