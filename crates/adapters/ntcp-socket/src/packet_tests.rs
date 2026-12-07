@@ -1175,7 +1175,7 @@ fn user_timeout_preconnect_updates_reset_and_deadlines() {
     );
     execute_value(&mut owner, 11, fd, 5, 0).unwrap();
     assert_eq!(execute_value(&mut owner, 12, fd, 5, 0), Ok(0));
-    assert!(owner.inner.endpoint.next_deadline().unwrap() > established_at + 1000);
+    assert!(owner.inner.next_deadline(established_at).unwrap() > established_at + 1000);
     assert_eq!(execute_value(&mut owner, 11, fd, 99, 1), Err(ENOSYS));
     assert_eq!(execute_value(&mut owner, 17, u64::MAX, 0, 0), Err(EBADF));
     assert_eq!(execute_value(&mut owner, 17, fd, 0, 0), Ok(0));

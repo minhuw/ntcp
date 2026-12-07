@@ -330,6 +330,7 @@ dependencies = [
  "ntcp-ip-common",
  "ntcp-ip6",
  "ntcp-path-control",
+ "ntcp-rpc-fast",
 ]
 
 [[package]]

@@ -89,8 +89,8 @@ pub(super) struct LogicalSend {
     pub(super) accepted: usize,
     index: usize,
     offset: usize,
-    flags: i32,
-    bits: u32,
+    pub(super) flags: i32,
+    pub(super) bits: u32,
     cid: Option<ConnectionId>,
     end: u64,
     cookie: Option<u64>,
@@ -98,8 +98,8 @@ pub(super) struct LogicalSend {
     lease: Option<std::sync::Arc<crate::zerocopy::LeaseState>>,
     // Owns one notification slot, without an ID, during provisional TFO copy.
     zc_pending: bool,
-    zerocopy: bool,
-    destination: Option<SocketAddr>,
+    pub(super) zerocopy: bool,
+    pub(super) destination: Option<SocketAddr>,
     fast_open_started: bool,
     wait_handshake: bool,
     pending_fast_open: Option<ConnectionId>,
@@ -159,6 +159,36 @@ impl LogicalSend {
     }
     pub(super) fn continuing_nonblocking(&self) -> bool {
         self.batch_turns != 0 && self.accepted != 0 && !self.wait_handshake
+    }
+    pub(super) fn remaining(&self) -> usize {
+        self.total - self.accepted
+    }
+    pub(super) fn copy_chunk_into(&self, dst: &mut [u8]) -> Result<()> {
+        let count = dst.len();
+        let mut copied = 0;
+        let mut index = self.index;
+        let mut offset = self.offset;
+        while copied < count {
+            let (address, len) = self.sources[index];
+            let len = (len - offset).min(count - copied);
+            if len == 0 {
+                index += 1;
+                offset = 0;
+                continue;
+            }
+            let address = address.checked_add(offset).ok_or(EFAULT)?;
+            memory(dst[copied..].as_mut_ptr(), address as *mut u8, len, false)?;
+            copied += len;
+            offset += len;
+            if offset == self.sources[index].1 {
+                index += 1;
+                offset = 0;
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn advance_fast(&mut self, count: usize) {
+        self.advance(count);
     }
     fn done(&self) -> bool {
         self.accepted == self.total && !self.wait_handshake
@@ -353,6 +383,9 @@ impl Owner {
         let cid = self.send_state(id)?;
         let remaining = send.total - send.accepted;
         if remaining == 0 {
+            return Ok(());
+        }
+        if self.try_fast_send_step(id, cid, send)? {
             return Ok(());
         }
         let room = self.socket_send_room(id, cid)?;
@@ -649,6 +682,12 @@ impl Owner {
             };
         }
         let cid = self.send_state(id)?;
+        if self.fast.has_slot_state(&self.endpoint, cid.index() as u32) {
+            let now = self.clock()?;
+            if !self.sync_fast_conn_to_cold(cid, now) {
+                return Err(EAGAIN);
+            }
+        }
         let bits = self.sockets[&id].timestamps.options.flags;
         self.reserve_send_completion(id, true, false, bits, false)?;
         let mut source_error = None;

@@ -161,13 +161,13 @@ fn adaptive_ack_profile_syn_only_vs_fresh_data_fin_and_timer() {
             assert_eq!(segment(&fin).header.acknowledgment, 1101);
             assert!(segment(&fin).payload.is_empty());
         } else {
-            let deadline = a.endpoint.next_deadline().unwrap();
+            let deadline = a.next_deadline(a.now()).unwrap();
             assert_eq!(deadline, 103_000); // Initial 40ms ATO, not the 200ms maximum.
             a.test_now = Some(deadline - 1);
-            a.endpoint.on_timeout(a.now(), BUDGET).unwrap();
+            a.on_timeout(a.now(), BUDGET).unwrap();
             tfo_no_output(&mut a);
             a.test_now = Some(deadline);
-            a.endpoint.on_timeout(a.now(), BUDGET).unwrap();
+            a.on_timeout(a.now(), BUDGET).unwrap();
             let ack = tfo_capture(&mut a);
             assert_eq!(segment(&ack).header.flags, ntcp::wire::ACK);
             assert_eq!(segment(&ack).header.acknowledgment, 1101);
@@ -189,7 +189,7 @@ fn upstream_runtime_adaptive_ack_profile_tests(options: &str) -> crate::packet_p
 
 // Bounded owner-loop slice using the same pre-output admission as run().
 fn adaptive_tfo_owner_turn(a: &mut Owner) -> Vec<Vec<u8>> {
-    a.endpoint.on_timeout(a.now(), BUDGET).unwrap();
+    a.on_timeout(a.now(), BUDGET).unwrap();
     receive(a);
     a.events();
     let mut after_output = Vec::new();

@@ -526,17 +526,32 @@ impl Owner {
         let produced = produce(capacity.min(room))?;
         let bytes = produced.as_ref();
         assert!(bytes.len() <= capacity.min(room));
-        let n = self
-            .endpoint
-            .write_with_timestamp(
-                cid,
-                bytes,
-                flags & MSG_MORE != 0,
-                flags & MSG_EOR != 0,
-                lowat,
-                request,
-            )
-            .map_err(engine)?;
+        // Only pass a TX timestamp request to `Endpoint` when phases were
+        // actually requested; `write_with_timestamp` unconditionally latches
+        // `Connection::has_tx_timestamps = true`, which would permanently
+        // disable fast-path graduation and force timestamp checks on ordinary writes.
+        let n = if phases != 0 {
+            self.endpoint
+                .write_with_timestamp(
+                    cid,
+                    bytes,
+                    flags & MSG_MORE != 0,
+                    flags & MSG_EOR != 0,
+                    lowat,
+                    request,
+                )
+                .map_err(engine)?
+        } else {
+            self.endpoint
+                .write_with_options_and_notsent_lowat(
+                    cid,
+                    bytes,
+                    flags & MSG_MORE != 0,
+                    flags & MSG_EOR != 0,
+                    lowat,
+                )
+                .map_err(engine)?
+        };
         assert_eq!(n, bytes.len());
         if n != 0 {
             let end = progress.queued_end + n as u64;

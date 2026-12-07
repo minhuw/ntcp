@@ -258,7 +258,7 @@ fn core_stamp(stamp: PacketTimestamp) -> Option<ntcp::RxTimestamp> {
         clock,
     })
 }
-fn core_stamps(stamps: PacketTimestamps) -> ntcp::RxPacketTimestamps {
+pub(super) fn core_stamps(stamps: PacketTimestamps) -> ntcp::RxPacketTimestamps {
     ntcp::RxPacketTimestamps {
         software: stamps.software.and_then(core_stamp),
         hardware: stamps.hardware.and_then(core_stamp),
@@ -714,6 +714,36 @@ impl Owner {
                 }
                 .map_err(host_error)?;
             }
+            if self.ports.len() == 1 && self.local.is_ipv4() {
+                let port = &self.ports[i];
+                match (&port.resolution, &port.ethernet) {
+                    (Resolution::Fixed, Some(backend)) => {
+                        if backend.local != [0; 6]
+                            && let Some(peer_mac) = backend.next_hop
+                            && peer_mac != [0; 6]
+                        {
+                            let _ = host.set_link_ethernet_macs(
+                                ingress.link(),
+                                backend.local,
+                                Some(peer_mac),
+                            );
+                        }
+                    }
+                    (Resolution::Static(_), Some(backend)) => {
+                        if backend.local != [0; 6] {
+                            let _ = host.set_link_ethernet_macs(
+                                ingress.link(),
+                                backend.local,
+                                None,
+                            );
+                        }
+                    }
+                    (Resolution::Fixed, None) => {
+                        let _ = host.set_link_ip_layer(ingress.link());
+                    }
+                    _ => {}
+                }
+            }
         }
         host.attach(&mut self.endpoint).map_err(host_error)?;
         let capacity = host
@@ -1035,7 +1065,9 @@ impl Owner {
     pub(super) fn set_backend_mark(&mut self, mark: u32) -> std::io::Result<()> {
         #[cfg(feature = "packet-test")]
         if let Some(packets) = &mut self.packets {
-            return packets.set_packet_mark(mark);
+            packets.set_packet_mark(mark)?;
+            self.backend_mark_nonzero = mark != 0;
+            return Ok(());
         }
         for port in &mut self.ports {
             if let Some(backend) = &mut port.ethernet {
@@ -1046,6 +1078,7 @@ impl Owner {
                 return Err(std::io::Error::from(std::io::ErrorKind::Unsupported));
             }
         }
+        self.backend_mark_nonzero = mark != 0;
         Ok(())
     }
     // Each rejected frame consumes one iteration, just like an accepted frame.
@@ -1149,14 +1182,26 @@ impl Owner {
             return None;
         }
         let now = self.clock().ok()?;
-        match self
+        if !self.sync_fast_for_icmp_bytes(datagram.bytes(), now) {
+            return None;
+        }
+        let deferred = match self
             .host
             .as_mut()?
             .input_icmp_datagram(&mut self.endpoint, now, datagram)
         {
             Ok(ntcp_host::IcmpDispatch::Deferred(deferred)) => Some(deferred),
             _ => None,
+        };
+        if self
+            .host
+            .as_ref()
+            .is_some_and(|h| h.rpc_egress_table().is_none())
+            && self.fast.has_live_state()
+        {
+            let _ = self.sync_all_fast_to_cold(now);
         }
+        deferred
     }
     // An IPv4 Redirect naming a new gateway the arrival port has no static
     // neighbor for: IPv4 next hops resolve only through the operator's
@@ -1353,6 +1398,9 @@ impl Owner {
             let Ok(now) = self.clock() else {
                 return;
             };
+            if !self.sync_fast_for_icmp_bytes(bytes, now) {
+                return;
+            }
             let q = feedback.quoted;
             let tuple = ntcp::Tuple {
                 local: SocketAddr::new(q.ip.source, q.source_port),

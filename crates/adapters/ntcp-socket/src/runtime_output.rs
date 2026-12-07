@@ -101,17 +101,25 @@ impl Owner {
                 return;
             };
             let ingress = self.ports[port].ingress;
-            let changed = if let (Some(host), Some(ingress)) = (&mut self.host, ingress) {
+            let changed = if let Some(ingress) = ingress
+                && let Some(host) = &self.host
+            {
                 let changed = host
                     .paths()
                     .link(ingress.link())
                     .is_ok_and(|link| link.mtu != mtu);
-                if changed && host.set_link_mtu(ingress.link(), mtu).is_ok() {
-                    // Canonical physical state first; budget-only application
-                    // also visits reserved/released generations. A failed
-                    // rebind remains dirty and is retried during service.
-                    let _ = host.service_changes(&mut self.endpoint, now);
-                    true
+                if changed {
+                    let _ = self.sync_all_fast_to_cold(now);
+                    let host = self.host.as_mut().unwrap();
+                    if host.set_link_mtu(ingress.link(), mtu).is_ok() {
+                        // Canonical physical state first; budget-only application
+                        // also visits reserved/released generations. A failed
+                        // rebind remains dirty and is retried during service.
+                        let _ = host.service_changes(&mut self.endpoint, now);
+                        true
+                    } else {
+                        false
+                    }
                 } else {
                     false
                 }
@@ -145,8 +153,9 @@ impl Owner {
         let Ok(now) = self.clock() else {
             return std::time::Duration::ZERO;
         };
+        let deadline = self.next_deadline(now);
         let egress = self.egress.as_ref().unwrap();
-        egress.wait(now, self.endpoint.next_deadline())
+        egress.wait(now, deadline)
     }
 }
 

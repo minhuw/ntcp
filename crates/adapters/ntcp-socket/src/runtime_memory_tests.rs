@@ -227,8 +227,8 @@ fn deterministic_pacing_never_submits_before_core_deadline() {
     let now = a.now() + 200000;
     a.test_now = Some(now);
     b.test_now = Some(now);
-    a.endpoint.on_timeout(now, BUDGET).unwrap();
-    b.endpoint.on_timeout(now, BUDGET).unwrap();
+    a.on_timeout(now, BUDGET).unwrap();
+    b.on_timeout(now, BUDGET).unwrap();
     exchange(&mut a, &mut b);
     assert_eq!(
         b.execute(servers[0], Op::Read(1460)).unwrap().bytes.len(),

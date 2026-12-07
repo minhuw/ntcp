@@ -26,12 +26,12 @@ struct TxSlot {
     entry: Option<Entry>,
     shared: ntcp_io::OwnedPacket,
 }
-struct RxSlot {
+pub(super) struct RxSlot {
     // A retained TCP segment is a complete datagram, never a fragment:
     // its bytes and processed Host envelope (None in Host-less fixtures).
     bytes: Vec<u8>,
     envelope: Option<ntcp_host::ProcessedEnvelope>,
-    owner: Option<ConnectionId>,
+    pub(super) owner: Option<ConnectionId>,
     // A Host-dispatched ICMP report deferred for this exact owner generation.
     icmp: Option<ntcp_host::DeferredIcmp>,
     stamps: ntcp::RxPacketTimestamps,
@@ -40,7 +40,7 @@ struct RxSlot {
 pub(super) struct Egress {
     scheduler: Scheduler<usize>,
     tx: Vec<TxSlot>,
-    rx: Vec<RxSlot>,
+    pub(super) rx: Vec<RxSlot>,
     received: VecDeque<usize>,
     candidates: Vec<ConnectionId>,
     packet_capacity: usize,
@@ -314,13 +314,15 @@ impl Owner {
             Handle::Connection(cid) => {
                 self.endpoint.is_output_reserved(cid)
                     || self.egress.as_ref().is_some_and(|e| e.retained_rx(cid))
+                    || self.fast.is_handoff_pending(cid.index() as u32)
             }
             Handle::Listener(_) => {
                 matches!(op, Op::Close)
                     && self.child_timeouts.iter().any(|&(cid, listener, ..)| {
                         listener == id
                             && (self.endpoint.is_output_reserved(cid)
-                                || self.egress.as_ref().is_some_and(|e| e.retained_rx(cid)))
+                                || self.egress.as_ref().is_some_and(|e| e.retained_rx(cid))
+                                || self.fast.is_handoff_pending(cid.index() as u32))
                     })
             }
             _ => false,
@@ -1119,6 +1121,81 @@ impl Owner {
             remote: SocketAddr::new(q.ip.destination, q.destination_port),
         })
     }
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn dispatch_cold_host_rx(
+        &mut self,
+        egress: &mut Egress,
+        index: usize,
+        port: usize,
+        bytes: &[u8],
+        stamps: ntcp::RxPacketTimestamps,
+        segment_size: Option<core::num::NonZeroU16>,
+        link_multicast: bool,
+    ) -> std::io::Result<()> {
+        // Reassembly precedes classification: retention concerns a
+        // completed datagram (or its deferred ICMP token), never a
+        // fragment.
+        let mut completed = std::mem::take(&mut self.completed);
+        let outcome = (|| {
+            let Some(datagram) =
+                self.receive_datagram(port, bytes, link_multicast, &mut completed)
+            else {
+                return Ok(());
+            };
+            // Destination processing precedes classification and
+            // retention; a retained datagram keeps its result.
+            let Some(datagram) = self.process_datagram(datagram) else {
+                return Ok(());
+            };
+            let packet = datagram.packet();
+            let owner = self.processed_owner(datagram);
+            let retained = if let Some(owner) = owner
+                && (self.endpoint.is_output_reserved(owner)
+                    || self.fast.is_handoff_pending(owner.index() as u32))
+            {
+                Some((owner, None))
+            } else if packet.protocol == if packet.ip.source.is_ipv4() { 1 } else { 58 } {
+                // The single Host dispatcher classifies, correlates and
+                // applies the report (or answers an Echo Request); one
+                // about a reserved owner comes back unapplied, bound
+                // to that owner generation.
+                self.input_icmp(datagram).map(|d| (d.owner(), Some(d)))
+            } else if let Some(owner) = owner
+                && self.fast.has_slot_state(&self.endpoint, owner.index() as u32)
+            {
+                let now = self.clock().map_err(std::io::Error::from_raw_os_error)?;
+                if !self.sync_fast_conn_to_cold(owner, now) {
+                    Some((owner, None))
+                } else {
+                    self.input_datagram(datagram, stamps, segment_size);
+                    None
+                }
+            } else {
+                self.input_datagram(datagram, stamps, segment_size);
+                None
+            };
+            if let Some((owner, deferred)) = retained {
+                let slot = &mut egress.rx[index];
+                if datagram.bytes().len() > egress.rx_capacity {
+                    return Err(std::io::Error::from(std::io::ErrorKind::InvalidData));
+                }
+                // A deferred report needs only its token; the slot still
+                // bounds retention.
+                if deferred.is_none() {
+                    slot.bytes.extend_from_slice(datagram.bytes());
+                    slot.envelope = Some(datagram.envelope());
+                }
+                slot.owner = Some(owner);
+                slot.icmp = deferred;
+                slot.stamps = stamps;
+                slot.segment_size = segment_size;
+                egress.received.push_back(index);
+            }
+            Ok(())
+        })();
+        self.completed = completed;
+        outcome
+    }
     pub(super) fn receive_scheduled(&mut self, input: &mut [u8]) -> std::io::Result<()> {
         let mut egress = self.egress.take().unwrap();
         let result = (|| {
@@ -1126,10 +1203,20 @@ impl Owner {
                 let index = egress.received.pop_front().unwrap();
                 let slot = &mut egress.rx[index];
                 let owner = slot.owner.unwrap();
-                if self.endpoint.is_output_reserved(owner) {
+                if self.endpoint.is_output_reserved(owner)
+                    || self.fast.is_handoff_pending(owner.index() as u32)
+                {
                     egress.received.push_back(index);
                     continue;
                 }
+                if self.fast.has_slot_state(&self.endpoint, owner.index() as u32) {
+                    let now = self.clock().map_err(std::io::Error::from_raw_os_error)?;
+                    if !self.sync_fast_conn_to_cold(owner, now) {
+                        egress.received.push_back(index);
+                        continue;
+                    }
+                }
+                let slot = &mut egress.rx[index];
                 if let Some(deferred) = slot.icmp.take() {
                     // The token carries the validated report for this exact
                     // generation; the Host discards it as stale otherwise.
@@ -1158,6 +1245,9 @@ impl Owner {
                 slot.owner = None;
                 slot.envelope = None;
                 slot.bytes.clear();
+            }
+            if self.can_use_fast_eth_burst() {
+                return self.receive_fast_eth_burst(&mut egress);
             }
             for _ in 0..BUDGET {
                 let Some(index) = egress.rx.iter().position(|slot| slot.owner.is_none()) else {
@@ -1195,57 +1285,18 @@ impl Owner {
                     }
                     continue;
                 }
-                // Reassembly precedes classification: retention concerns a
-                // completed datagram (or its deferred ICMP token), never a
-                // fragment.
-                let mut completed = std::mem::take(&mut self.completed);
-                let outcome = (|| {
-                    let Some(datagram) =
-                        self.receive_datagram(port, bytes, link_multicast, &mut completed)
-                    else {
-                        return Ok(());
-                    };
-                    // Destination processing precedes classification and
-                    // retention; a retained datagram keeps its result.
-                    let Some(datagram) = self.process_datagram(datagram) else {
-                        return Ok(());
-                    };
-                    let packet = datagram.packet();
-                    let retained = if let Some(owner) = self.processed_owner(datagram)
-                        && self.endpoint.is_output_reserved(owner)
-                    {
-                        Some((owner, None))
-                    } else if packet.protocol == if packet.ip.source.is_ipv4() { 1 } else { 58 } {
-                        // The single Host dispatcher classifies, correlates and
-                        // applies the report (or answers an Echo Request); one
-                        // about a reserved owner comes back unapplied, bound
-                        // to that owner generation.
-                        self.input_icmp(datagram).map(|d| (d.owner(), Some(d)))
-                    } else {
-                        self.input_datagram(datagram, stamps, segment_size);
-                        None
-                    };
-                    if let Some((owner, deferred)) = retained {
-                        let slot = &mut egress.rx[index];
-                        if datagram.bytes().len() > egress.rx_capacity {
-                            return Err(std::io::Error::from(std::io::ErrorKind::InvalidData));
-                        }
-                        // A deferred report needs only its token; the slot still
-                        // bounds retention.
-                        if deferred.is_none() {
-                            slot.bytes.extend_from_slice(datagram.bytes());
-                            slot.envelope = Some(datagram.envelope());
-                        }
-                        slot.owner = Some(owner);
-                        slot.icmp = deferred;
-                        slot.stamps = stamps;
-                        slot.segment_size = segment_size;
-                        egress.received.push_back(index);
-                    }
-                    Ok(())
-                })();
-                self.completed = completed;
-                outcome?;
+                if self.try_fast_rx_scalar_ip(port, bytes, segment_size, link_multicast)? {
+                    continue;
+                }
+                self.dispatch_cold_host_rx(
+                    &mut egress,
+                    index,
+                    port,
+                    bytes,
+                    stamps,
+                    segment_size,
+                    link_multicast,
+                )?;
             }
             Ok(())
         })();
