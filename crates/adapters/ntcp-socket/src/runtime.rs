@@ -551,6 +551,10 @@ struct Socket {
     mark: u32,
     linger: Linger,
     send_batch: Option<send::SendBatch>,
+    // 2-strike Bulk hysteresis: incremented on consecutive > RPC_RETX_SLOT_BYTES
+    // reads/writes (suppressing fast-path graduation at >= 2) and reset on small
+    // <= 256 B RPC I/O so sustained bulk streams never thrash fast graduation.
+    bulk_strikes: u8,
     fast_open_limit: i32,
     fast_open_cookie_policy: Option<FastOpenCookiePolicy>,
     fast_open_key_lease: Option<ntcp::FastOpenKeyLease>,
@@ -649,6 +653,7 @@ impl Socket {
             mark: 0,
             linger: Linger::DEFAULT,
             send_batch: None,
+            bulk_strikes: 0,
             fast_open_limit: 0,
             fast_open_cookie_policy: None,
             fast_open_key_lease: None,
@@ -2038,14 +2043,16 @@ impl Owner {
             self.service_control();
             // The pass's output that backends staged goes to their devices
             // before the owner waits (`PacketIo::flush_transmit`).
-            self.fast.tx_staged_since_flush = false;
-            if self.ports.iter_mut().any(|port| {
-                port.ethernet
-                    .as_mut()
-                    .is_some_and(|b| b.io.flush_transmit().is_err())
-            }) {
-                break 'run;
+            let mut staged_remaining = false;
+            for port in &mut self.ports {
+                if let Some(b) = port.ethernet.as_mut() {
+                    match b.io.flush_transmit() {
+                        Ok(rem) => staged_remaining |= rem != 0,
+                        Err(_) => break 'run,
+                    }
+                }
             }
+            self.fast.tx_staged_since_flush = staged_remaining;
             // Bounded owner work and a 1ms ceiling also cover shared wakefd consumers.
             let wait = self.output_wait();
             // Keep admission open while teardown has room; packet capture must
@@ -2263,8 +2270,9 @@ impl Owner {
         let before = tuple.and_then(|tuple| self.arrival_connection(tuple, arrival));
         if let Some(cid) = before
             && self.fast.has_slot_state(&self.endpoint, cid.index() as u32)
+            && !self.sync_fast_conn_to_cold(cid, now)
         {
-            let _ = self.sync_fast_conn_to_cold(cid, now);
+            return Ok(ntcp::InputDisposition::Dropped);
         }
         let before_state = before.and_then(|cid| self.endpoint.state(cid).ok());
         let listener = tuple.and_then(|tuple| match Self::arrival_zone(tuple, arrival) {
@@ -3000,6 +3008,7 @@ impl Owner {
         if bytes.is_empty() {
             return Ok(0);
         }
+        self.note_socket_io_size(id, bytes.len());
         if override_flags.is_none()
             && flags & (MSG_MORE | MSG_EOR | MSG_OOB | MSG_ZEROCOPY | MSG_FASTOPEN) == 0
             && self.fast_enabled()
@@ -3881,6 +3890,8 @@ impl Owner {
                 .map_err(engine)?;
                 out.bytes.truncate(n);
                 out.value = n as i32;
+                let peek_op = matches!(op, Op::Peek(_))
+                    || matches!(op, Op::ReadTo(_, flags, _, _) if flags & MSG_PEEK != 0);
                 if foreign && let Op::ReadTo(_, flags, destinations, copies) = op {
                     let mut at = 0;
                     for (address, capacity) in destinations {
@@ -3910,6 +3921,9 @@ impl Owner {
                     }
                     out.bytes.clear();
                 }
+                if n != 0 && !peek_op {
+                    self.note_socket_io_size(id, n);
+                }
                 if completed_failure
                     && self.endpoint.terminal_readable_bytes(cid).map_err(engine)? == 0
                 {
@@ -3931,6 +3945,7 @@ impl Owner {
                 count,
                 flags,
             } => {
+                self.note_socket_io_size(id, count);
                 out.value = self.transfer_once(id, source, staging, offset, count, flags)?;
             }
             Op::UrgentRemaining => {

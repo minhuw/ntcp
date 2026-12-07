@@ -151,6 +151,9 @@ struct MockEthWire {
     burst_rx_calls: u64,
     promote_calls: u64,
     reject_next: bool,
+    block_flush: bool,
+    inject_null_desc_next: bool,
+    promote_invalid_data_tokens: Vec<u32>,
 }
 
 struct MockEthIo {
@@ -216,8 +219,25 @@ impl PacketIo for MockEthIo {
         if !self.active_rx.is_empty() {
             wire.burst_rx_calls += 1;
         }
+        let inject_null = core::mem::take(&mut wire.inject_null_desc_next);
+        let mut idx = 0usize;
+        if inject_null && idx < out.len() {
+            out[idx] = RxBurstSlot {
+                data: core::ptr::null(),
+                len: 0,
+                l3_good: false,
+                l4_good: false,
+                slot_token: u32::MAX,
+                rss_hash: 0,
+                fdir_mark: 0,
+            };
+            idx += 1;
+        }
         for (i, frame) in self.active_rx.iter().enumerate() {
-            out[i] = RxBurstSlot {
+            if idx >= out.len() {
+                break;
+            }
+            out[idx] = RxBurstSlot {
                 data: frame.as_ptr(),
                 len: frame.len() as u16,
                 l3_good: false,
@@ -226,8 +246,9 @@ impl PacketIo for MockEthIo {
                 rss_hash: 0,
                 fdir_mark: 0,
             };
+            idx += 1;
         }
-        Ok(self.active_rx.len())
+        Ok(idx)
     }
     fn release_rx_burst(&mut self, _count: usize) {
         self.active_rx.clear();
@@ -236,6 +257,20 @@ impl PacketIo for MockEthIo {
         &mut self,
         slot_token: u32,
     ) -> std::io::Result<Option<(RxFrame, ntcp_io::ReceivedPacket)>> {
+        {
+            let mut wire = self.wire.lock().unwrap();
+            if let Some(pos) = wire
+                .promote_invalid_data_tokens
+                .iter()
+                .position(|&t| t == slot_token)
+            {
+                wire.promote_invalid_data_tokens.remove(pos);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "transient corrupt burst slot",
+                ));
+            }
+        }
         let Some(frame) = self.active_rx.get(slot_token as usize) else {
             return Ok(None);
         };
@@ -274,13 +309,16 @@ impl PacketIo for MockEthIo {
     }
     fn flush_rpc_staged(&mut self) -> std::io::Result<usize> {
         let mut wire = self.wire.lock().unwrap();
+        if wire.block_flush {
+            return Ok(wire.staged.len());
+        }
         let n = wire.staged.len();
         if n != 0 {
             wire.flush_calls += 1;
             let drained: Vec<_> = wire.staged.drain(..).collect();
             wire.tx.extend(drained);
         }
-        Ok(n)
+        Ok(wire.staged.len())
     }
     fn flush_transmit(&mut self) -> std::io::Result<usize> {
         self.flush_rpc_staged()
@@ -1237,4 +1275,449 @@ fn icmp_ptb_on_quiescent_pmtud_fast_flight_syncs_and_lowers_mss() {
         }
     }
     assert_eq!(got, payload);
+}
+
+// ---------------------------------------------------------------------------
+// 8. #277/#278 audit regressions: ICMP 0-flight pure ACK, small SO_RCVBUF &
+//    partial-read & rejected window-update ACK, burst null/transient error &
+//    staged flush retry, OOM input drop, and 2-strike Bulk hysteresis
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "packet-test")]
+fn build_ipv4_icmp_error(quoted_ip: &[u8], kind: u8, code: u8) -> Vec<u8> {
+    let mut pkt = build_ipv4_icmp_ptb(quoted_ip, 0);
+    pkt[20] = kind;
+    pkt[21] = code;
+    pkt[22..28].fill(0);
+    let mut sum: u32 = 0;
+    let mut chunks = pkt[20..].chunks_exact(2);
+    for c in &mut chunks {
+        sum += u32::from(u16::from_be_bytes([c[0], c[1]]));
+    }
+    if let Some(&b) = chunks.remainder().first() {
+        sum += u32::from(u16::from_be_bytes([b, 0]));
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    let icmp_csum = !(sum as u16);
+    pkt[22..24].copy_from_slice(&icmp_csum.to_be_bytes());
+    pkt
+}
+
+#[cfg(feature = "packet-test")]
+#[test]
+fn icmp_unreachable_quoting_zero_flight_pure_ack_syncs_and_reports_so_error() {
+    let (mut a, mut b, client, server, cid_a, _) = connect_ip_pair(Profile::Pipeline, true);
+    let slot_a = cid_a.index() as u32;
+    let mut now = 20_000u64;
+    a.test_now = Some(now);
+    b.test_now = Some(now);
+
+    // Advance fast-path `snd_nxt` past frozen cold `snd_nxt`, then finish the round
+    // so `a` has `has_flight() == false` with `hot.snd_nxt > cold_snd_nxt`.
+    assert_eq!(send_slice(&mut a, client, b"advance-seq-space", 0).unwrap(), 17);
+    exchange_ip(&mut a, &mut b);
+    assert_eq!(b.execute(server, Op::Read(64)).unwrap().bytes, b"advance-seq-space");
+    assert_eq!(send_slice(&mut b, server, b"trigger-pure-ack", 0).unwrap(), 16);
+    exchange_ip(&mut a, &mut b);
+    assert_eq!(a.execute(client, Op::Read(64)).unwrap().bytes, b"trigger-pure-ack");
+
+    // Let `a`'s fast delayed-ACK timer fire a 0-flight pure ACK carrying `seq == hot.snd_nxt`.
+    let due = a.next_deadline(now).expect("fast delack must be armed");
+    now = due;
+    a.test_now = Some(now);
+    b.test_now = Some(now);
+    a.on_timeout(now, BUDGET).unwrap();
+    let pure_ack = a.execute(0, Op::Capture(65535)).unwrap().bytes;
+    assert!(ip_tcp_payload(&pure_ack).is_empty());
+    let hot_a = *a.endpoint.rpc_slot_hot(slot_a).unwrap();
+    assert!(hot_a.fast_ok());
+    assert!(!hot_a.has_flight());
+    assert_eq!(ip_tcp_header(&pure_ack).sequence, hot_a.snd_nxt);
+
+    // Deliver ICMPv4 Host Unreachable (Type 3, Code 1) quoting that 0-flight pure ACK.
+    let icmp = build_ipv4_icmp_error(&pure_ack, 3, 1);
+    a.execute(0, Op::Inject(icmp)).unwrap();
+    step_rx(&mut a);
+    assert!(
+        !a.endpoint.rpc_slot_hot(slot_a).unwrap().fast_ok(),
+        "ICMP quoting 0-flight seq == snd_nxt must sync fast slot to cold"
+    );
+    assert_eq!(
+        a.execute(client, Op::Get(SOL_SOCKET, SO_ERROR)).unwrap().value,
+        EHOSTUNREACH,
+        "ICMP Host Unreachable quoting 0-flight pure ACK must surface EHOSTUNREACH"
+    );
+}
+
+#[cfg(feature = "packet-test")]
+fn connect_ip_pair_with_server_rcvbuf(
+    profile: Profile,
+    rpc_fast: bool,
+    server_rcvbuf: i32,
+) -> (Owner, Owner, u64, u64, ConnectionId, ConnectionId) {
+    let mut a = make_packet_owner(1, profile, rpc_fast);
+    let mut b = make_packet_owner(2, profile, rpc_fast);
+    let listener = new(&mut b, SOCK_NONBLOCK);
+    b.execute(listener, Op::Set(SOL_SOCKET, SO_RCVBUF, server_rcvbuf))
+        .unwrap();
+    b.execute(listener, Op::Bind("192.0.2.2:8080".parse().unwrap()))
+        .unwrap();
+    b.execute(listener, Op::Listen(8)).unwrap();
+    let client = new(&mut a, SOCK_NONBLOCK);
+    assert_eq!(
+        a.execute(client, Op::Connect("192.0.2.2:8080".parse().unwrap()))
+            .unwrap_err(),
+        EINPROGRESS
+    );
+    exchange_ip(&mut a, &mut b);
+    let server = b.execute(listener, Op::Accept(SOCK_NONBLOCK)).unwrap().value as u64;
+    a.execute(client, Op::FinishConnect).unwrap();
+    a.events();
+    b.events();
+    let Handle::Connection(cid_a) = a.sockets[&client].handle else {
+        panic!("client not connected");
+    };
+    let Handle::Connection(cid_b) = b.sockets[&server].handle else {
+        panic!("server not connected");
+    };
+    (a, b, client, server, cid_a, cid_b)
+}
+
+#[cfg(feature = "packet-test")]
+#[test]
+fn fast_read_window_update_small_rcvbuf_partial_read_and_rejected_ack_survival() {
+    // (a) Small SO_RCVBUF (2048 B -> `window_threshold = 1024 < mss = 1460`):
+    //     reading 1100 B after delayed ACK must emit an immediate window-update ACK.
+    {
+        let (mut a, mut b, client, server, _, cid_b) =
+            connect_ip_pair_with_server_rcvbuf(Profile::Pipeline, true, 2048);
+        let slot_b = cid_b.index() as u32;
+        assert!(b.endpoint.rpc_slot_hot(slot_b).unwrap().fast_ok());
+        assert_eq!(
+            b.endpoint.rpc_slot_hot(slot_b).unwrap().hot_flags & (1 << 29),
+            0,
+            "SO_RCVBUF=2048 must exercise window_threshold < mss (!RPC_FLAG_WND_THRESH_IS_MSS)"
+        );
+        let mut now = 20_000u64;
+        a.test_now = Some(now);
+        b.test_now = Some(now);
+
+        let data = [0x33u8; 1100];
+        assert_eq!(send_slice(&mut a, client, &data, 0).unwrap(), 1100);
+        exchange_ip(&mut a, &mut b);
+        assert!(b.endpoint.rpc_slot_hot(slot_b).unwrap().fast_ok());
+
+        // Flush `b`'s delayed ACK BEFORE application reads so `b` advertises a shrunk window
+        // and clears `RPC_FLAG_ACK_PENDING`.
+        let due = b.next_deadline(now).expect("delayed ACK timer");
+        now = due;
+        a.test_now = Some(now);
+        b.test_now = Some(now);
+        b.on_timeout(now, BUDGET).unwrap();
+        let shrunk_ack = b.execute(0, Op::Capture(65535)).unwrap().bytes;
+        let shrunk_wnd = ip_tcp_header(&shrunk_ack).window;
+        assert!(shrunk_wnd < 2048, "shrunk window expected before read (got {shrunk_wnd})");
+
+        // Full read of 1100 B (>= window_threshold 1024, < mss 1460) must immediately emit
+        // a fast window-update ACK reopening the receive window.
+        assert_eq!(b.execute(server, Op::Read(2048)).unwrap().bytes, data);
+        let upd_ack = b
+            .execute(0, Op::Capture(65535))
+            .expect("small SO_RCVBUF read >= window_threshold must emit immediate window-update ACK")
+            .bytes;
+        assert!(
+            ip_tcp_header(&upd_ack).window > shrunk_wnd,
+            "window-update ACK must advance window ({} > {})",
+            ip_tcp_header(&upd_ack).window,
+            shrunk_wnd
+        );
+    }
+
+    // (b) Rejected fast window-update ACK must survive via cold `Endpoint::read` -> `service_egress`.
+    {
+        let (mut a, mut b, client, server, _, cid_b) =
+            connect_ip_pair_with_server_rcvbuf(Profile::Pipeline, true, 2048);
+        let slot_b = cid_b.index() as u32;
+        assert!(b.endpoint.rpc_slot_hot(slot_b).unwrap().fast_ok());
+        let mut now = 20_000u64;
+        a.test_now = Some(now);
+        b.test_now = Some(now);
+
+        let data = [0x44u8; 1100];
+        assert_eq!(send_slice(&mut a, client, &data, 0).unwrap(), 1100);
+        exchange_ip(&mut a, &mut b);
+        let due = b.next_deadline(now).unwrap();
+        now = due;
+        a.test_now = Some(now);
+        b.test_now = Some(now);
+        b.on_timeout(now, BUDGET).unwrap();
+        let shrunk_ack = b.execute(0, Op::Capture(65535)).unwrap().bytes;
+        let shrunk_wnd = ip_tcp_header(&shrunk_ack).window;
+
+        // Reject fast pure ACK on read -> must hand off unconsumed RX to cold and arm cold ACK.
+        b.execute(0, Op::LocalResourceReject(true)).unwrap();
+        assert_eq!(b.execute(server, Op::Read(2048)).unwrap().bytes, data);
+        assert!(!b.endpoint.rpc_slot_hot(slot_b).unwrap().fast_ok());
+        assert!(b.packets.as_ref().unwrap().output.is_empty());
+
+        // Lift rejection and drive cold egress -> cold window-update ACK MUST appear on wire!
+        b.execute(0, Op::LocalResourceReject(false)).unwrap();
+        b.service_egress().unwrap();
+        let upd_ack = b
+            .execute(0, Op::Capture(65535))
+            .expect("cold fallback must emit window-update ACK after rejection clears")
+            .bytes;
+        assert!(ip_tcp_header(&upd_ack).window > shrunk_wnd);
+    }
+
+    // (c) Partial read from a shrunk/zero window must also emit an immediate window-update ACK.
+    {
+        let (mut a, mut b, client, server, _, cid_b) =
+            connect_ip_pair_with_server_rcvbuf(Profile::Pipeline, true, 2048);
+        let slot_b = cid_b.index() as u32;
+        assert!(b.endpoint.rpc_slot_hot(slot_b).unwrap().fast_ok());
+        a.execute(client, Op::Set(IPPROTO_TCP, TCP_NODELAY, 1)).unwrap();
+        let now = 20_000u64;
+        a.test_now = Some(now);
+        b.test_now = Some(now);
+
+        assert_eq!(send_slice(&mut a, client, &[0x55u8; 1400], 0).unwrap(), 1400);
+        assert_eq!(send_slice(&mut a, client, &[0x66u8; 500], 0).unwrap(), 500);
+        // Deliver both segments directly to `b` and capture `b`'s 2-segment immediate ACK
+        // so we observe the shrunk window directly before the partial read.
+        for _ in 0..2 {
+            let pkt = a.execute(0, Op::Capture(65535)).unwrap().bytes;
+            b.execute(0, Op::Inject(pkt)).unwrap();
+            step_rx(&mut b);
+        }
+        assert!(b.endpoint.rpc_slot_hot(slot_b).unwrap().fast_ok());
+        let shrunk_ack = b
+            .execute(0, Op::Capture(65535))
+            .expect("2-segment fast RX must emit immediate ACK advertising shrunk window")
+            .bytes;
+        let last_wnd = ip_tcp_header(&shrunk_ack).window;
+        assert!(last_wnd < 1000, "window should be shrunk before partial read (got {last_wnd})");
+
+        // Partial read of 1400 B frees frame 1 completely (leaving 500 B frame 2 unread,
+        // freeing >= 1024 B `window_threshold`) and must emit a window-update ACK.
+        let got1 = b.execute(server, Op::Read(1400)).unwrap().bytes;
+        assert_eq!(got1.len(), 1400);
+        b.service_egress().unwrap();
+        let upd_ack = b
+            .execute(0, Op::Capture(65535))
+            .expect("partial read freeing >= window_threshold must emit window-update ACK")
+            .bytes;
+        assert!(ip_tcp_header(&upd_ack).window > last_wnd);
+        let got2 = b.execute(server, Op::Read(1200)).unwrap().bytes;
+        assert_eq!(got2.len(), 500);
+    }
+}
+
+#[test]
+fn burst_null_desc_transient_promote_error_and_staged_flush_retry() {
+    let mac_a = [0x02, 0x10, 0x00, 0x00, 0x00, 0x01];
+    let mac_b = [0x02, 0x10, 0x00, 0x00, 0x00, 0x02];
+    let ip_a = Ipv4Addr::new(192, 0, 2, 10);
+    let ip_b = Ipv4Addr::new(192, 0, 2, 20);
+    let (mut a, wa) = make_eth_owner(ip_a, mac_a, Some(mac_b), None, true);
+    let (mut b, wb) = make_eth_owner(ip_b, mac_b, Some(mac_a), None, true);
+    let listener = new(&mut b, SOCK_NONBLOCK);
+    b.execute(listener, Op::Bind(SocketAddr::new(ip_b.into(), 8080)))
+        .unwrap();
+    b.execute(listener, Op::Listen(8)).unwrap();
+    let client = new(&mut a, SOCK_NONBLOCK);
+    assert_eq!(
+        a.execute(client, Op::Connect(SocketAddr::new(ip_b.into(), 8080)))
+            .unwrap_err(),
+        EINPROGRESS
+    );
+    exchange_eth(&mut a, &wa, &mut b, &wb);
+    let server = b.execute(listener, Op::Accept(SOCK_NONBLOCK)).unwrap().value as u64;
+    a.execute(client, Op::FinishConnect).unwrap();
+    a.events();
+    b.events();
+
+    let mut now = 20_000u64;
+    a.test_now = Some(now);
+    b.test_now = Some(now);
+    a.fast.in_run_loop = true;
+    b.fast.in_run_loop = true;
+
+    // P2 #6: Stage a fast Eth frame while `block_flush = true`; `flush_fast_tx`
+    // must keep `tx_staged_since_flush == true` and `next_deadline == Some(now)`.
+    wa.lock().unwrap().block_flush = true;
+    assert_eq!(send_slice(&mut a, client, b"staged-retry", 0).unwrap(), 12);
+    assert!(a.fast.tx_staged_since_flush);
+    a.flush_fast_tx().unwrap();
+    assert!(
+        a.fast.tx_staged_since_flush,
+        "partial/blocked flush must preserve tx_staged_since_flush"
+    );
+    assert_eq!(
+        a.next_deadline(now),
+        Some(now),
+        "blocked staged flush must schedule immediate wakeup instead of 1ms sleep"
+    );
+    wa.lock().unwrap().block_flush = false;
+    a.flush_fast_tx().unwrap();
+    assert!(!a.fast.tx_staged_since_flush);
+    let valid_frame = wa.lock().unwrap().tx.pop_front().unwrap();
+
+    // P0 #4: Inject a null descriptor, a short frame whose promote returns `InvalidData`,
+    // and then the valid fast-path TCP frame into `b`'s burst RX. Must not UB or err!
+    {
+        let mut wire_b = wb.lock().unwrap();
+        wire_b.inject_null_desc_next = true;
+        wire_b.rx.push_back(vec![0u8; 42]); // slot_token 0 -> short frame -> promote
+        wire_b.promote_invalid_data_tokens.push(0); // transient InvalidData
+        wire_b.rx.push_back(valid_frame); // slot_token 1 -> valid fast-path TCP
+    }
+    now += 50;
+    b.test_now = Some(now);
+    let mut rx_buf = vec![0u8; 2048];
+    b.receive_batch(&mut rx_buf)
+        .expect("null descriptor and transient InvalidData promote must not fail receive_batch");
+    assert_eq!(b.execute(server, Op::Read(64)).unwrap().bytes, b"staged-retry");
+}
+
+#[cfg(feature = "packet-test")]
+#[test]
+fn oom_blocked_handoff_drops_cold_input_tcp_instead_of_corrupting_stream() {
+    let (mut a, mut b, client, server, cid_a, _) = connect_ip_pair(Profile::Pipeline, true);
+    let slot_a = cid_a.index() as u32;
+    let mut now = 20_000u64;
+    a.test_now = Some(now);
+    b.test_now = Some(now);
+
+    // Put a live fast-path flight on `a`.
+    assert_eq!(send_slice(&mut a, client, b"in-flight-data", 0).unwrap(), 14);
+    let pkt = a.execute(0, Op::Capture(65535)).unwrap().bytes;
+    assert!(a.endpoint.rpc_slot_hot(slot_a).unwrap().has_flight());
+
+    // Deliver to `b` and have `b` send a reply back so we have a real TCP segment for `a`.
+    b.execute(0, Op::Inject(pkt)).unwrap();
+    step_rx(&mut b);
+    assert_eq!(b.execute(server, Op::Read(64)).unwrap().bytes, b"in-flight-data");
+    now += 50;
+    a.test_now = Some(now);
+    b.test_now = Some(now);
+    assert_eq!(send_slice(&mut b, server, b"reply", 0).unwrap(), 5);
+    let reply_pkt = b.execute(0, Op::Capture(65535)).unwrap().bytes;
+    let parsed = crate::ip::parse(&reply_pkt).unwrap();
+
+    // Cap `a`'s buffer budget at current usage so `sync_fast_conn_to_cold` hits
+    // OOM (`false`) when trying to stage the live fast-path flight into cold `SendBuffer`.
+    let used = a.endpoint.buffer_bytes().max(1);
+    let tight = ntcp::SharedBufferMemory::new(
+        1,
+        Some(ntcp::BufferMemory {
+            low: used - 1,
+            pressure: used,
+            high: used,
+        }),
+        1,
+    )
+    .unwrap();
+    a.endpoint.share_buffer_memory(&tight, 0).unwrap();
+    let arrival = a.ports[0].link();
+    let disp = a
+        .input_segmented(
+            now,
+            arrival,
+            parsed.ip,
+            0,
+            ntcp::Ipv4Options::default(),
+            parsed.payload,
+            Default::default(),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        disp,
+        ntcp::InputDisposition::Dropped,
+        "OOM-blocked fast-to-cold handoff must drop cold input_segmented instead of falling through"
+    );
+    assert!(a.fast.is_handoff_pending(slot_a));
+    // Restoring full endpoint budget allows handoff retry to complete cleanly.
+    assert!(a.endpoint.leave_buffer_memory());
+    a.on_timeout(now + 1_000, BUDGET).unwrap();
+    assert!(!a.fast.is_handoff_pending(slot_a));
+}
+
+#[cfg(feature = "packet-test")]
+#[test]
+fn bulk_two_strike_hysteresis_suppresses_thrash_and_small_rpc_resets() {
+    let (mut a, mut b, client, server, cid_a, _) = connect_ip_pair(Profile::Pipeline, true);
+    let slot_a = cid_a.index() as u32;
+    let mut now = 20_000u64;
+    a.test_now = Some(now);
+    b.test_now = Some(now);
+    assert!(a.endpoint.rpc_slot_hot(slot_a).unwrap().fast_ok());
+    let grad_after_connect = a.fast.stats.graduations;
+
+    // Helper: send `len` bytes, drain to `b`, read on `b`, flush ACK back to `a`.
+    let run_send = |a: &mut Owner, b: &mut Owner, len: usize, now: &mut u64| {
+        *now += 100;
+        a.test_now = Some(*now);
+        b.test_now = Some(*now);
+        let buf = vec![0x77u8; len];
+        assert_eq!(send_slice(a, client, &buf, 0).unwrap(), len as i32);
+        let mut read_total = 0usize;
+        while read_total < len {
+            exchange_ip(a, b);
+            if let Ok(r) = b.execute(server, Op::Read(65535)) {
+                read_total += r.bytes.len();
+            }
+            if let Some(d) = b.next_deadline(*now) {
+                *now = d;
+                a.test_now = Some(*now);
+                b.test_now = Some(*now);
+                b.on_timeout(*now, BUDGET).unwrap();
+            }
+        }
+        exchange_ip(a, b);
+        if let Some(d) = b.next_deadline(*now) {
+            *now = d;
+            a.test_now = Some(*now);
+            b.test_now = Some(*now);
+            b.on_timeout(*now, BUDGET).unwrap();
+            exchange_ip(a, b);
+        }
+        a.events();
+    };
+
+    // Strike 1: one occasional large (4096 B) write still permits re-graduation!
+    run_send(&mut a, &mut b, 4096, &mut now);
+    assert!(
+        a.endpoint.rpc_slot_hot(slot_a).unwrap().fast_ok(),
+        "single occasional large write (strike 1) must still allow re-graduation"
+    );
+    let grad_after_strike1 = a.fast.stats.graduations;
+    assert_eq!(grad_after_strike1, grad_after_connect + 1);
+
+    // Strike 2: second consecutive large (4096 B) write triggers Bulk hysteresis!
+    run_send(&mut a, &mut b, 4096, &mut now);
+    assert!(
+        !a.endpoint.rpc_slot_hot(slot_a).unwrap().fast_ok(),
+        "two consecutive >1460 B writes must suppress fast-path re-graduation"
+    );
+    // Subsequent bulk writes must NOT thrash graduation at all.
+    let grad_suppressed = a.fast.stats.graduations;
+    run_send(&mut a, &mut b, 4096, &mut now);
+    run_send(&mut a, &mut b, 4096, &mut now);
+    assert!(!a.endpoint.rpc_slot_hot(slot_a).unwrap().fast_ok());
+    assert_eq!(
+        a.fast.stats.graduations, grad_suppressed,
+        "sustained bulk writes must trigger zero graduation attempts"
+    );
+
+    // A small <= 256 B RPC resets Bulk hysteresis and re-graduates cleanly!
+    run_send(&mut a, &mut b, 64, &mut now);
+    assert!(
+        a.endpoint.rpc_slot_hot(slot_a).unwrap().fast_ok(),
+        "small <= 256 B write must reset Bulk hysteresis and re-graduate"
+    );
+    assert_eq!(a.fast.stats.graduations, grad_suppressed + 1);
 }
