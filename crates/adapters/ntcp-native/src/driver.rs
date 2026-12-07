@@ -554,7 +554,7 @@ impl<P: PacketIo> Network<P> {
             Err(error) => return Err(error),
         }
         let mut report = DriveReport::default();
-        let mut fast_tx_total = self.prepare_drive_rpc(budget.receive)?;
+        let mut fast_tx_total = self.prepare_drive_rpc(budget.receive, budget.transmit)?;
         report.transmitted += fast_tx_total;
         let discarded = self.drop_total();
         let result = self.drive_inner(now, budget, &mut report, &mut fast_tx_total);
@@ -909,11 +909,12 @@ impl<P: PacketIo> Network<P> {
     // sent it (`PacketIo::flush_transmit`). What the device has no room for
     // stays staged, and the call reports more work for it.
     fn flush_transmit(&mut self) -> Result<()> {
+        // `#270` #3: flush only already-staged backend RPC TX frames here; never
+        // flush unrelated connections' unpushed/autocorked `pending_tx` during
+        // `push_turn(other_conn)`. `Network::drive` flushes `pending_tx` in
+        // `prepare_drive_rpc` and `push_turn` already synced its own `id`.
         if self.rpc_burst_active() {
-            self.flush_pending_rpc_tx_if_any()?;
-            if self.has_staged_rpc_tx() {
-                let _ = self.flush_rpc_staged_only()?;
-            }
+            let _ = self.flush_rpc_staged_only()?;
         }
         self.tx_staged = self.io.flush_transmit().map_err(Error::Backend)?;
         if let Some(rpc) = self.rpc.as_deref_mut()
@@ -1412,7 +1413,11 @@ impl<P: PacketIo> Network<P> {
                 self.control.is_empty()
             };
         if !quiet {
-            self.drive_egress(now, budget.transmit, report)?;
+            self.drive_egress(
+                now,
+                budget.transmit.saturating_sub(*fast_tx_total),
+                report,
+            )?;
         }
         self.flush_transmit()?;
         if budget.reclaim != 0 {
@@ -1585,10 +1590,21 @@ impl<P: PacketIo> Network<P> {
                     .min(self.receive_free.len())
                     .min(RX_BURST_MAX);
                 if self.has_active_rpc_flows() {
+                    let rem_tx = budget.transmit.saturating_sub(*fast_tx_total);
                     let (received, fast_tx) =
-                        self.drive_rx_burst_rpc(now, cap, &mut receive_work, report)?;
+                        self.drive_rx_burst_rpc(now, cap, rem_tx, &mut receive_work, report)?;
                     report.transmitted += fast_tx;
                     *fast_tx_total += fast_tx;
+                    if self.has_active_fast_rx_live() {
+                        // `#275` P0 Perf #1: return immediately so the caller reads
+                        // all borrowed zero-copy RX slots directly instead of a 2nd
+                        // burst iteration calling `finish_rpc_rx_burst()` and
+                        // evicting all 32 slots into `pending_fast_rx` + `delack_ring`.
+                        if received == cap {
+                            report.more_work = true;
+                        }
+                        break;
+                    }
                     if received < cap {
                         break;
                     }
@@ -3784,6 +3800,12 @@ impl<P: PacketIo> Network<P> {
         debug_assert!(self.host.decode_datagram(processed).is_ok());
         let packet = processed.packet();
         if packet.protocol == 1 || packet.protocol == 58 {
+            if packet.protocol == 1 && self.rpc_burst_active() {
+                core::hint::cold_path();
+                if self.rpc_sync_or_drop_cold_icmpv4(packet.payload) {
+                    return Ok(());
+                }
+            }
             if let IcmpDispatch::Deferred(icmp) =
                 self.host
                     .input_icmp_datagram(&mut self.endpoint, self.now, processed)?

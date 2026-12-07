@@ -2177,7 +2177,17 @@ impl<P: PacketIo> Network<P> {
         Ok(self.endpoint.listener_queue_info(l.core)?.0 != 0)
     }
     pub fn send_progress(&self, id: ConnId) -> Result<SendProgress> {
-        Ok(self.endpoint.send_progress(self.conn(id)?.core)?)
+        let c = self.conn(id)?;
+        let mut progress = self.endpoint.send_progress(c.core)?;
+        if self.rpc_burst_active() {
+            let pending = self.rpc_pending_tx_bytes(id, c.core.index() as u32);
+            if pending != 0 {
+                progress.queued_end = progress.queued_end.saturating_add(pending as u64);
+                progress.next_write_sequence =
+                    progress.next_write_sequence.wrapping_add(pending as u32);
+            }
+        }
+        Ok(progress)
     }
     pub fn rx_timestamp_status(&self, id: ConnId) -> Result<RxTimestampStatus> {
         Ok(self.endpoint.rx_timestamp_status(self.conn(id)?.core)?)
@@ -2200,18 +2210,22 @@ impl<P: PacketIo> Network<P> {
         }
         if self.rpc_burst_active() {
             let core_slot = c.core.index() as u32;
-            info.send_used = info
-                .send_used
-                .saturating_add(self.rpc_pending_tx_bytes(id, core_slot));
+            let pending = self.rpc_pending_tx_bytes(id, core_slot);
+            info.notsent_bytes = info.notsent_bytes.saturating_add(pending);
+            info.send_used = info.send_used.saturating_add(pending);
+            // Covers both `hot.fast_ok()` AND `sync_pending && hot.has_flight()`
+            // (`Endpoint::rpc_inject_fast_flights` clears `RPC_FLAG_HAS_FLIGHT`
+            // atomically on handoff so fast flights are never double-counted).
             if let Some(hot) = self.endpoint.rpc_slot_hot(core_slot)
-                && hot.fast_ok()
                 && hot.has_flight()
             {
+                let fast_flight = hot.flight_bytes() as usize;
                 let fast_unacked = if hot.tx_slot == ntcp::RPC_NONE_U16 {
                     1
                 } else {
                     u32::from(hot.tx_slot & rpc_burst::PIPE_SLOT_COUNT_MASK)
                 };
+                info.send_used = info.send_used.saturating_add(fast_flight);
                 info.unacked = info.unacked.saturating_add(fast_unacked);
             }
         }
