@@ -104,8 +104,10 @@ mod arp;
 pub use arp::{CachedNeighbor, Ipv4NeighborTable, NeighborHold};
 mod rpc_egress;
 pub use rpc_egress::{
-    EgressPrefix, RPC_EGRESS_MAX_ENTRIES, RPC_EGRESS_NONE, RPC_ETH_IPV4_LEN, RpcEgressTable,
-    RpcRxL2L3, emit_tx_eth_ipv4_34b, emit_tx_eth_ipv4_34b_with_csum, validate_rx_eth_ipv4_tcp,
+    EgressPrefix, RPC_EGRESS_MAX_ENTRIES, RPC_EGRESS_NONE, RPC_ETH_IPV4_LEN, RPC_IPV4_LEN,
+    RpcEgressTable, RpcRxL2L3, emit_tx_eth_ipv4_34b, emit_tx_eth_ipv4_34b_with_csum,
+    emit_tx_ipv4_20b_with_csum, validate_rx_eth_ipv4_tcp, validate_rx_eth_ipv4_tcp_sw_l4,
+    validate_rx_ipv4_tcp, verify_rx_tcp_ipv4_checksum,
 };
 mod discovery;
 pub use discovery::{NeighborHop, NeighborReport, NeighborTicket, NeighborTransmit, NeighborWake};
@@ -754,13 +756,22 @@ impl ServiceReport {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RpcLinkEncap {
+    None,
+    Ethernet {
+        local_mac: [u8; 6],
+        fixed_peer_mac: Option<[u8; 6]>,
+    },
+    Ip,
+}
+
 #[derive(Clone, Copy)]
 struct Port {
     link: LinkId,
     receive: ReceiveCapabilities,
     forwarding: Forwarding,
-    local_mac: Option<[u8; 6]>,
-    fixed_peer_mac: Option<[u8; 6]>,
+    rpc_encap: RpcLinkEncap,
 }
 // A destination address `owned_on_link` found to be a source owned on
 // `link` at path revision `revision`. Every change of links, sources or
@@ -1483,8 +1494,7 @@ impl Host {
             link,
             receive,
             forwarding,
-            local_mac: None,
-            fixed_peer_mac: None,
+            rpc_encap: RpcLinkEncap::None,
         });
         self.invalidate_rpc_egress();
         Ok(IngressContext { link })
@@ -1500,8 +1510,24 @@ impl Host {
     ) -> Result<(), Error> {
         let slot = self.port_slot(link)?;
         let port = self.ports[slot].as_mut().unwrap();
-        port.local_mac = Some(local_mac);
-        port.fixed_peer_mac = fixed_peer_mac;
+        port.rpc_encap = RpcLinkEncap::Ethernet {
+            local_mac,
+            fixed_peer_mac,
+        };
+        self.refresh_rpc_local_identity();
+        self.invalidate_rpc_egress();
+        Ok(())
+    }
+    /// Mark a [`Forwarding::Forwarder`] link as a Layer-3 IP link (e.g., TUN or
+    /// packet-test backend with no Ethernet header) eligible for the RPC fast
+    /// egress and ingress layer.
+    pub fn set_link_ip_layer(&mut self, link: LinkId) -> Result<(), Error> {
+        let slot = self.port_slot(link)?;
+        let port = self.ports[slot].as_mut().unwrap();
+        if !matches!(port.forwarding, Forwarding::Forwarder(_)) {
+            return Err(Error::Unsupported);
+        }
+        port.rpc_encap = RpcLinkEncap::Ip;
         self.refresh_rpc_local_identity();
         self.invalidate_rpc_egress();
         Ok(())

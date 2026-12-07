@@ -192,20 +192,8 @@ mod tests {
     #[test]
     fn native_receive_strips_header_and_tx_emits_only_plain_packet_header() {
         let (fd, peer) = crate::tests::pair();
-        let mut receiver = AfPacket {
-            fd,
-            ifindex: 0,
-            timestamps: None,
-            packet_mark: 0,
-            vnet_header: true,
-        };
-        let mut sender = AfPacket {
-            fd: peer,
-            ifindex: 0,
-            timestamps: None,
-            packet_mark: 0,
-            vnet_header: false,
-        };
+        let mut receiver = AfPacket::from_test_fd(fd, true);
+        let mut sender = AfPacket::from_test_fd(peer, false);
         let capacity: libc::c_int = 65536;
         for io in [&sender, &receiver] {
             use std::os::fd::AsRawFd;

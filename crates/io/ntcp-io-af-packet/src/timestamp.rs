@@ -82,6 +82,7 @@ impl TimestampConfig {
 
 // Aligned fixed storage covers AUXDATA, three timespecs and sock_extended_err.
 // No allocation is performed by send/receive/poll.
+#[derive(Clone, Copy)]
 pub(crate) struct Control(pub(crate) [usize; 64]);
 impl Control {
     pub(crate) fn new() -> Self {

@@ -14,7 +14,7 @@ use core::net::IpAddr;
 use ntcp::{ConnectionId, Endpoint, Instant, State};
 use ntcp_path::{LinkId, PathStatus, ResolvedNextHop};
 
-use crate::{Forwarding, Host, Ipv4Receive};
+use crate::{Forwarding, Host, Ipv4Receive, RpcLinkEncap};
 
 /// Maximum entries in the L1D-resident neighbor/prefix table (`64 × 32 B = 2 KiB`).
 pub const RPC_EGRESS_MAX_ENTRIES: usize = 64;
@@ -24,6 +24,10 @@ pub const RPC_EGRESS_NONE: u16 = ntcp::RPC_NONE_U16;
 
 /// Complete Ethernet + IPv4 header length emitted on the RPC fast path.
 pub const RPC_ETH_IPV4_LEN: usize = 34;
+
+/// Complete optionless IPv4 header length emitted on a Layer-3 (`PacketLayer::Ip`)
+/// RPC fast path.
+pub const RPC_IPV4_LEN: usize = 20;
 
 /// Minimum Ethernet + optionless IPv4 + optionless TCP frame length (14 + 20 + 20).
 const MIN_ETH_IPV4_TCP_FRAME_LEN: usize = 54;
@@ -92,6 +96,53 @@ impl EgressPrefix {
                 src_mac[5],
                 0x08,
                 0x00,
+                0x45,
+                dscp_ecn,
+                0x00,
+                0x00,
+                0x00,
+                0x00,
+                0x40,
+                0x00,
+                ttl,
+                PROTOCOL_TCP,
+                0x00,
+                0x00,
+                local_ip[0],
+                local_ip[1],
+                local_ip[2],
+                local_ip[3],
+            ],
+            mtu_payload,
+        }
+    }
+
+    /// Construct an optionless IPv4/TCP Layer-3 egress prefix (`bytes[0..14]`
+    /// zeroed, IPv4 template in `bytes[14..30]`, `ip_id = 0`, `DF = 1` per
+    /// RFC 6864 §4.1, `csum = 0` for offload or SW fill).
+    #[inline]
+    pub const fn new_ip(
+        local_ip: [u8; 4],
+        dscp_ecn: u8,
+        ttl: u8,
+        mtu_payload: u16,
+    ) -> Self {
+        Self {
+            bytes: [
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
                 0x45,
                 dscp_ecn,
                 0x00,
@@ -236,6 +287,7 @@ pub struct RpcEgressTable {
     arp_count: u16,
     generation: u64,
     local_mac: [u8; 6],
+    layer_ip: bool,
     local_ipv4_be: u32,
     meta: [EntryMeta; RPC_EGRESS_MAX_ENTRIES],
 }
@@ -257,6 +309,7 @@ impl RpcEgressTable {
             arp_count: 0,
             generation: 0,
             local_mac: [0; 6],
+            layer_ip: false,
             local_ipv4_be: 0,
             meta: [EntryMeta::EMPTY; RPC_EGRESS_MAX_ENTRIES],
         }
@@ -288,6 +341,11 @@ impl RpcEgressTable {
     }
 
     #[inline(always)]
+    pub const fn is_ip_layer(&self) -> bool {
+        self.layer_ip
+    }
+
+    #[inline(always)]
     pub const fn has_arp_entries(&self) -> bool {
         self.arp_count != 0
     }
@@ -305,6 +363,14 @@ impl RpcEgressTable {
     #[inline]
     pub fn set_local_identity(&mut self, local_mac: [u8; 6], local_ipv4_be: u32) {
         self.local_mac = local_mac;
+        self.layer_ip = false;
+        self.local_ipv4_be = local_ipv4_be;
+    }
+
+    #[inline]
+    pub fn set_local_ip_identity(&mut self, local_ipv4_be: u32) {
+        self.local_mac = [0; 6];
+        self.layer_ip = true;
         self.local_ipv4_be = local_ipv4_be;
     }
 
@@ -469,6 +535,31 @@ fn ipv4_header_checksum_ok(hdr: &[u8; IPV4_HEADER_LEN]) -> bool {
     (sum as u16).wrapping_add((sum >> 16) as u16) == 0xffff
 }
 
+/// Verify an IPv4/TCP transport checksum in software using the IPv4 TCP
+/// pseudo-header (`peer_ipv4_be`, `local_ipv4_be`, proto=6, `tcp_bytes.len()`).
+///
+/// `tcp_bytes` MUST be sliced to the exact IP payload length (`ip_total_len - 20`),
+/// excluding any Ethernet minimum-frame trailer padding.
+#[inline]
+pub fn verify_rx_tcp_ipv4_checksum(
+    peer_ipv4_be: u32,
+    local_ipv4_be: u32,
+    tcp_bytes: &[u8],
+) -> bool {
+    if tcp_bytes.len() < 20 || tcp_bytes.len() > u16::MAX as usize {
+        return false;
+    }
+    let peer = peer_ipv4_be.to_ne_bytes();
+    let local = local_ipv4_be.to_ne_bytes();
+    let pseudo = u64::from(u16::from_be_bytes([peer[0], peer[1]]))
+        + u64::from(u16::from_be_bytes([peer[2], peer[3]]))
+        + u64::from(u16::from_be_bytes([local[0], local[1]]))
+        + u64::from(u16::from_be_bytes([local[2], local[3]]))
+        + u64::from(PROTOCOL_TCP)
+        + tcp_bytes.len() as u64;
+    ntcp_ip_common::checksum_with_sum(tcp_bytes, pseudo) == 0
+}
+
 /// 32-byte vertical bitmask over `frame[0..32]` for single-`vptest` L2+L3
 /// validation:
 /// - `[0..6]`: Ethernet destination MAC (`0xFF`)
@@ -510,7 +601,7 @@ static RX_L2L3_MASK: AlignedMask = AlignedMask([
 ))]
 #[cfg_attr(target_feature = "avx2", inline(always))]
 #[cfg_attr(not(target_feature = "avx2"), target_feature(enable = "avx2"), inline)]
-unsafe fn validate_rx_eth_ipv4_tcp_avx2<'a>(
+unsafe fn validate_rx_eth_ipv4_tcp_avx2<'a, const ALLOW_SW_L4: bool>(
     frame: &'a [u8],
     local_mac: [u8; 6],
     local_ipv4_be: u32,
@@ -522,7 +613,10 @@ unsafe fn validate_rx_eth_ipv4_tcp_avx2<'a>(
         _mm256_xor_si256,
     };
 
-    if !l4_good || frame.len() < MIN_ETH_IPV4_TCP_FRAME_LEN || local_ipv4_be == 0 {
+    if (!ALLOW_SW_L4 && !l4_good)
+        || frame.len() < MIN_ETH_IPV4_TCP_FRAME_LEN
+        || local_ipv4_be == 0
+    {
         return None;
     }
 
@@ -570,24 +664,34 @@ unsafe fn validate_rx_eth_ipv4_tcp_avx2<'a>(
     }
 
     let peer_ipv4_be = u32::from_ne_bytes([frame[26], frame[27], frame[28], frame[29]]);
+    // Slice to exact IP payload end (`14 + ip_len`) so short Ethernet frames
+    // (`< 60 B`) drop trailer padding before any SW TCP checksum verification.
+    let tcp_bytes = &frame[RPC_ETH_IPV4_LEN..ETH_HEADER_LEN + ip_len];
+    if ALLOW_SW_L4 && !l4_good && !verify_rx_tcp_ipv4_checksum(peer_ipv4_be, dst_ip_be, tcp_bytes) {
+        return None;
+    }
+
     Some(RpcRxL2L3 {
         peer_ipv4_be,
         local_ipv4_be: dst_ip_be,
         ip_total_len,
-        tcp_bytes: &frame[RPC_ETH_IPV4_LEN..ETH_HEADER_LEN + ip_len],
+        tcp_bytes,
     })
 }
 
 #[cfg(any(not(all(target_arch = "x86_64", target_feature = "avx2")), test))]
 #[inline(always)]
-fn validate_rx_eth_ipv4_tcp_scalar<'a>(
+fn validate_rx_eth_ipv4_tcp_scalar<'a, const ALLOW_SW_L4: bool>(
     frame: &'a [u8],
     local_mac: [u8; 6],
     local_ipv4_be: u32,
     l3_good: bool,
     l4_good: bool,
 ) -> Option<RpcRxL2L3<'a>> {
-    if !l4_good || frame.len() < MIN_ETH_IPV4_TCP_FRAME_LEN || local_ipv4_be == 0 {
+    if (!ALLOW_SW_L4 && !l4_good)
+        || frame.len() < MIN_ETH_IPV4_TCP_FRAME_LEN
+        || local_ipv4_be == 0
+    {
         return None;
     }
 
@@ -637,11 +741,16 @@ fn validate_rx_eth_ipv4_tcp_scalar<'a>(
     }
 
     let peer_ipv4_be = u32::from_ne_bytes([frame[26], frame[27], frame[28], frame[29]]);
+    let tcp_bytes = &frame[RPC_ETH_IPV4_LEN..ETH_HEADER_LEN + ip_len];
+    if ALLOW_SW_L4 && !l4_good && !verify_rx_tcp_ipv4_checksum(peer_ipv4_be, dst_ip_be, tcp_bytes) {
+        return None;
+    }
+
     Some(RpcRxL2L3 {
         peer_ipv4_be,
         local_ipv4_be: dst_ip_be,
         ip_total_len,
-        tcp_bytes: &frame[RPC_ETH_IPV4_LEN..ETH_HEADER_LEN + ip_len],
+        tcp_bytes,
     })
 }
 
@@ -664,12 +773,99 @@ pub fn validate_rx_eth_ipv4_tcp<'a>(
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
     {
         // SAFETY: statically guarded by `target_feature = "avx2"`.
-        unsafe { validate_rx_eth_ipv4_tcp_avx2(frame, local_mac, local_ipv4_be, l3_good, l4_good) }
+        unsafe {
+            validate_rx_eth_ipv4_tcp_avx2::<false>(
+                frame,
+                local_mac,
+                local_ipv4_be,
+                l3_good,
+                l4_good,
+            )
+        }
     }
     #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
     {
-        validate_rx_eth_ipv4_tcp_scalar(frame, local_mac, local_ipv4_be, l3_good, l4_good)
+        validate_rx_eth_ipv4_tcp_scalar::<false>(frame, local_mac, local_ipv4_be, l3_good, l4_good)
     }
+}
+
+/// Like [`validate_rx_eth_ipv4_tcp`], but when `!l4_good` (e.g., `AF_PACKET`
+/// without HW RX checksum offload), verifies the TCP checksum in software over
+/// the exact IP payload (`frame[34 .. 14 + ip_total_len]`, stripping any
+/// `< 60 B` Ethernet trailer padding). Returns `None` on bad checksum so the
+/// slow path records `DropReason::TcpCsum`.
+#[inline(always)]
+pub fn validate_rx_eth_ipv4_tcp_sw_l4<'a>(
+    frame: &'a [u8],
+    local_mac: [u8; 6],
+    local_ipv4_be: u32,
+    l3_good: bool,
+    l4_good: bool,
+) -> Option<RpcRxL2L3<'a>> {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        // SAFETY: statically guarded by `target_feature = "avx2"`.
+        unsafe {
+            validate_rx_eth_ipv4_tcp_avx2::<true>(
+                frame,
+                local_mac,
+                local_ipv4_be,
+                l3_good,
+                l4_good,
+            )
+        }
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+    {
+        validate_rx_eth_ipv4_tcp_scalar::<true>(frame, local_mac, local_ipv4_be, l3_good, l4_good)
+    }
+}
+
+/// Validate an incoming Layer-3 (`PacketLayer::Ip`, e.g., TUN or packetdrill)
+/// optionless IPv4/TCP datagram in one pass.
+///
+/// Enforces **exact** `ip_total_len == datagram.len()` (no Ethernet 60 B
+/// minimum-frame padding exists at Layer 3; trailing garbage defers to the
+/// slow path for length validation), verifies the IPv4 header checksum when
+/// `!l3_good`, and verifies the TCP checksum in software when `!l4_good`.
+#[inline]
+pub fn validate_rx_ipv4_tcp<'a>(
+    datagram: &'a [u8],
+    local_ipv4_be: u32,
+    l3_good: bool,
+    l4_good: bool,
+) -> Option<RpcRxL2L3<'a>> {
+    if datagram.len() < MIN_IPV4_TCP_LEN || local_ipv4_be == 0 {
+        return None;
+    }
+    let hdr: &[u8; IPV4_HEADER_LEN] = datagram[..IPV4_HEADER_LEN].try_into().unwrap();
+    let dst_ip_be = u32::from_ne_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]);
+    let flags_frag = u16::from_be_bytes([hdr[6], hdr[7]]);
+    if hdr[0] != 0x45
+        || (flags_frag & !0x4000) != 0
+        || hdr[9] != PROTOCOL_TCP
+        || dst_ip_be != local_ipv4_be
+    {
+        return None;
+    }
+    let ip_total_len = u16::from_be_bytes([hdr[2], hdr[3]]);
+    if usize::from(ip_total_len) != datagram.len() {
+        return None;
+    }
+    if !l3_good && !ipv4_header_checksum_ok(hdr) {
+        return None;
+    }
+    let peer_ipv4_be = u32::from_ne_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]);
+    let tcp_bytes = &datagram[IPV4_HEADER_LEN..];
+    if !l4_good && !verify_rx_tcp_ipv4_checksum(peer_ipv4_be, dst_ip_be, tcp_bytes) {
+        return None;
+    }
+    Some(RpcRxL2L3 {
+        peer_ipv4_be,
+        local_ipv4_be: dst_ip_be,
+        ip_total_len,
+        tcp_bytes,
+    })
 }
 
 /// Register-blended 256-bit AVX2 34-byte Eth+IPv4 emitter:
@@ -795,6 +991,32 @@ pub fn emit_tx_eth_ipv4_34b_with_csum(
     }
 }
 
+/// Emit a complete 20-byte optionless IPv4 header for a Layer-3 (`PacketLayer::Ip`)
+/// egress prefix (`bytes[14..30]` + `peer_ipv4_be`), computing the RFC 791/1071
+/// IPv4 header checksum in software when `!tx_l3_csum_offload` or leaving it `0`
+/// when `tx_l3_csum_offload == true`.
+///
+/// Writes one 16-byte store `[0..16]` + one 4-byte store `[16..20]`
+/// (non-overlapping, zero store-forwarding hazard).
+#[inline(always)]
+pub fn emit_tx_ipv4_20b_with_csum(
+    prefix: &EgressPrefix,
+    peer_ipv4_be: u32,
+    ip_total_len: u16,
+    tx_l3_csum_offload: bool,
+    out_20b: &mut [u8; RPC_IPV4_LEN],
+) {
+    let mut head16 = [0u8; 16];
+    head16.copy_from_slice(&prefix.bytes[14..30]);
+    head16[2..4].copy_from_slice(&ip_total_len.to_be_bytes());
+    if !tx_l3_csum_offload {
+        let csum = prefix.ipv4_header_checksum(peer_ipv4_be, ip_total_len);
+        head16[10..12].copy_from_slice(&csum.to_be_bytes());
+    }
+    out_20b[..16].copy_from_slice(&head16);
+    out_20b[16..20].copy_from_slice(&peer_ipv4_be.to_ne_bytes());
+}
+
 /// Cross-crate `Host` hooks for the Tier A/B RPC fast path.
 impl Host {
     /// Access the L1D-resident egress prefix table when RPC fast egress is
@@ -803,7 +1025,7 @@ impl Host {
     pub fn rpc_egress_table(&self) -> Option<&RpcEgressTable> {
         if self.rpc_egress_endpoint_dirty
             || self.rpc_egress.local_ipv4_be() == 0
-            || self.rpc_egress.local_mac() == [0; 6]
+            || (!self.rpc_egress.is_ip_layer() && self.rpc_egress.local_mac() == [0; 6])
         {
             return None;
         }
@@ -836,17 +1058,49 @@ impl Host {
         self.rpc_egress_arp_gen
     }
 
+    /// Resolved IPv4 next-hop address for `id`'s current binding when its route
+    /// resolves via [`ResolvedNextHop::Address`], for embeddings with external
+    /// static neighbor tables (`Resolution::Static`) calling
+    /// [`Host::rpc_prepare_fast_egress_with_peer_mac`].
+    #[inline]
+    pub fn binding_next_hop_ipv4(&self, id: ConnectionId) -> Option<core::net::Ipv4Addr> {
+        let index = self.binding_index(id)?;
+        let binding = self.bindings[index].as_ref()?;
+        match binding.prepared.snapshot.key().next_hop() {
+            ResolvedNextHop::Address(next_hop) => match next_hop.address() {
+                IpAddr::V4(v4) => Some(v4),
+                IpAddr::V6(_) => None,
+            },
+            ResolvedNextHop::Forwarder(_) => None,
+        }
+    }
+
     /// Resolve or refresh a live connection's `EgressPrefix` entry and publish
     /// `(neigh_id, mtu_payload)` to `endpoint.rpc_set_fast_egress`.
     ///
     /// Admits only established, optionless IPv4 connections with `DF = 1`
-    /// permitted, `ECN = 0`, nonzero `hop_limit`, and either a configured fixed
-    /// Ethernet peer MAC or a reachable/permanent ARP neighbor MAC.
+    /// permitted, `ECN = 0`, nonzero `hop_limit`, and either a Layer-3 IP link
+    /// ([`Host::set_link_ip_layer`]), a configured fixed Ethernet peer MAC, or
+    /// a reachable/permanent ARP neighbor MAC.
     pub fn rpc_prepare_fast_egress(
         &mut self,
         endpoint: &mut Endpoint,
         id: ConnectionId,
+        now: Instant,
+    ) -> Option<u16> {
+        self.rpc_prepare_fast_egress_with_peer_mac(endpoint, id, now, None)
+    }
+
+    /// Like [`Host::rpc_prepare_fast_egress`], also accepting an optional
+    /// caller-resolved unicast `static_peer_mac` for `Forwarding::IpNextHop`
+    /// Ethernet ports that resolve IPv4 neighbors from an immutable static
+    /// neighbor table instead of a Host ARP table.
+    pub fn rpc_prepare_fast_egress_with_peer_mac(
+        &mut self,
+        endpoint: &mut Endpoint,
+        id: ConnectionId,
         _now: Instant,
+        static_peer_mac: Option<[u8; 6]>,
     ) -> Option<u16> {
         self.check_endpoint(endpoint).ok()?;
         self.sync_rpc_egress(endpoint);
@@ -898,23 +1152,36 @@ impl Host {
         if port.receive.ipv4 == Ipv4Receive::Disabled {
             return None;
         }
-        let src_mac = port.local_mac?;
-        if src_mac == [0; 6] {
-            return None;
-        }
         let local_ipv4_be = u32::from_ne_bytes(src_ip.octets());
-        if self.rpc_egress.local_mac() != src_mac
-            || self.rpc_egress.local_ipv4_be() != local_ipv4_be
-        {
-            return None;
-        }
-
         let dscp_ecn = route.dscp << 2;
         let ttl = binding.hop_limit;
 
-        let neigh_id = match (port.forwarding, key.next_hop()) {
-            (Forwarding::Forwarder(_), ResolvedNextHop::Forwarder(_)) => {
-                let dst_mac = port.fixed_peer_mac?;
+        let neigh_id = match (port.rpc_encap, port.forwarding, key.next_hop()) {
+            (RpcLinkEncap::Ip, Forwarding::Forwarder(_), ResolvedNextHop::Forwarder(_)) => {
+                if !self.rpc_egress.is_ip_layer()
+                    || self.rpc_egress.local_ipv4_be() != local_ipv4_be
+                {
+                    return None;
+                }
+                let prefix = EgressPrefix::new_ip(src_ip.octets(), dscp_ecn, ttl, mtu_payload);
+                self.rpc_egress.upsert(prefix)?
+            }
+            (
+                RpcLinkEncap::Ethernet {
+                    local_mac: src_mac,
+                    fixed_peer_mac,
+                },
+                Forwarding::Forwarder(_),
+                ResolvedNextHop::Forwarder(_),
+            ) => {
+                if src_mac == [0; 6]
+                    || self.rpc_egress.is_ip_layer()
+                    || self.rpc_egress.local_mac() != src_mac
+                    || self.rpc_egress.local_ipv4_be() != local_ipv4_be
+                {
+                    return None;
+                }
+                let dst_mac = fixed_peer_mac?;
                 if dst_mac == [0; 6] {
                     return None;
                 }
@@ -928,30 +1195,56 @@ impl Host {
                 );
                 self.rpc_egress.upsert(prefix)?
             }
-            (Forwarding::IpNextHop, ResolvedNextHop::Address(next_hop)) => {
+            (
+                RpcLinkEncap::Ethernet {
+                    local_mac: src_mac, ..
+                },
+                Forwarding::IpNextHop,
+                ResolvedNextHop::Address(next_hop),
+            ) => {
+                if src_mac == [0; 6]
+                    || self.rpc_egress.is_ip_layer()
+                    || self.rpc_egress.local_mac() != src_mac
+                    || self.rpc_egress.local_ipv4_be() != local_ipv4_be
+                {
+                    return None;
+                }
                 let IpAddr::V4(next_hop_v4) = next_hop.address() else {
                     return None;
                 };
                 let table = self.ipv4_neighbors.table();
-                if !table.has_link(link) {
-                    return None;
+                if table.has_link(link) {
+                    // Only admit connected (REACHABLE or PERMANENT) neighbors on a
+                    // table whose generation lets us detect external changes in O(1).
+                    let dst_mac = table.connected(link, next_hop_v4)?;
+                    let arp_gen = table.generation()?;
+                    let prefix = EgressPrefix::new(
+                        dst_mac,
+                        src_mac,
+                        src_ip.octets(),
+                        dscp_ecn,
+                        ttl,
+                        mtu_payload,
+                    );
+                    let next_hop_be = u32::from_ne_bytes(next_hop_v4.octets());
+                    let neigh_id = self.rpc_egress.intern_arp(link, next_hop_be, prefix)?;
+                    self.rpc_egress_arp_gen = Some(arp_gen);
+                    neigh_id
+                } else {
+                    let dst_mac = static_peer_mac?;
+                    if dst_mac == [0; 6] || dst_mac[0] & 1 != 0 {
+                        return None;
+                    }
+                    let prefix = EgressPrefix::new(
+                        dst_mac,
+                        src_mac,
+                        src_ip.octets(),
+                        dscp_ecn,
+                        ttl,
+                        mtu_payload,
+                    );
+                    self.rpc_egress.upsert(prefix)?
                 }
-                // Only admit connected (REACHABLE or PERMANENT) neighbors on a
-                // table whose generation lets us detect external changes in O(1).
-                let dst_mac = table.connected(link, next_hop_v4)?;
-                let arp_gen = table.generation()?;
-                let prefix = EgressPrefix::new(
-                    dst_mac,
-                    src_mac,
-                    src_ip.octets(),
-                    dscp_ecn,
-                    ttl,
-                    mtu_payload,
-                );
-                let next_hop_be = u32::from_ne_bytes(next_hop_v4.octets());
-                let neigh_id = self.rpc_egress.intern_arp(link, next_hop_be, prefix)?;
-                self.rpc_egress_arp_gen = Some(arp_gen);
-                neigh_id
             }
             _ => return None,
         };
@@ -1041,41 +1334,81 @@ impl Host {
         self.rpc_egress_arp_gen = current_gen;
     }
 
-    /// Recompute the Host's primary Ethernet `(local_mac, local_ipv4_be)`
-    /// identity for fast-path RX/TX validation.
+    /// Recompute the Host's primary Ethernet `(local_mac, local_ipv4_be)` or
+    /// Layer-3 IP `local_ipv4_be` identity for fast-path RX/TX validation.
+    ///
+    /// Disables the fast-path identity if both Ethernet and Layer-3 IPv4 RPC
+    /// ports coexist on the same Host to prevent cross-layer ambiguity.
     pub(crate) fn refresh_rpc_local_identity(&mut self) {
         let prev_mac = self.rpc_egress.local_mac();
         let prev_ip = self.rpc_egress.local_ipv4_be();
-        let mut first: Option<([u8; 6], u32)> = None;
+        let prev_layer_ip = self.rpc_egress.is_ip_layer();
+        let mut saw_eth = false;
+        let mut saw_ip = false;
+        let mut matched_prev = false;
+        let mut first_eth: Option<([u8; 6], u32)> = None;
+        let mut first_ip: Option<u32> = None;
+
         for port in self.ports.iter().flatten() {
             if port.receive.ipv4 == Ipv4Receive::Disabled {
                 continue;
             }
-            let Some(mac) = port.local_mac else {
-                continue;
-            };
-            if mac == [0; 6] {
-                continue;
-            }
-            for (source_id, addr) in self.paths.sources() {
-                let IpAddr::V4(v4) = addr.address() else {
-                    continue;
-                };
-                if !self.paths.owns_source(source_id, port.link).unwrap_or(false) {
-                    continue;
+            match port.rpc_encap {
+                RpcLinkEncap::None => continue,
+                RpcLinkEncap::Ethernet { local_mac: mac, .. } => {
+                    if mac == [0; 6] {
+                        continue;
+                    }
+                    for (source_id, addr) in self.paths.sources() {
+                        let IpAddr::V4(v4) = addr.address() else {
+                            continue;
+                        };
+                        if !self.paths.owns_source(source_id, port.link).unwrap_or(false) {
+                            continue;
+                        }
+                        saw_eth = true;
+                        let ip_be = u32::from_ne_bytes(v4.octets());
+                        if !prev_layer_ip && mac == prev_mac && ip_be == prev_ip {
+                            matched_prev = true;
+                        }
+                        if first_eth.is_none() {
+                            first_eth = Some((mac, ip_be));
+                        }
+                    }
                 }
-                let ip_be = u32::from_ne_bytes(v4.octets());
-                if mac == prev_mac && ip_be == prev_ip {
-                    return;
-                }
-                if first.is_none() {
-                    first = Some((mac, ip_be));
+                RpcLinkEncap::Ip => {
+                    for (source_id, addr) in self.paths.sources() {
+                        let IpAddr::V4(v4) = addr.address() else {
+                            continue;
+                        };
+                        if !self.paths.owns_source(source_id, port.link).unwrap_or(false) {
+                            continue;
+                        }
+                        saw_ip = true;
+                        let ip_be = u32::from_ne_bytes(v4.octets());
+                        if prev_layer_ip && ip_be == prev_ip {
+                            matched_prev = true;
+                        }
+                        if first_ip.is_none() {
+                            first_ip = Some(ip_be);
+                        }
+                    }
                 }
             }
         }
-        match first {
-            Some((mac, ip_be)) => self.rpc_egress.set_local_identity(mac, ip_be),
-            None => self.rpc_egress.set_local_identity([0; 6], 0),
+        if saw_eth && saw_ip {
+            self.rpc_egress.set_local_identity([0; 6], 0);
+            return;
+        }
+        if matched_prev {
+            return;
+        }
+        if let Some((mac, ip_be)) = first_eth {
+            self.rpc_egress.set_local_identity(mac, ip_be);
+        } else if let Some(ip_be) = first_ip {
+            self.rpc_egress.set_local_ip_identity(ip_be);
+        } else {
+            self.rpc_egress.set_local_identity([0; 6], 0);
         }
     }
 }
@@ -1255,12 +1588,34 @@ mod tests {
     ) -> Option<RpcRxL2L3<'a>> {
         let public_res = validate_rx_eth_ipv4_tcp(frame, local_mac, local_be, l3_good, l4_good);
         let scalar_res =
-            validate_rx_eth_ipv4_tcp_scalar(frame, local_mac, local_be, l3_good, l4_good);
+            validate_rx_eth_ipv4_tcp_scalar::<false>(frame, local_mac, local_be, l3_good, l4_good);
         assert_eq!(public_res, scalar_res);
         #[cfg(target_arch = "x86_64")]
         if std::is_x86_feature_detected!("avx2") {
             let avx_res = unsafe {
-                validate_rx_eth_ipv4_tcp_avx2(frame, local_mac, local_be, l3_good, l4_good)
+                validate_rx_eth_ipv4_tcp_avx2::<false>(frame, local_mac, local_be, l3_good, l4_good)
+            };
+            assert_eq!(avx_res, scalar_res);
+        }
+        public_res
+    }
+
+    fn check_rx_sw_l4_both<'a>(
+        frame: &'a [u8],
+        local_mac: [u8; 6],
+        local_be: u32,
+        l3_good: bool,
+        l4_good: bool,
+    ) -> Option<RpcRxL2L3<'a>> {
+        let public_res =
+            validate_rx_eth_ipv4_tcp_sw_l4(frame, local_mac, local_be, l3_good, l4_good);
+        let scalar_res =
+            validate_rx_eth_ipv4_tcp_scalar::<true>(frame, local_mac, local_be, l3_good, l4_good);
+        assert_eq!(public_res, scalar_res);
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx2") {
+            let avx_res = unsafe {
+                validate_rx_eth_ipv4_tcp_avx2::<true>(frame, local_mac, local_be, l3_good, l4_good)
             };
             assert_eq!(avx_res, scalar_res);
         }
@@ -1933,5 +2288,288 @@ mod tests {
             46 << 2
         );
         assert!(host.rpc_egress_arp_generation().is_some());
+    }
+
+    fn build_checksummed_rx_frame(
+        src_ip: Ipv4Addr,
+        dst_ip: Ipv4Addr,
+        tcp_payload: &[u8],
+        pad_to_60: bool,
+        nonzero_pad: bool,
+    ) -> std::vec::Vec<u8> {
+        let mut frame =
+            build_valid_rx_frame(LOCAL_MAC, PEER_MAC_1, src_ip, dst_ip, tcp_payload, true, pad_to_60);
+        let ip_len = 40 + tcp_payload.len();
+        if pad_to_60 && nonzero_pad && frame.len() > 14 + ip_len {
+            // Non-zero Ethernet trailer padding: must NOT enter the SW TCP checksum!
+            frame[14 + ip_len..].fill(0xA5);
+        }
+        // Compute exact RFC 793/1071 TCP checksum over exact TCP slice.
+        frame[34 + 16..34 + 18].fill(0);
+        let csum = ntcp_ip_common::pseudo_header_checksum(
+            IpAddr::V4(src_ip),
+            IpAddr::V4(dst_ip),
+            PROTOCOL_TCP,
+            &frame[34..14 + ip_len],
+        )
+        .unwrap();
+        frame[34 + 16..34 + 18].copy_from_slice(&csum.to_be_bytes());
+        frame
+    }
+
+    #[test]
+    fn validate_rx_sw_l4_strips_short_ethernet_padding_and_checks_exact_l3_length() {
+        let local_be = ipv4_be(LOCAL_IP);
+        let peer_be = ipv4_be(PEER_IP);
+
+        // 1. Short Ethernet frames (< 60 B, incl. 54 B pure ACK and 55 B odd-len payload)
+        // padded to 60 B with NON-ZERO trailer bytes must pass SW L4 checksum.
+        for payload in [&b""[..], &b"X"[..], &b"12345"[..], &b"odd-payload-bytes-123"[..]] {
+            let padded = build_checksummed_rx_frame(PEER_IP, LOCAL_IP, payload, true, true);
+            let rx = check_rx_sw_l4_both(&padded, LOCAL_MAC, local_be, false, false)
+                .expect("valid padded frame must pass SW L3+L4 checksum");
+            assert_eq!(rx.peer_ipv4_be, peer_be);
+            assert_eq!(rx.local_ipv4_be, local_be);
+            assert_eq!(rx.ip_total_len as usize, 40 + payload.len());
+            assert_eq!(rx.tcp_bytes.len(), 20 + payload.len());
+            assert_eq!(&rx.tcp_bytes[20..], payload);
+
+            // Original DPDK helper still rejects !l4_good unconditionally.
+            assert!(check_rx_both(&padded, LOCAL_MAC, local_be, true, false).is_none());
+
+            // Flip 1 bit in TCP header/payload -> SW L4 checksum rejects (slow path DropReason::TcpCsum).
+            let mut bad_tcp = padded.clone();
+            bad_tcp[34] ^= 0x01;
+            assert!(check_rx_sw_l4_both(&bad_tcp, LOCAL_MAC, local_be, false, false).is_none());
+            // Flip 1 bit in IPv4 header -> SW L3 checksum rejects.
+            let mut bad_ip = padded.clone();
+            bad_ip[14 + 8] ^= 0x01;
+            assert!(check_rx_sw_l4_both(&bad_ip, LOCAL_MAC, local_be, false, false).is_none());
+        }
+
+        // 2. Layer-3 IPv4 validator (`validate_rx_ipv4_tcp`): exact `ip_len == datagram.len()`.
+        for payload in [&b""[..], &b"A"[..], &b"hello-l3-world!"[..]] {
+            let eth_frame = build_checksummed_rx_frame(PEER_IP, LOCAL_IP, payload, false, false);
+            let datagram = &eth_frame[14..];
+            let rx = validate_rx_ipv4_tcp(datagram, local_be, false, false)
+                .expect("exact Layer-3 IPv4/TCP datagram must pass");
+            assert_eq!(rx.peer_ipv4_be, peer_be);
+            assert_eq!(rx.local_ipv4_be, local_be);
+            assert_eq!(rx.ip_total_len as usize, datagram.len());
+            assert_eq!(rx.tcp_bytes, &datagram[20..]);
+
+            // Trailing byte beyond `ip_total_len` MUST be rejected at Layer 3 (no Eth padding).
+            let mut trailing = datagram.to_vec();
+            trailing.push(0x00);
+            assert!(validate_rx_ipv4_tcp(&trailing, local_be, true, true).is_none());
+
+            // Truncated datagram MUST be rejected.
+            let truncated = &datagram[..datagram.len() - 1];
+            assert!(validate_rx_ipv4_tcp(truncated, local_be, true, true).is_none());
+
+            // Bad TCP checksum rejected when !l4_good.
+            let mut bad_tcp = datagram.to_vec();
+            bad_tcp[20] ^= 0x80;
+            assert!(validate_rx_ipv4_tcp(&bad_tcp, local_be, false, false).is_none());
+
+            // IPv4 options (IHL=6), fragment offset, reserved flag, non-TCP, wrong dst IP rejected.
+            let mut opt = datagram.to_vec();
+            opt[0] = 0x46;
+            assert!(validate_rx_ipv4_tcp(&opt, local_be, true, true).is_none());
+            let mut frag = datagram.to_vec();
+            frag[6] = 0x20; // MF
+            assert!(validate_rx_ipv4_tcp(&frag, local_be, true, true).is_none());
+            let mut res = datagram.to_vec();
+            res[6] = 0x80; // reserved bit
+            assert!(validate_rx_ipv4_tcp(&res, local_be, true, true).is_none());
+            let mut udp = datagram.to_vec();
+            udp[9] = 17;
+            assert!(validate_rx_ipv4_tcp(&udp, local_be, true, true).is_none());
+            assert!(validate_rx_ipv4_tcp(datagram, ipv4_be(PEER_IP), true, true).is_none());
+        }
+    }
+
+    #[test]
+    fn emit_tx_ipv4_20b_matches_ntcp_ip_both_offload_and_sw_csum() {
+        for &(dscp, ttl, tcp_len, peer_ip) in &[
+            (0u8, 64u8, 20usize, PEER_IP),
+            (46, 128, 32 + 19, Ipv4Addr::new(192, 168, 255, 254)),
+            (10, 1, 1460, Ipv4Addr::new(172, 16, 0, 99)),
+            (63, 255, 512, Ipv4Addr::new(10, 0, 0, 255)),
+        ] {
+            let prefix = EgressPrefix::new_ip(LOCAL_IP.octets(), dscp << 2, ttl, 1480);
+            assert_eq!(&prefix.bytes[..14], &[0u8; 14]);
+            let ip_total_len = (20 + tcp_len) as u16;
+            let peer_be = ipv4_be(peer_ip);
+
+            let mut ref_ip = std::vec![0u8; usize::from(ip_total_len)];
+            let tx = Transmit {
+                tx_timestamp: None,
+                connection: None,
+                ip: IpMetadata {
+                    source: IpAddr::V4(LOCAL_IP),
+                    destination: IpAddr::V4(peer_ip),
+                },
+                dscp,
+                ecn: 0,
+                hop_limit: ttl,
+                ipv4_options: OutgoingIpv4Options::default(),
+                mark: 0,
+                len: tcp_len,
+            };
+            assert_eq!(ntcp_ip::encode(&mut ref_ip, tx, 0).unwrap(), usize::from(ip_total_len));
+
+            let mut out_sw = [0xAAu8; RPC_IPV4_LEN];
+            emit_tx_ipv4_20b_with_csum(&prefix, peer_be, ip_total_len, false, &mut out_sw);
+            assert_eq!(&out_sw[..], &ref_ip[..20]);
+            assert_eq!(ntcp_ip_common::checksum(&out_sw), 0);
+
+            let mut out_hw = [0x55u8; RPC_IPV4_LEN];
+            emit_tx_ipv4_20b_with_csum(&prefix, peer_be, ip_total_len, true, &mut out_hw);
+            assert_eq!(&out_hw[..10], &ref_ip[..10]);
+            assert_eq!(&out_hw[10..12], &[0, 0]);
+            assert_eq!(&out_hw[12..20], &ref_ip[12..20]);
+        }
+    }
+
+    #[test]
+    fn host_layer3_ip_and_static_peer_mac_rpc_egress() {
+        let ep_cfg = EndpointConfig::default();
+        let (path_limits, host_limits) = managed_limits(&ep_cfg, 2, 2, 2, 2, 0).unwrap();
+        let mut host = Host::new(
+            ContextId::new(91),
+            path_limits,
+            host_limits,
+            ep_cfg.connection.timebase,
+            [7u8; 16],
+        )
+        .unwrap();
+        let mut ep = Endpoint::new(ep_cfg, [91; 32], 0, |_| true).unwrap();
+        let recv_caps = ReceiveCapabilities {
+            max_ip_packet: 1500,
+            ipv4: Ipv4Receive::Enabled {
+                interpretation: false,
+                source_routes: false,
+            },
+            ipv6: Ipv6Receive::Disabled,
+            gro: false,
+        };
+        let ingress = host
+            .register_link(
+                InterfaceKey(1),
+                1500,
+                recv_caps,
+                Forwarding::Forwarder(ForwarderId(1)),
+            )
+            .unwrap();
+        let link = ingress.link();
+        host.set_link_ip_layer(link).unwrap();
+        host.register_source(ScopedAddress::new(IpAddr::V4(LOCAL_IP), None).unwrap(), link)
+            .unwrap();
+        host.add_route(Route {
+            destination: IpPrefix::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0).unwrap(),
+            source: None,
+            dscp: None,
+            link,
+            next_hop: NextHop::Forwarder(ForwarderId(1)),
+            metric: 0,
+        })
+        .unwrap();
+        host.attach(&mut ep).unwrap();
+
+        let table = host
+            .rpc_egress_table()
+            .expect("Layer-3 IP link must expose rpc_egress_table");
+        assert!(table.is_ip_layer());
+        assert_eq!(table.local_ipv4_be(), ipv4_be(LOCAL_IP));
+        assert_eq!(table.local_mac(), [0; 6]);
+
+        let conn = establish_connection(&mut host, &mut ep, ingress, 1_000);
+        assert_eq!(host.binding_next_hop_ipv4(conn), None);
+        let id = host
+            .rpc_prepare_fast_egress(&mut ep, conn, 2_000)
+            .expect("Layer-3 IP connection must graduate");
+        let prefix = host.rpc_egress_table().unwrap().get(id).unwrap();
+        assert_eq!(&prefix.bytes[..14], &[0; 14]);
+        assert_eq!(prefix.local_ip(), LOCAL_IP.octets());
+        assert_eq!(prefix.mtu_payload, 1480);
+
+        // Adding a conflicting Ethernet IPv4 port on the same Host disables the
+        // single-layer fast identity cleanly (no L2/L3 confusion).
+        let eth_link = host
+            .register_link(
+                InterfaceKey(2),
+                1500,
+                recv_caps,
+                Forwarding::Forwarder(ForwarderId(2)),
+            )
+            .unwrap()
+            .link();
+        host.set_link_ethernet_macs(eth_link, LOCAL_MAC, Some(PEER_MAC_1))
+            .unwrap();
+        host.register_source(
+            ScopedAddress::new(IpAddr::V4(Ipv4Addr::new(10, 10, 1, 1)), None).unwrap(),
+            eth_link,
+        )
+        .unwrap();
+        assert!(host.rpc_egress_table().is_none());
+
+        // Static-neighbor IpNextHop port (no ARP table installed) works via
+        // `rpc_prepare_fast_egress_with_peer_mac` and rejects `set_link_ip_layer`.
+        let ep_cfg2 = EndpointConfig::default();
+        let (pl2, hl2) = managed_limits(&ep_cfg2, 1, 1, 1, 1, 0).unwrap();
+        let mut shost = Host::new(
+            ContextId::new(92),
+            pl2,
+            hl2,
+            ep_cfg2.connection.timebase,
+            [8u8; 16],
+        )
+        .unwrap();
+        let mut sep = Endpoint::new(ep_cfg2, [92; 32], 0, |_| true).unwrap();
+        let singress = shost
+            .register_link(InterfaceKey(3), 1500, recv_caps, Forwarding::IpNextHop)
+            .unwrap();
+        let slink = singress.link();
+        assert_eq!(shost.set_link_ip_layer(slink), Err(crate::Error::Unsupported));
+        shost.set_link_ethernet_macs(slink, LOCAL_MAC, None).unwrap();
+        shost
+            .register_source(ScopedAddress::new(IpAddr::V4(LOCAL_IP), None).unwrap(), slink)
+            .unwrap();
+        shost
+            .add_route(Route {
+                destination: IpPrefix::new(IpAddr::V4(Ipv4Addr::new(10, 10, 0, 0)), 24).unwrap(),
+                source: None,
+                dscp: None,
+                link: slink,
+                next_hop: NextHop::OnLink,
+                metric: 0,
+            })
+            .unwrap();
+        shost.attach(&mut sep).unwrap();
+        let sconn = establish_connection(&mut shost, &mut sep, singress, 3_000);
+        assert_eq!(shost.binding_next_hop_ipv4(sconn), Some(PEER_IP));
+        // Without static MAC or with multicast/zero MAC -> rejected.
+        assert_eq!(shost.rpc_prepare_fast_egress(&mut sep, sconn, 4_000), None);
+        assert_eq!(
+            shost.rpc_prepare_fast_egress_with_peer_mac(&mut sep, sconn, 4_000, Some([0; 6])),
+            None
+        );
+        assert_eq!(
+            shost.rpc_prepare_fast_egress_with_peer_mac(
+                &mut sep,
+                sconn,
+                4_000,
+                Some([0x01, 0x00, 0x5e, 0, 0, 1])
+            ),
+            None
+        );
+        let sid = shost
+            .rpc_prepare_fast_egress_with_peer_mac(&mut sep, sconn, 4_000, Some(PEER_MAC_2))
+            .expect("static-neighbor Ethernet port must graduate with unicast peer MAC");
+        assert_eq!(
+            shost.rpc_egress_table().unwrap().get(sid).unwrap().dst_mac(),
+            PEER_MAC_2
+        );
     }
 }

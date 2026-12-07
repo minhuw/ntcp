@@ -166,7 +166,10 @@ impl Host {
             return Err(error);
         }
         if let Some(slot) = self.ports[context.link.index()].as_mut() {
-            slot.local_mac = Some(port.mac);
+            slot.rpc_encap = crate::RpcLinkEncap::Ethernet {
+                local_mac: port.mac,
+                fixed_peer_mac: None,
+            };
         }
         self.refresh_rpc_local_identity();
         Ok(context)
