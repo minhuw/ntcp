@@ -905,6 +905,12 @@ impl<P: PacketIo> Network<P> {
     // sent it (`PacketIo::flush_transmit`). What the device has no room for
     // stays staged, and the call reports more work for it.
     fn flush_transmit(&mut self) -> Result<()> {
+        if self.rpc_burst_active() {
+            self.flush_pending_rpc_tx_if_any()?;
+            if self.has_staged_rpc_tx() {
+                let _ = self.flush_rpc_staged_only()?;
+            }
+        }
         self.tx_staged = self.io.flush_transmit().map_err(Error::Backend)?;
         if let Some(rpc) = self.rpc.as_deref_mut()
             && rpc.burst_active

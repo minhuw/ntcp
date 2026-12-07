@@ -1765,7 +1765,7 @@ impl<P: PacketIo> Network<P> {
                 .as_ref()
                 .is_some_and(|c| c.core != core && !self.endpoint.connection_exists(c.core))
         }));
-        self.register_rpc_conn_meta(slot, core.index() as u32, self.connections[slot].generation);
+        self.register_rpc_conn_meta(slot, core, self.connections[slot].generation);
         self.clear_empty_reader_slot(slot);
         self.touch(slot);
         self.check_live();
@@ -2134,6 +2134,9 @@ impl<P: PacketIo> Network<P> {
             return Err(Error::InvalidHandle);
         }
         let core = c.core;
+        if self.rpc_burst_active() {
+            self.flush_pending_rpc_tx_for_core(core.index() as u32)?;
+        }
         let stream = self.endpoint.stream_state(core)?;
         let state = stream.state();
         let read_closed = read_closed(state);
@@ -2194,6 +2197,11 @@ impl<P: PacketIo> Network<P> {
             info.receive_used = info
                 .receive_used
                 .saturating_add(self.rpc_unread_rx_bytes(id.slot));
+        }
+        if self.rpc_burst_active() {
+            info.send_used = info
+                .send_used
+                .saturating_add(self.rpc_pending_tx_bytes(id, c.core.index() as u32));
         }
         Ok(info)
     }
@@ -2504,6 +2512,7 @@ impl<P: PacketIo> Network<P> {
                 let mut core_reason = self.connections[id.slot].value.as_ref().unwrap().reason;
                 let mut core_read = false;
                 if !more_fast && frames < out.len() {
+                    self.flush_pending_rpc_tx_for_core(core.index() as u32)?;
                     if let Ok(StreamReadFrames::Read {
                         state,
                         available,
@@ -2596,10 +2605,11 @@ impl<P: PacketIo> Network<P> {
             c.pending_events &= !READABLE;
             return Err(Error::WouldBlock(BlockReason::Receive));
         }
+        let core = self.connections[id.slot].value.as_ref().unwrap().core;
         if self.rpc_burst_active() {
             self.flush_fast_read_cursor(id.slot);
+            self.flush_pending_rpc_tx_for_core(core.index() as u32)?;
         }
-        let core = self.connections[id.slot].value.as_ref().unwrap().core;
         let error = 'read: {
             let read = self.endpoint.read_frames_with_state(core, out, None);
             let (state, available, reason, transfer) = match read {
@@ -2741,6 +2751,7 @@ impl<P: PacketIo> Network<P> {
                 let mut core_reason = self.connections[id.slot].value.as_ref().unwrap().reason;
                 let mut core_read = false;
                 if !more_fast && total < out.len() {
+                    self.flush_pending_rpc_tx_for_core(core.index() as u32)?;
                     let timestamps =
                         (self.config.rx_timestamp_ranges != 0).then_some(&mut metadata);
                     if let Ok(StreamRead::Read {
@@ -2841,8 +2852,10 @@ impl<P: PacketIo> Network<P> {
             c.pending_events &= !READABLE;
             return Err(Error::WouldBlock(BlockReason::Receive));
         }
+        let core = self.connections[id.slot].value.as_ref().unwrap().core;
         if self.rpc_burst_active() {
             self.flush_fast_read_cursor(id.slot);
+            self.flush_pending_rpc_tx_for_core(core.index() as u32)?;
         }
         let c = self.connections[id.slot].value.as_mut().unwrap();
         let mut metadata = None;
@@ -3023,6 +3036,9 @@ impl<P: PacketIo> Network<P> {
             return Err(Error::NoMemory);
         }
         let result = self.endpoint.set_send_buffer(core, bytes);
+        if result.is_ok() {
+            self.update_rpc_send_cap(core, bytes);
+        }
         // Whatever the setter gave back wakes the group's waiting writers.
         self.wake_members_for_memory();
         Ok(result?)
