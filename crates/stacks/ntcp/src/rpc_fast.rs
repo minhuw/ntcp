@@ -3575,9 +3575,18 @@ impl Endpoint {
 
     /// Evict active fast-path connections when the endpoint enters memory
     /// pressure so receive windows and pruning match the ordinary path exactly.
+    /// Single predicted-not-taken branch when no connections are fast-active.
     #[inline(always)]
     pub(crate) fn rpc_check_memory_pressure(&mut self) {
-        if self.rpc_fast_active != 0 && self.memory_pressure() {
+        if self.rpc_fast_active != 0 {
+            self.rpc_check_memory_pressure_slow();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn rpc_check_memory_pressure_slow(&mut self) {
+        if self.memory_pressure() {
             self.rpc_sync_fast_for_pressure();
         }
     }
@@ -3601,11 +3610,27 @@ impl Endpoint {
     /// when no connections are active on the fast path.
     #[inline(always)]
     pub(crate) fn rpc_ensure_cold_slot(&mut self, index: usize) {
-        if self.rpc_fast_active != 0
-            && let Some(hot) = self.hot_rpc.get(index)
-            && hot.fast_ok()
-        {
+        if self.rpc_fast_active != 0 {
+            self.rpc_ensure_cold_slot_slow(index);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn rpc_ensure_cold_slot_slow(&mut self, index: usize) {
+        if self.hot_rpc.get(index).is_some_and(HotRpcConn::fast_ok) {
             self.rpc_sync_to_cold_slot_cold(index);
+        }
+    }
+
+    /// Cold helper keeping `rpc_cold_meta`/`hot_rpc` indexing and bounds checks
+    /// off normal-path `ReadUpdate::finish`, `refresh_in_turn`, `refresh_unsteady`,
+    /// and `retire_empty_output` when `rpc_egress_armed == 0`.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn rpc_try_arm_slot_if_armed(&mut self, index: usize, from_read: bool) {
+        if self.rpc_cold_meta[index].neigh_id != RPC_NONE_U16 && !self.hot_rpc[index].fast_ok() {
+            self.rpc_try_arm_slot(index, from_read);
         }
     }
 

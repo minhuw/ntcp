@@ -666,3 +666,131 @@ fn handoff_tracker_retains_smallest_pending_ptb_per_slot_and_clears_on_abort() {
     assert!(!tracker.record_pending_ptb(1, 1200, &[]));
     assert!(!tracker.record_pending_ptb(1, 1200, &[0u8; MAX_PENDING_PTB_BYTES + 1]));
 }
+
+#[test]
+fn retx_ring_lifo_freelist_zero_hol_blocking_exact_age_order_and_true_occupancy_expand() {
+    let mut ring = RpcRetxRing::try_new().unwrap();
+    assert_eq!(ring.active_cap(), RPC_RETX_INIT_SLOTS);
+    assert_eq!(ring.max_cap(), RPC_RETX_MAX_SLOTS);
+    assert_eq!(ring.live_count(), 0);
+    assert_eq!(ring.oldest_live(), None);
+    assert_eq!(ring.oldest_for_eviction(), None);
+
+    // 1. Pin slot 0 on slow connection 0, then cycle 10,000 flights across 127
+    //    other connections (1..=127). With LIFO freelist there MUST be zero
+    //    HOL blocking: active_cap stays 512, peak stays 512, 0 evictions, and
+    //    LIFO reuse keeps touched slots strictly inside 0..129!
+    let mut fifos = vec![ConnTxFifo::default(); 128];
+    let pinned_slot = ring.alloc_slot_for_conn(&mut fifos[0], 0, 1_000, 100, 116, b"pinned-slow-0000");
+    assert_eq!(pinned_slot, 0);
+    assert_eq!(ring.oldest_live(), Some((0, 0, 1_000)));
+    assert_eq!(ring.oldest_for_eviction(), Some((0, 0)));
+
+    let mut seqs = vec![10_000u32; 128];
+    let mut now = 2_000u64;
+    let mut max_slot_seen = pinned_slot;
+    let mut peak_slots = ring.active_cap();
+    for step in 0u32..10_000 {
+        let conn = 1 + (step as usize % 127);
+        if !fifos[conn].is_empty() {
+            ring.retire_conn_acked(&mut fifos[conn], seqs[conn], 0);
+        }
+        assert_eq!(
+            ring.next_slot_occupied(),
+            None,
+            "128 live conns in 512-slot pool must NEVER collide or evict (step={step})"
+        );
+        assert!(ring.free_tail_run() >= 512 - 128);
+        let s0 = seqs[conn];
+        let s1 = s0.wrapping_add(16);
+        seqs[conn] = s1;
+        now += 10;
+        let payload = [(conn & 0xff) as u8; 16];
+        let slot = ring.alloc_slot_for_conn(&mut fifos[conn], conn as u32, now, s0, s1, &payload);
+        max_slot_seen = max_slot_seen.max(slot);
+        peak_slots = peak_slots.max(ring.active_cap());
+        // Oldest live MUST remain pinned slot 0 throughout all 10,000 cycles!
+        assert_eq!(ring.oldest_live(), Some((0, 0, 1_000)));
+    }
+    assert_eq!(ring.active_cap(), RPC_RETX_INIT_SLOTS);
+    assert_eq!(peak_slots, RPC_RETX_INIT_SLOTS);
+    assert!(
+        max_slot_seen <= 128,
+        "LIFO freelist must recycle L1d/L2-hot slots (max_slot_seen={max_slot_seen})"
+    );
+    assert_eq!(ring.live_count(), 128);
+
+    // Retire slow conn 0 -> oldest_live advances in O(1) to the oldest remaining
+    // live connection in exact global insertion order!
+    let expected_oldest_conn = 1 + ((10_000usize - 127) % 127);
+    let expected_oldest_ts = 2_000 + (10_000 - 127 + 1) as u64 * 10;
+    ring.retire_conn_acked(&mut fifos[0], 116, 0);
+    assert!(!ring.is_live(pinned_slot));
+    assert_eq!(ring.live_count(), 127);
+    assert_eq!(
+        ring.oldest_live_entry(),
+        Some((expected_oldest_conn as u32, expected_oldest_ts))
+    );
+    // LIFO check: next alloc MUST immediately reuse just-retired `pinned_slot` (0)!
+    let reused = ring.alloc_slot_for_conn(&mut fifos[0], 0, now + 10, 116, 120, b"lifo");
+    assert_eq!(reused, pinned_slot);
+    ring.commit_detach_conn_fifo(&mut fifos[0]);
+    for c in 1..128 {
+        ring.commit_detach_conn_fifo(&mut fifos[c]);
+    }
+    assert_eq!(ring.live_count(), 0);
+    assert_eq!(ring.oldest_live(), None);
+
+    // 2. Out-of-order re-graduation (`note_out_of_order_tx`): older tx_instant
+    //    inserted after newer live flight MUST be discovered by timeout scans,
+    //    and out-of-order flag clears once all slots up to `alloc_seq` retire.
+    let mut f_new = ConnTxFifo::default();
+    let mut f_old = ConnTxFifo::default();
+    let s_new = ring.alloc_slot_for_conn(&mut f_new, 10, 50_000, 1, 5, b"new!");
+    let s_old = ring.alloc_slot_for_conn(&mut f_old, 11, 40_000, 1, 5, b"old!");
+    ring.note_out_of_order_tx();
+    assert!(ring.oldest_reached_floor(45_000, 5_000));
+    assert_eq!(ring.peek_timed_out(45_000, 5_000), Some((11, s_old)));
+    let mut visited = Vec::new();
+    let _ = ring.scan_floor_expired(45_000, 5_000, |_| false, |cs| {
+        visited.push(cs);
+        true
+    });
+    assert_eq!(visited, vec![11]);
+    ring.commit_detach_single_slot(&mut f_old, s_old);
+    ring.commit_detach_single_slot(&mut f_new, s_new);
+    assert_eq!(ring.live_count(), 0);
+
+    // 3. True full-occupancy expansion: expands 512 -> 1024 -> 2048 -> 4096 -> 8192
+    //    ONLY at exact `live_count == active_cap`, without moving any live slots!
+    let mut bulk_fifos = vec![ConnTxFifo::default(); RPC_RETX_MAX_SLOTS];
+    let mut recorded_slots = Vec::with_capacity(RPC_RETX_MAX_SLOTS);
+    for i in 0..RPC_RETX_MAX_SLOTS {
+        if ring.next_slot_occupied().is_some() {
+            assert_eq!(ring.live_count() as usize, ring.active_cap());
+            let prev_cap = ring.active_cap();
+            assert!(ring.expand_active_window(&mut bulk_fifos));
+            assert_eq!(ring.active_cap(), prev_cap * 2);
+            assert_eq!(ring.next_slot_occupied(), None);
+        }
+        let s = ring.alloc_slot_for_conn(
+            &mut bulk_fifos[i],
+            i as u32,
+            100_000 + i as u64,
+            0,
+            4,
+            &(i as u32).to_le_bytes(),
+        );
+        recorded_slots.push(s);
+    }
+    assert_eq!(ring.active_cap(), RPC_RETX_MAX_SLOTS);
+    assert_eq!(ring.live_count(), RPC_RETX_MAX_SLOTS as u16);
+    assert!(!ring.expand_active_window(&mut bulk_fifos));
+    // Full at 8192 -> eviction selects exact globally oldest live conn (0)!
+    assert_eq!(ring.next_slot_occupied(), Some(0));
+    // Verify zero slots moved across all 4 expansions!
+    for (i, &s) in recorded_slots.iter().enumerate() {
+        assert_eq!(bulk_fifos[i].head, s);
+        assert_eq!(ring.flight_slice(s).payload, &(i as u32).to_le_bytes());
+    }
+}

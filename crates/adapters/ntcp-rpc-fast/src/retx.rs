@@ -1,22 +1,25 @@
 // SPDX-License-Identifier: MIT
-//! Configurable sequential RPC retransmit payload ring (`RpcRetxRing`),
+//! Configurable LIFO-freelist RPC retransmit payload pool (`RpcRetxRing`),
 //! lazy wrapper (`LazyRpcRetxRing`), and intrusive per-connection FIFO
 //! endpoints (`ConnTxFifo`).
 
 use crate::{AllocError, copy_small_payload};
 use ntcp::{Instant, RPC_NONE_U16, RpcFlightSlice};
 
-/// Minimum configurable slot capacity in [`RpcRetxRing`] (one 64-bit bitmap word).
+/// Minimum configurable slot capacity in [`RpcRetxRing`].
 pub const RPC_RETX_MIN_SLOTS: usize = 64;
 /// Default initial active window in [`RpcRetxRing`] (`512` slots; doubles
-/// infallibly up to `max_slots` on wrap collision without reallocating).
+/// infallibly up to `max_slots` ONLY on true occupancy `live_count == active_cap`).
 pub const RPC_RETX_INIT_SLOTS: usize = 512;
 /// Maximum configurable slot capacity in [`RpcRetxRing`] (power of two, fits `u16`).
 pub const RPC_RETX_MAX_SLOTS: usize = 8192;
-const RPC_RETX_BITMAP_WORDS: usize = RPC_RETX_MAX_SLOTS / 64;
 
 /// Maximum TCP reply payload stored inline per [`RpcRetxRing`] slot (full IPv4 TCP MSS).
 pub const RPC_RETX_SLOT_BYTES: usize = 1460;
+
+/// Sentinel `RetxOwner::payload_len` marking a slot as free (impossible for any
+/// valid TCP payload `<= RPC_RETX_SLOT_BYTES`).
+const FREE_PAYLOAD_LEN: u16 = u16::MAX;
 
 const _: () = {
     assert!(RPC_RETX_MIN_SLOTS.is_power_of_two());
@@ -25,7 +28,8 @@ const _: () = {
     assert!(RPC_RETX_MIN_SLOTS <= RPC_RETX_INIT_SLOTS);
     assert!(RPC_RETX_INIT_SLOTS <= RPC_RETX_MAX_SLOTS);
     assert!(RPC_RETX_MAX_SLOTS < RPC_NONE_U16 as usize);
-    assert!(core::mem::size_of::<RetxOwner>() == 24);
+    assert!(RPC_RETX_SLOT_BYTES < FREE_PAYLOAD_LEN as usize);
+    assert!(core::mem::size_of::<RetxOwner>() == 32);
 };
 
 /// Per-connection intrusive FIFO endpoints into [`RpcRetxRing`].
@@ -51,6 +55,9 @@ impl ConnTxFifo {
     }
 }
 
+/// 32-byte (exact half-cacheline, zero straddling) slot metadata holding
+/// per-connection FIFO link, global intrusive age-list links, and LIFO
+/// freelist link (reusing `age_next` when `payload_len == FREE_PAYLOAD_LEN`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 struct RetxOwner {
@@ -60,6 +67,9 @@ struct RetxOwner {
     seq_end: u32,
     payload_len: u16,
     next_in_conn: u16,
+    age_prev: u16,
+    age_next: u16,
+    alloc_seq: u32,
 }
 
 impl Default for RetxOwner {
@@ -69,48 +79,59 @@ impl Default for RetxOwner {
             core_slot: 0,
             seq_start: 0,
             seq_end: 0,
-            payload_len: 0,
+            payload_len: FREE_PAYLOAD_LEN,
             next_in_conn: RPC_NONE_U16,
+            age_prev: RPC_NONE_U16,
+            age_next: RPC_NONE_U16,
+            alloc_seq: 0,
         }
     }
 }
 
-/// Configurable up-to-8,192 × 1,460 B sequential RPC retransmit ring with
-/// intrusive per-connection FIFO links (`1..=RPC_MAX_PIPE_FLIGHT` flights per
-/// connection) and a 1 KiB L1D live bitmap. Starts with an L2-resident active
-/// window (`init_slots`) and doubles infallibly up to `max_slots` on demand
-/// under pipelined wrap.
+/// Configurable up-to-8,192 × 1,460 B RPC retransmit payload pool with:
+/// - **LIFO freelist (`free_head`)** + bump cursor (`fresh_next`) so recycled
+///   slots stay L1d/L2-hot and a single slow connection NEVER head-of-line
+///   blocks or forces needless window expansion;
+/// - **O(1) intrusive doubly-linked global age list (`age_head`..`age_tail`)**
+///   for exact O(1) `oldest_live()` / eviction selection and O(expired) PTO scan;
+/// - **Intrusive per-connection FIFO links (`1..=RPC_MAX_PIPE_FLIGHT` flights)**;
+/// - **O(1) zero-copy `expand_active_window`** doubling `active_cap` up to
+///   `max_slots` ONLY on true full occupancy (`live_count == active_cap`).
 pub struct RpcRetxRing {
-    /// 1 KiB bitmap of live unacknowledged TX slots.
-    live_bitmap: [u64; RPC_RETX_BITMAP_WORDS],
-    /// Active power-of-two ring mask (`init_slots - 1` .. `max_slots - 1`).
-    active_mask: usize,
+    /// Active power-of-two slot capacity (`init_slots..=max_slots`).
+    active_cap: u16,
     /// Allocated maximum capacity (`64..=RPC_RETX_MAX_SLOTS`, power of two).
-    max_slots: usize,
-    /// Monotonic sequence number of the oldest possibly-live slot.
-    head_seq: u32,
-    /// Monotonic sequence number of the next slot to allocate.
-    tail_seq: u32,
-    /// Exact count of set bits in `live_bitmap` (`0..=active_cap()`).
+    max_slots: u16,
+    /// Next never-allocated slot index (`0..=active_cap`).
+    fresh_next: u16,
+    /// LIFO freelist head (`RPC_NONE_U16` when empty; free slots chain via `age_next`).
+    free_head: u16,
+    /// Oldest live slot in global insertion order (`RPC_NONE_U16` when empty).
+    age_head: u16,
+    /// Newest live slot in global insertion order (`RPC_NONE_U16` when empty).
+    age_tail: u16,
+    /// Exact count of live slots (`0..=active_cap`).
     live_count: u16,
     /// Whether an in-flight cold->fast re-graduation inserted slots whose
     /// `tx_instant` may precede earlier slots up to `out_of_order_until_seq`.
     has_out_of_order_tx: bool,
+    /// Monotonic allocation ticket for `out_of_order_until_seq` aging.
+    alloc_seq: u32,
     out_of_order_until_seq: u32,
-    /// Metadata and intrusive per-connection FIFO links, indexed by `seq & active_mask`.
+    /// Metadata and intrusive per-connection / age / free links, indexed by `slot`.
     owners: Box<[RetxOwner]>,
-    /// Saved unacked reply payloads, indexed by `seq & active_mask`.
+    /// Saved unacked reply payloads, indexed by `slot`.
     payloads: Box<[[u8; RPC_RETX_SLOT_BYTES]]>,
 }
 
 impl RpcRetxRing {
-    /// Allocate a full-capacity ring (`init = 512`, `max = 8,192`), matching
+    /// Allocate a full-capacity pool (`init = 512`, `max = 8,192`), matching
     /// `ntcp-native`'s DPDK configuration.
     pub fn try_new() -> Result<Self, AllocError> {
         Self::try_new_with_capacity(RPC_RETX_INIT_SLOTS, RPC_RETX_MAX_SLOTS)
     }
 
-    /// Allocate a ring with configurable power-of-two `init_slots` and
+    /// Allocate a pool with configurable power-of-two `init_slots` and
     /// `max_slots` (`64 <= init_slots <= max_slots <= 8192`).
     pub fn try_new_with_capacity(init_slots: usize, max_slots: usize) -> Result<Self, AllocError> {
         if !init_slots.is_power_of_two()
@@ -135,13 +156,15 @@ impl RpcRetxRing {
         payloads_vec.resize(max_slots, [0u8; RPC_RETX_SLOT_BYTES]);
 
         Ok(Self {
-            live_bitmap: [0u64; RPC_RETX_BITMAP_WORDS],
-            active_mask: init_slots - 1,
-            max_slots,
-            head_seq: 0,
-            tail_seq: 0,
+            active_cap: init_slots as u16,
+            max_slots: max_slots as u16,
+            fresh_next: 0,
+            free_head: RPC_NONE_U16,
+            age_head: RPC_NONE_U16,
+            age_tail: RPC_NONE_U16,
             live_count: 0,
             has_out_of_order_tx: false,
+            alloc_seq: 0,
             out_of_order_until_seq: 0,
             owners: owners_vec.into_boxed_slice(),
             payloads: payloads_vec.into_boxed_slice(),
@@ -150,12 +173,12 @@ impl RpcRetxRing {
 
     #[inline(always)]
     pub fn active_cap(&self) -> usize {
-        self.active_mask + 1
+        usize::from(self.active_cap)
     }
 
     #[inline(always)]
     pub fn max_cap(&self) -> usize {
-        self.max_slots
+        usize::from(self.max_slots)
     }
 
     #[inline(always)]
@@ -163,139 +186,131 @@ impl RpcRetxRing {
         self.live_count
     }
 
+    /// Slot index that the next allocation will use (LIFO `free_head` first,
+    /// then fresh bump cursor `fresh_next`, or `age_head` when full).
     #[inline(always)]
     pub fn next_slot(&self) -> u16 {
-        ((self.tail_seq as usize) & self.active_mask) as u16
+        if self.free_head != RPC_NONE_U16 {
+            self.free_head
+        } else if self.fresh_next < self.active_cap {
+            self.fresh_next
+        } else {
+            self.age_head
+        }
     }
 
     #[inline(always)]
     pub fn is_live(&self, slot: u16) -> bool {
         let idx = usize::from(slot);
-        if idx >= self.active_cap() {
-            return false;
-        }
-        (self.live_bitmap[idx >> 6] & (1u64 << (idx & 63))) != 0
+        idx < usize::from(self.active_cap) && self.owners[idx].payload_len != FREE_PAYLOAD_LEN
     }
 
-    /// Exact number of guaranteed-free sequential slots starting at `tail_seq`
-    /// without colliding with any live slot.
-    #[inline]
+    /// Exact number of immediately allocatable free slots in the active window
+    /// (`active_cap - live_count`; zero HOL blocking).
+    #[inline(always)]
     pub fn free_tail_run(&mut self) -> usize {
-        let _ = self.advance_head_to_oldest();
-        let used = self.tail_seq.wrapping_sub(self.head_seq) as usize;
-        self.active_cap().saturating_sub(used)
+        usize::from(self.active_cap - self.live_count)
     }
 
-    /// Record that slots just appended up to `tail_seq` may have `tx_instant`
+    /// Record that slots just appended up to `alloc_seq` may have `tx_instant`
     /// older than previously allocated live slots (cold->fast re-graduation).
     #[inline]
     pub fn note_out_of_order_tx(&mut self) {
-        self.has_out_of_order_tx = true;
-        self.out_of_order_until_seq = self.tail_seq;
+        if self.live_count != 0 {
+            self.has_out_of_order_tx = true;
+            self.out_of_order_until_seq = self.alloc_seq;
+        }
     }
 
-    /// Double the active ring window in place (up to `max_slots`) with zero
-    /// heap reallocation, preserving `head_seq`, `tail_seq`, exact FIFO links,
-    /// payloads, and `tx_instant`s. Guarantees `next_slot_occupied()` becomes
-    /// `None` whenever it returns `true`.
+    /// Double the active slot window in O(1) up to `max_slots` with zero heap
+    /// reallocation, zero payload copying, and zero FIFO remapping. Guarantees
+    /// `next_slot_occupied()` becomes `None` whenever it returns `true`.
     #[cold]
     #[inline(never)]
-    pub fn expand_active_window(&mut self, conn_tx_fifo: &mut [ConnTxFifo]) -> bool {
-        let old_cap = self.active_mask + 1;
-        if old_cap >= self.max_slots {
+    pub fn expand_active_window(&mut self, _conn_tx_fifo: &mut [ConnTxFifo]) -> bool {
+        let old_cap = usize::from(self.active_cap);
+        if old_cap >= usize::from(self.max_slots) {
             return false;
         }
-        let new_cap = old_cap * 2;
-        let old_mask = self.active_mask;
-        let new_mask = new_cap - 1;
-        if self.live_count == 0 {
-            self.head_seq = self.tail_seq;
-            self.active_mask = new_mask;
-            return true;
-        }
-        let _ = self.advance_head_to_oldest();
-        let span = self.tail_seq.wrapping_sub(self.head_seq) as usize;
-        debug_assert!(span <= old_cap);
-        let mut remap = [RPC_NONE_U16; RPC_RETX_MAX_SLOTS / 2];
-        for (i, entry) in remap[..old_cap].iter_mut().enumerate() {
-            *entry = i as u16;
-        }
-        let (lo_payloads, hi_payloads) = self.payloads.split_at_mut(old_cap);
-        let mut any_moved = false;
-        for off in 0..span {
-            let seq = self.head_seq.wrapping_add(off as u32);
-            let old_idx = (seq as usize) & old_mask;
-            let old_word = old_idx >> 6;
-            let old_bit = 1u64 << (old_idx & 63);
-            if (self.live_bitmap[old_word] & old_bit) == 0 {
-                continue;
-            }
-            if (seq as usize) & old_cap != 0 {
-                let new_idx = old_idx + old_cap;
-                self.live_bitmap[old_word] &= !old_bit;
-                self.live_bitmap[new_idx >> 6] |= 1u64 << (new_idx & 63);
-                let owner = self.owners[old_idx];
-                self.owners[new_idx] = owner;
-                let len = usize::from(owner.payload_len);
-                hi_payloads[old_idx][..len].copy_from_slice(&lo_payloads[old_idx][..len]);
-                remap[old_idx] = new_idx as u16;
-                any_moved = true;
-            }
-        }
-        if any_moved {
-            for off in 0..span {
-                let seq = self.head_seq.wrapping_add(off as u32);
-                let idx = (seq as usize) & new_mask;
-                if (self.live_bitmap[idx >> 6] & (1u64 << (idx & 63))) == 0 {
-                    continue;
-                }
-                let next = self.owners[idx].next_in_conn;
-                if next != RPC_NONE_U16 {
-                    self.owners[idx].next_in_conn = remap[usize::from(next)];
-                }
-            }
-            for fifo in conn_tx_fifo.iter_mut() {
-                if fifo.head != RPC_NONE_U16 {
-                    fifo.head = remap[usize::from(fifo.head)];
-                    fifo.tail = remap[usize::from(fifo.tail)];
-                }
-            }
-        }
-        self.active_mask = new_mask;
+        self.active_cap = (old_cap * 2) as u16;
         true
     }
 
-    /// If the next sequential ring slot is still live (wrap collision), returns
-    /// the owning `core_slot` so the caller can expand or evict that connection's
-    /// entire FIFO cleanly BEFORE mutating `HotRpcConn`.
+    /// If the active window is completely full (`live_count == active_cap`),
+    /// returns the `core_slot` owning the globally oldest live slot (`age_head`)
+    /// so the caller can expand or evict that connection's entire FIFO cleanly
+    /// BEFORE mutating `HotRpcConn`. Returns `None` whenever any free slot exists.
     #[inline(always)]
     pub fn next_slot_occupied(&self) -> Option<u32> {
-        let idx = (self.tail_seq as usize) & self.active_mask;
-        let word = idx >> 6;
-        let mask = 1u64 << (idx & 63);
-        if (self.live_bitmap[word] & mask) != 0 {
-            Some(self.owners[idx].core_slot)
-        } else {
-            None
+        if self.live_count < self.active_cap {
+            return None;
         }
+        let oldest = self.age_head;
+        debug_assert_ne!(oldest, RPC_NONE_U16);
+        Some(self.owners[usize::from(oldest)].core_slot)
     }
 
-    /// Retire one acknowledged TX slot in 4 instructions.
+    /// Exact O(1) lookup of the globally oldest live slot `(slot, core_slot, tx_instant)`.
+    #[inline(always)]
+    pub fn oldest_live(&self) -> Option<(u16, u32, Instant)> {
+        let head = self.age_head;
+        if head == RPC_NONE_U16 {
+            return None;
+        }
+        let owner = self.owners[usize::from(head)];
+        Some((head, owner.core_slot, owner.tx_instant))
+    }
+
+    /// Exact O(1) lookup of `(slot, core_slot)` for the globally oldest live
+    /// slot eligible for eviction when full. Non-destructive so OOM handoff
+    /// refusal leaves the slot intact until the caller commits detachment.
+    #[inline(always)]
+    pub fn oldest_for_eviction(&self) -> Option<(u16, u32)> {
+        let head = self.age_head;
+        if head == RPC_NONE_U16 {
+            return None;
+        }
+        Some((head, self.owners[usize::from(head)].core_slot))
+    }
+
+    /// Retire one acknowledged TX slot in O(1), unlinking it from the global
+    /// age list and pushing it onto the LIFO freelist (`free_head`).
     #[inline(always)]
     pub fn retire(&mut self, slot: u16) {
         if slot == RPC_NONE_U16 {
             return;
         }
         let idx = usize::from(slot);
-        debug_assert!(idx < self.active_cap());
-        let word = idx >> 6;
-        let mask = 1u64 << (idx & 63);
-        let prev = self.live_bitmap[word];
-        if (prev & mask) != 0 {
-            self.live_bitmap[word] = prev & !mask;
-            self.live_count -= 1;
-            if self.live_count == 0 {
-                self.head_seq = self.tail_seq;
+        debug_assert!(idx < usize::from(self.active_cap));
+        let owner = self.owners[idx];
+        if owner.payload_len == FREE_PAYLOAD_LEN {
+            return;
+        }
+        let prev = owner.age_prev;
+        let next = owner.age_next;
+        if prev != RPC_NONE_U16 {
+            self.owners[usize::from(prev)].age_next = next;
+        } else {
+            self.age_head = next;
+        }
+        if next != RPC_NONE_U16 {
+            self.owners[usize::from(next)].age_prev = prev;
+        } else {
+            self.age_tail = prev;
+        }
+        let free_next = self.free_head;
+        let entry = &mut self.owners[idx];
+        entry.payload_len = FREE_PAYLOAD_LEN;
+        entry.next_in_conn = RPC_NONE_U16;
+        entry.age_prev = RPC_NONE_U16;
+        entry.age_next = free_next;
+        self.free_head = slot;
+        self.live_count -= 1;
+        if self.live_count == 0 {
+            self.has_out_of_order_tx = false;
+        } else if self.has_out_of_order_tx {
+            let head_seq = self.owners[usize::from(self.age_head)].alloc_seq;
+            if (head_seq.wrapping_sub(self.out_of_order_until_seq) as i32) >= 0 {
                 self.has_out_of_order_tx = false;
             }
         }
@@ -304,8 +319,7 @@ impl RpcRetxRing {
     /// Retire all FIFO slots of a connection acknowledged by cumulative `acked_to`.
     ///
     /// On the closed-loop single-flight common path (`in_flight_segs == 0 &&
-    /// fifo.head == fifo.tail`), clears the single live bit in 4 instructions
-    /// without touching `owners`.
+    /// fifo.head == fifo.tail`), retires the single slot directly in O(1).
     #[inline(always)]
     pub fn retire_conn_acked(&mut self, fifo: &mut ConnTxFifo, acked_to: u32, in_flight_segs: u16) {
         let head = fifo.head;
@@ -329,7 +343,6 @@ impl RpcRetxRing {
             let owner = self.owners[idx];
             if (acked_to.wrapping_sub(owner.seq_end) as i32) >= 0 {
                 let next = owner.next_in_conn;
-                self.owners[idx].next_in_conn = RPC_NONE_U16;
                 self.retire(cur);
                 cur = next;
             } else {
@@ -356,9 +369,9 @@ impl RpcRetxRing {
         }
     }
 
-    /// Allocate the next sequential slot (must be unoccupied — checked via
-    /// [`Self::next_slot_occupied`] beforehand), copy `payload`, and append to
-    /// `fifo`.
+    /// Allocate one free slot (LIFO `free_head` first for L1d/L2 locality, then
+    /// fresh bump cursor `fresh_next`; caller ensures `next_slot_occupied().is_none()`
+    /// beforehand), copy `payload`, append to global age list and `fifo`.
     #[inline(always)]
     pub fn alloc_slot_for_conn(
         &mut self,
@@ -370,16 +383,23 @@ impl RpcRetxRing {
         payload: &[u8],
     ) -> u16 {
         debug_assert!(payload.len() <= RPC_RETX_SLOT_BYTES);
-        let active_mask = self.active_mask;
-        let active_cap = active_mask + 1;
-        let idx = (self.tail_seq as usize) & active_mask;
-        let word = idx >> 6;
-        let mask = 1u64 << (idx & 63);
-        debug_assert!((self.live_bitmap[word] & mask) == 0);
-        if self.tail_seq.wrapping_sub(self.head_seq) >= active_cap as u32 {
-            self.head_seq = self.tail_seq.wrapping_sub(active_cap as u32 - 1);
-        }
+        debug_assert!(self.live_count < self.active_cap);
+        let slot = if self.free_head != RPC_NONE_U16 {
+            let s = self.free_head;
+            self.free_head = self.owners[usize::from(s)].age_next;
+            s
+        } else {
+            debug_assert!(self.fresh_next < self.active_cap);
+            let s = self.fresh_next;
+            self.fresh_next += 1;
+            s
+        };
+        let idx = usize::from(slot);
+        debug_assert_eq!(self.owners[idx].payload_len, FREE_PAYLOAD_LEN);
         copy_small_payload(&mut self.payloads[idx], payload);
+        let seq = self.alloc_seq;
+        self.alloc_seq = seq.wrapping_add(1);
+        let old_tail = self.age_tail;
         self.owners[idx] = RetxOwner {
             tx_instant,
             core_slot,
@@ -387,12 +407,17 @@ impl RpcRetxRing {
             seq_end,
             payload_len: payload.len() as u16,
             next_in_conn: RPC_NONE_U16,
+            age_prev: old_tail,
+            age_next: RPC_NONE_U16,
+            alloc_seq: seq,
         };
-        self.live_bitmap[word] |= mask;
+        if old_tail != RPC_NONE_U16 {
+            self.owners[usize::from(old_tail)].age_next = slot;
+        } else {
+            self.age_head = slot;
+        }
+        self.age_tail = slot;
         self.live_count += 1;
-        self.tail_seq = self.tail_seq.wrapping_add(1);
-        debug_assert!(self.tail_seq.wrapping_sub(self.head_seq) <= active_cap as u32);
-        let slot = idx as u16;
         if fifo.head == RPC_NONE_U16 {
             fifo.head = slot;
             fifo.tail = slot;
@@ -431,7 +456,6 @@ impl RpcRetxRing {
         debug_assert_eq!(fifo.tail, slot);
         fifo.head = RPC_NONE_U16;
         fifo.tail = RPC_NONE_U16;
-        self.owners[usize::from(slot)].next_in_conn = RPC_NONE_U16;
         self.retire(slot);
     }
 
@@ -442,45 +466,24 @@ impl RpcRetxRing {
         fifo.head = RPC_NONE_U16;
         fifo.tail = RPC_NONE_U16;
         while cur != RPC_NONE_U16 {
-            let idx = usize::from(cur);
-            let next = self.owners[idx].next_in_conn;
-            self.owners[idx].next_in_conn = RPC_NONE_U16;
+            let next = self.owners[usize::from(cur)].next_in_conn;
             self.retire(cur);
             cur = next;
         }
     }
 
     /// Non-destructively collect the unique `core_slot`s of all live slots
-    /// currently in the ring.
+    /// currently in the pool (visits only the `live_count` live slots).
     pub fn collect_live_core_slots(&self, out: &mut Vec<u32>) {
         out.clear();
-        if self.live_count == 0 {
-            return;
-        }
-        let active_mask = self.active_mask;
-        let mut dist = self.tail_seq.wrapping_sub(self.head_seq) as usize;
-        let mut pos = (self.head_seq as usize) & active_mask;
-        while dist > 0 {
-            let word_idx = pos >> 6;
-            let bit_off = pos & 63;
-            let step = (64 - bit_off).min(dist);
-            let mask = if step == 64 {
-                u64::MAX
-            } else {
-                (1u64 << step) - 1
-            };
-            let mut bits = (self.live_bitmap[word_idx] >> bit_off) & mask;
-            while bits != 0 {
-                let tz = bits.trailing_zeros() as usize;
-                bits &= bits - 1;
-                let idx = (pos + tz) & active_mask;
-                let cs = self.owners[idx].core_slot;
-                if out.last().copied() != Some(cs) {
-                    out.push(cs);
-                }
+        let mut cur = self.age_head;
+        while cur != RPC_NONE_U16 {
+            let owner = self.owners[usize::from(cur)];
+            let cs = owner.core_slot;
+            if out.last().copied() != Some(cs) {
+                out.push(cs);
             }
-            pos = (pos + step) & active_mask;
-            dist -= step;
+            cur = owner.age_next;
         }
         if out.len() > 1 {
             out.sort_unstable();
@@ -488,11 +491,12 @@ impl RpcRetxRing {
         }
     }
 
-    /// Borrow one ring slot as an [`RpcFlightSlice`] for `rpc_inject_fast_flights`.
+    /// Borrow one pool slot as an [`RpcFlightSlice`] for `rpc_inject_fast_flights`.
     #[inline(always)]
     pub fn flight_slice(&self, slot: u16) -> RpcFlightSlice<'_> {
         let idx = usize::from(slot);
         let owner = self.owners[idx];
+        debug_assert_ne!(owner.payload_len, FREE_PAYLOAD_LEN);
         RpcFlightSlice {
             seq_start: owner.seq_start,
             seq_end: owner.seq_end,
@@ -501,59 +505,43 @@ impl RpcRetxRing {
         }
     }
 
-    /// Read-only O(1) amortized lookup of the oldest live slot's `tx_instant`.
-    #[inline]
+    /// Read-only O(1) lookup of the oldest live slot's `tx_instant`.
+    #[inline(always)]
     pub fn oldest_live_tx_instant(&self) -> Option<Instant> {
-        self.oldest_live_entry().map(|(_, tx_instant)| tx_instant)
+        let head = self.age_head;
+        (head != RPC_NONE_U16).then(|| self.owners[usize::from(head)].tx_instant)
     }
 
-    /// Read-only O(1) amortized lookup of `(core_slot, tx_instant)` for the
-    /// oldest live slot.
-    #[inline]
+    /// Read-only O(1) lookup of `(core_slot, tx_instant)` for the oldest live slot.
+    #[inline(always)]
     pub fn oldest_live_entry(&self) -> Option<(u32, Instant)> {
-        if self.live_count == 0 {
+        let head = self.age_head;
+        if head == RPC_NONE_U16 {
             return None;
         }
-        let active_mask = self.active_mask;
-        let mut dist = self.tail_seq.wrapping_sub(self.head_seq) as usize;
-        let mut pos = (self.head_seq as usize) & active_mask;
-        while dist > 0 {
-            let word_idx = pos >> 6;
-            let bit_off = pos & 63;
-            let shifted = self.live_bitmap[word_idx] >> bit_off;
-            if shifted != 0 {
-                let tz = shifted.trailing_zeros() as usize;
-                if tz < dist {
-                    let idx = (pos + tz) & active_mask;
-                    let owner = self.owners[idx];
-                    return Some((owner.core_slot, owner.tx_instant));
-                }
-            }
-            let step = (64 - bit_off).min(dist);
-            pos = (pos + step) & active_mask;
-            dist -= step;
-        }
-        None
+        let owner = self.owners[usize::from(head)];
+        Some((owner.core_slot, owner.tx_instant))
     }
 
-    /// O(1) amortized pre-check for whether the oldest live slot has reached
+    /// Exact O(1) pre-check for whether the oldest live slot has reached
     /// `pto_ticks` (or an out-of-order re-graduated slot may be present).
     #[inline(always)]
     pub fn oldest_reached_floor(&mut self, now: Instant, pto_ticks: u64) -> bool {
-        let Some(oldest_idx) = self.advance_head_to_oldest() else {
+        let head = self.age_head;
+        if head == RPC_NONE_U16 {
             return false;
-        };
+        }
         if self.has_out_of_order_tx {
             return true;
         }
-        now.saturating_sub(self.owners[usize::from(oldest_idx)].tx_instant) >= pto_ticks
+        now.saturating_sub(self.owners[usize::from(head)].tx_instant) >= pto_ticks
     }
 
-    /// Cold scan over all live slots whose age meets `pto_ticks`, skipping
-    /// `skip(core_slot)` and consecutive duplicate `core_slot`s. Calls
-    /// `visit(core_slot)` for each candidate (returning `false` stops early).
-    /// Returns the earliest `tx_instant + pto_ticks` of any non-expired live
-    /// slot encountered.
+    /// Cold scan over live slots in exact oldest-to-newest insertion order
+    /// whose age meets `pto_ticks`, skipping `skip(core_slot)` and consecutive
+    /// duplicate `core_slot`s. Calls `visit(core_slot)` for each candidate
+    /// (returning `false` stops early). Returns the earliest `tx_instant +
+    /// pto_ticks` of any non-expired live slot encountered.
     #[cold]
     #[inline(never)]
     pub fn scan_floor_expired(
@@ -563,58 +551,35 @@ impl RpcRetxRing {
         mut skip: impl FnMut(u32) -> bool,
         mut visit: impl FnMut(u32) -> bool,
     ) -> Option<Instant> {
-        if self.live_count == 0 {
-            return None;
-        }
-        let active_mask = self.active_mask;
-        let mut dist = self.tail_seq.wrapping_sub(self.head_seq) as usize;
-        let mut cur_seq = self.head_seq;
-        let mut pos = (cur_seq as usize) & active_mask;
+        let mut cur = self.age_head;
         let mut last_visited = u32::MAX;
         let mut earliest_future: Option<Instant> = None;
-        while dist > 0 {
-            let word_idx = pos >> 6;
-            let bit_off = pos & 63;
-            let step = (64 - bit_off).min(dist);
-            let mask = if step == 64 {
-                u64::MAX
-            } else {
-                (1u64 << step) - 1
-            };
-            let mut bits = (self.live_bitmap[word_idx] >> bit_off) & mask;
-            while bits != 0 {
-                let tz = bits.trailing_zeros() as usize;
-                bits &= bits - 1;
-                let idx = (pos + tz) & active_mask;
-                let seq = cur_seq.wrapping_add(tz as u32);
-                let owner = self.owners[idx];
-                if now.saturating_sub(owner.tx_instant) < pto_ticks {
-                    let due = owner.tx_instant.saturating_add(pto_ticks);
-                    earliest_future = Some(match earliest_future {
-                        Some(prev) => prev.min(due),
-                        None => due,
-                    });
-                    if !self.has_out_of_order_tx
-                        || (seq.wrapping_sub(self.out_of_order_until_seq) as i32) >= 0
-                    {
-                        return earliest_future;
-                    }
-                    continue;
+        while cur != RPC_NONE_U16 {
+            let owner = self.owners[usize::from(cur)];
+            cur = owner.age_next;
+            if now.saturating_sub(owner.tx_instant) < pto_ticks {
+                let due = owner.tx_instant.saturating_add(pto_ticks);
+                earliest_future = Some(match earliest_future {
+                    Some(prev) => prev.min(due),
+                    None => due,
+                });
+                if !self.has_out_of_order_tx
+                    || (owner.alloc_seq.wrapping_sub(self.out_of_order_until_seq) as i32) >= 0
+                {
+                    return earliest_future;
                 }
-                if owner.core_slot == last_visited {
-                    continue;
-                }
-                last_visited = owner.core_slot;
-                if skip(owner.core_slot) {
-                    continue;
-                }
-                if !visit(owner.core_slot) {
-                    return None;
-                }
+                continue;
             }
-            cur_seq = cur_seq.wrapping_add(step as u32);
-            pos = (pos + step) & active_mask;
-            dist -= step;
+            if owner.core_slot == last_visited {
+                continue;
+            }
+            last_visited = owner.core_slot;
+            if skip(owner.core_slot) {
+                continue;
+            }
+            if !visit(owner.core_slot) {
+                return None;
+            }
         }
         earliest_future
     }
@@ -627,93 +592,36 @@ impl RpcRetxRing {
         &self,
         mut deadline_for: impl FnMut(u32, Instant) -> Option<Instant>,
     ) -> Option<Instant> {
-        if self.live_count == 0 {
-            return None;
-        }
-        let active_mask = self.active_mask;
-        let mut dist = self.tail_seq.wrapping_sub(self.head_seq) as usize;
-        let mut pos = (self.head_seq as usize) & active_mask;
+        let mut cur = self.age_head;
         let mut last_cs = u32::MAX;
         let mut best: Option<Instant> = None;
-        while dist > 0 {
-            let word_idx = pos >> 6;
-            let bit_off = pos & 63;
-            let step = (64 - bit_off).min(dist);
-            let mask = if step == 64 {
-                u64::MAX
-            } else {
-                (1u64 << step) - 1
-            };
-            let mut bits = (self.live_bitmap[word_idx] >> bit_off) & mask;
-            while bits != 0 {
-                let tz = bits.trailing_zeros() as usize;
-                bits &= bits - 1;
-                let idx = (pos + tz) & active_mask;
-                let owner = self.owners[idx];
-                if owner.core_slot == last_cs {
-                    continue;
-                }
-                last_cs = owner.core_slot;
-                if let Some(d) = deadline_for(owner.core_slot, owner.tx_instant) {
-                    best = Some(match best {
-                        Some(prev) => prev.min(d),
-                        None => d,
-                    });
-                }
+        while cur != RPC_NONE_U16 {
+            let owner = self.owners[usize::from(cur)];
+            cur = owner.age_next;
+            if owner.core_slot == last_cs {
+                continue;
             }
-            pos = (pos + step) & active_mask;
-            dist -= step;
+            last_cs = owner.core_slot;
+            if let Some(d) = deadline_for(owner.core_slot, owner.tx_instant) {
+                best = Some(match best {
+                    Some(prev) => prev.min(d),
+                    None => d,
+                });
+            }
         }
         best
     }
 
-    /// Advance `head_seq` to the oldest live bit in O(1) amortized time using
-    /// 64-bit `trailing_zeros`.
-    #[inline(always)]
-    fn advance_head_to_oldest(&mut self) -> Option<u16> {
-        if self.live_count == 0 {
-            self.head_seq = self.tail_seq;
-            self.has_out_of_order_tx = false;
-            return None;
-        }
-        let active_mask = self.active_mask;
-        let mut dist = self.tail_seq.wrapping_sub(self.head_seq) as usize;
-        let mut pos = (self.head_seq as usize) & active_mask;
-        while dist > 0 {
-            let word_idx = pos >> 6;
-            let bit_off = pos & 63;
-            let shifted = self.live_bitmap[word_idx] >> bit_off;
-            if shifted != 0 {
-                let tz = shifted.trailing_zeros() as usize;
-                if tz < dist {
-                    self.head_seq = self.head_seq.wrapping_add(tz as u32);
-                    if self.has_out_of_order_tx
-                        && (self.head_seq.wrapping_sub(self.out_of_order_until_seq) as i32) >= 0
-                    {
-                        self.has_out_of_order_tx = false;
-                    }
-                    return Some(((pos + tz) & active_mask) as u16);
-                }
-            }
-            let step = (64 - bit_off).min(dist);
-            self.head_seq = self.head_seq.wrapping_add(step as u32);
-            pos = (pos + step) & active_mask;
-            dist -= step;
-        }
-        debug_assert_eq!(self.live_count, 0);
-        None
-    }
-
-    /// Peek `(core_slot, ring_slot)` if the oldest live slot's elapsed time
-    /// since `tx_instant` meets or exceeds `pto_ticks`.
+    /// Peek `(core_slot, slot)` if the oldest live slot's elapsed time since
+    /// `tx_instant` meets or exceeds `pto_ticks`.
     #[inline(always)]
     pub fn peek_timed_out(&mut self, now: Instant, pto_ticks: u64) -> Option<(u32, u16)> {
         self.peek_timed_out_skipping(now, pto_ticks, |_| false)
     }
 
-    /// Like `peek_timed_out`, keeping the exact O(1) oldest-bit fast path when
-    /// the oldest live slot is not skipped, and scanning forward only past
-    /// connections whose handoff is already pending (`skip(core_slot) == true`).
+    /// Like `peek_timed_out`, keeping the exact O(1) oldest-entry fast path
+    /// when the oldest live slot is not skipped, and scanning forward along
+    /// the age list only past skipped connections or out-of-order entries.
     #[inline(always)]
     pub fn peek_timed_out_skipping(
         &mut self,
@@ -721,64 +629,44 @@ impl RpcRetxRing {
         pto_ticks: u64,
         mut skip: impl FnMut(u32) -> bool,
     ) -> Option<(u32, u16)> {
-        let oldest_idx = self.advance_head_to_oldest()?;
-        let owner = self.owners[usize::from(oldest_idx)];
+        let head = self.age_head;
+        if head == RPC_NONE_U16 {
+            return None;
+        }
+        let owner = self.owners[usize::from(head)];
         if now.saturating_sub(owner.tx_instant) < pto_ticks && !self.has_out_of_order_tx {
             return None;
         }
         if now.saturating_sub(owner.tx_instant) >= pto_ticks && !skip(owner.core_slot) {
-            return Some((owner.core_slot, oldest_idx));
+            return Some((owner.core_slot, head));
         }
-        self.peek_timed_out_scan_after_head(now, pto_ticks, skip)
+        self.peek_timed_out_scan_after_head(owner.age_next, now, pto_ticks, skip)
     }
 
     #[cold]
     #[inline(never)]
     fn peek_timed_out_scan_after_head(
         &self,
+        mut cur: u16,
         now: Instant,
         pto_ticks: u64,
         mut skip: impl FnMut(u32) -> bool,
     ) -> Option<(u32, u16)> {
-        let total = self.tail_seq.wrapping_sub(self.head_seq) as usize;
-        if total <= 1 {
-            return None;
-        }
-        let active_mask = self.active_mask;
-        let mut dist = total - 1;
-        let mut cur_seq = self.head_seq.wrapping_add(1);
-        let mut pos = (cur_seq as usize) & active_mask;
-        while dist > 0 {
-            let word_idx = pos >> 6;
-            let bit_off = pos & 63;
-            let step = (64 - bit_off).min(dist);
-            let mask = if step == 64 {
-                u64::MAX
-            } else {
-                (1u64 << step) - 1
-            };
-            let mut bits = (self.live_bitmap[word_idx] >> bit_off) & mask;
-            while bits != 0 {
-                let tz = bits.trailing_zeros() as usize;
-                bits &= bits - 1;
-                let idx = (pos + tz) & active_mask;
-                let seq = cur_seq.wrapping_add(tz as u32);
-                let owner = self.owners[idx];
-                if now.saturating_sub(owner.tx_instant) < pto_ticks {
-                    if !self.has_out_of_order_tx
-                        || (seq.wrapping_sub(self.out_of_order_until_seq) as i32) >= 0
-                    {
-                        return None;
-                    }
-                    continue;
+        while cur != RPC_NONE_U16 {
+            let slot = cur;
+            let owner = self.owners[usize::from(slot)];
+            cur = owner.age_next;
+            if now.saturating_sub(owner.tx_instant) < pto_ticks {
+                if !self.has_out_of_order_tx
+                    || (owner.alloc_seq.wrapping_sub(self.out_of_order_until_seq) as i32) >= 0
+                {
+                    return None;
                 }
-                if !skip(owner.core_slot) {
-                    return Some((owner.core_slot, idx as u16));
-                }
+                continue;
             }
-            cur_seq = cur_seq.wrapping_add(step as u32);
-            pos = (pos + step) & active_mask;
-            dist -= step;
+            if !skip(owner.core_slot) {
+                return Some((owner.core_slot, slot));
+            }
         }
         None
     }
