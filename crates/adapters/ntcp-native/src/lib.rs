@@ -2211,8 +2211,9 @@ impl<P: PacketIo> Network<P> {
         self.running()?;
         if self.rpc_burst_active()
             && let Ok(core) = self.open_core(id)
+            && !self.sync_rpc_conn_to_cold(core)
         {
-            self.sync_rpc_conn_to_cold(core);
+            return Err(Error::WouldBlock(BlockReason::SendBuffer));
         }
         let (start, accepted) = id
             .turn(self.instance, &mut self.connections, write_closed)?
@@ -2256,7 +2257,7 @@ impl<P: PacketIo> Network<P> {
         self.with_stream_turn(
             #[inline(always)]
             move |net| {
-                let res = net.push_turn(id, write_closed, move |owner, endpoint, phase_capacity| {
+                let res = net.push_turn(id, write_closed, true, move |owner, endpoint, phase_capacity| {
                     let ((), accepted) = owner.write(
                         endpoint,
                         phase_capacity,
@@ -2320,8 +2321,9 @@ impl<P: PacketIo> Network<P> {
     ) -> Result<WriteReceipt> {
         if self.rpc_burst_active()
             && let Ok(core) = self.open_core(id)
+            && !self.sync_rpc_conn_to_cold(core)
         {
-            self.sync_rpc_conn_to_cold(core);
+            return Err(Error::WouldBlock(BlockReason::SendBuffer));
         }
         let connection = id.writer(self.instance, &mut self.connections)?;
         let core = connection.core;
@@ -2571,12 +2573,14 @@ impl<P: PacketIo> Network<P> {
             }
             return Ok(ReadFramesOutcome::EmptyBuffer);
         }
-        if self.rpc.as_ref().is_some_and(|r| r.burst_active)
-            && self
-                .endpoint
-                .rpc_slot_hot(c.core.index() as u32)
-                .is_some_and(|h| h.fast_ok())
-        {
+        if self.rpc.as_ref().is_some_and(|r| {
+            r.burst_active
+                && (self
+                    .endpoint
+                    .rpc_slot_hot(c.core.index() as u32)
+                    .is_some_and(|h| h.fast_ok())
+                    || r.is_handoff_pending(c.core.index() as u32))
+        }) {
             c.read_waiting = true;
             c.pending_events &= !READABLE;
             return Err(Error::WouldBlock(BlockReason::Receive));
@@ -2812,15 +2816,16 @@ impl<P: PacketIo> Network<P> {
             let cursor = self.connections[id.slot].value.as_ref().unwrap().read_cursor;
             return Ok(report(0, cursor, None));
         }
-        if self.rpc.as_ref().is_some_and(|r| r.burst_active)
-            && self
-                .endpoint
-                .rpc_slot_hot(c.core.index() as u32)
-                .is_some_and(|h| h.fast_ok())
-        {
-            // Fast-path connection has no unread fast-RX bytes (checked above)
-            // and empty cold receive by invariant of `RPC_FAST_OK`. Avoid
-            // `read_with_state` -> `with_owner_turn` -> `rpc_ensure_cold_slot`.
+        if self.rpc.as_ref().is_some_and(|r| {
+            r.burst_active
+                && (self
+                    .endpoint
+                    .rpc_slot_hot(c.core.index() as u32)
+                    .is_some_and(|h| h.fast_ok())
+                    || r.is_handoff_pending(c.core.index() as u32))
+        }) {
+            // Fast-path or handoff-pending connection has no unread fast-RX bytes
+            // (checked above) and empty cold receive. Avoid touching cold `Endpoint`.
             c.read_waiting = true;
             c.pending_events &= !READABLE;
             return Err(Error::WouldBlock(BlockReason::Receive));
@@ -2927,8 +2932,9 @@ impl<P: PacketIo> Network<P> {
         self.running()?;
         if self.rpc_burst_active()
             && let Ok(core) = self.open_core(id)
+            && !self.sync_rpc_conn_to_cold(core)
         {
-            self.sync_rpc_conn_to_cold(core);
+            return Err(Error::WouldBlock(BlockReason::SendBuffer));
         }
         let connection = id.writer(self.instance, &mut self.connections)?;
         let core = connection.core;
@@ -2967,7 +2973,9 @@ impl<P: PacketIo> Network<P> {
     pub fn set_nodelay(&mut self, id: ConnId, enabled: bool) -> Result<()> {
         self.running()?;
         let core = self.conn(id)?.core;
-        self.sync_rpc_conn_to_cold(core);
+        if !self.sync_rpc_conn_to_cold(core) {
+            return Err(Error::NoMemory);
+        }
         self.endpoint.set_nagle(core, !enabled)?;
         if enabled {
             self.conn_mut(id)?.nodelay_push = true;
@@ -3000,7 +3008,9 @@ impl<P: PacketIo> Network<P> {
         self.running()?;
         let core = self.open_core(id)?;
         let bytes = send_size(bytes)?;
-        self.sync_rpc_conn_to_cold(core);
+        if !self.sync_rpc_conn_to_cold(core) {
+            return Err(Error::NoMemory);
+        }
         let result = self.endpoint.set_send_buffer(core, bytes);
         // Whatever the setter gave back wakes the group's waiting writers.
         self.wake_members_for_memory();
@@ -3028,7 +3038,9 @@ impl<P: PacketIo> Network<P> {
         let core = self.open_core(id)?;
         let bytes = receive_size(bytes)?;
         self.clear_empty_reader(id);
-        self.sync_rpc_conn_to_cold(core);
+        if !self.sync_rpc_conn_to_cold(core) {
+            return Err(Error::NoMemory);
+        }
         let result = self.endpoint.set_receive_buffer(core, bytes);
         self.wake_members_for_memory();
         Ok(result?)
@@ -3099,7 +3111,9 @@ impl<P: PacketIo> Network<P> {
         }
         let core = c.core;
         self.clear_empty_reader(id);
-        self.sync_rpc_conn_to_cold(core);
+        if !self.sync_rpc_conn_to_cold(core) {
+            return Err(Error::NoMemory);
+        }
         match self.endpoint.shutdown(core) {
             Ok(()) => {}
             // Still connecting, the shutdown ends the connection, which

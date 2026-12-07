@@ -630,8 +630,12 @@ impl<P: PacketIo> Network<P> {
     /// stops the network first.
     pub fn push(&mut self, id: ConnId, now: Instant) -> Result<PushReport> {
         self.with_stream_turn(move |net| {
-            let (_, report) =
-                net.push_turn(id, || Error::InvalidHandle, |_, _, _| Ok(((), Some(now))))?;
+            let (_, report) = net.push_turn(
+                id,
+                || Error::InvalidHandle,
+                false,
+                |_, _, _| Ok(((), Some(now))),
+            )?;
             let (_, pushed) = report.expect("standalone push supplies a time");
             pushed
         })
@@ -644,6 +648,7 @@ impl<P: PacketIo> Network<P> {
         &mut self,
         id: ConnId,
         closing: impl FnOnce() -> Error,
+        blocked_is_write: bool,
         prepare: impl FnOnce(
             &mut ConnectionTurn<'_>,
             &mut Endpoint,
@@ -653,8 +658,13 @@ impl<P: PacketIo> Network<P> {
         self.running()?;
         if self.rpc_burst_active()
             && let Ok(core) = self.open_core(id)
+            && !self.sync_rpc_conn_to_cold(core)
         {
-            self.sync_rpc_conn_to_cold(core);
+            return Err(if blocked_is_write {
+                Error::WouldBlock(BlockReason::SendBuffer)
+            } else {
+                Error::NoMemory
+            });
         }
         let mut owner = id.turn(self.instance, &mut self.connections, closing)?;
         let (written, time) = prepare(
@@ -1396,6 +1406,10 @@ impl<P: PacketIo> Network<P> {
                 .map_err(Error::Backend)?;
         }
         self.collect_core_events();
+        if self.rpc_has_handoff_pending() {
+            core::hint::cold_path();
+            let _ = self.retry_pending_rpc_handoffs(now);
+        }
         self.maintain_connections()?;
         self.host.collect(&self.endpoint)?;
         self.check_live();
@@ -2527,6 +2541,13 @@ impl<P: PacketIo> Network<P> {
         metadata: ntcp::RxPacketMetadata,
         rss_hash: u32,
     ) {
+        if self.rpc_has_handoff_pending() {
+            core::hint::cold_path();
+            if self.rpc_drop_if_handoff_blocked_tcp(tcp, rss_hash) {
+                let _ = arrival.take();
+                return;
+            }
+        }
         let tp = tcp.payload();
         let result = if rss_hash != 0
             && self.config.tcp.dscp == 0
@@ -2598,8 +2619,9 @@ impl<P: PacketIo> Network<P> {
             let mut i = 0usize;
             while i < received {
                 if i + 1 < received && burst_pair_may_batch(slots[i], slots[i + 1]) {
+                    let check_rpc = self.rpc_has_handoff_pending();
                     let consumed =
-                        self.deliver_burst_slow_run(&slots[..received], i, now, false)?;
+                        self.deliver_burst_slow_run(&slots[..received], i, now, check_rpc)?;
                     if consumed != 0 {
                         *receive_work += consumed;
                         report.received += consumed;
@@ -3165,6 +3187,7 @@ impl<P: PacketIo> Network<P> {
         };
         let idx = cs as usize;
         if self.endpoint.rpc_slot_hot(cs).is_some_and(|h| h.fast_ok())
+            || rpc.is_handoff_pending(cs)
             || rpc
                 .conn_tx_fifo
                 .get(idx)
@@ -3570,6 +3593,13 @@ impl<P: PacketIo> Network<P> {
                 ) {
                     self.input_failed(&error.into(), ip);
                 }
+                return Ok(());
+            }
+        }
+        if self.rpc_has_handoff_pending() {
+            core::hint::cold_path();
+            if self.rpc_drop_if_handoff_blocked_raw(bytes) {
+                let _ = arrival.take();
                 return Ok(());
             }
         }
@@ -4472,7 +4502,9 @@ impl<P: PacketIo> Network<P> {
             };
             let (core, abort, close) = (c.core, c.abort_requested, c.close_requested);
             if c.shutdown_requested && !(c.released || abort || close) {
-                if self.endpoint.is_output_reserved(core) {
+                if self.endpoint.is_output_reserved(core)
+                    || (self.rpc_burst_active() && !self.sync_rpc_conn_to_cold(core))
+                {
                     self.maintain.push(index);
                     continue;
                 }
@@ -4558,6 +4590,10 @@ impl<P: PacketIo> Network<P> {
                 && !self.endpoint.is_output_reserved(core)
                 && !matches!(self.endpoint.state(core)?, State::Closed | State::TimeWait)
             {
+                if self.rpc_burst_active() && !self.sync_rpc_conn_to_cold(core) {
+                    self.maintain.push(index);
+                    continue;
+                }
                 match self.endpoint.close(core) {
                     Ok(()) => {}
                     Err(EndpointError::Connection(ntcp::Error::InvalidState)) => {}
