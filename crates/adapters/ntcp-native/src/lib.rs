@@ -1311,6 +1311,10 @@ impl<P: PacketIo> Network<P> {
             }
         }
         let rpc = if Self::should_enable_rpc_burst(&config, &io) {
+            let rx_frame_truesize = io.rx_frame_truesize().unwrap_or(0);
+            if rx_frame_truesize != 0 {
+                endpoint.rpc_set_rx_frame_truesize(rx_frame_truesize);
+            }
             let default_min_pto_us = endpoint
                 .rpc_default_min_pto_us()
                 .min(ntcp::RpcFastConfig::default().min_pto_us)
@@ -1319,6 +1323,7 @@ impl<P: PacketIo> Network<P> {
                 config.tcp.max_connections,
                 &config.tcp.connection,
                 default_min_pto_us,
+                rx_frame_truesize,
             )?))
         } else {
             None
@@ -2269,12 +2274,18 @@ impl<P: PacketIo> Network<P> {
                     Ok((accepted, push.then(now)))
                 });
                 if net.rpc_burst_active()
-                    && let Ok((accepted, _)) = &res
+                    && let Ok((accepted, pushed)) = &res
                     && *accepted > 0
                     && *accepted <= rpc_burst::RPC_RETX_SLOT_BYTES
                     && let Ok(core) = net.open_core(id)
+                    && net.mark_small_rpc_conn(core)
+                    && let Some((_, Ok(report))) = pushed
+                    && !report.more
+                    && !report.tx_blocked
+                    && net.tx_pending == 0
+                    && net.tx_held == 0
                 {
-                    net.mark_small_rpc_conn(core);
+                    net.maybe_graduate_rpc_fast(core);
                 }
                 res
             },

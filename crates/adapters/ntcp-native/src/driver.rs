@@ -815,7 +815,6 @@ impl<P: PacketIo> Network<P> {
         };
         self.account_push(report.transmitted);
         if self.rpc_burst_active()
-            && report.transmitted == 0
             && !more
             && !report.tx_blocked
             && self.tx_pending == 0
@@ -1452,20 +1451,22 @@ impl<P: PacketIo> Network<P> {
         Ok(())
     }
 
-    fn drive_receive(
-        &mut self,
-        now: Instant,
-        budget: WorkBudget,
-        rx: &mut Option<Vec<u8>>,
-        completed: &mut Option<Vec<u8>>,
-        report: &mut DriveReport,
-    ) -> Result<()> {
-        let mut receive_work = 0;
-        let retained = self.retained.len().min(budget.receive);
+    /// Replay up to `limit` packets retained while their owning connection's
+    /// output was reserved. Returns `(attempts, delivered)`. Only syncs each
+    /// replayed item's own connection if needed, never perturbing unrelated
+    /// `RPC_FAST_OK` connections.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn replay_retained_inputs(&mut self, now: Instant, limit: usize) -> (usize, usize) {
+        let retained = self.retained.len().min(limit);
+        let mut delivered = 0usize;
         for _ in 0..retained {
-            receive_work += 1;
             let mut item = self.retained.pop_front().unwrap();
             if self.endpoint.is_output_reserved(item.owner) {
+                self.retained.push_back(item);
+                continue;
+            }
+            if self.rpc_burst_active() && !self.sync_rpc_conn_to_cold(item.owner) {
                 self.retained.push_back(item);
                 continue;
             }
@@ -1508,8 +1509,21 @@ impl<P: PacketIo> Network<P> {
                 }
                 drop(held);
             }
+            delivered += 1;
             self.receive_free.push(item.bytes);
         }
+        (retained, delivered)
+    }
+
+    fn drive_receive(
+        &mut self,
+        now: Instant,
+        budget: WorkBudget,
+        rx: &mut Option<Vec<u8>>,
+        completed: &mut Option<Vec<u8>>,
+        report: &mut DriveReport,
+    ) -> Result<()> {
+        let (mut receive_work, _) = self.replay_retained_inputs(now, budget.receive);
         // Packets other members of shared flows handed over, within the
         // same budget as this queue's own. Other members can keep the inbox
         // full however fast it drains, and this queue holds packets that
