@@ -116,6 +116,9 @@ struct Connection {
     // left: its next push sends without autocorking, as Linux's
     // __tcp_sock_set_nodelay pushes.
     nodelay_push: bool,
+    // Current TCP_NODELAY state (`!nagle`), preserved for lazy RPC fast-path
+    // initialization after `set_rpc_fast_config(enabled = true)`.
+    nodelay: bool,
 }
 // Native notifications already owed, in delivery order.
 const CONNECTED: u8 = 1;
@@ -523,6 +526,10 @@ pub struct Network<P: PacketIo> {
     rx_recorded: bool,
     stopped: bool,
     stopped_event: bool,
+    /// Inline fast-path state mirrored from `self.rpc` so fast-OFF (`enabled == false`
+    /// or `NTCP_RPC_FAST=0`) never dereferences `Box<RpcBurstState>` on hot paths.
+    rpc_enabled_fast: bool,
+    rpc_active_fast: bool,
     failure: Option<io::Error>,
     // A backend whose received frames are held by reference
     // (`PacketIo::rx_frame_budget`): ¾ of the frame budget, past which an
@@ -1310,7 +1317,9 @@ impl<P: PacketIo> Network<P> {
                 next = port.checked_add(1).and_then(|p| tagged.first_in(p..=last));
             }
         }
-        let rpc = if Self::should_enable_rpc_burst(&config, &io) {
+        let rpc = if Self::should_enable_rpc_burst(&config, &io)
+            && !rpc_burst::rpc_fast_env_disabled()
+        {
             let rx_frame_truesize = io.rx_frame_truesize().unwrap_or(0);
             if rx_frame_truesize != 0 {
                 endpoint.rpc_set_rx_frame_truesize(rx_frame_truesize);
@@ -1328,6 +1337,7 @@ impl<P: PacketIo> Network<P> {
         } else {
             None
         };
+        let rpc_enabled_fast = rpc.is_some();
         let rss_hash_trusted = flows
             .as_ref()
             .zip(io.rx_rss_toeplitz_key())
@@ -1396,6 +1406,8 @@ impl<P: PacketIo> Network<P> {
             rx_recorded: false,
             stopped: false,
             stopped_event: false,
+            rpc_enabled_fast,
+            rpc_active_fast: false,
             failure: None,
             frame_threshold,
             frame_target,
@@ -1685,6 +1697,14 @@ impl<P: PacketIo> Network<P> {
                 .copied()
                 .eq((0..self.tx.len()).filter(|&i| self.tx[i].pending.is_some()))
         );
+        debug_assert_eq!(
+            self.rpc_enabled_fast,
+            self.rpc.as_ref().is_some_and(|r| r.enabled)
+        );
+        debug_assert_eq!(
+            self.rpc_active_fast,
+            self.rpc.as_ref().is_some_and(|r| r.burst_active)
+        );
     }
     fn conn(&self, id: ConnId) -> Result<&Connection> {
         if id.instance != self.instance {
@@ -1753,6 +1773,7 @@ impl<P: PacketIo> Network<P> {
             write_waiting: None,
             tx_mark: 0,
             nodelay_push: false,
+            nodelay: !self.config.tcp.connection.nagle,
         });
         let taken = self.free_connections.pop();
         debug_assert_eq!(taken, Some(slot));
@@ -2134,7 +2155,9 @@ impl<P: PacketIo> Network<P> {
             return Err(Error::InvalidHandle);
         }
         let core = c.core;
-        if let Some(r) = self.readiness_rpc_fast(id) {
+        if self.rpc_active_fast
+            && let Some(r) = self.readiness_rpc_fast(id)
+        {
             return Ok(r);
         }
         let stream = self.endpoint.stream_state(core)?;
@@ -2149,7 +2172,7 @@ impl<P: PacketIo> Network<P> {
         let core_readable = read_closed || stream.readable_bytes() != 0;
         let open = matches!(state, State::Established | State::CloseWait);
         let writable = open && stream.writable(None, TxTimestampRequest::default());
-        let readable = core_readable || self.has_rpc_rx_slot(id.slot);
+        let readable = core_readable || (self.rpc_active_fast && self.has_rpc_rx_slot(id.slot));
         let c = self.connections[id.slot].value.as_mut().unwrap();
         if !readable {
             c.read_waiting = true;
@@ -2248,14 +2271,15 @@ impl<P: PacketIo> Network<P> {
             return Err(Error::Unsupported("native backend transmit timestamps"));
         }
         self.running()?;
-        if options.timestamps == TxTimestampRequest::default()
+        if self.rpc_enabled_fast
+            && options.timestamps == TxTimestampRequest::default()
             && !data.is_empty()
             && data.len() <= rpc_burst::RPC_RETX_SLOT_BYTES
             && let Some(res) = self.try_write_rpc_buffered(id, data)
         {
             return res;
         }
-        if self.rpc_burst_active()
+        if self.rpc_active_fast
             && let Ok(core) = self.open_core(id)
             && !self.sync_rpc_conn_to_cold(core)
         {
@@ -2270,7 +2294,7 @@ impl<P: PacketIo> Network<P> {
                 options.timestamps,
                 |stream| stream.queued_end(),
             )?;
-        if self.rpc_enabled() && let Ok(core) = self.open_core(id) {
+        if self.rpc_enabled_fast && let Ok(core) = self.open_core(id) {
             if accepted > 0 && accepted <= rpc_burst::RPC_SMALL_GRADUATE_BYTES {
                 self.mark_small_rpc_conn(core);
             } else if accepted > rpc_burst::RPC_RETX_SLOT_BYTES {
@@ -2300,7 +2324,8 @@ impl<P: PacketIo> Network<P> {
         now: impl FnOnce() -> Instant,
     ) -> Result<(usize, Option<TimedPush>)> {
         let mut now = Some(now);
-        if !data.is_empty()
+        if self.rpc_enabled_fast
+            && !data.is_empty()
             && data.len() <= rpc_burst::RPC_RETX_SLOT_BYTES
             && let Some(res) = self.write_turn_rpc_fast(id, data, &mut now)
         {
@@ -2322,23 +2347,9 @@ impl<P: PacketIo> Network<P> {
                     let push = accepted != 0 && (accepted == data.len() || push_short);
                     Ok((accepted, push.then(now)))
                 });
-                if net.rpc_enabled()
-                    && let Ok((accepted, pushed)) = &res
-                    && let Ok(core) = net.open_core(id)
-                {
-                    if *accepted > 0 && *accepted <= rpc_burst::RPC_SMALL_GRADUATE_BYTES {
-                        if net.mark_small_rpc_conn(core)
-                            && let Some((_, Ok(report))) = pushed
-                            && !report.more
-                            && !report.tx_blocked
-                            && net.tx_pending == 0
-                            && net.tx_held == 0
-                        {
-                            net.maybe_graduate_rpc_fast(core);
-                        }
-                    } else if *accepted > rpc_burst::RPC_RETX_SLOT_BYTES {
-                        net.clear_small_rpc_conn(core);
-                    }
+                if net.rpc_enabled_fast {
+                    core::hint::cold_path();
+                    net.note_write_turn_rpc_graduation(id, &res);
                 }
                 res
             },
@@ -2507,122 +2518,144 @@ impl<P: PacketIo> Network<P> {
     /// intermediate user-buffer copy on fast-RX / held-frame paths. Stream
     /// cursor, `READABLE` readiness, `Eof`, `EmptyBuffer`, `WouldBlock`,
     /// `ConnectionClosed`, and `InvalidHandle` semantics match [`Self::try_read`].
+    #[inline(never)]
+    fn try_read_frames_rpc_fast(
+        &mut self,
+        id: ConnId,
+        out: &mut [Option<ntcp_io::RxFrame>],
+    ) -> Option<Result<ReadFramesOutcome>> {
+        if let Err(err) = self.running() {
+            return Some(Err(err));
+        }
+        let c = match id.connection_mut(self.instance, &mut self.connections) {
+            Ok(c) => c,
+            Err(err) => return Some(Err(err)),
+        };
+        if c.close_requested || c.abort_requested || c.released {
+            return Some(Err(Error::InvalidHandle));
+        }
+        if out.is_empty() {
+            self.flush_fast_read_cursor(id.slot);
+            return Some(Ok(ReadFramesOutcome::EmptyBuffer));
+        }
+        let frame = match self.take_rpc_rx_frame(id) {
+            Ok(Some(frame)) => frame,
+            Ok(None) => return None,
+            Err(err) => return Some(Err(err)),
+        };
+        let mut frames = 1usize;
+        let mut total = frame.len();
+        out[0] = Some(frame);
+        while frames < out.len() {
+            match self.take_rpc_rx_frame(id) {
+                Ok(Some(next_frame)) => {
+                    total += next_frame.len();
+                    out[frames] = Some(next_frame);
+                    frames += 1;
+                }
+                Ok(None) => break,
+                Err(err) => return Some(Err(err)),
+            }
+        }
+        self.flush_fast_read_cursor(id.slot);
+        let more_fast = self.has_rpc_rx_slot(id.slot);
+        let core = self.connections[id.slot].value.as_ref().unwrap().core;
+        if self
+            .endpoint
+            .rpc_slot_hot(core.index() as u32)
+            .is_some_and(|h| h.fast_ok())
+        {
+            let c = self.connections[id.slot].value.as_mut().unwrap();
+            let end = c.read_cursor;
+            c.read_waiting = true;
+            c.pending_events =
+                (c.pending_events & !READABLE) | (u8::from(more_fast) * READABLE);
+            if c.pending_events != 0 || c.write_waiting.is_some() {
+                self.ready.push(id.slot);
+            }
+            return Some(Ok(ReadFramesOutcome::Data {
+                frames,
+                bytes: total,
+                range: TxStreamRange {
+                    start: end - total as u64,
+                    end,
+                },
+            }));
+        }
+        let mut core_available = 0usize;
+        let mut core_state = self.connections[id.slot].value.as_ref().unwrap().state;
+        let mut core_reason = self.connections[id.slot].value.as_ref().unwrap().reason;
+        let mut core_read = false;
+        if !more_fast && frames < out.len() {
+            if let Ok(StreamReadFrames::Read {
+                state,
+                available,
+                reason,
+                result: Ok((extra_frames, extra_bytes, waiting)),
+            }) = self
+                .endpoint
+                .read_frames_with_state(core, &mut out[frames..], None)
+            {
+                core_read = true;
+                core_state = state;
+                core_reason = reason;
+                core_available = available.saturating_sub(extra_bytes);
+                frames += extra_frames;
+                total += extra_bytes;
+                if let Some(c) = self.connections[id.slot].value.as_mut() {
+                    c.read_cursor += extra_bytes as u64;
+                }
+                if waiting {
+                    self.empty_reader = Some(id);
+                }
+            }
+        }
+        let more_core = if core_read {
+            core_available != 0 || read_closed(core_state)
+        } else {
+            self.endpoint
+                .stream_state(core)
+                .is_ok_and(|s| s.readable_bytes() != 0 || read_closed(s.state()))
+        };
+        let c = self.connections[id.slot].value.as_mut().unwrap();
+        let end = c.read_cursor;
+        c.read_waiting = true;
+        if core_read && (core_state != c.state || core_reason != c.reason) {
+            c.refresh(
+                Seen {
+                    state: core_state,
+                    reason: core_reason,
+                    unread: more_fast || core_available != 0,
+                },
+                false,
+            );
+        } else {
+            let readable = more_fast || more_core;
+            c.pending_events =
+                (c.pending_events & !READABLE) | (u8::from(readable) * READABLE);
+        }
+        if c.pending_events != 0 || c.write_waiting.is_some() {
+            self.ready.push(id.slot);
+        }
+        Some(Ok(ReadFramesOutcome::Data {
+            frames,
+            bytes: total,
+            range: TxStreamRange {
+                start: end - total as u64,
+                end,
+            },
+        }))
+    }
+
     pub fn try_read_frames(
         &mut self,
         id: ConnId,
         out: &mut [Option<ntcp_io::RxFrame>],
     ) -> Result<ReadFramesOutcome> {
-        if self.has_any_rpc_rx() {
-            self.running()?;
-            let c = id.connection_mut(self.instance, &mut self.connections)?;
-            if c.close_requested || c.abort_requested || c.released {
-                return Err(Error::InvalidHandle);
-            }
-            if out.is_empty() {
-                self.flush_fast_read_cursor(id.slot);
-                return Ok(ReadFramesOutcome::EmptyBuffer);
-            }
-            if let Some(frame) = self.take_rpc_rx_frame(id)? {
-                let mut frames = 1usize;
-                let mut total = frame.len();
-                out[0] = Some(frame);
-                while frames < out.len() {
-                    let Some(next_frame) = self.take_rpc_rx_frame(id)? else {
-                        break;
-                    };
-                    total += next_frame.len();
-                    out[frames] = Some(next_frame);
-                    frames += 1;
-                }
-                self.flush_fast_read_cursor(id.slot);
-                let more_fast = self.has_rpc_rx_slot(id.slot);
-                let core = self.connections[id.slot].value.as_ref().unwrap().core;
-                if self
-                    .endpoint
-                    .rpc_slot_hot(core.index() as u32)
-                    .is_some_and(|h| h.fast_ok())
-                {
-                    let c = self.connections[id.slot].value.as_mut().unwrap();
-                    let end = c.read_cursor;
-                    c.read_waiting = true;
-                    c.pending_events =
-                        (c.pending_events & !READABLE) | (u8::from(more_fast) * READABLE);
-                    if c.pending_events != 0 || c.write_waiting.is_some() {
-                        self.ready.push(id.slot);
-                    }
-                    return Ok(ReadFramesOutcome::Data {
-                        frames,
-                        bytes: total,
-                        range: TxStreamRange {
-                            start: end - total as u64,
-                            end,
-                        },
-                    });
-                }
-                let mut core_available = 0usize;
-                let mut core_state = self.connections[id.slot].value.as_ref().unwrap().state;
-                let mut core_reason = self.connections[id.slot].value.as_ref().unwrap().reason;
-                let mut core_read = false;
-                if !more_fast && frames < out.len() {
-                    if let Ok(StreamReadFrames::Read {
-                        state,
-                        available,
-                        reason,
-                        result: Ok((extra_frames, extra_bytes, waiting)),
-                    }) = self
-                        .endpoint
-                        .read_frames_with_state(core, &mut out[frames..], None)
-                    {
-                        core_read = true;
-                        core_state = state;
-                        core_reason = reason;
-                        core_available = available.saturating_sub(extra_bytes);
-                        frames += extra_frames;
-                        total += extra_bytes;
-                        if let Some(c) = self.connections[id.slot].value.as_mut() {
-                            c.read_cursor += extra_bytes as u64;
-                        }
-                        if waiting {
-                            self.empty_reader = Some(id);
-                        }
-                    }
-                }
-                let more_core = if core_read {
-                    core_available != 0 || read_closed(core_state)
-                } else {
-                    self.endpoint
-                        .stream_state(core)
-                        .is_ok_and(|s| s.readable_bytes() != 0 || read_closed(s.state()))
-                };
-                let c = self.connections[id.slot].value.as_mut().unwrap();
-                let end = c.read_cursor;
-                c.read_waiting = true;
-                if core_read && (core_state != c.state || core_reason != c.reason) {
-                    c.refresh(
-                        Seen {
-                            state: core_state,
-                            reason: core_reason,
-                            unread: more_fast || core_available != 0,
-                        },
-                        false,
-                    );
-                } else {
-                    let readable = more_fast || more_core;
-                    c.pending_events =
-                        (c.pending_events & !READABLE) | (u8::from(readable) * READABLE);
-                }
-                if c.pending_events != 0 || c.write_waiting.is_some() {
-                    self.ready.push(id.slot);
-                }
-                return Ok(ReadFramesOutcome::Data {
-                    frames,
-                    bytes: total,
-                    range: TxStreamRange {
-                        start: end - total as u64,
-                        end,
-                    },
-                });
-            }
+        if self.has_any_rpc_rx()
+            && let Some(res) = self.try_read_frames_rpc_fast(id, out)
+        {
+            return res;
         }
         if self.empty_reader == Some(id) && !out.is_empty() {
             let c = self.connections[id.slot].value.as_mut().unwrap();
@@ -2755,107 +2788,124 @@ impl<P: PacketIo> Network<P> {
         Err(error.into())
     }
 
+    #[inline(never)]
+    fn read_into_rpc_fast(
+        &mut self,
+        id: ConnId,
+        out: &mut [u8],
+    ) -> Option<Result<(usize, u64, Option<RxReadTimestamps>)>> {
+        if let Err(err) = self.running() {
+            return Some(Err(err));
+        }
+        let c = match id.connection_mut(self.instance, &mut self.connections) {
+            Ok(c) => c,
+            Err(err) => return Some(Err(err)),
+        };
+        if c.close_requested || c.abort_requested || c.released {
+            return Some(Err(Error::InvalidHandle));
+        }
+        if out.is_empty() {
+            self.flush_fast_read_cursor(id.slot);
+            let cursor = self.connections[id.slot].value.as_ref().unwrap().read_cursor;
+            return Some(Ok((0, cursor, None)));
+        }
+        let prefix = self.read_rpc_rx_prefix(id, out);
+        if prefix == 0 {
+            return None;
+        }
+        self.flush_fast_read_cursor(id.slot);
+        let more_fast = self.has_rpc_rx_slot(id.slot);
+        let core = self.connections[id.slot].value.as_ref().unwrap().core;
+        if self
+            .endpoint
+            .rpc_slot_hot(core.index() as u32)
+            .is_some_and(|h| h.fast_ok())
+        {
+            // `RPC_FAST_OK` guarantees cold receive is empty and the
+            // connection is Established with no FIN/RST. Return without
+            // touching cold `Connection` (which would clear `RPC_FAST_OK`).
+            let c = self.connections[id.slot].value.as_mut().unwrap();
+            let cursor = c.read_cursor;
+            c.read_waiting = true;
+            c.pending_events =
+                (c.pending_events & !READABLE) | (u8::from(more_fast) * READABLE);
+            if c.pending_events != 0 || c.write_waiting.is_some() {
+                self.ready.push(id.slot);
+            }
+            return Some(Ok((prefix, cursor, None)));
+        }
+        let mut total = prefix;
+        let mut metadata = None;
+        let mut core_available = 0usize;
+        let mut core_state = self.connections[id.slot].value.as_ref().unwrap().state;
+        let mut core_reason = self.connections[id.slot].value.as_ref().unwrap().reason;
+        let mut core_read = false;
+        if !more_fast && total < out.len() {
+            let timestamps = (self.config.rx_timestamp_ranges != 0).then_some(&mut metadata);
+            if let Ok(StreamRead::Read {
+                state,
+                available,
+                reason,
+                result: Ok((extra, waiting)),
+            }) = self
+                .endpoint
+                .read_with_state(core, &mut out[total..], timestamps)
+            {
+                core_read = true;
+                core_state = state;
+                core_reason = reason;
+                core_available = available.saturating_sub(extra);
+                total += extra;
+                if let Some(c) = self.connections[id.slot].value.as_mut() {
+                    c.read_cursor += extra as u64;
+                }
+                if waiting {
+                    self.empty_reader = Some(id);
+                }
+            }
+        }
+        let more_core = if core_read {
+            core_available != 0 || read_closed(core_state)
+        } else {
+            let core = self.connections[id.slot].value.as_ref().unwrap().core;
+            self.endpoint
+                .stream_state(core)
+                .is_ok_and(|s| s.readable_bytes() != 0 || read_closed(s.state()))
+        };
+        let c = self.connections[id.slot].value.as_mut().unwrap();
+        let cursor = c.read_cursor;
+        c.read_waiting = true;
+        if core_read && (core_state != c.state || core_reason != c.reason) {
+            c.refresh(
+                Seen {
+                    state: core_state,
+                    reason: core_reason,
+                    unread: more_fast || core_available != 0,
+                },
+                false,
+            );
+        } else {
+            let readable = more_fast || more_core;
+            c.pending_events =
+                (c.pending_events & !READABLE) | (u8::from(readable) * READABLE);
+        }
+        if c.pending_events != 0 || c.write_waiting.is_some() {
+            self.ready.push(id.slot);
+        }
+        Some(Ok((total, cursor, metadata)))
+    }
+
     fn read_into<R>(
         &mut self,
         id: ConnId,
         out: &mut [u8],
         report: impl FnOnce(usize, u64, Option<RxReadTimestamps>) -> R,
     ) -> Result<R> {
-        if self.has_any_rpc_rx() {
-            self.running()?;
-            let c = id.connection_mut(self.instance, &mut self.connections)?;
-            if c.close_requested || c.abort_requested || c.released {
-                return Err(Error::InvalidHandle);
-            }
-            if out.is_empty() {
-                self.flush_fast_read_cursor(id.slot);
-                let cursor = self.connections[id.slot].value.as_ref().unwrap().read_cursor;
-                return Ok(report(0, cursor, None));
-            }
-            let prefix = self.read_rpc_rx_prefix(id, out);
-            if prefix != 0 {
-                self.flush_fast_read_cursor(id.slot);
-                let more_fast = self.has_rpc_rx_slot(id.slot);
-                let core = self.connections[id.slot].value.as_ref().unwrap().core;
-                if self
-                    .endpoint
-                    .rpc_slot_hot(core.index() as u32)
-                    .is_some_and(|h| h.fast_ok())
-                {
-                    // `RPC_FAST_OK` guarantees cold receive is empty and the
-                    // connection is Established with no FIN/RST. Return without
-                    // touching cold `Connection` (which would clear `RPC_FAST_OK`).
-                    let c = self.connections[id.slot].value.as_mut().unwrap();
-                    let cursor = c.read_cursor;
-                    c.read_waiting = true;
-                    c.pending_events =
-                        (c.pending_events & !READABLE) | (u8::from(more_fast) * READABLE);
-                    if c.pending_events != 0 || c.write_waiting.is_some() {
-                        self.ready.push(id.slot);
-                    }
-                    return Ok(report(prefix, cursor, None));
-                }
-                let mut total = prefix;
-                let mut metadata = None;
-                let mut core_available = 0usize;
-                let mut core_state = self.connections[id.slot].value.as_ref().unwrap().state;
-                let mut core_reason = self.connections[id.slot].value.as_ref().unwrap().reason;
-                let mut core_read = false;
-                if !more_fast && total < out.len() {
-                    let timestamps =
-                        (self.config.rx_timestamp_ranges != 0).then_some(&mut metadata);
-                    if let Ok(StreamRead::Read {
-                        state,
-                        available,
-                        reason,
-                        result: Ok((extra, waiting)),
-                    }) = self
-                        .endpoint
-                        .read_with_state(core, &mut out[total..], timestamps)
-                    {
-                        core_read = true;
-                        core_state = state;
-                        core_reason = reason;
-                        core_available = available.saturating_sub(extra);
-                        total += extra;
-                        if let Some(c) = self.connections[id.slot].value.as_mut() {
-                            c.read_cursor += extra as u64;
-                        }
-                        if waiting {
-                            self.empty_reader = Some(id);
-                        }
-                    }
-                }
-                let more_core = if core_read {
-                    core_available != 0 || read_closed(core_state)
-                } else {
-                    let core = self.connections[id.slot].value.as_ref().unwrap().core;
-                    self.endpoint
-                        .stream_state(core)
-                        .is_ok_and(|s| s.readable_bytes() != 0 || read_closed(s.state()))
-                };
-                let c = self.connections[id.slot].value.as_mut().unwrap();
-                let cursor = c.read_cursor;
-                c.read_waiting = true;
-                if core_read && (core_state != c.state || core_reason != c.reason) {
-                    c.refresh(
-                        Seen {
-                            state: core_state,
-                            reason: core_reason,
-                            unread: more_fast || core_available != 0,
-                        },
-                        false,
-                    );
-                } else {
-                    let readable = more_fast || more_core;
-                    c.pending_events =
-                        (c.pending_events & !READABLE) | (u8::from(readable) * READABLE);
-                }
-                if c.pending_events != 0 || c.write_waiting.is_some() {
-                    self.ready.push(id.slot);
-                }
-                return Ok(report(total, cursor, metadata));
-            }
+        if self.has_any_rpc_rx()
+            && let Some(res) = self.read_into_rpc_fast(id, out)
+        {
+            let (len, cursor, metadata) = res?;
+            return Ok(report(len, cursor, metadata));
         }
         if self.empty_reader == Some(id) && !out.is_empty() {
             // The last read held this live stream at the current clock.
@@ -2970,16 +3020,9 @@ impl<P: PacketIo> Network<P> {
             }
             let cursor = c.read_cursor;
             let core = c.core;
-            if self.rpc_enabled() && error.is_none() && len > 0 && state == State::Established {
-                if len > rpc_burst::RPC_RETX_SLOT_BYTES {
-                    self.clear_small_rpc_conn(core);
-                } else if !unread {
-                    if len <= rpc_burst::RPC_SMALL_GRADUATE_BYTES {
-                        self.note_small_rpc_activity(core);
-                    } else {
-                        self.maybe_graduate_rpc_fast(core);
-                    }
-                }
+            if self.rpc_enabled_fast && error.is_none() && len > 0 && state == State::Established {
+                core::hint::cold_path();
+                self.note_read_rpc_graduation(core, len, unread);
             }
             return match error {
                 Some(error) => Err(error),
@@ -3053,8 +3096,12 @@ impl<P: PacketIo> Network<P> {
         }
         self.endpoint.set_nagle(core, !enabled)?;
         self.set_rpc_conn_nodelay(core, enabled);
-        if enabled {
-            self.conn_mut(id)?.nodelay_push = true;
+        {
+            let c = self.conn_mut(id)?;
+            c.nodelay = enabled;
+            if enabled {
+                c.nodelay_push = true;
+            }
         }
         self.maybe_graduate_rpc_fast(core);
         Ok(())

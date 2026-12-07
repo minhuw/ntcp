@@ -554,7 +554,11 @@ impl<P: PacketIo> Network<P> {
             Err(error) => return Err(error),
         }
         let mut report = DriveReport::default();
-        let mut fast_tx_total = self.prepare_drive_rpc(budget.receive, budget.transmit)?;
+        let mut fast_tx_total = if self.rpc_active_fast {
+            self.prepare_drive_rpc(budget.receive, budget.transmit)?
+        } else {
+            0
+        };
         report.transmitted += fast_tx_total;
         let discarded = self.drop_total();
         let result = self.drive_inner(now, budget, &mut report, &mut fast_tx_total);
@@ -630,7 +634,9 @@ impl<P: PacketIo> Network<P> {
     /// connection released, closed or aborted, nothing done; any other
     /// stops the network first.
     pub fn push(&mut self, id: ConnId, now: Instant) -> Result<PushReport> {
-        if let Some(result) = self.push_rpc_fast(id, now) {
+        if self.rpc_enabled_fast
+            && let Some(result) = self.push_rpc_fast(id, now)
+        {
             return result;
         }
         self.with_stream_turn(move |net| {
@@ -818,12 +824,13 @@ impl<P: PacketIo> Network<P> {
             }
         };
         self.account_push(report.transmitted);
-        if self.rpc_enabled()
+        if self.rpc_enabled_fast
             && !more
             && !report.tx_blocked
             && self.tx_pending == 0
             && self.tx_held == 0
         {
+            core::hint::cold_path();
             self.maybe_graduate_rpc_fast(core);
         }
         let pushed = PushReport {
@@ -913,12 +920,12 @@ impl<P: PacketIo> Network<P> {
         // flush unrelated connections' unpushed/autocorked `pending_tx` during
         // `push_turn(other_conn)`. `Network::drive` flushes `pending_tx` in
         // `prepare_drive_rpc` and `push_turn` already synced its own `id`.
-        if self.rpc_burst_active() {
+        if self.rpc_active_fast {
             let _ = self.flush_rpc_staged_only()?;
         }
         self.tx_staged = self.io.flush_transmit().map_err(Error::Backend)?;
-        if let Some(rpc) = self.rpc.as_deref_mut()
-            && rpc.burst_active
+        if self.rpc_active_fast
+            && let Some(rpc) = self.rpc.as_deref_mut()
         {
             rpc.tx_staged_since_flush = 0;
         }
@@ -1191,9 +1198,11 @@ impl<P: PacketIo> FreshEgress<'_, P> {
         }
     }
 
-    // Offer one connection's fresh output (GSO aggregate first when available,
-    // else scalar) before capturing a reservation. A blocked scalar submission
-    // retains its packet and egress context in the slot.
+    // Offer one connection's fresh output (scalar first, then synchronous GSO
+    // aggregate when `offer_fresh_transmit` reports `Unavailable` because the
+    // connection has multi-segment fresh payload ready) before capturing a
+    // reservation. A blocked scalar submission retains its packet and egress
+    // context in the slot.
     #[inline(always)]
     fn offer_fresh(
         mut self,
@@ -1202,16 +1211,7 @@ impl<P: PacketIo> FreshEgress<'_, P> {
         finish_owner: bool,
         report: &mut DriveReport,
     ) -> Result<FreshResult> {
-        if let Some(group_cfg) = self.fresh_group
-            && self.endpoint.has_multi_segment_fresh(core)
-            && let Some(result) =
-                self.try_offer_fresh_group(group_cfg, slot, core, finish_owner, report)?
-        {
-            return Ok(result);
-        }
         let config = self.config;
-        let host = self.host;
-        let io = self.io;
         let offset = config.link.offset();
         let ipv4 = config.local_address.is_ipv4();
         let ip_header = if ipv4 { 20 } else { 40 };
@@ -1222,65 +1222,77 @@ impl<P: PacketIo> FreshEgress<'_, P> {
         let track_completion = self.tx_completion != ntcp_io::TxCompletion::Synchronous;
         let mut data_in_device = false;
         let now = self.now;
-        let poll = poll_fresh(
-            self.endpoint,
-            now,
-            core,
-            &mut slot.bytes,
-            headroom,
-            finish_owner,
-            &mut |selected| {
-                if let Link::Ethernet {
-                    local_mac,
-                    next_hop,
-                } = config.link
-                {
-                    let head = selected.headroom();
-                    if let EthernetNextHop::Fixed(mac) = next_hop {
-                        head[..6].copy_from_slice(&mac);
-                    }
-                    head[6..12].copy_from_slice(&local_mac);
-                    head[12..14]
-                        .copy_from_slice(&(if ipv4 { 0x0800u16 } else { 0x86dd }).to_be_bytes());
-                }
-                data_in_device = track_completion && selected.carries_payload();
-                let offload = config.tcp.connection.tcp_checksum_offload;
-                let submission = host.submit_fresh_tcp(
-                    selected,
-                    now,
-                    offset,
-                    if offset == 0 { 0 } else { 60 },
-                    resolve,
-                    |tx_packet| match io
-                        .transmit_packet(tx_packet, scalar_transmit_request(offload))
+        let poll = {
+            let host = &mut *self.host;
+            let io = &mut *self.io;
+            poll_fresh(
+                self.endpoint,
+                now,
+                core,
+                &mut slot.bytes,
+                headroom,
+                finish_owner,
+                &mut |selected| {
+                    if let Link::Ethernet {
+                        local_mac,
+                        next_hop,
+                    } = config.link
                     {
-                        Ok(TxOutcome::Submitted) => BackendOutcome::Submitted,
-                        Ok(TxOutcome::WouldBlock | TxOutcome::Rejected) => {
-                            BackendOutcome::WouldBlock
+                        let head = selected.headroom();
+                        if let EthernetNextHop::Fixed(mac) = next_hop {
+                            head[..6].copy_from_slice(&mac);
                         }
-                        Err(error) => {
-                            failure = Some(transmit_error_to_io(error));
-                            BackendOutcome::Unknown
-                        }
-                    },
-                )?;
-                match submission {
-                    ntcp_host::FreshSubmission::Submitted(receipt) => Some(receipt),
-                    ntcp_host::FreshSubmission::Retained {
-                        context, receipt, ..
-                    } => {
-                        attempted = Some(RetainedEgress {
-                            context,
-                            ip_len: receipt.ip_packet_len as usize,
-                            resident_ip_len: selected.header_frame().len() - offset,
-                        });
-                        None
+                        head[6..12].copy_from_slice(&local_mac);
+                        head[12..14]
+                            .copy_from_slice(&(if ipv4 { 0x0800u16 } else { 0x86dd }).to_be_bytes());
                     }
-                }
-            },
-        )?;
+                    data_in_device = track_completion && selected.carries_payload();
+                    let offload = config.tcp.connection.tcp_checksum_offload;
+                    let submission = host.submit_fresh_tcp(
+                        selected,
+                        now,
+                        offset,
+                        if offset == 0 { 0 } else { 60 },
+                        resolve,
+                        |tx_packet| match io
+                            .transmit_packet(tx_packet, scalar_transmit_request(offload))
+                        {
+                            Ok(TxOutcome::Submitted) => BackendOutcome::Submitted,
+                            Ok(TxOutcome::WouldBlock | TxOutcome::Rejected) => {
+                                BackendOutcome::WouldBlock
+                            }
+                            Err(error) => {
+                                failure = Some(transmit_error_to_io(error));
+                                BackendOutcome::Unknown
+                            }
+                        },
+                    )?;
+                    match submission {
+                        ntcp_host::FreshSubmission::Submitted(receipt) => Some(receipt),
+                        ntcp_host::FreshSubmission::Retained {
+                            context, receipt, ..
+                        } => {
+                            attempted = Some(RetainedEgress {
+                                context,
+                                ip_len: receipt.ip_packet_len as usize,
+                                resident_ip_len: selected.header_frame().len() - offset,
+                            });
+                            None
+                        }
+                    }
+                },
+            )?
+        };
         match poll {
-            ntcp::FreshPoll::Unavailable => Ok(FreshResult::Reservation(None)),
+            ntcp::FreshPoll::Unavailable => {
+                if let Some(group_cfg) = self.fresh_group
+                    && let Some(result) =
+                        self.try_offer_fresh_group(group_cfg, slot, core, finish_owner, report)?
+                {
+                    return Ok(result);
+                }
+                Ok(FreshResult::Reservation(None))
+            }
             ntcp::FreshPoll::Empty { more_work } => {
                 report.more_work |= more_work;
                 Ok(FreshResult::Done {
@@ -3730,7 +3742,7 @@ impl<P: PacketIo> Network<P> {
     // reason the error stands for, unless the layer that refused it recorded
     // it already.
     #[cold]
-    fn input_failed(&mut self, error: &Error, packet: &[u8]) {
+    pub(crate) fn input_failed(&mut self, error: &Error, packet: &[u8]) {
         Self::record_input_failure(
             &mut self.endpoint,
             &mut self.host,
@@ -3800,9 +3812,9 @@ impl<P: PacketIo> Network<P> {
         debug_assert!(self.host.decode_datagram(processed).is_ok());
         let packet = processed.packet();
         if packet.protocol == 1 || packet.protocol == 58 {
-            if packet.protocol == 1 && self.rpc_burst_active() {
+            if packet.protocol == 1 && self.rpc_active_fast {
                 core::hint::cold_path();
-                if self.rpc_sync_or_drop_cold_icmpv4(packet.payload) {
+                if self.rpc_sync_or_retain_cold_icmpv4(processed, metadata) {
                     return Ok(());
                 }
             }
@@ -3857,6 +3869,14 @@ impl<P: PacketIo> Network<P> {
             self.config.tcp.dscp,
         )
     }
+    pub(crate) fn retain_deferred_icmp(
+        &mut self,
+        icmp: DeferredIcmp,
+        metadata: ntcp::RxPacketMetadata,
+    ) -> Result<()> {
+        self.retain(icmp.owner(), None, Some(icmp), metadata, &mut None)
+    }
+
     // Keeps a datagram whose connection's output is reserved, or a deferred
     // ICMP message, for a retry. The datagram stays in `held`, the frame it
     // arrived in, when it lies there; otherwise it is copied into a receive
