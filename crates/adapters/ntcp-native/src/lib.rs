@@ -2927,7 +2927,22 @@ impl<P: PacketIo> Network<P> {
         out: &mut [u8],
         report: impl FnOnce(usize, u64, Option<RxReadTimestamps>) -> R,
     ) -> Result<R> {
-        if self.has_any_rpc_rx()
+        // A disabled RPC fast path can still hold unread bytes during handoff.
+        if self.rpc.is_some() {
+            self.read_into_impl::<true, R>(id, out, report)
+        } else {
+            self.read_into_impl::<false, R>(id, out, report)
+        }
+    }
+
+    fn read_into_impl<const RPC: bool, R>(
+        &mut self,
+        id: ConnId,
+        out: &mut [u8],
+        report: impl FnOnce(usize, u64, Option<RxReadTimestamps>) -> R,
+    ) -> Result<R> {
+        if RPC
+            && self.has_any_rpc_rx()
             && let Some(res) = self.read_into_rpc_fast(id, out)
         {
             let (len, cursor, metadata) = res?;
@@ -2957,34 +2972,29 @@ impl<P: PacketIo> Network<P> {
         if c.close_requested || c.abort_requested || c.released {
             return Err(Error::InvalidHandle);
         }
-        if out.is_empty() {
-            if self.rpc_active_fast {
-                core::hint::cold_path();
-                self.flush_fast_read_cursor_cold(id.slot);
+        let c = if RPC && self.rpc_active_fast {
+            if !out.is_empty()
+                && self
+                    .endpoint
+                    .rpc_slot_hot(c.core.index() as u32)
+                    .is_some_and(|h| h.fast_ok())
+            {
+                // `RPC_FAST_OK` guarantees cold `Connection::receive` is empty and
+                // Established with no FIN/RST. Never gate cold reads on fast-TX
+                // state (`pending_tx`/`conn_tx_fifo`/`has_flight`) once `!fast_ok()`.
+                c.read_waiting = true;
+                c.pending_events &= !READABLE;
+                return Err(Error::WouldBlock(BlockReason::Receive));
             }
-            let cursor = self.connections[id.slot].value.as_ref().unwrap().read_cursor;
-            return Ok(report(0, cursor, None));
-        }
-        let core = c.core;
-        if self.rpc_burst_active()
-            && self
-                .endpoint
-                .rpc_slot_hot(core.index() as u32)
-                .is_some_and(|h| h.fast_ok())
-        {
-            // `RPC_FAST_OK` guarantees cold `Connection::receive` is empty and
-            // Established with no FIN/RST. Never gate cold reads on fast-TX
-            // state (`pending_tx`/`conn_tx_fifo`/`has_flight`) once `!fast_ok()`.
-            let c = self.connections[id.slot].value.as_mut().unwrap();
-            c.read_waiting = true;
-            c.pending_events &= !READABLE;
-            return Err(Error::WouldBlock(BlockReason::Receive));
-        }
-        if self.rpc_active_fast {
             core::hint::cold_path();
             self.flush_fast_read_cursor_cold(id.slot);
+            self.connections[id.slot].value.as_mut().unwrap()
+        } else {
+            c
+        };
+        if out.is_empty() {
+            return Ok(report(0, c.read_cursor, None));
         }
-        let c = self.connections[id.slot].value.as_mut().unwrap();
         let mut metadata = None;
         let timestamps = (self.config.rx_timestamp_ranges != 0).then_some(&mut metadata);
         let error = 'read: {
@@ -3048,7 +3058,12 @@ impl<P: PacketIo> Network<P> {
             }
             let cursor = c.read_cursor;
             let core = c.core;
-            if self.rpc_enabled_fast && error.is_none() && len > 0 && state == State::Established {
+            if RPC
+                && self.rpc_enabled_fast
+                && error.is_none()
+                && len > 0
+                && state == State::Established
+            {
                 core::hint::cold_path();
                 self.note_read_rpc_graduation(core, len, unread);
             }
