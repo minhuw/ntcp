@@ -1445,6 +1445,27 @@ mod tests {
     }
 
     #[test]
+    fn socket_wheel_same_deadline_rearm_at_minimum_capacity() {
+        let geometry = TimerWheel::Internet.geometry(1_000_000).unwrap();
+        let mut wheel = SocketWheel::new(1, geometry).unwrap();
+        let deadline = 1_001;
+        wheel.set(0, Some(deadline));
+        for _ in 0..4 {
+            wheel.set(0, Some(deadline));
+            assert_eq!(wheel.first(), Some((deadline, 0)));
+            assert_eq!(wheel.armed_count, 1);
+        }
+
+        assert_eq!(wheel.due_by(deadline - 1), None);
+        assert_eq!(wheel.due_by(deadline), Some((deadline, 0)));
+        // due_by peeks. Clear the handled timer as the owner would.
+        wheel.set(0, None);
+        assert_eq!(wheel.due_by(deadline), None);
+        assert_eq!(wheel.first(), None);
+        assert_eq!(wheel.armed_count, 0);
+    }
+
+    #[test]
     fn socket_wheel_first_cache_stays_valid_on_single_flow_postpones_and_non_winner_updates() {
         let g = TimerWheel::Internet.geometry(1_000_000).unwrap();
         let mut wheel = SocketWheel::new(16, g).unwrap();

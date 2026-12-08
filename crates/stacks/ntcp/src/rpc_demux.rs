@@ -1070,6 +1070,41 @@ mod tests {
     }
 
     #[test]
+    fn ipv4_flow_demux_preserves_colliding_flows_after_removal() {
+        let mut demux = Ipv4FlowDemux::try_new(16, 0x1234_5678).unwrap();
+        let local = u32::from_be_bytes([10, 0, 0, 1]);
+        let first_peer = u32::from_be_bytes([10, 0, 1, 1]);
+        let ports = (40000u32 << 16) | 80;
+
+        // Eight peers per bucket plus one guarantees nine peers with the same home.
+        let mut by_home = alloc::vec![Vec::new(); demux.buckets.len()];
+        for offset in 0..=8 * by_home.len() {
+            let peer = first_peer + offset as u32;
+            let home = demux.home(pack_ipv4_flow_key(peer, ports), local);
+            by_home[home].push(peer);
+        }
+        let group = by_home.iter().find(|group| group.len() >= 9).unwrap();
+        let peers = &group[..9];
+        for (owner, &peer) in peers.iter().enumerate() {
+            assert!(demux.insert(local, peer, ports, owner));
+        }
+        for (owner, &peer) in peers.iter().enumerate() {
+            assert_eq!(demux.lookup(local, peer, ports), Some(owner));
+        }
+
+        // With occupancy 4, 4, 1, deleting from home must backshift across both boundaries.
+        assert!(demux.remove(local, peers[0], ports, 0));
+        assert_eq!(demux.lookup(local, peers[0], ports), None);
+        for (owner, &peer) in peers.iter().enumerate().skip(1) {
+            assert_eq!(demux.lookup(local, peer, ports), Some(owner));
+        }
+
+        let new_owner = peers.len();
+        assert!(demux.insert(local, peers[0], ports, new_owner));
+        assert_eq!(demux.lookup(local, peers[0], ports), Some(new_owner));
+    }
+
+    #[test]
     fn ipv4_flow_demux_handles_large_slots_multihomed_rss_replace_and_delete() {
         let mut demux = Ipv4FlowDemux::try_new(64, 0x1234_5678_9abc_def0).unwrap();
         let local_a = u32::from_be_bytes([10, 0, 0, 1]);
