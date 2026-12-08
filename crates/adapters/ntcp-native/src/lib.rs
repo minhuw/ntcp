@@ -130,9 +130,7 @@ const HELD: u64 = 1 << 63;
 struct Raised {
     connected: bool,
     closed: bool,
-    // None: the refresh leaves Readable as it is, with no read armed and
-    // nothing arrived.
-    readable: Option<bool>,
+    readable: bool,
 }
 // What a refresh takes from the core's stream.
 #[derive(Clone, Copy)]
@@ -184,8 +182,7 @@ impl Connection {
     #[inline]
     fn raised(&self, seen: Seen, arrived: bool) -> Raised {
         let state = seen.state;
-        let readable =
-            (self.read_waiting || arrived).then(|| seen.unread || read_closed(state));
+        let readable = (self.read_waiting || arrived) && (seen.unread || read_closed(state));
         if state == self.state {
             return Raised { connected: false, closed: false, readable };
         }
@@ -210,12 +207,66 @@ impl Connection {
         }
         self.state = seen.state;
         self.reason = seen.reason;
-        if let Some(readable) = raised.readable {
-            self.pending_events =
-                (self.pending_events & !READABLE) | (u8::from(readable) * READABLE);
+        // The core cannot see unread bytes already published by native receive.
+        if raised.readable {
+            self.pending_events |= READABLE;
         }
     }
+    // A read accounts for the remaining bytes and rearms Readable, including EOF.
+    #[inline]
+    fn refresh_after_read(&mut self, remaining: Seen) {
+        self.read_waiting = true;
+        self.pending_events &= !READABLE;
+        self.refresh(remaining, false);
+    }
 }
+
+#[test]
+fn core_observation_preserves_readable_until_read_or_delivery() {
+    struct NoIo;
+    impl PacketIo for NoIo {
+        fn layer(&self) -> ntcp_io::PacketLayer {
+            ntcp_io::PacketLayer::Ip
+        }
+        fn receive(&mut self, _: &mut [u8]) -> io::Result<Option<usize>> {
+            unreachable!()
+        }
+        fn transmit(&mut self, _: &[u8]) -> io::Result<ntcp_io::TxOutcome> {
+            unreachable!()
+        }
+    }
+    let mut config = NetworkConfig::new([192, 0, 2, 1].into(), 1500);
+    config.tcp.max_connections = 1;
+    let mut network = Network::new(config, NoIo, [1; 32], 0).unwrap();
+    let id = network.connect(([192, 0, 2, 2], 9000).into()).unwrap();
+    let c = network.conn_mut(id).unwrap();
+    let empty = Seen { state: State::Established, reason: None, unread: false };
+    let unread = Seen { unread: true, ..empty };
+
+    c.pending_events |= READABLE; // Published by native receive.
+    c.refresh(empty, false);
+    assert_eq!(c.pending_events, CONNECTED | READABLE);
+    c.refresh_after_read(empty);
+    assert_eq!(c.pending_events, CONNECTED);
+    c.refresh_after_read(unread);
+    assert_eq!(c.pending_events, CONNECTED | READABLE);
+    c.refresh(empty, false);
+    assert_eq!(
+        network.next_connection_event(id.slot(), |_, id| id),
+        Some(Event::Connected(id))
+    );
+    assert_eq!(
+        network.next_connection_event(id.slot(), |_, id| id),
+        Some(Event::Readable(id))
+    );
+
+    let c = network.conn_mut(id).unwrap();
+    c.refresh(unread, false);
+    assert_eq!(c.pending_events, 0);
+    c.refresh_after_read(Seen { state: State::CloseWait, ..empty });
+    assert_eq!(c.pending_events, READABLE);
+}
+
 struct Slot<T> {
     generation: u64,
     value: Option<T>,
@@ -2645,17 +2696,14 @@ impl<P: PacketIo> Network<P> {
         };
         let c = self.connections[id.slot].value.as_mut().unwrap();
         let end = c.read_cursor;
-        c.read_waiting = true;
         if core_read && (core_state != c.state || core_reason != c.reason) {
-            c.refresh(
-                Seen {
-                    state: core_state,
-                    reason: core_reason,
-                    unread: more_fast || core_available != 0,
-                },
-                false,
-            );
+            c.refresh_after_read(Seen {
+                state: core_state,
+                reason: core_reason,
+                unread: more_fast || core_available != 0,
+            });
         } else {
+            c.read_waiting = true;
             let readable = more_fast || more_core;
             c.pending_events =
                 (c.pending_events & !READABLE) | (u8::from(readable) * READABLE);
@@ -2765,13 +2813,13 @@ impl<P: PacketIo> Network<P> {
                 Err(e) => break 'read e,
             };
             let c = self.connections[id.slot].value.as_mut().unwrap();
-            c.read_waiting = true;
             let unread = total < available;
             if state == c.state && reason == c.reason {
+                c.read_waiting = true;
                 let readable = unread || read_closed(state);
                 c.pending_events = (c.pending_events & !READABLE) | (u8::from(readable) * READABLE);
             } else {
-                c.refresh(Seen { state, reason, unread }, false);
+                c.refresh_after_read(Seen { state, reason, unread });
             }
             if c.pending_events != 0 || c.write_waiting.is_some() {
                 self.ready.push(id.slot);
@@ -2900,17 +2948,14 @@ impl<P: PacketIo> Network<P> {
         };
         let c = self.connections[id.slot].value.as_mut().unwrap();
         let cursor = c.read_cursor;
-        c.read_waiting = true;
         if core_read && (core_state != c.state || core_reason != c.reason) {
-            c.refresh(
-                Seen {
-                    state: core_state,
-                    reason: core_reason,
-                    unread: more_fast || core_available != 0,
-                },
-                false,
-            );
+            c.refresh_after_read(Seen {
+                state: core_state,
+                reason: core_reason,
+                unread: more_fast || core_available != 0,
+            });
         } else {
+            c.read_waiting = true;
             let readable = more_fast || more_core;
             c.pending_events =
                 (c.pending_events & !READABLE) | (u8::from(readable) * READABLE);
@@ -3043,13 +3088,13 @@ impl<P: PacketIo> Network<P> {
                 }
                 Err(e) => break 'read e,
             };
-            c.read_waiting = true;
             let unread = len < available;
             if state == c.state && reason == c.reason {
+                c.read_waiting = true;
                 let readable = unread || read_closed(state);
                 c.pending_events = (c.pending_events & !READABLE) | (u8::from(readable) * READABLE);
             } else {
-                c.refresh(Seen { state, reason, unread }, false);
+                c.refresh_after_read(Seen { state, reason, unread });
             }
             // Preserve the order in which reads leave sockets ready. A
             // waiting writer is queued for the drain to check.
@@ -3608,7 +3653,7 @@ impl<P: PacketIo> Network<P> {
         let raised = c.raised(seen, false);
         raised.connected
             || raised.closed
-            || raised.readable == Some(true)
+            || raised.readable
             || c.has_event(self.stopped, self.config.tx_timestamp_phases, |_| Some(stream))
     }
     #[cfg(test)]
