@@ -9,8 +9,8 @@
 use super::*;
 use ntcp::{
     FAST_PATH_FLAG_ACK_PENDING, FAST_PATH_FLAG_TIMESTAMPS, FAST_PATH_MAX_PIPE_FLIGHT,
-    FAST_PATH_NONE_U16, FastPathDemuxKey, FastPathExtractedFlight, FastPathPipeRxOutcome,
-    FastPathTxFallbackReason, HotFastPathConn,
+    FAST_PATH_NONE_U16, FastPathDemuxKey, FastPathExitReason, FastPathExtractedFlight,
+    FastPathGraduateRejectReason, FastPathPipeRxOutcome, FastPathTxFallbackReason, HotFastPathConn,
 };
 use ntcp_fast_path::{
     ConnTxFifo, FAST_PATH_RETX_MAX_SLOTS, FAST_PATH_RETX_SLOT_BYTES, FastPathClockCache,
@@ -488,6 +488,10 @@ impl Owner {
             return true;
         }
         if !self.socket_fast_eligible(id, cid) {
+            self.endpoint.fast_path_record_graduate_reject(
+                cid,
+                FastPathGraduateRejectReason::SocketOrFeatureIneligible,
+            );
             return false;
         }
         let idle_candidate = self.endpoint.fast_path_candidate_quick(cid);
@@ -499,9 +503,21 @@ impl Owner {
                 FAST_REGRADUATE_MAX_BYTES as u32,
             );
         if !idle_candidate && !flights_candidate {
+            let reason = self.endpoint.fast_path_diagnose_graduate_reject(
+                cid,
+                FAST_REGRADUATE_MAX_FLIGHTS as u16,
+                FAST_PATH_RETX_SLOT_BYTES as u16,
+                FAST_REGRADUATE_MAX_BYTES as u32,
+                true,
+            );
+            self.endpoint.fast_path_record_graduate_reject(cid, reason);
             return false;
         }
         if !self.fast.ensure_tables() {
+            self.endpoint.fast_path_record_graduate_reject(
+                cid,
+                FastPathGraduateRejectReason::MemoryPressureOrResource,
+            );
             return false;
         }
         let static_peer_mac = self.host.as_ref().and_then(|host| {
@@ -517,6 +533,10 @@ impl Owner {
             0,
             static_peer_mac,
         ) else {
+            self.endpoint.fast_path_record_graduate_reject(
+                cid,
+                FastPathGraduateRejectReason::EgressPrepareFailed,
+            );
             return false;
         };
         if self
@@ -529,6 +549,14 @@ impl Owner {
             return true;
         }
         if !flights_candidate {
+            let reason = self.endpoint.fast_path_diagnose_graduate_reject(
+                cid,
+                0,
+                FAST_PATH_RETX_SLOT_BYTES as u16,
+                0,
+                false,
+            );
+            self.endpoint.fast_path_record_graduate_reject(cid, reason);
             return false;
         }
         let Some(mtu_payload) = self
@@ -538,9 +566,17 @@ impl Owner {
             .and_then(|t| t.get(neigh_id))
             .map(|p| p.mtu_payload)
         else {
+            self.endpoint.fast_path_record_graduate_reject(
+                cid,
+                FastPathGraduateRejectReason::EgressPrepareFailed,
+            );
             return false;
         };
         let Ok(ring) = self.fast.retx_ring.get_or_init() else {
+            self.endpoint.fast_path_record_graduate_reject(
+                cid,
+                FastPathGraduateRejectReason::MemoryPressureOrResource,
+            );
             return false;
         };
         let mut free = ring.free_tail_run();
@@ -550,6 +586,10 @@ impl Owner {
         }
         let max_flights = free.min(FAST_REGRADUATE_MAX_FLIGHTS);
         if max_flights == 0 {
+            self.endpoint.fast_path_record_graduate_reject(
+                cid,
+                FastPathGraduateRejectReason::RetxRingFull,
+            );
             return false;
         }
         let buf_len = max_flights * FAST_PATH_RETX_SLOT_BYTES;
@@ -560,6 +600,10 @@ impl Owner {
                 .is_err()
         {
             self.fast.grad_payload_scratch = payload_buf;
+            self.endpoint.fast_path_record_graduate_reject(
+                cid,
+                FastPathGraduateRejectReason::MemoryPressureOrResource,
+            );
             return false;
         }
         payload_buf.resize(buf_len, 0);
@@ -1018,6 +1062,8 @@ impl Owner {
             if self.fast_emit_pure_ack(core_slot, now) {
                 self.fast.stats.fast_delack_flushes += 1;
             } else {
+                self.endpoint
+                    .fast_path_note_next_exit_reason(core_slot, FastPathExitReason::DelackPromotion);
                 self.fast.handoff.mark_pending(core_slot, true, true);
                 let _ = self.sync_fast_slot_to_cold(core_slot, now);
             }
@@ -1054,6 +1100,8 @@ impl Owner {
             );
         }
         for core_slot in expired {
+            self.endpoint
+                .fast_path_note_next_exit_reason(core_slot, FastPathExitReason::PtoPromotion);
             self.fast.handoff.mark_pending(core_slot, true, false);
             if self.sync_fast_slot_to_cold(core_slot, now) {
                 self.fast.stats.fast_pto_promotions += 1;

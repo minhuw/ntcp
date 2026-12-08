@@ -530,7 +530,7 @@ impl<P: PacketIo> Network<P> {
     ///   wrap (`Tcp(Connection(AmbiguousTimeJump))`); otherwise a broken
     ///   invariant of the stack, which debug builds assert.
     pub fn drive(&mut self, now: Instant, budget: WorkBudget) -> Result<DriveReport> {
-        if self.fast_path.is_some() {
+        if self.has_fast_path_drive_work() {
             self.drive_fast_enabled(now, budget)
         } else if self.io.layer() == PacketLayer::Ethernet {
             self.drive_ethernet_ordinary(now, budget)
@@ -542,7 +542,11 @@ impl<P: PacketIo> Network<P> {
     #[inline(never)]
     fn drive_fast_enabled(&mut self, now: Instant, budget: WorkBudget) -> Result<DriveReport> {
         debug_assert_eq!(self.io.layer(), PacketLayer::Ethernet);
-        self.drive_impl::<true, true>(now, budget)
+        let res = self.drive_impl::<true, true>(now, budget);
+        if !self.has_active_fast_path_flows() {
+            self.maybe_quiesce_fast_path_drive();
+        }
+        res
     }
 
     #[inline(never)]
@@ -668,19 +672,17 @@ impl<P: PacketIo> Network<P> {
     /// connection released, closed or aborted, nothing done; any other
     /// stops the network first.
     pub fn push(&mut self, id: ConnId, now: Instant) -> Result<PushReport> {
-        if self.fast_path.is_some()
-            && let Some(result) = self.push_fast_path(id, now)
-        {
-            return result;
-        }
-        if self.fast_path_active_flag {
+        if self.has_active_fast_path_flows() {
+            if let Some(result) = self.push_fast_path(id, now) {
+                return result;
+            }
             core::hint::cold_path();
             if let Some(report) = self.sync_fast_path_conn_for_push(id, now)? {
                 return Ok(report);
             }
         }
         self.with_stream_turn(move |net| {
-            let (_, report) = if net.fast_path.is_some() {
+            let (_, report) = if net.has_fast_path_write_work() {
                 net.push_turn::<true, _>(
                     id,
                     || Error::InvalidHandle,
@@ -712,7 +714,7 @@ impl<P: PacketIo> Network<P> {
         ) -> Result<(R, Option<Instant>)>,
     ) -> Result<(R, Option<TimedPush>)> {
         self.running()?;
-        if FAST_PATH && self.fast_path_active_flag {
+        if FAST_PATH && self.has_active_fast_path_flows() {
             core::hint::cold_path();
             self.sync_fast_path_conn_for_write(id)?;
         }
@@ -897,6 +899,7 @@ impl<P: PacketIo> Network<P> {
             && !report.tx_blocked
             && self.tx_pending == 0
             && self.tx_held == 0
+            && self.fast_path_write_grad_candidates != 0
         {
             core::hint::cold_path();
             self.maybe_graduate_fast_path(core);
@@ -986,7 +989,13 @@ impl<P: PacketIo> Network<P> {
     // stays staged, and the call reports more work for it.
     #[inline(always)]
     fn flush_transmit_mode<const FAST_PATH: bool>(&mut self) -> Result<()> {
-        if FAST_PATH && self.fast_path_active_flag {
+        if FAST_PATH
+            && self.fast_path_active_flag
+            && self
+                .fast_path
+                .as_ref()
+                .is_some_and(|r| r.tx_staged_since_flush != 0)
+        {
             return self.flush_transmit_fast_path_active();
         }
         self.tx_staged = self.io.flush_transmit().map_err(Error::Backend)?;
@@ -1489,7 +1498,7 @@ impl<P: PacketIo> Network<P> {
         // ACKs open windows and BEFORE `quiet`/`drive_egress` so any cold
         // fallback (e.g. zero-window persist / IdleRestart) emits this drive.
         if FAST_PATH
-            && self.fast_path_active_flag
+            && self.has_active_fast_path_flows()
             && self
                 .fast_path
                 .as_deref()
@@ -1594,7 +1603,7 @@ impl<P: PacketIo> Network<P> {
                 self.retained.push_back(item);
                 continue;
             }
-            if self.fast_path_burst_active() && !self.sync_fast_path_conn_to_cold(item.owner) {
+            if self.has_active_fast_path_flows() && !self.sync_fast_path_conn_to_cold(item.owner) {
                 self.retained.push_back(item);
                 continue;
             }
@@ -1740,7 +1749,7 @@ impl<P: PacketIo> Network<P> {
             if ETHERNET
                 && let Some(local_mac) = borrowed_mac
                 && !self.endpoint.has_output_reservations()
-                && !(FAST_PATH && self.fast_path_burst_active())
+                && !(FAST_PATH && self.has_active_fast_path_flows())
             {
                 let borrowed = self
                     .io
@@ -2706,7 +2715,7 @@ impl<P: PacketIo> Network<P> {
         metadata: ntcp::RxPacketMetadata,
         rss_hash: u32,
     ) {
-        if self.fast_path_burst_active() {
+        if self.has_active_fast_path_flows() {
             core::hint::cold_path();
             if self.fast_path_sync_or_drop_cold_tcp(tcp, rss_hash) {
                 let _ = arrival.take();
@@ -4905,6 +4914,7 @@ impl<P: PacketIo> Network<P> {
                     }
                     crate::fast_path::clear_fast_path_reclaimed_slot(
                         &mut self.fast_path,
+                        &mut self.fast_path_write_grad_candidates,
                         &mut self.io,
                         index,
                         core,
@@ -4929,6 +4939,7 @@ impl<P: PacketIo> Network<P> {
                 self.clear_empty_reader_slot(index);
                 crate::fast_path::clear_fast_path_reclaimed_slot(
                     &mut self.fast_path,
+                    &mut self.fast_path_write_grad_candidates,
                     &mut self.io,
                     index,
                     core,

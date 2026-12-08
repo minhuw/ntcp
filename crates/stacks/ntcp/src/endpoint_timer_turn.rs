@@ -85,7 +85,10 @@ impl Endpoint {
         id: ConnectionId,
         operation: impl FnOnce(&mut Self, bool) -> R,
     ) -> R {
-        self.fast_path_ensure_cold_slot(id.slot);
+        self.fast_path_ensure_cold_slot_with_reason(
+            id.slot,
+            crate::FastPathExitReason::EndpointColdControl,
+        );
         let previous = self.timer_turn;
         let scope;
         let (endpoint, finish) = match previous {

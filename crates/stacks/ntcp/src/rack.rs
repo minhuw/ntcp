@@ -2088,57 +2088,65 @@ impl Rack {
             }
         }
         let len = self.intervals.len();
-        let expected_extra: u32 = self
-            .intervals
-            .iter()
-            .map(|r| u32::from(r.gso_segs - 1))
-            .sum();
-        debug_assert_eq!(self.super_extra, expected_extra);
         debug_assert!(self.len() <= self.capacity);
-        let all = Hull {
-            items: (0, len),
-            packets: (0, len),
-            units: (0, len),
-        };
-        debug_assert_eq!(self.tally, self.contribution(all));
-        let mut previous: Option<(Seq, u64)> = None;
         debug_assert!(self.intervals.originals <= len);
-        for (i, r) in self.intervals.iter().enumerate() {
-            debug_assert!(r.end.after(r.start));
-            debug_assert!(r.gso_segs >= 1);
-            debug_assert!(previous.is_none_or(|(end, _)| !end.after(r.start)));
-            if r.is_super() {
-                let bytes = r.end.distance_from(r.start);
-                debug_assert!(r.gso_size > 0);
-                debug_assert_eq!(bytes.div_ceil(u32::from(r.gso_size)), u32::from(r.gso_segs));
-                debug_assert_eq!(
-                    (r.start, r.end),
-                    (r.original_wire_start, r.original_wire_end)
-                );
-                debug_assert_eq!((r.start, r.end), (r.transmission_start, r.transmission_end));
-                debug_assert!(
-                    r.departure_committed() && !r.retransmitted && !r.original_retransmitted()
-                );
-                debug_assert!(r.stats_flag(DELIVERY_END));
-                debug_assert!(!r.stats_flag(DIAGNOSTIC_RETRY) && !r.stats_flag(SYN_PAYLOAD));
-                debug_assert!(i == 0 || self.intervals[i - 1].stats_flag(DELIVERY_END));
-            } else {
-                debug_assert_eq!(r.gso_size, 0);
+        // Full O(N) ledger recomputation runs in `ntcp` unit tests (`#[cfg(test)]`),
+        // keeping per-packet debug checks O(1) for downstream debug builds with
+        // deep 1,024-segment flights.
+        #[cfg(test)]
+        {
+            let expected_extra: u32 = self
+                .intervals
+                .iter()
+                .map(|r| u32::from(r.gso_segs - 1))
+                .sum();
+            debug_assert_eq!(self.super_extra, expected_extra);
+            let all = Hull {
+                items: (0, len),
+                packets: (0, len),
+                units: (0, len),
+            };
+            debug_assert_eq!(self.tally, self.contribution(all));
+            let mut previous: Option<(Seq, u64)> = None;
+            for (i, r) in self.intervals.iter().enumerate() {
+                debug_assert!(r.end.after(r.start));
+                debug_assert!(r.gso_segs >= 1);
+                debug_assert!(previous.is_none_or(|(end, _)| !end.after(r.start)));
+                if r.is_super() {
+                    let bytes = r.end.distance_from(r.start);
+                    debug_assert!(r.gso_size > 0);
+                    debug_assert_eq!(bytes.div_ceil(u32::from(r.gso_size)), u32::from(r.gso_segs));
+                    debug_assert_eq!(
+                        (r.start, r.end),
+                        (r.original_wire_start, r.original_wire_end)
+                    );
+                    debug_assert_eq!((r.start, r.end), (r.transmission_start, r.transmission_end));
+                    debug_assert!(
+                        r.departure_committed() && !r.retransmitted && !r.original_retransmitted()
+                    );
+                    debug_assert!(r.stats_flag(DELIVERY_END));
+                    debug_assert!(!r.stats_flag(DIAGNOSTIC_RETRY) && !r.stats_flag(SYN_PAYLOAD));
+                    debug_assert!(i == 0 || self.intervals[i - 1].stats_flag(DELIVERY_END));
+                } else {
+                    debug_assert_eq!(r.gso_size, 0);
+                }
+                if i < self.intervals.originals {
+                    debug_assert_eq!(
+                        (r.start, r.end),
+                        (r.original_wire_start, r.original_wire_end)
+                    );
+                    debug_assert_eq!((r.start, r.end), (r.transmission_start, r.transmission_end));
+                    debug_assert!(
+                        r.departure_committed() && !r.retransmitted && !r.original_retransmitted()
+                    );
+                    debug_assert!(
+                        !r.delivered && !r.sacked && !r.original_lost && !r.needs_retransmit
+                    );
+                    debug_assert_eq!(r.stats_flags, DELIVERY_END);
+                    debug_assert!(previous.is_none_or(|(end, sent)| end == r.start && sent <= r.sent));
+                }
+                previous = Some((r.end, r.sent));
             }
-            if i < self.intervals.originals {
-                debug_assert_eq!(
-                    (r.start, r.end),
-                    (r.original_wire_start, r.original_wire_end)
-                );
-                debug_assert_eq!((r.start, r.end), (r.transmission_start, r.transmission_end));
-                debug_assert!(
-                    r.departure_committed() && !r.retransmitted && !r.original_retransmitted()
-                );
-                debug_assert!(!r.delivered && !r.sacked && !r.original_lost && !r.needs_retransmit);
-                debug_assert_eq!(r.stats_flags, DELIVERY_END);
-                debug_assert!(previous.is_none_or(|(end, sent)| end == r.start && sent <= r.sent));
-            }
-            previous = Some((r.end, r.sent));
         }
     }
 
@@ -2838,7 +2846,7 @@ impl Rack {
         retransmit: bool,
         originally_in_window: bool,
     ) {
-        self.record::<false>(start, end, now, retransmit, originally_in_window);
+        self.record::<false, true>(start, end, now, retransmit, originally_in_window);
     }
 
     // An original submitted at the instant of selection. It can be
@@ -2852,9 +2860,20 @@ impl Rack {
         now: u64,
         originally_in_window: bool,
     ) -> bool {
+        self.record_submitted_original_inner::<true>(start, end, now, originally_in_window)
+    }
+
+    #[inline(always)]
+    fn record_submitted_original_inner<const VERIFY: bool>(
+        &mut self,
+        start: Seq,
+        end: Seq,
+        now: u64,
+        originally_in_window: bool,
+    ) -> bool {
         // Fast path for the steady 1-in-flight request/response case: empty
         // valid ledger records directly into `Single` without touching cold
-        // tail fields (`super_extra`) or outlining `record::<true>`.
+        // tail fields (`super_extra`) or outlining `record::<true, VERIFY>`.
         if !self.departure.is_single()
             && self.intervals.is_empty()
             && self.fallback.is_none()
@@ -2873,10 +2892,26 @@ impl Rack {
                 },
             };
             self.mark_dirty(start, end);
-            self.verify();
+            if VERIFY {
+                self.verify();
+            }
             return true;
         }
-        self.record::<true>(start, end, now, false, originally_in_window)
+        self.record::<true, VERIFY>(start, end, now, false, originally_in_window)
+    }
+
+    /// Record a batch of submitted original segments in O(N), running ledger
+    /// invariant verification once after the whole batch instead of per segment.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn record_submitted_originals_batch<I>(&mut self, items: I)
+    where
+        I: IntoIterator<Item = (Seq, Seq, u64, bool)>,
+    {
+        for (start, end, now, originally_in_window) in items {
+            self.record_submitted_original_inner::<false>(start, end, now, originally_in_window);
+        }
+        self.verify();
     }
 
     // GSO counterpart of `record_submitted_original`: commits a freshly
@@ -3008,7 +3043,7 @@ impl Rack {
         }
     }
 
-    fn record<const SUBMITTED: bool>(
+    fn record<const SUBMITTED: bool, const VERIFY: bool>(
         &mut self,
         start: Seq,
         end: Seq,
@@ -3109,7 +3144,9 @@ impl Rack {
                         gso_size: 0,
                     };
                     self.mark_dirty(start, end);
-                    self.verify();
+                    if VERIFY {
+                        self.verify();
+                    }
                     return true;
                 };
                 let from = previous.last_seg_start();
@@ -3138,7 +3175,9 @@ impl Rack {
         } else {
             self.abandon(end);
         }
-        self.verify();
+        if VERIFY {
+            self.verify();
+        }
         true
     }
 

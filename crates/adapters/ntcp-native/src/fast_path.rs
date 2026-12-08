@@ -21,8 +21,8 @@ use crate::{
 };
 use ntcp::{
     CallerTimebase, FAST_PATH_FLAG_ACK_PENDING, FAST_PATH_MAX_PIPE_FLIGHT, FAST_PATH_NONE_U16,
-    FastPathDemuxKey, FastPathExtractedFlight, FastPathPipeRxOutcome, FastPathRxFallbackReason,
-    FastPathTxFallbackReason,
+    FastPathDemuxKey, FastPathExitReason, FastPathExtractedFlight, FastPathGraduateRejectReason,
+    FastPathPipeRxOutcome, FastPathRxFallbackReason, FastPathTxFallbackReason,
 };
 use ntcp_host::{
     FAST_PATH_ETH_IPV4_LEN, emit_tx_eth_ipv4_34b, validate_rx_eth_ipv4_tcp,
@@ -40,7 +40,7 @@ use ntcp_fast_path::{
     raw_ipv4_tcp_demux_key, sync_core_slot_to_cold, ticks_from_us,
 };
 pub use ntcp_fast_path::{FAST_PATH_RETX_MAX_SLOTS as FAST_PATH_RETX_SLOTS, FAST_PATH_RETX_SLOT_BYTES};
-use std::{collections::VecDeque, io, net::IpAddr, ptr};
+use std::{collections::VecDeque, io, net::{IpAddr, SocketAddr}, ptr};
 
 /// Number of concurrent per-connection fast-TX coalescing slots in one burst
 /// turn (`192 = 3 × 64` bitmask words, fitting `< u8::MAX` in `FastNativeMeta`).
@@ -191,6 +191,18 @@ pub struct FastPathStats {
     pub tx_fast_writes: u64,
     /// Wire packets actually emitted by the fast TX path.
     pub tx_fast_wire_packets: u64,
+    /// Current live count of connections armed on `FAST_PATH_OK`.
+    pub active_flows: u32,
+    /// Current live count of connections parked in OOM-blocked `sync_pending`.
+    pub sync_pending_flows: u32,
+    /// Cumulative number of `FAST_PATH_OK` graduations across this `Network`.
+    pub graduations: u64,
+    /// Cumulative per-reason exits from `FAST_PATH_OK` (`graduations == active_flows + sum(exits)`),
+    /// indexed by [`FastPathExitReason::index`].
+    pub exits: [u64; FastPathExitReason::COUNT],
+    /// Cumulative per-reason graduation / re-graduation rejections, indexed by
+    /// [`FastPathGraduateRejectReason::index`].
+    pub graduate_rejects: [u64; FastPathGraduateRejectReason::COUNT],
 }
 
 impl FastPathStats {
@@ -205,6 +217,16 @@ impl FastPathStats {
     }
 
     #[inline]
+    pub const fn exit_count(&self, reason: FastPathExitReason) -> u64 {
+        self.exits[reason.index()]
+    }
+
+    #[inline]
+    pub const fn graduate_reject_count(&self, reason: FastPathGraduateRejectReason) -> u64 {
+        self.graduate_rejects[reason.index()]
+    }
+
+    #[inline]
     pub fn total_rx_core_fallbacks(&self) -> u64 {
         self.rx_fallbacks.iter().sum()
     }
@@ -213,6 +235,40 @@ impl FastPathStats {
     pub fn total_tx_core_fallbacks(&self) -> u64 {
         self.tx_fallbacks.iter().sum()
     }
+
+    #[inline]
+    pub fn total_exits(&self) -> u64 {
+        self.exits.iter().sum()
+    }
+
+    #[inline]
+    pub fn total_graduate_rejects(&self) -> u64 {
+        self.graduate_rejects.iter().sum()
+    }
+}
+
+/// Per-connection fast-path diagnostic snapshot exported by
+/// [`Network::connection_fast_path_state`] and [`Network::fast_path_connection_states`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct FastPathConnState {
+    pub conn_id: Option<ConnId>,
+    pub local: Option<SocketAddr>,
+    pub peer: Option<SocketAddr>,
+    pub fast_ok: bool,
+    pub sync_pending: bool,
+    pub handoff_pending: bool,
+    pub has_flight: bool,
+    pub pipe_mode: bool,
+    pub egress_armed: bool,
+    pub in_flight_segs: u16,
+    pub flight_bytes: u32,
+    pub pending_tx_bytes: usize,
+    pub pending_rx_bytes: usize,
+    pub graduations: u32,
+    pub exits: u32,
+    pub graduate_rejects: u32,
+    pub last_exit_reason: Option<FastPathExitReason>,
+    pub last_graduate_reject: Option<FastPathGraduateRejectReason>,
 }
 
 /// Transient borrowed fast-RX payload slice for one connection slot during an
@@ -861,6 +917,14 @@ impl FastPathState {
         }
     }
 
+    #[cfg(debug_assertions)]
+    pub(crate) fn count_write_grad_tracked(&self) -> u32 {
+        self.conn_fast_path_flags
+            .iter()
+            .filter(|&&f| (f & FAST_PATH_CONN_WRITE_GRAD_TRACKED) != 0)
+            .count() as u32
+    }
+
     /// Total buffered fast-TX coalescing + unsent + spill bytes for one connection.
     #[inline]
     pub(crate) fn conn_pending_tx_bytes(
@@ -1182,6 +1246,15 @@ const FAST_PATH_CONN_FLOW_MARK_TRIED: u8 = 1 << 1;
 const FAST_PATH_CONN_NODELAY: u8 = 1 << 2;
 const FAST_PATH_CONN_NODELAY_PUSH: u8 = 1 << 3;
 const FAST_PATH_CONN_WRITE_WAITING: u8 = 1 << 4;
+/// Connection outgrew the 1,024-flight fast window (`EffectiveWindowTooLarge`).
+/// Suppresses mid-stream bulk write re-graduation oscillation until `set_send_buffer`,
+/// an idle interactive read, or connection close.
+const FAST_PATH_CONN_HIGH_BDP: u8 = 1 << 5;
+/// Connection is currently counted in `Network::fast_path_write_grad_candidates`.
+const FAST_PATH_CONN_WRITE_GRAD_TRACKED: u8 = 1 << 6;
+/// Already ran `fast_path_diagnose_graduate_reject` during the current cold episode
+/// so streaming cold writes don't repeat `.text.unlikely` rejection diagnostics.
+const FAST_PATH_CONN_REJECT_LOGGED: u8 = 1 << 7;
 
 /// Clear A1 side tables, fast-RX slots, pending queues, TX FIFO bits, and A6
 /// hardware flow mark when a released connection is reclaimed while `endpoint`
@@ -1189,6 +1262,7 @@ const FAST_PATH_CONN_WRITE_WAITING: u8 = 1 << 4;
 #[inline]
 pub(crate) fn clear_fast_path_reclaimed_slot<P: PacketIo>(
     fast_path: &mut Option<Box<FastPathState>>,
+    write_grad_candidates: &mut u32,
     io: &mut P,
     conn_slot: usize,
     core: ntcp::ConnectionId,
@@ -1229,6 +1303,9 @@ pub(crate) fn clear_fast_path_reclaimed_slot<P: PacketIo>(
     let _ = fast_path.clear_handoff_pending(core_slot);
     fast_path.clear_fast_write_waiting(core_slot);
     if let Some(entry) = fast_path.conn_fast_path_flags.get_mut(cidx) {
+        if (*entry & FAST_PATH_CONN_WRITE_GRAD_TRACKED) != 0 {
+            *write_grad_candidates -= 1;
+        }
         *entry = 0;
     }
     if fast_path.flow_marks_live != 0
@@ -1283,19 +1360,109 @@ impl<P: PacketIo> Network<P> {
         self.fast_path_active_flag
     }
 
-    /// Cumulative cold-path eviction, promotion, flow-mark, ring-capacity, and
-    /// coalescing counters for the fast path (zeros when unsupported).
+    /// Current live count of connections armed on `FAST_PATH_OK`.
+    #[inline(always)]
+    pub fn fast_path_active_flows(&self) -> usize {
+        self.endpoint.fast_path_active_count()
+    }
+
+    /// Cumulative cold-path eviction, promotion, flow-mark, ring-capacity,
+    /// exit, graduation-rejection, and coalescing counters for the fast path.
     #[inline]
     pub fn fast_path_stats(&self) -> FastPathStats {
-        let Some(fast_path) = self.fast_path.as_ref() else {
-            return FastPathStats::default();
-        };
-        let mut stats = fast_path.stats;
-        let active_cap = fast_path.retx_ring.as_ref().map_or(0, |r| r.active_cap() as u32);
-        stats.retx_ring_slots = active_cap;
-        stats.retx_ring_peak_slots = fast_path.retx_ring_peak_slots.max(active_cap);
-        stats.retx_ring_live = u32::from(fast_path.retx_ring.live_count());
+        let mut stats = self.fast_path.as_ref().map_or_else(FastPathStats::default, |fp| {
+            let mut s = fp.stats;
+            let active_cap = fp.retx_ring.as_ref().map_or(0, |r| r.active_cap() as u32);
+            s.retx_ring_slots = active_cap;
+            s.retx_ring_peak_slots = fp.retx_ring_peak_slots.max(active_cap);
+            s.retx_ring_live = u32::from(fp.retx_ring.live_count());
+            s
+        });
+        stats.active_flows = self.endpoint.fast_path_active_count().min(u32::MAX as usize) as u32;
+        stats.sync_pending_flows = self
+            .endpoint
+            .fast_path_sync_pending_count()
+            .min(u32::MAX as usize) as u32;
+        stats.graduations = self.endpoint.fast_path_graduations();
+        stats.exits = self.endpoint.fast_path_exits();
+        stats.graduate_rejects = self.endpoint.fast_path_graduate_rejects();
         stats
+    }
+
+    /// Export per-connection fast-path diagnostic state for one open connection.
+    pub fn connection_fast_path_state(&self, id: ConnId) -> Result<FastPathConnState> {
+        if id.instance != self.instance {
+            return Err(Error::InvalidHandle);
+        }
+        let Some(entry) = self.connections.get(id.slot) else {
+            return Err(Error::InvalidHandle);
+        };
+        if entry.generation != id.generation {
+            return Err(Error::InvalidHandle);
+        }
+        let Some(c) = entry.value.as_ref() else {
+            return Err(Error::InvalidHandle);
+        };
+        if c.released {
+            return Err(Error::InvalidHandle);
+        }
+        let core_slot = c.core.index() as u32;
+        let core_state = self
+            .endpoint
+            .fast_path_conn_state(c.core)
+            .unwrap_or_default();
+        let (handoff_pending, pending_tx_bytes, pending_rx_bytes) =
+            if let Some(fp) = self.fast_path.as_ref() {
+                (
+                    fp.is_handoff_pending(core_slot),
+                    fp.conn_pending_tx_bytes(id.slot, id.generation, core_slot),
+                    self.fast_path_unread_rx_bytes(id.slot),
+                )
+            } else {
+                (false, 0, 0)
+            };
+        Ok(FastPathConnState {
+            conn_id: Some(id),
+            local: Some(c.local),
+            peer: Some(c.peer),
+            fast_ok: core_state.fast_ok,
+            sync_pending: core_state.sync_pending,
+            handoff_pending,
+            has_flight: core_state.has_flight,
+            pipe_mode: core_state.pipe_mode,
+            egress_armed: core_state.egress_armed,
+            in_flight_segs: core_state.in_flight_segs,
+            flight_bytes: core_state.flight_bytes,
+            pending_tx_bytes,
+            pending_rx_bytes,
+            graduations: core_state.graduations,
+            exits: core_state.exits,
+            graduate_rejects: core_state.graduate_rejects,
+            last_exit_reason: core_state.last_exit_reason,
+            last_graduate_reject: core_state.last_graduate_reject,
+        })
+    }
+
+    /// Export per-connection fast-path diagnostic snapshots for all currently open connections.
+    pub fn fast_path_connection_states(&self) -> Vec<FastPathConnState> {
+        let mut out = Vec::new();
+        for (slot, entry) in self.connections.iter().enumerate() {
+            let Some(c) = entry.value.as_ref() else {
+                continue;
+            };
+            if c.released {
+                continue;
+            }
+            let id = ConnId {
+                instance: self.instance,
+                slot,
+                generation: entry.generation,
+            };
+            if let Ok(state) = self.connection_fast_path_state(id) {
+                out.push(state);
+            }
+        }
+        out
     }
 
     #[inline(always)]
@@ -1304,6 +1471,9 @@ impl<P: PacketIo> Network<P> {
             fast_path.burst_active = active;
         }
         self.fast_path_active_flag = active;
+        if active {
+            self.fast_path_drive_active = true;
+        }
     }
 
     /// Set the staged TX reply count that triggers an automatic flush
@@ -1358,10 +1528,104 @@ impl<P: PacketIo> Network<P> {
     }
 
     /// Internal: whether standard `Network::drive` should dispatch RX bursts
-    /// through the unified fast-RX + SW-GRO loop.
+    /// through the unified fast-RX + SW-GRO loop (live `FAST_PATH_OK` flows or
+    /// pending OOM-blocked `sync_pending` handoffs).
     #[inline(always)]
     pub(crate) fn has_active_fast_path_flows(&self) -> bool {
         self.fast_path_active_flag
+            && (self.endpoint.fast_path_active_count() != 0
+                || self.endpoint.fast_path_sync_pending_count() != 0)
+    }
+
+    /// Internal: whether `write_turn` / `push` need fast-path dispatch or cold-to-fast
+    /// write-graduation hooks. Drops to `false` once all high-BDP bulk TX flows have
+    /// demoted to cold TCP so bulk TX executes pure `push_turn::<false, _>`.
+    #[inline(always)]
+    pub(crate) fn has_fast_path_write_work(&self) -> bool {
+        self.fast_path.is_some()
+            && (self.has_active_fast_path_flows() || self.fast_path_write_grad_candidates != 0)
+    }
+
+    /// Internal: whether `drive()` currently dispatches through `drive_fast_enabled`.
+    #[inline(always)]
+    pub(crate) fn has_fast_path_drive_work(&self) -> bool {
+        self.fast_path_drive_active
+    }
+
+    /// Cold quiesce check run at the end of `drive_fast_enabled` when zero fast
+    /// flows remain active: clears `self.fast_path_drive_active` once all residual
+    /// fast-path queues/rings/handoffs have drained so subsequent cold `drive()`
+    /// calls dispatch straight to `drive_ethernet_ordinary` in one byte check.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn maybe_quiesce_fast_path_drive(&mut self) {
+        if self.endpoint.fast_path_active_count() != 0
+            || self.endpoint.fast_path_sync_pending_count() != 0
+        {
+            return;
+        }
+        let residual = self.fast_path.as_deref().is_some_and(|fp| {
+            fp.active_rx_burst_len != 0
+                || fp.active_fast_rx_live != 0
+                || fp.pending_fast_rx_count != 0
+                || fp.pending_tx_live != 0
+                || fp.tx_staged_since_flush != 0
+                || fp.retx_ring.live_count() != 0
+                || fp.delack_ring.live_count() != 0
+                || !fp.unsent_tx_conns.is_empty()
+                || !fp.handoff.is_empty()
+        });
+        if !residual {
+            self.fast_path_drive_active = false;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn clear_conn_reject_logged(&mut self, core_slot: usize) {
+        if let Some(fp) = self.fast_path.as_deref_mut()
+            && let Some(flags) = fp.conn_fast_path_flags.get_mut(core_slot)
+        {
+            *flags &= !FAST_PATH_CONN_REJECT_LOGGED;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set_conn_write_grad_candidate(&mut self, core_slot: usize, eligible: bool) {
+        let Some(fp) = self.fast_path.as_deref_mut() else {
+            return;
+        };
+        if let Some(flags) = fp.conn_fast_path_flags.get_mut(core_slot) {
+            let was = (*flags & FAST_PATH_CONN_WRITE_GRAD_TRACKED) != 0;
+            if eligible && !was {
+                *flags |= FAST_PATH_CONN_WRITE_GRAD_TRACKED;
+                self.fast_path_write_grad_candidates += 1;
+            } else if !eligible && was {
+                *flags &= !FAST_PATH_CONN_WRITE_GRAD_TRACKED;
+                self.fast_path_write_grad_candidates -= 1;
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn mark_conn_high_bdp(&mut self, core_slot: usize) {
+        if let Some(fp) = self.fast_path.as_deref_mut()
+            && let Some(flags) = fp.conn_fast_path_flags.get_mut(core_slot)
+        {
+            *flags |= FAST_PATH_CONN_HIGH_BDP;
+        }
+        self.set_conn_write_grad_candidate(core_slot, false);
+    }
+
+    #[inline]
+    pub(crate) fn clear_conn_high_bdp(&mut self, core_slot: usize, track_candidate: bool) {
+        if let Some(fp) = self.fast_path.as_deref_mut()
+            && let Some(flags) = fp.conn_fast_path_flags.get_mut(core_slot)
+        {
+            *flags &= !FAST_PATH_CONN_HIGH_BDP;
+        }
+        if track_candidate {
+            self.set_conn_write_grad_candidate(core_slot, true);
+        }
     }
 
     /// Internal: release the backend's active RX burst mbufs immediately once
@@ -1622,6 +1886,7 @@ impl<P: PacketIo> Network<P> {
                     .map(|(s, _)| s.min(u32::MAX as usize) as u32)
             })
             .unwrap_or(self.config.tcp.connection.send_capacity.min(u32::MAX as usize) as u32);
+        self.set_conn_write_grad_candidate(core_slot as usize, false);
         let fast_path = self.fast_path.as_deref_mut().unwrap();
         fast_path.discard_unsent_tx_for_core(core_slot);
         fast_path.native_to_core[conn_slot] = FastNativeMeta {
@@ -1652,6 +1917,7 @@ impl<P: PacketIo> Network<P> {
         if let Some(cap) = fast_path.conn_send_cap.get_mut(core_slot as usize) {
             *cap = send_cap;
         }
+        self.set_conn_write_grad_candidate(core_slot as usize, true);
     }
 
     /// Internal: update cached Nagle / `nodelay_push` flags after `set_nodelay`.
@@ -1888,7 +2154,11 @@ impl<P: PacketIo> Network<P> {
         if !self.fast_path_state_unsynced(core_slot) && !self.is_fast_path_handoff_pending(core_slot) {
             return false;
         }
-        let _ = self.sync_conn_fast_state_to_cold_at(core_slot, self.now);
+        let _ = self.sync_conn_fast_state_to_cold_with_reason(
+            core_slot,
+            self.now,
+            FastPathExitReason::RxFallback,
+        );
         self.fast_path_state_unsynced(core_slot)
     }
 
@@ -1905,7 +2175,11 @@ impl<P: PacketIo> Network<P> {
         if !self.fast_path_state_unsynced(core_slot) && !self.is_fast_path_handoff_pending(core_slot) {
             return false;
         }
-        let _ = self.sync_conn_fast_state_to_cold_at(core_slot, self.now);
+        let _ = self.sync_conn_fast_state_to_cold_with_reason(
+            core_slot,
+            self.now,
+            FastPathExitReason::RxFallback,
+        );
         self.fast_path_state_unsynced(core_slot)
     }
 
@@ -1922,7 +2196,11 @@ impl<P: PacketIo> Network<P> {
         if !self.fast_path_state_unsynced(core_slot) && !self.is_fast_path_handoff_pending(core_slot) {
             return false;
         }
-        let _ = self.sync_conn_fast_state_to_cold_at(core_slot, self.now);
+        let _ = self.sync_conn_fast_state_to_cold_with_reason(
+            core_slot,
+            self.now,
+            FastPathExitReason::RxFallback,
+        );
         self.fast_path_state_unsynced(core_slot)
     }
 
@@ -1985,7 +2263,11 @@ impl<P: PacketIo> Network<P> {
             // or overwriting a legitimately retained in-window PTB.
             return true;
         }
-        let _ = self.sync_conn_fast_state_to_cold_at(core_slot, self.now);
+        let _ = self.sync_conn_fast_state_to_cold_with_reason(
+            core_slot,
+            self.now,
+            FastPathExitReason::IcmpPtb,
+        );
         if self.fast_path_state_unsynced(core_slot) {
             if icmp_payload[0] == 3 && icmp_payload[1] == 4 {
                 let next_hop_mtu = u16::from_be_bytes([icmp_payload[6], icmp_payload[7]]);
@@ -2057,6 +2339,12 @@ impl<P: PacketIo> Network<P> {
         now: Instant,
         is_delack: bool,
     ) -> Result<bool> {
+        let reason = if is_delack {
+            FastPathExitReason::DelackPromotion
+        } else {
+            FastPathExitReason::PtoPromotion
+        };
+        self.endpoint.fast_path_note_next_exit_reason(core_slot, reason);
         let (synced, promoted_in_sync) =
             self.sync_conn_fast_state_to_cold_inner(core_slot, now)?;
         if synced {
@@ -2078,6 +2366,18 @@ impl<P: PacketIo> Network<P> {
         Ok(false)
     }
 
+    #[cold]
+    #[inline(never)]
+    fn sync_conn_fast_state_to_cold_with_reason(
+        &mut self,
+        core_slot: u32,
+        now: Instant,
+        reason: FastPathExitReason,
+    ) -> Result<bool> {
+        self.endpoint.fast_path_note_next_exit_reason(core_slot, reason);
+        Ok(self.sync_conn_fast_state_to_cold_inner(core_slot, now)?.0)
+    }
+
     /// Atomically synchronize one connection's fast-path state (active burst
     /// fast-RX slot, queued `pending_fast_rx` frames, live `conn_tx_fifo`
     /// flights, `delack_ring`, and deferred `read_cursor`/`tx_mark`) into cold
@@ -2090,6 +2390,7 @@ impl<P: PacketIo> Network<P> {
     /// refused): all unacked TX flights and original `tx_instant`s stay 100%
     /// intact in `ConnTxFifo` / `FastPathRetxRing` and the connection is marked
     /// `handoff_pending` for non-destructive retry.
+    #[cfg(test)]
     #[cold]
     #[inline(never)]
     fn sync_conn_fast_state_to_cold(&mut self, core_slot: u32) -> Result<bool> {
@@ -2451,7 +2752,11 @@ impl<P: PacketIo> Network<P> {
         if needs_native_sync || needs_tx_or_hot {
             core::hint::cold_path();
             return self
-                .sync_conn_fast_state_to_cold(core_slot as u32)
+                .sync_conn_fast_state_to_cold_with_reason(
+                    core_slot as u32,
+                    self.now,
+                    FastPathExitReason::ApiControl,
+                )
                 .unwrap_or(false);
         }
         true
@@ -2497,6 +2802,7 @@ impl<P: PacketIo> Network<P> {
             // flights into cold `SendBuffer` non-destructively BEFORE clearing
             // side-table mappings so the next `drive()` emits data + FIN cleanly.
             let synced = self.sync_fast_path_conn_to_cold(core);
+            self.set_conn_write_grad_candidate(core_slot as usize, false);
             if let Some(fast_path) = self.fast_path.as_deref_mut() {
                 let generation = fast_path.native_to_core[conn_slot].generation;
                 fast_path.native_to_core[conn_slot].active = false;
@@ -2520,6 +2826,7 @@ impl<P: PacketIo> Network<P> {
             return;
         }
 
+        self.set_conn_write_grad_candidate(core_slot as usize, false);
         if let Some(fast_path) = self.fast_path.as_deref_mut() {
             let generation = fast_path.native_to_core[conn_slot].generation;
             fast_path.native_to_core[conn_slot].active = false;
@@ -2589,27 +2896,7 @@ impl<P: PacketIo> Network<P> {
         Ok(None)
     }
 
-    /// Outlined post-cold-`write_turn` / `try_write` fast-path graduation hook
-    /// (size-agnostic: any established eligible connection graduates once clean).
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn note_write_turn_fast_path_graduation(
-        &mut self,
-        id: ConnId,
-        accepted: usize,
-        pushed_clean: bool,
-    ) {
-        if accepted > 0
-            && pushed_clean
-            && self.tx_pending == 0
-            && self.tx_held == 0
-            && let Ok(core) = self.open_core(id)
-        {
-            self.maybe_graduate_fast_path(core);
-        }
-    }
-
-    /// Outlined post-cold-`read_into` fast-path graduation hook (size-agnostic).
+    /// Outlined post-cold-`read_into` / `try_read_frames` fast-path graduation hook.
     #[cold]
     #[inline(never)]
     pub(crate) fn note_read_fast_path_graduation(
@@ -2618,6 +2905,17 @@ impl<P: PacketIo> Network<P> {
         unread: bool,
     ) {
         if !unread {
+            let idx = core.index();
+            self.clear_conn_reject_logged(idx);
+            if self
+                .fast_path
+                .as_ref()
+                .and_then(|fp| fp.conn_fast_path_flags.get(idx))
+                .is_some_and(|&f| (f & FAST_PATH_CONN_HIGH_BDP) != 0)
+                && self.endpoint.fast_path_candidate_quick(core)
+            {
+                self.clear_conn_high_bdp(idx, true);
+            }
             self.maybe_graduate_fast_path(core);
         }
     }
@@ -2641,6 +2939,8 @@ impl<P: PacketIo> Network<P> {
             return;
         };
         if !cmeta.active {
+            self.endpoint
+                .fast_path_record_graduate_reject(core, FastPathGraduateRejectReason::InactiveSlot);
             return;
         }
         if self
@@ -2648,7 +2948,7 @@ impl<P: PacketIo> Network<P> {
             .fast_path_slot_hot(core_slot)
             .is_some_and(|hot| hot.fast_ok())
         {
-            if !self.fast_path_active_flag {
+            if !self.fast_path_drive_active {
                 self.set_fast_path_active(true);
             }
             if self.fast_path.as_ref().unwrap().conn_flow_mark[idx] == 0
@@ -2656,6 +2956,9 @@ impl<P: PacketIo> Network<P> {
             {
                 self.maybe_install_fast_path_flow_mark(core, core_slot);
             }
+            return;
+        }
+        if (fast_path.conn_fast_path_flags[idx] & FAST_PATH_CONN_HIGH_BDP) != 0 {
             return;
         }
         // `#270` #5: never graduate while a writer awaits `Event::Writable`
@@ -2668,12 +2971,16 @@ impl<P: PacketIo> Network<P> {
             .and_then(|s| s.value.as_ref())
             .is_some_and(|c| c.write_waiting.is_some())
         {
+            self.endpoint
+                .fast_path_record_graduate_reject(core, FastPathGraduateRejectReason::WriteWaiting);
             return;
         }
         if !fast_path.conn_tx_fifo[idx].is_empty()
             || fast_path.conn_has_unsent_tx(core_slot)
             || fast_path.is_handoff_pending(core_slot)
         {
+            self.endpoint
+                .fast_path_record_graduate_reject(core, FastPathGraduateRejectReason::PendingFastState);
             return;
         }
         // O(1) TCP eligibility pre-check FIRST: skip `Host::fast_path_egress_table()`,
@@ -2698,9 +3005,34 @@ impl<P: PacketIo> Network<P> {
                     .fast_path_slot_hot(core_slot)
                     .is_some_and(|hot| hot.fast_ok())
                 {
+                    self.clear_conn_reject_logged(idx);
                     self.set_fast_path_active(true);
                     self.maybe_install_fast_path_flow_mark(core, core_slot);
+                } else {
+                    let already_logged = (self.fast_path.as_ref().unwrap().conn_fast_path_flags[idx]
+                        & FAST_PATH_CONN_REJECT_LOGGED)
+                        != 0;
+                    if !already_logged {
+                        let reason = self.endpoint.fast_path_diagnose_graduate_reject(
+                            core,
+                            0,
+                            FAST_PATH_RETX_SLOT_BYTES as u16,
+                            0,
+                            false,
+                        );
+                        self.endpoint.fast_path_record_graduate_reject(core, reason);
+                        self.fast_path.as_deref_mut().unwrap().conn_fast_path_flags[idx] |=
+                            FAST_PATH_CONN_REJECT_LOGGED;
+                        if reason == FastPathGraduateRejectReason::WindowExceedsFastCap {
+                            self.mark_conn_high_bdp(idx);
+                        }
+                    }
                 }
+            } else {
+                self.endpoint.fast_path_record_graduate_reject(
+                    core,
+                    FastPathGraduateRejectReason::EgressPrepareFailed,
+                );
             }
             return;
         }
@@ -2710,6 +3042,8 @@ impl<P: PacketIo> Network<P> {
             .saturating_sub(usize::from(fast_path.retx_ring.live_count()))
             .min(FAST_PATH_GRADUATE_MAX_FLIGHTS) as u16;
         if max_ring_avail == 0 {
+            self.endpoint
+                .fast_path_record_graduate_reject(core, FastPathGraduateRejectReason::RetxRingFull);
             return;
         }
         let max_payload_bytes = u32::from(max_ring_avail) * (FAST_PATH_RETX_SLOT_BYTES as u32);
@@ -2718,7 +3052,27 @@ impl<P: PacketIo> Network<P> {
             max_ring_avail,
             max_payload_bytes,
         ) {
+            self.clear_conn_reject_logged(idx);
             self.try_graduate_with_cold_flights(core);
+        } else {
+            let already_logged = (self.fast_path.as_ref().unwrap().conn_fast_path_flags[idx]
+                & FAST_PATH_CONN_REJECT_LOGGED)
+                != 0;
+            if !already_logged {
+                let reason = self.endpoint.fast_path_diagnose_graduate_reject(
+                    core,
+                    max_ring_avail,
+                    FAST_PATH_RETX_SLOT_BYTES as u16,
+                    max_payload_bytes,
+                    true,
+                );
+                self.endpoint.fast_path_record_graduate_reject(core, reason);
+                self.fast_path.as_deref_mut().unwrap().conn_fast_path_flags[idx] |=
+                    FAST_PATH_CONN_REJECT_LOGGED;
+                if reason == FastPathGraduateRejectReason::WindowExceedsFastCap {
+                    self.mark_conn_high_bdp(idx);
+                }
+            }
         }
     }
 
@@ -2737,6 +3091,10 @@ impl<P: PacketIo> Network<P> {
         let free_run = {
             let fast_path = self.fast_path.as_deref_mut().unwrap();
             let Ok(ring) = fast_path.retx_ring.get_or_init() else {
+                self.endpoint.fast_path_record_graduate_reject(
+                    core,
+                    FastPathGraduateRejectReason::MemoryPressureOrResource,
+                );
                 return;
             };
             let mut run = ring.free_tail_run();
@@ -2751,6 +3109,8 @@ impl<P: PacketIo> Network<P> {
             run.min(FAST_PATH_GRADUATE_MAX_FLIGHTS)
         };
         if free_run == 0 {
+            self.endpoint
+                .fast_path_record_graduate_reject(core, FastPathGraduateRejectReason::RetxRingFull);
             return;
         }
         if self.host.fast_path_egress_table().is_none() {
@@ -2761,6 +3121,10 @@ impl<P: PacketIo> Network<P> {
             .host
             .fast_path_prepare_egress(&mut self.endpoint, core, self.now)
         else {
+            self.endpoint.fast_path_record_graduate_reject(
+                core,
+                FastPathGraduateRejectReason::EgressPrepareFailed,
+            );
             return;
         };
         self.fast_path.as_deref_mut().unwrap().conn_egress_epoch[idx] =
@@ -2781,6 +3145,10 @@ impl<P: PacketIo> Network<P> {
             .and_then(|t| t.get(neigh_id))
             .map(|p| p.mtu_payload)
         else {
+            self.endpoint.fast_path_record_graduate_reject(
+                core,
+                FastPathGraduateRejectReason::EgressPrepareFailed,
+            );
             return;
         };
 
@@ -2798,6 +3166,10 @@ impl<P: PacketIo> Network<P> {
                 let fast_path = self.fast_path.as_deref_mut().unwrap();
                 fast_path.extract_flights_scratch = out_flights;
                 fast_path.extract_payload_scratch = payload_buf;
+                self.endpoint.fast_path_record_graduate_reject(
+                    core,
+                    FastPathGraduateRejectReason::MemoryPressureOrResource,
+                );
                 return;
             }
             out_flights.resize(free_run, FastPathExtractedFlight::default());
@@ -2808,6 +3180,10 @@ impl<P: PacketIo> Network<P> {
                 let fast_path = self.fast_path.as_deref_mut().unwrap();
                 fast_path.extract_flights_scratch = out_flights;
                 fast_path.extract_payload_scratch = payload_buf;
+                self.endpoint.fast_path_record_graduate_reject(
+                    core,
+                    FastPathGraduateRejectReason::MemoryPressureOrResource,
+                );
                 return;
             }
             payload_buf.resize(payload_cap, 0u8);
@@ -2877,7 +3253,14 @@ impl<P: PacketIo> Network<P> {
         receive_budget: usize,
         transmit_budget: usize,
     ) -> Result<usize> {
-        if !self.fast_path.as_ref().is_some_and(|r| r.burst_active) {
+        let needs_settle = self.fast_path.as_ref().is_some_and(|r| {
+            r.active_rx_burst_len != 0
+                || r.active_fast_rx_count != 0
+                || r.pending_tx_live != 0
+                || r.tx_staged_since_flush != 0
+                || r.egress_valid
+        });
+        if !needs_settle {
             return Ok(0);
         }
         self.prepare_drive_fast_path_active(receive_budget, transmit_budget)
@@ -2982,11 +3365,10 @@ impl<P: PacketIo> Network<P> {
             if fast_path.is_handoff_pending(cs) {
                 return None;
             }
-            let floor = tx_at.saturating_add(pto_ticks);
             Some(
                 self.endpoint
                     .fast_path_flight_pto_deadline(cs)
-                    .map_or(floor, |d| d.max(floor)),
+                    .unwrap_or_else(|| tx_at.saturating_add(pto_ticks)),
             )
         })
     }
@@ -3051,7 +3433,7 @@ impl<P: PacketIo> Network<P> {
         if due_len >= cap {
             fast_path.pto_deferred_until = 0;
         } else {
-            let max_defer = now.saturating_add((pto_ticks / 4).max(1));
+            let max_defer = now.saturating_add(pto_ticks.max(1));
             let next_check = match (min_deferred, earliest_future) {
                 (Some(a), Some(b)) => a.min(b),
                 (Some(a), None) | (None, Some(a)) => a,
@@ -3578,8 +3960,11 @@ impl<P: PacketIo> Network<P> {
                                 core::hint::cold_path();
                                 self.fast_path.as_deref_mut().unwrap().stats.rx_fallbacks
                                     [FastPathRxFallbackReason::RxQueueDepthLimit.index()] += 1;
-                                if !self.sync_conn_fast_state_to_cold_at(core_slot, now)?
-                                    && self.fast_path_state_unsynced(core_slot)
+                                if !self.sync_conn_fast_state_to_cold_with_reason(
+                                    core_slot,
+                                    now,
+                                    FastPathExitReason::RxFallback,
+                                )? && self.fast_path_state_unsynced(core_slot)
                                 {
                                     summary.slow_work_pending = true;
                                     i += 1;
@@ -3742,8 +4127,11 @@ impl<P: PacketIo> Network<P> {
                                         core::hint::cold_path();
                                         self.fast_path.as_deref_mut().unwrap().stats.rx_fallbacks
                                             [reason.index()] += 1;
-                                        if !self.sync_conn_fast_state_to_cold_at(core_slot, now)?
-                                            && self.fast_path_state_unsynced(core_slot)
+                                        if !self.sync_conn_fast_state_to_cold_with_reason(
+                                            core_slot,
+                                            now,
+                                            FastPathExitReason::RxFallback,
+                                        )? && self.fast_path_state_unsynced(core_slot)
                                         {
                                             // Cold handoff blocked (e.g., memory pressure):
                                             // never feed an unsynced cold `Connection`.
@@ -3968,7 +4356,11 @@ impl<P: PacketIo> Network<P> {
                             .is_some_and(|m| m.active && self.has_fast_path_rx_slot(m.conn_slot as usize))
                 });
             if needs_sync
-                && !self.sync_conn_fast_state_to_cold_at(core_slot, now)?
+                && !self.sync_conn_fast_state_to_cold_with_reason(
+                    core_slot,
+                    now,
+                    FastPathExitReason::RxFallback,
+                )?
                 && self.fast_path_state_unsynced(core_slot)
             {
                 // Cold handoff blocked: drop the incoming frame rather than
@@ -4049,6 +4441,7 @@ impl<P: PacketIo> Network<P> {
                     .then_some(conn.core)
             });
         if let Some(core) = grad_core {
+            self.clear_conn_reject_logged(core.index());
             self.maybe_graduate_fast_path(core);
         }
     }
@@ -4516,7 +4909,7 @@ impl<P: PacketIo> Network<P> {
             fast_path.stats.tx_slow_queue_busy += 1;
             return None;
         }
-        if !self.fast_path_active_flag {
+        if !self.fast_path_drive_active {
             self.set_fast_path_active(true);
         }
         let fast_path = self.fast_path.as_deref_mut().unwrap();
@@ -5164,7 +5557,11 @@ impl<P: PacketIo> Network<P> {
         payload: &[u8],
         now: Instant,
     ) -> Result<()> {
-        if !self.sync_conn_fast_state_to_cold_at(core_slot, now)? {
+        if !self.sync_conn_fast_state_to_cold_with_reason(
+            core_slot,
+            now,
+            FastPathExitReason::TxFallback,
+        )? {
             self.spill_pending_fast_path_tx(id, core_slot, payload);
             return Ok(());
         }
@@ -5265,7 +5662,11 @@ impl<P: PacketIo> Network<P> {
             }
         }
         if !self
-            .sync_conn_fast_state_to_cold(evicted_core_slot)
+            .sync_conn_fast_state_to_cold_with_reason(
+                evicted_core_slot,
+                self.now,
+                FastPathExitReason::RetxRingEviction,
+            )
             .unwrap_or(false)
         {
             // Cold handoff refused (e.g., memory budget full): DO NOT retire
@@ -5475,12 +5876,20 @@ impl<P: PacketIo> Network<P> {
                 // `FAST_PATH_FLAG_ACK_PENDING` intact so `fast_path_sync_from_hot` preserves
                 // `immediate_ack()` and cold `drive_egress` emits on the next
                 // drive with nonzero transmit budget.
-                let _ = self.sync_conn_fast_state_to_cold_at(core_slot, self.now)?;
+                let _ = self.sync_conn_fast_state_to_cold_with_reason(
+                    core_slot,
+                    self.now,
+                    FastPathExitReason::TxFallback,
+                )?;
                 continue;
             }
             if !self.fast_path.as_ref().unwrap().egress_valid {
                 self.fast_path.as_deref_mut().unwrap().stats.tx_egress_not_ready += 1;
-                let _ = self.sync_conn_fast_state_to_cold_at(core_slot, self.now)?;
+                let _ = self.sync_conn_fast_state_to_cold_with_reason(
+                    core_slot,
+                    self.now,
+                    FastPathExitReason::TxFallback,
+                )?;
                 continue;
             }
             let (unread_rx_truesize, unread_rx_segs) =
@@ -5502,7 +5911,11 @@ impl<P: PacketIo> Network<P> {
                     Ok(p) => p,
                     Err(reason) => {
                         self.fast_path.as_deref_mut().unwrap().stats.tx_fallbacks[reason.index()] += 1;
-                        let _ = self.sync_conn_fast_state_to_cold_at(core_slot, self.now)?;
+                        let _ = self.sync_conn_fast_state_to_cold_with_reason(
+                            core_slot,
+                            self.now,
+                            FastPathExitReason::TxFallback,
+                        )?;
                         continue;
                     }
                 }
@@ -5511,7 +5924,11 @@ impl<P: PacketIo> Network<P> {
             let tcp_len = usize::from(prepared.tcp_header_len);
             let Some(prefix) = self.host.fast_path_egress_table_unchecked().get(prepared.neigh_id) else {
                 self.fast_path.as_deref_mut().unwrap().stats.tx_egress_not_ready += 1;
-                let _ = self.sync_conn_fast_state_to_cold_at(core_slot, self.now)?;
+                let _ = self.sync_conn_fast_state_to_cold_with_reason(
+                    core_slot,
+                    self.now,
+                    FastPathExitReason::TxFallback,
+                )?;
                 continue;
             };
             let ip_total_len = (20 + tcp_len) as u16;
@@ -5580,10 +5997,18 @@ impl<P: PacketIo> Network<P> {
                     // in cold `Endpoint` without downgrading it to a delayed ACK!
                     self.counters.backend_backpressure += 1;
                     self.fast_path.as_deref_mut().unwrap().stats.tx_ring_would_block += 1;
-                    let _ = self.sync_conn_fast_state_to_cold_at(core_slot, self.now)?;
+                    let _ = self.sync_conn_fast_state_to_cold_with_reason(
+                        core_slot,
+                        self.now,
+                        FastPathExitReason::TxFallback,
+                    )?;
                 }
                 Err(TransmitError::Other(io_err)) => {
-                    let _ = self.sync_conn_fast_state_to_cold(core_slot);
+                    let _ = self.sync_conn_fast_state_to_cold_with_reason(
+                        core_slot,
+                        self.now,
+                        FastPathExitReason::TxFallback,
+                    );
                     return Err(self.stop_with_error(io_err));
                 }
             }
@@ -6015,8 +6440,11 @@ impl<P: PacketIo> Network<P> {
                                     core::hint::cold_path();
                                     self.fast_path.as_deref_mut().unwrap().stats.rx_fallbacks
                                         [FastPathRxFallbackReason::RxQueueDepthLimit.index()] += 1;
-                                    if !self.sync_conn_fast_state_to_cold_at(core_slot, now)?
-                                        && self.fast_path_state_unsynced(core_slot)
+                                    if !self.sync_conn_fast_state_to_cold_with_reason(
+                                        core_slot,
+                                        now,
+                                        FastPathExitReason::RxFallback,
+                                    )? && self.fast_path_state_unsynced(core_slot)
                                     {
                                         *receive_work += 1;
                                         report.received += 1;
@@ -6162,7 +6590,11 @@ impl<P: PacketIo> Network<P> {
                                             self.fast_path.as_deref_mut().unwrap().stats.rx_fallbacks
                                                 [reason.index()] += 1;
                                             if !self
-                                                .sync_conn_fast_state_to_cold_at(core_slot, now)?
+                                                .sync_conn_fast_state_to_cold_with_reason(
+                                                    core_slot,
+                                                    now,
+                                                    FastPathExitReason::RxFallback,
+                                                )?
                                                 && self.fast_path_state_unsynced(core_slot)
                                             {
                                                 *receive_work += 1;
@@ -6482,6 +6914,13 @@ impl<P: PacketIo> Network<P> {
                 hot.tx_slot & PIPE_SLOT_COUNT_MASK
             };
             if in_flight >= FAST_PATH_MAX_PIPE_FLIGHT {
+                self.fast_path.as_deref_mut().unwrap().stats.tx_fallbacks
+                    [FastPathTxFallbackReason::FlightQueueFull.index()] += 1;
+                if hot.flight_bytes()
+                    >= u32::from(FAST_PATH_MAX_PIPE_FLIGHT) * u32::from(hot.mss) / 2
+                {
+                    self.mark_conn_high_bdp(core_slot as usize);
+                }
                 return None;
             }
         }
@@ -6564,7 +7003,7 @@ impl<P: PacketIo> Network<P> {
                 break;
             }
         }
-        if !self.fast_path_active_flag {
+        if !self.fast_path_drive_active {
             self.set_fast_path_active(true);
         }
         self.fast_path.as_deref_mut().unwrap().stats.tx_fast_writes += 1;
@@ -6656,7 +7095,7 @@ impl<P: PacketIo> Network<P> {
         {
             return None;
         }
-        if !self.fast_path_active_flag {
+        if !self.fast_path_drive_active {
             self.set_fast_path_active(true);
         }
         self.fast_path.as_deref_mut().unwrap().stats.tx_fast_writes += 1;
@@ -7698,7 +8137,14 @@ impl<P: PacketIo> Network<P> {
             if evicted_cs == core_slot {
                 return free;
             }
-            if !self.sync_conn_fast_state_to_cold(evicted_cs).unwrap_or(false) {
+            if !self
+                .sync_conn_fast_state_to_cold_with_reason(
+                    evicted_cs,
+                    self.now,
+                    FastPathExitReason::RetxRingEviction,
+                )
+                .unwrap_or(false)
+            {
                 return free;
             }
             self.fast_path.as_deref_mut().unwrap().stats.retx_ring_evictions += 1;
@@ -7758,6 +8204,9 @@ impl<P: PacketIo> Network<P> {
             if lim.in_flight_segs >= FAST_PATH_MAX_PIPE_FLIGHT {
                 self.fast_path.as_deref_mut().unwrap().stats.tx_fallbacks
                     [FastPathTxFallbackReason::FlightQueueFull.index()] += 1;
+                if lim.flight_bytes >= u32::from(FAST_PATH_MAX_PIPE_FLIGHT) * u32::from(lim.mss) / 2 {
+                    self.mark_conn_high_bdp(core_slot as usize);
+                }
                 return None;
             }
         } else {
@@ -7787,7 +8236,11 @@ impl<P: PacketIo> Network<P> {
         };
         if drain.fallback_to_cold {
             let _ = self.flush_fast_path_staged_only();
-            let _ = self.sync_conn_fast_state_to_cold_at(core_slot, now);
+            let _ = self.sync_conn_fast_state_to_cold_with_reason(
+                core_slot,
+                now,
+                FastPathExitReason::TxFallback,
+            );
         }
         Some(Ok(receipt.accepted))
     }
@@ -7822,6 +8275,13 @@ impl<P: PacketIo> Network<P> {
                 hot.tx_slot & PIPE_SLOT_COUNT_MASK
             };
             if in_flight >= FAST_PATH_MAX_PIPE_FLIGHT {
+                self.fast_path.as_deref_mut().unwrap().stats.tx_fallbacks
+                    [FastPathTxFallbackReason::FlightQueueFull.index()] += 1;
+                if hot.flight_bytes()
+                    >= u32::from(FAST_PATH_MAX_PIPE_FLIGHT) * u32::from(hot.mss) / 2
+                {
+                    self.mark_conn_high_bdp(core_slot as usize);
+                }
                 return None;
             }
         }
@@ -7925,7 +8385,11 @@ impl<P: PacketIo> Network<P> {
             if let Err(err) = self.flush_fast_path_staged_only() {
                 return Some(Err(err));
             }
-            match self.sync_conn_fast_state_to_cold_at(core_slot, now) {
+            match self.sync_conn_fast_state_to_cold_with_reason(
+                core_slot,
+                now,
+                FastPathExitReason::TxFallback,
+            ) {
                 Ok(true) => {}
                 Ok(false) => {
                     return Some(Ok(PushReport {
@@ -8025,7 +8489,11 @@ impl<P: PacketIo> Network<P> {
                 }
                 UnsentTxStatus::FallbackToCold => {
                     let _ = self.flush_fast_path_staged_only()?;
-                    let _ = self.sync_conn_fast_state_to_cold_at(core_slot, now)?;
+                    let _ = self.sync_conn_fast_state_to_cold_with_reason(
+                        core_slot,
+                        now,
+                        FastPathExitReason::TxFallback,
+                    )?;
                     if self
                         .fast_path
                         .as_ref()
@@ -8063,7 +8531,11 @@ impl<P: PacketIo> Network<P> {
             }
             if res.fallback_to_cold {
                 let _ = self.flush_fast_path_staged_only()?;
-                let _ = self.sync_conn_fast_state_to_cold_at(core_slot, now)?;
+                let _ = self.sync_conn_fast_state_to_cold_with_reason(
+                    core_slot,
+                    now,
+                    FastPathExitReason::TxFallback,
+                )?;
             }
             if self
                 .fast_path
@@ -8197,6 +8669,9 @@ impl<P: PacketIo> Network<P> {
             if pipe_room == 0 {
                 self.fast_path.as_deref_mut().unwrap().stats.tx_fallbacks
                     [FastPathTxFallbackReason::FlightQueueFull.index()] += 1;
+                if limits.flight_bytes >= u32::from(FAST_PATH_MAX_PIPE_FLIGHT) * (eff_mss as u32) / 2 {
+                    self.mark_conn_high_bdp(core_slot as usize);
+                }
                 out.fallback_to_cold = true;
                 break;
             }
@@ -10530,11 +11005,12 @@ mod tests {
         now += us_to_ticks(&server, 1_000);
         server.push(s, now).unwrap();
 
-        // Default min_pto_us must respect the >=40 ms RFC 8985 §7.2 delayed-ACK floor.
-        assert!(
-            server.fast_path.as_ref().unwrap().min_pto_us >= ntcp::FAST_PATH_DEFAULT_MIN_PTO_US,
-            "default min_pto_us={}",
-            server.fast_path.as_ref().unwrap().min_pto_us
+        // Ring scan floor matches `fast_path_default_min_pto_us()` (default 2 ms) so
+        // multi-segment full-MSS flights can fire TLP at `2 * SRTT + margin`, while
+        // the single short reply below still respects the RFC 8985 §7.2 delayed-ACK floor.
+        assert_eq!(
+            server.fast_path.as_ref().unwrap().min_pto_us,
+            server.endpoint.fast_path_default_min_pto_us(),
         );
 
         // Round 1: fast RX -> fast TX reply, then DROP the reply on the wire!
@@ -20954,6 +21430,10 @@ mod tests {
                 fqf_after_ramp
             );
         }
+        assert!(
+            !server.has_fast_path_write_work() && !server.has_fast_path_drive_work(),
+            "sole high-BDP bulk flow on cold TCP must bypass both fast write and fast drive paths"
+        );
 
         // Once the effective send window fits within `FAST_PATH_MAX_PIPE_FLIGHT * eff_mss`
         // (e.g. locked `SO_SNDBUF <= 512 KiB`), the connection graduates cleanly and
@@ -20970,5 +21450,230 @@ mod tests {
         let (accepted, _) = server.write_turn(s, &chunk, true, || now).unwrap();
         assert_eq!(accepted, chunk.len());
         assert!(server.fast_path_stats().tx_fast_wire_packets >= fast_before + 40);
+    }
+
+    #[test]
+    fn item1_zero_active_fast_flows_bypasses_fast_rx_and_regraduates_after_recovery() {
+        let (mut client, mut server, c, s, _server_stats, _to_server, _to_client, mut now) =
+            make_eth_bulk_pair(
+                |cfg| {
+                    cfg.tcp.connection.delayed_ack_us = 0;
+                    cfg.tcp.connection.adaptive_ack = false;
+                    cfg.tcp.max_buffer_bytes = 32 * 1024 * 1024;
+                    cfg.tcp.connection.receive_capacity = 1024 * 1024;
+                    cfg.tcp.connection.receive_capacity_max = 2 * 1024 * 1024;
+                },
+                |cfg| {
+                    cfg.tcp.max_buffer_bytes = 32 * 1024 * 1024;
+                    cfg.tcp.connection.send_capacity = 512 * 1024;
+                    cfg.tcp.connection.send_capacity_max = 1024 * 1024;
+                },
+                None,
+                7421,
+            );
+        assert_eq!(server.fast_path_active_flows(), 1);
+        assert!(server.has_active_fast_path_flows());
+
+        // Demote the sole flow via invalidation -> live fast flow count drops to 0,
+        // so `has_active_fast_path_flows()` returns false and pure ACKs bypass `drive_rx_burst_fast_path`.
+        server.endpoint.fast_path_invalidate_all();
+        assert_eq!(server.fast_path_active_flows(), 0);
+        assert!(!server.has_active_fast_path_flows());
+
+        let slot_not_fast_before = server
+            .fast_path_stats()
+            .rx_fallback_count(FastPathRxFallbackReason::SlotNotFast);
+        let mut events = [Event::NetworkStopped; 32];
+        let mut buf = [0u8; 8192];
+        // Keep connection ineligible (`send_buffer = 4 MiB` + `cwnd > fast cap` or cold write in flight)
+        // and send data + receive pure ACKs -> `SlotNotFast` must stay strictly unchanged.
+        let payload = vec![0x77u8; 4096];
+        server.try_write(s, &payload, WriteOptions::default()).unwrap();
+        server.push(s, now).unwrap();
+        now += us_to_ticks(&server, 200);
+        client.drive(now, BUDGET).unwrap();
+        let _ = client.drain_events(&mut events);
+        let _ = client.try_read(c, &mut buf);
+        now += us_to_ticks(&server, 200);
+        server.drive(now, BUDGET).unwrap();
+        let _ = server.drain_events(&mut events);
+        assert_eq!(
+            server
+                .fast_path_stats()
+                .rx_fallback_count(FastPathRxFallbackReason::SlotNotFast),
+            slot_not_fast_before,
+            "pure ACKs with 0 active fast flows must bypass drive_rx_burst_fast_path"
+        );
+
+        // After clean write_turn, the sole flow re-graduates automatically onto `FAST_PATH_OK`.
+        server.write_turn(s, b"regrad", true, || now).unwrap();
+        now += us_to_ticks(&server, 200);
+        client.drive(now, BUDGET).unwrap();
+        let _ = client.drain_events(&mut events);
+        let _ = client.try_read(c, &mut buf);
+        now += us_to_ticks(&server, 200);
+        server.drive(now, BUDGET).unwrap();
+        assert_eq!(server.fast_path_active_flows(), 1);
+        assert!(server.has_active_fast_path_flows());
+    }
+
+    #[test]
+    fn item2_native_tail_loss_fires_tlp_within_two_srtt() {
+        // Test BOTH:
+        //  (a) tail loss while still on FAST_PATH_OK (`force_handoff = false`), and
+        //  (b) tail loss on a connection freshly handed off from FAST_PATH_OK to cold TCP (`force_handoff = true`),
+        // across both `tlp_timer_margin_us = 0` and default `2_000`.
+        let cases = [
+            (0u64, false),
+            (2_000u64, false),
+            (0u64, true),
+            (2_000u64, true),
+        ];
+        for (idx, (margin_us, force_handoff)) in cases.into_iter().enumerate() {
+            let (mut client, mut server, c, s, _server_stats, _to_server, to_client, mut now) =
+                make_eth_bulk_pair(
+                    |cfg| {
+                        cfg.tcp.connection.sack = true;
+                        cfg.tcp.connection.rack = true;
+                        cfg.tcp.connection.delayed_ack_us = 0;
+                        cfg.tcp.connection.adaptive_ack = false;
+                    },
+                    |cfg| {
+                        cfg.tcp.connection.rto_min_us = 200_000;
+                        cfg.tcp.connection.peer_max_ack_delay_us = 499_999;
+                        cfg.tcp.connection.tlp_timer_margin_us = margin_us;
+                        cfg.tcp.connection.sack = true;
+                        cfg.tcp.connection.rack = true;
+                        cfg.tcp.connection.tlp = true;
+                        cfg.tcp.connection.initial_window = ntcp::InitialWindow::Iw10;
+                    },
+                    None,
+                    7430 + idx as u16,
+                );
+            let mut events = [Event::NetworkStopped; 32];
+            let mut buf = [0u8; 32768];
+
+            // Warm up 2 rounds at RTT = 1_000 us (1 ms) so SRTT converges to ~1 ms and server is on FAST_PATH_OK.
+            for _ in 0..2 {
+                client.try_write(c, b"ping", WriteOptions::default()).unwrap();
+                client.push(c, now).unwrap();
+                now += us_to_ticks(&server, 500);
+                server.drive(now, BUDGET).unwrap();
+                let _ = server.drain_events(&mut events);
+                let _ = server.try_read(s, &mut buf);
+                server.write_turn(s, &[0x11u8; 1448], true, || now).unwrap();
+                now += us_to_ticks(&server, 500);
+                client.drive(now, BUDGET).unwrap();
+                let _ = client.drain_events(&mut events);
+                let _ = client.try_read(c, &mut buf);
+                now += us_to_ticks(&server, 500);
+                server.drive(now, BUDGET).unwrap();
+                let _ = server.drain_events(&mut events);
+            }
+            assert_eq!(server.fast_path_active_flows(), 1);
+            let srtt_us = server.transport_info(s).unwrap().rtt_us.unwrap();
+
+            // Transmit 6 full-MSS segments on FAST_PATH_OK.
+            let t_tx = now + us_to_ticks(&server, 500);
+            now = t_tx;
+            let bulk = vec![0x5Au8; 6 * 1448];
+            let (accepted, _) = server.write_turn(s, &bulk, true, || now).unwrap();
+            assert_eq!(accepted, bulk.len());
+            assert_eq!(server.fast_path_active_flows(), 1, "6-segment write must stay on FAST_PATH_OK");
+            let total_pkts = to_client.borrow().len();
+            assert!(total_pkts >= 6, "expected >=6 wire segments, got {total_pkts}");
+
+            // Drop the trailing 3 segments (tail loss!).
+            for _ in 0..3 {
+                to_client.borrow_mut().pop_back();
+            }
+            // Deliver the surviving prefix to client and deliver client's cumulative ACK back to server.
+            now += us_to_ticks(&server, 500);
+            client.drive(now, BUDGET).unwrap();
+            let _ = client.drain_events(&mut events);
+            let _ = client.try_read(c, &mut buf);
+            now += us_to_ticks(&server, 500);
+            let t_ack = now;
+            if force_handoff {
+                // Force an immediate cold handoff right before/around the partial ACK so the
+                // freshly handed-off cold connection owns the remaining 3 tail flights.
+                let core = server.open_core(s).unwrap();
+                assert!(server
+                    .sync_conn_fast_state_to_cold_with_reason(
+                        core.index() as u32,
+                        now,
+                        FastPathExitReason::ApiControl,
+                    )
+                    .unwrap());
+                assert_eq!(server.fast_path_active_flows(), 0);
+            }
+            server.drive(now, BUDGET).unwrap();
+            let _ = server.drain_events(&mut events);
+            if !force_handoff {
+                assert_eq!(server.fast_path_active_flows(), 1, "in-order partial ACK keeps flow on FAST_PATH_OK");
+            }
+            assert_eq!(server.counters().loss_probes, 0);
+            assert_eq!(server.counters().timeouts, 0);
+
+            // Advance to `t_ack + 2 * SRTT + margin + small slack` (still << 200 ms min RTO!).
+            let pto_wait_us = srtt_us * 2 + margin_us + 200;
+            assert!(pto_wait_us < 20_000, "TLP probe must fire well before 200ms RTO");
+            let t_tlp = t_ack + us_to_ticks(&server, pto_wait_us);
+            server.drive(t_tlp, BUDGET).unwrap();
+            if !force_handoff {
+                assert!(
+                    server.fast_path_stats().pto_promotions >= 1,
+                    "fast-path tail loss must promote at PTO for margin_us={margin_us}"
+                );
+            }
+            assert!(
+                server.counters().loss_probes >= 1,
+                "expected TLP probe within ~2*SRTT (margin_us={margin_us}, force_handoff={force_handoff}), got loss_probes={}, timeouts={}",
+                server.counters().loss_probes,
+                server.counters().timeouts
+            );
+            assert_eq!(server.counters().timeouts, 0, "must fire TLP, not RTO");
+            assert!(!to_client.borrow().is_empty(), "TLP probe packet must be transmitted on wire");
+        }
+    }
+
+    #[test]
+    fn item4_native_per_conn_state_and_exit_reject_counters() {
+        let (_client, mut server, _c, s, _server_stats, _to_server, _to_client, _now) =
+            make_eth_bulk_pair(|_| {}, |_| {}, None, 7440);
+
+        let st = server.connection_fast_path_state(s).unwrap();
+        assert_eq!(st.conn_id, Some(s));
+        assert!(st.fast_ok);
+        assert!(st.graduations >= 1);
+        let all = server.fast_path_connection_states();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].conn_id, Some(s));
+
+        // Force an exit via invalidation + verify exact accounting and per-connection state.
+        server.endpoint.fast_path_invalidate_all();
+        let st_after = server.connection_fast_path_state(s).unwrap();
+        assert!(!st_after.fast_ok);
+        assert!(st_after.exits >= 1);
+        assert_eq!(st_after.last_exit_reason, Some(FastPathExitReason::EgressInvalidated));
+
+        // Queue unsent cold data directly into cold Endpoint without pushing, then attempt
+        // graduation -> records `SendOrFlightIneligible` without re-graduating.
+        let core = server.open_core(s).unwrap();
+        server.endpoint.write(core, b"cold-unsent").unwrap();
+        server.maybe_graduate_fast_path(core);
+        let stats = server.fast_path_stats();
+        assert_eq!(
+            stats.graduations,
+            u64::from(stats.active_flows) + stats.total_exits(),
+            "exact exit accounting invariant must always hold"
+        );
+        assert!(
+            stats.graduate_reject_count(FastPathGraduateRejectReason::SendOrFlightIneligible) >= 1
+        );
+        assert_eq!(
+            server.connection_fast_path_state(s).unwrap().last_graduate_reject,
+            Some(FastPathGraduateRejectReason::SendOrFlightIneligible)
+        );
     }
 }

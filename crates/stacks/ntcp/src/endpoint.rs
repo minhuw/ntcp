@@ -2273,6 +2273,7 @@ pub struct Endpoint {
     pub(crate) fast_path_has_pacing: bool,
     pub(crate) fast_path_ack_floor_quarter_us: u32,
     pub(crate) fast_path_rx_frame_truesize: u32,
+    pub(crate) fast_path_diag: crate::fast_path::FastPathEndpointDiag,
 }
 
 // A member of shared buffer memory that goes leaves its group
@@ -2592,6 +2593,7 @@ impl Endpoint {
             fast_path_has_pacing,
             fast_path_ack_floor_quarter_us,
             fast_path_rx_frame_truesize: 0,
+            fast_path_diag: crate::fast_path::FastPathEndpointDiag::default(),
             free,
             listeners,
             listener_generations,
@@ -2934,7 +2936,10 @@ impl Endpoint {
         id: ConnectionId,
         invalidate_undo: bool,
     ) -> Result<&mut Slot, EndpointError> {
-        self.fast_path_ensure_cold_slot(id.slot);
+        self.fast_path_ensure_cold_slot_with_reason(
+            id.slot,
+            crate::FastPathExitReason::EndpointColdControl,
+        );
         let reserved = self.is_output_reserved(id);
         let now = self.now;
         let slot = id.retained_slot_mut(&mut self.slots)?;
@@ -5977,7 +5982,10 @@ impl Endpoint {
                 && address_allowed
                 && !self.slot_output_reserved(index)
             {
-                self.fast_path_ensure_cold_slot(index);
+                self.fast_path_ensure_cold_slot_with_reason(
+                    index,
+                    crate::FastPathExitReason::EndpointColdInput,
+                );
                 let conn = &self.slots[index].as_ref().unwrap().connection;
                 if !conn.reset_pending() {
                     let pseudo = conn.pseudo_header();
@@ -8437,7 +8445,10 @@ impl Endpoint {
     #[inline]
     pub fn stream_io(&mut self, id: ConnectionId) -> Result<StreamIo<'_>, EndpointError> {
         self.slot(id)?;
-        self.fast_path_ensure_cold_slot(id.slot);
+        self.fast_path_ensure_cold_slot_with_reason(
+            id.slot,
+            crate::FastPathExitReason::EndpointColdControl,
+        );
         let reserved = self.has_output_reservations() && self.reservation_owners[id.slot].is_some();
         debug_assert_eq!(reserved, self.is_output_reserved(id));
         Ok(StreamIo {
@@ -8600,7 +8611,7 @@ impl Endpoint {
         };
         self.reject_if_output_reserved(self.id(index))?;
         self.clock(now)?;
-        self.fast_path_drop_slot_egress(index);
+        self.fast_path_drop_slot_egress_with_reason(index, crate::FastPathExitReason::IcmpPtb);
         let accepted = self.slots[index]
             .as_mut()
             .unwrap()
@@ -8628,7 +8639,10 @@ impl Endpoint {
             .validate_pmtud_policy(now, policy)?;
         self.aging_in_reach(policy.search_aging)?;
         self.clock(now)?;
-        self.fast_path_ensure_cold_slot(id.slot);
+        self.fast_path_ensure_cold_slot_with_reason(
+            id.slot,
+            crate::FastPathExitReason::EndpointColdControl,
+        );
         self.slot_mut(id)?
             .connection
             .set_pmtud_policy(now, policy)?;
@@ -9676,6 +9690,10 @@ impl Endpoint {
                     continue;
                 }
             }
+            self.fast_path_ensure_cold_slot_with_reason(
+                index,
+                crate::FastPathExitReason::EndpointColdTimer,
+            );
             self.with_owner_turn(self.id(index), |endpoint, finish| -> Result<(), EndpointError> {
                 let slot = endpoint.slots[index].as_mut().unwrap();
                 let retry = slot.memory_retry.is_some_and(|deadline| deadline <= now);
@@ -10966,7 +10984,10 @@ impl Endpoint {
         reply: ReplyHeader<'_>,
     ) -> Result<Polled, EndpointError> {
         if let Some(id) = selected {
-            self.fast_path_ensure_cold_slot(id.slot);
+            self.fast_path_ensure_cold_slot_with_reason(
+                id.slot,
+                crate::FastPathExitReason::EndpointColdOutput,
+            );
         }
         if self.reservations.is_empty() {
             return Err(Error::InvalidArgument.into());
@@ -11939,7 +11960,10 @@ impl Endpoint {
         shared: Option<&mut Vec<crate::Payload>>,
     ) -> Result<Option<(Transmit, SelectedOutput)>, EndpointError> {
         let index = id.slot;
-        self.fast_path_ensure_cold_slot(index);
+        self.fast_path_ensure_cold_slot_with_reason(
+            index,
+            crate::FastPathExitReason::EndpointColdOutput,
+        );
         let slot = self.slots[index].as_mut().unwrap();
         let output = if let Some(parts) = shared {
             slot.connection.transmit_shared_selected_in(

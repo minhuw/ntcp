@@ -18028,6 +18028,203 @@ impl Connection {
         )
     }
 
+    /// Cold classifier returning the exact [`crate::FastPathGraduateRejectReason`]
+    /// why this connection is currently ineligible for fast-path graduation.
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn fast_path_diagnose_graduate_reject(
+        &self,
+        now: Instant,
+        max_flights: u16,
+        max_payload_per_flight: u16,
+        max_payload_bytes: u32,
+        allow_live_flights: bool,
+        defer_pending_ack: bool,
+    ) -> Option<crate::FastPathGraduateRejectReason> {
+        use crate::FastPathGraduateRejectReason as R;
+
+        if self.state != State::Established
+            || !self.handshake_complete
+            || self.shutdown
+            || self.read_closed
+            || (self.slow_path && self.cold.fin_sequence.is_some())
+        {
+            return Some(R::NotEstablishedOrClosing);
+        }
+        if self.ip_header_len != 20
+            || !matches!(
+                (self.ip.source, self.ip.destination),
+                (core::net::IpAddr::V4(_), core::net::IpAddr::V4(_))
+            )
+        {
+            return Some(R::NotPlainIpv4);
+        }
+        if self.memory_pressure
+            || self.local_resource_active()
+            || self.ack_nomem
+            || self.send_backpressured
+            || self.send_memory_waiting
+        {
+            return Some(R::MemoryPressureOrResource);
+        }
+        if !self.stream_output_only() || self.pending_rst.is_some() {
+            return Some(R::OutputReserved);
+        }
+        let opt_len: usize = if self.timestamps { 12 } else { 0 };
+        let configured_limit = self
+            .configured_path_payload_limit()
+            .saturating_sub(20 + opt_len);
+        let eff_mss = self
+            .mss
+            .min(configured_limit)
+            .min(usize::from(u16::MAX)) as u16;
+        let fast_mss = u32::from(eff_mss.min(crate::fast_path::FAST_PATH_RETX_SLOT_BYTES));
+        let max_fast_window =
+            u32::from(crate::fast_path::FAST_PATH_MAX_PIPE_FLIGHT).saturating_mul(fast_mss);
+        let eff_send_window = self
+            .congestion
+            .cwnd()
+            .min(self.snd_wnd)
+            .min(self.send.capacity().min(u32::MAX as usize) as u32);
+        if eff_mss != 0 && eff_send_window > max_fast_window {
+            return Some(R::WindowExceedsFastCap);
+        }
+        if self.sack_recovery.is_some()
+            || self.sack_post_rto.is_some()
+            || self.prr.is_some()
+            || self.congestion.in_recovery()
+            || self.congestion.ecn_prr_end().is_some()
+            || self.ecn_pause.is_some()
+            || self.ecn_send()
+            || self.ecn_feedback()
+            || self.ecn_echo
+            || self.ecn_cwr_pending
+            || self.consecutive_timeouts != 0
+            || (!allow_live_flights && self.congestion.hystart_in_round_or_css())
+            || (self.slow_path
+                && (self.cold.ecn_backoff.is_some()
+                    || self.cold.tlp_flight.is_some()
+                    || self.cold.tlp_end.is_some()))
+        {
+            return Some(R::RecoveryOrEcn);
+        }
+        if self.receive.has_data()
+            || self.receive.has_held_frames()
+            || self.receive.eof()
+            || self.receive.has_sack_blocks()
+            || self.receive.dsack_pending()
+            || self.receive.has_pending_report()
+            || !self.scoreboard.is_empty()
+        {
+            return Some(R::ReceiveQueueOrSack);
+        }
+        if self.snd_up.is_some()
+            || self.advertised_snd_up.is_some()
+            || self.pmtud_blocks_fast_path()
+            || self.keepalive_active()
+            || self.cork
+            || self.more
+            || self.tx_timestamps_active()
+            || self.has_rx_timestamps
+            || self.timestamp_ambiguous
+            || self.unacked_segments > 1
+            || (self.ack_pending
+                && (!defer_pending_ack
+                    || self.config.delayed_ack_us == 0
+                    || self.last_ack_sent == self.receive.next()))
+            || (self.slow_path && (self.cold.zone.is_some() || self.cold.rcv_up.is_some()))
+        {
+            return Some(R::SocketOrFeatureIneligible);
+        }
+        let timebase = self.config.timebase;
+        let ns_timebase = match timebase.units_per_second {
+            1_000_000 => false,
+            1_000_000_000 => true,
+            _ => return Some(R::TimebaseOrRttRange),
+        };
+        let now_us = timebase.us_from_ticks(now);
+        let last_sent_us = timebase.us_from_ticks(self.last_sent);
+        if self.config.rto_min_us > u64::from(u16::MAX) * 16
+            || now_us.saturating_sub(last_sent_us) >= (1u64 << 31)
+            || timebase.us_from_ticks(self.rto()) > u64::from(u16::MAX) * 16
+        {
+            return Some(R::TimebaseOrRttRange);
+        }
+        if let Some(srtt_t) = self.rtt.srtt() {
+            let max_t = if ns_timebase {
+                2_000_000_000u64
+            } else {
+                60_000_000u64
+            };
+            if srtt_t > max_t || self.rtt.variance() > max_t {
+                return Some(R::TimebaseOrRttRange);
+            }
+        }
+        let flight_bytes = self.snd_nxt.distance_from(self.snd_una);
+        let needs_cc_active =
+            allow_live_flights && (flight_bytes != 0 || self.congestion.hystart_in_round_or_css());
+        let min_cwnd = if !needs_cc_active && self.congestion.is_cubic() {
+            u32::from(eff_mss).saturating_add(1)
+        } else {
+            u32::from(eff_mss)
+        };
+        let peer_shift = if self.scaling { self.peer_scale } else { 0 };
+        if eff_mss == 0
+            || self.snd_wnd < u32::from(eff_mss)
+            || (self.snd_wnd >> peer_shift) > u32::from(u16::MAX)
+            || self.congestion.cwnd() < min_cwnd
+            || self.send.capacity() < usize::from(eff_mss)
+        {
+            return Some(R::WindowOrCwndSmall);
+        }
+        if self.timestamps
+            && self.config.timestamp_bytes_per_tick < u32::from(eff_mss).saturating_mul(2)
+        {
+            return Some(R::SocketOrFeatureIneligible);
+        }
+        let local_shift = if self.scaling { self.local_scale } else { 0 };
+        let candidate =
+            (self.read_window_ceiling() >> local_shift).min(u32::from(u16::MAX)) as u16;
+        let candidate_bytes = u32::from(candidate) << local_shift;
+        let old_wnd = self.receive_window();
+        if old_wnd > candidate_bytes || old_wnd < u32::from(eff_mss) {
+            return Some(R::WindowOrCwndSmall);
+        }
+        if allow_live_flights {
+            if flight_bytes > max_payload_bytes
+                || self.send.len() != flight_bytes as usize
+                || self.send_base != self.snd_una
+                || self.send.has_shared()
+                || self.send.has_ptb_marks()
+                || self.send.record_ends_after(0)
+                || self.persist_deadline.is_some()
+                || !self.rack.valid()
+                || (flight_bytes == 0 && self.rack.len() != 0)
+            {
+                return Some(R::SendOrFlightIneligible);
+            }
+            let per_flight_limit =
+                crate::fast_path::fast_path_flight_payload_limit(eff_mss, max_payload_per_flight);
+            if !self.rack.can_extract_clean_flights_quick(
+                self.snd_una,
+                self.snd_nxt,
+                max_flights,
+                per_flight_limit,
+            ) {
+                return Some(R::SendOrFlightIneligible);
+            }
+        } else if self.send.len() != 0
+            || self.snd_una != self.snd_nxt
+            || self.send_base != self.snd_una
+            || self.rack.len() != 0
+            || !self.rack.valid()
+        {
+            return Some(R::SendOrFlightIneligible);
+        }
+        None
+    }
+
     /// Evaluate all RPC fast-path eligibility invariants and build a 64-byte
     /// [`crate::HotFastPathConn`] snapshot plus cold graduation metadata when eligible.
     pub(crate) fn fast_path_candidate(
@@ -19285,17 +19482,18 @@ impl Connection {
         self.send.finish_append(true, false);
 
         let tcp_hdr_len = if self.timestamps { 32u32 } else { 20u32 };
+        let snd_wnd = self.snd_wnd;
+        let mut rack_flight = 0u32;
+        self.rack.record_submitted_originals_batch(flights.iter().map(|f| {
+            let flen = f.payload.len() as u32;
+            rack_flight = rack_flight.wrapping_add(flen);
+            let in_window = rack_flight <= snd_wnd;
+            (Seq(f.seq_start), Seq(f.seq_end), f.tx_instant, in_window)
+        }));
         let mut running_flight = 0u32;
         for f in flights {
             let flen = f.payload.len() as u32;
             running_flight = running_flight.wrapping_add(flen);
-            let in_window = running_flight <= self.snd_wnd;
-            self.rack.record_submitted_original(
-                Seq(f.seq_start),
-                Seq(f.seq_end),
-                f.tx_instant,
-                in_window,
-            );
             if let Some(p) = &mut self.cold.pmtud {
                 let ip_len = u32::from(self.ip_header_len) + tcp_hdr_len + flen;
                 p.record_fast_flight_if_absent(
@@ -19508,7 +19706,10 @@ impl Connection {
             if self.rto_deadline.is_none() && !self.retx_pending {
                 self.rto_deadline = Some(self.last_sent.saturating_add(self.rto()));
             }
-            let had_tlp = self.tlp_deadline.is_some();
+            let had_tlp = self.tlp_deadline.is_some()
+                || self.tlp_pending
+                || self.cold.tlp_end.is_some()
+                || self.cold.tlp_flight.is_some();
             self.send_deadline = None;
             self.arm_work_with_probe(!had_tlp);
             if !had_tlp && let Some(rto) = self.rto_deadline {

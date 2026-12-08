@@ -270,7 +270,7 @@ impl Endpoint {
         }
         self.slot(id)?;
         self.reject_if_output_reserved(id)?;
-        self.fast_path_drop_slot_egress(id.slot);
+        self.fast_path_drop_slot_egress_with_reason(id.slot, crate::FastPathExitReason::IcmpPtb);
         self.clock(now)?;
         let outcome = self.slots[id.slot]
             .as_mut()
@@ -476,7 +476,7 @@ impl Endpoint {
         }
         self.slot(id)?;
         self.reject_if_output_reserved(id)?;
-        self.fast_path_drop_slot_egress(id.slot);
+        self.fast_path_drop_slot_egress_with_reason(id.slot, crate::FastPathExitReason::IcmpPtb);
         self.clock(now)?;
         if error == crate::NetworkError::SourceQuench {
             return Ok(false);

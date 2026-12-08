@@ -18,11 +18,14 @@ mod toeplitz;
 mod types;
 pub use config::{EthernetNextHop, Link, NetworkConfig};
 pub use flows::{DEFAULT_FLOW_KEY, FlowOwnership, SharedFlowLimits, SharedFlows};
-pub use ntcp::{FAST_PATH_MAX_PIPE_FLIGHT, FastPathRxFallbackReason, FastPathTxFallbackReason};
+pub use ntcp::{
+    FAST_PATH_MAX_PIPE_FLIGHT, FastPathCoreConnState, FastPathExitReason,
+    FastPathGraduateRejectReason, FastPathRxFallbackReason, FastPathTxFallbackReason,
+};
 pub use ntcp_host::{IcmpOutputCounters, IcmpRateLimits, ReassemblyCounters};
 pub use fast_path::{
-    FAST_PATH_RETX_SLOT_BYTES, FAST_PATH_RETX_SLOTS, FAST_PATH_TX_AUTO_FLUSH_THRESHOLD, FastPathDriveSummary,
-    FastPathStats, FastPathReadyEvent,
+    FAST_PATH_RETX_SLOT_BYTES, FAST_PATH_RETX_SLOTS, FAST_PATH_TX_AUTO_FLUSH_THRESHOLD,
+    FastPathConnState, FastPathDriveSummary, FastPathReadyEvent, FastPathStats,
 };
 pub use shared::{SharedNeighborLimits, SharedNeighbors};
 pub use types::*;
@@ -595,6 +598,15 @@ pub struct Network<P: PacketIo> {
     /// Inline fast-path activation flag mirrored from `self.fast_path` so unsupported
     /// or idle networks never dereference `Box<FastPathState>` on hot paths.
     fast_path_active_flag: bool,
+    /// Inline fast-path `drive()` dispatch flag: true while any flow is on `FAST_PATH_OK`
+    /// or residual fast-path queues/rings/handoffs exist; cleared by `drive_fast_enabled`
+    /// once all fast flows demote and drain so cold `drive()` dispatches directly to
+    /// `drive_ethernet_ordinary` in one scalar byte test (zero `Box` loads, zero AVX-512).
+    fast_path_drive_active: bool,
+    /// Number of open Ethernet connections not marked high-BDP (`FAST_PATH_CONN_HIGH_BDP`).
+    /// Drops to `0` once all bulk TX flows outgrow the 1,024-flight fast window so
+    /// cold `write_turn`/`push` skip fast-path hooks and graduation checks completely.
+    fast_path_write_grad_candidates: u32,
     failure: Option<io::Error>,
     // A backend whose received frames are held by reference
     // (`PacketIo::rx_frame_budget`): ¾ of the frame budget, past which an
@@ -1469,6 +1481,8 @@ impl<P: PacketIo> Network<P> {
             stopped: false,
             stopped_event: false,
             fast_path_active_flag: false,
+            fast_path_drive_active: false,
+            fast_path_write_grad_candidates: 0,
             failure: None,
             frame_threshold,
             frame_target,
@@ -1761,6 +1775,13 @@ impl<P: PacketIo> Network<P> {
         debug_assert_eq!(
             self.fast_path_active_flag,
             self.fast_path.as_ref().is_some_and(|r| r.burst_active)
+        );
+        #[cfg(debug_assertions)]
+        debug_assert_eq!(
+            self.fast_path_write_grad_candidates,
+            self.fast_path
+                .as_ref()
+                .map_or(0, |r| r.count_write_grad_tracked())
         );
     }
     fn conn(&self, id: ConnId) -> Result<&Connection> {
@@ -2214,7 +2235,7 @@ impl<P: PacketIo> Network<P> {
             return Err(Error::InvalidHandle);
         }
         let core = c.core;
-        if self.fast_path_active_flag
+        if self.has_active_fast_path_flows()
             && let Some(r) = self.readiness_fast_path(id)
         {
             return Ok(r);
@@ -2330,14 +2351,14 @@ impl<P: PacketIo> Network<P> {
             return Err(Error::Unsupported("native backend transmit timestamps"));
         }
         self.running()?;
-        if self.fast_path.is_some()
+        if self.has_active_fast_path_flows()
             && options.timestamps == TxTimestampRequest::default()
             && !data.is_empty()
             && let Some(res) = self.try_write_fast_path_buffered(id, data)
         {
             return res;
         }
-        if self.fast_path_active_flag {
+        if self.has_active_fast_path_flows() {
             core::hint::cold_path();
             self.sync_fast_path_conn_for_write(id)?;
         }
@@ -2352,10 +2373,6 @@ impl<P: PacketIo> Network<P> {
                 options.timestamps,
             )?
         };
-        if self.fast_path.is_some() {
-            core::hint::cold_path();
-            self.note_write_turn_fast_path_graduation(id, accepted, false);
-        }
         Ok(WriteReceipt {
             accepted,
             range: TxStreamRange {
@@ -2378,7 +2395,7 @@ impl<P: PacketIo> Network<P> {
         push_short: bool,
         now: impl FnOnce() -> Instant,
     ) -> Result<(usize, Option<TimedPush>)> {
-        if self.fast_path.is_some() {
+        if self.has_fast_path_write_work() {
             return self.write_turn_fast_enabled(id, data, push_short, now);
         }
         // Keep the result in the caller so adapters can fill their output directly.
@@ -2404,6 +2421,7 @@ impl<P: PacketIo> Network<P> {
     ) -> Result<(usize, Option<TimedPush>)> {
         let mut now = Some(now);
         if !data.is_empty()
+            && self.has_active_fast_path_flows()
             && let Some(res) = self.write_turn_fast_path(id, data, push_short, &mut now)
         {
             return res;
@@ -2412,17 +2430,11 @@ impl<P: PacketIo> Network<P> {
         self.with_stream_turn(
             #[inline(always)]
             move |net| {
-                let res = net.push_turn::<true, _>(id, write_closed, move |owner, endpoint, _| {
+                net.push_turn::<true, _>(id, write_closed, move |owner, endpoint, _| {
                     let (_, accepted) = owner.write_plain(endpoint, data, false)?;
                     let push = accepted != 0 && (accepted == data.len() || push_short);
                     Ok((accepted, push.then(now)))
-                })?;
-                let pushed_clean = matches!(
-                    res.1,
-                    Some((_, Ok(ref report))) if !report.more && !report.tx_blocked
-                );
-                net.note_write_turn_fast_path_graduation(id, res.0, pushed_clean);
-                Ok(res)
+                })
             },
         )
     }
@@ -2457,7 +2469,7 @@ impl<P: PacketIo> Network<P> {
         bufs: &[std::io::IoSlice<'_>],
     ) -> Result<WriteReceipt> {
         self.running()?;
-        if self.fast_path.is_some()
+        if self.has_active_fast_path_flows()
             && let Some(res) = self.try_write_vectored_fast_path(id, bufs)
         {
             return res;
@@ -2470,7 +2482,7 @@ impl<P: PacketIo> Network<P> {
         id: ConnId,
         bufs: &[std::io::IoSlice<'_>],
     ) -> Result<WriteReceipt> {
-        if self.fast_path_active_flag {
+        if self.has_active_fast_path_flows() {
             core::hint::cold_path();
             self.sync_fast_path_conn_for_write(id)?;
         }
@@ -2742,7 +2754,7 @@ impl<P: PacketIo> Network<P> {
             return Ok(ReadFramesOutcome::EmptyBuffer);
         }
         let core = c.core;
-        if self.fast_path_burst_active()
+        if self.has_active_fast_path_flows()
             && self
                 .endpoint
                 .fast_path_slot_hot(core.index() as u32)
@@ -2821,7 +2833,7 @@ impl<P: PacketIo> Network<P> {
                 && state == State::Established
                 && !unread
             {
-                self.maybe_graduate_fast_path(core);
+                self.note_read_fast_path_graduation(core, false);
             }
             return match err {
                 Some(error) => Err(error),
@@ -3014,11 +3026,12 @@ impl<P: PacketIo> Network<P> {
             return Ok(report(len, cursor, metadata));
         }
         self.running()?;
+        let has_fast_flows = FAST_PATH && self.has_active_fast_path_flows();
         let c = id.connection_mut(self.instance, &mut self.connections)?;
         if c.close_requested || c.abort_requested || c.released {
             return Err(Error::InvalidHandle);
         }
-        let c = if FAST_PATH && self.fast_path_active_flag {
+        let c = if has_fast_flows {
             if !out.is_empty()
                 && self
                     .endpoint
@@ -3136,7 +3149,7 @@ impl<P: PacketIo> Network<P> {
     // may still copy it; the remaining suffix stays in the caller's Payload.
     pub fn try_write_shared(&mut self, id: ConnId, payload: &mut Payload) -> Result<WriteReceipt> {
         self.running()?;
-        if self.fast_path_active_flag {
+        if self.has_active_fast_path_flows() {
             core::hint::cold_path();
             self.sync_fast_path_conn_for_write(id)?;
         }
@@ -3185,6 +3198,7 @@ impl<P: PacketIo> Network<P> {
         if enabled {
             self.conn_mut(id)?.nodelay_push = true;
         }
+        self.clear_conn_reject_logged(core.index());
         self.maybe_graduate_fast_path(core);
         Ok(())
     }
@@ -3219,6 +3233,8 @@ impl<P: PacketIo> Network<P> {
         let result = self.endpoint.set_send_buffer(core, bytes);
         if result.is_ok() {
             self.update_fast_path_send_cap(core, bytes);
+            self.clear_conn_high_bdp(core.index(), true);
+            self.clear_conn_reject_logged(core.index());
             self.maybe_graduate_fast_path(core);
         }
         // Whatever the setter gave back wakes the group's waiting writers.
@@ -3252,6 +3268,7 @@ impl<P: PacketIo> Network<P> {
         }
         let result = self.endpoint.set_receive_buffer(core, bytes);
         if result.is_ok() {
+            self.clear_conn_reject_logged(core.index());
             self.maybe_graduate_fast_path(core);
         }
         self.wake_members_for_memory();
@@ -3496,7 +3513,7 @@ impl<P: PacketIo> Network<P> {
         {
             return false;
         }
-        if self.fast_path_active_flag
+        if self.has_active_fast_path_flows()
             && phases == 0
             && let Some(fp) = self.fast_path.as_deref()
             && let Some(w) = fast_path::fast_path_writable_override_parts(
@@ -3536,7 +3553,7 @@ impl<P: PacketIo> Network<P> {
         {
             return false;
         }
-        if self.fast_path_active_flag
+        if self.has_active_fast_path_flows()
             && phases == 0
             && let Some(fp) = self.fast_path.as_deref()
             && let Some(w) = fast_path::fast_path_writable_override_parts(

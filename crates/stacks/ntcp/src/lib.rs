@@ -86,10 +86,11 @@ pub use fast_path::{
     FAST_PATH_FLAG_ACK_DELAYED, FAST_PATH_FLAG_ACK_PENDING, FAST_PATH_FLAG_HAS_COLD, FAST_PATH_FLAG_HAS_FLIGHT,
     FAST_PATH_FLAG_SCALING, FAST_PATH_FLAG_TIMESTAMPS, FAST_PATH_FLAG_TX_CSUM_OFFLOAD, FAST_PATH_LOCAL_SCALE_MASK,
     FAST_PATH_LOCAL_SCALE_SHIFT, FAST_PATH_MAX_PIPE_FLIGHT, FAST_PATH_MIN_RTT_COLD, FAST_PATH_NONE_U16,
-    FAST_PATH_PEER_SCALE_MASK, FAST_PATH_PEER_SCALE_SHIFT, FAST_PATH_STATE_MASK, FAST_PATH_STATE_SHIFT, FastPathDemuxKey,
-    FastPathExtractedFlight, FastPathFlightSlice, FastPathMultiTxPrepared, FastPathPipeAckPrepared,
-    FastPathPipeRxOutcome, FastPathPipeTxOutcome, FastPathPipeTxPrepared, FastPathRxFallbackReason,
-    FastPathRxOutcome, FastPathSlowSync, FastPathTxFallbackReason, FastPathTxLimits, FastPathTxOutcome,
+    FAST_PATH_PEER_SCALE_MASK, FAST_PATH_PEER_SCALE_SHIFT, FAST_PATH_STATE_MASK, FAST_PATH_STATE_SHIFT,
+    FastPathCoreConnState, FastPathDemuxKey, FastPathExitReason, FastPathExtractedFlight, FastPathFlightSlice,
+    FastPathGraduateRejectReason, FastPathMultiTxPrepared, FastPathPipeAckPrepared, FastPathPipeRxOutcome,
+    FastPathPipeTxOutcome, FastPathPipeTxPrepared, FastPathRxFallbackReason, FastPathRxOutcome, FastPathSlowSync,
+    FastPathTxFallbackReason, FastPathTxLimits, FastPathTxOutcome,
 };
 mod sack;
 mod schedule;

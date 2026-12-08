@@ -104,6 +104,35 @@ const PRED_HDR_MASK: u32 = 0xfff7_0000;
 /// Aligned RFC 7323 Timestamp option header `[NOP=1, NOP=1, Kind=8, Len=10]`.
 const ALIGNED_TSOPT_WORD: u32 = 0x0101_080a;
 
+/// Parse RFC 9293 §3.1 / RFC 7323 valid 12-byte TCP option blocks carrying ONLY
+/// a single Timestamp option in non-Linux padding order (zero hot-path cost on
+/// the common `[NOP, NOP, TS]` layout):
+/// - `[TS(10), EOL(0), _]` (e.g., TAS, lwIP, mTCP — RFC 9293 §3.1: EOL ends options)
+/// - `[TS(10), NOP(1), EOL(0) | NOP(1)]`
+/// - `[NOP(1), TS(10), EOL(0) | NOP(1)]`
+#[cold]
+#[inline(never)]
+fn parse_alt_12b_tsopt(opt: &[u8; 12]) -> Option<(u32, u32)> {
+    if opt[0] == 0x08 && opt[1] == 0x0a {
+        if opt[10] == 0x00 || (opt[10] == 0x01 && (opt[11] == 0x00 || opt[11] == 0x01)) {
+            let ts_val = u32::from_be_bytes([opt[2], opt[3], opt[4], opt[5]]);
+            let ts_ecr = u32::from_be_bytes([opt[6], opt[7], opt[8], opt[9]]);
+            return Some((ts_val, ts_ecr));
+        }
+        return None;
+    }
+    if opt[0] == 0x01
+        && opt[1] == 0x08
+        && opt[2] == 0x0a
+        && (opt[11] == 0x00 || opt[11] == 0x01)
+    {
+        let ts_val = u32::from_be_bytes([opt[3], opt[4], opt[5], opt[6]]);
+        let ts_ecr = u32::from_be_bytes([opt[7], opt[8], opt[9], opt[10]]);
+        return Some((ts_val, ts_ecr));
+    }
+    None
+}
+
 /// Maximum RTT sample accepted on the fast path in microsecond timebase (60 s).
 const MAX_FAST_RTT_US: u32 = 60_000_000;
 /// Maximum RTT sample accepted on the fast path in nanosecond timebase (2 s,
@@ -421,6 +450,182 @@ impl FastPathTxFallbackReason {
     }
 }
 
+/// Structured reason why a connection exited `FAST_PATH_OK`.
+///
+/// Every decrement of `Endpoint::fast_path_active` records exactly one reason,
+/// maintaining the exact accounting invariant `graduations == active_flows + sum(exits)`.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum FastPathExitReason {
+    RxFallback = 0,
+    TxFallback = 1,
+    RetxRingEviction = 2,
+    PtoPromotion = 3,
+    DelackPromotion = 4,
+    IcmpPtb = 5,
+    ApiControl = 6,
+    MemoryPressure = 7,
+    EgressInvalidated = 8,
+    EndpointColdInput = 9,
+    EndpointColdOutput = 10,
+    EndpointColdTimer = 11,
+    EndpointColdControl = 12,
+    ConnectionClosed = 13,
+}
+
+impl FastPathExitReason {
+    pub const COUNT: usize = 14;
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::RxFallback,
+        Self::TxFallback,
+        Self::RetxRingEviction,
+        Self::PtoPromotion,
+        Self::DelackPromotion,
+        Self::IcmpPtb,
+        Self::ApiControl,
+        Self::MemoryPressure,
+        Self::EgressInvalidated,
+        Self::EndpointColdInput,
+        Self::EndpointColdOutput,
+        Self::EndpointColdTimer,
+        Self::EndpointColdControl,
+        Self::ConnectionClosed,
+    ];
+
+    #[inline(always)]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::RxFallback => "rx_fallback",
+            Self::TxFallback => "tx_fallback",
+            Self::RetxRingEviction => "retx_ring_eviction",
+            Self::PtoPromotion => "pto_promotion",
+            Self::DelackPromotion => "delack_promotion",
+            Self::IcmpPtb => "icmp_ptb",
+            Self::ApiControl => "api_control",
+            Self::MemoryPressure => "memory_pressure",
+            Self::EgressInvalidated => "egress_invalidated",
+            Self::EndpointColdInput => "endpoint_cold_input",
+            Self::EndpointColdOutput => "endpoint_cold_output",
+            Self::EndpointColdTimer => "endpoint_cold_timer",
+            Self::EndpointColdControl => "endpoint_cold_control",
+            Self::ConnectionClosed => "connection_closed",
+        }
+    }
+}
+
+/// Structured reason why a fast-path graduation or re-graduation attempt was rejected.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum FastPathGraduateRejectReason {
+    InactiveSlot = 0,
+    WriteWaiting = 1,
+    PendingFastState = 2,
+    NotEstablishedOrClosing = 3,
+    NotPlainIpv4 = 4,
+    MemoryPressureOrResource = 5,
+    OutputReserved = 6,
+    SendOrFlightIneligible = 7,
+    ReceiveQueueOrSack = 8,
+    RecoveryOrEcn = 9,
+    WindowExceedsFastCap = 10,
+    WindowOrCwndSmall = 11,
+    SocketOrFeatureIneligible = 12,
+    TimebaseOrRttRange = 13,
+    RetxRingFull = 14,
+    EgressPrepareFailed = 15,
+    DemuxTableFull = 16,
+}
+
+impl FastPathGraduateRejectReason {
+    pub const COUNT: usize = 17;
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::InactiveSlot,
+        Self::WriteWaiting,
+        Self::PendingFastState,
+        Self::NotEstablishedOrClosing,
+        Self::NotPlainIpv4,
+        Self::MemoryPressureOrResource,
+        Self::OutputReserved,
+        Self::SendOrFlightIneligible,
+        Self::ReceiveQueueOrSack,
+        Self::RecoveryOrEcn,
+        Self::WindowExceedsFastCap,
+        Self::WindowOrCwndSmall,
+        Self::SocketOrFeatureIneligible,
+        Self::TimebaseOrRttRange,
+        Self::RetxRingFull,
+        Self::EgressPrepareFailed,
+        Self::DemuxTableFull,
+    ];
+
+    #[inline(always)]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::InactiveSlot => "inactive_slot",
+            Self::WriteWaiting => "write_waiting",
+            Self::PendingFastState => "pending_fast_state",
+            Self::NotEstablishedOrClosing => "not_established_or_closing",
+            Self::NotPlainIpv4 => "not_plain_ipv4",
+            Self::MemoryPressureOrResource => "memory_pressure_or_resource",
+            Self::OutputReserved => "output_reserved",
+            Self::SendOrFlightIneligible => "send_or_flight_ineligible",
+            Self::ReceiveQueueOrSack => "receive_queue_or_sack",
+            Self::RecoveryOrEcn => "recovery_or_ecn",
+            Self::WindowExceedsFastCap => "window_exceeds_fast_cap",
+            Self::WindowOrCwndSmall => "window_or_cwnd_small",
+            Self::SocketOrFeatureIneligible => "socket_or_feature_ineligible",
+            Self::TimebaseOrRttRange => "timebase_or_rtt_range",
+            Self::RetxRingFull => "retx_ring_full",
+            Self::EgressPrepareFailed => "egress_prepare_failed",
+            Self::DemuxTableFull => "demux_table_full",
+        }
+    }
+}
+
+/// Cold diagnostic snapshot of one connection slot's core fast-path state.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct FastPathCoreConnState {
+    pub fast_ok: bool,
+    pub sync_pending: bool,
+    pub has_flight: bool,
+    pub pipe_mode: bool,
+    pub egress_armed: bool,
+    pub in_flight_segs: u16,
+    pub flight_bytes: u32,
+    pub graduations: u32,
+    pub exits: u32,
+    pub graduate_rejects: u32,
+    pub last_exit_reason: Option<FastPathExitReason>,
+    pub last_graduate_reject: Option<FastPathGraduateRejectReason>,
+}
+
+/// Cold endpoint-wide fast-path lifecycle counters (updated only on graduation,
+/// exit, and graduation-rejection paths — zero cost on steady-state fast hits).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FastPathEndpointDiag {
+    pub(crate) graduations: u64,
+    pub(crate) exits: [u64; FastPathExitReason::COUNT],
+    pub(crate) graduate_rejects: [u64; FastPathGraduateRejectReason::COUNT],
+}
+
+impl Default for FastPathEndpointDiag {
+    fn default() -> Self {
+        Self {
+            graduations: 0,
+            exits: [0; FastPathExitReason::COUNT],
+            graduate_rejects: [0; FastPathGraduateRejectReason::COUNT],
+        }
+    }
+}
+
 /// One unacknowledged pipelined fast-path TX reply slice passed to
 /// `Endpoint::fast_path_inject_flights` on fallback or timeout promotion.
 #[derive(Clone, Copy, Debug)]
@@ -603,7 +808,11 @@ pub(crate) struct FastPathPipeFlightMeta {
 }
 
 /// Lower bound (microseconds) for the O(1) FIFO oldest-slot timeout check.
-pub const FAST_PATH_DEFAULT_MIN_PTO_US: u32 = 40_000;
+/// Matches the default `tlp_timer_margin_us` (`2 ms`) so multi-segment full-MSS
+/// flights can promote at `2 * SRTT + margin` without waiting for a single-packet
+/// delayed-ACK floor, while per-connection `fast_path_effective_pto_us()` still
+/// applies `srtt + peer_max_ack_delay_us` to single/short-segment flights.
+pub const FAST_PATH_DEFAULT_MIN_PTO_US: u32 = 2_000;
 
 /// Snapshot synchronized from `HotFastPathConn` back into cold `Connection` state
 /// whenever a connection exits `FAST_PATH_OK`.
@@ -688,6 +897,14 @@ pub(crate) struct FastPathSlotMeta {
     /// Exact low-bit remainder of an unscaled RFC 7323 SYN-ACK `snd_wnd`
     /// (`snd_wnd % (1 << peer_scale)`), cleared to 0 on the first scaled ACK.
     pub(crate) snd_wnd_unscaled_rem: u16,
+    /// Per-connection lifecycle diagnostics (updated only on cold transitions).
+    pub(crate) graduations: u32,
+    pub(crate) exits: u32,
+    pub(crate) graduate_rejects: u32,
+    pub(crate) last_exit_reason: Option<FastPathExitReason>,
+    pub(crate) last_graduate_reject: Option<FastPathGraduateRejectReason>,
+    /// Optional adapter-supplied cause for the immediately following fast-to-cold exit.
+    pub(crate) pending_exit_reason: Option<FastPathExitReason>,
     pub(crate) pipe_flights: alloc::collections::VecDeque<FastPathPipeFlightMeta>,
 }
 
@@ -733,6 +950,12 @@ impl Default for FastPathSlotMeta {
             pacing_deadline: None,
             adaptive_departure_needed: false,
             snd_wnd_unscaled_rem: 0,
+            graduations: 0,
+            exits: 0,
+            graduate_rejects: 0,
+            last_exit_reason: None,
+            last_graduate_reject: None,
+            pending_exit_reason: None,
             pipe_flights: alloc::collections::VecDeque::new(),
         }
     }
@@ -907,8 +1130,10 @@ impl Endpoint {
 
         let mut ts_val = 0u32;
         let mut ts_ecr = 0u32;
+        let mut ts_hdr = ALIGNED_TSOPT_WORD;
+        let bad_no_ts = bad;
         if has_ts {
-            let ts_hdr =
+            ts_hdr =
                 u32::from_be_bytes([tcp_bytes[20], tcp_bytes[21], tcp_bytes[22], tcp_bytes[23]]);
             ts_val =
                 u32::from_be_bytes([tcp_bytes[24], tcp_bytes[25], tcp_bytes[26], tcp_bytes[27]]);
@@ -926,15 +1151,30 @@ impl Endpoint {
         let local_shift = (hot_flags >> FAST_PATH_LOCAL_SCALE_SHIFT) & 0xF;
         let candidate_bytes = u32::from(hot.rcv_wnd_wire) << local_shift;
         let new_deficit = u32::from(hot.rcv_wnd_deficit).wrapping_add(req_len as u32);
+        let mut rx_wnd_bad = 0u32;
         if req_len != 0 {
-            bad |= (hot_flags & FAST_PATH_FLAG_ACK_DELAYED)
+            rx_wnd_bad = (hot_flags & FAST_PATH_FLAG_ACK_DELAYED)
                 | u32::from(hot.rcv_wnd_deficit == u16::MAX)
                 | u32::from(new_deficit >= candidate_bytes)
                 | u32::from(new_deficit >= u32::from(u16::MAX))
                 | u32::from((hot_flags & FAST_PATH_FLAG_RCV_GROW_NEEDED) != 0 && req_len >= 128);
+            bad |= rx_wnd_bad;
         }
         if bad != 0 {
-            return FastPathRxOutcome::SlowPath;
+            if has_ts
+                && ts_hdr != ALIGNED_TSOPT_WORD
+                && (bad_no_ts | rx_wnd_bad) == 0
+                && let Some(opt12) = tcp_bytes.get(20..32).and_then(|s| <[u8; 12]>::try_from(s).ok())
+                && let Some((alt_val, alt_ecr)) = parse_alt_12b_tsopt(&opt12)
+            {
+                ts_val = alt_val;
+                ts_ecr = alt_ecr;
+                let paws_fail = ts_val.wrapping_sub(hot.ts_recent) >> 31;
+                bad = paws_fail;
+            }
+            if bad != 0 {
+                return FastPathRxOutcome::SlowPath;
+            }
         }
 
         // Adaptive delayed-ACK spacing check before mutating `hot`: if `gap`
@@ -1364,6 +1604,7 @@ impl Endpoint {
         let mut ts_ecr = 0u32;
         let mut ts_hdr = ALIGNED_TSOPT_WORD;
         let mut paws_fail = 0u32;
+        let bad_no_ts = bad;
         if has_ts {
             ts_hdr =
                 u32::from_be_bytes([tcp_bytes[20], tcp_bytes[21], tcp_bytes[22], tcp_bytes[23]]);
@@ -1389,26 +1630,39 @@ impl Endpoint {
         bad |= u32::from(rcv_wnd_exhausted);
 
         if bad != 0 {
-            let reason = Self::fast_path_classify_rx_fallback(
-                hot,
-                key,
-                pkt_ports,
-                word3,
-                expected_hdr,
-                has_ts,
-                ts_hdr,
-                paws_fail,
-                seq,
-                acked_bytes,
-                flight_bytes,
-                dup_ack,
-                pkt_snd_wnd,
-                req_len,
-                rcv_wnd_exhausted,
-                false,
-                single_rtt_overflow,
-            );
-            return FastPathPipeRxOutcome::SlowPath(reason);
+            if has_ts
+                && ts_hdr != ALIGNED_TSOPT_WORD
+                && let Some(opt12) = tcp_bytes.get(20..32).and_then(|s| <[u8; 12]>::try_from(s).ok())
+                && let Some((alt_val, alt_ecr)) = parse_alt_12b_tsopt(&opt12)
+            {
+                ts_val = alt_val;
+                ts_ecr = alt_ecr;
+                ts_hdr = ALIGNED_TSOPT_WORD;
+                paws_fail = ts_val.wrapping_sub(hot.ts_recent) >> 31;
+                bad = bad_no_ts | paws_fail | u32::from(rcv_wnd_exhausted);
+            }
+            if bad != 0 {
+                let reason = Self::fast_path_classify_rx_fallback(
+                    hot,
+                    key,
+                    pkt_ports,
+                    word3,
+                    expected_hdr,
+                    has_ts,
+                    ts_hdr,
+                    paws_fail,
+                    seq,
+                    acked_bytes,
+                    flight_bytes,
+                    dup_ack,
+                    pkt_snd_wnd,
+                    req_len,
+                    rcv_wnd_exhausted,
+                    false,
+                    single_rtt_overflow,
+                );
+                return FastPathPipeRxOutcome::SlowPath(reason);
+            }
         }
 
         // Pre-validate multi-flight RTT range BEFORE mutating any state.
@@ -2891,20 +3145,36 @@ impl Endpoint {
         payload_buf: &mut [u8],
     ) -> Option<usize> {
         let idx = id.index();
-        if neigh_id == FAST_PATH_NONE_U16 || self.memory_pressure() {
+        if neigh_id == FAST_PATH_NONE_U16 {
+            self.record_fast_path_graduate_reject(idx, FastPathGraduateRejectReason::EgressPrepareFailed);
             return None;
         }
-        if self
-            .hot_fast_path
-            .get(idx)
-            .is_none_or(|h| h.fast_ok() || h.has_flight())
-            || self.fast_path_cold_meta[idx].sync_pending
-            || self.slot_output_reserved(idx)
-        {
+        if self.memory_pressure() {
+            self.record_fast_path_graduate_reject(
+                idx,
+                FastPathGraduateRejectReason::MemoryPressureOrResource,
+            );
+            return None;
+        }
+        if self.hot_fast_path.get(idx).is_none() {
+            return None;
+        }
+        if self.hot_fast_path[idx].fast_ok() {
+            return None;
+        }
+        if self.hot_fast_path[idx].has_flight() || self.fast_path_cold_meta[idx].sync_pending {
+            self.record_fast_path_graduate_reject(idx, FastPathGraduateRejectReason::PendingFastState);
+            return None;
+        }
+        if self.slot_output_reserved(idx) {
+            self.record_fast_path_graduate_reject(idx, FastPathGraduateRejectReason::OutputReserved);
             return None;
         }
         {
-            let s = self.slots.get_mut(idx)?.as_mut()?;
+            let Some(s) = self.slots.get_mut(idx).and_then(Option::as_mut) else {
+                self.record_fast_path_graduate_reject(idx, FastPathGraduateRejectReason::InactiveSlot);
+                return None;
+            };
             if s.generation != id.generation()
                 || !s.mapped
                 || s.released
@@ -2912,6 +3182,14 @@ impl Endpoint {
                 || !s.ipv4_options.is_empty()
                 || s.memory_retry.is_some()
             {
+                let reason = if s.memory_retry.is_some() {
+                    FastPathGraduateRejectReason::MemoryPressureOrResource
+                } else if !s.ipv4_options.is_empty() {
+                    FastPathGraduateRejectReason::NotPlainIpv4
+                } else {
+                    FastPathGraduateRejectReason::InactiveSlot
+                };
+                self.record_fast_path_graduate_reject(idx, reason);
                 return None;
             }
             // Pressure has cleared (`!self.memory_pressure()` above).
@@ -2922,7 +3200,7 @@ impl Endpoint {
         // flights from `Rack`, and copy exact contiguous payload bytes into
         // `payload_buf` before mutating ANY endpoint or connection state.
         let effective_now = self.now;
-        let (mut hot, cand, count) = self.slots[idx]
+        let Some((mut hot, cand, count)) = self.slots[idx]
             .as_ref()
             .unwrap()
             .connection
@@ -2936,7 +3214,24 @@ impl Endpoint {
                 max_payload_per_flight,
                 out_flights,
                 payload_buf,
-            )?;
+            )
+        else {
+            let reason = self.slots[idx]
+                .as_ref()
+                .unwrap()
+                .connection
+                .fast_path_diagnose_graduate_reject(
+                    effective_now,
+                    out_flights.len().min(usize::from(u16::MAX)) as u16,
+                    max_payload_per_flight,
+                    payload_buf.len().min(u32::MAX as usize) as u32,
+                    true,
+                    true,
+                )
+                .unwrap_or(FastPathGraduateRejectReason::SendOrFlightIneligible);
+            self.record_fast_path_graduate_reject(idx, reason);
+            return None;
+        };
 
         // Pre-reserve `pipe_flights` and register demux entry before any
         // cold `SendBuffer`/`Rack` mutation so OOM or table-full leaves zero changes.
@@ -2947,6 +3242,10 @@ impl Endpoint {
                 .try_reserve(need)
                 .is_err()
             {
+                self.record_fast_path_graduate_reject(
+                    idx,
+                    FastPathGraduateRejectReason::MemoryPressureOrResource,
+                );
                 return None;
             }
         }
@@ -2959,6 +3258,7 @@ impl Endpoint {
                 self.fast_path_demux.remove(0, old_key);
             }
             if !self.fast_path_demux.insert(0, key, idx as u32) {
+                self.record_fast_path_graduate_reject(idx, FastPathGraduateRejectReason::DemuxTableFull);
                 return None;
             }
             self.fast_path_cold_meta[idx].demux_key = Some(key);
@@ -3065,8 +3365,177 @@ impl Endpoint {
         self.output.remove(idx);
 
         self.hot_fast_path[idx] = hot;
-        self.fast_path_active += 1;
+        self.record_fast_path_graduation(idx);
         Some(count)
+    }
+
+    /// Live count of connections currently armed on `FAST_PATH_OK`.
+    #[inline(always)]
+    pub fn fast_path_active_count(&self) -> usize {
+        self.fast_path_active
+    }
+
+    /// Live count of connections parked in OOM-blocked `sync_pending`.
+    #[inline(always)]
+    pub fn fast_path_sync_pending_count(&self) -> usize {
+        self.fast_path_sync_pending
+    }
+
+    /// Cumulative number of `FAST_PATH_OK` graduations on this `Endpoint`.
+    #[inline]
+    pub fn fast_path_graduations(&self) -> u64 {
+        self.fast_path_diag.graduations
+    }
+
+    /// Cumulative per-reason exits from `FAST_PATH_OK` on this `Endpoint`.
+    #[inline]
+    pub fn fast_path_exits(&self) -> [u64; FastPathExitReason::COUNT] {
+        self.fast_path_diag.exits
+    }
+
+    /// Cumulative per-reason graduation / re-graduation rejections on this `Endpoint`.
+    #[inline]
+    pub fn fast_path_graduate_rejects(&self) -> [u64; FastPathGraduateRejectReason::COUNT] {
+        self.fast_path_diag.graduate_rejects
+    }
+
+    /// Tag the adapter-level reason for the immediately following fast-to-cold
+    /// exit of `slot` (consumed on the next decrement of `fast_path_active`).
+    #[inline]
+    pub fn fast_path_note_next_exit_reason(&mut self, slot: u32, reason: FastPathExitReason) {
+        if let Some(meta) = self.fast_path_cold_meta.get_mut(slot as usize) {
+            meta.pending_exit_reason = Some(reason);
+        }
+    }
+
+    /// Record an adapter-side graduation rejection for `id` (or slot-less if invalid).
+    #[cold]
+    #[inline(never)]
+    pub fn fast_path_record_graduate_reject(
+        &mut self,
+        id: ConnectionId,
+        reason: FastPathGraduateRejectReason,
+    ) {
+        let idx = id.index();
+        if self
+            .slots
+            .get(idx)
+            .and_then(Option::as_ref)
+            .is_some_and(|s| s.generation == id.generation())
+        {
+            self.record_fast_path_graduate_reject(idx, reason);
+        } else {
+            self.fast_path_diag.graduate_rejects[reason.index()] += 1;
+        }
+    }
+
+    /// Cold classifier returning why `id` is currently ineligible for fast-path
+    /// graduation (used after quick pre-checks return `false`).
+    #[cold]
+    #[inline(never)]
+    pub fn fast_path_diagnose_graduate_reject(
+        &self,
+        id: ConnectionId,
+        max_flights: u16,
+        max_payload_per_flight: u16,
+        max_payload_bytes: u32,
+        allow_live_flights: bool,
+    ) -> FastPathGraduateRejectReason {
+        let idx = id.index();
+        if self.memory_pressure() {
+            return FastPathGraduateRejectReason::MemoryPressureOrResource;
+        }
+        let Some(slot) = self.slots.get(idx).and_then(Option::as_ref) else {
+            return FastPathGraduateRejectReason::InactiveSlot;
+        };
+        if slot.generation != id.generation()
+            || !slot.mapped
+            || slot.released
+            || slot.listener.is_some()
+        {
+            return FastPathGraduateRejectReason::InactiveSlot;
+        }
+        if !slot.ipv4_options.is_empty() {
+            return FastPathGraduateRejectReason::NotPlainIpv4;
+        }
+        if slot.memory_retry.is_some() {
+            return FastPathGraduateRejectReason::MemoryPressureOrResource;
+        }
+        if self.hot_fast_path[idx].has_flight() || self.fast_path_cold_meta[idx].sync_pending {
+            return FastPathGraduateRejectReason::PendingFastState;
+        }
+        if self.slot_output_reserved(idx) {
+            return FastPathGraduateRejectReason::OutputReserved;
+        }
+        slot.connection
+            .fast_path_diagnose_graduate_reject(
+                self.now,
+                max_flights,
+                max_payload_per_flight,
+                max_payload_bytes,
+                allow_live_flights,
+                true,
+            )
+            .unwrap_or(FastPathGraduateRejectReason::SendOrFlightIneligible)
+    }
+
+    /// Cold diagnostic snapshot of one live connection's core fast-path state.
+    #[inline]
+    pub fn fast_path_conn_state(&self, id: ConnectionId) -> Option<FastPathCoreConnState> {
+        let idx = id.index();
+        let s = self.slots.get(idx)?.as_ref()?;
+        if s.generation != id.generation() || s.released {
+            return None;
+        }
+        let hot = self.hot_fast_path.get(idx)?;
+        let meta = self.fast_path_cold_meta.get(idx)?;
+        Some(FastPathCoreConnState {
+            fast_ok: hot.fast_ok(),
+            sync_pending: meta.sync_pending,
+            has_flight: hot.has_flight(),
+            pipe_mode: meta.pipe_mode,
+            egress_armed: meta.neigh_id != FAST_PATH_NONE_U16,
+            in_flight_segs: pipe_slot_in_flight(hot),
+            flight_bytes: if hot.has_flight() { hot.flight_bytes() } else { 0 },
+            graduations: meta.graduations,
+            exits: meta.exits,
+            graduate_rejects: meta.graduate_rejects,
+            last_exit_reason: meta.last_exit_reason,
+            last_graduate_reject: meta.last_graduate_reject,
+        })
+    }
+
+    #[inline(always)]
+    fn record_fast_path_graduation(&mut self, index: usize) {
+        self.fast_path_active += 1;
+        self.fast_path_diag.graduations += 1;
+        let meta = &mut self.fast_path_cold_meta[index];
+        meta.graduations = meta.graduations.saturating_add(1);
+        meta.pending_exit_reason = None;
+    }
+
+    #[inline(always)]
+    fn record_fast_path_exit(&mut self, index: usize, default_reason: FastPathExitReason) {
+        self.fast_path_active = self.fast_path_active.saturating_sub(1);
+        let meta = &mut self.fast_path_cold_meta[index];
+        let reason = meta.pending_exit_reason.take().unwrap_or(default_reason);
+        meta.exits = meta.exits.saturating_add(1);
+        meta.last_exit_reason = Some(reason);
+        self.fast_path_diag.exits[reason.index()] += 1;
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn record_fast_path_graduate_reject(
+        &mut self,
+        index: usize,
+        reason: FastPathGraduateRejectReason,
+    ) {
+        self.fast_path_diag.graduate_rejects[reason.index()] += 1;
+        if let Some(meta) = self.fast_path_cold_meta.get_mut(index) {
+            meta.graduate_rejects = meta.graduate_rejects.saturating_add(1);
+            meta.last_graduate_reject = Some(reason);
+        }
     }
 
     /// Install a validated `ntcp-host` `EgressPrefix` index and path TCP budget
@@ -3086,7 +3555,7 @@ impl Endpoint {
             return;
         }
         if neigh_id == FAST_PATH_NONE_U16 {
-            let _ = self.fast_path_sync_to_cold_slot(idx);
+            let _ = self.fast_path_sync_to_cold_slot_with_reason(idx, FastPathExitReason::EgressInvalidated);
             self.fast_path_set_meta_egress(idx, FAST_PATH_NONE_U16, 0);
             self.hot_fast_path[idx].neigh_id = FAST_PATH_NONE_U16;
             return;
@@ -3100,10 +3569,10 @@ impl Endpoint {
         }
         // If already armed with a different egress, sync before re-arming.
         if self.hot_fast_path[idx].fast_ok() {
-            let _ = self.fast_path_sync_to_cold_slot(idx);
+            let _ = self.fast_path_sync_to_cold_slot_with_reason(idx, FastPathExitReason::EgressInvalidated);
         }
         self.fast_path_set_meta_egress(idx, neigh_id, path_mtu_payload);
-        self.fast_path_try_arm_slot(idx, true);
+        self.fast_path_try_arm_slot_inner(idx, true, false);
     }
 
     /// Invalidate `FAST_PATH_OK` on every connection (called by `ntcp-host` on
@@ -3128,7 +3597,7 @@ impl Endpoint {
             self.fast_path_set_meta_egress(idx, FAST_PATH_NONE_U16, 0);
             self.hot_fast_path[idx].neigh_id = FAST_PATH_NONE_U16;
         }
-        self.fast_path_sync_to_cold_slot(idx)
+        self.fast_path_sync_to_cold_slot_with_reason(idx, FastPathExitReason::EgressInvalidated)
     }
 
     /// Map a fast-path slot index back to its live `ConnectionId`.
@@ -3214,10 +3683,22 @@ impl Endpoint {
             let srtt_us = cfg.timebase.us_from_ticks(u64::from(hot.srtt_ticks));
             let multi_flight = pipe_slot_cc_active(hot) && pipe_slot_in_flight(hot) > 1;
             if multi_flight {
-                srtt_us
+                let mut pto = srtt_us
                     .saturating_mul(2)
-                    .saturating_add(cfg.tlp_timer_margin_us)
-                    .max(srtt_us.saturating_add(peer_delay_us))
+                    .saturating_add(cfg.tlp_timer_margin_us);
+                let has_short = self.fast_path_cold_meta.get(slot as usize).is_some_and(|meta| {
+                    let tcp_hdr: u16 = if (hot.hot_flags & FAST_PATH_FLAG_TIMESTAMPS) != 0 {
+                        32
+                    } else {
+                        20
+                    };
+                    let full_ip_len = 20u16.saturating_add(tcp_hdr).saturating_add(hot.mss);
+                    meta.pipe_flights.iter().any(|f| f.ip_len < full_ip_len)
+                });
+                if has_short {
+                    pto = pto.max(srtt_us.saturating_add(peer_delay_us));
+                }
+                pto
             } else {
                 srtt_us.saturating_mul(2).saturating_add(peer_delay_us)
             }
@@ -3263,17 +3744,17 @@ impl Endpoint {
         Some(tlp_deadline.min(rto_deadline))
     }
 
-    /// Endpoint-wide lower bound (microseconds) on any single-flight PTO timer
-    /// (RFC 8985 §7.2: `min(peer_max_ack_delay_us, rto_min_us)` when peer ACK
-    /// delay is configured, else `min(40_000, rto_min_us)`).
+    /// Endpoint-wide lower bound (microseconds) across all single-packet and
+    /// multi-packet fast-path PTO timers (RFC 8985 §7.2):
+    /// `min(tlp_timer_margin_us, peer_max_ack_delay_us, rto_min_us, 1_000_000).max(1)`.
     #[inline]
     pub fn fast_path_default_min_pto_us(&self) -> u32 {
         let cfg = &self.config.connection;
-        let bound = if cfg.peer_max_ack_delay_us != 0 {
-            cfg.peer_max_ack_delay_us.min(cfg.rto_min_us).min(1_000_000)
-        } else {
-            cfg.rto_min_us.min(40_000)
-        };
+        let bound = cfg
+            .tlp_timer_margin_us
+            .min(cfg.peer_max_ack_delay_us)
+            .min(cfg.rto_min_us)
+            .min(1_000_000);
         bound.max(1).min(u64::from(u32::MAX)) as u32
     }
 
@@ -3324,7 +3805,7 @@ impl Endpoint {
             return false;
         }
         if self.hot_fast_path[idx].fast_ok() || self.fast_path_cold_meta[idx].sync_pending {
-            let _ = self.fast_path_sync_to_cold_slot_inner(idx);
+            let _ = self.fast_path_sync_to_cold_slot_inner(idx, FastPathExitReason::PtoPromotion);
         }
         let effective_now = now.max(self.now);
         let _ = self.clock(effective_now);
@@ -3349,7 +3830,7 @@ impl Endpoint {
         let hot_snapshot = self.hot_fast_path[idx];
         if !hot_snapshot.has_flight() {
             if hot_snapshot.fast_ok() || self.fast_path_cold_meta[idx].sync_pending {
-                let _ = self.fast_path_sync_to_cold_slot_inner(idx);
+                let _ = self.fast_path_sync_to_cold_slot_inner(idx, FastPathExitReason::RetxRingEviction);
                 self.fast_path_publish_cold_slot(idx);
             }
             return false;
@@ -3403,7 +3884,7 @@ impl Endpoint {
         let effective_now = now.max(self.now);
         let _ = self.clock(effective_now);
         if self.hot_fast_path[idx].fast_ok() || self.fast_path_cold_meta[idx].sync_pending {
-            let _ = self.fast_path_sync_to_cold_slot_inner(idx);
+            let _ = self.fast_path_sync_to_cold_slot_inner(idx, FastPathExitReason::ApiControl);
         }
         let injected = self.slots[idx]
             .as_mut()
@@ -3445,18 +3926,18 @@ impl Endpoint {
         let sync_needed = hot_snapshot.fast_ok() || self.fast_path_cold_meta[idx].sync_pending;
         if flights.is_empty() {
             if hot_snapshot.has_flight() {
-                self.fast_path_park_slot_sync_pending(idx);
+                self.fast_path_park_slot_sync_pending(idx, FastPathExitReason::ApiControl);
                 return false;
             }
             if sync_needed {
-                let _ = self.fast_path_sync_to_cold_slot_inner(idx);
+                let _ = self.fast_path_sync_to_cold_slot_inner(idx, FastPathExitReason::ApiControl);
                 self.fast_path_publish_cold_slot(idx);
             }
             return true;
         }
         if !hot_snapshot.has_flight() {
             if sync_needed {
-                let _ = self.fast_path_sync_to_cold_slot_inner(idx);
+                let _ = self.fast_path_sync_to_cold_slot_inner(idx, FastPathExitReason::ApiControl);
                 self.fast_path_publish_cold_slot(idx);
             }
             return false;
@@ -3506,7 +3987,7 @@ impl Endpoint {
                     self.recharge(old_c, cur_c);
                 }
                 self.settle_tx_pool_charge();
-                self.fast_path_park_slot_sync_pending(idx);
+                self.fast_path_park_slot_sync_pending(idx, FastPathExitReason::MemoryPressure);
                 return false;
             }
         };
@@ -3515,7 +3996,7 @@ impl Endpoint {
         let cc_already_recorded = !self.fast_path_cold_meta[idx].pipe_flights.is_empty();
         let last_ack_progress = self.fast_path_cold_meta[idx].last_ack_progress_instant;
         if sync_needed {
-            let _ = self.fast_path_sync_to_cold_slot_inner(idx);
+            let _ = self.fast_path_sync_to_cold_slot_inner(idx, FastPathExitReason::ApiControl);
         }
         {
             let s = self.slots[idx].as_mut().unwrap();
@@ -3564,7 +4045,7 @@ impl Endpoint {
         let effective_now = now.max(self.now);
         let _ = self.clock(effective_now);
         if self.hot_fast_path[idx].fast_ok() || self.fast_path_cold_meta[idx].sync_pending {
-            let _ = self.fast_path_sync_to_cold_slot_inner(idx);
+            let _ = self.fast_path_sync_to_cold_slot_inner(idx, FastPathExitReason::ApiControl);
         }
         let injected = self.slots[idx]
             .as_mut()
@@ -4391,7 +4872,7 @@ impl Endpoint {
         let len = self.hot_fast_path.len();
         for idx in 0..len {
             if self.hot_fast_path[idx].fast_ok() {
-                let _ = self.fast_path_sync_to_cold_slot(idx);
+                let _ = self.fast_path_sync_to_cold_slot_with_reason(idx, FastPathExitReason::MemoryPressure);
                 if let Some(s) = self.slots.get_mut(idx).and_then(Option::as_mut) {
                     s.connection.memory_pressure = true;
                 }
@@ -4403,17 +4884,21 @@ impl Endpoint {
     /// any slow-path inspection or mutation. Single predicted-not-taken check
     /// when no connections are active on the fast path.
     #[inline(always)]
-    pub(crate) fn fast_path_ensure_cold_slot(&mut self, index: usize) {
+    pub(crate) fn fast_path_ensure_cold_slot_with_reason(
+        &mut self,
+        index: usize,
+        reason: FastPathExitReason,
+    ) {
         if self.fast_path_active != 0 {
-            self.fast_path_ensure_cold_slot_slow(index);
+            self.fast_path_ensure_cold_slot_slow(index, reason);
         }
     }
 
     #[cold]
     #[inline(never)]
-    fn fast_path_ensure_cold_slot_slow(&mut self, index: usize) {
+    fn fast_path_ensure_cold_slot_slow(&mut self, index: usize, reason: FastPathExitReason) {
         if self.hot_fast_path.get(index).is_some_and(HotFastPathConn::fast_ok) {
-            self.fast_path_sync_to_cold_slot_cold(index);
+            self.fast_path_sync_to_cold_slot_cold(index, reason);
         }
     }
 
@@ -4424,7 +4909,7 @@ impl Endpoint {
     #[inline(never)]
     pub(crate) fn fast_path_try_arm_slot_if_armed(&mut self, index: usize, from_read: bool) {
         if self.fast_path_cold_meta[index].neigh_id != FAST_PATH_NONE_U16 && !self.hot_fast_path[index].fast_ok() {
-            self.fast_path_try_arm_slot(index, from_read);
+            self.fast_path_try_arm_slot_inner(index, from_read, true);
         }
     }
 
@@ -4445,12 +4930,21 @@ impl Endpoint {
     /// and synchronize to cold if currently fast-armed.
     #[inline]
     pub(crate) fn fast_path_drop_slot_egress(&mut self, index: usize) {
+        self.fast_path_drop_slot_egress_with_reason(index, FastPathExitReason::EgressInvalidated);
+    }
+
+    #[inline]
+    pub(crate) fn fast_path_drop_slot_egress_with_reason(
+        &mut self,
+        index: usize,
+        reason: FastPathExitReason,
+    ) {
         if self.fast_path_egress_armed == 0 && self.fast_path_active == 0 {
             return;
         }
         if index < self.fast_path_cold_meta.len() {
             if self.hot_fast_path[index].fast_ok() {
-                self.fast_path_sync_to_cold_slot_cold(index);
+                self.fast_path_sync_to_cold_slot_cold(index, reason);
             }
             self.fast_path_set_meta_egress(index, FAST_PATH_NONE_U16, 0);
             self.hot_fast_path[index].neigh_id = FAST_PATH_NONE_U16;
@@ -4476,10 +4970,10 @@ impl Endpoint {
     /// `fast_path_inject_flights` (or `fast_path_sync_for_abort`) completes atomically.
     #[cold]
     #[inline(never)]
-    fn fast_path_park_slot_sync_pending(&mut self, index: usize) {
+    fn fast_path_park_slot_sync_pending(&mut self, index: usize, reason: FastPathExitReason) {
         if self.hot_fast_path[index].fast_ok() {
             self.hot_fast_path[index].hot_flags &= !FAST_PATH_OK;
-            self.fast_path_active = self.fast_path_active.saturating_sub(1);
+            self.record_fast_path_exit(index, reason);
         }
         self.fast_path_set_sync_pending(index, true);
         if let Some(slot) = self.slots.get_mut(index).and_then(Option::as_mut) {
@@ -4492,8 +4986,8 @@ impl Endpoint {
 
     #[cold]
     #[inline(never)]
-    fn fast_path_sync_to_cold_slot_cold(&mut self, index: usize) {
-        let _ = self.fast_path_sync_to_cold_slot(index);
+    fn fast_path_sync_to_cold_slot_cold(&mut self, index: usize, reason: FastPathExitReason) {
+        let _ = self.fast_path_sync_to_cold_slot_with_reason(index, reason);
     }
 
     /// Exact `HotFastPathConn` -> cold `Connection` synchronization.
@@ -4522,21 +5016,34 @@ impl Endpoint {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn fast_path_sync_to_cold_slot(&mut self, index: usize) -> Option<FastPathSlowSync> {
+        self.fast_path_sync_to_cold_slot_with_reason(index, FastPathExitReason::ApiControl)
+    }
+
+    pub(crate) fn fast_path_sync_to_cold_slot_with_reason(
+        &mut self,
+        index: usize,
+        reason: FastPathExitReason,
+    ) -> Option<FastPathSlowSync> {
         let hot = *self.hot_fast_path.get(index)?;
         if !hot.fast_ok() {
             return None;
         }
         if hot.has_flight() {
-            self.fast_path_park_slot_sync_pending(index);
+            self.fast_path_park_slot_sync_pending(index, reason);
             return None;
         }
-        let synced = self.fast_path_sync_to_cold_slot_inner(index)?;
+        let synced = self.fast_path_sync_to_cold_slot_inner(index, reason)?;
         self.fast_path_publish_cold_slot(index);
         Some(synced)
     }
 
-    fn fast_path_sync_to_cold_slot_inner(&mut self, index: usize) -> Option<FastPathSlowSync> {
+    fn fast_path_sync_to_cold_slot_inner(
+        &mut self,
+        index: usize,
+        reason: FastPathExitReason,
+    ) -> Option<FastPathSlowSync> {
         let hot = *self.hot_fast_path.get(index)?;
         let was_fast_ok = hot.fast_ok();
         if !was_fast_ok && !self.fast_path_cold_meta[index].sync_pending {
@@ -4656,7 +5163,9 @@ impl Endpoint {
         self.hot_fast_path[index].hot_flags &= !FAST_PATH_OK;
         self.hot_fast_path[index].min_rtt_us = FAST_PATH_MIN_RTT_COLD;
         if was_fast_ok {
-            self.fast_path_active = self.fast_path_active.saturating_sub(1);
+            self.record_fast_path_exit(index, reason);
+        } else {
+            self.fast_path_cold_meta[index].pending_exit_reason = None;
         }
 
         Some(FastPathSlowSync {
@@ -4686,22 +5195,48 @@ impl Endpoint {
     /// can piggyback it on the fast path. Timer/refresh paths pass `false` so
     /// an expired delayed ACK is transmitted immediately instead of re-deferred.
     #[inline]
-    pub(crate) fn fast_path_try_arm_slot(&mut self, index: usize, defer_pending_ack: bool) -> bool {
+    fn fast_path_try_arm_slot_inner(
+        &mut self,
+        index: usize,
+        defer_pending_ack: bool,
+        record_reject: bool,
+    ) -> bool {
         let Some(meta) = self.fast_path_cold_meta.get(index) else {
             return false;
         };
         let neigh_id = meta.neigh_id;
         let path_mtu_payload = meta.path_mtu_payload;
-        if neigh_id == FAST_PATH_NONE_U16 || self.memory_pressure() {
+        if neigh_id == FAST_PATH_NONE_U16 {
             return false;
         }
-        if self.hot_fast_path[index].fast_ok()
-            || self.hot_fast_path[index].has_flight()
-            || self.fast_path_cold_meta[index].sync_pending
-        {
+        if self.memory_pressure() {
+            if record_reject {
+                self.record_fast_path_graduate_reject(
+                    index,
+                    FastPathGraduateRejectReason::MemoryPressureOrResource,
+                );
+            }
+            return false;
+        }
+        if self.hot_fast_path[index].fast_ok() {
+            return false;
+        }
+        if self.hot_fast_path[index].has_flight() || self.fast_path_cold_meta[index].sync_pending {
+            if record_reject {
+                self.record_fast_path_graduate_reject(
+                    index,
+                    FastPathGraduateRejectReason::PendingFastState,
+                );
+            }
             return false;
         }
         if self.slot_output_reserved(index) {
+            if record_reject {
+                self.record_fast_path_graduate_reject(
+                    index,
+                    FastPathGraduateRejectReason::OutputReserved,
+                );
+            }
             return false;
         }
         let Some(s) = self.slots.get_mut(index).and_then(Option::as_mut) else {
@@ -4713,6 +5248,16 @@ impl Endpoint {
             || !s.ipv4_options.is_empty()
             || s.memory_retry.is_some()
         {
+            if record_reject {
+                let reason = if s.memory_retry.is_some() {
+                    FastPathGraduateRejectReason::MemoryPressureOrResource
+                } else if !s.ipv4_options.is_empty() {
+                    FastPathGraduateRejectReason::NotPlainIpv4
+                } else {
+                    FastPathGraduateRejectReason::InactiveSlot
+                };
+                self.record_fast_path_graduate_reject(index, reason);
+            }
             return false;
         }
         // Pressure has cleared (`!self.budget.under_pressure()` above); refresh
@@ -4727,6 +5272,22 @@ impl Endpoint {
             self.fast_path_ack_floor_quarter_us,
             defer_pending_ack,
         ) else {
+            if record_reject {
+                let reason = self.slots[index]
+                    .as_ref()
+                    .unwrap()
+                    .connection
+                    .fast_path_diagnose_graduate_reject(
+                        self.now,
+                        0,
+                        FAST_PATH_RETX_SLOT_BYTES,
+                        0,
+                        false,
+                        defer_pending_ack,
+                    )
+                    .unwrap_or(FastPathGraduateRejectReason::SendOrFlightIneligible);
+                self.record_fast_path_graduate_reject(index, reason);
+            }
             return false;
         };
         if has_pmtud {
@@ -4745,6 +5306,10 @@ impl Endpoint {
                 self.fast_path_demux.remove(0, old_key);
             }
             if !self.fast_path_demux.insert(0, key, index as u32) {
+                self.record_fast_path_graduate_reject(
+                    index,
+                    FastPathGraduateRejectReason::DemuxTableFull,
+                );
                 return false;
             }
             self.fast_path_cold_meta[index].demux_key = Some(key);
@@ -4808,7 +5373,7 @@ impl Endpoint {
         self.output.remove(index);
 
         self.hot_fast_path[index] = hot;
-        self.fast_path_active += 1;
+        self.record_fast_path_graduation(index);
         true
     }
 
@@ -4840,7 +5405,7 @@ impl Endpoint {
         }
         let final_snd_nxt = hot.snd_nxt;
         if hot.fast_ok() || sync_pending {
-            let _ = self.fast_path_sync_to_cold_slot_inner(index);
+            let _ = self.fast_path_sync_to_cold_slot_inner(index, FastPathExitReason::ConnectionClosed);
         }
         if hot.has_flight()
             && let Some(s) = self.slots.get_mut(index).and_then(Option::as_mut)
@@ -4871,7 +5436,7 @@ impl Endpoint {
             return;
         }
         if self.hot_fast_path[index].fast_ok() {
-            self.fast_path_active = self.fast_path_active.saturating_sub(1);
+            self.record_fast_path_exit(index, FastPathExitReason::ConnectionClosed);
         }
         if self.fast_path_cold_meta[index].neigh_id != FAST_PATH_NONE_U16 {
             self.fast_path_egress_armed = self.fast_path_egress_armed.saturating_sub(1);
@@ -4892,7 +5457,10 @@ impl Endpoint {
         let len = self.hot_fast_path.len();
         for idx in 0..len {
             if self.hot_fast_path[idx].fast_ok() {
-                let _ = self.fast_path_sync_to_cold_slot(idx);
+                let _ = self.fast_path_sync_to_cold_slot_with_reason(
+                    idx,
+                    FastPathExitReason::EgressInvalidated,
+                );
             }
             self.fast_path_cold_meta[idx].neigh_id = FAST_PATH_NONE_U16;
             self.fast_path_cold_meta[idx].path_mtu_payload = 0;
@@ -5980,7 +6548,7 @@ mod tests {
         let slot = sid.index() as u32;
         let key = server_key();
         server.fast_path_set_egress(sid, 1, 1480);
-        assert_eq!(server.fast_path_default_min_pto_us(), 40_000);
+        assert_eq!(server.fast_path_default_min_pto_us(), 2_000);
 
         let hot0 = *server.fast_path_slot_hot(slot).unwrap();
         let peer_wnd = hot0.peer_wnd_wire;
@@ -11889,5 +12457,378 @@ mod tests {
                 "sub-us cold handoff RTT mismatch for rto_min_us={rto_min_us}"
             );
         }
+    }
+
+    #[test]
+    fn tas_eol_and_alt_12b_tsopt_stay_on_fast_path_and_malformed_falls_back() {
+        let (_client, mut server, _cid, sid, now) = establish_pair(true, false);
+        let slot = sid.index() as u32;
+        let key = server_key();
+        server.fast_path_set_egress(sid, 1, 1480);
+
+        let hot0 = *server.fast_path_slot_hot(slot).unwrap();
+        let peer_wnd = hot0.peer_wnd_wire;
+        let mut c_seq = hot0.rcv_nxt;
+        let mut c_ack = hot0.snd_nxt;
+        let mut c_ts = hot0.ts_recent.wrapping_add(10);
+        let mut t = now + 5_000;
+        let mut hdr_out = [0u8; 32];
+
+        let build_raw_12b_opt_seg = |seq: u32, ack: u32, opt12: [u8; 12], payload: &[u8]| {
+            let mut pkt = vec![0u8; 32 + payload.len()];
+            pkt[0..2].copy_from_slice(&CLIENT_PORT.to_be_bytes());
+            pkt[2..4].copy_from_slice(&SERVER_PORT.to_be_bytes());
+            pkt[4..8].copy_from_slice(&seq.to_be_bytes());
+            pkt[8..12].copy_from_slice(&ack.to_be_bytes());
+            pkt[12] = 0x80; // doff = 8 (32 bytes)
+            pkt[13] = ACK | PSH;
+            pkt[14..16].copy_from_slice(&peer_wnd.to_be_bytes());
+            pkt[20..32].copy_from_slice(&opt12);
+            pkt[32..].copy_from_slice(payload);
+            pkt
+        };
+
+        // Test every RFC-valid 12-byte TS-only option layout:
+        // 1. TAS/lwIP/mTCP: [TS(10), EOL(0), pad]
+        // 2. [TS(10), NOP(1), EOL(0)]
+        // 3. [TS(10), NOP(1), NOP(1)]
+        // 4. [NOP(1), TS(10), EOL(0)]
+        // 5. [NOP(1), TS(10), NOP(1)]
+        let layouts: [fn(u32, u32) -> [u8; 12]; 5] = [
+            |v, e| {
+                let mut o = [0u8; 12];
+                o[0] = 8;
+                o[1] = 10;
+                o[2..6].copy_from_slice(&v.to_be_bytes());
+                o[6..10].copy_from_slice(&e.to_be_bytes());
+                o[10] = 0;
+                o[11] = 0x55; // arbitrary pad byte after EOL is ignored per RFC 9293 §3.1
+                o
+            },
+            |v, e| {
+                let mut o = [0u8; 12];
+                o[0] = 8;
+                o[1] = 10;
+                o[2..6].copy_from_slice(&v.to_be_bytes());
+                o[6..10].copy_from_slice(&e.to_be_bytes());
+                o[10] = 1;
+                o[11] = 0;
+                o
+            },
+            |v, e| {
+                let mut o = [0u8; 12];
+                o[0] = 8;
+                o[1] = 10;
+                o[2..6].copy_from_slice(&v.to_be_bytes());
+                o[6..10].copy_from_slice(&e.to_be_bytes());
+                o[10] = 1;
+                o[11] = 1;
+                o
+            },
+            |v, e| {
+                let mut o = [0u8; 12];
+                o[0] = 1;
+                o[1] = 8;
+                o[2] = 10;
+                o[3..7].copy_from_slice(&v.to_be_bytes());
+                o[7..11].copy_from_slice(&e.to_be_bytes());
+                o[11] = 0;
+                o
+            },
+            |v, e| {
+                let mut o = [0u8; 12];
+                o[0] = 1;
+                o[1] = 8;
+                o[2] = 10;
+                o[3..7].copy_from_slice(&v.to_be_bytes());
+                o[7..11].copy_from_slice(&e.to_be_bytes());
+                o[11] = 1;
+                o
+            },
+        ];
+
+        // Verify both `fast_path_rx_accept_pipelined` and `fast_path_rx_accept`.
+        for (i, mk) in layouts.iter().enumerate() {
+            let opt = mk(c_ts, 0);
+            let req = b"tas-resp";
+            let pkt = build_raw_12b_opt_seg(c_seq, c_ack, opt, req);
+            let res = server.fast_path_rx_accept_pipelined(slot, t as u32, key, &pkt);
+            assert!(
+                matches!(res, FastPathPipeRxOutcome::FastData { payload_len: 8, .. }),
+                "pipelined layout #{i} must stay on fast path, got {res:?}"
+            );
+            assert_eq!(server.fast_path_slot_hot(slot).unwrap().ts_recent, c_ts);
+            c_seq = c_seq.wrapping_add(req.len() as u32);
+            c_ts = c_ts.wrapping_add(1);
+            // Reply so ack_delayed resets before single-flight test too.
+            let FastPathPipeTxOutcome::Fast { seq_end, .. } = server
+                .fast_path_tx_reply_pipelined(slot, t as u32, (t / 1000) as u32, 8, 0, 0, &mut hdr_out)
+            else {
+                panic!("reply #{i} failed");
+            };
+            c_ack = seq_end;
+            t += 200;
+            let ack_opt = mk(c_ts, 0);
+            let ack_pkt = build_raw_12b_opt_seg(c_seq, c_ack, ack_opt, &[]);
+            assert!(matches!(
+                server.fast_path_rx_accept(slot, t as u32, key, &ack_pkt),
+                FastPathRxOutcome::FastPureAck { .. }
+            ));
+            assert_eq!(server.fast_path_slot_hot(slot).unwrap().ts_recent, c_ts);
+            c_ts = c_ts.wrapping_add(1);
+            t += 200;
+        }
+
+        // PAWS failure on TAS layout must be classified as `PawsFailed`, NOT `HeaderFlagsOrOptions`.
+        let stale_tas = layouts[0](c_ts.wrapping_sub(50), 0);
+        let stale_pkt = build_raw_12b_opt_seg(c_seq, c_ack, stale_tas, b"old");
+        assert_eq!(
+            server.fast_path_rx_accept_pipelined(slot, t as u32, key, &stale_pkt),
+            FastPathPipeRxOutcome::SlowPath(FastPathRxFallbackReason::PawsFailed)
+        );
+        assert_eq!(
+            server.fast_path_rx_accept(slot, t as u32, key, &stale_pkt),
+            FastPathRxOutcome::SlowPath
+        );
+
+        // Non-TS / malformed 12-byte options (e.g., SACK kind 5 or unknown trailing kind) must fall back.
+        let mut bad_sack = [0u8; 12];
+        bad_sack[0] = 1;
+        bad_sack[1] = 1;
+        bad_sack[2] = 5;
+        bad_sack[3] = 10;
+        let bad_pkt = build_raw_12b_opt_seg(c_seq, c_ack, bad_sack, b"bad");
+        assert_eq!(
+            server.fast_path_rx_accept_pipelined(slot, t as u32, key, &bad_pkt),
+            FastPathPipeRxOutcome::SlowPath(FastPathRxFallbackReason::HeaderFlagsOrOptions)
+        );
+        let mut bad_tail = layouts[0](c_ts, 0);
+        bad_tail[10] = 4; // SACK-Permitted after TS (not EOL/NOP)
+        bad_tail[11] = 2;
+        let bad_tail_pkt = build_raw_12b_opt_seg(c_seq, c_ack, bad_tail, b"bad");
+        assert_eq!(
+            server.fast_path_rx_accept_pipelined(slot, t as u32, key, &bad_tail_pkt),
+            FastPathPipeRxOutcome::SlowPath(FastPathRxFallbackReason::HeaderFlagsOrOptions)
+        );
+    }
+
+    #[test]
+    fn full_mss_multi_flight_tlp_fires_within_two_srtt_on_fast_and_handoff() {
+        for margin_us in [0u64, 2_000u64] {
+            let mut srv_cfg = cubic_hystart_server_cfg(true);
+            srv_cfg.connection.rto_min_us = 200_000;
+            srv_cfg.connection.peer_max_ack_delay_us = 499_999;
+            srv_cfg.connection.tlp_timer_margin_us = margin_us;
+
+            let mut cli_cfg = fast_path_endpoint_config(true, false);
+            cli_cfg.connection.sack = true;
+            cli_cfg.connection.receive_capacity = 262_144;
+
+            let (_c, mut srv, _cid, sid, now) = establish_pair_with_cfg(cli_cfg, srv_cfg);
+            let slot = sid.index() as u32;
+            let key = server_key();
+            srv.fast_path_set_egress(sid, 1, 1480);
+
+            let expected_min = if margin_us == 0 { 1 } else { margin_us as u32 };
+            assert_eq!(srv.fast_path_default_min_pto_us(), expected_min);
+
+            let hot0 = *srv.fast_path_slot_hot(slot).unwrap();
+            let mss = hot0.mss;
+            let peer_wnd = hot0.peer_wnd_wire;
+            let c_seq = hot0.rcv_nxt;
+            let mut c_ts = hot0.ts_recent.wrapping_add(1);
+            let mut t = now + 5_000;
+            let mut hdr_out = [0u8; 32];
+
+            // Warmup RTT sample = 1_000 us (1 ms).
+            let FastPathPipeTxOutcome::Fast { seq_end: w_end, .. } =
+                srv.fast_path_tx_reply_pipelined(slot, t as u32, (t / 1000) as u32, mss, 0, 0, &mut hdr_out)
+            else {
+                panic!("warmup TX failed");
+            };
+            t += 1_000;
+            let w_ack = build_client_segment(c_seq, w_end, ACK, peer_wnd, Some((c_ts, 0)), &[]);
+            assert!(matches!(
+                srv.fast_path_rx_accept_pipelined(slot, t as u32, key, &w_ack),
+                FastPathPipeRxOutcome::FastPureAck { in_flight_segs: 0, .. }
+            ));
+            c_ts = c_ts.wrapping_add(1);
+
+            // Send 4 full-MSS segments; ACK first 2, drop trailing 2!
+            let t_tx = t + 1_000;
+            let payload = vec![0xABu8; usize::from(mss)];
+            let mut starts = Vec::new();
+            let mut ends = Vec::new();
+            for _ in 0..4 {
+                let FastPathPipeTxOutcome::Fast { seq_start, seq_end, .. } = srv
+                    .fast_path_tx_reply_pipelined(slot, t_tx as u32, (t_tx / 1000) as u32, mss, 0, 0, &mut hdr_out)
+                else {
+                    panic!("full-MSS TX failed");
+                };
+                starts.push(seq_start);
+                ends.push(seq_end);
+            }
+            let t_ack = t_tx + 1_000;
+            let ack2 = build_client_segment(c_seq, ends[1], ACK, peer_wnd, Some((c_ts, 0)), &[]);
+            assert!(matches!(
+                srv.fast_path_rx_accept_pipelined(slot, t_ack as u32, key, &ack2),
+                FastPathPipeRxOutcome::FastPureAck { in_flight_segs: 2, .. }
+            ));
+
+            let srtt_us = u64::from(srv.fast_path_slot_hot(slot).unwrap().srtt_ticks);
+            let expected_pto = (srtt_us * 2 + margin_us) as u32;
+            assert!(
+                expected_pto < 10_000,
+                "expected ~2*SRTT+margin PTO << 200ms RTO, got {expected_pto} us"
+            );
+            assert_eq!(srv.fast_path_effective_pto_us(slot), expected_pto);
+            let pto_dl = srv.fast_path_flight_pto_deadline(slot).unwrap();
+            assert_eq!(pto_dl, t_ack + u64::from(expected_pto));
+
+            // Promote at exact `pto_dl` (<< 200 ms RTO) and verify TLP fires once with 0 timeouts!
+            let rem_slices: Vec<FastPathFlightSlice<'_>> = (2..4)
+                .map(|i| FastPathFlightSlice {
+                    seq_start: starts[i],
+                    seq_end: ends[i],
+                    payload: &payload,
+                    tx_instant: t_tx,
+                })
+                .collect();
+            srv.fast_path_note_next_exit_reason(slot, FastPathExitReason::PtoPromotion);
+            assert!(srv.fast_path_inject_flights(slot, &rem_slices));
+            assert!(srv.fast_path_promote_timeout(slot, pto_dl));
+            let _ = srv.on_timeout(pto_dl, 16).unwrap();
+
+            // Must NOT re-arm an expired `LossTimer::Pto` while `tlp_pending == true`,
+            // even if `fast_path_promote_timeout` is invoked again before draining TX.
+            assert!(srv.fast_path_promote_timeout(slot, pto_dl));
+            let (tlp_after, rto_after) = srv.slots[sid.index()]
+                .as_ref()
+                .unwrap()
+                .connection
+                .fast_path_test_loss_deadlines();
+            assert_eq!(tlp_after, None, "expired PTO must not be re-armed while tlp_pending");
+            assert!(rto_after.is_some_and(|d| d > pto_dl));
+
+            let pkts = drain_tx(&mut srv, pto_dl);
+            assert_eq!(pkts.len(), 1, "expected 1 TLP tail probe at ~2*SRTT");
+            let probe = wire::parse_unchecked(server_to_client_ip(), &pkts[0].1).unwrap();
+            assert_eq!(probe.header.sequence, starts[3]);
+            assert_eq!(probe.payload.len(), usize::from(mss));
+            assert_eq!(srv.loss_counters().loss_probes, 1);
+            assert_eq!(srv.loss_counters().timeouts, 0);
+            assert_eq!(srv.fast_path_exits()[FastPathExitReason::PtoPromotion.index()], 1);
+        }
+    }
+
+    #[test]
+    fn batch_inject_1024_flights_preserves_rack_invariants() {
+        let mut srv_cfg = cubic_hystart_server_cfg(true);
+        srv_cfg.connection.nagle = false;
+        srv_cfg.connection.send_capacity = 1024 * 1024;
+        srv_cfg.connection.send_capacity_max = 1024 * 1024;
+        srv_cfg.max_buffer_bytes = 16 * 1024 * 1024;
+        let mut cli_cfg = fast_path_endpoint_config(true, false);
+        cli_cfg.connection.receive_capacity = 1024 * 1024;
+        cli_cfg.connection.receive_capacity_max = 1024 * 1024;
+
+        let (_c, mut srv, _cid, sid, now) = establish_pair_with_cfg(cli_cfg, srv_cfg);
+        let slot = sid.index() as u32;
+        srv.fast_path_set_egress(sid, 1, 1480);
+        assert_eq!(srv.fast_path_active_count(), 1);
+
+        // 1,024 * 12 = 12,288 bytes fits cleanly within IW10 (14,480 bytes) with Nagle disabled,
+        // exercising a full 1,024-flight batch injection into cold `SendBuffer`/`Rack`.
+        let mut t = now + 2_000;
+        let mut hdr_out = [0u8; 32];
+        let count = usize::from(FAST_PATH_MAX_PIPE_FLIGHT);
+        let payload = [0x42u8; 12];
+        let mut starts = Vec::with_capacity(count);
+        let mut ends = Vec::with_capacity(count);
+        let mut instants = Vec::with_capacity(count);
+        for i in 0..count {
+            t += 1;
+            match srv.fast_path_tx_reply_pipelined(
+                slot,
+                t as u32,
+                (t / 1000) as u32,
+                payload.len() as u16,
+                0,
+                0,
+                &mut hdr_out,
+            ) {
+                FastPathPipeTxOutcome::Fast { seq_start, seq_end, .. } => {
+                    starts.push(seq_start);
+                    ends.push(seq_end);
+                    instants.push(t);
+                }
+                other => panic!("pipelined TX failed at flight {i}/{count}: {other:?}"),
+            }
+        }
+        let slices: Vec<FastPathFlightSlice<'_>> = (0..count)
+            .map(|i| FastPathFlightSlice {
+                seq_start: starts[i],
+                seq_end: ends[i],
+                payload: &payload,
+                tx_instant: instants[i],
+            })
+            .collect();
+        srv.fast_path_note_next_exit_reason(slot, FastPathExitReason::TxFallback);
+        assert!(srv.fast_path_inject_flights(slot, &slices));
+        assert_eq!(srv.fast_path_active_count(), 0);
+        let st = srv.fast_path_conn_state(sid).unwrap();
+        assert!(!st.fast_ok);
+        assert_eq!(st.last_exit_reason, Some(FastPathExitReason::TxFallback));
+        let ti = srv.transport_info(sid).unwrap();
+        assert_eq!(ti.unacked, count as u32);
+        assert!(ti.ledger_valid);
+    }
+
+    #[test]
+    fn exit_and_graduate_reject_accounting_invariant() {
+        let (_c, mut srv, _cid, sid, now) = establish_pair(true, false);
+
+        // 1. Graduate -> active=1, graduations=1.
+        srv.fast_path_set_egress(sid, 1, 1480);
+        assert_eq!(srv.fast_path_active_count(), 1);
+        assert_eq!(srv.fast_path_graduations(), 1);
+        let st1 = srv.fast_path_conn_state(sid).unwrap();
+        assert!(st1.fast_ok);
+        assert_eq!(st1.graduations, 1);
+        assert_eq!(st1.exits, 0);
+
+        // 2. Egress invalidation exit -> active=0, exits[EgressInvalidated]=1.
+        srv.fast_path_invalidate_all();
+        assert_eq!(srv.fast_path_active_count(), 0);
+        assert_eq!(srv.fast_path_exits()[FastPathExitReason::EgressInvalidated.index()], 1);
+        let st2 = srv.fast_path_conn_state(sid).unwrap();
+        assert!(!st2.fast_ok);
+        assert_eq!(st2.exits, 1);
+        assert_eq!(st2.last_exit_reason, Some(FastPathExitReason::EgressInvalidated));
+
+        // 3. Re-graduate then exit via EndpointColdControl (write into cold Endpoint).
+        srv.fast_path_set_egress(sid, 1, 1480);
+        assert_eq!(srv.fast_path_active_count(), 1);
+        srv.write(sid, b"cold-write").unwrap();
+        assert_eq!(srv.fast_path_active_count(), 0);
+        assert_eq!(srv.fast_path_exits()[FastPathExitReason::EndpointColdControl.index()], 1);
+
+        // 4. Attempting idle graduation while unsent data is queued records SendOrFlightIneligible.
+        let reject = srv.fast_path_diagnose_graduate_reject(sid, 16, 1460, 16 * 1460, true);
+        assert_eq!(reject, FastPathGraduateRejectReason::SendOrFlightIneligible);
+        srv.fast_path_record_graduate_reject(sid, reject);
+        assert!(srv.fast_path_graduate_rejects()[FastPathGraduateRejectReason::SendOrFlightIneligible.index()] >= 1);
+        assert_eq!(
+            srv.fast_path_conn_state(sid).unwrap().last_graduate_reject,
+            Some(FastPathGraduateRejectReason::SendOrFlightIneligible)
+        );
+
+        // 5. Re-graduate after draining & close -> ConnectionClosed exit.
+        let _ = drain_tx(&mut srv, now + 5_000);
+        srv.abort(sid).unwrap();
+        assert_eq!(
+            srv.fast_path_graduations(),
+            srv.fast_path_active_count() as u64 + srv.fast_path_exits().iter().sum::<u64>()
+        );
     }
 }
