@@ -107,7 +107,6 @@ pub struct SocketPolicy {
     pub notsent_lowat: u32,
     pub fast_open_client_enabled: bool,
     pub fast_open_client_policy: ntcp::FastOpenClientPolicy,
-    pub rpc_fast: bool,
 }
 
 impl Default for SocketPolicy {
@@ -116,7 +115,6 @@ impl Default for SocketPolicy {
             notsent_lowat: u32::MAX,
             fast_open_client_enabled: true,
             fast_open_client_policy: ntcp::FastOpenClientPolicy::RequireCookie,
-            rpc_fast: !ntcp_rpc_fast::rpc_fast_env_disabled(),
         }
     }
 }
@@ -625,13 +623,6 @@ impl SocketConfig {
                 }
                 "socket.fast_open_key" => cookie_key = Some(value),
                 "socket.notsent_lowat" => config.socket.notsent_lowat = number(value)?,
-                "socket.rpc_fast" => {
-                    config.socket.rpc_fast = match value {
-                        "true" => true,
-                        "false" => false,
-                        _ => return Err(invalid()),
-                    };
-                }
                 "io.backend" => {
                     config.io.backend = match value {
                         "tun" => Backend::Tun,

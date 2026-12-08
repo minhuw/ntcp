@@ -14,7 +14,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 #[cfg(feature = "packet-test")]
-fn make_packet_owner(last: u8, profile: Profile, rpc_fast: bool) -> Owner {
+fn make_packet_owner(last: u8, profile: Profile) -> Owner {
     let mut owner = Owner::packet_with_options(
         (Ipv4Addr::new(192, 0, 2, last), profile),
         Options {
@@ -23,7 +23,6 @@ fn make_packet_owner(last: u8, profile: Profile, rpc_fast: bool) -> Owner {
         },
     )
     .unwrap();
-    owner.socket_policy.rpc_fast = rpc_fast;
     owner.test_now = Some(10_000);
     owner
 }
@@ -60,12 +59,9 @@ fn exchange_ip(a: &mut Owner, b: &mut Owner) {
 }
 
 #[cfg(feature = "packet-test")]
-fn connect_ip_pair(
-    profile: Profile,
-    rpc_fast: bool,
-) -> (Owner, Owner, u64, u64, ConnectionId, ConnectionId) {
-    let mut a = make_packet_owner(1, profile, rpc_fast);
-    let mut b = make_packet_owner(2, profile, rpc_fast);
+fn connect_ip_pair(profile: Profile) -> (Owner, Owner, u64, u64, ConnectionId, ConnectionId) {
+    let mut a = make_packet_owner(1, profile);
+    let mut b = make_packet_owner(2, profile);
     let listener = new(&mut b, SOCK_NONBLOCK);
     b.execute(listener, Op::Bind("192.0.2.2:8080".parse().unwrap()))
         .unwrap();
@@ -334,7 +330,6 @@ fn make_eth_owner(
 ) -> (Owner, Arc<Mutex<MockEthWire>>) {
     let wire = Arc::new(Mutex::new(MockEthWire::default()));
     let mut cfg = SocketConfig::new("eth0", local_ip);
-    cfg.socket.rpc_fast = true;
     cfg.io.prefix = Some(24);
     cfg.io.next_hop_mac = fixed_peer_mac;
     if let Some((peer_ip, peer_mac)) = static_neighbor {
@@ -439,7 +434,7 @@ fn ip_layer_fast_path_graduation_rx_tx_pipelining_and_delayed_ack() {
         (Profile::Pipeline, true),
         (Profile::Upstream(UpstreamOptions::default()), false),
     ] {
-        let (mut a, mut b, client, server, cid_a, cid_b) = connect_ip_pair(profile, true);
+        let (mut a, mut b, client, server, cid_a, cid_b) = connect_ip_pair(profile);
         let slot_a = cid_a.index() as u32;
         let slot_b = cid_b.index() as u32;
         let mut now = if expect_immediate {
@@ -672,7 +667,7 @@ fn ethernet_fixed_and_static_neighbor_fast_path_including_burst_and_60b_padding(
 #[cfg(feature = "packet-test")]
 #[test]
 fn mid_flight_packet_loss_recovery_and_automatic_regraduation() {
-    let (mut a, mut b, client, server, cid_a, cid_b) = connect_ip_pair(Profile::Sack, true);
+    let (mut a, mut b, client, server, cid_a, cid_b) = connect_ip_pair(Profile::Sack);
     let slot_a = cid_a.index() as u32;
     let slot_b = cid_b.index() as u32;
     a.execute(client, Op::Set(IPPROTO_TCP, TCP_NODELAY, 1)).unwrap();
@@ -819,7 +814,7 @@ fn mid_flight_packet_loss_recovery_and_automatic_regraduation() {
 #[cfg(feature = "packet-test")]
 #[test]
 fn local_reject_two_step_never_advances_snd_nxt_and_falls_back_to_cold_egress() {
-    let (mut a, mut b, client, server, cid_a, _) = connect_ip_pair(Profile::Pipeline, true);
+    let (mut a, mut b, client, server, cid_a, _) = connect_ip_pair(Profile::Pipeline);
     let slot_a = cid_a.index() as u32;
     assert!(a.endpoint.rpc_slot_hot(slot_a).unwrap().fast_ok());
 
@@ -895,7 +890,7 @@ fn local_reject_two_step_never_advances_snd_nxt_and_falls_back_to_cold_egress() 
 #[cfg(feature = "packet-test")]
 #[test]
 fn posix_edge_ops_peek_efault_inq_tcp_info_epollet_and_nagle() {
-    let (mut a, mut b, client, server, cid_a, cid_b) = connect_ip_pair(Profile::Pipeline, true);
+    let (mut a, mut b, client, server, cid_a, cid_b) = connect_ip_pair(Profile::Pipeline);
     let slot_a = cid_a.index() as u32;
     let slot_b = cid_b.index() as u32;
 
@@ -997,7 +992,7 @@ fn posix_edge_ops_peek_efault_inq_tcp_info_epollet_and_nagle() {
 fn posix_linger_abort_graceful_close_unread_rx_and_option_gates() {
     // 1. SO_LINGER(1, 0) abort after fast TX emits RST with exact live hot.snd_nxt.
     {
-        let (mut a, mut b, client, _server, cid_a, _) = connect_ip_pair(Profile::Pipeline, true);
+        let (mut a, mut b, client, _server, cid_a, _) = connect_ip_pair(Profile::Pipeline);
         let slot_a = cid_a.index() as u32;
         assert_eq!(send_slice(&mut a, client, b"live-seq-payload", 0).unwrap(), 16);
         assert_eq!(a.fast.stats.fast_tx_replies, 1);
@@ -1022,7 +1017,7 @@ fn posix_linger_abort_graceful_close_unread_rx_and_option_gates() {
 
     // 2. Graceful Close with unread fast RX injects unread bytes -> Linux tcp_close RST.
     {
-        let (mut a, mut b, client, server, _, cid_b) = connect_ip_pair(Profile::Pipeline, true);
+        let (mut a, mut b, client, server, _, cid_b) = connect_ip_pair(Profile::Pipeline);
         assert_eq!(send_slice(&mut a, client, b"unread-fast-rx", 0).unwrap(), 14);
         let data_pkt = a.execute(0, Op::Capture(65535)).unwrap().bytes;
         b.execute(0, Op::Inject(data_pkt)).unwrap();
@@ -1052,7 +1047,7 @@ fn posix_linger_abort_graceful_close_unread_rx_and_option_gates() {
         (IPPROTO_TCP, TCP_NOTSENT_LOWAT, 4096),
     ];
     for &(level, name, val) in gates {
-        let (mut a, mut b, client, server, cid_a, _) = connect_ip_pair(Profile::Pipeline, true);
+        let (mut a, mut b, client, server, cid_a, _) = connect_ip_pair(Profile::Pipeline);
         let slot_a = cid_a.index() as u32;
         assert!(a.endpoint.rpc_slot_hot(slot_a).unwrap().fast_ok());
 
@@ -1089,7 +1084,7 @@ fn posix_linger_abort_graceful_close_unread_rx_and_option_gates() {
 
     // 4. SO_MARK on socket 2 must NOT leak onto fast TX of unmarked socket 1!
     {
-        let (mut a, mut b, client1, server1, cid_a1, _) = connect_ip_pair(Profile::Pipeline, true);
+        let (mut a, mut b, client1, server1, cid_a1, _) = connect_ip_pair(Profile::Pipeline);
         let s2 = new(&mut a, SOCK_NONBLOCK);
         a.execute(s2, Op::Set(SOL_SOCKET, SO_MARK, 99)).unwrap();
         assert!(a.backend_mark_nonzero);
@@ -1106,7 +1101,7 @@ fn posix_linger_abort_graceful_close_unread_rx_and_option_gates() {
 
     // 5. Shutdown(SHUT_WR) hands off cleanly and sends FIN after fast flights.
     {
-        let (mut a, mut b, client, server, cid_a, _) = connect_ip_pair(Profile::Pipeline, true);
+        let (mut a, mut b, client, server, cid_a, _) = connect_ip_pair(Profile::Pipeline);
         assert_eq!(send_slice(&mut a, client, b"before-fin", 0).unwrap(), 10);
         assert_eq!(a.fast.stats.fast_tx_replies, 1);
         a.execute(client, Op::Shutdown(SHUT_WR)).unwrap();
@@ -1118,50 +1113,27 @@ fn posix_linger_abort_graceful_close_unread_rx_and_option_gates() {
 }
 
 // ---------------------------------------------------------------------------
-// 6. Config default ON / opt-out `rpc_fast = false` + lazy zero allocation
+// 6. Fast path always on (no socket.rpc_fast toggle) + IPv6 lazy zero alloc
 // ---------------------------------------------------------------------------
 
 #[test]
-fn rpc_fast_config_parse_and_default_on() {
-    let expected_default = !ntcp_rpc_fast::rpc_fast_env_disabled();
-    assert_eq!(crate::SocketPolicy::default().rpc_fast, expected_default);
+fn socket_rpc_fast_config_key_is_rejected() {
     let base = "io.interface = tun0\nio.address = 192.0.2.1\n";
-    let default_cfg = SocketConfig::parse(base).unwrap();
-    assert_eq!(default_cfg.socket.rpc_fast, expected_default);
-    let off_cfg = SocketConfig::parse(&format!("{base}socket.rpc_fast = false\n")).unwrap();
-    assert!(!off_cfg.socket.rpc_fast);
-    let on_cfg = SocketConfig::parse(&format!("{base}socket.rpc_fast = true\n")).unwrap();
-    assert!(on_cfg.socket.rpc_fast);
-    assert!(SocketConfig::parse(&format!("{base}socket.rpc_fast = maybe\n")).is_err());
+    assert!(SocketConfig::parse(base).is_ok());
+    assert!(SocketConfig::parse(&format!("{base}socket.rpc_fast = false\n")).is_err());
+    assert!(SocketConfig::parse(&format!("{base}socket.rpc_fast = true\n")).is_err());
 }
 
 #[cfg(feature = "packet-test")]
 #[test]
-fn rpc_fast_opt_out_and_ipv6_allocate_zero_rings() {
-    // With `rpc_fast = false`, zero graduations and zero ring allocations.
-    let (mut a, mut b, client, server, cid_a, cid_b) =
-        connect_ip_pair(Profile::Upstream(UpstreamOptions::default()), false);
-    assert!(!a.fast.is_initialized());
-    assert!(!b.fast.is_initialized());
-    assert_eq!(a.fast.rings_allocated(), (false, false));
-    assert_eq!(b.fast.rings_allocated(), (false, false));
-    assert!(!a.endpoint.rpc_slot_hot(cid_a.index() as u32).unwrap().fast_ok());
-    assert!(!b.endpoint.rpc_slot_hot(cid_b.index() as u32).unwrap().fast_ok());
+fn ipv6_unsupported_allocates_zero_rings_and_reports_status() {
+    // IPv4 packet owner supports fast path by default; inactive until graduation.
+    let v4_a = make_packet_owner(1, Profile::Upstream(UpstreamOptions::default()));
+    assert!(v4_a.fast_path_supported());
+    assert!(!v4_a.fast_path_active());
 
-    assert_eq!(send_slice(&mut a, client, b"cold-only-rpc", 0).unwrap(), 13);
-    exchange_ip(&mut a, &mut b);
-    assert_eq!(b.execute(server, Op::Read(64)).unwrap().bytes, b"cold-only-rpc");
-    assert_eq!(a.fast.stats.graduations, 0);
-    assert_eq!(b.fast.stats.graduations, 0);
-    assert_eq!(a.fast.stats.fast_tx_replies, 0);
-    assert_eq!(b.fast.stats.fast_rx_data, 0);
-    assert!(!a.fast.is_initialized());
-    assert!(!b.fast.is_initialized());
-    assert_eq!(a.fast.rings_allocated(), (false, false));
-    assert_eq!(b.fast.rings_allocated(), (false, false));
-
-    // IPv6 with `rpc_fast = true` also allocates zero rings.
-    let mut v6_a = Owner::packet_with_options(
+    // IPv6 is unsupported and allocates zero rings.
+    let v6_a = Owner::packet_with_options(
         (
             std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1),
             Profile::Upstream(UpstreamOptions::default()),
@@ -1169,12 +1141,8 @@ fn rpc_fast_opt_out_and_ipv6_allocate_zero_rings() {
         Options::default(),
     )
     .unwrap();
-    assert_eq!(
-        v6_a.socket_policy.rpc_fast,
-        !ntcp_rpc_fast::rpc_fast_env_disabled()
-    );
-    v6_a.socket_policy.rpc_fast = true;
-    assert!(!v6_a.fast_enabled());
+    assert!(!v6_a.fast_path_supported());
+    assert!(!v6_a.fast_path_active());
     assert!(!v6_a.fast.is_initialized());
     assert_eq!(v6_a.fast.rings_allocated(), (false, false));
 }
@@ -1228,7 +1196,7 @@ fn icmp_ptb_on_quiescent_pmtud_fast_flight_syncs_and_lowers_mss() {
         pmtud1500: true,
         ..UpstreamOptions::default()
     });
-    let (mut a, mut b, client, server, cid_a, cid_b) = connect_ip_pair(profile, true);
+    let (mut a, mut b, client, server, cid_a, cid_b) = connect_ip_pair(profile);
     let slot_a = cid_a.index() as u32;
     let mut now = warmup_until_fast(&mut a, &mut b, client, server, cid_a, cid_b);
     assert!(
@@ -1314,7 +1282,7 @@ fn build_ipv4_icmp_error(quoted_ip: &[u8], kind: u8, code: u8) -> Vec<u8> {
 #[cfg(feature = "packet-test")]
 #[test]
 fn icmp_unreachable_quoting_zero_flight_pure_ack_syncs_and_reports_so_error() {
-    let (mut a, mut b, client, server, cid_a, _) = connect_ip_pair(Profile::Pipeline, true);
+    let (mut a, mut b, client, server, cid_a, _) = connect_ip_pair(Profile::Pipeline);
     let slot_a = cid_a.index() as u32;
     let mut now = 20_000u64;
     a.test_now = Some(now);
@@ -1360,11 +1328,10 @@ fn icmp_unreachable_quoting_zero_flight_pure_ack_syncs_and_reports_so_error() {
 #[cfg(feature = "packet-test")]
 fn connect_ip_pair_with_server_rcvbuf(
     profile: Profile,
-    rpc_fast: bool,
     server_rcvbuf: i32,
 ) -> (Owner, Owner, u64, u64, ConnectionId, ConnectionId) {
-    let mut a = make_packet_owner(1, profile, rpc_fast);
-    let mut b = make_packet_owner(2, profile, rpc_fast);
+    let mut a = make_packet_owner(1, profile);
+    let mut b = make_packet_owner(2, profile);
     let listener = new(&mut b, SOCK_NONBLOCK);
     b.execute(listener, Op::Set(SOL_SOCKET, SO_RCVBUF, server_rcvbuf))
         .unwrap();
@@ -1398,7 +1365,7 @@ fn fast_read_window_update_small_rcvbuf_partial_read_and_rejected_ack_survival()
     //     reading 1100 B after delayed ACK must emit an immediate window-update ACK.
     {
         let (mut a, mut b, client, server, _, cid_b) =
-            connect_ip_pair_with_server_rcvbuf(Profile::Pipeline, true, 2048);
+            connect_ip_pair_with_server_rcvbuf(Profile::Pipeline, 2048);
         let slot_b = cid_b.index() as u32;
         assert!(b.endpoint.rpc_slot_hot(slot_b).unwrap().fast_ok());
         assert_eq!(
@@ -1444,7 +1411,7 @@ fn fast_read_window_update_small_rcvbuf_partial_read_and_rejected_ack_survival()
     // (b) Rejected fast window-update ACK must survive via cold `Endpoint::read` -> `service_egress`.
     {
         let (mut a, mut b, client, server, _, cid_b) =
-            connect_ip_pair_with_server_rcvbuf(Profile::Pipeline, true, 2048);
+            connect_ip_pair_with_server_rcvbuf(Profile::Pipeline, 2048);
         let slot_b = cid_b.index() as u32;
         assert!(b.endpoint.rpc_slot_hot(slot_b).unwrap().fast_ok());
         let mut now = 20_000u64;
@@ -1481,7 +1448,7 @@ fn fast_read_window_update_small_rcvbuf_partial_read_and_rejected_ack_survival()
     // (c) Partial read from a shrunk/zero window must also emit an immediate window-update ACK.
     {
         let (mut a, mut b, client, server, _, cid_b) =
-            connect_ip_pair_with_server_rcvbuf(Profile::Pipeline, true, 2048);
+            connect_ip_pair_with_server_rcvbuf(Profile::Pipeline, 2048);
         let slot_b = cid_b.index() as u32;
         assert!(b.endpoint.rpc_slot_hot(slot_b).unwrap().fast_ok());
         a.execute(client, Op::Set(IPPROTO_TCP, TCP_NODELAY, 1)).unwrap();
@@ -1591,7 +1558,7 @@ fn burst_null_desc_transient_promote_error_and_staged_flush_retry() {
 #[cfg(feature = "packet-test")]
 #[test]
 fn oom_blocked_handoff_drops_cold_input_tcp_instead_of_corrupting_stream() {
-    let (mut a, mut b, client, server, cid_a, _) = connect_ip_pair(Profile::Pipeline, true);
+    let (mut a, mut b, client, server, cid_a, _) = connect_ip_pair(Profile::Pipeline);
     let slot_a = cid_a.index() as u32;
     let mut now = 20_000u64;
     a.test_now = Some(now);
@@ -1655,7 +1622,7 @@ fn oom_blocked_handoff_drops_cold_input_tcp_instead_of_corrupting_stream() {
 #[cfg(feature = "packet-test")]
 #[test]
 fn bulk_two_strike_hysteresis_suppresses_thrash_and_small_rpc_resets() {
-    let (mut a, mut b, client, server, cid_a, _) = connect_ip_pair(Profile::Pipeline, true);
+    let (mut a, mut b, client, server, cid_a, _) = connect_ip_pair(Profile::Pipeline);
     let slot_a = cid_a.index() as u32;
     let mut now = 20_000u64;
     a.test_now = Some(now);
@@ -1729,54 +1696,8 @@ fn bulk_two_strike_hysteresis_suppresses_thrash_and_small_rpc_resets() {
 }
 
 // ---------------------------------------------------------------------------
-// 9. #297 acceptance checklist: NTCP_RPC_FAST env switch, OOM-blocked ICMP PTB
-//    retention & replay, and close() FIN ordering after pending bytes
+// 9. OOM-blocked ICMP PTB retention & replay, and close() FIN ordering
 // ---------------------------------------------------------------------------
-
-#[cfg(feature = "packet-test")]
-#[test]
-fn ntcp_rpc_fast_env_switch_controls_default_policy_and_packet_owner() {
-    const CHILD: &str = "NTCP_RPC_FAST_ENV_SWITCH_CHILD";
-    if let Some(expect) = std::env::var_os(CHILD) {
-        let expect_on = expect == "on";
-        assert_eq!(crate::SocketPolicy::default().rpc_fast, expect_on);
-        let owner = Owner::packet_with_options(
-            (
-                std::net::Ipv4Addr::new(192, 0, 2, 1),
-                Profile::Upstream(UpstreamOptions::default()),
-            ),
-            Options::default(),
-        )
-        .unwrap();
-        assert_eq!(owner.socket_policy.rpc_fast, expect_on);
-        assert_eq!(owner.fast_enabled(), expect_on);
-        return;
-    }
-    let exe = std::env::current_exe().unwrap();
-    for (env_val, expect) in [
-        (None, "on"),
-        (Some("1"), "on"),
-        (Some("true"), "on"),
-        (Some("0"), "off"),
-        (Some("false"), "off"),
-        (Some("OFF"), "off"),
-    ] {
-        let mut cmd = std::process::Command::new(&exe);
-        cmd.arg("--exact")
-            .arg("runtime_fast_tests::ntcp_rpc_fast_env_switch_controls_default_policy_and_packet_owner")
-            .arg("--nocapture")
-            .env(CHILD, expect)
-            .env_remove("NTCP_RPC_FAST");
-        if let Some(val) = env_val {
-            cmd.env("NTCP_RPC_FAST", val);
-        }
-        let status = cmd.status().unwrap();
-        assert!(
-            status.success(),
-            "child check failed for NTCP_RPC_FAST={env_val:?} (expected {expect})"
-        );
-    }
-}
 
 #[cfg(feature = "packet-test")]
 #[test]
@@ -1785,7 +1706,7 @@ fn icmp_ptb_oom_blocked_handoff_retained_and_replayed_on_retry() {
         pmtud1500: true,
         ..UpstreamOptions::default()
     });
-    let (mut a, mut b, client, server, cid_a, _cid_b) = connect_ip_pair(profile, true);
+    let (mut a, mut b, client, server, cid_a, _cid_b) = connect_ip_pair(profile);
     let slot_a = cid_a.index() as u32;
     // Drain `a`'s quick-ACK ramp using server->client writes ONLY so `a` graduates
     // onto `RPC_FAST_OK` without allocating any cold `TxPool` chunk on `a`.
@@ -1918,7 +1839,7 @@ fn close_with_pending_fast_and_cold_bytes_orders_fin_strictly_after_payload() {
     // Case A: Normal close() with live fast flights + extra cold queued bytes (MSG_MORE).
     {
         let (mut a, mut b, client, server, cid_a, cid_b) =
-            connect_ip_pair(Profile::Upstream(UpstreamOptions::default()), true);
+            connect_ip_pair(Profile::Upstream(UpstreamOptions::default()));
         let slot_a = cid_a.index() as u32;
         // Enable TCP_NODELAY before warmup so both sub-MSS writes emit on the pipelined fast path.
         a.execute(client, Op::Set(libc::IPPROTO_TCP, libc::TCP_NODELAY, 1))
@@ -2011,7 +1932,7 @@ fn close_with_pending_fast_and_cold_bytes_orders_fin_strictly_after_payload() {
     // Case B: OOM-deferred close() on live fast flight -> FIN held until retry succeeds,
     // then strictly ordered after the flight payload!
     {
-        let (mut a, mut b, client, server, cid_a, _cid_b) = connect_ip_pair(Profile::Pipeline, true);
+        let (mut a, mut b, client, server, cid_a, _cid_b) = connect_ip_pair(Profile::Pipeline);
         let slot_a = cid_a.index() as u32;
         let mut now = 20_000u64;
         a.test_now = Some(now);

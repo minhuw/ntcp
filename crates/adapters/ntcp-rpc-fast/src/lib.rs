@@ -42,26 +42,6 @@ pub use rx::PendingFastRx;
 
 use ntcp::{CallerTimebase, Instant, TimestampGranularity};
 
-/// Parse a diagnostic `NTCP_RPC_FAST` environment variable value.
-/// Returns `true` when explicitly disabled (`"0"`, `"false"`, or `"off"`,
-/// ASCII case-insensitive after trimming whitespace); all other values keep
-/// the RPC fast path enabled (`false`).
-#[inline]
-pub fn parse_rpc_fast_env_disabled(value: &str) -> bool {
-    let v = value.trim();
-    v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off")
-}
-
-/// Returns `true` when the diagnostic runtime switch `NTCP_RPC_FAST`
-/// explicitly disables the RPC fast path (`"0"`, `"false"`, or `"off"`,
-/// case-insensitive). Unset or any other value keeps the fast path ON.
-#[inline]
-pub fn rpc_fast_env_disabled() -> bool {
-    std::env::var_os("NTCP_RPC_FAST")
-        .and_then(|v| v.to_str().map(parse_rpc_fast_env_disabled))
-        .unwrap_or(false)
-}
-
 /// Fallible allocation or invalid-capacity error returned by ring constructors.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AllocError {

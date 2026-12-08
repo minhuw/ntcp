@@ -243,12 +243,17 @@ impl Owner {
     }
 
     #[inline(always)]
-    pub(super) fn fast_enabled(&self) -> bool {
-        self.socket_policy.rpc_fast
-            && self.ports.len() == 1
+    pub(super) fn fast_path_supported(&self) -> bool {
+        self.ports.len() == 1
             && self.local.is_ipv4()
             && self.host.is_some()
             && self.has_fast_tx_backend()
+    }
+
+    #[cfg(test)]
+    #[inline(always)]
+    pub(super) fn fast_path_active(&self) -> bool {
+        self.fast_path_supported() && self.fast.is_initialized()
     }
 
     #[inline]
@@ -334,7 +339,7 @@ impl Owner {
 
     #[inline]
     pub(super) fn maybe_graduate_socket_by_id(&mut self, id: u64) {
-        if !self.fast_enabled() {
+        if !self.fast_path_supported() {
             return;
         }
         let Some(Handle::Connection(cid)) = self.sockets.get(&id).map(|s| s.handle) else {
@@ -346,7 +351,7 @@ impl Owner {
     /// Attempt lazy graduation (idle or with clean in-flight segments) of a
     /// live established IPv4 socket onto `RPC_FAST_OK`. Zero clock reads.
     pub(super) fn maybe_graduate_socket(&mut self, id: u64, cid: ConnectionId) -> bool {
-        if !self.fast_enabled() {
+        if !self.fast_path_supported() {
             return false;
         }
         let core_slot = cid.index() as u32;
@@ -1247,7 +1252,7 @@ impl Owner {
         if send.accepted == 0 {
             self.note_socket_io_size(id, remaining);
         }
-        let eligible_op = self.fast_enabled()
+        let eligible_op = self.fast_path_supported()
             && send.accepted == 0
             && remaining != 0
             && remaining <= RPC_RETX_SLOT_BYTES
@@ -1474,7 +1479,7 @@ impl Owner {
             || segment_size.is_some()
             || link_multicast
             || !self.fast.initialized
-            || !self.fast_enabled()
+            || !self.fast_path_supported()
         {
             return Ok(false);
         }
@@ -1529,7 +1534,7 @@ impl Owner {
     #[inline]
     pub(super) fn can_use_fast_eth_burst(&self) -> bool {
         self.fast.initialized
-            && self.fast_enabled()
+            && self.fast_path_supported()
             && self
                 .ports
                 .first()

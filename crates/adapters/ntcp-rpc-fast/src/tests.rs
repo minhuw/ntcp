@@ -618,22 +618,6 @@ fn atomic_sync_core_slot_to_cold_handles_oom_block_and_retries_cleanly() {
 }
 
 #[test]
-fn parse_rpc_fast_env_disabled_recognizes_zero_false_off_case_insensitive() {
-    for disabled in ["0", "false", "FALSE", "False", "off", "OFF", "Off", " 0 ", "\tfalse\n"] {
-        assert!(
-            parse_rpc_fast_env_disabled(disabled),
-            "expected `{disabled:?}` to disable fast path"
-        );
-    }
-    for enabled in ["", "1", "true", "TRUE", "on", "ON", "yes", "maybe", "00"] {
-        assert!(
-            !parse_rpc_fast_env_disabled(enabled),
-            "expected `{enabled:?}` to keep fast path enabled"
-        );
-    }
-}
-
-#[test]
 fn handoff_tracker_retains_smallest_pending_ptb_per_slot_and_clears_on_abort() {
     let mut tracker = HandoffTracker::try_new(8).unwrap();
     assert!(!tracker.has_pending_ptb(2));

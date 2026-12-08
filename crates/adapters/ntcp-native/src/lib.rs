@@ -116,9 +116,6 @@ struct Connection {
     // left: its next push sends without autocorking, as Linux's
     // __tcp_sock_set_nodelay pushes.
     nodelay_push: bool,
-    // Current TCP_NODELAY state (`!nagle`), preserved for lazy RPC fast-path
-    // initialization after `set_rpc_fast_config(enabled = true)`.
-    nodelay: bool,
 }
 // Native notifications already owed, in delivery order.
 const CONNECTED: u8 = 1;
@@ -610,9 +607,8 @@ pub struct Network<P: PacketIo> {
     rx_recorded: bool,
     stopped: bool,
     stopped_event: bool,
-    /// Inline fast-path state mirrored from `self.rpc` so fast-OFF (`enabled == false`
-    /// or `NTCP_RPC_FAST=0`) never dereferences `Box<RpcBurstState>` on hot paths.
-    rpc_enabled_fast: bool,
+    /// Inline fast-path activation flag mirrored from `self.rpc` so unsupported
+    /// or idle networks never dereference `Box<RpcBurstState>` on hot paths.
     rpc_active_fast: bool,
     failure: Option<io::Error>,
     // A backend whose received frames are held by reference
@@ -1401,16 +1397,14 @@ impl<P: PacketIo> Network<P> {
                 next = port.checked_add(1).and_then(|p| tagged.first_in(p..=last));
             }
         }
-        let rpc = if Self::should_enable_rpc_burst(&config, &io)
-            && !ntcp_rpc_fast::rpc_fast_env_disabled()
-        {
+        let rpc = if Self::should_enable_rpc_burst(&config, &io) {
             let rx_frame_truesize = io.rx_frame_truesize().unwrap_or(0);
             if rx_frame_truesize != 0 {
                 endpoint.rpc_set_rx_frame_truesize(rx_frame_truesize);
             }
             let default_min_pto_us = endpoint
                 .rpc_default_min_pto_us()
-                .min(ntcp::RpcFastConfig::default().min_pto_us)
+                .min(ntcp::RPC_DEFAULT_MIN_PTO_US)
                 .max(1);
             Some(Box::new(rpc_burst::RpcBurstState::try_new(
                 config.tcp.max_connections,
@@ -1421,7 +1415,6 @@ impl<P: PacketIo> Network<P> {
         } else {
             None
         };
-        let rpc_enabled_fast = rpc.is_some();
         let rss_hash_trusted = flows
             .as_ref()
             .zip(io.rx_rss_toeplitz_key())
@@ -1490,7 +1483,6 @@ impl<P: PacketIo> Network<P> {
             rx_recorded: false,
             stopped: false,
             stopped_event: false,
-            rpc_enabled_fast,
             rpc_active_fast: false,
             failure: None,
             frame_threshold,
@@ -1782,10 +1774,6 @@ impl<P: PacketIo> Network<P> {
                 .eq((0..self.tx.len()).filter(|&i| self.tx[i].pending.is_some()))
         );
         debug_assert_eq!(
-            self.rpc_enabled_fast,
-            self.rpc.as_ref().is_some_and(|r| r.enabled)
-        );
-        debug_assert_eq!(
             self.rpc_active_fast,
             self.rpc.as_ref().is_some_and(|r| r.burst_active)
         );
@@ -1857,7 +1845,6 @@ impl<P: PacketIo> Network<P> {
             write_waiting: None,
             tx_mark: 0,
             nodelay_push: false,
-            nodelay: !self.config.tcp.connection.nagle,
         });
         let taken = self.free_connections.pop();
         debug_assert_eq!(taken, Some(slot));
@@ -2355,7 +2342,7 @@ impl<P: PacketIo> Network<P> {
             return Err(Error::Unsupported("native backend transmit timestamps"));
         }
         self.running()?;
-        if self.rpc_enabled_fast
+        if self.rpc.is_some()
             && options.timestamps == TxTimestampRequest::default()
             && !data.is_empty()
             && data.len() <= rpc_burst::RPC_RETX_SLOT_BYTES
@@ -2378,7 +2365,7 @@ impl<P: PacketIo> Network<P> {
                 options.timestamps,
             )?
         };
-        if self.rpc_enabled_fast {
+        if self.rpc.is_some() {
             core::hint::cold_path();
             self.note_write_turn_rpc_graduation(id, accepted, false);
         }
@@ -2405,7 +2392,7 @@ impl<P: PacketIo> Network<P> {
         now: impl FnOnce() -> Instant,
     ) -> Result<(usize, Option<TimedPush>)> {
         let mut now = Some(now);
-        if self.rpc_enabled_fast
+        if self.rpc.is_some()
             && !data.is_empty()
             && data.len() <= rpc_burst::RPC_RETX_SLOT_BYTES
             && let Some(res) = self.write_turn_rpc_fast(id, data, &mut now)
@@ -2422,7 +2409,7 @@ impl<P: PacketIo> Network<P> {
                     let push = accepted != 0 && (accepted == data.len() || push_short);
                     Ok((accepted, push.then(now)))
                 })?;
-                if net.rpc_enabled_fast {
+                if net.rpc.is_some() {
                     core::hint::cold_path();
                     let pushed_clean = matches!(
                         res.1,
@@ -2521,7 +2508,7 @@ impl<P: PacketIo> Network<P> {
         if unpushed {
             self.endpoint.finish_send(core, end, false, false, false)?;
         }
-        if self.rpc_enabled() {
+        if self.rpc.is_some() {
             if accepted > rpc_burst::RPC_RETX_SLOT_BYTES {
                 self.clear_small_rpc_conn(core);
             } else if accepted > 0 && accepted <= rpc_burst::RPC_SMALL_GRADUATE_BYTES {
@@ -2825,7 +2812,7 @@ impl<P: PacketIo> Network<P> {
                 self.ready.push(id.slot);
             }
             let end = c.read_cursor;
-            if self.rpc_enabled() && err.is_none() && total > 0 && state == State::Established {
+            if self.rpc.is_some() && err.is_none() && total > 0 && state == State::Established {
                 if total > rpc_burst::RPC_RETX_SLOT_BYTES {
                     self.clear_small_rpc_conn(core);
                 } else if !unread {
@@ -3104,7 +3091,6 @@ impl<P: PacketIo> Network<P> {
             let cursor = c.read_cursor;
             let core = c.core;
             if RPC
-                && self.rpc_enabled_fast
                 && error.is_none()
                 && len > 0
                 && state == State::Established
@@ -3160,7 +3146,7 @@ impl<P: PacketIo> Network<P> {
         *payload = payload
             .slice(accepted..payload.len())
             .expect("accepted payload prefix");
-        if self.rpc_enabled() && accepted > rpc_burst::RPC_RETX_SLOT_BYTES {
+        if self.rpc.is_some() && accepted > rpc_burst::RPC_RETX_SLOT_BYTES {
             self.clear_small_rpc_conn(core);
         }
         Ok(WriteReceipt {
@@ -3182,12 +3168,8 @@ impl<P: PacketIo> Network<P> {
         }
         self.endpoint.set_nagle(core, !enabled)?;
         self.set_rpc_conn_nodelay(core, enabled);
-        {
-            let c = self.conn_mut(id)?;
-            c.nodelay = enabled;
-            if enabled {
-                c.nodelay_push = true;
-            }
+        if enabled {
+            self.conn_mut(id)?.nodelay_push = true;
         }
         self.maybe_graduate_rpc_fast(core);
         Ok(())

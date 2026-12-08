@@ -634,7 +634,7 @@ impl<P: PacketIo> Network<P> {
     /// connection released, closed or aborted, nothing done; any other
     /// stops the network first.
     pub fn push(&mut self, id: ConnId, now: Instant) -> Result<PushReport> {
-        if self.rpc_enabled_fast
+        if self.rpc.is_some()
             && let Some(result) = self.push_rpc_fast(id, now)
         {
             return result;
@@ -822,7 +822,7 @@ impl<P: PacketIo> Network<P> {
             }
         };
         self.account_push(report.transmitted);
-        if self.rpc_enabled_fast
+        if self.rpc.is_some()
             && !more
             && !report.tx_blocked
             && self.tx_pending == 0

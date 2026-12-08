@@ -1208,9 +1208,8 @@ impl Owner {
             self.touch_all();
         }
         if self.fast.is_initialized()
-            && (!config.socket.rpc_fast
-                || (self.socket_policy.notsent_lowat != config.socket.notsent_lowat
-                    && config.socket.notsent_lowat != u32::MAX))
+            && self.socket_policy.notsent_lowat != config.socket.notsent_lowat
+            && config.socket.notsent_lowat != u32::MAX
         {
             let _ = self.sync_all_fast_to_cold(now);
         }
@@ -2421,7 +2420,7 @@ impl Owner {
                 p.3 = listener_options.map(|p| p.2);
             }
             if state == Ok(State::Established)
-                && self.fast_enabled()
+                && self.fast_path_supported()
                 && let Some(sock_id) = self.connection_socket(cid)
             {
                 let _ = self.maybe_graduate_socket(sock_id, cid);
@@ -3011,7 +3010,7 @@ impl Owner {
         self.note_socket_io_size(id, bytes.len());
         if override_flags.is_none()
             && flags & (MSG_MORE | MSG_EOR | MSG_OOB | MSG_ZEROCOPY | MSG_FASTOPEN) == 0
-            && self.fast_enabled()
+            && self.fast_path_supported()
             && bytes.len() <= ntcp_rpc_fast::RPC_RETX_SLOT_BYTES
             && self.sockets.get(&id).is_some_and(|s| {
                 s.timestamps.options.flags == 0 && (!s.zerocopy || flags & MSG_ZEROCOPY == 0)

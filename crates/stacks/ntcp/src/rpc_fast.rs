@@ -544,26 +544,8 @@ pub(crate) struct RpcPipeFlightMeta {
     pub(crate) ip_len: u16,
 }
 
-/// Tunables for the single-small-packet RPC fast path.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct RpcFastConfig {
-    pub enabled: bool,
-    /// Lower bound (microseconds) for the O(1) FIFO oldest-slot timeout check.
-    pub min_pto_us: u32,
-    /// Maximum idle interval (microseconds) before clearing `RPC_FAST_OK` to
-    /// guard 32-bit microsecond wrap and RFC 7323 PAWS aging.
-    pub idle_sweep_us: u32,
-}
-
-impl Default for RpcFastConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            min_pto_us: 40_000,
-            idle_sweep_us: 1_800_000_000,
-        }
-    }
-}
+/// Lower bound (microseconds) for the O(1) FIFO oldest-slot timeout check.
+pub const RPC_DEFAULT_MIN_PTO_US: u32 = 40_000;
 
 /// Snapshot synchronized from `HotRpcConn` back into cold `Connection` state
 /// whenever a connection exits `RPC_FAST_OK`.
@@ -6988,11 +6970,7 @@ mod tests {
     }
 
     #[test]
-    fn rpc_fast_candidate_quick_and_default_enabled_contract() {
-        assert!(
-            RpcFastConfig::default().enabled,
-            "RpcFastConfig::default().enabled must be true"
-        );
+    fn rpc_fast_candidate_quick_contract() {
         for (i, r) in RpcRxFallbackReason::ALL.iter().enumerate() {
             assert_eq!(r.index(), i);
             assert!(!r.name().is_empty());

@@ -73,12 +73,12 @@ mod rx_timestamp;
 pub use receive_metadata::RxPacketMetadata;
 pub use rpc_demux::{RPC_DEMUX_EMPTY, RpcDemuxBucket, RpcDemuxTable};
 pub use rpc_fast::{
-    HotRpcConn, RPC_CFG_ID_MASK, RPC_CFG_ID_SHIFT, RPC_FAST_OK, RPC_FLAG_ACK_DELAYED,
-    RPC_FLAG_ACK_PENDING, RPC_FLAG_HAS_COLD, RPC_FLAG_HAS_FLIGHT, RPC_FLAG_SCALING,
-    RPC_FLAG_TIMESTAMPS, RPC_FLAG_TX_CSUM_OFFLOAD, RPC_LOCAL_SCALE_MASK, RPC_LOCAL_SCALE_SHIFT,
-    RPC_MAX_PIPE_FLIGHT, RPC_MIN_RTT_COLD, RPC_NONE_U16, RPC_PEER_SCALE_MASK,
-    RPC_PEER_SCALE_SHIFT, RPC_STATE_MASK, RPC_STATE_SHIFT, RpcDemuxKey, RpcExtractedFlight,
-    RpcFastConfig, RpcFlightSlice, RpcPipeAckPrepared, RpcPipeRxOutcome, RpcPipeTxOutcome,
+    HotRpcConn, RPC_CFG_ID_MASK, RPC_CFG_ID_SHIFT, RPC_DEFAULT_MIN_PTO_US, RPC_FAST_OK,
+    RPC_FLAG_ACK_DELAYED, RPC_FLAG_ACK_PENDING, RPC_FLAG_HAS_COLD, RPC_FLAG_HAS_FLIGHT,
+    RPC_FLAG_SCALING, RPC_FLAG_TIMESTAMPS, RPC_FLAG_TX_CSUM_OFFLOAD, RPC_LOCAL_SCALE_MASK,
+    RPC_LOCAL_SCALE_SHIFT, RPC_MAX_PIPE_FLIGHT, RPC_MIN_RTT_COLD, RPC_NONE_U16,
+    RPC_PEER_SCALE_MASK, RPC_PEER_SCALE_SHIFT, RPC_STATE_MASK, RPC_STATE_SHIFT, RpcDemuxKey,
+    RpcExtractedFlight, RpcFlightSlice, RpcPipeAckPrepared, RpcPipeRxOutcome, RpcPipeTxOutcome,
     RpcPipeTxPrepared, RpcRxFallbackReason, RpcRxOutcome, RpcSlowSync, RpcTxFallbackReason,
     RpcTxOutcome,
 };
