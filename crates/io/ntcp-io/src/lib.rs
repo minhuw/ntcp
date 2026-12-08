@@ -623,6 +623,7 @@ pub trait PacketIo {
         TimestampCapabilities::default()
     }
 
+    #[inline(always)]
     fn receive_with_metadata(&mut self, out: &mut [u8]) -> io::Result<Option<ReceivedPacket>> {
         self.receive(out).map(|packet| {
             packet.map(|len| ReceivedPacket {

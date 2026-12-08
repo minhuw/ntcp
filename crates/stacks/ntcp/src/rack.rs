@@ -2844,7 +2844,7 @@ impl Rack {
     // An original submitted at the instant of selection. It can be
     // appended with its final wire bounds, timestamp and delivery-unit
     // boundary in one write.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn record_submitted_original(
         &mut self,
         start: Seq,
@@ -3727,31 +3727,49 @@ impl Rack {
         mss: u32,
         dsack: bool,
     ) -> u32 {
-        let count = admitted.count();
-        debug_assert!(count <= self.physical_len());
-        match admitted {
-            InOrderAck::Single(s)
-                if self.fack.is_none_or(|fack| {
-                    s.start == fack || s.start.after(fack) && s.end.after(fack)
-                }) =>
-            {
-                // acknowledge_prefix of one committed original (scalar or super-segment).
-                debug_assert!(!s.end.after(ack));
-                self.begin_in_order_ack(scoreboard);
-                self.departure.kind = DepartureKind::Original;
-                self.fack = Some(s.end);
-                if self.delivered_segments_valid {
-                    self.delivered_segments = self
-                        .delivered_segments
-                        .saturating_add(u64::from(s.gso_segs));
-                }
-                if s.sent >= self.sample_floor {
-                    self.record_delivery(s.sent, s.end, now.saturating_sub(s.sent), now, false);
-                }
-                self.finish_dsack_round(ack, high, dsack);
-                self.verify();
-                s.end.distance_from(s.start)
+        debug_assert!(admitted.count() <= self.physical_len());
+        if let InOrderAck::Single(ref s) = admitted
+            && self.fack.is_none_or(|fack| {
+                s.start == fack || s.start.after(fack) && s.end.after(fack)
+            })
+        {
+            // acknowledge_prefix of one committed original (scalar or super-segment).
+            debug_assert!(!s.end.after(ack));
+            self.begin_in_order_ack(scoreboard);
+            self.departure.kind = DepartureKind::Original;
+            self.fack = Some(s.end);
+            if self.delivered_segments_valid {
+                self.delivered_segments = self
+                    .delivered_segments
+                    .saturating_add(u64::from(s.gso_segs));
             }
+            if s.sent >= self.sample_floor {
+                self.record_delivery(s.sent, s.end, now.saturating_sub(s.sent), now, false);
+            }
+            self.finish_dsack_round(ack, high, dsack);
+            self.verify();
+            return s.end.distance_from(s.start);
+        }
+        self.acknowledge_in_order_other(
+            admitted, ack, high, scoreboard, now, echo, timestamps, mss, dsack,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn acknowledge_in_order_other(
+        &mut self,
+        admitted: InOrderAck,
+        ack: Seq,
+        high: Seq,
+        scoreboard: &mut Scoreboard,
+        now: u64,
+        echo: Option<u32>,
+        timestamps: Option<TimestampGranularity>,
+        mss: u32,
+        dsack: bool,
+    ) -> u32 {
+        match admitted {
             InOrderAck::SinglePartial { trim_segs } => {
                 // Settle Single once (preserving departure_selection().start) then
                 // trim the super-segment in place without splitting or retracting originals.
@@ -3762,7 +3780,15 @@ impl Rack {
                 self.acknowledge_in_order_trim(count, trim_segs, ack, high, scoreboard, now, dsack)
             }
             _ => self.acknowledge_in_order_ledger(
-                count, ack, high, scoreboard, now, echo, timestamps, mss, dsack,
+                admitted.count(),
+                ack,
+                high,
+                scoreboard,
+                now,
+                echo,
+                timestamps,
+                mss,
+                dsack,
             ),
         }
     }

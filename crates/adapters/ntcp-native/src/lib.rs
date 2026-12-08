@@ -349,7 +349,7 @@ impl ConnectionTurn<'_> {
     /// Non-generic plain write shared by `write_turn` and non-timestamped
     /// `try_write` so `Endpoint::write_stream_checked` is monomorphized ONCE
     /// instead of four times (`write<()>`/`write<u64>` × `{closure#0}`/`{closure#1}`).
-    #[inline]
+    #[inline(always)]
     fn write_plain(
         &mut self,
         endpoint: &mut Endpoint,
@@ -2391,32 +2391,51 @@ impl<P: PacketIo> Network<P> {
         push_short: bool,
         now: impl FnOnce() -> Instant,
     ) -> Result<(usize, Option<TimedPush>)> {
+        if self.fast_path.is_some() {
+            return self.write_turn_fast_enabled(id, data, push_short, now);
+        }
+        // Keep the result in the caller so adapters can fill their output directly.
+        self.with_stream_turn(
+            #[inline(always)]
+            move |net| {
+                net.push_turn::<false, _>(id, write_closed, move |owner, endpoint, _| {
+                    let (_, accepted) = owner.write_plain(endpoint, data, false)?;
+                    let push = accepted != 0 && (accepted == data.len() || push_short);
+                    Ok((accepted, push.then(now)))
+                })
+            },
+        )
+    }
+
+    #[inline(never)]
+    fn write_turn_fast_enabled(
+        &mut self,
+        id: ConnId,
+        data: &[u8],
+        push_short: bool,
+        now: impl FnOnce() -> Instant,
+    ) -> Result<(usize, Option<TimedPush>)> {
         let mut now = Some(now);
-        if self.fast_path.is_some()
-            && !data.is_empty()
+        if !data.is_empty()
             && data.len() <= fast_path::FAST_PATH_RETX_SLOT_BYTES
             && let Some(res) = self.write_turn_fast_path(id, data, &mut now)
         {
             return res;
         }
-        let now = now.expect("write_turn_rpc_fast leaves clock unread on None");
-        // Keep the result in the caller so adapters can fill their output directly.
+        let now = now.expect("write_turn_fast_path leaves clock unread on None");
         self.with_stream_turn(
             #[inline(always)]
             move |net| {
-                let res = net.push_turn(id, write_closed, move |owner, endpoint, _| {
+                let res = net.push_turn::<true, _>(id, write_closed, move |owner, endpoint, _| {
                     let (_, accepted) = owner.write_plain(endpoint, data, false)?;
                     let push = accepted != 0 && (accepted == data.len() || push_short);
                     Ok((accepted, push.then(now)))
                 })?;
-                if net.fast_path.is_some() {
-                    core::hint::cold_path();
-                    let pushed_clean = matches!(
-                        res.1,
-                        Some((_, Ok(ref report))) if !report.more && !report.tx_blocked
-                    );
-                    net.note_write_turn_fast_path_graduation(id, res.0, pushed_clean);
-                }
+                let pushed_clean = matches!(
+                    res.1,
+                    Some((_, Ok(ref report))) if !report.more && !report.tx_blocked
+                );
+                net.note_write_turn_fast_path_graduation(id, res.0, pushed_clean);
                 Ok(res)
             },
         )
@@ -2953,37 +2972,17 @@ impl<P: PacketIo> Network<P> {
         Some(Ok((total, cursor, metadata)))
     }
 
+    #[inline(always)]
     fn read_into<R>(
         &mut self,
         id: ConnId,
         out: &mut [u8],
         report: impl FnOnce(usize, u64, Option<RxReadTimestamps>) -> R,
     ) -> Result<R> {
-        // A disabled RPC fast path can still hold unread bytes during handoff.
-        if self.fast_path.is_some() {
-            self.read_into_impl::<true, R>(id, out, report)
-        } else {
-            self.read_into_impl::<false, R>(id, out, report)
-        }
-    }
-
-    fn read_into_impl<const FAST_PATH: bool, R>(
-        &mut self,
-        id: ConnId,
-        out: &mut [u8],
-        report: impl FnOnce(usize, u64, Option<RxReadTimestamps>) -> R,
-    ) -> Result<R> {
-        if FAST_PATH
-            && self.has_any_fast_path_rx()
-            && let Some(res) = self.read_into_fast_path(id, out)
-        {
-            let (len, cursor, metadata) = res?;
-            return Ok(report(len, cursor, metadata));
-        }
         if self.empty_reader == Some(id) && !out.is_empty() {
             // The last read held this live stream at the current clock.
-            // Input, output, closure and recycling all invalidate the hint,
-            // so the connection is as that read left it, nothing to read.
+            // Input (fast or ordinary), output, closure and recycling all
+            // invalidate the hint, so the connection has nothing to read.
             let c = self.connections[id.slot].value.as_mut().unwrap();
             debug_assert!(!self.stopped && !c.close_requested && !c.abort_requested && !c.released);
             debug_assert!(
@@ -2998,6 +2997,37 @@ impl<P: PacketIo> Network<P> {
             c.pending_events &= !READABLE;
             c.read_waiting = true;
             return Err(Error::WouldBlock(BlockReason::Receive));
+        }
+        if self.fast_path.is_some() {
+            self.read_into_fast_enabled(id, out, report)
+        } else {
+            self.read_into_impl::<false, R>(id, out, report)
+        }
+    }
+
+    #[inline(never)]
+    fn read_into_fast_enabled<R>(
+        &mut self,
+        id: ConnId,
+        out: &mut [u8],
+        report: impl FnOnce(usize, u64, Option<RxReadTimestamps>) -> R,
+    ) -> Result<R> {
+        self.read_into_impl::<true, R>(id, out, report)
+    }
+
+    #[inline(always)]
+    fn read_into_impl<const FAST_PATH: bool, R>(
+        &mut self,
+        id: ConnId,
+        out: &mut [u8],
+        report: impl FnOnce(usize, u64, Option<RxReadTimestamps>) -> R,
+    ) -> Result<R> {
+        if FAST_PATH
+            && self.has_any_fast_path_rx()
+            && let Some(res) = self.read_into_fast_path(id, out)
+        {
+            let (len, cursor, metadata) = res?;
+            return Ok(report(len, cursor, metadata));
         }
         self.running()?;
         let c = id.connection_mut(self.instance, &mut self.connections)?;

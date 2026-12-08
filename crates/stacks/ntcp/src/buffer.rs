@@ -395,7 +395,7 @@ impl SendBuffer {
     ///
     /// Returns the number of bytes actually copied (`< input.len()` only if the
     /// chunk source ran dry or arena page allocation failed).
-    #[inline]
+    #[inline(always)]
     pub(crate) fn append(&mut self, pool: &mut TxPool, input: &[u8]) -> usize {
         debug_assert!(input.len() <= self.remaining());
         let n = input.len();

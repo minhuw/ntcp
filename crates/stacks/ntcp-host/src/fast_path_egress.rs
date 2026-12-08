@@ -1274,7 +1274,7 @@ impl Host {
     }
 
     /// Whether `sync_fast_path_egress` has pending invalidation or ARP sync work.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn fast_path_egress_needs_sync(&self) -> bool {
         self.fast_path_egress_endpoint_dirty
             || (self.fast_path_egress.has_arp_entries()

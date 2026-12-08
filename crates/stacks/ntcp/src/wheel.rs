@@ -633,16 +633,34 @@ impl SocketWheel {
     }
 
     /// Arm, lazily re-arm, or lazily cancel socket `index`'s deadline.
-    /// Keep `set_changed` inline so hot deadline updates stay contiguous in L1i
-    /// while `update_first_cache` and `refile_slot` stay out of line.
-    #[inline]
+    /// Specialize the hot lazy rearm on an already-armed sole timer in an
+    /// ordinary linked bucket so it updates the slot and first cache directly
+    /// without register spills or out-of-line cache helpers.
+    #[inline(always)]
     pub(crate) fn set(&mut self, index: usize, deadline: Option<u64>) {
-        if self.slots[index].deadline != deadline {
-            self.set_changed(index, deadline);
+        let due_list = self.due_list();
+        let slot = &mut self.slots[index];
+        let prev = slot.deadline;
+        if prev == deadline {
+            return;
         }
+        if prev.is_some()
+            && let Some(d) = deadline
+            && self.armed_count == 1
+            && slot.bucket != NONE
+            && slot.bucket != due_list
+            && slot.bucket_start <= d
+        {
+            slot.deadline = Some(d);
+            self.first_valid.set(true);
+            self.first_deadline.set(d);
+            self.first_slot.set(index as u32);
+            return;
+        }
+        self.set_changed(index, deadline);
     }
 
-    #[inline]
+    #[inline(never)]
     fn set_changed(&mut self, index: usize, deadline: Option<u64>) {
         let due_list = self.due_list();
         let tick_shift = self.tick_shift;

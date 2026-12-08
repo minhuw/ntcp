@@ -790,6 +790,21 @@ impl Host {
                 .receive_plain_tcp(endpoint, context, now, tcp, frame, metadata, outgoing_dscp)
                 .map(Some);
         }
+        self.receive_tcp6_frame(endpoint, context, now, bytes, frame, metadata, outgoing_dscp)
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn receive_tcp6_frame(
+        &mut self,
+        endpoint: &mut ntcp::Endpoint,
+        context: IngressContext,
+        now: Instant,
+        bytes: &[u8],
+        frame: &mut Option<ntcp::RxFrame>,
+        metadata: RxPacketMetadata,
+        outgoing_dscp: u8,
+    ) -> Result<Option<InputDisposition>, Error> {
         if let Some(tcp6) = ntcp_ip6::PlainTcp6::parse(bytes) {
             return self
                 .receive_plain_tcp6(endpoint, context, now, tcp6, frame, metadata, outgoing_dscp)
@@ -1071,6 +1086,7 @@ impl Host {
     /// one pass (mirroring [`Host::receive_plain_tcp`]). A caller that can
     /// defer reserved input checks the endpoint's output reservations before
     /// delivery.
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub fn receive_plain_tcp6(
         &mut self,

@@ -2054,29 +2054,23 @@ impl Host {
     //= https://www.rfc-editor.org/rfc/rfc8201#section-5.2
     //= reason=A correlated router PTB quoting a Host UDP datagram publishes the decrease to the shared path, and Host::service_changes then applies it to every TCP connection bound to that path (budget only, no repair) on the next native or tun_echo service pass, before any TCP output. Dual-family Host tests and the tun_echo and isolated namespace udp-quoted cases verify it.
     //# Note: even if the Packet Too Big message contains an Original Packet Header that refers to a UDP packet, the TCP layer must be notified if any of its connections use the given path.
-    #[inline]
+    #[inline(always)]
     pub fn service_changes(
         &mut self,
         endpoint: &mut Endpoint,
         now: Instant,
     ) -> Result<ServiceReport, Error> {
         self.collect(endpoint)?;
-        if self.fast_path_egress_needs_sync() {
-            self.sync_fast_path_egress(endpoint);
-        }
         if !self.reassembly.holds()
             && !self.adjunct.enabled()
             && !self.output_changes_pending()
             && !endpoint.progress_pending()
+            && !self.fast_path_egress_needs_sync()
         {
             debug_assert!(self.holders_listed());
             return Ok(ServiceReport::default());
         }
-        let report = self.service_changes_pass(endpoint, now)?;
-        if self.fast_path_egress_needs_sync() {
-            self.sync_fast_path_egress(endpoint);
-        }
-        Ok(report)
+        self.service_changes_pass(endpoint, now)
     }
 
     #[inline(never)]
@@ -2085,6 +2079,9 @@ impl Host {
         endpoint: &mut Endpoint,
         now: Instant,
     ) -> Result<ServiceReport, Error> {
+        if self.fast_path_egress_needs_sync() {
+            self.sync_fast_path_egress(endpoint);
+        }
         // Each pass runs only when its producer left it work: an assembly
         // held, an adjunct path table, a binding listed.
         if self.reassembly.holds() {
@@ -2154,6 +2151,9 @@ impl Host {
             {
                 return Err(error.into());
             }
+        }
+        if self.fast_path_egress_needs_sync() {
+            self.sync_fast_path_egress(endpoint);
         }
         Ok(report)
     }
@@ -2292,7 +2292,7 @@ impl Host {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn collect(&mut self, endpoint: &Endpoint) -> Result<(), Error> {
         // With no connection reclaimed since the last collection, no output
         // lease held and no ledger work due, a collection frees nothing.

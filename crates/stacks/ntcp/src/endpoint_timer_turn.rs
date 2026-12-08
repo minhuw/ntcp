@@ -13,7 +13,7 @@ impl TimerTurn {
     // The final refresh already borrows the slot after settling its charge.
     // Use that borrow for publication. A nested refresh of the same owner
     // can still be followed by more work in the enclosing turn.
-    #[inline]
+    #[inline(always)]
     pub(super) fn refresh(
         &mut self,
         timers: &mut SocketWheel,

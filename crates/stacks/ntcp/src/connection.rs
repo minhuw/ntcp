@@ -1558,6 +1558,12 @@ pub(crate) struct Connection {
     cork: bool,
     more: bool,
     nagle: bool,
+    #[cfg_attr(test, allow(dead_code))]
+    adaptive_ack: bool,
+    #[cfg_attr(test, allow(dead_code))]
+    delayed_ack_disabled: bool,
+    #[cfg_attr(test, allow(dead_code))]
+    timestamp_granularity: TimestampGranularity,
     // Inline fast-path guards so steady-state RX/TX/ACK/read/write skip `cold`.
     pub(crate) has_tx_timestamps: bool,
     pub(crate) has_rx_timestamps: bool,
@@ -1893,6 +1899,9 @@ impl Connection {
         );
         let has_pmtud = pmtud.is_some();
         let nagle = config.nagle;
+        let adaptive_ack = config.adaptive_ack;
+        let delayed_ack_disabled = config.delayed_ack_us == 0;
+        let timestamp_granularity = config.timestamp_granularity;
         let user_timeout_us = config.user_timeout_us;
         let sample_review = Self::sample_expiration(&config, now);
         let peer_max_ack_delay_ticks = config.timebase.ticks_from_us(config.peer_max_ack_delay_us);
@@ -2128,6 +2137,9 @@ impl Connection {
             cork: false,
             more: false,
             nagle,
+            adaptive_ack,
+            delayed_ack_disabled,
+            timestamp_granularity,
             has_tx_timestamps: false,
             has_rx_timestamps: false,
             has_syn_data: false,
@@ -2440,6 +2452,42 @@ impl Connection {
                 .pmtud
                 .as_ref()
                 .is_some_and(|p| p.blocks_fast_path())
+    }
+
+    #[inline(always)]
+    fn adaptive_ack_active(&self) -> bool {
+        #[cfg(not(test))]
+        {
+            self.adaptive_ack
+        }
+        #[cfg(test)]
+        {
+            self.config.adaptive_ack
+        }
+    }
+
+    #[inline(always)]
+    fn delayed_ack_disabled(&self) -> bool {
+        #[cfg(not(test))]
+        {
+            self.delayed_ack_disabled
+        }
+        #[cfg(test)]
+        {
+            self.config.delayed_ack_us == 0
+        }
+    }
+
+    #[inline(always)]
+    fn timestamp_granularity_active(&self) -> TimestampGranularity {
+        #[cfg(not(test))]
+        {
+            self.timestamp_granularity
+        }
+        #[cfg(test)]
+        {
+            self.config.timestamp_granularity
+        }
     }
 
     #[inline(always)]
@@ -6495,6 +6543,7 @@ impl Connection {
     //# implementation is using an RTO less than 3 seconds, the RTO MUST be re-initialized to
     //# 3 seconds when data transmission begins (i.e., after the three-way handshake
     //# completes).
+    #[inline(always)]
     fn rto(&self) -> u64 {
         self.rtt
             .rto()
@@ -7091,6 +7140,7 @@ impl Connection {
     // RTO. With the device and socket held together, no timer can fire
     // between selection and submission. Arm the PTO against the final RTO
     // and the actual wire packet count, once, after the physical departure.
+    #[inline(always)]
     fn arm_submitted_stream(&mut self, unsent: u32) {
         debug_assert_eq!(self.state, State::Established);
         debug_assert!(self.flight() != 0 && self.snd_wnd != 0 && self.rto_deadline.is_some());
@@ -7529,6 +7579,7 @@ impl Connection {
     // set above its reserve. Both reclaims need an empty send queue, which
     // a connection with data queued tests in one load. Or a drained
     // receive deque the connection no longer keeps.
+    #[inline(always)]
     pub(crate) fn refresh_work(&self) -> bool {
         debug_assert!(self.refresh_work || !self.refresh_work_held());
         self.refresh_work
@@ -7554,6 +7605,7 @@ impl Connection {
     // unacknowledged, or data it received is not yet acknowledged, either
     // of which a later input or output ends. The refresh that finds
     // neither frees it, so an idle connection holds none.
+    #[inline(always)]
     pub(crate) fn receive_spare_reclaimable(&self) -> bool {
         self.receive.spare() && self.flight() == 0 && self.last_ack_sent == self.receive.next()
     }
@@ -7946,6 +7998,7 @@ impl Connection {
     // output has taken every entry the writes allocated beyond SPARE, as
     // Linux's tcp_write_xmit stops when tso_fragment cannot allocate the skb
     // it splits off. ACKs free entries; the next write allocates more.
+    #[inline(always)]
     fn fresh_entry_room(&self) -> usize {
         if self.rack.fresh_room() == 0 {
             0
@@ -10826,6 +10879,7 @@ impl Connection {
             self.scoreboard.acknowledge_empty(ack);
             if advancing {
                 let echo = segment.options.timestamps.map(|ts| ts.1);
+                let ts_granularity = self.timestamps.then_some(self.timestamp_granularity_active());
                 self.rack.acknowledge_in_order(
                     admitted,
                     ack,
@@ -10833,7 +10887,7 @@ impl Connection {
                     &mut self.scoreboard,
                     now,
                     echo.map(|ts| ts.wrapping_sub(self.timestamp_offset)),
-                    self.timestamps.then_some(self.config.timestamp_granularity),
+                    ts_granularity,
                     self.mss as u32,
                     false,
                 );
@@ -11033,6 +11087,7 @@ impl Connection {
                 self.reset_limited_transmit();
             }
             let bound = self.split_bound();
+            let ts_granularity = self.timestamps.then_some(self.timestamp_granularity_active());
             self.rack.acknowledge_within(
                 live_ack,
                 self.data_high(),
@@ -11042,7 +11097,7 @@ impl Connection {
                     .options
                     .timestamps
                     .map(|ts| ts.1.wrapping_sub(self.timestamp_offset)),
-                self.timestamps.then_some(self.config.timestamp_granularity),
+                ts_granularity,
                 self.mss as u32,
                 update.dsack,
                 bound,
@@ -11735,13 +11790,14 @@ impl Connection {
         }
         if !DRAINED && (!self.sack_receive || self.handshake_pending()) {
             let bound = self.split_bound();
+            let ts_granularity = self.timestamps.then_some(self.timestamp_granularity_active());
             self.rack.acknowledge_within(
                 ack,
                 self.data_high(),
                 &mut self.scoreboard,
                 self.now,
                 echo.map(|value| value.wrapping_sub(self.timestamp_offset)),
-                self.timestamps.then_some(self.config.timestamp_granularity),
+                ts_granularity,
                 self.mss as u32,
                 false,
                 bound,
@@ -12382,7 +12438,7 @@ impl Connection {
             self.dropped = Some(DropReason::TcpAbortOnData);
             return;
         }
-        if self.config.adaptive_ack && outcome.new_bytes != 0 && outcome.advanced {
+        if self.adaptive_ack_active() && outcome.new_bytes != 0 && outcome.advanced {
             self.adaptive_receive();
         }
         self.events
@@ -12412,7 +12468,7 @@ impl Connection {
         // is acknowledged at once, as is one in FIN-WAIT, which nothing
         // local follows (tcp_fin sends that ACK itself).
         let fin_awaits_reply = !IN_ORDER
-            && self.config.adaptive_ack
+            && self.adaptive_ack_active()
             && self.ack_engine_initialized
             && outcome.fin
             && self.state == State::Established;
@@ -12485,12 +12541,12 @@ impl Connection {
                 || window_empty
                 || self.unacked_segments >= 2
                 || self.unacked_bytes >= 2 * u32::from(rmss)
-                || self.config.delayed_ack_us == 0
-                || (self.config.adaptive_ack && self.ack_quick != 0 && !self.ack_interactive)
+                || self.delayed_ack_disabled()
+                || (self.adaptive_ack_active() && self.ack_quick != 0 && !self.ack_interactive)
             {
                 self.immediate_ack();
             } else if !self.ack_pending && self.ack_deadline.is_none() {
-                self.ack_deadline = Some(self.now.saturating_add(if self.config.adaptive_ack {
+                self.ack_deadline = Some(self.now.saturating_add(if self.adaptive_ack_active() {
                     self.ack_ato
                 } else {
                     u64::from(self.ack_max)

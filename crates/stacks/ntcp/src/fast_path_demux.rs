@@ -577,15 +577,48 @@ impl Ipv4FlowBucket {
 
     #[inline(always)]
     fn find_lane(&self, key_u64: u64, local_ip_be: u32) -> Option<usize> {
-        let mut m = match_keys_4(&self.keys, key_u64);
-        while m != 0 {
-            let lane = m.trailing_zeros() as usize;
-            if self.local_ips[lane] == local_ip_be && self.slots[lane] != FAST_PATH_DEMUX_EMPTY {
-                return Some(lane);
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        {
+            let mut m = match_keys_4(&self.keys, key_u64);
+            while m != 0 {
+                let lane = m.trailing_zeros() as usize;
+                if self.local_ips[lane] == local_ip_be && self.slots[lane] != FAST_PATH_DEMUX_EMPTY
+                {
+                    return Some(lane);
+                }
+                m &= m - 1;
             }
-            m &= m - 1;
+            None
         }
-        None
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+        {
+            // Entries are compacted into `0..count` by `remove_compact`, so
+            // checking lane 0 first hits immediately on low-load buckets and
+            // stops at the first empty slot.
+            if self.keys[0] == key_u64
+                && self.local_ips[0] == local_ip_be
+                && self.slots[0] != FAST_PATH_DEMUX_EMPTY
+            {
+                return Some(0);
+            }
+            if self.slots[1] != FAST_PATH_DEMUX_EMPTY {
+                if self.keys[1] == key_u64 && self.local_ips[1] == local_ip_be {
+                    return Some(1);
+                }
+                if self.slots[2] != FAST_PATH_DEMUX_EMPTY {
+                    if self.keys[2] == key_u64 && self.local_ips[2] == local_ip_be {
+                        return Some(2);
+                    }
+                    if self.slots[3] != FAST_PATH_DEMUX_EMPTY
+                        && self.keys[3] == key_u64
+                        && self.local_ips[3] == local_ip_be
+                    {
+                        return Some(3);
+                    }
+                }
+            }
+            None
+        }
     }
 
     #[inline(always)]
@@ -687,10 +720,23 @@ impl Ipv4FlowDemux {
     #[inline(always)]
     pub(crate) fn lookup(&self, local_ip_be: u32, remote_ip_be: u32, wire_ports: u32) -> Option<usize> {
         let key_u64 = pack_ipv4_flow_key(remote_ip_be, wire_ports);
-        let mask = self.mask;
         let start = self.home(key_u64, local_ip_be);
+        let b = &self.buckets[start];
+        if let Some(lane) = b.find_lane(key_u64, local_ip_be) {
+            return Some(b.slots[lane] as usize);
+        }
+        if !b.is_full() {
+            return None;
+        }
+        self.lookup_overflow(start, key_u64, local_ip_be)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn lookup_overflow(&self, start: usize, key_u64: u64, local_ip_be: u32) -> Option<usize> {
+        let mask = self.mask;
         let max_steps = (mask + 1).min(MAX_PROBE_BUCKETS);
-        for step in 0..max_steps {
+        for step in 1..max_steps {
             let b = &self.buckets[(start + step) & mask];
             if let Some(lane) = b.find_lane(key_u64, local_ip_be) {
                 return Some(b.slots[lane] as usize);

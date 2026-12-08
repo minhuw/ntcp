@@ -390,15 +390,18 @@ impl WriteSlot<'_> {
     }
 
     // Compare storage bytes at the append site. Only a changed charge
-    // needs the budget and waiter queue.
+    // needs the budget and waiter queue. Bit 0 signals waiter wake after
+    // a charge drop; bit 1 signals pool growth while under memory pressure.
     #[inline(always)]
-    fn settle_pool_charge(&mut self) -> bool {
+    fn settle_pool_charge(&mut self) -> u8 {
         let new = self.pool.storage_bytes();
         if new == *self.pool_charged {
-            return false;
+            return 0;
         }
         let old = core::mem::replace(self.pool_charged, new);
-        self.recharge(old, new)
+        let wake = self.recharge(old, new);
+        let pressure = new > old && self.budget.under_pressure();
+        u8::from(wake) | (u8::from(pressure) << 1)
     }
 
     fn stop_wait(&mut self, index: usize) {
@@ -420,7 +423,7 @@ impl WriteSlot<'_> {
         let old_charge = self.slot.connection.buffer_charge();
         let mut available = self.growth_room(old_charge);
         if self.shrink_for_growth(accepted, kind, available) {
-            if self.settle_pool_charge() {
+            if (self.settle_pool_charge() & 1) != 0 {
                 return WriteGrowth::WakeAfterReclaim { old_charge };
             }
             available = self.growth_room(old_charge);
@@ -2772,11 +2775,10 @@ impl Endpoint {
         Ok(())
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn clock(&mut self, now: Instant) -> Result<(), EndpointError> {
         self.check_clock(now)?;
         self.now = now;
-        self.fast_path_check_memory_pressure();
         Ok(())
     }
 
@@ -3301,7 +3303,9 @@ impl Endpoint {
     fn charge(&mut self, bytes: usize) {
         let memory = self.memory();
         self.budget.raise(bytes, self.now, memory);
-        self.fast_path_check_memory_pressure();
+        if self.budget.under_pressure() {
+            self.fast_path_check_memory_pressure();
+        }
     }
 
     // Return `bytes` to the budget. Every return wakes the writers waiting
@@ -3320,7 +3324,7 @@ impl Endpoint {
     pub(crate) fn recharge(&mut self, old: usize, new: usize) {
         if Self::adjust_charge(&mut self.budget, &self.config, self.now, old, new) {
             self.wake_memory_waiters();
-        } else if new > old {
+        } else if new > old && self.budget.under_pressure() {
             self.fast_path_check_memory_pressure();
         }
     }
@@ -7338,7 +7342,6 @@ impl Endpoint {
             drop(writer);
             self.write_room_grow_slow(id, accepted, kind)?
         };
-        self.fast_path_check_memory_pressure();
         Ok(room)
     }
 
@@ -7395,9 +7398,15 @@ impl Endpoint {
             }
             // Registration can visit other waiters after a group return.
             self.memory_throttled(index);
+            if self.budget.under_pressure() {
+                self.fast_path_check_memory_pressure();
+            }
             Ok(grant.approved.min(accepted))
         } else {
             writer.stop_wait(index);
+            if self.budget.under_pressure() {
+                self.fast_path_check_memory_pressure();
+            }
             Ok(grant.approved)
         }
     }
@@ -7408,10 +7417,14 @@ impl Endpoint {
         &mut self,
         id: ConnectionId,
         settled_wake: bool,
+        settled_pressure: bool,
         short_write: bool,
     ) {
         if settled_wake {
             self.wake_memory_waiters();
+        }
+        if settled_pressure {
+            self.fast_path_check_memory_pressure();
         }
         if short_write
             && let Ok(slot) = id.retained_slot(&self.slots)
@@ -7421,103 +7434,6 @@ impl Endpoint {
         {
             self.memory_throttled(id.slot);
         }
-    }
-
-    /// Non-generic copy-write body shared by `write_copy_checked<T, E, F>`
-    /// instantiations, with all cold growth, clock-advance, and waiter paths
-    /// outlined (`#[cold] #[inline(never)]`) so hot normal writes stay
-    /// contiguous in L1i.
-    #[inline]
-    fn write_copy_body(
-        &mut self,
-        id: ConnectionId,
-        copy: CopyWrite<'_>,
-        lowat: Option<u32>,
-        timestamp: Option<TxTimestampRequest>,
-        finish: bool,
-    ) -> Result<usize, EndpointError> {
-        let index = id.slot;
-        let reserved = self.is_output_reserved(id);
-        let defer_deadline = self.timer_turn == TimerTurn::Owner(id);
-        let mut writer = self.write_slot(id)?;
-        let len = copy.bytes.len();
-        let connection = &mut writer.slot.connection;
-        if reserved {
-            connection.forget_reserved_undo();
-        } else if !connection.at_time(writer.now) {
-            drop(writer);
-            self.write_room_advance_clock_slow(id, defer_deadline)?;
-            writer = self.write_slot(id)?;
-        }
-        let accepted = writer.slot.connection.write_prefix(len, lowat, timestamp)?;
-        let connection = &mut writer.slot.connection;
-        let room = if accepted == 0
-            || connection.send_storage_fits_in(writer.pool, accepted, SendWriteKind::Copy)
-        {
-            if accepted != 0 {
-                connection.memory_released();
-            }
-            if writer.slot.memory_retry.is_some() && !connection.send_memory_throttled() {
-                writer.stop_wait(index);
-            }
-            accepted
-        } else {
-            drop(writer);
-            let approved = self.write_room_grow_slow(id, accepted, SendWriteKind::Copy)?;
-            writer = self.write_slot(id)?;
-            approved
-        };
-        let result = writer.slot.connection.write_prepared_in(
-            writer.pool,
-            copy.bytes,
-            copy.push,
-            copy.more,
-            copy.end_of_record,
-            room,
-            timestamp,
-        );
-        let settled_wake = writer.settle_pool_charge();
-        let short_write =
-            result == Err(Error::WouldBlock) || result.is_ok_and(|count| count < room);
-        if settled_wake
-            || (short_write
-                && writer.slot.connection.send_memory_throttled()
-                && writer.slot.memory_retry.is_none())
-        {
-            drop(writer);
-            self.write_room_post_copy_slow(id, settled_wake, short_write);
-            writer = self.write_slot(id)?;
-        }
-        let count = result?;
-        let slot = writer.slot;
-        // Appending to a synchronized stream leaves new unsent bytes. It
-        // changes the write timers and can free a memory-waiting writer,
-        // but cannot advance SND.UNA or the managed path's delivery.
-        if count != 0
-            && !reserved
-            && slot.mapped
-            && slot.connection.state() == State::Established
-            && slot.steady()
-            && !slot.connection.refresh_after_write()
-            && (!slot.connection.pmtud_active()
-                || !slot.connection.cold.managed_results.unpublished())
-        {
-            debug_assert!(!slot.connection.output_idle());
-            let events = slot.application_events_pending();
-            if finish {
-                let next = slot.deadline();
-                self.deadlines.set(index, next);
-                self.timer_turn = TimerTurn::Open;
-            }
-            if events {
-                self.events.push(index);
-            }
-            self.output.push(index);
-        } else {
-            self.refresh_in_turn(index, finish);
-        }
-        self.fast_path_check_memory_pressure();
-        Ok(count)
     }
 
     // What `connection`, charged `charge`, may add to the budget for its send
@@ -8080,7 +7996,7 @@ impl Endpoint {
     /// Inspect a live writer before queuing a scalar PUSH write. The check's
     /// result accompanies the accepted count. An empty slice only inspects
     /// the stream, and a failed check leaves its clock and send state alone.
-    #[inline]
+    #[inline(always)]
     pub fn write_stream_checked<T, E: From<EndpointError>>(
         &mut self,
         id: ConnectionId,
@@ -8103,7 +8019,7 @@ impl Endpoint {
         )
     }
 
-    #[inline]
+    #[inline(always)]
     fn write_copy_checked<T, E: From<EndpointError>>(
         &mut self,
         id: ConnectionId,
@@ -8117,22 +8033,107 @@ impl Endpoint {
             id,
             #[inline(always)]
             |endpoint, finish| {
-                let checked = {
-                    let slot = id.retained_slot(&endpoint.slots).map_err(E::from)?;
-                    if slot.released {
-                        return Err(EndpointError::InvalidHandle.into());
-                    }
-                    check(StreamState {
-                        connection: &slot.connection,
-                        pool: &endpoint.tx_pool,
-                    })?
-                };
-                if inspect_empty_only && copy.bytes.is_empty() {
+                let index = id.slot;
+                let reserved = endpoint.is_output_reserved(id);
+                let defer_deadline = endpoint.timer_turn == TimerTurn::Owner(id);
+                let mut writer = endpoint.write_slot(id).map_err(E::from)?;
+                let checked = check(StreamState {
+                    connection: &writer.slot.connection,
+                    pool: writer.pool,
+                })?;
+                let len = copy.bytes.len();
+                if inspect_empty_only && len == 0 {
                     return Ok((checked, 0));
                 }
-                let count = endpoint
-                    .write_copy_body(id, copy, lowat, timestamp, finish)
+                let connection = &mut writer.slot.connection;
+                if reserved {
+                    connection.forget_reserved_undo();
+                } else if !connection.at_time(writer.now) {
+                    drop(writer);
+                    endpoint
+                        .write_room_advance_clock_slow(id, defer_deadline)
+                        .map_err(E::from)?;
+                    writer = endpoint.write_slot(id).map_err(E::from)?;
+                }
+                let accepted = writer
+                    .slot
+                    .connection
+                    .write_prefix(len, lowat, timestamp)
+                    .map_err(EndpointError::from)
                     .map_err(E::from)?;
+                let connection = &mut writer.slot.connection;
+                let room = if accepted == 0
+                    || connection.send_storage_fits_in(writer.pool, accepted, SendWriteKind::Copy)
+                {
+                    if accepted != 0 {
+                        connection.memory_released();
+                    }
+                    if writer.slot.memory_retry.is_some() && !connection.send_memory_throttled() {
+                        writer.stop_wait(index);
+                    }
+                    accepted
+                } else {
+                    drop(writer);
+                    let approved = endpoint
+                        .write_room_grow_slow(id, accepted, SendWriteKind::Copy)
+                        .map_err(E::from)?;
+                    writer = endpoint.write_slot(id).map_err(E::from)?;
+                    approved
+                };
+                let result = writer.slot.connection.write_prepared_in(
+                    writer.pool,
+                    copy.bytes,
+                    copy.push,
+                    copy.more,
+                    copy.end_of_record,
+                    room,
+                    timestamp,
+                );
+                let settled = writer.settle_pool_charge();
+                let short_write =
+                    result == Err(Error::WouldBlock) || result.is_ok_and(|count| count < room);
+                if settled != 0
+                    || (short_write
+                        && writer.slot.connection.send_memory_throttled()
+                        && writer.slot.memory_retry.is_none())
+                {
+                    drop(writer);
+                    endpoint.write_room_post_copy_slow(
+                        id,
+                        (settled & 1) != 0,
+                        (settled & 2) != 0,
+                        short_write,
+                    );
+                    writer = endpoint.write_slot(id).map_err(E::from)?;
+                }
+                let count = result.map_err(EndpointError::from).map_err(E::from)?;
+                let slot = writer.slot;
+                // Appending to a synchronized stream leaves new unsent bytes. It
+                // changes the write timers and can free a memory-waiting writer,
+                // but cannot advance SND.UNA or the managed path's delivery.
+                if count != 0
+                    && !reserved
+                    && slot.mapped
+                    && slot.connection.state() == State::Established
+                    && slot.steady()
+                    && !slot.connection.refresh_after_write()
+                    && (!slot.connection.pmtud_active()
+                        || !slot.connection.cold.managed_results.unpublished())
+                {
+                    debug_assert!(!slot.connection.output_idle());
+                    let events = slot.application_events_pending();
+                    if finish {
+                        let next = slot.deadline();
+                        endpoint.deadlines.set(index, next);
+                        endpoint.timer_turn = TimerTurn::Open;
+                    }
+                    if events {
+                        endpoint.events.push(index);
+                    }
+                    endpoint.output.push(index);
+                } else {
+                    endpoint.refresh_in_turn(index, finish);
+                }
                 Ok((checked, count))
             },
         )
@@ -9478,8 +9479,9 @@ impl Endpoint {
     /// memory if another member returned some, or pressure ended, since the
     /// last look. One atomic load when nothing came back. Call it as each
     /// drive begins; true if it looked again.
-    #[inline]
+    #[inline(always)]
     pub fn poll_shared_memory(&mut self) -> bool {
+        self.fast_path_check_memory_pressure();
         if !self.budget.poll_returns() {
             return false;
         }
@@ -9521,12 +9523,12 @@ impl Endpoint {
     /// `on_timeout(now, 0)` does, without finding out whether a timer is
     /// due. Fails as it does (`TimeWentBackwards`, `AmbiguousTimeJump`),
     /// without effect.
-    #[inline]
+    #[inline(always)]
     pub fn advance_clock(&mut self, now: Instant) -> Result<(), EndpointError> {
         self.clock(now)
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn on_timeout(&mut self, now: Instant, budget: usize) -> Result<bool, EndpointError> {
         if now != self.now || budget == 0 {
             return self.on_timeout_pass(now, budget);

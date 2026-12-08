@@ -352,7 +352,6 @@ struct FreshEgress<'a, P> {
     tx_submitted: &'a mut u64,
     tcp_delta: &'a mut u64,
     counters: &'a mut Counters,
-    fresh_group: Option<FreshGroupConfig>,
 }
 
 // A method taking &mut Network would also borrow its connection table.
@@ -369,7 +368,6 @@ macro_rules! fresh_egress {
             tx_submitted: &mut $net.tx_submitted,
             tcp_delta: &mut $net.tcp_delta,
             counters: &mut $net.counters,
-            fresh_group: $net.fresh_group,
         }
     };
 }
@@ -402,7 +400,7 @@ fn note_submitted(report: &mut DriveReport, tcp_delta: &mut u64, tx_submitted: &
 // when either moved since it last began, which is what beginning it
 // would find (`shared::Probe`); debug builds check the member's epoch
 // when it does not.
-#[inline]
+#[inline(always)]
 fn begin_member(host: &mut Host, probe: &mut Option<shared::Probe>) {
     let Some(probe) = probe else { return };
     if !probe.current() {
@@ -428,6 +426,10 @@ enum FreshResult {
         idle: bool,
         data_in_device: bool,
     },
+    // Scalar fresh offer unavailable (for example, multi-segment GSO payload
+    // ready or non-stream output): try synchronous group offer if configured,
+    // otherwise poll for a reservation.
+    Unavailable,
     // Continue with an already selected attempt, or poll for a reservation.
     Reservation(Option<(bool, ntcp::TransmitAttempt)>),
 }
@@ -528,6 +530,32 @@ impl<P: PacketIo> Network<P> {
     ///   wrap (`Tcp(Connection(AmbiguousTimeJump))`); otherwise a broken
     ///   invariant of the stack, which debug builds assert.
     pub fn drive(&mut self, now: Instant, budget: WorkBudget) -> Result<DriveReport> {
+        if self.fast_path.is_some() {
+            self.drive_fast_enabled(now, budget)
+        } else if self.io.layer() == PacketLayer::Ethernet {
+            self.drive_ethernet_ordinary(now, budget)
+        } else {
+            self.drive_impl::<false, false>(now, budget)
+        }
+    }
+
+    #[inline(never)]
+    fn drive_fast_enabled(&mut self, now: Instant, budget: WorkBudget) -> Result<DriveReport> {
+        debug_assert_eq!(self.io.layer(), PacketLayer::Ethernet);
+        self.drive_impl::<true, true>(now, budget)
+    }
+
+    #[inline(never)]
+    fn drive_ethernet_ordinary(&mut self, now: Instant, budget: WorkBudget) -> Result<DriveReport> {
+        self.drive_impl::<false, true>(now, budget)
+    }
+
+    #[inline(always)]
+    fn drive_impl<const FAST_PATH: bool, const ETHERNET: bool>(
+        &mut self,
+        now: Instant,
+        budget: WorkBudget,
+    ) -> Result<DriveReport> {
         self.running()?;
         if now < self.now {
             return Err(Error::TimeWentBackwards);
@@ -554,18 +582,24 @@ impl<P: PacketIo> Network<P> {
             Err(error) => return Err(error),
         }
         let mut report = DriveReport::default();
-        let mut fast_tx_total = if self.fast_path_active_flag {
+        let mut fast_tx_total = if FAST_PATH && self.fast_path_active_flag {
             self.prepare_drive_fast_path(budget.receive, budget.transmit)?
         } else {
             0
         };
-        report.transmitted += fast_tx_total;
+        if FAST_PATH {
+            report.transmitted += fast_tx_total;
+        }
         let discarded = self.drop_total();
-        let result = self.drive_inner(now, budget, &mut report, &mut fast_tx_total);
+        let result = self.drive_inner::<FAST_PATH, ETHERNET>(now, budget, &mut report, &mut fast_tx_total);
         report.discarded = (self.drop_total() - discarded) as usize;
         self.wake_members_for_memory();
         self.counters.received += report.received as u64;
-        self.counters.transmitted += report.transmitted.saturating_sub(fast_tx_total) as u64;
+        self.counters.transmitted += if FAST_PATH {
+            report.transmitted.saturating_sub(fast_tx_total) as u64
+        } else {
+            report.transmitted as u64
+        };
         if let Err(error) = result {
             return Err(match error {
                 Error::Backend(error) => self.stop_with_error(error),
@@ -646,11 +680,19 @@ impl<P: PacketIo> Network<P> {
             }
         }
         self.with_stream_turn(move |net| {
-            let (_, report) = net.push_turn(
-                id,
-                || Error::InvalidHandle,
-                |_, _, _| Ok(((), Some(now))),
-            )?;
+            let (_, report) = if net.fast_path.is_some() {
+                net.push_turn::<true, _>(
+                    id,
+                    || Error::InvalidHandle,
+                    |_, _, _| Ok(((), Some(now))),
+                )?
+            } else {
+                net.push_turn::<false, _>(
+                    id,
+                    || Error::InvalidHandle,
+                    |_, _, _| Ok(((), Some(now))),
+                )?
+            };
             let (_, pushed) = report.expect("standalone push supplies a time");
             pushed
         })
@@ -659,7 +701,7 @@ impl<P: PacketIo> Network<P> {
     // `prepare` may queue a write and choose whether to push it. The write
     // result survives any later clock, protocol or device error.
     #[inline(always)]
-    pub(super) fn push_turn<R>(
+    pub(super) fn push_turn<const FAST_PATH: bool, R>(
         &mut self,
         id: ConnId,
         closing: impl FnOnce() -> Error,
@@ -670,7 +712,7 @@ impl<P: PacketIo> Network<P> {
         ) -> Result<(R, Option<Instant>)>,
     ) -> Result<(R, Option<TimedPush>)> {
         self.running()?;
-        if self.fast_path_active_flag {
+        if FAST_PATH && self.fast_path_active_flag {
             core::hint::cold_path();
             self.sync_fast_path_conn_for_write(id)?;
         }
@@ -698,16 +740,18 @@ impl<P: PacketIo> Network<P> {
             };
             return Ok((written, Some((now, Err(error)))));
         }
-        match fresh_egress!(self).autocork(
-            &mut owner,
-            self.tx_epoch,
-            self.segmentation,
-            self.aggregate_max_len,
-            self.tx_pending,
-        ) {
-            Ok(Some(held)) => return Ok((written, Some((now, Ok(held))))),
-            Err(error) => return Ok((written, Some((now, Err(self.fail_push(error, 0)))))),
-            Ok(None) => {}
+        if self.tx_completion != ntcp_io::TxCompletion::Synchronous {
+            match fresh_egress!(self).autocork(
+                &mut owner,
+                self.tx_epoch,
+                self.segmentation,
+                self.aggregate_max_len,
+                self.tx_pending,
+            ) {
+                Ok(Some(held)) => return Ok((written, Some((now, Ok(held))))),
+                Err(error) => return Ok((written, Some((now, Err(self.fail_push(error, 0)))))),
+                Ok(None) => {}
+            }
         }
         let core = owner.connection.core;
         let changes = self.host.output_changes_pending();
@@ -734,7 +778,31 @@ impl<P: PacketIo> Network<P> {
             let done = loop {
                 let follow = frame < PUSH_FRAMES;
                 let fresh = if held == 0 {
-                    fresh_egress!(self).offer_fresh(&mut self.tx[index], core, follow, &mut report)
+                    match fresh_egress!(self).offer_fresh(
+                        &mut self.tx[index],
+                        core,
+                        follow,
+                        &mut report,
+                    ) {
+                        Ok(FreshResult::Unavailable) => {
+                            if let Some(group_cfg) = self.fresh_group {
+                                match fresh_egress!(self).try_offer_fresh_group(
+                                    group_cfg,
+                                    &mut self.tx[index],
+                                    core,
+                                    follow,
+                                    &mut report,
+                                ) {
+                                    Ok(Some(res)) => Ok(res),
+                                    Ok(None) => Ok(FreshResult::Reservation(None)),
+                                    Err(err) => Err(err),
+                                }
+                            } else {
+                                Ok(FreshResult::Reservation(None))
+                            }
+                        }
+                        other => other,
+                    }
                 } else {
                     Ok(FreshResult::Reservation(None))
                 };
@@ -759,6 +827,7 @@ impl<P: PacketIo> Network<P> {
                             break Ok(false);
                         }
                     }
+                    Ok(FreshResult::Unavailable) => unreachable!(),
                     Ok(FreshResult::Reservation(selected)) => {
                         let slot = owner.id.slot;
                         match self.transmit_reserved(index, Some(core), selected, &mut report) {
@@ -814,7 +883,8 @@ impl<P: PacketIo> Network<P> {
             }
             Ok(more)
         };
-        let more = match result.and_then(|more| self.flush_transmit().map(|()| more)) {
+        let more = match result.and_then(|more| self.flush_transmit_mode::<FAST_PATH>().map(|()| more))
+        {
             Ok(more) => more,
             Err(error) => {
                 let error = self.fail_push(error, report.transmitted);
@@ -822,7 +892,7 @@ impl<P: PacketIo> Network<P> {
             }
         };
         self.account_push(report.transmitted);
-        if self.fast_path.is_some()
+        if FAST_PATH
             && !more
             && !report.tx_blocked
             && self.tx_pending == 0
@@ -839,6 +909,7 @@ impl<P: PacketIo> Network<P> {
         };
         Ok((written, Some((now, Ok(pushed)))))
     }
+    #[inline(always)]
     fn account_push(&mut self, transmitted: usize) {
         self.wake_members_for_memory();
         self.counters.transmitted += transmitted as u64;
@@ -913,18 +984,25 @@ impl<P: PacketIo> Network<P> {
     // to the device now, one burst, so no frame waits past the call that
     // sent it (`PacketIo::flush_transmit`). What the device has no room for
     // stays staged, and the call reports more work for it.
-    fn flush_transmit(&mut self) -> Result<()> {
-        // `#270` #3: flush only already-staged backend RPC TX frames here; never
-        // flush unrelated connections' unpushed/autocorked `pending_tx` during
-        // `push_turn(other_conn)`. `Network::drive` flushes `pending_tx` in
-        // `prepare_drive_fast_path` and `push_turn` already synced its own `id`.
-        if self.fast_path_active_flag {
-            let _ = self.flush_fast_path_staged_only()?;
+    #[inline(always)]
+    fn flush_transmit_mode<const FAST_PATH: bool>(&mut self) -> Result<()> {
+        if FAST_PATH && self.fast_path_active_flag {
+            return self.flush_transmit_fast_path_active();
         }
         self.tx_staged = self.io.flush_transmit().map_err(Error::Backend)?;
-        if self.fast_path_active_flag
-            && let Some(fast_path) = self.fast_path.as_deref_mut()
-        {
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn flush_transmit_fast_path_active(&mut self) -> Result<()> {
+        // `#270` #3: flush only already-staged backend fast-path TX frames here;
+        // never flush unrelated connections' unpushed/autocorked `pending_tx`
+        // during `push_turn(other_conn)`. `Network::drive` flushes `pending_tx`
+        // in `prepare_drive_fast_path` and `push_turn` already synced its own `id`.
+        let _ = self.flush_fast_path_staged_only()?;
+        self.tx_staged = self.io.flush_transmit().map_err(Error::Backend)?;
+        if let Some(fast_path) = self.fast_path.as_deref_mut() {
             fast_path.tx_staged_since_flush = 0;
         }
         Ok(())
@@ -1204,7 +1282,7 @@ impl<P: PacketIo> FreshEgress<'_, P> {
     // context in the slot.
     #[inline(always)]
     fn offer_fresh(
-        mut self,
+        self,
         slot: &mut TxSlot,
         core: ntcp::ConnectionId,
         finish_owner: bool,
@@ -1283,15 +1361,7 @@ impl<P: PacketIo> FreshEgress<'_, P> {
             )?
         };
         match poll {
-            ntcp::FreshPoll::Unavailable => {
-                if let Some(group_cfg) = self.fresh_group
-                    && let Some(result) =
-                        self.try_offer_fresh_group(group_cfg, slot, core, finish_owner, report)?
-                {
-                    return Ok(result);
-                }
-                Ok(FreshResult::Reservation(None))
-            }
+            ntcp::FreshPoll::Unavailable => Ok(FreshResult::Unavailable),
             ntcp::FreshPoll::Empty { more_work } => {
                 report.more_work |= more_work;
                 Ok(FreshResult::Done {
@@ -1351,6 +1421,7 @@ impl<P: PacketIo> Network<P> {
     // endpoint's events it collects first. When it would not, no live
     // connection or listener holds an event left unqueued (a full scan in
     // debug builds).
+    #[inline(always)]
     pub(crate) fn events_pending(&self) -> bool {
         let pending = !self.events.is_empty()
             || self.stopped_event
@@ -1364,6 +1435,7 @@ impl<P: PacketIo> Network<P> {
     // Memory this member returned to the group since the last look wakes
     // the members whose writers wait for it: as each drive ends, and as a
     // call outside drive that returned memory ends.
+    #[inline(always)]
     pub(crate) fn wake_members_for_memory(&mut self) {
         if self.endpoint.take_memory_returned()
             && let Some(flows) = &self.flows
@@ -1371,7 +1443,8 @@ impl<P: PacketIo> Network<P> {
             flows.wake_memory_waiters();
         }
     }
-    fn drive_inner(
+    #[inline(always)]
+    fn drive_inner<const FAST_PATH: bool, const ETHERNET: bool>(
         &mut self,
         now: Instant,
         budget: WorkBudget,
@@ -1380,7 +1453,9 @@ impl<P: PacketIo> Network<P> {
     ) -> Result<()> {
         begin_member(&mut self.host, &mut self.member_probe);
         self.maintain_connections()?;
-        self.drive_promote_due_fast_path_delacks(now);
+        if FAST_PATH {
+            self.drive_promote_due_fast_path_delacks(now);
+        }
         report.more_work |= self.endpoint.on_timeout(now, budget.timers)?;
         let changes = self.host.service_changes(&mut self.endpoint, now)?;
         if let Some(error) = changes.first_error {
@@ -1390,25 +1465,23 @@ impl<P: PacketIo> Network<P> {
             || self.inlet.as_ref().is_some_and(|i| i.pending())
             || (budget.receive != 0 && !self.receive_free.is_empty());
         if has_receive_work {
-            // Most devices hand over an owned frame. Move a scratch
-            // vector out of the network only when its bytes must be
-            // borrowed across protocol input, and keep it for the burst.
-            let mut rx = None;
-            let mut completed = None;
-            let received =
-                self.drive_receive(now, budget, &mut rx, &mut completed, report, fast_tx_total);
-            if let Some(rx) = rx {
-                self.rx = rx;
-            }
-            if let Some(completed) = completed {
-                self.completed = completed;
-            }
+            // Move the receive scratch vector out once for the burst so
+            // protocol input can borrow its bytes without per-packet Option checks.
+            let mut rx = std::mem::take(&mut self.rx);
+            let received = self.drive_receive::<FAST_PATH, ETHERNET>(
+                now,
+                budget,
+                &mut rx,
+                report,
+                fast_tx_total,
+            );
+            self.rx = rx;
             received?;
         }
         // Check TX PTO timeouts AFTER RX so already-arrived ACKs retire live
         // `FastPathRetxRing` flights first, and BEFORE `quiet`/`drive_egress` so
         // promoted cold retransmits leave in this same `drive()`.
-        if self.drive_promote_due_fast_path_pto(now) {
+        if FAST_PATH && self.drive_promote_due_fast_path_pto(now) {
             core::hint::cold_path();
             report.more_work |= self.endpoint.on_timeout(now, budget.timers)?;
         }
@@ -1426,11 +1499,15 @@ impl<P: PacketIo> Network<P> {
         if !quiet {
             self.drive_egress(
                 now,
-                budget.transmit.saturating_sub(*fast_tx_total),
+                if FAST_PATH {
+                    budget.transmit.saturating_sub(*fast_tx_total)
+                } else {
+                    budget.transmit
+                },
                 report,
             )?;
         }
-        self.flush_transmit()?;
+        self.flush_transmit_mode::<FAST_PATH>()?;
         if budget.reclaim != 0 {
             report.reclaimed = self
                 .io
@@ -1438,7 +1515,7 @@ impl<P: PacketIo> Network<P> {
                 .map_err(Error::Backend)?;
         }
         self.collect_core_events();
-        if self.fast_path_has_handoff_pending() {
+        if FAST_PATH && self.fast_path_has_handoff_pending() {
             core::hint::cold_path();
             let _ = self.retry_pending_fast_path_handoffs(now);
         }
@@ -1462,7 +1539,7 @@ impl<P: PacketIo> Network<P> {
         report.tx_blocked |= self.tx_pending != 0;
         // A held frame's reservation waits for its wake, not for a poll.
         if self.tx_staged != 0
-            || self.has_staged_fast_path_tx()
+            || (FAST_PATH && self.has_staged_fast_path_tx())
             || if self.tx_held == 0 {
                 self.endpoint.has_pending_output()
             } else {
@@ -1549,16 +1626,20 @@ impl<P: PacketIo> Network<P> {
         (retained, delivered)
     }
 
-    fn drive_receive(
+    #[inline(always)]
+    fn drive_receive<const FAST_PATH: bool, const ETHERNET: bool>(
         &mut self,
         now: Instant,
         budget: WorkBudget,
-        rx: &mut Option<Vec<u8>>,
-        completed: &mut Option<Vec<u8>>,
+        rx: &mut Vec<u8>,
         report: &mut DriveReport,
         fast_tx_total: &mut usize,
     ) -> Result<()> {
-        let (mut receive_work, _) = self.replay_retained_inputs(now, budget.receive);
+        let (mut receive_work, _) = if self.retained.is_empty() {
+            (0, 0)
+        } else {
+            self.replay_retained_inputs(now, budget.receive)
+        };
         // Packets other members of shared flows handed over, within the
         // same budget as this queue's own. Other members can keep the inbox
         // full however fast it drains, and this queue holds packets that
@@ -1573,7 +1654,7 @@ impl<P: PacketIo> Network<P> {
         let mut handoffs = false;
         if self.inlet.as_ref().is_some_and(|i| i.pending()) {
             let share = (budget.receive - receive_work).div_ceil(2);
-            let (taken, more) = self.take_handoffs(share, completed);
+            let (taken, more) = self.take_handoffs(share);
             receive_work += taken;
             handoffs = more;
         }
@@ -1583,24 +1664,27 @@ impl<P: PacketIo> Network<P> {
         // before the next arrival instead of handed over. Multi-core `SharedFlows`
         // members participate via `plain_tcp_owned_by_member` using NIC `rss_hash`
         // when the NIC's Toeplitz key matches `SharedFlows`.
-        let borrowed_mac = match self.config.link {
-            Link::Ethernet { local_mac, .. } if self.io.layer() == PacketLayer::Ethernet => {
-                Some(local_mac)
+        let borrowed_mac = if ETHERNET {
+            match self.config.link {
+                Link::Ethernet { local_mac, .. } => Some(local_mac),
+                _ => None,
             }
-            _ => None,
+        } else {
+            None
         };
         let has_inlet = self.inlet.is_some();
         let rss_hash_trusted = self.rss_hash_trusted;
-        let use_burst_rx = borrowed_mac.is_some()
+        let use_burst_rx = ETHERNET
+            && borrowed_mac.is_some()
             && self.io.fast_path_burst_supported()
             && self.config.rx_timestamp_ranges == 0;
         let mut rx_meta = ReceivedPacket::default();
         while receive_work < budget.receive && !self.receive_free.is_empty() {
-            if use_burst_rx && !self.endpoint.has_output_reservations() {
+            if ETHERNET && use_burst_rx && !self.endpoint.has_output_reservations() {
                 let cap = (budget.receive - receive_work)
                     .min(self.receive_free.len())
                     .min(RX_BURST_MAX);
-                if self.has_active_fast_path_flows() {
+                if FAST_PATH && self.has_active_fast_path_flows() {
                     let rem_tx = budget.transmit.saturating_sub(*fast_tx_total);
                     let (received, fast_tx) =
                         self.drive_rx_burst_fast_path(now, cap, rem_tx, &mut receive_work, report)?;
@@ -1636,9 +1720,10 @@ impl<P: PacketIo> Network<P> {
                     }
                 }
             }
-            if let Some(local_mac) = borrowed_mac
+            if ETHERNET
+                && let Some(local_mac) = borrowed_mac
                 && !self.endpoint.has_output_reservations()
-                && !self.fast_path_burst_active()
+                && !(FAST_PATH && self.fast_path_burst_active())
             {
                 let borrowed = self
                     .io
@@ -1794,7 +1879,6 @@ impl<P: PacketIo> Network<P> {
                 // loop calls keeps the slice.
                 Some(frame) => unsafe { core::slice::from_raw_parts(frame.as_ptr(), frame.len()) },
                 None => {
-                    let rx = rx.get_or_insert_with(|| std::mem::take(&mut self.rx));
                     if packet.len > rx.len() {
                         return Err(Error::Backend(io::Error::new(
                             io::ErrorKind::InvalidData,
@@ -1804,7 +1888,7 @@ impl<P: PacketIo> Network<P> {
                     &rx[..packet.len]
                 }
             };
-            let frame = if self.io.layer() == PacketLayer::Ethernet {
+            let frame = if ETHERNET {
                 let Link::Ethernet { local_mac, .. } = self.config.link else {
                     unreachable!()
                 };
@@ -1917,7 +2001,6 @@ impl<P: PacketIo> Network<P> {
                     syn = Some((local, remote, route.held));
                 }
             }
-            let completed = completed.get_or_insert_with(|| std::mem::take(&mut self.completed));
             let result = match syn {
                 Some((local, remote, held)) => {
                     let syn = Syn {
@@ -1928,10 +2011,10 @@ impl<P: PacketIo> Network<P> {
                         reassembled: None,
                     };
                     self.take_syn(syn, frame, |network| {
-                        network.input(frame, packet, false, completed, &mut arrival)
+                        network.input(frame, packet, false, &mut arrival)
                     })
                 }
-                None => self.input(frame, packet, fragment, completed, &mut arrival),
+                None => self.input(frame, packet, fragment, &mut arrival),
             };
             if let Err(error) = result {
                 self.input_failed(&error, frame);
@@ -1939,7 +2022,7 @@ impl<P: PacketIo> Network<P> {
             drop(arrival);
         }
         if handoffs && receive_work < budget.receive {
-            let (taken, more) = self.take_handoffs(budget.receive - receive_work, completed);
+            let (taken, more) = self.take_handoffs(budget.receive - receive_work);
             receive_work += taken;
             handoffs = more;
         }
@@ -2505,18 +2588,15 @@ impl<P: PacketIo> Network<P> {
     // rx_frame_budget`); a copying backend's receive is called as it was,
     // with nothing else on its path.
     // Its metadata is put in `metadata`: false when none arrived.
-    #[inline]
+    #[inline(always)]
     fn receive_packet(
         &mut self,
-        rx: &mut Option<Vec<u8>>,
+        rx: &mut [u8],
         arrival: &mut Option<RxFrame>,
         metadata: &mut ReceivedPacket,
     ) -> io::Result<bool> {
         match self.frame_threshold {
-            None => match self
-                .io
-                .receive_with_metadata(rx.as_deref_mut().unwrap_or(&mut self.rx))
-            {
+            None => match self.io.receive_with_metadata(rx) {
                 Ok(Some(packet)) => {
                     *metadata = packet;
                     Ok(true)
@@ -2532,9 +2612,10 @@ impl<P: PacketIo> Network<P> {
     // (`threshold`) are out, a heap copy past that, so that a reader that
     // stops cannot take the pool the device receives into (Linux's
     // page_pool falls back to the page allocator).
+    #[inline(never)]
     fn receive_held(
         &mut self,
-        rx: &mut Option<Vec<u8>>,
+        rx: &mut [u8],
         threshold: usize,
         arrival: &mut Option<RxFrame>,
         metadata: &mut ReceivedPacket,
@@ -2542,11 +2623,7 @@ impl<P: PacketIo> Network<P> {
         // Received in place: the metadata is over 128 bytes, and moving it
         // out in a result would cost a memcpy call on every receive. The
         // frame is put in `arrival` itself.
-        if !self.io.receive_frame_into(
-            rx.as_deref_mut().unwrap_or(&mut self.rx),
-            arrival,
-            metadata,
-        )? {
+        if !self.io.receive_frame_into(rx, arrival, metadata)? {
             return Ok(false);
         }
         let Some(frame) = arrival else {
@@ -3275,7 +3352,6 @@ impl<P: PacketIo> Network<P> {
         frame: &[u8],
         packet: &ReceivedPacket,
         fragment: bool,
-        completed: &mut [u8],
         held: &mut Option<RxFrame>,
     ) -> Result<()> {
         if self.fast_path_burst_active() {
@@ -3286,8 +3362,8 @@ impl<P: PacketIo> Network<P> {
             }
         }
         let metadata = self.receive_metadata(packet);
-        if !fragment {
-            if self
+        if !fragment
+            && self
                 .host
                 .receive_tcp_frame(
                     &mut self.endpoint,
@@ -3299,9 +3375,45 @@ impl<P: PacketIo> Network<P> {
                     self.config.tcp.dscp,
                 )?
                 .is_some()
-            {
-                return Ok(());
-            }
+        {
+            return Ok(());
+        }
+        self.input_non_tcp_or_fragment(frame, packet, fragment, metadata, held)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn input_non_tcp_or_fragment(
+        &mut self,
+        frame: &[u8],
+        packet: &ReceivedPacket,
+        fragment: bool,
+        metadata: ntcp::RxPacketMetadata,
+        held: &mut Option<RxFrame>,
+    ) -> Result<()> {
+        let mut completed = std::mem::take(&mut self.completed);
+        let result = self.input_non_tcp_or_fragment_with_buf(
+            frame,
+            packet,
+            fragment,
+            metadata,
+            &mut completed,
+            held,
+        );
+        self.completed = completed;
+        result
+    }
+
+    fn input_non_tcp_or_fragment_with_buf(
+        &mut self,
+        frame: &[u8],
+        packet: &ReceivedPacket,
+        fragment: bool,
+        metadata: ntcp::RxPacketMetadata,
+        completed: &mut [u8],
+        held: &mut Option<RxFrame>,
+    ) -> Result<()> {
+        if !fragment {
             if let Some(processed) = self.host.receive_processed(
                 self.ingress,
                 self.now,
@@ -3507,7 +3619,6 @@ impl<P: PacketIo> Network<P> {
         &mut self,
         bytes: &[u8],
         handoff: flows::Handoff,
-        completed: &mut [u8],
         held: &mut Option<RxFrame>,
     ) -> Result<()> {
         // The device's checksum verdict stays with the queue that received
@@ -3532,9 +3643,9 @@ impl<P: PacketIo> Network<P> {
         let Some(envelope) = handoff.reassembled else {
             return match syn {
                 Some(syn) => self.take_syn(syn, bytes, |network| {
-                    network.input(bytes, &packet, false, completed, held)
+                    network.input(bytes, &packet, false, held)
                 }),
-                None => self.input(bytes, &packet, handoff.fragment, completed, held),
+                None => self.input(bytes, &packet, handoff.fragment, held),
             };
         };
         if self.fast_path_burst_active() {
@@ -3562,15 +3673,14 @@ impl<P: PacketIo> Network<P> {
     // more may wait. A drain that stops short found the inbox empty, or
     // its next packet still being copied in, whose handoff wakes the
     // member then.
-    fn take_handoffs(&mut self, limit: usize, completed: &mut Option<Vec<u8>>) -> (usize, bool) {
+    fn take_handoffs(&mut self, limit: usize) -> (usize, bool) {
         let Some(inlet) = self.inlet.take() else {
             return (0, false);
         };
         let limit = limit.min(self.receive_free.len());
-        let completed = completed.get_or_insert_with(|| std::mem::take(&mut self.completed));
         let taken = inlet.drain(limit, |packet, handoff| match packet {
             Handed::Bytes(packet) => {
-                if let Err(error) = self.take_handoff(packet, handoff, completed, &mut None) {
+                if let Err(error) = self.take_handoff(packet, handoff, &mut None) {
                     self.input_failed(&error, packet);
                 }
             }
@@ -3584,7 +3694,7 @@ impl<P: PacketIo> Network<P> {
                     let frame = held.as_ref().unwrap();
                     core::slice::from_raw_parts(frame.as_ptr(), frame.len())
                 };
-                if let Err(error) = self.take_handoff(packet, handoff, completed, &mut held) {
+                if let Err(error) = self.take_handoff(packet, handoff, &mut held) {
                     self.input_failed(&error, packet);
                 }
                 drop(held);
@@ -3707,9 +3817,7 @@ impl<P: PacketIo> Network<P> {
                 return Ok(());
             }
         };
-        let mut completed = std::mem::take(&mut self.completed);
-        let result = self.input(frame, packet, false, &mut completed, arrival);
-        self.completed = completed;
+        let result = self.input(frame, packet, false, arrival);
         if let Err(error) = result {
             self.input_failed(&error, frame);
         }
@@ -3935,7 +4043,30 @@ impl<P: PacketIo> Network<P> {
             && let Some(core) = self.endpoint.next_fresh_connection()
         {
             let follow = finish_owner && self.endpoint.follows_own_output(core);
-            match fresh_egress!(self).offer_fresh(&mut self.tx[index], core, follow, report)? {
+            let fresh = match fresh_egress!(self).offer_fresh(
+                &mut self.tx[index],
+                core,
+                follow,
+                report,
+            )? {
+                FreshResult::Unavailable => {
+                    if let Some(group_cfg) = self.fresh_group {
+                        fresh_egress!(self)
+                            .try_offer_fresh_group(
+                                group_cfg,
+                                &mut self.tx[index],
+                                core,
+                                follow,
+                                report,
+                            )?
+                            .unwrap_or(FreshResult::Reservation(None))
+                    } else {
+                        FreshResult::Reservation(None)
+                    }
+                }
+                other => other,
+            };
+            match fresh {
                 FreshResult::Done {
                     idle,
                     data_in_device,
@@ -3945,6 +4076,7 @@ impl<P: PacketIo> Network<P> {
                     }
                     return Ok(idle && !self.endpoint.has_pending_output());
                 }
+                FreshResult::Unavailable => unreachable!(),
                 FreshResult::Reservation(selected) => selected,
             }
         } else {
