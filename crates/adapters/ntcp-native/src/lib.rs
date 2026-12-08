@@ -156,25 +156,6 @@ fn read_closed(state: State) -> bool {
     )
 }
 impl Connection {
-    fn has_event<'a>(
-        &self,
-        stopped: bool,
-        phase_capacity: usize,
-        fast_writable: Option<bool>,
-        stream: impl FnOnce(ntcp::ConnectionId) -> Option<ntcp::StreamState<'a>>,
-    ) -> bool {
-        self.pending_events != 0
-            || self.write_waiting.is_some_and(|request| {
-                let phases = usize::from(request.scheduled) + usize::from(request.acknowledged);
-                !stopped
-                    && (phases == 0 || phases <= phase_capacity.saturating_sub(self.trace_count))
-                    && match fast_writable {
-                        Some(w) if phases == 0 => w,
-                        _ => stream(self.core).is_some_and(|s| s.writable_with_storage(None, request)),
-                    }
-            })
-    }
-
     // What a refresh of this connection raises, the core's stream now
     // `seen`, `arrived` when data or the peer's FIN arrived since the last:
     // that raises Readable whether or not a read is armed, as Linux wakes a
@@ -2862,14 +2843,10 @@ impl<P: PacketIo> Network<P> {
         if let Some(stream) = stream {
             c.refresh(Seen::of(stream), false);
         }
-        let fast_writable = if c.write_waiting.is_some() {
-            let core = c.core;
-            self.fast_path_writable_override(id.slot, core)
-        } else {
-            None
-        };
         let c = self.connections[id.slot].value.as_mut().unwrap();
-        if c.has_event(false, self.config.tx_timestamp_phases, fast_writable, |_| stream) {
+        let has_pending = c.pending_events != 0;
+        let has_writer = c.write_waiting.is_some();
+        if has_pending || (has_writer && self.slot_write_waiting_ready_with_stream(id.slot, false, stream)) {
             self.ready.push(id.slot);
         }
         Err(error.into())
@@ -3147,14 +3124,10 @@ impl<P: PacketIo> Network<P> {
         if let Some(stream) = stream {
             c.refresh(Seen::of(stream), false);
         }
-        let fast_writable = if c.write_waiting.is_some() {
-            let core = c.core;
-            self.fast_path_writable_override(id.slot, core)
-        } else {
-            None
-        };
         let c = self.connections[id.slot].value.as_mut().unwrap();
-        if c.has_event(false, self.config.tx_timestamp_phases, fast_writable, |_| stream) {
+        let has_pending = c.pending_events != 0;
+        let has_writer = c.write_waiting.is_some();
+        if has_pending || (has_writer && self.slot_write_waiting_ready_with_stream(id.slot, false, stream)) {
             self.ready.push(id.slot);
         }
         Err(error.into())
@@ -3506,6 +3479,79 @@ impl<P: PacketIo> Network<P> {
             }
         }
     }
+    #[cold]
+    #[inline(never)]
+    fn slot_write_waiting_ready(&self, slot: usize) -> bool {
+        let entry = &self.connections[slot];
+        let Some(c) = entry.value.as_ref() else {
+            return false;
+        };
+        let Some(request) = c.write_waiting else {
+            return false;
+        };
+        let phases = usize::from(request.scheduled) + usize::from(request.acknowledged);
+        if self.stopped
+            || (phases != 0
+                && phases > self.config.tx_timestamp_phases.saturating_sub(c.trace_count))
+        {
+            return false;
+        }
+        if self.fast_path_active_flag
+            && phases == 0
+            && let Some(fp) = self.fast_path.as_deref()
+            && let Some(w) = fast_path::fast_path_writable_override_parts(
+                fp,
+                &self.endpoint,
+                slot,
+                entry.generation,
+                c.core,
+            )
+        {
+            return w;
+        }
+        self.endpoint
+            .stream_state(c.core)
+            .is_ok_and(|s| s.writable_with_storage(None, request))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn slot_write_waiting_ready_with_stream(
+        &self,
+        slot: usize,
+        stopped: bool,
+        stream: Option<ntcp::StreamState<'_>>,
+    ) -> bool {
+        let entry = &self.connections[slot];
+        let Some(c) = entry.value.as_ref() else {
+            return false;
+        };
+        let Some(request) = c.write_waiting else {
+            return false;
+        };
+        let phases = usize::from(request.scheduled) + usize::from(request.acknowledged);
+        if stopped
+            || (phases != 0
+                && phases > self.config.tx_timestamp_phases.saturating_sub(c.trace_count))
+        {
+            return false;
+        }
+        if self.fast_path_active_flag
+            && phases == 0
+            && let Some(fp) = self.fast_path.as_deref()
+            && let Some(w) = fast_path::fast_path_writable_override_parts(
+                fp,
+                &self.endpoint,
+                slot,
+                entry.generation,
+                c.core,
+            )
+        {
+            return w;
+        }
+        stream.is_some_and(|s| s.writable_with_storage(None, request))
+    }
+
     // The connection's next event, from what the change that queued it
     // left: every change that queues a connection refreshed it.
     fn next_connection_event<C>(
@@ -3513,66 +3559,57 @@ impl<P: PacketIo> Network<P> {
         slot: usize,
         project: impl FnOnce(Option<RecordKey>, ConnId) -> C,
     ) -> Option<Event<C>> {
-        let fast_writable = {
-            let c_ref = self.connections[slot].value.as_ref()?;
-            if c_ref.write_waiting.is_some() {
-                core::hint::cold_path();
-                self.fast_path_writable_override(slot, c_ref.core)
-            } else {
-                None
-            }
-        };
         let entry = &mut self.connections[slot];
+        let generation = entry.generation;
         let c = entry.value.as_mut()?;
-        // Each drain builds its event directly from this slot. Its choice of
-        // target is static, so the legacy drain never needs the record key.
-        let target = || {
-            project(
-                c.record,
+        let pending = c.pending_events;
+        let record = c.record;
+        let closing = c.close_requested || c.abort_requested;
+        let event = if pending != 0 {
+            // Take the earliest pending event type. Leave any other event
+            // for the next drain, at the tail of the ready queue.
+            let next_pending = pending & (pending - 1);
+            c.pending_events = next_pending;
+            let write_waiting = c.write_waiting.is_some();
+            let reason = c.reason;
+            if (pending & (CONNECTED | CLOSED)) == 0 {
+                c.read_waiting = false;
+            }
+            if next_pending != 0 || (write_waiting && self.slot_write_waiting_ready(slot)) {
+                self.ready.push(slot);
+            }
+            let target = project(
+                record,
                 ConnId {
                     instance: self.instance,
                     slot,
-                    generation: entry.generation,
+                    generation,
                 },
-            )
-        };
-        let stream = |core| self.endpoint.stream_state(core).ok();
-        let event = if c.pending_events != 0 {
-            // Take the earliest pending event type. Leave any other event
-            // for the next drain, at the tail of the ready queue.
-            let pending = c.pending_events;
-            c.pending_events &= pending - 1;
-            if c.has_event(
-                self.stopped,
-                self.config.tx_timestamp_phases,
-                fast_writable,
-                stream,
-            ) {
-                self.ready.push(slot);
-            }
+            );
             if pending & CONNECTED != 0 {
-                Event::Connected(target())
+                Event::Connected(target)
             } else if pending & CLOSED != 0 {
                 Event::Closed {
-                    connection: target(),
-                    reason: c.reason,
+                    connection: target,
+                    reason,
                 }
             } else {
-                c.read_waiting = false;
-                Event::Readable(target())
+                Event::Readable(target)
             }
-        } else if c.has_event(
-            self.stopped,
-            self.config.tx_timestamp_phases,
-            fast_writable,
-            stream,
-        ) {
-            c.write_waiting = None;
-            Event::Writable(target())
+        } else if c.write_waiting.is_some() && self.slot_write_waiting_ready(slot) {
+            self.connections[slot].value.as_mut().unwrap().write_waiting = None;
+            Event::Writable(project(
+                record,
+                ConnId {
+                    instance: self.instance,
+                    slot,
+                    generation,
+                },
+            ))
         } else {
             return None;
         };
-        if c.close_requested || c.abort_requested {
+        if closing {
             self.maintain.push(slot);
         }
         Some(event)
@@ -3716,36 +3753,18 @@ impl<P: PacketIo> Network<P> {
         let mut seen = Seen::of(stream);
         seen.unread |= self.has_pending_fast_rx_slot(slot);
         let raised = c.raised(seen, false);
-        let fast_writable = if c.write_waiting.is_some() {
-            self.fast_path_writable_override(slot, c.core)
-        } else {
-            None
-        };
         raised.connected
             || raised.closed
             || raised.readable
-            || c.has_event(
-                self.stopped,
-                self.config.tx_timestamp_phases,
-                fast_writable,
-                |_| Some(stream),
-            )
+            || c.pending_events != 0
+            || (c.write_waiting.is_some()
+                && self.slot_write_waiting_ready_with_stream(slot, self.stopped, Some(stream)))
     }
     #[cfg(test)]
     // Whether next_connection_event would give an event, without taking it.
     fn connection_has_event(&self, slot: usize) -> bool {
         let c = self.connections[slot].value.as_ref().unwrap();
-        let fast_writable = if c.write_waiting.is_some() {
-            self.fast_path_writable_override(slot, c.core)
-        } else {
-            None
-        };
-        c.has_event(
-            self.stopped,
-            self.config.tx_timestamp_phases,
-            fast_writable,
-            |core| self.endpoint.stream_state(core).ok(),
-        )
+        c.pending_events != 0 || (c.write_waiting.is_some() && self.slot_write_waiting_ready(slot))
     }
     fn stage_timestamp(&mut self) -> bool {
         if self.staged_timestamp.is_some() {

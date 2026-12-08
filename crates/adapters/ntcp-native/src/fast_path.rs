@@ -861,6 +861,38 @@ impl FastPathState {
         }
     }
 
+    /// Total buffered fast-TX coalescing + unsent + spill bytes for one connection.
+    #[inline]
+    pub(crate) fn conn_pending_tx_bytes(
+        &self,
+        conn_slot: usize,
+        generation: u64,
+        core_slot: u32,
+    ) -> usize {
+        let mut total = if self.pending_tx_live != 0
+            && let Some(nmeta) = self.native_to_core.get(conn_slot)
+            && nmeta.pending_tx_idx != u8::MAX
+        {
+            let pmeta = self.pending_tx_meta[usize::from(nmeta.pending_tx_idx)];
+            if pmeta.conn_slot == conn_slot as u32 && pmeta.generation == generation {
+                usize::from(pmeta.len)
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        total = total.saturating_add(self.conn_unsent_tx_len(core_slot));
+        if !self.pending_tx_spill.is_empty() {
+            for (_, cs, bytes) in &self.pending_tx_spill {
+                if *cs == core_slot {
+                    total += bytes.len();
+                }
+            }
+        }
+        total
+    }
+
     #[inline(always)]
     pub(crate) fn conn_has_unsent_tx(&self, core_slot: u32) -> bool {
         !self.unsent_tx_conns.is_empty()
@@ -1210,6 +1242,33 @@ pub(crate) fn clear_fast_path_reclaimed_slot<P: PacketIo>(
     }
 }
 
+/// Split-borrow read-only fast-path send-writability override for
+/// `Connection::has_event` (`Event::Writable` / `check_ready`) so callers only
+/// touch fast-path state when `c.write_waiting.is_some()`.
+#[cold]
+#[inline(never)]
+pub(crate) fn fast_path_writable_override_parts(
+    fast_path: &FastPathState,
+    endpoint: &ntcp::Endpoint,
+    slot: usize,
+    generation: u64,
+    core: ntcp::ConnectionId,
+) -> Option<bool> {
+    let core_slot = core.index() as u32;
+    let hot = endpoint.fast_path_slot_hot(core_slot)?;
+    if !hot.fast_ok() {
+        return None;
+    }
+    let space = fast_path.conn_send_cap[core_slot as usize] as usize;
+    let usage = (hot.flight_bytes() as usize)
+        .saturating_add(fast_path.conn_pending_tx_bytes(slot, generation, core_slot));
+    Some(if usage == 0 {
+        space != 0
+    } else {
+        usage < space && space - usage >= usage / 2
+    })
+}
+
 impl<P: PacketIo> Network<P> {
     /// Whether the fast path is supported on this network (backed by a
     /// burst-capable IPv4 Ethernet backend without RX timestamping).
@@ -1481,26 +1540,9 @@ impl<P: PacketIo> Network<P> {
         slot: usize,
         core: ntcp::ConnectionId,
     ) -> Option<bool> {
-        let fast_path = self.fast_path.as_ref()?;
-        let core_slot = core.index() as u32;
-        let hot = self.endpoint.fast_path_slot_hot(core_slot)?;
-        if !hot.fast_ok() {
-            return None;
-        }
+        let fast_path = self.fast_path.as_deref()?;
         let generation = self.connections.get(slot)?.generation;
-        let id = ConnId {
-            instance: self.instance,
-            slot,
-            generation,
-        };
-        let space = fast_path.conn_send_cap[core_slot as usize] as usize;
-        let usage = (hot.flight_bytes() as usize)
-            .saturating_add(self.fast_path_pending_tx_bytes(id, core_slot));
-        Some(if usage == 0 {
-            space != 0
-        } else {
-            usage < space && space - usage >= usage / 2
-        })
+        fast_path_writable_override_parts(fast_path, &self.endpoint, slot, generation, core)
     }
 
     /// Internal: total buffered fast-TX coalescing + unsent + spill bytes for `id`
@@ -1510,28 +1552,7 @@ impl<P: PacketIo> Network<P> {
         let Some(fast_path) = self.fast_path.as_ref() else {
             return 0;
         };
-        let mut total = if fast_path.pending_tx_live != 0
-            && let Some(nmeta) = fast_path.native_to_core.get(id.slot)
-            && nmeta.pending_tx_idx != u8::MAX
-        {
-            let pmeta = fast_path.pending_tx_meta[usize::from(nmeta.pending_tx_idx)];
-            if pmeta.conn_slot == id.slot as u32 && pmeta.generation == id.generation {
-                usize::from(pmeta.len)
-            } else {
-                0
-            }
-        } else {
-            0
-        };
-        total = total.saturating_add(fast_path.conn_unsent_tx_len(core_slot));
-        if !fast_path.pending_tx_spill.is_empty() {
-            for (_, cs, bytes) in &fast_path.pending_tx_spill {
-                if *cs == core_slot {
-                    total += bytes.len();
-                }
-            }
-        }
-        total
+        fast_path.conn_pending_tx_bytes(id.slot, id.generation, core_slot)
     }
 
     /// Internal: update cached `conn_send_cap` for `core` after `set_send_buffer`.
@@ -4399,23 +4420,31 @@ impl<P: PacketIo> Network<P> {
         Some(tail)
     }
 
-    /// Fast-path single-segment RPC reply write with per-connection multi-slot
-    /// same-turn coalescing (`64 × min(hot.mss, FAST_PATH_RETX_SLOT_BYTES)`).
+    /// Fast-path write with per-connection multi-slot same-turn coalescing
+    /// (`192 × min(hot.mss, FAST_PATH_RETX_SLOT_BYTES)`) and multi-segment / GSO
+    /// streaming support.
     ///
-    /// - **Idle-direct (`!hot.has_flight()`)**: emits immediately without touching
-    ///   the coalescing pool (zero added latency and zero extra copy on closed-loop
-    ///   and single-flight open-loop RPC).
-    /// - **Pipelined (`hot.has_flight()`)**: packs replies per connection across
-    ///   round-robin event-loop connection switches (and monotonic tick advances)
-    ///   up to full MSS (`min(hot.mss, FAST_PATH_RETX_SLOT_BYTES)`) into a boxed 64-slot
-    ///   pool, flushing into one wire packet and one `FastPathRetxRing` slot on MSS fill,
-    ///   `flush_fast_path_tx`, `finish_fast_path_rx_burst`, pool-full eviction, or any per-conn
+    /// - **Idle-direct (`!hot.has_flight()`, `<= 1 MSS`)**: emits immediately
+    ///   without touching the coalescing pool (zero added latency and zero extra
+    ///   copy on closed-loop and single-flight open-loop RPC).
+    /// - **Pipelined (`hot.has_flight()`, `<= 1 MSS`)**: packs writes per
+    ///   connection across round-robin event-loop connection switches (and
+    ///   monotonic tick advances) up to full MSS (`min(hot.mss, FAST_PATH_RETX_SLOT_BYTES)`)
+    ///   into a boxed 192-slot pool, flushing into one wire packet and one
+    ///   `FastPathRetxRing` slot on MSS fill, `flush_fast_path_tx`,
+    ///   `finish_fast_path_rx_burst`, pool-full eviction, or any per-conn
     ///   slow-path boundary.
+    /// - **Multi-segment (`> 1 MSS`, paced, or queued unsent)**: buffers up to
+    ///   available send-buffer space and drains ordered segments / hardware GSO
+    ///   aggregates while enforcing exact `cwnd`, peer window, pacing, Nagle, and
+    ///   SWS bounds.
     ///
     /// Returns:
-    /// - `None` when the reply or connection is ineligible for the fast path
+    /// - `None` when the write or connection is ineligible for the fast path
     ///   (with exact per-reason diagnostic counter recorded in [`FastPathStats`]).
-    /// - `Some(Ok(data.len()))` when the reply was accepted on the fast path.
+    /// - `Some(Ok(n))` when `n` bytes (`1 <= n <= data.len()`) were accepted on
+    ///   the fast path; may accept only a prefix and return `Ok(n)` when
+    ///   send-buffer capacity is tight.
     /// - `Some(Err(err))` on a fatal backend error (which stops the network).
     pub fn try_write_fast_path(
         &mut self,
