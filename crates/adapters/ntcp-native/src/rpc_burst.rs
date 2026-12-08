@@ -16403,6 +16403,73 @@ mod tests {
     }
 
     #[test]
+    fn half_close_drains_peer_eof_writable_and_orderly_close_events() {
+        use crate::{CloseReason, State};
+
+        let (mut client, mut server, c, s, _, _, _) = make_pair_with_server_cfg(false, |cfg| {
+            cfg.tcp.connection.adaptive_ack = false;
+            cfg.tcp.connection.delayed_ack_us = 0;
+        });
+        let now = server.now();
+        let expect_event = |net: &mut Network<MockBurstIo>, expected, more| {
+            let mut out = [Event::NetworkStopped; 2];
+            let drain = net.drain_events(&mut out);
+            assert_eq!(&out[..drain.written], &[expected]);
+            assert_eq!(drain.more, more);
+        };
+        let closed = |connection| Event::Closed {
+            connection,
+            reason: Some(CloseReason::Normal),
+        };
+
+        // Arm a writer. The client's ACK makes the server writable, and its FIN
+        // makes the server readable, before the application drains either event.
+        server.set_send_buffer(s, 1).unwrap();
+        let write = server.try_write(s, b"x", WriteOptions::default()).unwrap();
+        assert_eq!(write.accepted, 1);
+        assert!(matches!(
+            server.try_write(s, b"y", WriteOptions::default()),
+            Err(Error::WouldBlock(BlockReason::SendBuffer))
+        ));
+        server.drive(now, BUDGET).unwrap();
+        client.drive(now, BUDGET).unwrap();
+        expect_event(&mut client, Event::Readable(c), false);
+        let mut byte = [0];
+        assert_eq!(client.try_read_len(c, &mut byte).unwrap(), 1);
+        assert_eq!(&byte, b"x");
+
+        client.shutdown_write(c).unwrap();
+        client.drive(now, BUDGET).unwrap();
+        assert_eq!(client.connection_info(c).unwrap().state, State::FinWait1);
+        server.drive(now, BUDGET).unwrap();
+        client.drive(now, BUDGET).unwrap();
+        assert_eq!(client.connection_info(c).unwrap().state, State::FinWait2);
+        assert_eq!(server.connection_info(s).unwrap().state, State::CloseWait);
+        expect_event(&mut server, Event::Readable(s), true);
+        expect_event(&mut server, Event::Writable(s), false);
+        assert_eq!(server.try_read(s, &mut byte).unwrap(), ReadOutcome::Eof);
+
+        server.close(s).unwrap();
+        server.drive(now, BUDGET).unwrap();
+        assert_eq!(server.connection_info(s).unwrap().state, State::LastAck);
+        client.drive(now, BUDGET).unwrap();
+        assert_eq!(client.connection_info(c).unwrap().state, State::TimeWait);
+        server.drive(now, BUDGET).unwrap();
+        assert_eq!(server.connection_info(s).unwrap().state, State::Closed);
+        expect_event(&mut server, closed(s), false);
+        expect_event(&mut client, closed(c), true);
+        expect_event(&mut client, Event::Readable(c), false);
+        assert_eq!(client.try_read(c, &mut byte).unwrap(), ReadOutcome::Eof);
+        // EOF stays readable. A read requeues it once on the retained handle.
+        expect_event(&mut client, Event::Readable(c), false);
+        server.drive(now, BUDGET).unwrap();
+        assert!(matches!(
+            server.connection_info(s),
+            Err(Error::InvalidHandle)
+        ));
+    }
+
+    #[test]
     fn audit_297_2_1_icmpv4_ptb_retained_across_oom_handoff_and_replayed_on_retry() {
         let to_server = Queue::default();
         let to_client = Queue::default();
