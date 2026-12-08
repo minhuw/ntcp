@@ -1197,7 +1197,7 @@ impl RxQueue {
     }
 
     // Zero-copy append of an already-trimmed unread `RxFrame` (used by
-    // `Endpoint::rpc_inject_unread_rx` when promoting unread fast-path RX into
+    // `Endpoint::fast_path_inject_unread_rx` when promoting unread fast-path RX into
     // the cold receive queue). Leaves `*backing` intact on empty or allocation
     // refusal so callers can fall back without losing data.
     pub(crate) fn append_owned_frame(
@@ -1228,7 +1228,7 @@ impl RxQueue {
     }
 
     // Zero-copy batch append of already-trimmed unread `RxFrame`s (used by
-    // `Endpoint::rpc_inject_unread_rx_batch` when promoting queued pipelined
+    // `Endpoint::fast_path_inject_unread_rx_batch` when promoting queued pipelined
     // fast-path RX frames into the cold receive queue). Validates every slot
     // and reserves deque capacity atomically before taking any frame so refusal
     // leaves every caller frame and the queue untouched.

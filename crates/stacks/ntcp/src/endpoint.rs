@@ -551,8 +551,8 @@ impl ReadUpdate {
         } else {
             endpoint.refresh_in_turn(index, finish);
         }
-        if endpoint.rpc_egress_armed != 0 {
-            endpoint.rpc_try_arm_slot_if_armed(index, true);
+        if endpoint.fast_path_egress_armed != 0 {
+            endpoint.fast_path_try_arm_slot_if_armed(index, true);
         }
     }
 }
@@ -1514,7 +1514,7 @@ struct TupleTable {
     entries: TupleEntries,
     // 64 B-aligned 4-way SIMD hash table for all unscoped IPv4 flows (zero
     // u16 truncation, zero tombstones, zero SipHash) plus 4-way NIC rss_hash cache.
-    ipv4: crate::rpc_demux::Ipv4FlowDemux,
+    ipv4: crate::fast_path_demux::Ipv4FlowDemux,
 }
 impl TupleTable {
     fn new(capacity: usize, seed: u64) -> Result<Self, EndpointError> {
@@ -1522,7 +1522,7 @@ impl TupleTable {
             .checked_mul(2)
             .and_then(usize::checked_next_power_of_two)
             .ok_or(EndpointError::LimitReached)?;
-        let ipv4 = crate::rpc_demux::Ipv4FlowDemux::try_new(capacity, seed)
+        let ipv4 = crate::fast_path_demux::Ipv4FlowDemux::try_new(capacity, seed)
             .map_err(|_| Error::NoMemory)?;
         Ok(Self {
             entries: TupleEntries::new(count)?,
@@ -2147,10 +2147,10 @@ pub struct Endpoint {
     lookup_key: [u8; 16],
     pub(crate) now: Instant,
     // Kept adjacent to `now` so `Endpoint::clock` / `refresh_in_turn` /
-    // `rpc_ensure_cold_slot` never pull an extra cache line on the normal path.
-    pub(crate) rpc_fast_active: usize,
-    pub(crate) rpc_egress_armed: usize,
-    pub(crate) rpc_sync_pending: usize,
+    // `fast_path_ensure_cold_slot` never pull an extra cache line on the normal path.
+    pub(crate) fast_path_active: usize,
+    pub(crate) fast_path_egress_armed: usize,
+    pub(crate) fast_path_sync_pending: usize,
     timestamp_jump: u64,
     isn_clock: u32,
     last_isn_time: Instant,
@@ -2262,13 +2262,13 @@ pub struct Endpoint {
     // Tier A/B 1-CL (64 B) RPC fast-path parallel slab, cold anchor metadata,
     // and 4-way SIMD demux table (placed at tail so normal-path hot fields keep
     // compact leading cache lines).
-    pub(crate) hot_rpc: Vec<crate::HotRpcConn>,
-    pub(crate) rpc_cold_meta: Vec<crate::rpc_fast::RpcSlotMeta>,
-    pub(crate) rpc_demux: crate::RpcDemuxTable,
-    pub(crate) rpc_rto_min_16us: u16,
-    pub(crate) rpc_has_pmtud: bool,
-    pub(crate) rpc_ack_floor_quarter_us: u32,
-    pub(crate) rpc_rx_frame_truesize: u32,
+    pub(crate) hot_fast_path: Vec<crate::HotFastPathConn>,
+    pub(crate) fast_path_cold_meta: Vec<crate::fast_path::FastPathSlotMeta>,
+    pub(crate) fast_path_demux: crate::FastPathDemuxTable,
+    pub(crate) fast_path_rto_min_16us: u16,
+    pub(crate) fast_path_has_pmtud: bool,
+    pub(crate) fast_path_ack_floor_quarter_us: u32,
+    pub(crate) fast_path_rx_frame_truesize: u32,
 }
 
 // A member of shared buffer memory that goes leaves its group
@@ -2443,26 +2443,26 @@ impl Endpoint {
         let budget = crate::memory::Budget::new();
         let mut slots = reserved_vec(count)?;
         slots.resize_with(count, || None);
-        let mut hot_rpc = reserved_vec(count)?;
-        hot_rpc.resize(count, crate::HotRpcConn::default());
-        let mut rpc_cold_meta = reserved_vec(count)?;
-        rpc_cold_meta.resize(count, crate::rpc_fast::RpcSlotMeta::default());
+        let mut hot_fast_path = reserved_vec(count)?;
+        hot_fast_path.resize(count, crate::HotFastPathConn::default());
+        let mut fast_path_cold_meta = reserved_vec(count)?;
+        fast_path_cold_meta.resize(count, crate::fast_path::FastPathSlotMeta::default());
         let lookup_key: [u8; 16] = keyed_mac(&secret, b"ntcp lookup key")
             .finalize()
             .into_bytes()[..16]
             .try_into()
             .unwrap();
-        let rpc_demux_seed = u64::from_ne_bytes(lookup_key[..8].try_into().unwrap());
-        let rpc_demux = crate::RpcDemuxTable::try_new(count.saturating_mul(2), rpc_demux_seed)?;
-        let rpc_rto_min_16us = (config.connection.rto_min_us / 16)
+        let fast_path_demux_seed = u64::from_ne_bytes(lookup_key[..8].try_into().unwrap());
+        let fast_path_demux = crate::FastPathDemuxTable::try_new(count.saturating_mul(2), fast_path_demux_seed)?;
+        let fast_path_rto_min_16us = (config.connection.rto_min_us / 16)
             .min(u64::from(u16::MAX))
             .max(1) as u16;
-        let rpc_ack_floor_quarter_us = if config.connection.adaptive_ack {
+        let fast_path_ack_floor_quarter_us = if config.connection.adaptive_ack {
             (config.connection.delayed_ack_us.min(40_000) / 4) as u32
         } else {
             0
         };
-        let rpc_has_pmtud = config.connection.pmtud.is_some();
+        let fast_path_has_pmtud = config.connection.pmtud.is_some();
         let mut free = reserved_vec(count)?;
         free.extend((0..count).rev().map(|slot| ConnectionId {
             slot,
@@ -2576,16 +2576,16 @@ impl Endpoint {
             now,
             last_isn_time: now,
             slots,
-            hot_rpc,
-            rpc_cold_meta,
-            rpc_demux,
-            rpc_fast_active: 0,
-            rpc_egress_armed: 0,
-            rpc_sync_pending: 0,
-            rpc_rto_min_16us,
-            rpc_has_pmtud,
-            rpc_ack_floor_quarter_us,
-            rpc_rx_frame_truesize: 0,
+            hot_fast_path,
+            fast_path_cold_meta,
+            fast_path_demux,
+            fast_path_active: 0,
+            fast_path_egress_armed: 0,
+            fast_path_sync_pending: 0,
+            fast_path_rto_min_16us,
+            fast_path_has_pmtud,
+            fast_path_ack_floor_quarter_us,
+            fast_path_rx_frame_truesize: 0,
             free,
             listeners,
             listener_generations,
@@ -2670,7 +2670,7 @@ impl Endpoint {
             self.routes.try_reserve(1).map_err(|_| Error::NoMemory)?;
         }
         self.clock(now)?;
-        self.rpc_invalidate_fast_all();
+        self.fast_path_invalidate_all();
         if old != new {
             for i in 0..self.slots.len() {
                 if self.slots[i]
@@ -2776,7 +2776,7 @@ impl Endpoint {
     pub(crate) fn clock(&mut self, now: Instant) -> Result<(), EndpointError> {
         self.check_clock(now)?;
         self.now = now;
-        self.rpc_check_memory_pressure();
+        self.fast_path_check_memory_pressure();
         Ok(())
     }
 
@@ -2802,7 +2802,7 @@ impl Endpoint {
             .try_reserve_exact(self.time_wait.len())
             .map_err(|_| Error::NoMemory)?;
         self.now = now;
-        self.rpc_invalidate_fast_all();
+        self.fast_path_invalidate_all();
         for index in 0..self.slots.len() {
             let reserved = self.slot_output_reserved(index);
             let Some(slot) = self.slots[index].as_mut() else {
@@ -2929,7 +2929,7 @@ impl Endpoint {
         id: ConnectionId,
         invalidate_undo: bool,
     ) -> Result<&mut Slot, EndpointError> {
-        self.rpc_ensure_cold_slot(id.slot);
+        self.fast_path_ensure_cold_slot(id.slot);
         let reserved = self.is_output_reserved(id);
         let now = self.now;
         let slot = id.retained_slot_mut(&mut self.slots)?;
@@ -3301,7 +3301,7 @@ impl Endpoint {
     fn charge(&mut self, bytes: usize) {
         let memory = self.memory();
         self.budget.raise(bytes, self.now, memory);
-        self.rpc_check_memory_pressure();
+        self.fast_path_check_memory_pressure();
     }
 
     // Return `bytes` to the budget. Every return wakes the writers waiting
@@ -3321,7 +3321,7 @@ impl Endpoint {
         if Self::adjust_charge(&mut self.budget, &self.config, self.now, old, new) {
             self.wake_memory_waiters();
         } else if new > old {
-            self.rpc_check_memory_pressure();
+            self.fast_path_check_memory_pressure();
         }
     }
 
@@ -3814,7 +3814,7 @@ impl Endpoint {
             Some(Target::Connection(old)) => {
                 // The application sees it CLOSED, as a Linux socket is once
                 // tcp_time_wait has handed its TIME-WAIT on.
-                self.rpc_clear_slot(old);
+                self.fast_path_clear_slot(old);
                 let slot = self.slots[old].as_mut().unwrap();
                 slot.mapped = false;
                 slot.connection.end_time_wait();
@@ -3823,7 +3823,7 @@ impl Endpoint {
             Some(Target::TimeWait(old)) => self.remove_time_wait(old),
             None => {}
         }
-        self.rpc_clear_slot(index);
+        self.fast_path_clear_slot(index);
         self.free.pop();
         self.occupied.push(index);
         self.budget.open_socket();
@@ -4941,7 +4941,7 @@ impl Endpoint {
     fn reclaim(&mut self, index: usize) {
         let id = self.id(index);
         debug_assert!(!self.is_output_reserved(id));
-        self.rpc_clear_slot(index);
+        self.fast_path_clear_slot(index);
         let slot = self.slots[index].take().unwrap();
         // The lend of a frame `input_frame` is processing ends with the
         // connection's input (`input_admitted`), so a reclaim during the
@@ -5164,8 +5164,8 @@ impl Endpoint {
             self.events.push(index);
         }
         slot.queue_output(&mut self.output, index);
-        if self.rpc_egress_armed != 0 {
-            self.rpc_try_arm_slot_if_armed(index, false);
+        if self.fast_path_egress_armed != 0 {
+            self.fast_path_try_arm_slot_if_armed(index, false);
         }
     }
 
@@ -5176,8 +5176,8 @@ impl Endpoint {
         self.refresh_walk(index, finish);
         if let Some(slot) = self.slots[index].as_mut() {
             slot.connection.settle_refresh_work();
-            if self.rpc_egress_armed != 0 {
-                self.rpc_try_arm_slot_if_armed(index, false);
+            if self.fast_path_egress_armed != 0 {
+                self.fast_path_try_arm_slot_if_armed(index, false);
             }
         }
     }
@@ -5957,7 +5957,7 @@ impl Endpoint {
                 && address_allowed
                 && !self.slot_output_reserved(index)
             {
-                self.rpc_ensure_cold_slot(index);
+                self.fast_path_ensure_cold_slot(index);
                 let conn = &self.slots[index].as_ref().unwrap().connection;
                 if !conn.reset_pending() {
                     let pseudo = conn.pseudo_header();
@@ -7338,7 +7338,7 @@ impl Endpoint {
             drop(writer);
             self.write_room_grow_slow(id, accepted, kind)?
         };
-        self.rpc_check_memory_pressure();
+        self.fast_path_check_memory_pressure();
         Ok(room)
     }
 
@@ -7516,7 +7516,7 @@ impl Endpoint {
         } else {
             self.refresh_in_turn(index, finish);
         }
-        self.rpc_check_memory_pressure();
+        self.fast_path_check_memory_pressure();
         Ok(count)
     }
 
@@ -7868,7 +7868,7 @@ impl Endpoint {
 
     pub fn send_progress(&self, id: ConnectionId) -> Result<SendProgress, EndpointError> {
         let cold = self.slot(id)?.connection.send_progress();
-        Ok(self.rpc_live_send_progress(id.slot, cold))
+        Ok(self.fast_path_live_send_progress(id.slot, cold))
     }
 
     /// Configured send buffer capacity of one connection, without sampling
@@ -8420,7 +8420,7 @@ impl Endpoint {
     #[inline]
     pub fn stream_io(&mut self, id: ConnectionId) -> Result<StreamIo<'_>, EndpointError> {
         self.slot(id)?;
-        self.rpc_ensure_cold_slot(id.slot);
+        self.fast_path_ensure_cold_slot(id.slot);
         let reserved = self.has_output_reservations() && self.reservation_owners[id.slot].is_some();
         debug_assert_eq!(reserved, self.is_output_reserved(id));
         Ok(StreamIo {
@@ -8482,7 +8482,7 @@ impl Endpoint {
     pub fn abort(&mut self, id: ConnectionId) -> Result<(), EndpointError> {
         self.reject_if_output_reserved(id)?;
         let _ = self.retained_slot(id)?;
-        self.rpc_sync_for_abort(id.slot);
+        self.fast_path_sync_for_abort(id.slot);
         self.slot_mut(id)?.connection.abort();
         self.refresh(id.slot);
         Ok(())
@@ -8516,7 +8516,7 @@ impl Endpoint {
         if error == crate::NetworkError::SourceQuench {
             return Ok(false);
         }
-        self.rpc_drop_slot_egress(index);
+        self.fast_path_drop_slot_egress(index);
         self.deliver_network_error(index, now, quoted_sequence, error)
     }
     // Shared by the tuple-routed and the Host-correlated entrypoints, after
@@ -8583,7 +8583,7 @@ impl Endpoint {
         };
         self.reject_if_output_reserved(self.id(index))?;
         self.clock(now)?;
-        self.rpc_drop_slot_egress(index);
+        self.fast_path_drop_slot_egress(index);
         let accepted = self.slots[index]
             .as_mut()
             .unwrap()
@@ -8611,7 +8611,7 @@ impl Endpoint {
             .validate_pmtud_policy(now, policy)?;
         self.aging_in_reach(policy.search_aging)?;
         self.clock(now)?;
-        self.rpc_ensure_cold_slot(id.slot);
+        self.fast_path_ensure_cold_slot(id.slot);
         self.slot_mut(id)?
             .connection
             .set_pmtud_policy(now, policy)?;
@@ -8694,7 +8694,7 @@ impl Endpoint {
         self.reject_if_output_reserved(id)?;
         self.slot(id)?.connection.validate_route_mtu(now, mtu)?;
         self.clock(now)?;
-        self.rpc_drop_slot_egress(id.slot);
+        self.fast_path_drop_slot_egress(id.slot);
         self.slot_mut(id)?.connection.set_route_mtu(now, mtu)?;
         self.refresh(id.slot);
         Ok(())
@@ -8708,7 +8708,7 @@ impl Endpoint {
     ) -> Result<(), EndpointError> {
         self.slot(id)?.connection.validate_first_hop_mtu(now, mtu)?;
         self.clock(now)?;
-        self.rpc_drop_slot_egress(id.slot);
+        self.fast_path_drop_slot_egress(id.slot);
         if self.is_output_reserved(id) {
             self.slot_mut(id)?
                 .connection
@@ -8747,7 +8747,7 @@ impl Endpoint {
             slot.connection.validate_first_hop_mtu(now, mtu)?;
         }
         self.clock(now)?;
-        self.rpc_invalidate_fast_all();
+        self.fast_path_invalidate_all();
         for index in 0..self.slots.len() {
             let reserved = self.slot_output_reserved(index);
             if let Some(slot) = &mut self.slots[index] {
@@ -8952,7 +8952,7 @@ impl Endpoint {
         if hop_limit == 0 {
             return Err(Error::InvalidArgument.into());
         }
-        self.rpc_drop_slot_egress(id.slot);
+        self.fast_path_drop_slot_egress(id.slot);
         self.slot_mut(id)?.hop_limit = hop_limit;
         Ok(())
     }
@@ -8977,7 +8977,7 @@ impl Endpoint {
         //# It is not required, but the
         //# application SHOULD be able to change the Differentiated Services
         //# field during the connection lifetime (SHLD-21).
-        self.rpc_drop_slot_egress(id.slot);
+        self.fast_path_drop_slot_egress(id.slot);
         self.slot_mut(id)?.dscp = dscp;
         Ok(())
     }
@@ -9060,7 +9060,7 @@ impl Endpoint {
 
     pub fn acknowledged(&self, id: ConnectionId) -> Result<u64, EndpointError> {
         let cold = self.slot(id)?.connection.acknowledged();
-        Ok(self.rpc_live_acknowledged(id.slot, cold))
+        Ok(self.fast_path_live_acknowledged(id.slot, cold))
     }
     pub fn release(&mut self, id: ConnectionId) -> Result<(), EndpointError> {
         self.reject_if_output_reserved(id)?;
@@ -9449,7 +9449,7 @@ impl Endpoint {
     ) -> Result<(), EndpointError> {
         let own = self.config.buffer_memory();
         self.budget.share(shared, owner, own, self.now)?;
-        self.rpc_check_memory_pressure();
+        self.fast_path_check_memory_pressure();
         if !self.memory_waiters.is_empty() {
             self.budget.set_waiting(true);
         }
@@ -9595,16 +9595,16 @@ impl Endpoint {
             // 2. While a slot is parked in `sync_pending` (unacked fast flights
             //    awaiting cold handoff after memory pressure or OOM refusal),
             //    suppress stale pre-graduation cold deadlines even if cached
-            //    egress was invalidated (`rpc_egress_armed == 0`).
-            if self.rpc_fast_active != 0 && self.hot_rpc[index].fast_ok() {
-                let hot = self.hot_rpc[index];
-                let meta = &self.rpc_cold_meta[index];
-                let suppress = (hot.hot_flags & crate::RPC_FLAG_ACK_PENDING) == 0
+            //    egress was invalidated (`fast_path_egress_armed == 0`).
+            if self.fast_path_active != 0 && self.hot_fast_path[index].fast_ok() {
+                let hot = self.hot_fast_path[index];
+                let meta = &self.fast_path_cold_meta[index];
+                let suppress = (hot.hot_flags & crate::FAST_PATH_FLAG_ACK_PENDING) == 0
                     || hot.has_flight()
                     || hot.rcv_nxt != meta.enter_rcv_nxt;
                 if suppress {
                     if let Some(slot) = self.slots[index].as_mut() {
-                        slot.connection.rpc_clear_satisfied_ack_deadline();
+                        slot.connection.fast_path_clear_satisfied_ack_deadline();
                         let next = slot.deadline();
                         self.deadlines.set(index, next);
                         if next.is_none_or(|d| d > now) {
@@ -9620,11 +9620,11 @@ impl Endpoint {
                     }
                 }
             }
-            if self.rpc_sync_pending != 0
-                && self.rpc_cold_meta.get(index).is_some_and(|m| m.sync_pending)
+            if self.fast_path_sync_pending != 0
+                && self.fast_path_cold_meta.get(index).is_some_and(|m| m.sync_pending)
             {
                 if let Some(slot) = self.slots[index].as_mut() {
-                    slot.connection.rpc_clear_satisfied_ack_deadline();
+                    slot.connection.fast_path_clear_satisfied_ack_deadline();
                     let next = slot.deadline();
                     self.deadlines.set(index, next);
                     if next.is_none_or(|d| d > now) {
@@ -9634,7 +9634,7 @@ impl Endpoint {
                     self.deadlines.set(index, None);
                     continue;
                 }
-                if self.hot_rpc[index].has_flight() {
+                if self.hot_fast_path[index].has_flight() {
                     self.deadlines.set(index, None);
                     continue;
                 }
@@ -10929,7 +10929,7 @@ impl Endpoint {
         reply: ReplyHeader<'_>,
     ) -> Result<Polled, EndpointError> {
         if let Some(id) = selected {
-            self.rpc_ensure_cold_slot(id.slot);
+            self.fast_path_ensure_cold_slot(id.slot);
         }
         if self.reservations.is_empty() {
             return Err(Error::InvalidArgument.into());
@@ -11902,7 +11902,7 @@ impl Endpoint {
         shared: Option<&mut Vec<crate::Payload>>,
     ) -> Result<Option<(Transmit, SelectedOutput)>, EndpointError> {
         let index = id.slot;
-        self.rpc_ensure_cold_slot(index);
+        self.fast_path_ensure_cold_slot(index);
         let slot = self.slots[index].as_mut().unwrap();
         let output = if let Some(parts) = shared {
             slot.connection.transmit_shared_selected_in(
@@ -11971,8 +11971,8 @@ impl Endpoint {
             let slot = self.slots[index].as_ref().unwrap();
             self.timer_turn
                 .refresh(&mut self.deadlines, index, slot, false, false);
-            if self.rpc_egress_armed != 0 {
-                self.rpc_try_arm_slot_if_armed(index, false);
+            if self.fast_path_egress_armed != 0 {
+                self.fast_path_try_arm_slot_if_armed(index, false);
             }
         }
     }
@@ -19572,7 +19572,7 @@ mod route2_bulk_tests {
     }
 
     #[test]
-    fn rpc_egress_armed_counter_tracks_normal_path_and_arm_disarm_lifecycle() {
+    fn fast_path_egress_armed_counter_tracks_normal_path_and_arm_disarm_lifecycle() {
         let now = 1_000_000;
         let (mut a, mut b, cid, sid) = establish_pair(
             bulk_config(true, None),
@@ -19580,28 +19580,28 @@ mod route2_bulk_tests {
             now,
         );
         // Normal path never arms RPC egress.
-        assert_eq!(a.rpc_egress_armed, 0);
-        assert_eq!(b.rpc_egress_armed, 0);
+        assert_eq!(a.fast_path_egress_armed, 0);
+        assert_eq!(b.fast_path_egress_armed, 0);
         assert_eq!(a.write(cid, b"hello"), Ok(5));
         exchange_all(&mut a, &mut b, now + 10);
         let mut out = [0u8; 16];
         assert_eq!(b.read(sid, &mut out), Ok(5));
-        assert_eq!(a.rpc_egress_armed, 0);
-        assert_eq!(b.rpc_egress_armed, 0);
+        assert_eq!(a.fast_path_egress_armed, 0);
+        assert_eq!(b.fast_path_egress_armed, 0);
 
         // Arming increments once; idempotent refresh preserves count; disarming/
         // invalidation/reclaim decrements back to 0.
-        b.rpc_set_fast_egress(sid, 0, 1460);
-        assert_eq!(b.rpc_egress_armed, 1);
-        b.rpc_set_fast_egress(sid, 0, 1460);
-        assert_eq!(b.rpc_egress_armed, 1);
-        b.rpc_set_fast_egress(sid, crate::RPC_NONE_U16, 0);
-        assert_eq!(b.rpc_egress_armed, 0);
+        b.fast_path_set_egress(sid, 0, 1460);
+        assert_eq!(b.fast_path_egress_armed, 1);
+        b.fast_path_set_egress(sid, 0, 1460);
+        assert_eq!(b.fast_path_egress_armed, 1);
+        b.fast_path_set_egress(sid, crate::FAST_PATH_NONE_U16, 0);
+        assert_eq!(b.fast_path_egress_armed, 0);
 
-        b.rpc_set_fast_egress(sid, 1, 1460);
-        assert_eq!(b.rpc_egress_armed, 1);
-        b.rpc_invalidate_fast_all();
-        assert_eq!(b.rpc_egress_armed, 0);
+        b.fast_path_set_egress(sid, 1, 1460);
+        assert_eq!(b.fast_path_egress_armed, 1);
+        b.fast_path_invalidate_all();
+        assert_eq!(b.fast_path_egress_armed, 0);
     }
 
     #[test]
@@ -19861,12 +19861,12 @@ mod route2_bulk_tests {
                 .as_ref()
                 .unwrap()
                 .connection
-                .rpc_test_rtt_state(),
+                .fast_path_test_rtt_state(),
             a_plain.slots[cid_p.slot]
                 .as_ref()
                 .unwrap()
                 .connection
-                .rpc_test_rtt_state(),
+                .fast_path_test_rtt_state(),
             "pure-ACK compression must preserve exact RttEstimator and Rack RTT state"
         );
         assert_eq!(a_batch.next_deadline(), a_plain.next_deadline());
@@ -19992,8 +19992,8 @@ mod route2_bulk_tests {
             b_plain.input(burst_now, ip_c2s, p).unwrap();
         }
         assert_eq!(
-            b_gro.slots[sid_gro.slot].as_ref().unwrap().connection.rpc_test_ack_state(),
-            b_plain.slots[sid_plain.slot].as_ref().unwrap().connection.rpc_test_ack_state(),
+            b_gro.slots[sid_gro.slot].as_ref().unwrap().connection.fast_path_test_ack_state(),
+            b_plain.slots[sid_plain.slot].as_ref().unwrap().connection.fast_path_test_ack_state(),
             "SW GRO adaptive ack_ato / ack_pending / ack_deadline must match per-segment delivery"
         );
         assert_eq!(
@@ -20038,12 +20038,12 @@ mod route2_bulk_tests {
             )
             .unwrap();
         assert_eq!(
-            lro_backed.slots[sl1.slot].as_ref().unwrap().connection.rpc_test_ack_state(),
-            lro_plain.slots[sl2.slot].as_ref().unwrap().connection.rpc_test_ack_state(),
+            lro_backed.slots[sl1.slot].as_ref().unwrap().connection.fast_path_test_ack_state(),
+            lro_plain.slots[sl2.slot].as_ref().unwrap().connection.fast_path_test_ack_state(),
             "HW LRO backed admission must match non-backed ACK state identically"
         );
         assert!(
-            lro_backed.slots[sl1.slot].as_ref().unwrap().connection.rpc_test_ack_state().0,
+            lro_backed.slots[sl1.slot].as_ref().unwrap().connection.fast_path_test_ack_state().0,
             "HW LRO >= 2 segments must arm immediate ACK"
         );
         assert_eq!(lro_backed.next_deadline(), lro_plain.next_deadline());

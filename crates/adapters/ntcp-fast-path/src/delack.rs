@@ -1,22 +1,22 @@
 // SPDX-License-Identifier: MIT
-//! Configurable O(1) earliest-deadline delayed-ACK ring (`RpcDelayedAckRing`)
-//! and lazy wrapper (`LazyRpcDelayedAckRing`).
+//! Configurable O(1) earliest-deadline delayed-ACK ring (`FastPathDelayedAckRing`)
+//! and lazy wrapper (`LazyFastPathDelayedAckRing`).
 
 use crate::AllocError;
 use core::cell::Cell;
-use ntcp::{Instant, RPC_NONE_U16};
+use ntcp::{Instant, FAST_PATH_NONE_U16};
 
-/// Minimum configurable slot capacity in [`RpcDelayedAckRing`].
-pub const RPC_DELACK_MIN_SLOTS: usize = 64;
-/// Maximum (and default) slot capacity in [`RpcDelayedAckRing`] (`256 B` bitmap).
-pub const RPC_DELACK_MAX_SLOTS: usize = 2048;
-const RPC_DELACK_BITMAP_WORDS: usize = RPC_DELACK_MAX_SLOTS / 64;
+/// Minimum configurable slot capacity in [`FastPathDelayedAckRing`].
+pub const FAST_PATH_DELACK_MIN_SLOTS: usize = 64;
+/// Maximum (and default) slot capacity in [`FastPathDelayedAckRing`] (`256 B` bitmap).
+pub const FAST_PATH_DELACK_MAX_SLOTS: usize = 2048;
+const FAST_PATH_DELACK_BITMAP_WORDS: usize = FAST_PATH_DELACK_MAX_SLOTS / 64;
 
 const _: () = {
-    assert!(RPC_DELACK_MIN_SLOTS.is_power_of_two());
-    assert!(RPC_DELACK_MAX_SLOTS.is_power_of_two());
-    assert!(RPC_DELACK_MAX_SLOTS < RPC_NONE_U16 as usize);
-    assert!(RPC_DELACK_BITMAP_WORDS * 8 == 256);
+    assert!(FAST_PATH_DELACK_MIN_SLOTS.is_power_of_two());
+    assert!(FAST_PATH_DELACK_MAX_SLOTS.is_power_of_two());
+    assert!(FAST_PATH_DELACK_MAX_SLOTS < FAST_PATH_NONE_U16 as usize);
+    assert!(FAST_PATH_DELACK_BITMAP_WORDS * 8 == 256);
 };
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -28,20 +28,20 @@ struct DelayedAckEntry {
 /// Up to 2,048-slot per-connection delayed-ACK tracker with a 256 B L1D live
 /// bitmap and lazy O(1) earliest-deadline tracking (`min_due_at` / `min_slot` /
 /// `min_dirty`). Each unreplied fast-RX connection records its own exact
-/// `due_at` from `Endpoint::rpc_delayed_ack_us(slot)`, preventing head-of-line
+/// `due_at` from `Endpoint::fast_path_delayed_ack_us(slot)`, preventing head-of-line
 /// blocking across heterogeneous adaptive ATOs.
 ///
 /// Invariant:
-/// - `live_count == 0`: `min_due_at == Instant::MAX`, `min_slot == RPC_NONE_U16`,
+/// - `live_count == 0`: `min_due_at == Instant::MAX`, `min_slot == FAST_PATH_NONE_U16`,
 ///   `min_dirty == false`.
 /// - `live_count > 0 && !min_dirty`: `min_slot` is live with `due_at == min_due_at`
 ///   and every live entry has `due_at >= min_due_at`.
-/// - `live_count > 0 && min_dirty`: `min_slot == RPC_NONE_U16`, and `min_due_at`
+/// - `live_count > 0 && min_dirty`: `min_slot == FAST_PATH_NONE_U16`, and `min_due_at`
 ///   remains a valid lower bound (`<=` every live entry's `due_at`), so
 ///   `pop_due(now)` / `has_due(now)` still exit in O(1) whenever `now < min_due_at`
 ///   without scanning the bitmap.
-pub struct RpcDelayedAckRing {
-    live_bitmap: [u64; RPC_DELACK_BITMAP_WORDS],
+pub struct FastPathDelayedAckRing {
+    live_bitmap: [u64; FAST_PATH_DELACK_BITMAP_WORDS],
     entries: Box<[DelayedAckEntry]>,
     mask: usize,
     bitmap_words: usize,
@@ -52,16 +52,16 @@ pub struct RpcDelayedAckRing {
     min_dirty: Cell<bool>,
 }
 
-impl RpcDelayedAckRing {
+impl FastPathDelayedAckRing {
     /// Allocate a full 2,048-slot ring (matching `ntcp-native`).
     pub fn try_new() -> Result<Self, AllocError> {
-        Self::try_new_with_capacity(RPC_DELACK_MAX_SLOTS)
+        Self::try_new_with_capacity(FAST_PATH_DELACK_MAX_SLOTS)
     }
 
     /// Allocate a ring with configurable power-of-two `slots` (`64..=2048`).
     pub fn try_new_with_capacity(slots: usize) -> Result<Self, AllocError> {
         if !slots.is_power_of_two()
-            || !(RPC_DELACK_MIN_SLOTS..=RPC_DELACK_MAX_SLOTS).contains(&slots)
+            || !(FAST_PATH_DELACK_MIN_SLOTS..=FAST_PATH_DELACK_MAX_SLOTS).contains(&slots)
         {
             return Err(AllocError::InvalidCapacity);
         }
@@ -71,14 +71,14 @@ impl RpcDelayedAckRing {
             .map_err(|_| AllocError::OutOfMemory)?;
         entries.resize(slots, DelayedAckEntry::default());
         Ok(Self {
-            live_bitmap: [0; RPC_DELACK_BITMAP_WORDS],
+            live_bitmap: [0; FAST_PATH_DELACK_BITMAP_WORDS],
             entries: entries.into_boxed_slice(),
             mask: slots - 1,
             bitmap_words: slots / 64,
             tail: 0,
             live_count: 0,
             min_due_at: Cell::new(Instant::MAX),
-            min_slot: Cell::new(RPC_NONE_U16),
+            min_slot: Cell::new(FAST_PATH_NONE_U16),
             min_dirty: Cell::new(false),
         })
     }
@@ -125,7 +125,7 @@ impl RpcDelayedAckRing {
     #[inline(never)]
     fn recompute_min(&self) {
         let mut best_due = Instant::MAX;
-        let mut best_slot = RPC_NONE_U16;
+        let mut best_slot = FAST_PATH_NONE_U16;
         for (word_idx, &word_val) in self.live_bitmap[..self.bitmap_words].iter().enumerate() {
             let mut bits = word_val;
             while bits != 0 {
@@ -133,7 +133,7 @@ impl RpcDelayedAckRing {
                 bits &= bits - 1;
                 let idx = (word_idx << 6) | tz;
                 let due = self.entries[idx].due_at;
-                if due < best_due || (due == best_due && best_slot == RPC_NONE_U16) {
+                if due < best_due || (due == best_due && best_slot == FAST_PATH_NONE_U16) {
                     best_due = due;
                     best_slot = idx as u16;
                 }
@@ -155,13 +155,13 @@ impl RpcDelayedAckRing {
             self.live_count -= 1;
             if self.live_count == 0 {
                 self.min_due_at.set(Instant::MAX);
-                self.min_slot.set(RPC_NONE_U16);
+                self.min_slot.set(FAST_PATH_NONE_U16);
                 self.min_dirty.set(false);
             } else if slot == self.min_slot.get() {
                 // O(1) lazy invalidation: keep `min_due_at` as a valid lower
                 // bound on all remaining live entries and rescan only when
                 // `earliest_deadline()` or an overdue `pop_due()` needs it.
-                self.min_slot.set(RPC_NONE_U16);
+                self.min_slot.set(FAST_PATH_NONE_U16);
                 self.min_dirty.set(true);
             }
         }
@@ -176,7 +176,7 @@ impl RpcDelayedAckRing {
             self.live_bitmap[word] &= !bit;
             self.live_count -= 1;
             if idx as u16 == self.min_slot.get() {
-                self.min_slot.set(RPC_NONE_U16);
+                self.min_slot.set(FAST_PATH_NONE_U16);
                 self.min_dirty.set(true);
             }
             let evicted = self.entries[idx].core_slot;
@@ -216,17 +216,17 @@ impl RpcDelayedAckRing {
     }
 }
 
-/// Lazily allocated wrapper around [`RpcDelayedAckRing`] occupying zero heap
+/// Lazily allocated wrapper around [`FastPathDelayedAckRing`] occupying zero heap
 /// bytes until the first delayed ACK is armed.
-pub struct LazyRpcDelayedAckRing {
+pub struct LazyFastPathDelayedAckRing {
     slots: usize,
-    inner: Option<Box<RpcDelayedAckRing>>,
+    inner: Option<Box<FastPathDelayedAckRing>>,
 }
 
-impl LazyRpcDelayedAckRing {
+impl LazyFastPathDelayedAckRing {
     pub fn new(slots: usize) -> Result<Self, AllocError> {
         if !slots.is_power_of_two()
-            || !(RPC_DELACK_MIN_SLOTS..=RPC_DELACK_MAX_SLOTS).contains(&slots)
+            || !(FAST_PATH_DELACK_MIN_SLOTS..=FAST_PATH_DELACK_MAX_SLOTS).contains(&slots)
         {
             return Err(AllocError::InvalidCapacity);
         }
@@ -236,8 +236,8 @@ impl LazyRpcDelayedAckRing {
     pub fn for_connections(max_connections: usize) -> Self {
         let slots = max_connections
             .checked_next_power_of_two()
-            .unwrap_or(RPC_DELACK_MAX_SLOTS)
-            .clamp(RPC_DELACK_MIN_SLOTS, RPC_DELACK_MAX_SLOTS);
+            .unwrap_or(FAST_PATH_DELACK_MAX_SLOTS)
+            .clamp(FAST_PATH_DELACK_MIN_SLOTS, FAST_PATH_DELACK_MAX_SLOTS);
         Self { slots, inner: None }
     }
 
@@ -248,14 +248,14 @@ impl LazyRpcDelayedAckRing {
 
     #[inline(always)]
     pub fn live_count(&self) -> usize {
-        self.inner.as_deref().map_or(0, RpcDelayedAckRing::live_count)
+        self.inner.as_deref().map_or(0, FastPathDelayedAckRing::live_count)
     }
 
     #[inline(always)]
     pub fn earliest_deadline(&self) -> Option<Instant> {
         self.inner
             .as_deref()
-            .and_then(RpcDelayedAckRing::earliest_deadline)
+            .and_then(FastPathDelayedAckRing::earliest_deadline)
     }
 
     #[inline(always)]
@@ -266,17 +266,17 @@ impl LazyRpcDelayedAckRing {
     }
 
     #[inline(always)]
-    pub fn as_ref(&self) -> Option<&RpcDelayedAckRing> {
+    pub fn as_ref(&self) -> Option<&FastPathDelayedAckRing> {
         self.inner.as_deref()
     }
 
     #[inline(always)]
-    pub fn as_mut(&mut self) -> Option<&mut RpcDelayedAckRing> {
+    pub fn as_mut(&mut self) -> Option<&mut FastPathDelayedAckRing> {
         self.inner.as_deref_mut()
     }
 
     #[inline]
-    pub fn get_or_init(&mut self) -> Result<&mut RpcDelayedAckRing, AllocError> {
+    pub fn get_or_init(&mut self) -> Result<&mut FastPathDelayedAckRing, AllocError> {
         if self.inner.is_none() {
             self.init_cold()?;
         }
@@ -286,7 +286,7 @@ impl LazyRpcDelayedAckRing {
     #[cold]
     #[inline(never)]
     fn init_cold(&mut self) -> Result<(), AllocError> {
-        let ring = RpcDelayedAckRing::try_new_with_capacity(self.slots)?;
+        let ring = FastPathDelayedAckRing::try_new_with_capacity(self.slots)?;
         self.inner = Some(Box::new(ring));
         Ok(())
     }
@@ -299,7 +299,7 @@ mod tests {
 
     #[test]
     fn lazy_retire_defers_rescan_and_preserves_exact_ordering() {
-        let mut ring = RpcDelayedAckRing::try_new_with_capacity(64).unwrap();
+        let mut ring = FastPathDelayedAckRing::try_new_with_capacity(64).unwrap();
         let s1 = ring.arm(1, 100, |_| panic!("unexpected eviction"));
         let s2 = ring.arm(2, 200, |_| panic!("unexpected eviction"));
         let s3 = ring.arm(3, 150, |_| panic!("unexpected eviction"));
@@ -309,7 +309,7 @@ mod tests {
         // Retiring the current minimum marks dirty in O(1) while retaining 100 as lower bound.
         ring.retire(s1);
         assert!(ring.min_dirty.get());
-        assert_eq!(ring.min_slot.get(), RPC_NONE_U16);
+        assert_eq!(ring.min_slot.get(), FAST_PATH_NONE_U16);
         assert_eq!(ring.min_due_at.get(), 100);
 
         // `pop_due` and `has_due` below lower bound 100 exit in O(1) WITHOUT clearing `min_dirty`.
@@ -338,7 +338,7 @@ mod tests {
         assert_eq!(ring.live_count(), 0);
         assert!(!ring.min_dirty.get());
         assert_eq!(ring.min_due_at.get(), Instant::MAX);
-        assert_eq!(ring.min_slot.get(), RPC_NONE_U16);
+        assert_eq!(ring.min_slot.get(), FAST_PATH_NONE_U16);
         assert_eq!(ring.earliest_deadline(), None);
         assert!(!ring.has_due(Instant::MAX));
 
@@ -352,7 +352,7 @@ mod tests {
 
     #[test]
     fn lazy_ring_matches_oracle_under_interleaved_arms_retires_evictions_and_pops() {
-        let mut ring = RpcDelayedAckRing::try_new_with_capacity(64).unwrap();
+        let mut ring = FastPathDelayedAckRing::try_new_with_capacity(64).unwrap();
         let mut oracle: HashMap<u16, (u32, Instant)> = HashMap::new();
         let mut rng = 0x9E37_79B9_7F4A_7C15u64;
         let mut next_u64 = || {

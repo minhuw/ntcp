@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 use super::*;
 use ntcp::{
-    CallerTimebase, ConnectionConfig, Endpoint, EndpointConfig, IpMetadata, RPC_NONE_U16,
-    RpcDemuxKey, RpcPipeRxOutcome, RpcPipeTxOutcome, TimestampGranularity, wire,
+    CallerTimebase, ConnectionConfig, Endpoint, EndpointConfig, IpMetadata, FAST_PATH_NONE_U16,
+    FastPathDemuxKey, FastPathPipeRxOutcome, FastPathPipeTxOutcome, TimestampGranularity, wire,
 };
 use ntcp_io::RxFrame;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -10,23 +10,23 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 #[test]
 fn lazy_retx_ring_zero_alloc_configurable_expansion_and_partial_ack() {
     assert_eq!(
-        RpcRetxRing::try_new_with_capacity(32, 64).err(),
+        FastPathRetxRing::try_new_with_capacity(32, 64).err(),
         Some(AllocError::InvalidCapacity)
     );
     assert_eq!(
-        RpcRetxRing::try_new_with_capacity(100, 256).err(),
+        FastPathRetxRing::try_new_with_capacity(100, 256).err(),
         Some(AllocError::InvalidCapacity)
     );
     assert_eq!(
-        RpcRetxRing::try_new_with_capacity(512, 256).err(),
+        FastPathRetxRing::try_new_with_capacity(512, 256).err(),
         Some(AllocError::InvalidCapacity)
     );
     assert_eq!(
-        RpcRetxRing::try_new_with_capacity(64, 16384).err(),
+        FastPathRetxRing::try_new_with_capacity(64, 16384).err(),
         Some(AllocError::InvalidCapacity)
     );
 
-    let mut lazy = LazyRpcRetxRing::for_connections(128);
+    let mut lazy = LazyFastPathRetxRing::for_connections(128);
     assert!(!lazy.is_allocated());
     assert_eq!(lazy.live_count(), 0);
     assert!(lazy.as_ref().is_none());
@@ -98,10 +98,10 @@ fn lazy_retx_ring_zero_alloc_configurable_expansion_and_partial_ack() {
 #[test]
 fn lazy_delack_ring_earliest_deadline_and_eviction() {
     assert_eq!(
-        RpcDelayedAckRing::try_new_with_capacity(32).err(),
+        FastPathDelayedAckRing::try_new_with_capacity(32).err(),
         Some(AllocError::InvalidCapacity)
     );
-    let mut lazy = LazyRpcDelayedAckRing::for_connections(50);
+    let mut lazy = LazyFastPathDelayedAckRing::for_connections(50);
     assert!(!lazy.is_allocated());
     assert_eq!(lazy.live_count(), 0);
     assert_eq!(lazy.earliest_deadline(), None);
@@ -272,7 +272,7 @@ fn checksum_and_header_helpers_and_clock_cache() {
     assert!(promoted_ipv4_tcp_is_pure_ack(&ip_ack));
     assert_eq!(
         raw_ipv4_tcp_demux_key(&ip_ack),
-        Some(RpcDemuxKey {
+        Some(FastPathDemuxKey {
             peer_ipv4_be: u32::from_ne_bytes(src.octets()),
             wire_ports: (8080u32 << 16) | 40000u32,
         })
@@ -295,7 +295,7 @@ fn checksum_and_header_helpers_and_clock_cache() {
         units_per_second: 1_000_000_000,
         ..CallerTimebase::default()
     };
-    let mut cache = RpcClockCache::new();
+    let mut cache = FastPathClockCache::new();
     for now in [0u64, 500, 999, 1_000, 1_999, 999_999, 1_000_000, 5_123_456] {
         assert_eq!(cache.now_us(now, tb_ns), burst_now_us(now, tb_ns));
         assert_eq!(
@@ -311,7 +311,7 @@ fn raw_ipv4_icmp_quoted_tcp_demux_key_matches_outbound_and_rejects_invalid() {
     let peer = Ipv4Addr::new(10, 0, 0, 1);
     let local_port = 8080u16;
     let peer_port = 40_000u16;
-    let expected = RpcDemuxKey {
+    let expected = FastPathDemuxKey {
         peer_ipv4_be: u32::from_ne_bytes(peer.octets()),
         wire_ports: (u32::from(local_port) << 16) | u32::from(peer_port),
     };
@@ -472,12 +472,12 @@ fn atomic_sync_core_slot_to_cold_handles_oom_block_and_retries_cleanly() {
     let slot = sid.index() as u32;
 
     // Graduate server connection onto RPC fast path.
-    server.rpc_set_fast_egress(sid, 1, 1480);
-    assert!(server.rpc_slot_hot(slot).unwrap().fast_ok());
+    server.fast_path_set_egress(sid, 1, 1480);
+    assert!(server.fast_path_slot_hot(slot).unwrap().fast_ok());
 
-    let mut retx_ring = RpcRetxRing::try_new_with_capacity(64, 128).unwrap();
+    let mut retx_ring = FastPathRetxRing::try_new_with_capacity(64, 128).unwrap();
     let mut fifo = ConnTxFifo::default();
-    let mut delack_ring = RpcDelayedAckRing::try_new_with_capacity(64).unwrap();
+    let mut delack_ring = FastPathDelayedAckRing::try_new_with_capacity(64).unwrap();
     let mut pending_rx = PendingFastRx::new();
     let mut handoff = HandoffTracker::try_new(4).unwrap();
 
@@ -486,9 +486,9 @@ fn atomic_sync_core_slot_to_cold_handles_oom_block_and_retries_cleanly() {
     for i in 0u8..3 {
         now += 20;
         let payload = [0x40 + i; 32];
-        let RpcPipeTxOutcome::Fast {
+        let FastPathPipeTxOutcome::Fast {
             seq_start, seq_end, ..
-        } = server.rpc_tx_reply_pipelined(
+        } = server.fast_path_tx_reply_pipelined(
             slot,
             now as u32,
             (now / 1_000) as u32,
@@ -505,14 +505,14 @@ fn atomic_sync_core_slot_to_cold_handles_oom_block_and_retries_cleanly() {
     assert_eq!(retx_ring.live_count(), 3);
 
     // Receive 2 fast RX requests and stage them in `PendingFastRx` + arm `delack_ring`.
-    let key = RpcDemuxKey {
+    let key = FastPathDemuxKey {
         peer_ipv4_be: u32::from_ne_bytes([10, 0, 0, 1]),
         wire_ports: (8080u32 << 16) | 40_000u32,
     };
     let rx_payloads: [&[u8]; 2] = [b"req-one!", b"req-two!"];
     for (idx, body) in rx_payloads.iter().enumerate() {
         now += 20;
-        let hot = *server.rpc_slot_hot(slot).unwrap();
+        let hot = *server.fast_path_slot_hot(slot).unwrap();
         let seg_hdr = wire::Header {
             source_port: 40_000,
             destination_port: 8080,
@@ -538,11 +538,11 @@ fn atomic_sync_core_slot_to_cold_handles_oom_block_and_retries_cleanly() {
             &mut seg,
         )
         .unwrap();
-        let RpcPipeRxOutcome::FastData {
+        let FastPathPipeRxOutcome::FastData {
             payload_offset,
             payload_len,
             ..
-        } = server.rpc_rx_accept_pipelined(slot, now as u32, key, &seg[..encoded])
+        } = server.fast_path_rx_accept_pipelined(slot, now as u32, key, &seg[..encoded])
         else {
             panic!("expected fast rx #{idx}");
         };
@@ -569,7 +569,7 @@ fn atomic_sync_core_slot_to_cold_handles_oom_block_and_retries_cleanly() {
     );
     assert_eq!(outcome, HandoffOutcome::Blocked);
     assert!(handoff.is_pending(slot));
-    assert!(!server.rpc_slot_hot(slot).unwrap().fast_ok());
+    assert!(!server.fast_path_slot_hot(slot).unwrap().fast_ok());
     assert_eq!(retx_ring.live_count(), 3);
     assert!(!fifo.is_empty());
     assert_eq!(pending_rx.bytes(), 16);
@@ -605,7 +605,7 @@ fn atomic_sync_core_slot_to_cold_handles_oom_block_and_retries_cleanly() {
     assert_eq!(retx_ring.live_count(), 0);
     assert!(pending_rx.is_empty());
     assert_eq!(delack_ring.live_count(), 0);
-    assert_eq!(delack_slot, RPC_NONE_U16);
+    assert_eq!(delack_slot, FAST_PATH_NONE_U16);
 
     // Cold `Endpoint::read` MUST yield the exact 2 unread RX payloads in FIFO order!
     let mut rbuf = [0u8; 32];
@@ -613,7 +613,7 @@ fn atomic_sync_core_slot_to_cold_handles_oom_block_and_retries_cleanly() {
     assert_eq!(&rbuf[..n], b"req-one!req-two!");
     // Cold `Endpoint` owns all 3 TX flights (96 bytes).
     assert_eq!(server.stream_state(sid).unwrap().queued_end(), 96);
-    assert_eq!(server.rpc_tx_stream_end(slot), Some(96));
+    assert_eq!(server.fast_path_tx_stream_end(slot), Some(96));
     let _ = cid;
 }
 
@@ -653,9 +653,9 @@ fn handoff_tracker_retains_smallest_pending_ptb_per_slot_and_clears_on_abort() {
 
 #[test]
 fn retx_ring_lifo_freelist_zero_hol_blocking_exact_age_order_and_true_occupancy_expand() {
-    let mut ring = RpcRetxRing::try_new().unwrap();
-    assert_eq!(ring.active_cap(), RPC_RETX_INIT_SLOTS);
-    assert_eq!(ring.max_cap(), RPC_RETX_MAX_SLOTS);
+    let mut ring = FastPathRetxRing::try_new().unwrap();
+    assert_eq!(ring.active_cap(), FAST_PATH_RETX_INIT_SLOTS);
+    assert_eq!(ring.max_cap(), FAST_PATH_RETX_MAX_SLOTS);
     assert_eq!(ring.live_count(), 0);
     assert_eq!(ring.oldest_live(), None);
     assert_eq!(ring.oldest_for_eviction(), None);
@@ -696,8 +696,8 @@ fn retx_ring_lifo_freelist_zero_hol_blocking_exact_age_order_and_true_occupancy_
         // Oldest live MUST remain pinned slot 0 throughout all 10,000 cycles!
         assert_eq!(ring.oldest_live(), Some((0, 0, 1_000)));
     }
-    assert_eq!(ring.active_cap(), RPC_RETX_INIT_SLOTS);
-    assert_eq!(peak_slots, RPC_RETX_INIT_SLOTS);
+    assert_eq!(ring.active_cap(), FAST_PATH_RETX_INIT_SLOTS);
+    assert_eq!(peak_slots, FAST_PATH_RETX_INIT_SLOTS);
     assert!(
         max_slot_seen <= 128,
         "LIFO freelist must recycle L1d/L2-hot slots (max_slot_seen={max_slot_seen})"
@@ -747,9 +747,9 @@ fn retx_ring_lifo_freelist_zero_hol_blocking_exact_age_order_and_true_occupancy_
 
     // 3. True full-occupancy expansion: expands 512 -> 1024 -> 2048 -> 4096 -> 8192
     //    ONLY at exact `live_count == active_cap`, without moving any live slots!
-    let mut bulk_fifos = vec![ConnTxFifo::default(); RPC_RETX_MAX_SLOTS];
-    let mut recorded_slots = Vec::with_capacity(RPC_RETX_MAX_SLOTS);
-    for i in 0..RPC_RETX_MAX_SLOTS {
+    let mut bulk_fifos = vec![ConnTxFifo::default(); FAST_PATH_RETX_MAX_SLOTS];
+    let mut recorded_slots = Vec::with_capacity(FAST_PATH_RETX_MAX_SLOTS);
+    for i in 0..FAST_PATH_RETX_MAX_SLOTS {
         if ring.next_slot_occupied().is_some() {
             assert_eq!(ring.live_count() as usize, ring.active_cap());
             let prev_cap = ring.active_cap();
@@ -767,8 +767,8 @@ fn retx_ring_lifo_freelist_zero_hol_blocking_exact_age_order_and_true_occupancy_
         );
         recorded_slots.push(s);
     }
-    assert_eq!(ring.active_cap(), RPC_RETX_MAX_SLOTS);
-    assert_eq!(ring.live_count(), RPC_RETX_MAX_SLOTS as u16);
+    assert_eq!(ring.active_cap(), FAST_PATH_RETX_MAX_SLOTS);
+    assert_eq!(ring.live_count(), FAST_PATH_RETX_MAX_SLOTS as u16);
     assert!(!ring.expand_active_window(&mut bulk_fifos));
     // Full at 8192 -> eviction selects exact globally oldest live conn (0)!
     assert_eq!(ring.next_slot_occupied(), Some(0));

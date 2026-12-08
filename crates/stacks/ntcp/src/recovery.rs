@@ -422,7 +422,7 @@ impl Congestion {
     /// non-cwnd-limited) into HyStart++ and CUBIC so fast-path exit preserves
     /// exact normal-path `HyStart` state (`last_min`, `unpaced_end`) and
     /// CUBIC's app-limited epoch pause.
-    pub(crate) fn rpc_sync_hystart_single_round(
+    pub(crate) fn fast_path_sync_hystart_single_round(
         &mut self,
         now: u64,
         srtt: Option<u64>,

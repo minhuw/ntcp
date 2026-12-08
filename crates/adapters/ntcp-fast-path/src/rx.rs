@@ -10,8 +10,8 @@ use std::collections::VecDeque;
 /// (always strictly older than any transient borrowed burst slot).
 ///
 /// Tracks exact unread byte count and pinned frame truesize so pipelined
-/// `Endpoint::rpc_tx_reply_pipelined` / `rpc_tx_pure_ack_pipelined` compute
-/// bit-exact `select_receive_window` while staying on `RPC_FAST_OK`.
+/// `Endpoint::fast_path_tx_reply_pipelined` / `fast_path_tx_pure_ack_pipelined` compute
+/// bit-exact `select_receive_window` while staying on `FAST_PATH_OK`.
 #[derive(Default)]
 pub struct PendingFastRx {
     pub frames: VecDeque<RxFrame>,

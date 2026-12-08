@@ -197,7 +197,7 @@ impl PacketIo for MockEthIo {
         wire.tx.push_back(bytes.to_vec());
         Ok(TxOutcome::Submitted)
     }
-    fn rpc_burst_supported(&self) -> bool {
+    fn fast_path_burst_supported(&self) -> bool {
         self.burst
     }
     fn receive_rx_burst(&mut self, out: &mut [RxBurstSlot]) -> std::io::Result<usize> {
@@ -282,11 +282,11 @@ impl PacketIo for MockEthIo {
             },
         )))
     }
-    fn transmit_rpc_copy_staged(
+    fn transmit_fast_path_copy_staged(
         &mut self,
         header: &[u8],
         payload: &[u8],
-        flags: RpcTxFlags,
+        flags: FastPathTxFlags,
     ) -> std::result::Result<TxOutcome, TransmitError> {
         if !self.burst || flags.ipv4_checksum_offload || flags.tcp_checksum_offload {
             return Err(TransmitError::Unsupported);
@@ -303,7 +303,7 @@ impl PacketIo for MockEthIo {
         wire.staged_calls += 1;
         Ok(TxOutcome::Submitted)
     }
-    fn flush_rpc_staged(&mut self) -> std::io::Result<usize> {
+    fn flush_fast_path_staged(&mut self) -> std::io::Result<usize> {
         let mut wire = self.wire.lock().unwrap();
         if wire.block_flush {
             return Ok(wire.staged.len());
@@ -317,7 +317,7 @@ impl PacketIo for MockEthIo {
         Ok(wire.staged.len())
     }
     fn flush_transmit(&mut self) -> std::io::Result<usize> {
-        self.flush_rpc_staged()
+        self.flush_fast_path_staged()
     }
 }
 
@@ -393,8 +393,8 @@ fn warmup_until_fast(
     let slot_b = cid_b.index() as u32;
     let mut now = a.now().max(b.now());
     for i in 0..32u8 {
-        if a.endpoint.rpc_slot_hot(slot_a).is_some_and(HotRpcConn::fast_ok)
-            && b.endpoint.rpc_slot_hot(slot_b).is_some_and(HotRpcConn::fast_ok)
+        if a.endpoint.fast_path_slot_hot(slot_a).is_some_and(HotFastPathConn::fast_ok)
+            && b.endpoint.fast_path_slot_hot(slot_b).is_some_and(HotFastPathConn::fast_ok)
         {
             break;
         }
@@ -439,11 +439,11 @@ fn ip_layer_fast_path_graduation_rx_tx_pipelining_and_delayed_ack() {
         let slot_b = cid_b.index() as u32;
         let mut now = if expect_immediate {
             assert!(
-                a.endpoint.rpc_slot_hot(slot_a).unwrap().fast_ok(),
+                a.endpoint.fast_path_slot_hot(slot_a).unwrap().fast_ok(),
                 "{profile:?}: client must graduate immediately onto RPC_FAST_OK"
             );
             assert!(
-                b.endpoint.rpc_slot_hot(slot_b).unwrap().fast_ok(),
+                b.endpoint.fast_path_slot_hot(slot_b).unwrap().fast_ok(),
                 "{profile:?}: server must graduate immediately onto RPC_FAST_OK"
             );
             20_000u64
@@ -451,11 +451,11 @@ fn ip_layer_fast_path_graduation_rx_tx_pipelining_and_delayed_ack() {
             warmup_until_fast(&mut a, &mut b, client, server, cid_a, cid_b)
         };
         assert!(
-            a.endpoint.rpc_slot_hot(slot_a).unwrap().fast_ok(),
+            a.endpoint.fast_path_slot_hot(slot_a).unwrap().fast_ok(),
             "{profile:?}: client must graduate onto RPC_FAST_OK"
         );
         assert!(
-            b.endpoint.rpc_slot_hot(slot_b).unwrap().fast_ok(),
+            b.endpoint.fast_path_slot_hot(slot_b).unwrap().fast_ok(),
             "{profile:?}: server must graduate onto RPC_FAST_OK"
         );
         assert!(a.fast.stats.graduations >= 1);
@@ -497,7 +497,7 @@ fn ip_layer_fast_path_graduation_rx_tx_pipelining_and_delayed_ack() {
         // 2. Pipelined burst with TCP_NODELAY=1: 6 consecutive in-flight fast TXs.
         a.execute(client, Op::Set(IPPROTO_TCP, TCP_NODELAY, 1)).unwrap();
         a.events();
-        assert!(a.endpoint.rpc_slot_hot(slot_a).unwrap().fast_ok());
+        assert!(a.endpoint.fast_path_slot_hot(slot_a).unwrap().fast_ok());
 
         now += 100;
         a.test_now = Some(now);
@@ -510,7 +510,7 @@ fn ip_layer_fast_path_graduation_rx_tx_pipelining_and_delayed_ack() {
             assert_eq!(send_slice(&mut a, client, &msg, 0).unwrap(), 128);
         }
         assert_eq!(a.fast.stats.fast_tx_replies - tx_before, 6);
-        assert!(a.endpoint.rpc_slot_hot(slot_a).unwrap().has_flight());
+        assert!(a.endpoint.fast_path_slot_hot(slot_a).unwrap().has_flight());
 
         exchange_ip(&mut a, &mut b);
         assert_eq!(b.fast.stats.fast_rx_data - rx_before, 6);
@@ -519,7 +519,7 @@ fn ip_layer_fast_path_graduation_rx_tx_pipelining_and_delayed_ack() {
             "{profile:?}: consecutive pipelined RX must emit fast immediate pure ACK"
         );
         assert!(a.fast.stats.fast_rx_acks >= 1);
-        assert!(!a.endpoint.rpc_slot_hot(slot_a).unwrap().has_flight());
+        assert!(!a.endpoint.fast_path_slot_hot(slot_a).unwrap().has_flight());
         let got = b.execute(server, Op::Read(4096)).unwrap().bytes;
         assert_eq!(got.len(), 6 * 128);
         for i in 0..6usize {
@@ -533,7 +533,7 @@ fn ip_layer_fast_path_graduation_rx_tx_pipelining_and_delayed_ack() {
         assert_eq!(send_slice(&mut a, client, b"delack-check", 0).unwrap(), 12);
         exchange_ip(&mut a, &mut b);
         assert_eq!(b.execute(server, Op::Read(64)).unwrap().bytes, b"delack-check");
-        if a.endpoint.rpc_slot_hot(slot_a).unwrap().has_flight() {
+        if a.endpoint.fast_path_slot_hot(slot_a).unwrap().has_flight() {
             let due = b
                 .next_deadline(now)
                 .expect("delayed ACK deadline must be armed in fast delack_ring");
@@ -543,11 +543,11 @@ fn ip_layer_fast_path_graduation_rx_tx_pipelining_and_delayed_ack() {
             b.on_timeout(due, BUDGET).unwrap();
             assert!(b.fast.stats.fast_delack_flushes >= 1);
             assert!(
-                b.endpoint.rpc_slot_hot(slot_b).unwrap().fast_ok(),
+                b.endpoint.fast_path_slot_hot(slot_b).unwrap().fast_ok(),
                 "fast delayed ACK flush must preserve RPC_FAST_OK"
             );
             exchange_ip(&mut a, &mut b);
-            assert!(!a.endpoint.rpc_slot_hot(slot_a).unwrap().has_flight());
+            assert!(!a.endpoint.fast_path_slot_hot(slot_a).unwrap().has_flight());
         }
     }
 }
@@ -605,11 +605,11 @@ fn ethernet_fixed_and_static_neighbor_fast_path_including_burst_and_60b_padding(
             panic!("server not connected");
         };
         assert!(
-            a.endpoint.rpc_slot_hot(cid_a.index() as u32).unwrap().fast_ok(),
+            a.endpoint.fast_path_slot_hot(cid_a.index() as u32).unwrap().fast_ok(),
             "static={use_static} burst={burst}: client must graduate"
         );
         assert!(
-            b.endpoint.rpc_slot_hot(cid_b.index() as u32).unwrap().fast_ok(),
+            b.endpoint.fast_path_slot_hot(cid_b.index() as u32).unwrap().fast_ok(),
             "static={use_static} burst={burst}: server must graduate"
         );
 
@@ -672,7 +672,7 @@ fn mid_flight_packet_loss_recovery_and_automatic_regraduation() {
     let slot_b = cid_b.index() as u32;
     a.execute(client, Op::Set(IPPROTO_TCP, TCP_NODELAY, 1)).unwrap();
     a.events();
-    assert!(a.endpoint.rpc_slot_hot(slot_a).unwrap().fast_ok());
+    assert!(a.endpoint.fast_path_slot_hot(slot_a).unwrap().fast_ok());
 
     // Emit 6 pipelined fast segments; drop segment #2 so seg3 ACKs seg1 and
     // seg4..seg6 produce 3 SACK dupACKs firing Fast Retransmit without RTO backoff.
@@ -731,11 +731,11 @@ fn mid_flight_packet_loss_recovery_and_automatic_regraduation() {
     a.events();
     b.events();
     assert!(
-        a.endpoint.rpc_slot_hot(slot_a).unwrap().fast_ok(),
+        a.endpoint.fast_path_slot_hot(slot_a).unwrap().fast_ok(),
         "sender must automatically re-graduate after loss recovery"
     );
     assert!(
-        b.endpoint.rpc_slot_hot(slot_b).unwrap().fast_ok(),
+        b.endpoint.fast_path_slot_hot(slot_b).unwrap().fast_ok(),
         "receiver must automatically re-graduate after OOO drain"
     );
     let tx_before = a.fast.stats.fast_tx_replies;
@@ -802,7 +802,7 @@ fn mid_flight_packet_loss_recovery_and_automatic_regraduation() {
     exchange_ip(&mut a, &mut b);
     a.events();
     assert!(
-        a.endpoint.rpc_slot_hot(slot_a).unwrap().fast_ok(),
+        a.endpoint.fast_path_slot_hot(slot_a).unwrap().fast_ok(),
         "sender must automatically re-graduate after PTO/RTO recovery clears backoff"
     );
 }
@@ -816,10 +816,10 @@ fn mid_flight_packet_loss_recovery_and_automatic_regraduation() {
 fn local_reject_two_step_never_advances_snd_nxt_and_falls_back_to_cold_egress() {
     let (mut a, mut b, client, server, cid_a, _) = connect_ip_pair(Profile::Pipeline);
     let slot_a = cid_a.index() as u32;
-    assert!(a.endpoint.rpc_slot_hot(slot_a).unwrap().fast_ok());
+    assert!(a.endpoint.fast_path_slot_hot(slot_a).unwrap().fast_ok());
 
-    let snd_nxt_before = a.endpoint.rpc_slot_hot(slot_a).unwrap().snd_nxt;
-    assert!(!a.endpoint.rpc_slot_hot(slot_a).unwrap().has_flight());
+    let snd_nxt_before = a.endpoint.fast_path_slot_hot(slot_a).unwrap().snd_nxt;
+    assert!(!a.endpoint.fast_path_slot_hot(slot_a).unwrap().has_flight());
 
     // Arm local_reject so PacketBackend::transmit returns TxOutcome::Rejected.
     a.execute(0, Op::LocalResourceReject(true)).unwrap();
@@ -830,7 +830,7 @@ fn local_reject_two_step_never_advances_snd_nxt_and_falls_back_to_cold_egress() 
     assert_eq!(a.fast.stats.fast_tx_rejected, 1);
     assert_eq!(a.fast.stats.fast_tx_replies, 0);
     assert!(a.fast.stats.fast_handoffs >= 1);
-    assert!(!a.endpoint.rpc_slot_hot(slot_a).unwrap().fast_ok());
+    assert!(!a.endpoint.fast_path_slot_hot(slot_a).unwrap().fast_ok());
     assert!(
         a.packets.as_ref().unwrap().output.is_empty(),
         "rejected transmit must put 0 packets on the wire"
@@ -878,7 +878,7 @@ fn local_reject_two_step_never_advances_snd_nxt_and_falls_back_to_cold_egress() 
     exchange_ip(&mut a, &mut b);
     a.events();
     assert!(
-        a.endpoint.rpc_slot_hot(slot_a).unwrap().fast_ok(),
+        a.endpoint.fast_path_slot_hot(slot_a).unwrap().fast_ok(),
         "connection must re-graduate cleanly after local_reject clears"
     );
 }
@@ -897,7 +897,7 @@ fn posix_edge_ops_peek_efault_inq_tcp_info_epollet_and_nagle() {
     // Enable TCP_INQ on server before fast RX; verify it stays fast-eligible.
     b.execute(server, Op::Set(IPPROTO_TCP, TCP_INQ, 1)).unwrap();
     b.events();
-    assert!(b.endpoint.rpc_slot_hot(slot_b).unwrap().fast_ok());
+    assert!(b.endpoint.fast_path_slot_hot(slot_b).unwrap().fast_ok());
 
     // Capture initial ReadyChanges cursor on server.
     let initial = b.execute(0, Op::ReadyChanges(0, vec![server])).unwrap();
@@ -911,7 +911,7 @@ fn posix_edge_ops_peek_efault_inq_tcp_info_epollet_and_nagle() {
     // 2nd small write while 1st is unacked with Nagle ON -> MUST hold on cold (RFC 896)!
     assert_eq!(send_slice(&mut a, client, b"held", 0).unwrap(), 4);
     assert_eq!(a.fast.stats.fast_tx_replies, 1);
-    assert!(!a.endpoint.rpc_slot_hot(slot_a).unwrap().fast_ok());
+    assert!(!a.endpoint.fast_path_slot_hot(slot_a).unwrap().fast_ok());
     a.service_egress().unwrap();
     assert_eq!(
         a.packets.as_ref().unwrap().output.len(),
@@ -946,10 +946,10 @@ fn posix_edge_ops_peek_efault_inq_tcp_info_epollet_and_nagle() {
     assert_eq!(b.execute(server, Op::RxTimestamp(11)).unwrap_err(), EINVAL);
     assert_eq!(
         b.execute(server, Op::Get(IPPROTO_TCP, TCP_MAXSEG)).unwrap().value,
-        i32::from(b.endpoint.rpc_slot_hot(slot_b).unwrap().mss)
+        i32::from(b.endpoint.fast_path_slot_hot(slot_b).unwrap().mss)
     );
     assert!(
-        b.endpoint.rpc_slot_hot(slot_b).unwrap().fast_ok(),
+        b.endpoint.fast_path_slot_hot(slot_b).unwrap().fast_ok(),
         "Available/Inq/Peek/RxTimestamp/TCP_MAXSEG must NOT demote RPC_FAST_OK"
     );
 
@@ -984,7 +984,7 @@ fn posix_edge_ops_peek_efault_inq_tcp_info_epollet_and_nagle() {
     assert_eq!(b.execute(server, Op::Available).unwrap().value, 0);
     let info_bytes = b.execute(server, Op::Transport(1)).unwrap().bytes;
     assert!(!info_bytes.is_empty());
-    assert!(!b.endpoint.rpc_slot_hot(slot_b).unwrap().fast_ok());
+    assert!(!b.endpoint.fast_path_slot_hot(slot_b).unwrap().fast_ok());
 }
 
 #[cfg(feature = "packet-test")]
@@ -996,7 +996,7 @@ fn posix_linger_abort_graceful_close_unread_rx_and_option_gates() {
         let slot_a = cid_a.index() as u32;
         assert_eq!(send_slice(&mut a, client, b"live-seq-payload", 0).unwrap(), 16);
         assert_eq!(a.fast.stats.fast_tx_replies, 1);
-        let live_snd_nxt = a.endpoint.rpc_slot_hot(slot_a).unwrap().snd_nxt;
+        let live_snd_nxt = a.endpoint.fast_path_slot_hot(slot_a).unwrap().snd_nxt;
         let data_pkt = a.execute(0, Op::Capture(65535)).unwrap().bytes;
         assert_eq!(
             ip_tcp_header(&data_pkt).sequence.wrapping_add(16),
@@ -1049,12 +1049,12 @@ fn posix_linger_abort_graceful_close_unread_rx_and_option_gates() {
     for &(level, name, val) in gates {
         let (mut a, mut b, client, server, cid_a, _) = connect_ip_pair(Profile::Pipeline);
         let slot_a = cid_a.index() as u32;
-        assert!(a.endpoint.rpc_slot_hot(slot_a).unwrap().fast_ok());
+        assert!(a.endpoint.fast_path_slot_hot(slot_a).unwrap().fast_ok());
 
         a.execute(client, Op::Set(level, name, val)).unwrap();
         a.events();
         assert!(
-            !a.endpoint.rpc_slot_hot(slot_a).unwrap().fast_ok(),
+            !a.endpoint.fast_path_slot_hot(slot_a).unwrap().fast_ok(),
             "option ({level}, {name})={val} must demote and block re-graduation"
         );
         // Send a packet and verify option effect on wire (e.g., DF=0 for PMTUDISC_DONT, mark=7 for SO_MARK).
@@ -1088,7 +1088,7 @@ fn posix_linger_abort_graceful_close_unread_rx_and_option_gates() {
         let s2 = new(&mut a, SOCK_NONBLOCK);
         a.execute(s2, Op::Set(SOL_SOCKET, SO_MARK, 99)).unwrap();
         assert!(a.backend_mark_nonzero);
-        assert!(a.endpoint.rpc_slot_hot(cid_a1.index() as u32).unwrap().fast_ok());
+        assert!(a.endpoint.fast_path_slot_hot(cid_a1.index() as u32).unwrap().fast_ok());
         assert_eq!(send_slice(&mut a, client1, b"unmarked", 0).unwrap(), 8);
         assert_eq!(a.fast.stats.fast_tx_replies, 1);
         assert!(!a.backend_mark_nonzero);
@@ -1105,7 +1105,7 @@ fn posix_linger_abort_graceful_close_unread_rx_and_option_gates() {
         assert_eq!(send_slice(&mut a, client, b"before-fin", 0).unwrap(), 10);
         assert_eq!(a.fast.stats.fast_tx_replies, 1);
         a.execute(client, Op::Shutdown(SHUT_WR)).unwrap();
-        assert!(!a.endpoint.rpc_slot_hot(cid_a.index() as u32).unwrap().fast_ok());
+        assert!(!a.endpoint.fast_path_slot_hot(cid_a.index() as u32).unwrap().fast_ok());
         exchange_ip(&mut a, &mut b);
         assert_eq!(b.execute(server, Op::Read(64)).unwrap().bytes, b"before-fin");
         assert!(b.execute(server, Op::Read(64)).unwrap().bytes.is_empty());
@@ -1117,7 +1117,7 @@ fn posix_linger_abort_graceful_close_unread_rx_and_option_gates() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn socket_rpc_fast_config_key_is_rejected() {
+fn socket_legacy_fast_path_config_key_is_rejected() {
     let base = "io.interface = tun0\nio.address = 192.0.2.1\n";
     assert!(SocketConfig::parse(base).is_ok());
     assert!(SocketConfig::parse(&format!("{base}socket.rpc_fast = false\n")).is_err());
@@ -1200,7 +1200,7 @@ fn icmp_ptb_on_quiescent_pmtud_fast_flight_syncs_and_lowers_mss() {
     let slot_a = cid_a.index() as u32;
     let mut now = warmup_until_fast(&mut a, &mut b, client, server, cid_a, cid_b);
     assert!(
-        a.endpoint.rpc_slot_hot(slot_a).unwrap().fast_ok(),
+        a.endpoint.fast_path_slot_hot(slot_a).unwrap().fast_ok(),
         "quiescent PMTUD=1500 connection must graduate onto RPC_FAST_OK"
     );
 
@@ -1212,7 +1212,7 @@ fn icmp_ptb_on_quiescent_pmtud_fast_flight_syncs_and_lowers_mss() {
     let payload = [0x5Au8; 1400];
     assert_eq!(send_slice(&mut a, client, &payload, 0).unwrap(), 1400);
     assert_eq!(a.fast.stats.fast_tx_replies, tx_before + 1);
-    assert!(a.endpoint.rpc_slot_hot(slot_a).unwrap().has_flight());
+    assert!(a.endpoint.fast_path_slot_hot(slot_a).unwrap().has_flight());
     let wire = a.execute(0, Op::Capture(65535)).unwrap().bytes;
     assert_eq!(wire.len(), 1452);
 
@@ -1223,7 +1223,7 @@ fn icmp_ptb_on_quiescent_pmtud_fast_flight_syncs_and_lowers_mss() {
 
     // `sync_fast_for_icmp_bytes` synced the live flight into `pmtud.sent` BEFORE
     // `Host::input_icmp_datagram`, so PMTUD accepts the PTB and lowers MSS.
-    assert!(!a.endpoint.rpc_slot_hot(slot_a).unwrap().fast_ok());
+    assert!(!a.endpoint.fast_path_slot_hot(slot_a).unwrap().fast_ok());
     let mss_after = a.endpoint.transport_info(cid_a).unwrap().mss;
     assert!(
         mss_after <= 1160,
@@ -1305,7 +1305,7 @@ fn icmp_unreachable_quoting_zero_flight_pure_ack_syncs_and_reports_so_error() {
     a.on_timeout(now, BUDGET).unwrap();
     let pure_ack = a.execute(0, Op::Capture(65535)).unwrap().bytes;
     assert!(ip_tcp_payload(&pure_ack).is_empty());
-    let hot_a = *a.endpoint.rpc_slot_hot(slot_a).unwrap();
+    let hot_a = *a.endpoint.fast_path_slot_hot(slot_a).unwrap();
     assert!(hot_a.fast_ok());
     assert!(!hot_a.has_flight());
     assert_eq!(ip_tcp_header(&pure_ack).sequence, hot_a.snd_nxt);
@@ -1315,7 +1315,7 @@ fn icmp_unreachable_quoting_zero_flight_pure_ack_syncs_and_reports_so_error() {
     a.execute(0, Op::Inject(icmp)).unwrap();
     step_rx(&mut a);
     assert!(
-        !a.endpoint.rpc_slot_hot(slot_a).unwrap().fast_ok(),
+        !a.endpoint.fast_path_slot_hot(slot_a).unwrap().fast_ok(),
         "ICMP quoting 0-flight seq == snd_nxt must sync fast slot to cold"
     );
     assert_eq!(
@@ -1367,9 +1367,9 @@ fn fast_read_window_update_small_rcvbuf_partial_read_and_rejected_ack_survival()
         let (mut a, mut b, client, server, _, cid_b) =
             connect_ip_pair_with_server_rcvbuf(Profile::Pipeline, 2048);
         let slot_b = cid_b.index() as u32;
-        assert!(b.endpoint.rpc_slot_hot(slot_b).unwrap().fast_ok());
+        assert!(b.endpoint.fast_path_slot_hot(slot_b).unwrap().fast_ok());
         assert_eq!(
-            b.endpoint.rpc_slot_hot(slot_b).unwrap().hot_flags & (1 << 29),
+            b.endpoint.fast_path_slot_hot(slot_b).unwrap().hot_flags & (1 << 29),
             0,
             "SO_RCVBUF=2048 must exercise window_threshold < mss (!RPC_FLAG_WND_THRESH_IS_MSS)"
         );
@@ -1380,10 +1380,10 @@ fn fast_read_window_update_small_rcvbuf_partial_read_and_rejected_ack_survival()
         let data = [0x33u8; 1100];
         assert_eq!(send_slice(&mut a, client, &data, 0).unwrap(), 1100);
         exchange_ip(&mut a, &mut b);
-        assert!(b.endpoint.rpc_slot_hot(slot_b).unwrap().fast_ok());
+        assert!(b.endpoint.fast_path_slot_hot(slot_b).unwrap().fast_ok());
 
         // Flush `b`'s delayed ACK BEFORE application reads so `b` advertises a shrunk window
-        // and clears `RPC_FLAG_ACK_PENDING`.
+        // and clears `FAST_PATH_FLAG_ACK_PENDING`.
         let due = b.next_deadline(now).expect("delayed ACK timer");
         now = due;
         a.test_now = Some(now);
@@ -1413,7 +1413,7 @@ fn fast_read_window_update_small_rcvbuf_partial_read_and_rejected_ack_survival()
         let (mut a, mut b, client, server, _, cid_b) =
             connect_ip_pair_with_server_rcvbuf(Profile::Pipeline, 2048);
         let slot_b = cid_b.index() as u32;
-        assert!(b.endpoint.rpc_slot_hot(slot_b).unwrap().fast_ok());
+        assert!(b.endpoint.fast_path_slot_hot(slot_b).unwrap().fast_ok());
         let mut now = 20_000u64;
         a.test_now = Some(now);
         b.test_now = Some(now);
@@ -1432,7 +1432,7 @@ fn fast_read_window_update_small_rcvbuf_partial_read_and_rejected_ack_survival()
         // Reject fast pure ACK on read -> must hand off unconsumed RX to cold and arm cold ACK.
         b.execute(0, Op::LocalResourceReject(true)).unwrap();
         assert_eq!(b.execute(server, Op::Read(2048)).unwrap().bytes, data);
-        assert!(!b.endpoint.rpc_slot_hot(slot_b).unwrap().fast_ok());
+        assert!(!b.endpoint.fast_path_slot_hot(slot_b).unwrap().fast_ok());
         assert!(b.packets.as_ref().unwrap().output.is_empty());
 
         // Lift rejection and drive cold egress -> cold window-update ACK MUST appear on wire!
@@ -1450,7 +1450,7 @@ fn fast_read_window_update_small_rcvbuf_partial_read_and_rejected_ack_survival()
         let (mut a, mut b, client, server, _, cid_b) =
             connect_ip_pair_with_server_rcvbuf(Profile::Pipeline, 2048);
         let slot_b = cid_b.index() as u32;
-        assert!(b.endpoint.rpc_slot_hot(slot_b).unwrap().fast_ok());
+        assert!(b.endpoint.fast_path_slot_hot(slot_b).unwrap().fast_ok());
         a.execute(client, Op::Set(IPPROTO_TCP, TCP_NODELAY, 1)).unwrap();
         let now = 20_000u64;
         a.test_now = Some(now);
@@ -1465,7 +1465,7 @@ fn fast_read_window_update_small_rcvbuf_partial_read_and_rejected_ack_survival()
             b.execute(0, Op::Inject(pkt)).unwrap();
             step_rx(&mut b);
         }
-        assert!(b.endpoint.rpc_slot_hot(slot_b).unwrap().fast_ok());
+        assert!(b.endpoint.fast_path_slot_hot(slot_b).unwrap().fast_ok());
         let shrunk_ack = b
             .execute(0, Op::Capture(65535))
             .expect("2-segment fast RX must emit immediate ACK advertising shrunk window")
@@ -1567,7 +1567,7 @@ fn oom_blocked_handoff_drops_cold_input_tcp_instead_of_corrupting_stream() {
     // Put a live fast-path flight on `a`.
     assert_eq!(send_slice(&mut a, client, b"in-flight-data", 0).unwrap(), 14);
     let pkt = a.execute(0, Op::Capture(65535)).unwrap().bytes;
-    assert!(a.endpoint.rpc_slot_hot(slot_a).unwrap().has_flight());
+    assert!(a.endpoint.fast_path_slot_hot(slot_a).unwrap().has_flight());
 
     // Deliver to `b` and have `b` send a reply back so we have a real TCP segment for `a`.
     b.execute(0, Op::Inject(pkt)).unwrap();
@@ -1621,13 +1621,13 @@ fn oom_blocked_handoff_drops_cold_input_tcp_instead_of_corrupting_stream() {
 
 #[cfg(feature = "packet-test")]
 #[test]
-fn bulk_two_strike_hysteresis_suppresses_thrash_and_small_rpc_resets() {
+fn bulk_two_strike_hysteresis_suppresses_thrash_and_small_fast_path_resets() {
     let (mut a, mut b, client, server, cid_a, _) = connect_ip_pair(Profile::Pipeline);
     let slot_a = cid_a.index() as u32;
     let mut now = 20_000u64;
     a.test_now = Some(now);
     b.test_now = Some(now);
-    assert!(a.endpoint.rpc_slot_hot(slot_a).unwrap().fast_ok());
+    assert!(a.endpoint.fast_path_slot_hot(slot_a).unwrap().fast_ok());
     let grad_after_connect = a.fast.stats.graduations;
 
     // Helper: send `len` bytes, drain to `b`, read on `b`, flush ACK back to `a`.
@@ -1664,7 +1664,7 @@ fn bulk_two_strike_hysteresis_suppresses_thrash_and_small_rpc_resets() {
     // Strike 1: one occasional large (4096 B) write still permits re-graduation!
     run_send(&mut a, &mut b, 4096, &mut now);
     assert!(
-        a.endpoint.rpc_slot_hot(slot_a).unwrap().fast_ok(),
+        a.endpoint.fast_path_slot_hot(slot_a).unwrap().fast_ok(),
         "single occasional large write (strike 1) must still allow re-graduation"
     );
     let grad_after_strike1 = a.fast.stats.graduations;
@@ -1673,14 +1673,14 @@ fn bulk_two_strike_hysteresis_suppresses_thrash_and_small_rpc_resets() {
     // Strike 2: second consecutive large (4096 B) write triggers Bulk hysteresis!
     run_send(&mut a, &mut b, 4096, &mut now);
     assert!(
-        !a.endpoint.rpc_slot_hot(slot_a).unwrap().fast_ok(),
+        !a.endpoint.fast_path_slot_hot(slot_a).unwrap().fast_ok(),
         "two consecutive >1460 B writes must suppress fast-path re-graduation"
     );
     // Subsequent bulk writes must NOT thrash graduation at all.
     let grad_suppressed = a.fast.stats.graduations;
     run_send(&mut a, &mut b, 4096, &mut now);
     run_send(&mut a, &mut b, 4096, &mut now);
-    assert!(!a.endpoint.rpc_slot_hot(slot_a).unwrap().fast_ok());
+    assert!(!a.endpoint.fast_path_slot_hot(slot_a).unwrap().fast_ok());
     assert_eq!(
         a.fast.stats.graduations, grad_suppressed,
         "sustained bulk writes must trigger zero graduation attempts"
@@ -1689,7 +1689,7 @@ fn bulk_two_strike_hysteresis_suppresses_thrash_and_small_rpc_resets() {
     // A small <= 256 B RPC resets Bulk hysteresis and re-graduates cleanly!
     run_send(&mut a, &mut b, 64, &mut now);
     assert!(
-        a.endpoint.rpc_slot_hot(slot_a).unwrap().fast_ok(),
+        a.endpoint.fast_path_slot_hot(slot_a).unwrap().fast_ok(),
         "small <= 256 B write must reset Bulk hysteresis and re-graduate"
     );
     assert_eq!(a.fast.stats.graduations, grad_suppressed + 1);
@@ -1709,10 +1709,10 @@ fn icmp_ptb_oom_blocked_handoff_retained_and_replayed_on_retry() {
     let (mut a, mut b, client, server, cid_a, _cid_b) = connect_ip_pair(profile);
     let slot_a = cid_a.index() as u32;
     // Drain `a`'s quick-ACK ramp using server->client writes ONLY so `a` graduates
-    // onto `RPC_FAST_OK` without allocating any cold `TxPool` chunk on `a`.
+    // onto `FAST_PATH_OK` without allocating any cold `TxPool` chunk on `a`.
     let mut now = a.now().max(b.now());
     for i in 0..32u8 {
-        if a.endpoint.rpc_slot_hot(slot_a).is_some_and(HotRpcConn::fast_ok) {
+        if a.endpoint.fast_path_slot_hot(slot_a).is_some_and(HotFastPathConn::fast_ok) {
             break;
         }
         now += 100;
@@ -1732,7 +1732,7 @@ fn icmp_ptb_oom_blocked_handoff_retained_and_replayed_on_retry() {
         b.on_timeout(now, BUDGET).unwrap();
         exchange_ip(&mut a, &mut b);
     }
-    assert!(a.endpoint.rpc_slot_hot(slot_a).unwrap().fast_ok());
+    assert!(a.endpoint.fast_path_slot_hot(slot_a).unwrap().fast_ok());
 
     // Emit a live 1400 B fast-path flight (1452 B IPv4 packet > 1100 B PTB MTU).
     now += 100;
@@ -1742,7 +1742,7 @@ fn icmp_ptb_oom_blocked_handoff_retained_and_replayed_on_retry() {
     let payload = [0x6Au8; 1400];
     assert_eq!(send_slice(&mut a, client, &payload, 0).unwrap(), 1400);
     assert_eq!(a.fast.stats.fast_tx_replies, tx_before + 1);
-    assert!(a.endpoint.rpc_slot_hot(slot_a).unwrap().has_flight());
+    assert!(a.endpoint.fast_path_slot_hot(slot_a).unwrap().has_flight());
     let wire = a.execute(0, Op::Capture(65535)).unwrap().bytes;
     assert_eq!(wire.len(), 1452);
 
@@ -1790,7 +1790,7 @@ fn icmp_ptb_oom_blocked_handoff_retained_and_replayed_on_retry() {
 
     assert!(!a.fast.is_handoff_pending(slot_a));
     assert!(!a.fast.handoff.has_pending_ptb(slot_a));
-    assert!(!a.endpoint.rpc_slot_hot(slot_a).unwrap().fast_ok());
+    assert!(!a.endpoint.fast_path_slot_hot(slot_a).unwrap().fast_ok());
     let mss_after = a.endpoint.transport_info(cid_a).unwrap().mss;
     assert!(
         mss_after <= 1060,
@@ -1845,9 +1845,9 @@ fn close_with_pending_fast_and_cold_bytes_orders_fin_strictly_after_payload() {
         a.execute(client, Op::Set(libc::IPPROTO_TCP, libc::TCP_NODELAY, 1))
             .unwrap();
         let mut now = warmup_until_fast(&mut a, &mut b, client, server, cid_a, cid_b);
-        assert!(a.endpoint.rpc_slot_hot(slot_a).unwrap().fast_ok());
+        assert!(a.endpoint.fast_path_slot_hot(slot_a).unwrap().fast_ok());
 
-        let base_seq = a.endpoint.rpc_slot_hot(slot_a).unwrap().snd_nxt;
+        let base_seq = a.endpoint.fast_path_slot_hot(slot_a).unwrap().snd_nxt;
         let fast1 = vec![0xA1u8; 300];
         let fast2 = vec![0xB2u8; 400];
         let cold_more = vec![0xC3u8; 250];
@@ -1937,12 +1937,12 @@ fn close_with_pending_fast_and_cold_bytes_orders_fin_strictly_after_payload() {
         let mut now = 20_000u64;
         a.test_now = Some(now);
         b.test_now = Some(now);
-        assert!(a.endpoint.rpc_slot_hot(slot_a).unwrap().fast_ok());
+        assert!(a.endpoint.fast_path_slot_hot(slot_a).unwrap().fast_ok());
 
-        let base_seq = a.endpoint.rpc_slot_hot(slot_a).unwrap().snd_nxt;
+        let base_seq = a.endpoint.fast_path_slot_hot(slot_a).unwrap().snd_nxt;
         let payload = vec![0xD4u8; 512];
         assert_eq!(send_slice(&mut a, client, &payload, 0).unwrap(), 512);
-        assert!(a.endpoint.rpc_slot_hot(slot_a).unwrap().has_flight());
+        assert!(a.endpoint.fast_path_slot_hot(slot_a).unwrap().has_flight());
 
         // Block cold handoff with tight SharedBufferMemory before close() (`a` has zero TxPool chunks).
         let used = a.endpoint.buffer_bytes().max(1);

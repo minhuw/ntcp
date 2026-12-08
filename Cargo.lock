@@ -143,6 +143,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ntcp-fast-path"
+version = "0.0.1"
+dependencies = [
+ "ntcp",
+ "ntcp-host",
+ "ntcp-io",
+]
+
+[[package]]
 name = "ntcp-host"
 version = "0.0.1"
 dependencies = [
@@ -248,6 +257,7 @@ dependencies = [
  "ntcp",
  "ntcp-arp",
  "ntcp-ethernet",
+ "ntcp-fast-path",
  "ntcp-host",
  "ntcp-icmp",
  "ntcp-io",
@@ -255,7 +265,6 @@ dependencies = [
  "ntcp-io-tun",
  "ntcp-ip",
  "ntcp-ip6",
- "ntcp-rpc-fast",
  "sha2",
 ]
 
@@ -303,15 +312,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ntcp-rpc-fast"
-version = "0.0.1"
-dependencies = [
- "ntcp",
- "ntcp-host",
- "ntcp-io",
-]
-
-[[package]]
 name = "ntcp-socket"
 version = "0.0.1"
 dependencies = [
@@ -321,6 +321,7 @@ dependencies = [
  "ntcp-clock",
  "ntcp-egress",
  "ntcp-ethernet",
+ "ntcp-fast-path",
  "ntcp-host",
  "ntcp-icmp",
  "ntcp-io",
@@ -330,7 +331,6 @@ dependencies = [
  "ntcp-ip-common",
  "ntcp-ip6",
  "ntcp-path-control",
- "ntcp-rpc-fast",
 ]
 
 [[package]]

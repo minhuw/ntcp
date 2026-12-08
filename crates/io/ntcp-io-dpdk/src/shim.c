@@ -275,7 +275,7 @@ uint16_t ntcp_dpdk_receive_burst(uint16_t port, uint16_t queue,
     return received;
 }
 
-void ntcp_dpdk_fill_rpc_slots(struct rte_mbuf *const *packets, uint16_t count,
+void ntcp_dpdk_fill_fast_path_slots(struct rte_mbuf *const *packets, uint16_t count,
                               const void *pool, int l3_checksum, int l4_checksum,
                               struct ntcp_rx_burst_slot *slots) {
     for (uint16_t i = 0; i < count; ++i) {
@@ -309,7 +309,7 @@ void ntcp_dpdk_fill_rpc_slots(struct rte_mbuf *const *packets, uint16_t count,
     }
 }
 
-uint16_t ntcp_dpdk_receive_rpc_burst(uint16_t port, uint16_t queue,
+uint16_t ntcp_dpdk_receive_fast_path_burst(uint16_t port, uint16_t queue,
                                      struct rte_mbuf **packets, uint16_t count,
                                      const void *pool, int l3_checksum, int l4_checksum,
 #ifdef NTCP_RX_POLL_WINDOW
@@ -324,11 +324,11 @@ uint16_t ntcp_dpdk_receive_rpc_burst(uint16_t port, uint16_t queue,
 #ifdef NTCP_RX_POLL_WINDOW
     *poll_start_ns = (uint64_t)start.tv_sec * UINT64_C(1000000000) + start.tv_nsec;
 #endif
-    ntcp_dpdk_fill_rpc_slots(packets, received, pool, l3_checksum, l4_checksum, slots);
+    ntcp_dpdk_fill_fast_path_slots(packets, received, pool, l3_checksum, l4_checksum, slots);
     return received;
 }
 
-void ntcp_dpdk_release_rpc_burst(struct rte_mbuf **packets, uint16_t count) {
+void ntcp_dpdk_release_fast_path_burst(struct rte_mbuf **packets, uint16_t count) {
     struct rte_mbuf *to_free[32];
     uint16_t n = 0;
     for (uint16_t i = 0; i < count; ++i) {
@@ -424,7 +424,7 @@ int ntcp_dpdk_receive_meta(void *packet, const void *pool, int timestamp_offset,
     return 1;
 }
 
-int ntcp_dpdk_promote_rpc_slot(void *packet, const void *pool, int l4_checksum, int rx_lro,
+int ntcp_dpdk_promote_fast_path_slot(void *packet, const void *pool, int l4_checksum, int rx_lro,
                                struct ntcp_rx_meta *out) {
     struct rte_mbuf *m = packet;
     int result = receive_check(m, NTCP_DPDK_MAX_PACKET_LEN, rx_lro);
@@ -511,7 +511,7 @@ void ntcp_dpdk_tx_stage_free(struct ntcp_tx_stage *stage) {
     }
 }
 
-uint16_t ntcp_dpdk_flush_rpc_staged(uint16_t port, uint16_t queue,
+uint16_t ntcp_dpdk_flush_fast_path_staged(uint16_t port, uint16_t queue,
                                     struct ntcp_tx_stage *stage) {
     if (stage->count == 0) {
         stage->stats.empty_flushes++;
@@ -521,7 +521,7 @@ uint16_t ntcp_dpdk_flush_rpc_staged(uint16_t port, uint16_t queue,
     return ntcp_dpdk_tx_flush(port, queue, stage);
 }
 
-static inline struct rte_mbuf *alloc_rpc_mbuf(struct ntcp_tx_stage *stage, void *pool) {
+static inline struct rte_mbuf *alloc_fast_path_mbuf(struct ntcp_tx_stage *stage, void *pool) {
     if (unlikely(stage->alloc_count == 0)) {
         if (likely(rte_pktmbuf_alloc_bulk((struct rte_mempool *)pool,
                                           (struct rte_mbuf **)stage->alloc_cache,
@@ -622,12 +622,12 @@ int ntcp_dpdk_transmit(uint16_t port, uint16_t queue, struct ntcp_tx_stage *stag
     return 1;
 }
 
-int ntcp_dpdk_transmit_rpc_copy_staged(uint16_t port, uint16_t queue,
+int ntcp_dpdk_transmit_fast_path_copy_staged(uint16_t port, uint16_t queue,
                                        struct ntcp_tx_stage *stage, void *pool,
                                        const uint8_t *header, size_t header_length,
                                        const uint8_t *payload, size_t payload_length,
                                        uint8_t ipv4_csum, uint8_t tcp_csum,
-                                       uint8_t fast_free_rpc) {
+                                       uint8_t fast_free_tx) {
     if (unlikely(header_length > NTCP_DPDK_MAX_PACKET_LEN ||
                  payload_length > NTCP_DPDK_MAX_PACKET_LEN))
         return -EMSGSIZE;
@@ -639,7 +639,7 @@ int ntcp_dpdk_transmit_rpc_copy_staged(uint16_t port, uint16_t queue,
     size_t wire_len = total < 60 ? 60 : total;
     if (unlikely(!stage_room(port, queue, stage)))
         return 0;
-    struct rte_mbuf *m = alloc_rpc_mbuf(stage, pool);
+    struct rte_mbuf *m = alloc_fast_path_mbuf(stage, pool);
     if (unlikely(!m))
         return NTCP_DPDK_NOMBUF;
     size_t room = rte_pktmbuf_tailroom(m);
@@ -670,7 +670,7 @@ int ntcp_dpdk_transmit_rpc_copy_staged(uint16_t port, uint16_t queue,
         if (ipv4_csum) ol |= RTE_MBUF_F_TX_IP_CKSUM;
         if (tcp_csum) ol |= RTE_MBUF_F_TX_TCP_CKSUM;
         m->ol_flags = ol;
-        if (!fast_free_rpc) {
+        if (!fast_free_tx) {
             if (rte_eth_tx_prepare(port, queue, &m, 1) != 1) {
                 int error = rte_errno ? -rte_errno : -EIO;
                 rte_pktmbuf_free(m);
@@ -1536,7 +1536,7 @@ int ntcp_dpdk_port_configure(uint16_t port, const struct ntcp_port_config *confi
     // When fast_free_rpc is requested (and neither TSO nor multi-segment
     // frames are required), omit MULTI_SEGS and enable MBUF_FAST_FREE along
     // with IPv4/TCP checksum offloads (unlocking mlx5_tx_burst_sc_empw).
-    int fast_free = config->fast_free_rpc && !config->tcp_segmentation && !large;
+    int fast_free = config->fast_free_tx && !config->tcp_segmentation && !large;
     if (fast_free) {
         if (info.tx_offload_capa & RTE_ETH_TX_OFFLOAD_MBUF_FAST_FREE) {
             tx |= RTE_ETH_TX_OFFLOAD_MBUF_FAST_FREE;
@@ -1809,7 +1809,7 @@ void *ntcp_dpdk_flow_tcp_port(uint16_t port, uint32_t dst, uint16_t dst_port,
 // ETH / IPV4 (exact src, dst) / TCP (exact sport, dport) -> MARK(mark) + QUEUE(queue).
 // Addresses and ports are in network byte order. Returns the rte_flow handle or NULL
 // when unsupported or creation fails (caller falls back cleanly to software demux).
-void *ntcp_dpdk_flow_rpc_mark(uint16_t port, uint32_t src_ip_be, uint32_t dst_ip_be,
+void *ntcp_dpdk_flow_fast_path_mark(uint16_t port, uint32_t src_ip_be, uint32_t dst_ip_be,
                               uint16_t src_port_be, uint16_t dst_port_be,
                               uint32_t mark, uint16_t queue) {
     if (mark == 0 || mark > 0x00ffffffu) {

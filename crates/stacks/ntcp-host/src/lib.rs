@@ -102,10 +102,10 @@ mod redirect;
 pub use redirect::{RedirectOutcome, RedirectRejection};
 mod arp;
 pub use arp::{CachedNeighbor, Ipv4NeighborTable, NeighborHold};
-mod rpc_egress;
-pub use rpc_egress::{
-    EgressPrefix, RPC_EGRESS_MAX_ENTRIES, RPC_EGRESS_NONE, RPC_ETH_IPV4_LEN, RPC_IPV4_LEN,
-    RpcEgressTable, RpcRxL2L3, emit_tx_eth_ipv4_34b, emit_tx_eth_ipv4_34b_with_csum,
+mod fast_path_egress;
+pub use fast_path_egress::{
+    EgressPrefix, FAST_PATH_EGRESS_MAX_ENTRIES, FAST_PATH_EGRESS_NONE, FAST_PATH_ETH_IPV4_LEN, FAST_PATH_IPV4_LEN,
+    FastPathEgressTable, FastPathRxL2L3, emit_tx_eth_ipv4_34b, emit_tx_eth_ipv4_34b_with_csum,
     emit_tx_ipv4_20b_with_csum, validate_rx_eth_ipv4_tcp, validate_rx_eth_ipv4_tcp_sw_l4,
     validate_rx_ipv4_tcp, verify_rx_tcp_ipv4_checksum,
 };
@@ -757,7 +757,7 @@ impl ServiceReport {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum RpcLinkEncap {
+pub(crate) enum FastPathLinkEncap {
     None,
     Ethernet {
         local_mac: [u8; 6],
@@ -771,7 +771,7 @@ struct Port {
     link: LinkId,
     receive: ReceiveCapabilities,
     forwarding: Forwarding,
-    rpc_encap: RpcLinkEncap,
+    fast_path_encap: FastPathLinkEncap,
 }
 // A destination address `owned_on_link` found to be a source owned on
 // `link` at path revision `revision`. Every change of links, sources or
@@ -1075,9 +1075,9 @@ pub struct Host {
     // `ipv4_header_errors`.
     ipv4_header_errors: u64,
     // L1D-resident RPC fast egress L2+L3 prefix table and coherence state.
-    rpc_egress: RpcEgressTable,
-    rpc_egress_arp_gen: Option<u64>,
-    rpc_egress_endpoint_dirty: bool,
+    fast_path_egress: FastPathEgressTable,
+    fast_path_egress_arp_gen: Option<u64>,
+    fast_path_egress_endpoint_dirty: bool,
     // What this Host discarded without returning an error, by reason.
     pub(crate) drops: ntcp::DropRecorder,
     // Reclaimed connections and bindings collection has looked at.
@@ -1223,9 +1223,9 @@ impl Host {
             timebase,
             attached: false,
             ipv4_header_errors: 0,
-            rpc_egress: RpcEgressTable::new(),
-            rpc_egress_arp_gen: None,
-            rpc_egress_endpoint_dirty: false,
+            fast_path_egress: FastPathEgressTable::new(),
+            fast_path_egress_arp_gen: None,
+            fast_path_egress_endpoint_dirty: false,
             drops: ntcp::DropRecorder::new(),
         })
     }
@@ -1248,8 +1248,8 @@ impl Host {
             return Err(Error::Unsupported);
         }
         let id = self.paths.register_source(address, link)?;
-        self.refresh_rpc_local_identity();
-        self.invalidate_rpc_egress();
+        self.refresh_fast_path_local_identity();
+        self.invalidate_fast_path_egress();
         Ok(id)
     }
     pub fn remove_source_owner(
@@ -1258,13 +1258,13 @@ impl Host {
         link: LinkId,
     ) -> Result<(), Error> {
         self.paths.remove_source_owner(source, link)?;
-        self.refresh_rpc_local_identity();
-        self.invalidate_rpc_egress();
+        self.refresh_fast_path_local_identity();
+        self.invalidate_fast_path_egress();
         Ok(())
     }
     pub fn add_route(&mut self, route: path::Route) -> Result<path::RouteId, Error> {
         let id = self.paths.add_route(route)?;
-        self.invalidate_rpc_egress();
+        self.invalidate_fast_path_egress();
         Ok(id)
     }
     /// An owner-configured Segment Routing route (`PathService::add_segment_route`).
@@ -1274,7 +1274,7 @@ impl Host {
         segments: &[core::net::Ipv6Addr],
     ) -> Result<path::RouteId, Error> {
         let id = self.paths.add_segment_route(route, segments)?;
-        self.invalidate_rpc_egress();
+        self.invalidate_fast_path_egress();
         Ok(id)
     }
     pub fn replace_route(
@@ -1283,19 +1283,19 @@ impl Host {
         route: path::Route,
     ) -> Result<path::RouteId, Error> {
         let id = self.paths.replace_route(old, route)?;
-        self.invalidate_rpc_egress();
+        self.invalidate_fast_path_egress();
         Ok(id)
     }
     pub fn remove_route(&mut self, route: path::RouteId) -> Result<(), Error> {
         self.paths.remove_route(route)?;
-        self.invalidate_rpc_egress();
+        self.invalidate_fast_path_egress();
         Ok(())
     }
     pub fn set_link_mtu(&mut self, link: LinkId, mtu: u32) -> Result<(), Error> {
         let before = self.paths.revision();
         self.paths.set_link_mtu(link, mtu)?;
         if self.paths.revision() != before {
-            self.invalidate_rpc_egress();
+            self.invalidate_fast_path_egress();
         }
         Ok(())
     }
@@ -1303,7 +1303,7 @@ impl Host {
         let before = self.paths.revision();
         self.paths.set_ipv4_plateaus(plateaus)?;
         if self.paths.revision() != before {
-            self.invalidate_rpc_egress();
+            self.invalidate_fast_path_egress();
         }
         Ok(())
     }
@@ -1494,9 +1494,9 @@ impl Host {
             link,
             receive,
             forwarding,
-            rpc_encap: RpcLinkEncap::None,
+            fast_path_encap: FastPathLinkEncap::None,
         });
-        self.invalidate_rpc_egress();
+        self.invalidate_fast_path_egress();
         Ok(IngressContext { link })
     }
     /// Configure the local Ethernet MAC (and optional fixed peer Ethernet MAC
@@ -1510,12 +1510,12 @@ impl Host {
     ) -> Result<(), Error> {
         let slot = self.port_slot(link)?;
         let port = self.ports[slot].as_mut().unwrap();
-        port.rpc_encap = RpcLinkEncap::Ethernet {
+        port.fast_path_encap = FastPathLinkEncap::Ethernet {
             local_mac,
             fixed_peer_mac,
         };
-        self.refresh_rpc_local_identity();
-        self.invalidate_rpc_egress();
+        self.refresh_fast_path_local_identity();
+        self.invalidate_fast_path_egress();
         Ok(())
     }
     /// Mark a [`Forwarding::Forwarder`] link as a Layer-3 IP link (e.g., TUN or
@@ -1527,9 +1527,9 @@ impl Host {
         if !matches!(port.forwarding, Forwarding::Forwarder(_)) {
             return Err(Error::Unsupported);
         }
-        port.rpc_encap = RpcLinkEncap::Ip;
-        self.refresh_rpc_local_identity();
-        self.invalidate_rpc_egress();
+        port.fast_path_encap = FastPathLinkEncap::Ip;
+        self.refresh_fast_path_local_identity();
+        self.invalidate_fast_path_egress();
         Ok(())
     }
     fn port(&self, link: LinkId) -> Result<Port, Error> {
@@ -1566,8 +1566,8 @@ impl Host {
         self.neighbors.remove_port(context.link);
         self.ipv4_neighbors.table_mut().remove_link(context.link);
         self.ports[slot] = None;
-        self.refresh_rpc_local_identity();
-        self.invalidate_rpc_egress();
+        self.refresh_fast_path_local_identity();
+        self.invalidate_fast_path_egress();
         Ok(())
     }
     pub fn attach(&mut self, endpoint: &mut Endpoint) -> Result<(), Error> {
@@ -1581,7 +1581,7 @@ impl Host {
         endpoint.enable_managed_paths(self.paths.context())?;
         self.owner_bindings.resize(connections, None);
         self.attached = true;
-        self.invalidate_rpc_egress_with_endpoint(endpoint);
+        self.invalidate_fast_path_egress_with_endpoint(endpoint);
         Ok(())
     }
     #[inline]
@@ -1764,7 +1764,7 @@ impl Host {
             .paths
             .trusted_decrease_with_hold(path, mtu, not_before)?;
         if self.paths.revision() != before {
-            self.invalidate_rpc_egress();
+            self.invalidate_fast_path_egress();
         }
         Ok(change)
     }
@@ -1876,7 +1876,7 @@ impl Host {
         let now = self.now;
         self.bindings[index].as_mut().unwrap().rebind(prepared, now);
         self.paths.acknowledge(prepared.client, snapshot.stamp())?;
-        endpoint.rpc_invalidate_slot(owner.index() as u32);
+        endpoint.fast_path_invalidate_slot(owner.index() as u32);
         Ok(())
     }
 
@@ -2013,7 +2013,7 @@ impl Host {
         let now = self.now;
         self.bindings[index].as_mut().unwrap().rebind(prepared, now);
         self.paths.acknowledge(client, snapshot.stamp())?;
-        endpoint.rpc_invalidate_slot(owner.index() as u32);
+        endpoint.fast_path_invalidate_slot(owner.index() as u32);
         Ok(())
     }
 
@@ -2021,7 +2021,7 @@ impl Host {
     /// lifetime participates. Reserved output pins its owner independently.
     pub fn refresh_all(&mut self, endpoint: &mut Endpoint) -> Result<(), Error> {
         self.collect(endpoint)?;
-        self.sync_rpc_egress(endpoint);
+        self.sync_fast_path_egress(endpoint);
         let mut first = None;
         for index in 0..self.bindings.len() {
             if let Some(owner) = self.bindings[index].as_ref().and_then(|b| b.owner)
@@ -2061,8 +2061,8 @@ impl Host {
         now: Instant,
     ) -> Result<ServiceReport, Error> {
         self.collect(endpoint)?;
-        if self.rpc_egress_needs_sync() {
-            self.sync_rpc_egress(endpoint);
+        if self.fast_path_egress_needs_sync() {
+            self.sync_fast_path_egress(endpoint);
         }
         if !self.reassembly.holds()
             && !self.adjunct.enabled()
@@ -2073,8 +2073,8 @@ impl Host {
             return Ok(ServiceReport::default());
         }
         let report = self.service_changes_pass(endpoint, now)?;
-        if self.rpc_egress_needs_sync() {
-            self.sync_rpc_egress(endpoint);
+        if self.fast_path_egress_needs_sync() {
+            self.sync_fast_path_egress(endpoint);
         }
         Ok(report)
     }
@@ -2277,7 +2277,7 @@ impl Host {
         ) {
             Ok(outcome) => {
                 if outcome == path::DeliveryConfirmation::Raised {
-                    self.invalidate_rpc_egress();
+                    self.invalidate_fast_path_egress();
                 }
                 Ok(Some(outcome))
             }
@@ -2913,7 +2913,7 @@ impl Host {
         }
         self.now = self.now.max(now);
         let dispatch = self.tcp_report(endpoint, now, deferred)?;
-        self.sync_rpc_egress(endpoint);
+        self.sync_fast_path_egress(endpoint);
         self.record_icmp_outcome(now, &dispatch, &[]);
         Ok(dispatch)
     }

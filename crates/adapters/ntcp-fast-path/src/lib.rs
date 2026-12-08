@@ -2,18 +2,18 @@
 //! Shared adapter-agnostic RPC fast-path primitives for `ntcp-native` and `ntcp-socket`.
 //!
 //! Provides:
-//! - [`RpcRetxRing`] / [`LazyRpcRetxRing`] and [`ConnTxFifo`]: configurable
+//! - [`FastPathRetxRing`] / [`LazyFastPathRetxRing`] and [`ConnTxFifo`]: configurable
 //!   power-of-two sequential retransmit payload ring with L1D live bitmap,
 //!   infallible on-demand active-window doubling, O(1) amortized oldest-bit
 //!   PTO checks, and intrusive per-connection FIFO links (`1..=1,024` flights).
-//! - [`RpcDelayedAckRing`] / [`LazyRpcDelayedAckRing`]: O(1) earliest-deadline
+//! - [`FastPathDelayedAckRing`] / [`LazyFastPathDelayedAckRing`]: O(1) earliest-deadline
 //!   delayed-ACK tracker for unreplied fast-RX connections.
 //! - [`PendingFastRx`]: owned unread fast-RX `RxFrame` FIFO queue tracking
 //!   exact byte count and pinned truesize for SWS/DRS receive-window parity.
 //! - [`HandoffTracker`] and [`sync_core_slot_to_cold`]: single audited atomic
 //!   fast-to-cold handoff state machine for live TX flights, unread RX frames,
 //!   delayed ACKs, and latched PTO promotions under memory pressure.
-//! - Software IPv4/TCP checksum helpers and [`RpcClockCache`].
+//! - Software IPv4/TCP checksum helpers and [`FastPathClockCache`].
 
 pub mod checksum;
 pub mod delack;
@@ -28,15 +28,15 @@ pub use checksum::{
     verify_tcp_checksum_from_pseudo,
 };
 pub use delack::{
-    LazyRpcDelayedAckRing, RPC_DELACK_MAX_SLOTS, RPC_DELACK_MIN_SLOTS, RpcDelayedAckRing,
+    LazyFastPathDelayedAckRing, FAST_PATH_DELACK_MAX_SLOTS, FAST_PATH_DELACK_MIN_SLOTS, FastPathDelayedAckRing,
 };
 pub use handoff::{
     HandoffOutcome, HandoffTracker, MAX_PENDING_PTB_BYTES, PendingIcmpPtb,
     inject_conn_tx_fifo_to_cold, inject_pending_fast_rx_to_cold, sync_core_slot_to_cold,
 };
 pub use retx::{
-    ConnTxFifo, LazyRpcRetxRing, RPC_RETX_INIT_SLOTS, RPC_RETX_MAX_SLOTS, RPC_RETX_MIN_SLOTS,
-    RPC_RETX_SLOT_BYTES, RpcRetxRing,
+    ConnTxFifo, LazyFastPathRetxRing, FAST_PATH_RETX_INIT_SLOTS, FAST_PATH_RETX_MAX_SLOTS, FAST_PATH_RETX_MIN_SLOTS,
+    FAST_PATH_RETX_SLOT_BYTES, FastPathRetxRing,
 };
 pub use rx::PendingFastRx;
 
@@ -107,10 +107,10 @@ pub fn copy_small_slice(dst: &mut [u8], src: &[u8]) {
     }
 }
 
-/// Copy `src` (`<= RPC_RETX_SLOT_BYTES`) into `dst[..src.len()]`, keeping small
+/// Copy `src` (`<= FAST_PATH_RETX_SLOT_BYTES`) into `dst[..src.len()]`, keeping small
 /// RPC replies (`<= 128 B`) inline without a `memcpy@PLT` call.
 #[inline(always)]
-pub fn copy_small_payload(dst: &mut [u8; RPC_RETX_SLOT_BYTES], src: &[u8]) {
+pub fn copy_small_payload(dst: &mut [u8; FAST_PATH_RETX_SLOT_BYTES], src: &[u8]) {
     copy_small_slice(dst, src);
 }
 
@@ -153,7 +153,7 @@ pub fn burst_ts_tick(
 /// Cached `[base, next)` windows for `burst_now_us` and `burst_ts_tick` to
 /// avoid per-packet `u64` division on nanosecond caller clocks.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct RpcClockCache {
+pub struct FastPathClockCache {
     cached_ts_base: Instant,
     cached_ts_next: Instant,
     cached_ts_tick: u32,
@@ -162,7 +162,7 @@ pub struct RpcClockCache {
     cached_now_us: u32,
 }
 
-impl RpcClockCache {
+impl FastPathClockCache {
     #[inline(always)]
     pub const fn new() -> Self {
         Self {

@@ -535,7 +535,7 @@ fn scheduled_mbuf_encoding_and_rejection_not_live_launch() {
         burst_network(io);
         assert_eq!(ntcp_test_available(), 1023);
         let io = Dpdk::from_borrowed(port as u16, 0, 0, ntcp_test_pool()).unwrap();
-        rpc_burst_io_and_ipv4_offload(io);
+        fast_path_burst_io_and_ipv4_offload(io);
         assert_eq!(ntcp_test_available(), 1023);
         let io = Dpdk::from_borrowed(port as u16, 0, 0, ntcp_test_pool()).unwrap();
         rx_lro_and_rss_forwarding(io);
@@ -543,8 +543,8 @@ fn scheduled_mbuf_encoding_and_rejection_not_live_launch() {
     }
 }
 
-unsafe fn rpc_burst_io_and_ipv4_offload(mut io: Dpdk) {
-    assert!(io.rpc_burst_supported());
+unsafe fn fast_path_burst_io_and_ipv4_offload(mut io: Dpdk) {
+    assert!(io.fast_path_burst_supported());
 
     // 1. RX burst: 3 direct frames + 1 multi-seg (129 B > 128 B fixture dataroom).
     let pkts = [vec![0x11; 64], vec![0x22; 64], vec![0x33; 129], vec![0x44; 64]];
@@ -588,10 +588,10 @@ unsafe fn rpc_burst_io_and_ipv4_offload(mut io: Dpdk) {
 
     // Offload rejected when disabled.
     assert!(matches!(
-        io.transmit_rpc_copy_staged(
+        io.transmit_fast_path_copy_staged(
             &hdr,
             payload,
-            RpcTxFlags {
+            FastPathTxFlags {
                 ipv4_checksum_offload: true,
                 tcp_checksum_offload: false,
             },
@@ -599,18 +599,18 @@ unsafe fn rpc_burst_io_and_ipv4_offload(mut io: Dpdk) {
         Err(TransmitError::Unsupported)
     ));
 
-    // Verify staged RPC TX works on BOTH TSO/multi-seg queues (`fast_free_rpc = false`)
-    // AND optional `fast_free_rpc = true` queues with HW IPv4 + TCP csum metadata.
+    // Verify staged RPC TX works on BOTH TSO/multi-seg queues (`fast_free_tx = false`)
+    // AND optional `fast_free_tx = true` queues with HW IPv4 + TCP csum metadata.
     io.tx_ipv4_checksum = true;
     io.tx_checksum = true;
     for fast_free in [false, true] {
-        io.fast_free_rpc = fast_free;
+        io.fast_free_tx = fast_free;
         for _ in 0..4 {
             assert_eq!(
-                io.transmit_rpc_copy_staged(
+                io.transmit_fast_path_copy_staged(
                     &hdr,
                     payload,
-                    RpcTxFlags {
+                    FastPathTxFlags {
                         ipv4_checksum_offload: true,
                         tcp_checksum_offload: true,
                     },
@@ -620,7 +620,7 @@ unsafe fn rpc_burst_io_and_ipv4_offload(mut io: Dpdk) {
             );
         }
         assert_eq!(io.tx_staged(), 4);
-        assert_eq!(io.flush_rpc_staged().unwrap(), 0);
+        assert_eq!(io.flush_fast_path_staged().unwrap(), 0);
         assert_eq!(io.tx_staged(), 0);
         for _ in 0..4 {
             let mut info = TestTxInfo::default();

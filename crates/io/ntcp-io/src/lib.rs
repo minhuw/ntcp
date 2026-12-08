@@ -346,9 +346,9 @@ impl Default for RxBurstSlot {
     }
 }
 
-/// Hardware offload flags for [`PacketIo::transmit_rpc_copy_staged`].
+/// Hardware offload flags for [`PacketIo::transmit_fast_path_copy_staged`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct RpcTxFlags {
+pub struct FastPathTxFlags {
     pub ipv4_checksum_offload: bool,
     pub tcp_checksum_offload: bool,
 }
@@ -829,7 +829,7 @@ pub trait PacketIo {
     }
 
     // Whether this backend implements the burst RPC RX/TX hooks below.
-    fn rpc_burst_supported(&self) -> bool {
+    fn fast_path_burst_supported(&self) -> bool {
         false
     }
 
@@ -869,27 +869,27 @@ pub trait PacketIo {
     }
 
     // Copy one small RPC header + payload into the backend's TX stage without
-    // ringing the device doorbell until `flush_rpc_staged` or stage full.
-    fn transmit_rpc_copy_staged(
+    // ringing the device doorbell until `flush_fast_path_staged` or stage full.
+    fn transmit_fast_path_copy_staged(
         &mut self,
         _header: &[u8],
         _payload: &[u8],
-        _flags: RpcTxFlags,
+        _flags: FastPathTxFlags,
     ) -> Result<TxOutcome, TransmitError> {
         Err(TransmitError::Unsupported)
     }
 
     // Flush staged RPC transmit frames to the device in one burst.
-    fn flush_rpc_staged(&mut self) -> io::Result<usize> {
+    fn flush_fast_path_staged(&mut self) -> io::Result<usize> {
         self.flush_transmit()
     }
 
     // Install an optional hardware ingress flow rule matching IPv4/TCP packets
     // from `(remote_ip, remote_port)` to `(local_ip, local_port)` and tagging
     // them with `fdir_mark == mark` (`1..=0x00FF_FFFF`). Returns an opaque
-    // nonzero handle for `remove_rpc_flow_mark`, or `None` when unsupported or
+    // nonzero handle for `remove_fast_path_flow_mark`, or `None` when unsupported or
     // at capacity (caller falls back to software demux transparently).
-    fn install_rpc_flow_mark(
+    fn install_fast_path_flow_mark(
         &mut self,
         _local_ip: std::net::Ipv4Addr,
         _remote_ip: std::net::Ipv4Addr,
@@ -901,8 +901,8 @@ pub trait PacketIo {
     }
 
     // Remove a hardware ingress flow mark rule previously installed by
-    // `install_rpc_flow_mark`.
-    fn remove_rpc_flow_mark(&mut self, _handle: u64) {}
+    // `install_fast_path_flow_mark`.
+    fn remove_fast_path_flow_mark(&mut self, _handle: u64) {}
 
     /// Hint how many consecutive queued RX frames (at most `max`) starting at
     /// the front of the queue share a TCP flow and should be drained together

@@ -33,7 +33,7 @@ ntcp-ip-common = { version = "0.0.1", path = "../../stacks/ntcp-ip-common" }
 ntcp-icmp = { version = "0.0.1", path = "../../stacks/ntcp-icmp" }
 ntcp-ethernet = { version = "0.0.1", path = "../../stacks/ntcp-ethernet" }
 ntcp-path-control = { version = "0.0.1", path = "../ntcp-path-control" }
-ntcp-rpc-fast = { version = "0.0.1", path = "../ntcp-rpc-fast" }
+ntcp-fast-path = { version = "0.0.1", path = "../ntcp-fast-path" }
 ntcp-clock = { version = "0.0.1", path = "../ntcp-clock" }
 
 [dev-dependencies]

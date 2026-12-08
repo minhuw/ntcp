@@ -270,7 +270,7 @@ impl Endpoint {
         }
         self.slot(id)?;
         self.reject_if_output_reserved(id)?;
-        self.rpc_drop_slot_egress(id.slot);
+        self.fast_path_drop_slot_egress(id.slot);
         self.clock(now)?;
         let outcome = self.slots[id.slot]
             .as_mut()
@@ -476,7 +476,7 @@ impl Endpoint {
         }
         self.slot(id)?;
         self.reject_if_output_reserved(id)?;
-        self.rpc_drop_slot_egress(id.slot);
+        self.fast_path_drop_slot_egress(id.slot);
         self.clock(now)?;
         if error == crate::NetworkError::SourceQuench {
             return Ok(false);
@@ -1387,7 +1387,7 @@ impl Endpoint {
             return Ok(());
         }
         slot.dscp = dscp;
-        self.rpc_drop_slot_egress(id.slot);
+        self.fast_path_drop_slot_egress(id.slot);
         // Only future suffix selection uses this metadata. Already returned
         // attempt bytes retain their old metadata and fail the host barrier.
         if let Some(index) = self.reservation_of(Some(id)) {

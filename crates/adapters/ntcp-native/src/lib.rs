@@ -12,17 +12,17 @@ mod fast_path_tests;
 #[cfg(test)]
 mod handle_tests;
 mod inbox;
-mod rpc_burst;
+mod fast_path;
 mod shared;
 mod toeplitz;
 mod types;
 pub use config::{EthernetNextHop, Link, NetworkConfig};
 pub use flows::{DEFAULT_FLOW_KEY, FlowOwnership, SharedFlowLimits, SharedFlows};
-pub use ntcp::{RPC_MAX_PIPE_FLIGHT, RpcRxFallbackReason, RpcTxFallbackReason};
+pub use ntcp::{FAST_PATH_MAX_PIPE_FLIGHT, FastPathRxFallbackReason, FastPathTxFallbackReason};
 pub use ntcp_host::{IcmpOutputCounters, IcmpRateLimits, ReassemblyCounters};
-pub use rpc_burst::{
-    RPC_RETX_SLOT_BYTES, RPC_RETX_SLOTS, RPC_TX_AUTO_FLUSH_THRESHOLD, RpcDriveSummary,
-    RpcFastStats, RpcReadyEvent,
+pub use fast_path::{
+    FAST_PATH_RETX_SLOT_BYTES, FAST_PATH_RETX_SLOTS, FAST_PATH_TX_AUTO_FLUSH_THRESHOLD, FastPathDriveSummary,
+    FastPathStats, FastPathReadyEvent,
 };
 pub use shared::{SharedNeighborLimits, SharedNeighbors};
 pub use types::*;
@@ -607,9 +607,9 @@ pub struct Network<P: PacketIo> {
     rx_recorded: bool,
     stopped: bool,
     stopped_event: bool,
-    /// Inline fast-path activation flag mirrored from `self.rpc` so unsupported
-    /// or idle networks never dereference `Box<RpcBurstState>` on hot paths.
-    rpc_active_fast: bool,
+    /// Inline fast-path activation flag mirrored from `self.fast_path` so unsupported
+    /// or idle networks never dereference `Box<FastPathState>` on hot paths.
+    fast_path_active_flag: bool,
     failure: Option<io::Error>,
     // A backend whose received frames are held by reference
     // (`PacketIo::rx_frame_budget`): ¾ of the frame budget, past which an
@@ -622,7 +622,7 @@ pub struct Network<P: PacketIo> {
     frame_slack: usize,
     // Tier A single-small-packet RPC burst bypass state; None when the backend
     // or link configuration does not support burst RPC I/O.
-    rpc: Option<Box<rpc_burst::RpcBurstState>>,
+    fast_path: Option<Box<fast_path::FastPathState>>,
     // Last: everything above that holds the backend's frames (the
     // endpoint's receive queues, retained input, pending fast-RX frames)
     // drops before it, so that a DPDK pool is full when its port goes.
@@ -956,7 +956,7 @@ pub(crate) fn entropy() -> ntcp_host::Entropy {
 // members whose writers wait for memory.
 impl<P: PacketIo> Drop for Network<P> {
     fn drop(&mut self) {
-        self.drop_rpc_burst();
+        self.drop_fast_path();
         if self.endpoint.leave_buffer_memory()
             && let Some(flows) = &self.flows
         {
@@ -1397,16 +1397,16 @@ impl<P: PacketIo> Network<P> {
                 next = port.checked_add(1).and_then(|p| tagged.first_in(p..=last));
             }
         }
-        let rpc = if Self::should_enable_rpc_burst(&config, &io) {
+        let fast_path = if Self::should_enable_fast_path(&config, &io) {
             let rx_frame_truesize = io.rx_frame_truesize().unwrap_or(0);
             if rx_frame_truesize != 0 {
-                endpoint.rpc_set_rx_frame_truesize(rx_frame_truesize);
+                endpoint.fast_path_set_rx_frame_truesize(rx_frame_truesize);
             }
             let default_min_pto_us = endpoint
-                .rpc_default_min_pto_us()
-                .min(ntcp::RPC_DEFAULT_MIN_PTO_US)
+                .fast_path_default_min_pto_us()
+                .min(ntcp::FAST_PATH_DEFAULT_MIN_PTO_US)
                 .max(1);
-            Some(Box::new(rpc_burst::RpcBurstState::try_new(
+            Some(Box::new(fast_path::FastPathState::try_new(
                 config.tcp.max_connections,
                 &config.tcp.connection,
                 default_min_pto_us,
@@ -1483,12 +1483,12 @@ impl<P: PacketIo> Network<P> {
             rx_recorded: false,
             stopped: false,
             stopped_event: false,
-            rpc_active_fast: false,
+            fast_path_active_flag: false,
             failure: None,
             frame_threshold,
             frame_target,
             frame_slack: 0,
-            rpc,
+            fast_path,
             io,
         })
     }
@@ -1774,8 +1774,8 @@ impl<P: PacketIo> Network<P> {
                 .eq((0..self.tx.len()).filter(|&i| self.tx[i].pending.is_some()))
         );
         debug_assert_eq!(
-            self.rpc_active_fast,
-            self.rpc.as_ref().is_some_and(|r| r.burst_active)
+            self.fast_path_active_flag,
+            self.fast_path.as_ref().is_some_and(|r| r.burst_active)
         );
     }
     fn conn(&self, id: ConnId) -> Result<&Connection> {
@@ -1857,7 +1857,7 @@ impl<P: PacketIo> Network<P> {
                 .as_ref()
                 .is_some_and(|c| c.core != core && !self.endpoint.connection_exists(c.core))
         }));
-        self.register_rpc_conn_meta(slot, core, self.connections[slot].generation);
+        self.register_fast_path_conn_meta(slot, core, self.connections[slot].generation);
         self.clear_empty_reader_slot(slot);
         self.touch(slot);
         self.check_live();
@@ -2183,7 +2183,7 @@ impl<P: PacketIo> Network<P> {
             ));
         }
         c.record = Some(key);
-        self.bind_rpc_conn_record(id.slot, id.generation, key);
+        self.bind_fast_path_conn_record(id.slot, id.generation, key);
         Ok(())
     }
     pub fn connection_info(&self, id: ConnId) -> Result<ConnectionInfo> {
@@ -2226,8 +2226,8 @@ impl<P: PacketIo> Network<P> {
             return Err(Error::InvalidHandle);
         }
         let core = c.core;
-        if self.rpc_active_fast
-            && let Some(r) = self.readiness_rpc_fast(id)
+        if self.fast_path_active_flag
+            && let Some(r) = self.readiness_fast_path(id)
         {
             return Ok(r);
         }
@@ -2243,7 +2243,7 @@ impl<P: PacketIo> Network<P> {
         let core_readable = read_closed || stream.readable_bytes() != 0;
         let open = matches!(state, State::Established | State::CloseWait);
         let writable = open && stream.writable(None, TxTimestampRequest::default());
-        let readable = core_readable || (self.rpc_active_fast && self.has_rpc_rx_slot(id.slot));
+        let readable = core_readable || (self.fast_path_active_flag && self.has_fast_path_rx_slot(id.slot));
         let c = self.connections[id.slot].value.as_mut().unwrap();
         if !readable {
             c.read_waiting = true;
@@ -2273,8 +2273,8 @@ impl<P: PacketIo> Network<P> {
     pub fn send_progress(&self, id: ConnId) -> Result<SendProgress> {
         let c = self.conn(id)?;
         let mut progress = self.endpoint.send_progress(c.core)?;
-        if self.rpc_burst_active() {
-            let pending = self.rpc_pending_tx_bytes(id, c.core.index() as u32);
+        if self.fast_path_burst_active() {
+            let pending = self.fast_path_pending_tx_bytes(id, c.core.index() as u32);
             if pending != 0 {
                 progress.queued_end = progress.queued_end.saturating_add(pending as u64);
                 progress.next_write_sequence =
@@ -2297,27 +2297,27 @@ impl<P: PacketIo> Network<P> {
             return Err(Error::InvalidHandle);
         }
         let mut info = self.endpoint.transport_info(c.core)?;
-        if self.has_any_rpc_rx() {
+        if self.has_any_fast_path_rx() {
             info.receive_used = info
                 .receive_used
-                .saturating_add(self.rpc_unread_rx_bytes(id.slot));
+                .saturating_add(self.fast_path_unread_rx_bytes(id.slot));
         }
-        if self.rpc_burst_active() {
+        if self.fast_path_burst_active() {
             let core_slot = c.core.index() as u32;
-            let pending = self.rpc_pending_tx_bytes(id, core_slot);
+            let pending = self.fast_path_pending_tx_bytes(id, core_slot);
             info.notsent_bytes = info.notsent_bytes.saturating_add(pending);
             info.send_used = info.send_used.saturating_add(pending);
             // Covers both `hot.fast_ok()` AND `sync_pending && hot.has_flight()`
-            // (`Endpoint::rpc_inject_fast_flights` clears `RPC_FLAG_HAS_FLIGHT`
+            // (`Endpoint::fast_path_inject_flights` clears `FAST_PATH_FLAG_HAS_FLIGHT`
             // atomically on handoff so fast flights are never double-counted).
-            if let Some(hot) = self.endpoint.rpc_slot_hot(core_slot)
+            if let Some(hot) = self.endpoint.fast_path_slot_hot(core_slot)
                 && hot.has_flight()
             {
                 let fast_flight = hot.flight_bytes() as usize;
-                let fast_unacked = if hot.tx_slot == ntcp::RPC_NONE_U16 {
+                let fast_unacked = if hot.tx_slot == ntcp::FAST_PATH_NONE_U16 {
                     1
                 } else {
-                    u32::from(hot.tx_slot & rpc_burst::PIPE_SLOT_COUNT_MASK)
+                    u32::from(hot.tx_slot & fast_path::PIPE_SLOT_COUNT_MASK)
                 };
                 info.send_used = info.send_used.saturating_add(fast_flight);
                 info.unacked = info.unacked.saturating_add(fast_unacked);
@@ -2342,17 +2342,17 @@ impl<P: PacketIo> Network<P> {
             return Err(Error::Unsupported("native backend transmit timestamps"));
         }
         self.running()?;
-        if self.rpc.is_some()
+        if self.fast_path.is_some()
             && options.timestamps == TxTimestampRequest::default()
             && !data.is_empty()
-            && data.len() <= rpc_burst::RPC_RETX_SLOT_BYTES
-            && let Some(res) = self.try_write_rpc_buffered(id, data)
+            && data.len() <= fast_path::FAST_PATH_RETX_SLOT_BYTES
+            && let Some(res) = self.try_write_fast_path_buffered(id, data)
         {
             return res;
         }
-        if self.rpc_active_fast {
+        if self.fast_path_active_flag {
             core::hint::cold_path();
-            self.sync_rpc_conn_for_write(id)?;
+            self.sync_fast_path_conn_for_write(id)?;
         }
         let mut turn = id.turn(self.instance, &mut self.connections, write_closed)?;
         let (start, accepted) = if options.timestamps == TxTimestampRequest::default() {
@@ -2365,9 +2365,9 @@ impl<P: PacketIo> Network<P> {
                 options.timestamps,
             )?
         };
-        if self.rpc.is_some() {
+        if self.fast_path.is_some() {
             core::hint::cold_path();
-            self.note_write_turn_rpc_graduation(id, accepted, false);
+            self.note_write_turn_fast_path_graduation(id, accepted, false);
         }
         Ok(WriteReceipt {
             accepted,
@@ -2392,10 +2392,10 @@ impl<P: PacketIo> Network<P> {
         now: impl FnOnce() -> Instant,
     ) -> Result<(usize, Option<TimedPush>)> {
         let mut now = Some(now);
-        if self.rpc.is_some()
+        if self.fast_path.is_some()
             && !data.is_empty()
-            && data.len() <= rpc_burst::RPC_RETX_SLOT_BYTES
-            && let Some(res) = self.write_turn_rpc_fast(id, data, &mut now)
+            && data.len() <= fast_path::FAST_PATH_RETX_SLOT_BYTES
+            && let Some(res) = self.write_turn_fast_path(id, data, &mut now)
         {
             return res;
         }
@@ -2409,13 +2409,13 @@ impl<P: PacketIo> Network<P> {
                     let push = accepted != 0 && (accepted == data.len() || push_short);
                     Ok((accepted, push.then(now)))
                 })?;
-                if net.rpc.is_some() {
+                if net.fast_path.is_some() {
                     core::hint::cold_path();
                     let pushed_clean = matches!(
                         res.1,
                         Some((_, Ok(ref report))) if !report.more && !report.tx_blocked
                     );
-                    net.note_write_turn_rpc_graduation(id, res.0, pushed_clean);
+                    net.note_write_turn_fast_path_graduation(id, res.0, pushed_clean);
                 }
                 Ok(res)
             },
@@ -2460,9 +2460,9 @@ impl<P: PacketIo> Network<P> {
         id: ConnId,
         bufs: &[std::io::IoSlice<'_>],
     ) -> Result<WriteReceipt> {
-        if self.rpc_active_fast {
+        if self.fast_path_active_flag {
             core::hint::cold_path();
-            self.sync_rpc_conn_for_write(id)?;
+            self.sync_fast_path_conn_for_write(id)?;
         }
         let connection = id.writer(self.instance, &mut self.connections)?;
         let core = connection.core;
@@ -2508,11 +2508,11 @@ impl<P: PacketIo> Network<P> {
         if unpushed {
             self.endpoint.finish_send(core, end, false, false, false)?;
         }
-        if self.rpc.is_some() {
-            if accepted > rpc_burst::RPC_RETX_SLOT_BYTES {
-                self.clear_small_rpc_conn(core);
-            } else if accepted > 0 && accepted <= rpc_burst::RPC_SMALL_GRADUATE_BYTES {
-                self.mark_small_rpc_conn(core);
+        if self.fast_path.is_some() {
+            if accepted > fast_path::FAST_PATH_RETX_SLOT_BYTES {
+                self.clear_small_fast_path_conn(core);
+            } else if accepted > 0 && accepted <= fast_path::FAST_PATH_SMALL_GRADUATE_BYTES {
+                self.mark_small_fast_path_conn(core);
             }
         }
         Ok(WriteReceipt {
@@ -2583,7 +2583,7 @@ impl<P: PacketIo> Network<P> {
     /// cursor, `READABLE` readiness, `Eof`, `EmptyBuffer`, `WouldBlock`,
     /// `ConnectionClosed`, and `InvalidHandle` semantics match [`Self::try_read`].
     #[inline(never)]
-    fn try_read_frames_rpc_fast(
+    fn try_read_frames_fast_path(
         &mut self,
         id: ConnId,
         out: &mut [Option<ntcp_io::RxFrame>],
@@ -2602,7 +2602,7 @@ impl<P: PacketIo> Network<P> {
             self.flush_fast_read_cursor(id.slot);
             return Some(Ok(ReadFramesOutcome::EmptyBuffer));
         }
-        let frame = match self.take_rpc_rx_frame(id) {
+        let frame = match self.take_fast_path_rx_frame(id) {
             Ok(Some(frame)) => frame,
             Ok(None) => return None,
             Err(err) => return Some(Err(err)),
@@ -2611,7 +2611,7 @@ impl<P: PacketIo> Network<P> {
         let mut total = frame.len();
         out[0] = Some(frame);
         while frames < out.len() {
-            match self.take_rpc_rx_frame(id) {
+            match self.take_fast_path_rx_frame(id) {
                 Ok(Some(next_frame)) => {
                     total += next_frame.len();
                     out[frames] = Some(next_frame);
@@ -2622,11 +2622,11 @@ impl<P: PacketIo> Network<P> {
             }
         }
         self.flush_fast_read_cursor(id.slot);
-        let more_fast = self.has_rpc_rx_slot(id.slot);
+        let more_fast = self.has_fast_path_rx_slot(id.slot);
         let core = self.connections[id.slot].value.as_ref().unwrap().core;
         if self
             .endpoint
-            .rpc_slot_hot(core.index() as u32)
+            .fast_path_slot_hot(core.index() as u32)
             .is_some_and(|h| h.fast_ok())
         {
             let c = self.connections[id.slot].value.as_mut().unwrap();
@@ -2713,8 +2713,8 @@ impl<P: PacketIo> Network<P> {
         id: ConnId,
         out: &mut [Option<ntcp_io::RxFrame>],
     ) -> Result<ReadFramesOutcome> {
-        if self.has_any_rpc_rx()
-            && let Some(res) = self.try_read_frames_rpc_fast(id, out)
+        if self.has_any_fast_path_rx()
+            && let Some(res) = self.try_read_frames_fast_path(id, out)
         {
             return res;
         }
@@ -2733,19 +2733,19 @@ impl<P: PacketIo> Network<P> {
             return Err(Error::InvalidHandle);
         }
         if out.is_empty() {
-            if self.rpc_burst_active() {
+            if self.fast_path_burst_active() {
                 self.flush_fast_read_cursor(id.slot);
             }
             return Ok(ReadFramesOutcome::EmptyBuffer);
         }
         let core = c.core;
-        if self.rpc_burst_active()
+        if self.fast_path_burst_active()
             && self
                 .endpoint
-                .rpc_slot_hot(core.index() as u32)
+                .fast_path_slot_hot(core.index() as u32)
                 .is_some_and(|h| h.fast_ok())
         {
-            // `RPC_FAST_OK` guarantees cold `Connection::receive` is empty and
+            // `FAST_PATH_OK` guarantees cold `Connection::receive` is empty and
             // Established with no FIN/RST. Never gate cold reads on fast-TX
             // state (`pending_tx`/`conn_tx_fifo`/`has_flight`) once `!fast_ok()`.
             let c = self.connections[id.slot].value.as_mut().unwrap();
@@ -2753,7 +2753,7 @@ impl<P: PacketIo> Network<P> {
             c.pending_events &= !READABLE;
             return Err(Error::WouldBlock(BlockReason::Receive));
         }
-        if self.rpc_burst_active() {
+        if self.fast_path_burst_active() {
             self.flush_fast_read_cursor(id.slot);
         }
         let error = 'read: {
@@ -2812,14 +2812,14 @@ impl<P: PacketIo> Network<P> {
                 self.ready.push(id.slot);
             }
             let end = c.read_cursor;
-            if self.rpc.is_some() && err.is_none() && total > 0 && state == State::Established {
-                if total > rpc_burst::RPC_RETX_SLOT_BYTES {
-                    self.clear_small_rpc_conn(core);
+            if self.fast_path.is_some() && err.is_none() && total > 0 && state == State::Established {
+                if total > fast_path::FAST_PATH_RETX_SLOT_BYTES {
+                    self.clear_small_fast_path_conn(core);
                 } else if !unread {
-                    if total <= rpc_burst::RPC_SMALL_GRADUATE_BYTES {
-                        self.note_small_rpc_activity(core);
+                    if total <= fast_path::FAST_PATH_SMALL_GRADUATE_BYTES {
+                        self.note_small_fast_path_activity(core);
                     } else {
-                        self.maybe_graduate_rpc_fast(core);
+                        self.maybe_graduate_fast_path(core);
                     }
                 }
             }
@@ -2850,7 +2850,7 @@ impl<P: PacketIo> Network<P> {
     }
 
     #[inline(never)]
-    fn read_into_rpc_fast(
+    fn read_into_fast_path(
         &mut self,
         id: ConnId,
         out: &mut [u8],
@@ -2870,21 +2870,21 @@ impl<P: PacketIo> Network<P> {
             let cursor = self.connections[id.slot].value.as_ref().unwrap().read_cursor;
             return Some(Ok((0, cursor, None)));
         }
-        let prefix = self.read_rpc_rx_prefix(id, out);
+        let prefix = self.read_fast_path_rx_prefix(id, out);
         if prefix == 0 {
             return None;
         }
         self.flush_fast_read_cursor(id.slot);
-        let more_fast = self.has_rpc_rx_slot(id.slot);
+        let more_fast = self.has_fast_path_rx_slot(id.slot);
         let core = self.connections[id.slot].value.as_ref().unwrap().core;
         if self
             .endpoint
-            .rpc_slot_hot(core.index() as u32)
+            .fast_path_slot_hot(core.index() as u32)
             .is_some_and(|h| h.fast_ok())
         {
-            // `RPC_FAST_OK` guarantees cold receive is empty and the
+            // `FAST_PATH_OK` guarantees cold receive is empty and the
             // connection is Established with no FIN/RST. Return without
-            // touching cold `Connection` (which would clear `RPC_FAST_OK`).
+            // touching cold `Connection` (which would clear `FAST_PATH_OK`).
             let c = self.connections[id.slot].value.as_mut().unwrap();
             let cursor = c.read_cursor;
             c.read_waiting = true;
@@ -2960,22 +2960,22 @@ impl<P: PacketIo> Network<P> {
         report: impl FnOnce(usize, u64, Option<RxReadTimestamps>) -> R,
     ) -> Result<R> {
         // A disabled RPC fast path can still hold unread bytes during handoff.
-        if self.rpc.is_some() {
+        if self.fast_path.is_some() {
             self.read_into_impl::<true, R>(id, out, report)
         } else {
             self.read_into_impl::<false, R>(id, out, report)
         }
     }
 
-    fn read_into_impl<const RPC: bool, R>(
+    fn read_into_impl<const FAST_PATH: bool, R>(
         &mut self,
         id: ConnId,
         out: &mut [u8],
         report: impl FnOnce(usize, u64, Option<RxReadTimestamps>) -> R,
     ) -> Result<R> {
-        if RPC
-            && self.has_any_rpc_rx()
-            && let Some(res) = self.read_into_rpc_fast(id, out)
+        if FAST_PATH
+            && self.has_any_fast_path_rx()
+            && let Some(res) = self.read_into_fast_path(id, out)
         {
             let (len, cursor, metadata) = res?;
             return Ok(report(len, cursor, metadata));
@@ -2988,7 +2988,7 @@ impl<P: PacketIo> Network<P> {
             debug_assert!(!self.stopped && !c.close_requested && !c.abort_requested && !c.released);
             debug_assert!(
                 self.endpoint
-                    .rpc_slot_hot(c.core.index() as u32)
+                    .fast_path_slot_hot(c.core.index() as u32)
                     .is_some_and(|h| h.fast_ok())
                     || self
                         .endpoint
@@ -3004,14 +3004,14 @@ impl<P: PacketIo> Network<P> {
         if c.close_requested || c.abort_requested || c.released {
             return Err(Error::InvalidHandle);
         }
-        let c = if RPC && self.rpc_active_fast {
+        let c = if FAST_PATH && self.fast_path_active_flag {
             if !out.is_empty()
                 && self
                     .endpoint
-                    .rpc_slot_hot(c.core.index() as u32)
+                    .fast_path_slot_hot(c.core.index() as u32)
                     .is_some_and(|h| h.fast_ok())
             {
-                // `RPC_FAST_OK` guarantees cold `Connection::receive` is empty and
+                // `FAST_PATH_OK` guarantees cold `Connection::receive` is empty and
                 // Established with no FIN/RST. Never gate cold reads on fast-TX
                 // state (`pending_tx`/`conn_tx_fifo`/`has_flight`) once `!fast_ok()`.
                 c.read_waiting = true;
@@ -3090,13 +3090,13 @@ impl<P: PacketIo> Network<P> {
             }
             let cursor = c.read_cursor;
             let core = c.core;
-            if RPC
+            if FAST_PATH
                 && error.is_none()
                 && len > 0
                 && state == State::Established
             {
                 core::hint::cold_path();
-                self.note_read_rpc_graduation(core, len, unread);
+                self.note_read_fast_path_graduation(core, len, unread);
             }
             return match error {
                 Some(error) => Err(error),
@@ -3119,9 +3119,9 @@ impl<P: PacketIo> Network<P> {
     // may still copy it; the remaining suffix stays in the caller's Payload.
     pub fn try_write_shared(&mut self, id: ConnId, payload: &mut Payload) -> Result<WriteReceipt> {
         self.running()?;
-        if self.rpc_active_fast {
+        if self.fast_path_active_flag {
             core::hint::cold_path();
-            self.sync_rpc_conn_for_write(id)?;
+            self.sync_fast_path_conn_for_write(id)?;
         }
         let connection = id.writer(self.instance, &mut self.connections)?;
         let core = connection.core;
@@ -3146,8 +3146,8 @@ impl<P: PacketIo> Network<P> {
         *payload = payload
             .slice(accepted..payload.len())
             .expect("accepted payload prefix");
-        if self.rpc.is_some() && accepted > rpc_burst::RPC_RETX_SLOT_BYTES {
-            self.clear_small_rpc_conn(core);
+        if self.fast_path.is_some() && accepted > fast_path::FAST_PATH_RETX_SLOT_BYTES {
+            self.clear_small_fast_path_conn(core);
         }
         Ok(WriteReceipt {
             accepted,
@@ -3163,15 +3163,15 @@ impl<P: PacketIo> Network<P> {
     pub fn set_nodelay(&mut self, id: ConnId, enabled: bool) -> Result<()> {
         self.running()?;
         let core = self.conn(id)?.core;
-        if !self.sync_rpc_conn_to_cold(core) {
+        if !self.sync_fast_path_conn_to_cold(core) {
             return Err(Error::NoMemory);
         }
         self.endpoint.set_nagle(core, !enabled)?;
-        self.set_rpc_conn_nodelay(core, enabled);
+        self.set_fast_path_conn_nodelay(core, enabled);
         if enabled {
             self.conn_mut(id)?.nodelay_push = true;
         }
-        self.maybe_graduate_rpc_fast(core);
+        self.maybe_graduate_fast_path(core);
         Ok(())
     }
     // The core connection of `id` for a buffer setter or getter: refused,
@@ -3199,12 +3199,12 @@ impl<P: PacketIo> Network<P> {
         self.running()?;
         let core = self.open_core(id)?;
         let bytes = send_size(bytes)?;
-        if !self.sync_rpc_conn_to_cold(core) {
+        if !self.sync_fast_path_conn_to_cold(core) {
             return Err(Error::NoMemory);
         }
         let result = self.endpoint.set_send_buffer(core, bytes);
         if result.is_ok() {
-            self.update_rpc_send_cap(core, bytes);
+            self.update_fast_path_send_cap(core, bytes);
         }
         // Whatever the setter gave back wakes the group's waiting writers.
         self.wake_members_for_memory();
@@ -3232,7 +3232,7 @@ impl<P: PacketIo> Network<P> {
         let core = self.open_core(id)?;
         let bytes = receive_size(bytes)?;
         self.clear_empty_reader(id);
-        if !self.sync_rpc_conn_to_cold(core) {
+        if !self.sync_fast_path_conn_to_cold(core) {
             return Err(Error::NoMemory);
         }
         let result = self.endpoint.set_receive_buffer(core, bytes);
@@ -3305,7 +3305,7 @@ impl<P: PacketIo> Network<P> {
         }
         let core = c.core;
         self.clear_empty_reader(id);
-        if !self.sync_rpc_conn_to_cold(core) {
+        if !self.sync_fast_path_conn_to_cold(core) {
             return Err(Error::NoMemory);
         }
         match self.endpoint.shutdown(core) {
@@ -3332,7 +3332,7 @@ impl<P: PacketIo> Network<P> {
         self.clear_empty_reader(id);
         // Defer synchronous hardware rte_flow_destroy until slot reclamation so
         // graceful close bursts emit FIN+ACK immediately without FW stalls.
-        self.clear_rpc_conn_state(id.slot, core, false);
+        self.clear_fast_path_conn_state(id.slot, core, false);
         self.touch(id.slot);
         Ok(())
     }
@@ -3345,7 +3345,7 @@ impl<P: PacketIo> Network<P> {
         c.read_waiting = false;
         c.write_waiting = None;
         self.clear_empty_reader(id);
-        self.clear_rpc_conn_state(id.slot, core, true);
+        self.clear_fast_path_conn_state(id.slot, core, true);
         self.touch(id.slot);
         Ok(())
     }

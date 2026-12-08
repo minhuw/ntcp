@@ -1446,7 +1446,7 @@ impl Rack {
         snd_nxt: Seq,
         max_payload_per_flight: u16,
         max_payload_bytes: usize,
-        out: &mut [crate::RpcExtractedFlight],
+        out: &mut [crate::FastPathExtractedFlight],
     ) -> Option<usize> {
         let flight_bytes = snd_nxt.distance_from(snd_una);
         if flight_bytes == 0 {
@@ -1470,7 +1470,7 @@ impl Rack {
             {
                 return None;
             }
-            out[0] = crate::RpcExtractedFlight {
+            out[0] = crate::FastPathExtractedFlight {
                 seq_start: s.start.0,
                 seq_end: s.end.0,
                 tx_instant: s.sent,
@@ -1501,7 +1501,7 @@ impl Rack {
                 return None;
             }
             let seg_len = r.end.distance_from(r.start);
-            out[i] = crate::RpcExtractedFlight {
+            out[i] = crate::FastPathExtractedFlight {
                 seq_start: r.start.0,
                 seq_end: r.end.0,
                 tx_instant: r.sent,

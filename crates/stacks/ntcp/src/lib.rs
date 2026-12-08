@@ -67,20 +67,29 @@ mod receive_metadata;
 #[cfg(test)]
 mod receive_metadata_tests;
 mod recovery;
-mod rpc_demux;
-mod rpc_fast;
+mod fast_path_demux;
+#[cfg(test)]
+mod rpc_demux {
+    mod tests {
+        #[test]
+        fn ipv4_flow_demux_preserves_colliding_flows_after_removal() {
+            crate::fast_path_demux::tests::ipv4_flow_demux_preserves_colliding_flows_after_removal();
+        }
+    }
+}
+mod fast_path;
 mod rx_timestamp;
 pub use receive_metadata::RxPacketMetadata;
-pub use rpc_demux::{RPC_DEMUX_EMPTY, RpcDemuxBucket, RpcDemuxTable};
-pub use rpc_fast::{
-    HotRpcConn, RPC_CFG_ID_MASK, RPC_CFG_ID_SHIFT, RPC_DEFAULT_MIN_PTO_US, RPC_FAST_OK,
-    RPC_FLAG_ACK_DELAYED, RPC_FLAG_ACK_PENDING, RPC_FLAG_HAS_COLD, RPC_FLAG_HAS_FLIGHT,
-    RPC_FLAG_SCALING, RPC_FLAG_TIMESTAMPS, RPC_FLAG_TX_CSUM_OFFLOAD, RPC_LOCAL_SCALE_MASK,
-    RPC_LOCAL_SCALE_SHIFT, RPC_MAX_PIPE_FLIGHT, RPC_MIN_RTT_COLD, RPC_NONE_U16,
-    RPC_PEER_SCALE_MASK, RPC_PEER_SCALE_SHIFT, RPC_STATE_MASK, RPC_STATE_SHIFT, RpcDemuxKey,
-    RpcExtractedFlight, RpcFlightSlice, RpcPipeAckPrepared, RpcPipeRxOutcome, RpcPipeTxOutcome,
-    RpcPipeTxPrepared, RpcRxFallbackReason, RpcRxOutcome, RpcSlowSync, RpcTxFallbackReason,
-    RpcTxOutcome,
+pub use fast_path_demux::{FAST_PATH_DEMUX_EMPTY, FastPathDemuxBucket, FastPathDemuxTable};
+pub use fast_path::{
+    HotFastPathConn, FAST_PATH_CFG_ID_MASK, FAST_PATH_CFG_ID_SHIFT, FAST_PATH_DEFAULT_MIN_PTO_US, FAST_PATH_OK,
+    FAST_PATH_FLAG_ACK_DELAYED, FAST_PATH_FLAG_ACK_PENDING, FAST_PATH_FLAG_HAS_COLD, FAST_PATH_FLAG_HAS_FLIGHT,
+    FAST_PATH_FLAG_SCALING, FAST_PATH_FLAG_TIMESTAMPS, FAST_PATH_FLAG_TX_CSUM_OFFLOAD, FAST_PATH_LOCAL_SCALE_MASK,
+    FAST_PATH_LOCAL_SCALE_SHIFT, FAST_PATH_MAX_PIPE_FLIGHT, FAST_PATH_MIN_RTT_COLD, FAST_PATH_NONE_U16,
+    FAST_PATH_PEER_SCALE_MASK, FAST_PATH_PEER_SCALE_SHIFT, FAST_PATH_STATE_MASK, FAST_PATH_STATE_SHIFT, FastPathDemuxKey,
+    FastPathExtractedFlight, FastPathFlightSlice, FastPathPipeAckPrepared, FastPathPipeRxOutcome, FastPathPipeTxOutcome,
+    FastPathPipeTxPrepared, FastPathRxFallbackReason, FastPathRxOutcome, FastPathSlowSync, FastPathTxFallbackReason,
+    FastPathTxOutcome,
 };
 mod sack;
 mod schedule;

@@ -1,7 +1,7 @@
 use ntcp_io::{
     BorrowedFrame, ClockDescriptor, ClockDomain, DeviceCounters, HeapChunkSource, PacketIo,
     PacketLayer, PacketTimestamp, PacketTimestamps, PayloadSlice, RX_BURST_MAX, ReceivedPacket,
-    RpcTxFlags, RxBurstSlot, RxChecksum, RxFrame, RxFrameCount, RxFrameVtable,
+    FastPathTxFlags, RxBurstSlot, RxChecksum, RxFrame, RxFrameCount, RxFrameVtable,
     TcpSegmentationCapabilities, TcpSegmentationError, TcpSegmentationRequest,
     TimestampCapabilities, TimestampPoint, TimestampSource, TimestampUnit, TransmitError,
     TransmitRequest, TransmitTime, TxChunk, TxChunkSource, TxOutcome, TxPacket, TxPart,
@@ -43,7 +43,7 @@ const TX_ALLOC_CACHE_LEN: usize = 32;
 const COPY: i32 = 2;
 // Bounded cap on per-queue hardware 24-bit rte_flow MARK rules installed on
 // RPC burst queues (falls back transparently to RpcDemuxTable above cap).
-const RPC_FLOW_MARK_LIMIT: usize = 4096;
+const FAST_PATH_FLOW_MARK_LIMIT: usize = 4096;
 
 const _: () = {
     use core::mem::{offset_of, size_of};
@@ -319,7 +319,7 @@ unsafe extern "C" {
         #[cfg(feature = "rx-poll-window")] poll_start_ns: *mut u64,
         views: *mut RxView,
     ) -> u16;
-    fn ntcp_dpdk_fill_rpc_slots(
+    fn ntcp_dpdk_fill_fast_path_slots(
         packets: *const *mut c_void,
         count: u16,
         pool: *const c_void,
@@ -327,7 +327,7 @@ unsafe extern "C" {
         l4_checksum: i32,
         slots: *mut RxBurstSlot,
     );
-    fn ntcp_dpdk_receive_rpc_burst(
+    fn ntcp_dpdk_receive_fast_path_burst(
         port: u16,
         queue: u16,
         packets: *mut *mut c_void,
@@ -338,15 +338,15 @@ unsafe extern "C" {
         #[cfg(feature = "rx-poll-window")] poll_start_ns: *mut u64,
         slots: *mut RxBurstSlot,
     ) -> u16;
-    fn ntcp_dpdk_release_rpc_burst(packets: *mut *mut c_void, count: u16);
-    fn ntcp_dpdk_promote_rpc_slot(
+    fn ntcp_dpdk_release_fast_path_burst(packets: *mut *mut c_void, count: u16);
+    fn ntcp_dpdk_promote_fast_path_slot(
         packet: *mut c_void,
         pool: *const c_void,
         l4_checksum: i32,
         rx_lro: i32,
         out: *mut RxMeta,
     ) -> i32;
-    fn ntcp_dpdk_transmit_rpc_copy_staged(
+    fn ntcp_dpdk_transmit_fast_path_copy_staged(
         port: u16,
         queue: u16,
         stage: *mut TxStage,
@@ -357,10 +357,10 @@ unsafe extern "C" {
         payload_length: usize,
         ipv4_csum: u8,
         tcp_csum: u8,
-        fast_free_rpc: u8,
+        fast_free_tx: u8,
     ) -> i32;
-    fn ntcp_dpdk_flush_rpc_staged(port: u16, queue: u16, stage: *mut TxStage) -> u16;
-    fn ntcp_dpdk_flow_rpc_mark(
+    fn ntcp_dpdk_flush_fast_path_staged(port: u16, queue: u16, stage: *mut TxStage) -> u16;
+    fn ntcp_dpdk_flow_fast_path_mark(
         port: u16,
         src_ip_be: u32,
         dst_ip_be: u32,
@@ -515,10 +515,10 @@ pub struct Dpdk {
     rx_count: usize,
     // Active direct RX burst owned by `receive_rx_burst` until `release_rx_burst`
     // or slot promotion via `promote_rx_slot`.
-    rpc_rx_packets: [*mut c_void; RX_BURST_MAX],
-    rpc_rx_views: [RxView; RX_BURST_MAX],
-    rpc_rx_views_valid: bool,
-    rpc_rx_count: usize,
+    fast_path_rx_packets: [*mut c_void; RX_BURST_MAX],
+    fast_path_rx_views: [RxView; RX_BURST_MAX],
+    fast_path_rx_views_valid: bool,
+    fast_path_rx_count: usize,
     // Submitted frames the PMD has not taken yet (`flush_transmit`).
     tx_stage: TxStage,
     tso: Option<TsoConfig>,
@@ -548,11 +548,11 @@ pub struct Dpdk {
     // The device completes IPv4 header checksums (enable_tx_ipv4_checksum).
     tx_ipv4_checksum: bool,
     // Queue configured with RTE_ETH_TX_OFFLOAD_MBUF_FAST_FREE (single-seg RPC TX).
-    fast_free_rpc: bool,
+    fast_free_tx: bool,
     // Bounded hardware 24-bit rte_flow MARK rules installed on this RX queue.
-    rpc_flow_marks: HashMap<u64, NonNull<c_void>>,
-    next_rpc_flow_mark_handle: u64,
-    rpc_flow_marks_disabled: bool,
+    fast_path_flow_marks: HashMap<u64, NonNull<c_void>>,
+    next_fast_path_flow_mark_handle: u64,
+    fast_path_flow_marks_disabled: bool,
     // Transmit attempts that found the pool empty (DeviceCounters).
     tx_nombuf: u64,
     // Packets `transmit_packet` submitted with external payload buffers.
@@ -758,10 +758,10 @@ impl Dpdk {
             previous_poll_ns: Default::default(),
             rx_next: 0,
             rx_count: 0,
-            rpc_rx_packets: [ptr::null_mut(); RX_BURST_MAX],
-            rpc_rx_views: [RxView::default(); RX_BURST_MAX],
-            rpc_rx_views_valid: false,
-            rpc_rx_count: 0,
+            fast_path_rx_packets: [ptr::null_mut(); RX_BURST_MAX],
+            fast_path_rx_views: [RxView::default(); RX_BURST_MAX],
+            fast_path_rx_views_valid: false,
+            fast_path_rx_count: 0,
             tx_stage: TxStage {
                 count: 0,
                 alloc_count: 0,
@@ -793,10 +793,10 @@ impl Dpdk {
             rx_rss_toeplitz_key: None,
             tx_checksum: false,
             tx_ipv4_checksum: false,
-            fast_free_rpc: false,
-            rpc_flow_marks: HashMap::new(),
-            next_rpc_flow_mark_handle: 1,
-            rpc_flow_marks_disabled: false,
+            fast_free_tx: false,
+            fast_path_flow_marks: HashMap::new(),
+            next_fast_path_flow_mark_handle: 1,
+            fast_path_flow_marks_disabled: false,
             tx_nombuf: 0,
             tx_external: 0,
             tx_out,
@@ -877,7 +877,7 @@ impl Dpdk {
                 view.data = ptr::null_mut();
             }
         }
-        self.rpc_rx_views_valid = false;
+        self.fast_path_rx_views_valid = false;
     }
 
     fn mark_rx_checksum_enabled(&mut self) {
@@ -931,20 +931,20 @@ impl Dpdk {
     }
 
     // Transfer `take` prefetched mbufs from `rx_packets[rx_next..]` into the
-    // active `rpc_rx_packets` burst, reusing `self.rx_views` directly in pure
-    // Rust when available (eliminating redundant C FFI `ntcp_dpdk_fill_rpc_slots`
-    // and `ntcp_dpdk_promote_rpc_slot` calls).
+    // active `fast_path_rx_packets` burst, reusing `self.rx_views` directly in pure
+    // Rust when available (eliminating redundant C FFI `ntcp_dpdk_fill_fast_path_slots`
+    // and `ntcp_dpdk_promote_fast_path_slot` calls).
     #[inline]
-    fn take_prefetched_rpc_burst(&mut self, take: usize, out: &mut [RxBurstSlot]) -> usize {
+    fn take_prefetched_fast_path_burst(&mut self, take: usize, out: &mut [RxBurstSlot]) -> usize {
         let start = self.rx_next;
-        self.rpc_rx_packets[..take].copy_from_slice(&self.rx_packets[start..start + take]);
+        self.fast_path_rx_packets[..take].copy_from_slice(&self.rx_packets[start..start + take]);
         self.rx_next = start + take;
         if let Some(views) = self.rx_views.as_ref() {
             let l3_enabled = self.rx_ipv4_checksum;
             let l4_enabled = self.rx_checksum;
             for i in 0..take {
                 let v = views[start + i];
-                self.rpc_rx_views[i] = v;
+                self.fast_path_rx_views[i] = v;
                 if !v.data.is_null() && v.tcp_segment_size == 0 {
                     out[i] = RxBurstSlot {
                         data: v.data.cast::<u8>(),
@@ -962,16 +962,16 @@ impl Dpdk {
                     };
                 }
             }
-            self.rpc_rx_views_valid = true;
-            self.rpc_rx_count = take;
+            self.fast_path_rx_views_valid = true;
+            self.fast_path_rx_count = take;
             return take;
         }
-        self.rpc_rx_views_valid = false;
-        // SAFETY: `rpc_rx_packets[..take]` holds owned mbufs; `self.pool` is live;
+        self.fast_path_rx_views_valid = false;
+        // SAFETY: `fast_path_rx_packets[..take]` holds owned mbufs; `self.pool` is live;
         // `out[..take]` is writable.
         unsafe {
-            ntcp_dpdk_fill_rpc_slots(
-                self.rpc_rx_packets.as_ptr(),
+            ntcp_dpdk_fill_fast_path_slots(
+                self.fast_path_rx_packets.as_ptr(),
                 take as u16,
                 self.pool.as_ptr(),
                 i32::from(self.rx_ipv4_checksum),
@@ -979,7 +979,7 @@ impl Dpdk {
                 out.as_mut_ptr(),
             );
         }
-        self.rpc_rx_count = take;
+        self.fast_path_rx_count = take;
         take
     }
 
@@ -1164,7 +1164,7 @@ impl Dpdk {
     }
 
     /// Opt into TX IPv4 header checksum offload
-    /// (`TransmitRequest::ipv4_checksum_offload` and `RpcTxFlags::ipv4_checksum_offload`),
+    /// (`TransmitRequest::ipv4_checksum_offload` and `FastPathTxFlags::ipv4_checksum_offload`),
     /// when the host enabled `RTE_ETH_TX_OFFLOAD_IPV4_CKSUM`.
     pub fn enable_tx_ipv4_checksum(&mut self) -> io::Result<()> {
         // SAFETY: the borrowed port/queue remain live and unchanged.
@@ -1196,27 +1196,27 @@ impl Dpdk {
 
     /// Opt into single-segment `MBUF_FAST_FREE` RPC TX mode when the host
     /// enabled `RTE_ETH_TX_OFFLOAD_MBUF_FAST_FREE` on the port or TX queue.
-    pub fn enable_fast_free_rpc(&mut self) -> io::Result<()> {
+    pub fn enable_fast_free_tx(&mut self) -> io::Result<()> {
         // SAFETY: the borrowed port/queue remain live and unchanged.
         unsafe { fast_free_check(self.port, self.tx_queue) }?;
-        self.fast_free_rpc = true;
+        self.fast_free_tx = true;
         Ok(())
     }
 
     /// Whether `MBUF_FAST_FREE` single-segment RPC TX mode is active on this queue.
-    pub fn fast_free_rpc(&self) -> bool {
-        self.fast_free_rpc
+    pub fn fast_free_tx(&self) -> bool {
+        self.fast_free_tx
     }
 
     /// Number of active hardware `rte_flow` MARK rules installed on this queue.
-    pub fn rpc_flow_marks_len(&self) -> usize {
-        self.rpc_flow_marks.len()
+    pub fn fast_path_flow_marks_len(&self) -> usize {
+        self.fast_path_flow_marks.len()
     }
 
-    pub(crate) fn clear_rpc_flow_marks(&mut self) {
-        for (_, flow) in self.rpc_flow_marks.drain() {
+    pub(crate) fn clear_fast_path_flow_marks(&mut self) {
+        for (_, flow) in self.fast_path_flow_marks.drain() {
             // SAFETY: port is live until Drop completes and each handle was
-            // created on `self.port` by `ntcp_dpdk_flow_rpc_mark`.
+            // created on `self.port` by `ntcp_dpdk_flow_fast_path_mark`.
             unsafe {
                 ntcp_dpdk_flow_destroy(self.port, flow.as_ptr());
             }
@@ -1477,19 +1477,19 @@ impl Dpdk {
         if result < 0 {
             return Err(io::Error::from_raw_os_error(-result));
         }
-        self.clear_rpc_flow_marks();
-        if self.rpc_rx_count != 0 {
+        self.clear_fast_path_flow_marks();
+        if self.fast_path_rx_count != 0 {
             // SAFETY: active RPC burst mbufs belong exclusively to this adapter.
             unsafe {
-                ntcp_dpdk_release_rpc_burst(
-                    self.rpc_rx_packets.as_mut_ptr(),
-                    self.rpc_rx_count as u16,
+                ntcp_dpdk_release_fast_path_burst(
+                    self.fast_path_rx_packets.as_mut_ptr(),
+                    self.fast_path_rx_count as u16,
                 );
             }
-            self.rpc_rx_count = 0;
+            self.fast_path_rx_count = 0;
         }
         self.rx_views = None;
-        self.rpc_rx_views_valid = false;
+        self.fast_path_rx_views_valid = false;
         self.rx_timestamp = Some(TimestampConfig {
             clock,
             offset,
@@ -1513,16 +1513,16 @@ impl Drop for Dpdk {
                 ntcp_dpdk_tx_stage_free(&mut self.tx_stage);
             }
         }
-        self.clear_rpc_flow_marks();
-        if self.rpc_rx_count != 0 {
+        self.clear_fast_path_flow_marks();
+        if self.fast_path_rx_count != 0 {
             // SAFETY: unpromoted RPC burst mbufs are exclusively owned by this adapter.
             unsafe {
-                ntcp_dpdk_release_rpc_burst(
-                    self.rpc_rx_packets.as_mut_ptr(),
-                    self.rpc_rx_count as u16,
+                ntcp_dpdk_release_fast_path_burst(
+                    self.fast_path_rx_packets.as_mut_ptr(),
+                    self.fast_path_rx_count as u16,
                 );
             }
-            self.rpc_rx_count = 0;
+            self.fast_path_rx_count = 0;
         }
         for &packet in &self.rx_packets[self.rx_next..self.rx_count] {
             // SAFETY: unread burst entries are owned mbuf chains. The host
@@ -2133,7 +2133,7 @@ impl PacketIo for Dpdk {
     }
 
     #[inline]
-    fn rpc_burst_supported(&self) -> bool {
+    fn fast_path_burst_supported(&self) -> bool {
         self.rx_timestamp.is_none()
     }
 
@@ -2171,8 +2171,8 @@ impl PacketIo for Dpdk {
         if self.rx_timestamp.is_some() {
             return Ok(0);
         }
-        if self.rpc_rx_count != 0 {
-            self.release_rx_burst(self.rpc_rx_count);
+        if self.fast_path_rx_count != 0 {
+            self.release_rx_burst(self.fast_path_rx_count);
         }
         let cap = out.len().min(RX_BURST_MAX);
         if cap == 0 {
@@ -2180,18 +2180,18 @@ impl PacketIo for Dpdk {
         }
         if self.rx_next < self.rx_count {
             let take = (self.rx_count - self.rx_next).min(cap);
-            return Ok(self.take_prefetched_rpc_burst(take, out));
+            return Ok(self.take_prefetched_fast_path_burst(take, out));
         }
         if cap.is_multiple_of(8) {
             #[cfg(feature = "rx-poll-window")]
             let mut poll_start_ns = 0;
             // SAFETY: the live queue is exclusively borrowed, `self.pool` is live,
-            // and `rpc_rx_packets` / `out` have room for `cap` entries.
+            // and `fast_path_rx_packets` / `out` have room for `cap` entries.
             let received = unsafe {
-                ntcp_dpdk_receive_rpc_burst(
+                ntcp_dpdk_receive_fast_path_burst(
                     self.port,
                     self.rx_queue,
-                    self.rpc_rx_packets.as_mut_ptr(),
+                    self.fast_path_rx_packets.as_mut_ptr(),
                     cap as u16,
                     self.pool.as_ptr(),
                     i32::from(self.rx_ipv4_checksum),
@@ -2209,8 +2209,8 @@ impl PacketIo for Dpdk {
                 }
                 window.full_bursts += u64::from(received == cap);
             }
-            self.rpc_rx_views_valid = false;
-            self.rpc_rx_count = received;
+            self.fast_path_rx_views_valid = false;
+            self.fast_path_rx_count = received;
             return Ok(received);
         }
         // Keep `rte_eth_rx_burst` count a multiple of 8 for vector PMDs by
@@ -2219,25 +2219,25 @@ impl PacketIo for Dpdk {
             return Ok(0);
         }
         let take = self.rx_count.min(cap);
-        Ok(self.take_prefetched_rpc_burst(take, out))
+        Ok(self.take_prefetched_fast_path_burst(take, out))
     }
 
     #[inline]
     fn release_rx_burst(&mut self, count: usize) {
-        debug_assert!(count <= self.rpc_rx_count);
-        if self.rpc_rx_count == 0 {
+        debug_assert!(count <= self.fast_path_rx_count);
+        if self.fast_path_rx_count == 0 {
             return;
         }
-        // SAFETY: all non-null slots in `rpc_rx_packets[..self.rpc_rx_count]` are
+        // SAFETY: all non-null slots in `fast_path_rx_packets[..self.fast_path_rx_count]` are
         // unpromoted mbufs owned exclusively by this adapter.
         unsafe {
-            ntcp_dpdk_release_rpc_burst(
-                self.rpc_rx_packets.as_mut_ptr(),
-                self.rpc_rx_count as u16,
+            ntcp_dpdk_release_fast_path_burst(
+                self.fast_path_rx_packets.as_mut_ptr(),
+                self.fast_path_rx_count as u16,
             );
         }
-        self.rpc_rx_views_valid = false;
-        self.rpc_rx_count = 0;
+        self.fast_path_rx_views_valid = false;
+        self.fast_path_rx_count = 0;
     }
 
     fn promote_rx_slot(&mut self, slot_token: u32) -> io::Result<Option<RxFrame>> {
@@ -2251,17 +2251,17 @@ impl PacketIo for Dpdk {
         slot_token: u32,
     ) -> io::Result<Option<(RxFrame, ReceivedPacket)>> {
         let index = slot_token as usize;
-        if index >= self.rpc_rx_count {
+        if index >= self.fast_path_rx_count {
             return Ok(None);
         }
-        let packet = self.rpc_rx_packets[index];
+        let packet = self.fast_path_rx_packets[index];
         if packet.is_null() {
             return Ok(None);
         }
         // Transfer ownership out of the active burst before inspecting/freeing.
-        self.rpc_rx_packets[index] = ptr::null_mut();
-        if self.rpc_rx_views_valid {
-            let view = self.rpc_rx_views[index];
+        self.fast_path_rx_packets[index] = ptr::null_mut();
+        if self.fast_path_rx_views_valid {
+            let view = self.fast_path_rx_views[index];
             if let Some(data) = NonNull::new(view.data) {
                 self.last_rx_rss_hash = (view.rss_valid != 0).then_some(view.rss_hash);
                 let meta = self.metadata(
@@ -2290,7 +2290,7 @@ impl PacketIo for Dpdk {
         let mut received = RxMeta::default();
         // SAFETY: `packet` is an owned mbuf dequeued on this queue; `self.pool` is live.
         let status = unsafe {
-            ntcp_dpdk_promote_rpc_slot(
+            ntcp_dpdk_promote_fast_path_slot(
                 packet,
                 self.pool.as_ptr(),
                 i32::from(self.rx_checksum),
@@ -2332,11 +2332,11 @@ impl PacketIo for Dpdk {
     }
 
     #[inline]
-    fn transmit_rpc_copy_staged(
+    fn transmit_fast_path_copy_staged(
         &mut self,
         header: &[u8],
         payload: &[u8],
-        flags: RpcTxFlags,
+        flags: FastPathTxFlags,
     ) -> Result<TxOutcome, TransmitError> {
         if flags.ipv4_checksum_offload && !self.tx_ipv4_checksum {
             return Err(TransmitError::Unsupported);
@@ -2367,7 +2367,7 @@ impl PacketIo for Dpdk {
         // SAFETY: live borrowed port/queue/pool; `header` and `payload` borrow
         // initialized bytes for this synchronous copy into a direct mbuf.
         match unsafe {
-            ntcp_dpdk_transmit_rpc_copy_staged(
+            ntcp_dpdk_transmit_fast_path_copy_staged(
                 self.port,
                 self.tx_queue,
                 &mut self.tx_stage,
@@ -2378,7 +2378,7 @@ impl PacketIo for Dpdk {
                 payload.len(),
                 u8::from(flags.ipv4_checksum_offload),
                 u8::from(flags.tcp_checksum_offload),
-                u8::from(self.fast_free_rpc),
+                u8::from(self.fast_free_tx),
             )
         } {
             0 => Ok(TxOutcome::WouldBlock),
@@ -2389,14 +2389,14 @@ impl PacketIo for Dpdk {
     }
 
     #[inline]
-    fn flush_rpc_staged(&mut self) -> io::Result<usize> {
+    fn flush_fast_path_staged(&mut self) -> io::Result<usize> {
         // SAFETY: live exclusively borrowed queue; staged mbufs are owned by this adapter.
         Ok(usize::from(unsafe {
-            ntcp_dpdk_flush_rpc_staged(self.port, self.tx_queue, &mut self.tx_stage)
+            ntcp_dpdk_flush_fast_path_staged(self.port, self.tx_queue, &mut self.tx_stage)
         }))
     }
 
-    fn install_rpc_flow_mark(
+    fn install_fast_path_flow_mark(
         &mut self,
         local_ip: Ipv4Addr,
         remote_ip: Ipv4Addr,
@@ -2405,16 +2405,16 @@ impl PacketIo for Dpdk {
         mark: u32,
     ) -> Option<u64> {
         if self.rx_timestamp.is_some()
-            || self.rpc_flow_marks_disabled
+            || self.fast_path_flow_marks_disabled
             || mark == 0
             || mark > 0x00ff_ffff
-            || self.rpc_flow_marks.len() >= RPC_FLOW_MARK_LIMIT
+            || self.fast_path_flow_marks.len() >= FAST_PATH_FLOW_MARK_LIMIT
         {
             return None;
         }
         // SAFETY: borrowed port and RX queue are live; exact 4-tuple MARK+QUEUE rule.
         let flow = unsafe {
-            ntcp_dpdk_flow_rpc_mark(
+            ntcp_dpdk_flow_fast_path_mark(
                 self.port,
                 u32::from(remote_ip).to_be(),
                 u32::from(local_ip).to_be(),
@@ -2425,19 +2425,19 @@ impl PacketIo for Dpdk {
             )
         };
         let Some(flow) = NonNull::new(flow) else {
-            if self.rpc_flow_marks.is_empty() {
-                self.rpc_flow_marks_disabled = true;
+            if self.fast_path_flow_marks.is_empty() {
+                self.fast_path_flow_marks_disabled = true;
             }
             return None;
         };
-        let handle = self.next_rpc_flow_mark_handle;
-        self.next_rpc_flow_mark_handle = self.next_rpc_flow_mark_handle.wrapping_add(1).max(1);
-        self.rpc_flow_marks.insert(handle, flow);
+        let handle = self.next_fast_path_flow_mark_handle;
+        self.next_fast_path_flow_mark_handle = self.next_fast_path_flow_mark_handle.wrapping_add(1).max(1);
+        self.fast_path_flow_marks.insert(handle, flow);
         Some(handle)
     }
 
-    fn remove_rpc_flow_mark(&mut self, handle: u64) {
-        if let Some(flow) = self.rpc_flow_marks.remove(&handle) {
+    fn remove_fast_path_flow_mark(&mut self, handle: u64) {
+        if let Some(flow) = self.fast_path_flow_marks.remove(&handle) {
             // SAFETY: port is live and `flow` was created on `self.port`.
             unsafe {
                 ntcp_dpdk_flow_destroy(self.port, flow.as_ptr());

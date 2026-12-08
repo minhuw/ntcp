@@ -1196,7 +1196,7 @@ impl Owner {
         if self
             .host
             .as_ref()
-            .is_some_and(|h| h.rpc_egress_table().is_none())
+            .is_some_and(|h| h.fast_path_egress_table().is_none())
             && self.fast.has_live_state()
         {
             let _ = self.sync_all_fast_to_cold(now);

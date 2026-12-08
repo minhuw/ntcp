@@ -2,7 +2,7 @@
 //! Software IPv4/TCP checksum and raw-frame header inspection helpers shared
 //! across `ntcp-native` and `ntcp-socket`.
 
-use ntcp::RpcDemuxKey;
+use ntcp::FastPathDemuxKey;
 
 /// Accumulate big-endian 16-bit words of `bytes` into one's-complement `sum`,
 /// zero-padding a trailing odd byte in the high octet.
@@ -39,7 +39,7 @@ pub fn ipv4_header_checksum_20b(ip_hdr: &[u8; 20]) -> u16 {
 }
 
 /// Complete the wire TCP checksum in-place when `tcp_hdr[16..18]` holds the
-/// non-inverted IPv4 pseudo-header seed emitted by `Endpoint::rpc_tx_*`.
+/// non-inverted IPv4 pseudo-header seed emitted by `Endpoint::fast_path_tx_*`.
 #[inline]
 pub fn complete_tcp_checksum_from_pseudo(tcp_hdr: &mut [u8], payload: &[u8]) {
     let sum = fold_checksum_add(0, tcp_hdr);
@@ -49,7 +49,7 @@ pub fn complete_tcp_checksum_from_pseudo(tcp_hdr: &mut [u8], payload: &[u8]) {
 }
 
 /// Verify an incoming IPv4 TCP segment checksum using the cached IPv4
-/// pseudo-header base sum (`HotRpcConn::pseudo_sum`, covering addresses +
+/// pseudo-header base sum (`HotFastPathConn::pseudo_sum`, covering addresses +
 /// protocol 6) and the exact TCP slice (`ip_total_len - ip_hdr_len` bytes —
 /// callers MUST strip any Ethernet trailer padding first!).
 #[inline]
@@ -121,7 +121,7 @@ pub fn promoted_ipv4_tcp_is_pure_ack(datagram: &[u8]) -> bool {
 
 /// Extract `(peer_ipv4_be, wire_ports)` from a raw Ethernet + IPv4/TCP frame.
 #[inline]
-pub fn raw_eth_ipv4_tcp_demux_key(frame: &[u8]) -> Option<RpcDemuxKey> {
+pub fn raw_eth_ipv4_tcp_demux_key(frame: &[u8]) -> Option<FastPathDemuxKey> {
     if frame.len() < 54 || frame[12] != 0x08 || frame[13] != 0x00 {
         return None;
     }
@@ -136,7 +136,7 @@ pub fn raw_eth_ipv4_tcp_demux_key(frame: &[u8]) -> Option<RpcDemuxKey> {
     let peer_ipv4_be = u32::from_ne_bytes([frame[26], frame[27], frame[28], frame[29]]);
     let tcp = &frame[14 + ihl..];
     let wire_ports = u32::from_be_bytes([tcp[0], tcp[1], tcp[2], tcp[3]]).rotate_left(16);
-    Some(RpcDemuxKey {
+    Some(FastPathDemuxKey {
         peer_ipv4_be,
         wire_ports,
     })
@@ -144,7 +144,7 @@ pub fn raw_eth_ipv4_tcp_demux_key(frame: &[u8]) -> Option<RpcDemuxKey> {
 
 /// Extract `(peer_ipv4_be, wire_ports)` from a raw IPv4/TCP datagram (`PacketLayer::Ip`).
 #[inline]
-pub fn raw_ipv4_tcp_demux_key(datagram: &[u8]) -> Option<RpcDemuxKey> {
+pub fn raw_ipv4_tcp_demux_key(datagram: &[u8]) -> Option<FastPathDemuxKey> {
     if datagram.len() < 40 {
         return None;
     }
@@ -159,23 +159,23 @@ pub fn raw_ipv4_tcp_demux_key(datagram: &[u8]) -> Option<RpcDemuxKey> {
     let peer_ipv4_be = u32::from_ne_bytes([datagram[12], datagram[13], datagram[14], datagram[15]]);
     let tcp = &datagram[ihl..];
     let wire_ports = u32::from_be_bytes([tcp[0], tcp[1], tcp[2], tcp[3]]).rotate_left(16);
-    Some(RpcDemuxKey {
+    Some(FastPathDemuxKey {
         peer_ipv4_be,
         wire_ports,
     })
 }
 
-/// Extract the outbound [`RpcDemuxKey`] (`peer_ipv4_be`, `wire_ports`) from an
+/// Extract the outbound [`FastPathDemuxKey`] (`peer_ipv4_be`, `wire_ports`) from an
 /// IPv4 ICMP error payload (`type` 3/4/11/12) quoting a TCP segment.
 ///
 /// Because the quoted IPv4 packet was transmitted *outbound* from local to
 /// peer, `peer_ipv4_be` is the quoted IPv4 destination (`quoted[16..20]`) and
 /// `wire_ports` is `(quoted_src_port << 16) | quoted_dst_port` (already in
-/// `HotRpcConn::wire_ports` order, directly matching
-/// `Endpoint::rpc_demux_lookup`).
+/// `HotFastPathConn::wire_ports` order, directly matching
+/// `Endpoint::fast_path_demux_lookup`).
 #[cold]
 #[inline]
-pub fn raw_ipv4_icmp_quoted_tcp_demux_key(icmp_payload: &[u8]) -> Option<RpcDemuxKey> {
+pub fn raw_ipv4_icmp_quoted_tcp_demux_key(icmp_payload: &[u8]) -> Option<FastPathDemuxKey> {
     if icmp_payload.len() < 8 + 20 + 4 {
         return None;
     }
@@ -198,7 +198,7 @@ pub fn raw_ipv4_icmp_quoted_tcp_demux_key(icmp_payload: &[u8]) -> Option<RpcDemu
     if (wire_ports >> 16) == 0 || (wire_ports & 0xffff) == 0 {
         return None;
     }
-    Some(RpcDemuxKey {
+    Some(FastPathDemuxKey {
         peer_ipv4_be,
         wire_ports,
     })

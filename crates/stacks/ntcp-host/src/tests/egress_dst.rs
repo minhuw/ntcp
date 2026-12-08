@@ -361,7 +361,7 @@ fn register_link_reused_slot_rejects_stale_handle_and_guards_occupancy_and_capac
         link: ctx1.link(),
         receive: recv,
         forwarding: Forwarding::IpNextHop,
-        rpc_encap: crate::RpcLinkEncap::None,
+        fast_path_encap: crate::FastPathLinkEncap::None,
     };
     host.remove_link(ctx2).unwrap();
     assert_eq!(host.paths().usage().links, 1);

@@ -12,7 +12,7 @@ use crate::native::{
 };
 use ntcp_io::{
     BorrowedFrame, ClockDescriptor, ClockDomain, DeviceCounters, OwnedPacket, PacketIo,
-    PacketLayer, Payload, ReceivedPacket, RpcTxFlags, RxBurstSlot, RxChecksum, RxFrame,
+    PacketLayer, Payload, ReceivedPacket, FastPathTxFlags, RxBurstSlot, RxChecksum, RxFrame,
     TcpSegmentationCapabilities, TcpSegmentationError, TcpSegmentationRequest,
     TimestampCapabilities, TimestampUnit, TransmitError, TransmitRequest, TransmitTime,
     TxChunkSource, TxOutcome, TxPacket, TxSchedulingCapabilities, TxSchedulingError,
@@ -44,7 +44,7 @@ struct PortSetup {
     rss_key_len: u8,
     tcp_segmentation: u8,
     checksum_offload: u8,
-    fast_free_rpc: u8,
+    fast_free_tx: u8,
     tcp_lro: u8,
     rss_key: *const u8,
 }
@@ -555,7 +555,7 @@ pub struct PortConfig {
     /// omits `RTE_ETH_TX_OFFLOAD_MULTI_SEGS` and enables
     /// `RTE_ETH_TX_OFFLOAD_MBUF_FAST_FREE | IPV4_CKSUM | TCP_CKSUM` to select
     /// single-segment fast-free TX burst routines (e.g., `mlx5_tx_burst_sc_empw`).
-    pub fast_free_rpc: bool,
+    pub fast_free_tx: bool,
     /// Hardware TCP Large Receive Offload (`RTE_ETH_RX_OFFLOAD_TCP_LRO`,
     /// default `false`). When `true` and advertised by the device, coalesced
     /// TCP frames are enabled on RX and carry their segment size in
@@ -584,7 +584,7 @@ impl PortConfig {
             rss_key: None,
             tcp_segmentation: false,
             checksum_offload: true,
-            fast_free_rpc: false,
+            fast_free_tx: false,
             tcp_lro: false,
         }
     }
@@ -611,7 +611,7 @@ struct PortInner {
     rx_ipv4_checksum: bool,
     tx_checksum: bool,
     tx_ipv4_checksum: bool,
-    fast_free_rpc: bool,
+    fast_free_tx: bool,
     tcp_lro: bool,
     // Active NIC Toeplitz RSS key when RSS is enabled over IPv4 TCP.
     rss_toeplitz_key: Option<Box<[u8]>>,
@@ -708,7 +708,7 @@ impl Port {
             rx_ipv4_checksum: false,
             tx_checksum: false,
             tx_ipv4_checksum: false,
-            fast_free_rpc: false,
+            fast_free_tx: false,
             tcp_lro: false,
             rss_toeplitz_key: None,
             _rss_key: rss_key,
@@ -735,7 +735,7 @@ impl Port {
             rss_key_len,
             tcp_segmentation: u8::from(config.tcp_segmentation),
             checksum_offload: u8::from(config.checksum_offload),
-            fast_free_rpc: u8::from(config.fast_free_rpc),
+            fast_free_tx: u8::from(config.fast_free_tx),
             tcp_lro: u8::from(config.tcp_lro),
             rss_key: inner
                 ._rss_key
@@ -782,7 +782,7 @@ impl Port {
         inner.tx_checksum = checksums & 2 != 0;
         inner.rx_ipv4_checksum = checksums & 4 != 0;
         inner.tx_ipv4_checksum = checksums & 8 != 0;
-        inner.fast_free_rpc = checksums & 16 != 0;
+        inner.fast_free_tx = checksums & 16 != 0;
         inner.tcp_lro = checksums & 32 != 0;
         if u64::from(config.mbufs_per_queue) <= u64::from(rx_desc) + u64::from(tx_desc) {
             return Err(invalid(&format!(
@@ -854,7 +854,7 @@ impl Port {
             // SAFETY: started port with this queue configured.
             unsafe { tx_ipv4_checksum_check(port, queue) }.is_ok()
         });
-        inner.fast_free_rpc &= (0..config.queues).all(|queue| {
+        inner.fast_free_tx &= (0..config.queues).all(|queue| {
             // SAFETY: started port with this queue configured.
             unsafe { fast_free_check(port, queue) }.is_ok()
         });
@@ -931,8 +931,8 @@ impl Port {
     }
 
     /// Whether single-segment `MBUF_FAST_FREE` RPC mode is active on every queue.
-    pub fn fast_free_rpc(&self) -> bool {
-        self.inner.fast_free_rpc
+    pub fn fast_free_tx(&self) -> bool {
+        self.inner.fast_free_tx
     }
 
     /// Whether hardware TCP LRO (`RTE_ETH_RX_OFFLOAD_TCP_LRO`) is active on every queue.
@@ -1374,8 +1374,8 @@ impl QueueHandle {
         if self.port.tx_ipv4_checksum {
             io.enable_tx_ipv4_checksum()?;
         }
-        if self.port.fast_free_rpc {
-            io.enable_fast_free_rpc()?;
+        if self.port.fast_free_tx {
+            io.enable_fast_free_tx()?;
         }
         if self.port.tcp_lro {
             io.enable_rx_lro()?;
@@ -1583,9 +1583,9 @@ impl HostedQueue {
         self.io.set_tx_copybreak(bytes);
     }
 
-    /// See `Dpdk::fast_free_rpc`.
-    pub fn fast_free_rpc(&self) -> bool {
-        self.io.fast_free_rpc()
+    /// See `Dpdk::fast_free_tx`.
+    pub fn fast_free_tx(&self) -> bool {
+        self.io.fast_free_tx()
     }
 
     /// See `Dpdk::rx_lro`.
@@ -1593,21 +1593,21 @@ impl HostedQueue {
         self.io.rx_lro()
     }
 
-    /// See `Dpdk::rpc_flow_marks_len`.
-    pub fn rpc_flow_marks_len(&self) -> usize {
-        self.io.rpc_flow_marks_len()
+    /// See `Dpdk::fast_path_flow_marks_len`.
+    pub fn fast_path_flow_marks_len(&self) -> usize {
+        self.io.fast_path_flow_marks_len()
     }
 }
 
 impl Drop for HostedQueue {
     fn drop(&mut self) {
-        if self.io.rpc_flow_marks_len() != 0 {
+        if self.io.fast_path_flow_marks_len() != 0 {
             let _serial = self
                 .port
                 .flow_lock
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            self.io.clear_rpc_flow_marks();
+            self.io.clear_fast_path_flow_marks();
         }
     }
 }
@@ -1765,8 +1765,8 @@ impl PacketIo for HostedQueue {
         self.io.tx_chunk_source()
     }
     #[inline]
-    fn rpc_burst_supported(&self) -> bool {
-        self.io.rpc_burst_supported()
+    fn fast_path_burst_supported(&self) -> bool {
+        self.io.fast_path_burst_supported()
     }
     #[inline]
     fn rx_next_batch_hint(&mut self, max: usize) -> Option<usize> {
@@ -1795,19 +1795,19 @@ impl PacketIo for HostedQueue {
         self.io.promote_rx_slot_with_metadata(slot_token)
     }
     #[inline]
-    fn transmit_rpc_copy_staged(
+    fn transmit_fast_path_copy_staged(
         &mut self,
         header: &[u8],
         payload: &[u8],
-        flags: RpcTxFlags,
+        flags: FastPathTxFlags,
     ) -> Result<TxOutcome, TransmitError> {
-        self.io.transmit_rpc_copy_staged(header, payload, flags)
+        self.io.transmit_fast_path_copy_staged(header, payload, flags)
     }
     #[inline]
-    fn flush_rpc_staged(&mut self) -> io::Result<usize> {
-        self.io.flush_rpc_staged()
+    fn flush_fast_path_staged(&mut self) -> io::Result<usize> {
+        self.io.flush_fast_path_staged()
     }
-    fn install_rpc_flow_mark(
+    fn install_fast_path_flow_mark(
         &mut self,
         local_ip: Ipv4Addr,
         remote_ip: Ipv4Addr,
@@ -1821,15 +1821,15 @@ impl PacketIo for HostedQueue {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         self.io
-            .install_rpc_flow_mark(local_ip, remote_ip, local_port, remote_port, mark)
+            .install_fast_path_flow_mark(local_ip, remote_ip, local_port, remote_port, mark)
     }
-    fn remove_rpc_flow_mark(&mut self, handle: u64) {
+    fn remove_fast_path_flow_mark(&mut self, handle: u64) {
         let _serial = self
             .port
             .flow_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        self.io.remove_rpc_flow_mark(handle);
+        self.io.remove_fast_path_flow_mark(handle);
     }
 }
 

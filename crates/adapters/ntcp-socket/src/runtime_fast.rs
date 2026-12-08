@@ -8,23 +8,23 @@
 
 use super::*;
 use ntcp::{
-    HotRpcConn, RPC_FLAG_ACK_PENDING, RPC_FLAG_TIMESTAMPS, RPC_NONE_U16, RpcDemuxKey,
-    RpcExtractedFlight, RpcPipeRxOutcome,
+    HotFastPathConn, FAST_PATH_FLAG_ACK_PENDING, FAST_PATH_FLAG_TIMESTAMPS, FAST_PATH_NONE_U16, FastPathDemuxKey,
+    FastPathExtractedFlight, FastPathPipeRxOutcome,
 };
 use ntcp_host::{
-    EgressPrefix, RPC_ETH_IPV4_LEN, RPC_IPV4_LEN, emit_tx_eth_ipv4_34b_with_csum,
+    EgressPrefix, FAST_PATH_ETH_IPV4_LEN, FAST_PATH_IPV4_LEN, emit_tx_eth_ipv4_34b_with_csum,
     emit_tx_ipv4_20b_with_csum, validate_rx_eth_ipv4_tcp_sw_l4, validate_rx_ipv4_tcp,
 };
-use ntcp_io::{RpcTxFlags, RxBurstSlot, RxFrame, TransmitError, TxOutcome};
-use ntcp_rpc_fast::{
-    ConnTxFifo, HandoffOutcome, HandoffTracker, LazyRpcDelayedAckRing, LazyRpcRetxRing,
-    PendingFastRx, PendingIcmpPtb, RPC_RETX_SLOT_BYTES, RpcClockCache, RpcDelayedAckRing,
+use ntcp_io::{FastPathTxFlags, RxBurstSlot, RxFrame, TransmitError, TxOutcome};
+use ntcp_fast_path::{
+    ConnTxFifo, HandoffOutcome, HandoffTracker, LazyFastPathDelayedAckRing, LazyFastPathRetxRing,
+    PendingFastRx, PendingIcmpPtb, FAST_PATH_RETX_SLOT_BYTES, FastPathClockCache, FastPathDelayedAckRing,
     complete_tcp_checksum_from_pseudo, copy_small_slice, sync_core_slot_to_cold, ticks_from_us,
 };
 
 const FAST_RX_BURST_CAP: usize = 32;
 const FAST_REGRADUATE_MAX_FLIGHTS: usize = 64;
-const FAST_REGRADUATE_MAX_BYTES: usize = FAST_REGRADUATE_MAX_FLIGHTS * RPC_RETX_SLOT_BYTES;
+const FAST_REGRADUATE_MAX_BYTES: usize = FAST_REGRADUATE_MAX_FLIGHTS * FAST_PATH_RETX_SLOT_BYTES;
 const FAST_SMALL_IO_RESET_BYTES: usize = 256;
 const FAST_BULK_STRIKE_LIMIT: u8 = 2;
 
@@ -45,14 +45,14 @@ pub(super) struct SocketFastStats {
 pub(super) struct SocketFastState {
     max_connections: usize,
     initialized: bool,
-    retx_ring: LazyRpcRetxRing,
-    delack_ring: LazyRpcDelayedAckRing,
+    retx_ring: LazyFastPathRetxRing,
+    delack_ring: LazyFastPathDelayedAckRing,
     conn_tx_fifo: Vec<ConnTxFifo>,
     pending_rx: Vec<PendingFastRx>,
     conn_delack_slot: Vec<u16>,
     handoff: HandoffTracker,
     deferred_close: Vec<ConnectionId>,
-    clock_cache: RpcClockCache,
+    clock_cache: FastPathClockCache,
     burst_slots: Vec<RxBurstSlot>,
     grad_payload_scratch: Vec<u8>,
     pub(super) last_now: u64,
@@ -66,14 +66,14 @@ impl SocketFastState {
         Self {
             max_connections,
             initialized: false,
-            retx_ring: LazyRpcRetxRing::for_connections(max_connections),
-            delack_ring: LazyRpcDelayedAckRing::for_connections(max_connections),
+            retx_ring: LazyFastPathRetxRing::for_connections(max_connections),
+            delack_ring: LazyFastPathDelayedAckRing::for_connections(max_connections),
             conn_tx_fifo: Vec::new(),
             pending_rx: Vec::new(),
             conn_delack_slot: Vec::new(),
             handoff: HandoffTracker::default(),
             deferred_close: Vec::new(),
-            clock_cache: RpcClockCache::new(),
+            clock_cache: FastPathClockCache::new(),
             burst_slots: Vec::new(),
             grad_payload_scratch: Vec::new(),
             last_now: 0,
@@ -115,14 +115,14 @@ impl SocketFastState {
         }
         let idx = core_slot as usize;
         endpoint
-            .rpc_slot_hot(core_slot)
+            .fast_path_slot_hot(core_slot)
             .is_some_and(|h| h.fast_ok() || h.has_flight())
             || self.conn_tx_fifo.get(idx).is_some_and(|f| !f.is_empty())
             || self.pending_rx.get(idx).is_some_and(|p| !p.is_empty())
             || self
                 .conn_delack_slot
                 .get(idx)
-                .is_some_and(|&slot| slot != RPC_NONE_U16)
+                .is_some_and(|&slot| slot != FAST_PATH_NONE_U16)
             || self.handoff.is_pending(core_slot)
     }
 
@@ -159,7 +159,7 @@ impl SocketFastState {
         if conn_delack_slot.try_reserve_exact(n).is_err() {
             return false;
         }
-        conn_delack_slot.resize(n, RPC_NONE_U16);
+        conn_delack_slot.resize(n, FAST_PATH_NONE_U16);
 
         let Ok(handoff) = HandoffTracker::try_new(n) else {
             return false;
@@ -192,8 +192,8 @@ impl SocketFastState {
             self.conn_delack_slot.get_mut(idx),
         ) {
             let dslot = *dslot_ref;
-            if dslot != RPC_NONE_U16 {
-                *dslot_ref = RPC_NONE_U16;
+            if dslot != FAST_PATH_NONE_U16 {
+                *dslot_ref = FAST_PATH_NONE_U16;
                 ring.retire(dslot);
             }
         }
@@ -211,8 +211,8 @@ impl SocketFastState {
             self.conn_delack_slot.get_mut(idx),
         ) {
             let dslot = *dslot_ref;
-            if dslot != RPC_NONE_U16 {
-                *dslot_ref = RPC_NONE_U16;
+            if dslot != FAST_PATH_NONE_U16 {
+                *dslot_ref = FAST_PATH_NONE_U16;
                 ring.retire(dslot);
             }
         }
@@ -263,12 +263,12 @@ impl Owner {
 
     /// Fast-aware equivalent of `Endpoint::stream_writable(cid, Some(lowat))`
     /// matching Linux `tcp_poll` / `Connection::stream_writable` bit-for-bit
-    /// without demoting `RPC_FAST_OK`.
+    /// without demoting `FAST_PATH_OK`.
     #[inline]
     pub(super) fn fast_aware_stream_writable(&self, cid: ConnectionId, lowat: u32) -> Result<bool> {
         let core_slot = cid.index() as u32;
         if self.fast.initialized
-            && let Some(hot) = self.endpoint.rpc_slot_hot(core_slot)
+            && let Some(hot) = self.endpoint.fast_path_slot_hot(core_slot)
             && (hot.fast_ok() || hot.has_flight())
         {
             if lowat == 0 {
@@ -288,12 +288,12 @@ impl Owner {
     }
 
     /// 2-strike Bulk hysteresis: suppress fast-path re-graduation after 2
-    /// consecutive `> RPC_RETX_SLOT_BYTES` ops until a small `<= 256 B` op
+    /// consecutive `> FAST_PATH_RETX_SLOT_BYTES` ops until a small `<= 256 B` op
     /// resets it (zero heap allocation, matching `ntcp-native`).
     #[inline]
     pub(super) fn note_socket_io_size(&mut self, id: u64, len: usize) {
         if let Some(s) = self.sockets.get_mut(&id) {
-            if len > RPC_RETX_SLOT_BYTES {
+            if len > FAST_PATH_RETX_SLOT_BYTES {
                 s.bulk_strikes = s.bulk_strikes.saturating_add(1).min(FAST_BULK_STRIKE_LIMIT);
             } else if len != 0 && len <= FAST_SMALL_IO_RESET_BYTES {
                 s.bulk_strikes = 0;
@@ -349,7 +349,7 @@ impl Owner {
     }
 
     /// Attempt lazy graduation (idle or with clean in-flight segments) of a
-    /// live established IPv4 socket onto `RPC_FAST_OK`. Zero clock reads.
+    /// live established IPv4 socket onto `FAST_PATH_OK`. Zero clock reads.
     pub(super) fn maybe_graduate_socket(&mut self, id: u64, cid: ConnectionId) -> bool {
         if !self.fast_path_supported() {
             return false;
@@ -357,20 +357,20 @@ impl Owner {
         let core_slot = cid.index() as u32;
         if self
             .endpoint
-            .rpc_slot_hot(core_slot)
-            .is_some_and(HotRpcConn::fast_ok)
+            .fast_path_slot_hot(core_slot)
+            .is_some_and(HotFastPathConn::fast_ok)
         {
             return true;
         }
         if !self.socket_fast_eligible(id, cid) {
             return false;
         }
-        let idle_candidate = self.endpoint.rpc_fast_candidate_quick(cid);
+        let idle_candidate = self.endpoint.fast_path_candidate_quick(cid);
         let flights_candidate = !idle_candidate
-            && self.endpoint.rpc_fast_candidate_with_flights_bounded_quick(
+            && self.endpoint.fast_path_candidate_with_flights_bounded_quick(
                 cid,
                 FAST_REGRADUATE_MAX_FLIGHTS as u16,
-                RPC_RETX_SLOT_BYTES as u16,
+                FAST_PATH_RETX_SLOT_BYTES as u16,
                 FAST_REGRADUATE_MAX_BYTES as u32,
             );
         if !idle_candidate && !flights_candidate {
@@ -386,7 +386,7 @@ impl Owner {
         let Some(host) = self.host.as_mut() else {
             return false;
         };
-        let Some(neigh_id) = host.rpc_prepare_fast_egress_with_peer_mac(
+        let Some(neigh_id) = host.fast_path_prepare_egress_with_peer_mac(
             &mut self.endpoint,
             cid,
             0,
@@ -396,8 +396,8 @@ impl Owner {
         };
         if self
             .endpoint
-            .rpc_slot_hot(core_slot)
-            .is_some_and(HotRpcConn::fast_ok)
+            .fast_path_slot_hot(core_slot)
+            .is_some_and(HotFastPathConn::fast_ok)
         {
             self.arm_delack_if_pending(core_slot, self.fast.last_now);
             self.fast.stats.graduations += 1;
@@ -409,7 +409,7 @@ impl Owner {
         let Some(mtu_payload) = self
             .host
             .as_ref()
-            .and_then(|h| h.rpc_egress_table())
+            .and_then(|h| h.fast_path_egress_table())
             .and_then(|t| t.get(neigh_id))
             .map(|p| p.mtu_payload)
         else {
@@ -427,7 +427,7 @@ impl Owner {
         if max_flights == 0 {
             return false;
         }
-        let buf_len = max_flights * RPC_RETX_SLOT_BYTES;
+        let buf_len = max_flights * FAST_PATH_RETX_SLOT_BYTES;
         let mut payload_buf = core::mem::take(&mut self.fast.grad_payload_scratch);
         if payload_buf.capacity() < buf_len
             && payload_buf
@@ -438,18 +438,18 @@ impl Owner {
             return false;
         }
         payload_buf.resize(buf_len, 0);
-        let mut extracted = [RpcExtractedFlight {
+        let mut extracted = [FastPathExtractedFlight {
             seq_start: 0,
             seq_end: 0,
             tx_instant: 0,
             payload_offset: 0,
             payload_len: 0,
         }; FAST_REGRADUATE_MAX_FLIGHTS];
-        let graduated = self.endpoint.rpc_graduate_with_cold_flights(
+        let graduated = self.endpoint.fast_path_graduate_with_cold_flights(
             cid,
             neigh_id,
             mtu_payload,
-            RPC_RETX_SLOT_BYTES as u16,
+            FAST_PATH_RETX_SLOT_BYTES as u16,
             &mut extracted[..max_flights],
             &mut payload_buf,
         );
@@ -485,22 +485,22 @@ impl Owner {
         true
     }
 
-    /// If a newly graduated connection entered `RPC_FAST_OK` with
-    /// `RPC_FLAG_ACK_PENDING` already set (from a prior cold delayed ACK),
+    /// If a newly graduated connection entered `FAST_PATH_OK` with
+    /// `FAST_PATH_FLAG_ACK_PENDING` already set (from a prior cold delayed ACK),
     /// ensure its delayed-ACK deadline is armed in `delack_ring`.
     fn arm_delack_if_pending(&mut self, core_slot: u32, now: u64) {
         let idx = core_slot as usize;
-        if self.fast.conn_delack_slot.get(idx).copied() != Some(RPC_NONE_U16) {
+        if self.fast.conn_delack_slot.get(idx).copied() != Some(FAST_PATH_NONE_U16) {
             return;
         }
         let pending = self
             .endpoint
-            .rpc_slot_hot(core_slot)
-            .is_some_and(|h| h.fast_ok() && (h.hot_flags & RPC_FLAG_ACK_PENDING) != 0);
+            .fast_path_slot_hot(core_slot)
+            .is_some_and(|h| h.fast_ok() && (h.hot_flags & FAST_PATH_FLAG_ACK_PENDING) != 0);
         if !pending {
             return;
         }
-        let ato_us = self.endpoint.rpc_delayed_ack_us(core_slot);
+        let ato_us = self.endpoint.fast_path_delayed_ack_us(core_slot);
         if ato_us == 0 {
             if !self.fast_emit_pure_ack(core_slot, now) {
                 self.fast.handoff.mark_pending(core_slot, true, true);
@@ -522,7 +522,7 @@ impl Owner {
         }
         if let Some(ev_slot) = evicted {
             if let Some(slot_ref) = self.fast.conn_delack_slot.get_mut(ev_slot as usize) {
-                *slot_ref = RPC_NONE_U16;
+                *slot_ref = FAST_PATH_NONE_U16;
             }
             if !self.fast_emit_pure_ack(ev_slot, now) {
                 self.fast.handoff.mark_pending(ev_slot, true, true);
@@ -560,17 +560,17 @@ impl Owner {
         match outcome {
             HandoffOutcome::Synced { .. } => {
                 // Clear cached `meta.neigh_id` so core `Endpoint::read`/
-                // `refresh` never auto-rearms `RPC_FAST_OK` without passing
+                // `refresh` never auto-rearms `FAST_PATH_OK` without passing
                 // `Owner::socket_fast_eligible` (SO_MARK, IP_PMTUDISC_DONT,
                 // TCP_NOTSENT_LOWAT, SO_TIMESTAMPING, read window ACKs).
-                let _ = self.endpoint.rpc_invalidate_slot(core_slot);
+                let _ = self.endpoint.fast_path_invalidate_slot(core_slot);
                 let pending_ptb = self.fast.handoff.take_pending_ptb(core_slot);
                 self.fast.handoff.clear(core_slot);
                 self.fast.stats.fast_handoffs += 1;
                 if let Some(ptb) = pending_ptb {
                     self.replay_pending_ptb(ptb, now);
                 }
-                if let Some(cid) = self.endpoint.rpc_connection_id(core_slot)
+                if let Some(cid) = self.endpoint.fast_path_connection_id(core_slot)
                     && let Some(sock_id) = self.connection_socket(cid)
                 {
                     self.touch(sock_id);
@@ -587,7 +587,7 @@ impl Owner {
         if let (Some(env), Some(host)) = (ptb.envelope, self.host.as_mut()) {
             if let Some(datagram) = env.datagram(&ptb.datagram) {
                 let _ = host.input_icmp_datagram(&mut self.endpoint, now, datagram);
-                if host.rpc_egress_table().is_none() && self.fast.has_live_state() {
+                if host.fast_path_egress_table().is_none() && self.fast.has_live_state() {
                     let _ = self.sync_all_fast_to_cold(now);
                 }
             }
@@ -690,7 +690,7 @@ impl Owner {
                     // Match `Connection::quote_in_window` / Linux `tcp_v4_err`:
                     // accept `SND.UNA <= seq <= SND.NXT` (including 0-flight pure
                     // ACKs quoting `seq == snd_nxt`, and live blocked flights).
-                    let in_window = self.endpoint.rpc_slot_hot(core_slot).is_none_or(|hot| {
+                    let in_window = self.endpoint.fast_path_slot_hot(core_slot).is_none_or(|hot| {
                         (!hot.fast_ok() && !hot.has_flight())
                             || q_seq.wrapping_sub(hot.snd_una) <= hot.snd_nxt.wrapping_sub(hot.snd_una)
                     });
@@ -791,7 +791,7 @@ impl Owner {
         if self
             .host
             .as_ref()
-            .is_some_and(|h| h.rpc_egress_table().is_none())
+            .is_some_and(|h| h.fast_path_egress_table().is_none())
             && self.fast.has_live_state()
         {
             let _ = self.sync_all_fast_to_cold(now);
@@ -810,12 +810,12 @@ impl Owner {
             };
             let idx = core_slot as usize;
             if self.fast.conn_delack_slot.get(idx).copied() == Some(dslot) {
-                self.fast.conn_delack_slot[idx] = RPC_NONE_U16;
+                self.fast.conn_delack_slot[idx] = FAST_PATH_NONE_U16;
             }
             let ack_needed = self
                 .endpoint
-                .rpc_slot_hot(core_slot)
-                .is_some_and(|h| h.fast_ok() && (h.hot_flags & RPC_FLAG_ACK_PENDING) != 0);
+                .fast_path_slot_hot(core_slot)
+                .is_some_and(|h| h.fast_ok() && (h.hot_flags & FAST_PATH_FLAG_ACK_PENDING) != 0);
             if !ack_needed {
                 continue;
             }
@@ -829,7 +829,7 @@ impl Owner {
         // 2. Due retransmit / TLP / RTO PTOs: sync live flights to cold and arm
         //    the cold loss timer so `endpoint.on_timeout` immediately recovers.
         let timebase = self.endpoint.caller_timebase();
-        let min_pto_ticks = ticks_from_us(timebase, u64::from(self.endpoint.rpc_default_min_pto_us()));
+        let min_pto_ticks = ticks_from_us(timebase, u64::from(self.endpoint.fast_path_default_min_pto_us()));
         let needs_scan = self
             .fast
             .retx_ring
@@ -848,7 +848,7 @@ impl Owner {
                 |cs| handoff.is_pending(cs),
                 |cs| {
                     let due = endpoint
-                        .rpc_flight_pto_deadline(cs)
+                        .fast_path_flight_pto_deadline(cs)
                         .is_some_and(|deadline| now >= deadline);
                     if due {
                         expired.push(cs);
@@ -888,7 +888,7 @@ impl Owner {
             .fast
             .delack_ring
             .as_ref()
-            .and_then(RpcDelayedAckRing::earliest_deadline)
+            .and_then(FastPathDelayedAckRing::earliest_deadline)
         {
             consider(d);
         }
@@ -898,8 +898,8 @@ impl Owner {
             let timebase = self.endpoint.caller_timebase();
             if ring.live_count() <= 16 {
                 if let Some(d) = ring.earliest_exact_deadline(|cs, tx_instant| {
-                    self.endpoint.rpc_flight_pto_deadline(cs).or_else(|| {
-                        let pto_us = self.endpoint.rpc_effective_pto_us(cs);
+                    self.endpoint.fast_path_flight_pto_deadline(cs).or_else(|| {
+                        let pto_us = self.endpoint.fast_path_effective_pto_us(cs);
                         Some(tx_instant.saturating_add(ticks_from_us(timebase, u64::from(pto_us))))
                     })
                 }) {
@@ -907,7 +907,7 @@ impl Owner {
                 }
             } else if let Some(oldest) = ring.oldest_live_tx_instant() {
                 let min_pto =
-                    ticks_from_us(timebase, u64::from(self.endpoint.rpc_default_min_pto_us()));
+                    ticks_from_us(timebase, u64::from(self.endpoint.fast_path_default_min_pto_us()));
                 consider(oldest.saturating_add(min_pto));
             }
         }
@@ -922,7 +922,7 @@ impl Owner {
         }
         let mut remaining = false;
         if let Some(eth) = self.ports.first_mut().and_then(|p| p.ethernet.as_mut()) {
-            remaining = eth.io.flush_rpc_staged()? != 0;
+            remaining = eth.io.flush_fast_path_staged()? != 0;
         }
         self.fast.tx_staged_since_flush = remaining;
         Ok(())
@@ -942,14 +942,14 @@ impl Owner {
         if self.backend_mark_nonzero && self.set_backend_mark(0).is_err() {
             return FastTxWireResult::Fallback;
         }
-        let ip_total_len = (RPC_IPV4_LEN + tcp_hdr.len() + payload.len()) as u16;
+        let ip_total_len = (FAST_PATH_IPV4_LEN + tcp_hdr.len() + payload.len()) as u16;
         if is_ip_layer {
-            let mut frame = [0u8; RPC_IPV4_LEN + 32 + RPC_RETX_SLOT_BYTES];
-            let mut ip_hdr = [0u8; RPC_IPV4_LEN];
+            let mut frame = [0u8; FAST_PATH_IPV4_LEN + 32 + FAST_PATH_RETX_SLOT_BYTES];
+            let mut ip_hdr = [0u8; FAST_PATH_IPV4_LEN];
             emit_tx_ipv4_20b_with_csum(prefix, ipv4_dst_be, ip_total_len, false, &mut ip_hdr);
-            frame[..RPC_IPV4_LEN].copy_from_slice(&ip_hdr);
-            let tcp_end = RPC_IPV4_LEN + tcp_hdr.len();
-            frame[RPC_IPV4_LEN..tcp_end].copy_from_slice(tcp_hdr);
+            frame[..FAST_PATH_IPV4_LEN].copy_from_slice(&ip_hdr);
+            let tcp_end = FAST_PATH_IPV4_LEN + tcp_hdr.len();
+            frame[FAST_PATH_IPV4_LEN..tcp_end].copy_from_slice(tcp_hdr);
             if !payload.is_empty() {
                 copy_small_slice(&mut frame[tcp_end..tcp_end + payload.len()], payload);
             }
@@ -981,30 +981,30 @@ impl Owner {
         }
 
         // Layer-2 Ethernet (`AfPacket` or external `EthernetPacketIo`).
-        let mut eth_ip_hdr = [0u8; RPC_ETH_IPV4_LEN];
+        let mut eth_ip_hdr = [0u8; FAST_PATH_ETH_IPV4_LEN];
         emit_tx_eth_ipv4_34b_with_csum(prefix, ipv4_dst_be, ip_total_len, false, &mut eth_ip_hdr);
-        let raw_len = RPC_ETH_IPV4_LEN + tcp_hdr.len() + payload.len();
+        let raw_len = FAST_PATH_ETH_IPV4_LEN + tcp_hdr.len() + payload.len();
         let Some(eth) = self.ports[0].ethernet.as_mut() else {
             return FastTxWireResult::Fallback;
         };
-        if self.fast.in_run_loop && eth.io.rpc_burst_supported() {
+        if self.fast.in_run_loop && eth.io.fast_path_burst_supported() {
             let staged = if raw_len < 60 {
                 let mut padded = [0u8; 60];
-                padded[..RPC_ETH_IPV4_LEN].copy_from_slice(&eth_ip_hdr);
-                let tcp_end = RPC_ETH_IPV4_LEN + tcp_hdr.len();
-                padded[RPC_ETH_IPV4_LEN..tcp_end].copy_from_slice(tcp_hdr);
+                padded[..FAST_PATH_ETH_IPV4_LEN].copy_from_slice(&eth_ip_hdr);
+                let tcp_end = FAST_PATH_ETH_IPV4_LEN + tcp_hdr.len();
+                padded[FAST_PATH_ETH_IPV4_LEN..tcp_end].copy_from_slice(tcp_hdr);
                 if !payload.is_empty() {
                     padded[tcp_end..raw_len].copy_from_slice(payload);
                 }
                 eth.io
-                    .transmit_rpc_copy_staged(&padded, &[], RpcTxFlags::default())
+                    .transmit_fast_path_copy_staged(&padded, &[], FastPathTxFlags::default())
             } else {
-                let mut hdr = [0u8; RPC_ETH_IPV4_LEN + 32];
-                let hdr_len = RPC_ETH_IPV4_LEN + tcp_hdr.len();
-                hdr[..RPC_ETH_IPV4_LEN].copy_from_slice(&eth_ip_hdr);
-                hdr[RPC_ETH_IPV4_LEN..hdr_len].copy_from_slice(tcp_hdr);
+                let mut hdr = [0u8; FAST_PATH_ETH_IPV4_LEN + 32];
+                let hdr_len = FAST_PATH_ETH_IPV4_LEN + tcp_hdr.len();
+                hdr[..FAST_PATH_ETH_IPV4_LEN].copy_from_slice(&eth_ip_hdr);
+                hdr[FAST_PATH_ETH_IPV4_LEN..hdr_len].copy_from_slice(tcp_hdr);
                 eth.io
-                    .transmit_rpc_copy_staged(&hdr[..hdr_len], payload, RpcTxFlags::default())
+                    .transmit_fast_path_copy_staged(&hdr[..hdr_len], payload, FastPathTxFlags::default())
             };
             match staged {
                 Ok(TxOutcome::Submitted) => {
@@ -1021,10 +1021,10 @@ impl Owner {
             }
         }
         let wire_len = raw_len.max(60);
-        let mut frame = [0u8; RPC_ETH_IPV4_LEN + 32 + RPC_RETX_SLOT_BYTES];
-        frame[..RPC_ETH_IPV4_LEN].copy_from_slice(&eth_ip_hdr);
-        let tcp_end = RPC_ETH_IPV4_LEN + tcp_hdr.len();
-        frame[RPC_ETH_IPV4_LEN..tcp_end].copy_from_slice(tcp_hdr);
+        let mut frame = [0u8; FAST_PATH_ETH_IPV4_LEN + 32 + FAST_PATH_RETX_SLOT_BYTES];
+        frame[..FAST_PATH_ETH_IPV4_LEN].copy_from_slice(&eth_ip_hdr);
+        let tcp_end = FAST_PATH_ETH_IPV4_LEN + tcp_hdr.len();
+        frame[FAST_PATH_ETH_IPV4_LEN..tcp_end].copy_from_slice(tcp_hdr);
         if !payload.is_empty() {
             copy_small_slice(&mut frame[tcp_end..raw_len], payload);
         }
@@ -1061,8 +1061,8 @@ impl Owner {
         unread_segs: u16,
     ) -> bool {
         let Some((prefix, is_ip_layer)) = self.host.as_ref().and_then(|h| {
-            let table = h.rpc_egress_table()?;
-            let neigh_id = self.endpoint.rpc_slot_hot(core_slot)?.neigh_id;
+            let table = h.fast_path_egress_table()?;
+            let neigh_id = self.endpoint.fast_path_slot_hot(core_slot)?.neigh_id;
             Some((*table.get(neigh_id)?, table.is_ip_layer()))
         }) else {
             return false;
@@ -1072,7 +1072,7 @@ impl Owner {
         let now_us = self.fast.clock_cache.now_us(now, timebase);
         let ts_tick = self.fast.clock_cache.ts_tick(now, timebase, granularity);
         let mut tcp_hdr = [0u8; 32];
-        let Ok(prepared) = self.endpoint.rpc_tx_pure_ack_prepare_pipelined(
+        let Ok(prepared) = self.endpoint.fast_path_tx_pure_ack_prepare_pipelined(
             core_slot,
             now_us,
             ts_tick,
@@ -1092,7 +1092,7 @@ impl Owner {
             &[],
         ) {
             FastTxWireResult::Submitted => {
-                let _ = self.endpoint.rpc_tx_pure_ack_commit_pipelined(prepared);
+                let _ = self.endpoint.fast_path_tx_pure_ack_commit_pipelined(prepared);
                 self.fast.retire_delack(core_slot);
                 self.fast.stats.fast_tx_pure_acks += 1;
                 true
@@ -1111,7 +1111,7 @@ impl Owner {
         payload: &[u8],
         now: u64,
     ) -> bool {
-        if payload.is_empty() || payload.len() > RPC_RETX_SLOT_BYTES {
+        if payload.is_empty() || payload.len() > FAST_PATH_RETX_SLOT_BYTES {
             return false;
         }
         if !self.maybe_graduate_socket(id, cid) {
@@ -1119,7 +1119,7 @@ impl Owner {
         }
         let core_slot = cid.index() as u32;
         let (mss, has_flight, neigh_id) = {
-            let Some(hot) = self.endpoint.rpc_slot_hot(core_slot) else {
+            let Some(hot) = self.endpoint.fast_path_slot_hot(core_slot) else {
                 return false;
             };
             if !hot.fast_ok() {
@@ -1159,8 +1159,8 @@ impl Owner {
             }
             if !self
                 .endpoint
-                .rpc_slot_hot(core_slot)
-                .is_some_and(HotRpcConn::fast_ok)
+                .fast_path_slot_hot(core_slot)
+                .is_some_and(HotFastPathConn::fast_ok)
             {
                 return false;
             }
@@ -1174,7 +1174,7 @@ impl Owner {
             }
         }
         let Some((prefix, is_ip_layer)) = self.host.as_ref().and_then(|h| {
-            let table = h.rpc_egress_table()?;
+            let table = h.fast_path_egress_table()?;
             Some((*table.get(neigh_id)?, table.is_ip_layer()))
         }) else {
             return false;
@@ -1190,7 +1190,7 @@ impl Owner {
             .get(idx)
             .map_or((0, 0), |p| (p.truesize(), p.frame_count_u16()));
         let mut tcp_hdr = [0u8; 32];
-        let Ok(prepared) = self.endpoint.rpc_tx_reply_prepare_pipelined(
+        let Ok(prepared) = self.endpoint.fast_path_tx_reply_prepare_pipelined(
             core_slot,
             now_us,
             ts_tick,
@@ -1216,7 +1216,7 @@ impl Owner {
             FastTxWireResult::Submitted => {
                 let seq_start = prepared.seq_start;
                 let seq_end = prepared.seq_end;
-                let _ = self.endpoint.rpc_tx_reply_commit_pipelined(prepared);
+                let _ = self.endpoint.fast_path_tx_reply_commit_pipelined(prepared);
                 let ring = self
                     .fast
                     .retx_ring
@@ -1255,7 +1255,7 @@ impl Owner {
         let eligible_op = self.fast_path_supported()
             && send.accepted == 0
             && remaining != 0
-            && remaining <= RPC_RETX_SLOT_BYTES
+            && remaining <= FAST_PATH_RETX_SLOT_BYTES
             && send.flags & (MSG_MORE | MSG_EOR | MSG_OOB | MSG_ZEROCOPY | MSG_FASTOPEN) == 0
             && send.bits == 0
             && !send.zerocopy
@@ -1280,7 +1280,7 @@ impl Owner {
             return Ok(false);
         }
         let core_slot = cid.index() as u32;
-        let (mss, has_flight) = match self.endpoint.rpc_slot_hot(core_slot) {
+        let (mss, has_flight) = match self.endpoint.fast_path_slot_hot(core_slot) {
             Some(hot) if hot.fast_ok() => (hot.mss, hot.has_flight()),
             _ => {
                 if self.fast.has_slot_state(&self.endpoint, core_slot) {
@@ -1301,7 +1301,7 @@ impl Owner {
             }
             return Ok(false);
         }
-        let mut stack_buf = [0u8; RPC_RETX_SLOT_BYTES];
+        let mut stack_buf = [0u8; FAST_PATH_RETX_SLOT_BYTES];
         send.copy_chunk_into(&mut stack_buf[..remaining])?;
         let now = self.clock()?;
         self.endpoint.advance_clock(now).map_err(engine)?;
@@ -1319,17 +1319,17 @@ impl Owner {
     }
 
     /// Core fast-path RX processor shared by burst Ethernet and scalar IP/Eth.
-    /// Returns `true` if the segment was completely handled on `RPC_FAST_OK`.
+    /// Returns `true` if the segment was completely handled on `FAST_PATH_OK`.
     fn try_fast_rx_tcp(
         &mut self,
         core_slot: u32,
-        key: RpcDemuxKey,
+        key: FastPathDemuxKey,
         tcp_bytes: &[u8],
         now: u64,
     ) -> bool {
         let idx = core_slot as usize;
-        let (has_ts, mss) = match self.endpoint.rpc_slot_hot(core_slot) {
-            Some(hot) if hot.fast_ok() => ((hot.hot_flags & RPC_FLAG_TIMESTAMPS) != 0, hot.mss),
+        let (has_ts, mss) = match self.endpoint.fast_path_slot_hot(core_slot) {
+            Some(hot) if hot.fast_ok() => ((hot.hot_flags & FAST_PATH_FLAG_TIMESTAMPS) != 0, hot.mss),
             _ => return false,
         };
         let hdr_len = if has_ts { 32 } else { 20 };
@@ -1341,10 +1341,10 @@ impl Owner {
             return false;
         }
         // Pre-validate receive capacity and fallibly pre-allocate payload buffer
-        // BEFORE mutating `HotRpcConn` so OOM or buffer-full leaves TCP untouched.
+        // BEFORE mutating `HotFastPathConn` so OOM or buffer-full leaves TCP untouched.
         let mut payload_buf = Vec::new();
         if req_len != 0 {
-            let Some(cid) = self.endpoint.rpc_connection_id(core_slot) else {
+            let Some(cid) = self.endpoint.fast_path_connection_id(core_slot) else {
                 return false;
             };
             let Ok((_, rcv_cap)) = self.endpoint.buffer_capacities(cid) else {
@@ -1365,9 +1365,9 @@ impl Owner {
         let now_us = self.fast.clock_cache.now_us(now, timebase);
         match self
             .endpoint
-            .rpc_rx_accept_pipelined(core_slot, now_us, key, tcp_bytes)
+            .fast_path_rx_accept_pipelined(core_slot, now_us, key, tcp_bytes)
         {
-            RpcPipeRxOutcome::FastData {
+            FastPathPipeRxOutcome::FastData {
                 payload_offset,
                 payload_len,
                 acked_to,
@@ -1395,8 +1395,8 @@ impl Owner {
                         self.fast.handoff.mark_pending(core_slot, true, true);
                         let _ = self.sync_fast_slot_to_cold(core_slot, now);
                     }
-                } else if self.fast.conn_delack_slot[idx] == RPC_NONE_U16 {
-                    let ato_us = self.endpoint.rpc_delayed_ack_us(core_slot);
+                } else if self.fast.conn_delack_slot[idx] == FAST_PATH_NONE_U16 {
+                    let ato_us = self.endpoint.fast_path_delayed_ack_us(core_slot);
                     if ato_us == 0 {
                         if !self.fast_emit_pure_ack(core_slot, now) {
                             self.fast.handoff.mark_pending(core_slot, true, true);
@@ -1417,7 +1417,7 @@ impl Owner {
                         if let Some(ev_slot) = evicted {
                             if let Some(slot_ref) = self.fast.conn_delack_slot.get_mut(ev_slot as usize)
                             {
-                                *slot_ref = RPC_NONE_U16;
+                                *slot_ref = FAST_PATH_NONE_U16;
                             }
                             if !self.fast_emit_pure_ack(ev_slot, now) {
                                 self.fast.handoff.mark_pending(ev_slot, true, true);
@@ -1426,7 +1426,7 @@ impl Owner {
                         }
                     }
                 }
-                if let Some(cid) = self.endpoint.rpc_connection_id(core_slot)
+                if let Some(cid) = self.endpoint.fast_path_connection_id(core_slot)
                     && let Some(sock_id) = self.connection_socket(cid)
                 {
                     if let Some(s) = self.sockets.get_mut(&sock_id) {
@@ -1437,7 +1437,7 @@ impl Owner {
                 self.fast.stats.fast_rx_data += 1;
                 true
             }
-            RpcPipeRxOutcome::FastPureAck {
+            FastPathPipeRxOutcome::FastPureAck {
                 acked_to,
                 acked_bytes,
                 in_flight_segs,
@@ -1453,7 +1453,7 @@ impl Owner {
                     );
                 }
                 if acked_bytes != 0
-                    && let Some(cid) = self.endpoint.rpc_connection_id(core_slot)
+                    && let Some(cid) = self.endpoint.fast_path_connection_id(core_slot)
                     && let Some(sock_id) = self.connection_socket(cid)
                 {
                     self.touch(sock_id);
@@ -1461,7 +1461,7 @@ impl Owner {
                 self.fast.stats.fast_rx_acks += 1;
                 true
             }
-            RpcPipeRxOutcome::SlowPath(_) => false,
+            FastPathPipeRxOutcome::SlowPath(_) => false,
         }
     }
 
@@ -1484,7 +1484,7 @@ impl Owner {
             return Ok(false);
         }
         let Some((local_ipv4_be, is_ip_layer)) = self.host.as_ref().and_then(|h| {
-            let table = h.rpc_egress_table()?;
+            let table = h.fast_path_egress_table()?;
             Some((table.local_ipv4_be(), table.is_ip_layer()))
         }) else {
             return Ok(false);
@@ -1512,11 +1512,11 @@ impl Owner {
             l2l3.tcp_bytes[3],
         ])
         .rotate_left(16);
-        let key = RpcDemuxKey {
+        let key = FastPathDemuxKey {
             peer_ipv4_be: l2l3.peer_ipv4_be,
             wire_ports,
         };
-        let Some(core_slot) = self.endpoint.rpc_demux_lookup(0, 0, key) else {
+        let Some(core_slot) = self.endpoint.fast_path_demux_lookup(0, 0, key) else {
             return Ok(false);
         };
         let now = self.clock().map_err(std::io::Error::from_raw_os_error)?;
@@ -1539,11 +1539,11 @@ impl Owner {
                 .ports
                 .first()
                 .and_then(|p| p.ethernet.as_ref())
-                .is_some_and(|e| e.io.rpc_burst_supported())
+                .is_some_and(|e| e.io.fast_path_burst_supported())
             && self
                 .host
                 .as_ref()
-                .and_then(|h| h.rpc_egress_table())
+                .and_then(|h| h.fast_path_egress_table())
                 .is_some_and(|t| !t.is_ip_layer())
     }
 
@@ -1562,7 +1562,7 @@ impl Owner {
             self.fast.burst_slots.resize(cap, RxBurstSlot::default());
         }
         let Some((local_mac, local_ipv4_be)) = self.host.as_ref().and_then(|h| {
-            let table = h.rpc_egress_table()?;
+            let table = h.fast_path_egress_table()?;
             Some((table.local_mac(), table.local_ipv4_be()))
         }) else {
             return Ok(());
@@ -1614,13 +1614,13 @@ impl Owner {
                             l2l3.tcp_bytes[3],
                         ])
                         .rotate_left(16);
-                        let key = RpcDemuxKey {
+                        let key = FastPathDemuxKey {
                             peer_ipv4_be: l2l3.peer_ipv4_be,
                             wire_ports,
                         };
                         if let Some(core_slot) =
                             self.endpoint
-                                .rpc_demux_lookup(desc.fdir_mark, desc.rss_hash, key)
+                                .fast_path_demux_lookup(desc.fdir_mark, desc.rss_hash, key)
                         {
                             if !self.fast.is_handoff_pending(core_slot)
                                 && self.try_fast_rx_tcp(core_slot, key, l2l3.tcp_bytes, now)
@@ -1706,9 +1706,9 @@ impl Owner {
         let is_read_to = read_to.is_some();
         let wnd_check = !peek
             && want != 0
-            && self.endpoint.rpc_slot_hot(core_slot).is_some_and(|hot| {
+            && self.endpoint.fast_path_slot_hot(core_slot).is_some_and(|hot| {
                 hot.fast_ok()
-                    && (hot.hot_flags & RPC_FLAG_ACK_PENDING) == 0
+                    && (hot.hot_flags & FAST_PATH_FLAG_ACK_PENDING) == 0
                     && hot.rcv_wnd_deficit != 0
             });
         // Hot path (`!peek && !read_to && !wnd_check`): single-pass consume.
@@ -1751,9 +1751,9 @@ impl Owner {
                 // `old < 1 << local_shift` or coalescing is disabled).
                 let (_, rcv_cap) = self.endpoint.buffer_capacities(cid).map_err(engine)?;
                 let (could_update, spilled) =
-                    self.endpoint.rpc_slot_hot(core_slot).map_or((false, false), |hot| {
+                    self.endpoint.fast_path_slot_hot(core_slot).map_or((false, false), |hot| {
                         if !hot.fast_ok()
-                            || (hot.hot_flags & RPC_FLAG_ACK_PENDING) != 0
+                            || (hot.hot_flags & FAST_PATH_FLAG_ACK_PENDING) != 0
                             || hot.rcv_wnd_deficit == 0
                         {
                             return (false, false);
@@ -1761,8 +1761,8 @@ impl Owner {
                         if hot.rcv_wnd_deficit == u16::MAX {
                             return (true, true);
                         }
-                        let local_shift = if (hot.hot_flags & ntcp::RPC_FLAG_SCALING) != 0 {
-                            (hot.hot_flags >> ntcp::RPC_LOCAL_SCALE_SHIFT) & 0xF
+                        let local_shift = if (hot.hot_flags & ntcp::FAST_PATH_FLAG_SCALING) != 0 {
+                            (hot.hot_flags >> ntcp::FAST_PATH_LOCAL_SCALE_SHIFT) & 0xF
                         } else {
                             0
                         };

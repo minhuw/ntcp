@@ -1312,16 +1312,16 @@ fn tso_enabled_network_uses_offer_fresh_for_single_segment_and_tso_for_multi_seg
         let before_aggregates = aggregates.get();
 
         // Small RPC (64 bytes): submitted directly via offer_fresh scalar path.
-        let rpc = [0x41u8; 64];
+        let fast_path = [0x41u8; 64];
         pair.client
-            .try_write(c, &rpc, WriteOptions::default())
+            .try_write(c, &fast_path, WriteOptions::default())
             .unwrap();
         let rep = pair.client.push(c, pair.now).unwrap();
         assert_eq!(rep.transmitted, 1);
         assert_eq!(scalars.get(), before_scalars + 1);
         assert_eq!(aggregates.get(), before_aggregates);
         assert_eq!(pair.client.counters().segmented, 0);
-        assert_eq!(read_all(&mut pair, s, rpc.len()), rpc);
+        assert_eq!(read_all(&mut pair, s, fast_path.len()), fast_path);
 
         // Exact 1 wire MSS (1448 bytes with timestamps): also stays scalar via offer_fresh.
         let one_mss = [0x42u8; 1448];

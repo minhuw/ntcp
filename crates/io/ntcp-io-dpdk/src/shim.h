@@ -67,17 +67,17 @@ uint16_t ntcp_dpdk_receive_burst(uint16_t port, uint16_t queue,
                                  uint64_t *poll_start_ns,
 #endif
                                  struct ntcp_rx_view *views);
-void ntcp_dpdk_fill_rpc_slots(struct rte_mbuf *const *packets, uint16_t count,
+void ntcp_dpdk_fill_fast_path_slots(struct rte_mbuf *const *packets, uint16_t count,
                               const void *pool, int l3_checksum, int l4_checksum,
                               struct ntcp_rx_burst_slot *slots);
-uint16_t ntcp_dpdk_receive_rpc_burst(uint16_t port, uint16_t queue,
+uint16_t ntcp_dpdk_receive_fast_path_burst(uint16_t port, uint16_t queue,
                                      struct rte_mbuf **packets, uint16_t count,
                                      const void *pool, int l3_checksum, int l4_checksum,
 #ifdef NTCP_RX_POLL_WINDOW
                                      uint64_t *poll_start_ns,
 #endif
                                      struct ntcp_rx_burst_slot *slots);
-void ntcp_dpdk_release_rpc_burst(struct rte_mbuf **packets, uint16_t count);
+void ntcp_dpdk_release_fast_path_burst(struct rte_mbuf **packets, uint16_t count);
 void ntcp_dpdk_packet_free(void *packet);
 void ntcp_dpdk_frame_free(void *packet);
 int ntcp_dpdk_rx_checksum_check(uint16_t port, uint16_t queue);
@@ -102,15 +102,15 @@ struct ntcp_rx_meta {
 int ntcp_dpdk_receive_meta(void *packet, const void *pool, int timestamp_offset,
                            uint64_t timestamp_flag, int l4_checksum, int rx_lro,
                            struct ntcp_rx_meta *out);
-int ntcp_dpdk_promote_rpc_slot(void *packet, const void *pool, int l4_checksum, int rx_lro,
+int ntcp_dpdk_promote_fast_path_slot(void *packet, const void *pool, int l4_checksum, int rx_lro,
                                struct ntcp_rx_meta *out);
-int ntcp_dpdk_transmit_rpc_copy_staged(uint16_t port, uint16_t queue,
+int ntcp_dpdk_transmit_fast_path_copy_staged(uint16_t port, uint16_t queue,
                                        struct ntcp_tx_stage *stage, void *pool,
                                        const uint8_t *header, size_t header_length,
                                        const uint8_t *payload, size_t payload_length,
                                        uint8_t ipv4_csum, uint8_t tcp_csum,
-                                       uint8_t fast_free_rpc);
-uint16_t ntcp_dpdk_flush_rpc_staged(uint16_t port, uint16_t queue,
+                                       uint8_t fast_free_tx);
+uint16_t ntcp_dpdk_flush_fast_path_staged(uint16_t port, uint16_t queue,
                                     struct ntcp_tx_stage *stage);
 void ntcp_dpdk_pool_geometry(const void *pool, uint32_t *element, uint32_t *cache,
                              uint32_t *size);
@@ -218,7 +218,7 @@ unsigned ntcp_dpdk_pool_in_use(const void *pool);
 int ntcp_dpdk_pool_free(void *pool);
 struct ntcp_port_config {
     uint16_t queues, rx_desc, tx_desc, mtu, mbuf_data_size;
-    uint8_t rx_timestamps, rss, rss_key_len, tcp_segmentation, checksum_offload, fast_free_rpc,
+    uint8_t rx_timestamps, rss, rss_key_len, tcp_segmentation, checksum_offload, fast_free_tx,
             tcp_lro;
     // Must stay valid until the port is closed: ethdev keeps the pointer.
     const uint8_t *rss_key;
@@ -242,7 +242,7 @@ int ntcp_dpdk_flow_ipv4(uint16_t port, uint32_t dst, uint8_t l4, uint8_t proto,
 void *ntcp_dpdk_flow_tcp_port(uint16_t port, uint32_t dst, uint16_t dst_port,
                               uint16_t mask, uint16_t queue, int *error, int *stage,
                               char *message, size_t capacity);
-void *ntcp_dpdk_flow_rpc_mark(uint16_t port, uint32_t src_ip_be, uint32_t dst_ip_be,
+void *ntcp_dpdk_flow_fast_path_mark(uint16_t port, uint32_t src_ip_be, uint32_t dst_ip_be,
                               uint16_t src_port_be, uint16_t dst_port_be,
                               uint32_t mark, uint16_t queue);
 int ntcp_dpdk_flow_destroy(uint16_t port, void *flow);

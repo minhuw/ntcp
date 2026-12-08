@@ -17717,11 +17717,11 @@ impl Connection {
     // -------------------------------------------------------------------------
 
     /// Fast O(1) hot-only TCP eligibility pre-check for RPC fast-path
-    /// graduation (`Endpoint::rpc_fast_candidate_quick`). Runs in a handful of
+    /// graduation (`Endpoint::fast_path_candidate_quick`). Runs in a handful of
     /// instructions before route/neighbor/egress preparation so ineligible or
     /// mid-flight cold connections pay zero egress-lookup cost.
     #[inline]
-    pub(crate) fn rpc_fast_eligible_quick(&self) -> bool {
+    pub(crate) fn fast_path_eligible_quick(&self) -> bool {
         if self.state != State::Established
             || !self.handshake_complete
             || self.shutdown
@@ -17803,13 +17803,13 @@ impl Connection {
     /// Fast O(1)-first TCP eligibility pre-check allowing `0..=max_flights`
     /// clean unacked single-segment original flights each `<= max_payload_per_flight`
     /// bytes and totaling at most `max_payload_bytes` (for
-    /// `Endpoint::rpc_fast_candidate_with_flights[_bounded]_quick`). Mirrors
-    /// every connection-side gate in `rpc_prepare_graduate_with_cold_flights`
+    /// `Endpoint::fast_path_fast_candidate_with_flights[_bounded]_quick`). Mirrors
+    /// every connection-side gate in `fast_path_prepare_graduate_with_cold_flights`
     /// so ineligible connections (e.g. GSO super-segments, oversized coalesced
     /// flights, partial-ACK splits, or post-RTO `sample_floor` flights) never
     /// trigger wasted egress lookups or graduation attempts.
     #[inline]
-    pub(crate) fn rpc_fast_eligible_with_flights_quick(
+    pub(crate) fn fast_path_eligible_with_flights_quick(
         &self,
         now: Instant,
         max_flights: u16,
@@ -17942,7 +17942,7 @@ impl Connection {
             return false;
         }
         let per_flight_limit =
-            crate::rpc_fast::rpc_flight_payload_limit(eff_mss, max_payload_per_flight);
+            crate::fast_path::fast_path_flight_payload_limit(eff_mss, max_payload_per_flight);
         self.rack.can_extract_clean_flights_quick(
             self.snd_una,
             self.snd_nxt,
@@ -17952,8 +17952,8 @@ impl Connection {
     }
 
     /// Evaluate all RPC fast-path eligibility invariants and build a 64-byte
-    /// [`crate::HotRpcConn`] snapshot plus cold graduation metadata when eligible.
-    pub(crate) fn rpc_fast_candidate(
+    /// [`crate::HotFastPathConn`] snapshot plus cold graduation metadata when eligible.
+    pub(crate) fn fast_path_candidate(
         &self,
         neigh_id: u16,
         path_mtu_payload: u16,
@@ -17961,8 +17961,8 @@ impl Connection {
         rto_min_16us: u16,
         ack_floor_quarter_us: u32,
         defer_pending_ack: bool,
-    ) -> Option<(crate::HotRpcConn, crate::rpc_fast::RpcCandidateMeta)> {
-        self.rpc_build_hot_candidate(
+    ) -> Option<(crate::HotFastPathConn, crate::fast_path::FastPathCandidateMeta)> {
+        self.fast_path_build_hot_candidate(
             neigh_id,
             path_mtu_payload,
             now,
@@ -17974,7 +17974,7 @@ impl Connection {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn rpc_build_hot_candidate(
+    fn fast_path_build_hot_candidate(
         &self,
         neigh_id: u16,
         path_mtu_payload: u16,
@@ -17983,18 +17983,18 @@ impl Connection {
         ack_floor_quarter_us: u32,
         defer_pending_ack: bool,
         allow_live_flights: bool,
-    ) -> Option<(crate::HotRpcConn, crate::rpc_fast::RpcCandidateMeta)> {
-        use crate::rpc_fast::{
-            HotRpcConn, RPC_FAST_OK, RPC_FLAG_ADAPTIVE_ACK, RPC_FLAG_ATO_AT_FLOOR,
-            RPC_FLAG_HAS_COLD, RPC_FLAG_HAS_SRTT, RPC_FLAG_HYSTART_ACTIVE, RPC_FLAG_NS_TIMEBASE,
-            RPC_FLAG_RCV_GROW_NEEDED, RPC_FLAG_RCV_TUNED, RPC_FLAG_RX_TIME_IN_META,
-            RPC_FLAG_SCALING, RPC_FLAG_TIMESTAMPS, RPC_FLAG_TX_CSUM_OFFLOAD,
-            RPC_FLAG_WND_THRESH_IS_MSS, RPC_FLAG_ZERO_RTT_BLOCKED, RPC_LOCAL_SCALE_SHIFT,
-            RPC_MIN_RTT_COLD, RPC_NONE_U16, RPC_PEER_SCALE_SHIFT, RPC_STATE_SHIFT,
-            RpcCandidateMeta,
+    ) -> Option<(crate::HotFastPathConn, crate::fast_path::FastPathCandidateMeta)> {
+        use crate::fast_path::{
+            HotFastPathConn, FAST_PATH_OK, FAST_PATH_FLAG_ADAPTIVE_ACK, FAST_PATH_FLAG_ATO_AT_FLOOR,
+            FAST_PATH_FLAG_HAS_COLD, FAST_PATH_FLAG_HAS_SRTT, FAST_PATH_FLAG_HYSTART_ACTIVE, FAST_PATH_FLAG_NS_TIMEBASE,
+            FAST_PATH_FLAG_RCV_GROW_NEEDED, FAST_PATH_FLAG_RCV_TUNED, FAST_PATH_FLAG_RX_TIME_IN_META,
+            FAST_PATH_FLAG_SCALING, FAST_PATH_FLAG_TIMESTAMPS, FAST_PATH_FLAG_TX_CSUM_OFFLOAD,
+            FAST_PATH_FLAG_WND_THRESH_IS_MSS, FAST_PATH_FLAG_ZERO_RTT_BLOCKED, FAST_PATH_LOCAL_SCALE_SHIFT,
+            FAST_PATH_MIN_RTT_COLD, FAST_PATH_NONE_U16, FAST_PATH_PEER_SCALE_SHIFT, FAST_PATH_STATE_SHIFT,
+            FastPathCandidateMeta,
         };
 
-        if neigh_id == RPC_NONE_U16
+        if neigh_id == FAST_PATH_NONE_U16
             || self.state != State::Established
             || !self.handshake_complete
             || self.shutdown
@@ -18169,44 +18169,44 @@ impl Connection {
         // Track only fresh fast-path RTT samples observed in the current fast
         // window (<= 8.39s before rolling into `Rack`'s sliding window), so old
         // cold `rack.min_rtt()` values are never re-injected as fresh samples.
-        let min_rtt_us = RPC_MIN_RTT_COLD;
+        let min_rtt_us = FAST_PATH_MIN_RTT_COLD;
 
         let eff_local_scale = if self.scaling { self.local_scale } else { 0 };
         let eff_peer_scale = if self.scaling { self.peer_scale } else { 0 };
-        let mut hot_flags = RPC_FAST_OK
-            | RPC_FLAG_HAS_COLD
-            | ((4u32 & 0xF) << RPC_STATE_SHIFT)
-            | ((u32::from(eff_local_scale) & 0xF) << RPC_LOCAL_SCALE_SHIFT)
-            | ((u32::from(eff_peer_scale) & 0xF) << RPC_PEER_SCALE_SHIFT);
+        let mut hot_flags = FAST_PATH_OK
+            | FAST_PATH_FLAG_HAS_COLD
+            | ((4u32 & 0xF) << FAST_PATH_STATE_SHIFT)
+            | ((u32::from(eff_local_scale) & 0xF) << FAST_PATH_LOCAL_SCALE_SHIFT)
+            | ((u32::from(eff_peer_scale) & 0xF) << FAST_PATH_PEER_SCALE_SHIFT);
         if self.timestamps {
-            hot_flags |= RPC_FLAG_TIMESTAMPS;
+            hot_flags |= FAST_PATH_FLAG_TIMESTAMPS;
         }
         if self.scaling {
-            hot_flags |= RPC_FLAG_SCALING;
+            hot_flags |= FAST_PATH_FLAG_SCALING;
         }
         if self.config.tcp_checksum_offload {
-            hot_flags |= RPC_FLAG_TX_CSUM_OFFLOAD;
+            hot_flags |= FAST_PATH_FLAG_TX_CSUM_OFFLOAD;
         }
         if has_srtt {
-            hot_flags |= RPC_FLAG_HAS_SRTT;
+            hot_flags |= FAST_PATH_FLAG_HAS_SRTT;
         }
         if self.rtt_sample_after > now {
-            hot_flags |= RPC_FLAG_ZERO_RTT_BLOCKED;
+            hot_flags |= FAST_PATH_FLAG_ZERO_RTT_BLOCKED;
         }
         if self.receive_tuned {
-            hot_flags |= RPC_FLAG_RCV_TUNED;
+            hot_flags |= FAST_PATH_FLAG_RCV_TUNED;
             if (self.rcv_ssthresh as usize) < self.receive_capacity {
-                hot_flags |= RPC_FLAG_RCV_GROW_NEEDED;
+                hot_flags |= FAST_PATH_FLAG_RCV_GROW_NEEDED;
             }
         }
         if ns_timebase {
-            hot_flags |= RPC_FLAG_NS_TIMEBASE;
+            hot_flags |= FAST_PATH_FLAG_NS_TIMEBASE;
         }
         if self.congestion.hystart_active() {
-            hot_flags |= RPC_FLAG_HYSTART_ACTIVE;
+            hot_flags |= FAST_PATH_FLAG_HYSTART_ACTIVE;
         }
         if window_threshold == u32::from(eff_mss) {
-            hot_flags |= RPC_FLAG_WND_THRESH_IS_MSS;
+            hot_flags |= FAST_PATH_FLAG_WND_THRESH_IS_MSS;
         }
 
         let prev_rx_instant = self
@@ -18215,13 +18215,13 @@ impl Connection {
             .unwrap_or(self.last_data_received);
         let init_last_rx_us = timebase.us_from_ticks(prev_rx_instant) as u32;
         if self.config.adaptive_ack {
-            hot_flags |= RPC_FLAG_ADAPTIVE_ACK | RPC_FLAG_RX_TIME_IN_META;
+            hot_flags |= FAST_PATH_FLAG_ADAPTIVE_ACK | FAST_PATH_FLAG_RX_TIME_IN_META;
             let gap_to_tx = last_sent_us.saturating_sub(timebase.us_from_ticks(prev_rx_instant));
             if self.ack_quick == 0
                 && self.ack_ato == u64::from(self.ack_floor)
                 && gap_to_tx <= u64::from(ack_floor_quarter_us)
             {
-                hot_flags |= RPC_FLAG_ATO_AT_FLOOR;
+                hot_flags |= FAST_PATH_FLAG_ATO_AT_FLOOR;
             }
         }
 
@@ -18229,9 +18229,9 @@ impl Connection {
             || self.ack_deadline.is_some()
             || self.last_ack_sent != self.receive.next();
         if has_pending_ack {
-            hot_flags |= crate::rpc_fast::RPC_FLAG_ACK_PENDING | RPC_FLAG_RX_TIME_IN_META;
+            hot_flags |= crate::fast_path::FAST_PATH_FLAG_ACK_PENDING | FAST_PATH_FLAG_RX_TIME_IN_META;
             if self.last_ack_sent != self.receive.next() {
-                hot_flags |= crate::rpc_fast::RPC_FLAG_ACK_DELAYED;
+                hot_flags |= crate::fast_path::FAST_PATH_FLAG_ACK_DELAYED;
             }
         }
 
@@ -18240,7 +18240,7 @@ impl Connection {
         } else {
             deficit as u16
         };
-        let candidate_meta = RpcCandidateMeta {
+        let candidate_meta = FastPathCandidateMeta {
             window_threshold,
             init_last_rx_us,
             cwnd: self.congestion.cwnd(),
@@ -18255,7 +18255,7 @@ impl Connection {
         };
 
         Some((
-            HotRpcConn {
+            HotFastPathConn {
                 wire_ports: self.wire_ports,
                 ipv4_dst: u32::from_ne_bytes(peer_v4.octets()),
                 peer_wnd_wire,
@@ -18275,7 +18275,7 @@ impl Connection {
                 rcv_wnd_wire: candidate,
                 pseudo_sum: self.pseudo_header.address_protocol_sum(),
                 neigh_id,
-                tx_slot: RPC_NONE_U16,
+                tx_slot: FAST_PATH_NONE_U16,
                 rcv_wnd_deficit: hot_deficit,
             },
             candidate_meta,
@@ -18289,7 +18289,7 @@ impl Connection {
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn rpc_prepare_graduate_with_cold_flights(
+    pub(crate) fn fast_path_prepare_graduate_with_cold_flights(
         &self,
         pool: &TxPool,
         neigh_id: u16,
@@ -18298,10 +18298,10 @@ impl Connection {
         rto_min_16us: u16,
         ack_floor_quarter_us: u32,
         max_payload_per_flight: u16,
-        out_flights: &mut [crate::RpcExtractedFlight],
+        out_flights: &mut [crate::FastPathExtractedFlight],
         payload_buf: &mut [u8],
-    ) -> Option<(crate::HotRpcConn, crate::rpc_fast::RpcCandidateMeta, usize)> {
-        let (hot, cand) = self.rpc_build_hot_candidate(
+    ) -> Option<(crate::HotFastPathConn, crate::fast_path::FastPathCandidateMeta, usize)> {
+        let (hot, cand) = self.fast_path_build_hot_candidate(
             neigh_id,
             path_mtu_payload,
             now,
@@ -18317,7 +18317,7 @@ impl Connection {
         if flight_bytes > payload_buf.len() || out_flights.is_empty() {
             return None;
         }
-        let max_len = crate::rpc_fast::rpc_flight_payload_limit(hot.mss, max_payload_per_flight);
+        let max_len = crate::fast_path::fast_path_flight_payload_limit(hot.mss, max_payload_per_flight);
         let count = self.rack.extract_clean_original_flights(
             self.snd_una,
             self.snd_nxt,
@@ -18325,7 +18325,7 @@ impl Connection {
             payload_buf.len(),
             out_flights,
         )?;
-        if count == 0 || count > usize::from(crate::RPC_MAX_PIPE_FLIGHT) {
+        if count == 0 || count > usize::from(crate::FAST_PATH_MAX_PIPE_FLIGHT) {
             return None;
         }
         if !self
@@ -18343,7 +18343,7 @@ impl Connection {
     /// `(old_buffer_charge, new_buffer_charge, init_ack_progress_instant)`.
     #[cold]
     #[inline(never)]
-    pub(crate) fn rpc_commit_graduate_with_cold_flights(
+    pub(crate) fn fast_path_commit_graduate_with_cold_flights(
         &mut self,
         pool: &mut TxPool,
     ) -> (usize, usize, Instant) {
@@ -18366,11 +18366,11 @@ impl Connection {
     /// In-place DRS receive window growth for pipelined fast-path segments
     /// (`req_len >= 128` while `rcv_ssthresh < receive_capacity`), matching
     /// `Connection::input_connected` (`measure_receive_scaling` -> `grow_window`
-    /// -> `received_mss.observe`) without demoting `RPC_FAST_OK`.
+    /// -> `received_mss.observe`) without demoting `FAST_PATH_OK`.
     /// Returns `(new_candidate_wire, new_window_threshold, still_grow_needed)`.
     #[cold]
     #[inline(never)]
-    pub(crate) fn rpc_grow_window_in_place(
+    pub(crate) fn fast_path_grow_window_in_place(
         &mut self,
         req_len: usize,
         truesize: usize,
@@ -18408,7 +18408,7 @@ impl Connection {
     /// frames are queued in the caller's per-connection fast-RX buffer
     /// (`unread_rmem = unread_rx_truesize + unread_rx_segs * RX_ENTRY_TRUESIZE`).
     #[inline]
-    pub(crate) fn rpc_select_window_with_unread(
+    pub(crate) fn fast_path_select_window_with_unread(
         &self,
         old: u32,
         shift: u8,
@@ -18437,7 +18437,7 @@ impl Connection {
     /// `Connection` when transitioning from 1-in-flight into multi-in-flight
     /// pipelined mode (`1 -> 2` flights or partial ACK).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn rpc_flush_single_flight_cc(
+    pub(crate) fn fast_path_flush_single_flight_cc(
         &mut self,
         old_snd_una: Seq,
         new_snd_una: Seq,
@@ -18457,7 +18457,7 @@ impl Connection {
         if old_snd_una != new_snd_una {
             self.congestion.observe_ack_advance(old_snd_una, new_snd_una);
             if let Some(rtt_ticks) = last_flight_rtt_ticks {
-                self.congestion.rpc_sync_hystart_single_round(
+                self.congestion.fast_path_sync_hystart_single_round(
                     ack_instant,
                     self.rtt.srtt(),
                     new_snd_una,
@@ -18477,7 +18477,7 @@ impl Connection {
     /// Mirror `Connection::account_data_flight` + `on_startup_sent` for one
     /// multi-in-flight pipelined fast-path TX segment.
     #[inline]
-    pub(crate) fn rpc_on_pipelined_tx(
+    pub(crate) fn fast_path_on_pipelined_tx(
         &mut self,
         now: Instant,
         flight_after: u32,
@@ -18494,7 +18494,7 @@ impl Connection {
     /// transitions for one multi-in-flight pipelined fast-path ACK.
     #[allow(clippy::too_many_arguments)]
     #[inline]
-    pub(crate) fn rpc_on_pipelined_ack(
+    pub(crate) fn fast_path_on_pipelined_ack(
         &mut self,
         now: Instant,
         old_snd_una: Seq,
@@ -18548,24 +18548,24 @@ impl Connection {
     }
 
     /// Record a fast-path minimum RTT sample directly into RACK's sliding window
-    /// (used when flushing single-flight `HotRpcConn::min_rtt_us` on transition
+    /// (used when flushing single-flight `HotFastPathConn::min_rtt_us` on transition
     /// into pipelined mode so `Rack` becomes authoritative with tick precision).
     #[inline]
-    pub(crate) fn rpc_sample_rack_min_rtt(&mut self, rtt_ticks: u64, now: Instant) {
+    pub(crate) fn fast_path_sample_rack_min_rtt(&mut self, rtt_ticks: u64, now: Instant) {
         self.rack.sample(rtt_ticks, now);
     }
 
     /// Notify CUBIC of a peer window update that became receiver-limited
     /// (`send_window < cwnd`) on a non-advancing pipelined fast-path segment.
     #[inline]
-    pub(crate) fn rpc_on_pipelined_window_update(&mut self, now: Instant, send_window: u32) {
+    pub(crate) fn fast_path_on_pipelined_window_update(&mut self, now: Instant, send_window: u32) {
         self.congestion.on_window_update(now, send_window);
     }
 
     /// Exact normal-path delayed-ACK duration in caller ticks (`0` when disabled,
     /// current adaptive `ack_ato` when `adaptive_ack` is enabled, else `ack_max`).
     #[inline]
-    pub(crate) fn rpc_delayed_ack_delay_ticks(&self) -> u64 {
+    pub(crate) fn fast_path_delayed_ack_delay_ticks(&self) -> u64 {
         if self.config.delayed_ack_us == 0 {
             0
         } else if self.config.adaptive_ack {
@@ -18583,7 +18583,7 @@ impl Connection {
     /// for a fast-path RX gap exceeding `ack_floor / 4`. Returns
     /// `(needs_immediate_ack, ato_at_floor)`; when `needs_immediate_ack` is true
     /// (`gap > rto`), leaves cold state untouched so `SlowPath` processes it once.
-    pub(crate) fn rpc_adaptive_receive_at(
+    pub(crate) fn fast_path_adaptive_receive_at(
         &mut self,
         prev_rx: Instant,
         at: Instant,
@@ -18614,9 +18614,9 @@ impl Connection {
 
     /// Evaluate `Connection::adaptive_receive` in-place for the pipelined RPC
     /// fast path, including `gap > rto_ticks` (sets `ack_quick` & clears
-    /// `ack_interactive` directly without demoting `RPC_FAST_OK`). Returns
+    /// `ack_interactive` directly without demoting `FAST_PATH_OK`). Returns
     /// `(need_immediate_ack, ato_at_floor_and_no_quick)`.
-    pub(crate) fn rpc_adaptive_receive_pipelined_at(
+    pub(crate) fn fast_path_adaptive_receive_pipelined_at(
         &mut self,
         prev_rx: Instant,
         at: Instant,
@@ -18652,7 +18652,7 @@ impl Connection {
     /// Mirror `Connection::adaptive_departure` in-place for pipelined fast-path
     /// replies and pure ACKs (`ack_quick` decrement and `ack_interactive`
     /// restoration). Returns `true` when `ack_ato == ack_floor && ack_quick == 0`.
-    pub(crate) fn rpc_adaptive_departure_pipelined_at(
+    pub(crate) fn fast_path_adaptive_departure_pipelined_at(
         &mut self,
         rx_at: Instant,
         tx_at: Instant,
@@ -18673,7 +18673,7 @@ impl Connection {
 
     /// Record exact adaptive-ACK reply timing when reply departure is separated
     /// from request arrival (`adaptive_departure`).
-    pub(crate) fn rpc_note_adaptive_reply(&mut self, rx_at: Instant, tx_at: Instant) {
+    pub(crate) fn fast_path_note_adaptive_reply(&mut self, rx_at: Instant, tx_at: Instant) {
         self.ack_receive = Some((rx_at, true));
         if self.config.adaptive_ack
             && self.reason.is_none()
@@ -18686,10 +18686,10 @@ impl Connection {
 
     /// Periodic DRS receive-autotuning tick on fast-path RX: updates receiver
     /// RTT (`rcv_rtt_measure_ts` / `rcv_rtt_measure`) and runs `rcvbuf_grow` /
-    /// `raise_receive_clamp` directly when due (without evicting `RPC_FAST_OK`,
+    /// `raise_receive_clamp` directly when due (without evicting `FAST_PATH_OK`,
     /// since raising `receive_capacity` leaves `rcv_ssthresh` and
     /// `read_window_ceiling()` unchanged). Returns `(rcv_grow_needed, window_threshold)`.
-    pub(crate) fn rpc_check_rcv_autotune(
+    pub(crate) fn fast_path_check_rcv_autotune(
         &mut self,
         at: Instant,
         new_rcv_nxt: Seq,
@@ -18744,9 +18744,9 @@ impl Connection {
     /// Synchronize 1-CL / pipelined fast-path progress back into cold
     /// `Connection` state.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn rpc_sync_from_hot(
+    pub(crate) fn fast_path_sync_from_hot(
         &mut self,
-        hot: &crate::HotRpcConn,
+        hot: &crate::HotFastPathConn,
         rx_bytes_delta: u64,
         tx_acked_delta: u64,
         last_tx_instant: Instant,
@@ -18765,9 +18765,9 @@ impl Connection {
         max_sent_ip_len: u16,
         max_acked_ip_len: u16,
     ) {
-        use crate::rpc_fast::{
-            RPC_FLAG_ACK_DELAYED, RPC_FLAG_ACK_PENDING, RPC_FLAG_TIMESTAMPS,
-            RPC_FLAG_ZERO_RTT_BLOCKED, RPC_MIN_RTT_COLD,
+        use crate::fast_path::{
+            FAST_PATH_FLAG_ACK_DELAYED, FAST_PATH_FLAG_ACK_PENDING, FAST_PATH_FLAG_TIMESTAMPS,
+            FAST_PATH_FLAG_ZERO_RTT_BLOCKED, FAST_PATH_MIN_RTT_COLD,
         };
 
         let timebase = self.config.timebase;
@@ -18786,7 +18786,7 @@ impl Connection {
             self.snd_nxt = Seq(hot.snd_nxt);
         } else {
             // Advance cold `snd_nxt` up to `hot.snd_una` (the end of any prior
-            // fast-path rounds already retired) so `rpc_inject_fast_flight(s)`
+            // fast-path rounds already retired) so `fast_path_inject_fast_flight(s)`
             // can append the live unacked span `[snd_una, snd_nxt)` cleanly.
             self.snd_nxt = Seq(hot.snd_una);
         }
@@ -18794,7 +18794,7 @@ impl Connection {
         self.tlp_deadline = None;
         self.sample = None;
         // Advance cold `self.now` to `active_now` while `flight() == 0` so
-        // subsequent timer arming (e.g. `rpc_inject_fast_flight(s)`) never
+        // subsequent timer arming (e.g. `fast_path_inject_fast_flight(s)`) never
         // anchors TLP/RTO deadlines to a stale pre-graduation timestamp.
         self.commit_checked_time(active_now);
 
@@ -18806,7 +18806,7 @@ impl Connection {
             self.rtt
                 .sync_from_fast(u64::from(hot.srtt_ticks), u64::from(hot.rttvar_ticks));
             self.rtt_sample_after = exact_rtt_sample_after.unwrap_or_else(|| {
-                let zero_gate = (hot.hot_flags & RPC_FLAG_ZERO_RTT_BLOCKED) != 0;
+                let zero_gate = (hot.hot_flags & FAST_PATH_FLAG_ZERO_RTT_BLOCKED) != 0;
                 last_rtt_ack_instant.saturating_add(u64::from(zero_gate))
             });
             self.tlp_fresh_rtt = true;
@@ -18814,7 +18814,7 @@ impl Connection {
         } else if let Some(after) = exact_rtt_sample_after {
             self.rtt_sample_after = after;
         }
-        if hot.min_rtt_us != RPC_MIN_RTT_COLD {
+        if hot.min_rtt_us != FAST_PATH_MIN_RTT_COLD {
             let min_ticks = timebase.ticks_from_us(u64::from(hot.min_rtt_us));
             self.rack.sample(min_ticks, active_now.max(last_tx_instant));
         }
@@ -18830,7 +18830,7 @@ impl Connection {
                 self.congestion
                     .observe_ack_advance(Seq(hot.snd_una.wrapping_sub(step)), Seq(hot.snd_una));
                 if let Some(rtt_ticks) = last_flight_rtt_ticks {
-                    self.congestion.rpc_sync_hystart_single_round(
+                    self.congestion.fast_path_sync_hystart_single_round(
                         last_rtt_ack_instant.max(active_now),
                         self.rtt.srtt(),
                         Seq(hot.snd_una),
@@ -18873,7 +18873,7 @@ impl Connection {
         self.snd_wnd = synced_wnd;
         self.max_snd_wnd = self.max_snd_wnd.max(synced_wnd);
 
-        if (hot.hot_flags & RPC_FLAG_TIMESTAMPS) != 0 {
+        if (hot.hot_flags & FAST_PATH_FLAG_TIMESTAMPS) != 0 {
             self.ts_recent = hot.ts_recent;
             self.ts_latest = hot.ts_recent;
         }
@@ -18889,7 +18889,7 @@ impl Connection {
         }
         if last_tx_updated {
             self.last_sent = last_tx_instant;
-            if (hot.hot_flags & RPC_FLAG_TIMESTAMPS) != 0 {
+            if (hot.hot_flags & FAST_PATH_FLAG_TIMESTAMPS) != 0 {
                 self.last_timestamp_sent_at = Some(last_tx_instant);
             }
             if self.config.adaptive_ack
@@ -18905,18 +18905,18 @@ impl Connection {
         // (never firing a premature ACK on early promotion/invalidation, and
         // matching `Connection::on_timeout` adaptive-ACK reset on expiry) and
         // immediately ACK when >=2 unacked segments or >=2*RMSS accumulated.
-        if (hot.hot_flags & RPC_FLAG_ACK_PENDING) != 0 {
+        if (hot.hot_flags & FAST_PATH_FLAG_ACK_PENDING) != 0 {
             let eff_segs = unacked_rx_segs.max(1).min(u16::from(u8::MAX)) as u8;
             self.unacked_segments = self.unacked_segments.max(eff_segs);
             self.unacked_bytes = self.unacked_bytes.max(unacked_rx_bytes);
             self.last_ack_sent = if let Some(exact) = exact_last_ack_sent {
                 Seq(exact)
-            } else if (hot.hot_flags & RPC_FLAG_ACK_DELAYED) != 0 {
+            } else if (hot.hot_flags & FAST_PATH_FLAG_ACK_DELAYED) != 0 {
                 Seq(hot.rcv_nxt.wrapping_sub(1))
             } else {
                 Seq(hot.rcv_nxt)
             };
-            let delay = self.rpc_delayed_ack_delay_ticks();
+            let delay = self.fast_path_delayed_ack_delay_ticks();
             let due_at = last_rx_instant.saturating_add(delay);
             let multi_seg_immediate = self.unacked_segments >= 2
                 || self.unacked_bytes >= 2 * u32::from(self.receive_mss());
@@ -18956,7 +18956,7 @@ impl Connection {
     }
 
     /// Phase 1 (fallible, strictly atomic on budget refusal) of cold handoff for
-    /// 1..=`RPC_MAX_PIPE_FLIGHT` unacknowledged fast-path replies.
+    /// 1..=`FAST_PATH_MAX_PIPE_FLIGHT` unacknowledged fast-path replies.
     ///
     /// Pre-checks the combined `BufferMemory` budget (`TxPool` chunks +
     /// `SendBuffer` entries + `Rack` + `Scoreboard` sized for both total bytes
@@ -18968,11 +18968,11 @@ impl Connection {
     /// completely clean for a later retry.
     #[cold]
     #[inline(never)]
-    pub(crate) fn rpc_stage_fast_flights(
+    pub(crate) fn fast_path_stage_flights(
         &mut self,
         pool: &mut TxPool,
         max_additional_budget: usize,
-        flights: &[crate::RpcFlightSlice<'_>],
+        flights: &[crate::FastPathFlightSlice<'_>],
         expect_cold_aligned: bool,
     ) -> Result<(usize, usize), (usize, usize)> {
         let old_charge = self.buffer_charge();
@@ -19109,13 +19109,13 @@ impl Connection {
     }
 
     /// Phase 2 (infallible) of cold handoff for fast-path replies previously
-    /// staged via [`Connection::rpc_stage_fast_flights`] after hot state has
+    /// staged via [`Connection::fast_path_stage_flights`] after hot state has
     /// been synchronized into cold `Connection`.
     #[cold]
     #[inline(never)]
-    pub(crate) fn rpc_commit_staged_fast_flights(
+    pub(crate) fn fast_path_commit_staged_fast_flights(
         &mut self,
-        flights: &[crate::RpcFlightSlice<'_>],
+        flights: &[crate::FastPathFlightSlice<'_>],
         cc_already_recorded: bool,
         last_ack_progress: Instant,
     ) {
@@ -19181,7 +19181,7 @@ impl Connection {
         self.send_deadline = None;
         self.arm_work_with_probe(true);
         let tlp_anchor = last.tx_instant.max(last_ack_progress);
-        self.rpc_anchor_tlp_to(tlp_anchor, rto);
+        self.fast_path_anchor_tlp_to(tlp_anchor, rto);
     }
 
     /// Advance cold `snd_nxt` up to `final_snd_nxt` immediately before `abort()`
@@ -19189,7 +19189,7 @@ impl Connection {
     /// sequence number (RFC 9293 §3.5.2).
     #[cold]
     #[inline(never)]
-    pub(crate) fn rpc_advance_snd_nxt_for_abort(&mut self, final_snd_nxt: Seq) {
+    pub(crate) fn fast_path_advance_snd_nxt_for_abort(&mut self, final_snd_nxt: Seq) {
         if final_snd_nxt.after(self.snd_nxt) {
             self.snd_nxt = final_snd_nxt;
         }
@@ -19201,7 +19201,7 @@ impl Connection {
     /// `receive`, and `received_read` untouched.
     #[cold]
     #[inline(never)]
-    pub(crate) fn rpc_inject_unread_rx_batch(
+    pub(crate) fn fast_path_inject_unread_rx_batch(
         &mut self,
         frames: &mut [Option<crate::RxFrame>],
     ) -> Result<(usize, Option<(usize, usize)>), ()> {
@@ -19272,7 +19272,7 @@ impl Connection {
     /// unchanged when rejected.
     #[cold]
     #[inline(never)]
-    pub(crate) fn rpc_inject_unread_rx(
+    pub(crate) fn fast_path_inject_unread_rx(
         &mut self,
         frame: &mut Option<crate::RxFrame>,
     ) -> Result<Option<(usize, usize)>, ()> {
@@ -19321,7 +19321,7 @@ impl Connection {
 
     /// Re-anchor an armed TLP deadline to `sent_at` capped by `rto`, matching
     /// ordinary single-flight departure timing.
-    fn rpc_anchor_tlp_to(&mut self, sent_at: Instant, rto: Instant) {
+    fn fast_path_anchor_tlp_to(&mut self, sent_at: Instant, rto: Instant) {
         if self.tlp_deadline.is_some()
             && let Some(data_packets) = self.tlp_arm_packets::<false>()
         {
@@ -19339,13 +19339,13 @@ impl Connection {
 
     /// Feed a windowed fast-path RTT minimum directly into `Rack`'s 300-second
     /// sliding `min_rtt` filter (RFC 8985 §6.2).
-    pub(crate) fn rpc_sample_min_rtt(&mut self, rtt_ticks: u64, now: Instant) {
+    pub(crate) fn fast_path_sample_min_rtt(&mut self, rtt_ticks: u64, now: Instant) {
         self.rack.sample(rtt_ticks, now);
     }
 
     /// Arm cold loss/delayed-ACK timers when promoting a fast-path slot to the
     /// general timer wheel.
-    pub(crate) fn rpc_arm_timeout_recovery(&mut self, now: Instant) {
+    pub(crate) fn fast_path_arm_timeout_recovery(&mut self, now: Instant) {
         let _ = self.update_time(now);
         if self.flight() != 0 {
             if self.rto_deadline.is_none() && !self.retx_pending {
@@ -19355,7 +19355,7 @@ impl Connection {
             self.send_deadline = None;
             self.arm_work_with_probe(!had_tlp);
             if !had_tlp && let Some(rto) = self.rto_deadline {
-                self.rpc_anchor_tlp_to(self.last_sent, rto);
+                self.fast_path_anchor_tlp_to(self.last_sent, rto);
             }
         } else if self.ack_deadline.is_some_and(|d| self.now >= d) {
             if self.config.adaptive_ack {
@@ -19366,7 +19366,7 @@ impl Connection {
             self.arm_work();
         } else if self.ack_pending || self.ack_deadline.is_some() {
             if self.ack_deadline.is_none() && self.config.delayed_ack_us != 0 {
-                let delay = self.rpc_delayed_ack_delay_ticks();
+                let delay = self.fast_path_delayed_ack_delay_ticks();
                 let anchor = self.last_data_received.min(self.now);
                 let due_at = anchor.saturating_add(delay);
                 if self.now >= due_at {
@@ -19385,15 +19385,15 @@ impl Connection {
     }
 
     /// Convert a cold pending single-segment data ACK into a delayed-ACK
-    /// safety deadline when `HotRpcConn` takes ownership of piggybacking the
+    /// safety deadline when `HotFastPathConn` takes ownership of piggybacking the
     /// ACK on the upcoming fast-path reply.
-    pub(crate) fn rpc_defer_pending_ack_to_fast(&mut self, now: Instant) -> bool {
+    pub(crate) fn fast_path_defer_pending_ack_to_fast(&mut self, now: Instant) -> bool {
         if !self.ack_pending {
             return false;
         }
         self.ack_pending = false;
         if self.ack_deadline.is_none() && self.config.delayed_ack_us != 0 {
-            let delay = self.rpc_delayed_ack_delay_ticks();
+            let delay = self.fast_path_delayed_ack_delay_ticks();
             let anchor = if self.last_data_received != 0 {
                 self.last_data_received.min(self.now.max(now))
             } else {
@@ -19404,9 +19404,9 @@ impl Connection {
         true
     }
 
-    /// Clear a stale cold delayed-ACK deadline after a fast-path `rpc_tx_reply`
+    /// Clear a stale cold delayed-ACK deadline after a fast-path `fast_path_tx_reply`
     /// already piggybacked the ACK.
-    pub(crate) fn rpc_clear_satisfied_ack_deadline(&mut self) {
+    pub(crate) fn fast_path_clear_satisfied_ack_deadline(&mut self) {
         self.ack_deadline = None;
         self.ack_pending = false;
         self.unacked_segments = 0;
@@ -19414,7 +19414,7 @@ impl Connection {
     }
 
     #[cfg(test)]
-    pub(crate) fn rpc_test_rtt_state(
+    pub(crate) fn fast_path_test_rtt_state(
         &self,
     ) -> (Option<u64>, u64, u64, u64, Option<u64>, bool) {
         (
@@ -19428,12 +19428,12 @@ impl Connection {
     }
 
     #[cfg(test)]
-    pub(crate) fn rpc_test_set_karn_pending(&mut self, value: bool) {
+    pub(crate) fn fast_path_test_set_karn_pending(&mut self, value: bool) {
         self.karn_pending = value;
     }
 
     #[cfg(test)]
-    pub(crate) fn rpc_test_ack_state(&self) -> (bool, Option<Instant>, u64, u8, bool) {
+    pub(crate) fn fast_path_test_ack_state(&self) -> (bool, Option<Instant>, u64, u8, bool) {
         (
             self.ack_pending,
             self.ack_deadline,
@@ -19444,7 +19444,7 @@ impl Connection {
     }
 
     #[cfg(test)]
-    pub(crate) fn rpc_test_window_state(&self) -> (u16, Seq, usize, u32) {
+    pub(crate) fn fast_path_test_window_state(&self) -> (u16, Seq, usize, u32) {
         (
             self.advertised_window(false),
             self.advertised_edge,
@@ -19455,7 +19455,7 @@ impl Connection {
 
     #[cfg(test)]
     #[allow(clippy::type_complexity)]
-    pub(crate) fn rpc_test_hystart_full(
+    pub(crate) fn fast_path_test_hystart_full(
         &self,
     ) -> Option<(
         Option<Seq>,
@@ -19471,7 +19471,7 @@ impl Connection {
     }
 
     #[cfg(test)]
-    pub(crate) fn rpc_test_pipe_state(
+    pub(crate) fn fast_path_test_pipe_state(
         &self,
     ) -> (u32, u32, usize, usize, Option<u64>, Seq, Seq, Seq, u16) {
         (
@@ -19488,32 +19488,32 @@ impl Connection {
     }
 
     #[cfg(test)]
-    pub(crate) fn rpc_test_flight_timers(&self) -> (Option<Instant>, Option<(Seq, Instant)>) {
+    pub(crate) fn fast_path_test_flight_timers(&self) -> (Option<Instant>, Option<(Seq, Instant)>) {
         (self.rto_deadline, self.rack.head_transmission(self.snd_una))
     }
 
     #[cfg(test)]
-    pub(crate) fn rpc_test_snd_wnd(&self) -> u32 {
+    pub(crate) fn fast_path_test_snd_wnd(&self) -> u32 {
         self.snd_wnd
     }
 
     #[cfg(test)]
-    pub(crate) fn rpc_test_receive_next(&self) -> Seq {
+    pub(crate) fn fast_path_test_receive_next(&self) -> Seq {
         self.receive.next()
     }
 
     #[cfg(test)]
-    pub(crate) fn rpc_test_received_counts(&self) -> (u64, u64) {
+    pub(crate) fn fast_path_test_received_counts(&self) -> (u64, u64) {
         (self.received_read, self.received_total)
     }
 
     #[cfg(test)]
-    pub(crate) fn rpc_test_loss_deadlines(&self) -> (Option<Instant>, Option<Instant>) {
+    pub(crate) fn fast_path_test_loss_deadlines(&self) -> (Option<Instant>, Option<Instant>) {
         (self.tlp_deadline, self.rto_deadline)
     }
 
     #[cfg(test)]
-    pub(crate) fn rpc_test_ack_quick(&self) -> u8 {
+    pub(crate) fn fast_path_test_ack_quick(&self) -> u8 {
         self.ack_quick
     }
 }

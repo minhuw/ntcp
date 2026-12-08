@@ -554,8 +554,8 @@ impl<P: PacketIo> Network<P> {
             Err(error) => return Err(error),
         }
         let mut report = DriveReport::default();
-        let mut fast_tx_total = if self.rpc_active_fast {
-            self.prepare_drive_rpc(budget.receive, budget.transmit)?
+        let mut fast_tx_total = if self.fast_path_active_flag {
+            self.prepare_drive_fast_path(budget.receive, budget.transmit)?
         } else {
             0
         };
@@ -634,14 +634,14 @@ impl<P: PacketIo> Network<P> {
     /// connection released, closed or aborted, nothing done; any other
     /// stops the network first.
     pub fn push(&mut self, id: ConnId, now: Instant) -> Result<PushReport> {
-        if self.rpc.is_some()
-            && let Some(result) = self.push_rpc_fast(id, now)
+        if self.fast_path.is_some()
+            && let Some(result) = self.push_fast_path(id, now)
         {
             return result;
         }
-        if self.rpc_active_fast {
+        if self.fast_path_active_flag {
             core::hint::cold_path();
-            if let Some(report) = self.sync_rpc_conn_for_push(id, now)? {
+            if let Some(report) = self.sync_fast_path_conn_for_push(id, now)? {
                 return Ok(report);
             }
         }
@@ -670,9 +670,9 @@ impl<P: PacketIo> Network<P> {
         ) -> Result<(R, Option<Instant>)>,
     ) -> Result<(R, Option<TimedPush>)> {
         self.running()?;
-        if self.rpc_active_fast {
+        if self.fast_path_active_flag {
             core::hint::cold_path();
-            self.sync_rpc_conn_for_write(id)?;
+            self.sync_fast_path_conn_for_write(id)?;
         }
         let mut owner = id.turn(self.instance, &mut self.connections, closing)?;
         let (written, time) = prepare(
@@ -822,14 +822,14 @@ impl<P: PacketIo> Network<P> {
             }
         };
         self.account_push(report.transmitted);
-        if self.rpc.is_some()
+        if self.fast_path.is_some()
             && !more
             && !report.tx_blocked
             && self.tx_pending == 0
             && self.tx_held == 0
         {
             core::hint::cold_path();
-            self.maybe_graduate_rpc_fast(core);
+            self.maybe_graduate_fast_path(core);
         }
         let pushed = PushReport {
             transmitted: report.transmitted,
@@ -902,7 +902,7 @@ impl<P: PacketIo> Network<P> {
     pub(crate) fn work_pending(&self) -> bool {
         !self.retained.is_empty()
             || self.tx_staged != 0
-            || self.has_staged_rpc_tx()
+            || self.has_staged_fast_path_tx()
             || if self.tx_held == 0 {
                 self.endpoint.has_pending_output()
             } else {
@@ -917,15 +917,15 @@ impl<P: PacketIo> Network<P> {
         // `#270` #3: flush only already-staged backend RPC TX frames here; never
         // flush unrelated connections' unpushed/autocorked `pending_tx` during
         // `push_turn(other_conn)`. `Network::drive` flushes `pending_tx` in
-        // `prepare_drive_rpc` and `push_turn` already synced its own `id`.
-        if self.rpc_active_fast {
-            let _ = self.flush_rpc_staged_only()?;
+        // `prepare_drive_fast_path` and `push_turn` already synced its own `id`.
+        if self.fast_path_active_flag {
+            let _ = self.flush_fast_path_staged_only()?;
         }
         self.tx_staged = self.io.flush_transmit().map_err(Error::Backend)?;
-        if self.rpc_active_fast
-            && let Some(rpc) = self.rpc.as_deref_mut()
+        if self.fast_path_active_flag
+            && let Some(fast_path) = self.fast_path.as_deref_mut()
         {
-            rpc.tx_staged_since_flush = 0;
+            fast_path.tx_staged_since_flush = 0;
         }
         Ok(())
     }
@@ -1336,7 +1336,7 @@ impl<P: PacketIo> Network<P> {
             .endpoint
             .next_deadline()
             .into_iter()
-            .chain(self.rpc_timer_deadline())
+            .chain(self.fast_path_timer_deadline())
             .chain(self.host.next_reassembly_deadline())
             .chain(self.time_wait_flows.next_due())
             .min();
@@ -1380,7 +1380,7 @@ impl<P: PacketIo> Network<P> {
     ) -> Result<()> {
         begin_member(&mut self.host, &mut self.member_probe);
         self.maintain_connections()?;
-        self.drive_promote_due_rpc_delacks(now);
+        self.drive_promote_due_fast_path_delacks(now);
         report.more_work |= self.endpoint.on_timeout(now, budget.timers)?;
         let changes = self.host.service_changes(&mut self.endpoint, now)?;
         if let Some(error) = changes.first_error {
@@ -1406,9 +1406,9 @@ impl<P: PacketIo> Network<P> {
             received?;
         }
         // Check TX PTO timeouts AFTER RX so already-arrived ACKs retire live
-        // `RpcRetxRing` flights first, and BEFORE `quiet`/`drive_egress` so
+        // `FastPathRetxRing` flights first, and BEFORE `quiet`/`drive_egress` so
         // promoted cold retransmits leave in this same `drive()`.
-        if self.drive_promote_due_rpc_pto(now) {
+        if self.drive_promote_due_fast_path_pto(now) {
             core::hint::cold_path();
             report.more_work |= self.endpoint.on_timeout(now, budget.timers)?;
         }
@@ -1438,9 +1438,9 @@ impl<P: PacketIo> Network<P> {
                 .map_err(Error::Backend)?;
         }
         self.collect_core_events();
-        if self.rpc_has_handoff_pending() {
+        if self.fast_path_has_handoff_pending() {
             core::hint::cold_path();
-            let _ = self.retry_pending_rpc_handoffs(now);
+            let _ = self.retry_pending_fast_path_handoffs(now);
         }
         self.maintain_connections()?;
         self.host.collect(&self.endpoint)?;
@@ -1462,7 +1462,7 @@ impl<P: PacketIo> Network<P> {
         report.tx_blocked |= self.tx_pending != 0;
         // A held frame's reservation waits for its wake, not for a poll.
         if self.tx_staged != 0
-            || self.has_staged_rpc_tx()
+            || self.has_staged_fast_path_tx()
             || if self.tx_held == 0 {
                 self.endpoint.has_pending_output()
             } else {
@@ -1488,7 +1488,7 @@ impl<P: PacketIo> Network<P> {
     /// Replay up to `limit` packets retained while their owning connection's
     /// output was reserved. Returns `(attempts, delivered)`. Only syncs each
     /// replayed item's own connection if needed, never perturbing unrelated
-    /// `RPC_FAST_OK` connections.
+    /// `FAST_PATH_OK` connections.
     #[cold]
     #[inline(never)]
     pub(crate) fn replay_retained_inputs(&mut self, now: Instant, limit: usize) -> (usize, usize) {
@@ -1500,7 +1500,7 @@ impl<P: PacketIo> Network<P> {
                 self.retained.push_back(item);
                 continue;
             }
-            if self.rpc_burst_active() && !self.sync_rpc_conn_to_cold(item.owner) {
+            if self.fast_path_burst_active() && !self.sync_fast_path_conn_to_cold(item.owner) {
                 self.retained.push_back(item);
                 continue;
             }
@@ -1592,7 +1592,7 @@ impl<P: PacketIo> Network<P> {
         let has_inlet = self.inlet.is_some();
         let rss_hash_trusted = self.rss_hash_trusted;
         let use_burst_rx = borrowed_mac.is_some()
-            && self.io.rpc_burst_supported()
+            && self.io.fast_path_burst_supported()
             && self.config.rx_timestamp_ranges == 0;
         let mut rx_meta = ReceivedPacket::default();
         while receive_work < budget.receive && !self.receive_free.is_empty() {
@@ -1600,16 +1600,16 @@ impl<P: PacketIo> Network<P> {
                 let cap = (budget.receive - receive_work)
                     .min(self.receive_free.len())
                     .min(RX_BURST_MAX);
-                if self.has_active_rpc_flows() {
+                if self.has_active_fast_path_flows() {
                     let rem_tx = budget.transmit.saturating_sub(*fast_tx_total);
                     let (received, fast_tx) =
-                        self.drive_rx_burst_rpc(now, cap, rem_tx, &mut receive_work, report)?;
+                        self.drive_rx_burst_fast_path(now, cap, rem_tx, &mut receive_work, report)?;
                     report.transmitted += fast_tx;
                     *fast_tx_total += fast_tx;
                     if self.has_active_fast_rx_live() {
                         // `#275` P0 Perf #1: return immediately so the caller reads
                         // all borrowed zero-copy RX slots directly instead of a 2nd
-                        // burst iteration calling `finish_rpc_rx_burst()` and
+                        // burst iteration calling `finish_fast_path_rx_burst()` and
                         // evicting all 32 slots into `pending_fast_rx` + `delack_ring`.
                         if received == cap {
                             report.more_work = true;
@@ -1638,7 +1638,7 @@ impl<P: PacketIo> Network<P> {
             }
             if let Some(local_mac) = borrowed_mac
                 && !self.endpoint.has_output_reservations()
-                && !self.rpc_burst_active()
+                && !self.fast_path_burst_active()
             {
                 let borrowed = self
                     .io
@@ -2612,9 +2612,9 @@ impl<P: PacketIo> Network<P> {
         metadata: ntcp::RxPacketMetadata,
         rss_hash: u32,
     ) {
-        if self.rpc_burst_active() {
+        if self.fast_path_burst_active() {
             core::hint::cold_path();
-            if self.rpc_sync_or_drop_cold_tcp(tcp, rss_hash) {
+            if self.fast_path_sync_or_drop_cold_tcp(tcp, rss_hash) {
                 let _ = arrival.take();
                 return;
             }
@@ -2690,9 +2690,9 @@ impl<P: PacketIo> Network<P> {
             let mut i = 0usize;
             while i < received {
                 if i + 1 < received && burst_pair_may_batch(slots[i], slots[i + 1]) {
-                    let check_rpc = self.rpc_has_handoff_pending();
+                    let check_fast_path_conn = self.fast_path_has_handoff_pending();
                     let consumed =
-                        self.deliver_burst_slow_run(&slots[..received], i, now, check_rpc)?;
+                        self.deliver_burst_slow_run(&slots[..received], i, now, check_fast_path_conn)?;
                     if consumed != 0 {
                         *receive_work += consumed;
                         report.received += consumed;
@@ -2818,7 +2818,7 @@ impl<P: PacketIo> Network<P> {
         slots: &[RxBurstSlot],
         start: usize,
         now: Instant,
-        check_rpc_fast: bool,
+        check_fast_path: bool,
     ) -> Result<usize> {
         if start + 1 >= slots.len()
             || self.endpoint.has_output_reservations()
@@ -2867,7 +2867,7 @@ impl<P: PacketIo> Network<P> {
                 }
                 let (src0, dst0) = tcp0.addresses();
                 let ports0 = [tp0[0], tp0[1], tp0[2], tp0[3]];
-                if check_rpc_fast && self.rpc_flow_is_fast_or_live(src0, ports0, slot0) {
+                if check_fast_path && self.fast_path_flow_is_fast_or_live(src0, ports0, slot0) {
                     return Ok(0);
                 }
 
@@ -2953,7 +2953,7 @@ impl<P: PacketIo> Network<P> {
                 return Ok(0);
             }
             let ports0 = [ip0[20], ip0[21], ip0[22], ip0[23]];
-            if check_rpc_fast && self.rpc_flow_is_fast_or_live(seg0.flow.src_ip, ports0, slot0) {
+            if check_fast_path && self.fast_path_flow_is_fast_or_live(seg0.flow.src_ip, ports0, slot0) {
                 return Ok(0);
             }
 
@@ -3237,36 +3237,36 @@ impl<P: PacketIo> Network<P> {
     }
 
     #[inline]
-    fn rpc_flow_is_fast_or_live(
+    fn fast_path_flow_is_fast_or_live(
         &self,
         src_ip: std::net::Ipv4Addr,
         wire_ports_be: [u8; 4],
         slot: RxBurstSlot,
     ) -> bool {
-        let Some(rpc) = self.rpc.as_ref() else {
+        let Some(fast_path) = self.fast_path.as_ref() else {
             return false;
         };
-        let key = ntcp::RpcDemuxKey {
+        let key = ntcp::FastPathDemuxKey {
             peer_ipv4_be: u32::from_ne_bytes(src_ip.octets()),
             wire_ports: u32::from_be_bytes(wire_ports_be).rotate_left(16),
         };
         let Some(cs) = self
             .endpoint
-            .rpc_demux_lookup(slot.fdir_mark, slot.rss_hash, key)
+            .fast_path_demux_lookup(slot.fdir_mark, slot.rss_hash, key)
         else {
             return false;
         };
         let idx = cs as usize;
-        if self.endpoint.rpc_slot_hot(cs).is_some_and(|h| h.fast_ok())
-            || rpc.is_handoff_pending(cs)
-            || rpc.conn_has_pending_tx(cs)
-            || rpc.conn_tx_fifo.get(idx).is_some_and(|f| !f.is_empty())
+        if self.endpoint.fast_path_slot_hot(cs).is_some_and(|h| h.fast_ok())
+            || fast_path.is_handoff_pending(cs)
+            || fast_path.conn_has_pending_tx(cs)
+            || fast_path.conn_tx_fifo.get(idx).is_some_and(|f| !f.is_empty())
         {
             return true;
         }
-        rpc.core_to_native
+        fast_path.core_to_native
             .get(idx)
-            .is_some_and(|cmeta| cmeta.active && self.has_rpc_rx_slot(cmeta.conn_slot as usize))
+            .is_some_and(|cmeta| cmeta.active && self.has_fast_path_rx_slot(cmeta.conn_slot as usize))
     }
     // `fragment`: a member of shared flows keyed the packet as a fragment.
     // `held`: the frame `frame` lies in, if the backend handed one over.
@@ -3278,9 +3278,9 @@ impl<P: PacketIo> Network<P> {
         completed: &mut [u8],
         held: &mut Option<RxFrame>,
     ) -> Result<()> {
-        if self.rpc_burst_active() {
+        if self.fast_path_burst_active() {
             core::hint::cold_path();
-            if self.rpc_sync_or_drop_cold_ip(frame) {
+            if self.fast_path_sync_or_drop_cold_ip(frame) {
                 let _ = held.take();
                 return Ok(());
             }
@@ -3537,9 +3537,9 @@ impl<P: PacketIo> Network<P> {
                 None => self.input(bytes, &packet, handoff.fragment, completed, held),
             };
         };
-        if self.rpc_burst_active() {
+        if self.fast_path_burst_active() {
             core::hint::cold_path();
-            if self.rpc_sync_or_drop_cold_ip(bytes) {
+            if self.fast_path_sync_or_drop_cold_ip(bytes) {
                 let _ = held.take();
                 return Ok(());
             }
@@ -3621,7 +3621,7 @@ impl<P: PacketIo> Network<P> {
     fn drop_total(&self) -> u64 {
         self.endpoint.drops().total() + self.host.drops().total() + self.drops.total()
     }
-    /// Deliver one promoted Ethernet `RxFrame` from `drive_rpc_fast`'s slow-path
+    /// Deliver one promoted Ethernet `RxFrame` from `drive_fast_path`'s slow-path
     /// fallback through the standard Ethernet/plain-TCP/ARP/IP ingress path.
     #[cold]
     #[inline(never)]
@@ -3679,9 +3679,9 @@ impl<P: PacketIo> Network<P> {
                 return Ok(());
             }
         }
-        if self.rpc_burst_active() {
+        if self.fast_path_burst_active() {
             core::hint::cold_path();
-            if self.rpc_sync_or_drop_cold_raw(bytes) {
+            if self.fast_path_sync_or_drop_cold_raw(bytes) {
                 let _ = arrival.take();
                 return Ok(());
             }
@@ -3811,9 +3811,9 @@ impl<P: PacketIo> Network<P> {
         debug_assert!(self.host.decode_datagram(processed).is_ok());
         let packet = processed.packet();
         if packet.protocol == 1 || packet.protocol == 58 {
-            if packet.protocol == 1 && self.rpc_active_fast {
+            if packet.protocol == 1 && self.fast_path_active_flag {
                 core::hint::cold_path();
-                if self.rpc_sync_or_retain_cold_icmpv4(processed) {
+                if self.fast_path_sync_or_retain_cold_icmpv4(processed) {
                     return Ok(());
                 }
             }
@@ -4600,7 +4600,7 @@ impl<P: PacketIo> Network<P> {
             let (core, abort, close) = (c.core, c.abort_requested, c.close_requested);
             if c.shutdown_requested && !(c.released || abort || close) {
                 if self.endpoint.is_output_reserved(core)
-                    || (self.rpc_burst_active() && !self.sync_rpc_conn_to_cold(core))
+                    || (self.fast_path_burst_active() && !self.sync_fast_path_conn_to_cold(core))
                 {
                     self.maintain.push(index);
                     continue;
@@ -4687,7 +4687,7 @@ impl<P: PacketIo> Network<P> {
                 && !self.endpoint.is_output_reserved(core)
                 && !matches!(self.endpoint.state(core)?, State::Closed | State::TimeWait)
             {
-                if self.rpc_burst_active() && !self.sync_rpc_conn_to_cold(core) {
+                if self.fast_path_burst_active() && !self.sync_fast_path_conn_to_cold(core) {
                     self.maintain.push(index);
                     continue;
                 }
@@ -4710,7 +4710,7 @@ impl<P: PacketIo> Network<P> {
                 self.endpoint.release(core)?;
                 c.released = true;
                 self.clear_empty_reader_slot(index);
-                self.remove_rpc_flow_mark_for_slot(core.index() as u32);
+                self.remove_fast_path_flow_mark_for_slot(core.index() as u32);
             }
         }
         // The released connections the endpoint reclaimed since the last
@@ -4753,8 +4753,8 @@ impl<P: PacketIo> Network<P> {
                     if self.empty_reader.is_some_and(|id| id.slot == index) {
                         self.empty_reader = None;
                     }
-                    crate::rpc_burst::clear_rpc_reclaimed_slot(
-                        &mut self.rpc,
+                    crate::fast_path::clear_fast_path_reclaimed_slot(
+                        &mut self.fast_path,
                         &mut self.io,
                         index,
                         core,
@@ -4777,8 +4777,8 @@ impl<P: PacketIo> Network<P> {
                     .forget(core, &self.live_connections, &self.connections);
                 self.connections[index].value = None;
                 self.clear_empty_reader_slot(index);
-                crate::rpc_burst::clear_rpc_reclaimed_slot(
-                    &mut self.rpc,
+                crate::fast_path::clear_fast_path_reclaimed_slot(
+                    &mut self.fast_path,
                     &mut self.io,
                     index,
                     core,

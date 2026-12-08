@@ -3,22 +3,22 @@
 //! Replaces `TupleTable::hints` (eliminating its `u16` truncation above 32,768
 //! connections and SipHash fallback) when hardware `rte_flow` MARK is absent.
 //!
-//! Each [`RpcDemuxBucket`] occupies one 64-byte cache line with four packed
+//! Each [`FastPathDemuxBucket`] occupies one 64-byte cache line with four packed
 //! 64-bit `(peer_ipv4_be, wire_ports)` keys at bytes `0..32`, four `u32` slot
 //! indices at `32..48`, and four `u32` effective hashes at `48..64`.
 //!
 //! Occupied lanes within each bucket are compacted into `0..count` so that
-//! `slots[3] == RPC_DEMUX_EMPTY` is an O(1) probe-chain terminator. Deletion
+//! `slots[3] == FAST_PATH_DEMUX_EMPTY` is an O(1) probe-chain terminator. Deletion
 //! uses bucket-level backward-shift compaction (zero tombstones).
 
 use alloc::vec::Vec;
 
-use crate::rpc_fast::RpcDemuxKey;
+use crate::fast_path::FastPathDemuxKey;
 
-/// Sentinel slot value for an unoccupied lane in [`RpcDemuxBucket`].
-pub const RPC_DEMUX_EMPTY: u32 = u32::MAX;
+/// Sentinel slot value for an unoccupied lane in [`FastPathDemuxBucket`].
+pub const FAST_PATH_DEMUX_EMPTY: u32 = u32::MAX;
 
-/// Default keyed fallback seed for standalone [`RpcDemuxTable::new`] tables.
+/// Default keyed fallback seed for standalone [`FastPathDemuxTable::new`] tables.
 const DEFAULT_SEED: u64 = 0x243f_6a88_85a3_08d3;
 
 /// Multiplicative constant for 128-bit folded fallback hashing.
@@ -30,37 +30,37 @@ const MAX_PROBE_BUCKETS: usize = 64;
 /// One 64-byte cache-line-aligned 4-way associative bucket.
 ///
 /// Each lane stores a packed 8-byte `(peer_ipv4_be, wire_ports)` key, a 4-byte
-/// `u32` connection slot index (`RPC_DEMUX_EMPTY` when unoccupied), and a
+/// `u32` connection slot index (`FAST_PATH_DEMUX_EMPTY` when unoccupied), and a
 /// 4-byte hash tag for fast filtering / linear-probe chaining.
 #[repr(C, align(64))]
 #[derive(Clone, Copy, Debug)]
-pub struct RpcDemuxBucket {
+pub struct FastPathDemuxBucket {
     pub keys: [u64; 4],
     pub slots: [u32; 4],
     pub hashes: [u32; 4],
 }
 
-impl Default for RpcDemuxBucket {
+impl Default for FastPathDemuxBucket {
     fn default() -> Self {
         Self {
             keys: [0; 4],
-            slots: [RPC_DEMUX_EMPTY; 4],
+            slots: [FAST_PATH_DEMUX_EMPTY; 4],
             hashes: [0; 4],
         }
     }
 }
 
-impl RpcDemuxBucket {
+impl FastPathDemuxBucket {
     /// Count of occupied lanes (valid because occupied lanes are compacted in `0..count`).
     #[inline(always)]
     fn occupied_count(&self) -> usize {
-        if self.slots[3] != RPC_DEMUX_EMPTY {
+        if self.slots[3] != FAST_PATH_DEMUX_EMPTY {
             4
-        } else if self.slots[2] != RPC_DEMUX_EMPTY {
+        } else if self.slots[2] != FAST_PATH_DEMUX_EMPTY {
             3
-        } else if self.slots[1] != RPC_DEMUX_EMPTY {
+        } else if self.slots[1] != FAST_PATH_DEMUX_EMPTY {
             2
-        } else if self.slots[0] != RPC_DEMUX_EMPTY {
+        } else if self.slots[0] != FAST_PATH_DEMUX_EMPTY {
             1
         } else {
             0
@@ -70,7 +70,7 @@ impl RpcDemuxBucket {
     /// True if all four lanes are occupied.
     #[inline(always)]
     fn is_full(&self) -> bool {
-        self.slots[3] != RPC_DEMUX_EMPTY
+        self.slots[3] != FAST_PATH_DEMUX_EMPTY
     }
 
     /// Remove `lane` and shift the last occupied lane into `lane` to keep
@@ -87,7 +87,7 @@ impl RpcDemuxBucket {
             self.hashes[lane] = self.hashes[last];
         }
         self.keys[last] = 0;
-        self.slots[last] = RPC_DEMUX_EMPTY;
+        self.slots[last] = FAST_PATH_DEMUX_EMPTY;
         self.hashes[last] = 0;
         count == 4
     }
@@ -95,11 +95,11 @@ impl RpcDemuxBucket {
 
 const _: () = {
     use core::mem::{align_of, offset_of, size_of};
-    assert!(size_of::<RpcDemuxBucket>() == 64);
-    assert!(align_of::<RpcDemuxBucket>() == 64);
-    assert!(offset_of!(RpcDemuxBucket, keys) == 0);
-    assert!(offset_of!(RpcDemuxBucket, slots) == 32);
-    assert!(offset_of!(RpcDemuxBucket, hashes) == 48);
+    assert!(size_of::<FastPathDemuxBucket>() == 64);
+    assert!(align_of::<FastPathDemuxBucket>() == 64);
+    assert!(offset_of!(FastPathDemuxBucket, keys) == 0);
+    assert!(offset_of!(FastPathDemuxBucket, slots) == 32);
+    assert!(offset_of!(FastPathDemuxBucket, hashes) == 48);
 };
 
 /// Prefetch a cache line for reading into L1D (`T0`). No-op on non-x86_64.
@@ -130,7 +130,7 @@ fn match_keys_4(keys: &[u64; 4], key_u64: u64) -> u32 {
             __m256i, _mm256_castsi256_pd, _mm256_cmpeq_epi64, _mm256_load_si256,
             _mm256_movemask_pd, _mm256_set1_epi64x,
         };
-        // SAFETY: `RpcDemuxBucket` is `align(64)` with `keys` at offset 0 (32 B).
+        // SAFETY: `FastPathDemuxBucket` is `align(64)` with `keys` at offset 0 (32 B).
         unsafe {
             let needle = _mm256_set1_epi64x(key_u64 as i64);
             let lanes = _mm256_load_si256(keys.as_ptr().cast::<__m256i>());
@@ -147,7 +147,7 @@ fn match_keys_4(keys: &[u64; 4], key_u64: u64) -> u32 {
     }
 }
 
-/// Fast keyed 32-bit hash fallback for `RpcDemuxKey` when NIC `rss_hash == 0`.
+/// Fast keyed 32-bit hash fallback for `FastPathDemuxKey` when NIC `rss_hash == 0`.
 #[inline(always)]
 fn mix_fallback_hash(key_u64: u64, seed: u64) -> u32 {
     let x = key_u64 ^ seed;
@@ -159,16 +159,16 @@ fn mix_fallback_hash(key_u64: u64, seed: u64) -> u32 {
 }
 
 /// 4-way SIMD-probeable hash table mapping `(peer_ipv4_be, wire_ports)` to
-/// `HotRpcConn` slot index.
+/// `HotFastPathConn` slot index.
 #[derive(Debug)]
-pub struct RpcDemuxTable {
-    buckets: Vec<RpcDemuxBucket>,
+pub struct FastPathDemuxTable {
+    buckets: Vec<FastPathDemuxBucket>,
     mask: usize,
     seed: u64,
     len: usize,
 }
 
-impl Default for RpcDemuxTable {
+impl Default for FastPathDemuxTable {
     fn default() -> Self {
         Self {
             buckets: Vec::new(),
@@ -179,14 +179,14 @@ impl Default for RpcDemuxTable {
     }
 }
 
-impl RpcDemuxTable {
+impl FastPathDemuxTable {
     pub fn new(min_entries: usize) -> Self {
         if min_entries == 0 {
             return Self::default();
         }
         let bucket_count = min_entries.div_ceil(4).next_power_of_two();
         let mut buckets = Vec::with_capacity(bucket_count);
-        buckets.resize(bucket_count, RpcDemuxBucket::default());
+        buckets.resize(bucket_count, FastPathDemuxBucket::default());
         Self {
             buckets,
             mask: bucket_count - 1,
@@ -214,7 +214,7 @@ impl RpcDemuxTable {
         buckets
             .try_reserve_exact(bucket_count)
             .map_err(|_| crate::Error::NoMemory)?;
-        buckets.resize(bucket_count, RpcDemuxBucket::default());
+        buckets.resize(bucket_count, FastPathDemuxBucket::default());
         Ok(Self {
             buckets,
             mask: bucket_count - 1,
@@ -254,7 +254,7 @@ impl RpcDemuxTable {
 
     /// Prefetch the home bucket for `(hash, key)` into L1D (`T0`).
     #[inline(always)]
-    pub fn prefetch_bucket(&self, hash: u32, key: RpcDemuxKey) {
+    pub fn prefetch_bucket(&self, hash: u32, key: FastPathDemuxKey) {
         let count = self.buckets.len();
         if count == 0 {
             return;
@@ -266,7 +266,7 @@ impl RpcDemuxTable {
 
     /// Look up `key` using `hash` (or keyed fallback hash when `hash == 0`).
     #[inline(always)]
-    pub fn lookup(&self, hash: u32, key: RpcDemuxKey) -> Option<u32> {
+    pub fn lookup(&self, hash: u32, key: FastPathDemuxKey) -> Option<u32> {
         let count = self.buckets.len();
         if count == 0 {
             return None;
@@ -282,7 +282,7 @@ impl RpcDemuxTable {
             // (even when `key_u64 == 0`).
             let lane = m.trailing_zeros() as usize;
             let slot = bucket.slots[lane];
-            if slot != RPC_DEMUX_EMPTY {
+            if slot != FAST_PATH_DEMUX_EMPTY {
                 return Some(slot);
             }
         }
@@ -304,7 +304,7 @@ impl RpcDemuxTable {
             if m != 0 {
                 let lane = m.trailing_zeros() as usize;
                 let slot = bucket.slots[lane];
-                if slot != RPC_DEMUX_EMPTY {
+                if slot != FAST_PATH_DEMUX_EMPTY {
                     return Some(slot);
                 }
             }
@@ -318,8 +318,8 @@ impl RpcDemuxTable {
     /// Insert or update `(key -> slot)` using `hash` (or keyed fallback when
     /// `hash == 0`). Automatically grows when load exceeds 75% (fallible on OOM).
     #[inline]
-    pub fn insert(&mut self, hash: u32, key: RpcDemuxKey, slot: u32) -> bool {
-        if slot == RPC_DEMUX_EMPTY {
+    pub fn insert(&mut self, hash: u32, key: FastPathDemuxKey, slot: u32) -> bool {
+        if slot == FAST_PATH_DEMUX_EMPTY {
             return false;
         }
         let key_u64 = key.as_u64();
@@ -365,7 +365,7 @@ impl RpcDemuxTable {
             let mut m = match_keys_4(&bucket.keys, key_u64);
             while m != 0 {
                 let lane = m.trailing_zeros() as usize;
-                if bucket.slots[lane] != RPC_DEMUX_EMPTY {
+                if bucket.slots[lane] != FAST_PATH_DEMUX_EMPTY {
                     bucket.slots[lane] = slot;
                     bucket.hashes[lane] = eff_hash;
                     return true;
@@ -407,7 +407,7 @@ impl RpcDemuxTable {
         if new_buckets.try_reserve_exact(new_bucket_count).is_err() {
             return false;
         }
-        new_buckets.resize(new_bucket_count, RpcDemuxBucket::default());
+        new_buckets.resize(new_bucket_count, FastPathDemuxBucket::default());
         let new_mask = new_bucket_count - 1;
         let max_steps = new_bucket_count.min(MAX_PROBE_BUCKETS);
 
@@ -443,7 +443,7 @@ impl RpcDemuxTable {
 
     /// Remove `key` using zero-tombstone bucket-level backward-shift compaction.
     #[inline]
-    pub fn remove(&mut self, hash: u32, key: RpcDemuxKey) -> bool {
+    pub fn remove(&mut self, hash: u32, key: FastPathDemuxKey) -> bool {
         let count = self.buckets.len();
         if count == 0 {
             return false;
@@ -461,7 +461,7 @@ impl RpcDemuxTable {
             let mut m = match_keys_4(&bucket.keys, key_u64);
             while m != 0 {
                 let lane = m.trailing_zeros() as usize;
-                if bucket.slots[lane] != RPC_DEMUX_EMPTY {
+                if bucket.slots[lane] != FAST_PATH_DEMUX_EMPTY {
                     found_bucket = Some(b);
                     found_lane = lane;
                     break;
@@ -549,7 +549,7 @@ impl Default for Ipv4FlowBucket {
         Self {
             keys: [0; 4],
             local_ips: [0; 4],
-            slots: [RPC_DEMUX_EMPTY; 4],
+            slots: [FAST_PATH_DEMUX_EMPTY; 4],
         }
     }
 }
@@ -557,13 +557,13 @@ impl Default for Ipv4FlowBucket {
 impl Ipv4FlowBucket {
     #[inline(always)]
     fn occupied_count(&self) -> usize {
-        if self.slots[3] != RPC_DEMUX_EMPTY {
+        if self.slots[3] != FAST_PATH_DEMUX_EMPTY {
             4
-        } else if self.slots[2] != RPC_DEMUX_EMPTY {
+        } else if self.slots[2] != FAST_PATH_DEMUX_EMPTY {
             3
-        } else if self.slots[1] != RPC_DEMUX_EMPTY {
+        } else if self.slots[1] != FAST_PATH_DEMUX_EMPTY {
             2
-        } else if self.slots[0] != RPC_DEMUX_EMPTY {
+        } else if self.slots[0] != FAST_PATH_DEMUX_EMPTY {
             1
         } else {
             0
@@ -572,7 +572,7 @@ impl Ipv4FlowBucket {
 
     #[inline(always)]
     fn is_full(&self) -> bool {
-        self.slots[3] != RPC_DEMUX_EMPTY
+        self.slots[3] != FAST_PATH_DEMUX_EMPTY
     }
 
     #[inline(always)]
@@ -580,7 +580,7 @@ impl Ipv4FlowBucket {
         let mut m = match_keys_4(&self.keys, key_u64);
         while m != 0 {
             let lane = m.trailing_zeros() as usize;
-            if self.local_ips[lane] == local_ip_be && self.slots[lane] != RPC_DEMUX_EMPTY {
+            if self.local_ips[lane] == local_ip_be && self.slots[lane] != FAST_PATH_DEMUX_EMPTY {
                 return Some(lane);
             }
             m &= m - 1;
@@ -600,7 +600,7 @@ impl Ipv4FlowBucket {
         }
         self.keys[last] = 0;
         self.local_ips[last] = 0;
-        self.slots[last] = RPC_DEMUX_EMPTY;
+        self.slots[last] = FAST_PATH_DEMUX_EMPTY;
         count == 4
     }
 }
@@ -638,7 +638,7 @@ pub(crate) struct Ipv4FlowDemux {
     rss_buckets: Vec<Ipv4FlowBucket>,
     rss_mask: usize,
     // For each slot index, the `rss_buckets` index that currently caches it
-    // (or `RPC_DEMUX_EMPTY` if uncached), so `remove`/`replace` invalidate O(1).
+    // (or `FAST_PATH_DEMUX_EMPTY` if uncached), so `remove`/`replace` invalidate O(1).
     rss_slot_bucket: Vec<u32>,
 }
 
@@ -665,7 +665,7 @@ impl Ipv4FlowDemux {
         rss_slot_bucket
             .try_reserve_exact(capacity)
             .map_err(|_| ())?;
-        rss_slot_bucket.resize(capacity, RPC_DEMUX_EMPTY);
+        rss_slot_bucket.resize(capacity, FAST_PATH_DEMUX_EMPTY);
 
         Ok(Self {
             buckets,
@@ -734,7 +734,7 @@ impl Ipv4FlowDemux {
             return;
         }
         let prev = self.rss_slot_bucket[slot];
-        if prev != RPC_DEMUX_EMPTY && prev as usize != rb_idx {
+        if prev != FAST_PATH_DEMUX_EMPTY && prev as usize != rb_idx {
             self.evict_slot_from_rss_bucket(prev as usize, slot as u32);
         }
         let rb = &mut self.rss_buckets[rb_idx];
@@ -746,7 +746,7 @@ impl Ipv4FlowDemux {
             let victim = ((key_u64 >> 32) as usize) & 3;
             let old_slot = rb.slots[victim] as usize;
             if old_slot < self.rss_slot_bucket.len() && self.rss_slot_bucket[old_slot] == rb_idx as u32 {
-                self.rss_slot_bucket[old_slot] = RPC_DEMUX_EMPTY;
+                self.rss_slot_bucket[old_slot] = FAST_PATH_DEMUX_EMPTY;
             }
             victim
         };
@@ -771,8 +771,8 @@ impl Ipv4FlowDemux {
     #[inline]
     fn invalidate_rss_slot(&mut self, slot: usize) {
         if slot < self.rss_slot_bucket.len() {
-            let rb_idx = core::mem::replace(&mut self.rss_slot_bucket[slot], RPC_DEMUX_EMPTY);
-            if rb_idx != RPC_DEMUX_EMPTY {
+            let rb_idx = core::mem::replace(&mut self.rss_slot_bucket[slot], FAST_PATH_DEMUX_EMPTY);
+            if rb_idx != FAST_PATH_DEMUX_EMPTY {
                 self.evict_slot_from_rss_bucket(rb_idx as usize, slot as u32);
             }
         }
@@ -788,7 +788,7 @@ impl Ipv4FlowDemux {
         let Ok(slot_u32) = u32::try_from(slot) else {
             return false;
         };
-        if slot_u32 == RPC_DEMUX_EMPTY {
+        if slot_u32 == FAST_PATH_DEMUX_EMPTY {
             return false;
         }
         self.invalidate_rss_slot(slot);
@@ -828,7 +828,7 @@ impl Ipv4FlowDemux {
         let Ok(new_u32) = u32::try_from(new) else {
             return false;
         };
-        if new_u32 == RPC_DEMUX_EMPTY {
+        if new_u32 == FAST_PATH_DEMUX_EMPTY {
             return false;
         }
         let key_u64 = pack_ipv4_flow_key(remote_ip_be, wire_ports);
@@ -933,11 +933,11 @@ impl Ipv4FlowDemux {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn key(ip: u32, local_port: u16, remote_port: u16) -> RpcDemuxKey {
-        RpcDemuxKey {
+    fn key(ip: u32, local_port: u16, remote_port: u16) -> FastPathDemuxKey {
+        FastPathDemuxKey {
             peer_ipv4_be: ip.to_be(),
             wire_ports: (u32::from(local_port) << 16) | u32::from(remote_port),
         }
@@ -945,7 +945,7 @@ mod tests {
 
     #[test]
     fn empty_table_lookup_and_remove_return_none() {
-        let mut table = RpcDemuxTable::default();
+        let mut table = FastPathDemuxTable::default();
         let k = key(0x0a00_0001, 8080, 40000);
         assert_eq!(table.lookup(0, k), None);
         assert_eq!(table.lookup(12345, k), None);
@@ -955,13 +955,13 @@ mod tests {
 
     #[test]
     fn insert_lookup_update_remove_with_explicit_and_fallback_hash() {
-        let mut table = RpcDemuxTable::new(16);
+        let mut table = FastPathDemuxTable::new(16);
         let k1 = key(0x0a00_0001, 8080, 40001);
         let k2 = key(0x0a00_0002, 8080, 40002);
-        let k_zero = RpcDemuxKey::default();
+        let k_zero = FastPathDemuxKey::default();
 
         // Prefetching an empty or populated table must never fault.
-        RpcDemuxTable::default().prefetch_bucket(0, k1);
+        FastPathDemuxTable::default().prefetch_bucket(0, k1);
         table.prefetch_bucket(0xdead_beef, k1);
         table.prefetch_bucket(0, k2);
 
@@ -980,7 +980,7 @@ mod tests {
         assert_eq!(table.lookup(0xdead_beef, k1), Some(77));
 
         // Sentinel slot value is rejected.
-        assert!(!table.insert(0, key(0x0a00_0003, 80, 1), RPC_DEMUX_EMPTY));
+        assert!(!table.insert(0, key(0x0a00_0003, 80, 1), FAST_PATH_DEMUX_EMPTY));
 
         assert!(table.remove(0xdead_beef, k1));
         assert_eq!(table.lookup(0xdead_beef, k1), None);
@@ -998,10 +998,10 @@ mod tests {
     fn four_way_bucket_overflow_and_backward_shift_delete_preserve_probe_chain() {
         // 8 buckets (32 lanes). Force 10 entries to collide on the exact same
         // home bucket (hash = 5) so they spill across buckets 5, 6, 7.
-        let mut table = RpcDemuxTable::new(32);
+        let mut table = FastPathDemuxTable::new(32);
         assert_eq!(table.bucket_count(), 8);
 
-        let keys: Vec<RpcDemuxKey> = (0..10u16)
+        let keys: Vec<FastPathDemuxKey> = (0..10u16)
             .map(|i| key(0x0a00_0001 + u32::from(i), 8080, 50000 + i))
             .collect();
         for (i, &k) in keys.iter().enumerate() {
@@ -1030,7 +1030,7 @@ mod tests {
         }
 
         // Also test wrap-around collision at the last bucket (hash = 7 -> wraps to 0, 1).
-        let wrap_keys: Vec<RpcDemuxKey> = (0..9u16)
+        let wrap_keys: Vec<FastPathDemuxKey> = (0..9u16)
             .map(|i| key(0x0b00_0001 + u32::from(i), 9090, 60000 + i))
             .collect();
         for (i, &k) in wrap_keys.iter().enumerate() {
@@ -1046,7 +1046,7 @@ mod tests {
 
     #[test]
     fn high_churn_and_rehash_keep_zero_tombstones_and_exact_results() {
-        let mut table = RpcDemuxTable::new(8);
+        let mut table = FastPathDemuxTable::new(8);
         // Trigger multiple rehashes with 200 live entries, then churn.
         for i in 0..200u32 {
             let k = key(0x0a01_0000 + i, 8000, 10000 + i as u16);
@@ -1070,7 +1070,7 @@ mod tests {
     }
 
     #[test]
-    fn ipv4_flow_demux_preserves_colliding_flows_after_removal() {
+    pub(crate) fn ipv4_flow_demux_preserves_colliding_flows_after_removal() {
         let mut demux = Ipv4FlowDemux::try_new(16, 0x1234_5678).unwrap();
         let local = u32::from_be_bytes([10, 0, 0, 1]);
         let first_peer = u32::from_be_bytes([10, 0, 1, 1]);

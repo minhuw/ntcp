@@ -2,8 +2,8 @@
 //! Single audited atomic fast-to-cold handoff state machine shared by
 //! `ntcp-native` and `ntcp-socket`.
 
-use crate::{AllocError, ConnTxFifo, PendingFastRx, RpcDelayedAckRing, RpcRetxRing};
-use ntcp::{Endpoint, HotRpcConn, Instant, RPC_NONE_U16};
+use crate::{AllocError, ConnTxFifo, PendingFastRx, FastPathDelayedAckRing, FastPathRetxRing};
+use ntcp::{Endpoint, HotFastPathConn, Instant, FAST_PATH_NONE_U16};
 
 const FLAG_PENDING: u8 = 1 << 0;
 const FLAG_PTO: u8 = 1 << 1;
@@ -23,8 +23,8 @@ pub struct PendingIcmpPtb {
     pub datagram: Vec<u8>,
 }
 
-/// Tracks connections whose atomic cold handoff (`rpc_inject_fast_flights` or
-/// `rpc_inject_unread_rx_batch`) was refused under memory pressure and must be
+/// Tracks connections whose atomic cold handoff (`fast_path_inject_flights` or
+/// `fast_path_inject_unread_rx_batch`) was refused under memory pressure and must be
 /// retried non-destructively before cold ingress/writes proceed.
 #[derive(Default)]
 pub struct HandoffTracker {
@@ -213,7 +213,7 @@ impl HandoffTracker {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HandoffOutcome {
     /// Cold `Endpoint` now owns 100% of live TX flights, unread fast-RX frames,
-    /// and `HotRpcConn` state.
+    /// and `HotFastPathConn` state.
     Synced {
         tx_injected: bool,
         rx_injected: bool,
@@ -222,21 +222,21 @@ pub enum HandoffOutcome {
     },
     /// Atomic memory/budget refusal: every unacked TX flight, original
     /// `tx_instant`, and unread RX frame remains intact in the adapter's fast
-    /// queues, `RPC_FAST_OK` is cleared, and `core_slot` is recorded in
+    /// queues, `FAST_PATH_OK` is cleared, and `core_slot` is recorded in
     /// [`HandoffTracker`] for non-destructive retry.
     Blocked,
 }
 
 /// Non-destructively inject all live unacknowledged TX flights of `core_slot`
-/// from `retx_ring` / `fifo` into cold `Endpoint::rpc_inject_fast_flights`.
+/// from `retx_ring` / `fifo` into cold `Endpoint::fast_path_inject_flights`.
 ///
-/// Detaches and retires ring slots ONLY after `Endpoint::rpc_inject_fast_flights`
+/// Detaches and retires ring slots ONLY after `Endpoint::fast_path_inject_flights`
 /// confirms `true`. On `false`, leaves `fifo` and `retx_ring` completely intact.
 #[cold]
 #[inline(never)]
 pub fn inject_conn_tx_fifo_to_cold(
     endpoint: &mut Endpoint,
-    retx_ring: &mut RpcRetxRing,
+    retx_ring: &mut FastPathRetxRing,
     fifo: &mut ConnTxFifo,
     core_slot: u32,
 ) -> bool {
@@ -246,7 +246,7 @@ pub fn inject_conn_tx_fifo_to_cold(
     let single_opt = retx_ring.peek_single_slot(fifo);
     let injected = if let Some(single) = single_opt {
         let slice = [retx_ring.flight_slice(single)];
-        endpoint.rpc_inject_fast_flights(core_slot, &slice)
+        endpoint.fast_path_inject_flights(core_slot, &slice)
     } else {
         let mut slots_buf = Vec::new();
         retx_ring.collect_conn_fifo(fifo, &mut slots_buf);
@@ -254,7 +254,7 @@ pub fn inject_conn_tx_fifo_to_cold(
         for &slot in &slots_buf {
             flights.push(retx_ring.flight_slice(slot));
         }
-        endpoint.rpc_inject_fast_flights(core_slot, &flights)
+        endpoint.fast_path_inject_flights(core_slot, &flights)
     };
     if !injected {
         return false;
@@ -268,7 +268,7 @@ pub fn inject_conn_tx_fifo_to_cold(
 }
 
 /// Non-destructively inject all owned unread fast-RX frames of `pending` into
-/// cold `Endpoint::rpc_inject_unread_rx_batch`. On refusal (atomic: every frame
+/// cold `Endpoint::fast_path_inject_unread_rx_batch`. On refusal (atomic: every frame
 /// untouched), restores all frames in exact FIFO order back into `pending`.
 #[cold]
 #[inline(never)]
@@ -282,7 +282,7 @@ pub fn inject_pending_fast_rx_to_cold(
         return true;
     }
     let mut frames_vec = pending.drain_to_options();
-    let injected = endpoint.rpc_inject_unread_rx_batch(core_slot, &mut frames_vec, now);
+    let injected = endpoint.fast_path_inject_unread_rx_batch(core_slot, &mut frames_vec, now);
     if injected == frames_vec.len() {
         true
     } else {
@@ -292,7 +292,7 @@ pub fn inject_pending_fast_rx_to_cold(
 }
 
 /// Synchronize one `core_slot`'s live fast-TX flights, unread fast-RX queue,
-/// delayed-ACK entry, and `HotRpcConn` state atomically into cold `Endpoint`
+/// delayed-ACK entry, and `HotFastPathConn` state atomically into cold `Endpoint`
 /// without clearing `meta.neigh_id` (enabling automatic re-graduation once idle).
 ///
 /// Callers with no additional adapter-specific TX spill should call
@@ -302,10 +302,10 @@ pub fn inject_pending_fast_rx_to_cold(
 #[allow(clippy::too_many_arguments)]
 pub fn sync_core_slot_to_cold(
     endpoint: &mut Endpoint,
-    retx_ring: Option<&mut RpcRetxRing>,
+    retx_ring: Option<&mut FastPathRetxRing>,
     fifo: Option<&mut ConnTxFifo>,
     pending_rx: Option<&mut PendingFastRx>,
-    mut delack_ring: Option<&mut RpcDelayedAckRing>,
+    mut delack_ring: Option<&mut FastPathDelayedAckRing>,
     mut conn_delack_slot: Option<&mut u16>,
     handoff: &mut HandoffTracker,
     core_slot: u32,
@@ -314,8 +314,8 @@ pub fn sync_core_slot_to_cold(
     let mut clear_delack = || {
         if let (Some(ring), Some(slot_ref)) = (delack_ring.as_deref_mut(), conn_delack_slot.as_deref_mut()) {
             let dslot = *slot_ref;
-            if dslot != RPC_NONE_U16 {
-                *slot_ref = RPC_NONE_U16;
+            if dslot != FAST_PATH_NONE_U16 {
+                *slot_ref = FAST_PATH_NONE_U16;
                 ring.retire(dslot);
             }
         }
@@ -342,12 +342,12 @@ pub fn sync_core_slot_to_cold(
             } else {
                 pto_promoted = true;
             }
-            endpoint.rpc_promote_timeout(core_slot, now);
+            endpoint.fast_path_promote_timeout(core_slot, now);
         }
     }
 
     // 2. Atomic unread fast-RX handoff (strictly AFTER TX flights clear so
-    //    `Endpoint::rpc_inject_unread_rx_batch` never sees `hot.has_flight()`).
+    //    `Endpoint::fast_path_inject_unread_rx_batch` never sees `hot.has_flight()`).
     if let Some(pending) = pending_rx
         && !pending.is_empty()
     {
@@ -361,12 +361,12 @@ pub fn sync_core_slot_to_cold(
     // 3. Clear any remaining delayed-ACK entry.
     clear_delack();
 
-    // 4. If `HotRpcConn` is still `fast_ok()` (0 flights and 0 unread RX), sync
-    //    hot state to cold and clear `RPC_FAST_OK` while preserving `neigh_id`.
+    // 4. If `HotFastPathConn` is still `fast_ok()` (0 flights and 0 unread RX), sync
+    //    hot state to cold and clear `FAST_PATH_OK` while preserving `neigh_id`.
     if endpoint
-        .rpc_slot_hot(core_slot)
-        .is_some_and(HotRpcConn::fast_ok)
-        && !endpoint.rpc_inject_fast_flights(core_slot, &[])
+        .fast_path_slot_hot(core_slot)
+        .is_some_and(HotFastPathConn::fast_ok)
+        && !endpoint.fast_path_inject_flights(core_slot, &[])
     {
         handoff.mark_pending(core_slot, false, false);
         return HandoffOutcome::Blocked;
@@ -379,7 +379,7 @@ pub fn sync_core_slot_to_cold(
         } else {
             pto_promoted = true;
         }
-        endpoint.rpc_promote_timeout(core_slot, now);
+        endpoint.fast_path_promote_timeout(core_slot, now);
     }
 
     HandoffOutcome::Synced {

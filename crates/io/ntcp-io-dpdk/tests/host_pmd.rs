@@ -134,7 +134,7 @@ fn hosted_ring_ports() {
     receive_pool_exhausted(eal);
     held_frames(eal);
     hosted_network_e2e(eal);
-    rpc_burst_tso_and_fast_free_ports(eal);
+    fast_path_burst_tso_and_fast_free_ports(eal);
     multi_queue_budget_and_lro_fallback(eal);
     outstanding_mbufs_retain_pool(eal);
 }
@@ -973,10 +973,10 @@ fn hosted_network_e2e(eal: &'static Eal) {
 }
 
 // Both general-purpose `tcp_segmentation = true` (TSO=ON) and optional
-// `fast_free_rpc = true` hosted ports expose the full RPC burst RX/TX path
+// `fast_free_tx = true` hosted ports expose the full RPC burst RX/TX path
 // cleanly and fall back gracefully when the PMD lacks rte_flow MARK.
-fn rpc_burst_tso_and_fast_free_ports(eal: &'static Eal) {
-    for (name, tcp_segmentation, fast_free_rpc) in [
+fn fast_path_burst_tso_and_fast_free_ports(eal: &'static Eal) {
+    for (name, tcp_segmentation, fast_free_tx) in [
         ("net_ring_rpc_tso", true, false),
         ("net_ring_rpc_ff", false, true),
     ] {
@@ -986,13 +986,13 @@ fn rpc_burst_tso_and_fast_free_ports(eal: &'static Eal) {
         config.tx_desc = 64;
         config.mbufs_per_queue = 511;
         config.tcp_segmentation = tcp_segmentation;
-        config.fast_free_rpc = fast_free_rpc;
+        config.fast_free_tx = fast_free_tx;
         let port = Port::start(eal, config).unwrap();
         let mut q = port.take_queue(0).unwrap().attach().unwrap();
-        assert!(q.rpc_burst_supported());
+        assert!(q.fast_path_burst_supported());
         // Ring PMD has no rte_flow MARK; must return None cleanly without error.
         assert_eq!(
-            q.install_rpc_flow_mark(
+            q.install_fast_path_flow_mark(
                 Ipv4Addr::new(10, 0, 0, 1),
                 Ipv4Addr::new(10, 0, 0, 2),
                 2117,
@@ -1005,11 +1005,11 @@ fn rpc_burst_tso_and_fast_free_ports(eal: &'static Eal) {
         let hdr = frame(0x42, 54);
         let payload = b"tso-and-fast-free-rpc";
         assert_eq!(
-            q.transmit_rpc_copy_staged(&hdr, payload, ntcp_io::RpcTxFlags::default())
+            q.transmit_fast_path_copy_staged(&hdr, payload, ntcp_io::FastPathTxFlags::default())
                 .unwrap(),
             TxOutcome::Submitted
         );
-        assert_eq!(q.flush_rpc_staged().unwrap(), 0);
+        assert_eq!(q.flush_fast_path_staged().unwrap(), 0);
 
         let mut slots = [ntcp_io::RxBurstSlot::default(); 8];
         let n = q.receive_rx_burst(&mut slots).unwrap();

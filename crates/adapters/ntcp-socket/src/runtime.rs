@@ -2134,7 +2134,7 @@ impl Owner {
         if self
             .host
             .as_ref()
-            .is_some_and(|h| h.rpc_egress_table().is_none())
+            .is_some_and(|h| h.fast_path_egress_table().is_none())
             && self.fast.has_live_state()
         {
             let _ = self.sync_all_fast_to_cold(now);
@@ -3011,7 +3011,7 @@ impl Owner {
         if override_flags.is_none()
             && flags & (MSG_MORE | MSG_EOR | MSG_OOB | MSG_ZEROCOPY | MSG_FASTOPEN) == 0
             && self.fast_path_supported()
-            && bytes.len() <= ntcp_rpc_fast::RPC_RETX_SLOT_BYTES
+            && bytes.len() <= ntcp_fast_path::FAST_PATH_RETX_SLOT_BYTES
             && self.sockets.get(&id).is_some_and(|s| {
                 s.timestamps.options.flags == 0 && (!s.zerocopy || flags & MSG_ZEROCOPY == 0)
             })
@@ -4645,7 +4645,7 @@ impl Owner {
                     (IPPROTO_TCP, TCP_FASTOPEN_CONNECT) => s.fast_open_connect as i32,
                     (IPPROTO_TCP, TCP_MAXSEG) => match s.handle {
                         Handle::Connection(cid) => {
-                            if let Some(hot) = self.endpoint.rpc_slot_hot(cid.index() as u32)
+                            if let Some(hot) = self.endpoint.fast_path_slot_hot(cid.index() as u32)
                                 && hot.fast_ok()
                             {
                                 i32::from(hot.mss)

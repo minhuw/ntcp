@@ -4,7 +4,7 @@ mod timestamp;
 mod vnet;
 use ntcp_io::linux::{received, transmitted};
 use ntcp_io::{
-    PacketIo, PacketLayer, PacketTimestamps, ReceivedPacket, RpcTxFlags, RxBurstSlot, RxFrame,
+    PacketIo, PacketLayer, PacketTimestamps, ReceivedPacket, FastPathTxFlags, RxBurstSlot, RxFrame,
     TimestampCapabilities, TransmitError, TransmitRequest, TxOutcome, TxPacket,
     TxTimestampCompletion, TxTimestampRequest,
 };
@@ -472,7 +472,7 @@ impl AfPacket {
         if !self.has_staged_tx() {
             return Ok(true);
         }
-        Ok(self.flush_rpc_staged()? == 0)
+        Ok(self.flush_fast_path_staged()? == 0)
     }
 
     fn send_controlled(
@@ -895,17 +895,17 @@ impl PacketIo for AfPacket {
 
     #[inline]
     fn flush_transmit(&mut self) -> io::Result<usize> {
-        self.flush_rpc_staged()
+        self.flush_fast_path_staged()
     }
 
     #[inline]
-    fn rpc_burst_supported(&self) -> bool {
+    fn fast_path_burst_supported(&self) -> bool {
         !self.vnet_header && self.burst_slot_cap >= DEFAULT_BURST_SLOT_CAP
     }
 
     #[allow(clippy::unnecessary_cast)] // msghdr lengths differ on musl/glibc
     fn receive_rx_burst(&mut self, out: &mut [RxBurstSlot]) -> io::Result<usize> {
-        if !self.rpc_burst_supported() || out.is_empty() {
+        if !self.fast_path_burst_supported() || out.is_empty() {
             return Ok(0);
         }
         let fd = self.fd.as_raw_fd();
@@ -1061,13 +1061,13 @@ impl PacketIo for AfPacket {
         Ok(Some((frame, meta)))
     }
 
-    fn transmit_rpc_copy_staged(
+    fn transmit_fast_path_copy_staged(
         &mut self,
         header: &[u8],
         payload: &[u8],
-        flags: RpcTxFlags,
+        flags: FastPathTxFlags,
     ) -> Result<TxOutcome, TransmitError> {
-        if !self.rpc_burst_supported()
+        if !self.fast_path_burst_supported()
             || flags.ipv4_checksum_offload
             || flags.tcp_checksum_offload
         {
@@ -1110,7 +1110,7 @@ impl PacketIo for AfPacket {
     }
 
     #[inline]
-    fn flush_rpc_staged(&mut self) -> io::Result<usize> {
+    fn flush_fast_path_staged(&mut self) -> io::Result<usize> {
         let Some(burst) = self.burst.as_mut() else {
             return Ok(0);
         };
@@ -1265,7 +1265,7 @@ pub(crate) mod tests {
         );
         assert_eq!(actual, 1);
         assert!(io.vnet_header);
-        assert!(!io.rpc_burst_supported());
+        assert!(!io.fast_path_burst_supported());
         let (fd, _peer) = pair();
         let mut wrong = AfPacket::from_test_fd(fd, false);
         assert!(wrong.enable_receive_aggregation().is_err());
@@ -1654,20 +1654,20 @@ pub(crate) mod tests {
 
         let (fd_a, fd_b) = pair();
         let mut vnet_io = AfPacket::from_test_fd(fd_a, true);
-        assert!(!vnet_io.rpc_burst_supported());
+        assert!(!vnet_io.fast_path_burst_supported());
         let mut slots = [RxBurstSlot::default(); 4];
         assert_eq!(vnet_io.receive_rx_burst(&mut slots).unwrap(), 0);
         assert!(matches!(
-            vnet_io.transmit_rpc_copy_staged(b"hdr", b"body", RpcTxFlags::default()),
+            vnet_io.transmit_fast_path_copy_staged(b"hdr", b"body", FastPathTxFlags::default()),
             Err(TransmitError::Unsupported)
         ));
 
         let mut unknown_mtu = AfPacket::from_test_fd(fd_b, false);
         unknown_mtu.burst_slot_cap = 0;
-        assert!(!unknown_mtu.rpc_burst_supported());
+        assert!(!unknown_mtu.fast_path_burst_supported());
         assert_eq!(unknown_mtu.receive_rx_burst(&mut slots).unwrap(), 0);
         assert!(matches!(
-            unknown_mtu.transmit_rpc_copy_staged(b"hdr", b"body", RpcTxFlags::default()),
+            unknown_mtu.transmit_fast_path_copy_staged(b"hdr", b"body", FastPathTxFlags::default()),
             Err(TransmitError::Unsupported)
         ));
     }
@@ -1705,33 +1705,33 @@ pub(crate) mod tests {
         }
         let mut rx = AfPacket::from_test_fd(rx_fd, false);
         let mut tx = AfPacket::from_test_fd(tx_fd, false);
-        assert!(rx.rpc_burst_supported());
+        assert!(rx.fast_path_burst_supported());
         assert!(rx.burst.is_none());
         assert!(tx.burst.is_none());
 
         // Validation rejects offloads, empty packets, and oversized packets without allocating/sending.
         for flags in [
-            RpcTxFlags {
+            FastPathTxFlags {
                 ipv4_checksum_offload: true,
                 tcp_checksum_offload: false,
             },
-            RpcTxFlags {
+            FastPathTxFlags {
                 ipv4_checksum_offload: false,
                 tcp_checksum_offload: true,
             },
         ] {
             assert!(matches!(
-                tx.transmit_rpc_copy_staged(b"hdr", b"payload", flags),
+                tx.transmit_fast_path_copy_staged(b"hdr", b"payload", flags),
                 Err(TransmitError::Unsupported)
             ));
         }
         assert!(matches!(
-            tx.transmit_rpc_copy_staged(b"", b"", RpcTxFlags::default()),
+            tx.transmit_fast_path_copy_staged(b"", b"", FastPathTxFlags::default()),
             Err(TransmitError::InvalidInput)
         ));
         let oversized = vec![0xEEu8; DEFAULT_BURST_SLOT_CAP + 1];
         assert!(matches!(
-            tx.transmit_rpc_copy_staged(&oversized, b"", RpcTxFlags::default()),
+            tx.transmit_fast_path_copy_staged(&oversized, b"", FastPathTxFlags::default()),
             Err(TransmitError::Unsupported)
         ));
         assert!(tx.burst.is_none());
@@ -1741,14 +1741,14 @@ pub(crate) mod tests {
             let hdr = [seq, 0xA0, 0xB0, seq.wrapping_mul(3)];
             let body = vec![seq.wrapping_add(1); usize::from(seq) * 5];
             assert_eq!(
-                tx.transmit_rpc_copy_staged(&hdr, &body, RpcTxFlags::default())
+                tx.transmit_fast_path_copy_staged(&hdr, &body, FastPathTxFlags::default())
                     .unwrap(),
                 TxOutcome::Submitted
             );
         }
         let mut slots = [RxBurstSlot::default(); RX_BURST_MAX];
         assert_eq!(rx.receive_rx_burst(&mut slots).unwrap(), 0);
-        assert_eq!(tx.flush_rpc_staged().unwrap(), 0);
+        assert_eq!(tx.flush_fast_path_staged().unwrap(), 0);
 
         let n = rx.receive_rx_burst(&mut slots).unwrap();
         assert_eq!(n, 20);
@@ -1803,19 +1803,19 @@ pub(crate) mod tests {
 
         // Interleave staged RPC TX with direct transmit and transmit_packet: FIFO order holds.
         assert_eq!(
-            tx.transmit_rpc_copy_staged(b"S0:", b"alpha", RpcTxFlags::default())
+            tx.transmit_fast_path_copy_staged(b"S0:", b"alpha", FastPathTxFlags::default())
                 .unwrap(),
             TxOutcome::Submitted
         );
         assert_eq!(
-            tx.transmit_rpc_copy_staged(b"S1:", b"beta", RpcTxFlags::default())
+            tx.transmit_fast_path_copy_staged(b"S1:", b"beta", FastPathTxFlags::default())
                 .unwrap(),
             TxOutcome::Submitted
         );
         // Direct transmit flushes S0 and S1 first before sending D2.
         assert_eq!(tx.transmit(b"D2:gamma").unwrap(), TxOutcome::Submitted);
         assert_eq!(
-            tx.transmit_rpc_copy_staged(b"S3:", b"delta", RpcTxFlags::default())
+            tx.transmit_fast_path_copy_staged(b"S3:", b"delta", FastPathTxFlags::default())
                 .unwrap(),
             TxOutcome::Submitted
         );
@@ -1849,7 +1849,7 @@ pub(crate) mod tests {
         for seq in 0..4000u32 {
             let hdr = seq.to_be_bytes();
             match tx
-                .transmit_rpc_copy_staged(&hdr, &payload, RpcTxFlags::default())
+                .transmit_fast_path_copy_staged(&hdr, &payload, FastPathTxFlags::default())
                 .unwrap()
             {
                 TxOutcome::Submitted => submitted += 1,
@@ -1949,16 +1949,16 @@ pub(crate) mod tests {
             ..Default::default()
         })
         .unwrap();
-        assert!(rx.rpc_burst_supported());
+        assert!(rx.fast_path_burst_supported());
 
         for i in 0..4u8 {
             assert_eq!(
-                tx.transmit_rpc_copy_staged(b"ts-", &[i; 8], RpcTxFlags::default())
+                tx.transmit_fast_path_copy_staged(b"ts-", &[i; 8], FastPathTxFlags::default())
                     .unwrap(),
                 TxOutcome::Submitted
             );
         }
-        assert_eq!(tx.flush_rpc_staged().unwrap(), 0);
+        assert_eq!(tx.flush_fast_path_staged().unwrap(), 0);
 
         let mut slots = [RxBurstSlot::default(); 8];
         let mut received = 0usize;

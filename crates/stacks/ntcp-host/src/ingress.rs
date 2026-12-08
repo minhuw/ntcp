@@ -1811,7 +1811,7 @@ impl Host {
         processed: Processed<'_>,
     ) -> Result<IcmpDispatch, Error> {
         let dispatch = self.icmp_datagram(endpoint, now, processed)?;
-        self.sync_rpc_egress(endpoint);
+        self.sync_fast_path_egress(endpoint);
         self.record_icmp_outcome(now, &dispatch, processed.bytes());
         Ok(dispatch)
     }

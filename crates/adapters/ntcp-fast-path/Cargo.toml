@@ -1,5 +1,5 @@
 [package]
-name = "ntcp-rpc-fast"
+name = "ntcp-fast-path"
 version = "0.0.1"
 edition = "2024"
 rust-version.workspace = true
