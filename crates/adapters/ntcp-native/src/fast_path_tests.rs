@@ -778,6 +778,40 @@ fn empty_reader_invalidated_by_same_clock_peer_data_fin_and_rst() {
 // =========================================================================
 
 #[test]
+fn core_writable_observation_preserves_queued_native_readable() {
+    let mut pair = Pair::new_ip();
+    let (_, id) = pair.connected();
+    let net = &mut pair.server;
+    assert!(net.ready.is_empty());
+    assert!(!net.endpoint.has_events());
+
+    // Represent the notification already published by native RX, before the app reads.
+    let c = net.conn_mut(id).unwrap();
+    assert!(c.read_waiting);
+    assert_eq!(c.pending_events, 0);
+    let core = c.core;
+    c.pending_events |= READABLE;
+    net.ready.push(id.slot());
+
+    // A send-buffer change signals core writability with no core bytes to read.
+    net.endpoint.set_send_buffer(core, 8192).unwrap();
+    assert_eq!(net.endpoint.stream_state(core).unwrap().readable_bytes(), 0);
+    assert!(net.endpoint.has_events());
+    net.collect_core_events();
+    assert!(!net.endpoint.has_events());
+
+    // No output space leaves the slot queued. The next drain must deliver it once.
+    assert_eq!(net.drain_events(&mut []), DrainReport { written: 0, more: true });
+    assert_eq!(net.ready.head, id.slot());
+    let mut out = [Event::NetworkStopped];
+    let report = net.drain_events(&mut out);
+    assert_eq!(&out[..report.written], &[Event::Readable(id)]);
+    assert!(!report.more);
+    assert!(!net.conn(id).unwrap().read_waiting);
+    assert_eq!(net.drain_events(&mut out), DrainReport::default());
+}
+
+#[test]
 fn closed_event_uses_reason_refreshed_in_the_same_state() {
     let mut pair = Pair::new_ip();
     let id = pair.client.connect(pair.peer_addr).unwrap();
