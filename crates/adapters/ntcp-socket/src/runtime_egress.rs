@@ -642,6 +642,10 @@ impl Owner {
         Ok(())
     }
     pub(super) fn service_egress(&mut self) -> Result<()> {
+        if self.fast.has_unsent_tx() {
+            let now = self.clock()?;
+            self.drain_fast_unsent_egress(now, BUDGET);
+        }
         let mut egress = self.egress.take().unwrap();
         let result = (|| {
             let now = self.clock()?;

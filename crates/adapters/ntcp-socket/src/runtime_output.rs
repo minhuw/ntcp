@@ -153,6 +153,9 @@ impl Owner {
         let Ok(now) = self.clock() else {
             return std::time::Duration::ZERO;
         };
+        if self.fast_has_runnable_unsent(now) {
+            return std::time::Duration::ZERO;
+        }
         let deadline = self.next_deadline(now);
         let egress = self.egress.as_ref().unwrap();
         egress.wait(now, deadline)

@@ -118,6 +118,22 @@ fn established_with_timing(
 
 fn drain(a: &mut Owner, now: u64, iss: u32) -> Vec<(u32, usize, bool)> {
     let mut result = Vec::new();
+    if a.fast.has_unsent_tx() {
+        a.drain_fast_unsent_egress(now, BUDGET);
+    }
+    if let Some(packets) = a.packets.as_mut() {
+        while let Some((pkt, _)) = packets.output.pop_front() {
+            let p = ntcp_ip::parse(&pkt.bytes, false).unwrap();
+            let segment = wire::parse(p.ip, p.payload).unwrap();
+            if !segment.payload.is_empty() {
+                result.push((
+                    segment.header.sequence.wrapping_sub(iss),
+                    segment.payload.len(),
+                    segment.header.flags & PSH != 0,
+                ));
+            }
+        }
+    }
     let mut bytes = [0; 2048];
     for _ in 0..64 {
         let Some(tx) = a

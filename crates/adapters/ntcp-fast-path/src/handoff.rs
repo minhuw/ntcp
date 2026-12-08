@@ -326,6 +326,11 @@ pub fn sync_core_slot_to_cold(
     let mut pto_promoted = false;
     let mut delack_promoted = false;
 
+    // Ensure cold `Endpoint::now` is at least `now` before injecting flights or
+    // writing buffered fast unsent bytes so cold operations never see
+    // `TimeWentBackwards` against `Connection::now` set from `last_tx_instant`.
+    let _ = endpoint.advance_clock(now);
+
     // 1. Atomic live-flight TX handoff.
     if let (Some(ring), Some(fifo)) = (retx_ring, fifo)
         && !fifo.is_empty()

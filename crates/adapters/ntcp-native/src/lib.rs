@@ -160,6 +160,7 @@ impl Connection {
         &self,
         stopped: bool,
         phase_capacity: usize,
+        fast_writable: Option<bool>,
         stream: impl FnOnce(ntcp::ConnectionId) -> Option<ntcp::StreamState<'a>>,
     ) -> bool {
         self.pending_events != 0
@@ -167,7 +168,10 @@ impl Connection {
                 let phases = usize::from(request.scheduled) + usize::from(request.acknowledged);
                 !stopped
                     && (phases == 0 || phases <= phase_capacity.saturating_sub(self.trace_count))
-                    && stream(self.core).is_some_and(|s| s.writable_with_storage(None, request))
+                    && match fast_writable {
+                        Some(w) if phases == 0 => w,
+                        _ => stream(self.core).is_some_and(|s| s.writable_with_storage(None, request)),
+                    }
             })
     }
 
@@ -1860,6 +1864,9 @@ impl<P: PacketIo> Network<P> {
         self.register_fast_path_conn_meta(slot, core, self.connections[slot].generation);
         self.clear_empty_reader_slot(slot);
         self.touch(slot);
+        if self.fast_path.is_some() && state == State::Established {
+            self.maybe_graduate_fast_path(core);
+        }
         self.check_live();
         Ok(self.conn_id(slot))
     }
@@ -2345,7 +2352,6 @@ impl<P: PacketIo> Network<P> {
         if self.fast_path.is_some()
             && options.timestamps == TxTimestampRequest::default()
             && !data.is_empty()
-            && data.len() <= fast_path::FAST_PATH_RETX_SLOT_BYTES
             && let Some(res) = self.try_write_fast_path_buffered(id, data)
         {
             return res;
@@ -2417,8 +2423,7 @@ impl<P: PacketIo> Network<P> {
     ) -> Result<(usize, Option<TimedPush>)> {
         let mut now = Some(now);
         if !data.is_empty()
-            && data.len() <= fast_path::FAST_PATH_RETX_SLOT_BYTES
-            && let Some(res) = self.write_turn_fast_path(id, data, &mut now)
+            && let Some(res) = self.write_turn_fast_path(id, data, push_short, &mut now)
         {
             return res;
         }
@@ -2471,6 +2476,11 @@ impl<P: PacketIo> Network<P> {
         bufs: &[std::io::IoSlice<'_>],
     ) -> Result<WriteReceipt> {
         self.running()?;
+        if self.fast_path.is_some()
+            && let Some(res) = self.try_write_vectored_fast_path(id, bufs)
+        {
+            return res;
+        }
         self.with_stream_turn(move |net| net.write_vectored_in_turn(id, bufs))
     }
 
@@ -2526,13 +2536,6 @@ impl<P: PacketIo> Network<P> {
         let end = start + accepted as u64;
         if unpushed {
             self.endpoint.finish_send(core, end, false, false, false)?;
-        }
-        if self.fast_path.is_some() {
-            if accepted > fast_path::FAST_PATH_RETX_SLOT_BYTES {
-                self.clear_small_fast_path_conn(core);
-            } else if accepted > 0 && accepted <= fast_path::FAST_PATH_SMALL_GRADUATE_BYTES {
-                self.mark_small_fast_path_conn(core);
-            }
         }
         Ok(WriteReceipt {
             accepted,
@@ -2831,16 +2834,13 @@ impl<P: PacketIo> Network<P> {
                 self.ready.push(id.slot);
             }
             let end = c.read_cursor;
-            if self.fast_path.is_some() && err.is_none() && total > 0 && state == State::Established {
-                if total > fast_path::FAST_PATH_RETX_SLOT_BYTES {
-                    self.clear_small_fast_path_conn(core);
-                } else if !unread {
-                    if total <= fast_path::FAST_PATH_SMALL_GRADUATE_BYTES {
-                        self.note_small_fast_path_activity(core);
-                    } else {
-                        self.maybe_graduate_fast_path(core);
-                    }
-                }
+            if self.fast_path.is_some()
+                && err.is_none()
+                && total > 0
+                && state == State::Established
+                && !unread
+            {
+                self.maybe_graduate_fast_path(core);
             }
             return match err {
                 Some(error) => Err(error),
@@ -2862,7 +2862,14 @@ impl<P: PacketIo> Network<P> {
         if let Some(stream) = stream {
             c.refresh(Seen::of(stream), false);
         }
-        if c.has_event(false, self.config.tx_timestamp_phases, |_| stream) {
+        let fast_writable = if c.write_waiting.is_some() {
+            let core = c.core;
+            self.fast_path_writable_override(id.slot, core)
+        } else {
+            None
+        };
+        let c = self.connections[id.slot].value.as_mut().unwrap();
+        if c.has_event(false, self.config.tx_timestamp_phases, fast_writable, |_| stream) {
             self.ready.push(id.slot);
         }
         Err(error.into())
@@ -3126,7 +3133,7 @@ impl<P: PacketIo> Network<P> {
                 && state == State::Established
             {
                 core::hint::cold_path();
-                self.note_read_fast_path_graduation(core, len, unread);
+                self.note_read_fast_path_graduation(core, unread);
             }
             return match error {
                 Some(error) => Err(error),
@@ -3140,7 +3147,14 @@ impl<P: PacketIo> Network<P> {
         if let Some(stream) = stream {
             c.refresh(Seen::of(stream), false);
         }
-        if c.has_event(false, self.config.tx_timestamp_phases, |_| stream) {
+        let fast_writable = if c.write_waiting.is_some() {
+            let core = c.core;
+            self.fast_path_writable_override(id.slot, core)
+        } else {
+            None
+        };
+        let c = self.connections[id.slot].value.as_mut().unwrap();
+        if c.has_event(false, self.config.tx_timestamp_phases, fast_writable, |_| stream) {
             self.ready.push(id.slot);
         }
         Err(error.into())
@@ -3176,9 +3190,6 @@ impl<P: PacketIo> Network<P> {
         *payload = payload
             .slice(accepted..payload.len())
             .expect("accepted payload prefix");
-        if self.fast_path.is_some() && accepted > fast_path::FAST_PATH_RETX_SLOT_BYTES {
-            self.clear_small_fast_path_conn(core);
-        }
         Ok(WriteReceipt {
             accepted,
             range: TxStreamRange {
@@ -3235,6 +3246,7 @@ impl<P: PacketIo> Network<P> {
         let result = self.endpoint.set_send_buffer(core, bytes);
         if result.is_ok() {
             self.update_fast_path_send_cap(core, bytes);
+            self.maybe_graduate_fast_path(core);
         }
         // Whatever the setter gave back wakes the group's waiting writers.
         self.wake_members_for_memory();
@@ -3266,6 +3278,9 @@ impl<P: PacketIo> Network<P> {
             return Err(Error::NoMemory);
         }
         let result = self.endpoint.set_receive_buffer(core, bytes);
+        if result.is_ok() {
+            self.maybe_graduate_fast_path(core);
+        }
         self.wake_members_for_memory();
         Ok(result?)
     }
@@ -3399,11 +3414,19 @@ impl<P: PacketIo> Network<P> {
     #[inline]
     fn collect_core_events(&mut self) {
         if self.endpoint.has_events() {
-            self.collect_events_pass();
+            self.collect_events_pass::<false, false>();
         }
     }
+
+    #[inline]
+    pub(crate) fn collect_core_events_for_drive<const FAST_PATH: bool>(&mut self) {
+        if self.endpoint.has_events() {
+            self.collect_events_pass::<FAST_PATH, true>();
+        }
+    }
+
     #[inline(never)]
-    fn collect_events_pass(&mut self) {
+    fn collect_events_pass<const FAST_PATH: bool, const GRADUATE: bool>(&mut self) {
         while self.events.len() < self.event_capacity {
             match self.endpoint.next_event_with_state(|e, stream| {
                 (e.readable || e.half_closed, Seen::of(stream), e.tx_timestamps)
@@ -3414,6 +3437,7 @@ impl<P: PacketIo> Network<P> {
                             continue;
                         };
                         let closing = c.close_requested || c.abort_requested;
+                        let was_connecting = matches!(c.state, State::SynSent | State::SynReceived);
                         // The connection takes the change the event tells
                         // of now, with the stream in hand, and is queued
                         // only for an event to give: an ACK of sent bytes
@@ -3422,6 +3446,13 @@ impl<P: PacketIo> Network<P> {
                         if !c.released && !self.stopped {
                             c.refresh(seen, arrived && !closing);
                         }
+                        let became_established = FAST_PATH
+                            && GRADUATE
+                            && was_connecting
+                            && seen.state == State::Established
+                            && !closing
+                            && !c.released
+                            && !self.stopped;
                         if c.pending_events != 0
                             || c.write_waiting.is_some()
                             || closing
@@ -3434,6 +3465,9 @@ impl<P: PacketIo> Network<P> {
                         }
                         if timestamps {
                             self.stamped.push(slot);
+                        }
+                        if became_established {
+                            self.maybe_graduate_fast_path(core);
                         }
                     }
                 }
@@ -3479,6 +3513,15 @@ impl<P: PacketIo> Network<P> {
         slot: usize,
         project: impl FnOnce(Option<RecordKey>, ConnId) -> C,
     ) -> Option<Event<C>> {
+        let fast_writable = {
+            let c_ref = self.connections[slot].value.as_ref()?;
+            if c_ref.write_waiting.is_some() {
+                core::hint::cold_path();
+                self.fast_path_writable_override(slot, c_ref.core)
+            } else {
+                None
+            }
+        };
         let entry = &mut self.connections[slot];
         let c = entry.value.as_mut()?;
         // Each drain builds its event directly from this slot. Its choice of
@@ -3499,7 +3542,12 @@ impl<P: PacketIo> Network<P> {
             // for the next drain, at the tail of the ready queue.
             let pending = c.pending_events;
             c.pending_events &= pending - 1;
-            if c.has_event(self.stopped, self.config.tx_timestamp_phases, stream) {
+            if c.has_event(
+                self.stopped,
+                self.config.tx_timestamp_phases,
+                fast_writable,
+                stream,
+            ) {
                 self.ready.push(slot);
             }
             if pending & CONNECTED != 0 {
@@ -3513,7 +3561,12 @@ impl<P: PacketIo> Network<P> {
                 c.read_waiting = false;
                 Event::Readable(target())
             }
-        } else if c.has_event(self.stopped, self.config.tx_timestamp_phases, stream) {
+        } else if c.has_event(
+            self.stopped,
+            self.config.tx_timestamp_phases,
+            fast_writable,
+            stream,
+        ) {
             c.write_waiting = None;
             Event::Writable(target())
         } else {
@@ -3663,18 +3716,36 @@ impl<P: PacketIo> Network<P> {
         let mut seen = Seen::of(stream);
         seen.unread |= self.has_pending_fast_rx_slot(slot);
         let raised = c.raised(seen, false);
+        let fast_writable = if c.write_waiting.is_some() {
+            self.fast_path_writable_override(slot, c.core)
+        } else {
+            None
+        };
         raised.connected
             || raised.closed
             || raised.readable
-            || c.has_event(self.stopped, self.config.tx_timestamp_phases, |_| Some(stream))
+            || c.has_event(
+                self.stopped,
+                self.config.tx_timestamp_phases,
+                fast_writable,
+                |_| Some(stream),
+            )
     }
     #[cfg(test)]
     // Whether next_connection_event would give an event, without taking it.
     fn connection_has_event(&self, slot: usize) -> bool {
         let c = self.connections[slot].value.as_ref().unwrap();
-        c.has_event(self.stopped, self.config.tx_timestamp_phases, |core| {
-            self.endpoint.stream_state(core).ok()
-        })
+        let fast_writable = if c.write_waiting.is_some() {
+            self.fast_path_writable_override(slot, c.core)
+        } else {
+            None
+        };
+        c.has_event(
+            self.stopped,
+            self.config.tx_timestamp_phases,
+            fast_writable,
+            |core| self.endpoint.stream_state(core).ok(),
+        )
     }
     fn stage_timestamp(&mut self) -> bool {
         if self.staged_timestamp.is_some() {

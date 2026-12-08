@@ -3227,6 +3227,11 @@ impl Connection {
         self.transport_info_at(self.now)
     }
 
+    #[inline(always)]
+    pub(crate) fn now_instant(&self) -> Instant {
+        self.now
+    }
+
     // Read-only sampling also covers dormant connections whose clock lags Endpoint.
     pub(crate) fn transport_info_at(&self, now: Instant) -> TransportInfo {
         let counts = self
@@ -17814,7 +17819,6 @@ impl Connection {
             || self.snd_up.is_some()
             || self.advertised_snd_up.is_some()
             || self.pmtud_blocks_fast_path()
-            || self.config.pacing.is_some()
             || self.keepalive_active()
             || self.cork
             || self.more
@@ -17826,8 +17830,6 @@ impl Connection {
             || self.send_memory_waiting
             || self.local_resource_active()
             || self.memory_pressure
-            || self.ack_quick != 0
-            || (self.config.adaptive_ack && !self.ack_engine_initialized)
             || self.unacked_segments > 1
             || (self.ack_pending
                 && (self.config.delayed_ack_us == 0
@@ -17836,10 +17838,21 @@ impl Connection {
             return false;
         }
         let eff_mss = self.mss.min(usize::from(u16::MAX)) as u32;
+        let peer_shift = if self.scaling { self.peer_scale } else { 0 };
+        let fast_mss = eff_mss.min(u32::from(crate::fast_path::FAST_PATH_RETX_SLOT_BYTES));
+        let max_fast_window =
+            u32::from(crate::fast_path::FAST_PATH_MAX_PIPE_FLIGHT).saturating_mul(fast_mss);
+        let eff_send_window = self
+            .congestion
+            .cwnd()
+            .min(self.snd_wnd)
+            .min(self.send.capacity().min(u32::MAX as usize) as u32);
         if eff_mss == 0
             || self.snd_wnd < eff_mss
+            || (self.snd_wnd >> peer_shift) > u32::from(u16::MAX)
             || self.congestion.cwnd() < eff_mss
             || self.send.capacity() < eff_mss as usize
+            || eff_send_window > max_fast_window
         {
             return false;
         }
@@ -17911,8 +17924,6 @@ impl Connection {
             || self.snd_up.is_some()
             || self.advertised_snd_up.is_some()
             || self.pmtud_blocks_fast_path()
-            || self.config.pacing.is_some()
-            || self.pacing_enabled()
             || self.keepalive_active()
             || self.cork
             || self.more
@@ -17924,7 +17935,6 @@ impl Connection {
             || self.send_memory_waiting
             || self.local_resource_active()
             || self.memory_pressure
-            || (self.config.adaptive_ack && !self.ack_engine_initialized)
             || self.unacked_segments > 1
             || (self.ack_pending
                 && (self.config.delayed_ack_us == 0
@@ -17980,10 +17990,21 @@ impl Connection {
         } else {
             u32::from(eff_mss)
         };
+        let peer_shift = if self.scaling { self.peer_scale } else { 0 };
+        let fast_mss = u32::from(eff_mss.min(crate::fast_path::FAST_PATH_RETX_SLOT_BYTES));
+        let max_fast_window =
+            u32::from(crate::fast_path::FAST_PATH_MAX_PIPE_FLIGHT).saturating_mul(fast_mss);
+        let eff_send_window = self
+            .congestion
+            .cwnd()
+            .min(self.snd_wnd)
+            .min(self.send.capacity().min(u32::MAX as usize) as u32);
         if eff_mss == 0
             || self.snd_wnd < u32::from(eff_mss)
+            || (self.snd_wnd >> peer_shift) > u32::from(u16::MAX)
             || self.congestion.cwnd() < min_cwnd
             || self.send.capacity() < usize::from(eff_mss)
+            || eff_send_window > max_fast_window
             || (self.timestamps
                 && self.config.timestamp_bytes_per_tick < u32::from(eff_mss).saturating_mul(2))
         {
@@ -18083,7 +18104,6 @@ impl Connection {
             || self.rack.len() != 0
             || !self.rack.valid()
             || self.congestion.hystart_in_round_or_css()
-            || self.ack_quick != 0
         {
             return None;
         }
@@ -18112,8 +18132,6 @@ impl Connection {
             || self.snd_up.is_some()
             || self.advertised_snd_up.is_some()
             || self.pmtud_blocks_fast_path()
-            || self.config.pacing.is_some()
-            || self.pacing_enabled()
             || self.keepalive_active()
             || self.cork
             || self.more
@@ -18125,7 +18143,6 @@ impl Connection {
             || self.send_memory_waiting
             || self.local_resource_active()
             || self.memory_pressure
-            || (self.config.adaptive_ack && !self.ack_engine_initialized)
             || self.unacked_segments > 1
             || (self.ack_pending
                 && (!defer_pending_ack
@@ -18197,10 +18214,19 @@ impl Connection {
         } else {
             u32::from(eff_mss)
         };
+        let fast_mss = u32::from(eff_mss.min(crate::fast_path::FAST_PATH_RETX_SLOT_BYTES));
+        let max_fast_window =
+            u32::from(crate::fast_path::FAST_PATH_MAX_PIPE_FLIGHT).saturating_mul(fast_mss);
+        let eff_send_window = self
+            .congestion
+            .cwnd()
+            .min(self.snd_wnd)
+            .min(self.send.capacity().min(u32::MAX as usize) as u32);
         if eff_mss == 0
             || self.snd_wnd < u32::from(eff_mss)
             || self.congestion.cwnd() < min_cwnd
             || self.send.capacity() < usize::from(eff_mss)
+            || eff_send_window > max_fast_window
             || (self.timestamps
                 && self.config.timestamp_bytes_per_tick < u32::from(eff_mss).saturating_mul(2))
         {
@@ -18220,7 +18246,12 @@ impl Connection {
         let window_threshold = self.window_threshold();
 
         let peer_shift = if self.scaling { self.peer_scale } else { 0 };
-        let peer_wnd_wire = (self.snd_wnd >> peer_shift).min(u32::from(u16::MAX)) as u16;
+        if (self.snd_wnd >> peer_shift) > u32::from(u16::MAX) {
+            return None;
+        }
+        let peer_wnd_wire = (self.snd_wnd >> peer_shift) as u16;
+        let snd_wnd_unscaled_rem =
+            (self.snd_wnd - (u32::from(peer_wnd_wire) << peer_shift)) as u16;
 
         // Track only fresh fast-path RTT samples observed in the current fast
         // window (<= 8.39s before rolling into `Rack`'s sliding window), so old
@@ -18273,7 +18304,8 @@ impl Connection {
         if self.config.adaptive_ack {
             hot_flags |= FAST_PATH_FLAG_ADAPTIVE_ACK | FAST_PATH_FLAG_RX_TIME_IN_META;
             let gap_to_tx = last_sent_us.saturating_sub(timebase.us_from_ticks(prev_rx_instant));
-            if self.ack_quick == 0
+            if self.ack_engine_initialized
+                && self.ack_quick == 0
                 && self.ack_ato == u64::from(self.ack_floor)
                 && gap_to_tx <= u64::from(ack_floor_quarter_us)
             {
@@ -18300,7 +18332,8 @@ impl Connection {
             window_threshold,
             init_last_rx_us,
             cwnd: self.congestion.cwnd(),
-            send_capacity: self.send.capacity().min(u32::MAX as usize) as u32,
+            ssthresh: self.congestion.ssthresh(),
+            send_capacity: self.send_space().min(u32::MAX as usize) as u32,
             rcv_mss: self.receive_mss(),
             unacked_rx_segs: u16::from(self.unacked_segments),
             unacked_rx_bytes: self.unacked_bytes,
@@ -18308,6 +18341,19 @@ impl Connection {
             rtt_sample_after: self.rtt_sample_after,
             rcv_wnd_deficit_u32: if hot_deficit == u16::MAX { deficit } else { 0 },
             needs_cc_active,
+            snd_sml: self.snd_sml.0,
+            max_snd_wnd: self.max_snd_wnd,
+            pacing: self.config.pacing,
+            initial_pacing_open: self.initial_pacing_open,
+            iss_plus_one: self.cold.iss.wrapping_add(1).0,
+            initial_window: self.initial_window(),
+            pacer: self.cold.pacer,
+            pacing_deadline: self.cold.pacing_deadline,
+            adaptive_departure_needed: self.config.adaptive_ack
+                && self.ack_engine_initialized
+                && !self.ack_interactive
+                && self.ack_receive.is_some(),
+            snd_wnd_unscaled_rem,
         };
 
         Some((
@@ -18331,7 +18377,11 @@ impl Connection {
                 rcv_wnd_wire: candidate,
                 pseudo_sum: self.pseudo_header.address_protocol_sum(),
                 neigh_id,
-                tx_slot: FAST_PATH_NONE_U16,
+                tx_slot: if snd_wnd_unscaled_rem != 0 {
+                    crate::fast_path::PIPE_SLOT_WND_REM
+                } else {
+                    FAST_PATH_NONE_U16
+                },
                 rcv_wnd_deficit: hot_deficit,
             },
             candidate_meta,
@@ -18645,6 +18695,9 @@ impl Connection {
         at: Instant,
         rto_ticks: u64,
     ) -> (bool, bool) {
+        if !self.ack_engine_initialized || self.ack_quick != 0 {
+            return (true, false);
+        }
         let min = u64::from(self.ack_floor);
         let last = self
             .ack_receive
@@ -18680,6 +18733,16 @@ impl Connection {
         remaining_wnd: u32,
     ) -> (bool, bool) {
         let min = u64::from(self.ack_floor);
+        if !self.ack_engine_initialized {
+            self.ack_ato = min.clamp(min, u64::from(self.ack_max));
+            let budget = remaining_wnd / (2 * u32::from(self.receive_mss()));
+            self.ack_quick = if budget == 0 { 2 } else { budget.min(16) as u8 };
+            self.ack_receive = Some((at, true));
+            self.ack_engine_initialized = true;
+            let immediate_ack = self.ack_quick != 0 && !self.ack_interactive;
+            let at_floor = self.ack_ato == min && self.ack_quick == 0;
+            return (immediate_ack, at_floor);
+        }
         let last = self
             .ack_receive
             .map(|(t, _)| t.max(prev_rx))
@@ -18715,6 +18778,9 @@ impl Connection {
         data_ack: bool,
         fresh_data: bool,
     ) -> bool {
+        if !self.ack_engine_initialized {
+            return false;
+        }
         self.ack_receive = Some((rx_at, true));
         if self.config.adaptive_ack && self.reason.is_none() {
             if data_ack {
@@ -18797,6 +18863,30 @@ impl Connection {
         )
     }
 
+    #[inline]
+    pub(crate) fn fast_path_rto_ticks(&self) -> u64 {
+        self.rtt.rto()
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn fast_path_expand_send_limit(&mut self, cwnd: u32) -> Option<u32> {
+        if !self.send_tuned {
+            return None;
+        }
+        let mss = self.mss.max(1);
+        let segments = (cwnd as usize / mss)
+            .max(10)
+            .max(self.rack.reordering as usize + 1);
+        let limit = segments.saturating_mul(2 * mss).min(self.cold.send_max);
+        if limit > self.send_capacity {
+            self.set_send_limit(limit);
+            Some(self.send_space().min(u32::MAX as usize) as u32)
+        } else {
+            None
+        }
+    }
+
     /// Synchronize 1-CL / pipelined fast-path progress back into cold
     /// `Connection` state.
     #[allow(clippy::too_many_arguments)]
@@ -18820,6 +18910,9 @@ impl Connection {
         exact_last_ack_sent: Option<u32>,
         max_sent_ip_len: u16,
         max_acked_ip_len: u16,
+        meta_max_snd_wnd: u32,
+        snd_wnd_unscaled_rem: u16,
+        pacing_state: Option<(crate::pacing::Pacer, Option<Instant>, bool)>,
     ) {
         use crate::fast_path::{
             FAST_PATH_FLAG_ACK_DELAYED, FAST_PATH_FLAG_ACK_PENDING, FAST_PATH_FLAG_TIMESTAMPS,
@@ -18925,9 +19018,16 @@ impl Connection {
         self.wl1 = Seq(hot.rcv_nxt);
         self.wl2 = Seq(hot.snd_una);
         let peer_shift = if self.scaling { self.peer_scale } else { 0 };
-        let synced_wnd = u32::from(hot.peer_wnd_wire) << peer_shift;
+        let synced_wnd = (u32::from(hot.peer_wnd_wire) << peer_shift)
+            .saturating_add(u32::from(snd_wnd_unscaled_rem));
         self.snd_wnd = synced_wnd;
-        self.max_snd_wnd = self.max_snd_wnd.max(synced_wnd);
+        self.max_snd_wnd = self.max_snd_wnd.max(meta_max_snd_wnd).max(synced_wnd);
+        if let Some((pacer, pacing_deadline, initial_pacing_open)) = pacing_state {
+            self.cold.pacer = pacer;
+            self.cold.pacing_deadline = pacing_deadline;
+            self.initial_pacing_open = initial_pacing_open;
+            self.rare_timers.set(true);
+        }
 
         if (hot.hot_flags & FAST_PATH_FLAG_TIMESTAMPS) != 0 {
             self.ts_recent = hot.ts_recent;
@@ -18949,6 +19049,7 @@ impl Connection {
                 self.last_timestamp_sent_at = Some(last_tx_instant);
             }
             if self.config.adaptive_ack
+                && self.ack_engine_initialized
                 && self.reason.is_none()
                 && last_tx_instant >= last_rx_instant
                 && last_tx_instant - last_rx_instant < self.ack_ato

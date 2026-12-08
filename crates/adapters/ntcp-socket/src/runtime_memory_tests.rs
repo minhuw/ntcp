@@ -125,7 +125,10 @@ fn capacity_one_retains_ordered_rx_and_unrelated_commands_progress() {
     assert!(a.endpoint.is_output_reserved(held));
     let attempt = a.egress.as_ref().unwrap().attempt(held);
     let descriptor = a.endpoint.transmit_segmentation(attempt).unwrap();
-    assert_eq!(descriptor.payload_len, 4380);
+    // Fast path submits the first 1460-byte segment into the capacity-1 backend,
+    // hits WouldBlock on segment 2, and hands off the remaining 2920 bytes to
+    // cold software GSO reservation.
+    assert_eq!(descriptor.payload_len, 2920);
     assert_eq!(descriptor.segment_payload_len, 1460);
     assert_eq!(
         a.execute(clients[0], Op::Write(vec![1])).unwrap_err(),
@@ -211,7 +214,7 @@ fn software_segments_match_scalar_and_share_a_bounded_service_turn() {
             held.endpoint
                 .transmit_segmentation(attempt)
                 .map(|range| (range.payload_len, range.segment_payload_len)),
-            (profile == Profile::PipelineGso).then_some((4380, 1460))
+            (profile == Profile::PipelineGso).then_some((2920, 1460))
         );
         runs.push(packets);
     }
@@ -238,14 +241,14 @@ fn deterministic_pacing_never_submits_before_core_deadline() {
     a.service_egress().unwrap();
     let first = a.packets.as_ref().unwrap().output.len();
     assert!(first > 0 && first <= 2);
-    let deadline = a.endpoint.next_deadline().unwrap();
+    let deadline = a.next_deadline(a.now()).unwrap();
     assert!(deadline > a.now());
     a.test_now = Some(deadline - 1);
-    a.endpoint.on_timeout(a.now(), BUDGET).unwrap();
+    a.on_timeout(a.now(), BUDGET).unwrap();
     a.service_egress().unwrap();
     assert_eq!(a.packets.as_ref().unwrap().output.len(), first);
     a.test_now = Some(deadline);
-    a.endpoint.on_timeout(a.now(), BUDGET).unwrap();
+    a.on_timeout(a.now(), BUDGET).unwrap();
     a.service_egress().unwrap();
     assert!(a.packets.as_ref().unwrap().output.len() > first);
 }

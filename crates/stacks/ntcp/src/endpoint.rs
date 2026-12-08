@@ -2270,6 +2270,7 @@ pub struct Endpoint {
     pub(crate) fast_path_demux: crate::FastPathDemuxTable,
     pub(crate) fast_path_rto_min_16us: u16,
     pub(crate) fast_path_has_pmtud: bool,
+    pub(crate) fast_path_has_pacing: bool,
     pub(crate) fast_path_ack_floor_quarter_us: u32,
     pub(crate) fast_path_rx_frame_truesize: u32,
 }
@@ -2466,6 +2467,7 @@ impl Endpoint {
             0
         };
         let fast_path_has_pmtud = config.connection.pmtud.is_some();
+        let fast_path_has_pacing = config.connection.pacing.is_some();
         let mut free = reserved_vec(count)?;
         free.extend((0..count).rev().map(|slot| ConnectionId {
             slot,
@@ -2587,6 +2589,7 @@ impl Endpoint {
             fast_path_sync_pending: 0,
             fast_path_rto_min_16us,
             fast_path_has_pmtud,
+            fast_path_has_pacing,
             fast_path_ack_floor_quarter_us,
             fast_path_rx_frame_truesize: 0,
             free,
@@ -3297,6 +3300,19 @@ impl Endpoint {
     // memory (`share_buffer_memory`), else the configuration's.
     fn memory(&self) -> crate::BufferMemory {
         self.budget.memory(self.config.buffer_memory())
+    }
+
+    #[inline]
+    pub(crate) fn fast_path_send_expand_allowed(&self) -> bool {
+        !self.budget.under_pressure() && self.budget.allocated() < self.memory().low
+    }
+
+    /// Whether the endpoint's buffer memory budget can accommodate `copy_bytes`
+    /// of fast-path buffered TX without exceeding `BufferMemory::high` (including
+    /// any cold `TxPool` chunk allocation needed on handoff).
+    #[inline]
+    pub fn fast_path_tx_memory_ok(&self, copy_bytes: usize) -> bool {
+        !self.budget.under_pressure() && self.tx_pool.growth_bytes(copy_bytes) <= self.buffer_room()
     }
 
     // Charge `bytes` to the budget.
@@ -9055,8 +9071,27 @@ impl Endpoint {
     pub fn state(&self, id: ConnectionId) -> Result<State, EndpointError> {
         Ok(self.slot(id)?.connection.state())
     }
+    #[inline(always)]
+    pub(crate) fn output_gso_max_segments(&self) -> u16 {
+        self.reservations
+            .first()
+            .and_then(|r| r.gso)
+            .map_or(0, |g| g.max_segments.min(usize::from(u16::MAX)) as u16)
+    }
+
     pub fn transport_info(&self, id: ConnectionId) -> Result<crate::TransportInfo, EndpointError> {
-        Ok(self.slot(id)?.connection.transport_info_at(self.now))
+        let slot = self.slot(id)?;
+        let mut info = slot.connection.transport_info_at(self.now);
+        if let Some(hot) = self.hot_fast_path.get(id.slot)
+            && hot.has_flight()
+        {
+            let extra_ticks = self.now.saturating_sub(slot.connection.now_instant());
+            if extra_ticks != 0 {
+                let extra_us = self.config.connection.timebase.us_from_ticks(extra_ticks);
+                info.busy_time_us = info.busy_time_us.saturating_add(extra_us);
+            }
+        }
+        Ok(info)
     }
 
     pub fn acknowledged(&self, id: ConnectionId) -> Result<u64, EndpointError> {

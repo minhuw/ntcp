@@ -1485,6 +1485,23 @@ impl<P: PacketIo> Network<P> {
             core::hint::cold_path();
             report.more_work |= self.endpoint.on_timeout(now, budget.timers)?;
         }
+        // Drain runnable fast-path multi-segment / bulk unsent queues AFTER RX
+        // ACKs open windows and BEFORE `quiet`/`drive_egress` so any cold
+        // fallback (e.g. zero-window persist / IdleRestart) emits this drive.
+        if FAST_PATH
+            && self.fast_path_active_flag
+            && self
+                .fast_path
+                .as_deref()
+                .is_some_and(|r| !r.unsent_tx_conns.is_empty())
+        {
+            let rem_tx = budget.transmit.saturating_sub(*fast_tx_total);
+            if rem_tx != 0 {
+                let unsent_tx = self.drain_fast_path_unsent_tx(now, rem_tx, report)?;
+                report.transmitted += unsent_tx;
+                *fast_tx_total += unsent_tx;
+            }
+        }
         // With no endpoint or ICMP output, only a pending resolution
         // or a neighbor wake can give egress work. Poll the shared table
         // once at this instant; an idle poll also advances this member's
@@ -1514,7 +1531,7 @@ impl<P: PacketIo> Network<P> {
                 .reclaim_transmit(budget.reclaim)
                 .map_err(Error::Backend)?;
         }
-        self.collect_core_events();
+        self.collect_core_events_for_drive::<FAST_PATH>();
         if FAST_PATH && self.fast_path_has_handoff_pending() {
             core::hint::cold_path();
             let _ = self.retry_pending_fast_path_handoffs(now);
@@ -3337,6 +3354,7 @@ impl<P: PacketIo> Network<P> {
         if self.endpoint.fast_path_slot_hot(cs).is_some_and(|h| h.fast_ok())
             || fast_path.is_handoff_pending(cs)
             || fast_path.conn_has_pending_tx(cs)
+            || fast_path.conn_has_unsent_tx(cs)
             || fast_path.conn_tx_fifo.get(idx).is_some_and(|f| !f.is_empty())
         {
             return true;

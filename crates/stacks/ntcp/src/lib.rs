@@ -87,9 +87,9 @@ pub use fast_path::{
     FAST_PATH_FLAG_SCALING, FAST_PATH_FLAG_TIMESTAMPS, FAST_PATH_FLAG_TX_CSUM_OFFLOAD, FAST_PATH_LOCAL_SCALE_MASK,
     FAST_PATH_LOCAL_SCALE_SHIFT, FAST_PATH_MAX_PIPE_FLIGHT, FAST_PATH_MIN_RTT_COLD, FAST_PATH_NONE_U16,
     FAST_PATH_PEER_SCALE_MASK, FAST_PATH_PEER_SCALE_SHIFT, FAST_PATH_STATE_MASK, FAST_PATH_STATE_SHIFT, FastPathDemuxKey,
-    FastPathExtractedFlight, FastPathFlightSlice, FastPathPipeAckPrepared, FastPathPipeRxOutcome, FastPathPipeTxOutcome,
-    FastPathPipeTxPrepared, FastPathRxFallbackReason, FastPathRxOutcome, FastPathSlowSync, FastPathTxFallbackReason,
-    FastPathTxOutcome,
+    FastPathExtractedFlight, FastPathFlightSlice, FastPathMultiTxPrepared, FastPathPipeAckPrepared,
+    FastPathPipeRxOutcome, FastPathPipeTxOutcome, FastPathPipeTxPrepared, FastPathRxFallbackReason,
+    FastPathRxOutcome, FastPathSlowSync, FastPathTxFallbackReason, FastPathTxLimits, FastPathTxOutcome,
 };
 mod sack;
 mod schedule;

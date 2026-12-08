@@ -385,7 +385,7 @@ impl Owner {
         if remaining == 0 {
             return Ok(());
         }
-        if self.try_fast_send_step(id, cid, send)? {
+        if self.try_fast_send_step(id, cid, send, blocking)? {
             return Ok(());
         }
         let room = self.socket_send_room(id, cid)?;

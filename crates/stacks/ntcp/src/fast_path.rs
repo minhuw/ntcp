@@ -38,6 +38,7 @@ pub(crate) const fn fast_path_flight_payload_limit(eff_mss: u16, max_payload_per
 /// Internal `HotFastPathConn::tx_slot` packing for the pipelined fast path
 /// (bit 14 is always 0 so `FAST_PATH_NONE_U16 = 0xFFFF` remains unambiguously unset).
 const PIPE_SLOT_CC_ACTIVE: u16 = 1 << 15;
+pub(crate) const PIPE_SLOT_WND_REM: u16 = 1 << 14;
 const PIPE_SLOT_MULTI_RX: u16 = 1 << 13;
 const PIPE_SLOT_COUNT_MASK: u16 = 0x0fff;
 
@@ -522,11 +523,58 @@ pub struct FastPathPipeAckPrepared {
     pub(crate) next_deficit_u32: u32,
 }
 
+/// Read-only TCP transmission bounds snapshot for multi-segment / GSO / paced
+/// fast-path TX planning (`Endpoint::fast_path_tx_limits`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FastPathTxLimits {
+    pub mss: u16,
+    pub tcp_header_len: u8,
+    pub neigh_id: u16,
+    pub ipv4_dst_be: u32,
+    pub flight_bytes: u32,
+    pub in_flight_segs: u16,
+    pub snd_wnd: u32,
+    pub cwnd: u32,
+    pub send_capacity: u32,
+    pub max_snd_wnd: u32,
+    pub minshall_blocked: bool,
+    pub pacing_enabled: bool,
+    pub pacing_deadline: Option<Instant>,
+    pub paced_gso_cap: usize,
+    pub idle_restart_due: bool,
+    pub output_group_flush: bool,
+    pub startup_flush: bool,
+    pub output_gso_max_segments: u16,
+    pub output_group_flush_segs: u16,
+}
+
+/// Read-only prepared multi-segment or hardware-GSO fast-path TX header and
+/// commit token returned by [`Endpoint::fast_path_tx_multi_prepare_pipelined`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FastPathMultiTxPrepared {
+    pub tcp_header_len: u8,
+    pub neigh_id: u16,
+    pub ipv4_dst_be: u32,
+    pub seq_start: u32,
+    pub seq_end: u32,
+    pub in_flight_segs: u16,
+    pub seg_count: u16,
+    pub seg_mss: u16,
+    pub total_len: u32,
+    pub(crate) slot: u32,
+    pub(crate) burst_now_us: u32,
+    pub(crate) now: Instant,
+    pub(crate) next_deficit_u32: u32,
+    pub(crate) initial_burst: bool,
+    pub(crate) pacing_interval: Option<u128>,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FastPathCandidateMeta {
     pub(crate) window_threshold: u32,
     pub(crate) init_last_rx_us: u32,
     pub(crate) cwnd: u32,
+    pub(crate) ssthresh: u32,
     pub(crate) send_capacity: u32,
     pub(crate) rcv_mss: u16,
     pub(crate) unacked_rx_segs: u16,
@@ -535,6 +583,16 @@ pub(crate) struct FastPathCandidateMeta {
     pub(crate) rtt_sample_after: Instant,
     pub(crate) rcv_wnd_deficit_u32: u32,
     pub(crate) needs_cc_active: bool,
+    pub(crate) snd_sml: u32,
+    pub(crate) max_snd_wnd: u32,
+    pub(crate) pacing: Option<crate::PacingConfig>,
+    pub(crate) initial_pacing_open: bool,
+    pub(crate) iss_plus_one: u32,
+    pub(crate) initial_window: u32,
+    pub(crate) pacer: crate::pacing::Pacer,
+    pub(crate) pacing_deadline: Option<Instant>,
+    pub(crate) adaptive_departure_needed: bool,
+    pub(crate) snd_wnd_unscaled_rem: u16,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -590,6 +648,7 @@ pub(crate) struct FastPathSlotMeta {
     pub(crate) last_rtt_us: u32,
     pub(crate) last_rtt_ack_us: u32,
     pub(crate) cwnd: u32,
+    pub(crate) ssthresh: u32,
     pub(crate) send_capacity: u32,
     pub(crate) rcv_mss: u16,
     pub(crate) unacked_rx_segs: u16,
@@ -614,6 +673,21 @@ pub(crate) struct FastPathSlotMeta {
     pub(crate) max_acked_ip_len: u16,
     /// IPv4 packet length of the active single-flight reply (for PMTUD).
     pub(crate) last_single_flight_ip_len: u16,
+    /// Sequence end of the most recent sub-MSS segment sent (Minshall Nagle).
+    pub(crate) snd_sml: u32,
+    /// Maximum peer send window observed (sender SWS avoidance).
+    pub(crate) max_snd_wnd: u32,
+    /// General RFC 9937 pacing configuration mirrored from `Connection::config.pacing`.
+    pub(crate) pacing: Option<crate::PacingConfig>,
+    pub(crate) initial_pacing_open: bool,
+    pub(crate) iss_plus_one: u32,
+    pub(crate) initial_window: u32,
+    pub(crate) pacer: crate::pacing::Pacer,
+    pub(crate) pacing_deadline: Option<Instant>,
+    pub(crate) adaptive_departure_needed: bool,
+    /// Exact low-bit remainder of an unscaled RFC 7323 SYN-ACK `snd_wnd`
+    /// (`snd_wnd % (1 << peer_scale)`), cleared to 0 on the first scaled ACK.
+    pub(crate) snd_wnd_unscaled_rem: u16,
     pub(crate) pipe_flights: alloc::collections::VecDeque<FastPathPipeFlightMeta>,
 }
 
@@ -634,6 +708,7 @@ impl Default for FastPathSlotMeta {
             last_rtt_us: 0,
             last_rtt_ack_us: 0,
             cwnd: 0,
+            ssthresh: u32::MAX,
             send_capacity: 0,
             rcv_mss: 0,
             unacked_rx_segs: 0,
@@ -648,6 +723,16 @@ impl Default for FastPathSlotMeta {
             max_sent_ip_len: 0,
             max_acked_ip_len: 0,
             last_single_flight_ip_len: 0,
+            snd_sml: 0,
+            max_snd_wnd: 0,
+            pacing: None,
+            initial_pacing_open: false,
+            iss_plus_one: 0,
+            initial_window: 0,
+            pacer: crate::pacing::Pacer::default(),
+            pacing_deadline: None,
+            adaptive_departure_needed: false,
+            snd_wnd_unscaled_rem: 0,
             pipe_flights: alloc::collections::VecDeque::new(),
         }
     }
@@ -667,6 +752,11 @@ fn pipe_slot_in_flight(hot: &HotFastPathConn) -> u16 {
 #[inline(always)]
 fn pipe_slot_cc_active(hot: &HotFastPathConn) -> bool {
     hot.tx_slot != FAST_PATH_NONE_U16 && (hot.tx_slot & PIPE_SLOT_CC_ACTIVE) != 0
+}
+
+#[inline(always)]
+fn pipe_slot_wnd_rem(hot: &HotFastPathConn) -> bool {
+    hot.tx_slot != FAST_PATH_NONE_U16 && (hot.tx_slot & PIPE_SLOT_WND_REM) != 0
 }
 
 #[inline(always)]
@@ -880,6 +970,10 @@ impl Endpoint {
         // RFC 9293 §3.10.7.4: segment is in-order (seq == rcv_nxt, ack == snd_nxt),
         // so track the latest >= MSS peer wire window directly in `peer_wnd_wire`.
         hot.peer_wnd_wire = pkt_wnd_wire as u16;
+        let had_wnd_rem = pipe_slot_wnd_rem(hot);
+        if had_wnd_rem {
+            hot.tx_slot &= !PIPE_SLOT_WND_REM;
+        }
 
         // RFC 7323 §4.3: update TS.Recent only when SEG.SEQ <= Last.ACK.sent
         // (i.e. `!FAST_PATH_FLAG_ACK_DELAYED`).
@@ -1008,6 +1102,10 @@ impl Endpoint {
             }
         };
         hot.hot_flags = updated_flags;
+        if had_wnd_rem {
+            core::hint::cold_path();
+            self.fast_path_cold_meta[idx].snd_wnd_unscaled_rem = 0;
+        }
         if had_flight && self.fast_path_has_pmtud {
             let meta = &mut self.fast_path_cold_meta[idx];
             meta.max_acked_ip_len = meta.max_acked_ip_len.max(meta.last_single_flight_ip_len);
@@ -1243,10 +1341,12 @@ impl Endpoint {
         } else {
             MAX_FAST_RTT_US
         };
+        let had_wnd_rem = pipe_slot_wnd_rem(hot);
         let dup_ack = had_flight
             && acked_bytes == 0
             && req_len == 0
-            && pkt_wnd_wire == hot.peer_wnd_wire;
+            && pkt_wnd_wire == hot.peer_wnd_wire
+            && !had_wnd_rem;
         let single_rtt_overflow =
             had_flight && !cc_active && ack == hot.snd_nxt && rx_delta > max_fast_rtt_us;
         let mut bad = (hot.ipv4_dst ^ key.peer_ipv4_be)
@@ -1366,6 +1466,7 @@ impl Endpoint {
         let prev_ack_delayed = (hot_flags & FAST_PATH_FLAG_ACK_DELAYED) != 0;
 
         // RFC 9293 §3.10.7.4: update peer send window on in-order segment.
+        let prev_peer_wnd_wire = hot.peer_wnd_wire;
         hot.peer_wnd_wire = pkt_wnd_wire;
 
         // RFC 7323 §4.3: update TS.Recent only when SEG.SEQ <= Last.ACK.sent
@@ -1510,14 +1611,39 @@ impl Endpoint {
             } else if hot.tx_slot != FAST_PATH_NONE_U16 {
                 hot.tx_slot = 0;
             }
+        } else if had_wnd_rem {
+            hot.tx_slot &= !PIPE_SLOT_WND_REM;
+        }
+
+        if had_wnd_rem {
+            core::hint::cold_path();
+            self.fast_path_cold_meta[idx].snd_wnd_unscaled_rem = 0;
         }
 
         if deficit_spilled {
+            core::hint::cold_path();
             self.fast_path_cold_meta[idx].rcv_wnd_deficit_u32 = new_deficit;
         }
         if acked_bytes != 0 && !use_pipe_ack && self.fast_path_has_pmtud {
+            core::hint::cold_path();
             let meta = &mut self.fast_path_cold_meta[idx];
             meta.max_acked_ip_len = meta.max_acked_ip_len.max(meta.last_single_flight_ip_len);
+        }
+        if acked_bytes != 0 && self.fast_path_has_pacing {
+            core::hint::cold_path();
+            self.fast_path_cold_meta[idx].initial_pacing_open = false;
+        }
+        if pkt_wnd_wire > prev_peer_wnd_wire {
+            core::hint::cold_path();
+            let meta = &mut self.fast_path_cold_meta[idx];
+            if pkt_snd_wnd > meta.max_snd_wnd {
+                meta.max_snd_wnd = pkt_snd_wnd;
+            }
+        } else if use_pipe_ack {
+            let meta = &mut self.fast_path_cold_meta[idx];
+            if pkt_snd_wnd > meta.max_snd_wnd {
+                meta.max_snd_wnd = pkt_snd_wnd;
+            }
         }
         if record_multi_rx {
             let meta = &mut self.fast_path_cold_meta[idx];
@@ -1654,13 +1780,20 @@ impl Endpoint {
             }
             let new_flight_bytes = hot.flight_bytes().wrapping_add(u32::from(reply_len));
             let peer_shift = (hot_flags >> FAST_PATH_PEER_SCALE_SHIFT) & 0xF;
-            let snd_wnd = u32::from(hot.peer_wnd_wire) << peer_shift;
             let meta = &self.fast_path_cold_meta[idx];
+            let snd_wnd = (u32::from(hot.peer_wnd_wire) << peer_shift)
+                .saturating_add(u32::from(meta.snd_wnd_unscaled_rem));
             if new_flight_bytes > snd_wnd
                 || new_flight_bytes > meta.cwnd
                 || new_flight_bytes > meta.send_capacity
             {
                 return Err(FastPathTxFallbackReason::CwndOrWindowLimited);
+            }
+        }
+        if self.fast_path_has_pacing {
+            core::hint::cold_path();
+            if self.fast_path_tx_pacing_blocked(idx, burst_now_us) {
+                return Err(FastPathTxFallbackReason::PacingBlocked);
             }
         }
 
@@ -1753,9 +1886,13 @@ impl Endpoint {
         if (hot_flags & FAST_PATH_FLAG_ADAPTIVE_ACK) != 0 {
             if (hot_flags & FAST_PATH_FLAG_ATO_AT_FLOOR) == 0 {
                 // `ack_quick != 0` or `ack_ato > ack_floor`: mirror
-                // `Connection::adaptive_departure` in-place (decrementing
-                // `ack_quick` on data ACK and restoring `ack_interactive`).
-                update_adaptive_departure = true;
+                // `Connection::adaptive_departure` in-place when acknowledging
+                // received data or completing a post-pure-ACK interactive check.
+                if (hot_flags & FAST_PATH_FLAG_ACK_PENDING) != 0
+                    || self.fast_path_cold_meta[idx].adaptive_departure_needed
+                {
+                    update_adaptive_departure = true;
+                }
             } else if (hot_flags & FAST_PATH_FLAG_ACK_PENDING) != 0 {
                 if prev_rx_delta != u16::MAX && (hot_flags & FAST_PATH_FLAG_RX_TIME_IN_META) == 0 {
                     let rx_us = prev_tx_us.wrapping_add(u32::from(prev_rx_delta));
@@ -1784,11 +1921,17 @@ impl Endpoint {
         hot.snd_nxt = prepared.seq_end;
         hot.last_tx_us = burst_now_us;
         hot.hot_flags = next_flags;
-        hot.tx_slot = if entering_or_in_pipe {
-            PIPE_SLOT_CC_ACTIVE | new_in_flight
+        let wnd_rem_bit = if pipe_slot_wnd_rem(hot) {
+            PIPE_SLOT_WND_REM
         } else {
-            1
+            0
         };
+        hot.tx_slot = wnd_rem_bit
+            | if entering_or_in_pipe {
+                PIPE_SLOT_CC_ACTIVE | new_in_flight
+            } else {
+                1
+            };
 
         let ip_len = 20u16
             .saturating_add(u16::from(prepared.tcp_header_len))
@@ -1820,6 +1963,15 @@ impl Endpoint {
                 prepared.seq_end,
                 burst_now_us,
                 ip_len,
+            );
+        }
+        if self.fast_path_has_pacing {
+            core::hint::cold_path();
+            self.fast_path_tx_commit_pacing(
+                idx,
+                burst_now_us,
+                prepared.seq_start,
+                usize::from(prepared.reply_len),
             );
         }
         if update_adaptive_departure {
@@ -1874,6 +2026,586 @@ impl Endpoint {
         ) {
             Ok(prepared) => self.fast_path_tx_reply_commit_pipelined(prepared),
             Err(reason) => FastPathPipeTxOutcome::SlowPath(reason),
+        }
+    }
+
+    /// Whether any connection on this endpoint has general pacing enabled on the
+    /// fast path (allows non-paced RPC paths to skip pacing checks in O(1)).
+    #[inline(always)]
+    pub fn fast_path_has_pacing(&self) -> bool {
+        self.fast_path_has_pacing
+    }
+
+    /// Effective send-buffer space `C` (`Connection::send_space()`, rounded down
+    /// to the managed segment quantum when managed path is active) for `core`.
+    #[inline]
+    pub fn fast_path_send_space(&self, core: ConnectionId) -> Option<u32> {
+        let s = self.slots.get(core.index())?.as_ref()?;
+        if s.released {
+            return None;
+        }
+        Some(s.connection.send_space().min(u32::MAX as usize) as u32)
+    }
+
+    /// Cold-only send-buffer autotuning hook matching Linux `tcp_new_space` /
+    /// `Connection::expand_send`: invoked when a fast-path writer is backpressured
+    /// and an ACK arrives (or before refusing a write) so bulk streams expand
+    /// `SO_SNDBUF` up to `send_max` without leaving the fast path.
+    #[cold]
+    #[inline(never)]
+    pub fn fast_path_maybe_expand_send(&mut self, slot: u32, unsent_bytes: usize) -> Option<u32> {
+        let idx = slot as usize;
+        let hot = self.hot_fast_path.get(idx)?;
+        if !hot.fast_ok() {
+            return None;
+        }
+        if !self.fast_path_send_expand_allowed() {
+            return None;
+        }
+        let meta = self.fast_path_cold_meta.get(idx)?;
+        let mss = u64::from(hot.mss).max(1);
+        let cwnd = u64::from(meta.cwnd);
+        let peer_shift = (hot.hot_flags >> FAST_PATH_PEER_SCALE_SHIFT) & 0xF;
+        let snd_wnd = u64::from(
+            (u32::from(hot.peer_wnd_wire) << peer_shift)
+                .saturating_add(u32::from(meta.snd_wnd_unscaled_rem)),
+        );
+        let flight = u64::from(hot.flight_bytes());
+        let room = cwnd.min(snd_wnd).saturating_sub(flight);
+        let pushed = flight.saturating_add((unsent_bytes as u64).min(room));
+        if pushed.div_ceil(mss) >= cwnd / mss {
+            return None;
+        }
+        let cwnd_u32 = meta.cwnd;
+        let s = self.slots.get_mut(idx)?.as_mut()?;
+        if s.released {
+            return None;
+        }
+        let new_space = s.connection.fast_path_expand_send_limit(cwnd_u32)?;
+        self.fast_path_cold_meta[idx].send_capacity = new_space;
+        Some(new_space)
+    }
+
+    #[inline]
+    fn fast_path_initial_pacing_room_inner(&self, idx: usize, seq_start: u32) -> u32 {
+        let meta = &self.fast_path_cold_meta[idx];
+        let Some(p) = meta.pacing else {
+            return 0;
+        };
+        if !meta.initial_pacing_open
+            || !p.initial_window_burst
+            || p.max_bytes_per_second.is_none()
+        {
+            return 0;
+        }
+        meta.initial_window
+            .min(meta.cwnd)
+            .saturating_sub(seq_start.wrapping_sub(meta.iss_plus_one))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fast_path_tx_pacing_blocked(&self, idx: usize, burst_now_us: u32) -> bool {
+        let meta = &self.fast_path_cold_meta[idx];
+        if meta.pacing.is_none() {
+            return false;
+        }
+        let now_inst = meta.instant_from_us32(burst_now_us, self.config.connection.timebase);
+        self.fast_path_pacing_deadline_inner(idx, now_inst).is_some()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fast_path_tx_commit_pacing(
+        &mut self,
+        idx: usize,
+        burst_now_us: u32,
+        seq_start: u32,
+        bytes: usize,
+    ) {
+        if self.fast_path_cold_meta[idx].pacing.is_none() {
+            return;
+        }
+        let now_inst = self.fast_path_cold_meta[idx]
+            .instant_from_us32(burst_now_us, self.config.connection.timebase);
+        self.fast_path_record_paced_sent_inner(idx, now_inst, seq_start, bytes);
+    }
+
+    #[inline]
+    fn fast_path_pacing_deadline_inner(&self, idx: usize, now: Instant) -> Option<Instant> {
+        let hot = self.hot_fast_path.get(idx)?;
+        let meta = self.fast_path_cold_meta.get(idx)?;
+        let p = meta.pacing?;
+        if self.fast_path_initial_pacing_room_inner(idx, hot.snd_nxt) != 0 {
+            return None;
+        }
+        meta.pacer
+            .deadline(now, p.max_burst_segments * u32::from(hot.mss), usize::from(hot.mss))
+    }
+
+    #[inline]
+    fn fast_path_pacing_interval_inner(&self, idx: usize) -> Option<u128> {
+        let hot = self.hot_fast_path.get(idx)?;
+        let meta = self.fast_path_cold_meta.get(idx)?;
+        let p = meta.pacing?;
+        let timebase = self.config.connection.timebase;
+        let srtt_or_rto = if (hot.hot_flags & FAST_PATH_FLAG_HAS_SRTT) != 0 {
+            u64::from(hot.srtt_ticks)
+        } else {
+            self.slots
+                .get(idx)
+                .and_then(Option::as_ref)
+                .map_or_else(
+                    || timebase.ticks_from_us(u64::from(hot.rto_16us) * 16),
+                    |s| s.connection.fast_path_rto_ticks(),
+                )
+        };
+        Some(crate::pacing::Pacer::interval(
+            srtt_or_rto,
+            meta.cwnd,
+            p.rate_gain_percent,
+            p.max_bytes_per_second,
+            timebase.units_per_second,
+        ))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fast_path_record_paced_sent_inner(
+        &mut self,
+        idx: usize,
+        now: Instant,
+        seq_start: u32,
+        bytes: usize,
+    ) {
+        let Some(p) = self.fast_path_cold_meta[idx].pacing else {
+            return;
+        };
+        let Some(interval) = self.fast_path_pacing_interval_inner(idx) else {
+            return;
+        };
+        let initial_burst = self.fast_path_initial_pacing_room_inner(idx, seq_start) != 0;
+        let mss = self.hot_fast_path[idx].mss;
+        let meta = &mut self.fast_path_cold_meta[idx];
+        if initial_burst {
+            let burst = p.max_burst_segments * u32::from(mss);
+            meta.pacer.startup_sent(now, bytes, interval, burst);
+        } else {
+            meta.pacer.sent(now, bytes, interval);
+        }
+        let next_dl = self.fast_path_pacing_deadline_inner(idx, now);
+        self.fast_path_cold_meta[idx].pacing_deadline = next_dl;
+    }
+
+    /// Return the next general-pacing release deadline for a fast-path slot, or
+    /// `None` if unpaced or immediately permitted at `now`.
+    #[inline]
+    pub fn fast_path_pacing_deadline(&self, slot: u32, now: Instant) -> Option<Instant> {
+        if !self.fast_path_has_pacing {
+            return None;
+        }
+        let idx = slot as usize;
+        let hot = self.hot_fast_path.get(idx)?;
+        if !hot.fast_ok() {
+            return None;
+        }
+        self.fast_path_pacing_deadline_inner(idx, now)
+    }
+
+    /// Snapshot read-only TCP transmission bounds (`cwnd`, `snd_wnd`,
+    /// `send_capacity`, Minshall Nagle state, sender SWS `max_snd_wnd`, pacing
+    /// deadline, paced GSO segment cap, and RFC 5681 idle-restart check) for
+    /// multi-segment / GSO / bulk fast-path TX planning.
+    #[inline]
+    pub fn fast_path_tx_limits(&self, slot: u32, now: Instant) -> Option<FastPathTxLimits> {
+        let idx = slot as usize;
+        let hot = self.hot_fast_path.get(idx)?;
+        let hot_flags = hot.hot_flags;
+        if (hot_flags & FAST_PATH_OK) == 0 || hot.neigh_id == FAST_PATH_NONE_U16 {
+            return None;
+        }
+        let meta = &self.fast_path_cold_meta[idx];
+        let in_flight_segs = pipe_slot_in_flight(hot);
+        let cc_active = pipe_slot_cc_active(hot);
+        let flight_bytes = hot.flight_bytes();
+        let peer_shift = (hot_flags >> FAST_PATH_PEER_SCALE_SHIFT) & 0xF;
+        let snd_wnd = (u32::from(hot.peer_wnd_wire) << peer_shift)
+            .saturating_add(u32::from(meta.snd_wnd_unscaled_rem));
+        let minshall_blocked = if !hot.has_flight() {
+            false
+        } else if !cc_active {
+            flight_bytes < u32::from(hot.mss)
+        } else {
+            let sml = crate::seq::Seq(meta.snd_sml);
+            sml.after(crate::seq::Seq(hot.snd_una)) && !sml.after(crate::seq::Seq(hot.snd_nxt))
+        };
+        let timebase = self.config.connection.timebase;
+        let now_us = timebase.us_from_ticks(now) as u32;
+        let idle_16us = now_us.wrapping_sub(hot.last_tx_us) >> 4;
+        let idle_restart_due = idle_16us >= u32::from(hot.rto_16us);
+        let (pacing_enabled, pacing_deadline, paced_gso_cap) = if let Some(p) = meta.pacing {
+            let dl = self.fast_path_pacing_deadline_inner(idx, now);
+            let eff_mss = usize::from(hot.mss).max(1);
+            let interval = self.fast_path_pacing_interval_inner(idx).unwrap_or(1);
+            let ticks_per_ms = u128::from(timebase.ticks_from_us(1_000).max(1));
+            let bytes_per_ms = (ticks_per_ms << 32) / interval.max(1);
+            let quantum_segs = usize::try_from(bytes_per_ms / eff_mss as u128)
+                .unwrap_or(usize::MAX)
+                .max(1);
+            let half_cwnd = (meta.cwnd as usize / (2 * eff_mss)).max(1);
+            let cap = (p.max_burst_segments as usize)
+                .min(half_cwnd)
+                .min(quantum_segs);
+            (true, dl, cap)
+        } else {
+            (false, None, usize::MAX)
+        };
+        let tcp_header_len: u8 = if (hot_flags & FAST_PATH_FLAG_TIMESTAMPS) != 0 {
+            32
+        } else {
+            20
+        };
+        let output_group_flush = self.config.connection.output_group_flush;
+        let startup_flush = meta.cwnd < meta.ssthresh;
+        let output_gso_max_segments = self.output_gso_max_segments();
+        let output_group_flush_segs = if output_group_flush && meta.pacing.is_none() {
+            let srtt_ticks = if (hot_flags & FAST_PATH_FLAG_HAS_SRTT) != 0 {
+                u64::from(hot.srtt_ticks)
+            } else {
+                timebase.ticks_from_us(u64::from(hot.rto_16us) * 16)
+            };
+            let rtt_us = timebase.us_from_ticks(srtt_ticks).max(1);
+            let gain = if startup_flush { 200u128 } else { 120 };
+            let bytes = u128::from(meta.cwnd.max(flight_bytes)) * gain * 1000
+                / (u128::from(rtt_us) * 100);
+            let eff_mss = usize::from(hot.mss).max(1);
+            let target = usize::try_from(bytes / eff_mss as u128)
+                .unwrap_or(usize::MAX)
+                .max(2);
+            let half_cwnd = (meta.cwnd as usize / eff_mss / 2).max(1);
+            let limit = if output_gso_max_segments != 0 {
+                usize::from(output_gso_max_segments)
+            } else {
+                usize::from(u16::MAX)
+            };
+            target.min(half_cwnd).min(limit).min(usize::from(u16::MAX)) as u16
+        } else {
+            0
+        };
+        Some(FastPathTxLimits {
+            mss: hot.mss,
+            tcp_header_len,
+            neigh_id: hot.neigh_id,
+            ipv4_dst_be: hot.ipv4_dst,
+            flight_bytes,
+            in_flight_segs,
+            snd_wnd,
+            cwnd: meta.cwnd,
+            send_capacity: meta.send_capacity,
+            max_snd_wnd: meta.max_snd_wnd.max(snd_wnd),
+            minshall_blocked,
+            pacing_enabled,
+            pacing_deadline,
+            paced_gso_cap,
+            idle_restart_due,
+            output_group_flush,
+            startup_flush,
+            output_gso_max_segments,
+            output_group_flush_segs,
+        })
+    }
+
+    /// Read-only Phase 1 of multi-segment / GSO fast-path TX: validate TCP
+    /// bounds (`cwnd`, `snd_wnd`, `send_capacity`, `FAST_PATH_MAX_PIPE_FLIGHT`,
+    /// idle restart, and general pacing) and build the TCP header for either a
+    /// single scalar segment (`is_gso == false`, `seg_count == 1`) or a
+    /// hardware-segmented TSO/GSO aggregate (`is_gso == true`, `seg_count >= 2`,
+    /// TCP checksum zeroed per `TcpSegmentationRequest`).
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn fast_path_tx_multi_prepare_pipelined(
+        &self,
+        slot: u32,
+        now: Instant,
+        burst_now_us: u32,
+        burst_ts_tick: u32,
+        total_len: u32,
+        seg_mss: u16,
+        push_at_end: bool,
+        is_gso: bool,
+        unread_rx_truesize: u32,
+        unread_rx_segs: u16,
+        tcp_hdr_out: &mut [u8; 32],
+    ) -> Result<FastPathMultiTxPrepared, FastPathTxFallbackReason> {
+        let idx = slot as usize;
+        let Some(hot) = self.hot_fast_path.get(idx) else {
+            return Err(FastPathTxFallbackReason::SlotNotFast);
+        };
+        let hot_flags = hot.hot_flags;
+        if (hot_flags & FAST_PATH_OK) == 0 {
+            return Err(FastPathTxFallbackReason::SlotNotFast);
+        }
+        if total_len == 0 || seg_mss == 0 || seg_mss > hot.mss {
+            return Err(FastPathTxFallbackReason::PayloadLenInvalid);
+        }
+        let seg_count_u32 = total_len.div_ceil(u32::from(seg_mss));
+        if seg_count_u32 == 0
+            || seg_count_u32 > u32::from(FAST_PATH_MAX_PIPE_FLIGHT)
+            || (!is_gso && seg_count_u32 != 1)
+            || (is_gso && seg_count_u32 < 2)
+        {
+            return Err(FastPathTxFallbackReason::PayloadLenInvalid);
+        }
+        let seg_count = seg_count_u32 as u16;
+        if hot.neigh_id == FAST_PATH_NONE_U16 {
+            return Err(FastPathTxFallbackReason::NoEgress);
+        }
+        let idle_16us = burst_now_us.wrapping_sub(hot.last_tx_us) >> 4;
+        if idle_16us >= u32::from(hot.rto_16us) {
+            return Err(FastPathTxFallbackReason::IdleRestart);
+        }
+
+        let in_flight = pipe_slot_in_flight(hot);
+        if in_flight.saturating_add(seg_count) > FAST_PATH_MAX_PIPE_FLIGHT {
+            return Err(FastPathTxFallbackReason::FlightQueueFull);
+        }
+        let new_flight_bytes = hot.flight_bytes().saturating_add(total_len);
+        let peer_shift = (hot_flags >> FAST_PATH_PEER_SCALE_SHIFT) & 0xF;
+        let meta = &self.fast_path_cold_meta[idx];
+        let snd_wnd = (u32::from(hot.peer_wnd_wire) << peer_shift)
+            .saturating_add(u32::from(meta.snd_wnd_unscaled_rem));
+        if new_flight_bytes > snd_wnd
+            || new_flight_bytes > meta.cwnd
+            || new_flight_bytes > meta.send_capacity
+        {
+            return Err(FastPathTxFallbackReason::CwndOrWindowLimited);
+        }
+
+        let (initial_burst, pacing_interval) = if self.fast_path_has_pacing && meta.pacing.is_some()
+        {
+            if self.fast_path_pacing_deadline_inner(idx, now).is_some() {
+                return Err(FastPathTxFallbackReason::PacingBlocked);
+            }
+            let init = self.fast_path_initial_pacing_room_inner(idx, hot.snd_nxt) != 0;
+            (init, self.fast_path_pacing_interval_inner(idx))
+        } else {
+            (false, None)
+        };
+
+        let (adv_wnd, next_deficit_u32) =
+            if unread_rx_segs == 0 && hot.rcv_wnd_deficit != u16::MAX {
+                let local_shift = (hot_flags >> FAST_PATH_LOCAL_SCALE_SHIFT) & 0xF;
+                let candidate = hot.rcv_wnd_wire;
+                let deficit = u32::from(hot.rcv_wnd_deficit);
+                let wnd_thresh = if (hot_flags & FAST_PATH_FLAG_WND_THRESH_IS_MSS) != 0 {
+                    u32::from(hot.mss)
+                } else {
+                    self.fast_path_cold_meta[idx].window_threshold
+                };
+                if deficit >= wnd_thresh {
+                    (candidate, 0u32)
+                } else {
+                    let unit_mask = (1u32 << local_shift) - 1;
+                    let shrunk = (deficit >> local_shift) as u16;
+                    (candidate - shrunk, deficit & !unit_mask)
+                }
+            } else {
+                self.fast_path_compute_pipe_adv_window(idx, unread_rx_truesize, unread_rx_segs)
+            };
+
+        let has_ts = (hot_flags & FAST_PATH_FLAG_TIMESTAMPS) != 0;
+        let tcp_header_len: u8 = if has_ts { 32 } else { 20 };
+        let seq_start = hot.snd_nxt;
+        let seq_end = seq_start.wrapping_add(total_len);
+        let ack = hot.rcv_nxt;
+        let tcp_flags = wire::ACK | if push_at_end { wire::PSH } else { 0 };
+        let csum = if is_gso {
+            0u16
+        } else {
+            let tcp_len = u16::from(tcp_header_len) + total_len as u16;
+            fold_pseudo_with_len(hot.pseudo_sum, tcp_len)
+        };
+        let word3 = ((if has_ts { 0x80u32 } else { 0x50u32 }) << 24)
+            | (u32::from(tcp_flags) << 16)
+            | u32::from(adv_wnd);
+        let word4 = u32::from(csum) << 16;
+
+        tcp_hdr_out[0..4].copy_from_slice(&hot.wire_ports.to_be_bytes());
+        tcp_hdr_out[4..8].copy_from_slice(&seq_start.to_be_bytes());
+        tcp_hdr_out[8..12].copy_from_slice(&ack.to_be_bytes());
+        tcp_hdr_out[12..16].copy_from_slice(&word3.to_be_bytes());
+        tcp_hdr_out[16..20].copy_from_slice(&word4.to_be_bytes());
+        if has_ts {
+            let ts_val = burst_ts_tick.wrapping_add(hot.ts_offset);
+            tcp_hdr_out[20..24].copy_from_slice(&ALIGNED_TSOPT_WORD.to_be_bytes());
+            tcp_hdr_out[24..28].copy_from_slice(&ts_val.to_be_bytes());
+            tcp_hdr_out[28..32].copy_from_slice(&hot.ts_recent.to_be_bytes());
+        }
+
+        Ok(FastPathMultiTxPrepared {
+            tcp_header_len,
+            neigh_id: hot.neigh_id,
+            ipv4_dst_be: hot.ipv4_dst,
+            seq_start,
+            seq_end,
+            in_flight_segs: in_flight + seg_count,
+            seg_count,
+            seg_mss,
+            total_len,
+            slot,
+            burst_now_us,
+            now,
+            next_deficit_u32,
+            initial_burst,
+            pacing_interval,
+        })
+    }
+
+    /// Phase 2 of multi-segment / GSO fast-path TX: commit all `seg_count`
+    /// ordered segments after the backend confirms `TxOutcome::Submitted`,
+    /// preserving every segment's exact sequence boundary, send instant, IP
+    /// length, Minshall `snd_sml`, and general pacing state.
+    #[inline]
+    pub fn fast_path_tx_multi_commit_pipelined(
+        &mut self,
+        prepared: FastPathMultiTxPrepared,
+    ) -> FastPathPipeTxOutcome {
+        let idx = prepared.slot as usize;
+        let hot = &mut self.hot_fast_path[idx];
+        debug_assert!(hot.fast_ok());
+        debug_assert_eq!(hot.snd_nxt, prepared.seq_start);
+        let hot_flags = hot.hot_flags;
+        let cc_active = pipe_slot_cc_active(hot);
+        let multi_rx_was_set = pipe_slot_multi_rx(hot);
+        let ack = hot.rcv_nxt;
+        let prev_tx_us = hot.last_tx_us;
+        let prev_rx_delta = hot.last_rx_delta_us;
+        let burst_now_us = prepared.burst_now_us;
+        let eff_mss = hot.mss;
+        let mut next_flags = (hot_flags | FAST_PATH_FLAG_HAS_FLIGHT)
+            & !(FAST_PATH_FLAG_ACK_PENDING | FAST_PATH_FLAG_ACK_DELAYED);
+        if (hot_flags & FAST_PATH_FLAG_ZERO_RTT_BLOCKED) != 0 && burst_now_us != prev_tx_us {
+            next_flags &= !FAST_PATH_FLAG_ZERO_RTT_BLOCKED;
+        }
+        let mut save_adaptive_rx = false;
+        let mut adaptive_last_rx_us = burst_now_us;
+        let mut update_adaptive_departure = false;
+        if (hot_flags & FAST_PATH_FLAG_ADAPTIVE_ACK) != 0 {
+            if (hot_flags & FAST_PATH_FLAG_ATO_AT_FLOOR) == 0 {
+                if (hot_flags & FAST_PATH_FLAG_ACK_PENDING) != 0
+                    || self.fast_path_cold_meta[idx].adaptive_departure_needed
+                {
+                    update_adaptive_departure = true;
+                }
+            } else if (hot_flags & FAST_PATH_FLAG_ACK_PENDING) != 0 {
+                if prev_rx_delta != u16::MAX && (hot_flags & FAST_PATH_FLAG_RX_TIME_IN_META) == 0 {
+                    let rx_us = prev_tx_us.wrapping_add(u32::from(prev_rx_delta));
+                    if burst_now_us != rx_us {
+                        let reply_delay = burst_now_us.wrapping_sub(rx_us);
+                        if reply_delay > self.fast_path_ack_floor_quarter_us {
+                            next_flags &= !FAST_PATH_FLAG_ATO_AT_FLOOR;
+                            adaptive_last_rx_us = rx_us;
+                            save_adaptive_rx = true;
+                        }
+                    }
+                } else {
+                    next_flags &= !FAST_PATH_FLAG_ATO_AT_FLOOR;
+                }
+            }
+        }
+
+        let new_in_flight = prepared.in_flight_segs;
+        let entering_or_in_pipe =
+            new_in_flight >= 2 || cc_active || prepared.pacing_interval.is_some();
+        let deficit_spilled = prepared.next_deficit_u32 >= u32::from(u16::MAX);
+        hot.rcv_wnd_deficit = if deficit_spilled {
+            u16::MAX
+        } else {
+            prepared.next_deficit_u32 as u16
+        };
+        hot.snd_nxt = prepared.seq_end;
+        hot.last_tx_us = burst_now_us;
+        hot.hot_flags = next_flags;
+        let wnd_rem_bit = if pipe_slot_wnd_rem(hot) {
+            PIPE_SLOT_WND_REM
+        } else {
+            0
+        };
+        hot.tx_slot = wnd_rem_bit
+            | if entering_or_in_pipe {
+                PIPE_SLOT_CC_ACTIVE | new_in_flight
+            } else {
+                1
+            };
+
+        let first_seg_len = prepared.total_len.min(u32::from(prepared.seg_mss)) as u16;
+        let max_seg_ip_len = 20u16
+            .saturating_add(u16::from(prepared.tcp_header_len))
+            .saturating_add(first_seg_len);
+        if self.fast_path_has_pmtud {
+            let meta = &mut self.fast_path_cold_meta[idx];
+            meta.max_sent_ip_len = meta.max_sent_ip_len.max(max_seg_ip_len);
+            if !entering_or_in_pipe {
+                meta.last_single_flight_ip_len = max_seg_ip_len;
+            }
+        }
+        if deficit_spilled {
+            self.fast_path_cold_meta[idx].rcv_wnd_deficit_u32 = prepared.next_deficit_u32;
+        } else if multi_rx_was_set || entering_or_in_pipe {
+            self.fast_path_cold_meta[idx].rcv_wnd_deficit_u32 = 0;
+        }
+        if multi_rx_was_set || entering_or_in_pipe {
+            let meta = &mut self.fast_path_cold_meta[idx];
+            meta.unacked_rx_segs = 0;
+            meta.unacked_rx_bytes = 0;
+            meta.last_ack_sent = ack;
+        }
+        if entering_or_in_pipe {
+            self.fast_path_pipe_record_multi_tx(
+                idx,
+                cc_active,
+                prev_tx_us,
+                &prepared,
+                eff_mss,
+            );
+        }
+        if let Some(interval) = prepared.pacing_interval {
+            let p = self.fast_path_cold_meta[idx].pacing.unwrap();
+            let meta = &mut self.fast_path_cold_meta[idx];
+            if prepared.initial_burst {
+                let burst = p.max_burst_segments * u32::from(eff_mss);
+                meta.pacer
+                    .startup_sent(prepared.now, prepared.total_len as usize, interval, burst);
+            } else {
+                meta.pacer
+                    .sent(prepared.now, prepared.total_len as usize, interval);
+            }
+            let next_dl = self.fast_path_pacing_deadline_inner(idx, prepared.now);
+            self.fast_path_cold_meta[idx].pacing_deadline = next_dl;
+        }
+        if update_adaptive_departure {
+            self.fast_path_note_adaptive_departure_pipelined(
+                idx,
+                (hot_flags & FAST_PATH_FLAG_ACK_PENDING) != 0,
+                true,
+                prev_tx_us,
+                prev_rx_delta,
+                burst_now_us,
+            );
+        } else if save_adaptive_rx {
+            self.fast_path_save_adaptive_rx_time(idx, adaptive_last_rx_us, burst_now_us);
+        }
+        if ((burst_now_us ^ prev_tx_us) >> 23) != 0 {
+            self.fast_path_roll_min_rtt_window(idx, burst_now_us);
+        }
+
+        FastPathPipeTxOutcome::Fast {
+            tcp_header_len: prepared.tcp_header_len,
+            neigh_id: prepared.neigh_id,
+            ipv4_dst_be: prepared.ipv4_dst_be,
+            seq_start: prepared.seq_start,
+            seq_end: prepared.seq_end,
+            in_flight_segs: new_in_flight,
         }
     }
 
@@ -1993,19 +2725,21 @@ impl Endpoint {
             meta.last_ack_sent = prepared.ack;
         }
         if (hot_flags & FAST_PATH_FLAG_ADAPTIVE_ACK) != 0
-            && (hot_flags & FAST_PATH_FLAG_ATO_AT_FLOOR) == 0
             && (hot_flags & FAST_PATH_FLAG_ACK_PENDING) != 0
         {
-            let prev_tx_us = self.hot_fast_path[idx].last_tx_us;
-            let prev_rx_delta = self.hot_fast_path[idx].last_rx_delta_us;
-            self.fast_path_note_adaptive_departure_pipelined(
-                idx,
-                true,
-                false,
-                prev_tx_us,
-                prev_rx_delta,
-                prepared.burst_now_us,
-            );
+            self.fast_path_cold_meta[idx].adaptive_departure_needed = true;
+            if (hot_flags & FAST_PATH_FLAG_ATO_AT_FLOOR) == 0 {
+                let prev_tx_us = self.hot_fast_path[idx].last_tx_us;
+                let prev_rx_delta = self.hot_fast_path[idx].last_rx_delta_us;
+                self.fast_path_note_adaptive_departure_pipelined(
+                    idx,
+                    true,
+                    false,
+                    prev_tx_us,
+                    prev_rx_delta,
+                    prepared.burst_now_us,
+                );
+            }
         }
 
         FastPathPipeTxOutcome::Fast {
@@ -2233,6 +2967,11 @@ impl Endpoint {
         // Phase 2 (infallible): commit extraction and arm `HotFastPathConn`.
         let timebase = self.config.connection.timebase;
         let mut init_ack_progress = 0u64;
+        let wnd_rem_bit = if cand.snd_wnd_unscaled_rem != 0 {
+            PIPE_SLOT_WND_REM
+        } else {
+            0
+        };
         if count != 0 {
             let (old_charge, new_charge, ack_prog) = self.slots[idx]
                 .as_mut()
@@ -2245,9 +2984,9 @@ impl Endpoint {
             let last_tx_instant = out_flights[count - 1].tx_instant;
             hot.last_tx_us = timebase.us_from_ticks(last_tx_instant) as u32;
             hot.hot_flags |= FAST_PATH_FLAG_HAS_FLIGHT;
-            hot.tx_slot = PIPE_SLOT_CC_ACTIVE | (count as u16);
+            hot.tx_slot = PIPE_SLOT_CC_ACTIVE | wnd_rem_bit | (count as u16);
         } else if cand.needs_cc_active {
-            hot.tx_slot = PIPE_SLOT_CC_ACTIVE;
+            hot.tx_slot = PIPE_SLOT_CC_ACTIVE | wnd_rem_bit;
         }
 
         if self.slots[idx]
@@ -2255,6 +2994,9 @@ impl Endpoint {
             .is_some_and(|s| s.connection.pmtud_active())
         {
             self.fast_path_has_pmtud = true;
+        }
+        if cand.pacing.is_some() {
+            self.fast_path_has_pacing = true;
         }
         let tcp_hdr_len: u16 = if (hot.hot_flags & FAST_PATH_FLAG_TIMESTAMPS) != 0 {
             32
@@ -2275,6 +3017,7 @@ impl Endpoint {
         meta.last_rtt_us = 0;
         meta.last_rtt_ack_us = 0;
         meta.cwnd = cand.cwnd;
+        meta.ssthresh = cand.ssthresh;
         meta.send_capacity = cand.send_capacity;
         meta.rcv_mss = cand.rcv_mss;
         meta.unacked_rx_segs = cand.unacked_rx_segs;
@@ -2289,6 +3032,16 @@ impl Endpoint {
         meta.max_sent_ip_len = 0;
         meta.max_acked_ip_len = 0;
         meta.last_single_flight_ip_len = 0;
+        meta.snd_sml = cand.snd_sml;
+        meta.max_snd_wnd = cand.max_snd_wnd;
+        meta.pacing = cand.pacing;
+        meta.initial_pacing_open = cand.initial_pacing_open;
+        meta.iss_plus_one = cand.iss_plus_one;
+        meta.initial_window = cand.initial_window;
+        meta.pacer = cand.pacer;
+        meta.pacing_deadline = cand.pacing_deadline;
+        meta.adaptive_departure_needed = cand.adaptive_departure_needed;
+        meta.snd_wnd_unscaled_rem = cand.snd_wnd_unscaled_rem;
         meta.pipe_flights.clear();
         for f in &out_flights[..count] {
             let ip_len = 20u16
@@ -3046,6 +3799,9 @@ impl Endpoint {
             meta.cc_synced_snd_una = hot.snd_una;
             let flight1_bytes = flight1_end.wrapping_sub(hot.snd_una);
             if flight1_bytes != 0 {
+                if flight1_bytes < u32::from(hot.mss) {
+                    meta.snd_sml = flight1_end;
+                }
                 let tcp_hdr_len: u16 = if (hot.hot_flags & FAST_PATH_FLAG_TIMESTAMPS) != 0 {
                     32
                 } else {
@@ -3091,9 +3847,13 @@ impl Endpoint {
         }
         let timebase = self.config.connection.timebase;
         let snd_una = self.hot_fast_path[idx].snd_una;
+        let mss = self.hot_fast_path[idx].mss;
         let meta = &mut self.fast_path_cold_meta[idx];
         meta.pipe_mode = true;
         let now_instant = meta.instant_from_us32(burst_now_us, timebase);
+        if seq_end.wrapping_sub(seq_start) < u32::from(mss) {
+            meta.snd_sml = seq_end;
+        }
         meta.pipe_flights.push_back(FastPathPipeFlightMeta {
             seq_end,
             tx_instant: now_instant,
@@ -3106,6 +3866,54 @@ impl Endpoint {
                 total_flight,
                 crate::seq::Seq(seq_end),
                 false,
+            );
+        }
+    }
+
+    #[inline]
+    fn fast_path_pipe_record_multi_tx(
+        &mut self,
+        idx: usize,
+        was_cc_active: bool,
+        prev_tx_us: u32,
+        prepared: &FastPathMultiTxPrepared,
+        eff_mss: u16,
+    ) {
+        if !was_cc_active {
+            self.fast_path_enter_pipe_cc_seed_flight1(idx, prepared.seq_start, prev_tx_us);
+        }
+        let snd_una = self.hot_fast_path[idx].snd_una;
+        let meta = &mut self.fast_path_cold_meta[idx];
+        meta.pipe_mode = true;
+        let mut rem = prepared.total_len;
+        let mut seg_seq = prepared.seq_start;
+        let base_ip = 20u16.saturating_add(u16::from(prepared.tcp_header_len));
+        let seg_mss_u32 = u32::from(prepared.seg_mss);
+        let mut last_len = 0u32;
+        for _ in 0..prepared.seg_count {
+            let chunk = rem.min(seg_mss_u32);
+            seg_seq = seg_seq.wrapping_add(chunk);
+            rem -= chunk;
+            last_len = chunk;
+            meta.pipe_flights.push_back(FastPathPipeFlightMeta {
+                seq_end: seg_seq,
+                tx_instant: prepared.now,
+                ip_len: base_ip.saturating_add(chunk as u16),
+            });
+        }
+        debug_assert_eq!(rem, 0);
+        debug_assert_eq!(seg_seq, prepared.seq_end);
+        if last_len < u32::from(eff_mss) {
+            meta.snd_sml = prepared.seq_end;
+        }
+        let total_flight = prepared.seq_end.wrapping_sub(snd_una);
+        let paced = prepared.pacing_interval.is_some() && !prepared.initial_burst;
+        if let Some(s) = self.slots.get_mut(idx).and_then(Option::as_mut) {
+            meta.cwnd = s.connection.fast_path_on_pipelined_tx(
+                prepared.now,
+                total_flight,
+                crate::seq::Seq(prepared.seq_end),
+                paced,
             );
         }
     }
@@ -3332,6 +4140,7 @@ impl Endpoint {
         let rx_instant = self.fast_path_cold_meta[idx].instant_from_us32(rx_us, timebase);
         let tx_instant = self.fast_path_cold_meta[idx].instant_from_us32(tx_us, timebase);
         self.fast_path_cold_meta[idx].last_rx_us = rx_us;
+        self.fast_path_cold_meta[idx].adaptive_departure_needed = false;
         self.hot_fast_path[idx].hot_flags |= FAST_PATH_FLAG_RX_TIME_IN_META;
         if let Some(s) = self.slots.get_mut(idx).and_then(Option::as_mut) {
             s.connection
@@ -3442,6 +4251,9 @@ impl Endpoint {
         let rx_instant = self.fast_path_cold_meta[idx].instant_from_us32(rx_us, timebase);
         let tx_instant = self.fast_path_cold_meta[idx].instant_from_us32(burst_now_us, timebase);
         self.fast_path_cold_meta[idx].last_rx_us = rx_us;
+        if fresh_data {
+            self.fast_path_cold_meta[idx].adaptive_departure_needed = false;
+        }
         self.hot_fast_path[idx].hot_flags |= FAST_PATH_FLAG_RX_TIME_IN_META;
         if let Some(s) = self.slots.get_mut(idx).and_then(Option::as_mut) {
             let at_floor_and_no_quick = s.connection.fast_path_adaptive_departure_pipelined_at(
@@ -3788,6 +4600,10 @@ impl Endpoint {
 
         let max_sent_ip_len = meta.max_sent_ip_len;
         let max_acked_ip_len = meta.max_acked_ip_len;
+        let meta_max_snd_wnd = meta.max_snd_wnd;
+        let pacing_state = meta
+            .pacing
+            .map(|_| (meta.pacer, meta.pacing_deadline, meta.initial_pacing_open));
         let last_flight_rtt_ticks = if cc_already_synced {
             None
         } else {
@@ -3812,6 +4628,9 @@ impl Endpoint {
             exact_last_ack_sent,
             max_sent_ip_len,
             max_acked_ip_len,
+            meta_max_snd_wnd,
+            meta.snd_wnd_unscaled_rem,
+            pacing_state,
         );
 
         // Reset anchors so any follow-up call cannot double-count byte deltas.
@@ -3826,6 +4645,7 @@ impl Endpoint {
         meta.max_sent_ip_len = 0;
         meta.max_acked_ip_len = 0;
         meta.last_single_flight_ip_len = 0;
+        meta.snd_wnd_unscaled_rem = 0;
         if !hot.has_flight() {
             meta.pipe_flights.clear();
             meta.pipe_mode = false;
@@ -3912,6 +4732,9 @@ impl Endpoint {
         if has_pmtud {
             self.fast_path_has_pmtud = true;
         }
+        if cand.pacing.is_some() {
+            self.fast_path_has_pacing = true;
+        }
 
         let key = FastPathDemuxKey {
             peer_ipv4_be: hot.ipv4_dst,
@@ -3940,6 +4763,7 @@ impl Endpoint {
         meta.last_rtt_us = 0;
         meta.last_rtt_ack_us = 0;
         meta.cwnd = cand.cwnd;
+        meta.ssthresh = cand.ssthresh;
         meta.send_capacity = cand.send_capacity;
         meta.rcv_mss = cand.rcv_mss;
         meta.unacked_rx_segs = cand.unacked_rx_segs;
@@ -3954,6 +4778,16 @@ impl Endpoint {
         meta.max_sent_ip_len = 0;
         meta.max_acked_ip_len = 0;
         meta.last_single_flight_ip_len = 0;
+        meta.snd_sml = cand.snd_sml;
+        meta.max_snd_wnd = cand.max_snd_wnd;
+        meta.pacing = cand.pacing;
+        meta.initial_pacing_open = cand.initial_pacing_open;
+        meta.iss_plus_one = cand.iss_plus_one;
+        meta.initial_window = cand.initial_window;
+        meta.pacer = cand.pacer;
+        meta.pacing_deadline = cand.pacing_deadline;
+        meta.adaptive_departure_needed = cand.adaptive_departure_needed;
+        meta.snd_wnd_unscaled_rem = cand.snd_wnd_unscaled_rem;
         meta.pipe_flights.clear();
 
         // If `HotFastPathConn` took ownership of a single-segment unacked request's
@@ -5264,7 +6098,7 @@ mod tests {
     }
 
     #[test]
-    fn adaptive_ack_quick_budget_gates_graduation_until_exhausted() {
+    fn adaptive_ack_quick_budget_runs_in_place_on_pipelined_fast_path() {
         let mut s_cfg = fast_path_endpoint_config(true, true);
         s_cfg.connection.adaptive_ack = true;
         s_cfg.connection.delayed_ack_us = 40_000;
@@ -5272,48 +6106,95 @@ mod tests {
             establish_pair_with_cfg(fast_path_endpoint_config(true, false), s_cfg);
         let slot = sid.index() as u32;
 
-        // With `adaptive_ack = true`, the connection must NOT graduate before
-        // initializing and exhausting its initial `ack_quick` budget.
+        // Fresh established connection with `adaptive_ack = true` graduates
+        // immediately onto `FAST_PATH_OK` with `!ATO_AT_FLOOR` so unidirectional
+        // TX streams do not wait for peer RX, while first fast RX initializes
+        // `ack_quick` in-place.
         server.fast_path_set_egress(sid, 2, 1480);
         assert!(
-            !server.fast_path_slot_hot(slot).unwrap().fast_ok(),
-            "adaptive_ack connection must stay off fast path until ack_quick drains to 0"
+            server.fast_path_slot_hot(slot).unwrap().fast_ok(),
+            "established adaptive_ack connection must graduate immediately"
+        );
+        assert_eq!(
+            server.fast_path_slot_hot(slot).unwrap().hot_flags & FAST_PATH_FLAG_ATO_AT_FLOOR,
+            0
         );
 
-        // Run interactive ping-pong turns through client <-> server until `ack_quick == 0`.
+        let peer_v4 = match server.tuple(sid).unwrap().remote.ip() {
+            core::net::IpAddr::V4(v4) => u32::from_ne_bytes(v4.octets()),
+            _ => unreachable!(),
+        };
+        let wire_ports = server.fast_path_slot_hot(slot).unwrap().wire_ports;
+        let key = FastPathDemuxKey {
+            peer_ipv4_be: peer_v4,
+            wire_ports,
+        };
+
+        // Run interactive ping-pong turns on the pipelined fast path until `ack_quick == 0`
+        // and `FAST_PATH_FLAG_ATO_AT_FLOOR` latches.
         let mut buf = [0u8; 64];
         let mut saw_quick_ack = false;
         for round in 0..24u32 {
             assert_eq!(client.write(cid, b"req").unwrap(), 3);
             now += 100;
-            for (ip, pkt) in drain_tx(&mut client, now) {
-                server.input(now, ip, &pkt).unwrap();
-            }
-            let quick = server.slots[slot as usize]
-                .as_ref()
-                .unwrap()
-                .connection
-                .fast_path_test_ack_quick();
+            let pkts = drain_tx(&mut client, now);
+            assert_eq!(pkts.len(), 1);
+            let (_, pkt) = &pkts[0];
             if round == 0 {
-                assert!(quick > 0, "first segment must initialize ack_quick budget");
-                saw_quick_ack = true;
+                // Non-pipelined legacy `fast_path_rx_accept` still defers `!ack_engine_initialized`.
+                assert!(matches!(
+                    server.fast_path_rx_accept(slot, now as u32, key, pkt),
+                    FastPathRxOutcome::SlowPath
+                ));
             }
-            if quick > 0 {
-                assert!(
-                    !server.fast_path_slot_hot(slot).unwrap().fast_ok(),
-                    "must not graduate while ack_quick == {quick} > 0"
-                );
+            let outcome = server.fast_path_rx_accept_pipelined(slot, now as u32, key, pkt);
+            match outcome {
+                FastPathPipeRxOutcome::FastData {
+                    need_immediate_ack, ..
+                } => {
+                    let quick = server.slots[slot as usize]
+                        .as_ref()
+                        .unwrap()
+                        .connection
+                        .fast_path_test_ack_quick();
+                    if round == 0 {
+                        assert!(quick > 0, "first segment must initialize ack_quick budget");
+                        assert!(need_immediate_ack, "first segment must request quick ACK");
+                        saw_quick_ack = true;
+                    }
+                }
+                other => panic!("round {round}: expected FastData, got {other:?}"),
             }
-            // Drain any immediate quick-ACK before reading/replying.
-            for (ip, mut seg) in drain_tx(&mut server, now) {
-                seg[16] = 0;
-                seg[17] = 0;
-                let full = wire::checksum(ip, &seg).unwrap();
-                seg[16..18].copy_from_slice(&full.to_be_bytes());
-                client.input(now, ip, &seg).unwrap();
-            }
-            assert_eq!(server.read(sid, &mut buf).unwrap(), 3);
-            if server.fast_path_slot_hot(slot).unwrap().fast_ok() {
+
+            // Reply immediately on the pipelined fast path (decrements `ack_quick` & sets interactive).
+            now += 100;
+            let mut tcp_hdr = [0u8; 32];
+            let prepared = server
+                .fast_path_tx_reply_prepare_pipelined(
+                    slot,
+                    now as u32,
+                    (now / 1_000) as u32,
+                    3,
+                    0,
+                    0,
+                    &mut tcp_hdr,
+                )
+                .unwrap();
+            let hdr_len = usize::from(prepared.tcp_header_len);
+            let mut seg = alloc::vec::Vec::with_capacity(hdr_len + 3);
+            seg.extend_from_slice(&tcp_hdr[..hdr_len]);
+            seg.extend_from_slice(b"rsp");
+            seg[16] = 0;
+            seg[17] = 0;
+            let ip = server_to_client_ip();
+            let full = wire::checksum(ip, &seg).unwrap();
+            seg[16..18].copy_from_slice(&full.to_be_bytes());
+            let _ = server.fast_path_tx_reply_commit_pipelined(prepared);
+            client.input(now, ip, &seg).unwrap();
+            assert_eq!(client.read(cid, &mut buf).unwrap(), 3);
+
+            if (server.fast_path_slot_hot(slot).unwrap().hot_flags & FAST_PATH_FLAG_ATO_AT_FLOOR) != 0
+            {
                 assert_eq!(
                     server.slots[slot as usize]
                         .as_ref()
@@ -5324,25 +6205,16 @@ mod tests {
                 );
                 break;
             }
-            assert_eq!(server.write(sid, b"rsp").unwrap(), 3);
-            now += 100;
-            for (ip, mut seg) in drain_tx(&mut server, now) {
-                seg[16] = 0;
-                seg[17] = 0;
-                let full = wire::checksum(ip, &seg).unwrap();
-                seg[16..18].copy_from_slice(&full.to_be_bytes());
-                client.input(now, ip, &seg).unwrap();
-            }
-            assert_eq!(client.read(cid, &mut buf).unwrap(), 3);
-            now += 100;
-            for (ip, pkt) in drain_tx(&mut client, now) {
-                server.input(now, ip, &pkt).unwrap();
-            }
         }
         assert!(saw_quick_ack);
         assert!(
             server.fast_path_slot_hot(slot).unwrap().fast_ok(),
-            "connection must automatically graduate once ack_quick reaches 0"
+            "connection must stay FAST_PATH_OK across adaptive_ack quick phase"
+        );
+        assert_ne!(
+            server.fast_path_slot_hot(slot).unwrap().hot_flags & FAST_PATH_FLAG_ATO_AT_FLOOR,
+            0,
+            "ATO_AT_FLOOR must latch once ack_quick drains to 0"
         );
     }
 

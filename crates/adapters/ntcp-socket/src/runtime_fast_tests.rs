@@ -908,10 +908,12 @@ fn posix_edge_ops_peek_efault_inq_tcp_info_epollet_and_nagle() {
     assert!(!a.sockets[&client].nodelay);
     assert_eq!(send_slice(&mut a, client, b"hello-fast", 0).unwrap(), 10);
     assert_eq!(a.fast.stats.fast_tx_replies, 1);
-    // 2nd small write while 1st is unacked with Nagle ON -> MUST hold on cold (RFC 896)!
+    // 2nd small write while 1st is unacked with Nagle ON -> MUST be held by
+    // RFC 896 Minshall Nagle without emitting a 2nd packet or demoting FAST_PATH_OK!
     assert_eq!(send_slice(&mut a, client, b"held", 0).unwrap(), 4);
     assert_eq!(a.fast.stats.fast_tx_replies, 1);
-    assert!(!a.endpoint.fast_path_slot_hot(slot_a).unwrap().fast_ok());
+    assert!(a.endpoint.fast_path_slot_hot(slot_a).unwrap().fast_ok());
+    assert_eq!(a.fast.conn_unsent_tx_len(slot_a), 4);
     a.service_egress().unwrap();
     assert_eq!(
         a.packets.as_ref().unwrap().output.len(),
@@ -1621,7 +1623,7 @@ fn oom_blocked_handoff_drops_cold_input_tcp_instead_of_corrupting_stream() {
 
 #[cfg(feature = "packet-test")]
 #[test]
-fn bulk_two_strike_hysteresis_suppresses_thrash_and_small_fast_path_resets() {
+fn bulk_multi_segment_writes_stay_on_fast_path_without_oscillation() {
     let (mut a, mut b, client, server, cid_a, _) = connect_ip_pair(Profile::Pipeline);
     let slot_a = cid_a.index() as u32;
     let mut now = 20_000u64;
@@ -1629,19 +1631,20 @@ fn bulk_two_strike_hysteresis_suppresses_thrash_and_small_fast_path_resets() {
     b.test_now = Some(now);
     assert!(a.endpoint.fast_path_slot_hot(slot_a).unwrap().fast_ok());
     let grad_after_connect = a.fast.stats.graduations;
+    let handoffs_after_connect = a.fast.stats.fast_handoffs;
 
     // Helper: send `len` bytes, drain to `b`, read on `b`, flush ACK back to `a`.
     let run_send = |a: &mut Owner, b: &mut Owner, len: usize, now: &mut u64| {
         *now += 100;
         a.test_now = Some(*now);
         b.test_now = Some(*now);
-        let buf = vec![0x77u8; len];
+        let buf: Vec<u8> = (0..len).map(|i| ((i * 29 + 11) & 0xff) as u8).collect();
         assert_eq!(send_slice(a, client, &buf, 0).unwrap(), len as i32);
-        let mut read_total = 0usize;
-        while read_total < len {
+        let mut got = Vec::with_capacity(len);
+        while got.len() < len {
             exchange_ip(a, b);
             if let Ok(r) = b.execute(server, Op::Read(65535)) {
-                read_total += r.bytes.len();
+                got.extend_from_slice(&r.bytes);
             }
             if let Some(d) = b.next_deadline(*now) {
                 *now = d;
@@ -1650,6 +1653,7 @@ fn bulk_two_strike_hysteresis_suppresses_thrash_and_small_fast_path_resets() {
                 b.on_timeout(*now, BUDGET).unwrap();
             }
         }
+        assert_eq!(got, buf);
         exchange_ip(a, b);
         if let Some(d) = b.next_deadline(*now) {
             *now = d;
@@ -1661,38 +1665,33 @@ fn bulk_two_strike_hysteresis_suppresses_thrash_and_small_fast_path_resets() {
         a.events();
     };
 
-    // Strike 1: one occasional large (4096 B) write still permits re-graduation!
-    run_send(&mut a, &mut b, 4096, &mut now);
-    assert!(
-        a.endpoint.fast_path_slot_hot(slot_a).unwrap().fast_ok(),
-        "single occasional large write (strike 1) must still allow re-graduation"
-    );
-    let grad_after_strike1 = a.fast.stats.graduations;
-    assert_eq!(grad_after_strike1, grad_after_connect + 1);
-
-    // Strike 2: second consecutive large (4096 B) write triggers Bulk hysteresis!
-    run_send(&mut a, &mut b, 4096, &mut now);
-    assert!(
-        !a.endpoint.fast_path_slot_hot(slot_a).unwrap().fast_ok(),
-        "two consecutive >1460 B writes must suppress fast-path re-graduation"
-    );
-    // Subsequent bulk writes must NOT thrash graduation at all.
-    let grad_suppressed = a.fast.stats.graduations;
-    run_send(&mut a, &mut b, 4096, &mut now);
-    run_send(&mut a, &mut b, 4096, &mut now);
-    assert!(!a.endpoint.fast_path_slot_hot(slot_a).unwrap().fast_ok());
+    // Sustained multi-segment (4096 B) bulk writes must run continuously on the
+    // fast path with zero demotions, zero re-graduations, and zero oscillation!
+    for _ in 0..4 {
+        run_send(&mut a, &mut b, 4096, &mut now);
+        assert!(
+            a.endpoint.fast_path_slot_hot(slot_a).unwrap().fast_ok(),
+            "sustained multi-segment bulk write must stay FAST_PATH_OK"
+        );
+    }
     assert_eq!(
-        a.fast.stats.graduations, grad_suppressed,
-        "sustained bulk writes must trigger zero graduation attempts"
+        a.fast.stats.graduations, grad_after_connect,
+        "sustained bulk stream must not oscillate or re-graduate"
+    );
+    assert_eq!(
+        a.fast.stats.fast_handoffs, handoffs_after_connect,
+        "sustained bulk stream must incur zero fast-to-cold handoffs"
+    );
+    assert!(
+        a.fast.stats.fast_tx_replies >= 12,
+        "4 x 4096 B writes must emit >= 12 fast-path wire segments, got {}",
+        a.fast.stats.fast_tx_replies
     );
 
-    // A small <= 256 B RPC resets Bulk hysteresis and re-graduates cleanly!
+    // Interleaved small write also stays on FAST_PATH_OK seamlessly.
     run_send(&mut a, &mut b, 64, &mut now);
-    assert!(
-        a.endpoint.fast_path_slot_hot(slot_a).unwrap().fast_ok(),
-        "small <= 256 B write must reset Bulk hysteresis and re-graduate"
-    );
-    assert_eq!(a.fast.stats.graduations, grad_suppressed + 1);
+    assert!(a.endpoint.fast_path_slot_hot(slot_a).unwrap().fast_ok());
+    assert_eq!(a.fast.stats.graduations, grad_after_connect);
 }
 
 // ---------------------------------------------------------------------------

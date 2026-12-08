@@ -551,10 +551,6 @@ struct Socket {
     mark: u32,
     linger: Linger,
     send_batch: Option<send::SendBatch>,
-    // 2-strike Bulk hysteresis: incremented on consecutive > RPC_RETX_SLOT_BYTES
-    // reads/writes (suppressing fast-path graduation at >= 2) and reset on small
-    // <= 256 B RPC I/O so sustained bulk streams never thrash fast graduation.
-    bulk_strikes: u8,
     fast_open_limit: i32,
     fast_open_cookie_policy: Option<FastOpenCookiePolicy>,
     fast_open_key_lease: Option<ntcp::FastOpenKeyLease>,
@@ -653,7 +649,6 @@ impl Socket {
             mark: 0,
             linger: Linger::DEFAULT,
             send_batch: None,
-            bulk_strikes: 0,
             fast_open_limit: 0,
             fast_open_cookie_policy: None,
             fast_open_key_lease: None,
@@ -3007,11 +3002,9 @@ impl Owner {
         if bytes.is_empty() {
             return Ok(0);
         }
-        self.note_socket_io_size(id, bytes.len());
         if override_flags.is_none()
             && flags & (MSG_MORE | MSG_EOR | MSG_OOB | MSG_ZEROCOPY | MSG_FASTOPEN) == 0
             && self.fast_path_supported()
-            && bytes.len() <= ntcp_fast_path::FAST_PATH_RETX_SLOT_BYTES
             && self.sockets.get(&id).is_some_and(|s| {
                 s.timestamps.options.flags == 0 && (!s.zerocopy || flags & MSG_ZEROCOPY == 0)
             })
@@ -3020,11 +3013,14 @@ impl Owner {
                 Some(t) => t,
                 None => self.clock()?,
             };
-            if self.try_fast_write_slice(id, cid, &bytes, now) {
+            if let Some(res) =
+                self.try_fast_write_slice(id, cid, &bytes, now, false, bytes.len())
+            {
+                let n = res?;
                 if let Some(s) = self.sockets.get_mut(&id) {
                     s.send_batch = None;
                 }
-                return Ok(bytes.len() as i32);
+                return Ok(n as i32);
             }
         }
         if self.fast.has_slot_state(&self.endpoint, cid.index() as u32) {
@@ -3889,8 +3885,6 @@ impl Owner {
                 .map_err(engine)?;
                 out.bytes.truncate(n);
                 out.value = n as i32;
-                let peek_op = matches!(op, Op::Peek(_))
-                    || matches!(op, Op::ReadTo(_, flags, _, _) if flags & MSG_PEEK != 0);
                 if foreign && let Op::ReadTo(_, flags, destinations, copies) = op {
                     let mut at = 0;
                     for (address, capacity) in destinations {
@@ -3920,9 +3914,6 @@ impl Owner {
                     }
                     out.bytes.clear();
                 }
-                if n != 0 && !peek_op {
-                    self.note_socket_io_size(id, n);
-                }
                 if completed_failure
                     && self.endpoint.terminal_readable_bytes(cid).map_err(engine)? == 0
                 {
@@ -3944,7 +3935,6 @@ impl Owner {
                 count,
                 flags,
             } => {
-                self.note_socket_io_size(id, count);
                 out.value = self.transfer_once(id, source, staging, offset, count, flags)?;
             }
             Op::UrgentRemaining => {
