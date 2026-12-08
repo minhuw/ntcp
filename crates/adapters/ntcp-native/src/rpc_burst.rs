@@ -7895,6 +7895,146 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_events_deliver_two_pipelined_read_write_streams() {
+        const OPS: usize = 16;
+        const BLOCK: usize = 4096;
+
+        fn service(net: &mut Network<MockBurstIo>, now: u64) -> Vec<Event> {
+            net.drive(now, BUDGET).unwrap();
+            let mut events = Vec::new();
+            let mut batch = [Event::NetworkStopped; 8];
+            loop {
+                let drain = net.drain_events(&mut batch);
+                events.extend_from_slice(&batch[..drain.written]);
+                if !drain.more {
+                    return events;
+                }
+            }
+        }
+
+        // A write carries a block and receives its ID as an acknowledgement.
+        // A read sends its ID and receives a block. The two streams have opposite mixes.
+        fn record(flow: usize, op: usize, reply: bool) -> Vec<u8> {
+            let write = (op % 4 != 0) == (flow == 0);
+            let id = (flow * OPS + op) as u8 + if reply { 32 } else { 0 };
+            vec![id; if write != reply { BLOCK } else { 1 }]
+        }
+
+        let to_client = Queue::default();
+        let to_server = Queue::default();
+        let network = |host, local_mac, peer_mac, incoming, outgoing| {
+            let mut cfg = NetworkConfig::new(IpAddr::from([10, 99, 0, host]), 1500);
+            cfg.tcp.max_connections = 2;
+            cfg.link = Link::Ethernet {
+                local_mac,
+                next_hop: EthernetNextHop::Fixed(peer_mac),
+            };
+            Network::new(
+                cfg,
+                MockBurstIo::new(incoming, outgoing, BurstStats::new()),
+                [host; 32],
+                0,
+            )
+            .unwrap()
+        };
+        let mut client = network(1, CLIENT_MAC, SERVER_MAC, &to_client, &to_server);
+        let mut server = network(2, SERVER_MAC, CLIENT_MAC, &to_server, &to_client);
+        let listener = server.listen(7000, 2).unwrap();
+        let tick = us_to_ticks(&server, 1_000);
+        let mut now = 0;
+        let pairs: [(_, _); 2] = std::array::from_fn(|_| {
+            let c = client.connect(SocketAddr::from(([10, 99, 0, 2], 7000))).unwrap();
+            for _ in 0..4 {
+                now += tick;
+                service(&mut client, now);
+                service(&mut server, now);
+            }
+            (c, server.accept(listener).unwrap())
+        });
+
+        for reply in [false, true] {
+            let (tx, rx) = if reply {
+                (&mut server, &mut client)
+            } else {
+                (&mut client, &mut server)
+            };
+            let writers = pairs.map(|(c, s)| if reply { s } else { c });
+            let readers = pairs.map(|(c, s)| if reply { c } else { s });
+            let mut buf = [0; BLOCK];
+            for r in readers {
+                assert!(matches!(
+                    rx.try_read_len(r, &mut buf),
+                    Err(Error::WouldBlock(BlockReason::Receive))
+                ));
+            }
+            // Submit all 16 IDs on both connections before servicing either reader.
+            for op in 0..OPS {
+                for (flow, w) in writers.into_iter().enumerate() {
+                    let bytes = record(flow, op, reply);
+                    assert_eq!(
+                        tx.try_write(w, &bytes, WriteOptions::default()).unwrap().accepted,
+                        bytes.len()
+                    );
+                }
+            }
+            // Twelve blocks on the busier stream cross the ordinary poll write-space threshold.
+            let busy = usize::from(reply);
+            for (flow, w) in writers.into_iter().enumerate() {
+                assert_eq!(tx.readiness(w).unwrap().writable, flow != busy);
+                tx.push(w, now).unwrap();
+            }
+
+            let mut writable = [0; 2];
+            let mut consumed = [0; 2];
+            let mut offset = [0; 2];
+            for _ in 0..128 {
+                now += 5 * tick;
+                for event in service(tx, now) {
+                    if let Event::Writable(w) = event {
+                        writable[writers.iter().position(|&id| id == w).unwrap()] += 1;
+                    }
+                }
+                for event in service(rx, now) {
+                    let Event::Readable(r) = event else { continue };
+                    let flow = readers.iter().position(|&id| id == r).unwrap();
+                    while consumed[flow] < OPS {
+                        let expected = record(flow, consumed[flow], reply);
+                        let rest = &expected[offset[flow]..];
+                        match rx.try_read_len(r, &mut buf[..rest.len()]) {
+                            Ok(n) => {
+                                assert!(
+                                    n > 0 && buf[..n] == rest[..n],
+                                    "flow {flow} op {}",
+                                    consumed[flow]
+                                );
+                                offset[flow] += n;
+                                if offset[flow] == expected.len() {
+                                    consumed[flow] += 1;
+                                    offset[flow] = 0;
+                                }
+                            }
+                            Err(Error::WouldBlock(BlockReason::Receive)) => break,
+                            other => panic!("unexpected read on {r:?}: {other:?}"),
+                        }
+                    }
+                }
+                if consumed == [OPS; 2] && writable[busy] != 0 {
+                    break;
+                }
+            }
+            assert_eq!(consumed, [OPS; 2], "reply={reply}");
+            assert_eq!(writable[busy], 1);
+            assert_eq!(writable[1 - busy], 0);
+            for r in readers {
+                assert!(matches!(
+                    rx.try_read_len(r, &mut buf),
+                    Err(Error::WouldBlock(BlockReason::Receive))
+                ));
+            }
+        }
+    }
+
+    #[test]
     fn drive_rpc_fast_end_to_end_fast_rx_tx_and_slow_promotion() {
         let (mut client, mut server, c, s, server_stats, _) = make_pair();
         let mut now = server.now();
