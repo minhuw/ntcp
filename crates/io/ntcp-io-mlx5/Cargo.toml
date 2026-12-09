@@ -10,11 +10,24 @@ description = "Pure-Rust ConnectX-5/6 Dx/7 (mlx5 DevX) packet I/O backend for nt
 [features]
 default = []
 native = ["dep:cc", "dep:pkg-config"]
+# Clock each hardware receive burst for owner-window diagnostics.
+rx-poll-window = []
 
 [dependencies]
 libc = "0.2"
 ntcp-io = { version = "0.0.1", path = "../ntcp-io" }
 
+[dev-dependencies]
+ntcp-native = { path = "../../adapters/ntcp-native", version = "0.0.1" }
+
 [build-dependencies]
 cc = { version = "1", optional = true }
 pkg-config = { version = "0.3", optional = true }
+
+[[example]]
+name = "mlx5_echo"
+required-features = ["native"]
+
+[[test]]
+name = "hw_smoke"
+required-features = ["native"]

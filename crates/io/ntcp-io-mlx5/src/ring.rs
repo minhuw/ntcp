@@ -573,6 +573,8 @@ impl RegularRqRing {
     pub unsafe fn new(rq_buf: *mut u8, dbr: *mut u32, rq_size: u16, pool: RegularRxPool) -> Self {
         assert!(rq_size >= 2 && rq_size.is_power_of_two());
         let sw_slots = vec![u32::MAX; usize::from(rq_size)].into_boxed_slice();
+        // SAFETY: `dbr` is valid for 8 bytes; reset RQ doorbell counter cleanly.
+        unsafe { write_rq_dbr(dbr, 0) };
         Self {
             rq_buf,
             dbr,
@@ -608,6 +610,21 @@ impl RegularRqRing {
     #[inline]
     pub fn posted_count(&self) -> usize {
         usize::from(self.pi.wrapping_sub(self.ci))
+    }
+
+    #[inline]
+    pub fn rq_size(&self) -> u16 {
+        self.rq_size
+    }
+
+    #[inline]
+    pub fn rx_frame_truesize(&self) -> u32 {
+        self.pool.slot_size()
+    }
+
+    #[inline]
+    pub fn completion_ptr(&self, comp: RegularRxCompletion) -> *const u8 {
+        self.pool.slot_addr(comp.slot_idx) as usize as *const u8
     }
 
     #[inline]
@@ -1008,6 +1025,12 @@ pub struct MprqCompletion {
 
 /// Cyclic Striding RQ (MPRQ) state machine (16-byte `WqeDataSeg` entries,
 /// `MLX5_WQ_TYPE_CYCLIC_STRIDING_RQ`).
+/// Size of one Striding MPRQ WQE (`struct mlx5_wqe_mprq`): 16-byte
+/// `mlx5_wqe_srq_next_seg` followed by 16-byte `mlx5_wqe_data_seg`
+/// (`log_wq_stride = 5`, verified against ConnectX-5 firmware syndrome 0x183317).
+pub const MPRQ_WQE_SIZE: usize = 32;
+
+/// Software state for a Striding / Multi-Packet RQ (`MLX5_WQ_TYPE_LINKED_LIST_STRIDING_RQ`).
 pub struct MprqRing {
     rq_buf: *mut u8,
     dbr: *mut u32,
@@ -1025,11 +1048,16 @@ pub struct MprqRing {
 unsafe impl Send for MprqRing {}
 
 impl MprqRing {
-    /// Construct a new cyclic Striding MPRQ ring.
+    /// Construct a new Striding MPRQ ring (`MLX5_WQ_TYPE_LINKED_LIST_STRIDING_RQ`,
+    /// `log_wq_stride = 5`, 32-byte `mlx5_wqe_mprq` entries).
+    ///
+    /// Pre-populates each WQE's 16-byte `mlx5_wqe_srq_next_seg` with
+    /// `next_wqe_index = ((i + 1) & (rq_size - 1)).to_be()` once up front so the
+    /// hot-path refill only writes the 16-byte `WqeDataSeg` at offset +16.
     ///
     /// # Safety
-    /// `rq_buf` must be valid for `rq_size as usize * 16` bytes and `dbr` valid
-    /// for 8 bytes for the lifetime of this ring.
+    /// `rq_buf` must be valid for `rq_size as usize * MPRQ_WQE_SIZE` (32 B per WQE)
+    /// bytes and `dbr` valid for 8 bytes for the lifetime of this ring.
     pub unsafe fn new(
         rq_buf: *mut u8,
         dbr: *mut u32,
@@ -1039,6 +1067,20 @@ impl MprqRing {
     ) -> Self {
         assert!(rq_size >= 2 && rq_size.is_power_of_two());
         let n = usize::from(rq_size);
+        let mask = rq_size - 1;
+        // Initialize every 32-byte `mlx5_wqe_mprq` entry's 16-byte
+        // `mlx5_wqe_srq_next_seg` (`bytes 0..16`, `next_wqe_index` at bytes 2..4).
+        for i in 0..n {
+            let next_idx = ((i as u16).wrapping_add(1)) & mask;
+            let mut next_seg = [0u8; DS_SIZE];
+            next_seg[2..4].copy_from_slice(&next_idx.to_be_bytes());
+            // SAFETY: `rq_buf` has `n * MPRQ_WQE_SIZE` bytes per caller contract.
+            unsafe {
+                ptr::copy_nonoverlapping(next_seg.as_ptr(), rq_buf.add(i * MPRQ_WQE_SIZE), DS_SIZE);
+            }
+        }
+        // SAFETY: `dbr` is valid for 8 bytes; reset RQ doorbell counter cleanly.
+        unsafe { write_rq_dbr(dbr, 0) };
         Self {
             rq_buf,
             dbr,
@@ -1068,6 +1110,39 @@ impl MprqRing {
         usize::from(self.pi.wrapping_sub(self.ci))
     }
 
+    #[inline]
+    pub fn rq_size(&self) -> u16 {
+        self.rq_size
+    }
+
+    #[inline]
+    pub fn two_byte_shift(&self) -> bool {
+        self.two_byte_shift
+    }
+
+    #[inline]
+    pub fn rx_frame_truesize(&self) -> u32 {
+        self.pool.stride_bytes()
+    }
+
+    #[inline]
+    pub fn rx_frame_budget(&self) -> usize {
+        let spare_chunks =
+            (self.pool.num_chunks() as usize).saturating_sub(usize::from(self.rq_size));
+        let frames_per_chunk = (self.pool.strides_per_wqe() as usize / 8).max(1);
+        spare_chunks.saturating_mul(frames_per_chunk)
+    }
+
+    #[inline]
+    pub fn rx_frames_outstanding(&self) -> usize {
+        self.pool.outstanding_frames()
+    }
+
+    #[inline]
+    pub fn completion_ptr(&self, comp: MprqCompletion) -> *const u8 {
+        ((self.pool.chunk_addr(comp.chunk_idx) as usize) + comp.byte_offset) as *const u8
+    }
+
     /// Post up to `max` free stride chunks to the hardware MPRQ and ring DBR.
     pub fn refill(&mut self, max: usize) -> usize {
         let free_wqes = usize::from(self.rq_size).saturating_sub(self.posted_count());
@@ -1092,10 +1167,13 @@ impl MprqRing {
 
             let wqe_idx = usize::from(self.pi) & mask;
             let dseg = WqeDataSeg::new(chunk_bytes, lkey, self.pool.chunk_addr(chunk_idx));
-            // SAFETY: `wqe_idx < rq_size`.
+            // SAFETY: `wqe_idx < rq_size`; `dseg` sits at offset +16 inside the
+            // 32-byte `mlx5_wqe_mprq` (after the pre-linked 16-byte `next_seg`).
             unsafe {
                 ptr::write(
-                    self.rq_buf.add(wqe_idx * DS_SIZE).cast::<WqeDataSeg>(),
+                    self.rq_buf
+                        .add(wqe_idx * MPRQ_WQE_SIZE + DS_SIZE)
+                        .cast::<WqeDataSeg>(),
                     dseg,
                 );
             }
@@ -1229,7 +1307,13 @@ impl MprqRing {
     /// Inspect posted WQE (for offline software-ring tests).
     pub fn posted_wqe_at(&self, wqe_idx: u16) -> (u32, WqeDataSeg) {
         let idx = usize::from(wqe_idx) & (usize::from(self.rq_size) - 1);
-        let dseg = unsafe { ptr::read(self.rq_buf.add(idx * DS_SIZE).cast::<WqeDataSeg>()) };
+        let dseg = unsafe {
+            ptr::read(
+                self.rq_buf
+                    .add(idx * MPRQ_WQE_SIZE + DS_SIZE)
+                    .cast::<WqeDataSeg>(),
+            )
+        };
         (self.sw_chunks[idx], dseg)
     }
 }
@@ -1437,6 +1521,41 @@ impl Mlx5ChunkPool {
     /// Create a [`TxChunkSource`] backed by this MR slab.
     pub fn source(&self) -> Mlx5ChunkSource {
         Mlx5ChunkSource { pool: self.clone() }
+    }
+
+    /// Copy one or more slices into a free pre-registered MR chunk (for large
+    /// bounce or unregistered TSO aggregates up to [`Self::chunk_size`]) and
+    /// return `(dma_addr, lkey, total_len, dma_ref)`.
+    pub fn copy_slices_in(&self, slices: &[&[u8]]) -> Option<(u64, u32, u32, Mlx5ChunkDmaRef)> {
+        let total = slices
+            .iter()
+            .try_fold(0usize, |acc, s| acc.checked_add(s.len()))?;
+        let inner = unsafe { self.inner.as_ref() };
+        if total == 0 || total > inner.chunk_size {
+            return None;
+        }
+        let chunk_idx = inner.free_chunks.try_pop()?;
+        let prev = inner.chunk_refs[chunk_idx as usize].swap(1, Ordering::Release);
+        debug_assert_eq!(prev, 0, "popped Mlx5Chunk {chunk_idx} had nonzero refs");
+        inner.pool_refs.fetch_add(1, Ordering::Relaxed);
+        let base = inner.chunk_ptr(chunk_idx);
+        let mut off = 0usize;
+        for s in slices {
+            if !s.is_empty() {
+                // SAFETY: `off + s.len() <= total <= inner.chunk_size`, uniquely owned.
+                unsafe { ptr::copy_nonoverlapping(s.as_ptr(), base.add(off), s.len()) };
+                off += s.len();
+            }
+        }
+        Some((
+            base as usize as u64,
+            inner.lkey.load(Ordering::Acquire),
+            total as u32,
+            Mlx5ChunkDmaRef {
+                inner: self.inner,
+                chunk_idx,
+            },
+        ))
     }
 
     /// If `chunk` belongs to this slab, pin it for DMA and return
@@ -1778,6 +1897,17 @@ struct SqWqeMeta {
     retentions: TxRetentions,
 }
 
+/// Reason [`SqRing::try_reserve_empw_inline_mut`] declined an in-place reservation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EmpwReserveError {
+    /// eMPW disabled, length exceeds `tx_inline_max` / `max_wqe_ds`, or the
+    /// inline slice would straddle the circular SQ ring boundary. Callers may
+    /// fall back to copy-staged / bounce TX.
+    Unsupported,
+    /// SQ lacks free WQEBBs right now (`tx_nombuf` incremented).
+    WouldBlock,
+}
+
 /// Direct in-place writable inline slice reserved inside an open eMPW WQE.
 ///
 /// The caller writes Ethernet+IP+TCP headers and payload straight into the SQ
@@ -1947,6 +2077,41 @@ impl SqRing {
         self.empw.is_some()
     }
 
+    #[inline]
+    pub fn empw_enabled(&self) -> bool {
+        self.cfg.empw_enabled
+    }
+
+    #[inline]
+    pub fn tx_inline_max(&self) -> usize {
+        self.cfg.tx_inline_max
+    }
+
+    #[inline]
+    pub fn max_wqe_ds(&self) -> usize {
+        self.cfg.max_wqe_ds
+    }
+
+    #[inline]
+    pub fn min_inline_mode(&self) -> InlineMode {
+        self.cfg.min_inline_mode
+    }
+
+    #[inline]
+    pub fn sq_wqebbs(&self) -> u16 {
+        self.cfg.sq_wqebbs
+    }
+
+    #[inline]
+    pub fn pending_packets(&self) -> usize {
+        self.pending_packets
+    }
+
+    #[inline]
+    pub fn last_wqe_start_bb(&self) -> u16 {
+        self.last_wqe_start_bb
+    }
+
     /// Number of 64-byte WQEBBs currently free in the SQ (accounting for any
     /// still-open eMPW WQE).
     #[inline]
@@ -2050,46 +2215,45 @@ impl SqRing {
     }
 
     /// Reserve a contiguous, directly writable inline slice inside an open eMPW
-    /// WQE so fast-path callers can construct packet headers+payload directly in
-    /// the SQ WQE ring with zero extra copy.
-    ///
-    /// Returns `None` if eMPW is disabled, `len` exceeds `tx_inline_max`, the
-    /// SQ lacks free WQEBBs, or the inline data would straddle the circular ring
-    /// end (in which case callers fall back to [`Self::post_empw_inline`]).
-    pub fn reserve_empw_inline_mut(
+    /// WQE, distinguishing SQ backpressure ([`EmpwReserveError::WouldBlock`])
+    /// from structural in-place fallbacks ([`EmpwReserveError::Unsupported`]).
+    pub fn try_reserve_empw_inline_mut(
         &mut self,
         len: usize,
         cs_flags: u8,
-    ) -> Option<EmpwInlineReservation<'_>> {
+    ) -> Result<EmpwInlineReservation<'_>, EmpwReserveError> {
         if !self.cfg.empw_enabled || len == 0 || len > self.cfg.tx_inline_max {
-            return None;
+            return Err(EmpwReserveError::Unsupported);
         }
         let ds_needed = inline_seg_ds_count(len);
         if 2 + ds_needed > self.cfg.max_wqe_ds {
-            return None;
+            return Err(EmpwReserveError::Unsupported);
         }
 
-        // If an open eMPW exists with different cs_flags or insufficient room,
-        // close it first.
+        // Compute target placement BEFORE closing any open eMPW so a wrap
+        // boundary or WouldBlock never unnecessarily splits an open eMPW.
         let need_new = match &self.empw {
             Some(e) => e.cs_flags != cs_flags || e.ds_used + ds_needed > self.cfg.max_wqe_ds,
             None => true,
         };
-        if need_new {
-            self.close_empw(false);
-        }
-
-        let (start_bb, cur_ds) = match &self.empw {
-            Some(e) => (e.start_bb, e.ds_used),
-            None => (self.pi, 2), // DS 0 = CtrlSeg, DS 1 = EthSeg
+        let (start_bb, cur_ds, old_bbs) = if need_new {
+            let next_pi = match &self.empw {
+                Some(e) if e.pkt_count > 0 => {
+                    e.start_bb.wrapping_add(ds_to_wqebbs(e.ds_used) as u16)
+                }
+                _ => self.pi,
+            };
+            (next_pi, 2, 0)
+        } else {
+            let e = self.empw.as_ref().unwrap();
+            (e.start_bb, e.ds_used, ds_to_wqebbs(e.ds_used))
         };
 
         let new_bbs = ds_to_wqebbs(cur_ds + ds_needed);
-        let old_bbs = self.empw.as_ref().map_or(0, |e| ds_to_wqebbs(e.ds_used));
         let extra_bbs = new_bbs - old_bbs;
         if extra_bbs > self.free_wqebbs() {
             self.stats.tx_nombuf += 1;
-            return None;
+            return Err(EmpwReserveError::WouldBlock);
         }
 
         // Check whether the 4-byte inline header + `len` bytes + DS padding fit
@@ -2097,7 +2261,11 @@ impl SqRing {
         let seg_off = (self.bb_byte_offset(start_bb) + cur_ds * DS_SIZE) & (self.ring_bytes - 1);
         let seg_bytes = ds_needed * DS_SIZE;
         if seg_off + seg_bytes > self.ring_bytes {
-            return None;
+            return Err(EmpwReserveError::Unsupported);
+        }
+
+        if need_new {
+            self.close_empw(false);
         }
 
         // Open fresh eMPW header (CtrlSeg placeholder + EthSeg) if needed.
@@ -2123,13 +2291,28 @@ impl SqRing {
             ring[pad_start..pad_end].fill(0);
         }
 
-        Some(EmpwInlineReservation {
+        Ok(EmpwInlineReservation {
             sq: self,
             data_offset: seg_off + 4,
             len,
             ds_needed,
             committed: false,
         })
+    }
+
+    /// Reserve a contiguous, directly writable inline slice inside an open eMPW
+    /// WQE so fast-path callers can construct packet headers+payload directly in
+    /// the SQ WQE ring with zero extra copy.
+    ///
+    /// Returns `None` if eMPW is disabled, `len` exceeds `tx_inline_max`, the
+    /// SQ lacks free WQEBBs, or the inline data would straddle the circular ring
+    /// end (in which case callers fall back to [`Self::post_empw_inline`]).
+    pub fn reserve_empw_inline_mut(
+        &mut self,
+        len: usize,
+        cs_flags: u8,
+    ) -> Option<EmpwInlineReservation<'_>> {
+        self.try_reserve_empw_inline_mut(len, cs_flags).ok()
     }
 
     /// Coalesce one small packet (`header` + `payload`) into an Enhanced
@@ -2208,6 +2391,18 @@ impl SqRing {
     /// `CtrlSeg` + `EthSeg` (inlining up to `min_inline_bytes` of header) +
     /// `WqeInlineHeader` + remaining bytes.
     pub fn post_inline(&mut self, header: &[u8], payload: &[u8], cs_flags: u8) -> TxOutcome {
+        self.post_inline_signaled(header, payload, cs_flags, false)
+    }
+
+    /// Like [`Self::post_inline`], optionally forcing a TX CQE on this WQE
+    /// (used for hardware TX timestamps).
+    pub fn post_inline_signaled(
+        &mut self,
+        header: &[u8],
+        payload: &[u8],
+        cs_flags: u8,
+        force_cqe: bool,
+    ) -> TxOutcome {
         self.close_empw(false);
         let total = header.len() + payload.len();
         if total == 0 || total > self.cfg.tx_inline_max {
@@ -2236,7 +2431,7 @@ impl SqRing {
         }
 
         let start_bb = self.pi;
-        let signal = self.should_signal(bb_count, false);
+        let signal = self.should_signal(bb_count, force_cqe);
         self.write_send_inline_at(
             start_bb,
             total_ds,
@@ -2322,6 +2517,18 @@ impl SqRing {
         retentions: TxRetentions,
         cs_flags: u8,
     ) -> TxOutcome {
+        self.post_sge_signaled(header, sges, retentions, cs_flags, false)
+    }
+
+    /// Like [`Self::post_sge`], optionally forcing a TX CQE on this WQE.
+    pub fn post_sge_signaled(
+        &mut self,
+        header: &[u8],
+        sges: &[(u64, u32, u32)],
+        retentions: TxRetentions,
+        cs_flags: u8,
+        force_cqe: bool,
+    ) -> TxOutcome {
         self.close_empw(false);
         if header.is_empty() && sges.is_empty() {
             return TxOutcome::Rejected;
@@ -2338,7 +2545,7 @@ impl SqRing {
         }
 
         let start_bb = self.pi;
-        let signal = self.should_signal(bb_count, false);
+        let signal = self.should_signal(bb_count, force_cqe);
         self.write_sge_wqe_at(
             start_bb,
             MLX5_OPCODE_SEND,
@@ -2367,6 +2574,18 @@ impl SqRing {
         bounce: &TxBouncePool,
         cs_flags: u8,
     ) -> TxOutcome {
+        self.post_bounce_signaled(header, payload, bounce, cs_flags, false)
+    }
+
+    /// Like [`Self::post_bounce`], optionally forcing a TX CQE on this WQE.
+    pub fn post_bounce_signaled(
+        &mut self,
+        header: &[u8],
+        payload: &[u8],
+        bounce: &TxBouncePool,
+        cs_flags: u8,
+        force_cqe: bool,
+    ) -> TxOutcome {
         self.close_empw(false);
         let eth_ds = eth_seg_ds_count(header.len());
         let total_ds = 1 + eth_ds + usize::from(!payload.is_empty());
@@ -2379,7 +2598,7 @@ impl SqRing {
             return TxOutcome::WouldBlock;
         }
         if payload.is_empty() {
-            return self.post_sge(header, &[], TxRetentions::new(), cs_flags);
+            return self.post_sge_signaled(header, &[], TxRetentions::new(), cs_flags, force_cqe);
         }
         let Some((addr, lkey, len, lease)) = bounce.copy_in(payload) else {
             self.stats.tx_nombuf += 1;
@@ -2388,7 +2607,7 @@ impl SqRing {
         let mut ret = TxRetentions::new();
         ret.push(TxRetention::Bounce(lease));
         let start_bb = self.pi;
-        let signal = self.should_signal(bb_count, false);
+        let signal = self.should_signal(bb_count, force_cqe);
         self.write_sge_wqe_at(
             start_bb,
             MLX5_OPCODE_SEND,
@@ -2524,6 +2743,19 @@ impl SqRing {
         payload: &[u8],
         cs_flags: u8,
     ) -> Result<TxOutcome, TransmitError> {
+        self.post_scheduled_inline_signaled(timestamp, header, payload, cs_flags, false)
+    }
+
+    /// Like [`Self::post_scheduled_inline`], optionally forcing a TX CQE on the
+    /// packet WQE.
+    pub fn post_scheduled_inline_signaled(
+        &mut self,
+        timestamp: u64,
+        header: &[u8],
+        payload: &[u8],
+        cs_flags: u8,
+        force_cqe: bool,
+    ) -> Result<TxOutcome, TransmitError> {
         if !self.cfg.wait_on_time_enabled {
             return Err(TransmitError::Unsupported);
         }
@@ -2561,7 +2793,7 @@ impl SqRing {
         self.stats.wait_wqes += 1;
 
         let pkt_bb = self.pi;
-        let signal = self.should_signal(pkt_bbs, false);
+        let signal = self.should_signal(pkt_bbs, force_cqe);
         self.write_send_inline_at(
             pkt_bb,
             pkt_ds,
@@ -2591,6 +2823,20 @@ impl SqRing {
         retentions: TxRetentions,
         cs_flags: u8,
     ) -> Result<TxOutcome, TransmitError> {
+        self.post_scheduled_sge_signaled(timestamp, header, sges, retentions, cs_flags, false)
+    }
+
+    /// Like [`Self::post_scheduled_sge`], optionally forcing a TX CQE on the
+    /// packet WQE.
+    pub fn post_scheduled_sge_signaled(
+        &mut self,
+        timestamp: u64,
+        header: &[u8],
+        sges: &[(u64, u32, u32)],
+        retentions: TxRetentions,
+        cs_flags: u8,
+        force_cqe: bool,
+    ) -> Result<TxOutcome, TransmitError> {
         if !self.cfg.wait_on_time_enabled {
             return Err(TransmitError::Unsupported);
         }
@@ -2616,7 +2862,7 @@ impl SqRing {
         self.stats.wait_wqes += 1;
 
         let pkt_bb = self.pi;
-        let signal = self.should_signal(pkt_bbs, false);
+        let signal = self.should_signal(pkt_bbs, force_cqe);
         self.write_sge_wqe_at(
             pkt_bb,
             MLX5_OPCODE_SEND,
@@ -2724,12 +2970,32 @@ impl SqRing {
     ///
     /// Returns the number of submissions completed during this poll.
     pub fn poll_completions(&mut self, tx_cq: &mut CqRing) -> Result<usize, ErrCqeInfo> {
+        self.poll_completions_with(tx_cq, usize::MAX, |_, _| {})
+    }
+
+    /// Bounded variant of [`Self::poll_completions`] invoking `on_wqe(wqe_bb, cqe)`
+    /// for each retired WQE so callers can match hardware TX completion timestamps.
+    pub fn poll_completions_with<F>(
+        &mut self,
+        tx_cq: &mut CqRing,
+        budget: usize,
+        mut on_wqe: F,
+    ) -> Result<usize, ErrCqeInfo>
+    where
+        F: FnMut(u16, TxCqeInfo),
+    {
+        if budget == 0 {
+            return Ok(0);
+        }
         self.stats.reclaim_polls += 1;
         let mut completed_subs = 0usize;
         let mut cqes_seen = 0u64;
         let mask = usize::from(self.cfg.sq_wqebbs) - 1;
 
-        while let Some(res) = tx_cq.poll_tx() {
+        while completed_subs < budget {
+            let Some(res) = tx_cq.poll_tx() else {
+                break;
+            };
             cqes_seen += 1;
             let info = match res {
                 Ok(info) => info,
@@ -2763,6 +3029,8 @@ impl SqRing {
                 self.ci = cur_bb.wrapping_add(bb_cnt);
                 self.submissions_completed += u64::from(subs);
                 completed_subs += subs as usize;
+
+                on_wqe(cur_bb, info);
 
                 if cur_bb == target_bb {
                     break;
@@ -3450,11 +3718,21 @@ mod tests {
 
     #[test]
     fn striding_mprq_lro_refcount_filler_and_drop_after_queue_drop() {
-        let rq_mem = SimRingMem::new(4 * DS_SIZE);
+        let rq_mem = SimRingMem::new(4 * MPRQ_WQE_SIZE);
         // 4 chunks, each 16 strides * 256 B = 4096 B (contiguous multi-stride LRO).
         let pool = MprqPool::new(4, 8, 4, 0x3333_4444, HugepagePolicy::RegularOnly).unwrap();
         let mut mprq =
             unsafe { MprqRing::new(rq_mem.buf.as_mut_ptr(), rq_mem.dbr_ptr(), 4, false, pool) };
+        // Verify pre-linked `mlx5_wqe_srq_next_seg.next_wqe_index` for all 4 WQEs.
+        for i in 0..4usize {
+            let next_be = unsafe {
+                u16::from_be_bytes([
+                    *rq_mem.buf.as_ptr().add(i * MPRQ_WQE_SIZE + 2),
+                    *rq_mem.buf.as_ptr().add(i * MPRQ_WQE_SIZE + 3),
+                ])
+            };
+            assert_eq!(next_be, ((i + 1) & 3) as u16);
+        }
 
         assert_eq!(mprq.refill(4), 4);
         assert_eq!(mprq.pool().free_chunk_count(), 0);
@@ -3575,7 +3853,7 @@ mod tests {
     fn mprq_compressed_csum_stridx_with_filler_and_cq_wrap() {
         let log_cq = 4u8; // 16 slots
         let cq_mem = SimRingMem::new(16 * 64);
-        let rq_mem = SimRingMem::new(4 * DS_SIZE);
+        let rq_mem = SimRingMem::new(4 * MPRQ_WQE_SIZE);
         let mut cq = unsafe {
             CqRing::new(
                 cq_mem.buf.as_mut_ptr(),
@@ -3866,7 +4144,7 @@ mod tests {
 
     #[test]
     fn mprq_two_byte_shift_subtracts_pad_from_byte_cnt_and_lro() {
-        let rq_mem = SimRingMem::new(4 * DS_SIZE);
+        let rq_mem = SimRingMem::new(4 * MPRQ_WQE_SIZE);
         let pool = MprqPool::new(2, 10, 4, 0x5555, HugepagePolicy::RegularOnly).unwrap();
         let mut mprq =
             unsafe { MprqRing::new(rq_mem.buf.as_mut_ptr(), rq_mem.dbr_ptr(), 4, true, pool) };

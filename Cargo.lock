@@ -224,6 +224,7 @@ dependencies = [
  "cc",
  "libc",
  "ntcp-io",
+ "ntcp-native",
  "pkg-config",
 ]
 

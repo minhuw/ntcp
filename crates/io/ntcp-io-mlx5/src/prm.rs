@@ -1512,11 +1512,11 @@ mod tests {
     #[test]
     fn create_rq_sq_rqt_tir_tis_roundtrip() {
         let wq = WqParams {
-            wq_type: WqType::CyclicStridingRq,
+            wq_type: WqType::LinkedListStridingRq,
             end_padding_mode: WqEndPadMode::None,
             pdn: 0x05_4321,
             uar_page: 0x00_0042,
-            log_wq_stride: 4, // 16 B
+            log_wq_stride: 5, // 32 B (`mlx5_wqe_mprq`: 16 B next_seg + 16 B dseg)
             log_wq_sz: 8,     // 256 WQEs
             log_wq_pg_sz: 0,  // 4 KiB
             wq_umem_id: 101,
@@ -1546,8 +1546,9 @@ mod tests {
         assert_eq!(get_bits(rqc, 13, 1), 1); // flush_in_error_en
         assert_eq!(get_bits(rqc, 72, 24), 0x111);
         let wq_slice = &rqc[48..240];
-        assert_eq!(get_bits(wq_slice, 0, 4), WqType::CyclicStridingRq as u32);
+        assert_eq!(get_bits(wq_slice, 0, 4), WqType::LinkedListStridingRq as u32);
         assert_eq!(get_bits(wq_slice, 72, 24), 0x05_4321);
+        assert_eq!(get_bits(wq_slice, 268, 4), 5); // log_wq_stride = 5 (32 B)
         assert_eq!(get_bits(wq_slice, 288, 1), 1);
         assert_eq!(get_bits(wq_slice, 289, 1), 1);
         assert_eq!(get_bits(wq_slice, 308, 4), 0); // 9 - 9

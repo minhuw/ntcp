@@ -1,5 +1,5 @@
 //! Pure-Rust ConnectX-5 / ConnectX-6 Dx / ConnectX-7 (`mlx5` DevX) packet I/O
-//! core for `ntcp`.
+//! backend for `ntcp`.
 //!
 //! Architecture:
 //! - [`prm`]: big-endian ConnectX PRM bitfield codecs and DevX mailbox
@@ -15,15 +15,33 @@
 //! - [`ring`]: software-testable SQ, Regular RQ, Striding MPRQ, and CQ state
 //!   machines, lock-free borrowed `RxFrame` pools, and pre-registered MR
 //!   `TxChunkSource` slab.
+//! - [`ffi`], [`dr`], [`sysfs`]: thin control-plane DevX / `mlx5dv_dr` steering
+//!   wrappers, Linux sysfs device resolution, and non-owner `SIOCETHTOOL` stats.
+//! - [`native`]: [`Mlx5`] pure-Rust `PacketIo` engine (dual-mode Regular/MPRQ
+//!   RX, fast-path burst RX, in-place SQ eMPW TX, LSO/TSO, HW timestamps,
+//!   Wait-on-Time pacing).
+//! - [`host`]: EAL-free [`Port`], [`QueueHandle`], [`HostedQueue`], and [`Flow`].
 
 pub mod cqe;
+pub mod dr;
+pub mod ffi;
+pub mod host;
 pub mod mem;
+pub mod native;
 pub mod prm;
 pub mod ring;
+pub mod sysfs;
 pub mod wqe;
 
 pub use mem::{AlignedRegion, HUGEPAGE_SIZE_2M, HugepagePolicy, PAGE_SIZE_4K, PageBacking};
+pub use native::{Mlx5, Mlx5Config, RX_BURST_LEN, RxQueueKind, TX_TIMESTAMP_CAPACITY};
+pub use ntcp_io::{
+    CalibrationError, ClockCalibration, ClockFit, MAX_CALIBRATION_WINDOW, bracketed_reading,
+};
 pub use prm::{HcaCapabilities, PrmError};
+
+#[cfg(feature = "native")]
+pub use host::{Flow, HostedQueue, Port, QueueHandle};
 
 use std::io;
 
