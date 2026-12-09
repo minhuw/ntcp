@@ -18795,6 +18795,20 @@ impl Connection {
         self.congestion.cwnd()
     }
 
+    #[inline]
+    pub(crate) fn fast_path_needs_cc_active_when_idle(&self) -> bool {
+        self.congestion.hystart_in_round_or_css()
+    }
+
+    #[inline]
+    pub(crate) fn fast_path_min_single_flight_cwnd(&self, eff_mss: u16) -> u32 {
+        if self.congestion.is_cubic() {
+            u32::from(eff_mss).saturating_add(1)
+        } else {
+            u32::from(eff_mss)
+        }
+    }
+
     /// Mirror `Connection::accept_ack_inner` RTT + CUBIC + HyStart++ state
     /// transitions for one multi-in-flight pipelined fast-path ACK.
     #[allow(clippy::too_many_arguments)]

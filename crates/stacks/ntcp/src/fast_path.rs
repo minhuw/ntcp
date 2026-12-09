@@ -4238,8 +4238,8 @@ impl Endpoint {
                 flight1_tx_instant
             };
             let after = anchor.saturating_add(u64::from(zero_gate));
-            meta.rtt_sample_after = after;
-            Some(after)
+            meta.rtt_sample_after = meta.rtt_sample_after.max(after);
+            Some(meta.rtt_sample_after)
         } else {
             None
         };
@@ -4531,6 +4531,28 @@ impl Endpoint {
                 rtt_updated,
             );
             meta.cc_synced_snd_una = ack;
+            if rem_flights == 0
+                && !multi_rx
+                && meta.pacing.is_none()
+                && (updated_flags & FAST_PATH_FLAG_ZERO_RTT_BLOCKED) == 0
+                && !s.connection.fast_path_needs_cc_active_when_idle()
+                && meta.cwnd >= s.connection.fast_path_min_single_flight_cwnd(hot.mss)
+            {
+                // The flight drained back to idle with no active HyStart++,
+                // pacing, or multi-segment RX state: return to the 1-CL
+                // single-flight fast path instead of leaving `PIPE_SLOT_CC_ACTIVE`
+                // and `FAST_PATH_FLAG_RX_TIME_IN_META` sticky.
+                hot.tx_slot = 0;
+                let rx_delta = burst_now_us.wrapping_sub(hot.last_tx_us);
+                if rx_delta < u32::from(u16::MAX)
+                    && (has_rx_data || (updated_flags & FAST_PATH_FLAG_ACK_PENDING) == 0)
+                    && ((updated_flags & FAST_PATH_FLAG_ADAPTIVE_ACK) == 0
+                        || (updated_flags & FAST_PATH_FLAG_ATO_AT_FLOOR) != 0)
+                {
+                    hot.last_rx_delta_us = rx_delta as u16;
+                    hot.hot_flags = updated_flags & !FAST_PATH_FLAG_RX_TIME_IN_META;
+                }
+            }
         }
         (rem_flights, tx_wrapped, cold_rtt_us)
     }
@@ -5094,16 +5116,17 @@ impl Endpoint {
             u32::from(hot.rcv_wnd_deficit)
         };
         let cc_already_synced = meta.pipe_mode && hot.snd_una == meta.cc_synced_snd_una;
-        let exact_rtt_sample_after = meta.pipe_mode.then_some(meta.rtt_sample_after);
-        let (unacked_rx_segs, unacked_rx_bytes, exact_last_ack_sent) = if meta.pipe_mode {
-            (
-                meta.unacked_rx_segs,
-                meta.unacked_rx_bytes,
-                (meta.last_ack_sent != hot.rcv_nxt).then_some(meta.last_ack_sent),
-            )
-        } else {
-            (0, 0, None)
-        };
+        let exact_rtt_sample_after = cc_already_synced.then_some(meta.rtt_sample_after);
+        let (unacked_rx_segs, unacked_rx_bytes, exact_last_ack_sent) =
+            if meta.pipe_mode && (pipe_slot_multi_rx(&hot) || meta.unacked_rx_segs != 0) {
+                (
+                    meta.unacked_rx_segs,
+                    meta.unacked_rx_bytes,
+                    (meta.last_ack_sent != hot.rcv_nxt).then_some(meta.last_ack_sent),
+                )
+            } else {
+                (0, 0, None)
+            };
 
         let max_sent_ip_len = meta.max_sent_ip_len;
         let max_acked_ip_len = meta.max_acked_ip_len;

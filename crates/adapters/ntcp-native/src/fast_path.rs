@@ -5835,6 +5835,43 @@ impl<P: PacketIo> Network<P> {
         true
     }
 
+    /// Defer flushing staged fast-path TX frames on async backends while more
+    /// connections from the current RX burst remain unread, or while this
+    /// connection is replying to the current RX burst and other connections in
+    /// the burst remain unreplied (covering both interleaved read-write callers
+    /// such as `ntcp-mux` and read-all-then-write-all callers such as `xylem`).
+    /// Unrelated sends with `active_fast_rx_live == 0` flush immediately, as
+    /// does the last replied connection in the burst (`B = 1` adds zero
+    /// latency), every `tx_flush_threshold` frames, or the next `drive`.
+    #[inline(always)]
+    fn should_defer_fast_path_tx_flush(&self, was_in_rx_burst: bool) -> bool {
+        if self.tx_completion == ntcp_io::TxCompletion::Synchronous {
+            return false;
+        }
+        let Some(r) = self.fast_path.as_ref() else {
+            return false;
+        };
+        if r.tx_staged_since_flush == 0 {
+            return false;
+        }
+        if r.active_fast_rx_live != 0 {
+            return true;
+        }
+        if !was_in_rx_burst {
+            return false;
+        }
+        let count = r.active_fast_rx_count;
+        if count == 0 {
+            return false;
+        }
+        let full_mask = if count >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << count) - 1
+        };
+        (full_mask & !r.burst_replied_mask) != 0
+    }
+
     /// Internal: push already-staged backend RPC TX frames without re-checking
     /// `pending_tx_mask`.
     #[inline(never)]
@@ -7554,7 +7591,11 @@ impl<P: PacketIo> Network<P> {
             }));
         }
 
-        self.fast_path.as_deref_mut().unwrap().pending_tx_meta[slot_idx].last_now = now;
+        let was_in_rx_burst = {
+            let fast_path = self.fast_path.as_deref_mut().unwrap();
+            fast_path.pending_tx_meta[slot_idx].last_now = now;
+            fast_path.native_to_core[id.slot].burst_idx != u8::MAX
+        };
         match self.flush_pending_fast_path_tx_slot_outcome(slot_idx) {
             Ok(FastTxEmit::Submitted) => {
                 let mut emitted = 1usize;
@@ -7629,16 +7670,7 @@ impl<P: PacketIo> Network<P> {
                         }
                     }
                 }
-                // `#275` P0 Perf #2: on async backends (`tx_completion != Synchronous`),
-                // keep the TX frame staged while unread zero-copy fast-RX slots remain
-                // in the current burst (auto-flushing every `tx_flush_threshold` frames
-                // inside `emit_fast_path_tx_outcome`) and flush immediately as soon as
-                // `active_fast_rx_live == 0` (0 added latency at `B = 1`).
-                let defer_flush = self.tx_completion != ntcp_io::TxCompletion::Synchronous
-                    && self.fast_path.as_ref().is_some_and(|r| {
-                        r.active_fast_rx_live != 0 && r.tx_staged_since_flush != 0
-                    });
-                if defer_flush {
+                if self.should_defer_fast_path_tx_flush(was_in_rx_burst) {
                     return Some(Ok(PushReport {
                         transmitted: emitted,
                         tx_blocked: false,
@@ -7657,11 +7689,7 @@ impl<P: PacketIo> Network<P> {
                 }
             }
             Ok(FastTxEmit::QueuedUnsent(emitted)) => {
-                let defer_flush = self.tx_completion != ntcp_io::TxCompletion::Synchronous
-                    && self.fast_path.as_ref().is_some_and(|r| {
-                        r.active_fast_rx_live != 0 && r.tx_staged_since_flush != 0
-                    });
-                if defer_flush {
+                if self.should_defer_fast_path_tx_flush(was_in_rx_burst) {
                     return Some(Ok(PushReport {
                         transmitted: emitted,
                         tx_blocked: false,
@@ -7958,6 +7986,8 @@ impl<P: PacketIo> Network<P> {
                 !FAST_PATH_CONN_NODELAY_PUSH;
         }
 
+        let was_in_rx_burst =
+            self.fast_path.as_ref().unwrap().native_to_core[id.slot].burst_idx != u8::MAX;
         if wrap_pending {
             let slot_idx = usize::from(pending_idx);
             self.fast_path.as_deref_mut().unwrap().pending_tx_meta[slot_idx].last_now = t;
@@ -8062,11 +8092,7 @@ impl<P: PacketIo> Network<P> {
                             Err(err) => return Some(Ok((data.len(), Some((t, Err(err)))))),
                         }
                     }
-                    let defer_flush = self.tx_completion != ntcp_io::TxCompletion::Synchronous
-                        && self.fast_path.as_ref().is_some_and(|r| {
-                            r.active_fast_rx_live != 0 && r.tx_staged_since_flush != 0
-                        });
-                    if defer_flush {
+                    if self.should_defer_fast_path_tx_flush(was_in_rx_burst) {
                         return Some(Ok((
                             data.len(),
                             Some((
@@ -8103,12 +8129,7 @@ impl<P: PacketIo> Network<P> {
                         Ok(FastTxEmit::QueuedUnsent(n2)) => {
                             emitted += n2;
                             self.fast_path.as_deref_mut().unwrap().stats.tx_fast_writes += 1;
-                            let defer_flush = self.tx_completion
-                                != ntcp_io::TxCompletion::Synchronous
-                                && self.fast_path.as_ref().is_some_and(|r| {
-                                    r.active_fast_rx_live != 0 && r.tx_staged_since_flush != 0
-                                });
-                            if defer_flush {
+                            if self.should_defer_fast_path_tx_flush(was_in_rx_burst) {
                                 return Some(Ok((
                                     data.len(),
                                     Some((
@@ -8251,17 +8272,7 @@ impl<P: PacketIo> Network<P> {
         match emit_res {
             Ok(FastTxEmit::Submitted) => {
                 self.fast_path.as_deref_mut().unwrap().stats.tx_fast_writes += 1;
-                // `#275` P0 Perf #2: on async backends (`tx_completion != Synchronous`),
-                // stage while unread zero-copy fast-RX slots remain in this burst
-                // (auto-flushing every `tx_flush_threshold` inside `emit_fast_path_tx_outcome`)
-                // and flush immediately when `active_fast_rx_live == 0` (0 added latency
-                // at `B = 1`; `more_work: true` ensures `next_deadline() == Some(self.now)`
-                // if a caller stops mid-burst).
-                let defer_flush = self.tx_completion != ntcp_io::TxCompletion::Synchronous
-                    && self.fast_path.as_ref().is_some_and(|r| {
-                        r.active_fast_rx_live != 0 && r.tx_staged_since_flush != 0
-                    });
-                if defer_flush {
+                if self.should_defer_fast_path_tx_flush(was_in_rx_burst) {
                     return Some(Ok((
                         data.len(),
                         Some((
@@ -8295,11 +8306,7 @@ impl<P: PacketIo> Network<P> {
             }
             Ok(FastTxEmit::QueuedUnsent(emitted)) => {
                 self.fast_path.as_deref_mut().unwrap().stats.tx_fast_writes += 1;
-                let defer_flush = self.tx_completion != ntcp_io::TxCompletion::Synchronous
-                    && self.fast_path.as_ref().is_some_and(|r| {
-                        r.active_fast_rx_live != 0 && r.tx_staged_since_flush != 0
-                    });
-                if defer_flush {
+                if self.should_defer_fast_path_tx_flush(was_in_rx_burst) {
                     return Some(Ok((
                         data.len(),
                         Some((
@@ -8866,6 +8873,8 @@ impl<P: PacketIo> Network<P> {
             }
         }
 
+        let was_in_rx_burst =
+            self.fast_path.as_ref().unwrap().native_to_core[id.slot].burst_idx != u8::MAX;
         let res = match self.drain_fast_path_tx_conn(id, core_slot, now, PUSH_FRAMES) {
             Ok(r) => r,
             Err(err) => return Some(Err(err)),
@@ -8904,11 +8913,7 @@ impl<P: PacketIo> Network<P> {
             }));
         }
         let more = res.more_runnable && res.submissions == PUSH_FRAMES && !res.tx_blocked;
-        let defer_flush = self.tx_completion != ntcp_io::TxCompletion::Synchronous
-            && self.fast_path.as_ref().is_some_and(|r| {
-                r.active_fast_rx_live != 0 && r.tx_staged_since_flush != 0
-            });
-        if defer_flush {
+        if self.should_defer_fast_path_tx_flush(was_in_rx_burst) {
             return Some(Ok(PushReport {
                 transmitted: res.transmitted_segs,
                 tx_blocked: res.tx_blocked,
@@ -22340,5 +22345,344 @@ mod tests {
         assert!(server.fast_path_stats().fast_immediate_acks > imm_before);
         assert!(server.endpoint.fast_path_slot_hot(core_slot).unwrap().fast_ok());
         assert_eq!(server.fast_path_stats().total_exits(), exits_before);
+    }
+
+    #[test]
+    fn perf_xylem_order_read_all_then_k_pushes_shares_one_tx_flush() {
+        const CONNS: usize = 4;
+        let to_client = Queue::default();
+        let to_server = Queue::default();
+        let client_stats = BurstStats::new();
+        let server_stats = BurstStats::new();
+        let make_cfg = |ip: [u8; 4], local_mac: [u8; 6], peer_mac: [u8; 6]| {
+            let mut cfg = NetworkConfig::new(IpAddr::from(ip), 1500);
+            cfg.tcp.max_connections = 16;
+            cfg.tcp.max_listeners = 2;
+            cfg.tcp.connection.receive_capacity = 66_048;
+            cfg.tcp.connection.delayed_ack_us = 10_000;
+            cfg.tcp.connection.adaptive_ack = false;
+            cfg.link = Link::Ethernet {
+                local_mac,
+                next_hop: EthernetNextHop::Fixed(peer_mac),
+            };
+            cfg
+        };
+        let mut client = Network::new(
+            make_cfg([10, 99, 1, 1], CLIENT_MAC, SERVER_MAC),
+            MockBurstIo::new(&to_client, &to_server, client_stats.clone())
+                .with_tx_completion(ntcp_io::TxCompletion::NextPoll),
+            [41; 32],
+            0,
+        )
+        .unwrap();
+        let mut server = Network::new(
+            make_cfg([10, 99, 1, 2], SERVER_MAC, CLIENT_MAC),
+            MockBurstIo::new(&to_server, &to_client, server_stats),
+            [42; 32],
+            0,
+        )
+        .unwrap();
+
+        let listener = server.listen(7091, 16).unwrap();
+        let mut clients = Vec::with_capacity(CONNS);
+        for _ in 0..CONNS {
+            clients.push(
+                client
+                    .connect(SocketAddr::from(([10, 99, 1, 2], 7091)))
+                    .unwrap(),
+            );
+        }
+        let mut now = 0u64;
+        let mut servers = Vec::with_capacity(CONNS);
+        while servers.len() < CONNS {
+            now += 1_000;
+            client.drive(now, BUDGET).unwrap();
+            server.drive(now, BUDGET).unwrap();
+            while let Ok(s) = server.accept(listener) {
+                servers.push(s);
+            }
+        }
+        let mut buf = [0u8; 64];
+        let mut pairs = Vec::with_capacity(CONNS);
+        for (idx, &cid) in clients.iter().enumerate() {
+            let tag = format!("x{idx:03}");
+            client.set_nodelay(cid, true).unwrap();
+            client.write_turn(cid, tag.as_bytes(), true, || now).unwrap();
+            now += us_to_ticks(&client, 200);
+            server.drive(now, BUDGET).unwrap();
+            let sid = servers
+                .iter()
+                .copied()
+                .find(|&sid| {
+                    server
+                        .try_read_len(sid, &mut buf)
+                        .is_ok_and(|n| n == 4 && &buf[..n] == tag.as_bytes())
+                })
+                .expect("matching server conn");
+            server.set_nodelay(sid, true).unwrap();
+            server.write_turn(sid, b"grad", true, || now).unwrap();
+            now += us_to_ticks(&client, 200);
+            client.drive(now, BUDGET).unwrap();
+            assert_eq!(client.try_read_len(cid, &mut buf).unwrap(), 4);
+            pairs.push((cid, sid));
+        }
+        now += us_to_ticks(&client, 15_000);
+        client.drive(now, BUDGET).unwrap();
+        server.drive(now, BUDGET).unwrap();
+        to_server.borrow_mut().clear();
+
+        // Server sends 4 replies in one burst; client reads ALL 4 first
+        // (`active_fast_rx_live == 0`), then executes 4 `try_write` + `push`
+        // calls (`xylem` order). All 4 pushes must coalesce into ONE flush.
+        for &(_, sid) in &pairs {
+            server.write_turn(sid, b"rp04", true, || now).unwrap();
+        }
+        client.drive(now, BUDGET).unwrap();
+        to_server.borrow_mut().clear();
+        assert_eq!(client.fast_path.as_ref().unwrap().active_fast_rx_live, CONNS);
+        for &(cid, _) in &pairs {
+            assert_eq!(client.try_read_len(cid, &mut buf).unwrap(), 4);
+            assert_eq!(&buf[..4], b"rp04");
+        }
+        assert_eq!(client.fast_path.as_ref().unwrap().active_fast_rx_live, 0);
+
+        let flush_before = client_stats.tx_flush_calls.get();
+        for &(cid, _) in &pairs[..CONNS - 1] {
+            client
+                .try_write(cid, b"rq04", WriteOptions::default())
+                .unwrap();
+            let rep = client.push(cid, now).unwrap();
+            assert_eq!(rep.transmitted, 1);
+            assert!(rep.more_work, "non-final burst push must defer flush and report more_work");
+            assert_eq!(client_stats.tx_flush_calls.get(), flush_before);
+            assert!(to_server.borrow().is_empty());
+        }
+        client
+            .try_write(pairs[CONNS - 1].0, b"rq04", WriteOptions::default())
+            .unwrap();
+        let last = client.push(pairs[CONNS - 1].0, now).unwrap();
+        assert_eq!(last.transmitted, 1);
+        assert!(!last.more_work);
+        assert_eq!(client_stats.tx_flush_calls.get(), flush_before + 1);
+        assert_eq!(to_server.borrow().len(), CONNS);
+
+        // Deliver those 4 requests, then test early-stop in xylem order:
+        // read all 4 replies, push only 2, verify next `drive()` flushes both.
+        now += us_to_ticks(&client, 200);
+        server.drive(now, BUDGET).unwrap();
+        for &(_, sid) in &pairs {
+            assert_eq!(server.try_read_len(sid, &mut buf).unwrap(), 4);
+            server.write_turn(sid, b"es04", true, || now).unwrap();
+        }
+        now += us_to_ticks(&client, 200);
+        client.drive(now, BUDGET).unwrap();
+        to_server.borrow_mut().clear();
+        for &(cid, _) in &pairs {
+            assert_eq!(client.try_read_len(cid, &mut buf).unwrap(), 4);
+        }
+        let flush_es = client_stats.tx_flush_calls.get();
+        for &(cid, _) in &pairs[..2] {
+            client
+                .try_write(cid, b"er02", WriteOptions::default())
+                .unwrap();
+            let rep = client.push(cid, now).unwrap();
+            assert!(rep.more_work);
+            assert_eq!(client_stats.tx_flush_calls.get(), flush_es);
+        }
+        assert!(to_server.borrow().is_empty());
+        assert_eq!(client.next_deadline(), Some(client.now()));
+        client.drive(now, BUDGET).unwrap();
+        assert_eq!(to_server.borrow().len(), 2);
+        assert_eq!(client_stats.tx_flush_calls.get(), flush_es + 1);
+
+        // Drain server, then verify `B = 1` flushes immediately with zero latency.
+        now += us_to_ticks(&client, 200);
+        server.drive(now, BUDGET).unwrap();
+        for &(_, sid) in &pairs[..2] {
+            assert_eq!(server.try_read_len(sid, &mut buf).unwrap(), 4);
+        }
+        server.write_turn(pairs[0].1, b"b1rp", true, || now).unwrap();
+        now += us_to_ticks(&client, 200);
+        client.drive(now, BUDGET).unwrap();
+        to_server.borrow_mut().clear();
+        assert_eq!(client.try_read_len(pairs[0].0, &mut buf).unwrap(), 4);
+        let flush_b1 = client_stats.tx_flush_calls.get();
+        client
+            .try_write(pairs[0].0, b"b1rq", WriteOptions::default())
+            .unwrap();
+        let rep_b1 = client.push(pairs[0].0, now).unwrap();
+        assert!(!rep_b1.more_work);
+        assert_eq!(client_stats.tx_flush_calls.get(), flush_b1 + 1);
+        assert_eq!(to_server.borrow().len(), 1);
+    }
+
+    #[test]
+    fn pipe_cc_active_clears_after_idle_restart_regraduation_and_reenters_cleanly() {
+        let to_client = Queue::default();
+        let to_server = Queue::default();
+        let client_stats = BurstStats::new();
+        let server_stats = BurstStats::new();
+        let make_cfg = |ip: [u8; 4], local_mac: [u8; 6], peer_mac: [u8; 6]| {
+            let mut cfg = NetworkConfig::new(IpAddr::from(ip), 1500);
+            cfg.tcp.max_connections = 8;
+            cfg.tcp.max_listeners = 2;
+            cfg.link = Link::Ethernet {
+                local_mac,
+                next_hop: EthernetNextHop::Fixed(peer_mac),
+            };
+            cfg
+        };
+        let mut client = Network::new(
+            make_cfg([10, 99, 2, 1], CLIENT_MAC, SERVER_MAC),
+            MockBurstIo::new(&to_client, &to_server, client_stats),
+            [51; 32],
+            0,
+        )
+        .unwrap();
+        let mut server = Network::new(
+            make_cfg([10, 99, 2, 2], SERVER_MAC, CLIENT_MAC),
+            MockBurstIo::new(&to_server, &to_client, server_stats),
+            [52; 32],
+            0,
+        )
+        .unwrap();
+
+        let listener = server.listen(7092, 8).unwrap();
+        let cid = client
+            .connect(SocketAddr::from(([10, 99, 2, 2], 7092)))
+            .unwrap();
+        let mut now = 0u64;
+        let sid = loop {
+            now += 1_000;
+            client.drive(now, BUDGET).unwrap();
+            server.drive(now, BUDGET).unwrap();
+            if let Ok(s) = server.accept(listener) {
+                break s;
+            }
+        };
+        client.set_nodelay(cid, true).unwrap();
+        server.set_nodelay(sid, true).unwrap();
+
+        // Warm one round so both sides graduate to the 1-CL single-flight fast path.
+        let mut buf = [0u8; 64];
+        client.write_turn(cid, b"init", true, || now).unwrap();
+        now += us_to_ticks(&client, 100);
+        server.drive(now, BUDGET).unwrap();
+        assert_eq!(server.try_read_len(sid, &mut buf).unwrap(), 4);
+        server.write_turn(sid, b"okey", true, || now).unwrap();
+        now += us_to_ticks(&client, 100);
+        client.drive(now, BUDGET).unwrap();
+        assert_eq!(client.try_read_len(cid, &mut buf).unwrap(), 4);
+        // Settle delayed ACK so both sides are completely idle.
+        now += us_to_ticks(&client, 50_000);
+        client.drive(now, BUDGET).unwrap();
+        server.drive(now, BUDGET).unwrap();
+
+        let core_slot = client.open_core(cid).unwrap().index() as u32;
+        let hot0 = client.endpoint.fast_path_slot_hot(core_slot).unwrap();
+        assert!(hot0.fast_ok());
+        assert_eq!(hot0.tx_slot, 0, "expected clean 1-CL idle state before idle pause");
+
+        // Idle past rto_min_us (200 ms) so the next write hits IdleRestart,
+        // sends on cold TCP, and re-graduates with 1 live cold flight (`0x8001`).
+        now += us_to_ticks(&client, 300_000);
+        client.try_write(cid, b"rq00", WriteOptions::default()).unwrap();
+        client.push(cid, now).unwrap();
+        assert_eq!(
+            client
+                .fast_path_stats()
+                .tx_fallback_count(FastPathTxFallbackReason::IdleRestart),
+            1
+        );
+        let hot_regrad = client.endpoint.fast_path_slot_hot(core_slot).unwrap();
+        assert!(hot_regrad.fast_ok());
+        assert_eq!(
+            hot_regrad.tx_slot,
+            PIPE_SLOT_CC_ACTIVE | 1,
+            "cold-flight re-graduation should set PIPE_SLOT_CC_ACTIVE | 1"
+        );
+
+        // Retiring the cold flight drains to idle and must CLEAR `PIPE_SLOT_CC_ACTIVE`.
+        now += us_to_ticks(&client, 100);
+        server.drive(now, BUDGET).unwrap();
+        assert_eq!(server.try_read_len(sid, &mut buf).unwrap(), 4);
+        server.write_turn(sid, b"rp00", true, || now).unwrap();
+        now += us_to_ticks(&client, 100);
+        client.drive(now, BUDGET).unwrap();
+        assert_eq!(client.try_read_len(cid, &mut buf).unwrap(), 4);
+        let hot_after_drain = client.endpoint.fast_path_slot_hot(core_slot).unwrap();
+        assert!(hot_after_drain.fast_ok());
+        assert_eq!(
+            hot_after_drain.tx_slot & PIPE_SLOT_CC_ACTIVE,
+            0,
+            "PIPE_SLOT_CC_ACTIVE must clear once cold flight drains to idle"
+        );
+        assert_eq!(hot_after_drain.tx_slot, 0);
+
+        // 20 steady single-flight rounds must stay on 1-CL single-flight mode
+        // (`tx_slot == 1` in flight, `tx_slot == 0` idle) with no sticky CC_ACTIVE,
+        // and `FAST_PATH_FLAG_RX_TIME_IN_META` cleared once the post-idle quick-ACK
+        // budget (up to 16) drains to floor.
+        let exits_before = client.fast_path_stats().total_exits();
+        for round in 1..=20u32 {
+            now += us_to_ticks(&client, 100);
+            client.try_write(cid, b"req1", WriteOptions::default()).unwrap();
+            client.push(cid, now).unwrap();
+            let hot_tx = client.endpoint.fast_path_slot_hot(core_slot).unwrap();
+            assert_eq!(
+                hot_tx.tx_slot, 1,
+                "round {round}: single flight must not re-set PIPE_SLOT_CC_ACTIVE"
+            );
+            now += us_to_ticks(&client, 100);
+            server.drive(now, BUDGET).unwrap();
+            assert_eq!(server.try_read_len(sid, &mut buf).unwrap(), 4);
+            server.write_turn(sid, b"rep1", true, || now).unwrap();
+            now += us_to_ticks(&client, 100);
+            client.drive(now, BUDGET).unwrap();
+            assert_eq!(client.try_read_len(cid, &mut buf).unwrap(), 4);
+            let hot_rx = client.endpoint.fast_path_slot_hot(core_slot).unwrap();
+            assert_eq!(hot_rx.tx_slot, 0, "round {round}: must stay 1-CL idle");
+            if round >= 18 {
+                const RX_TIME_IN_META: u32 = 1 << 30;
+                assert_eq!(
+                    hot_rx.hot_flags & RX_TIME_IN_META,
+                    0,
+                    "round {round}: RX_TIME_IN_META must not stay sticky"
+                );
+            }
+        }
+        assert_eq!(client.fast_path_stats().total_exits(), exits_before);
+
+        // Re-entering pipelined mode (2 flights in flight) after leaving
+        // PIPE_SLOT_CC_ACTIVE must work cleanly and return to `tx_slot == 0` again.
+        now += us_to_ticks(&client, 100);
+        client.try_write(cid, b"pip1", WriteOptions::default()).unwrap();
+        client.push(cid, now).unwrap();
+        now += us_to_ticks(&client, 20);
+        client.try_write(cid, b"pip2", WriteOptions::default()).unwrap();
+        client.push(cid, now).unwrap();
+        let hot_pipe2 = client.endpoint.fast_path_slot_hot(core_slot).unwrap();
+        assert_eq!(hot_pipe2.tx_slot, PIPE_SLOT_CC_ACTIVE | 2);
+
+        now += us_to_ticks(&client, 100);
+        server.drive(now, BUDGET).unwrap();
+        let mut total_srv = 0usize;
+        while let Ok(n) = server.try_read_len(sid, &mut buf[total_srv..]) {
+            if n == 0 {
+                break;
+            }
+            total_srv += n;
+        }
+        assert_eq!(&buf[..total_srv], b"pip1pip2");
+        server.write_turn(sid, b"done", true, || now).unwrap();
+        now += us_to_ticks(&client, 100);
+        client.drive(now, BUDGET).unwrap();
+        assert_eq!(client.try_read_len(cid, &mut buf).unwrap(), 4);
+        let hot_final = client.endpoint.fast_path_slot_hot(core_slot).unwrap();
+        assert!(hot_final.fast_ok());
+        assert_eq!(
+            hot_final.tx_slot, 0,
+            "re-entered pipelined flights must again clear PIPE_SLOT_CC_ACTIVE on drain"
+        );
     }
 }
