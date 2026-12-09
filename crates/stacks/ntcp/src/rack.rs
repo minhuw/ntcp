@@ -8,6 +8,58 @@ use crate::{
 #[cfg(test)]
 use alloc::vec::Vec;
 
+#[cfg(all(test, debug_assertions))]
+pub(crate) mod verify_work {
+    extern crate std;
+
+    #[derive(Clone, Copy, Debug, Default)]
+    pub(crate) struct Work {
+        pub(crate) calls: usize,
+        pub(crate) intervals: usize,
+        pub(crate) last_width: usize,
+        pub(crate) small_audits: usize,
+        pub(crate) submitted: usize,
+        pub(crate) trim: usize,
+        pub(crate) detect: usize,
+    }
+
+    std::thread_local! {
+        static WORK: core::cell::Cell<Option<Work>> = const { core::cell::Cell::new(None) };
+    }
+
+    pub(crate) fn count(f: impl FnOnce(&mut Work)) {
+        WORK.with(|cell| {
+            if let Some(mut work) = cell.get() {
+                f(&mut work);
+                cell.set(Some(work));
+            }
+        });
+    }
+
+    pub(super) fn completed(width: usize) {
+        if width <= 1 {
+            count(|w| w.small_audits += 1);
+        } else {
+            WORK.with(|cell| {
+                if let Some(mut work) = cell.get() {
+                    work.calls += 1;
+                    work.intervals += width;
+                    work.last_width = width;
+                    cell.set(Some(work));
+                }
+            });
+        }
+    }
+
+    pub(crate) fn measure(run: impl FnOnce()) -> Work {
+        WORK.with(|cell| {
+            assert!(cell.replace(Some(Work::default())).is_none());
+            run();
+            cell.take().unwrap()
+        })
+    }
+}
+
 #[cfg(test)]
 const CAPACITY: usize = 256;
 
@@ -1177,11 +1229,14 @@ impl Rack {
     // Reclaim cumulative bytes without consulting SACK advice or creating
     // delivery/RTT evidence. Trim in place: a full ledger needs no split slot.
     pub(crate) fn trim_cumulative(&mut self, ack: Seq) {
+        #[cfg(all(test, debug_assertions))]
+        verify_work::count(|w| w.trim += 1);
         if self.single().is_some_and(|s| ack.after(s.start)) {
             self.settle();
         }
         // Usually the ACK's acknowledge_within emptied the ledger already.
-        if self.intervals.first().is_some_and(|r| ack.after(r.start)) {
+        let trim_ledger = self.intervals.first().is_some_and(|r| ack.after(r.start));
+        if trim_ledger {
             let count = self.locate(ack);
             self.acknowledge_units(ack, None, &[(0, count)]);
             for r in self.intervals.range(0, count) {
@@ -1281,6 +1336,13 @@ impl Rack {
             self.fack = Some(ack);
             // Advice from before the fallback was never marked.
             self.rescan = true;
+        }
+        #[cfg(debug_assertions)]
+        if !trim_ledger && self.valid() && !self.intervals.is_empty() {
+            // The preceding ACK retired the prefix. The trim touched neither
+            // the intervals nor their cached totals; check the surviving edge.
+            self.verify_boundary(0);
+            return;
         }
         self.verify();
     }
@@ -2068,6 +2130,11 @@ impl Rack {
         });
     }
 
+    #[cfg(all(test, debug_assertions))]
+    pub(crate) fn audit_test_flight(&self) {
+        self.verify();
+    }
+
     #[cfg(debug_assertions)]
     fn verify(&self) {
         if let Some(s) = self.single() {
@@ -2090,63 +2157,78 @@ impl Rack {
         let len = self.intervals.len();
         debug_assert!(self.len() <= self.capacity);
         debug_assert!(self.intervals.originals <= len);
-        // Full O(N) ledger recomputation runs in `ntcp` unit tests (`#[cfg(test)]`),
-        // keeping per-packet debug checks O(1) for downstream debug builds with
-        // deep 1,024-segment flights.
+        let expected_extra: u32 = self
+            .intervals
+            .iter()
+            .map(|r| u32::from(r.gso_segs - 1))
+            .sum();
+        debug_assert_eq!(self.super_extra, expected_extra);
+        let all = Hull {
+            items: (0, len),
+            packets: (0, len),
+            units: (0, len),
+        };
+        debug_assert_eq!(self.tally, self.contribution(all));
+        let mut previous: Option<(Seq, u64)> = None;
+        for (i, r) in self.intervals.iter().enumerate() {
+            self.verify_entry(i, r, previous);
+            previous = Some((r.end, r.sent));
+        }
         #[cfg(test)]
-        {
-            let expected_extra: u32 = self
-                .intervals
-                .iter()
-                .map(|r| u32::from(r.gso_segs - 1))
-                .sum();
-            debug_assert_eq!(self.super_extra, expected_extra);
-            let all = Hull {
-                items: (0, len),
-                packets: (0, len),
-                units: (0, len),
-            };
-            debug_assert_eq!(self.tally, self.contribution(all));
-            let mut previous: Option<(Seq, u64)> = None;
-            for (i, r) in self.intervals.iter().enumerate() {
-                debug_assert!(r.end.after(r.start));
-                debug_assert!(r.gso_segs >= 1);
-                debug_assert!(previous.is_none_or(|(end, _)| !end.after(r.start)));
-                if r.is_super() {
-                    let bytes = r.end.distance_from(r.start);
-                    debug_assert!(r.gso_size > 0);
-                    debug_assert_eq!(bytes.div_ceil(u32::from(r.gso_size)), u32::from(r.gso_segs));
-                    debug_assert_eq!(
-                        (r.start, r.end),
-                        (r.original_wire_start, r.original_wire_end)
-                    );
-                    debug_assert_eq!((r.start, r.end), (r.transmission_start, r.transmission_end));
-                    debug_assert!(
-                        r.departure_committed() && !r.retransmitted && !r.original_retransmitted()
-                    );
-                    debug_assert!(r.stats_flag(DELIVERY_END));
-                    debug_assert!(!r.stats_flag(DIAGNOSTIC_RETRY) && !r.stats_flag(SYN_PAYLOAD));
-                    debug_assert!(i == 0 || self.intervals[i - 1].stats_flag(DELIVERY_END));
-                } else {
-                    debug_assert_eq!(r.gso_size, 0);
-                }
-                if i < self.intervals.originals {
-                    debug_assert_eq!(
-                        (r.start, r.end),
-                        (r.original_wire_start, r.original_wire_end)
-                    );
-                    debug_assert_eq!((r.start, r.end), (r.transmission_start, r.transmission_end));
-                    debug_assert!(
-                        r.departure_committed() && !r.retransmitted && !r.original_retransmitted()
-                    );
-                    debug_assert!(
-                        !r.delivered && !r.sacked && !r.original_lost && !r.needs_retransmit
-                    );
-                    debug_assert_eq!(r.stats_flags, DELIVERY_END);
-                    debug_assert!(previous.is_none_or(|(end, sent)| end == r.start && sent <= r.sent));
-                }
-                previous = Some((r.end, r.sent));
-            }
+        verify_work::completed(len);
+    }
+
+    // The same entry predicates drive both the full audit and a changed edge.
+    #[cfg(debug_assertions)]
+    fn verify_boundary(&self, i: usize) {
+        if self.intervals.is_empty() {
+            self.verify();
+            return;
+        }
+        debug_assert!(self.intervals.originals <= self.intervals.len());
+        debug_assert!(self.len() <= self.capacity);
+        let previous = i.checked_sub(1).map(|j| {
+            let r = &self.intervals[j];
+            (r.end, r.sent)
+        });
+        self.verify_entry(i, &self.intervals[i], previous);
+    }
+
+    #[cfg(debug_assertions)]
+    fn verify_entry(&self, i: usize, r: &Interval, previous: Option<(Seq, u64)>) {
+        debug_assert!(r.end.after(r.start));
+        debug_assert!(r.gso_segs >= 1);
+        debug_assert!(previous.is_none_or(|(end, _)| !end.after(r.start)));
+        if r.is_super() {
+            let bytes = r.end.distance_from(r.start);
+            debug_assert!(r.gso_size > 0);
+            debug_assert_eq!(bytes.div_ceil(u32::from(r.gso_size)), u32::from(r.gso_segs));
+            debug_assert_eq!(
+                (r.start, r.end),
+                (r.original_wire_start, r.original_wire_end)
+            );
+            debug_assert_eq!((r.start, r.end), (r.transmission_start, r.transmission_end));
+            debug_assert!(
+                r.departure_committed() && !r.retransmitted && !r.original_retransmitted()
+            );
+            debug_assert!(r.stats_flag(DELIVERY_END));
+            debug_assert!(!r.stats_flag(DIAGNOSTIC_RETRY) && !r.stats_flag(SYN_PAYLOAD));
+            debug_assert!(i == 0 || self.intervals[i - 1].stats_flag(DELIVERY_END));
+        } else {
+            debug_assert_eq!(r.gso_size, 0);
+        }
+        if i < self.intervals.originals {
+            debug_assert_eq!(
+                (r.start, r.end),
+                (r.original_wire_start, r.original_wire_end)
+            );
+            debug_assert_eq!((r.start, r.end), (r.transmission_start, r.transmission_end));
+            debug_assert!(
+                r.departure_committed() && !r.retransmitted && !r.original_retransmitted()
+            );
+            debug_assert!(!r.delivered && !r.sacked && !r.original_lost && !r.needs_retransmit);
+            debug_assert_eq!(r.stats_flags, DELIVERY_END);
+            debug_assert!(previous.is_none_or(|(end, sent)| end == r.start && sent <= r.sent));
         }
     }
 
@@ -2846,7 +2928,7 @@ impl Rack {
         retransmit: bool,
         originally_in_window: bool,
     ) {
-        self.record::<false, true>(start, end, now, retransmit, originally_in_window);
+        self.record::<false, false>(start, end, now, retransmit, originally_in_window);
     }
 
     // An original submitted at the instant of selection. It can be
@@ -2860,11 +2942,11 @@ impl Rack {
         now: u64,
         originally_in_window: bool,
     ) -> bool {
-        self.record_submitted_original_inner::<true>(start, end, now, originally_in_window)
+        self.record_submitted_original_inner::<false>(start, end, now, originally_in_window)
     }
 
     #[inline(always)]
-    fn record_submitted_original_inner<const VERIFY: bool>(
+    fn record_submitted_original_inner<const STAGED: bool>(
         &mut self,
         start: Seq,
         end: Seq,
@@ -2873,7 +2955,7 @@ impl Rack {
     ) -> bool {
         // Fast path for the steady 1-in-flight request/response case: empty
         // valid ledger records directly into `Single` without touching cold
-        // tail fields (`super_extra`) or outlining `record::<true, VERIFY>`.
+        // tail fields (`super_extra`) or outlining `record::<true, STAGED>`.
         if !self.departure.is_single()
             && self.intervals.is_empty()
             && self.fallback.is_none()
@@ -2892,16 +2974,17 @@ impl Rack {
                 },
             };
             self.mark_dirty(start, end);
-            if VERIFY {
+            if !STAGED {
                 self.verify();
             }
             return true;
         }
-        self.record::<true, VERIFY>(start, end, now, false, originally_in_window)
+        self.record::<true, STAGED>(start, end, now, false, originally_in_window)
     }
 
-    /// Record a batch of submitted original segments in O(N), running ledger
-    /// invariant verification once after the whole batch instead of per segment.
+    /// Record a batch of submitted original segments in O(N), running full
+    /// ledger invariant verification once at the batch boundary (while retaining
+    /// immediate verification on any non-clean append path).
     #[cold]
     #[inline(never)]
     pub(crate) fn record_submitted_originals_batch<I>(&mut self, items: I)
@@ -2909,7 +2992,7 @@ impl Rack {
         I: IntoIterator<Item = (Seq, Seq, u64, bool)>,
     {
         for (start, end, now, originally_in_window) in items {
-            self.record_submitted_original_inner::<false>(start, end, now, originally_in_window);
+            self.record_submitted_original_inner::<true>(start, end, now, originally_in_window);
         }
         self.verify();
     }
@@ -2990,6 +3073,9 @@ impl Rack {
                     return true;
                 };
                 let from = previous.last_seg_start();
+                #[cfg(debug_assertions)]
+                let (index, mut expected, extra) =
+                    (self.intervals.len(), self.tally, self.super_extra);
                 self.tally_original_group(bytes, gso_segs, gso_size16);
                 self.intervals.push(Interval::original_group(
                     start,
@@ -3003,7 +3089,27 @@ impl Rack {
                 self.super_extra += u32::from(gso_segs - 1);
                 self.intervals.originals = self.intervals.len();
                 self.mark_dirty(from, end);
-                self.verify();
+                #[cfg(debug_assertions)]
+                {
+                    debug_assert!(!self.departure.is_single());
+                    debug_assert_eq!(self.intervals.originals, index + 1);
+                    debug_assert_eq!(self.intervals.len(), index + 1);
+                    debug_assert_eq!(self.super_extra, extra + u32::from(gso_segs - 1));
+                    debug_assert_eq!(self.intervals[index].gso_segs, gso_segs);
+                    debug_assert!(!self.same_packet(index - 1, index));
+                    debug_assert!(self.intervals[index - 1].stats_flag(DELIVERY_END));
+                    self.verify_boundary(index);
+                    let appended = (index, index + 1);
+                    expected.apply(
+                        Tally::default(),
+                        self.contribution(Hull {
+                            items: appended,
+                            packets: appended,
+                            units: appended,
+                        }),
+                    );
+                    debug_assert_eq!(self.tally, expected);
+                }
                 true
             } else {
                 self.push(Interval::original(
@@ -3043,7 +3149,7 @@ impl Rack {
         }
     }
 
-    fn record<const SUBMITTED: bool, const VERIFY: bool>(
+    fn record<const SUBMITTED: bool, const STAGED: bool>(
         &mut self,
         start: Seq,
         end: Seq,
@@ -3144,12 +3250,15 @@ impl Rack {
                         gso_size: 0,
                     };
                     self.mark_dirty(start, end);
-                    if VERIFY {
+                    if !STAGED {
                         self.verify();
                     }
                     return true;
                 };
                 let from = previous.last_seg_start();
+                #[cfg(debug_assertions)]
+                let (index, mut expected, extra) =
+                    (self.intervals.len(), self.tally, self.super_extra);
                 self.tally_original(end.distance_from(start));
                 self.intervals.push(Interval::original(
                     start,
@@ -3160,6 +3269,28 @@ impl Rack {
                 ));
                 self.intervals.originals = self.intervals.len();
                 self.mark_dirty(from, end);
+                #[cfg(debug_assertions)]
+                if !STAGED {
+                    debug_assert!(!self.departure.is_single());
+                    debug_assert_eq!(self.intervals.originals, index + 1);
+                    debug_assert_eq!(self.intervals.len(), index + 1);
+                    debug_assert_eq!(self.super_extra, extra);
+                    debug_assert_eq!(self.intervals[index].gso_segs, 1);
+                    debug_assert!(!self.same_packet(index - 1, index));
+                    debug_assert!(self.intervals[index - 1].stats_flag(DELIVERY_END));
+                    self.verify_boundary(index);
+                    let appended = (index, index + 1);
+                    expected.apply(
+                        Tally::default(),
+                        self.contribution(Hull {
+                            items: appended,
+                            packets: appended,
+                            units: appended,
+                        }),
+                    );
+                    debug_assert_eq!(self.tally, expected);
+                }
+                return true;
             } else {
                 self.push(Interval::original(
                     start,
@@ -3175,9 +3306,7 @@ impl Rack {
         } else {
             self.abandon(end);
         }
-        if VERIFY {
-            self.verify();
-        }
+        self.verify();
         true
     }
 
@@ -3612,7 +3741,7 @@ impl Rack {
             debug_assert!(!self.newly_covered(i, &input));
         }
         let acked = self.locate(ack);
-        self.finish_ack(walk, acked, ack, high, now, dsack)
+        self.finish_ack::<false>(walk, acked, ack, high, now, dsack)
     }
 
     fn ledger_covered_by(&self, ack: Seq) -> bool {
@@ -3975,7 +4104,7 @@ impl Rack {
                         false,
                     );
                 }
-                self.retire_delivered(count, ack, high, dsack);
+                self.retire_delivered::<true>(count, ack, high, dsack);
                 return delivered;
             }
         }
@@ -4016,10 +4145,10 @@ impl Rack {
                 self.deliver::<true>(i, &input, &mut walk);
             }
         }
-        self.finish_ack(walk, count, ack, high, now, dsack)
+        self.finish_ack::<true>(walk, count, ack, high, now, dsack)
     }
 
-    fn finish_ack(
+    fn finish_ack<const PREFIX_ONLY: bool>(
         &mut self,
         walk: AckWalk,
         acked: usize,
@@ -4034,7 +4163,7 @@ impl Rack {
         if let Some((sent, end, rtt, retransmitted)) = walk.newest {
             self.record_delivery(sent, end, rtt, now, retransmitted);
         }
-        self.retire_delivered(acked, ack, high, dsack);
+        self.retire_delivered::<PREFIX_ONLY>(acked, ack, high, dsack);
         walk.delivered
     }
 
@@ -4051,9 +4180,59 @@ impl Rack {
         }
     }
 
-    fn retire_delivered(&mut self, count: usize, ack: Seq, high: Seq, dsack: bool) {
+    fn retire_delivered<const PREFIX_ONLY: bool>(
+        &mut self,
+        count: usize,
+        ack: Seq,
+        high: Seq,
+        dsack: bool,
+    ) {
+        #[cfg(debug_assertions)]
+        let expected = PREFIX_ONLY.then(|| {
+            // A packet or delivery unit may cross the cut. Include its retained
+            // fragment when computing the expected delta, before moving head.
+            let len = self.intervals.len();
+            let packets = self.packet_end(count);
+            let units = self.unit_end(count);
+            let removed = self.contribution(Hull {
+                items: (0, count),
+                packets: (0, packets),
+                units: (0, units),
+            });
+            let kept = self.contribution(Hull {
+                items: (count, count),
+                packets: (count, packets),
+                units: (count, units),
+            });
+            let mut tally = self.tally;
+            tally.apply(removed, kept);
+            let removed_extra: u32 = self
+                .intervals
+                .range(0, count)
+                .map(|r| u32::from(r.gso_segs - 1))
+                .sum();
+            let head = (count < len).then(|| self.intervals[count]);
+            (
+                tally,
+                self.super_extra - removed_extra,
+                len - count,
+                self.intervals.originals.saturating_sub(count),
+                head,
+            )
+        });
         self.remove_prefix(count);
         self.finish_dsack_round(ack, high, dsack);
+        #[cfg(debug_assertions)]
+        if let Some((tally, extra, len, originals, head)) = expected {
+            debug_assert_eq!(self.tally, tally);
+            debug_assert_eq!(self.super_extra, extra);
+            debug_assert_eq!(self.intervals.len(), len);
+            debug_assert_eq!(self.intervals.originals, originals);
+            debug_assert_eq!(self.intervals.first().copied(), head);
+            debug_assert!(!self.departure.is_single());
+            self.verify_boundary(0);
+            return;
+        }
         self.verify();
     }
 
@@ -4298,6 +4477,8 @@ impl Rack {
     //# timeout = max(remaining, timeout)
     //# Return timeout
     pub(crate) fn detect(&mut self, now: u64, recovery: bool, srtt: Option<u64>) -> bool {
+        #[cfg(all(test, debug_assertions))]
+        verify_work::count(|w| w.detect += 1);
         self.deadline = None;
         if let Some(s) = self.single() {
             // The walk below passes over an interval sent after the
@@ -4319,6 +4500,8 @@ impl Rack {
         let Some(latest) = self.latest else {
             return false;
         };
+        #[cfg(debug_assertions)]
+        let mut ledger_changed = false;
         let mut retransmission_lost = false;
         let mut i = 0;
         while i < self.intervals.len() {
@@ -4329,6 +4512,10 @@ impl Rack {
             }
             let deadline = r.sent.saturating_add(self.rtt).saturating_add(window);
             if now >= deadline {
+                #[cfg(debug_assertions)]
+                {
+                    ledger_changed = true;
+                }
                 if r.is_super() && !sent_after(latest, (r.sent, r.end)) {
                     // Only a prefix of virtual segments ends strictly below latest.1.
                     let size = u32::from(r.gso_size);
@@ -4358,7 +4545,12 @@ impl Rack {
                 r.set_loss_response_pending(false);
             }
         }
-        self.verify();
+        // The scan only adjusted the timer unless it marked a loss. All splits,
+        // loss flags and retransmission edits still get a complete audit.
+        #[cfg(debug_assertions)]
+        if ledger_changed {
+            self.verify();
+        }
         retransmission_lost
     }
 

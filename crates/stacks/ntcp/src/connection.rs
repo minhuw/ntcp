@@ -4657,6 +4657,8 @@ impl Connection {
             self.rto_deadline = Some(head.map_or(now, |(_, sent)| sent).saturating_add(rto));
         }
         self.commit_ack_window(r.window, false, false);
+        #[cfg(all(test, debug_assertions))]
+        crate::rack::verify_work::count(|w| w.submitted += 1);
         self.account_data_flight(true, now, r.unsent as usize);
         self.congestion.on_startup_sent(self.snd_nxt, false);
         self.rack
@@ -19843,6 +19845,25 @@ impl Connection {
             self.receive.next(),
             self.advertised_window(false),
         )
+    }
+
+    #[cfg(all(test, debug_assertions))]
+    pub(crate) fn audit_test_flight(
+        &self,
+        pool: &TxPool,
+        starts: &[(Seq, Seq, Instant)],
+        expected: &[u8],
+    ) {
+        self.rack.audit_test_flight();
+        let mut payload = alloc::vec![0; self.send.len()];
+        assert!(self.send.copy_exact_chunks(pool.arena(), 0, &mut payload));
+        assert_eq!(payload.len(), expected.len());
+        assert_eq!(payload.iter().zip(expected).position(|(a, b)| a != b), None);
+        assert_eq!(self.rack.packet_counts().unacked as usize, starts.len());
+        assert_eq!(self.rack.pipe(), self.snd_nxt.distance_from(self.snd_una));
+        for &(start, end, sent) in starts {
+            assert_eq!(self.rack.head_transmission(start), Some((end, sent)));
+        }
     }
 
     #[cfg(test)]

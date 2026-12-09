@@ -2351,7 +2351,7 @@ impl<P: PacketIo> Network<P> {
             return Err(Error::Unsupported("native backend transmit timestamps"));
         }
         self.running()?;
-        if self.has_active_fast_path_flows()
+        if self.has_fast_path_write_work()
             && options.timestamps == TxTimestampRequest::default()
             && !data.is_empty()
             && let Some(res) = self.try_write_fast_path_buffered(id, data)
@@ -2421,7 +2421,6 @@ impl<P: PacketIo> Network<P> {
     ) -> Result<(usize, Option<TimedPush>)> {
         let mut now = Some(now);
         if !data.is_empty()
-            && self.has_active_fast_path_flows()
             && let Some(res) = self.write_turn_fast_path(id, data, push_short, &mut now)
         {
             return res;
@@ -2469,7 +2468,7 @@ impl<P: PacketIo> Network<P> {
         bufs: &[std::io::IoSlice<'_>],
     ) -> Result<WriteReceipt> {
         self.running()?;
-        if self.has_active_fast_path_flows()
+        if self.has_fast_path_write_work()
             && let Some(res) = self.try_write_vectored_fast_path(id, bufs)
         {
             return res;

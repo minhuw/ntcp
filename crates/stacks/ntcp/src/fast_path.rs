@@ -9597,6 +9597,18 @@ mod tests {
 
     #[test]
     fn p0_atomic_fast_flight_handoff_failure_and_retry_1024_flights() {
+        exercise_large_handoff(false);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn ordinary_scalar_tx_and_advancing_acks_after_1024_flight_handoff() {
+        exercise_large_handoff(true);
+    }
+
+    fn exercise_large_handoff(steady: bool) {
+        #[cfg(not(debug_assertions))]
+        assert!(!steady);
         let mut client_cfg = fast_path_endpoint_config(true, false);
         client_cfg.connection.sack = true;
         client_cfg.connection.receive_capacity = 524_288;
@@ -9728,7 +9740,11 @@ mod tests {
 
         // Release memory pressure -> Attempt 2 retries ALL 1,024 flights -> MUST succeed!
         srv.leave_buffer_memory();
-        assert!(srv.fast_path_inject_flights(slot, &slices));
+        let mut inject = || assert!(srv.fast_path_inject_flights(slot, &slices));
+        #[cfg(debug_assertions)]
+        let work = crate::rack::verify_work::measure(&mut inject);
+        #[cfg(not(debug_assertions))]
+        inject();
         assert!(!srv.fast_path_slot_hot(slot).unwrap().has_flight());
 
         let (_, _, cold_slen, cold_rlen, _, cold_una, cold_nxt, _, _) =
@@ -9748,6 +9764,86 @@ mod tests {
             Some((Seq(ends[0]), tx_instants[0])),
             "Rack head must retain exact original tx_instant of flight #0"
         );
+
+        #[cfg(debug_assertions)]
+        if steady {
+            use crate::rack::verify_work::measure;
+            let mut flight: Vec<_> = slices
+                .iter()
+                .map(|f| (Seq(f.seq_start), Seq(f.seq_end), f.tx_instant))
+                .collect();
+            let mut next = cold_nxt;
+            t = tx_instants[1023] + 10;
+            srv.enable_output_reservations_with_capacity(1).unwrap();
+            let tx = measure(|| {
+                for i in 0..16u8 {
+                    let payload = vec![0xa0 + i; mss];
+                    srv.advance_clock(t).unwrap();
+                    assert_eq!(srv.write(sid, &payload).unwrap(), mss);
+                    let outcome = srv
+                        .offer_fresh_transmit(t, sid, &mut [0u8; 128], 0, true, |frame| {
+                            let ip = frame.packet().ip;
+                            frame
+                                .with_tx_packet(0, |parts| {
+                                    let mut bytes = parts.header.to_vec();
+                                    for part in parts.payload {
+                                        bytes.extend_from_slice(part.bytes());
+                                    }
+                                    let packet = wire::parse_unchecked(ip, &bytes).unwrap();
+                                    assert_eq!(packet.header.sequence, next.0);
+                                    assert_eq!(packet.payload, payload);
+                                })
+                                .unwrap();
+                            Some(crate::PhysicalReceipt {
+                                ip_packet_len: frame.packet().len as u32 + 20,
+                                dont_fragment: true,
+                            })
+                        })
+                        .unwrap();
+                    assert!(matches!(outcome, crate::FreshPoll::Submitted { .. }));
+                    let end = next.wrapping_add(mss as u32);
+                    flight.push((next, end, t));
+                    next = end;
+                    t += 3;
+                }
+            });
+            let mut first = 0;
+            let ack = measure(|| {
+                // Include an ACK in the middle of slot 31 and its second half.
+                for offset in [64, 3 * 64, 7 * 64, 17 * 64, 31 * 64 + 19, 32 * 64, 64 * 64] {
+                    let edge = cold_una.wrapping_add(offset);
+                    let pkt = build_client_segment(c_seq, edge.0, ACK, peer_wnd, Some((c_ts, 0)), &[]);
+                    t += 50;
+                    c_ts = c_ts.wrapping_add(1);
+                    srv.input(t, client_to_server_ip(), &pkt).unwrap();
+                    first = (offset / 64) as usize;
+                    let conn = &srv.slots[sid.index()].as_ref().unwrap().connection;
+                    let (_, _, buffered, entries, _, una, nxt, _, _) = conn.fast_path_test_pipe_state();
+                    assert_eq!((una, nxt), (edge, next));
+                    assert_eq!(buffered, next.distance_from(edge) as usize);
+                    assert_eq!(entries, flight.len() - first);
+                    assert_eq!(
+                        conn.fast_path_test_flight_timers().1,
+                        Some((flight[first].1, flight[first].2))
+                    );
+                }
+            });
+            let conn = &srv.slots[sid.index()].as_ref().unwrap().connection;
+            let mut expected_payload = payloads[first..].concat();
+            for i in 0..16u8 {
+                expected_payload.extend(core::iter::repeat_n(0xa0 + i, mss));
+            }
+            let audit =
+                measure(|| conn.audit_test_flight(&srv.tx_pool, &flight[first..], &expected_payload));
+            assert_eq!((work.calls, work.intervals), (1, slices.len()));
+            assert_eq!(tx.submitted, 16);
+            assert_eq!((tx.calls, tx.intervals), (0, 0));
+            assert_eq!(ack.trim, 7);
+            assert!(ack.detect > 0);
+            assert_eq!((ack.calls, ack.intervals), (1, 1009));
+            assert_eq!((audit.calls, audit.intervals), (1, flight.len() - first));
+            return;
+        }
 
         // Trigger SACK loss recovery (Flight 0 dropped, Flights 1..1023 SACKed) and
         // verify normal TCP retransmits Flight 0's exact original 64 payload bytes!
@@ -9781,6 +9877,13 @@ mod tests {
             .expect("SACK recovery must retransmit dropped flight #0 after retry injection");
         assert_eq!(retx_pkt.header.sequence, starts[0]);
         assert_eq!(retx_pkt.payload, &payloads[0]);
+
+        #[cfg(debug_assertions)]
+        {
+            assert_eq!(work.last_width, slices.len());
+            assert_eq!(work.calls, 1, "nontrivial full-ledger verifications");
+            assert_eq!(work.intervals, slices.len());
+        }
     }
 
     #[test]
