@@ -575,7 +575,8 @@ pub struct Counters {
     pub drop_events_lost: u64,
     // Packet buffers the backend and its device ran short of
     // (`ntcp_io::DeviceCounters`, `PacketIo::device_counters`), read from
-    // the backend by each `counters()` call. None of them is in drops or
+    // the backend by `counters()` and left zero by `stack_counters()`. None of
+    // them is in drops or
     // discarded: the stack discarded nothing. rx_nombuf: receive buffer
     // allocation failures (DPDK rte_eth_stats rx_nombuf), failures rather
     // than packets; rx_missed: packets the device dropped with no receive

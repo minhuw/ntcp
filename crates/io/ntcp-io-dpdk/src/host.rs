@@ -633,6 +633,20 @@ unsafe impl Send for PortInner {}
 // SAFETY: as above; shared access only reads immutable fields or atomics.
 unsafe impl Sync for PortInner {}
 
+impl PortInner {
+    fn port_stats(&self) -> (u64, u64) {
+        let (mut rx_nombuf, mut imissed) = (0, 0);
+        let _serial = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: the port is started and kept so by `PortInner`; calls on it
+        // are serialized by the lock; outputs are writable.
+        if unsafe { ntcp_dpdk_port_stats(self.port, &mut rx_nombuf, &mut imissed) } == 0 {
+            (rx_nombuf, imissed)
+        } else {
+            (0, 0)
+        }
+    }
+}
+
 impl Drop for PortInner {
     fn drop(&mut self) {
         // Every Flow and HostedQueue holds this Arc, so all flows are destroyed
@@ -962,6 +976,23 @@ impl Port {
         // SAFETY: EAL is live and the port valid while the Port exists.
         unsafe { driver_name(self.inner.port) }
             .map_err(|result| dpdk_error("rte_eth_dev_info_get", result))
+    }
+
+    /// This port's receive shortage counters (`rx_nombuf` and `rx_missed`,
+    /// from rte_eth_stats `rx_nombuf` and `imissed`), leaving `tx_nombuf` at
+    /// zero because transmit pool shortages are per queue
+    /// (`HostedQueue::tx_nombuf`). Zero where the PMD reports nothing (the
+    /// ring PMD's stats count packets only). A control-plane call, serialized
+    /// with queue reads via the port's stats lock; mlx5 serves `imissed` with
+    /// a system call, so prefer reading this from a non-owner or single
+    /// publisher thread rather than every worker queue.
+    pub fn device_counters(&self) -> DeviceCounters {
+        let (rx_nombuf, rx_missed) = self.inner.port_stats();
+        DeviceCounters {
+            rx_nombuf,
+            rx_missed,
+            tx_nombuf: 0,
+        }
     }
 
     /// Steer IPv4 packets with destination `dst` to `queue`, with three rules:
@@ -1512,23 +1543,28 @@ impl HostedQueue {
         &self.io
     }
 
+    /// Transmit attempts on this queue that found its mbuf pool empty.
+    /// Pure in-memory read (no device access, lock, or syscall), unlike
+    /// `HostedQueue::device_counters`.
+    pub fn tx_nombuf(&self) -> u64 {
+        self.io.tx_nombuf()
+    }
+
     /// See `PacketIo::device_counters`: this queue's `tx_nombuf`, and the
     /// port's `rx_nombuf` and `rx_missed` (rte_eth_stats `rx_nombuf` and
     /// `imissed`), the same in every queue of the port, as DPDK reports them
     /// per port only. Zero where the PMD reports nothing (the ring PMD's
     /// stats count packets only). A control-plane call, serialized among the
-    /// port's queues; mlx5 serves `imissed` with a system call.
+    /// port's queues; mlx5 serves `imissed` with a system call. Prefer
+    /// `Port::device_counters` from a non-owner reader plus
+    /// `HostedQueue::tx_nombuf` on worker threads.
     pub fn device_counters(&self) -> DeviceCounters {
-        let mut counters = self.io.device_counters();
-        let (mut rx_nombuf, mut imissed) = (0, 0);
-        let _serial = self.port.stats.lock().unwrap_or_else(|e| e.into_inner());
-        // SAFETY: the port is started and kept so by `port`; calls on it
-        // are serialized by the lock; outputs are writable.
-        if unsafe { ntcp_dpdk_port_stats(self.port.port, &mut rx_nombuf, &mut imissed) } == 0 {
-            counters.rx_nombuf = rx_nombuf;
-            counters.rx_missed = imissed;
+        let (rx_nombuf, rx_missed) = self.port.port_stats();
+        DeviceCounters {
+            rx_nombuf,
+            rx_missed,
+            tx_nombuf: self.io.tx_nombuf(),
         }
-        counters
     }
 
     /// See `Dpdk::enable_zero_copy`; multi-segment TX is enabled when supported.

@@ -816,6 +816,12 @@ impl Dpdk {
         self.tx_external
     }
 
+    /// Transmit attempts on this queue that found its mbuf pool empty.
+    /// Pure in-memory read (no device access, lock, or syscall).
+    pub fn tx_nombuf(&self) -> u64 {
+        self.tx_nombuf
+    }
+
     // External buffers the device may still hold (shim.c struct ntcp_tx_out).
     fn tx_out(&self) -> u64 {
         // SAFETY: adapter holds +1 ref until Drop; count is atomic in C.

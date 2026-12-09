@@ -630,7 +630,9 @@ fn receive_pool_exhausted(eal: &'static Eal) {
     let port = Port::start(eal, config).unwrap();
     assert_eq!(port.driver_name().unwrap(), "net_pcap");
     let mut queue = port.take_queue(0).unwrap().attach().unwrap();
+    assert_eq!(port.device_counters(), DeviceCounters::default());
     assert_eq!(queue.device_counters(), DeviceCounters::default());
+    assert_eq!(queue.tx_nombuf(), 0);
     let mut out = vec![0; 2048];
     // SAFETY: EAL is initialized and the port's single pool exists.
     assert_eq!(unsafe { ntcp_host_test_pool_hold(0) }, 0);
@@ -638,9 +640,12 @@ fn receive_pool_exhausted(eal: &'static Eal) {
         assert_eq!(queue.receive(&mut out).unwrap(), None);
     }
     // One frame read and lost per burst the pool could not serve.
+    let starved_port = std::thread::scope(|s| s.spawn(|| port.device_counters()).join().unwrap());
+    assert_eq!(starved_port.rx_nombuf, 2);
+    assert_eq!((starved_port.rx_missed, starved_port.tx_nombuf), (0, 0));
     let starved = queue.device_counters();
-    assert_eq!(starved.rx_nombuf, 2);
-    assert_eq!((starved.rx_missed, starved.tx_nombuf), (0, 0));
+    assert_eq!(starved, starved_port);
+    assert_eq!(queue.tx_nombuf(), 0);
     // SAFETY: as above.
     unsafe { ntcp_host_test_pool_release() };
     for index in 2..6 {
@@ -648,6 +653,7 @@ fn receive_pool_exhausted(eal: &'static Eal) {
         assert_eq!(&out[..60], frame(index, 60).as_slice());
     }
     assert_eq!(queue.receive(&mut out).unwrap(), None);
+    assert_eq!(port.device_counters().rx_nombuf, 2);
     assert_eq!(queue.device_counters().rx_nombuf, 2);
     drop((port, queue));
     drop(pcap);

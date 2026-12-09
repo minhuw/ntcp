@@ -471,3 +471,78 @@ fn device_buffer_shortage_is_reported_apart_from_discards() {
     assert_eq!((c.rx_nombuf, c.rx_missed, c.tx_nombuf), (7, 11, 3));
     assert_eq!((c.discarded, c.drops.total()), (0, 0));
 }
+
+#[test]
+fn stack_counters_skips_device_counters_call() {
+    struct CountingDevice {
+        counters: Rc<std::cell::Cell<ntcp_io::DeviceCounters>>,
+        calls: Rc<std::cell::Cell<usize>>,
+        rx_frames_held: usize,
+    }
+    impl PacketIo for CountingDevice {
+        fn layer(&self) -> PacketLayer {
+            PacketLayer::Ip
+        }
+        fn receive(&mut self, _: &mut [u8]) -> io::Result<Option<usize>> {
+            Ok(None)
+        }
+        fn transmit(&mut self, _: &[u8]) -> io::Result<TxOutcome> {
+            Ok(TxOutcome::Submitted)
+        }
+        fn rx_frames_outstanding(&self) -> Option<usize> {
+            Some(self.rx_frames_held)
+        }
+        fn device_counters(&self) -> ntcp_io::DeviceCounters {
+            self.calls.set(self.calls.get() + 1);
+            self.counters.get()
+        }
+    }
+
+    let device = Rc::new(std::cell::Cell::new(ntcp_io::DeviceCounters {
+        rx_nombuf: 13,
+        rx_missed: 29,
+        tx_nombuf: 5,
+    }));
+    let calls = Rc::new(std::cell::Cell::new(0));
+    let config = NetworkConfig::new(IpAddr::V4(Ipv4Addr::from(LOCAL)), 1500);
+    let mut network = Network::new(
+        config,
+        CountingDevice {
+            counters: device.clone(),
+            calls: calls.clone(),
+            rx_frames_held: 4,
+        },
+        [6; 32],
+        0,
+    )
+    .unwrap();
+    network.drive(100, BUDGET).unwrap();
+
+    let stack = network.stack_counters();
+    assert_eq!(calls.get(), 0, "stack_counters must not call device_counters");
+    assert_eq!((stack.rx_nombuf, stack.rx_missed, stack.tx_nombuf), (0, 0, 0));
+    assert_eq!(stack.rx_frames_held, 4);
+
+    let dev = network.device_counters();
+    assert_eq!(calls.get(), 1);
+    assert_eq!(
+        dev,
+        ntcp_io::DeviceCounters {
+            rx_nombuf: 13,
+            rx_missed: 29,
+            tx_nombuf: 5,
+        }
+    );
+
+    let full = network.counters();
+    assert_eq!(calls.get(), 2);
+    assert_eq!(
+        full,
+        ntcp_native::Counters {
+            rx_nombuf: 13,
+            rx_missed: 29,
+            tx_nombuf: 5,
+            ..stack
+        }
+    );
+}

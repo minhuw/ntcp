@@ -1546,14 +1546,14 @@ impl<P: PacketIo> Network<P> {
     pub fn now(&self) -> Instant {
         self.now
     }
-    /// This Network's counters. Reads the backend's device counters
-    /// (`PacketIo::device_counters`), a control-plane call on a DPDK port:
-    /// call it on demand, not per packet.
-    pub fn counters(&self) -> Counters {
+    /// This Network's stack counters without querying the backend's device
+    /// counters (`PacketIo::device_counters`). Reads only in-memory stack and
+    /// queue state (no device locks or syscalls), leaving `rx_nombuf`,
+    /// `rx_missed`, and `tx_nombuf` at 0. Prefer this on worker/data threads.
+    pub fn stack_counters(&self) -> Counters {
         let loss = self.endpoint.loss_counters();
         let memory = self.endpoint.memory_counters();
         let drops = self.drop_counts();
-        let device = self.io.device_counters();
         Counters {
             discarded: drops.total(),
             drops,
@@ -1595,10 +1595,29 @@ impl<P: PacketIo> Network<P> {
                 .wrapping_add(self.tcp_delta)
                 .saturating_sub(loss.retransmitted_segments),
             rx_frames_held: self.io.rx_frames_outstanding().unwrap_or(0),
+            rx_nombuf: 0,
+            rx_missed: 0,
+            tx_nombuf: 0,
+            ..self.counters
+        }
+    }
+    /// The backend's device counters (`PacketIo::device_counters`), a
+    /// control-plane call on a DPDK port or AF_XDP socket: call it on demand,
+    /// not per packet or from every worker thread concurrently.
+    pub fn device_counters(&self) -> ntcp_io::DeviceCounters {
+        self.io.device_counters()
+    }
+    /// This Network's counters, including the backend's device counters
+    /// (`PacketIo::device_counters`), a control-plane call on a DPDK port
+    /// or AF_XDP socket: call it on demand, not per packet or from every
+    /// worker thread concurrently (use `stack_counters` on data threads).
+    pub fn counters(&self) -> Counters {
+        let device = self.io.device_counters();
+        Counters {
             rx_nombuf: device.rx_nombuf,
             rx_missed: device.rx_missed,
             tx_nombuf: device.tx_nombuf,
-            ..self.counters
+            ..self.stack_counters()
         }
     }
     // Every discard of this Network, by reason: the Endpoint's, the Host's
