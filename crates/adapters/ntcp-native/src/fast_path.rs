@@ -25,8 +25,8 @@ use ntcp::{
     FastPathPipeRxOutcome, FastPathRxFallbackReason, FastPathTxFallbackReason,
 };
 use ntcp_host::{
-    FAST_PATH_ETH_IPV4_LEN, emit_tx_eth_ipv4_34b, validate_rx_eth_ipv4_tcp,
-    validate_rx_eth_ipv4_tcp_sw_l4,
+    EgressPrefix, FAST_PATH_ETH_IPV4_LEN, emit_tx_eth_ipv4_34b, emit_tx_eth_ipv4_34b_with_csum,
+    validate_rx_eth_ipv4_tcp, validate_rx_eth_ipv4_tcp_sw_l4,
 };
 use ntcp_io::{
     FastPathTxFlags, PacketLayer, RX_BURST_MAX, RxBurstSlot, RxChecksum, RxFrame,
@@ -85,6 +85,178 @@ const _: () = {
     assert!(FAST_PATH_PENDING_TX_SLOTS == FAST_PATH_PENDING_TX_WORDS * 64);
     assert!(FAST_PATH_PENDING_TX_SLOTS < u8::MAX as usize);
 };
+
+/// Stage one fast-path Ethernet+IPv4+TCP frame into `io`, using the zero-copy
+/// in-place WQE writer ([`PacketIo::transmit_fast_path_in_place_staged`]) when
+/// supported by the backend and falling back to
+/// [`PacketIo::transmit_fast_path_copy_staged`] otherwise (or when a particular
+/// frame cannot be staged in-place, e.g., larger than the NIC's inline WQE
+/// limit or straddling an SQ ring wrap boundary).
+///
+/// `frame_hdr[FAST_PATH_ETH_IPV4_LEN..FAST_PATH_ETH_IPV4_LEN + tcp_len]` must
+/// already contain the prepared TCP header (with pseudo-header checksum seed).
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn transmit_fast_path_frame_staged<P: PacketIo>(
+    io: &mut P,
+    tx_ipv4_offload: &mut bool,
+    prefix: &EgressPrefix,
+    ipv4_dst_be: u32,
+    frame_hdr: &mut [u8; FAST_PATH_ETH_IPV4_LEN + 32],
+    tcp_len: usize,
+    payload: &[u8],
+    tcp_csum_offload: bool,
+) -> core::result::Result<TxOutcome, TransmitError> {
+    let hdr_len = FAST_PATH_ETH_IPV4_LEN + tcp_len;
+    let ip_total_len = (20 + tcp_len + payload.len()) as u16;
+    if !tcp_csum_offload {
+        complete_tcp_checksum_from_pseudo(&mut frame_hdr[FAST_PATH_ETH_IPV4_LEN..hdr_len], payload);
+    }
+
+    if io.fast_path_in_place_tx_supported() {
+        let ipv4_csum_offload = *tx_ipv4_offload;
+        let total_len = hdr_len + payload.len();
+        let tcp_hdr_full: &[u8; 32] = (&frame_hdr[FAST_PATH_ETH_IPV4_LEN..])
+            .try_into()
+            .expect("exact 32 B TCP header region");
+        let mut result = io.transmit_fast_path_in_place_staged(
+            total_len,
+            FastPathTxFlags {
+                ipv4_checksum_offload: ipv4_csum_offload,
+                tcp_checksum_offload: tcp_csum_offload,
+            },
+            |dst| {
+                debug_assert_eq!(dst.len(), total_len);
+                let l2l3: &mut [u8; FAST_PATH_ETH_IPV4_LEN] = (&mut dst[..FAST_PATH_ETH_IPV4_LEN])
+                    .try_into()
+                    .expect("exact 34 B L2+L3 header");
+                emit_tx_eth_ipv4_34b_with_csum(
+                    prefix,
+                    ipv4_dst_be,
+                    ip_total_len,
+                    ipv4_csum_offload,
+                    l2l3,
+                );
+                if tcp_len == 32 {
+                    dst[FAST_PATH_ETH_IPV4_LEN..FAST_PATH_ETH_IPV4_LEN + 32]
+                        .copy_from_slice(tcp_hdr_full);
+                } else if tcp_len == 20 {
+                    dst[FAST_PATH_ETH_IPV4_LEN..FAST_PATH_ETH_IPV4_LEN + 20]
+                        .copy_from_slice(&tcp_hdr_full[..20]);
+                } else {
+                    dst[FAST_PATH_ETH_IPV4_LEN..hdr_len].copy_from_slice(&tcp_hdr_full[..tcp_len]);
+                }
+                if !payload.is_empty() {
+                    copy_small_slice(&mut dst[hdr_len..total_len], payload);
+                }
+            },
+        );
+        if matches!(result, Err(TransmitError::Unsupported)) {
+            core::hint::cold_path();
+            // Fallback #1: preserve hardware IPv4 checksum offload when in-place
+            // declined this specific frame (e.g., `total_len` exceeds inline WQE
+            // limit or crosses an SQ wrap boundary).
+            {
+                let l2l3: &mut [u8; FAST_PATH_ETH_IPV4_LEN] =
+                    (&mut frame_hdr[..FAST_PATH_ETH_IPV4_LEN])
+                        .try_into()
+                        .expect("exact 34 B L2+L3 header");
+                emit_tx_eth_ipv4_34b_with_csum(
+                    prefix,
+                    ipv4_dst_be,
+                    ip_total_len,
+                    ipv4_csum_offload,
+                    l2l3,
+                );
+            }
+            result = io.transmit_fast_path_copy_staged(
+                &frame_hdr[..hdr_len],
+                payload,
+                FastPathTxFlags {
+                    ipv4_checksum_offload: ipv4_csum_offload,
+                    tcp_checksum_offload: tcp_csum_offload,
+                },
+            );
+            // Fallback #2: if copy-staged also reports `Unsupported` while IPv4
+            // checksum offload was requested, latch IPv4 offload off, fill the
+            // software IPv4 checksum, and retry in-place (then copy-staged).
+            if matches!(result, Err(TransmitError::Unsupported)) && ipv4_csum_offload {
+                *tx_ipv4_offload = false;
+                {
+                    let l2l3: &mut [u8; FAST_PATH_ETH_IPV4_LEN] =
+                        (&mut frame_hdr[..FAST_PATH_ETH_IPV4_LEN])
+                            .try_into()
+                            .expect("exact 34 B L2+L3 header");
+                    emit_tx_eth_ipv4_34b_with_csum(prefix, ipv4_dst_be, ip_total_len, false, l2l3);
+                }
+                let hdr_slice = &frame_hdr[..hdr_len];
+                result = io.transmit_fast_path_in_place_staged(
+                    total_len,
+                    FastPathTxFlags {
+                        ipv4_checksum_offload: false,
+                        tcp_checksum_offload: tcp_csum_offload,
+                    },
+                    |dst| {
+                        debug_assert_eq!(dst.len(), total_len);
+                        dst[..hdr_len].copy_from_slice(hdr_slice);
+                        if !payload.is_empty() {
+                            copy_small_slice(&mut dst[hdr_len..total_len], payload);
+                        }
+                    },
+                );
+                if matches!(result, Err(TransmitError::Unsupported)) {
+                    result = io.transmit_fast_path_copy_staged(
+                        hdr_slice,
+                        payload,
+                        FastPathTxFlags {
+                            ipv4_checksum_offload: false,
+                            tcp_checksum_offload: tcp_csum_offload,
+                        },
+                    );
+                }
+            }
+        }
+        return result;
+    }
+
+    let ipv4_csum_offload = *tx_ipv4_offload;
+    {
+        let l2l3: &mut [u8; FAST_PATH_ETH_IPV4_LEN] = (&mut frame_hdr[..FAST_PATH_ETH_IPV4_LEN])
+            .try_into()
+            .expect("exact 34 B L2+L3 header");
+        emit_tx_eth_ipv4_34b_with_csum(
+            prefix,
+            ipv4_dst_be,
+            ip_total_len,
+            ipv4_csum_offload,
+            l2l3,
+        );
+    }
+    let mut result = io.transmit_fast_path_copy_staged(
+        &frame_hdr[..hdr_len],
+        payload,
+        FastPathTxFlags {
+            ipv4_checksum_offload: ipv4_csum_offload,
+            tcp_checksum_offload: tcp_csum_offload,
+        },
+    );
+    if matches!(result, Err(TransmitError::Unsupported)) && ipv4_csum_offload {
+        core::hint::cold_path();
+        *tx_ipv4_offload = false;
+        let ip_hdr: &[u8; 20] = (&frame_hdr[14..34]).try_into().expect("20 B IPv4 header");
+        let csum = ipv4_header_checksum_20b(ip_hdr);
+        frame_hdr[24..26].copy_from_slice(&csum.to_be_bytes());
+        result = io.transmit_fast_path_copy_staged(
+            &frame_hdr[..hdr_len],
+            payload,
+            FastPathTxFlags {
+                ipv4_checksum_offload: false,
+                tcp_checksum_offload: tcp_csum_offload,
+            },
+        );
+    }
+    result
+}
 
 /// Internal outcome of emitting one fast-path RPC TX packet so standard
 /// `write_turn()` and `push()` can distinguish submitted vs clean pre-commit
@@ -5249,50 +5421,17 @@ impl<P: PacketIo> Network<P> {
             return Ok(FastTxEmit::FallbackToCold);
         };
 
-        let ip_total_len = (20 + tcp_len + data.len()) as u16;
-        {
-            let l2l3: &mut [u8; FAST_PATH_ETH_IPV4_LEN] = (&mut frame_hdr[..FAST_PATH_ETH_IPV4_LEN])
-                .try_into()
-                .expect("exact 34 B L2+L3 header");
-            emit_tx_eth_ipv4_34b(prefix, prepared.ipv4_dst_be, ip_total_len, l2l3);
-        }
-        let hdr_len = FAST_PATH_ETH_IPV4_LEN + tcp_len;
-
         let tcp_csum_offload = self.config.tcp.connection.tcp_checksum_offload;
-        if !tcp_csum_offload {
-            complete_tcp_checksum_from_pseudo(&mut frame_hdr[FAST_PATH_ETH_IPV4_LEN..hdr_len], data);
-        }
-
-        let ipv4_csum_offload = self.fast_path.as_ref().unwrap().tx_ipv4_offload;
-        if !ipv4_csum_offload {
-            let ip_hdr: &[u8; 20] = (&frame_hdr[14..34]).try_into().expect("20 B IPv4 header");
-            let csum = ipv4_header_checksum_20b(ip_hdr);
-            frame_hdr[24..26].copy_from_slice(&csum.to_be_bytes());
-        }
-
-        let mut result = self.io.transmit_fast_path_copy_staged(
-            &frame_hdr[..hdr_len],
+        let result = transmit_fast_path_frame_staged(
+            &mut self.io,
+            &mut self.fast_path.as_deref_mut().unwrap().tx_ipv4_offload,
+            prefix,
+            prepared.ipv4_dst_be,
+            &mut frame_hdr,
+            tcp_len,
             data,
-            FastPathTxFlags {
-                ipv4_checksum_offload: ipv4_csum_offload,
-                tcp_checksum_offload: tcp_csum_offload,
-            },
+            tcp_csum_offload,
         );
-        if matches!(result, Err(TransmitError::Unsupported)) && ipv4_csum_offload {
-            core::hint::cold_path();
-            self.fast_path.as_deref_mut().unwrap().tx_ipv4_offload = false;
-            let ip_hdr: &[u8; 20] = (&frame_hdr[14..34]).try_into().expect("20 B IPv4 header");
-            let csum = ipv4_header_checksum_20b(ip_hdr);
-            frame_hdr[24..26].copy_from_slice(&csum.to_be_bytes());
-            result = self.io.transmit_fast_path_copy_staged(
-                &frame_hdr[..hdr_len],
-                data,
-                FastPathTxFlags {
-                    ipv4_checksum_offload: false,
-                    tcp_checksum_offload: tcp_csum_offload,
-                },
-            );
-        }
 
         match result {
             Ok(TxOutcome::Submitted) => {
@@ -6220,46 +6359,16 @@ impl<P: PacketIo> Network<P> {
             )?;
             return Ok(false);
         };
-        let ip_total_len = (20 + tcp_len) as u16;
-        {
-            let l2l3: &mut [u8; FAST_PATH_ETH_IPV4_LEN] = (&mut frame_hdr[..FAST_PATH_ETH_IPV4_LEN])
-                .try_into()
-                .expect("exact 34 B L2+L3 header");
-            emit_tx_eth_ipv4_34b(prefix, prepared.ipv4_dst_be, ip_total_len, l2l3);
-        }
-        let hdr_len = FAST_PATH_ETH_IPV4_LEN + tcp_len;
-        if !tcp_csum_offload {
-            complete_tcp_checksum_from_pseudo(&mut frame_hdr[FAST_PATH_ETH_IPV4_LEN..hdr_len], &[]);
-        }
-        let ipv4_csum_offload = self.fast_path.as_ref().unwrap().tx_ipv4_offload;
-        if !ipv4_csum_offload {
-            let ip_hdr: &[u8; 20] = (&frame_hdr[14..34]).try_into().expect("20 B IPv4 header");
-            let csum = ipv4_header_checksum_20b(ip_hdr);
-            frame_hdr[24..26].copy_from_slice(&csum.to_be_bytes());
-        }
-
-        let mut result = self.io.transmit_fast_path_copy_staged(
-            &frame_hdr[..hdr_len],
+        let result = transmit_fast_path_frame_staged(
+            &mut self.io,
+            &mut self.fast_path.as_deref_mut().unwrap().tx_ipv4_offload,
+            prefix,
+            prepared.ipv4_dst_be,
+            &mut frame_hdr,
+            tcp_len,
             &[],
-            FastPathTxFlags {
-                ipv4_checksum_offload: ipv4_csum_offload,
-                tcp_checksum_offload: tcp_csum_offload,
-            },
+            tcp_csum_offload,
         );
-        if matches!(result, Err(TransmitError::Unsupported)) && ipv4_csum_offload {
-            self.fast_path.as_deref_mut().unwrap().tx_ipv4_offload = false;
-            let ip_hdr: &[u8; 20] = (&frame_hdr[14..34]).try_into().expect("20 B IPv4 header");
-            let csum = ipv4_header_checksum_20b(ip_hdr);
-            frame_hdr[24..26].copy_from_slice(&csum.to_be_bytes());
-            result = self.io.transmit_fast_path_copy_staged(
-                &frame_hdr[..hdr_len],
-                &[],
-                FastPathTxFlags {
-                    ipv4_checksum_offload: false,
-                    tcp_checksum_offload: tcp_csum_offload,
-                },
-            );
-        }
 
         match result {
             Ok(TxOutcome::Submitted) => {
@@ -9509,16 +9618,6 @@ impl<P: PacketIo> Network<P> {
                 out.fallback_to_cold = true;
                 break;
             };
-            let ip_total_len = (20 + tcp_len + seg_len) as u16;
-            {
-                let l2l3: &mut [u8; FAST_PATH_ETH_IPV4_LEN] = (&mut frame_hdr
-                    [..FAST_PATH_ETH_IPV4_LEN])
-                    .try_into()
-                    .expect("exact 34 B L2+L3 header");
-                emit_tx_eth_ipv4_34b(prefix, prepared.ipv4_dst_be, ip_total_len, l2l3);
-            }
-            let hdr_len = FAST_PATH_ETH_IPV4_LEN + tcp_len;
-
             let mut seg_scratch = [0u8; FAST_PATH_RETX_SLOT_BYTES];
             let used_scratch = {
                 let fast_path = self.fast_path.as_ref().unwrap();
@@ -9535,8 +9634,9 @@ impl<P: PacketIo> Network<P> {
                     true
                 }
             };
-            let ipv4_csum_offload = self.fast_path.as_ref().unwrap().tx_ipv4_offload;
-            let mut tx_res = {
+            let was_ipv4_offload = self.fast_path.as_ref().unwrap().tx_ipv4_offload;
+            let mut ipv4_csum_offload = was_ipv4_offload;
+            let tx_res = {
                 let fast_path = self.fast_path.as_ref().unwrap();
                 let payload_slice: &[u8] = if used_scratch {
                     &seg_scratch[..seg_len]
@@ -9548,52 +9648,20 @@ impl<P: PacketIo> Network<P> {
                         .as_slices();
                     &s0[..seg_len]
                 };
-                if !tcp_csum_offload {
-                    complete_tcp_checksum_from_pseudo(
-                        &mut frame_hdr[FAST_PATH_ETH_IPV4_LEN..hdr_len],
-                        payload_slice,
-                    );
-                }
-                if !ipv4_csum_offload {
-                    let ip_hdr: &[u8; 20] =
-                        (&frame_hdr[14..34]).try_into().expect("20 B IPv4 header");
-                    let csum = ipv4_header_checksum_20b(ip_hdr);
-                    frame_hdr[24..26].copy_from_slice(&csum.to_be_bytes());
-                }
-                self.io.transmit_fast_path_copy_staged(
-                    &frame_hdr[..hdr_len],
+                transmit_fast_path_frame_staged(
+                    &mut self.io,
+                    &mut ipv4_csum_offload,
+                    prefix,
+                    prepared.ipv4_dst_be,
+                    &mut frame_hdr,
+                    tcp_len,
                     payload_slice,
-                    FastPathTxFlags {
-                        ipv4_checksum_offload: ipv4_csum_offload,
-                        tcp_checksum_offload: tcp_csum_offload,
-                    },
+                    tcp_csum_offload,
                 )
             };
-            if matches!(tx_res, Err(TransmitError::Unsupported)) && ipv4_csum_offload {
+            if was_ipv4_offload && !ipv4_csum_offload {
                 core::hint::cold_path();
                 self.fast_path.as_deref_mut().unwrap().tx_ipv4_offload = false;
-                let ip_hdr: &[u8; 20] = (&frame_hdr[14..34]).try_into().expect("20 B IPv4 header");
-                let csum = ipv4_header_checksum_20b(ip_hdr);
-                frame_hdr[24..26].copy_from_slice(&csum.to_be_bytes());
-                let fast_path = self.fast_path.as_ref().unwrap();
-                let payload_slice: &[u8] = if used_scratch {
-                    &seg_scratch[..seg_len]
-                } else {
-                    let (s0, _) = fast_path.conn_unsent_tx[core_slot as usize]
-                        .as_deref()
-                        .unwrap()
-                        .bytes
-                        .as_slices();
-                    &s0[..seg_len]
-                };
-                tx_res = self.io.transmit_fast_path_copy_staged(
-                    &frame_hdr[..hdr_len],
-                    payload_slice,
-                    FastPathTxFlags {
-                        ipv4_checksum_offload: false,
-                        tcp_checksum_offload: tcp_csum_offload,
-                    },
-                );
             }
 
             match tx_res {
@@ -22684,5 +22752,864 @@ mod tests {
             hot_final.tx_slot, 0,
             "re-entered pipelined flights must again clear PIPE_SLOT_CC_ACTIVE on drain"
         );
+    }
+
+    type StagedTxRecord = (Vec<u8>, FastPathTxFlags);
+
+    /// Complete hardware-offloaded IPv4/TCP checksums on a staged Ethernet+IPv4+TCP
+    /// frame before placing it on the mock wire, while verifying software-computed
+    /// checksums when the corresponding offload flag is false.
+    fn finish_and_verify_mock_staged_frame(frame: &mut [u8], flags: FastPathTxFlags) {
+        assert!(frame.len() >= 54, "short Eth+IPv4+TCP frame: {}", frame.len());
+        assert_eq!(&frame[12..14], &[0x08, 0x00]);
+        assert_eq!(frame[14], 0x45);
+        assert_eq!(frame[23], 6);
+        let ip_total_len = u16::from_be_bytes([frame[16], frame[17]]) as usize;
+        assert_eq!(14 + ip_total_len, frame.len());
+        let tcp_hdr_len = usize::from(frame[34 + 12] >> 4) * 4;
+        assert!(tcp_hdr_len == 20 || tcp_hdr_len == 32);
+
+        if flags.ipv4_checksum_offload {
+            assert_eq!(
+                &frame[24..26],
+                &[0, 0],
+                "IPv4 checksum must be zeroed when ipv4_checksum_offload is true"
+            );
+            let ip_hdr: &[u8; 20] = (&frame[14..34]).try_into().unwrap();
+            let csum = ipv4_header_checksum_20b(ip_hdr);
+            frame[24..26].copy_from_slice(&csum.to_be_bytes());
+        } else {
+            let ip_hdr: &[u8; 20] = (&frame[14..34]).try_into().unwrap();
+            let expected = ipv4_header_checksum_20b(ip_hdr);
+            assert_eq!(
+                u16::from_be_bytes([frame[24], frame[25]]),
+                expected,
+                "software IPv4 header checksum mismatch"
+            );
+        }
+
+        if flags.tcp_checksum_offload {
+            let (tcp_hdr, payload) = frame[34..].split_at_mut(tcp_hdr_len);
+            complete_tcp_checksum_from_pseudo(tcp_hdr, payload);
+        } else {
+            // Verify RFC 1071 TCP checksum (pseudo-header + TCP header + payload == 0).
+            let mut sum = 0u32;
+            sum += u32::from(u16::from_be_bytes([frame[26], frame[27]]));
+            sum += u32::from(u16::from_be_bytes([frame[28], frame[29]]));
+            sum += u32::from(u16::from_be_bytes([frame[30], frame[31]]));
+            sum += u32::from(u16::from_be_bytes([frame[32], frame[33]]));
+            sum += 6u32;
+            sum += (ip_total_len - 20) as u32;
+            let tcp = &frame[34..];
+            let (chunks, rem) = tcp.as_chunks::<2>();
+            for c in chunks {
+                sum += u32::from(u16::from_be_bytes(*c));
+            }
+            if let Some(&last) = rem.first() {
+                sum += u32::from(last) << 8;
+            }
+            while (sum >> 16) != 0 {
+                sum = (sum & 0xffff) + (sum >> 16);
+            }
+            assert_eq!(!(sum as u16), 0, "software TCP checksum invalid");
+        }
+    }
+
+    /// Reference `copy_staged`-only mock (inherits `fast_path_in_place_tx_supported() == false`)
+    /// recording exact pre-offload `(frame_bytes, FastPathTxFlags)` submitted via
+    /// `transmit_fast_path_copy_staged`.
+    struct MockCopyRecordIo {
+        inner: MockBurstIo,
+        copy_records: Rc<RefCell<Vec<StagedTxRecord>>>,
+    }
+
+    impl MockCopyRecordIo {
+        fn new(
+            incoming: &Queue,
+            outgoing: &Queue,
+            stats: Rc<BurstStats>,
+            tx_ipv4_csum: bool,
+            tx_tcp_csum: bool,
+        ) -> (Self, Rc<RefCell<Vec<StagedTxRecord>>>) {
+            let mut inner = MockBurstIo::new(incoming, outgoing, stats);
+            inner.tx_ipv4_csum = tx_ipv4_csum;
+            inner.tx_tcp_csum = tx_tcp_csum;
+            let copy_records = Rc::new(RefCell::new(Vec::new()));
+            (
+                Self {
+                    inner,
+                    copy_records: copy_records.clone(),
+                },
+                copy_records,
+            )
+        }
+    }
+
+    impl PacketIo for MockCopyRecordIo {
+        fn layer(&self) -> PacketLayer {
+            self.inner.layer()
+        }
+        fn max_packet_len(&self) -> Option<usize> {
+            self.inner.max_packet_len()
+        }
+        fn tcp_checksum_offload(&self) -> bool {
+            self.inner.tcp_checksum_offload()
+        }
+        fn tx_completion(&self) -> ntcp_io::TxCompletion {
+            self.inner.tx_completion()
+        }
+        fn receive(&mut self, out: &mut [u8]) -> io::Result<Option<usize>> {
+            self.inner.receive(out)
+        }
+        fn transmit(&mut self, packet: &[u8]) -> io::Result<TxOutcome> {
+            self.inner.transmit(packet)
+        }
+        fn transmit_tcp_checksum_offload(&mut self, packet: &[u8]) -> io::Result<TxOutcome> {
+            if !self.inner.tx_tcp_csum {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "TCP checksum offload unsupported",
+                ));
+            }
+            let mut wire = packet.to_vec();
+            let tcp_hdr_len = usize::from(wire[34 + 12] >> 4) * 4;
+            let (tcp_hdr, payload) = wire[34..].split_at_mut(tcp_hdr_len);
+            complete_tcp_checksum_from_pseudo(tcp_hdr, payload);
+            self.inner.transmit(&wire)
+        }
+        fn fast_path_burst_supported(&self) -> bool {
+            self.inner.fast_path_burst_supported()
+        }
+        fn rx_next_batch_hint(&mut self, max: usize) -> Option<usize> {
+            self.inner.rx_next_batch_hint(max)
+        }
+        fn receive_rx_burst(&mut self, out: &mut [RxBurstSlot]) -> io::Result<usize> {
+            self.inner.receive_rx_burst(out)
+        }
+        fn release_rx_burst(&mut self, count: usize) {
+            self.inner.release_rx_burst(count)
+        }
+        fn promote_rx_slot(&mut self, slot_token: u32) -> io::Result<Option<RxFrame>> {
+            self.inner.promote_rx_slot(slot_token)
+        }
+        fn transmit_fast_path_copy_staged(
+            &mut self,
+            header: &[u8],
+            payload: &[u8],
+            flags: FastPathTxFlags,
+        ) -> core::result::Result<TxOutcome, TransmitError> {
+            if flags.ipv4_checksum_offload && !self.inner.tx_ipv4_csum {
+                return Err(TransmitError::Unsupported);
+            }
+            if flags.tcp_checksum_offload && !self.inner.tx_tcp_csum {
+                return Err(TransmitError::Unsupported);
+            }
+            let reject = self.inner.stats.fast_path_tx_reject_remaining.get();
+            if reject != 0 {
+                self.inner.stats.fast_path_tx_reject_remaining.set(reject - 1);
+                return Ok(TxOutcome::Rejected);
+            }
+            let block = self.inner.stats.fast_path_tx_block_remaining.get();
+            if block != 0 {
+                self.inner.stats.fast_path_tx_block_remaining.set(block - 1);
+                return Ok(TxOutcome::WouldBlock);
+            }
+            self.inner
+                .stats
+                .tx_staged_calls
+                .set(self.inner.stats.tx_staged_calls.get() + 1);
+            let mut raw = Vec::with_capacity(header.len() + payload.len());
+            raw.extend_from_slice(header);
+            raw.extend_from_slice(payload);
+            self.copy_records.borrow_mut().push((raw.clone(), flags));
+            finish_and_verify_mock_staged_frame(&mut raw, flags);
+            if raw.len() < 60 {
+                raw.resize(60, 0);
+            }
+            self.inner.tx_stage.push(raw);
+            Ok(TxOutcome::Submitted)
+        }
+        fn flush_fast_path_staged(&mut self) -> io::Result<usize> {
+            self.inner.flush_fast_path_staged()
+        }
+        fn install_fast_path_flow_mark(
+            &mut self,
+            local_ip: std::net::Ipv4Addr,
+            remote_ip: std::net::Ipv4Addr,
+            local_port: u16,
+            remote_port: u16,
+            mark: u32,
+        ) -> Option<u64> {
+            self.inner
+                .install_fast_path_flow_mark(local_ip, remote_ip, local_port, remote_port, mark)
+        }
+        fn remove_fast_path_flow_mark(&mut self, handle: u64) {
+            self.inner.remove_fast_path_flow_mark(handle)
+        }
+    }
+
+    /// Mock simulating an mlx5 SQ Inline WQE backend implementing
+    /// `transmit_fast_path_in_place_staged` (with optional `max_inline_len`
+    /// cutoff that falls back to `transmit_fast_path_copy_staged`).
+    struct MockInPlaceBurstIo {
+        inner: MockCopyRecordIo,
+        max_inline_len: usize,
+        in_place_records: Rc<RefCell<Vec<StagedTxRecord>>>,
+        write_invocations: Rc<Cell<usize>>,
+    }
+
+    impl MockInPlaceBurstIo {
+        fn new(
+            incoming: &Queue,
+            outgoing: &Queue,
+            stats: Rc<BurstStats>,
+            tx_ipv4_csum: bool,
+            tx_tcp_csum: bool,
+            max_inline_len: usize,
+        ) -> (
+            Self,
+            Rc<RefCell<Vec<StagedTxRecord>>>,
+            Rc<RefCell<Vec<StagedTxRecord>>>,
+            Rc<Cell<usize>>,
+        ) {
+            let (inner, copy_records) =
+                MockCopyRecordIo::new(incoming, outgoing, stats, tx_ipv4_csum, tx_tcp_csum);
+            let in_place_records = Rc::new(RefCell::new(Vec::new()));
+            let write_invocations = Rc::new(Cell::new(0));
+            (
+                Self {
+                    inner,
+                    max_inline_len,
+                    in_place_records: in_place_records.clone(),
+                    write_invocations: write_invocations.clone(),
+                },
+                in_place_records,
+                copy_records,
+                write_invocations,
+            )
+        }
+    }
+
+    impl PacketIo for MockInPlaceBurstIo {
+        fn layer(&self) -> PacketLayer {
+            self.inner.layer()
+        }
+        fn max_packet_len(&self) -> Option<usize> {
+            self.inner.max_packet_len()
+        }
+        fn tcp_checksum_offload(&self) -> bool {
+            self.inner.tcp_checksum_offload()
+        }
+        fn tx_completion(&self) -> ntcp_io::TxCompletion {
+            self.inner.tx_completion()
+        }
+        fn receive(&mut self, out: &mut [u8]) -> io::Result<Option<usize>> {
+            self.inner.receive(out)
+        }
+        fn transmit(&mut self, packet: &[u8]) -> io::Result<TxOutcome> {
+            self.inner.transmit(packet)
+        }
+        fn transmit_tcp_checksum_offload(&mut self, packet: &[u8]) -> io::Result<TxOutcome> {
+            self.inner.transmit_tcp_checksum_offload(packet)
+        }
+        fn fast_path_burst_supported(&self) -> bool {
+            self.inner.fast_path_burst_supported()
+        }
+        fn rx_next_batch_hint(&mut self, max: usize) -> Option<usize> {
+            self.inner.rx_next_batch_hint(max)
+        }
+        fn receive_rx_burst(&mut self, out: &mut [RxBurstSlot]) -> io::Result<usize> {
+            self.inner.receive_rx_burst(out)
+        }
+        fn release_rx_burst(&mut self, count: usize) {
+            self.inner.release_rx_burst(count)
+        }
+        fn promote_rx_slot(&mut self, slot_token: u32) -> io::Result<Option<RxFrame>> {
+            self.inner.promote_rx_slot(slot_token)
+        }
+        fn fast_path_in_place_tx_supported(&self) -> bool {
+            true
+        }
+        fn transmit_fast_path_in_place_staged(
+            &mut self,
+            len: usize,
+            flags: FastPathTxFlags,
+            write: impl FnOnce(&mut [u8]),
+        ) -> core::result::Result<TxOutcome, TransmitError> {
+            if len == 0 {
+                return Err(TransmitError::InvalidInput);
+            }
+            if flags.ipv4_checksum_offload && !self.inner.inner.tx_ipv4_csum {
+                return Err(TransmitError::Unsupported);
+            }
+            if flags.tcp_checksum_offload && !self.inner.inner.tx_tcp_csum {
+                return Err(TransmitError::Unsupported);
+            }
+            if len > self.max_inline_len {
+                return Err(TransmitError::Unsupported);
+            }
+            let reject = self.inner.inner.stats.fast_path_tx_reject_remaining.get();
+            if reject != 0 {
+                self.inner
+                    .inner
+                    .stats
+                    .fast_path_tx_reject_remaining
+                    .set(reject - 1);
+                return Ok(TxOutcome::Rejected);
+            }
+            let block = self.inner.inner.stats.fast_path_tx_block_remaining.get();
+            if block != 0 {
+                self.inner
+                    .inner
+                    .stats
+                    .fast_path_tx_block_remaining
+                    .set(block - 1);
+                return Ok(TxOutcome::WouldBlock);
+            }
+            self.inner
+                .inner
+                .stats
+                .tx_staged_calls
+                .set(self.inner.inner.stats.tx_staged_calls.get() + 1);
+            // Poison-fill simulated SQ Inline WQEBB slice before invoking `write`
+            // so any uninitialized gap in header/payload is caught immediately.
+            let mut wqe = vec![0xAAu8; len];
+            self.write_invocations.set(self.write_invocations.get() + 1);
+            write(&mut wqe[..len]);
+            self.in_place_records.borrow_mut().push((wqe.clone(), flags));
+            finish_and_verify_mock_staged_frame(&mut wqe, flags);
+            if wqe.len() < 60 {
+                wqe.resize(60, 0);
+            }
+            self.inner.inner.tx_stage.push(wqe);
+            Ok(TxOutcome::Submitted)
+        }
+        fn transmit_fast_path_copy_staged(
+            &mut self,
+            header: &[u8],
+            payload: &[u8],
+            flags: FastPathTxFlags,
+        ) -> core::result::Result<TxOutcome, TransmitError> {
+            self.inner
+                .transmit_fast_path_copy_staged(header, payload, flags)
+        }
+        fn flush_fast_path_staged(&mut self) -> io::Result<usize> {
+            self.inner.flush_fast_path_staged()
+        }
+        fn install_fast_path_flow_mark(
+            &mut self,
+            local_ip: std::net::Ipv4Addr,
+            remote_ip: std::net::Ipv4Addr,
+            local_port: u16,
+            remote_port: u16,
+            mark: u32,
+        ) -> Option<u64> {
+            self.inner
+                .install_fast_path_flow_mark(local_ip, remote_ip, local_port, remote_port, mark)
+        }
+        fn remove_fast_path_flow_mark(&mut self, handle: u64) {
+            self.inner.remove_fast_path_flow_mark(handle)
+        }
+    }
+
+    fn run_staged_tx_equivalence_scenario<S: PacketIo>(
+        server_io: S,
+        to_client: Queue,
+        to_server: Queue,
+        timestamps: bool,
+    ) -> (FastPathStats, Vec<u8>) {
+        let make_cfg = |ip: [u8; 4], local_mac: [u8; 6], peer_mac: [u8; 6]| {
+            let mut cfg = NetworkConfig::new(IpAddr::from(ip), 1500);
+            cfg.tcp.max_connections = 8;
+            cfg.tcp.max_listeners = 2;
+            cfg.tcp.connection.receive_capacity = 66_048;
+            cfg.tcp.connection.timestamps = timestamps;
+            cfg.link = Link::Ethernet {
+                local_mac,
+                next_hop: EthernetNextHop::Fixed(peer_mac),
+            };
+            cfg
+        };
+
+        let mut client = Network::new(
+            make_cfg([10, 99, 0, 1], CLIENT_MAC, SERVER_MAC),
+            MockBurstIo::new(&to_client, &to_server, BurstStats::new()),
+            [3; 32],
+            0,
+        )
+        .unwrap();
+        let mut server = Network::new(
+            make_cfg([10, 99, 0, 2], SERVER_MAC, CLIENT_MAC),
+            server_io,
+            [4; 32],
+            0,
+        )
+        .unwrap();
+
+        let listener = server.listen(7000, 8).unwrap();
+        let cid = client
+            .connect(SocketAddr::from(([10, 99, 0, 2], 7000)))
+            .unwrap();
+        let mut now = 0u64;
+        let sid = loop {
+            now += 1_000;
+            client.drive(now, BUDGET).unwrap();
+            server.drive(now, BUDGET).unwrap();
+            if let Ok(s) = server.accept(listener) {
+                break s;
+            }
+            assert!(now < 1_000_000, "handshake did not complete");
+        };
+        now += 1_000;
+        client.drive(now, BUDGET).unwrap();
+        server.drive(now, BUDGET).unwrap();
+        let mut init_events = [Event::NetworkStopped; 8];
+        while client.drain_events(&mut init_events).more {}
+        while server.drain_events(&mut init_events).more {}
+        client.set_nodelay(cid, true).unwrap();
+
+        // Graduate server onto FAST_PATH_OK cleanly.
+        let core_slot = server.connections[sid.slot()]
+            .value
+            .as_ref()
+            .unwrap()
+            .core
+            .index() as u32;
+        let mut rx_buf = [0u8; 4096];
+        let mut ready = [FastPathReadyEvent::EMPTY; 8];
+        for iter in 0..24 {
+            let info = server.transport_info(sid).unwrap();
+            if iter != 0
+                && server
+                    .endpoint
+                    .fast_path_slot_hot(core_slot)
+                    .is_some_and(|h| h.fast_ok())
+                && info.unacked == 0
+            {
+                break;
+            }
+            client
+                .try_write(cid, b"w", WriteOptions::default())
+                .unwrap();
+            now += us_to_ticks(&client, 1_000);
+            client.push(cid, now).unwrap();
+            let _ = server.drive_fast_path(now, 8, &mut ready).unwrap();
+            server.finish_fast_path_rx_burst().unwrap();
+            let n = server.try_read_len(sid, &mut rx_buf).unwrap();
+            assert_eq!(&rx_buf[..n], b"w");
+            server
+                .try_write(sid, b"k", WriteOptions::default())
+                .unwrap();
+            now += us_to_ticks(&client, 1_000);
+            server.push(sid, now).unwrap();
+            now += us_to_ticks(&client, 1_000);
+            client.drive(now, BUDGET).unwrap();
+            let cn = client.try_read_len(cid, &mut rx_buf).unwrap();
+            assert_eq!(&rx_buf[..cn], b"k");
+            now += us_to_ticks(&client, 50_000);
+            client.drive(now, BUDGET).unwrap();
+            server.drive(now, BUDGET).unwrap();
+        }
+        assert!(
+            server
+                .endpoint
+                .fast_path_slot_hot(core_slot)
+                .is_some_and(|h| h.fast_ok()),
+            "server must graduate onto FAST_PATH_OK"
+        );
+
+        let mut received_from_server = Vec::new();
+        let drain_client = |client: &mut Network<MockBurstIo>, out: &mut Vec<u8>| {
+            let mut tmp = [0u8; 4096];
+            loop {
+                match client.try_read_len(cid, &mut tmp) {
+                    Ok(0) => break,
+                    Ok(n) => out.extend_from_slice(&tmp[..n]),
+                    Err(Error::WouldBlock(_)) => break,
+                    Err(e) => panic!("unexpected client read error: {e:?}"),
+                }
+            }
+        };
+
+        // 1) Single-segment RPC replies across all payload size classes:
+        //    4 B (tests < 60 B frame when timestamps == false),
+        //    64 B (copy_small_slice 64..=128 path),
+        //    300 B (copy_small_slice > 128 path).
+        let replies: [Vec<u8>; 3] = [
+            b"pong".to_vec(),
+            (0u8..64).map(|i| i.wrapping_mul(7).wrapping_add(1)).collect(),
+            (0usize..300)
+                .map(|i| ((i * 13 + 5) & 0xff) as u8)
+                .collect(),
+        ];
+        for reply in &replies {
+            client
+                .try_write(cid, b"req!", WriteOptions::default())
+                .unwrap();
+            now += us_to_ticks(&client, 200);
+            client.push(cid, now).unwrap();
+            let summary = server.drive_fast_path(now, 8, &mut ready).unwrap();
+            assert_eq!(summary.fast_ready, 1);
+            let n = server.try_read_len(sid, &mut rx_buf).unwrap();
+            assert_eq!(&rx_buf[..n], b"req!");
+            assert_eq!(
+                server.try_write_fast_path(sid, reply, now).unwrap().unwrap(),
+                reply.len()
+            );
+            server.finish_fast_path_rx_burst().unwrap();
+            now += us_to_ticks(&client, 200);
+            client.drive(now, BUDGET).unwrap();
+            drain_client(&mut client, &mut received_from_server);
+            // Let client ACK reach server so next round starts clean.
+            now += us_to_ticks(&client, 50_000);
+            client.drive(now, BUDGET).unwrap();
+            server.drive(now, BUDGET).unwrap();
+        }
+
+        // 2) Immediate pure ACK (`emit_one_fast_pure_ack`): send two back-to-back
+        //    client data segments and finish server burst without replying.
+        client
+            .try_write(cid, b"seg1", WriteOptions::default())
+            .unwrap();
+        now += us_to_ticks(&client, 200);
+        client.push(cid, now).unwrap();
+        client
+            .try_write(cid, b"seg2", WriteOptions::default())
+            .unwrap();
+        now += us_to_ticks(&client, 200);
+        client.push(cid, now).unwrap();
+        let _ = server.drive_fast_path(now, 8, &mut ready).unwrap();
+        server.finish_fast_path_rx_burst().unwrap();
+        let mut srv_got = Vec::new();
+        while let Ok(n) = server.try_read_len(sid, &mut rx_buf) {
+            if n == 0 {
+                break;
+            }
+            srv_got.extend_from_slice(&rx_buf[..n]);
+        }
+        assert_eq!(srv_got, b"seg1seg2");
+        now += us_to_ticks(&client, 200);
+        client.drive(now, BUDGET).unwrap();
+
+        // 3) Multi-segment scalar drain (`drain_fast_path_unsent_conn`): write
+        //    2,000 B (> 1 MSS, no TSO) so two scalar segments drain on fast path.
+        let bulk: Vec<u8> = (0usize..2_000)
+            .map(|i| ((i * 29 + 3) & 0xff) as u8)
+            .collect();
+        server
+            .try_write(sid, &bulk, WriteOptions::default())
+            .unwrap();
+        now += us_to_ticks(&client, 200);
+        server.push(sid, now).unwrap();
+        now += us_to_ticks(&client, 200);
+        client.drive(now, BUDGET).unwrap();
+        drain_client(&mut client, &mut received_from_server);
+
+        let mut expected_bytes = Vec::new();
+        for reply in &replies {
+            expected_bytes.extend_from_slice(reply);
+        }
+        expected_bytes.extend_from_slice(&bulk);
+        assert_eq!(received_from_server, expected_bytes);
+
+        (server.fast_path_stats(), received_from_server)
+    }
+
+    #[test]
+    fn fast_path_in_place_tx_matches_copy_staged_wire_bytes_and_flags() {
+        for (timestamps, tx_ipv4_csum, tx_tcp_csum) in [
+            (true, true, true),
+            (false, true, true),
+            (true, false, true),
+            (true, false, false),
+            (false, false, false),
+        ] {
+            let to_client_copy = Queue::default();
+            let to_server_copy = Queue::default();
+            let (copy_io, copy_records) = MockCopyRecordIo::new(
+                &to_server_copy,
+                &to_client_copy,
+                BurstStats::new(),
+                tx_ipv4_csum,
+                tx_tcp_csum,
+            );
+            let (copy_stats, copy_payloads) = run_staged_tx_equivalence_scenario(
+                copy_io,
+                to_client_copy,
+                to_server_copy,
+                timestamps,
+            );
+
+            let to_client_ip = Queue::default();
+            let to_server_ip = Queue::default();
+            let (in_place_io, in_place_records, fallback_copy_records, write_invocations) =
+                MockInPlaceBurstIo::new(
+                    &to_server_ip,
+                    &to_client_ip,
+                    BurstStats::new(),
+                    tx_ipv4_csum,
+                    tx_tcp_csum,
+                    usize::MAX,
+                );
+            let (ip_stats, ip_payloads) = run_staged_tx_equivalence_scenario(
+                in_place_io,
+                to_client_ip,
+                to_server_ip,
+                timestamps,
+            );
+
+            assert_eq!(ip_payloads, copy_payloads);
+            assert_eq!(
+                ip_stats.fast_immediate_acks, copy_stats.fast_immediate_acks,
+                "case ts={timestamps} ipv4={tx_ipv4_csum} tcp={tx_tcp_csum}"
+            );
+            assert!(
+                ip_stats.fast_immediate_acks >= 1,
+                "expected fast pure ACK coverage in case ts={timestamps} ipv4={tx_ipv4_csum} tcp={tx_tcp_csum}"
+            );
+            assert_eq!(ip_stats.total_exits(), copy_stats.total_exits());
+
+            let copy_rec = copy_records.borrow();
+            let ip_rec = in_place_records.borrow();
+            let fb_rec = fallback_copy_records.borrow();
+            assert!(
+                fb_rec.is_empty(),
+                "expected zero copy_staged fallbacks when max_inline_len == usize::MAX \
+                 (ts={timestamps} ipv4={tx_ipv4_csum} tcp={tx_tcp_csum}), got {}",
+                fb_rec.len()
+            );
+            assert!(
+                !ip_rec.is_empty(),
+                "expected in-place staged frames (ts={timestamps} ipv4={tx_ipv4_csum} tcp={tx_tcp_csum})"
+            );
+            assert_eq!(write_invocations.get(), ip_rec.len());
+            assert_eq!(
+                ip_rec.len(),
+                copy_rec.len(),
+                "frame count mismatch (ts={timestamps} ipv4={tx_ipv4_csum} tcp={tx_tcp_csum})"
+            );
+            for (idx, ((ip_bytes, ip_flags), (cp_bytes, cp_flags))) in
+                ip_rec.iter().zip(copy_rec.iter()).enumerate()
+            {
+                assert_eq!(
+                    ip_flags, cp_flags,
+                    "flags mismatch on frame {idx} (ts={timestamps} ipv4={tx_ipv4_csum} tcp={tx_tcp_csum})"
+                );
+                assert_eq!(
+                    ip_bytes, cp_bytes,
+                    "wire-byte mismatch on frame {idx} (ts={timestamps} ipv4={tx_ipv4_csum} tcp={tx_tcp_csum})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fast_path_in_place_tx_inline_limit_fallback_preserves_ipv4_offload() {
+        let to_client_copy = Queue::default();
+        let to_server_copy = Queue::default();
+        let (copy_io, copy_records) =
+            MockCopyRecordIo::new(&to_server_copy, &to_client_copy, BurstStats::new(), true, true);
+        let (copy_stats, _) =
+            run_staged_tx_equivalence_scenario(copy_io, to_client_copy, to_server_copy, true);
+
+        // Simulate an mlx5 SQ inline cap of 188 bytes: frames <= 188 B (4 B and
+        // 64 B replies + 66 B pure ACK) go through `transmit_fast_path_in_place_staged`,
+        // while frames > 188 B (300 B reply + 1,448 B & 552 B bulk segments)
+        // seamlessly fall back to `transmit_fast_path_copy_staged` with hardware
+        // IPv4 + TCP checksum offloads preserved!
+        let to_client_ip = Queue::default();
+        let to_server_ip = Queue::default();
+        let (in_place_io, in_place_records, fallback_copy_records, write_invocations) =
+            MockInPlaceBurstIo::new(
+                &to_server_ip,
+                &to_client_ip,
+                BurstStats::new(),
+                true,
+                true,
+                188,
+            );
+        let (ip_stats, _) =
+            run_staged_tx_equivalence_scenario(in_place_io, to_client_ip, to_server_ip, true);
+
+        assert_eq!(ip_stats.total_exits(), copy_stats.total_exits());
+        let ip_rec = in_place_records.borrow();
+        let fb_rec = fallback_copy_records.borrow();
+        let copy_rec = copy_records.borrow();
+
+        assert!(
+            !ip_rec.is_empty(),
+            "small frames <= 188 B must use transmit_fast_path_in_place_staged"
+        );
+        assert!(
+            !fb_rec.is_empty(),
+            "frames > 188 B must fall back to transmit_fast_path_copy_staged"
+        );
+        assert_eq!(write_invocations.get(), ip_rec.len());
+        assert_eq!(ip_rec.len() + fb_rec.len(), copy_rec.len());
+
+        let expected_flags = FastPathTxFlags {
+            ipv4_checksum_offload: true,
+            tcp_checksum_offload: true,
+        };
+        for (bytes, flags) in ip_rec.iter() {
+            assert!(bytes.len() <= 188);
+            assert_eq!(*flags, expected_flags);
+        }
+        for (bytes, flags) in fb_rec.iter() {
+            assert!(bytes.len() > 188);
+            assert_eq!(
+                *flags, expected_flags,
+                "inline-limit fallback must NOT disable hardware IPv4 checksum offload"
+            );
+        }
+
+        // Reconstruct combined emission stream by matching <= 188 vs > 188 against copy_rec.
+        let mut ip_iter = ip_rec.iter();
+        let mut fb_iter = fb_rec.iter();
+        for (idx, (cp_bytes, cp_flags)) in copy_rec.iter().enumerate() {
+            let actual = if cp_bytes.len() <= 188 {
+                ip_iter.next().expect("missing in-place frame")
+            } else {
+                fb_iter.next().expect("missing copy fallback frame")
+            };
+            assert_eq!(actual.1, *cp_flags, "flags mismatch on frame {idx}");
+            assert_eq!(actual.0, *cp_bytes, "wire-byte mismatch on frame {idx}");
+        }
+        assert!(ip_iter.next().is_none());
+        assert!(fb_iter.next().is_none());
+    }
+
+    #[test]
+    fn fast_path_in_place_tx_would_block_does_not_invoke_write_or_commit() {
+        let to_client = Queue::default();
+        let to_server = Queue::default();
+        let server_stats = BurstStats::new();
+        let (server_io, in_place_records, fallback_copy_records, write_invocations) =
+            MockInPlaceBurstIo::new(
+                &to_server,
+                &to_client,
+                server_stats.clone(),
+                true,
+                true,
+                usize::MAX,
+            );
+        let make_cfg = |ip: [u8; 4], local_mac: [u8; 6], peer_mac: [u8; 6]| {
+            let mut cfg = NetworkConfig::new(IpAddr::from(ip), 1500);
+            cfg.tcp.max_connections = 8;
+            cfg.tcp.max_listeners = 2;
+            cfg.tcp.connection.receive_capacity = 66_048;
+            cfg.link = Link::Ethernet {
+                local_mac,
+                next_hop: EthernetNextHop::Fixed(peer_mac),
+            };
+            cfg
+        };
+        let mut client = Network::new(
+            make_cfg([10, 99, 0, 1], CLIENT_MAC, SERVER_MAC),
+            MockBurstIo::new(&to_client, &to_server, BurstStats::new()),
+            [3; 32],
+            0,
+        )
+        .unwrap();
+        let mut server = Network::new(
+            make_cfg([10, 99, 0, 2], SERVER_MAC, CLIENT_MAC),
+            server_io,
+            [4; 32],
+            0,
+        )
+        .unwrap();
+
+        let listener = server.listen(7000, 8).unwrap();
+        let cid = client
+            .connect(SocketAddr::from(([10, 99, 0, 2], 7000)))
+            .unwrap();
+        let mut now = 0u64;
+        let sid = loop {
+            now += 1_000;
+            client.drive(now, BUDGET).unwrap();
+            server.drive(now, BUDGET).unwrap();
+            if let Ok(s) = server.accept(listener) {
+                break s;
+            }
+            assert!(now < 1_000_000);
+        };
+        now += 1_000;
+        client.drive(now, BUDGET).unwrap();
+        server.drive(now, BUDGET).unwrap();
+
+        let core_slot = server.connections[sid.slot()]
+            .value
+            .as_ref()
+            .unwrap()
+            .core
+            .index() as u32;
+        let mut rx_buf = [0u8; 64];
+        let mut ready = [FastPathReadyEvent::EMPTY; 8];
+        for iter in 0..24 {
+            let info = server.transport_info(sid).unwrap();
+            if iter != 0
+                && server
+                    .endpoint
+                    .fast_path_slot_hot(core_slot)
+                    .is_some_and(|h| h.fast_ok())
+                && info.unacked == 0
+            {
+                break;
+            }
+            client.try_write(cid, b"w", WriteOptions::default()).unwrap();
+            now += us_to_ticks(&client, 1_000);
+            client.push(cid, now).unwrap();
+            let _ = server.drive_fast_path(now, 8, &mut ready).unwrap();
+            server.finish_fast_path_rx_burst().unwrap();
+            let n = server.try_read_len(sid, &mut rx_buf).unwrap();
+            assert_eq!(&rx_buf[..n], b"w");
+            server.try_write(sid, b"k", WriteOptions::default()).unwrap();
+            now += us_to_ticks(&client, 1_000);
+            server.push(sid, now).unwrap();
+            now += us_to_ticks(&client, 1_000);
+            client.drive(now, BUDGET).unwrap();
+            let cn = client.try_read_len(cid, &mut rx_buf).unwrap();
+            assert_eq!(&rx_buf[..cn], b"k");
+            now += us_to_ticks(&client, 50_000);
+            client.drive(now, BUDGET).unwrap();
+            server.drive(now, BUDGET).unwrap();
+        }
+        assert!(server
+            .endpoint
+            .fast_path_slot_hot(core_slot)
+            .is_some_and(|h| h.fast_ok()));
+
+        client
+            .try_write(cid, b"ping", WriteOptions::default())
+            .unwrap();
+        now += us_to_ticks(&client, 200);
+        client.push(cid, now).unwrap();
+        let _ = server.drive_fast_path(now, 8, &mut ready).unwrap();
+        let n = server.try_read_len(sid, &mut rx_buf).unwrap();
+        assert_eq!(&rx_buf[..n], b"ping");
+
+        let writes_before = write_invocations.get();
+        let records_before = in_place_records.borrow().len();
+        server_stats.fast_path_tx_block_remaining.set(1);
+        server
+            .try_write(sid, b"pong", WriteOptions::default())
+            .unwrap();
+        server.push(sid, now).unwrap();
+        server.finish_fast_path_rx_burst().unwrap();
+
+        assert_eq!(
+            write_invocations.get(),
+            writes_before,
+            "WouldBlock on transmit_fast_path_in_place_staged must not invoke write closure"
+        );
+        assert_eq!(in_place_records.borrow().len(), records_before);
+        assert!(fallback_copy_records.borrow().is_empty());
+        assert_eq!(server.fast_path_stats().tx_ring_would_block, 1);
+
+        // Cold fallback delivered the reply intact without losing bytes.
+        now += us_to_ticks(&client, 200);
+        client.drive(now, BUDGET).unwrap();
+        let cn = client.try_read_len(cid, &mut rx_buf).unwrap();
+        assert_eq!(&rx_buf[..cn], b"pong");
     }
 }

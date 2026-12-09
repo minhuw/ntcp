@@ -1840,6 +1840,20 @@ impl PacketIo for HostedQueue {
         self.io.transmit_fast_path_copy_staged(header, payload, flags)
     }
     #[inline]
+    fn fast_path_in_place_tx_supported(&self) -> bool {
+        self.io.fast_path_in_place_tx_supported()
+    }
+    #[inline]
+    fn transmit_fast_path_in_place_staged(
+        &mut self,
+        len: usize,
+        flags: FastPathTxFlags,
+        write: impl FnOnce(&mut [u8]),
+    ) -> Result<TxOutcome, TransmitError> {
+        self.io
+            .transmit_fast_path_in_place_staged(len, flags, write)
+    }
+    #[inline]
     fn flush_fast_path_staged(&mut self) -> io::Result<usize> {
         self.io.flush_fast_path_staged()
     }

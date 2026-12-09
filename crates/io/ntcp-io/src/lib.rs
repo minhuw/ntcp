@@ -1,3 +1,7 @@
+mod calibration;
+pub use calibration::{
+    CalibrationError, ClockCalibration, ClockFit, MAX_CALIBRATION_WINDOW, bracketed_reading,
+};
 pub use ntcp_buffer::{
     ChunkSlice, HeapChunkSource, Payload, PayloadSlice, RxFrame, RxFrameCount, RxFrameVtable,
     StablePayloadStorage, TxChunk, TxChunkSource, TxChunkVtable, TxPacket, TxPart,
@@ -346,7 +350,8 @@ impl Default for RxBurstSlot {
     }
 }
 
-/// Hardware offload flags for [`PacketIo::transmit_fast_path_copy_staged`].
+/// Hardware offload flags for [`PacketIo::transmit_fast_path_copy_staged`] and
+/// [`PacketIo::transmit_fast_path_in_place_staged`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct FastPathTxFlags {
     pub ipv4_checksum_offload: bool,
@@ -880,6 +885,40 @@ pub trait PacketIo {
         Err(TransmitError::Unsupported)
     }
 
+    /// Whether this backend implements [`Self::transmit_fast_path_in_place_staged`]
+    /// to write fast-path headers and small payloads directly into a backend-owned
+    /// transmit slot (such as an mlx5 SQ Inline WQEBB) without an intermediate copy.
+    #[inline]
+    fn fast_path_in_place_tx_supported(&self) -> bool {
+        false
+    }
+
+    /// Stage one fast-path frame of exact wire length `len` (excluding FCS and
+    /// any minimum-Ethernet padding added by the backend) by exposing a direct
+    /// writable `&mut [u8]` slice of exact length `len` to `write`, without
+    /// ringing the device doorbell until [`Self::flush_fast_path_staged`] or
+    /// stage full.
+    ///
+    /// When `write` is invoked, the caller initializes all `len` bytes of the
+    /// slice (typically Ethernet + IPv4 + TCP headers followed by payload). On
+    /// `Ok(TxOutcome::WouldBlock)`, `Ok(TxOutcome::Rejected)`,
+    /// `Err(TransmitError::Unsupported)`, or `Err(TransmitError::InvalidInput)`,
+    /// the backend must not invoke `write` and nothing is submitted; callers
+    /// may fall back to [`Self::transmit_fast_path_copy_staged`] on
+    /// `Err(TransmitError::Unsupported)` (e.g., when `len` exceeds the device's
+    /// inline WQE limit or straddles an SQ ring wrap boundary).
+    fn transmit_fast_path_in_place_staged(
+        &mut self,
+        _len: usize,
+        _flags: FastPathTxFlags,
+        _write: impl FnOnce(&mut [u8]),
+    ) -> Result<TxOutcome, TransmitError>
+    where
+        Self: Sized,
+    {
+        Err(TransmitError::Unsupported)
+    }
+
     // Flush staged RPC transmit frames to the device in one burst.
     fn flush_fast_path_staged(&mut self) -> io::Result<usize> {
         self.flush_transmit()
@@ -951,6 +990,17 @@ mod tests {
         assert_eq!(io.last_rx_rss_hash(), None);
         assert_eq!(io.rx_rss_toeplitz_key(), None);
         assert!(!io.rx_lro_enabled());
+        assert!(!io.fast_path_in_place_tx_supported());
+        assert!(matches!(
+            io.transmit_fast_path_in_place_staged(
+                64,
+                FastPathTxFlags::default(),
+                |_| unreachable!("default in-place TX must not invoke write closure"),
+            ),
+            Err(TransmitError::Unsupported)
+        ));
+        let dyn_io: &dyn PacketIo = &io;
+        assert!(!dyn_io.fast_path_in_place_tx_supported());
         assert_eq!(
             io.consume_unannotated_frame_with_rss(|_, _, _| unreachable!()),
             BorrowedFrame::Deferred

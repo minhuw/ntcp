@@ -1,7 +1,7 @@
 //! Device-to-caller clock conversion fitted from paired samples. Pure Rust,
-//! no DPDK: the host pairs its own clock reading with a device clock read
-//! (e.g. `Port::read_clock`) and feeds both here. No nominal device frequency
-//! is assumed; rate and offset both come from the samples.
+//! backend-independent: the host pairs its own clock reading with a device
+//! clock read (e.g. `Port::read_clock`) and feeds both here. No nominal device
+//! frequency is assumed; rate and offset both come from the samples.
 
 use std::{collections::VecDeque, fmt};
 

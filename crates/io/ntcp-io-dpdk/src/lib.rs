@@ -23,8 +23,7 @@
 //! the frame budget a Network holds them within (`PortConfig::
 //! mbufs_per_queue`).
 
-mod calibration;
-pub use calibration::{
+pub use ntcp_io::{
     CalibrationError, ClockCalibration, ClockFit, MAX_CALIBRATION_WINDOW, bracketed_reading,
 };
 #[cfg(any(feature = "native", test))]
