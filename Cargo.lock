@@ -219,6 +219,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ntcp-io-iavf"
+version = "0.0.1"
+dependencies = [
+ "libc",
+ "ntcp-io",
+ "ntcp-native",
+]
+
+[[package]]
 name = "ntcp-io-mlx5"
 version = "0.0.1"
 dependencies = [

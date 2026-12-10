@@ -1,0 +1,21 @@
+[package]
+name = "ntcp-io-iavf"
+version = "0.0.1"
+edition = "2024"
+rust-version.workspace = true
+license = "MIT"
+repository = "https://github.com/minhuw/ntcp"
+description = "Pure-Rust Intel E810/X710 SR-IOV IAVF direct VFIO-PCI packet I/O backend for ntcp"
+
+[features]
+default = ["native"]
+native = []
+# Clock each hardware receive burst for owner-window diagnostics.
+rx-poll-window = []
+
+[dependencies]
+libc = "0.2"
+ntcp-io = { version = "0.0.1", path = "../ntcp-io" }
+
+[dev-dependencies]
+ntcp-native = { path = "../../adapters/ntcp-native", version = "0.0.1" }
