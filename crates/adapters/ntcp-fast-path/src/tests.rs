@@ -778,3 +778,495 @@ fn retx_ring_lifo_freelist_zero_hol_blocking_exact_age_order_and_true_occupancy_
         assert_eq!(ring.flight_slice(s).payload, &(i as u32).to_le_bytes());
     }
 }
+
+struct TrackingChunkPool {
+    chunk_size: usize,
+    limit: std::sync::atomic::AtomicUsize,
+    live: std::sync::atomic::AtomicUsize,
+    allocs: std::sync::atomic::AtomicUsize,
+}
+
+impl TrackingChunkPool {
+    fn new(chunk_size: usize, limit: usize) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            chunk_size,
+            limit: std::sync::atomic::AtomicUsize::new(limit),
+            live: std::sync::atomic::AtomicUsize::new(0),
+            allocs: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    fn live(&self) -> usize {
+        self.live.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+struct TrackingChunkCtx {
+    pool: std::sync::Arc<TrackingChunkPool>,
+    buf: *mut u8,
+    cap: usize,
+}
+
+static TRACKING_VTABLE: ntcp_buffer::TxChunkVtable = ntcp_buffer::TxChunkVtable {
+    release: release_tracking_chunk,
+};
+
+unsafe fn release_tracking_chunk(context: *mut (), _token: usize) {
+    // SAFETY: created by `TrackingChunkSource::allocate` via `Box::into_raw`.
+    let ctx = unsafe { Box::from_raw(context.cast::<TrackingChunkCtx>()) };
+    // SAFETY: `buf` came from `Vec::with_capacity(cap)` via `ManuallyDrop`.
+    drop(unsafe { Vec::from_raw_parts(ctx.buf, 0, ctx.cap) });
+    ctx.pool
+        .live
+        .fetch_sub(1, std::sync::atomic::Ordering::Release);
+}
+
+struct TrackingChunkSource(std::sync::Arc<TrackingChunkPool>);
+
+impl ntcp_buffer::TxChunkSource for TrackingChunkSource {
+    fn allocate(&mut self) -> Option<ntcp_buffer::TxChunk> {
+        let pool = &self.0;
+        let limit = pool.limit.load(std::sync::atomic::Ordering::Acquire);
+        let prev = pool
+            .live
+            .try_update(
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+                |cur| (cur < limit).then_some(cur + 1),
+            )
+            .ok()?;
+        let _ = prev;
+        pool.allocs
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut mem = std::mem::ManuallyDrop::new(Vec::<u8>::with_capacity(pool.chunk_size));
+        let ptr = mem.as_mut_ptr();
+        let cap = mem.capacity();
+        let ctx = Box::into_raw(Box::new(TrackingChunkCtx {
+            pool: pool.clone(),
+            buf: ptr,
+            cap,
+        }));
+        // SAFETY: valid writable buffer owned by `TrackingChunkCtx` until `release_tracking_chunk`.
+        Some(unsafe {
+            ntcp_buffer::TxChunk::from_raw_parts(
+                core::ptr::NonNull::new_unchecked(ptr),
+                pool.chunk_size as u32,
+                &TRACKING_VTABLE,
+                ctx.cast(),
+                0,
+            )
+        })
+    }
+
+    fn chunk_size(&self) -> usize {
+        self.0.chunk_size
+    }
+}
+
+#[test]
+fn stage2_complete_tcp_checksum_from_pseudo_parts_handles_odd_boundaries() {
+    let payload: Vec<u8> = (0..137).map(|i| (i * 37 + 11) as u8).collect();
+    let mut base_hdr = [0u8; 32];
+    base_hdr[0..4].copy_from_slice(&[0x1f, 0x90, 0xc3, 0x50]);
+    base_hdr[4..8].copy_from_slice(&0x1122_3344u32.to_be_bytes());
+    base_hdr[8..12].copy_from_slice(&0x5566_7788u32.to_be_bytes());
+    base_hdr[12] = 0x80;
+    base_hdr[13] = 0x18;
+    base_hdr[14..16].copy_from_slice(&65535u16.to_be_bytes());
+    // Seed non-inverted IPv4 pseudo-header sum in `[16..18]`.
+    base_hdr[16..18].copy_from_slice(&0x9abc_u16.to_be_bytes());
+    base_hdr[20..32].copy_from_slice(&[1, 1, 8, 10, 0, 0, 1, 2, 0, 0, 3, 4]);
+
+    let mut expected_hdr = base_hdr;
+    complete_tcp_checksum_from_pseudo(&mut expected_hdr, &payload);
+
+    // Split across odd, even, empty, and trailing-odd `TxPart::Chunk` boundaries.
+    let mut chunk = ntcp_buffer::TxChunk::heap(256);
+    assert_eq!(chunk.append(&payload), payload.len());
+    let parts = [
+        ntcp::TxPart::Chunk(ntcp_buffer::ChunkSlice::new(&chunk, 0..1).unwrap()),
+        ntcp::TxPart::Chunk(ntcp_buffer::ChunkSlice::new(&chunk, 1..1).unwrap()),
+        ntcp::TxPart::Chunk(ntcp_buffer::ChunkSlice::new(&chunk, 1..4).unwrap()),
+        ntcp::TxPart::Chunk(ntcp_buffer::ChunkSlice::new(&chunk, 4..11).unwrap()),
+        ntcp::TxPart::Chunk(ntcp_buffer::ChunkSlice::new(&chunk, 11..50).unwrap()),
+        ntcp::TxPart::Chunk(ntcp_buffer::ChunkSlice::new(&chunk, 50..51).unwrap()),
+        ntcp::TxPart::Chunk(ntcp_buffer::ChunkSlice::new(&chunk, 51..137).unwrap()),
+    ];
+    let mut multi_hdr = base_hdr;
+    complete_tcp_checksum_from_pseudo_parts(&mut multi_hdr, &parts);
+    assert_eq!(multi_hdr, expected_hdr);
+}
+
+#[test]
+fn stage2_chunk_unsent_queue_coalesce_sge_cap_compact_and_zero_leak() {
+    let backing = TrackingChunkPool::new(1024, 64);
+    let mut pool = FastPathChunkPool::new();
+    pool.ensure_source(|| Box::new(TrackingChunkSource(backing.clone())));
+    let mut q = ChunkUnsentQueue::new(0, 1, 100);
+    let mut reclaim = || Ok(0usize);
+
+    // Multiple small writes coalesce in-place inside one shared tail chunk.
+    let data: Vec<u8> = (0..10_000usize).map(|i| (i.wrapping_mul(13) & 0xff) as u8).collect();
+    for chunk in data[..2000].chunks(137) {
+        q.push_bytes(&mut pool, chunk, 100, &mut reclaim).unwrap();
+    }
+    assert_eq!(q.len(), 2000);
+    assert!(q.spans.len() <= 2, "adjacent tail writes must coalesce in-place");
+
+    // Push the remaining 8000 bytes (10 chunks total, > MAX_FAST_PATH_TX_PARTS=8).
+    q.push_bytes(&mut pool, &data[2000..], 200, &mut reclaim)
+        .unwrap();
+    assert_eq!(q.len(), 10_000);
+    let fit = q.max_bytes_within_parts(&pool, 10_000, MAX_FAST_PATH_TX_PARTS);
+    assert_eq!(fit, 8 * 1024);
+
+    // Verify `with_prefix_tx_parts` yields exact leading bytes in <= 8 Chunk parts.
+    let mut observed = Vec::new();
+    q.with_prefix_tx_parts(&pool, fit, |parts| {
+        assert!(parts.len() <= MAX_FAST_PATH_TX_PARTS);
+        for part in parts {
+            assert!(matches!(part, ntcp::TxPart::Chunk(_)));
+            observed.extend_from_slice(part.bytes());
+        }
+    });
+    assert_eq!(observed, &data[..fit]);
+
+    // Take 1-span (500 B), 2-span (1500 B), and many-span (6000 B) flights.
+    let mut s1 = q.take_prefix_flight_spans(&mut pool, 500);
+    assert!(matches!(s1, FlightSpans::One(_)));
+    let mut s2 = q.take_prefix_flight_spans(&mut pool, 1500);
+    assert!(matches!(s2, FlightSpans::Two(_)));
+    let mut s3 = q.take_prefix_flight_spans(&mut pool, 6000);
+    assert!(matches!(s3, FlightSpans::Many(_)));
+    assert_eq!(q.len(), 2000);
+
+    // Reject `compact_prefix` cleanly when requested length cannot fit in <= 8 chunks.
+    let tiny_backing = TrackingChunkPool::new(128, 32);
+    let mut tiny_pool = FastPathChunkPool::new();
+    tiny_pool.ensure_source(|| Box::new(TrackingChunkSource(tiny_backing.clone())));
+    let mut tq = ChunkUnsentQueue::new(0, 1, 100);
+    tq.push_bytes(&mut tiny_pool, &data[..1200], 100, &mut reclaim)
+        .unwrap();
+    assert!(matches!(
+        tq.compact_prefix(&mut tiny_pool, 1200, &mut reclaim),
+        Err(ChunkAllocError::Exhausted)
+    ));
+    assert_eq!(tq.len(), 1200);
+    tq.clear(&mut tiny_pool);
+    tiny_pool.release_tail();
+    assert_eq!(tiny_pool.live(), 0);
+    assert_eq!(tiny_backing.live(), 0);
+
+    // Release all spans & tail and verify zero leaked chunks.
+    s1.release_all(&mut pool);
+    s2.release_all(&mut pool);
+    s3.release_all(&mut pool);
+    q.clear(&mut pool);
+    pool.release_tail();
+    assert_eq!(pool.live(), 0);
+    assert_eq!(backing.live(), 0);
+}
+
+#[test]
+fn stage2_chunk_retx_partial_ack_multi_chunk_trim_and_age_pto() {
+    let backing = TrackingChunkPool::new(1024, 32);
+    let mut pool = FastPathChunkPool::new();
+    pool.ensure_source(|| Box::new(TrackingChunkSource(backing.clone())));
+    let mut q = ChunkUnsentQueue::new(0, 1, 1_000);
+    let mut reclaim = || Ok(0usize);
+
+    // Build a 3,000 B GSO flight spanning 3 separate 1024 B chunks (seg_mss = 1000).
+    let payload: Vec<u8> = (0..3_000usize).map(|i| (i & 0xff) as u8).collect();
+    q.push_bytes(&mut pool, &payload, 1_000, &mut reclaim)
+        .unwrap();
+    let spans = q.take_prefix_flight_spans(&mut pool, 3_000);
+    pool.release_tail();
+    let chunks_before_trim = backing.live();
+    assert_eq!(chunks_before_trim, 3);
+
+    let mut table = ChunkRetxTable::new();
+    table.try_reserve_for_push(4, 4).unwrap();
+    let node0 = table.push_flight(0, 10_000, 100, 3_100, 3_000, 1000, spans);
+    assert_eq!(table.live_count(), 1);
+    assert_eq!(table.conn_bytes(0), 3_000);
+    assert_eq!(table.oldest_live(), Some((node0, 0, 10_000)));
+
+    // Partial ACK trims 1,500 B -> leading chunk (1024 B) MUST be released immediately,
+    // remaining 1,500 B > seg_mss (1000) keeps `seg_mss = 1000`.
+    let has_more = table.retire_conn_acked(0, 1_600, 1, &mut pool);
+    assert!(has_more);
+    assert_eq!(table.live_count(), 1);
+    assert_eq!(table.conn_bytes(0), 1_500);
+    assert_eq!(backing.live(), 2, "fully-acked leading chunk must be released immediately");
+    let mut scratch = Vec::new();
+    let ranges = table
+        .prepare_handoff_scratch(&[node0], &pool, &mut scratch)
+        .unwrap();
+    let slice = table.flight_slice(node0, &pool, &scratch, ranges[0]);
+    assert_eq!(slice.seq_start, 1_600);
+    assert_eq!(slice.seq_end, 3_100);
+    assert_eq!(slice.seg_mss, 1000);
+    assert_eq!(slice.payload, &payload[1_500..]);
+
+    // Second partial ACK trims 1,000 B -> remaining 500 B <= seg_mss (1000) MUST demote
+    // `seg_mss` to 0 (scalar) and release the second chunk!
+    assert!(table.retire_conn_acked(0, 2_600, 1, &mut pool));
+    assert_eq!(table.conn_bytes(0), 500);
+    assert_eq!(backing.live(), 1);
+    let ranges2 = table
+        .prepare_handoff_scratch(&[node0], &pool, &mut scratch)
+        .unwrap();
+    let slice2 = table.flight_slice(node0, &pool, &scratch, ranges2[0]);
+    assert_eq!(slice2.seg_mss, 0, "remaining <= seg_mss must demote to scalar");
+    assert_eq!(slice2.payload, &payload[2_500..]);
+
+    // Out-of-order older flight on conn 1 (simulating cold->fast graduation).
+    let spans_old = pool
+        .alloc_flight_spans_from_slice(&payload[..512], false, &mut reclaim)
+        .unwrap();
+    pool.release_tail();
+    let _ = table.push_flight(1, 5_000, 10, 522, 512, 0, spans_old);
+    table.note_out_of_order_tx();
+    assert!(table.oldest_reached_floor(12_000, 5_000));
+    let mut expired = Vec::new();
+    let next_future = table.scan_floor_expired(
+        12_000,
+        5_000,
+        |_| false,
+        |slot| {
+            expired.push(slot);
+            true
+        },
+    );
+    assert_eq!(expired, vec![1]);
+    assert_eq!(next_future, Some(15_000));
+    assert_eq!(
+        table.earliest_exact_deadline(|slot, tx| Some(tx + if slot == 1 { 4_000 } else { 20_000 })),
+        Some(9_000)
+    );
+
+    // Full retirement releases all remaining chunks cleanly.
+    assert!(!table.retire_conn_acked(0, 3_100, 0, &mut pool));
+    table.commit_detach_conn_fifo(1, &mut pool);
+    assert_eq!(table.live_count(), 0);
+    assert_eq!(pool.live(), 0);
+    assert_eq!(backing.live(), 0);
+}
+
+#[test]
+fn stage2_sync_core_slot_to_cold_with_chunks_mixed_order_and_blocked_rollback() {
+    let client_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+    let server_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+    let c_addr = SocketAddr::new(client_ip, 40_000);
+    let s_addr = SocketAddr::new(server_ip, 7000);
+    let cfg = EndpointConfig {
+        max_connections: 4,
+        max_listeners: 2,
+        max_buffer_bytes: 512 * 1024,
+        connection: ConnectionConfig {
+            mss: 1460,
+            send_capacity: 65_536,
+            receive_capacity: 65_536,
+            timestamps: true,
+            sack: true,
+            rack: true,
+            tlp: true,
+            ecn: true,
+            ecn_initiate: false,
+            rto_min_us: 200_000,
+            tcp_checksum_offload: false,
+            nagle: false,
+            delayed_ack_us: 40_000,
+            ..ConnectionConfig::default()
+        },
+        ..EndpointConfig::default()
+    };
+    let mut now = 1_000_000u64;
+    let mut server = Endpoint::for_local_address(cfg.clone(), [1; 32], now, server_ip).unwrap();
+    server.fast_path_set_max_flight_payload(u16::MAX);
+    let mut client = Endpoint::for_local_address(cfg, [2; 32], now, client_ip).unwrap();
+
+    let listener = server.listen(s_addr, 4).unwrap();
+    let c_id = client.connect(now, c_addr, s_addr).unwrap();
+    let mut out = [0u8; 2048];
+    let drain = |ep: &mut Endpoint, at: u64, buf: &mut [u8; 2048]| {
+        let mut pkts = Vec::new();
+        for _ in 0..32 {
+            let polled = ep.poll_transmit(at, buf, 16).unwrap();
+            if let Some(pkt) = polled.packet {
+                pkts.push((pkt.ip, buf[..pkt.len].to_vec()));
+            }
+            if !polled.more_work {
+                break;
+            }
+        }
+        pkts
+    };
+    for _ in 0..6 {
+        now += 100;
+        for (ip, pkt) in drain(&mut client, now, &mut out) {
+            server.input(now, ip, &pkt).unwrap();
+        }
+        now += 100;
+        for (ip, pkt) in drain(&mut server, now, &mut out) {
+            client.input(now, ip, &pkt).unwrap();
+        }
+    }
+    let s_id = server.accept(listener).unwrap();
+    let core_slot = s_id.index() as u32;
+    server.fast_path_set_egress(s_id, 1, 1480);
+    assert!(server.fast_path_slot_hot(core_slot).unwrap().fast_ok());
+
+    let mut ring = FastPathRetxRing::try_new_with_capacity(64, 64).unwrap();
+    let mut fifo = ConnTxFifo::default();
+    let backing = TrackingChunkPool::new(1024, 32);
+    let mut chunk_pool = FastPathChunkPool::new();
+    chunk_pool.ensure_source(|| Box::new(TrackingChunkSource(backing.clone())));
+    let mut chunk_retx = ChunkRetxTable::new();
+    chunk_retx.try_reserve_for_push(4, 4).unwrap();
+    let mut reclaim = || Ok(0usize);
+
+    // 1. Small scalar flight #1 in `FastPathRetxRing` (200 B).
+    let eff_mss = server.fast_path_slot_hot(core_slot).unwrap().mss;
+    let gso_len = usize::from(eff_mss) * 2;
+    let p1 = vec![0xAAu8; 200];
+    let mut hdr = [0u8; 32];
+    now += 1_000;
+    let prep1 = server
+        .fast_path_tx_multi_prepare_pipelined(
+            core_slot,
+            now,
+            now as u32,
+            (now / 1_000) as u32,
+            200,
+            eff_mss,
+            false,
+            false,
+            gso_len as u32,
+            0,
+            0,
+            &mut hdr,
+        )
+        .unwrap();
+    let seq1_s = prep1.seq_start;
+    let seq1_e = prep1.seq_end;
+    let _ = server.fast_path_tx_multi_commit_pipelined(prep1);
+    ring.alloc_slot_for_conn(&mut fifo, core_slot, now, seq1_s, seq1_e, &p1);
+
+    // 2. Multi-chunk GSO flight #2 in `ChunkRetxTable` (2 * eff_mss).
+    let p2: Vec<u8> = (0..gso_len).map(|i| ((i * 7 + 3) & 0xff) as u8).collect();
+    now += 1_000;
+    let prep2 = server
+        .fast_path_tx_multi_prepare_pipelined(
+            core_slot,
+            now,
+            now as u32,
+            (now / 1_000) as u32,
+            gso_len as u32,
+            eff_mss,
+            true,
+            true,
+            0,
+            0,
+            0,
+            &mut hdr,
+        )
+        .unwrap();
+    let seq2_s = prep2.seq_start;
+    let seq2_e = prep2.seq_end;
+    let _ = server.fast_path_tx_multi_commit_pipelined(prep2);
+    let spans2 = chunk_pool
+        .alloc_flight_spans_from_slice(&p2, false, &mut reclaim)
+        .unwrap();
+    chunk_pool.release_tail();
+    chunk_retx.push_flight(core_slot, now, seq2_s, seq2_e, gso_len as u32, eff_mss, spans2);
+
+    // Exhaust endpoint BufferMemory so atomic handoff MUST return `Blocked`.
+    server.set_embedding_charge(512 * 1024);
+    let mut delack_slot = FAST_PATH_NONE_U16;
+    let mut handoff = HandoffTracker::try_new(4).unwrap();
+    let mut scratch = Vec::new();
+    let blocked = sync_core_slot_to_cold_with_chunks(
+        &mut server,
+        Some(&mut ring),
+        Some(&mut fifo),
+        &mut chunk_retx,
+        &mut chunk_pool,
+        &mut scratch,
+        None,
+        None,
+        Some(&mut delack_slot),
+        &mut handoff,
+        core_slot,
+        now + 1_000,
+    );
+    assert_eq!(blocked, HandoffOutcome::Blocked);
+    // BOTH ring prefix and chunk suffix MUST remain completely intact!
+    assert_eq!(ring.live_count(), 1);
+    assert!(!fifo.is_empty());
+    assert_eq!(chunk_retx.live_count(), 1);
+    assert_eq!(chunk_retx.conn_bytes(core_slot), gso_len);
+    assert!(backing.live() > 0);
+
+    // Release budget pressure -> retry handoff -> succeeds atomically!
+    server.set_embedding_charge(0);
+    now += 2_000;
+    let synced = sync_core_slot_to_cold_with_chunks(
+        &mut server,
+        Some(&mut ring),
+        Some(&mut fifo),
+        &mut chunk_retx,
+        &mut chunk_pool,
+        &mut scratch,
+        None,
+        None,
+        Some(&mut delack_slot),
+        &mut handoff,
+        core_slot,
+        now,
+    );
+    assert!(matches!(
+        synced,
+        HandoffOutcome::Synced {
+            tx_injected: true,
+            ..
+        }
+    ));
+    assert_eq!(ring.live_count(), 0);
+    assert!(fifo.is_empty());
+    assert_eq!(chunk_retx.live_count(), 0);
+    assert_eq!(chunk_pool.live(), 0);
+    assert_eq!(backing.live(), 0);
+
+    // Cold connection owns all 3 wire segments (1 scalar + 2-seg GSO = `200 + gso_len` B)
+    // and retransmits exact `[p1, p2]`!
+    let total_len = 200 + gso_len;
+    let info = server.transport_info(s_id).unwrap();
+    assert_eq!(info.unacked, 3);
+    assert_eq!(server.send_progress(s_id).unwrap().queued_end, total_len as u64);
+    let mut got = Vec::new();
+    let mut rbuf = [0u8; 4096];
+    for _ in 0..32 {
+        now += 50_000;
+        let _ = server.on_timeout(now, 16);
+        for (ip, pkt) in drain(&mut server, now, &mut out) {
+            client.input(now, ip, &pkt).unwrap();
+        }
+        while let Ok(n) = client.read(c_id, &mut rbuf) {
+            if n == 0 {
+                break;
+            }
+            got.extend_from_slice(&rbuf[..n]);
+        }
+        for (ip, pkt) in drain(&mut client, now, &mut out) {
+            server.input(now, ip, &pkt).unwrap();
+        }
+        if got.len() == total_len && server.transport_info(s_id).unwrap().unacked == 0 {
+            break;
+        }
+    }
+    let mut expected = Vec::with_capacity(total_len);
+    expected.extend_from_slice(&p1);
+    expected.extend_from_slice(&p2);
+    assert_eq!(got, expected);
+}

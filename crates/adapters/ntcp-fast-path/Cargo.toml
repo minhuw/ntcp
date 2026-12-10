@@ -9,5 +9,6 @@ description = "Shared adapter-agnostic RPC fast-path rings, staging queues, chec
 
 [dependencies]
 ntcp = { path = "../../stacks/ntcp", version = "0.0.1" }
+ntcp-buffer = { path = "../../net/ntcp-buffer", version = "0.0.1" }
 ntcp-host = { path = "../../stacks/ntcp-host", version = "0.0.1" }
 ntcp-io = { path = "../../io/ntcp-io", version = "0.0.1" }

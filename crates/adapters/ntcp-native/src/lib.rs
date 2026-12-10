@@ -1395,6 +1395,16 @@ impl<P: PacketIo> Network<P> {
             }
         }
         let fast_path = if Self::should_enable_fast_path(&config, &io) {
+            let max_flight_payload = if segmentation.is_some() {
+                u16::MAX
+            } else {
+                config
+                    .mtu
+                    .saturating_sub(40)
+                    .clamp(fast_path::FAST_PATH_RETX_SLOT_BYTES as u32, u32::from(u16::MAX))
+                    as u16
+            };
+            endpoint.fast_path_set_max_flight_payload(max_flight_payload);
             let rx_frame_truesize = io.rx_frame_truesize().unwrap_or(0);
             if rx_frame_truesize != 0 {
                 endpoint.fast_path_set_rx_frame_truesize(rx_frame_truesize);

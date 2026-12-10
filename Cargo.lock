@@ -147,6 +147,7 @@ name = "ntcp-fast-path"
 version = "0.0.1"
 dependencies = [
  "ntcp",
+ "ntcp-buffer",
  "ntcp-host",
  "ntcp-io",
 ]

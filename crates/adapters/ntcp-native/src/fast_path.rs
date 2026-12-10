@@ -30,14 +30,16 @@ use ntcp_host::{
 };
 use ntcp_io::{
     FastPathTxFlags, PacketLayer, RX_BURST_MAX, RxBurstSlot, RxChecksum, RxFrame,
-    TcpSegmentationError, TcpSegmentationRequest, TransmitError, TxOutcome,
+    TcpSegmentationRequest, TransmitError, TransmitRequest, TxOutcome,
 };
 use ntcp_fast_path::{
-    ConnTxFifo, HandoffOutcome, HandoffTracker, LazyFastPathDelayedAckRing, LazyFastPathRetxRing,
-    PendingFastRx, PendingIcmpPtb, FAST_PATH_DELACK_MAX_SLOTS, FastPathClockCache,
-    complete_tcp_checksum_from_pseudo, copy_small_slice, ipv4_header_checksum_20b, prefetch_t0,
-    promoted_tcp_is_pure_ack, raw_eth_ipv4_tcp_demux_key, raw_ipv4_icmp_quoted_tcp_demux_key,
-    raw_ipv4_tcp_demux_key, sync_core_slot_to_cold, ticks_from_us,
+    ChunkAllocError, ChunkRetxTable, ChunkUnsentQueue, ConnTxFifo, FAST_PATH_DELACK_MAX_SLOTS,
+    FastPathChunkPool, FastPathClockCache, HandoffOutcome, HandoffTracker,
+    LazyFastPathDelayedAckRing, LazyFastPathRetxRing, MAX_FAST_PATH_TX_PARTS, PendingFastRx,
+    PendingIcmpPtb, complete_tcp_checksum_from_pseudo, complete_tcp_checksum_from_pseudo_parts,
+    copy_small_slice, ipv4_header_checksum_20b, prefetch_t0, promoted_tcp_is_pure_ack,
+    raw_eth_ipv4_tcp_demux_key, raw_ipv4_icmp_quoted_tcp_demux_key, raw_ipv4_tcp_demux_key,
+    sync_core_slot_to_cold_with_chunks, ticks_from_us,
 };
 pub use ntcp_fast_path::{FAST_PATH_RETX_MAX_SLOTS as FAST_PATH_RETX_SLOTS, FAST_PATH_RETX_SLOT_BYTES};
 use std::{collections::VecDeque, io, net::{IpAddr, SocketAddr}, ptr};
@@ -365,6 +367,9 @@ pub struct FastPathStats {
     pub retx_ring_peak_slots: u32,
     /// Current live unacked flights held in `FastPathRetxRing`.
     pub retx_ring_live: u32,
+    /// Current live unacked logical flights held in `ChunkRetxTable` (GSO super-segments
+    /// and jumbo / mixed-connection chunk-backed scalar segments).
+    pub chunk_retx_live: u32,
     /// Fast-path logical writes / replies accepted (before TX coalescing).
     pub tx_fast_writes: u64,
     /// Wire packets actually emitted by the fast TX path.
@@ -561,15 +566,10 @@ const _: () = {
     assert!(core::mem::size_of::<PendingTxMeta>() == 32);
 };
 
-/// Lazily allocated per-connection unsent TX FIFO for multi-segment (`> 1 MSS`),
-/// cwnd/window-limited, paced, or Nagle/SWS-held writes on `FAST_PATH_OK`
-/// connections so bulk/streaming flows stay on the fast path without oscillation.
-pub(crate) struct FastPathUnsentQueue {
-    pub(crate) conn_slot: u32,
-    pub(crate) generation: u64,
-    pub(crate) bytes: VecDeque<u8>,
-    pub(crate) last_now: Instant,
-}
+/// Lazily allocated chunk-backed per-connection unsent TX FIFO for multi-segment
+/// (`> 1 MSS`), jumbo scalar, cwnd/window-limited, paced, or Nagle/SWS-held writes
+/// on `FAST_PATH_OK` connections so bulk/streaming flows stay zero-copy on the fast path.
+pub(crate) type FastPathUnsentQueue = ChunkUnsentQueue;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum UnsentTxStatus {
@@ -712,25 +712,29 @@ pub(crate) struct FastPathState {
     /// Per-`core_slot` egress epoch for which `host.fast_path_prepare_egress`
     /// already published `neigh_id` to `endpoint` (0 = unprepared / invalidated).
     pub(crate) conn_egress_epoch: Vec<u32>,
-    /// Per-`core_slot` graduation and Nagle flags (`FAST_PATH_CONN_HAS_UNSENT`,
-    /// `FAST_PATH_CONN_FLOW_MARK_TRIED`, `FAST_PATH_CONN_NODELAY`, `FAST_PATH_CONN_NODELAY_PUSH`,
-    /// `FAST_PATH_CONN_WRITE_WAITING`).
-    pub(crate) conn_fast_path_flags: Vec<u8>,
+    /// Per-`core_slot` graduation, chunk-retx, and Nagle flags (`FAST_PATH_CONN_*`).
+    pub(crate) conn_fast_path_flags: Vec<u16>,
     /// Number of connections currently marked `FAST_PATH_CONN_WRITE_WAITING` (0 on
     /// RPC/RX workloads so hot ACK paths skip `self.connections[conn_slot]` loads).
     pub(crate) write_waiting_live: u32,
-    /// Maximum connection slot capacity (for lazy `conn_unsent_tx` table sizing).
+    /// Maximum connection slot capacity (for lazy `conn_unsent_tx` / `chunk_retx` sizing).
     pub(crate) max_connections: usize,
-    /// Lazily allocated per-`core_slot` unsent multi-segment/bulk TX FIFO (`Vec::new()`
-    /// until the first connection queues unsent multi-seg/window/pacing-held bytes).
+    /// Lazily initialized zero-copy `TxChunk` pool isolated from `Endpoint::tx_pool`
+    /// (zero allocations and zero `io.tx_chunk_source()` calls on small-RPC workloads).
+    pub(crate) chunk_pool: FastPathChunkPool,
+    /// Lazily allocated chunk-backed retransmit flight table (1 entry per jumbo
+    /// scalar or GSO super-segment, with O(1) global age list for PTO/TLP).
+    pub(crate) chunk_retx: ChunkRetxTable,
+    /// Lazily allocated per-`core_slot` chunk-backed unsent TX FIFO (`Vec::new()`
+    /// until the first connection queues unsent multi-seg/jumbo/window/pacing-held bytes).
     pub(crate) conn_unsent_tx: Vec<Option<Box<FastPathUnsentQueue>>>,
     /// Compact deduplicated list of `core_slot`s with non-empty `conn_unsent_tx`.
     pub(crate) unsent_tx_conns: Vec<u32>,
     /// Total queued bytes across all `conn_unsent_tx` queues (for O(1) `BufferMemory` rule).
     pub(crate) unsent_tx_total_bytes: usize,
-    /// Reusable lazily-allocated contiguous scratch buffer for GSO/TSO aggregates
-    /// (zero bytes allocated on scalar / RPC workloads).
-    pub(crate) gso_tx_scratch: Vec<u8>,
+    /// Reusable lazily-allocated scratch buffer for materializing multi-span chunk
+    /// flights during cold handoff (zero bytes allocated on scalar / single-span paths).
+    pub(crate) handoff_payload_scratch: Vec<u8>,
     /// Connections whose cold handoff (`fast_path_inject_flights` or
     /// `fast_path_inject_unread_rx_batch`) failed due to memory pressure and must be
     /// retried non-destructively before cold ingress/writes proceed.
@@ -778,6 +782,8 @@ pub(crate) struct FastPathState {
     pub(crate) pending_fast_rx_count: usize,
     /// Replies staged via `transmit_fast_path_copy_staged` since the last flush.
     pub(crate) tx_staged_since_flush: usize,
+    /// GSO / jumbo-scalar packets submitted via `io.transmit_packet` since the last flush.
+    pub(crate) tx_packet_staged: usize,
     /// Auto-flush threshold in staged replies (`1..=32`, default 8).
     pub(crate) tx_flush_threshold: usize,
     /// Whether `Host::fast_path_egress_table()` validated clean at burst entry (A4).
@@ -874,7 +880,7 @@ impl FastPathState {
         conn_fast_path_flags
             .try_reserve_exact(max_connections)
             .map_err(|_| Error::Capacity)?;
-        conn_fast_path_flags.resize(max_connections, 0u8);
+        conn_fast_path_flags.resize(max_connections, 0u16);
 
         let mut fast_rx_slots = Vec::new();
         fast_rx_slots
@@ -928,10 +934,12 @@ impl FastPathState {
             conn_fast_path_flags,
             write_waiting_live: 0,
             max_connections,
+            chunk_pool: FastPathChunkPool::new(),
+            chunk_retx: ChunkRetxTable::new(),
             conn_unsent_tx: Vec::new(),
             unsent_tx_conns: Vec::new(),
             unsent_tx_total_bytes: 0,
-            gso_tx_scratch: Vec::new(),
+            handoff_payload_scratch: Vec::new(),
             handoff,
             egress_epoch: 1,
             burst_active: false,
@@ -950,6 +958,7 @@ impl FastPathState {
             pending_fast_rx,
             pending_fast_rx_count: 0,
             tx_staged_since_flush: 0,
+            tx_packet_staged: 0,
             tx_flush_threshold: FAST_PATH_TX_AUTO_FLUSH_THRESHOLD,
             egress_valid: false,
             tx_ipv4_offload,
@@ -1141,6 +1150,107 @@ impl FastPathState {
     }
 
     #[inline(always)]
+    pub(crate) fn conn_has_chunk_retx(&self, core_slot: u32) -> bool {
+        self.chunk_retx.live_count() != 0
+            && self
+                .conn_fast_path_flags
+                .get(core_slot as usize)
+                .is_some_and(|&f| (f & FAST_PATH_CONN_HAS_CHUNK_RETX) != 0)
+    }
+
+    #[inline(always)]
+    pub(crate) fn set_conn_has_chunk_retx(&mut self, core_slot: u32) {
+        if let Some(f) = self.conn_fast_path_flags.get_mut(core_slot as usize) {
+            *f |= FAST_PATH_CONN_HAS_CHUNK_RETX;
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn clear_conn_has_chunk_retx(&mut self, core_slot: u32) {
+        if let Some(f) = self.conn_fast_path_flags.get_mut(core_slot as usize) {
+            *f &= !FAST_PATH_CONN_HAS_CHUNK_RETX;
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn retire_conn_chunk_acked(
+        &mut self,
+        core_slot: u32,
+        acked_to: u32,
+        in_flight_segs: u16,
+    ) {
+        let idx = core_slot as usize;
+        if self
+            .conn_fast_path_flags
+            .get(idx)
+            .is_none_or(|&f| (f & FAST_PATH_CONN_HAS_CHUNK_RETX) == 0)
+        {
+            return;
+        }
+        let still_has = self.chunk_retx.retire_conn_acked(
+            core_slot,
+            acked_to,
+            in_flight_segs,
+            &mut self.chunk_pool,
+        );
+        if !still_has {
+            self.conn_fast_path_flags[idx] &= !FAST_PATH_CONN_HAS_CHUNK_RETX;
+            if self.chunk_retx.live_count() == 0 && self.unsent_tx_total_bytes == 0 {
+                self.chunk_pool.release_idle_tail();
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn discard_chunk_retx_for_core(&mut self, core_slot: u32) {
+        if !self.conn_has_chunk_retx(core_slot) {
+            return;
+        }
+        self.chunk_retx
+            .commit_detach_conn_fifo(core_slot, &mut self.chunk_pool);
+        self.clear_conn_has_chunk_retx(core_slot);
+        if self.chunk_retx.live_count() == 0 && self.unsent_tx_total_bytes == 0 {
+            self.chunk_pool.release_idle_tail();
+        }
+    }
+
+    /// Release every `ChunkRef` in `conn_unsent_tx`, `chunk_retx`, and `chunk_pool`'s tail.
+    pub(crate) fn release_all_chunks(&mut self) {
+        for q_opt in &mut self.conn_unsent_tx {
+            if let Some(q) = q_opt.as_deref_mut() {
+                q.clear(&mut self.chunk_pool);
+            }
+        }
+        self.conn_unsent_tx.clear();
+        self.unsent_tx_conns.clear();
+        self.unsent_tx_total_bytes = 0;
+        self.chunk_retx.clear_all(&mut self.chunk_pool);
+        for f in &mut self.conn_fast_path_flags {
+            *f &= !(FAST_PATH_CONN_HAS_UNSENT | FAST_PATH_CONN_HAS_CHUNK_RETX);
+        }
+        self.chunk_pool.release_tail();
+    }
+
+    /// Exact byte demand to pass to `Endpoint::fast_path_tx_memory_ok`, including
+    /// all queued chunk-unsent bytes, all live chunk-retx bytes across connections,
+    /// and any ring-only in-flight bytes of `core_slot`.
+    #[inline]
+    pub(crate) fn fast_path_tx_mem_need(
+        &self,
+        core_slot: u32,
+        hot_flight_bytes: u32,
+        extra_bytes: usize,
+    ) -> usize {
+        let conn_chunk_bytes = self.chunk_retx.conn_bytes(core_slot);
+        let conn_ring_bytes = (hot_flight_bytes as usize).saturating_sub(conn_chunk_bytes);
+        self.unsent_tx_total_bytes
+            .saturating_add(self.chunk_retx.total_bytes())
+            .saturating_add(conn_ring_bytes)
+            .saturating_add(extra_bytes)
+    }
+
+    #[inline(always)]
     pub(crate) fn conn_has_unsent_tx(&self, core_slot: u32) -> bool {
         !self.unsent_tx_conns.is_empty()
             && self
@@ -1157,59 +1267,54 @@ impl FastPathState {
         self.conn_unsent_tx
             .get(core_slot as usize)
             .and_then(|o| o.as_deref())
-            .map_or(0, |q| q.bytes.len())
+            .map_or(0, |q| q.len())
     }
 
     #[inline]
-    pub(crate) fn push_unsent_tx(
+    pub(crate) fn push_unsent_tx<P: PacketIo>(
         &mut self,
         id: ConnId,
         core_slot: u32,
         data: &[u8],
         now: Instant,
-    ) -> bool {
+        io: &mut P,
+    ) -> core::result::Result<(), ChunkAllocError> {
         if data.is_empty() {
-            return true;
+            return Ok(());
         }
         let idx = core_slot as usize;
         if self.conn_unsent_tx.len() < self.max_connections {
             let need = self.max_connections - self.conn_unsent_tx.len();
             if self.conn_unsent_tx.try_reserve_exact(need).is_err() {
-                return false;
+                return Err(ChunkAllocError::OutOfMemory);
             }
-            self.conn_unsent_tx.resize_with(self.max_connections, || None);
+            self.conn_unsent_tx
+                .resize_with(self.max_connections, || None);
         }
         let need_register = (self.conn_fast_path_flags[idx] & FAST_PATH_CONN_HAS_UNSENT) == 0;
         if need_register && self.unsent_tx_conns.try_reserve(1).is_err() {
-            return false;
+            return Err(ChunkAllocError::OutOfMemory);
         }
+        self.chunk_pool.ensure_source(|| io.tx_chunk_source());
         let entry = &mut self.conn_unsent_tx[idx];
         if entry.is_none() {
-            let mut bytes = VecDeque::new();
-            if bytes.try_reserve(data.len()).is_err() {
-                return false;
-            }
-            *entry = Some(Box::new(FastPathUnsentQueue {
-                conn_slot: id.slot as u32,
-                generation: id.generation,
-                bytes,
-                last_now: now,
-            }));
+            *entry = Some(Box::new(FastPathUnsentQueue::new(
+                id.slot as u32,
+                id.generation,
+                now,
+            )));
         }
         let q = entry.as_deref_mut().unwrap();
-        if q.bytes.try_reserve(data.len()).is_err() {
-            return false;
-        }
+        let mut reclaim = || io.reclaim_transmit(usize::MAX);
+        q.push_bytes(&mut self.chunk_pool, data, now, &mut reclaim)?;
         q.conn_slot = id.slot as u32;
         q.generation = id.generation;
-        q.last_now = q.last_now.max(now);
-        q.bytes.extend(data);
         self.unsent_tx_total_bytes = self.unsent_tx_total_bytes.saturating_add(data.len());
         if need_register {
             self.conn_fast_path_flags[idx] |= FAST_PATH_CONN_HAS_UNSENT;
             self.unsent_tx_conns.push(core_slot);
         }
-        true
+        Ok(())
     }
 
     #[inline]
@@ -1219,31 +1324,16 @@ impl FastPathState {
             .conn_unsent_tx
             .get(idx)
             .and_then(|o| o.as_deref())
-            .is_none_or(|q| q.bytes.is_empty());
+            .is_none_or(|q| q.is_empty());
         if is_empty && (self.conn_fast_path_flags[idx] & FAST_PATH_CONN_HAS_UNSENT) != 0 {
             self.conn_fast_path_flags[idx] &= !FAST_PATH_CONN_HAS_UNSENT;
             if let Some(pos) = self.unsent_tx_conns.iter().position(|&cs| cs == core_slot) {
                 self.unsent_tx_conns.swap_remove(pos);
             }
+            if self.unsent_tx_total_bytes == 0 && self.chunk_retx.live_count() == 0 {
+                self.chunk_pool.release_idle_tail();
+            }
         }
-    }
-
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn take_unsent_tx(&mut self, core_slot: u32) -> Option<Box<FastPathUnsentQueue>> {
-        if !self.conn_has_unsent_tx(core_slot) {
-            return None;
-        }
-        let idx = core_slot as usize;
-        self.conn_fast_path_flags[idx] &= !FAST_PATH_CONN_HAS_UNSENT;
-        if let Some(pos) = self.unsent_tx_conns.iter().position(|&cs| cs == core_slot) {
-            self.unsent_tx_conns.swap_remove(pos);
-        }
-        let taken = self.conn_unsent_tx.get_mut(idx).and_then(Option::take);
-        if let Some(q) = taken.as_deref() {
-            self.unsent_tx_total_bytes = self.unsent_tx_total_bytes.saturating_sub(q.bytes.len());
-        }
-        taken
     }
 
     #[inline]
@@ -1257,8 +1347,11 @@ impl FastPathState {
             self.unsent_tx_conns.swap_remove(pos);
         }
         if let Some(Some(q)) = self.conn_unsent_tx.get_mut(idx) {
-            self.unsent_tx_total_bytes = self.unsent_tx_total_bytes.saturating_sub(q.bytes.len());
-            q.bytes.clear();
+            self.unsent_tx_total_bytes = self.unsent_tx_total_bytes.saturating_sub(q.len());
+            q.clear(&mut self.chunk_pool);
+        }
+        if self.unsent_tx_total_bytes == 0 && self.chunk_retx.live_count() == 0 {
+            self.chunk_pool.release_idle_tail();
         }
     }
 
@@ -1423,21 +1516,38 @@ impl FastPathState {
     }
 }
 
+impl Drop for FastPathState {
+    fn drop(&mut self) {
+        self.release_all_chunks();
+        if !std::thread::panicking() {
+            debug_assert_eq!(
+                self.chunk_pool.live(),
+                0,
+                "FastPathState dropped with live FastPathChunkPool ChunkRefs"
+            );
+        }
+    }
+}
+
 /// Bit flags in `FastPathState::conn_fast_path_flags`.
-const FAST_PATH_CONN_HAS_UNSENT: u8 = 1 << 0;
-const FAST_PATH_CONN_FLOW_MARK_TRIED: u8 = 1 << 1;
-const FAST_PATH_CONN_NODELAY: u8 = 1 << 2;
-const FAST_PATH_CONN_NODELAY_PUSH: u8 = 1 << 3;
-const FAST_PATH_CONN_WRITE_WAITING: u8 = 1 << 4;
+const FAST_PATH_CONN_HAS_UNSENT: u16 = 1 << 0;
+const FAST_PATH_CONN_FLOW_MARK_TRIED: u16 = 1 << 1;
+const FAST_PATH_CONN_NODELAY: u16 = 1 << 2;
+const FAST_PATH_CONN_NODELAY_PUSH: u16 = 1 << 3;
+const FAST_PATH_CONN_WRITE_WAITING: u16 = 1 << 4;
 /// Connection outgrew the 1,024-flight fast window (`EffectiveWindowTooLarge`).
 /// Suppresses mid-stream bulk write re-graduation oscillation until `set_send_buffer`,
 /// an idle interactive read, or connection close.
-const FAST_PATH_CONN_HIGH_BDP: u8 = 1 << 5;
+const FAST_PATH_CONN_HIGH_BDP: u16 = 1 << 5;
 /// Connection is currently counted in `Network::fast_path_write_grad_candidates`.
-const FAST_PATH_CONN_WRITE_GRAD_TRACKED: u8 = 1 << 6;
+const FAST_PATH_CONN_WRITE_GRAD_TRACKED: u16 = 1 << 6;
 /// Already ran `fast_path_diagnose_graduate_reject` during the current cold episode
 /// so streaming cold writes don't repeat `.text.unlikely` rejection diagnostics.
-const FAST_PATH_CONN_REJECT_LOGGED: u8 = 1 << 7;
+const FAST_PATH_CONN_REJECT_LOGGED: u16 = 1 << 7;
+/// Connection holds >= 1 live flight in `FastPathState::chunk_retx` (strictly
+/// newer than any `conn_tx_fifo` ring flights). Gated behind `chunk_retx.live_count() != 0`
+/// so small-RPC workloads incur zero extra loads.
+const FAST_PATH_CONN_HAS_CHUNK_RETX: u16 = 1 << 8;
 
 /// Clear A1 side tables, fast-RX slots, pending queues, TX FIFO bits, and A6
 /// hardware flow mark when a released connection is reclaimed while `endpoint`
@@ -1468,6 +1578,7 @@ pub(crate) fn clear_fast_path_reclaimed_slot<P: PacketIo>(
     let _ = fast_path.clear_conn_pending_rx(conn_slot);
     fast_path.clear_delack_slot(core_slot);
     fast_path.discard_pending_tx_for_core(core_slot);
+    fast_path.discard_chunk_retx_for_core(core_slot);
     if let Some(fifo) = fast_path.conn_tx_fifo.get_mut(cidx)
         && !fifo.is_empty()
         && let Some(ring) = fast_path.retx_ring.as_mut()
@@ -1559,6 +1670,7 @@ impl<P: PacketIo> Network<P> {
             s.retx_ring_slots = active_cap;
             s.retx_ring_peak_slots = fp.retx_ring_peak_slots.max(active_cap);
             s.retx_ring_live = u32::from(fp.retx_ring.live_count());
+            s.chunk_retx_live = fp.chunk_retx.live_count().min(u32::MAX as usize) as u32;
             s
         });
         stats.active_flows = self.endpoint.fast_path_active_count().min(u32::MAX as usize) as u32;
@@ -1753,7 +1865,9 @@ impl<P: PacketIo> Network<P> {
                 || fp.pending_fast_rx_count != 0
                 || fp.pending_tx_live != 0
                 || fp.tx_staged_since_flush != 0
+                || fp.tx_packet_staged != 0
                 || fp.retx_ring.live_count() != 0
+                || fp.chunk_retx.live_count() != 0
                 || fp.delack_ring.live_count() != 0
                 || !fp.unsent_tx_conns.is_empty()
                 || !fp.pending_imm_acks.is_empty()
@@ -1788,6 +1902,16 @@ impl<P: PacketIo> Network<P> {
                 self.fast_path_write_grad_candidates -= 1;
             }
         }
+    }
+
+    #[inline]
+    fn fast_path_high_bdp_flight_threshold(&self, eff_mss: u16) -> u32 {
+        let max_flight = if self.segmentation.is_some() {
+            u32::from(self.endpoint.fast_path_max_flight_payload())
+        } else {
+            u32::from(eff_mss)
+        };
+        u32::from(FAST_PATH_MAX_PIPE_FLIGHT).saturating_mul(max_flight) / 2
     }
 
     #[inline]
@@ -1946,6 +2070,7 @@ impl<P: PacketIo> Network<P> {
         self.fast_path_active_flag
             && self.fast_path.as_ref().is_some_and(|r| {
                 r.tx_staged_since_flush != 0
+                    || r.tx_packet_staged != 0
                     || r.pending_tx_live != 0
                     || !r.pending_imm_acks.is_empty()
                     || (r.burst_immediate_ack_mask & !r.burst_replied_mask) != 0
@@ -2074,6 +2199,7 @@ impl<P: PacketIo> Network<P> {
         self.set_conn_write_grad_candidate(core_slot as usize, false);
         let fast_path = self.fast_path.as_deref_mut().unwrap();
         fast_path.discard_unsent_tx_for_core(core_slot);
+        fast_path.discard_chunk_retx_for_core(core_slot);
         fast_path.native_to_core[conn_slot] = FastNativeMeta {
             generation,
             read_cursor_delta: 0,
@@ -2295,7 +2421,7 @@ impl<P: PacketIo> Network<P> {
             return false;
         };
         let idx = core_slot as usize;
-        if fast_path.conn_has_pending_tx(core_slot) || fast_path.conn_has_unsent_tx(core_slot) {
+        if fast_path.conn_has_pending_tx(core_slot) || fast_path.conn_has_chunk_retx(core_slot) {
             return true;
         }
         if fast_path.conn_tx_fifo.get(idx).is_some_and(|f| !f.is_empty()) {
@@ -2631,10 +2757,6 @@ impl<P: PacketIo> Network<P> {
             }
             fast_path.clear_pending_tx_slot(slot_idx);
         }
-        let mut unsent_q = self
-            .fast_path
-            .as_deref_mut()
-            .and_then(|r| r.take_unsent_tx(core_slot));
         #[allow(unsafe_code)]
         // SAFETY: `pending_local[..pending_len]` was initialized when `pending_len != 0`.
         let pending_slice = unsafe {
@@ -2667,8 +2789,8 @@ impl<P: PacketIo> Network<P> {
         // Discard unread fast-RX frames of a closed/aborted/stale connection
         // before invoking the shared atomic handoff state machine. For live
         // connections, materialize any copybreak `small_rx` bytes onto the
-        // front of `pending_fast_rx` so `sync_core_slot_to_cold` injects all
-        // unread bytes atomically in strict FIFO order.
+        // front of `pending_fast_rx` so `sync_core_slot_to_cold_with_chunks`
+        // injects all unread bytes atomically in strict FIFO order.
         let (rx_conn_slot, had_live_pending_rx) = if let Some(conn_slot) = conn_slot_opt {
             let has_pending = self.fast_path.as_ref().unwrap().pending_fast_rx_count != 0
                 && self.fast_path.as_ref().unwrap().conn_has_pending_rx(conn_slot);
@@ -2697,17 +2819,7 @@ impl<P: PacketIo> Network<P> {
                         if pending_len != 0 {
                             self.spill_pending_fast_path_tx(pending_id, core_slot, pending_slice);
                         }
-                        if let Some(mut q) = unsent_q.take()
-                            && !q.bytes.is_empty()
-                        {
-                            let qid = ConnId {
-                                instance: self.instance,
-                                slot: q.conn_slot as usize,
-                                generation: q.generation,
-                            };
-                            let slice = q.bytes.make_contiguous();
-                            self.spill_pending_fast_path_tx(qid, core_slot, slice);
-                        }
+                        // Leave chunk-backed `conn_unsent_tx[core_slot]` intact in place!
                         return Ok((false, false));
                     }
                     let has_frames = !self.fast_path.as_ref().unwrap().pending_fast_rx[conn_slot].is_empty();
@@ -2724,9 +2836,11 @@ impl<P: PacketIo> Network<P> {
             (None, false)
         };
 
-        // 2-5. Shared audited atomic handoff (`ntcp-fast_path-fast::sync_core_slot_to_cold`):
-        //      injects live TX flights, unread fast-RX frames, clears delack, syncs
-        //      `HotFastPathConn` to cold, and fires any latched PTO/delack promotion.
+        // 2-5. Shared audited atomic handoff (`sync_core_slot_to_cold_with_chunks`):
+        //      injects live TX flights in strict `[ring prefix, chunk suffix]` order,
+        //      unread fast-RX frames, clears delack, syncs `HotFastPathConn` to cold,
+        //      and fires any latched PTO/delack promotion. On `Blocked`, BOTH
+        //      `conn_chunk_retx` and chunk-backed `conn_unsent_tx` stay 100% intact.
         let outcome = {
             let fast_path = self.fast_path.as_deref_mut().unwrap();
             let retx_ring = fast_path.retx_ring.as_mut();
@@ -2734,10 +2848,13 @@ impl<P: PacketIo> Network<P> {
             let pending_rx = rx_conn_slot.map(|cs| &mut fast_path.pending_fast_rx[cs]);
             let delack_ring = fast_path.delack_ring.as_mut();
             let conn_delack_slot = fast_path.conn_delack_slot.get_mut(idx);
-            sync_core_slot_to_cold(
+            sync_core_slot_to_cold_with_chunks(
                 &mut self.endpoint,
                 retx_ring,
                 fifo,
+                &mut fast_path.chunk_retx,
+                &mut fast_path.chunk_pool,
+                &mut fast_path.handoff_payload_scratch,
                 pending_rx,
                 delack_ring,
                 conn_delack_slot,
@@ -2759,17 +2876,8 @@ impl<P: PacketIo> Network<P> {
                 if pending_len != 0 {
                     self.spill_pending_fast_path_tx(pending_id, core_slot, pending_slice);
                 }
-                if let Some(mut q) = unsent_q.take()
-                    && !q.bytes.is_empty()
-                {
-                    let qid = ConnId {
-                        instance: self.instance,
-                        slot: q.conn_slot as usize,
-                        generation: q.generation,
-                    };
-                    let slice = q.bytes.make_contiguous();
-                    self.spill_pending_fast_path_tx(qid, core_slot, slice);
-                }
+                // Edge case 4: keep chunk-backed `conn_unsent_tx[core_slot]` completely
+                // intact (and untouched in FIFO order) while cold handoff is blocked.
                 return Ok((false, false));
             }
             HandoffOutcome::Synced {
@@ -2779,6 +2887,14 @@ impl<P: PacketIo> Network<P> {
                 ..
             } => {
                 let fast_path = self.fast_path.as_deref_mut().unwrap();
+                if !fast_path.chunk_retx.conn_has_flights(core_slot) {
+                    fast_path.clear_conn_has_chunk_retx(core_slot);
+                    if fast_path.chunk_retx.live_count() == 0
+                        && fast_path.unsent_tx_total_bytes == 0
+                    {
+                        fast_path.chunk_pool.release_idle_tail();
+                    }
+                }
                 if had_live_pending_rx
                     && let Some(conn_slot) = rx_conn_slot
                     && !fast_path.conn_has_pending_rx(conn_slot)
@@ -2805,7 +2921,8 @@ impl<P: PacketIo> Network<P> {
 
         // 6. Drain any older cold-spilled coalesced TX bytes strictly AFTER fast
         //    TX/RX and `HotFastPathConn` state are synced into cold `Endpoint`, then
-        //    append any bytes extracted in Step 0 in exact FIFO order.
+        //    append any bytes extracted in Step 0 and chunk-backed `conn_unsent_tx`
+        //    in exact FIFO order.
         if self
             .fast_path
             .as_ref()
@@ -2814,17 +2931,6 @@ impl<P: PacketIo> Network<P> {
         {
             if pending_len != 0 {
                 self.spill_pending_fast_path_tx(pending_id, core_slot, pending_slice);
-            }
-            if let Some(mut q) = unsent_q.take()
-                && !q.bytes.is_empty()
-            {
-                let qid = ConnId {
-                    instance: self.instance,
-                    slot: q.conn_slot as usize,
-                    generation: q.generation,
-                };
-                let slice = q.bytes.make_contiguous();
-                self.spill_pending_fast_path_tx(qid, core_slot, slice);
             }
             if pending_len == 0 {
                 self.fast_path
@@ -2837,31 +2943,19 @@ impl<P: PacketIo> Network<P> {
         if pending_len != 0
             && !self.write_pending_tx_to_cold_or_spill(pending_id, core_slot, pending_slice)
         {
-            if let Some(mut q) = unsent_q.take()
-                && !q.bytes.is_empty()
-            {
-                let qid = ConnId {
-                    instance: self.instance,
-                    slot: q.conn_slot as usize,
-                    generation: q.generation,
-                };
-                let slice = q.bytes.make_contiguous();
-                self.spill_pending_fast_path_tx(qid, core_slot, slice);
-            }
             return Ok((false, promoted_in_sync));
         }
-        if let Some(mut q) = unsent_q.take()
-            && !q.bytes.is_empty()
+        if self
+            .fast_path
+            .as_ref()
+            .is_some_and(|r| r.conn_has_unsent_tx(core_slot))
+            && !self.drain_unsent_tx_to_cold(core_slot)
         {
-            let qid = ConnId {
-                instance: self.instance,
-                slot: q.conn_slot as usize,
-                generation: q.generation,
-            };
-            let slice = q.bytes.make_contiguous();
-            if !self.write_pending_tx_to_cold_or_spill(qid, core_slot, slice) {
-                return Ok((false, promoted_in_sync));
-            }
+            self.fast_path
+                .as_deref_mut()
+                .unwrap()
+                .mark_handoff_pending(core_slot, false, false);
+            return Ok((false, promoted_in_sync));
         }
         if let Some(conn_slot) = conn_slot_opt
             && self.connections[conn_slot]
@@ -2895,6 +2989,97 @@ impl<P: PacketIo> Network<P> {
         Ok((true, promoted_in_sync))
     }
 
+    /// Stream chunk-backed `conn_unsent_tx[core_slot]` spans directly into cold
+    /// `Endpoint::write_stream_checked` in exact FIFO order without intermediate
+    /// buffer copies, releasing consumed `ChunkRef`s immediately. Returns `false`
+    /// (leaving any unwritten tail intact at the front of `conn_unsent_tx`) on
+    /// cold `WouldBlock` / `NoMemory`.
+    #[cold]
+    #[inline(never)]
+    fn drain_unsent_tx_to_cold(&mut self, core_slot: u32) -> bool {
+        let idx = core_slot as usize;
+        let Some((conn_slot, generation)) = self
+            .fast_path
+            .as_ref()
+            .and_then(|r| r.conn_unsent_tx.get(idx))
+            .and_then(Option::as_deref)
+            .map(|q| (q.conn_slot as usize, q.generation))
+        else {
+            if let Some(fast_path) = self.fast_path.as_deref_mut() {
+                fast_path.mark_unsent_empty_if_needed(core_slot);
+            }
+            return true;
+        };
+        let Some(core) = self
+            .connections
+            .get(conn_slot)
+            .filter(|s| s.generation == generation)
+            .and_then(|s| s.value.as_ref())
+            .filter(|c| !c.abort_requested && !c.released)
+            .map(|c| c.core)
+        else {
+            if let Some(fast_path) = self.fast_path.as_deref_mut() {
+                fast_path.discard_unsent_tx_for_core(core_slot);
+            }
+            return true;
+        };
+        loop {
+            let write_outcome = {
+                let fast_path = self.fast_path.as_deref_mut().unwrap();
+                let Some(q) = fast_path.conn_unsent_tx.get(idx).and_then(Option::as_deref) else {
+                    fast_path.mark_unsent_empty_if_needed(core_slot);
+                    return true;
+                };
+                let Some(bytes) = q.front_span_bytes(&fast_path.chunk_pool) else {
+                    fast_path.mark_unsent_empty_if_needed(core_slot);
+                    return true;
+                };
+                let span_len = bytes.len();
+                (
+                    span_len,
+                    self.endpoint
+                        .write_stream_checked(core, bytes, None, crate::check_write_state),
+                )
+            };
+            match write_outcome {
+                (span_len, Ok(((), accepted))) => {
+                    let fast_path = self.fast_path.as_deref_mut().unwrap();
+                    if accepted != 0
+                        && let Some(Some(q)) = fast_path.conn_unsent_tx.get_mut(idx)
+                    {
+                        q.consume_prefix(&mut fast_path.chunk_pool, accepted);
+                        fast_path.unsent_tx_total_bytes =
+                            fast_path.unsent_tx_total_bytes.saturating_sub(accepted);
+                    }
+                    if accepted < span_len {
+                        if let Some(c) = self.connections[conn_slot].value.as_mut() {
+                            c.write_waiting = Some(crate::TxTimestampRequest::default());
+                        }
+                        return false;
+                    }
+                }
+                (
+                    _,
+                    Err(Error::Tcp(ntcp::EndpointError::Connection(
+                        ntcp::Error::WouldBlock | ntcp::Error::NoMemory,
+                    ))),
+                ) => {
+                    if let Some(c) = self.connections[conn_slot].value.as_mut() {
+                        c.write_waiting = Some(crate::TxTimestampRequest::default());
+                    }
+                    return false;
+                }
+                (_, Err(_)) => {
+                    self.fast_path
+                        .as_deref_mut()
+                        .unwrap()
+                        .discard_unsent_tx_for_core(core_slot);
+                    return true;
+                }
+            }
+        }
+    }
+
     /// Internal: retire any live `FastPathRetxRing` flights and unread fast-RX
     /// frames for `core` into cold `Endpoint` before a slow-path connection
     /// mutation (`try_write`, `close`, `abort`, `shutdown_write`, `set_nodelay`,
@@ -2925,6 +3110,7 @@ impl<P: PacketIo> Network<P> {
             false
         };
         let needs_tx_or_hot = !fast_path.conn_tx_fifo[core_slot].is_empty()
+            || fast_path.conn_has_chunk_retx(core_slot as u32)
             || fast_path.conn_has_pending_tx(core_slot as u32)
             || fast_path.conn_has_unsent_tx(core_slot as u32)
             || fast_path.has_pending_tx_spill(core_slot as u32)
@@ -3024,6 +3210,7 @@ impl<P: PacketIo> Network<P> {
             }
             fast_path.clear_delack_slot(core_slot);
             fast_path.discard_pending_tx_for_core(core_slot);
+            fast_path.discard_chunk_retx_for_core(core_slot);
             let _ = fast_path.clear_handoff_pending(core_slot);
             if let Some(fifo) = fast_path.conn_tx_fifo.get_mut(core_slot as usize)
                 && !fifo.is_empty()
@@ -3161,6 +3348,7 @@ impl<P: PacketIo> Network<P> {
             return;
         }
         if !fast_path.conn_tx_fifo[idx].is_empty()
+            || fast_path.conn_has_chunk_retx(core_slot)
             || fast_path.conn_has_unsent_tx(core_slot)
             || fast_path.is_handoff_pending(core_slot)
         {
@@ -3168,11 +3356,15 @@ impl<P: PacketIo> Network<P> {
                 .fast_path_record_graduate_reject(core, FastPathGraduateRejectReason::PendingFastState);
             return;
         }
+        let max_flight_payload = self.endpoint.fast_path_max_flight_payload();
         // O(1) TCP eligibility pre-check FIRST: skip `Host::fast_path_egress_table()`,
         // `refresh_route`, `Member::connected`, and `fast_path_prepare_egress`
         // completely while the connection is recovering or otherwise ineligible
         // (~612 cyc/req saved on cold pipelined paths).
-        if self.endpoint.fast_path_candidate_quick(core) {
+        if self
+            .endpoint
+            .fast_path_candidate_bounded_quick(core, max_flight_payload)
+        {
             if self.host.fast_path_egress_table().is_none() {
                 self.fast_path.as_deref_mut().unwrap().bump_egress_epoch();
             }
@@ -3201,7 +3393,7 @@ impl<P: PacketIo> Network<P> {
                         let reason = self.endpoint.fast_path_diagnose_graduate_reject(
                             core,
                             0,
-                            FAST_PATH_RETX_SLOT_BYTES as u16,
+                            max_flight_payload,
                             0,
                             false,
                         );
@@ -3222,19 +3414,26 @@ impl<P: PacketIo> Network<P> {
             return;
         }
         // Pipelined cold->fast re-graduation with `1..=k` clean unacked original
-        // flights (never requires a pipelined connection to drain to idle!).
-        let max_ring_avail = FAST_PATH_RETX_SLOTS
-            .saturating_sub(usize::from(fast_path.retx_ring.live_count()))
-            .min(FAST_PATH_GRADUATE_MAX_FLIGHTS) as u16;
-        if max_ring_avail == 0 {
-            self.endpoint
-                .fast_path_record_graduate_reject(core, FastPathGraduateRejectReason::RetxRingFull);
-            return;
-        }
-        let max_payload_bytes = u32::from(max_ring_avail) * (FAST_PATH_RETX_SLOT_BYTES as u32);
-        if self.endpoint.fast_path_candidate_with_flights_quick(
+        // flights (scalar <= 1460 into `FastPathRetxRing`; jumbo scalar and GSO
+        // flights with `seg_mss` into chunk-backed `chunk_retx`).
+        let max_flights = if max_flight_payload <= FAST_PATH_RETX_SLOT_BYTES as u16 {
+            let avail = FAST_PATH_RETX_SLOTS
+                .saturating_sub(usize::from(fast_path.retx_ring.live_count()))
+                .min(FAST_PATH_GRADUATE_MAX_FLIGHTS) as u16;
+            if avail == 0 {
+                self.endpoint
+                    .fast_path_record_graduate_reject(core, FastPathGraduateRejectReason::RetxRingFull);
+                return;
+            }
+            avail
+        } else {
+            FAST_PATH_GRADUATE_MAX_FLIGHTS as u16
+        };
+        let max_payload_bytes = u32::from(max_flights).saturating_mul(u32::from(max_flight_payload));
+        if self.endpoint.fast_path_candidate_with_flights_bounded_quick(
             core,
-            max_ring_avail,
+            max_flights,
+            max_flight_payload,
             max_payload_bytes,
         ) {
             self.clear_conn_reject_logged(idx);
@@ -3246,8 +3445,8 @@ impl<P: PacketIo> Network<P> {
             if !already_logged {
                 let reason = self.endpoint.fast_path_diagnose_graduate_reject(
                     core,
-                    max_ring_avail,
-                    FAST_PATH_RETX_SLOT_BYTES as u16,
+                    max_flights,
+                    max_flight_payload,
                     max_payload_bytes,
                     true,
                 );
@@ -3261,19 +3460,21 @@ impl<P: PacketIo> Network<P> {
         }
     }
 
-    /// Cold-path pipelined graduation: prepares egress, ensures infallible
-    /// contiguous space in `FastPathRetxRing`, atomically extracts clean original
-    /// cold flights via `Endpoint::fast_path_graduate_with_cold_flights` using
-    /// persistent scratch buffers (zero per-call `malloc`/`memset`/`free`),
-    /// populates `conn_tx_fifo[core_slot]` + `FastPathRetxRing`, and installs any flow mark.
+    /// Cold-path pipelined graduation: prepares egress, atomically extracts clean
+    /// original cold flights via `Endpoint::fast_path_graduate_with_cold_flights`
+    /// using persistent scratch buffers (zero per-call `malloc`/`memset`/`free`),
+    /// populates `conn_tx_fifo[core_slot]` (leading small scalars `<= 1460 B`)
+    /// and/or `chunk_retx` (jumbo scalars and GSO flights with `seg_mss` in strict
+    /// `[ring prefix, chunk suffix]` order), and installs any flow mark.
     #[cold]
     #[inline(never)]
     fn try_graduate_with_cold_flights(&mut self, core: ntcp::ConnectionId) {
         let core_slot = core.index() as u32;
         let idx = core_slot as usize;
-        // Check contiguous ring room BEFORE touching `Host::fast_path_prepare_egress`
-        // or scratch buffers so a full ring skips graduation cleanly in O(1).
-        let free_run = {
+        let max_flight_payload = self.endpoint.fast_path_max_flight_payload();
+        let allow_chunks = max_flight_payload > FAST_PATH_RETX_SLOT_BYTES as u16;
+
+        let flight_cap = {
             let fast_path = self.fast_path.as_deref_mut().unwrap();
             let Ok(ring) = fast_path.retx_ring.get_or_init() else {
                 self.endpoint.fast_path_record_graduate_reject(
@@ -3287,13 +3488,30 @@ impl<P: PacketIo> Network<P> {
                 if !ring.expand_active_window(&mut fast_path.conn_tx_fifo) {
                     break;
                 }
-                fast_path.retx_ring_peak_slots = fast_path.retx_ring_peak_slots.max(ring.active_cap() as u32);
+                fast_path.retx_ring_peak_slots =
+                    fast_path.retx_ring_peak_slots.max(ring.active_cap() as u32);
                 run = ring.free_tail_run();
             }
-            fast_path.retx_ring_peak_slots = fast_path.retx_ring_peak_slots.max(ring.active_cap() as u32);
-            run.min(FAST_PATH_GRADUATE_MAX_FLIGHTS)
+            fast_path.retx_ring_peak_slots =
+                fast_path.retx_ring_peak_slots.max(ring.active_cap() as u32);
+            if allow_chunks {
+                if fast_path
+                    .chunk_retx
+                    .try_reserve_for_push(fast_path.max_connections, FAST_PATH_GRADUATE_MAX_FLIGHTS)
+                    .is_err()
+                {
+                    self.endpoint.fast_path_record_graduate_reject(
+                        core,
+                        FastPathGraduateRejectReason::MemoryPressureOrResource,
+                    );
+                    return;
+                }
+                FAST_PATH_GRADUATE_MAX_FLIGHTS
+            } else {
+                run.min(FAST_PATH_GRADUATE_MAX_FLIGHTS)
+            }
         };
-        if free_run == 0 {
+        if flight_cap == 0 {
             self.endpoint
                 .fast_path_record_graduate_reject(core, FastPathGraduateRejectReason::RetxRingFull);
             return;
@@ -3337,7 +3555,14 @@ impl<P: PacketIo> Network<P> {
             return;
         };
 
-        let payload_cap = free_run * FAST_PATH_RETX_SLOT_BYTES;
+        let unacked_bytes = self
+            .endpoint
+            .send_progress(core)
+            .map_or(0, |p| p.queued_end.saturating_sub(p.acknowledged) as usize);
+        let max_payload_cap = flight_cap.saturating_mul(usize::from(max_flight_payload));
+        let payload_cap = unacked_bytes
+            .max(FAST_PATH_RETX_SLOT_BYTES)
+            .min(max_payload_cap);
         let (mut out_flights, mut payload_buf) = {
             let fast_path = self.fast_path.as_deref_mut().unwrap();
             (
@@ -3345,8 +3570,8 @@ impl<P: PacketIo> Network<P> {
                 std::mem::take(&mut fast_path.extract_payload_scratch),
             )
         };
-        if out_flights.len() < free_run {
-            let extra = free_run - out_flights.len();
+        if out_flights.len() < flight_cap {
+            let extra = flight_cap - out_flights.len();
             if out_flights.try_reserve_exact(extra).is_err() {
                 let fast_path = self.fast_path.as_deref_mut().unwrap();
                 fast_path.extract_flights_scratch = out_flights;
@@ -3357,7 +3582,7 @@ impl<P: PacketIo> Network<P> {
                 );
                 return;
             }
-            out_flights.resize(free_run, FastPathExtractedFlight::default());
+            out_flights.resize(flight_cap, FastPathExtractedFlight::default());
         }
         if payload_buf.len() < payload_cap {
             let extra = payload_cap - payload_buf.len();
@@ -3378,43 +3603,170 @@ impl<P: PacketIo> Network<P> {
             core,
             neigh_id,
             path_mtu_payload,
-            FAST_PATH_RETX_SLOT_BYTES as u16,
-            &mut out_flights[..free_run],
+            max_flight_payload,
+            &mut out_flights[..flight_cap],
             &mut payload_buf[..payload_cap],
         );
 
+        let mut graduated = count_opt.is_some();
         if let Some(count) = count_opt
             && count != 0
         {
-            let fast_path = self.fast_path.as_deref_mut().unwrap();
-            let ring = fast_path.retx_ring.as_mut().expect("initialized above");
-            let had_other_live = ring.live_count() != 0;
-            let fifo = &mut fast_path.conn_tx_fifo[idx];
-            debug_assert!(fifo.is_empty());
+            let mut used_chunks = false;
+            let mut ring_added = false;
+            let mut chunk_added = false;
+            let mut chunk_exhausted = false;
+            let (had_other_ring_live, had_other_chunk_live) = {
+                let fast_path = self.fast_path.as_ref().unwrap();
+                (
+                    fast_path.retx_ring.live_count() != 0,
+                    fast_path.chunk_retx.live_count() != 0,
+                )
+            };
+
             for f in &out_flights[..count] {
                 let off = f.payload_offset as usize;
                 let len = usize::from(f.payload_len);
-                debug_assert!(ring.next_slot_occupied().is_none());
-                let _ = ring.alloc_slot_for_conn(
-                    fifo,
-                    core_slot,
-                    f.tx_instant,
-                    f.seq_start,
-                    f.seq_end,
-                    &payload_buf[off..off + len],
-                );
+                let payload = &payload_buf[off..off + len];
+                let is_gso = f.seg_mss != 0 && f.seg_mss < f.payload_len;
+                let slice_seg_mss = if is_gso { f.seg_mss } else { 0 };
+                if !used_chunks && !is_gso && len <= FAST_PATH_RETX_SLOT_BYTES {
+                    let fast_path = self.fast_path.as_deref_mut().unwrap();
+                    let ring = fast_path.retx_ring.as_mut().expect("initialized above");
+                    if ring.next_slot_occupied().is_none() {
+                        let fifo = &mut fast_path.conn_tx_fifo[idx];
+                        let _ = ring.alloc_slot_for_conn(
+                            fifo,
+                            core_slot,
+                            f.tx_instant,
+                            f.seq_start,
+                            f.seq_end,
+                            payload,
+                        );
+                        ring_added = true;
+                        continue;
+                    }
+                }
+                used_chunks = true;
+                let io = &mut self.io;
+                let fast_path = self.fast_path.as_deref_mut().unwrap();
+                fast_path.chunk_pool.ensure_source(|| io.tx_chunk_source());
+                let mut reclaim = || io.reclaim_transmit(usize::MAX);
+                match fast_path
+                    .chunk_pool
+                    .alloc_flight_spans_from_slice(payload, false, &mut reclaim)
+                {
+                    Ok(spans) => {
+                        let _ = fast_path.chunk_retx.push_flight(
+                            core_slot,
+                            f.tx_instant,
+                            f.seq_start,
+                            f.seq_end,
+                            len as u32,
+                            slice_seg_mss,
+                            spans,
+                        );
+                        fast_path.set_conn_has_chunk_retx(core_slot);
+                        chunk_added = true;
+                    }
+                    Err(_) => {
+                        chunk_exhausted = true;
+                        break;
+                    }
+                }
             }
-            if had_other_live {
-                ring.note_out_of_order_tx();
+
+            if chunk_exhausted {
+                // Roll back partial extraction and attempt clean reinjection into
+                // cold TCP so `TxChunkSource` exhaustion never corrupts flights.
+                {
+                    let fast_path = self.fast_path.as_deref_mut().unwrap();
+                    if ring_added {
+                        let ring = fast_path.retx_ring.as_mut().expect("initialized above");
+                        ring.commit_detach_conn_fifo(&mut fast_path.conn_tx_fifo[idx]);
+                    }
+                    if chunk_added {
+                        fast_path.discard_chunk_retx_for_core(core_slot);
+                    }
+                }
+                let reinject: Vec<ntcp::FastPathFlightSlice<'_>> = out_flights[..count]
+                    .iter()
+                    .map(|f| {
+                        let off = f.payload_offset as usize;
+                        let len = usize::from(f.payload_len);
+                        let slice_seg_mss = if f.seg_mss != 0 && f.seg_mss < f.payload_len {
+                            f.seg_mss
+                        } else {
+                            0
+                        };
+                        ntcp::FastPathFlightSlice {
+                            seq_start: f.seq_start,
+                            seq_end: f.seq_end,
+                            payload: &payload_buf[off..off + len],
+                            tx_instant: f.tx_instant,
+                            seg_mss: slice_seg_mss,
+                        }
+                    })
+                    .collect();
+                if self.endpoint.fast_path_inject_flights(core_slot, &reinject) {
+                    graduated = false;
+                } else {
+                    // Simultaneous DMA-slab + BufferMemory exhaustion: store retx-only
+                    // flights via heap fallback (never submitted to NIC DMA).
+                    let io = &mut self.io;
+                    let fast_path = self.fast_path.as_deref_mut().unwrap();
+                    fast_path.chunk_pool.ensure_source(|| io.tx_chunk_source());
+                    let mut reclaim = || io.reclaim_transmit(usize::MAX);
+                    for f in &out_flights[..count] {
+                        let off = f.payload_offset as usize;
+                        let len = usize::from(f.payload_len);
+                        let payload = &payload_buf[off..off + len];
+                        let slice_seg_mss = if f.seg_mss != 0 && f.seg_mss < f.payload_len {
+                            f.seg_mss
+                        } else {
+                            0
+                        };
+                        let spans = fast_path
+                            .chunk_pool
+                            .alloc_flight_spans_from_slice(payload, true, &mut reclaim)
+                            .expect("heap fallback for retx-only graduated flight");
+                        let _ = fast_path.chunk_retx.push_flight(
+                            core_slot,
+                            f.tx_instant,
+                            f.seq_start,
+                            f.seq_end,
+                            len as u32,
+                            slice_seg_mss,
+                            spans,
+                        );
+                    }
+                    fast_path.set_conn_has_chunk_retx(core_slot);
+                    if had_other_chunk_live {
+                        fast_path.chunk_retx.note_out_of_order_tx();
+                    }
+                    fast_path.pto_deferred_until = 0;
+                }
+            } else {
+                let fast_path = self.fast_path.as_deref_mut().unwrap();
+                if ring_added && had_other_ring_live {
+                    fast_path
+                        .retx_ring
+                        .as_mut()
+                        .expect("initialized above")
+                        .note_out_of_order_tx();
+                }
+                if chunk_added && had_other_chunk_live {
+                    fast_path.chunk_retx.note_out_of_order_tx();
+                }
+                fast_path.pto_deferred_until = 0;
             }
-            fast_path.pto_deferred_until = 0;
         }
         {
             let fast_path = self.fast_path.as_deref_mut().unwrap();
             fast_path.extract_flights_scratch = out_flights;
             fast_path.extract_payload_scratch = payload_buf;
         }
-        if count_opt.is_some() {
+        if graduated {
             self.set_fast_path_active(true);
             self.maybe_install_fast_path_flow_mark(core, core_slot);
         }
@@ -3444,6 +3796,7 @@ impl<P: PacketIo> Network<P> {
                 || r.pending_tx_live != 0
                 || !r.pending_imm_acks.is_empty()
                 || r.tx_staged_since_flush != 0
+                || r.tx_packet_staged != 0
                 || r.egress_valid
         });
         if !needs_settle {
@@ -3554,27 +3907,53 @@ impl<P: PacketIo> Network<P> {
 
     #[inline]
     fn fast_path_retx_timer_deadline(&self, fast_path: &FastPathState) -> Option<Instant> {
-        let ring = fast_path.retx_ring.as_ref()?;
-        if ring.live_count() == 0 {
+        let has_ring = fast_path.retx_ring.live_count() != 0;
+        let has_chunks = fast_path.chunk_retx.live_count() != 0;
+        if !has_ring && !has_chunks {
             return None;
         }
-        let pto_ticks = ticks_from_us(self.config.tcp.connection.timebase, u64::from(fast_path.min_pto_us));
-        ring.earliest_exact_deadline(|cs, tx_at| {
-            if fast_path.is_handoff_pending(cs) {
-                return None;
-            }
-            Some(
-                self.endpoint
-                    .fast_path_flight_pto_deadline(cs)
-                    .unwrap_or_else(|| tx_at.saturating_add(pto_ticks)),
-            )
-        })
+        let pto_ticks = ticks_from_us(
+            self.config.tcp.connection.timebase,
+            u64::from(fast_path.min_pto_us),
+        );
+        let mut best: Option<Instant> = None;
+        if has_ring
+            && let Some(ring) = fast_path.retx_ring.as_ref()
+            && let Some(d) = ring.earliest_exact_deadline(|cs, tx_at| {
+                if fast_path.is_handoff_pending(cs) {
+                    return None;
+                }
+                Some(
+                    self.endpoint
+                        .fast_path_flight_pto_deadline(cs)
+                        .unwrap_or_else(|| tx_at.saturating_add(pto_ticks)),
+                )
+            })
+        {
+            best = Some(d);
+        }
+        if has_chunks
+            && let Some(d) = fast_path.chunk_retx.earliest_exact_deadline(|cs, tx_at| {
+                if fast_path.is_handoff_pending(cs) {
+                    return None;
+                }
+                Some(
+                    self.endpoint
+                        .fast_path_flight_pto_deadline(cs)
+                        .unwrap_or_else(|| tx_at.saturating_add(pto_ticks)),
+                )
+            })
+        {
+            best = Some(best.map_or(d, |prev| prev.min(d)));
+        }
+        best
     }
 
-    /// Cold helper: check floor-expired `FastPathRetxRing` entries against each
-    /// connection's exact RFC 8985 §7.2 / RFC 6298 §5.3 `fast_path_flight_pto_deadline`,
-    /// promoting only truly due connections and caching `pto_deferred_until` so
-    /// live progressing pipelined flows never spuriously promote or re-scan per burst.
+    /// Cold helper: check floor-expired `FastPathRetxRing` and `ChunkRetxTable`
+    /// entries against each connection's exact RFC 8985 §7.2 / RFC 6298 §5.3
+    /// `fast_path_flight_pto_deadline`, promoting only truly due connections and
+    /// caching `pto_deferred_until` so live progressing pipelined flows never
+    /// spuriously promote or re-scan per burst.
     #[cold]
     #[inline(never)]
     fn promote_due_fast_path_retx_timeouts(
@@ -3589,32 +3968,64 @@ impl<P: PacketIo> Network<P> {
         let mut min_deferred: Option<Instant> = None;
         let earliest_future = {
             let fast_path = self.fast_path.as_ref().unwrap();
-            let Some(ring) = fast_path.retx_ring.as_ref() else {
-                return Ok((0, false));
-            };
             let handoff = &fast_path.handoff;
             let endpoint = &self.endpoint;
-            ring.scan_floor_expired(
-                now,
-                pto_ticks,
-                |cs| handoff.is_pending(cs),
-                |cs| {
-                    if let Some(deadline) = endpoint.fast_path_flight_pto_deadline(cs)
-                        && now < deadline
-                    {
-                        min_deferred = Some(match min_deferred {
-                            Some(prev) => prev.min(deadline),
-                            None => deadline,
-                        });
-                        return true;
-                    }
-                    if !due_conns[..due_len].contains(&cs) {
-                        due_conns[due_len] = cs;
-                        due_len += 1;
-                    }
-                    due_len < cap
-                },
-            )
+            let mut best_future: Option<Instant> = None;
+            if let Some(ring) = fast_path.retx_ring.as_ref()
+                && ring.live_count() != 0
+            {
+                let f = ring.scan_floor_expired(
+                    now,
+                    pto_ticks,
+                    |cs| handoff.is_pending(cs),
+                    |cs| {
+                        if let Some(deadline) = endpoint.fast_path_flight_pto_deadline(cs)
+                            && now < deadline
+                        {
+                            min_deferred = Some(match min_deferred {
+                                Some(prev) => prev.min(deadline),
+                                None => deadline,
+                            });
+                            return true;
+                        }
+                        if !due_conns[..due_len].contains(&cs) {
+                            due_conns[due_len] = cs;
+                            due_len += 1;
+                        }
+                        due_len < cap
+                    },
+                );
+                if let Some(d) = f {
+                    best_future = Some(best_future.map_or(d, |prev| prev.min(d)));
+                }
+            }
+            if due_len < cap && fast_path.chunk_retx.live_count() != 0 {
+                let f = fast_path.chunk_retx.scan_floor_expired(
+                    now,
+                    pto_ticks,
+                    |cs| handoff.is_pending(cs),
+                    |cs| {
+                        if let Some(deadline) = endpoint.fast_path_flight_pto_deadline(cs)
+                            && now < deadline
+                        {
+                            min_deferred = Some(match min_deferred {
+                                Some(prev) => prev.min(deadline),
+                                None => deadline,
+                            });
+                            return true;
+                        }
+                        if !due_conns[..due_len].contains(&cs) {
+                            due_conns[due_len] = cs;
+                            due_len += 1;
+                        }
+                        due_len < cap
+                    },
+                );
+                if let Some(d) = f {
+                    best_future = Some(best_future.map_or(d, |prev| prev.min(d)));
+                }
+            }
+            best_future
         };
 
         let mut promoted = 0usize;
@@ -3716,7 +4127,7 @@ impl<P: PacketIo> Network<P> {
         let has_flights = self
             .fast_path
             .as_ref()
-            .is_some_and(|r| r.retx_ring.live_count() != 0);
+            .is_some_and(|r| r.retx_ring.live_count() != 0 || r.chunk_retx.live_count() != 0);
         if !has_flights {
             return false;
         }
@@ -3725,10 +4136,11 @@ impl<P: PacketIo> Network<P> {
         let needs_check = {
             let fast_path = self.fast_path.as_deref_mut().unwrap();
             now >= fast_path.pto_deferred_until
-                && fast_path
+                && (fast_path
                     .retx_ring
                     .as_mut()
                     .is_some_and(|ring| ring.oldest_reached_floor(now, pto_ticks))
+                    || fast_path.chunk_retx.oldest_reached_floor(now, pto_ticks))
         };
         if needs_check {
             core::hint::cold_path();
@@ -3758,9 +4170,14 @@ impl<P: PacketIo> Network<P> {
             }
             let burst_len = fast_path.active_rx_burst_len;
             fast_path.clear_all_pending_tx();
-            fast_path.unsent_tx_conns.clear();
-            fast_path.conn_unsent_tx.clear();
-            fast_path.unsent_tx_total_bytes = 0;
+            fast_path.release_all_chunks();
+            if !std::thread::panicking() {
+                debug_assert_eq!(
+                    fast_path.chunk_pool.live(),
+                    0,
+                    "Network::drop_fast_path left live FastPathChunkPool ChunkRefs"
+                );
+            }
             fast_path.pending_tx_spill.clear();
             fast_path.active_fast_rx_count = 0;
             fast_path.active_fast_rx_live = 0;
@@ -4205,6 +4622,14 @@ impl<P: PacketIo> Network<P> {
                                                         in_flight_segs,
                                                     );
                                                 }
+                                                if fast_path.chunk_retx.live_count() != 0 {
+                                                    core::hint::cold_path();
+                                                    fast_path.retire_conn_chunk_acked(
+                                                        accepted_slot,
+                                                        acked_to,
+                                                        in_flight_segs,
+                                                    );
+                                                }
                                                 fast_path.write_waiting_live != 0
                                             };
                                             if wake_writer {
@@ -4309,6 +4734,14 @@ impl<P: PacketIo> Network<P> {
                                                         in_flight_segs,
                                                     );
                                                 }
+                                                if fast_path.chunk_retx.live_count() != 0 {
+                                                    core::hint::cold_path();
+                                                    fast_path.retire_conn_chunk_acked(
+                                                        accepted_slot,
+                                                        acked_to,
+                                                        in_flight_segs,
+                                                    );
+                                                }
                                                 fast_path.write_waiting_live != 0
                                             };
                                             if wake_writer {
@@ -4389,19 +4822,25 @@ impl<P: PacketIo> Network<P> {
             }
         }
 
-        // 4. O(1) FIFO oldest-bit TX PTO timeout check over `FastPathRetxRing` after
-        //    draining the RX burst so already-arrived ACKs retire first.
-        //    Gated against exact RFC 8985 §7.2 / RFC 6298 §5.3 `fast_path_flight_pto_deadline`
-        //    on the cold path so live progressing pipelined flows never spuriously promote.
-        if self.fast_path.as_ref().unwrap().retx_ring.live_count() != 0 {
+        // 4. O(1) FIFO oldest-bit TX PTO timeout check over `FastPathRetxRing` and
+        //    `ChunkRetxTable` after draining the RX burst so already-arrived ACKs
+        //    retire first. Gated against exact RFC 8985 §7.2 / RFC 6298 §5.3
+        //    `fast_path_flight_pto_deadline` on the cold path so live progressing
+        //    pipelined flows never spuriously promote.
+        if self
+            .fast_path
+            .as_ref()
+            .is_some_and(|r| r.retx_ring.live_count() != 0 || r.chunk_retx.live_count() != 0)
+        {
             let pto_ticks = ticks_from_us(timebase, u64::from(self.fast_path.as_ref().unwrap().min_pto_us));
             let needs_check = {
                 let fast_path = self.fast_path.as_deref_mut().unwrap();
                 now >= fast_path.pto_deferred_until
-                    && fast_path
+                    && (fast_path
                         .retx_ring
                         .as_mut()
                         .is_some_and(|ring| ring.oldest_reached_floor(now, pto_ticks))
+                        || fast_path.chunk_retx.oldest_reached_floor(now, pto_ticks))
             };
             if needs_check {
                 core::hint::cold_path();
@@ -5100,6 +5539,7 @@ impl<P: PacketIo> Network<P> {
         let fast_path = self.fast_path.as_deref_mut().unwrap();
         if data.len() > FAST_PATH_RETX_SLOT_BYTES
             || fast_path.conn_has_unsent_tx(core_slot)
+            || fast_path.conn_has_chunk_retx(core_slot)
             || self.endpoint.fast_path_has_pacing()
         {
             return self.try_write_fast_path_multi(id, core_slot, data, now);
@@ -5334,6 +5774,15 @@ impl<P: PacketIo> Network<P> {
         data: &[u8],
         now: Instant,
     ) -> Result<FastTxEmit> {
+        debug_assert!(!self.fast_path.as_ref().unwrap().conn_has_chunk_retx(core_slot));
+        if self.fast_path.as_ref().unwrap().tx_packet_staged != 0 {
+            core::hint::cold_path();
+            if self.flush_fast_path_staged_only()? != 0 {
+                self.counters.backend_backpressure += 1;
+                self.fast_path.as_deref_mut().unwrap().stats.tx_ring_would_block += 1;
+                return Ok(FastTxEmit::FallbackToCold);
+            }
+        }
         if !self.fast_path.as_ref().unwrap().egress_valid {
             core::hint::cold_path();
             let valid = self.host.fast_path_egress_table().is_some();
@@ -5534,27 +5983,29 @@ impl<P: PacketIo> Network<P> {
             self.fast_path.as_deref_mut().unwrap().conn_send_cap[core_slot as usize] = new_cap;
             send_cap = new_cap as usize;
         }
-        let mem_need = self
-            .fast_path
-            .as_ref()
-            .unwrap()
-            .unsent_tx_total_bytes
-            .saturating_add(data.len())
-            .saturating_add(hot.flight_bytes() as usize);
+        let mem_need = self.fast_path.as_ref().unwrap().fast_path_tx_mem_need(
+            core_slot,
+            hot.flight_bytes(),
+            data.len(),
+        );
         if used_after > send_cap || !self.endpoint.fast_path_tx_memory_ok(mem_need) {
             self.fast_path.as_deref_mut().unwrap().stats.tx_fallbacks
                 [FastPathTxFallbackReason::CwndOrWindowLimited.index()] += 1;
             return Ok(FastTxEmit::FallbackToCold);
         }
-        if !self
-            .fast_path
-            .as_deref_mut()
-            .unwrap()
-            .push_unsent_tx(id, core_slot, data, now)
-        {
-            self.fast_path.as_deref_mut().unwrap().stats.tx_fallbacks
-                [FastPathTxFallbackReason::CwndOrWindowLimited.index()] += 1;
-            return Ok(FastTxEmit::FallbackToCold);
+        let push_res = {
+            let io = &mut self.io;
+            let fast_path = self.fast_path.as_deref_mut().unwrap();
+            fast_path.push_unsent_tx(id, core_slot, data, now, io)
+        };
+        match push_res {
+            Ok(()) => {}
+            Err(ChunkAllocError::Io(io_err)) => return Err(self.stop_with_error(io_err)),
+            Err(ChunkAllocError::Exhausted | ChunkAllocError::OutOfMemory) => {
+                self.fast_path.as_deref_mut().unwrap().stats.tx_fallbacks
+                    [FastPathTxFallbackReason::CwndOrWindowLimited.index()] += 1;
+                return Ok(FastTxEmit::FallbackToCold);
+            }
         }
         // Emit at most 1 partial segment immediately if `cwnd` has partial room,
         // respecting 1-frame caller transmit budgets.
@@ -5992,7 +6443,7 @@ impl<P: PacketIo> Network<P> {
         let Some(r) = self.fast_path.as_ref() else {
             return false;
         };
-        if r.tx_staged_since_flush == 0 {
+        if r.tx_staged_since_flush == 0 && r.tx_packet_staged == 0 {
             return false;
         }
         if r.active_fast_rx_live != 0 {
@@ -6017,21 +6468,34 @@ impl<P: PacketIo> Network<P> {
     /// `pending_tx_mask`.
     #[inline(never)]
     pub(crate) fn flush_fast_path_staged_only(&mut self) -> Result<usize> {
-        let has_staged = self.tx_staged != 0
-            || self
-                .fast_path
-                .as_ref()
-                .is_some_and(|r| r.tx_staged_since_flush != 0);
-        if !has_staged {
+        let (has_fast_staged, has_pkt_staged) = self
+            .fast_path
+            .as_ref()
+            .map_or((false, false), |r| {
+                (r.tx_staged_since_flush != 0, r.tx_packet_staged != 0)
+            });
+        if !has_fast_staged && !has_pkt_staged && self.tx_staged == 0 {
             return Ok(0);
         }
-        let remaining = match self.io.flush_fast_path_staged() {
-            Ok(rem) => rem,
-            Err(error) => return Err(self.stop_with_error(error)),
-        };
+        let mut rem_fast = 0usize;
+        if has_fast_staged {
+            rem_fast = match self.io.flush_fast_path_staged() {
+                Ok(rem) => rem,
+                Err(error) => return Err(self.stop_with_error(error)),
+            };
+        }
+        let mut rem_pkt = 0usize;
+        if has_pkt_staged || self.tx_staged != 0 {
+            rem_pkt = match self.io.flush_transmit() {
+                Ok(rem) => rem,
+                Err(error) => return Err(self.stop_with_error(error)),
+            };
+        }
+        let remaining = rem_fast.saturating_add(rem_pkt);
         self.tx_staged = remaining;
         if let Some(fast_path) = self.fast_path.as_deref_mut() {
-            fast_path.tx_staged_since_flush = remaining;
+            fast_path.tx_staged_since_flush = rem_fast;
+            fast_path.tx_packet_staged = rem_pkt;
         }
         Ok(remaining)
     }
@@ -6888,6 +7352,14 @@ impl<P: PacketIo> Network<P> {
                                                             in_flight_segs,
                                                         );
                                                     }
+                                                    if fast_path.chunk_retx.live_count() != 0 {
+                                                        core::hint::cold_path();
+                                                        fast_path.retire_conn_chunk_acked(
+                                                            accepted_slot,
+                                                            acked_to,
+                                                            in_flight_segs,
+                                                        );
+                                                    }
                                                     fast_path.write_waiting_live != 0
                                                 };
                                                 if wake_writer {
@@ -6967,6 +7439,14 @@ impl<P: PacketIo> Network<P> {
                                                     {
                                                         ring.retire_conn_acked(
                                                             fifo,
+                                                            acked_to,
+                                                            in_flight_segs,
+                                                        );
+                                                    }
+                                                    if fast_path.chunk_retx.live_count() != 0 {
+                                                        core::hint::cold_path();
+                                                        fast_path.retire_conn_chunk_acked(
+                                                            accepted_slot,
                                                             acked_to,
                                                             in_flight_segs,
                                                         );
@@ -7170,7 +7650,7 @@ impl<P: PacketIo> Network<P> {
         if self.stopped || data.is_empty() || id.instance != self.instance {
             return None;
         }
-        let (core_slot, pending_idx, has_unsent) = {
+        let (core_slot, pending_idx, has_unsent, has_chunk_retx) = {
             let fast_path = self.fast_path.as_ref()?;
             let meta = fast_path.native_to_core.get(id.slot)?;
             if !meta.active || meta.generation != id.generation {
@@ -7180,6 +7660,7 @@ impl<P: PacketIo> Network<P> {
                 meta.core_slot,
                 meta.pending_tx_idx,
                 fast_path.conn_has_unsent_tx(meta.core_slot),
+                fast_path.conn_has_chunk_retx(meta.core_slot),
             )
         };
         let hot = match self.endpoint.fast_path_slot_hot(core_slot) {
@@ -7202,6 +7683,7 @@ impl<P: PacketIo> Network<P> {
             return None;
         }
         if !has_unsent
+            && !has_chunk_retx
             && data.len() <= FAST_PATH_RETX_SLOT_BYTES
             && !self.endpoint.fast_path_has_pacing()
         {
@@ -7317,9 +7799,7 @@ impl<P: PacketIo> Network<P> {
             if in_flight >= FAST_PATH_MAX_PIPE_FLIGHT {
                 self.fast_path.as_deref_mut().unwrap().stats.tx_fallbacks
                     [FastPathTxFallbackReason::FlightQueueFull.index()] += 1;
-                if hot.flight_bytes()
-                    >= u32::from(FAST_PATH_MAX_PIPE_FLIGHT) * u32::from(hot.mss) / 2
-                {
+                if hot.flight_bytes() >= self.fast_path_high_bdp_flight_threshold(hot.mss) {
                     self.mark_conn_high_bdp(core_slot as usize);
                 }
                 return None;
@@ -7342,8 +7822,10 @@ impl<P: PacketIo> Network<P> {
         {
             return None;
         }
-        if !self.migrate_pending_tx_to_unsent(id, core_slot) {
-            return None;
+        match self.migrate_pending_tx_to_unsent(id, core_slot) {
+            Ok(true) => {}
+            Ok(false) => return None,
+            Err(err) => return Some(Err(err)),
         }
         let hot = *self.endpoint.fast_path_slot_hot(core_slot)?;
         let unsent_len = self.fast_path.as_ref().unwrap().conn_unsent_tx_len(core_slot);
@@ -7367,13 +7849,11 @@ impl<P: PacketIo> Network<P> {
             return Some(Err(Error::WouldBlock(BlockReason::SendBuffer)));
         }
         let to_accept = total_offered.min(room);
-        let mem_need = self
-            .fast_path
-            .as_ref()
-            .unwrap()
-            .unsent_tx_total_bytes
-            .saturating_add(to_accept)
-            .saturating_add(hot.flight_bytes() as usize);
+        let mem_need = self.fast_path.as_ref().unwrap().fast_path_tx_mem_need(
+            core_slot,
+            hot.flight_bytes(),
+            to_accept,
+        );
         if !self.endpoint.fast_path_tx_memory_ok(mem_need) {
             return None;
         }
@@ -7388,16 +7868,22 @@ impl<P: PacketIo> Network<P> {
             if take == 0 {
                 break;
             }
-            if !self
-                .fast_path
-                .as_deref_mut()
-                .unwrap()
-                .push_unsent_tx(id, core_slot, &slice[..take], self.now)
-            {
-                if accepted == 0 {
-                    return None;
+            let push_res = {
+                let io = &mut self.io;
+                let fast_path = self.fast_path.as_deref_mut().unwrap();
+                fast_path.push_unsent_tx(id, core_slot, &slice[..take], self.now, io)
+            };
+            match push_res {
+                Ok(()) => {}
+                Err(ChunkAllocError::Io(io_err)) => {
+                    return Some(Err(self.stop_with_error(io_err)));
                 }
-                break;
+                Err(ChunkAllocError::Exhausted | ChunkAllocError::OutOfMemory) => {
+                    if accepted == 0 {
+                        return None;
+                    }
+                    break;
+                }
             }
             accepted += take;
             if accepted == to_accept {
@@ -7448,8 +7934,10 @@ impl<P: PacketIo> Network<P> {
         {
             return None;
         }
-        if !self.migrate_pending_tx_to_unsent(id, core_slot) {
-            return None;
+        match self.migrate_pending_tx_to_unsent(id, core_slot) {
+            Ok(true) => {}
+            Ok(false) => return None,
+            Err(err) => return Some(Err(err)),
         }
         let hot = *self.endpoint.fast_path_slot_hot(core_slot)?;
         if !hot.fast_ok() {
@@ -7476,25 +7964,25 @@ impl<P: PacketIo> Network<P> {
             return Some(Err(Error::WouldBlock(BlockReason::SendBuffer)));
         }
         let accept = data.len().min(room);
-        let mem_need = self
-            .fast_path
-            .as_ref()
-            .unwrap()
-            .unsent_tx_total_bytes
-            .saturating_add(accept)
-            .saturating_add(hot.flight_bytes() as usize);
+        let mem_need = self.fast_path.as_ref().unwrap().fast_path_tx_mem_need(
+            core_slot,
+            hot.flight_bytes(),
+            accept,
+        );
         if !self.endpoint.fast_path_tx_memory_ok(mem_need) {
             return None;
         }
         let stream_end = self.endpoint.fast_path_tx_stream_end(core_slot)?;
         let start = stream_end.wrapping_add(unsent_len as u64);
-        if !self
-            .fast_path
-            .as_deref_mut()
-            .unwrap()
-            .push_unsent_tx(id, core_slot, &data[..accept], self.now)
-        {
-            return None;
+        let push_res = {
+            let io = &mut self.io;
+            let fast_path = self.fast_path.as_deref_mut().unwrap();
+            fast_path.push_unsent_tx(id, core_slot, &data[..accept], self.now, io)
+        };
+        match push_res {
+            Ok(()) => {}
+            Err(ChunkAllocError::Io(io_err)) => return Some(Err(self.stop_with_error(io_err))),
+            Err(ChunkAllocError::Exhausted | ChunkAllocError::OutOfMemory) => return None,
         }
         if !self.fast_path_drive_active {
             self.set_fast_path_active(true);
@@ -7525,10 +8013,10 @@ impl<P: PacketIo> Network<P> {
     /// Move any existing `pending_tx` bytes for `core_slot` into `conn_unsent_tx`
     /// so `pending_tx` and `conn_unsent_tx` stay strictly mutually exclusive in FIFO order.
     #[inline]
-    fn migrate_pending_tx_to_unsent(&mut self, id: ConnId, core_slot: u32) -> bool {
+    fn migrate_pending_tx_to_unsent(&mut self, id: ConnId, core_slot: u32) -> Result<bool> {
         let pending_idx = self.fast_path.as_ref().unwrap().native_to_core[id.slot].pending_tx_idx;
         if pending_idx == u8::MAX {
-            return true;
+            return Ok(true);
         }
         let slot_idx = usize::from(pending_idx);
         let mut local = core::mem::MaybeUninit::<[u8; FAST_PATH_PENDING_TX_BUF_BYTES]>::uninit();
@@ -7538,7 +8026,7 @@ impl<P: PacketIo> Network<P> {
             let len = usize::from(pmeta.len);
             if len == 0 {
                 fast_path.clear_pending_tx_slot(slot_idx);
-                return true;
+                return Ok(true);
             }
             #[allow(unsafe_code)]
             // SAFETY: `len <= FAST_PATH_PENDING_TX_BUF_BYTES` and buffers are disjoint.
@@ -7554,12 +8042,22 @@ impl<P: PacketIo> Network<P> {
         #[allow(unsafe_code)]
         // SAFETY: `local[..len]` was initialized above.
         let slice = unsafe { core::slice::from_raw_parts(local.as_ptr().cast::<u8>(), len) };
-        let fast_path = self.fast_path.as_deref_mut().unwrap();
-        if !fast_path.push_unsent_tx(id, core_slot, slice, last_now) {
-            return false;
+        let push_res = {
+            let io = &mut self.io;
+            let fast_path = self.fast_path.as_deref_mut().unwrap();
+            fast_path.push_unsent_tx(id, core_slot, slice, last_now, io)
+        };
+        match push_res {
+            Ok(()) => {
+                self.fast_path
+                    .as_deref_mut()
+                    .unwrap()
+                    .clear_pending_tx_slot(slot_idx);
+                Ok(true)
+            }
+            Err(ChunkAllocError::Io(io_err)) => Err(self.stop_with_error(io_err)),
+            Err(ChunkAllocError::Exhausted | ChunkAllocError::OutOfMemory) => Ok(false),
         }
-        fast_path.clear_pending_tx_slot(slot_idx);
-        true
     }
 
     /// Transparent fast-path [`Network::push`] for `FAST_PATH_OK` connections.
@@ -7866,7 +8364,7 @@ impl<P: PacketIo> Network<P> {
         {
             return None;
         }
-        let (core_slot, pending_idx, has_unsent) = {
+        let (core_slot, pending_idx, has_unsent, has_chunk_retx) = {
             let fast_path = self.fast_path.as_ref()?;
             let meta = fast_path.native_to_core.get(id.slot)?;
             if !meta.active || meta.generation != id.generation {
@@ -7876,10 +8374,12 @@ impl<P: PacketIo> Network<P> {
                 meta.core_slot,
                 meta.pending_tx_idx,
                 fast_path.conn_has_unsent_tx(meta.core_slot),
+                fast_path.conn_has_chunk_retx(meta.core_slot),
             )
         };
         if data.len() > FAST_PATH_RETX_SLOT_BYTES
             || has_unsent
+            || has_chunk_retx
             || self.endpoint.fast_path_has_pacing()
         {
             core::hint::cold_path();
@@ -8659,7 +9159,7 @@ impl<P: PacketIo> Network<P> {
         if limits.idle_restart_due || limits.snd_wnd == 0 {
             return UnsentTxStatus::FallbackToCold;
         }
-        let eff_mss = usize::from(limits.mss).min(FAST_PATH_RETX_SLOT_BYTES).max(1);
+        let eff_mss = usize::from(limits.mss).max(1);
         let max_wnd = limits.cwnd.min(limits.snd_wnd).min(limits.send_capacity) as usize;
         let avail_wnd = max_wnd.saturating_sub(limits.flight_bytes as usize);
         let sendable = unsent_len.min(avail_wnd);
@@ -8813,7 +9313,7 @@ impl<P: PacketIo> Network<P> {
             if lim.in_flight_segs >= FAST_PATH_MAX_PIPE_FLIGHT {
                 self.fast_path.as_deref_mut().unwrap().stats.tx_fallbacks
                     [FastPathTxFallbackReason::FlightQueueFull.index()] += 1;
-                if lim.flight_bytes >= u32::from(FAST_PATH_MAX_PIPE_FLIGHT) * u32::from(lim.mss) / 2 {
+                if lim.flight_bytes >= self.fast_path_high_bdp_flight_threshold(lim.mss) {
                     self.mark_conn_high_bdp(core_slot as usize);
                 }
                 return None;
@@ -8886,9 +9386,7 @@ impl<P: PacketIo> Network<P> {
             if in_flight >= FAST_PATH_MAX_PIPE_FLIGHT {
                 self.fast_path.as_deref_mut().unwrap().stats.tx_fallbacks
                     [FastPathTxFallbackReason::FlightQueueFull.index()] += 1;
-                if hot.flight_bytes()
-                    >= u32::from(FAST_PATH_MAX_PIPE_FLIGHT) * u32::from(hot.mss) / 2
-                {
+                if hot.flight_bytes() >= self.fast_path_high_bdp_flight_threshold(hot.mss) {
                     self.mark_conn_high_bdp(core_slot as usize);
                 }
                 return None;
@@ -8963,7 +9461,7 @@ impl<P: PacketIo> Network<P> {
                 && limits.flight_bytes != 0
                 && !limits.idle_restart_due
             {
-                let eff_mss = usize::from(limits.mss).min(FAST_PATH_RETX_SLOT_BYTES).max(1);
+                let eff_mss = usize::from(limits.mss).max(1);
                 let size_goal = self.fast_path_size_goal(eff_mss, limits.max_snd_wnd);
                 if unsent_len < size_goal {
                     let fast_path = self.fast_path.as_deref_mut().unwrap();
@@ -9242,7 +9740,7 @@ impl<P: PacketIo> Network<P> {
                 out.fallback_to_cold = true;
                 break;
             }
-            let eff_mss = usize::from(limits.mss).min(FAST_PATH_RETX_SLOT_BYTES).max(1);
+            let eff_mss = usize::from(limits.mss).max(1);
             let win_limit = limits.cwnd.min(limits.snd_wnd) as usize;
             let max_wnd = win_limit.min(limits.send_capacity as usize);
             let avail_wnd = max_wnd.saturating_sub(limits.flight_bytes as usize);
@@ -9276,21 +9774,23 @@ impl<P: PacketIo> Network<P> {
             if pipe_room == 0 {
                 self.fast_path.as_deref_mut().unwrap().stats.tx_fallbacks
                     [FastPathTxFallbackReason::FlightQueueFull.index()] += 1;
-                if limits.flight_bytes >= u32::from(FAST_PATH_MAX_PIPE_FLIGHT) * (eff_mss as u32) / 2 {
+                if limits.flight_bytes >= self.fast_path_high_bdp_flight_threshold(limits.mss) {
                     self.mark_conn_high_bdp(core_slot as usize);
                 }
                 out.fallback_to_cold = true;
                 break;
             }
 
-            // Try hardware GSO/TSO aggregate when >= 2 segments fit.
+            // Try zero-copy hardware GSO/TSO aggregate when >= 2 segments fit.
+            // 1 GSO super-segment consumes 1 logical flight slot (`pipe_room >= 1`)
+            // and 0 `FastPathRetxRing` slots (stored as 1 entry in `chunk_retx`).
             let allow_burst_push = !limits.output_group_flush
                 || self.segmentation.is_none()
                 || limits.startup_flush;
             let mut gso_plan: Option<(usize, usize, bool)> = None;
             if !gso_refused_this_call
                 && sendable > eff_mss
-                && pipe_room >= 2
+                && pipe_room >= 1
                 && let Some(caps) = self.segmentation
             {
                 let tcp_len = usize::from(limits.tcp_header_len);
@@ -9311,10 +9811,20 @@ impl<P: PacketIo> Network<P> {
                     let max_gso_segs = caps
                         .max_segments
                         .min(caps.max_wire_bytes / frame_wire)
-                        .min(pipe_room)
                         .min(limits.paced_gso_cap)
                         .min(flush_seg_cap);
-                    let bounded = sendable.min(max_gso_bytes);
+                    let sge_cap_bytes = {
+                        let fast_path = self.fast_path.as_ref().unwrap();
+                        let q = fast_path.conn_unsent_tx[core_slot as usize]
+                            .as_deref()
+                            .expect("unsent queue active");
+                        q.max_bytes_within_parts(
+                            &fast_path.chunk_pool,
+                            sendable.min(max_gso_bytes),
+                            MAX_FAST_PATH_TX_PARTS,
+                        )
+                    };
+                    let bounded = sendable.min(max_gso_bytes).min(sge_cap_bytes);
                     let full = (bounded / eff_mss).min(max_gso_segs);
                     if full >= 1 {
                         let rem_tail = bounded - full * eff_mss;
@@ -9346,46 +9856,34 @@ impl<P: PacketIo> Network<P> {
                             }
                         }
                         if segs >= 2 {
-                            let ring_avail = self.ensure_fast_path_retx_room(core_slot, segs);
-                            if !self
-                                .endpoint
-                                .fast_path_slot_hot(core_slot)
-                                .is_some_and(|h| h.fast_ok())
-                            {
-                                out.fallback_to_cold = true;
-                                break;
-                            }
-                            if ring_avail >= segs {
-                                gso_plan = Some((segs, total, push_end));
-                            } else if ring_avail >= 2 {
-                                let mut trim_segs = ring_avail;
-                                let mut trim_total = trim_segs * eff_mss;
-                                let mut trim_push = trim_total == unsent_len
-                                    || (limits.flight_bytes as usize).saturating_add(trim_total)
-                                        == win_limit;
-                                if trim_push && !caps.allow_psh {
-                                    if trim_segs <= 2 {
-                                        trim_segs = 0;
-                                    } else {
-                                        trim_segs -= 1;
-                                        trim_total = trim_segs * eff_mss;
-                                        trim_push = false;
-                                    }
-                                }
-                                if trim_segs >= 2 {
-                                    gso_plan = Some((trim_segs, trim_total, trim_push));
-                                }
-                            }
+                            gso_plan = Some((segs, total, push_end));
                         }
                     }
                 }
             }
 
             if let Some((gso_segs, gso_total, push_end)) = gso_plan {
+                // Pre-reserve 1 `chunk_retx` node BEFORE submitting to NIC so commit is infallible.
+                if {
+                    let fast_path = self.fast_path.as_deref_mut().unwrap();
+                    let max_conns = fast_path.max_connections;
+                    fast_path.chunk_retx.try_reserve_for_push(max_conns, 1)
+                }
+                .is_err()
+                {
+                    out.fallback_to_cold = true;
+                    break;
+                }
                 // Flush any previously staged scalar frames FIRST to guarantee strict
                 // wire FIFO ordering ahead of `transmit_packet(segmentation: Some(..))`.
-                if self.fast_path.as_ref().unwrap().tx_staged_since_flush != 0 {
-                    let _ = self.flush_fast_path_staged_only()?;
+                if self.fast_path.as_ref().unwrap().tx_staged_since_flush != 0
+                    && self.flush_fast_path_staged_only()? != 0
+                {
+                    self.counters.backend_backpressure += 1;
+                    self.fast_path.as_deref_mut().unwrap().stats.tx_ring_would_block += 1;
+                    out.tx_blocked = true;
+                    out.more_runnable = true;
+                    break;
                 }
                 let (unread_rx_truesize, unread_rx_segs) =
                     self.fast_path_unread_rx_accounting(id.slot, id.generation);
@@ -9436,42 +9934,35 @@ impl<P: PacketIo> Network<P> {
                     emit_tx_eth_ipv4_34b(prefix, prepared.ipv4_dst_be, ip_total_len, l2l3);
                 }
                 let hdr_len = FAST_PATH_ETH_IPV4_LEN + tcp_len;
-                let total_frame_len = hdr_len + gso_total;
-                let mut gso_buf = {
-                    let fast_path = self.fast_path.as_deref_mut().unwrap();
-                    let mut scratch = std::mem::take(&mut fast_path.gso_tx_scratch);
-                    scratch.clear();
-                    if scratch.capacity() < total_frame_len
-                        && scratch.try_reserve(total_frame_len).is_err()
-                    {
-                        fast_path.gso_tx_scratch = scratch;
-                        gso_refused_this_call = true;
-                        continue;
-                    }
-                    scratch.extend_from_slice(&frame_hdr[..hdr_len]);
+                // CRITICAL backend contract (DPDK & mlx5): BOTH `ipv4_checksum_offload`
+                // and `tcp_checksum_offload` MUST be `false` when `segmentation.is_some()`.
+                let tx_res = {
+                    let io = &mut self.io;
+                    let fast_path = self.fast_path.as_ref().unwrap();
                     let q = fast_path.conn_unsent_tx[core_slot as usize]
                         .as_deref()
                         .expect("unsent queue active");
-                    let (s0, s1) = q.bytes.as_slices();
-                    if gso_total <= s0.len() {
-                        scratch.extend_from_slice(&s0[..gso_total]);
-                    } else {
-                        scratch.extend_from_slice(s0);
-                        scratch.extend_from_slice(&s1[..gso_total - s0.len()]);
-                    }
-                    scratch
+                    q.with_prefix_tx_parts(&fast_path.chunk_pool, gso_total, |parts| {
+                        io.transmit_packet(
+                            &ntcp::TxPacket {
+                                header: &frame_hdr[..hdr_len],
+                                payload: parts,
+                            },
+                            TransmitRequest {
+                                segmentation: Some(TcpSegmentationRequest {
+                                    segment_payload_len: eff_mss,
+                                }),
+                                ipv4_checksum_offload: false,
+                                tcp_checksum_offload: false,
+                                ..Default::default()
+                            },
+                        )
+                    })
                 };
-                let tx_res = self.io.transmit_segmented(
-                    &gso_buf[..total_frame_len],
-                    TcpSegmentationRequest {
-                        segment_payload_len: eff_mss,
-                    },
-                );
-                gso_buf.clear();
-                self.fast_path.as_deref_mut().unwrap().gso_tx_scratch = gso_buf;
                 match tx_res {
                     Ok(TxOutcome::Submitted) => {
                         let seq_start = prepared.seq_start;
+                        let seq_end = prepared.seq_end;
                         let _ = self.endpoint.fast_path_tx_multi_commit_pipelined(prepared);
                         count_tcp_frame(&mut self.tx_submitted, &mut self.tcp_delta, gso_segs as u64);
                         self.counters.segmented += 1;
@@ -9480,57 +9971,38 @@ impl<P: PacketIo> Network<P> {
                             ntcp_io::TxCompletion::Counter => self.tx_submitted,
                             _ => self.tx_epoch,
                         };
-                        let fast_path = self.fast_path.as_deref_mut().unwrap();
-                        fast_path.mark_burst_conn_done(id.slot);
-                        if fast_path.delack_ring.live_count() != 0 {
-                            fast_path.clear_delack_slot(core_slot);
-                        }
-                        {
-                            let ring = fast_path.retx_ring.as_mut().expect("initialized above");
-                            let fifo = &mut fast_path.conn_tx_fifo[core_slot as usize];
-                            let q = fast_path.conn_unsent_tx[core_slot as usize]
-                                .as_deref_mut()
-                                .expect("unsent queue active");
-                            let mut scratch = [0u8; FAST_PATH_RETX_SLOT_BYTES];
-                            let (s0, s1) = q.bytes.as_slices();
-                            let mut off = 0usize;
-                            for _ in 0..gso_segs {
-                                let seg_len = (gso_total - off).min(eff_mss);
-                                let seg_seq = seq_start.wrapping_add(off as u32);
-                                let seg_end = seg_seq.wrapping_add(seg_len as u32);
-                                let payload_slice: &[u8] = if off + seg_len <= s0.len() {
-                                    &s0[off..off + seg_len]
-                                } else if off >= s0.len() {
-                                    let o1 = off - s0.len();
-                                    &s1[o1..o1 + seg_len]
-                                } else {
-                                    let n0 = s0.len() - off;
-                                    scratch[..n0].copy_from_slice(&s0[off..]);
-                                    scratch[n0..seg_len].copy_from_slice(&s1[..seg_len - n0]);
-                                    &scratch[..seg_len]
-                                };
-                                let _ = ring.alloc_slot_for_conn(
-                                    fifo,
-                                    core_slot,
-                                    now,
-                                    seg_seq,
-                                    seg_end,
-                                    payload_slice,
-                                );
-                                off += seg_len;
+                        let should_flush = {
+                            let fast_path = self.fast_path.as_deref_mut().unwrap();
+                            fast_path.mark_burst_conn_done(id.slot);
+                            if fast_path.delack_ring.live_count() != 0 {
+                                fast_path.clear_delack_slot(core_slot);
                             }
-                            q.bytes.drain(..gso_total);
-                        }
-                        fast_path.unsent_tx_total_bytes =
-                            fast_path.unsent_tx_total_bytes.saturating_sub(gso_total);
-                        fast_path.mark_unsent_empty_if_needed(core_slot);
-                        let meta = &mut fast_path.native_to_core[id.slot];
-                        meta.tx_mark = tx_mark;
-                        meta.fast_tx_dirty = true;
-                        fast_path.stats.tx_fast_wire_packets += gso_segs as u64;
-                        fast_path.tx_staged_since_flush += 1;
-                        let should_flush =
-                            fast_path.tx_staged_since_flush >= fast_path.tx_flush_threshold;
+                            let spans = {
+                                let q = fast_path.conn_unsent_tx[core_slot as usize]
+                                    .as_deref_mut()
+                                    .expect("unsent queue active");
+                                q.take_prefix_flight_spans(&mut fast_path.chunk_pool, gso_total)
+                            };
+                            let _ = fast_path.chunk_retx.push_flight(
+                                core_slot,
+                                now,
+                                seq_start,
+                                seq_end,
+                                gso_total as u32,
+                                eff_mss as u16,
+                                spans,
+                            );
+                            fast_path.set_conn_has_chunk_retx(core_slot);
+                            fast_path.unsent_tx_total_bytes =
+                                fast_path.unsent_tx_total_bytes.saturating_sub(gso_total);
+                            fast_path.mark_unsent_empty_if_needed(core_slot);
+                            let meta = &mut fast_path.native_to_core[id.slot];
+                            meta.tx_mark = tx_mark;
+                            meta.fast_tx_dirty = true;
+                            fast_path.stats.tx_fast_wire_packets += gso_segs as u64;
+                            fast_path.tx_packet_staged += 1;
+                            fast_path.tx_packet_staged >= fast_path.tx_flush_threshold
+                        };
                         if should_flush {
                             let _ = self.flush_fast_path_staged_only()?;
                         }
@@ -9550,24 +10022,264 @@ impl<P: PacketIo> Network<P> {
                         out.fallback_to_cold = true;
                         break;
                     }
-                    Err(TcpSegmentationError::Unsupported | TcpSegmentationError::InvalidInput) => {
+                    Err(TransmitError::Unsupported | TransmitError::InvalidInput) => {
                         // Refused GSO aggregate: count and immediately emit ordered
-                        // scalar segments on the fast path!
+                        // scalar segments (including jumbo scalar!) on the fast path.
                         self.counters.segmentation_refused += 1;
                         gso_refused_this_call = true;
                     }
-                    Err(TcpSegmentationError::Other(io_err)) => {
+                    Err(TransmitError::Other(io_err)) => {
                         return Err(self.stop_with_error(io_err));
                     }
                 }
             }
 
-            // Scalar single segment (up to `eff_mss`), preserving exact `PSH` on
-            // queue-emptying and window-filling (`burst_push`) segments.
+            // Scalar single segment (up to full `eff_mss`, supporting 9000 MTU
+            // jumbo frames), preserving exact `PSH` on queue-emptying and
+            // window-filling (`burst_push`) segments.
             let seg_len = sendable.min(eff_mss);
             let push_end = seg_len == unsent_len
                 || (allow_burst_push
                     && (limits.flight_bytes as usize).saturating_add(seg_len) == win_limit);
+            let use_chunk_retx = seg_len > FAST_PATH_RETX_SLOT_BYTES
+                || self.fast_path.as_ref().unwrap().conn_has_chunk_retx(core_slot);
+
+            if use_chunk_retx {
+                // Zero-copy chunk-backed scalar (jumbo `> 1460 B`, OR small scalar
+                // on a connection that already holds live chunk flights to preserve
+                // strict `[ring prefix, chunk suffix]` FIFO order).
+                if {
+                    let fast_path = self.fast_path.as_deref_mut().unwrap();
+                    let max_conns = fast_path.max_connections;
+                    fast_path.chunk_retx.try_reserve_for_push(max_conns, 1)
+                }
+                .is_err()
+                {
+                    out.fallback_to_cold = true;
+                    break;
+                }
+                let sge_fit = {
+                    let fast_path = self.fast_path.as_ref().unwrap();
+                    let q = fast_path.conn_unsent_tx[core_slot as usize]
+                        .as_deref()
+                        .expect("unsent queue active");
+                    q.max_bytes_within_parts(
+                        &fast_path.chunk_pool,
+                        seg_len,
+                        MAX_FAST_PATH_TX_PARTS,
+                    )
+                };
+                if sge_fit < seg_len {
+                    let compact_res = {
+                        let io = &mut self.io;
+                        let fast_path = self.fast_path.as_deref_mut().unwrap();
+                        let q = fast_path.conn_unsent_tx[core_slot as usize]
+                            .as_deref_mut()
+                            .expect("unsent queue active");
+                        let mut reclaim = || io.reclaim_transmit(usize::MAX);
+                        q.compact_prefix(&mut fast_path.chunk_pool, seg_len, &mut reclaim)
+                    };
+                    match compact_res {
+                        Ok(()) => {}
+                        Err(ChunkAllocError::Io(io_err)) => {
+                            return Err(self.stop_with_error(io_err));
+                        }
+                        Err(ChunkAllocError::Exhausted | ChunkAllocError::OutOfMemory) => {
+                            out.fallback_to_cold = true;
+                            break;
+                        }
+                    }
+                }
+                // Flush staged scalar frames BEFORE `io.transmit_packet` for strict wire FIFO.
+                if self.fast_path.as_ref().unwrap().tx_staged_since_flush != 0
+                    && self.flush_fast_path_staged_only()? != 0
+                {
+                    self.counters.backend_backpressure += 1;
+                    self.fast_path.as_deref_mut().unwrap().stats.tx_ring_would_block += 1;
+                    out.tx_blocked = true;
+                    out.more_runnable = true;
+                    break;
+                }
+
+                let (unread_rx_truesize, unread_rx_segs) =
+                    self.fast_path_unread_rx_accounting(id.slot, id.generation);
+                let mut frame_hdr = [0u8; FAST_PATH_ETH_IPV4_LEN + 32];
+                let prepared = {
+                    let tcp_hdr: &mut [u8; 32] = (&mut frame_hdr[FAST_PATH_ETH_IPV4_LEN..])
+                        .try_into()
+                        .expect("exact 32 B TCP header region");
+                    match self.endpoint.fast_path_tx_multi_prepare_pipelined(
+                        core_slot,
+                        now,
+                        now_us,
+                        ts_tick,
+                        seg_len as u32,
+                        eff_mss as u16,
+                        push_end,
+                        false,
+                        unsent_len.saturating_sub(seg_len).min(u32::MAX as usize) as u32,
+                        unread_rx_truesize,
+                        unread_rx_segs,
+                        tcp_hdr,
+                    ) {
+                        Ok(p) => p,
+                        Err(reason) => {
+                            self.fast_path.as_deref_mut().unwrap().stats.tx_fallbacks
+                                [reason.index()] += 1;
+                            out.fallback_to_cold = true;
+                            break;
+                        }
+                    }
+                };
+                let tcp_len = usize::from(prepared.tcp_header_len);
+                let Some(prefix) = self
+                    .host
+                    .fast_path_egress_table_unchecked()
+                    .get(prepared.neigh_id)
+                else {
+                    self.fast_path.as_deref_mut().unwrap().stats.tx_egress_not_ready += 1;
+                    out.fallback_to_cold = true;
+                    break;
+                };
+                let ip_total_len = (20 + tcp_len + seg_len) as u16;
+                {
+                    let l2l3: &mut [u8; FAST_PATH_ETH_IPV4_LEN] = (&mut frame_hdr
+                        [..FAST_PATH_ETH_IPV4_LEN])
+                        .try_into()
+                        .expect("exact 34 B L2+L3 header");
+                    emit_tx_eth_ipv4_34b_with_csum(
+                        prefix,
+                        prepared.ipv4_dst_be,
+                        ip_total_len,
+                        false,
+                        l2l3,
+                    );
+                }
+                let hdr_len = FAST_PATH_ETH_IPV4_LEN + tcp_len;
+                let tx_res = {
+                    let io = &mut self.io;
+                    let fast_path = self.fast_path.as_ref().unwrap();
+                    let q = fast_path.conn_unsent_tx[core_slot as usize]
+                        .as_deref()
+                        .expect("unsent queue active");
+                    q.with_prefix_tx_parts(&fast_path.chunk_pool, seg_len, |parts| {
+                        if !tcp_csum_offload {
+                            complete_tcp_checksum_from_pseudo_parts(
+                                &mut frame_hdr[FAST_PATH_ETH_IPV4_LEN..hdr_len],
+                                parts,
+                            );
+                        }
+                        let req = TransmitRequest {
+                            tcp_checksum_offload: tcp_csum_offload,
+                            ..Default::default()
+                        };
+                        if hdr_len + seg_len < 60 {
+                            let mut padded = [0u8; 60];
+                            padded[..hdr_len].copy_from_slice(&frame_hdr[..hdr_len]);
+                            let mut dst = hdr_len;
+                            for part in parts {
+                                let b = part.bytes();
+                                padded[dst..dst + b.len()].copy_from_slice(b);
+                                dst += b.len();
+                            }
+                            io.transmit_packet(
+                                &ntcp::TxPacket {
+                                    header: &padded[..60],
+                                    payload: &[],
+                                },
+                                req,
+                            )
+                        } else {
+                            io.transmit_packet(
+                                &ntcp::TxPacket {
+                                    header: &frame_hdr[..hdr_len],
+                                    payload: parts,
+                                },
+                                req,
+                            )
+                        }
+                    })
+                };
+                match tx_res {
+                    Ok(TxOutcome::Submitted) => {
+                        let seq_start = prepared.seq_start;
+                        let seq_end = prepared.seq_end;
+                        let _ = self.endpoint.fast_path_tx_multi_commit_pipelined(prepared);
+                        count_tcp_frame(&mut self.tx_submitted, &mut self.tcp_delta, 1);
+                        self.counters.transmitted += 1;
+                        let tx_mark = match self.tx_completion {
+                            ntcp_io::TxCompletion::Counter => self.tx_submitted,
+                            _ => self.tx_epoch,
+                        };
+                        let should_flush = {
+                            let fast_path = self.fast_path.as_deref_mut().unwrap();
+                            fast_path.mark_burst_conn_done(id.slot);
+                            if fast_path.delack_ring.live_count() != 0 {
+                                fast_path.clear_delack_slot(core_slot);
+                            }
+                            let spans = {
+                                let q = fast_path.conn_unsent_tx[core_slot as usize]
+                                    .as_deref_mut()
+                                    .expect("unsent queue active");
+                                q.take_prefix_flight_spans(&mut fast_path.chunk_pool, seg_len)
+                            };
+                            let _ = fast_path.chunk_retx.push_flight(
+                                core_slot,
+                                now,
+                                seq_start,
+                                seq_end,
+                                seg_len as u32,
+                                0,
+                                spans,
+                            );
+                            fast_path.set_conn_has_chunk_retx(core_slot);
+                            fast_path.unsent_tx_total_bytes =
+                                fast_path.unsent_tx_total_bytes.saturating_sub(seg_len);
+                            fast_path.mark_unsent_empty_if_needed(core_slot);
+                            let meta = &mut fast_path.native_to_core[id.slot];
+                            meta.tx_mark = tx_mark;
+                            meta.fast_tx_dirty = true;
+                            fast_path.stats.tx_fast_wire_packets += 1;
+                            fast_path.tx_packet_staged += 1;
+                            fast_path.tx_packet_staged >= fast_path.tx_flush_threshold
+                        };
+                        if should_flush {
+                            let _ = self.flush_fast_path_staged_only()?;
+                        }
+                        out.transmitted_segs += 1;
+                        out.submissions += 1;
+                        continue;
+                    }
+                    Ok(TxOutcome::WouldBlock) => {
+                        self.counters.backend_backpressure += 1;
+                        self.fast_path.as_deref_mut().unwrap().stats.tx_ring_would_block += 1;
+                        out.tx_blocked = true;
+                        out.more_runnable = true;
+                        break;
+                    }
+                    Ok(TxOutcome::Rejected)
+                    | Err(TransmitError::Unsupported | TransmitError::InvalidInput) => {
+                        self.fast_path.as_deref_mut().unwrap().stats.tx_ring_would_block += 1;
+                        out.fallback_to_cold = true;
+                        break;
+                    }
+                    Err(TransmitError::Other(io_err)) => {
+                        return Err(self.stop_with_error(io_err));
+                    }
+                }
+            }
+
+            // Small scalar (`seg_len <= 1460`) on a connection with no live chunk flights:
+            // preserve existing `FastPathRetxRing` + `transmit_fast_path_frame_staged`.
+            if self.fast_path.as_ref().unwrap().tx_packet_staged != 0
+                && self.flush_fast_path_staged_only()? != 0
+            {
+                self.counters.backend_backpressure += 1;
+                self.fast_path.as_deref_mut().unwrap().stats.tx_ring_would_block += 1;
+                out.tx_blocked = true;
+                out.more_runnable = true;
+                break;
+            }
             if self.ensure_fast_path_retx_room(core_slot, 1) == 0 {
                 let stats = &mut self.fast_path.as_deref_mut().unwrap().stats;
                 stats.tx_retx_ring_full += 1;
@@ -9630,13 +10342,10 @@ impl<P: PacketIo> Network<P> {
                 let q = fast_path.conn_unsent_tx[core_slot as usize]
                     .as_deref()
                     .expect("unsent queue active");
-                let (s0, s1) = q.bytes.as_slices();
-                if seg_len <= s0.len() {
+                if q.front_contiguous_slice(&fast_path.chunk_pool, seg_len).is_some() {
                     false
                 } else {
-                    let n0 = s0.len();
-                    seg_scratch[..n0].copy_from_slice(s0);
-                    seg_scratch[n0..seg_len].copy_from_slice(&s1[..seg_len - n0]);
+                    q.copy_prefix_into(&fast_path.chunk_pool, &mut seg_scratch[..seg_len]);
                     true
                 }
             };
@@ -9647,12 +10356,11 @@ impl<P: PacketIo> Network<P> {
                 let payload_slice: &[u8] = if used_scratch {
                     &seg_scratch[..seg_len]
                 } else {
-                    let (s0, _) = fast_path.conn_unsent_tx[core_slot as usize]
+                    fast_path.conn_unsent_tx[core_slot as usize]
                         .as_deref()
                         .unwrap()
-                        .bytes
-                        .as_slices();
-                    &s0[..seg_len]
+                        .front_contiguous_slice(&fast_path.chunk_pool, seg_len)
+                        .expect("contiguous front span")
                 };
                 transmit_fast_path_frame_staged(
                     &mut self.io,
@@ -9696,8 +10404,8 @@ impl<P: PacketIo> Network<P> {
                             let payload_slice: &[u8] = if used_scratch {
                                 &seg_scratch[..seg_len]
                             } else {
-                                let (s0, _) = q.bytes.as_slices();
-                                &s0[..seg_len]
+                                q.front_contiguous_slice(&fast_path.chunk_pool, seg_len)
+                                    .expect("contiguous front span")
                             };
                             let _ = ring.alloc_slot_for_conn(
                                 fifo,
@@ -9707,7 +10415,7 @@ impl<P: PacketIo> Network<P> {
                                 seq_end,
                                 payload_slice,
                             );
-                            q.bytes.drain(..seg_len);
+                            q.consume_prefix(&mut fast_path.chunk_pool, seg_len);
                         }
                         fast_path.unsent_tx_total_bytes =
                             fast_path.unsent_tx_total_bytes.saturating_sub(seg_len);
@@ -10381,7 +11089,7 @@ mod tests {
         }
     }
 
-    fn us_to_ticks(net: &Network<MockBurstIo>, us: u64) -> u64 {
+    fn us_to_ticks<P: PacketIo>(net: &Network<P>, us: u64) -> u64 {
         match net.config.tcp.connection.timebase.units_per_second {
             1_000_000 => us,
             1_000_000_000 => us * 1_000,
@@ -21408,7 +22116,8 @@ mod tests {
         assert!(st_burst.tx_fast_wire_packets >= 8);
         assert!(server.counters().segmented >= 1);
         assert!(server_stats.tso_calls.get() >= 1);
-        assert!(st_burst.retx_ring_live >= 8);
+        assert_eq!(st_burst.retx_ring_live, 0);
+        assert!(st_burst.chunk_retx_live >= 1);
         assert!(to_client.borrow().len() >= 8);
 
         // Drop 2 interior Ethernet frames (#2 and #5) so peer generates SACK blocks.
@@ -21562,7 +22271,8 @@ mod tests {
         let st1 = server.fast_path_stats();
         assert!(st1.tx_fast_wire_packets >= 8);
         assert!(server.counters().segmented >= 1);
-        assert!(st1.retx_ring_live >= 8);
+        assert_eq!(st1.retx_ring_live, 0);
+        assert!(st1.chunk_retx_live >= 1);
         to_client.borrow_mut().clear();
 
         // Advance past PTO AND RTO while blackholing TLP probe so true RTO fires.
@@ -21862,7 +22572,7 @@ mod tests {
                     cfg.tcp.connection.send_capacity_max = 4 * 1024 * 1024;
                     cfg.tcp.connection.initial_window = ntcp::InitialWindow::Iw10;
                 },
-                Some(dpdk_tso_caps()),
+                None,
                 7409,
             );
         let core = server.connections[s.slot()].value.as_ref().unwrap().core;
@@ -23617,5 +24327,1838 @@ mod tests {
         client.drive(now, BUDGET).unwrap();
         let cn = client.try_read_len(cid, &mut rx_buf).unwrap();
         assert_eq!(&rx_buf[..cn], b"pong");
+    }
+
+    // -------------------------------------------------------------------------
+    // Stage 2: Zero-copy `TxChunk` fast-path GSO/TSO, 9000 MTU jumbo, large BDP
+    // -------------------------------------------------------------------------
+
+    struct Stage2ChunkPool {
+        chunk_size: usize,
+        limit: std::sync::atomic::AtomicUsize,
+        live: std::sync::atomic::AtomicUsize,
+        allocs: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Stage2ChunkPool {
+        fn new(chunk_size: usize, limit: usize) -> std::sync::Arc<Self> {
+            std::sync::Arc::new(Self {
+                chunk_size,
+                limit: std::sync::atomic::AtomicUsize::new(limit),
+                live: std::sync::atomic::AtomicUsize::new(0),
+                allocs: std::sync::atomic::AtomicUsize::new(0),
+            })
+        }
+
+        fn live(&self) -> usize {
+            self.live.load(std::sync::atomic::Ordering::Acquire)
+        }
+
+        #[allow(unsafe_code)]
+        fn try_alloc_chunk(self: &std::sync::Arc<Self>) -> Option<ntcp_io::TxChunk> {
+            let limit = self.limit.load(std::sync::atomic::Ordering::Acquire);
+            self.live
+                .try_update(
+                    std::sync::atomic::Ordering::AcqRel,
+                    std::sync::atomic::Ordering::Acquire,
+                    |cur| (cur < limit).then_some(cur + 1),
+                )
+                .ok()?;
+            self.allocs
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mut mem = std::mem::ManuallyDrop::new(Vec::<u8>::with_capacity(self.chunk_size));
+            let ptr = mem.as_mut_ptr();
+            let cap = mem.capacity();
+            let ctx = Box::into_raw(Box::new(Stage2ChunkCtx {
+                pool: self.clone(),
+                buf: ptr,
+                cap,
+            }));
+            // SAFETY: valid buffer owned by `Stage2ChunkCtx` until `release_stage2_chunk`.
+            Some(unsafe {
+                ntcp_io::TxChunk::from_raw_parts(
+                    core::ptr::NonNull::new_unchecked(ptr),
+                    self.chunk_size as u32,
+                    &STAGE2_CHUNK_VTABLE,
+                    ctx.cast(),
+                    0,
+                )
+            })
+        }
+    }
+
+    struct Stage2ChunkCtx {
+        pool: std::sync::Arc<Stage2ChunkPool>,
+        buf: *mut u8,
+        cap: usize,
+    }
+
+    static STAGE2_CHUNK_VTABLE: ntcp_io::TxChunkVtable = ntcp_io::TxChunkVtable {
+        release: release_stage2_chunk,
+    };
+
+    #[allow(unsafe_code)]
+    unsafe fn release_stage2_chunk(context: *mut (), _token: usize) {
+        // SAFETY: created by `Stage2ChunkPool::try_alloc_chunk` via `Box::into_raw`.
+        let ctx = unsafe { Box::from_raw(context.cast::<Stage2ChunkCtx>()) };
+        // SAFETY: `buf` came from `Vec::with_capacity(cap)` via `ManuallyDrop`.
+        drop(unsafe { Vec::from_raw_parts(ctx.buf, 0, ctx.cap) });
+        ctx.pool
+            .live
+            .fetch_sub(1, std::sync::atomic::Ordering::Release);
+    }
+
+    struct Stage2ChunkSource(std::sync::Arc<Stage2ChunkPool>);
+
+    impl ntcp_io::TxChunkSource for Stage2ChunkSource {
+        fn allocate(&mut self) -> Option<ntcp_io::TxChunk> {
+            self.0.try_alloc_chunk()
+        }
+
+        fn chunk_size(&self) -> usize {
+            self.0.chunk_size
+        }
+    }
+
+    #[derive(Default)]
+    struct Stage2IoStats {
+        tx_packet_calls: Cell<usize>,
+        tx_packet_chunk_calls: Cell<usize>,
+        tx_packet_tso_calls: Cell<usize>,
+        tx_packet_tso_segments: Cell<usize>,
+        tx_packet_max_tso_payload: Cell<usize>,
+        tx_packet_jumbo_scalar_calls: Cell<usize>,
+        tx_packet_max_scalar_payload: Cell<usize>,
+        tx_fast_staged_calls: Cell<usize>,
+        reclaim_calls: Cell<usize>,
+        reclaimed_chunks: Cell<usize>,
+        gso_refuse_remaining: Cell<usize>,
+        fast_flush_cap: Cell<usize>,
+        pkt_flush_cap: Cell<usize>,
+    }
+
+    impl Stage2IoStats {
+        fn new() -> Self {
+            Self {
+                fast_flush_cap: Cell::new(usize::MAX),
+                pkt_flush_cap: Cell::new(usize::MAX),
+                ..Self::default()
+            }
+        }
+    }
+
+    struct Stage2ZeroCopyIo {
+        incoming: Queue,
+        outgoing: Queue,
+        active_burst: Vec<Option<Box<[u8]>>>,
+        fast_tx_stage: Vec<Vec<u8>>,
+        pkt_tx_stage: Vec<Vec<u8>>,
+        mtu: usize,
+        tx_ipv4_csum: bool,
+        tx_tcp_csum: bool,
+        tso: Option<ntcp_io::TcpSegmentationCapabilities>,
+        pool: std::sync::Arc<Stage2ChunkPool>,
+        reclaimable_chunks: Vec<ntcp_io::TxChunk>,
+        stats: Rc<Stage2IoStats>,
+    }
+
+    impl Stage2ZeroCopyIo {
+        fn new(
+            incoming: &Queue,
+            outgoing: &Queue,
+            mtu: usize,
+            pool: std::sync::Arc<Stage2ChunkPool>,
+            stats: Rc<Stage2IoStats>,
+        ) -> Self {
+            Self {
+                incoming: incoming.clone(),
+                outgoing: outgoing.clone(),
+                active_burst: Vec::new(),
+                fast_tx_stage: Vec::new(),
+                pkt_tx_stage: Vec::new(),
+                mtu,
+                tx_ipv4_csum: true,
+                tx_tcp_csum: false,
+                tso: None,
+                pool,
+                reclaimable_chunks: Vec::new(),
+                stats,
+            }
+        }
+
+        fn with_tso(mut self, caps: ntcp_io::TcpSegmentationCapabilities) -> Self {
+            self.tso = Some(caps);
+            self
+        }
+
+        fn with_tcp_csum_offload(mut self, enabled: bool) -> Self {
+            self.tx_tcp_csum = enabled;
+            self
+        }
+
+        fn verify_and_finish_scalar_frame(
+            frame: &mut Vec<u8>,
+            ipv4_offload: bool,
+            tcp_offload: bool,
+        ) {
+            if frame.len() >= 54 && frame[12..14] == [0x08, 0x00] && frame[14] == 0x45 {
+                let ip_len = usize::from(u16::from_be_bytes([frame[16], frame[17]]));
+                assert!(14 + ip_len <= frame.len(), "truncated IPv4 scalar frame");
+                let ip_hdr: &[u8; 20] = frame[14..34].try_into().unwrap();
+                let expected_ip_csum = ipv4_header_checksum_20b(ip_hdr);
+                if ipv4_offload {
+                    frame[24..26].copy_from_slice(&expected_ip_csum.to_be_bytes());
+                } else {
+                    let wire_ip_csum = u16::from_be_bytes([frame[24], frame[25]]);
+                    assert_eq!(
+                        wire_ip_csum, expected_ip_csum,
+                        "scalar frame without ipv4_checksum_offload must have valid SW IPv4 checksum"
+                    );
+                }
+                if frame[23] == 6 {
+                    let tcp_end = 14 + ip_len;
+                    let tcp_hdr_len = usize::from(frame[34 + 12] >> 4) * 4;
+                    assert!(34 + tcp_hdr_len <= tcp_end);
+                    let addrs = ntcp::IpMetadata {
+                        source: IpAddr::from(<[u8; 4]>::try_from(&frame[26..30]).unwrap()),
+                        destination: IpAddr::from(<[u8; 4]>::try_from(&frame[30..34]).unwrap()),
+                    };
+                    if tcp_offload {
+                        // Complete hardware TX TCP checksum from the pseudo-header seed.
+                        let sum = ntcp_fast_path::fold_checksum_add(0, &frame[34..tcp_end]);
+                        let csum = ntcp_fast_path::fold_checksum_finish(sum);
+                        frame[34 + 16..34 + 18].copy_from_slice(&csum.to_be_bytes());
+                    }
+                    // Verify wire TCP checksum is valid (RFC 793 / ntcp::wire::parse).
+                    ntcp::wire::parse(addrs, &frame[34..tcp_end])
+                        .expect("scalar wire frame must carry a valid TCP header & checksum");
+                }
+            }
+            if frame.len() < 60 {
+                frame.resize(60, 0);
+            }
+        }
+    }
+
+    impl PacketIo for Stage2ZeroCopyIo {
+        fn layer(&self) -> PacketLayer {
+            PacketLayer::Ethernet
+        }
+        fn max_packet_len(&self) -> Option<usize> {
+            Some(self.mtu + 14)
+        }
+        fn tcp_checksum_offload(&self) -> bool {
+            self.tx_tcp_csum
+        }
+        fn tcp_segmentation_capabilities(&self) -> Option<ntcp_io::TcpSegmentationCapabilities> {
+            self.tso
+        }
+        fn tx_chunk_source(&self) -> Box<dyn ntcp_io::TxChunkSource> {
+            Box::new(Stage2ChunkSource(self.pool.clone()))
+        }
+        fn reclaim_transmit(&mut self, budget: usize) -> io::Result<usize> {
+            self.stats
+                .reclaim_calls
+                .set(self.stats.reclaim_calls.get() + 1);
+            let n = budget.min(self.reclaimable_chunks.len());
+            for _ in 0..n {
+                drop(self.reclaimable_chunks.pop());
+            }
+            self.stats
+                .reclaimed_chunks
+                .set(self.stats.reclaimed_chunks.get() + n);
+            Ok(n)
+        }
+        fn receive(&mut self, out: &mut [u8]) -> io::Result<Option<usize>> {
+            let Some(pkt) = self.incoming.borrow_mut().pop_front() else {
+                return Ok(None);
+            };
+            out[..pkt.len()].copy_from_slice(&pkt);
+            Ok(Some(pkt.len()))
+        }
+        fn transmit(&mut self, packet: &[u8]) -> io::Result<TxOutcome> {
+            let mut frame = packet.to_vec();
+            Self::verify_and_finish_scalar_frame(&mut frame, false, false);
+            self.outgoing.borrow_mut().push_back(frame);
+            Ok(TxOutcome::Submitted)
+        }
+        fn transmit_packet(
+            &mut self,
+            packet: &ntcp::TxPacket<'_>,
+            request: TransmitRequest,
+        ) -> core::result::Result<TxOutcome, TransmitError> {
+            // Strict ordering check: fast-path staged scalar frames must be flushed before
+            // `transmit_packet` is invoked!
+            assert!(
+                self.fast_tx_stage.is_empty(),
+                "staged scalar frames MUST be flushed before io.transmit_packet"
+            );
+            assert!(
+                packet.payload.len() <= ntcp_fast_path::MAX_FAST_PATH_TX_PARTS,
+                "transmit_packet exceeded SGE cap: {}",
+                packet.payload.len()
+            );
+            self.stats
+                .tx_packet_calls
+                .set(self.stats.tx_packet_calls.get() + 1);
+            let mut has_backend_chunk = false;
+            let mut payload_len = 0usize;
+            for part in packet.payload {
+                payload_len += part.bytes().len();
+                if let ntcp_io::TxPart::Chunk(cs) = part {
+                    assert!(
+                        core::ptr::eq(cs.chunk().vtable(), &STAGE2_CHUNK_VTABLE),
+                        "zero-copy TxPart::Chunk must come from backend TxChunkSource"
+                    );
+                    has_backend_chunk = true;
+                }
+            }
+            if has_backend_chunk {
+                self.stats
+                    .tx_packet_chunk_calls
+                    .set(self.stats.tx_packet_chunk_calls.get() + 1);
+            }
+
+            let mut frame = Vec::with_capacity(packet.header.len() + payload_len);
+            frame.extend_from_slice(packet.header);
+            for part in packet.payload {
+                frame.extend_from_slice(part.bytes());
+            }
+
+            if let Some(seg) = request.segmentation {
+                // CRITICAL mlx5/DPDK contract: BOTH checksum offload flags MUST be false!
+                assert!(
+                    !request.ipv4_checksum_offload && !request.tcp_checksum_offload,
+                    "segmentation request must have ipv4_checksum_offload=false and tcp_checksum_offload=false"
+                );
+                let caps = self.tso.ok_or(TransmitError::Unsupported)?;
+                assert!(frame.len() <= caps.max_aggregate_len);
+                // Match real mlx5/DPDK `validate_tso_header`: IPv4 csum & TCP csum zeroed.
+                assert_eq!(frame[24..26], [0, 0], "TSO IPv4 checksum must be 0");
+                let tcp_off = 14 + usize::from(frame[14] & 0x0f) * 4;
+                assert_eq!(
+                    frame[tcp_off + 16..tcp_off + 18],
+                    [0, 0],
+                    "TSO TCP checksum must be 0"
+                );
+                let ref_rem = self.stats.gso_refuse_remaining.get();
+                if ref_rem != 0 {
+                    self.stats.gso_refuse_remaining.set(ref_rem - 1);
+                    return Err(TransmitError::Unsupported);
+                }
+                let segs = cut_eth_ipv4_tso(&frame, seg.segment_payload_len);
+                self.stats
+                    .tx_packet_tso_calls
+                    .set(self.stats.tx_packet_tso_calls.get() + 1);
+                self.stats
+                    .tx_packet_tso_segments
+                    .set(self.stats.tx_packet_tso_segments.get() + segs.len());
+                self.stats
+                    .tx_packet_max_tso_payload
+                    .set(self.stats.tx_packet_max_tso_payload.get().max(payload_len));
+                for s in segs {
+                    self.pkt_tx_stage.push(s);
+                }
+                return Ok(TxOutcome::Submitted);
+            }
+
+            assert!(
+                !request.ipv4_checksum_offload,
+                "scalar transmit_packet uses SW IPv4 checksum for cross-backend compatibility"
+            );
+            assert!(
+                frame.len() <= self.mtu + 14,
+                "scalar frame len {} exceeds MTU+14 ({})",
+                frame.len(),
+                self.mtu + 14
+            );
+            Self::verify_and_finish_scalar_frame(&mut frame, false, request.tcp_checksum_offload);
+            if payload_len > FAST_PATH_RETX_SLOT_BYTES {
+                self.stats
+                    .tx_packet_jumbo_scalar_calls
+                    .set(self.stats.tx_packet_jumbo_scalar_calls.get() + 1);
+            }
+            self.stats
+                .tx_packet_max_scalar_payload
+                .set(self.stats.tx_packet_max_scalar_payload.get().max(payload_len));
+            self.pkt_tx_stage.push(frame);
+            Ok(TxOutcome::Submitted)
+        }
+        fn flush_transmit(&mut self) -> io::Result<usize> {
+            let cap = self.stats.pkt_flush_cap.get();
+            let n = cap.min(self.pkt_tx_stage.len());
+            let mut out = self.outgoing.borrow_mut();
+            for frame in self.pkt_tx_stage.drain(..n) {
+                out.push_back(frame);
+            }
+            Ok(self.pkt_tx_stage.len())
+        }
+        fn fast_path_burst_supported(&self) -> bool {
+            true
+        }
+        fn receive_rx_burst(&mut self, out: &mut [RxBurstSlot]) -> io::Result<usize> {
+            self.active_burst.clear();
+            let cap = out.len().min(RX_BURST_MAX);
+            let mut n = 0;
+            while n < cap {
+                let Some(pkt) = self.incoming.borrow_mut().pop_front() else {
+                    break;
+                };
+                let boxed = pkt.into_boxed_slice();
+                out[n] = RxBurstSlot {
+                    data: boxed.as_ptr(),
+                    len: boxed.len() as u16,
+                    l3_good: true,
+                    l4_good: true,
+                    slot_token: n as u32,
+                    rss_hash: 0,
+                    fdir_mark: 0,
+                };
+                self.active_burst.push(Some(boxed));
+                n += 1;
+            }
+            Ok(n)
+        }
+        fn release_rx_burst(&mut self, count: usize) {
+            assert!(count <= self.active_burst.len());
+            self.active_burst.clear();
+        }
+        fn promote_rx_slot(&mut self, slot_token: u32) -> io::Result<Option<RxFrame>> {
+            let Some(slot) = self.active_burst.get_mut(slot_token as usize) else {
+                return Ok(None);
+            };
+            let Some(bytes) = slot.take() else {
+                return Ok(None);
+            };
+            Ok(Some(RxFrame::copy_from_slice(&bytes)))
+        }
+        fn transmit_fast_path_copy_staged(
+            &mut self,
+            header: &[u8],
+            payload: &[u8],
+            flags: FastPathTxFlags,
+        ) -> core::result::Result<TxOutcome, TransmitError> {
+            if flags.ipv4_checksum_offload && !self.tx_ipv4_csum {
+                return Err(TransmitError::Unsupported);
+            }
+            if flags.tcp_checksum_offload && !self.tx_tcp_csum {
+                return Err(TransmitError::Unsupported);
+            }
+            self.stats
+                .tx_fast_staged_calls
+                .set(self.stats.tx_fast_staged_calls.get() + 1);
+            let mut frame = Vec::with_capacity((header.len() + payload.len()).max(60));
+            frame.extend_from_slice(header);
+            frame.extend_from_slice(payload);
+            Self::verify_and_finish_scalar_frame(
+                &mut frame,
+                flags.ipv4_checksum_offload,
+                flags.tcp_checksum_offload,
+            );
+            self.fast_tx_stage.push(frame);
+            Ok(TxOutcome::Submitted)
+        }
+        fn flush_fast_path_staged(&mut self) -> io::Result<usize> {
+            let cap = self.stats.fast_flush_cap.get();
+            let n = cap.min(self.fast_tx_stage.len());
+            let mut out = self.outgoing.borrow_mut();
+            for frame in self.fast_tx_stage.drain(..n) {
+                out.push_back(frame);
+            }
+            Ok(self.fast_tx_stage.len())
+        }
+    }
+
+    fn make_stage2_pair(
+        mtu: usize,
+        chunk_size: usize,
+        chunk_limit: usize,
+        tso: Option<ntcp_io::TcpSegmentationCapabilities>,
+        tx_tcp_csum: bool,
+        client_cfg_fn: impl FnOnce(&mut NetworkConfig),
+        server_cfg_fn: impl FnOnce(&mut NetworkConfig),
+        port: u16,
+    ) -> (
+        Network<Stage2ZeroCopyIo>,
+        Network<Stage2ZeroCopyIo>,
+        ConnId,
+        ConnId,
+        Rc<Stage2IoStats>,
+        std::sync::Arc<Stage2ChunkPool>,
+        Queue,
+        Queue,
+        u64,
+    ) {
+        let to_server: Queue = Rc::new(RefCell::new(VecDeque::new()));
+        let to_client: Queue = Rc::new(RefCell::new(VecDeque::new()));
+        let server_stats = Rc::new(Stage2IoStats::new());
+        let client_stats = Rc::new(Stage2IoStats::new());
+        let server_pool = Stage2ChunkPool::new(chunk_size, chunk_limit);
+        let client_pool = Stage2ChunkPool::new(65_536, 512);
+
+        let make_cfg = |ip: [u8; 4], local_mac: [u8; 6], peer_mac: [u8; 6]| {
+            let mut cfg = NetworkConfig::new(IpAddr::from(ip), mtu as u32);
+            cfg.tcp.max_connections = 16;
+            cfg.tcp.max_listeners = 4;
+            cfg.tcp.max_buffer_bytes = 64 * 1024 * 1024;
+            cfg.tcp.connection.mss = (mtu - 40) as u16;
+            cfg.tcp.connection.send_capacity = 512 * 1024;
+            cfg.tcp.connection.send_capacity_max = 1024 * 1024;
+            cfg.tcp.connection.receive_capacity = 512 * 1024;
+            cfg.tcp.connection.receive_capacity_max = 1024 * 1024;
+            cfg.tcp.connection.timestamps = true;
+            cfg.tcp.connection.sack = true;
+            cfg.tcp.connection.rack = true;
+            cfg.tcp.connection.tlp = true;
+            cfg.tcp.connection.nagle = false;
+            cfg.link = Link::Ethernet {
+                local_mac,
+                next_hop: EthernetNextHop::Fixed(peer_mac),
+            };
+            cfg
+        };
+        let mut client_cfg = make_cfg([10, 99, 0, 1], CLIENT_MAC, SERVER_MAC);
+        client_cfg_fn(&mut client_cfg);
+        let mut server_cfg = make_cfg([10, 99, 0, 2], SERVER_MAC, CLIENT_MAC);
+        server_cfg_fn(&mut server_cfg);
+
+        let client_io = Stage2ZeroCopyIo::new(
+            &to_client,
+            &to_server,
+            mtu,
+            client_pool,
+            client_stats,
+        );
+        let mut server_io = Stage2ZeroCopyIo::new(
+            &to_server,
+            &to_client,
+            mtu,
+            server_pool.clone(),
+            server_stats.clone(),
+        )
+        .with_tcp_csum_offload(tx_tcp_csum);
+        if let Some(caps) = tso {
+            server_io = server_io.with_tso(caps);
+        }
+
+        let mut client = Network::new(client_cfg, client_io, [11; 32], 0).unwrap();
+        let mut server = Network::new(server_cfg, server_io, [12; 32], 0).unwrap();
+
+        let listener = server.listen(port, 8).unwrap();
+        let c = client
+            .connect(SocketAddr::from(([10, 99, 0, 2], port)))
+            .unwrap();
+        let mut now = 0u64;
+        let s = loop {
+            now += 1_000;
+            client.drive(now, BUDGET).unwrap();
+            server.drive(now, BUDGET).unwrap();
+            if let Ok(s) = server.accept(listener) {
+                break s;
+            }
+            assert!(now < 1_000_000);
+        };
+        now += 1_000;
+        client.drive(now, BUDGET).unwrap();
+        server.drive(now, BUDGET).unwrap();
+        let core_slot = server.connections[s.slot()].value.as_ref().unwrap().core.index() as u32;
+        assert!(
+            server
+                .endpoint
+                .fast_path_slot_hot(core_slot)
+                .is_some_and(|h| h.fast_ok()),
+            "established Ethernet connection must graduate immediately"
+        );
+        (
+            client,
+            server,
+            c,
+            s,
+            server_stats,
+            server_pool,
+            to_server,
+            to_client,
+            now,
+        )
+    }
+
+    fn jumbo_tso_caps(allow_psh: bool) -> ntcp_io::TcpSegmentationCapabilities {
+        ntcp_io::TcpSegmentationCapabilities {
+            max_aggregate_len: 65_535,
+            max_segments: 64,
+            max_wire_bytes: 65_535 + 63 * 114,
+            local_ip_mtu: 9000,
+            allow_psh,
+            allow_cwr: false,
+        }
+    }
+
+    #[test]
+    fn stage2_1_zero_copy_fast_path_gso_chunk_parts_one_flight_and_zero_retx_ring() {
+        let (mut client, mut server, c, s, server_stats, server_pool, _to_server, _to_client, mut now) =
+            make_stage2_pair(
+                1500,
+                65_536,
+                256,
+                Some(dpdk_tso_caps()),
+                true,
+                |_| {},
+                |_| {},
+                7501,
+            );
+        let core_slot = server.connections[s.slot()].value.as_ref().unwrap().core.index() as u32;
+        let payload: Vec<u8> = (0..262_144usize)
+            .map(|i| ((i.wrapping_mul(41) + 7) & 0xff) as u8)
+            .collect();
+
+        // First burst: verify 1 logical flight per GSO super-segment, zero-copy `TxPart::Chunk`,
+        // and ZERO `FastPathRetxRing` slots consumed!
+        let mut sent = server
+            .try_write(s, &payload[..65_536], WriteOptions::default())
+            .unwrap()
+            .accepted;
+        server.push(s, now).unwrap();
+
+        let st_mid = server.fast_path_stats();
+        assert!(
+            server_stats.tx_packet_tso_calls.get() >= 1,
+            "expected zero-copy transmit_packet TSO submission"
+        );
+        assert!(
+            server_stats.tx_packet_chunk_calls.get() >= 1,
+            "expected TxPart::Chunk parts backed by backend TxChunkSource"
+        );
+        assert!(server.counters().segmented >= 1);
+        assert_eq!(
+            st_mid.retx_ring_live, 0,
+            "zero-copy fast-path GSO must consume 0 FastPathRetxRing slots"
+        );
+        assert!(
+            st_mid.chunk_retx_live >= 1,
+            "GSO super-segment must live in ChunkRetxTable"
+        );
+        let hot = *server.endpoint.fast_path_slot_hot(core_slot).unwrap();
+        let in_flight = if hot.tx_slot == FAST_PATH_NONE_U16 {
+            1
+        } else {
+            hot.tx_slot & PIPE_SLOT_COUNT_MASK
+        };
+        assert_eq!(
+            u32::from(in_flight),
+            st_mid.chunk_retx_live,
+            "each GSO super-segment must occupy exactly 1 logical flight"
+        );
+        assert!(
+            st_mid.tx_fast_wire_packets > u64::from(in_flight),
+            "wire segments ({}) must strictly exceed logical GSO flights ({})",
+            st_mid.tx_fast_wire_packets,
+            in_flight
+        );
+
+        // Complete the full 256 KiB transfer on `FAST_PATH_OK`.
+        let mut got = Vec::with_capacity(payload.len());
+        let mut buf = [0u8; 32_768];
+        for _ in 0..400 {
+            while sent < payload.len() {
+                match server.try_write(s, &payload[sent..], WriteOptions::default()) {
+                    Ok(w) if w.accepted > 0 => sent += w.accepted,
+                    Ok(_) | Err(Error::WouldBlock(BlockReason::SendBuffer)) => break,
+                    Err(e) => panic!("unexpected write err: {e:?}"),
+                }
+            }
+            let _ = server.push(s, now);
+            server.drive(now, BUDGET).unwrap();
+            client.drive(now, BUDGET).unwrap();
+            while let Ok(n) = client.try_read_len(c, &mut buf) {
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&buf[..n]);
+            }
+            if sent == payload.len()
+                && got.len() == payload.len()
+                && server.transport_info(s).unwrap().unacked == 0
+            {
+                break;
+            }
+            now += us_to_ticks(&server, 500);
+        }
+        assert_eq!(got, payload);
+        assert!(
+            server
+                .endpoint
+                .fast_path_slot_hot(core_slot)
+                .is_some_and(|h| h.fast_ok())
+        );
+        let st_end = server.fast_path_stats();
+        assert_eq!(st_end.retx_ring_live, 0);
+        assert_eq!(st_end.chunk_retx_live, 0);
+        assert_eq!(st_end.total_tx_core_fallbacks(), 0);
+        drop(server);
+        assert_eq!(server_pool.live(), 0, "zero ChunkRef leaks after drop");
+    }
+
+    #[test]
+    fn stage2_2_9000_mtu_jumbo_scalar_and_gso_refuse_loss_sack_rto_zwnd_regrad() {
+        // Part A: 9000 MTU jumbo scalar-only (testing both SW checksum and HW TCP checksum offload).
+        for tx_tcp_csum in [false, true] {
+            let (mut client, mut server, c, s, server_stats, server_pool, _to_s, _to_c, mut now) =
+                make_stage2_pair(
+                    9000,
+                    65_536,
+                    256,
+                    None,
+                    tx_tcp_csum,
+                    |_| {},
+                    |_| {},
+                    if tx_tcp_csum { 7502 } else { 7503 },
+                );
+            let core_slot = server.connections[s.slot()].value.as_ref().unwrap().core.index() as u32;
+            let eff_mss = server.endpoint.fast_path_slot_hot(core_slot).unwrap().mss;
+            assert_eq!(eff_mss, 8948, "9000 MTU + 12 B TCP timestamps -> 8948 B MSS");
+
+            let payload: Vec<u8> = (0..72_000usize)
+                .map(|i| ((i.wrapping_mul(23) + 11) & 0xff) as u8)
+                .collect();
+            let mut sent = 0usize;
+            let mut got = Vec::with_capacity(payload.len());
+            let mut buf = [0u8; 32_768];
+            for _ in 0..200 {
+                while sent < payload.len() {
+                    match server.try_write(s, &payload[sent..], WriteOptions::default()) {
+                        Ok(w) if w.accepted > 0 => sent += w.accepted,
+                        Ok(_) | Err(Error::WouldBlock(BlockReason::SendBuffer)) => break,
+                        Err(e) => panic!("write err: {e:?}"),
+                    }
+                }
+                let _ = server.push(s, now);
+                server.drive(now, BUDGET).unwrap();
+                client.drive(now, BUDGET).unwrap();
+                while let Ok(n) = client.try_read_len(c, &mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    got.extend_from_slice(&buf[..n]);
+                }
+                if sent == payload.len()
+                    && got.len() == payload.len()
+                    && server.transport_info(s).unwrap().unacked == 0
+                {
+                    break;
+                }
+                now += us_to_ticks(&server, 1_000);
+            }
+            assert_eq!(got, payload);
+            assert!(
+                server
+                    .endpoint
+                    .fast_path_slot_hot(core_slot)
+                    .is_some_and(|h| h.fast_ok())
+            );
+            assert!(
+                server_stats.tx_packet_jumbo_scalar_calls.get() >= 7,
+                "expected >=7 zero-copy 8948 B jumbo scalar packets"
+            );
+            assert_eq!(server_stats.tx_packet_max_scalar_payload.get(), 8948);
+            assert_eq!(server.fast_path_stats().total_tx_core_fallbacks(), 0);
+            drop(server);
+            assert_eq!(server_pool.live(), 0);
+        }
+
+        // Part B: 9000 MTU GSO (`7 x 8948 = 62,636 B`), GSO refuse -> jumbo scalar fallback,
+        // loss/SACK recovery + live-flight cold->fast re-graduation, RTO, and zero-window!
+        let (mut client, mut server, c, s, server_stats, server_pool, _to_server, to_client, mut now) =
+            make_stage2_pair(
+                9000,
+                65_536,
+                512,
+                Some(jumbo_tso_caps(true)),
+                true,
+                |cfg| {
+                    cfg.tcp.connection.receive_capacity = 256 * 1024;
+                    cfg.tcp.connection.receive_capacity_max = 256 * 1024;
+                },
+                |cfg| {
+                    cfg.tcp.connection.send_capacity = 256 * 1024;
+                    cfg.tcp.connection.send_capacity_max = 256 * 1024;
+                },
+                7504,
+            );
+        let core_slot = server.connections[s.slot()].value.as_ref().unwrap().core.index() as u32;
+        assert_eq!(server.endpoint.fast_path_slot_hot(core_slot).unwrap().mss, 8948);
+
+        let drive_exact = |server: &mut Network<Stage2ZeroCopyIo>,
+                           client: &mut Network<Stage2ZeroCopyIo>,
+                           now: &mut u64,
+                           data: &[u8]| {
+            let mut sent = 0usize;
+            let mut got = Vec::with_capacity(data.len());
+            let mut buf = [0u8; 32_768];
+            for _ in 0..400 {
+                while sent < data.len() {
+                    match server.try_write(s, &data[sent..], WriteOptions::default()) {
+                        Ok(w) if w.accepted > 0 => sent += w.accepted,
+                        Ok(_) | Err(Error::WouldBlock(BlockReason::SendBuffer)) => break,
+                        Err(e) => panic!("write err: {e:?}"),
+                    }
+                }
+                let _ = server.push(s, *now);
+                server.drive(*now, BUDGET).unwrap();
+                client.drive(*now, BUDGET).unwrap();
+                while let Ok(n) = client.try_read_len(c, &mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    got.extend_from_slice(&buf[..n]);
+                }
+                if sent == data.len()
+                    && got.len() == data.len()
+                    && server.transport_info(s).unwrap().unacked == 0
+                {
+                    break;
+                }
+                *now += us_to_ticks(server, 1_000);
+            }
+            assert_eq!(got, data);
+        };
+
+        // 1. Warm up cwnd and verify 9000 MTU GSO submits `7 x 8948 = 62,636 B` aggregate!
+        let p_gso: Vec<u8> = (0..180_000usize).map(|i| ((i * 17) & 0xff) as u8).collect();
+        drive_exact(&mut server, &mut client, &mut now, &p_gso);
+        assert!(
+            server_stats.tx_packet_tso_calls.get() >= 2,
+            "expected 9000 MTU GSO submissions"
+        );
+        assert!(
+            server_stats.tx_packet_max_tso_payload.get() >= 6 * 8948,
+            "expected multi-segment 9000 MTU GSO aggregate, saw max {}",
+            server_stats.tx_packet_max_tso_payload.get()
+        );
+        assert!(
+            server
+                .endpoint
+                .fast_path_slot_hot(core_slot)
+                .is_some_and(|h| h.fast_ok())
+        );
+
+        // 2. Refuse one GSO aggregate (`TransmitError::Unsupported`) -> immediate fast-path
+        //    8948 B jumbo scalar fallback with zero cold handoff!
+        let jumbo_before = server_stats.tx_packet_jumbo_scalar_calls.get();
+        let fb_before = server.fast_path_stats().total_tx_core_fallbacks();
+        server_stats.gso_refuse_remaining.set(1);
+        let p_refuse: Vec<u8> = (0..26_844usize).map(|i| ((i * 31 + 5) & 0xff) as u8).collect();
+        drive_exact(&mut server, &mut client, &mut now, &p_refuse);
+        assert!(server.counters().segmentation_refused >= 1);
+        assert!(
+            server_stats.tx_packet_jumbo_scalar_calls.get() > jumbo_before,
+            "refused 9000 MTU GSO must fall back to fast-path jumbo scalar"
+        );
+        assert_eq!(server.fast_path_stats().total_tx_core_fallbacks(), fb_before);
+
+        // 3. Packet loss + SACK recovery + re-graduation back onto `FAST_PATH_OK`.
+        let p_loss: Vec<u8> = (0..53_688usize).map(|i| ((i * 19 + 2) & 0xff) as u8).collect();
+        let mut sent = server
+            .try_write(s, &p_loss, WriteOptions::default())
+            .unwrap()
+            .accepted;
+        server.push(s, now).unwrap();
+        assert!(to_client.borrow().len() >= 4);
+        // Drop interior frame #2 to trigger SACK recovery.
+        let frames: Vec<_> = to_client.borrow_mut().drain(..).collect();
+        for (i, f) in frames.into_iter().enumerate() {
+            if i != 2 {
+                to_client.borrow_mut().push_back(f);
+            }
+        }
+        let mut got = Vec::new();
+        let mut buf = [0u8; 32_768];
+        let mut saw_sacked = false;
+        for _ in 0..300 {
+            now += us_to_ticks(&server, 2_000);
+            client.drive(now, BUDGET).unwrap();
+            while let Ok(n) = client.try_read_len(c, &mut buf) {
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&buf[..n]);
+            }
+            if sent < p_loss.len()
+                && let Ok(w) = server.try_write(s, &p_loss[sent..], WriteOptions::default())
+            {
+                sent += w.accepted;
+            }
+            let _ = server.push(s, now);
+            server.drive(now, BUDGET).unwrap();
+            if server.transport_info(s).unwrap().sacked > 0 {
+                saw_sacked = true;
+            }
+            if sent == p_loss.len()
+                && got.len() == p_loss.len()
+                && server.transport_info(s).unwrap().unacked == 0
+            {
+                break;
+            }
+        }
+        assert!(saw_sacked, "expected SACK recovery on 9000 MTU loss");
+        assert_eq!(got, p_loss);
+        assert!(
+            server
+                .endpoint
+                .fast_path_slot_hot(core_slot)
+                .is_some_and(|h| h.fast_ok()),
+            "9000 MTU flow must re-graduate after SACK recovery"
+        );
+
+        // 4. Blackhole -> PTO + real RTO timeout -> recovery & re-graduation!
+        let p_rto: Vec<u8> = (0..26_844usize).map(|i| ((i * 7 + 9) & 0xff) as u8).collect();
+        let sent_rto = server
+            .try_write(s, &p_rto, WriteOptions::default())
+            .unwrap()
+            .accepted;
+        assert_eq!(sent_rto, p_rto.len());
+        server.push(s, now).unwrap();
+        let rto_before = server.endpoint.loss_counters().timeouts;
+        to_client.borrow_mut().clear();
+        for _ in 0..16 {
+            now += us_to_ticks(&server, 50_000);
+            server.drive(now, BUDGET).unwrap();
+            if server.endpoint.loss_counters().timeouts > rto_before {
+                break;
+            }
+            to_client.borrow_mut().clear();
+        }
+        assert!(server.endpoint.loss_counters().timeouts > rto_before);
+        let mut got_rto = Vec::new();
+        for _ in 0..200 {
+            now += us_to_ticks(&server, 10_000);
+            server.drive(now, BUDGET).unwrap();
+            client.drive(now, BUDGET).unwrap();
+            while let Ok(n) = client.try_read_len(c, &mut buf) {
+                if n == 0 {
+                    break;
+                }
+                got_rto.extend_from_slice(&buf[..n]);
+            }
+            if got_rto.len() == p_rto.len() && server.transport_info(s).unwrap().unacked == 0 {
+                break;
+            }
+        }
+        assert_eq!(got_rto, p_rto);
+        assert!(
+            server
+                .endpoint
+                .fast_path_slot_hot(core_slot)
+                .is_some_and(|h| h.fast_ok()),
+            "9000 MTU flow must re-graduate after RTO recovery"
+        );
+
+        // 5. Peer zero-window persist + window reopen + re-graduation!
+        client.set_receive_buffer(c, 32 * 1024).unwrap();
+        let p_zwnd: Vec<u8> = (0..120_000usize).map(|i| ((i * 53 + 1) & 0xff) as u8).collect();
+        let mut sent_z = 0usize;
+        let mut saw_zwnd = false;
+        for _ in 0..60 {
+            if sent_z < p_zwnd.len()
+                && let Ok(w) = server.try_write(s, &p_zwnd[sent_z..], WriteOptions::default())
+            {
+                sent_z += w.accepted;
+            }
+            let _ = server.push(s, now);
+            server.drive(now, BUDGET).unwrap();
+            client.drive(now, BUDGET).unwrap();
+            if server.transport_info(s).unwrap().notsent_bytes > 0
+                && !server
+                    .endpoint
+                    .fast_path_slot_hot(core_slot)
+                    .is_some_and(|h| h.fast_ok())
+            {
+                saw_zwnd = true;
+                break;
+            }
+            now += us_to_ticks(&server, 5_000);
+        }
+        assert!(saw_zwnd, "expected peer receive window to close to 0 and trigger cold persist");
+        // Now drain client, let persist/window-update reopen, finish transfer, re-graduate!
+        let mut got_z = Vec::new();
+        for _ in 0..300 {
+            while let Ok(n) = client.try_read_len(c, &mut buf) {
+                if n == 0 {
+                    break;
+                }
+                got_z.extend_from_slice(&buf[..n]);
+            }
+            if sent_z < p_zwnd.len()
+                && let Ok(w) = server.try_write(s, &p_zwnd[sent_z..], WriteOptions::default())
+            {
+                sent_z += w.accepted;
+            }
+            let _ = server.push(s, now);
+            server.drive(now, BUDGET).unwrap();
+            client.drive(now, BUDGET).unwrap();
+            if sent_z == p_zwnd.len()
+                && got_z.len() == p_zwnd.len()
+                && server.transport_info(s).unwrap().unacked == 0
+            {
+                break;
+            }
+            now += us_to_ticks(&server, 10_000);
+        }
+        assert_eq!(got_z, p_zwnd);
+        assert!(
+            server
+                .endpoint
+                .fast_path_slot_hot(core_slot)
+                .is_some_and(|h| h.fast_ok()),
+            "9000 MTU flow must re-graduate cleanly after zero-window recovery"
+        );
+        drop(server);
+        assert_eq!(server_pool.live(), 0);
+    }
+
+    #[test]
+    fn stage2_3_large_bdp_8mib_sustained_on_fast_path_zero_flight_queue_full() {
+        let (mut client, mut server, c, s, server_stats, server_pool, _to_server, to_client, mut now) =
+            make_stage2_pair(
+                1500,
+                65_536,
+                2048,
+                Some(dpdk_tso_caps()),
+                true,
+                |cfg| {
+                    cfg.tcp.max_buffer_bytes = 64 * 1024 * 1024;
+                    cfg.tcp.connection.receive_capacity = 8 * 1024 * 1024;
+                    cfg.tcp.connection.receive_capacity_max = 12 * 1024 * 1024;
+                },
+                |cfg| {
+                    cfg.tcp.max_buffer_bytes = 64 * 1024 * 1024;
+                    cfg.tcp.connection.send_capacity = 8 * 1024 * 1024;
+                    cfg.tcp.connection.send_capacity_max = 8 * 1024 * 1024;
+                    cfg.tcp.connection.initial_window = ntcp::InitialWindow::Iw10;
+                },
+                7505,
+            );
+        let core_slot = server.connections[s.slot()].value.as_ref().unwrap().core.index() as u32;
+        let big_budget = WorkBudget::new(2048, 2048, 2048, 2048);
+        let chunk = vec![0x6Cu8; 65_536];
+        let mut total_sent = 0usize;
+        let mut total_recv = 0usize;
+        let mut buf = vec![0u8; 262_144];
+
+        // Phase 1: Ramp cwnd above 8 MiB on `FAST_PATH_OK`.
+        for _ in 0..600 {
+            for _ in 0..8 {
+                match server.try_write(s, &chunk, WriteOptions::default()) {
+                    Ok(w) if w.accepted > 0 => total_sent += w.accepted,
+                    _ => break,
+                }
+            }
+            let _ = server.push(s, now);
+            server.drive(now, big_budget).unwrap();
+            client.drive(now, big_budget).unwrap();
+            while let Ok(n) = client.try_read_len(c, &mut buf) {
+                if n == 0 {
+                    break;
+                }
+                total_recv += n;
+            }
+            now += us_to_ticks(&server, 50);
+            if server.transport_info(s).unwrap().cwnd >= 8 * 1024 * 1024 {
+                break;
+            }
+        }
+        assert!(
+            server.transport_info(s).unwrap().cwnd >= 8 * 1024 * 1024,
+            "expected cwnd >= 8 MiB, got {}",
+            server.transport_info(s).unwrap().cwnd
+        );
+
+        // Phase 2: Hold wire frames in transit so we genuinely sustain >= 6 MiB simultaneously
+        // in-flight on the fast path!
+        let mut in_transit: Vec<Vec<u8>> = Vec::new();
+        let mut peak_flight_bytes = 0u32;
+        let mut peak_logical_flights = 0u16;
+        for _ in 0..160 {
+            match server.try_write(s, &chunk, WriteOptions::default()) {
+                Ok(w) if w.accepted > 0 => total_sent += w.accepted,
+                _ => {}
+            }
+            let _ = server.push(s, now);
+            server.drive(now, big_budget).unwrap();
+            in_transit.extend(to_client.borrow_mut().drain(..));
+            let hot = *server.endpoint.fast_path_slot_hot(core_slot).unwrap();
+            assert!(hot.fast_ok(), "8 MiB BDP flow must stay on FAST_PATH_OK");
+            peak_flight_bytes = peak_flight_bytes.max(hot.flight_bytes());
+            let flights = if hot.tx_slot == FAST_PATH_NONE_U16 {
+                u16::from(hot.has_flight())
+            } else {
+                hot.tx_slot & PIPE_SLOT_COUNT_MASK
+            };
+            peak_logical_flights = peak_logical_flights.max(flights);
+            if peak_flight_bytes >= 6 * 1024 * 1024 {
+                break;
+            }
+            now += us_to_ticks(&server, 10);
+        }
+        assert!(
+            peak_flight_bytes >= 6 * 1024 * 1024,
+            "expected >= 6 MiB simultaneously in flight on fast path, got {peak_flight_bytes}"
+        );
+        assert!(
+            peak_logical_flights < 512,
+            "6+ MiB in-flight GSO must use << 1024 logical flights (got {peak_logical_flights})"
+        );
+
+        // Release all in-transit frames and drain cleanly back to idle.
+        for f in in_transit {
+            to_client.borrow_mut().push_back(f);
+        }
+        for _ in 0..400 {
+            client.drive(now, big_budget).unwrap();
+            while let Ok(n) = client.try_read_len(c, &mut buf) {
+                if n == 0 {
+                    break;
+                }
+                total_recv += n;
+            }
+            server.drive(now, big_budget).unwrap();
+            if total_recv == total_sent && server.transport_info(s).unwrap().unacked == 0 {
+                break;
+            }
+            now += us_to_ticks(&server, 50);
+        }
+        assert_eq!(total_recv, total_sent);
+        assert!(
+            server
+                .endpoint
+                .fast_path_slot_hot(core_slot)
+                .is_some_and(|h| h.fast_ok())
+        );
+        let st = server.fast_path_stats();
+        assert_eq!(
+            st.tx_fallbacks[FastPathTxFallbackReason::FlightQueueFull.index()],
+            0,
+            "8 MiB TSO BDP flow must incur ZERO FlightQueueFull fallbacks"
+        );
+        assert_eq!(
+            server.fast_path.as_ref().unwrap().conn_fast_path_flags[core_slot as usize]
+                & FAST_PATH_CONN_HIGH_BDP,
+            0,
+            "8 MiB TSO BDP flow must never be marked HIGH_BDP"
+        );
+        assert_eq!(st.retx_ring_live, 0);
+        assert_eq!(st.chunk_retx_live, 0);
+        assert!(server_stats.tx_packet_tso_calls.get() >= 100);
+        drop(server);
+        assert_eq!(server_pool.live(), 0);
+    }
+
+    #[test]
+    fn stage2_4_partial_ack_multi_chunk_mixed_ring_chunk_and_chunk_only_pto_tlp() {
+        // Part A: Mixed `[ring prefix, chunk suffix]` ordering + partial ACK trimming a
+        // multi-chunk GSO flight (using 4096 B chunks so a ~20 KiB GSO spans 5+ chunks).
+        let (mut client, mut server, c, s, _server_stats, server_pool, _to_server, to_client, mut now) =
+            make_stage2_pair(
+                1500,
+                4096,
+                256,
+                Some(dpdk_tso_caps()),
+                true,
+                |cfg| {
+                    cfg.tcp.connection.delayed_ack_us = 0;
+                    cfg.tcp.connection.adaptive_ack = false;
+                },
+                |cfg| {
+                    cfg.tcp.connection.initial_window = ntcp::InitialWindow::Iw10;
+                },
+                7506,
+            );
+        let core_slot = server.connections[s.slot()].value.as_ref().unwrap().core.index() as u32;
+
+        // Warm up cwnd + measure a crisp ~4 ms SRTT.
+        let warm = vec![0x11u8; 32_768];
+        let mut wsent = 0usize;
+        let mut wgot = 0usize;
+        let mut rbuf = [0u8; 32_768];
+        for _ in 0..80 {
+            if wsent < warm.len()
+                && let Ok(w) = server.try_write(s, &warm[wsent..], WriteOptions::default())
+            {
+                wsent += w.accepted;
+            }
+            let _ = server.push(s, now);
+            server.drive(now, BUDGET).unwrap();
+            now += us_to_ticks(&server, 2_000);
+            client.drive(now, BUDGET).unwrap();
+            while let Ok(n) = client.try_read_len(c, &mut rbuf) {
+                if n == 0 {
+                    break;
+                }
+                wgot += n;
+            }
+            now += us_to_ticks(&server, 2_000);
+            server.drive(now, BUDGET).unwrap();
+            if wgot == warm.len() && server.transport_info(s).unwrap().unacked == 0 {
+                break;
+            }
+        }
+        assert_eq!(wgot, warm.len());
+        assert_eq!(server.fast_path_stats().retx_ring_live, 0);
+        assert_eq!(server.fast_path_stats().chunk_retx_live, 0);
+
+        // 1. Small 512 B RPC flight -> lands in `FastPathRetxRing` (`retx_ring_live == 1`).
+        let p_ring = vec![0xAAu8; 512];
+        assert_eq!(
+            server
+                .try_write(s, &p_ring, WriteOptions::default())
+                .unwrap()
+                .accepted,
+            p_ring.len()
+        );
+        server.push(s, now).unwrap();
+        assert_eq!(server.fast_path_stats().retx_ring_live, 1);
+        assert_eq!(server.fast_path_stats().chunk_retx_live, 0);
+
+        // 2. While ring flight is unacked, send 14,480 B (10 x 1448 B GSO across 4 x 4 KiB chunks)
+        //    -> lands in `ChunkRetxTable` (`retx_ring_live == 1, chunk_retx_live == 1`)!
+        let p_gso: Vec<u8> = (0..14_480usize).map(|i| ((i * 13 + 7) & 0xff) as u8).collect();
+        assert_eq!(
+            server
+                .try_write(s, &p_gso, WriteOptions::default())
+                .unwrap()
+                .accepted,
+            p_gso.len()
+        );
+        server.push(s, now).unwrap();
+        assert_eq!(server.fast_path_stats().retx_ring_live, 1);
+        assert!(server.fast_path_stats().chunk_retx_live >= 1);
+
+        // 3. Trailing 200 B small scalar while `conn_has_chunk_retx == true` -> MUST append
+        //    to `ChunkRetxTable` (NOT `FastPathRetxRing`) to preserve strict `[ring, chunk]` order!
+        let p_tail = vec![0xCCu8; 200];
+        assert_eq!(
+            server
+                .try_write(s, &p_tail, WriteOptions::default())
+                .unwrap()
+                .accepted,
+            p_tail.len()
+        );
+        server.push(s, now).unwrap();
+        assert_eq!(
+            server.fast_path_stats().retx_ring_live,
+            1,
+            "trailing small write must stay in chunk_retx after live chunk flights"
+        );
+        assert!(server.fast_path_stats().chunk_retx_live >= 2);
+        let live_chunks_before_partial = server_pool.live();
+
+        // Deliver ONLY the leading ring frame + first 5 wire segments of the GSO flight,
+        // holding back the rest so peer generates a partial ACK into the middle of the GSO flight!
+        let mut all_frames: VecDeque<Vec<u8>> = to_client.borrow_mut().drain(..).collect();
+        assert!(all_frames.len() >= 11);
+        for _ in 0..6 {
+            to_client
+                .borrow_mut()
+                .push_back(all_frames.pop_front().unwrap());
+        }
+        now += us_to_ticks(&server, 2_000);
+        client.drive(now, BUDGET).unwrap();
+        let mut got = Vec::new();
+        while let Ok(n) = client.try_read_len(c, &mut rbuf) {
+            if n == 0 {
+                break;
+            }
+            got.extend_from_slice(&rbuf[..n]);
+        }
+        now += us_to_ticks(&server, 2_000);
+        server.drive(now, BUDGET).unwrap();
+
+        // Ring prefix MUST be retired, GSO chunk flight MUST be partially trimmed releasing
+        // leading 4 KiB chunk(s) immediately, and connection stays `FAST_PATH_OK`!
+        assert!(
+            server
+                .endpoint
+                .fast_path_slot_hot(core_slot)
+                .is_some_and(|h| h.fast_ok())
+        );
+        assert_eq!(
+            server.fast_path_stats().retx_ring_live,
+            0,
+            "leading ring prefix must be retired by ACK"
+        );
+        assert!(server.fast_path_stats().chunk_retx_live >= 2);
+        assert!(
+            server_pool.live() < live_chunks_before_partial,
+            "partial ACK trimming multi-chunk GSO must immediately release fully-acked leading chunks ({} -> {})",
+            live_chunks_before_partial,
+            server_pool.live()
+        );
+
+        // Release remaining frames and verify exact `[p_ring, p_gso, p_tail]` byte stream!
+        while let Some(f) = all_frames.pop_front() {
+            to_client.borrow_mut().push_back(f);
+        }
+        for _ in 0..20 {
+            now += us_to_ticks(&server, 1_000);
+            client.drive(now, BUDGET).unwrap();
+            while let Ok(n) = client.try_read_len(c, &mut rbuf) {
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&rbuf[..n]);
+            }
+            server.drive(now, BUDGET).unwrap();
+            if server.transport_info(s).unwrap().unacked == 0 {
+                break;
+            }
+        }
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&p_ring);
+        expected.extend_from_slice(&p_gso);
+        expected.extend_from_slice(&p_tail);
+        assert_eq!(got, expected);
+        assert_eq!(server.fast_path_stats().chunk_retx_live, 0);
+
+        // Part B: Chunk-only fast-path tail loss -> PTO/TLP MUST fire within ~2xSRTT
+        // (well below 200 ms RTO) via `chunk_retx` age tracking + `timer_deadline()`!
+        let p_tlp: Vec<u8> = (0..14_480usize).map(|i| ((i * 29 + 1) & 0xff) as u8).collect();
+        assert_eq!(
+            server
+                .try_write(s, &p_tlp, WriteOptions::default())
+                .unwrap()
+                .accepted,
+            p_tlp.len()
+        );
+        server.push(s, now).unwrap();
+        assert_eq!(server.fast_path_stats().retx_ring_live, 0);
+        assert!(server.fast_path_stats().chunk_retx_live >= 1);
+
+        // Drop the trailing 3 wire segments of the GSO burst (leaving >= 2 segments in flight
+        // so RFC 8985 §7.2 TLP fires at ~2xSRTT without the single-segment 200 ms WCDelAckT).
+        let mut tlp_frames: Vec<Vec<u8>> = to_client.borrow_mut().drain(..).collect();
+        assert!(tlp_frames.len() >= 5);
+        for _ in 0..3 {
+            let _ = tlp_frames.pop();
+        }
+        for f in tlp_frames {
+            to_client.borrow_mut().push_back(f);
+        }
+        now += us_to_ticks(&server, 2_000);
+        client.drive(now, BUDGET).unwrap();
+        let mut got_tlp = Vec::new();
+        while let Ok(n) = client.try_read_len(c, &mut rbuf) {
+            if n == 0 {
+                break;
+            }
+            got_tlp.extend_from_slice(&rbuf[..n]);
+        }
+        now += us_to_ticks(&server, 2_000);
+        server.drive(now, BUDGET).unwrap();
+        // Connection still holds the unacked tail in `chunk_retx` (0 in `retx_ring`).
+        assert_eq!(server.fast_path_stats().retx_ring_live, 0);
+        assert!(server.fast_path_stats().chunk_retx_live >= 1);
+
+        let deadline = server
+            .next_deadline()
+            .expect("chunk-only fast-path flight must expose PTO next_deadline()");
+        let pto_before = server.fast_path_stats().pto_promotions;
+        let rto_before = server.endpoint.loss_counters().timeouts;
+        let probes_before = server.counters().loss_probes;
+        // Advance to ~50 ms (well below 200 ms RTO, past 2xSRTT ~8-16 ms)!
+        let max_tlp_wait = now + us_to_ticks(&server, 50_000);
+        assert!(
+            deadline <= max_tlp_wait,
+            "chunk-only PTO deadline must be within ~2xSRTT (well below 200 ms RTO)"
+        );
+        while now < max_tlp_wait {
+            now += us_to_ticks(&server, 1_000);
+            server.drive(now, BUDGET).unwrap();
+            now += us_to_ticks(&server, 1_000);
+            client.drive(now, BUDGET).unwrap();
+            while let Ok(n) = client.try_read_len(c, &mut rbuf) {
+                if n == 0 {
+                    break;
+                }
+                got_tlp.extend_from_slice(&rbuf[..n]);
+            }
+            if got_tlp.len() == p_tlp.len() && server.transport_info(s).unwrap().unacked == 0 {
+                break;
+            }
+        }
+        assert!(
+            server.fast_path_stats().pto_promotions > pto_before,
+            "chunk-only tail loss must promote via PTO"
+        );
+        assert!(
+            server.counters().loss_probes > probes_before,
+            "chunk-only tail loss must emit TLP probe within ~2xSRTT"
+        );
+        assert_eq!(
+            server.endpoint.loss_counters().timeouts,
+            rto_before,
+            "TLP probe must fire before 200 ms RTO"
+        );
+        // Drain full recovery of all 3 dropped tail segments and verify verbatim stream.
+        for _ in 0..80 {
+            if got_tlp.len() == p_tlp.len() && server.transport_info(s).unwrap().unacked == 0 {
+                break;
+            }
+            now += us_to_ticks(&server, 10_000);
+            server.drive(now, BUDGET).unwrap();
+            now += us_to_ticks(&server, 1_000);
+            client.drive(now, BUDGET).unwrap();
+            while let Ok(n) = client.try_read_len(c, &mut rbuf) {
+                if n == 0 {
+                    break;
+                }
+                got_tlp.extend_from_slice(&rbuf[..n]);
+            }
+        }
+        assert_eq!(got_tlp, p_tlp);
+        drop(server);
+        assert_eq!(server_pool.live(), 0);
+    }
+
+    #[test]
+    fn stage2_5_chunk_source_exhaustion_reclaim_blocked_handoff_and_zero_drop_leak() {
+        // Part A: `TxChunkSource` exhaustion -> `reclaim_transmit(usize::MAX)` retry succeeds
+        // when chunks are reclaimable, AND falls back cleanly without corruption when still
+        // exhausted after reclaim!
+        let (mut client, mut server, c, s, server_stats, server_pool, _to_server, to_client, mut now) =
+            make_stage2_pair(
+                1500,
+                4096,
+                4, // Tight 4-chunk pool to deterministically exercise exhaustion!
+                Some(dpdk_tso_caps()),
+                true,
+                |_| {},
+                |cfg| {
+                    cfg.tcp.max_buffer_bytes = 256 * 1024;
+                    cfg.tcp.connection.send_capacity = 64 * 1024;
+                    cfg.tcp.connection.send_capacity_max = 64 * 1024;
+                },
+                7507,
+            );
+        let core_slot = server.connections[s.slot()].value.as_ref().unwrap().core.index() as u32;
+
+        // Pin ALL 4 chunks in `io.reclaimable_chunks` so `allocate()` returns `None` until
+        // `reclaim_transmit(usize::MAX)` runs!
+        for _ in 0..4 {
+            let chunk = server_pool.try_alloc_chunk().unwrap();
+            server.io.reclaimable_chunks.push(chunk);
+        }
+        assert_eq!(server_pool.live(), 4);
+        let reclaim_before = server_stats.reclaim_calls.get();
+
+        // Multi-segment write triggers `allocate() == None` -> `reclaim_transmit(usize::MAX)`
+        // frees all 4 chunks -> write succeeds zero-copy on fast path!
+        let p_reclaim: Vec<u8> = (0..8_688usize).map(|i| ((i * 11 + 3) & 0xff) as u8).collect();
+        let accepted = server
+            .try_write(s, &p_reclaim, WriteOptions::default())
+            .unwrap()
+            .accepted;
+        assert_eq!(accepted, p_reclaim.len());
+        assert!(
+            server_stats.reclaim_calls.get() > reclaim_before,
+            "exhausted TxChunkSource must invoke reclaim_transmit(usize::MAX)"
+        );
+        assert_eq!(server_stats.reclaimed_chunks.get(), 4);
+        server.push(s, now).unwrap();
+        assert!(
+            server
+                .endpoint
+                .fast_path_slot_hot(core_slot)
+                .is_some_and(|h| h.fast_ok())
+        );
+
+        let mut got = Vec::new();
+        let mut rbuf = [0u8; 16_384];
+        for _ in 0..40 {
+            now += us_to_ticks(&server, 1_000);
+            client.drive(now, BUDGET).unwrap();
+            while let Ok(n) = client.try_read_len(c, &mut rbuf) {
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&rbuf[..n]);
+            }
+            server.drive(now, BUDGET).unwrap();
+            if got.len() == p_reclaim.len() && server.transport_info(s).unwrap().unacked == 0 {
+                break;
+            }
+        }
+        assert_eq!(got, p_reclaim);
+
+        // Now hold ALL 4 chunks externally (cannot be reclaimed!) -> multi-segment write must
+        // refuse cleanly with `WouldBlock(SendBuffer)` (since both fast-path and cold `tx_pool`
+        // draw from the exhausted backend `TxChunkSource`) with ZERO partial corruption, then
+        // succeed verbatim once chunks return!
+        server
+            .fast_path
+            .as_deref_mut()
+            .unwrap()
+            .chunk_pool
+            .release_tail();
+        let pinned_ext: Vec<_> = (0..4)
+            .map(|_| server_pool.try_alloc_chunk().unwrap())
+            .collect();
+        assert_eq!(server_pool.live(), 4);
+
+        let p_fallback: Vec<u8> = (0..6_000usize).map(|i| ((i * 5 + 9) & 0xff) as u8).collect();
+        let res_exhausted = server.try_write(s, &p_fallback, WriteOptions::default());
+        assert!(
+            matches!(res_exhausted, Err(Error::WouldBlock(BlockReason::SendBuffer))),
+            "exhausted backend TxChunkSource must return WouldBlock(SendBuffer), got {res_exhausted:?}"
+        );
+        assert_eq!(
+            server.fast_path.as_ref().unwrap().conn_unsent_tx_len(core_slot),
+            0,
+            "exhausted write must leave zero partial unsent bytes"
+        );
+        assert_eq!(server.transport_info(s).unwrap().notsent_bytes, 0);
+
+        drop(pinned_ext);
+        assert_eq!(server_pool.live(), 0);
+        let accepted_fb = server
+            .try_write(s, &p_fallback, WriteOptions::default())
+            .unwrap()
+            .accepted;
+        assert_eq!(accepted_fb, p_fallback.len());
+        server.push(s, now).unwrap();
+        let mut got_fb = Vec::new();
+        for _ in 0..60 {
+            now += us_to_ticks(&server, 1_000);
+            server.drive(now, BUDGET).unwrap();
+            client.drive(now, BUDGET).unwrap();
+            while let Ok(n) = client.try_read_len(c, &mut rbuf) {
+                if n == 0 {
+                    break;
+                }
+                got_fb.extend_from_slice(&rbuf[..n]);
+            }
+            if got_fb.len() == p_fallback.len() && server.transport_info(s).unwrap().unacked == 0 {
+                break;
+            }
+        }
+        assert_eq!(got_fb, p_fallback);
+
+        // Re-expand pool limit to 32 for Parts B & C and confirm connection is back on fast path.
+        server_pool
+            .limit
+            .store(32, std::sync::atomic::Ordering::Release);
+        assert!(
+            server
+                .endpoint
+                .fast_path_slot_hot(core_slot)
+                .is_some_and(|h| h.fast_ok())
+        );
+
+        // Part B: Cold-handoff `HandoffOutcome::Blocked` rollback leaving BOTH `chunk_retx`
+        // AND chunk-backed `conn_unsent_tx` completely intact, then retrying cleanly!
+        let p_flight = vec![0x33u8; 5_792]; // 4 x 1448 B GSO in `chunk_retx`
+        let p_unsent = vec![0x44u8; 4_096]; // queued in chunk-backed `conn_unsent_tx`
+        assert_eq!(
+            server
+                .try_write(s, &p_flight, WriteOptions::default())
+                .unwrap()
+                .accepted,
+            p_flight.len()
+        );
+        server.push(s, now).unwrap();
+        assert!(server.fast_path_stats().chunk_retx_live >= 1);
+        // Queue `p_unsent` into `conn_unsent_tx` without pushing yet.
+        assert_eq!(
+            server
+                .try_write(s, &p_unsent, WriteOptions::default())
+                .unwrap()
+                .accepted,
+            p_unsent.len()
+        );
+        assert_eq!(
+            server.fast_path.as_ref().unwrap().conn_unsent_tx_len(core_slot),
+            p_unsent.len()
+        );
+        // Drop the in-flight wire frames so cold RTO must retransmit `p_flight` + `p_unsent`!
+        to_client.borrow_mut().clear();
+
+        // Exhaust Endpoint BufferMemory so cold handoff returns `Blocked`!
+        server.endpoint.set_embedding_charge(256 * 1024);
+        let synced = server
+            .sync_conn_fast_state_to_cold_with_reason(core_slot, now, FastPathExitReason::TxFallback)
+            .unwrap();
+        assert!(!synced, "exhausted BufferMemory must block cold handoff");
+        assert!(server.fast_path.as_ref().unwrap().is_handoff_pending(core_slot));
+        assert!(
+            server.fast_path_stats().chunk_retx_live >= 1,
+            "Blocked handoff must preserve chunk_retx intact"
+        );
+        assert_eq!(
+            server.fast_path.as_ref().unwrap().conn_unsent_tx_len(core_slot),
+            p_unsent.len(),
+            "Blocked handoff must preserve chunk-backed conn_unsent_tx intact"
+        );
+
+        // Release budget pressure -> retry handoff -> both flights AND unsent bytes land in
+        // cold TCP in exact FIFO order (`p_flight` then `p_unsent`)!
+        server.endpoint.set_embedding_charge(0);
+        let retried = server
+            .sync_conn_fast_state_to_cold_with_reason(core_slot, now, FastPathExitReason::TxFallback)
+            .unwrap();
+        assert!(retried);
+        assert_eq!(server.fast_path_stats().chunk_retx_live, 0);
+        assert_eq!(
+            server.fast_path.as_ref().unwrap().conn_unsent_tx_len(core_slot),
+            0
+        );
+
+        let mut got_handoff = Vec::new();
+        for _ in 0..80 {
+            now += us_to_ticks(&server, 20_000);
+            server.drive(now, BUDGET).unwrap();
+            client.drive(now, BUDGET).unwrap();
+            while let Ok(n) = client.try_read_len(c, &mut rbuf) {
+                if n == 0 {
+                    break;
+                }
+                got_handoff.extend_from_slice(&rbuf[..n]);
+            }
+            if got_handoff.len() == p_flight.len() + p_unsent.len()
+                && server.transport_info(s).unwrap().unacked == 0
+            {
+                break;
+            }
+        }
+        let mut expected_handoff = Vec::new();
+        expected_handoff.extend_from_slice(&p_flight);
+        expected_handoff.extend_from_slice(&p_unsent);
+        assert_eq!(got_handoff, expected_handoff);
+
+        // Part C: Leave live chunks in BOTH `chunk_retx` AND `conn_unsent_tx` on active
+        // connections, abort one, close another, and drop `Network` with live chunks ->
+        // external `Stage2ChunkPool::live()` MUST hit exact 0!
+        assert!(
+            server
+                .endpoint
+                .fast_path_slot_hot(core_slot)
+                .is_some_and(|h| h.fast_ok())
+        );
+        let _ = server.try_write(s, &p_flight, WriteOptions::default()).unwrap();
+        server.push(s, now).unwrap();
+        let _ = server.try_write(s, &p_unsent, WriteOptions::default()).unwrap();
+        assert!(server_pool.live() > 0);
+        assert!(server.fast_path_stats().chunk_retx_live >= 1);
+        assert!(server.fast_path.as_ref().unwrap().conn_unsent_tx_len(core_slot) > 0);
+
+        // Drop `server` directly while chunks are live in retx + unsent + pool tail!
+        drop(server);
+        assert_eq!(
+            server_pool.live(),
+            0,
+            "Network::drop with live chunk_retx + conn_unsent_tx must leak ZERO ChunkRefs"
+        );
+    }
+
+    #[test]
+    fn stage2_6_partial_flush_preserves_staged_counts_and_blocks_cross_queue_reordering() {
+        let (mut client, mut server, c, s, server_stats, server_pool, _to_server, to_client, mut now) =
+            make_stage2_pair(
+                1500,
+                65_536,
+                256,
+                Some(dpdk_tso_caps()),
+                true,
+                |_| {},
+                |_| {},
+                7508,
+            );
+        let core_slot = server.connections[s.slot()].value.as_ref().unwrap().core.index() as u32;
+
+        // Open a second connection `s2` on the same listener to test cross-queue
+        // `tx_packet_staged -> emit_fast_path_tx_outcome` backpressure as well.
+        let c2 = client
+            .connect(SocketAddr::from(([10, 99, 0, 2], 7508)))
+            .unwrap();
+        let listener_id = crate::ListenerId {
+            instance: server.instance,
+            slot: 0,
+            generation: server.listeners[0].generation,
+        };
+        let s2 = loop {
+            now += us_to_ticks(&server, 1_000);
+            client.drive(now, BUDGET).unwrap();
+            server.drive(now, BUDGET).unwrap();
+            if let Ok(accepted) = server.accept(listener_id) {
+                break accepted;
+            }
+        };
+        now += us_to_ticks(&server, 1_000);
+        client.drive(now, BUDGET).unwrap();
+        server.drive(now, BUDGET).unwrap();
+        let core_slot2 =
+            server.connections[s2.slot()].value.as_ref().unwrap().core.index() as u32;
+        assert!(
+            server
+                .endpoint
+                .fast_path_slot_hot(core_slot2)
+                .is_some_and(|h| h.fast_ok())
+        );
+
+        // --- Case A: partial `flush_fast_path_staged` (> 0) blocks GSO cross-queue submit
+        //     and preserves `tx_staged_since_flush` + `self.tx_staged` across `drive()`.
+        server_stats.fast_flush_cap.set(0);
+        let p1 = vec![0xA5u8; 512];
+        assert_eq!(server.try_write_fast_path(s, &p1, now).unwrap().unwrap(), p1.len());
+        assert_eq!(server.fast_path.as_ref().unwrap().tx_staged_since_flush, 1);
+        assert_eq!(to_client.borrow().len(), 0);
+
+        // Queue a multi-segment GSO payload on the SAME connection and attempt `push`.
+        let p2: Vec<u8> = (0..11_584usize).map(|i| ((i * 19 + 3) & 0xff) as u8).collect();
+        assert_eq!(
+            server
+                .try_write(s, &p2, WriteOptions::default())
+                .unwrap()
+                .accepted,
+            p2.len()
+        );
+        let push_rep = server.push(s, now).unwrap();
+        assert!(push_rep.tx_blocked, "blocked cross-queue flush must report tx_blocked");
+        assert!(push_rep.more_work, "blocked cross-queue flush must report more_work");
+        assert_eq!(
+            server_stats.tx_packet_tso_calls.get(),
+            0,
+            "GSO must NOT submit to transmit_packet while older fast-staged frame remains unflushed"
+        );
+        assert_eq!(server.fast_path.as_ref().unwrap().tx_staged_since_flush, 1);
+        assert_eq!(server.tx_staged, 1);
+
+        // `Network::drive` while `fast_flush_cap == 0` MUST keep `tx_staged_since_flush == 1`,
+        // `self.tx_staged == 1`, `more_work == true`, and STILL block GSO!
+        let drive_rep = server.drive(now, BUDGET).unwrap();
+        assert!(drive_rep.more_work);
+        assert_eq!(server.fast_path.as_ref().unwrap().tx_staged_since_flush, 1);
+        assert_eq!(server.tx_staged, 1);
+        assert_eq!(server_stats.tx_packet_tso_calls.get(), 0);
+
+        // Now unblock `flush_fast_path_staged`: `p1` MUST hit the wire BEFORE `p2`'s GSO segments!
+        server_stats.fast_flush_cap.set(usize::MAX);
+        server.drive(now, BUDGET).unwrap();
+        assert_eq!(server.fast_path.as_ref().unwrap().tx_staged_since_flush, 0);
+        assert_eq!(server.tx_staged, 0);
+        assert!(server_stats.tx_packet_tso_calls.get() >= 1);
+        assert!(
+            to_client.borrow().len() >= 2,
+            "both p1 and GSO segments of p2 must be emitted after flush unblocks"
+        );
+        // Inspect the very first wire frame's TCP payload length: MUST be 512 B (`p1`)!
+        {
+            let first = &to_client.borrow()[0];
+            let ip_len = usize::from(u16::from_be_bytes([first[16], first[17]]));
+            let tcp_hdr_len = usize::from(first[34 + 12] >> 4) * 4;
+            let first_payload_len = ip_len - 20 - tcp_hdr_len;
+            assert_eq!(
+                first_payload_len,
+                p1.len(),
+                "older fast-staged frame p1 must precede newer GSO segments on the wire"
+            );
+        }
+
+        // Deliver `[p1, p2]` and verify verbatim stream.
+        let mut got1 = Vec::new();
+        let mut rbuf = [0u8; 16_384];
+        for _ in 0..40 {
+            now += us_to_ticks(&server, 1_000);
+            client.drive(now, BUDGET).unwrap();
+            while let Ok(n) = client.try_read_len(c, &mut rbuf) {
+                if n == 0 {
+                    break;
+                }
+                got1.extend_from_slice(&rbuf[..n]);
+            }
+            server.drive(now, BUDGET).unwrap();
+            if got1.len() == p1.len() + p2.len() && server.transport_info(s).unwrap().unacked == 0
+            {
+                break;
+            }
+        }
+        let mut expected1 = Vec::with_capacity(p1.len() + p2.len());
+        expected1.extend_from_slice(&p1);
+        expected1.extend_from_slice(&p2);
+        assert_eq!(got1, expected1);
+
+        // --- Case B: partial `flush_transmit` (> 0) preserves `tx_packet_staged` +
+        //     `self.tx_staged` across `drive()` and blocks cross-queue `emit_fast_path_tx_outcome`.
+        server_stats.pkt_flush_cap.set(0);
+        let p3: Vec<u8> = (0..8_688usize).map(|i| ((i * 7 + 1) & 0xff) as u8).collect();
+        assert_eq!(server.try_write_fast_path(s, &p3, now).unwrap().unwrap(), p3.len());
+        assert!(server.fast_path.as_ref().unwrap().tx_packet_staged >= 1);
+        let drive_rep_b = server.drive(now, BUDGET).unwrap();
+        assert!(drive_rep_b.more_work);
+        let pkt_rem = server.fast_path.as_ref().unwrap().tx_packet_staged;
+        assert!(
+            pkt_rem >= 1,
+            "partial flush_transmit must preserve tx_packet_staged"
+        );
+        assert_eq!(
+            server.tx_staged, pkt_rem,
+            "partial flush_transmit must preserve self.tx_staged"
+        );
+
+        // Cross-queue barrier in `emit_fast_path_tx_outcome`: small fast write on `s2` must NOT
+        // jump into `transmit_fast_path_copy_staged` while `tx_packet_staged > 0` fails to drain!
+        let fast_staged_before = server_stats.tx_fast_staged_calls.get();
+        let p_s2 = b"ordered-after-pkt-queue";
+        let emit_res = server
+            .emit_fast_path_tx_outcome(s2, core_slot2, p_s2, now)
+            .unwrap();
+        assert!(
+            matches!(emit_res, FastTxEmit::FallbackToCold),
+            "unflushable tx_packet_staged must prevent cross-queue fast-staged submission"
+        );
+        assert_eq!(
+            server_stats.tx_fast_staged_calls.get(),
+            fast_staged_before,
+            "transmit_fast_path_copy_staged must not be called when barrier flush remains non-zero"
+        );
+        assert_eq!(server.fast_path.as_ref().unwrap().tx_packet_staged, pkt_rem);
+        assert_eq!(server.tx_staged, pkt_rem);
+
+        // --- Case C: cold `self.tx_staged > 0` (`tx_staged_since_flush == 0 && tx_packet_staged == 0`)
+        //     must invoke `io.flush_transmit()` in `flush_fast_path_staged_only()` instead of
+        //     wiping `self.tx_staged` via `flush_fast_path_staged()`.
+        server.fast_path.as_deref_mut().unwrap().tx_packet_staged = 0;
+        assert_eq!(server.fast_path.as_ref().unwrap().tx_staged_since_flush, 0);
+        assert!(server.tx_staged > 0);
+        let still_rem = server.flush_fast_path_staged_only().unwrap();
+        assert_eq!(
+            still_rem, pkt_rem,
+            "cold self.tx_staged must remain intact when flush_transmit cannot drain yet"
+        );
+        assert_eq!(server.tx_staged, pkt_rem);
+
+        // Now allow `flush_transmit` to drain cleanly and verify `p3` arrives verbatim.
+        server_stats.pkt_flush_cap.set(usize::MAX);
+        let drained_rem = server.flush_fast_path_staged_only().unwrap();
+        assert_eq!(drained_rem, 0);
+        assert_eq!(server.tx_staged, 0);
+        assert_eq!(server.fast_path.as_ref().unwrap().tx_packet_staged, 0);
+
+        let mut got3 = Vec::new();
+        for _ in 0..40 {
+            now += us_to_ticks(&server, 1_000);
+            client.drive(now, BUDGET).unwrap();
+            while let Ok(n) = client.try_read_len(c, &mut rbuf) {
+                if n == 0 {
+                    break;
+                }
+                got3.extend_from_slice(&rbuf[..n]);
+            }
+            server.drive(now, BUDGET).unwrap();
+            if got3.len() == p3.len() && server.transport_info(s).unwrap().unacked == 0 {
+                break;
+            }
+        }
+        assert_eq!(got3, p3);
+        let _ = (c2, core_slot);
+        drop(server);
+        assert_eq!(server_pool.live(), 0);
     }
 }

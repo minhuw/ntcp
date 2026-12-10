@@ -48,6 +48,39 @@ pub fn complete_tcp_checksum_from_pseudo(tcp_hdr: &mut [u8], payload: &[u8]) {
     tcp_hdr[16..18].copy_from_slice(&csum.to_be_bytes());
 }
 
+/// Complete the wire TCP checksum in-place across a multi-part payload (such as
+/// scatter-gather [`ntcp::TxPart`] slices), handling odd-length part boundaries
+/// accurately. `tcp_hdr` must have an even length (20..=60 B) with the
+/// non-inverted IPv4 pseudo-header seed in `tcp_hdr[16..18]`.
+#[inline]
+pub fn complete_tcp_checksum_from_pseudo_parts(tcp_hdr: &mut [u8], parts: &[ntcp::TxPart<'_>]) {
+    debug_assert_eq!(tcp_hdr.len() & 1, 0);
+    let mut sum = fold_checksum_add(0, tcp_hdr);
+    let mut odd_carry: Option<u8> = None;
+    for part in parts {
+        let mut bytes = part.bytes();
+        if bytes.is_empty() {
+            continue;
+        }
+        if let Some(prev) = odd_carry.take() {
+            sum += u32::from(u16::from_be_bytes([prev, bytes[0]]));
+            bytes = &bytes[1..];
+        }
+        let (chunks, rem) = bytes.as_chunks::<2>();
+        for chunk in chunks {
+            sum += u32::from(u16::from_be_bytes(*chunk));
+        }
+        if let Some(&last) = rem.first() {
+            odd_carry = Some(last);
+        }
+    }
+    if let Some(last) = odd_carry {
+        sum += u32::from(last) << 8;
+    }
+    let csum = fold_checksum_finish(sum);
+    tcp_hdr[16..18].copy_from_slice(&csum.to_be_bytes());
+}
+
 /// Verify an incoming IPv4 TCP segment checksum using the cached IPv4
 /// pseudo-header base sum (`HotFastPathConn::pseudo_sum`, covering addresses +
 /// protocol 6) and the exact TCP slice (`ip_total_len - ip_hdr_len` bytes —

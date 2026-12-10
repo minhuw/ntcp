@@ -16,23 +16,29 @@
 //! - Software IPv4/TCP checksum helpers and [`FastPathClockCache`].
 
 pub mod checksum;
+pub mod chunk_tx;
 pub mod delack;
 pub mod handoff;
 pub mod retx;
 pub mod rx;
 
 pub use checksum::{
-    complete_tcp_checksum_from_pseudo, fold_checksum_add, fold_checksum_finish,
-    ipv4_header_checksum_20b, promoted_ipv4_tcp_is_pure_ack, promoted_tcp_is_pure_ack,
-    raw_eth_ipv4_tcp_demux_key, raw_ipv4_icmp_quoted_tcp_demux_key, raw_ipv4_tcp_demux_key,
-    verify_tcp_checksum_from_pseudo,
+    complete_tcp_checksum_from_pseudo, complete_tcp_checksum_from_pseudo_parts, fold_checksum_add,
+    fold_checksum_finish, ipv4_header_checksum_20b, promoted_ipv4_tcp_is_pure_ack,
+    promoted_tcp_is_pure_ack, raw_eth_ipv4_tcp_demux_key, raw_ipv4_icmp_quoted_tcp_demux_key,
+    raw_ipv4_tcp_demux_key, verify_tcp_checksum_from_pseudo,
+};
+pub use chunk_tx::{
+    ChunkAllocError, ChunkRetxTable, ChunkSpan, ChunkUnsentQueue, FastPathChunkPool, FlightSpans,
+    MAX_FAST_PATH_TX_PARTS,
 };
 pub use delack::{
     LazyFastPathDelayedAckRing, FAST_PATH_DELACK_MAX_SLOTS, FAST_PATH_DELACK_MIN_SLOTS, FastPathDelayedAckRing,
 };
 pub use handoff::{
     HandoffOutcome, HandoffTracker, MAX_PENDING_PTB_BYTES, PendingIcmpPtb,
-    inject_conn_tx_fifo_to_cold, inject_pending_fast_rx_to_cold, sync_core_slot_to_cold,
+    inject_conn_tx_fifo_to_cold, inject_conn_tx_with_chunks_to_cold,
+    inject_pending_fast_rx_to_cold, sync_core_slot_to_cold, sync_core_slot_to_cold_with_chunks,
 };
 pub use retx::{
     ConnTxFifo, LazyFastPathRetxRing, FAST_PATH_RETX_INIT_SLOTS, FAST_PATH_RETX_MAX_SLOTS, FAST_PATH_RETX_MIN_SLOTS,

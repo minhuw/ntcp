@@ -994,7 +994,7 @@ impl<P: PacketIo> Network<P> {
             && self
                 .fast_path
                 .as_ref()
-                .is_some_and(|r| r.tx_staged_since_flush != 0)
+                .is_some_and(|r| r.tx_staged_since_flush != 0 || r.tx_packet_staged != 0)
         {
             return self.flush_transmit_fast_path_active();
         }
@@ -1009,10 +1009,20 @@ impl<P: PacketIo> Network<P> {
         // never flush unrelated connections' unpushed/autocorked `pending_tx`
         // during `push_turn(other_conn)`. `Network::drive` flushes `pending_tx`
         // in `prepare_drive_fast_path` and `push_turn` already synced its own `id`.
-        let _ = self.flush_fast_path_staged_only()?;
-        self.tx_staged = self.io.flush_transmit().map_err(Error::Backend)?;
+        let rem_fast = if self
+            .fast_path
+            .as_ref()
+            .is_some_and(|fp| fp.tx_staged_since_flush != 0)
+        {
+            self.io.flush_fast_path_staged().map_err(Error::Backend)?
+        } else {
+            0
+        };
+        let rem_pkt = self.io.flush_transmit().map_err(Error::Backend)?;
+        self.tx_staged = rem_fast.saturating_add(rem_pkt);
         if let Some(fast_path) = self.fast_path.as_deref_mut() {
-            fast_path.tx_staged_since_flush = 0;
+            fast_path.tx_staged_since_flush = rem_fast;
+            fast_path.tx_packet_staged = rem_pkt;
         }
         Ok(())
     }

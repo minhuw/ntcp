@@ -2,7 +2,10 @@
 //! Single audited atomic fast-to-cold handoff state machine shared by
 //! `ntcp-native` and `ntcp-socket`.
 
-use crate::{AllocError, ConnTxFifo, PendingFastRx, FastPathDelayedAckRing, FastPathRetxRing};
+use crate::{
+    AllocError, ChunkRetxTable, ConnTxFifo, FastPathChunkPool, FastPathDelayedAckRing,
+    FastPathRetxRing, PendingFastRx,
+};
 use ntcp::{Endpoint, HotFastPathConn, Instant, FAST_PATH_NONE_U16};
 
 const FLAG_PENDING: u8 = 1 << 0;
@@ -291,6 +294,83 @@ pub fn inject_pending_fast_rx_to_cold(
     }
 }
 
+/// Non-destructively inject all live unacknowledged TX flights of `core_slot`
+/// in strict `[ring prefix, chunk suffix]` FIFO order into cold
+/// `Endpoint::fast_path_inject_flights` in one atomic batch.
+///
+/// Detaches and retires BOTH `fifo` (ring) and `chunk_retx` (releasing all
+/// `ChunkRef`s via `chunk_pool`) ONLY after `Endpoint::fast_path_inject_flights`
+/// confirms `true`. On `false` (or OOM preparing `handoff_scratch`), leaves BOTH
+/// `fifo` and `chunk_retx` completely intact.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub fn inject_conn_tx_with_chunks_to_cold(
+    endpoint: &mut Endpoint,
+    retx_ring: Option<&mut FastPathRetxRing>,
+    fifo: Option<&mut ConnTxFifo>,
+    chunk_retx: &mut ChunkRetxTable,
+    chunk_pool: &mut FastPathChunkPool,
+    handoff_scratch: &mut Vec<u8>,
+    core_slot: u32,
+) -> bool {
+    let has_chunks = chunk_retx.conn_has_flights(core_slot);
+    if !has_chunks {
+        return match (retx_ring, fifo) {
+            (Some(ring), Some(fifo)) if !fifo.is_empty() => {
+                inject_conn_tx_fifo_to_cold(endpoint, ring, fifo, core_slot)
+            }
+            _ => true,
+        };
+    }
+
+    let mut ring_slots = Vec::new();
+    let has_ring = match (&retx_ring, &fifo) {
+        (Some(ring), Some(fifo)) if !fifo.is_empty() => {
+            ring.collect_conn_fifo(fifo, &mut ring_slots);
+            !ring_slots.is_empty()
+        }
+        _ => false,
+    };
+
+    let mut chunk_nodes = Vec::new();
+    chunk_retx.collect_conn_nodes(core_slot, &mut chunk_nodes);
+    let Ok(scratch_ranges) =
+        chunk_retx.prepare_handoff_scratch(&chunk_nodes, chunk_pool, handoff_scratch)
+    else {
+        return false;
+    };
+
+    let total_flights = ring_slots.len() + chunk_nodes.len();
+    let mut flights = Vec::new();
+    if flights.try_reserve_exact(total_flights).is_err() {
+        return false;
+    }
+    if has_ring {
+        let ring = retx_ring.as_deref().expect("ring present");
+        for &slot in &ring_slots {
+            flights.push(ring.flight_slice(slot));
+        }
+    }
+    for (&node_idx, &range) in chunk_nodes.iter().zip(scratch_ranges.iter()) {
+        flights.push(chunk_retx.flight_slice(node_idx, chunk_pool, handoff_scratch, range));
+    }
+
+    let injected = endpoint.fast_path_inject_flights(core_slot, &flights);
+    drop(flights);
+    handoff_scratch.clear();
+    if !injected {
+        return false;
+    }
+    if has_ring
+        && let (Some(ring), Some(fifo)) = (retx_ring, fifo)
+    {
+        ring.commit_detach_conn_fifo(fifo);
+    }
+    chunk_retx.commit_detach_conn_fifo(core_slot, chunk_pool);
+    true
+}
+
 /// Synchronize one `core_slot`'s live fast-TX flights, unread fast-RX queue,
 /// delayed-ACK entry, and `HotFastPathConn` state atomically into cold `Endpoint`
 /// without clearing `meta.neigh_id` (enabling automatic re-graduation once idle).
@@ -304,6 +384,68 @@ pub fn sync_core_slot_to_cold(
     endpoint: &mut Endpoint,
     retx_ring: Option<&mut FastPathRetxRing>,
     fifo: Option<&mut ConnTxFifo>,
+    pending_rx: Option<&mut PendingFastRx>,
+    delack_ring: Option<&mut FastPathDelayedAckRing>,
+    conn_delack_slot: Option<&mut u16>,
+    handoff: &mut HandoffTracker,
+    core_slot: u32,
+    now: Instant,
+) -> HandoffOutcome {
+    sync_core_slot_to_cold_impl(
+        endpoint,
+        retx_ring,
+        fifo,
+        None,
+        pending_rx,
+        delack_ring,
+        conn_delack_slot,
+        handoff,
+        core_slot,
+        now,
+    )
+}
+
+/// Like [`sync_core_slot_to_cold`], also atomically handing off chunk-backed
+/// fast-path flights in strict `[ring prefix, chunk suffix]` FIFO order.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub fn sync_core_slot_to_cold_with_chunks(
+    endpoint: &mut Endpoint,
+    retx_ring: Option<&mut FastPathRetxRing>,
+    fifo: Option<&mut ConnTxFifo>,
+    chunk_retx: &mut ChunkRetxTable,
+    chunk_pool: &mut FastPathChunkPool,
+    handoff_scratch: &mut Vec<u8>,
+    pending_rx: Option<&mut PendingFastRx>,
+    delack_ring: Option<&mut FastPathDelayedAckRing>,
+    conn_delack_slot: Option<&mut u16>,
+    handoff: &mut HandoffTracker,
+    core_slot: u32,
+    now: Instant,
+) -> HandoffOutcome {
+    sync_core_slot_to_cold_impl(
+        endpoint,
+        retx_ring,
+        fifo,
+        Some((chunk_retx, chunk_pool, handoff_scratch)),
+        pending_rx,
+        delack_ring,
+        conn_delack_slot,
+        handoff,
+        core_slot,
+        now,
+    )
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn sync_core_slot_to_cold_impl(
+    endpoint: &mut Endpoint,
+    retx_ring: Option<&mut FastPathRetxRing>,
+    fifo: Option<&mut ConnTxFifo>,
+    chunk_state: Option<(&mut ChunkRetxTable, &mut FastPathChunkPool, &mut Vec<u8>)>,
     pending_rx: Option<&mut PendingFastRx>,
     mut delack_ring: Option<&mut FastPathDelayedAckRing>,
     mut conn_delack_slot: Option<&mut u16>,
@@ -331,11 +473,30 @@ pub fn sync_core_slot_to_cold(
     // `TimeWentBackwards` against `Connection::now` set from `last_tx_instant`.
     let _ = endpoint.advance_clock(now);
 
-    // 1. Atomic live-flight TX handoff.
-    if let (Some(ring), Some(fifo)) = (retx_ring, fifo)
-        && !fifo.is_empty()
-    {
-        if !inject_conn_tx_fifo_to_cold(endpoint, ring, fifo, core_slot) {
+    // 1. Atomic live-flight TX handoff (`[ring prefix, chunk suffix]`).
+    let has_ring_flights = retx_ring.is_some() && fifo.as_deref().is_some_and(|f| !f.is_empty());
+    let has_chunk_flights = chunk_state
+        .as_ref()
+        .is_some_and(|(ct, _, _)| ct.conn_has_flights(core_slot));
+    if has_ring_flights || has_chunk_flights {
+        let injected = if let Some((chunk_retx, chunk_pool, handoff_scratch)) = chunk_state
+            && has_chunk_flights
+        {
+            inject_conn_tx_with_chunks_to_cold(
+                endpoint,
+                retx_ring,
+                fifo,
+                chunk_retx,
+                chunk_pool,
+                handoff_scratch,
+                core_slot,
+            )
+        } else if let (Some(ring), Some(fifo)) = (retx_ring, fifo) {
+            inject_conn_tx_fifo_to_cold(endpoint, ring, fifo, core_slot)
+        } else {
+            true
+        };
+        if !injected {
             handoff.mark_pending(core_slot, false, false);
             return HandoffOutcome::Blocked;
         }
