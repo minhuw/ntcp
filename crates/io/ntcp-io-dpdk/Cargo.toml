@@ -41,6 +41,10 @@ required-features = ["test-pmd"]
 name = "borrowed_frame"
 required-features = ["test-pmd"]
 
+[[test]]
+name = "jumbo_pmd"
+required-features = ["test-pmd"]
+
 [[example]]
 name = "dpdk_echo"
 required-features = ["native"]

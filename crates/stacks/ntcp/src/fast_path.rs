@@ -1213,13 +1213,18 @@ impl Endpoint {
         };
         let rtt_overflow =
             (hot_flags & FAST_PATH_FLAG_HAS_FLIGHT) != 0 && rx_delta > max_fast_rtt_us;
+        let payload_too_large = req_len > usize::from(hot.mss)
+            && {
+                core::hint::cold_path();
+                req_len > usize::from(self.fast_path_cold_meta[idx].rcv_mss)
+            };
         let mut bad = (hot.ipv4_dst ^ key.peer_ipv4_be)
             | (hot.wire_ports ^ key.wire_ports)
             | (hot.wire_ports ^ pkt_ports)
             | ((word3 ^ expected_hdr) & PRED_HDR_MASK)
             | (seq ^ hot.rcv_nxt)
             | (ack ^ hot.snd_nxt)
-            | u32::from(req_len > usize::from(hot.mss))
+            | u32::from(payload_too_large)
             | u32::from(pkt_snd_wnd < u32::from(hot.mss))
             | u32::from(rtt_overflow);
 
@@ -1684,6 +1689,11 @@ impl Endpoint {
             && !had_wnd_rem;
         let single_rtt_overflow =
             had_flight && !cc_active && ack == hot.snd_nxt && rx_delta > max_fast_rtt_us;
+        let payload_too_large = req_len > usize::from(hot.mss)
+            && {
+                core::hint::cold_path();
+                req_len > usize::from(self.fast_path_cold_meta[idx].rcv_mss)
+            };
         let mut bad = (hot.ipv4_dst ^ key.peer_ipv4_be)
             | (hot.wire_ports ^ key.wire_ports)
             | (hot.wire_ports ^ pkt_ports)
@@ -1691,7 +1701,7 @@ impl Endpoint {
             | (seq ^ hot.rcv_nxt)
             | u32::from(acked_bytes > flight_bytes)
             | u32::from(dup_ack)
-            | u32::from(req_len > usize::from(hot.mss))
+            | u32::from(payload_too_large)
             | u32::from(pkt_snd_wnd < u32::from(hot.mss))
             | u32::from(single_rtt_overflow);
 
@@ -1739,6 +1749,7 @@ impl Endpoint {
             if bad != 0 {
                 let reason = Self::fast_path_classify_rx_fallback(
                     hot,
+                    self.fast_path_cold_meta[idx].rcv_mss,
                     key,
                     pkt_ports,
                     word3,
@@ -4337,6 +4348,7 @@ impl Endpoint {
     #[allow(clippy::too_many_arguments)]
     fn fast_path_classify_rx_fallback(
         hot: &HotFastPathConn,
+        rcv_mss: u16,
         key: FastPathDemuxKey,
         pkt_ports: u32,
         word3: u32,
@@ -4381,7 +4393,7 @@ impl Endpoint {
         if pkt_snd_wnd < u32::from(hot.mss) {
             return FastPathRxFallbackReason::PeerWindowSmall;
         }
-        if req_len > usize::from(hot.mss) {
+        if req_len > usize::from(hot.mss) && req_len > usize::from(rcv_mss) {
             return FastPathRxFallbackReason::PayloadTooLarge;
         }
         if rcv_wnd_exhausted {
@@ -15543,6 +15555,148 @@ mod tests {
             let conn = &server.slots[sid.index()].as_ref().unwrap().connection;
             assert_eq!(conn.close_reason(), Some(crate::CloseReason::Aborted));
             assert_eq!(conn.fast_path_test_receive_next(), cold_rcv);
+        }
+    }
+
+    #[test]
+    fn asymmetric_mss_rx_accepts_up_to_receive_mss_offer_and_rejects_oversize() {
+        for timestamps in [true, false] {
+            let expected_send_mss: u16 = if timestamps { 1448 } else { 1460 };
+            let rcv_mss_offer: u16 = 8960;
+            let jumbo_with_ts: usize = if timestamps { 8948 } else { 8960 };
+
+            let make_asymmetric_pair = || {
+                let mut client_cfg = fast_path_endpoint_config(timestamps, false);
+                client_cfg.connection.mss = 1460;
+                client_cfg.connection.receive_capacity = 262_144;
+                client_cfg.connection.send_capacity = 262_144;
+
+                let mut srv_cfg = fast_path_endpoint_config(timestamps, false);
+                srv_cfg.connection.mss = rcv_mss_offer;
+                srv_cfg.connection.receive_capacity = 65_536;
+                srv_cfg.connection.receive_capacity_max = 65_536;
+                srv_cfg.connection.send_capacity = 262_144;
+
+                let (_c, mut srv, _cid, sid, now) = establish_pair_with_cfg(client_cfg, srv_cfg);
+                let slot = sid.index() as u32;
+                srv.fast_path_set_egress(sid, 1, 8980);
+                let hot = *srv.fast_path_slot_hot(slot).unwrap();
+                assert!(hot.fast_ok());
+                assert_eq!(hot.mss, expected_send_mss);
+                assert_eq!(srv.fast_path_cold_meta[slot as usize].rcv_mss, rcv_mss_offer);
+                (srv, slot, now)
+            };
+
+            let key = server_key();
+
+            // 1. Pipelined RX (`fast_path_rx_accept_pipelined`):
+            //    admits `8948 B` (with TS) AND `8960 B` (full receive MSS offer),
+            //    and rejects `8961 B` with `PayloadTooLarge`.
+            {
+                let (mut srv, slot, mut now) = make_asymmetric_pair();
+                let hot0 = *srv.fast_path_slot_hot(slot).unwrap();
+                let mut seq = hot0.rcv_nxt;
+                let ack = hot0.snd_nxt;
+                let wnd = hot0.peer_wnd_wire;
+                let mut ts_val = hot0.ts_recent.wrapping_add(1);
+
+                now += 100;
+                let seg1 = build_client_segment(
+                    seq,
+                    ack,
+                    ACK | PSH,
+                    wnd,
+                    timestamps.then_some((ts_val, 0)),
+                    &vec![0x5Au8; jumbo_with_ts],
+                );
+                assert!(matches!(
+                    srv.fast_path_rx_accept_pipelined(slot, now as u32, key, &seg1),
+                    FastPathPipeRxOutcome::FastData { payload_len, .. }
+                        if usize::from(payload_len) == jumbo_with_ts
+                ));
+                seq = seq.wrapping_add(jumbo_with_ts as u32);
+                assert_eq!(srv.fast_path_slot_hot(slot).unwrap().rcv_nxt, seq);
+                assert!(srv.fast_path_slot_hot(slot).unwrap().fast_ok());
+
+                // Full raw receive MSS offer (`8960 B`, e.g. peer without TS or
+                // non-TS-reduced sender) is also admitted on the fast path.
+                now += 100;
+                ts_val = ts_val.wrapping_add(1);
+                let seg2 = build_client_segment(
+                    seq,
+                    ack,
+                    ACK | PSH,
+                    wnd,
+                    timestamps.then_some((ts_val, 0)),
+                    &vec![0xA5u8; usize::from(rcv_mss_offer)],
+                );
+                assert!(matches!(
+                    srv.fast_path_rx_accept_pipelined(slot, now as u32, key, &seg2),
+                    FastPathPipeRxOutcome::FastData { payload_len, .. }
+                        if payload_len == rcv_mss_offer
+                ));
+                seq = seq.wrapping_add(u32::from(rcv_mss_offer));
+                assert_eq!(srv.fast_path_slot_hot(slot).unwrap().rcv_nxt, seq);
+
+                // Truly oversize (`8961 B > rcv_mss 8960`) MUST fall back with
+                // `PayloadTooLarge` and leave `rcv_nxt` untouched.
+                now += 100;
+                ts_val = ts_val.wrapping_add(1);
+                let seg_over = build_client_segment(
+                    seq,
+                    ack,
+                    ACK | PSH,
+                    wnd,
+                    timestamps.then_some((ts_val, 0)),
+                    &vec![0xCCu8; usize::from(rcv_mss_offer) + 1],
+                );
+                assert_eq!(
+                    srv.fast_path_rx_accept_pipelined(slot, now as u32, key, &seg_over),
+                    FastPathPipeRxOutcome::SlowPath(FastPathRxFallbackReason::PayloadTooLarge)
+                );
+                assert_eq!(srv.fast_path_slot_hot(slot).unwrap().rcv_nxt, seq);
+            }
+
+            // 2. Non-pipelined 1-CL RX (`fast_path_rx_accept`):
+            //    admits up to `rcv_mss` (`8948 B` / `8960 B`) and rejects `8961 B`.
+            {
+                let (mut srv, slot, now) = make_asymmetric_pair();
+                let hot0 = *srv.fast_path_slot_hot(slot).unwrap();
+                let seg_ok = build_client_segment(
+                    hot0.rcv_nxt,
+                    hot0.snd_nxt,
+                    ACK | PSH,
+                    hot0.peer_wnd_wire,
+                    timestamps.then_some((hot0.ts_recent.wrapping_add(1), 0)),
+                    &vec![0x33u8; jumbo_with_ts],
+                );
+                assert!(matches!(
+                    srv.fast_path_rx_accept(slot, (now + 100) as u32, key, &seg_ok),
+                    FastPathRxOutcome::FastData { payload_len, .. }
+                        if usize::from(payload_len) == jumbo_with_ts
+                ));
+                assert_eq!(
+                    srv.fast_path_slot_hot(slot).unwrap().rcv_nxt,
+                    hot0.rcv_nxt.wrapping_add(jumbo_with_ts as u32)
+                );
+            }
+            {
+                let (mut srv, slot, now) = make_asymmetric_pair();
+                let hot0 = *srv.fast_path_slot_hot(slot).unwrap();
+                let seg_over = build_client_segment(
+                    hot0.rcv_nxt,
+                    hot0.snd_nxt,
+                    ACK | PSH,
+                    hot0.peer_wnd_wire,
+                    timestamps.then_some((hot0.ts_recent.wrapping_add(1), 0)),
+                    &vec![0x44u8; usize::from(rcv_mss_offer) + 1],
+                );
+                assert_eq!(
+                    srv.fast_path_rx_accept(slot, (now + 100) as u32, key, &seg_over),
+                    FastPathRxOutcome::SlowPath
+                );
+                assert_eq!(srv.fast_path_slot_hot(slot).unwrap().rcv_nxt, hot0.rcv_nxt);
+            }
         }
     }
 }

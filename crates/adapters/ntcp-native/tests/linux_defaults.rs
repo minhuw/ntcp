@@ -620,3 +620,196 @@ fn an_exchange_leaves_the_send_storage_near_idle() {
     exchange(&mut now, &mut client, &mut server, 600);
     assert_eq!(server.counters().buffer_bytes, small.1);
 }
+
+struct JumboWire {
+    incoming: Queue,
+    outgoing: Queue,
+    sent: Rc<RefCell<Vec<Vec<u8>>>>,
+    max_len: usize,
+    strip_syn_mss: bool,
+}
+
+impl PacketIo for JumboWire {
+    fn layer(&self) -> PacketLayer {
+        PacketLayer::Ip
+    }
+    fn max_packet_len(&self) -> Option<usize> {
+        Some(self.max_len)
+    }
+    fn receive(&mut self, out: &mut [u8]) -> io::Result<Option<usize>> {
+        let Some(packet) = self.incoming.borrow_mut().pop_front() else {
+            return Ok(None);
+        };
+        out[..packet.len()].copy_from_slice(&packet);
+        Ok(Some(packet.len()))
+    }
+    fn transmit(&mut self, packet: &[u8]) -> io::Result<TxOutcome> {
+        let mut frame = packet.to_vec();
+        if self.strip_syn_mss && frame.len() >= 40 && (frame[0] >> 4) == 4 && frame[9] == 6 {
+            let ihl = usize::from(frame[0] & 0x0f) * 4;
+            let tcp_flags = frame[ihl + 13];
+            if (tcp_flags & 0x02) != 0 {
+                // Replace TCP MSS option (kind=2, len=4) with 4 NOPs and recompute TCP checksum.
+                let data_off = usize::from(frame[ihl + 12] >> 4) * 4;
+                let mut pos = ihl + 20;
+                let end = (ihl + data_off).min(frame.len());
+                let mut modified = false;
+                while pos < end {
+                    match frame[pos] {
+                        0 => break,
+                        1 => pos += 1,
+                        2 if pos + 4 <= end && frame[pos + 1] == 4 => {
+                            frame[pos..pos + 4].fill(1);
+                            modified = true;
+                            pos += 4;
+                        }
+                        _ => {
+                            let len = usize::from(frame.get(pos + 1).copied().unwrap_or(2)).max(2);
+                            pos += len;
+                        }
+                    }
+                }
+                if modified {
+                    frame[ihl + 16] = 0;
+                    frame[ihl + 17] = 0;
+                    let tcp_len = (frame.len() - ihl) as u16;
+                    let mut sum = 0u32;
+                    for pair in frame[12..20].chunks_exact(2) {
+                        sum += u32::from(u16::from_be_bytes([pair[0], pair[1]]));
+                    }
+                    sum += 6u32 + u32::from(tcp_len);
+                    let tcp_slice = &frame[ihl..];
+                    for chunk in tcp_slice.chunks(2) {
+                        let word = u16::from_be_bytes([chunk[0], chunk.get(1).copied().unwrap_or(0)]);
+                        sum += u32::from(word);
+                    }
+                    while (sum >> 16) != 0 {
+                        sum = (sum & 0xffff) + (sum >> 16);
+                    }
+                    let csum = !(sum as u16);
+                    frame[ihl + 16..ihl + 18].copy_from_slice(&csum.to_be_bytes());
+                }
+            }
+        }
+        self.sent.borrow_mut().push(frame.clone());
+        self.outgoing.borrow_mut().push_back(frame);
+        Ok(TxOutcome::Submitted)
+    }
+}
+
+#[test]
+fn mtu_9000_derives_send_mss_and_clamps_to_peer_syn_mss() {
+    let run_pair = |client_mtu: u32, server_mtu: u32, strip_server_syn_mss: bool| {
+        let a_to_b = Queue::default();
+        let b_to_a = Queue::default();
+        let c_sent: Rc<RefCell<Vec<Vec<u8>>>> = Rc::default();
+        let s_sent: Rc<RefCell<Vec<Vec<u8>>>> = Rc::default();
+
+        let c_wire = JumboWire {
+            incoming: b_to_a.clone(),
+            outgoing: a_to_b.clone(),
+            sent: c_sent.clone(),
+            max_len: client_mtu as usize,
+            strip_syn_mss: false,
+        };
+        let s_wire = JumboWire {
+            incoming: a_to_b.clone(),
+            outgoing: b_to_a.clone(),
+            sent: s_sent.clone(),
+            max_len: server_mtu as usize,
+            strip_syn_mss: strip_server_syn_mss,
+        };
+
+        let mut c_cfg = NetworkConfig::new(address(1), client_mtu);
+        c_cfg.tcp.max_connections = 4;
+        c_cfg.tcp.connection.nagle = false;
+        c_cfg.tcp.connection.send_capacity = 262_144;
+        c_cfg.tcp.connection.receive_capacity = 262_144;
+        c_cfg.tcp.max_buffer_bytes = c_cfg.buffer_budget(4, &c_wire).unwrap() + (2 << 20);
+
+        let mut s_cfg = NetworkConfig::new(address(2), server_mtu);
+        s_cfg.tcp.max_connections = 4;
+        s_cfg.tcp.connection.nagle = false;
+        s_cfg.tcp.connection.send_capacity = 262_144;
+        s_cfg.tcp.connection.receive_capacity = 262_144;
+        s_cfg.tcp.max_buffer_bytes = s_cfg.buffer_budget(4, &s_wire).unwrap() + (2 << 20);
+
+        let mut client = Network::new(c_cfg, c_wire, [11; 32], 0).unwrap();
+        let mut server = Network::new(s_cfg, s_wire, [12; 32], 0).unwrap();
+
+        let listener = server.listen(PORT, 4).unwrap();
+        let cid = client.connect(SocketAddr::new(address(2), PORT)).unwrap();
+
+        let c_to_s: Vec<u8> = (0..40_000).map(|i| ((i * 19 + 3) & 0xff) as u8).collect();
+        let s_to_c: Vec<u8> = (0..40_000).map(|i| ((i * 23 + 7) & 0xff) as u8).collect();
+        let (mut sent_c, mut sent_s) = (0usize, 0usize);
+        let (mut got_s, mut got_c) = (Vec::new(), Vec::new());
+        let mut sid = None;
+        let mut out = vec![0u8; 16_384];
+        let mut now = 0u64;
+
+        for _ in 0..5_000 {
+            now += MS;
+            if sent_c < c_to_s.len()
+                && let Ok(r) = client.try_write(cid, &c_to_s[sent_c..], WriteOptions::default())
+            {
+                sent_c += r.accepted;
+            }
+            client.drive(now, BUDGET).unwrap();
+            server.drive(now, BUDGET).unwrap();
+            if sid.is_none() {
+                sid = server.accept(listener).ok();
+            }
+            if let Some(s) = sid {
+                if sent_s < s_to_c.len()
+                    && let Ok(r) = server.try_write(s, &s_to_c[sent_s..], WriteOptions::default())
+                {
+                    sent_s += r.accepted;
+                }
+                while let Ok(ReadOutcome::Data { len, .. }) = server.try_read(s, &mut out) {
+                    got_s.extend_from_slice(&out[..len]);
+                }
+            }
+            while let Ok(ReadOutcome::Data { len, .. }) = client.try_read(cid, &mut out) {
+                got_c.extend_from_slice(&out[..len]);
+            }
+            if got_s.len() == c_to_s.len() && got_c.len() == s_to_c.len() {
+                break;
+            }
+        }
+        assert_eq!(got_s, c_to_s);
+        assert_eq!(got_c, s_to_c);
+
+        let c_lens: Vec<usize> = c_sent
+            .borrow()
+            .iter()
+            .map(|p| tcp_payload(p))
+            .filter(|&n| n > 0)
+            .collect();
+        let s_lens: Vec<usize> = s_sent
+            .borrow()
+            .iter()
+            .map(|p| tcp_payload(p))
+            .filter(|&n| n > 0)
+            .collect();
+        (c_lens, s_lens)
+    };
+
+    // 1. Both MTU 9000 (without manual `tcp.connection.mss`): 8948 B segments both ways!
+    let (c_lens, s_lens) = run_pair(9000, 9000, false);
+    let c_max = *c_lens.iter().max().unwrap();
+    let s_max = *s_lens.iter().max().unwrap();
+    assert_eq!(c_max, 8948, "client must emit 8948 B segments at MTU 9000, saw {c_lens:?}");
+    assert_eq!(s_max, 8948, "server must emit 8948 B segments at MTU 9000, saw {s_lens:?}");
+    assert!(c_lens.iter().filter(|&&n| n == 8948).count() >= 4);
+    assert!(s_lens.iter().filter(|&&n| n == 8948).count() >= 4);
+
+    // 2. Peer offers SYN MSS 1460 (MTU 1500): 9000 MTU client clamps outbound to 1448 B!
+    let (c_lens, s_lens) = run_pair(9000, 1500, false);
+    assert_eq!(*c_lens.iter().max().unwrap(), 1448);
+    assert_eq!(*s_lens.iter().max().unwrap(), 1448);
+
+    // 3. Peer omits SYN MSS option: RFC 9293 default 536 (524 B with 12 B TS)!
+    let (c_lens, _) = run_pair(9000, 9000, true);
+    assert_eq!(*c_lens.iter().max().unwrap(), 524);
+}

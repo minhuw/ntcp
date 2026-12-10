@@ -253,6 +253,9 @@ impl NetworkConfig {
     /// - ICMP Echo Replies, Port and Protocol Unreachables and reassembly
     ///   errors, within Linux's ICMP rate limits (`icmp_output_messages`,
     ///   `icmp_rate`);
+    /// - send MSS derived from `mtu` and `local_address`'s IP family
+    ///   (`mtu - 40` for IPv4, `mtu - 60` for IPv6, clamped to the family's
+    ///   non-jumbo ceiling), still bounded by the peer's SYN MSS option;
     /// - the internet timer wheel (`tcp.timer_wheel`, `TimerWheel`): a
     ///   microsecond level 0 for pacing and near timers, Linux's 64 buckets
     ///   per level above it, so a timer runs late by under 12.7% of the
@@ -268,6 +271,13 @@ impl NetworkConfig {
             ..EndpointConfig::default()
         };
         let connection = &mut tcp.connection;
+        let header = if local_address.is_ipv4() { 40 } else { 60 };
+        let mss_max = if local_address.is_ipv4() {
+            65495
+        } else {
+            65515
+        };
+        connection.mss = mtu.saturating_sub(header).clamp(1, mss_max) as u16;
         connection.sack = true;
         connection.rack = true;
         connection.tlp = true;
@@ -511,4 +521,30 @@ impl NetworkConfig {
 }
 fn valid_mac(mac: [u8; 6]) -> bool {
     mac != [0; 6] && mac[0] & 1 == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn network_config_derives_send_mss_from_mtu_and_family() {
+        let v4: IpAddr = "10.0.0.1".parse().unwrap();
+        let v6: IpAddr = "2001:db8::1".parse().unwrap();
+
+        assert_eq!(NetworkConfig::new(v4, 1500).tcp.connection.mss, 1460);
+        assert_eq!(NetworkConfig::new(v4, 9000).tcp.connection.mss, 8960);
+        assert_eq!(NetworkConfig::new(v4, 68).tcp.connection.mss, 28);
+        assert_eq!(NetworkConfig::new(v4, 65535).tcp.connection.mss, 65495);
+
+        assert_eq!(NetworkConfig::new(v6, 1500).tcp.connection.mss, 1440);
+        assert_eq!(NetworkConfig::new(v6, 9000).tcp.connection.mss, 8940);
+        assert_eq!(NetworkConfig::new(v6, 1280).tcp.connection.mss, 1220);
+        assert_eq!(NetworkConfig::new(v6, 65535).tcp.connection.mss, 65475);
+
+        // Explicit caller override after `NetworkConfig::new` is preserved.
+        let mut custom = NetworkConfig::new(v4, 9000);
+        custom.tcp.connection.mss = 1200;
+        assert_eq!(custom.tcp.connection.mss, 1200);
+    }
 }

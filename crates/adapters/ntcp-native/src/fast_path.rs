@@ -10987,6 +10987,7 @@ mod tests {
         tso: Option<ntcp_io::TcpSegmentationCapabilities>,
         rx_frame_truesize: Option<u32>,
         burst_supported: bool,
+        max_packet_len: usize,
         flow_marks: Vec<MockFlowRule>,
         next_flow_handle: u64,
     }
@@ -11007,9 +11008,15 @@ mod tests {
                 tso: None,
                 rx_frame_truesize: None,
                 burst_supported: true,
+                max_packet_len: 1514,
                 flow_marks: Vec::new(),
                 next_flow_handle: 1,
             }
+        }
+
+        fn with_max_packet_len(mut self, len: usize) -> Self {
+            self.max_packet_len = len;
+            self
         }
 
         fn with_tso(mut self, caps: ntcp_io::TcpSegmentationCapabilities) -> Self {
@@ -11066,7 +11073,7 @@ mod tests {
             PacketLayer::Ethernet
         }
         fn max_packet_len(&self) -> Option<usize> {
-            Some(1514)
+            Some(self.max_packet_len)
         }
         fn tcp_checksum_offload(&self) -> bool {
             self.tx_tcp_csum
@@ -28001,5 +28008,209 @@ mod tests {
         client.drive(now, BUDGET).unwrap();
         let n2 = client.try_read_len(c, &mut rbuf).unwrap();
         assert_eq!(&rbuf[..n2], tail_msg);
+    }
+
+    #[test]
+    fn asymmetric_mss_fast_path_rx_accepts_jumbo_and_rejects_oversize() {
+        for timestamps in [true, false] {
+            let expected_send_mss: u16 = if timestamps { 1448 } else { 1460 };
+            let expected_rx_seg: usize = if timestamps { 8948 } else { 8960 };
+
+            let to_client = Queue::default();
+            let to_server = Queue::default();
+            let client_stats = BurstStats::new();
+            let server_stats = BurstStats::new();
+
+            let mut client_cfg = NetworkConfig::new(IpAddr::from([10, 99, 9, 1]), 9000);
+            client_cfg.tcp.max_connections = 4;
+            client_cfg.tcp.max_listeners = 2;
+            client_cfg.tcp.connection.timestamps = timestamps;
+            client_cfg.tcp.connection.nagle = false;
+            client_cfg.tcp.connection.send_capacity = 262_144;
+            client_cfg.tcp.connection.receive_capacity = 262_144;
+            client_cfg.tcp.connection.receive_capacity_max = 262_144;
+            client_cfg.link = Link::Ethernet {
+                local_mac: CLIENT_MAC,
+                next_hop: EthernetNextHop::Fixed(SERVER_MAC),
+            };
+
+            // Server has MTU 9000 (advertises receive MSS 8960 via Host link)
+            // while its send MSS is explicitly clamped to 1460 (effective 1448
+            // with TS, 1460 without TS).
+            let mut server_cfg = NetworkConfig::new(IpAddr::from([10, 99, 9, 2]), 9000);
+            server_cfg.tcp.max_connections = 4;
+            server_cfg.tcp.max_listeners = 2;
+            server_cfg.tcp.connection.mss = 1460;
+            server_cfg.tcp.connection.timestamps = timestamps;
+            server_cfg.tcp.connection.nagle = false;
+            server_cfg.tcp.connection.send_capacity = 262_144;
+            server_cfg.tcp.connection.receive_capacity = 262_144;
+            server_cfg.tcp.connection.receive_capacity_max = 262_144;
+            server_cfg.link = Link::Ethernet {
+                local_mac: SERVER_MAC,
+                next_hop: EthernetNextHop::Fixed(CLIENT_MAC),
+            };
+
+            let mut client = Network::new(
+                client_cfg,
+                MockBurstIo::new(&to_client, &to_server, client_stats).with_max_packet_len(9216),
+                [71; 32],
+                0,
+            )
+            .unwrap();
+            let mut server = Network::new(
+                server_cfg,
+                MockBurstIo::new(&to_server, &to_client, server_stats).with_max_packet_len(9216),
+                [72; 32],
+                0,
+            )
+            .unwrap();
+
+            let listener = server.listen(7100, 4).unwrap();
+            let c = client
+                .connect(SocketAddr::from(([10, 99, 9, 2], 7100)))
+                .unwrap();
+            let mut now = 0u64;
+            let s = loop {
+                now += 1_000;
+                client.drive(now, BUDGET).unwrap();
+                server.drive(now, BUDGET).unwrap();
+                if let Ok(s) = server.accept(listener) {
+                    break s;
+                }
+                assert!(now < 1_000_000, "handshake did not complete");
+            };
+            graduate_adaptive_ack(&mut client, &mut server, c, s, &mut now);
+
+            let core_s = server.connections[s.slot()].value.as_ref().unwrap().core.index() as u32;
+            let hot_before = *server.endpoint.fast_path_slot_hot(core_s).unwrap();
+            assert!(hot_before.fast_ok());
+            assert_eq!(hot_before.mss, expected_send_mss);
+
+            let stats_before = server.fast_path_stats();
+            assert_eq!(stats_before.active_flows, 1);
+
+            // Stream > 4 jumbo segments from client -> server.
+            let payload: Vec<u8> = (0..(4 * expected_rx_seg + 512))
+                .map(|i| ((i * 17 + 5) & 0xff) as u8)
+                .collect();
+            let mut sent = 0usize;
+            let mut got = Vec::with_capacity(payload.len());
+            let mut rbuf = vec![0u8; 16_384];
+            let mut ready = [FastPathReadyEvent::EMPTY; 16];
+            let mut saw_jumbo_wire_seg = false;
+            let mut fast_rx_events = 0usize;
+
+            for _ in 0..200 {
+                if sent < payload.len()
+                    && let Ok(r) = client.try_write(c, &payload[sent..], WriteOptions::default())
+                {
+                    sent += r.accepted;
+                }
+                now += us_to_ticks(&server, 1_000);
+                client.drive(now, BUDGET).unwrap();
+                for frame in to_server.borrow().iter() {
+                    if frame.len() >= 54 && frame[12] == 0x08 && frame[13] == 0x00 && frame[23] == 6
+                    {
+                        let ip_total = u16::from_be_bytes([frame[16], frame[17]]) as usize;
+                        let ihl = usize::from(frame[14] & 0x0f) * 4;
+                        let tcp_off = usize::from(frame[14 + ihl + 12] >> 4) * 4;
+                        let seg_len = ip_total.saturating_sub(ihl + tcp_off);
+                        if seg_len == expected_rx_seg {
+                            saw_jumbo_wire_seg = true;
+                        }
+                    }
+                }
+                let summary = server.drive_fast_path(now, 16, &mut ready).unwrap();
+                fast_rx_events += summary.fast_ready;
+                loop {
+                    match server.try_read_len(s, &mut rbuf) {
+                        Ok(n) if n > 0 => got.extend_from_slice(&rbuf[..n]),
+                        Ok(_) | Err(Error::WouldBlock(BlockReason::Receive)) => break,
+                        Err(e) => panic!("unexpected server read error: {e:?}"),
+                    }
+                }
+                server.finish_fast_path_rx_burst().unwrap();
+                if got.len() == payload.len() {
+                    break;
+                }
+            }
+
+            assert_eq!(got, payload, "byte-exact jumbo delivery failed (ts={timestamps})");
+            assert!(
+                saw_jumbo_wire_seg,
+                "expected {expected_rx_seg} B wire segments (ts={timestamps})"
+            );
+            assert!(fast_rx_events > 0, "expected fast-path RX hits (ts={timestamps})");
+
+            let stats_after = server.fast_path_stats();
+            assert_eq!(stats_after.active_flows, 1);
+            assert_eq!(
+                stats_after.rx_fallback_count(FastPathRxFallbackReason::PayloadTooLarge),
+                0
+            );
+            assert_eq!(
+                stats_after.exit_count(FastPathExitReason::RxFallback)
+                    - stats_before.exit_count(FastPathExitReason::RxFallback),
+                0,
+                "jumbo segments within receive MSS must not trigger RxFallback (ts={timestamps})"
+            );
+
+            // Inject a truly oversize (`8961 B > 8960`) TCP segment directly at
+            // server and verify fast-path RX rejects it with `PayloadTooLarge`.
+            let hot_now = *server.endpoint.fast_path_slot_hot(core_s).unwrap();
+            let src_port = (hot_now.wire_ports & 0xffff) as u16;
+            let dst_port = (hot_now.wire_ports >> 16) as u16;
+            let over_payload = vec![0xEEu8; 8961];
+            let tcp_hdr_len = if timestamps { 32 } else { 20 };
+            let mut over_frame = vec![0u8; 14 + 20 + tcp_hdr_len + over_payload.len()];
+            over_frame[0..6].copy_from_slice(&SERVER_MAC);
+            over_frame[6..12].copy_from_slice(&CLIENT_MAC);
+            over_frame[12..14].copy_from_slice(&ntcp_ethernet::ETHERTYPE_IPV4.to_be_bytes());
+            let ip_len = (20 + tcp_hdr_len + over_payload.len()) as u16;
+            over_frame[14] = 0x45;
+            over_frame[16..18].copy_from_slice(&ip_len.to_be_bytes());
+            over_frame[20] = 0x40;
+            over_frame[22] = 64;
+            over_frame[23] = 6;
+            over_frame[26..30].copy_from_slice(&[10, 99, 9, 1]);
+            over_frame[30..34].copy_from_slice(&[10, 99, 9, 2]);
+            let ip_hdr: &[u8; 20] = over_frame[14..34].try_into().unwrap();
+            let ip_csum = ipv4_header_checksum_20b(ip_hdr);
+            over_frame[24..26].copy_from_slice(&ip_csum.to_be_bytes());
+            let tcp = 34;
+            over_frame[tcp..tcp + 2].copy_from_slice(&src_port.to_be_bytes());
+            over_frame[tcp + 2..tcp + 4].copy_from_slice(&dst_port.to_be_bytes());
+            over_frame[tcp + 4..tcp + 8].copy_from_slice(&hot_now.rcv_nxt.to_be_bytes());
+            over_frame[tcp + 8..tcp + 12].copy_from_slice(&hot_now.snd_nxt.to_be_bytes());
+            over_frame[tcp + 12] = ((tcp_hdr_len / 4) as u8) << 4;
+            over_frame[tcp + 13] = 0x18; // ACK | PSH
+            over_frame[tcp + 14..tcp + 16].copy_from_slice(&hot_now.peer_wnd_wire.to_be_bytes());
+            if timestamps {
+                over_frame[tcp + 20..tcp + 24].copy_from_slice(&[1, 1, 8, 10]);
+                over_frame[tcp + 24..tcp + 28]
+                    .copy_from_slice(&hot_now.ts_recent.wrapping_add(1).to_be_bytes());
+                over_frame[tcp + 28..tcp + 32].copy_from_slice(&0u32.to_be_bytes());
+            }
+            over_frame[tcp + tcp_hdr_len..].copy_from_slice(&over_payload);
+            let addrs = ntcp::IpMetadata {
+                source: IpAddr::from([10, 99, 9, 1]),
+                destination: IpAddr::from([10, 99, 9, 2]),
+            };
+            let tcp_csum = ntcp::wire::checksum(addrs, &over_frame[tcp..]).unwrap();
+            over_frame[tcp + 16..tcp + 18].copy_from_slice(&tcp_csum.to_be_bytes());
+            to_server.borrow_mut().push_back(over_frame);
+
+            now += us_to_ticks(&server, 1_000);
+            let _ = server.drive_fast_path(now, 16, &mut ready).unwrap();
+            server.finish_fast_path_rx_burst().unwrap();
+            assert_eq!(
+                server
+                    .fast_path_stats()
+                    .rx_fallback_count(FastPathRxFallbackReason::PayloadTooLarge),
+                1,
+                "8961 B segment (> 8960 rcv_mss) must trigger PayloadTooLarge (ts={timestamps})"
+            );
+        }
     }
 }
