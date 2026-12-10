@@ -19,3 +19,11 @@ ntcp-io = { version = "0.0.1", path = "../ntcp-io" }
 
 [dev-dependencies]
 ntcp-native = { path = "../../adapters/ntcp-native", version = "0.0.1" }
+
+[[example]]
+name = "iavf_echo"
+required-features = ["native"]
+
+[[test]]
+name = "hw_smoke"
+required-features = ["native"]

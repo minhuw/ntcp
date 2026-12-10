@@ -15,17 +15,26 @@
 //!   default + opt-in `allow_noiommu`), PCI Bus Master + Memory Space setup,
 //!   BAR0 `mmap` ([`VfioBar0`]), DMA mapping, and ordered RAII teardown.
 //! - [`aq`], [`virtchnl`], [`desc`], [`ring`]: Admin Queue, `virtchnl` v1
-//!   protocol, 32 B Flex/Legacy RX & 16 B TX descriptors, and zero-copy rings
-//!   (populated in Wave 1B).
+//!   protocol, 32 B Flex/Legacy RX & 16 B TX descriptors, and zero-copy rings.
+//! - [`native`]: [`Iavf`] pure-Rust `PacketIo` engine (fast-path burst RX,
+//!   in-place TX, checksum offload, TSO, E810 Flex RX PTP timestamps).
+//! - [`host`]: EAL-free [`Port`], [`QueueHandle`], [`HostedQueue`], and [`Flow`].
 
 pub mod aq;
 pub mod desc;
+pub mod host;
 pub mod mem;
+pub mod native;
 pub mod regs;
 pub mod ring;
 pub mod sysfs;
 pub mod vfio;
 pub mod virtchnl;
+
+#[cfg(feature = "native")]
+pub use host::{Flow, HostedQueue, Port, QueueHandle};
+pub use host::{IavfDevice, VfioPortDevice};
+pub use native::{Iavf, IavfConfig, RX_BURST_LEN};
 
 pub use mem::{
     AlignedRegion, DmaRegion, HUGEPAGE_SIZE_2M, HugepagePolicy, IOVA_ALLOC_BASE, IOVA_ALLOC_STRIDE,
