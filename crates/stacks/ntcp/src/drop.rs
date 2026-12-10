@@ -204,6 +204,14 @@ drop_reasons! {
     TcpAbortOnData = "TCP_ABORT_ON_DATA",
     /// Embedding-supplied receive metadata or time the Endpoint refused.
     InvalidMetadata = "INVALID_METADATA",
+    /// Received on a cold ingress path for a connection parked in
+    /// `sync_pending` awaiting fast-to-cold handoff; cold state is stale, so
+    /// the segment is dropped for peer retransmission.
+    FastPathSyncPending = "FAST_PATH_SYNC_PENDING",
+    /// Connection aborted during fast-to-cold sync because cold receive
+    /// frontier was non-empty or already past `hot.rcv_nxt` (refused backward
+    /// RCV.NXT rewind).
+    FastPathRxRewind = "FAST_PATH_RX_REWIND",
     // Output.
     /// No route or path to send on: a SYN whose answer has no path, a
     /// stateless reply whose link is gone.

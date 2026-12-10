@@ -2937,6 +2937,20 @@ impl<P: PacketIo> Network<P> {
                         self.ready.push(conn_slot);
                     }
                     self.clear_empty_reader_slot(conn_slot);
+                } else if let Some(conn_slot) = conn_slot_opt {
+                    self.collect_core_events();
+                    let wake = self.connections[conn_slot].value.as_ref().is_some_and(|conn| {
+                        self.endpoint
+                            .stream_state(conn.core)
+                            .is_ok_and(|s| s.readable_bytes() != 0 || crate::read_closed(s.state()))
+                    });
+                    if wake {
+                        if let Some(conn) = self.connections[conn_slot].value.as_mut() {
+                            conn.pending_events |= READABLE;
+                            self.ready.push(conn_slot);
+                        }
+                        self.clear_empty_reader_slot(conn_slot);
+                    }
                 }
                 pto_promoted || delack_promoted
             }
@@ -3147,7 +3161,8 @@ impl<P: PacketIo> Network<P> {
             || self
                 .endpoint
                 .fast_path_slot_hot(core_slot as u32)
-                .is_some_and(|hot| hot.fast_ok());
+                .is_some_and(|hot| hot.fast_ok())
+            || self.endpoint.fast_path_slot_sync_pending(core_slot as u32);
         if needs_native_sync || needs_tx_or_hot {
             core::hint::cold_path();
             return self
@@ -27283,5 +27298,708 @@ mod tests {
             "quiesce must clear egress_valid = false"
         );
         let _ = to_server;
+    }
+
+    // =========================================================================
+    // Client-RX parked-slot rewind & Step 2/4 regression tests (`rxlife`)
+    // =========================================================================
+
+    #[derive(Clone, Copy)]
+    struct RxlifeTcp {
+        t: usize,
+        doff: usize,
+        payload: usize,
+        len: usize,
+        seq: u32,
+        ack: u32,
+        dst_port: u16,
+        flags: u8,
+    }
+
+    fn rxlife_parse(frame: &[u8]) -> Option<RxlifeTcp> {
+        if frame.len() < 54
+            || frame[12] != 0x08
+            || frame[13] != 0x00
+            || frame[14] != 0x45
+            || frame[23] != 6
+        {
+            return None;
+        }
+        let total = usize::from(u16::from_be_bytes([frame[16], frame[17]]));
+        let t = 34;
+        let doff = usize::from(frame[t + 12] >> 4) * 4;
+        let payload = t + doff;
+        let end = 14 + total;
+        if end > frame.len() || payload > end {
+            return None;
+        }
+        Some(RxlifeTcp {
+            t,
+            doff,
+            payload,
+            len: end - payload,
+            seq: u32::from_be_bytes(frame[t + 4..t + 8].try_into().unwrap()),
+            ack: u32::from_be_bytes(frame[t + 8..t + 12].try_into().unwrap()),
+            dst_port: u16::from_be_bytes([frame[t + 2], frame[t + 3]]),
+            flags: frame[t + 13],
+        })
+    }
+
+    fn rxlife_build(template: &[u8], seq: u32, payload: &[u8], extra: &[u8]) -> Vec<u8> {
+        assert_eq!(extra.len() % 4, 0);
+        let v = rxlife_parse(template).unwrap();
+        let mut f = template[..v.payload].to_vec();
+        f.extend_from_slice(extra);
+        let doff = v.doff + extra.len();
+        f[v.t + 12] = ((doff / 4) as u8) << 4 | (f[v.t + 12] & 0x0f);
+        f[v.t + 4..v.t + 8].copy_from_slice(&seq.to_be_bytes());
+        f[v.t + 13] &= !0x07; // no FIN/SYN/RST
+        f.extend_from_slice(payload);
+        let ip_len = (f.len() - 14) as u16;
+        f[16..18].copy_from_slice(&ip_len.to_be_bytes());
+        f[24..26].fill(0);
+        let ip_hdr: &[u8; 20] = f[14..34].try_into().unwrap();
+        let ip_csum = ipv4_header_checksum_20b(ip_hdr);
+        f[24..26].copy_from_slice(&ip_csum.to_be_bytes());
+        let addrs = ntcp::IpMetadata {
+            source: IpAddr::from(<[u8; 4]>::try_from(&f[26..30]).unwrap()),
+            destination: IpAddr::from(<[u8; 4]>::try_from(&f[30..34]).unwrap()),
+        };
+        f[v.t + 16..v.t + 18].fill(0);
+        let csum = ntcp::wire::checksum(addrs, &f[v.t..]).unwrap();
+        f[v.t + 16..v.t + 18].copy_from_slice(&csum.to_be_bytes());
+        if f.len() < 60 {
+            f.resize(60, 0);
+        }
+        f
+    }
+
+    fn rxlife_dsack(ack: u32, blocks: usize) -> Vec<u8> {
+        let mut o = vec![1, 1, 5, (2 + 8 * blocks) as u8];
+        for b in 0..blocks {
+            let right = ack.wrapping_sub(32 * b as u32);
+            o.extend_from_slice(&right.wrapping_sub(16).to_be_bytes());
+            o.extend_from_slice(&right.to_be_bytes());
+        }
+        o
+    }
+
+    fn rxlife_client_hot(client: &Network<MockBurstIo>, id: ConnId) -> Option<ntcp::HotFastPathConn> {
+        let fp = client.fast_path.as_ref()?;
+        let meta = fp.native_to_core.get(id.slot)?;
+        if !meta.active || meta.generation != id.generation {
+            return None;
+        }
+        client
+            .endpoint
+            .fast_path_slot_hot(meta.core_slot)
+            .copied()
+            .filter(|h| h.fast_ok())
+    }
+
+    fn rxlife_scan_s2c(
+        q: &Queue,
+        port: u16,
+        base: &mut Option<u32>,
+        tpl: &mut Option<Vec<u8>>,
+        s_sent: &[u8],
+    ) {
+        for f in q.borrow().iter() {
+            let Some(v) = rxlife_parse(f) else { continue };
+            if v.dst_port != port || v.flags & 0x02 != 0 {
+                continue;
+            }
+            *tpl = Some(f.clone());
+            if v.len != 0 {
+                let b = *base.get_or_insert(v.seq);
+                let off = v.seq.wrapping_sub(b) as usize;
+                assert_eq!(&f[v.payload..v.payload + v.len], &s_sent[off..off + v.len]);
+            }
+        }
+    }
+
+    fn rxlife_read_all(
+        client: &mut Network<MockBurstIo>,
+        c: ConnId,
+        buf: &mut [u8],
+        c_recv: &mut Vec<u8>,
+    ) {
+        while let Ok(n) = client.try_read_len(c, &mut buf[..65_536]) {
+            if n == 0 {
+                break;
+            }
+            c_recv.extend_from_slice(&buf[..n]);
+        }
+    }
+
+    fn rxlife_assert_prefix(label: &str, truth: &[u8], got: &[u8]) {
+        assert!(
+            got.len() <= truth.len(),
+            "{label}: received {} bytes > sent {}",
+            got.len(),
+            truth.len()
+        );
+        if let Some(at) = (0..got.len()).find(|&o| truth[o] != got[o]) {
+            let run = (at..got.len())
+                .take_while(|&k| truth[k] != got[k])
+                .count();
+            let src = (0..truth.len().saturating_sub(64))
+                .find(|&k| truth[k..k + 64] == got[at..(at + 64).min(got.len())]);
+            panic!(
+                "{label}: STREAM DESYNC at offset {at} ({run} B differ; matching source offset {src:?})"
+            );
+        }
+    }
+
+    struct RxlifeFixture {
+        client: Network<MockBurstIo>,
+        _server: Network<MockBurstIo>,
+        to_client: Queue,
+        c: ConnId,
+        core: u32,
+        now: u64,
+        base: u32,
+        g_off: usize,
+        hot0: ntcp::HotFastPathConn,
+        tpl: Vec<u8>,
+        s_sent: Vec<u8>,
+        c_recv: Vec<u8>,
+        run_frames: usize,
+    }
+
+    /// Build the exact pre-run state:
+    /// - client re-graduated after a DSACK cold-sync so cold `RCV.NXT == base + g_off`,
+    /// - `extra` additional fast-path replies advance `hot.rcv_nxt` ahead of cold `RCV.NXT`
+    ///   while client->server ACKs are dropped,
+    /// - one lost client fast-TX request leaves `hot.fast_ok() && hot.has_flight()`,
+    /// - server queues a 3-segment back-to-back data run into `to_client`.
+    fn rxlife_setup_parked_run(extra: u32) -> RxlifeFixture {
+        let to_client = Queue::default();
+        let to_server = Queue::default();
+        let make_cfg = |ip: [u8; 4], local_mac: [u8; 6], peer_mac: [u8; 6]| {
+            let mut cfg = NetworkConfig::new(IpAddr::from(ip), 1500);
+            cfg.tcp.max_connections = 4;
+            cfg.tcp.max_listeners = 2;
+            cfg.link = Link::Ethernet {
+                local_mac,
+                next_hop: EthernetNextHop::Fixed(peer_mac),
+            };
+            cfg
+        };
+        let mut client = Network::new(
+            make_cfg([10, 99, 7, 1], CLIENT_MAC, SERVER_MAC),
+            MockBurstIo::new(&to_client, &to_server, BurstStats::new())
+                .with_tx_completion(ntcp_io::TxCompletion::NextPoll)
+                .with_rx_frame_truesize(2048),
+            [51; 32],
+            0,
+        )
+        .unwrap();
+        let mut server = Network::new(
+            make_cfg([10, 99, 7, 2], SERVER_MAC, CLIENT_MAC),
+            MockBurstIo::new(&to_server, &to_client, BurstStats::new())
+                .with_tx_completion(ntcp_io::TxCompletion::NextPoll)
+                .with_rx_frame_truesize(2048),
+            [52; 32],
+            0,
+        )
+        .unwrap();
+        let listener = server.listen(2117, 4).unwrap();
+        let c = client
+            .connect(SocketAddr::from(([10, 99, 7, 2], 2117)))
+            .unwrap();
+        let mut now = 0u64;
+        let s = loop {
+            now += 1_000;
+            client.drive(now, BUDGET).unwrap();
+            server.drive(now, BUDGET).unwrap();
+            if let Ok(s) = server.accept(listener) {
+                break s;
+            }
+        };
+        client.set_nodelay(c, true).unwrap();
+        server.set_nodelay(s, true).unwrap();
+        let port = client.connection_info(c).unwrap().local.port();
+        let core = client.fast_path.as_ref().unwrap().native_to_core[c.slot].core_slot;
+        let mut buf = vec![0u8; 70_000];
+        let (mut s_sent, mut c_recv) = (Vec::new(), Vec::new());
+        let (mut base, mut tpl): (Option<u32>, Option<Vec<u8>>) = (None, None);
+        let write_server = |server: &mut Network<MockBurstIo>,
+                            s_sent: &mut Vec<u8>,
+                            data: &[u8],
+                            now: u64| {
+            let mut off = 0;
+            while off < data.len() {
+                let n = server
+                    .write_turn(s, &data[off..], true, || now)
+                    .map_or(0, |r| r.0);
+                assert_ne!(n, 0, "server write refused");
+                s_sent.extend_from_slice(&data[off..off + n]);
+                off += n;
+            }
+        };
+
+        // Warm up until client is armed on the fast path.
+        for i in 0..200u32 {
+            if rxlife_client_hot(&client, c).is_some() && i > 2 {
+                break;
+            }
+            now += us_to_ticks(&client, 50);
+            let mut req = [0u8; 16];
+            req[0] = b'R';
+            req[2..6].copy_from_slice(&i.to_le_bytes());
+            let _ = client.try_write(c, &req, WriteOptions::default());
+            let _ = client.push(c, now);
+            client.drive(now, BUDGET).unwrap();
+            server.drive(now, BUDGET).unwrap();
+            while let Ok(n) = server.try_read_len(s, &mut buf[..65_536]) {
+                if n == 0 {
+                    break;
+                }
+            }
+            let reply: Vec<u8> = (0..1448u32).map(|k| (i * 131 + k * 7) as u8).collect();
+            write_server(&mut server, &mut s_sent, &reply, now);
+            server.drive(now, BUDGET).unwrap();
+            rxlife_scan_s2c(&to_client, port, &mut base, &mut tpl, &s_sent);
+            client.drive(now, BUDGET).unwrap();
+            rxlife_read_all(&mut client, c, &mut buf, &mut c_recv);
+            server.drive(now, BUDGET).unwrap();
+        }
+        assert!(
+            rxlife_client_hot(&client, c).is_some(),
+            "client failed to graduate onto fast path"
+        );
+        let base = base.unwrap();
+
+        // Force a fast->cold sync via a DSACK-bearing data segment, then drain and
+        // re-graduate so cold `RCV.NXT == base + g_off`.
+        let pre: Vec<u8> = (0..1400u32).map(|k| (k * 3 + 1) as u8).collect();
+        write_server(&mut server, &mut s_sent, &pre, now);
+        server.drive(now, BUDGET).unwrap();
+        {
+            let mut q = to_client.borrow_mut();
+            for f in q.iter_mut() {
+                if let Some(v) = rxlife_parse(f)
+                    && v.dst_port == port
+                    && v.len != 0
+                    && v.doff == 32
+                {
+                    let payload = f[v.payload..v.payload + v.len].to_vec();
+                    *f = rxlife_build(f, v.seq, &payload, &rxlife_dsack(v.ack, 1));
+                }
+            }
+        }
+        rxlife_scan_s2c(&to_client, port, &mut Some(base), &mut tpl, &s_sent);
+        now += us_to_ticks(&client, 50);
+        client.drive(now, BUDGET).unwrap();
+        rxlife_read_all(&mut client, c, &mut buf, &mut c_recv);
+        server.drive(now, BUDGET).unwrap();
+        client.drive(now, BUDGET).unwrap();
+        assert!(
+            rxlife_client_hot(&client, c).is_some(),
+            "client failed to re-graduate after DSACK cold sync"
+        );
+        let g_off = c_recv.len();
+        rxlife_assert_prefix("post-regrad", &s_sent, &c_recv);
+
+        // Advance `hot.rcv_nxt` by `extra * 1448` B on the fast path while dropping
+        // client->server ACKs so cold `RCV.NXT` stays at `g_off`.
+        for i in 0..extra {
+            now += us_to_ticks(&client, 50);
+            let mut req = [0u8; 16];
+            req[0] = b'S';
+            req[2..6].copy_from_slice(&i.to_le_bytes());
+            let _ = client.try_write(c, &req, WriteOptions::default());
+            let _ = client.push(c, now);
+            client.drive(now, BUDGET).unwrap();
+            to_server.borrow_mut().clear();
+            let reply: Vec<u8> = (0..1448u32).map(|k| (i * 77 + k * 5 + 9) as u8).collect();
+            write_server(&mut server, &mut s_sent, &reply, now);
+            server.drive(now, BUDGET).unwrap();
+            rxlife_scan_s2c(&to_client, port, &mut Some(base), &mut tpl, &s_sent);
+            client.drive(now, BUDGET).unwrap();
+            rxlife_read_all(&mut client, c, &mut buf, &mut c_recv);
+            to_server.borrow_mut().clear();
+        }
+        let hot0 = rxlife_client_hot(&client, c).expect("client must remain fast after extra rounds");
+        assert_eq!(hot0.rcv_nxt, base.wrapping_add(c_recv.len() as u32));
+        assert_eq!(c_recv.len(), g_off + (extra as usize) * 1448);
+
+        // Send a client request whose packet is lost on the wire -> live fast TX flight.
+        now += us_to_ticks(&client, 50);
+        let _ = client.try_write(c, b"Q-lost-request!!", WriteOptions::default());
+        let _ = client.push(c, now);
+        client.drive(now, BUDGET).unwrap();
+        to_server.borrow_mut().clear();
+        assert!(
+            client
+                .endpoint
+                .fast_path_slot_hot(core)
+                .is_some_and(|h| h.fast_ok() && h.has_flight()),
+            "expected live fast TX flight on client"
+        );
+
+        // Server queues a 3-segment back-to-back data run into `to_client`.
+        let run_data: Vec<u8> = (0..3 * 1448u32).map(|k| (k * 13 + 5) as u8).collect();
+        write_server(&mut server, &mut s_sent, &run_data, now);
+        server.drive(now, BUDGET).unwrap();
+        rxlife_scan_s2c(&to_client, port, &mut Some(base), &mut tpl, &s_sent);
+        let run_frames = to_client.borrow().len();
+        assert!(run_frames >= 3, "expected >=3 frames in run, got {run_frames}");
+
+        RxlifeFixture {
+            client,
+            _server: server,
+            to_client,
+            c,
+            core,
+            now,
+            base,
+            g_off,
+            hot0,
+            tpl: tpl.unwrap(),
+            s_sent,
+            c_recv,
+            run_frames,
+        }
+    }
+
+    fn rxlife_deliver_retx_and_verify(fx: &mut RxlifeFixture, label: &str) {
+        let mut buf = vec![0u8; 70_000];
+        let h0_off = fx.hot0.rcv_nxt.wrapping_sub(fx.base) as usize;
+        let mut retx: Vec<(usize, usize)> = vec![(fx.g_off, 1448), (fx.g_off + 1448, 1448)];
+        for back in [2usize, 1] {
+            if h0_off >= back * 1448 {
+                retx.push((h0_off - back * 1448, 1448));
+            }
+        }
+        retx.push((h0_off.saturating_sub(700), 1448));
+        for k in 0..3 {
+            retx.push((h0_off + k * 1448, 1448));
+        }
+        for (o, l) in retx {
+            if o >= fx.s_sent.len() {
+                continue;
+            }
+            let l = l.min(fx.s_sent.len() - o);
+            let f = rxlife_build(
+                &fx.tpl,
+                fx.base.wrapping_add(o as u32),
+                &fx.s_sent[o..o + l],
+                &[],
+            );
+            fx.to_client.borrow_mut().push_back(f);
+            fx.now += us_to_ticks(&fx.client, 50);
+            fx.client.drive(fx.now, BUDGET).unwrap();
+            rxlife_read_all(&mut fx.client, fx.c, &mut buf, &mut fx.c_recv);
+            rxlife_assert_prefix(label, &fx.s_sent, &fx.c_recv);
+        }
+        assert_eq!(
+            fx.c_recv, fx.s_sent,
+            "{label}: expected full byte-exact delivery ({} vs {})",
+            fx.c_recv.len(),
+            fx.s_sent.len()
+        );
+        assert_eq!(
+            fx.client.endpoint.drop_counts()[ntcp::DropReason::FastPathRxRewind],
+            0,
+            "{label}: unexpected FastPathRxRewind abort"
+        );
+    }
+
+    #[test]
+    fn rxlife_eci_drive_modes_byte_exact() {
+        let mut buf = vec![0u8; 70_000];
+        for extra in [0u32, 1, 2, 3, 5] {
+            // 1. ACTIVE drive mode (control).
+            {
+                let mut fx = rxlife_setup_parked_run(extra);
+                fx.now += us_to_ticks(&fx.client, 50);
+                fx.client.fast_path_drive_mode = crate::FAST_PATH_DRIVE_ACTIVE;
+                fx.client.drive(fx.now, BUDGET).unwrap();
+                rxlife_read_all(&mut fx.client, fx.c, &mut buf, &mut fx.c_recv);
+                rxlife_deliver_retx_and_verify(&mut fx, &format!("ACTIVE extra={extra}"));
+            }
+
+            // 2. QUIESCED drive mode (`drive_fast_quiesced` re-latches to ACTIVE).
+            {
+                let mut fx = rxlife_setup_parked_run(extra);
+                fx.now += us_to_ticks(&fx.client, 50);
+                fx.client.fast_path_drive_mode = crate::FAST_PATH_DRIVE_QUIESCED;
+                fx.client.drive(fx.now, BUDGET).unwrap();
+                assert_eq!(fx.client.fast_path_drive_mode, crate::FAST_PATH_DRIVE_ACTIVE);
+                rxlife_read_all(&mut fx.client, fx.c, &mut buf, &mut fx.c_recv);
+                rxlife_deliver_retx_and_verify(&mut fx, &format!("QUIESCED extra={extra}"));
+            }
+
+            // 3. QUIESCED bypassing `drive_fast_quiesced`'s latch via the ordinary
+            //    burst path: `deliver_burst_slow_run` sees `has_fast_path_drive_work()`
+            //    and defers to `deliver_promoted_frame`, whose `fast_path_sync_or_drop_cold_ip`
+            //    cleanly syncs the fast flight to cold before feeding the run!
+            {
+                let mut fx = rxlife_setup_parked_run(extra);
+                fx.now += us_to_ticks(&fx.client, 50);
+                fx.client.fast_path_drive_mode = crate::FAST_PATH_DRIVE_QUIESCED;
+                let mut recv_work = 0usize;
+                let mut report = crate::DriveReport::default();
+                fx.client
+                    .drive_rx_burst(fx.now, 64, &mut recv_work, &mut report)
+                    .unwrap();
+                assert!(!fx.client.endpoint.fast_path_slot_sync_pending(fx.core));
+                assert_eq!(
+                    fx.client.endpoint.drop_counts()[ntcp::DropReason::FastPathSyncPending],
+                    0
+                );
+                fx.client.fast_path_drive_mode = crate::FAST_PATH_DRIVE_ACTIVE;
+                rxlife_read_all(&mut fx.client, fx.c, &mut buf, &mut fx.c_recv);
+                rxlife_deliver_retx_and_verify(
+                    &mut fx,
+                    &format!("QUIESCED+ordinary extra={extra}"),
+                );
+            }
+
+            // In release builds (where `check_live`'s debug-only `retx_ring.live_count() == 0`
+            // assert is not compiled), also exercise `drive_ethernet_ordinary` directly.
+            #[cfg(not(debug_assertions))]
+            {
+                let mut fx = rxlife_setup_parked_run(extra);
+                fx.now += us_to_ticks(&fx.client, 50);
+                fx.client.fast_path_drive_mode = crate::FAST_PATH_DRIVE_QUIESCED;
+                fx.client.drive_ethernet_ordinary(fx.now, BUDGET).unwrap();
+                assert!(!fx.client.endpoint.fast_path_slot_sync_pending(fx.core));
+                assert_eq!(
+                    fx.client.endpoint.drop_counts()[ntcp::DropReason::FastPathSyncPending],
+                    0
+                );
+                fx.client.fast_path_drive_mode = crate::FAST_PATH_DRIVE_ACTIVE;
+                rxlife_read_all(&mut fx.client, fx.c, &mut buf, &mut fx.c_recv);
+                rxlife_deliver_retx_and_verify(
+                    &mut fx,
+                    &format!("QUIESCED+drive_ethernet_ordinary extra={extra}"),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rxlife_forced_inactive_parked_slot_drops_and_recovers_byte_exact() {
+        let mut buf = vec![0u8; 70_000];
+        for extra in [0u32, 1, 2, 3, 5] {
+            // White-box acceptance test: force `FAST_PATH_DRIVE_INACTIVE` while the
+            // client slot has `hot.rcv_nxt >= cold.rcv_nxt` (strictly `>` for extra > 0)
+            // and a live fast TX flight (`has_flight == true`), then feed the server's
+            // back-to-back 3-segment run through `drive_rx_burst` -> `input_batch`.
+            {
+                let mut fx = rxlife_setup_parked_run(extra);
+                let pre_read_len = fx.c_recv.len();
+                fx.now += us_to_ticks(&fx.client, 50);
+                fx.client.fast_path_drive_mode = crate::FAST_PATH_DRIVE_INACTIVE;
+                let mut recv_work = 0usize;
+                let mut report = crate::DriveReport::default();
+                fx.client
+                    .drive_rx_burst(fx.now, 64, &mut recv_work, &mut report)
+                    .unwrap();
+
+                // Step 2: slot parked in `sync_pending` and every run segment dropped
+                // with `DropReason::FastPathSyncPending` (never fed to stale cold `Connection`).
+                assert!(
+                    fx.client.endpoint.fast_path_slot_sync_pending(fx.core),
+                    "INACTIVE extra={extra}: slot must be parked in sync_pending"
+                );
+                assert_eq!(
+                    fx.client.endpoint.drop_counts()[ntcp::DropReason::FastPathSyncPending],
+                    fx.run_frames as u64,
+                    "INACTIVE extra={extra}: expected all {} run frames dropped as FastPathSyncPending",
+                    fx.run_frames
+                );
+
+                // Step 4: calling `try_read_len` while `sync_pending` must NOT expose
+                // stale data (returns `WouldBlock` and leaves `c_recv` untouched).
+                assert!(
+                    matches!(
+                        fx.client.try_read_len(fx.c, &mut buf[..4096]),
+                        Err(Error::WouldBlock(BlockReason::Receive))
+                    ),
+                    "INACTIVE extra={extra}: read while sync_pending must not expose stale bytes"
+                );
+                assert_eq!(fx.c_recv.len(), pre_read_len);
+
+                // Restore active drive mode and deliver server retransmissions: stream
+                // recovers 100% byte-exact with zero rewind!
+                fx.client.fast_path_drive_mode = crate::FAST_PATH_DRIVE_ACTIVE;
+                rxlife_deliver_retx_and_verify(&mut fx, &format!("INACTIVE+drive_rx_burst extra={extra}"));
+            }
+
+            // In release builds, also verify calling `client.drive()` directly with
+            // `FAST_PATH_DRIVE_INACTIVE` comes out 100% byte-exact with zero desync.
+            #[cfg(not(debug_assertions))]
+            {
+                let mut fx = rxlife_setup_parked_run(extra);
+                fx.now += us_to_ticks(&fx.client, 50);
+                fx.client.fast_path_drive_mode = crate::FAST_PATH_DRIVE_INACTIVE;
+                fx.client.drive(fx.now, BUDGET).unwrap();
+                assert_eq!(
+                    fx.client.endpoint.drop_counts()[ntcp::DropReason::FastPathSyncPending],
+                    fx.run_frames as u64,
+                    "INACTIVE+drive extra={extra}: expected all run frames dropped as FastPathSyncPending"
+                );
+                fx.client.fast_path_drive_mode = crate::FAST_PATH_DRIVE_ACTIVE;
+                rxlife_read_all(&mut fx.client, fx.c, &mut buf, &mut fx.c_recv);
+                rxlife_deliver_retx_and_verify(&mut fx, &format!("INACTIVE+drive extra={extra}"));
+            }
+        }
+    }
+
+    #[test]
+    fn sync_pending_blocks_cold_reads_until_handoff_completes() {
+        let to_client = Queue::default();
+        let to_server = Queue::default();
+        let make_cfg = |ip: [u8; 4], local_mac: [u8; 6], peer_mac: [u8; 6], max_buf: usize| {
+            let mut cfg = NetworkConfig::new(IpAddr::from(ip), 1500);
+            cfg.tcp.max_connections = 8;
+            cfg.tcp.max_listeners = 2;
+            cfg.tcp.max_buffer_bytes = max_buf;
+            cfg.link = Link::Ethernet {
+                local_mac,
+                next_hop: EthernetNextHop::Fixed(peer_mac),
+            };
+            cfg
+        };
+        let mut client = Network::new(
+            make_cfg([10, 99, 8, 1], CLIENT_MAC, SERVER_MAC, 256 * 1024),
+            MockBurstIo::new(&to_client, &to_server, BurstStats::new())
+                .with_tx_completion(ntcp_io::TxCompletion::NextPoll),
+            [61; 32],
+            0,
+        )
+        .unwrap();
+        let mut server = Network::new(
+            make_cfg([10, 99, 8, 2], SERVER_MAC, CLIENT_MAC, 256 * 1024),
+            MockBurstIo::new(&to_server, &to_client, BurstStats::new())
+                .with_tx_completion(ntcp_io::TxCompletion::NextPoll),
+            [62; 32],
+            0,
+        )
+        .unwrap();
+        let listener = server.listen(2118, 8).unwrap();
+        let c = client
+            .connect(SocketAddr::from(([10, 99, 8, 2], 2118)))
+            .unwrap();
+        let mut now = 0u64;
+        let s = loop {
+            now += 1_000;
+            client.drive(now, BUDGET).unwrap();
+            server.drive(now, BUDGET).unwrap();
+            if let Ok(s) = server.accept(listener) {
+                break s;
+            }
+        };
+        client.set_nodelay(c, true).unwrap();
+        server.set_nodelay(s, true).unwrap();
+
+        // Warm up until client is armed on the fast path.
+        let mut rbuf = [0u8; 4096];
+        for i in 0..32u32 {
+            if rxlife_client_hot(&client, c).is_some() {
+                break;
+            }
+            now += us_to_ticks(&client, 100);
+            let _ = client.try_write(c, &[b'a', (i as u8)], WriteOptions::default());
+            let _ = client.push(c, now);
+            client.drive(now, BUDGET).unwrap();
+            server.drive(now, BUDGET).unwrap();
+            let _ = server.try_read_len(s, &mut rbuf);
+            let _ = server.write_turn(s, b"ok-reply", true, || now);
+            server.drive(now, BUDGET).unwrap();
+            client.drive(now, BUDGET).unwrap();
+            let _ = client.try_read_len(c, &mut rbuf);
+        }
+        assert!(rxlife_client_hot(&client, c).is_some());
+        let core_c = client.fast_path.as_ref().unwrap().native_to_core[c.slot].core_slot;
+
+        // Put a live fast TX flight on client (drop wire packet so it stays unacked),
+        // then receive one fast-RX reply from server WITHOUT reading it yet.
+        now += us_to_ticks(&client, 100);
+        let _ = client.try_write(c, b"in-flight-client-req", WriteOptions::default());
+        let _ = client.push(c, now);
+        client.drive(now, BUDGET).unwrap();
+        to_server.borrow_mut().clear();
+        assert!(
+            client
+                .endpoint
+                .fast_path_slot_hot(core_c)
+                .is_some_and(|h| h.fast_ok() && h.has_flight())
+        );
+
+        let prefix_msg = b"fast-rx-prefix-before-park";
+        let _ = server.write_turn(s, prefix_msg, true, || now);
+        server.drive(now, BUDGET).unwrap();
+        now += us_to_ticks(&client, 100);
+        client.drive(now, BUDGET).unwrap();
+        assert!(client.has_fast_path_rx_slot(c.slot));
+
+        // Exhaust client BufferMemory budget so fast-to-cold handoff is blocked
+        // and the slot parks in `sync_pending == true`.
+        client.endpoint.set_embedding_charge(256 * 1024);
+        assert!(
+            !client.sync_conn_fast_state_to_cold_at(core_c, now).unwrap(),
+            "expected handoff to block under full buffer charge"
+        );
+        assert!(client.endpoint.fast_path_slot_sync_pending(core_c));
+
+        // 1. `read_into_fast_path`: drains a 10-byte prefix from fast-RX without
+        //    falling through to cold `read_with_state` while `sync_pending` stays true.
+        let n_part = client.try_read_len(c, &mut rbuf[..10]).unwrap();
+        assert_eq!(&rbuf[..n_part], &prefix_msg[..10]);
+        assert!(client.endpoint.fast_path_slot_sync_pending(core_c));
+
+        // 2. `try_read_frames_fast_path`: drains the remaining fast-RX frame without
+        //    falling through to cold `read_frames_with_state` while `sync_pending` stays true.
+        let mut frame_buf: [Option<ntcp_io::RxFrame>; 4] = [None, None, None, None];
+        let crate::ReadFramesOutcome::Data { frames, bytes, .. } =
+            client.try_read_frames(c, &mut frame_buf).unwrap()
+        else {
+            panic!("expected remaining fast-RX frame");
+        };
+        assert_eq!(frames, 1);
+        assert_eq!(bytes, prefix_msg.len() - 10);
+        assert_eq!(frame_buf[0].as_ref().unwrap().as_slice(), &prefix_msg[10..]);
+        frame_buf[0] = None;
+        assert!(client.endpoint.fast_path_slot_sync_pending(core_c));
+
+        // 3. `read_into_impl` (now fast-RX is empty, still `sync_pending`): attempts
+        //    sync (still blocked), sets `read_waiting`, clears `READABLE`, returns `WouldBlock`.
+        assert!(matches!(
+            client.try_read_len(c, &mut rbuf),
+            Err(Error::WouldBlock(BlockReason::Receive))
+        ));
+        assert!(client.endpoint.fast_path_slot_sync_pending(core_c));
+        assert!(client.connections[c.slot].value.as_ref().unwrap().read_waiting);
+        assert_eq!(
+            client.connections[c.slot].value.as_ref().unwrap().pending_events & READABLE,
+            0
+        );
+
+        // 4. `try_read_frames` while still `sync_pending`: also returns `WouldBlock`.
+        assert!(matches!(
+            client.try_read_frames(c, &mut frame_buf),
+            Err(Error::WouldBlock(BlockReason::Receive))
+        ));
+        assert!(client.endpoint.fast_path_slot_sync_pending(core_c));
+
+        // 5. Release buffer pressure: retrying handoff completes cleanly and unparks
+        //    the slot, after which server data arrives and reads normally!
+        client.endpoint.set_embedding_charge(0);
+        now += us_to_ticks(&client, 100);
+        client.drive(now, BUDGET).unwrap();
+        assert!(!client.endpoint.fast_path_slot_sync_pending(core_c));
+
+        let tail_msg = b"post-handoff-tail-data";
+        let _ = server.write_turn(s, tail_msg, true, || now);
+        server.drive(now, BUDGET).unwrap();
+        now += us_to_ticks(&client, 100);
+        client.drive(now, BUDGET).unwrap();
+        let n2 = client.try_read_len(c, &mut rbuf).unwrap();
+        assert_eq!(&rbuf[..n2], tail_msg);
     }
 }

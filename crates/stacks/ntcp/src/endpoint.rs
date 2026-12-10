@@ -2156,6 +2156,7 @@ pub struct Endpoint {
     pub(crate) fast_path_sync_pending: usize,
     timestamp_jump: u64,
     isn_clock: u32,
+    pub(crate) fast_path_live: u32,
     last_isn_time: Instant,
     pub(crate) slots: Vec<Option<Slot>>,
     // The occupied `slots`, for counts over live connections.
@@ -2589,6 +2590,7 @@ impl Endpoint {
             fast_path_active: 0,
             fast_path_egress_armed: 0,
             fast_path_sync_pending: 0,
+            fast_path_live: 0,
             fast_path_rto_min_16us,
             fast_path_max_flight_payload: crate::fast_path::FAST_PATH_RETX_SLOT_BYTES,
             fast_path_has_pmtud,
@@ -5984,10 +5986,13 @@ impl Endpoint {
                 && address_allowed
                 && !self.slot_output_reserved(index)
             {
-                self.fast_path_ensure_cold_slot_with_reason(
-                    index,
-                    crate::FastPathExitReason::EndpointColdInput,
-                );
+                if !self.fast_path_ensure_cold_input(index) {
+                    self.drop_sync_pending_input(now, segments[i].ip, segments[i].tcp)?;
+                    let _ = segments[i].backing.take();
+                    summary.dropped += 1;
+                    i += 1;
+                    continue;
+                }
                 let conn = &self.slots[index].as_ref().unwrap().connection;
                 if !conn.reset_pending() {
                     let pseudo = conn.pseudo_header();
@@ -6262,7 +6267,10 @@ impl Endpoint {
         if !all_backed && !none_backed {
             return Ok(false);
         }
-        self.with_owner_turn(self.id(index), |endpoint, finish| {
+        if !self.fast_path_ensure_cold_input(index) {
+            return Ok(false);
+        }
+        self.with_owner_turn_cold(self.id(index), |endpoint, finish| {
             endpoint.clock(now)?;
             let pressure = endpoint.budget.under_pressure();
             let total_frame_charge: u64 = if all_backed {
@@ -6484,7 +6492,10 @@ impl Endpoint {
         metadata: Option<&crate::RxPacketMetadata>,
         backing: Option<&mut Option<RxFrame>>,
     ) -> Result<InputDisposition, EndpointError> {
-        self.with_owner_turn(
+        if !self.fast_path_ensure_cold_input(index) {
+            return self.drop_sync_pending_segment(now, index, segment);
+        }
+        self.with_owner_turn_cold(
             self.id(index),
             #[inline(always)]
             |endpoint, finish| {
@@ -6854,6 +6865,37 @@ impl Endpoint {
             received_subject(ip, bytes)
         });
         None
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn drop_sync_pending_input(
+        &mut self,
+        now: Instant,
+        ip: IpMetadata,
+        bytes: &[u8],
+    ) -> Result<(), EndpointError> {
+        self.clock(now)?;
+        self.drop_input::<()>(DropReason::FastPathSyncPending, ip, bytes);
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn drop_sync_pending_segment(
+        &mut self,
+        now: Instant,
+        index: usize,
+        segment: &wire::Segment<'_>,
+    ) -> Result<InputDisposition, EndpointError> {
+        self.clock(now)?;
+        let tuple = self.slots[index]
+            .as_ref()
+            .unwrap()
+            .connection
+            .scoped_tuple();
+        self.drop_segment(DropReason::FastPathSyncPending, tuple, segment);
+        Ok(InputDisposition::Dropped)
     }
 
     // Record the discard of an admitted segment of `tuple`.

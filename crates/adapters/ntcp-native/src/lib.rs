@@ -2709,9 +2709,10 @@ impl<P: PacketIo> Network<P> {
         self.flush_fast_read_cursor(id.slot);
         let more_fast = self.has_fast_path_rx_slot(id.slot);
         let core = self.connections[id.slot].value.as_ref().unwrap().core;
+        let core_slot = core.index() as u32;
         if self
             .endpoint
-            .fast_path_slot_hot(core.index() as u32)
+            .fast_path_slot_hot(core_slot)
             .is_some_and(|h| h.fast_ok())
         {
             let c = self.connections[id.slot].value.as_mut().unwrap();
@@ -2731,11 +2732,16 @@ impl<P: PacketIo> Network<P> {
                 },
             }));
         }
+        let mut sync_still_pending = false;
+        if self.endpoint.fast_path_slot_sync_pending(core_slot) {
+            let _ = self.sync_fast_path_conn_to_cold_for_read(core);
+            sync_still_pending = self.endpoint.fast_path_slot_sync_pending(core_slot);
+        }
         let mut core_available = 0usize;
         let mut core_state = self.connections[id.slot].value.as_ref().unwrap().state;
         let mut core_reason = self.connections[id.slot].value.as_ref().unwrap().reason;
         let mut core_read = false;
-        if !more_fast && frames < out.len() {
+        if !more_fast && !sync_still_pending && frames < out.len() {
             if let Ok(StreamReadFrames::Read {
                 state,
                 available,
@@ -2759,7 +2765,9 @@ impl<P: PacketIo> Network<P> {
                 }
             }
         }
-        let more_core = if core_read {
+        let more_core = if sync_still_pending {
+            false
+        } else if core_read {
             core_available != 0 || read_closed(core_state)
         } else {
             self.endpoint
@@ -2824,19 +2832,31 @@ impl<P: PacketIo> Network<P> {
             return Ok(ReadFramesOutcome::EmptyBuffer);
         }
         let core = c.core;
-        if self.has_active_fast_path_flows()
-            && self
+        if self.has_active_fast_path_flows() {
+            let core_slot = core.index() as u32;
+            if self
                 .endpoint
-                .fast_path_slot_hot(core.index() as u32)
+                .fast_path_slot_hot(core_slot)
                 .is_some_and(|h| h.fast_ok())
-        {
-            // `FAST_PATH_OK` guarantees cold `Connection::receive` is empty and
-            // Established with no FIN/RST. Never gate cold reads on fast-TX
-            // state (`pending_tx`/`conn_tx_fifo`/`has_flight`) once `!fast_ok()`.
-            let c = self.connections[id.slot].value.as_mut().unwrap();
-            c.read_waiting = true;
-            c.pending_events &= !READABLE;
-            return Err(Error::WouldBlock(BlockReason::Receive));
+            {
+                // `FAST_PATH_OK` guarantees cold `Connection::receive` is empty and
+                // Established with no FIN/RST. Never gate cold reads on fast-TX
+                // state (`pending_tx`/`conn_tx_fifo`/`has_flight`) once `!fast_ok()`.
+                let c = self.connections[id.slot].value.as_mut().unwrap();
+                c.read_waiting = true;
+                c.pending_events &= !READABLE;
+                return Err(Error::WouldBlock(BlockReason::Receive));
+            }
+            if self.endpoint.fast_path_slot_sync_pending(core_slot) {
+                core::hint::cold_path();
+                let _ = self.sync_fast_path_conn_to_cold_for_read(core);
+                if self.endpoint.fast_path_slot_sync_pending(core_slot) {
+                    let c = self.connections[id.slot].value.as_mut().unwrap();
+                    c.read_waiting = true;
+                    c.pending_events &= !READABLE;
+                    return Err(Error::WouldBlock(BlockReason::Receive));
+                }
+            }
         }
         if self.fast_path_burst_active() {
             self.flush_fast_read_cursor(id.slot);
@@ -2968,9 +2988,10 @@ impl<P: PacketIo> Network<P> {
         self.flush_fast_read_cursor(id.slot);
         let more_fast = self.has_fast_path_rx_slot(id.slot);
         let core = self.connections[id.slot].value.as_ref().unwrap().core;
+        let core_slot = core.index() as u32;
         if self
             .endpoint
-            .fast_path_slot_hot(core.index() as u32)
+            .fast_path_slot_hot(core_slot)
             .is_some_and(|h| h.fast_ok())
         {
             // `FAST_PATH_OK` guarantees cold receive is empty and the
@@ -2986,13 +3007,18 @@ impl<P: PacketIo> Network<P> {
             }
             return Some(Ok((prefix, cursor, None)));
         }
+        let mut sync_still_pending = false;
+        if self.endpoint.fast_path_slot_sync_pending(core_slot) {
+            let _ = self.sync_fast_path_conn_to_cold_for_read(core);
+            sync_still_pending = self.endpoint.fast_path_slot_sync_pending(core_slot);
+        }
         let mut total = prefix;
         let mut metadata = None;
         let mut core_available = 0usize;
         let mut core_state = self.connections[id.slot].value.as_ref().unwrap().state;
         let mut core_reason = self.connections[id.slot].value.as_ref().unwrap().reason;
         let mut core_read = false;
-        if !more_fast && total < out.len() {
+        if !more_fast && !sync_still_pending && total < out.len() {
             let timestamps = (self.config.rx_timestamp_ranges != 0).then_some(&mut metadata);
             if let Ok(StreamRead::Read {
                 state,
@@ -3016,7 +3042,9 @@ impl<P: PacketIo> Network<P> {
                 }
             }
         }
-        let more_core = if core_read {
+        let more_core = if sync_still_pending {
+            false
+        } else if core_read {
             core_available != 0 || read_closed(core_state)
         } else {
             let core = self.connections[id.slot].value.as_ref().unwrap().core;
@@ -3108,10 +3136,12 @@ impl<P: PacketIo> Network<P> {
             return Err(Error::InvalidHandle);
         }
         let c = if has_fast_flows {
+            let core = c.core;
+            let core_slot = core.index() as u32;
             if !out.is_empty()
                 && self
                     .endpoint
-                    .fast_path_slot_hot(c.core.index() as u32)
+                    .fast_path_slot_hot(core_slot)
                     .is_some_and(|h| h.fast_ok())
             {
                 // `FAST_PATH_OK` guarantees cold `Connection::receive` is empty and
@@ -3122,7 +3152,9 @@ impl<P: PacketIo> Network<P> {
                 return Err(Error::WouldBlock(BlockReason::Receive));
             }
             core::hint::cold_path();
-            self.flush_fast_read_cursor_cold(id.slot);
+            if !self.prepare_cold_read_with_fast_flows(id.slot, core, !out.is_empty()) {
+                return Err(Error::WouldBlock(BlockReason::Receive));
+            }
             self.connections[id.slot].value.as_mut().unwrap()
         } else {
             c
@@ -3228,6 +3260,40 @@ impl<P: PacketIo> Network<P> {
         }
         Err(error.into())
     }
+    #[cold]
+    #[inline(never)]
+    fn sync_fast_path_conn_to_cold_for_read(&mut self, core: ntcp::ConnectionId) -> bool {
+        // Indirect through a function pointer so rustc's MIR `mir_callgraph_cyclic`
+        // walk from `try_read* -> read_into*` does not traverse the full cold TX/RX
+        // handoff subgraph and hit the default `recursion_limit` (128), which would
+        // disable local-crate MIR inlining inside `read_into_impl`. LLVM constant-
+        // propagates this back to a direct call.
+        let sync: fn(&mut Self, ntcp::ConnectionId) -> bool = Self::sync_fast_path_conn_to_cold;
+        sync(self, core)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn prepare_cold_read_with_fast_flows(
+        &mut self,
+        slot: usize,
+        core: ntcp::ConnectionId,
+        non_empty: bool,
+    ) -> bool {
+        let core_slot = core.index() as u32;
+        if non_empty && self.endpoint.fast_path_slot_sync_pending(core_slot) {
+            let _ = self.sync_fast_path_conn_to_cold_for_read(core);
+            if self.endpoint.fast_path_slot_sync_pending(core_slot) {
+                let c = self.connections[slot].value.as_mut().unwrap();
+                c.read_waiting = true;
+                c.pending_events &= !READABLE;
+                return false;
+            }
+        }
+        self.flush_fast_read_cursor_cold(slot);
+        true
+    }
+
     // Shared admission retains immutable storage in TCP. The packet backend
     // may still copy it; the remaining suffix stays in the caller's Payload.
     pub fn try_write_shared(&mut self, id: ConnId, payload: &mut Payload) -> Result<WriteReceipt> {

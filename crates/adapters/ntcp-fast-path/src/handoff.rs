@@ -502,6 +502,18 @@ fn sync_core_slot_to_cold_impl(
         }
         tx_injected = true;
         clear_delack();
+        if endpoint.fast_path_slot_is_closed(core_slot) {
+            if let Some(pending) = pending_rx {
+                let _ = pending.clear();
+            }
+            let _ = handoff.take_pto_flags(core_slot);
+            return HandoffOutcome::Synced {
+                tx_injected,
+                rx_injected: false,
+                pto_promoted: false,
+                delack_promoted: false,
+            };
+        }
         if let Some(is_delack) = handoff.take_pto_flags(core_slot) {
             if is_delack {
                 delack_promoted = true;
@@ -518,6 +530,17 @@ fn sync_core_slot_to_cold_impl(
         && !pending.is_empty()
     {
         if !inject_pending_fast_rx_to_cold(endpoint, pending, core_slot, now) {
+            if endpoint.fast_path_slot_is_closed(core_slot) {
+                let _ = pending.clear();
+                clear_delack();
+                let _ = handoff.take_pto_flags(core_slot);
+                return HandoffOutcome::Synced {
+                    tx_injected,
+                    rx_injected: false,
+                    pto_promoted,
+                    delack_promoted,
+                };
+            }
             handoff.mark_pending(core_slot, false, false);
             return HandoffOutcome::Blocked;
         }
@@ -527,11 +550,13 @@ fn sync_core_slot_to_cold_impl(
     // 3. Clear any remaining delayed-ACK entry.
     clear_delack();
 
-    // 4. If `HotFastPathConn` is still `fast_ok()` (0 flights and 0 unread RX), sync
-    //    hot state to cold and clear `FAST_PATH_OK` while preserving `neigh_id`.
-    if endpoint
+    // 4. If `HotFastPathConn` is still `fast_ok()` or parked in `sync_pending`
+    //    (0 flights and 0 unread RX), sync hot state to cold and clear
+    //    `FAST_PATH_OK` while preserving `neigh_id`.
+    if (endpoint
         .fast_path_slot_hot(core_slot)
         .is_some_and(HotFastPathConn::fast_ok)
+        || endpoint.fast_path_slot_sync_pending(core_slot))
         && !endpoint.fast_path_inject_flights(core_slot, &[])
     {
         handoff.mark_pending(core_slot, false, false);
@@ -540,12 +565,14 @@ fn sync_core_slot_to_cold_impl(
 
     // 5. Fire any latched PTO/delack promotion now that cold `Endpoint` owns all state.
     if let Some(is_delack) = handoff.take_pto_flags(core_slot) {
-        if is_delack {
-            delack_promoted = true;
-        } else {
-            pto_promoted = true;
+        if !endpoint.fast_path_slot_is_closed(core_slot) {
+            if is_delack {
+                delack_promoted = true;
+            } else {
+                pto_promoted = true;
+            }
+            endpoint.fast_path_promote_timeout(core_slot, now);
         }
-        endpoint.fast_path_promote_timeout(core_slot, now);
     }
 
     HandoffOutcome::Synced {

@@ -115,6 +115,37 @@ impl Endpoint {
     }
 
     #[inline(always)]
+    pub(super) fn with_owner_turn_cold<R>(
+        &mut self,
+        id: ConnectionId,
+        operation: impl FnOnce(&mut Self, bool) -> R,
+    ) -> R {
+        let previous = self.timer_turn;
+        let scope;
+        let (endpoint, finish) = match previous {
+            TimerTurn::Open => {
+                self.timer_turn = TimerTurn::Owner(id);
+                (self, false)
+            }
+            TimerTurn::Owner(current) if current == id => (self, false),
+            _ => {
+                if let TimerTurn::Owner(_) = previous {
+                    self.publish_timer_turn();
+                }
+                self.timer_turn = TimerTurn::Owner(id);
+                scope = Scope {
+                    context: self,
+                    endpoint: |ep| ep,
+                    previous,
+                };
+                (&mut *scope.context, true)
+            }
+        };
+        // Keep the transfer and its result at a single call site for all owners.
+        operation(endpoint, finish)
+    }
+
+    #[inline(always)]
     pub(crate) fn clear_timer_turn_if_owner(&mut self, index: usize) {
         if let TimerTurn::Owner(id) = self.timer_turn
             && id.slot == index

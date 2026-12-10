@@ -1270,3 +1270,131 @@ fn stage2_sync_core_slot_to_cold_with_chunks_mixed_order_and_blocked_rollback() 
     expected.extend_from_slice(&p2);
     assert_eq!(got, expected);
 }
+
+#[test]
+fn sync_core_slot_to_cold_handles_closed_slot_terminally_without_blocking() {
+    let client_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+    let server_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+    let c_addr = SocketAddr::new(client_ip, 40_001);
+    let s_addr = SocketAddr::new(server_ip, 7001);
+    let cfg = EndpointConfig {
+        max_connections: 4,
+        max_listeners: 2,
+        max_buffer_bytes: 512 * 1024,
+        connection: ConnectionConfig {
+            mss: 1460,
+            send_capacity: 65_536,
+            receive_capacity: 65_536,
+            timestamps: true,
+            sack: true,
+            rack: true,
+            tlp: true,
+            ecn: true,
+            ecn_initiate: false,
+            rto_min_us: 200_000,
+            tcp_checksum_offload: false,
+            nagle: false,
+            delayed_ack_us: 40_000,
+            ..ConnectionConfig::default()
+        },
+        ..EndpointConfig::default()
+    };
+    let mut now = 1_000_000u64;
+    let mut server = Endpoint::for_local_address(cfg.clone(), [1; 32], now, server_ip).unwrap();
+    let mut client = Endpoint::for_local_address(cfg, [2; 32], now, client_ip).unwrap();
+
+    let listener = server.listen(s_addr, 4).unwrap();
+    let _c_id = client.connect(now, c_addr, s_addr).unwrap();
+    let mut out = [0u8; 2048];
+    let drain = |ep: &mut Endpoint, at: u64, buf: &mut [u8; 2048]| {
+        let mut pkts = Vec::new();
+        for _ in 0..32 {
+            let polled = ep.poll_transmit(at, buf, 16).unwrap();
+            if let Some(pkt) = polled.packet {
+                pkts.push((pkt.ip, buf[..pkt.len].to_vec()));
+            }
+            if !polled.more_work {
+                break;
+            }
+        }
+        pkts
+    };
+    for _ in 0..6 {
+        now += 100;
+        for (ip, pkt) in drain(&mut client, now, &mut out) {
+            server.input(now, ip, &pkt).unwrap();
+        }
+        now += 100;
+        for (ip, pkt) in drain(&mut server, now, &mut out) {
+            client.input(now, ip, &pkt).unwrap();
+        }
+    }
+    let s_id = server.accept(listener).unwrap();
+    let core_slot = s_id.index() as u32;
+    server.fast_path_set_egress(s_id, 1, 1480);
+
+    let mut ring = FastPathRetxRing::try_new_with_capacity(64, 64).unwrap();
+    let mut fifo = ConnTxFifo::default();
+    let mut pending_rx = PendingFastRx::default();
+    let mut delack_ring = FastPathDelayedAckRing::try_new_with_capacity(64).unwrap();
+    let mut delack_slot = delack_ring.arm(core_slot, now + 40_000, |_| {});
+    let mut handoff = HandoffTracker::try_new(4).unwrap();
+
+    let eff_mss = server.fast_path_slot_hot(core_slot).unwrap().mss;
+    let payload = vec![0xBBu8; 128];
+    let mut hdr = [0u8; 32];
+    now += 1_000;
+    let prep = server
+        .fast_path_tx_multi_prepare_pipelined(
+            core_slot,
+            now,
+            now as u32,
+            (now / 1_000) as u32,
+            payload.len() as u32,
+            eff_mss,
+            false,
+            false,
+            0,
+            0,
+            0,
+            &mut hdr,
+        )
+        .unwrap();
+    let (seq_s, seq_e) = (prep.seq_start, prep.seq_end);
+    let _ = server.fast_path_tx_multi_commit_pipelined(prep);
+    ring.alloc_slot_for_conn(&mut fifo, core_slot, now, seq_s, seq_e, &payload);
+    pending_rx.push_back(ntcp::RxFrame::copy_from_slice(b"unread-fast-rx"));
+    handoff.mark_pending(core_slot, true, false);
+
+    // Abort the connection so core is terminal `State::Closed` while the adapter
+    // still holds a live TX flight, an unread fast-RX frame, and a latched PTO.
+    server.advance_clock(now).unwrap();
+    server.abort(s_id).unwrap();
+    assert!(server.fast_path_slot_is_closed(core_slot));
+
+    let outcome = sync_core_slot_to_cold(
+        &mut server,
+        Some(&mut ring),
+        Some(&mut fifo),
+        Some(&mut pending_rx),
+        Some(&mut delack_ring),
+        Some(&mut delack_slot),
+        &mut handoff,
+        core_slot,
+        now + 1_000,
+    );
+    assert_eq!(
+        outcome,
+        HandoffOutcome::Synced {
+            tx_injected: true,
+            rx_injected: false,
+            pto_promoted: false,
+            delack_promoted: false,
+        }
+    );
+    assert_eq!(ring.live_count(), 0);
+    assert!(fifo.is_empty());
+    assert!(pending_rx.is_empty());
+    assert_eq!(delack_slot, FAST_PATH_NONE_U16);
+    assert_eq!(delack_ring.live_count(), 0);
+}

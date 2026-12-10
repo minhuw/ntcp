@@ -571,7 +571,7 @@ impl<P: PacketIo> Network<P> {
     }
 
     #[inline(never)]
-    fn drive_ethernet_ordinary(&mut self, now: Instant, budget: WorkBudget) -> Result<DriveReport> {
+    pub(crate) fn drive_ethernet_ordinary(&mut self, now: Instant, budget: WorkBudget) -> Result<DriveReport> {
         self.drive_impl::<false, true>(now, budget)
     }
 
@@ -2810,7 +2810,7 @@ impl<P: PacketIo> Network<P> {
     /// (SW TCP GRO + pure-ACK compression), handles single pure ACKs without
     /// `RxFrame` promotion, and preserves HW LRO / `PlainTcp6` / `SharedFlows`.
     #[inline(never)]
-    fn drive_rx_burst(
+    pub(crate) fn drive_rx_burst(
         &mut self,
         now: Instant,
         cap: usize,

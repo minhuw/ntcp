@@ -19145,11 +19145,23 @@ impl Connection {
         meta_max_snd_wnd: u32,
         snd_wnd_unscaled_rem: u16,
         pacing_state: Option<(crate::pacing::Pacer, Option<Instant>, bool)>,
-    ) {
+    ) -> bool {
         use crate::fast_path::{
             FAST_PATH_FLAG_ACK_DELAYED, FAST_PATH_FLAG_ACK_PENDING, FAST_PATH_FLAG_TIMESTAMPS,
             FAST_PATH_FLAG_ZERO_RTT_BLOCKED, FAST_PATH_MIN_RTT_COLD,
         };
+
+        // Fail closed before mutating any cold receive/send state if the cold
+        // receive frontier is non-empty or already past `hot.rcv_nxt`: never
+        // rewind `receive.next()` or silently discard a refused `reset_start`.
+        let hot_rcv_nxt = Seq(hot.rcv_nxt);
+        if !hot_rcv_nxt.at_or_after(self.receive.next())
+            || self.receive.reset_start(hot_rcv_nxt).is_err()
+        {
+            self.fast_path_advance_snd_nxt_for_abort(Seq(hot.snd_nxt));
+            self.abort();
+            return false;
+        }
 
         let timebase = self.config.timebase;
         let mut active_now = self.now.max(endpoint_now);
@@ -19232,9 +19244,9 @@ impl Connection {
             self.application_progress_at = self.application_progress_at.max(active_now);
         }
 
-        // Advance the empty cold receive queue frontier to match fast-path RX
-        // and restore exact `advertised_edge` (accounting for SWS deficit).
-        let _ = self.receive.reset_start(Seq(hot.rcv_nxt));
+        // Cold receive queue frontier was already advanced to `hot.rcv_nxt`
+        // above; update cumulative RX byte totals and restore exact
+        // `advertised_edge` (accounting for SWS deficit).
         self.received_read = self.received_read.saturating_add(rx_bytes_delta);
         self.received_total = self.received_total.saturating_add(rx_bytes_delta);
         let local_shift = if self.scaling { self.local_scale } else { 0 };
@@ -19342,6 +19354,7 @@ impl Connection {
 
         self.send_deadline = None;
         self.arm_work();
+        true
     }
 
     /// Phase 1 (fallible, strictly atomic on budget refusal) of cold handoff for
