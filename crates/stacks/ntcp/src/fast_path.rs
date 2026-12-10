@@ -13,26 +13,43 @@ pub const FAST_PATH_NONE_U16: u16 = u16::MAX;
 /// pipelined RPC fast path.
 pub const FAST_PATH_MAX_PIPE_FLIGHT: u16 = 1024;
 
-/// Maximum per-flight payload size (bytes) supported by the fast-path
+/// Default per-flight payload size (bytes) supported by the fixed-slot fast-path
 /// retransmit ring (standard 1500 B Ethernet IPv4 MSS = 1500 - 20 - 20).
 pub(crate) const FAST_PATH_RETX_SLOT_BYTES: u16 = 1460;
 
-/// Unified per-flight payload upper bound shared by the quick graduation
-/// pre-check (`fast_path_eligible_with_flights_quick` /
-/// `Rack::can_extract_clean_flights_quick`) and formal graduation
-/// (`fast_path_prepare_graduate_with_cold_flights` /
-/// `fast_path_graduate_with_cold_flights`): `min(eff_mss, FAST_PATH_RETX_SLOT_BYTES, caller_limit)`.
+/// Whether a caller passing `max_payload_per_flight` accepts live GSO
+/// super-segments (`gso_segs > 1`, total payload up to `max_payload_per_flight`).
+///
+/// Fixed 1460 B scalar retx-ring callers pass `FAST_PATH_RETX_SLOT_BYTES` (`1460`)
+/// and only accept single scalar segments `<= min(eff_mss, 1460)`. Chunk-backed
+/// callers pass a limit strictly exceeding both `1460` and `eff_mss` (typically
+/// `u16::MAX`), admitting clean jumbo scalar segments `<= eff_mss` AND clean GSO
+/// super-segments up to `max_payload_per_flight` with `seg_mss <= eff_mss`.
 #[inline(always)]
-pub(crate) const fn fast_path_flight_payload_limit(eff_mss: u16, max_payload_per_flight: u16) -> u16 {
-    let mut cap = if eff_mss < FAST_PATH_RETX_SLOT_BYTES {
+pub(crate) const fn fast_path_allows_gso_flights(
+    eff_mss: u16,
+    max_payload_per_flight: u16,
+) -> bool {
+    max_payload_per_flight > FAST_PATH_RETX_SLOT_BYTES && max_payload_per_flight > eff_mss
+}
+
+/// Caller-driven maximum effective send window (`FAST_PATH_MAX_PIPE_FLIGHT * max_flight_bytes`)
+/// shared identically by idle pre-checks, live-flight pre-checks, rejection diagnosis,
+/// and formal graduation:
+/// - Fixed-slot callers (`max_payload_per_flight <= FAST_PATH_RETX_SLOT_BYTES` or `<= eff_mss`):
+///   `1024 * min(eff_mss, max_payload_per_flight)` (e.g. `~1.48 MiB` at 1460 B).
+/// - Chunk-backed GSO callers (`max_payload_per_flight > 1460 && max_payload_per_flight > eff_mss`):
+///   `1024 * max_payload_per_flight` (up to `~64 MiB` for `u16::MAX`).
+#[inline(always)]
+pub(crate) const fn fast_path_max_window(eff_mss: u16, max_payload_per_flight: u16) -> u32 {
+    let max_flight_bytes = if fast_path_allows_gso_flights(eff_mss, max_payload_per_flight) {
+        max_payload_per_flight
+    } else if eff_mss < max_payload_per_flight {
         eff_mss
     } else {
-        FAST_PATH_RETX_SLOT_BYTES
+        max_payload_per_flight
     };
-    if max_payload_per_flight < cap {
-        cap = max_payload_per_flight;
-    }
-    cap
+    (FAST_PATH_MAX_PIPE_FLIGHT as u32).saturating_mul(max_flight_bytes as u32)
 }
 
 /// Internal `HotFastPathConn::tx_slot` packing for the pipelined fast path
@@ -626,19 +643,50 @@ impl Default for FastPathEndpointDiag {
     }
 }
 
-/// One unacknowledged pipelined fast-path TX reply slice passed to
+/// One unacknowledged pipelined fast-path TX flight slice passed to
 /// `Endpoint::fast_path_inject_flights` on fallback or timeout promotion.
+///
+/// Represents either a single scalar segment (`seg_mss == 0` or
+/// `usize::from(seg_mss) >= payload.len()`) or a GSO super-segment
+/// (`0 < usize::from(seg_mss) < payload.len()`), imported 1:1 into `Rack`
+/// without exploding into per-MSS intervals.
 #[derive(Clone, Copy, Debug)]
 pub struct FastPathFlightSlice<'a> {
     pub seq_start: u32,
     pub seq_end: u32,
     pub payload: &'a [u8],
     pub tx_instant: Instant,
+    /// Wire segment payload size (`seg_mss`) for a GSO super-segment, or `0`
+    /// (or `>= payload.len()`) for a single scalar segment.
+    pub seg_mss: u16,
 }
 
-/// One clean original single-segment in-flight reply extracted from cold
-/// `Connection` (`SendBuffer` + `Rack`) during live-flight RPC graduation
-/// ([`Endpoint::fast_path_graduate_with_cold_flights`]).
+impl FastPathFlightSlice<'_> {
+    /// Number of wire segments represented by this logical flight (`1` for
+    /// scalar, `payload.len().div_ceil(seg_mss)` for a GSO super-segment).
+    #[inline(always)]
+    pub const fn wire_seg_count(&self) -> usize {
+        if self.seg_mss != 0 && (self.seg_mss as usize) < self.payload.len() {
+            self.payload.len().div_ceil(self.seg_mss as usize)
+        } else {
+            1
+        }
+    }
+
+    /// Effective `Rack` `gso_size` (`0` for scalar, `seg_mss` for GSO).
+    #[inline(always)]
+    pub(crate) const fn gso_size(&self) -> u16 {
+        if self.seg_mss != 0 && (self.seg_mss as usize) < self.payload.len() {
+            self.seg_mss
+        } else {
+            0
+        }
+    }
+}
+
+/// One clean original in-flight reply (scalar segment or GSO super-segment)
+/// extracted from cold `Connection` (`SendBuffer` + `Rack`) during live-flight
+/// graduation ([`Endpoint::fast_path_graduate_with_cold_flights`]).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct FastPathExtractedFlight {
     pub seq_start: u32,
@@ -647,11 +695,14 @@ pub struct FastPathExtractedFlight {
     /// Byte offset into the caller-provided contiguous `payload_buf`.
     pub payload_offset: u32,
     pub payload_len: u16,
+    /// Wire segment payload size (`< payload_len` for a GSO super-segment,
+    /// `== payload_len` for a single scalar segment).
+    pub seg_mss: u16,
 }
 
 /// Outcome of attempting `Endpoint::fast_path_rx_accept_pipelined` on one incoming
-/// TCP segment (supports 1..=`FAST_PATH_MAX_PIPE_FLIGHT` in-flight replies and
-/// consecutive unacked RX segments).
+/// TCP segment (supports `1..=FAST_PATH_MAX_PIPE_FLIGHT` logical in-flight replies
+/// — each either scalar or a GSO super-segment — and consecutive unacked RX segments).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FastPathPipeRxOutcome {
     FastData {
@@ -660,6 +711,15 @@ pub enum FastPathPipeRxOutcome {
         payload_len: u16,
         acked_to: u32,
         acked_bytes: u32,
+        /// Exact wire segments newly completed by this ACK (`0` on non-advancing
+        /// or mid-scalar partial ACKs; `>= 1` on completed scalar or GSO wire segments).
+        acked_segs: u32,
+        /// Number of complete logical flights retired from the front of the TX queue.
+        retired_flights: u16,
+        /// Leading bytes trimmed in-place from the surviving head logical flight on
+        /// a partial ACK (`0` when `acked_to` lands on a flight boundary or `acked_bytes == 0`).
+        partial_trimmed_bytes: u32,
+        /// Remaining unacknowledged logical flights (`0..=FAST_PATH_MAX_PIPE_FLIGHT`).
         in_flight_segs: u16,
         need_immediate_ack: bool,
     },
@@ -667,6 +727,14 @@ pub enum FastPathPipeRxOutcome {
         slot: u32,
         acked_to: u32,
         acked_bytes: u32,
+        /// Exact wire segments newly completed by this ACK.
+        acked_segs: u32,
+        /// Number of complete logical flights retired from the front of the TX queue.
+        retired_flights: u16,
+        /// Leading bytes trimmed in-place from the surviving head logical flight on
+        /// a partial ACK (`0` when `acked_to` lands on a flight boundary or `acked_bytes == 0`).
+        partial_trimmed_bytes: u32,
+        /// Remaining unacknowledged logical flights (`0..=FAST_PATH_MAX_PIPE_FLIGHT`).
         in_flight_segs: u16,
     },
     SlowPath(FastPathRxFallbackReason),
@@ -770,6 +838,7 @@ pub struct FastPathMultiTxPrepared {
     pub(crate) burst_now_us: u32,
     pub(crate) now: Instant,
     pub(crate) next_deficit_u32: u32,
+    pub(crate) cwnd_limited: bool,
     pub(crate) initial_burst: bool,
     pub(crate) pacing_interval: Option<u128>,
 }
@@ -800,12 +869,27 @@ pub(crate) struct FastPathCandidateMeta {
     pub(crate) snd_wnd_unscaled_rem: u16,
 }
 
+/// One logical in-flight transmission on the pipelined fast path (24 B):
+/// either a single scalar segment (`seg_count == 1`, `seg_mss == 0`) or a GSO
+/// super-segment (`seg_count >= 2`, `seg_mss > 0`, up to `65_535 B`).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FastPathPipeFlightMeta {
+    pub(crate) seq_start: u32,
     pub(crate) seq_end: u32,
     pub(crate) tx_instant: Instant,
+    /// Wire segment payload size for GSO (`seg_count >= 2`), or `0` for scalar (`seg_count == 1`).
+    pub(crate) seg_mss: u16,
+    /// Remaining unacknowledged wire segments in this logical flight (`>= 1`).
+    pub(crate) seg_count: u16,
+    /// Leading wire segment IPv4 length (`20 + tcp_hdr + first_seg_len`) for PMTUD & PTO.
     pub(crate) ip_len: u16,
+    /// Trailing wire segment IPv4 length (`20 + tcp_hdr + last_seg_len`) for short-segment PTO.
+    pub(crate) tail_ip_len: u16,
 }
+
+const _: () = {
+    assert!(core::mem::size_of::<FastPathPipeFlightMeta>() == 24);
+};
 
 /// Lower bound (microseconds) for the O(1) FIFO oldest-slot timeout check.
 /// Matches the default `tlp_timer_margin_us` (`2 ms`) so multi-segment full-MSS
@@ -905,6 +989,9 @@ pub(crate) struct FastPathSlotMeta {
     pub(crate) last_graduate_reject: Option<FastPathGraduateRejectReason>,
     /// Optional adapter-supplied cause for the immediately following fast-to-cold exit.
     pub(crate) pending_exit_reason: Option<FastPathExitReason>,
+    /// Total unacknowledged wire segments across all entries in `pipe_flights`
+    /// (`sum(f.seg_count)`), kept O(1) for PTO single-vs-multi-packet decisions.
+    pub(crate) in_flight_wire_segs: u32,
     pub(crate) pipe_flights: alloc::collections::VecDeque<FastPathPipeFlightMeta>,
 }
 
@@ -956,6 +1043,7 @@ impl Default for FastPathSlotMeta {
             last_exit_reason: None,
             last_graduate_reject: None,
             pending_exit_reason: None,
+            in_flight_wire_segs: 0,
             pipe_flights: alloc::collections::VecDeque::new(),
         }
     }
@@ -1665,11 +1753,14 @@ impl Endpoint {
             }
         }
 
-        // Pre-validate multi-flight RTT range BEFORE mutating any state.
+        // Pre-validate multi-flight RTT range (and segment alignment for partial
+        // GSO ACKs) BEFORE mutating any state.
         let use_pipe_ack = acked_bytes != 0 && (cc_active || ack != hot.snd_nxt);
-        if use_pipe_ack && !self.fast_path_pipe_check_ack_rtt_range(idx, burst_now_us, ack, max_fast_rtt_us)
+        if use_pipe_ack
+            && let Err(reason) =
+                self.fast_path_pipe_check_ack_rtt_range(idx, burst_now_us, ack, max_fast_rtt_us)
         {
-            return FastPathPipeRxOutcome::SlowPath(FastPathRxFallbackReason::RttRangeOrClock);
+            return FastPathPipeRxOutcome::SlowPath(reason);
         }
 
         // Adaptive delayed-ACK spacing check in-place (including `gap > rto`:
@@ -1736,12 +1827,17 @@ impl Endpoint {
         let mut new_in_flight = prev_in_flight;
         let mut now_cc_active = cc_active;
         let mut notify_window_update = false;
+        let mut acked_segs: u32 = 0;
+        let mut retired_flights: u16 = 0;
+        let mut partial_trimmed_bytes: u32 = 0;
 
         if acked_bytes != 0 && !use_pipe_ack {
             // Pure 1-CL closed-loop single-flight retirement (`ack == snd_nxt`,
             // `!cc_active`): ZERO `FastPathSlotMeta` or `Connection` touches!
             updated_flags &= !FAST_PATH_FLAG_HAS_FLIGHT;
             new_in_flight = 0;
+            acked_segs = 1;
+            retired_flights = 1;
             let old_snd_una = hot.snd_una;
             let new_snd_una = hot.snd_nxt;
             hot.snd_una = new_snd_una;
@@ -1908,7 +2004,14 @@ impl Endpoint {
         }
 
         if use_pipe_ack {
-            let (rem_flights, wrapped, pipe_cold_rtt_us) = self.fast_path_pipe_retire_ack(
+            let (
+                rem_flights,
+                wrapped,
+                pipe_cold_rtt_us,
+                pipe_acked_segs,
+                pipe_retired_flights,
+                pipe_partial_trimmed,
+            ) = self.fast_path_pipe_retire_ack(
                 idx,
                 cc_active,
                 burst_now_us,
@@ -1921,6 +2024,9 @@ impl Endpoint {
             new_in_flight = rem_flights;
             now_cc_active = true;
             tx_wrapped = wrapped;
+            acked_segs = pipe_acked_segs;
+            retired_flights = pipe_retired_flights;
+            partial_trimmed_bytes = pipe_partial_trimmed;
             if pipe_cold_rtt_us != 0 {
                 cold_rtt_us = pipe_cold_rtt_us;
             }
@@ -1974,6 +2080,9 @@ impl Endpoint {
                 payload_len: req_len as u16,
                 acked_to: ack,
                 acked_bytes,
+                acked_segs,
+                retired_flights,
+                partial_trimmed_bytes,
                 in_flight_segs: new_in_flight,
                 need_immediate_ack,
             }
@@ -1982,6 +2091,9 @@ impl Endpoint {
                 slot,
                 acked_to: ack,
                 acked_bytes,
+                acked_segs,
+                retired_flights,
+                partial_trimmed_bytes,
                 in_flight_segs: new_in_flight,
             }
         }
@@ -2587,6 +2699,7 @@ impl Endpoint {
         seg_mss: u16,
         push_at_end: bool,
         is_gso: bool,
+        unsent_after: u32,
         unread_rx_truesize: u32,
         unread_rx_segs: u16,
         tcp_hdr_out: &mut [u8; 32],
@@ -2599,12 +2712,23 @@ impl Endpoint {
         if (hot_flags & FAST_PATH_OK) == 0 {
             return Err(FastPathTxFallbackReason::SlotNotFast);
         }
-        if total_len == 0 || seg_mss == 0 || seg_mss > hot.mss {
+        let has_ts = (hot_flags & FAST_PATH_FLAG_TIMESTAMPS) != 0;
+        let tcp_header_len: u8 = if has_ts { 32 } else { 20 };
+        // Both scalar IPv4 frames and IPv4 TSO/GSO super-packets carry a 16-bit
+        // IPv4 total-length field (`20 + tcp_header_len + total_len <= u16::MAX`).
+        if total_len == 0
+            || 20u32
+                .saturating_add(u32::from(tcp_header_len))
+                .saturating_add(total_len)
+                > u32::from(u16::MAX)
+            || seg_mss == 0
+            || seg_mss > hot.mss
+        {
             return Err(FastPathTxFallbackReason::PayloadLenInvalid);
         }
         let seg_count_u32 = total_len.div_ceil(u32::from(seg_mss));
         if seg_count_u32 == 0
-            || seg_count_u32 > u32::from(FAST_PATH_MAX_PIPE_FLIGHT)
+            || seg_count_u32 > u32::from(u16::MAX)
             || (!is_gso && seg_count_u32 != 1)
             || (is_gso && seg_count_u32 < 2)
         {
@@ -2619,8 +2743,10 @@ impl Endpoint {
             return Err(FastPathTxFallbackReason::IdleRestart);
         }
 
+        // Charge 1 logical flight slot per scalar segment OR GSO super-segment
+        // (up to 1024 x 64 KiB GSO flights = ~64 MiB in flight).
         let in_flight = pipe_slot_in_flight(hot);
-        if in_flight.saturating_add(seg_count) > FAST_PATH_MAX_PIPE_FLIGHT {
+        if in_flight >= FAST_PATH_MAX_PIPE_FLIGHT {
             return Err(FastPathTxFallbackReason::FlightQueueFull);
         }
         let new_flight_bytes = hot.flight_bytes().saturating_add(total_len);
@@ -2634,6 +2760,12 @@ impl Endpoint {
         {
             return Err(FastPathTxFallbackReason::CwndOrWindowLimited);
         }
+        // Mirror Connection::account_data_flight: sender SWS / full-MSS rounding
+        // may leave <MSS credit in a fractional CUBIC window; validate that case
+        // only when unsent data remains queued after this transmit and rwnd >= cwnd.
+        let cwnd_limited = unsent_after != 0
+            && snd_wnd >= meta.cwnd
+            && new_flight_bytes.saturating_add(unsent_after.min(u32::from(hot.mss))) > meta.cwnd;
 
         let (initial_burst, pacing_interval) = if self.fast_path_has_pacing && meta.pacing.is_some()
         {
@@ -2667,8 +2799,6 @@ impl Endpoint {
                 self.fast_path_compute_pipe_adv_window(idx, unread_rx_truesize, unread_rx_segs)
             };
 
-        let has_ts = (hot_flags & FAST_PATH_FLAG_TIMESTAMPS) != 0;
-        let tcp_header_len: u8 = if has_ts { 32 } else { 20 };
         let seq_start = hot.snd_nxt;
         let seq_end = seq_start.wrapping_add(total_len);
         let ack = hot.rcv_nxt;
@@ -2702,7 +2832,7 @@ impl Endpoint {
             ipv4_dst_be: hot.ipv4_dst,
             seq_start,
             seq_end,
-            in_flight_segs: in_flight + seg_count,
+            in_flight_segs: in_flight + 1,
             seg_count,
             seg_mss,
             total_len,
@@ -2710,6 +2840,7 @@ impl Endpoint {
             burst_now_us,
             now,
             next_deficit_u32,
+            cwnd_limited,
             initial_burst,
             pacing_interval,
         })
@@ -2769,8 +2900,11 @@ impl Endpoint {
         }
 
         let new_in_flight = prepared.in_flight_segs;
-        let entering_or_in_pipe =
-            new_in_flight >= 2 || cc_active || prepared.pacing_interval.is_some();
+        let entering_or_in_pipe = new_in_flight >= 2
+            || cc_active
+            || prepared.seg_count >= 2
+            || prepared.cwnd_limited
+            || prepared.pacing_interval.is_some();
         let deficit_spilled = prepared.next_deficit_u32 >= u32::from(u16::MAX);
         hot.rcv_wnd_deficit = if deficit_spilled {
             u16::MAX
@@ -3040,13 +3174,46 @@ impl Endpoint {
         self.fast_path_rx_frame_truesize = truesize;
     }
 
-    /// Fast O(1) TCP eligibility pre-check for RPC fast-path graduation.
+    /// Configure the maximum payload size per logical fast-path flight for idle
+    /// graduation (`fast_path_candidate_quick`, `fast_path_set_egress`, and
+    /// automatic re-arming). Defaults to `1460` (fixed-slot retx ring, capping
+    /// `max_fast_window` at `1024 * min(eff_mss, 1460)`). Chunk-backed adapters
+    /// set `u16::MAX` to admit jumbo MTU and large-BDP windows (up to `~64 MiB`).
+    #[inline]
+    pub fn fast_path_set_max_flight_payload(&mut self, max_bytes: u16) {
+        self.fast_path_max_flight_payload = if max_bytes == 0 {
+            FAST_PATH_RETX_SLOT_BYTES
+        } else {
+            max_bytes
+        };
+    }
+
+    /// Current endpoint-wide default per-flight payload limit for idle graduation.
+    #[inline(always)]
+    pub fn fast_path_max_flight_payload(&self) -> u16 {
+        self.fast_path_max_flight_payload
+    }
+
+    /// Fast O(1) TCP eligibility pre-check for RPC fast-path graduation using
+    /// the endpoint's configured `fast_path_max_flight_payload` (default `1460`).
     ///
     /// Returns `true` only when `id` is live, not yet `FAST_PATH_OK`, and meets
     /// TCP core fast-path preconditions so adapters can skip route/neighbor/
     /// egress preparation on ineligible or mid-flight cold connections.
     #[inline]
     pub fn fast_path_candidate_quick(&self, id: ConnectionId) -> bool {
+        self.fast_path_candidate_bounded_quick(id, self.fast_path_max_flight_payload)
+    }
+
+    /// Fast O(1) idle TCP eligibility pre-check with an explicit caller-driven
+    /// `max_payload_per_flight` bound (e.g. `1460` for fixed retx slots,
+    /// `u16::MAX` for chunk-backed jumbo/GSO flights and large-BDP windows).
+    #[inline]
+    pub fn fast_path_candidate_bounded_quick(
+        &self,
+        id: ConnectionId,
+        max_payload_per_flight: u16,
+    ) -> bool {
         let idx = id.index();
         let Some(slot) = self.slots.get(idx).and_then(Option::as_ref) else {
             return false;
@@ -3059,7 +3226,8 @@ impl Endpoint {
         {
             return false;
         }
-        slot.connection.fast_path_eligible_quick()
+        slot.connection
+            .fast_path_eligible_quick(max_payload_per_flight)
     }
 
     /// Fast O(1)-first TCP eligibility pre-check allowing `0..=max_flights` clean
@@ -3082,10 +3250,11 @@ impl Endpoint {
     }
 
     /// Exact O(1)-first TCP eligibility pre-check allowing `0..=max_flights`
-    /// clean unacked single-segment original flights each
-    /// `<= max_payload_per_flight` bytes and totaling at most `max_payload_bytes`.
-    /// Rejects GSO super-segments, oversized coalesced flights, partial-ACK
-    /// splits, and post-RTO `sample_floor` flights before route/egress lookup.
+    /// clean unacked original flights — scalar segments `<= min(eff_mss, max_payload_per_flight)`
+    /// and (when `max_payload_per_flight > 1460 && max_payload_per_flight > eff_mss`)
+    /// GSO super-segments `<= max_payload_per_flight` with `seg_mss <= eff_mss` —
+    /// totaling at most `max_payload_bytes`. Agrees identically with
+    /// [`Endpoint::fast_path_graduate_with_cold_flights`].
     #[inline]
     pub fn fast_path_candidate_with_flights_bounded_quick(
         &self,
@@ -3343,15 +3512,30 @@ impl Endpoint {
         meta.adaptive_departure_needed = cand.adaptive_departure_needed;
         meta.snd_wnd_unscaled_rem = cand.snd_wnd_unscaled_rem;
         meta.pipe_flights.clear();
+        meta.in_flight_wire_segs = 0;
+        let base_ip = 20u16.saturating_add(tcp_hdr_len);
         for f in &out_flights[..count] {
-            let ip_len = 20u16
-                .saturating_add(tcp_hdr_len)
-                .saturating_add(f.payload_len);
+            let is_gso = f.seg_mss != 0 && f.seg_mss < f.payload_len;
+            let (seg_mss, seg_count, first_len, tail_len) = if is_gso {
+                let sc = f.payload_len.div_ceil(f.seg_mss);
+                let rem = f.payload_len % f.seg_mss;
+                let tail = if rem == 0 { f.seg_mss } else { rem };
+                (f.seg_mss, sc, f.seg_mss, tail)
+            } else {
+                (0u16, 1u16, f.payload_len, f.payload_len)
+            };
+            let ip_len = base_ip.saturating_add(first_len);
+            let tail_ip_len = base_ip.saturating_add(tail_len);
             meta.max_sent_ip_len = meta.max_sent_ip_len.max(ip_len);
+            meta.in_flight_wire_segs = meta.in_flight_wire_segs.saturating_add(u32::from(seg_count));
             meta.pipe_flights.push_back(FastPathPipeFlightMeta {
+                seq_start: f.seq_start,
                 seq_end: f.seq_end,
                 tx_instant: f.tx_instant,
+                seg_mss,
+                seg_count,
                 ip_len,
+                tail_ip_len,
             });
         }
 
@@ -3681,19 +3865,23 @@ impl Endpoint {
         };
         let pto_us = if (hot.hot_flags & FAST_PATH_FLAG_HAS_SRTT) != 0 {
             let srtt_us = cfg.timebase.us_from_ticks(u64::from(hot.srtt_ticks));
-            let multi_flight = pipe_slot_cc_active(hot) && pipe_slot_in_flight(hot) > 1;
+            let meta = self.fast_path_cold_meta.get(slot as usize);
+            let multi_flight = pipe_slot_cc_active(hot)
+                && meta.map_or(pipe_slot_in_flight(hot) > 1, |m| m.in_flight_wire_segs > 1);
             if multi_flight {
                 let mut pto = srtt_us
                     .saturating_mul(2)
                     .saturating_add(cfg.tlp_timer_margin_us);
-                let has_short = self.fast_path_cold_meta.get(slot as usize).is_some_and(|meta| {
+                let has_short = meta.is_some_and(|meta| {
                     let tcp_hdr: u16 = if (hot.hot_flags & FAST_PATH_FLAG_TIMESTAMPS) != 0 {
                         32
                     } else {
                         20
                     };
                     let full_ip_len = 20u16.saturating_add(tcp_hdr).saturating_add(hot.mss);
-                    meta.pipe_flights.iter().any(|f| f.ip_len < full_ip_len)
+                    meta.pipe_flights
+                        .iter()
+                        .any(|f| f.ip_len < full_ip_len || f.tail_ip_len < full_ip_len)
                 });
                 if has_short {
                     pto = pto.max(srtt_us.saturating_add(peer_delay_us));
@@ -3848,6 +4036,7 @@ impl Endpoint {
             seq_end: hot_snapshot.snd_nxt,
             payload: unacked_payload,
             tx_instant: last_tx_instant,
+            seg_mss: 0,
         }];
         self.fast_path_inject_flights(slot, &slice)
     }
@@ -3952,6 +4141,7 @@ impl Endpoint {
                 || flen
                     != crate::seq::Seq(f.seq_end).distance_from(crate::seq::Seq(f.seq_start))
                         as usize
+                || (f.gso_size() != 0 && f.wire_seg_count() > usize::from(u16::MAX))
             {
                 return false;
             }
@@ -4009,6 +4199,7 @@ impl Endpoint {
         self.hot_fast_path[idx].hot_flags &= !FAST_PATH_FLAG_HAS_FLIGHT;
         self.hot_fast_path[idx].tx_slot = FAST_PATH_NONE_U16;
         self.fast_path_cold_meta[idx].pipe_flights.clear();
+        self.fast_path_cold_meta[idx].in_flight_wire_segs = 0;
         self.fast_path_cold_meta[idx].pipe_mode = false;
         self.fast_path_cold_meta[idx].last_ack_progress_instant = 0;
         self.fast_path_set_sync_pending(idx, false);
@@ -4189,7 +4380,7 @@ impl Endpoint {
         burst_now_us: u32,
         ack: u32,
         max_fast_rtt_us: u32,
-    ) -> bool {
+    ) -> Result<(), FastPathRxFallbackReason> {
         let timebase = self.config.connection.timebase;
         let meta = &self.fast_path_cold_meta[idx];
         let now_instant = meta.instant_from_us32(burst_now_us, timebase);
@@ -4199,18 +4390,29 @@ impl Endpoint {
             if ack_seq.at_or_after(crate::seq::Seq(f.seq_end)) {
                 newest = Some(f.tx_instant);
             } else {
+                if ack_seq.after(crate::seq::Seq(f.seq_start)) && f.seg_count > 1 {
+                    let offset = ack_seq.distance_from(crate::seq::Seq(f.seq_start));
+                    let seg_mss = u32::from(f.seg_mss);
+                    if seg_mss == 0 || !offset.is_multiple_of(seg_mss) {
+                        // Unaligned mid-segment partial ACK inside a GSO super-segment:
+                        // hand off intact GSO flight to cold `Rack::split` before mutating.
+                        return Err(FastPathRxFallbackReason::AckOutOfRange);
+                    }
+                    newest = Some(f.tx_instant);
+                }
                 break;
             }
         }
         if let Some(tx_inst) = newest {
             if now_instant < tx_inst {
-                return false;
+                return Err(FastPathRxFallbackReason::RttRangeOrClock);
             }
             let rtt_us = timebase.us_from_ticks(now_instant - tx_inst);
-            rtt_us <= u64::from(max_fast_rtt_us)
-        } else {
-            true
+            if rtt_us > u64::from(max_fast_rtt_us) {
+                return Err(FastPathRxFallbackReason::RttRangeOrClock);
+            }
         }
+        Ok(())
     }
 
     #[cold]
@@ -4295,15 +4497,23 @@ impl Endpoint {
                         .saturating_add(tcp_hdr_len)
                         .saturating_add(flight1_bytes.min(u32::from(u16::MAX)) as u16)
                 };
+                debug_assert!(meta.pipe_flights.is_empty() && meta.in_flight_wire_segs == 0);
+                debug_assert!(flight1_bytes <= u32::from(hot.mss));
                 meta.pipe_flights.push_back(FastPathPipeFlightMeta {
+                    seq_start: hot.snd_una,
                     seq_end: flight1_end,
                     tx_instant: flight1_tx_instant,
+                    seg_mss: 0,
+                    seg_count: 1,
                     ip_len: flight1_ip_len,
+                    tail_ip_len: flight1_ip_len,
                 });
+                meta.in_flight_wire_segs = 1;
                 meta.cwnd = s.connection.fast_path_on_pipelined_tx(
                     flight1_tx_instant,
                     flight1_bytes,
                     crate::seq::Seq(flight1_end),
+                    false,
                     false,
                 );
             }
@@ -4336,16 +4546,22 @@ impl Endpoint {
             meta.snd_sml = seq_end;
         }
         meta.pipe_flights.push_back(FastPathPipeFlightMeta {
+            seq_start,
             seq_end,
             tx_instant: now_instant,
+            seg_mss: 0,
+            seg_count: 1,
             ip_len,
+            tail_ip_len: ip_len,
         });
+        meta.in_flight_wire_segs = meta.in_flight_wire_segs.saturating_add(1);
         let total_flight = seq_end.wrapping_sub(snd_una);
         if let Some(s) = self.slots.get_mut(idx).and_then(Option::as_mut) {
             meta.cwnd = s.connection.fast_path_on_pipelined_tx(
                 now_instant,
                 total_flight,
                 crate::seq::Seq(seq_end),
+                false,
                 false,
             );
         }
@@ -4366,24 +4582,28 @@ impl Endpoint {
         let snd_una = self.hot_fast_path[idx].snd_una;
         let meta = &mut self.fast_path_cold_meta[idx];
         meta.pipe_mode = true;
-        let mut rem = prepared.total_len;
-        let mut seg_seq = prepared.seq_start;
-        let base_ip = 20u16.saturating_add(u16::from(prepared.tcp_header_len));
+        let is_gso = prepared.seg_count >= 2;
         let seg_mss_u32 = u32::from(prepared.seg_mss);
-        let mut last_len = 0u32;
-        for _ in 0..prepared.seg_count {
-            let chunk = rem.min(seg_mss_u32);
-            seg_seq = seg_seq.wrapping_add(chunk);
-            rem -= chunk;
-            last_len = chunk;
-            meta.pipe_flights.push_back(FastPathPipeFlightMeta {
-                seq_end: seg_seq,
-                tx_instant: prepared.now,
-                ip_len: base_ip.saturating_add(chunk as u16),
-            });
-        }
-        debug_assert_eq!(rem, 0);
-        debug_assert_eq!(seg_seq, prepared.seq_end);
+        let first_len = prepared.total_len.min(seg_mss_u32) as u16;
+        let last_len = if is_gso {
+            let rem = prepared.total_len % seg_mss_u32;
+            if rem == 0 { seg_mss_u32 } else { rem }
+        } else {
+            prepared.total_len
+        };
+        let base_ip = 20u16.saturating_add(u16::from(prepared.tcp_header_len));
+        meta.pipe_flights.push_back(FastPathPipeFlightMeta {
+            seq_start: prepared.seq_start,
+            seq_end: prepared.seq_end,
+            tx_instant: prepared.now,
+            seg_mss: if is_gso { prepared.seg_mss } else { 0 },
+            seg_count: prepared.seg_count,
+            ip_len: base_ip.saturating_add(first_len),
+            tail_ip_len: base_ip.saturating_add(last_len as u16),
+        });
+        meta.in_flight_wire_segs = meta
+            .in_flight_wire_segs
+            .saturating_add(u32::from(prepared.seg_count));
         if last_len < u32::from(eff_mss) {
             meta.snd_sml = prepared.seq_end;
         }
@@ -4394,6 +4614,7 @@ impl Endpoint {
                 prepared.now,
                 total_flight,
                 crate::seq::Seq(prepared.seq_end),
+                prepared.cwnd_limited,
                 paced,
             );
         }
@@ -4412,7 +4633,7 @@ impl Endpoint {
         pkt_snd_wnd: u32,
         has_rx_data: bool,
         multi_rx: bool,
-    ) -> (u16, bool, u32) {
+    ) -> (u16, bool, u32, u32, u16, u32) {
         if !was_cc_active {
             let flight1_end = self.hot_fast_path[idx].snd_nxt;
             let flight1_tx_us = self.hot_fast_path[idx].last_tx_us;
@@ -4427,19 +4648,66 @@ impl Endpoint {
         meta.last_ack_progress_instant = meta.last_ack_progress_instant.max(now_instant);
         let ack_seq = crate::seq::Seq(ack);
 
-        let mut newest_completed: Option<FastPathPipeFlightMeta> = None;
+        let mut newest_completed_tx: Option<Instant> = None;
+        let mut acked_segs: u32 = 0;
+        let mut retired_flights: u16 = 0;
+        let mut partial_trimmed_bytes: u32 = 0;
         let track_pmtud = self.fast_path_has_pmtud;
         while let Some(front) = meta.pipe_flights.front() {
             if ack_seq.at_or_after(crate::seq::Seq(front.seq_end)) {
-                let popped = meta.pipe_flights.pop_front();
-                if track_pmtud && let Some(p) = popped {
-                    meta.max_acked_ip_len = meta.max_acked_ip_len.max(p.ip_len);
+                let popped = meta.pipe_flights.pop_front().unwrap();
+                meta.in_flight_wire_segs = meta
+                    .in_flight_wire_segs
+                    .saturating_sub(u32::from(popped.seg_count));
+                acked_segs = acked_segs.saturating_add(u32::from(popped.seg_count));
+                retired_flights = retired_flights.saturating_add(1);
+                if track_pmtud {
+                    meta.max_acked_ip_len = meta.max_acked_ip_len.max(popped.ip_len);
                 }
-                newest_completed = popped;
+                newest_completed_tx = Some(popped.tx_instant);
             } else {
                 break;
             }
         }
+        if let Some(front) = meta.pipe_flights.front_mut()
+            && ack_seq.after(crate::seq::Seq(front.seq_start))
+        {
+            let partial = ack_seq.distance_from(crate::seq::Seq(front.seq_start));
+            partial_trimmed_bytes = partial;
+            if front.seg_count > 1 {
+                let seg_mss = u32::from(front.seg_mss);
+                debug_assert!(seg_mss != 0 && partial.is_multiple_of(seg_mss));
+                let trim_segs = (partial / seg_mss) as u16;
+                debug_assert!(trim_segs >= 1 && trim_segs < front.seg_count);
+                let acked_ip_len = front.ip_len;
+                front.seq_start = ack;
+                front.seg_count -= trim_segs;
+                if front.seg_count == 1 {
+                    front.seg_mss = 0;
+                    front.ip_len = front.tail_ip_len;
+                }
+                let tx_inst = front.tx_instant;
+                meta.in_flight_wire_segs = meta
+                    .in_flight_wire_segs
+                    .saturating_sub(u32::from(trim_segs));
+                acked_segs = acked_segs.saturating_add(u32::from(trim_segs));
+                if track_pmtud {
+                    meta.max_acked_ip_len = meta.max_acked_ip_len.max(acked_ip_len);
+                }
+                newest_completed_tx = Some(tx_inst);
+            } else {
+                // Mid-segment partial ACK of a single scalar segment: advance
+                // `seq_start` without completing a wire segment or sampling RTT.
+                front.seq_start = ack;
+            }
+        }
+        debug_assert_eq!(
+            meta.in_flight_wire_segs,
+            meta.pipe_flights
+                .iter()
+                .map(|f| u32::from(f.seg_count))
+                .sum::<u32>()
+        );
         let rem_flights = meta.pipe_flights.len().min(usize::from(PIPE_SLOT_COUNT_MASK)) as u16;
 
         let hot = &mut self.hot_fast_path[idx];
@@ -4457,11 +4725,11 @@ impl Endpoint {
         let cold_rtt_us = 0u32;
         let mut raw_rtt_ticks: Option<u64> = None;
         let mut rtt_updated = false;
-        if let Some(retired) = newest_completed {
-            let rtt_ticks_u64 = now_instant.saturating_sub(retired.tx_instant);
+        if let Some(retired_tx_instant) = newest_completed_tx {
+            let rtt_ticks_u64 = now_instant.saturating_sub(retired_tx_instant);
             let rtt_us = timebase.us_from_ticks(rtt_ticks_u64) as u32;
             raw_rtt_ticks = Some(rtt_ticks_u64);
-            if retired.tx_instant >= meta.rtt_sample_after {
+            if retired_tx_instant >= meta.rtt_sample_after {
                 let rtt_ticks = rtt_ticks_u64.min(u64::from(u32::MAX)) as u32;
                 let had_srtt = (updated_flags & FAST_PATH_FLAG_HAS_SRTT) != 0;
                 let (next_srtt, next_var) = if had_srtt {
@@ -4518,7 +4786,7 @@ impl Endpoint {
                     now_instant,
                 );
             }
-            meta.cwnd = s.connection.fast_path_on_pipelined_ack(
+            let (new_cwnd, new_ssthresh) = s.connection.fast_path_on_pipelined_ack(
                 now_instant,
                 crate::seq::Seq(old_snd_una),
                 ack_seq,
@@ -4530,6 +4798,8 @@ impl Endpoint {
                 rtt_sample_after,
                 rtt_updated,
             );
+            meta.cwnd = new_cwnd;
+            meta.ssthresh = new_ssthresh;
             meta.cc_synced_snd_una = ack;
             if rem_flights == 0
                 && !multi_rx
@@ -4554,7 +4824,14 @@ impl Endpoint {
                 }
             }
         }
-        (rem_flights, tx_wrapped, cold_rtt_us)
+        (
+            rem_flights,
+            tx_wrapped,
+            cold_rtt_us,
+            acked_segs,
+            retired_flights,
+            partial_trimmed_bytes,
+        )
     }
 
     #[cold]
@@ -5178,6 +5455,7 @@ impl Endpoint {
         meta.snd_wnd_unscaled_rem = 0;
         if !hot.has_flight() {
             meta.pipe_flights.clear();
+            meta.in_flight_wire_segs = 0;
             meta.pipe_mode = false;
             meta.last_ack_progress_instant = 0;
         }
@@ -5294,6 +5572,7 @@ impl Endpoint {
             self.fast_path_rto_min_16us,
             self.fast_path_ack_floor_quarter_us,
             defer_pending_ack,
+            self.fast_path_max_flight_payload,
         ) else {
             if record_reject {
                 let reason = self.slots[index]
@@ -5303,7 +5582,7 @@ impl Endpoint {
                     .fast_path_diagnose_graduate_reject(
                         self.now,
                         0,
-                        FAST_PATH_RETX_SLOT_BYTES,
+                        self.fast_path_max_flight_payload,
                         0,
                         false,
                         defer_pending_ack,
@@ -5376,6 +5655,7 @@ impl Endpoint {
         meta.pacing_deadline = cand.pacing_deadline;
         meta.adaptive_departure_needed = cand.adaptive_departure_needed;
         meta.snd_wnd_unscaled_rem = cand.snd_wnd_unscaled_rem;
+        meta.in_flight_wire_segs = 0;
         meta.pipe_flights.clear();
 
         // If `HotFastPathConn` took ownership of a single-segment unacked request's
@@ -5442,6 +5722,7 @@ impl Endpoint {
         self.hot_fast_path[index].neigh_id = FAST_PATH_NONE_U16;
         let meta = &mut self.fast_path_cold_meta[index];
         meta.pipe_flights.clear();
+        meta.in_flight_wire_segs = 0;
         meta.pipe_mode = false;
         meta.last_ack_progress_instant = 0;
         self.fast_path_set_sync_pending(index, false);
@@ -9303,6 +9584,7 @@ mod tests {
                 seq_end,
                 payload: &owned_payloads[idx_k],
                 tx_instant: tx_instants[idx_k],
+                seg_mss: 0,
             });
         }
         assert!(fast_srv.fast_path_inject_flights(slot_f, &live_slices));
@@ -9523,6 +9805,7 @@ mod tests {
             seq_end,
             payload: &reply_payload,
             tx_instant: t_tx,
+            seg_mss: 0,
         }];
 
         // Saturate real `SharedBufferMemory` so `server` cannot grow `TxPool`
@@ -9725,6 +10008,7 @@ mod tests {
                 seq_end: ends[i],
                 payload: &payloads[i],
                 tx_instant: tx_instants[i],
+                seg_mss: 0,
             })
             .collect();
 
@@ -10331,6 +10615,7 @@ mod tests {
                 seq_end: ends[i],
                 payload: &payloads[i],
                 tx_instant: instants[i],
+                seg_mss: 0,
             })
             .collect();
         assert!(srv.fast_path_inject_flights(slot, &slices));
@@ -10599,6 +10884,7 @@ mod tests {
                 seq_end: ends[i],
                 payload: &payloads[i],
                 tx_instant: instants[i],
+                seg_mss: 0,
             })
             .collect();
         assert!(srv.fast_path_inject_flights(slot, &rem_slices));
@@ -10689,6 +10975,7 @@ mod tests {
             seq_end,
             payload: &payload,
             tx_instant: t_tx,
+            seg_mss: 0,
         }];
         assert!(!srv.fast_path_inject_flights(slot, &slice));
         assert!(srv.fast_path_cold_meta[slot as usize].sync_pending);
@@ -11174,6 +11461,7 @@ mod tests {
             seq_end: r2_end,
             payload: &reply2,
             tx_instant: t_tx2,
+            seg_mss: 0,
         }];
         assert!(server.fast_path_inject_flights(slot_a, &slice));
         assert!(!server.fast_path_slot_hot(slot_a).unwrap().has_flight());
@@ -11275,6 +11563,7 @@ mod tests {
             seq_end: r2_end,
             payload: &reply2,
             tx_instant: t,
+            seg_mss: 0,
         }];
         assert!(srv.fast_path_inject_flights(slot, &slice));
         assert!(!srv.fast_path_slot_hot(slot).unwrap().fast_ok());
@@ -11586,6 +11875,7 @@ mod tests {
                 seq_end: *e,
                 payload: buf,
                 tx_instant: *tx_t,
+                seg_mss: 0,
             })
             .collect();
         assert!(srv.fast_path_inject_flights(slot, &slices));
@@ -11692,6 +11982,7 @@ mod tests {
                 seq_end: *e,
                 payload: buf,
                 tx_instant: *tx_t,
+                seg_mss: 0,
             })
             .collect();
         assert!(srv.fast_path_inject_flights(slot, &slices));
@@ -11966,22 +12257,23 @@ mod tests {
             .fast_path_test_receive_next()
             .0;
 
-        // 1. Jumbo 2000 B live flight (<= MSS 4000, > RPC_RETX_SLOT_BYTES 1460):
-        //    quick pre-check, bounded quick pre-check (even with u16::MAX), and
-        //    formal graduation MUST all reject identically!
+        // 1. Jumbo 2000 B live flight (<= MSS 4000, > FAST_PATH_RETX_SLOT_BYTES 1460):
+        //    fixed-1460 callers (`*_with_flights_quick` and bounded `1460`) MUST all
+        //    reject identically, while `u16::MAX` caller limit accepts identically!
         srv.write(sid, &[0x41u8; 2000]).unwrap();
         let sent1 = drain_tx(&mut srv, t);
         assert_eq!(sent1.len(), 1);
         let pkt1 = wire::parse_unchecked(sent1[0].0, &sent1[0].1).unwrap();
         assert_eq!(pkt1.payload.len(), 2000);
         assert!(!srv.fast_path_candidate_with_flights_quick(sid, 16, 16_384));
-        assert!(!srv.fast_path_candidate_with_flights_bounded_quick(sid, 16, u16::MAX, 16_384));
+        assert!(!srv.fast_path_candidate_with_flights_bounded_quick(sid, 16, 1460, 16_384));
         let mut extracted = [FastPathExtractedFlight::default(); 16];
         let mut pbuf = vec![0u8; 16_384];
         assert_eq!(
-            srv.fast_path_graduate_with_cold_flights(sid, 1, 9000, u16::MAX, &mut extracted, &mut pbuf),
+            srv.fast_path_graduate_with_cold_flights(sid, 1, 9000, 1460, &mut extracted, &mut pbuf),
             None
         );
+        assert!(srv.fast_path_candidate_with_flights_bounded_quick(sid, 16, u16::MAX, 16_384));
 
         // Drain the 2000 B flight.
         t += 100;
@@ -11995,7 +12287,7 @@ mod tests {
         );
         srv.input(t, client_to_server_ip(), &ack1).unwrap();
 
-        // 2. Exact 1460 B live flight (== min(4000, 1460)): all three MUST accept identically!
+        // 2. Exact 1460 B live flight (== min(4000, 1460)): both 1460 and u16::MAX accept!
         t += 100;
         srv.write(sid, &[0x42u8; 1460]).unwrap();
         let sent2 = drain_tx(&mut srv, t);
@@ -12003,12 +12295,14 @@ mod tests {
         let pkt2 = wire::parse_unchecked(sent2[0].0, &sent2[0].1).unwrap();
         assert_eq!(pkt2.payload.len(), 1460);
         assert!(srv.fast_path_candidate_with_flights_quick(sid, 16, 16_384));
+        assert!(srv.fast_path_candidate_with_flights_bounded_quick(sid, 16, 1460, 16_384));
         assert!(srv.fast_path_candidate_with_flights_bounded_quick(sid, 16, u16::MAX, 16_384));
         let count = srv
-            .fast_path_graduate_with_cold_flights(sid, 1, 9000, u16::MAX, &mut extracted, &mut pbuf)
+            .fast_path_graduate_with_cold_flights(sid, 1, 9000, 1460, &mut extracted, &mut pbuf)
             .expect("1460 B flight must graduate on jumbo MSS");
         assert_eq!(count, 1);
         assert_eq!(extracted[0].payload_len, 1460);
+        assert_eq!(extracted[0].seg_mss, 1460);
     }
 
     #[test]
@@ -12339,12 +12633,14 @@ mod tests {
                 seq_end: f2_e,
                 tx_instant: t2,
                 payload: &p2,
+                seg_mss: 0,
             },
             FastPathFlightSlice {
                 seq_start: f3_s,
                 seq_end: f3_e,
                 tx_instant: t3,
                 payload: &p3,
+                seg_mss: 0,
             },
         ];
         assert!(fast_srv.fast_path_inject_flights(slot_f, &flights));
@@ -12571,6 +12867,7 @@ mod tests {
                     seq_end: f_end,
                     tx_instant: tx_ns,
                     payload,
+                    seg_mss: 0,
                 }],
             ));
             fast_srv.input(ack_ns, client_to_server_ip(), &ack_f).unwrap();
@@ -12818,6 +13115,7 @@ mod tests {
                     seq_end: ends[i],
                     payload: &payload,
                     tx_instant: t_tx,
+                    seg_mss: 0,
                 })
                 .collect();
             srv.fast_path_note_next_exit_reason(slot, FastPathExitReason::PtoPromotion);
@@ -12897,6 +13195,7 @@ mod tests {
                 seq_end: ends[i],
                 payload: &payload,
                 tx_instant: instants[i],
+                seg_mss: 0,
             })
             .collect();
         srv.fast_path_note_next_exit_reason(slot, FastPathExitReason::TxFallback);
@@ -12955,6 +13254,1735 @@ mod tests {
         assert_eq!(
             srv.fast_path_graduations(),
             srv.fast_path_active_count() as u64 + srv.fast_path_exits().iter().sum::<u64>()
+        );
+    }
+
+    fn drain_tx_sized(ep: &mut Endpoint, now: Instant, buf_len: usize) -> Vec<(IpMetadata, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut buf = vec![0u8; buf_len];
+        for _ in 0..128 {
+            let polled = ep.poll_transmit(now, &mut buf, 16).unwrap();
+            if let Some(pkt) = polled.packet {
+                out.push((pkt.ip, buf[..pkt.len].to_vec()));
+            }
+            if !polled.more_work {
+                break;
+            }
+        }
+        out
+    }
+
+    /// Grow a graduated fast-path connection's `cwnd` organically via slow-start
+    /// GSO rounds until `cwnd >= target_cwnd`, returning the updated `(t, c_ts)`.
+    #[allow(clippy::too_many_arguments)]
+    fn grow_fast_cwnd_to(
+        srv: &mut Endpoint,
+        slot: u32,
+        key: FastPathDemuxKey,
+        c_seq: u32,
+        peer_wnd_wire: u16,
+        has_ts: bool,
+        mut c_ts: u32,
+        mut t: Instant,
+        target_cwnd: u32,
+    ) -> (Instant, u32) {
+        let mut hdr = [0u8; 32];
+        for _ in 0..64 {
+            let lim = srv.fast_path_tx_limits(slot, t).unwrap();
+            if lim.cwnd >= target_cwnd {
+                return (t, c_ts);
+            }
+            let mss = u32::from(lim.mss);
+            let max_ip_payload = u32::from(u16::MAX) - 20 - if has_ts { 32 } else { 20 };
+            let max_gso = (max_ip_payload / mss) * mss;
+            let mut rem = lim.cwnd.min(lim.snd_wnd).min(lim.send_capacity);
+            let mut sent_ranges = Vec::new();
+            while rem >= mss {
+                let len = if rem >= mss * 2 {
+                    rem.min(max_gso)
+                } else {
+                    mss
+                };
+                let is_gso = len > mss;
+                let prep = srv
+                    .fast_path_tx_multi_prepare_pipelined(
+                        slot,
+                        t,
+                        t as u32,
+                        (t / 1000) as u32,
+                        len,
+                        lim.mss,
+                        rem == len,
+                        is_gso,
+                        rem.saturating_sub(len).max(mss),
+                        0,
+                        0,
+                        &mut hdr,
+                    )
+                    .unwrap();
+                let FastPathPipeTxOutcome::Fast {
+                    seq_start,
+                    seq_end,
+                    ..
+                } = srv.fast_path_tx_multi_commit_pipelined(prep)
+                else {
+                    panic!("expected fast tx");
+                };
+                sent_ranges.push((seq_start, seq_end));
+                rem -= len;
+            }
+            // Acknowledge per wire segment across each sent flight so ABC / NewReno /
+            // CUBIC slow start doubles cwnd each RTT cleanly without tripping RTO.
+            t += 100;
+            c_ts = c_ts.wrapping_add(1);
+            for (f_start, f_end) in sent_ranges {
+                let mut pos = f_start;
+                while pos != f_end {
+                    let step = f_end.wrapping_sub(pos).min(mss);
+                    pos = pos.wrapping_add(step);
+                    let ack = build_client_segment(
+                        c_seq,
+                        pos,
+                        ACK,
+                        peer_wnd_wire,
+                        has_ts.then_some((c_ts, 0)),
+                        &[],
+                    );
+                    let out = srv.fast_path_rx_accept_pipelined(slot, t as u32, key, &ack);
+                    assert!(
+                        matches!(out, FastPathPipeRxOutcome::FastPureAck { .. }),
+                        "expected fast pure ack during cwnd ramp, got {out:?}"
+                    );
+                }
+            }
+        }
+        panic!("failed to ramp cwnd to {target_cwnd}");
+    }
+
+    #[test]
+    fn gso_one_flight_per_super_segment_accounting_and_pto() {
+        let mut client_cfg = fast_path_endpoint_config(true, false);
+        client_cfg.connection.receive_capacity = 4 * 1024 * 1024;
+        client_cfg.connection.send_capacity = 4 * 1024 * 1024;
+        client_cfg.max_buffer_bytes = 32 * 1024 * 1024;
+
+        let mut srv_cfg = fast_path_endpoint_config(true, true);
+        srv_cfg.connection.congestion_algorithm = crate::CongestionAlgorithm::Cubic;
+        srv_cfg.connection.cubic_hystart = false;
+        srv_cfg.connection.initial_window = crate::InitialWindow::Iw10;
+        srv_cfg.connection.receive_capacity = 4 * 1024 * 1024;
+        srv_cfg.connection.send_capacity = 4 * 1024 * 1024;
+        srv_cfg.max_buffer_bytes = 32 * 1024 * 1024;
+
+        let (_c, mut srv, _cid, sid, now) = establish_pair_with_cfg(client_cfg, srv_cfg);
+        let slot = sid.index() as u32;
+        let key = server_key();
+        srv.fast_path_set_max_flight_payload(u16::MAX);
+        srv.fast_path_set_egress(sid, 1, 1480);
+        assert!(srv.fast_path_slot_hot(slot).unwrap().fast_ok());
+
+        let c_seq = srv.fast_path_slot_hot(slot).unwrap().rcv_nxt;
+        let peer_wnd = srv.fast_path_slot_hot(slot).unwrap().peer_wnd_wire;
+        let mss = srv.fast_path_slot_hot(slot).unwrap().mss;
+        assert_eq!(mss, 1448);
+
+        // Ramp cwnd above 3 MiB so we can place > 40 x 64 KiB GSO super-segments
+        // (~2.5+ MiB, > 1,700 wire segments) in flight simultaneously.
+        let (mut t, mut c_ts) = grow_fast_cwnd_to(
+            &mut srv,
+            slot,
+            key,
+            c_seq,
+            peer_wnd,
+            true,
+            100,
+            now + 5_000,
+            3 * 1024 * 1024,
+        );
+
+        // 1. Single 44-segment GSO super-segment (63,712 B) from idle MUST take
+        //    EXACTLY 1 logical flight slot (not 44!), enter PIPE_SLOT_CC_ACTIVE,
+        //    track 44 wire segments, and compute multi-packet PTO (2*SRTT + margin).
+        let gso_segs: u16 = 44;
+        let gso_len = u32::from(gso_segs) * u32::from(mss);
+        let mut hdr = [0u8; 32];
+        let prep1 = srv
+            .fast_path_tx_multi_prepare_pipelined(
+                slot,
+                t,
+                t as u32,
+                (t / 1000) as u32,
+                gso_len,
+                mss,
+                false,
+                true,
+                0,
+                0,
+                0,
+                &mut hdr,
+            )
+            .expect("64 KiB GSO prepare must succeed");
+        assert_eq!(prep1.seg_count, gso_segs);
+        assert_eq!(prep1.in_flight_segs, 1, "64 KiB GSO must charge 1 flight slot, not 44");
+        // Hardware GSO header checksum field must be zeroed.
+        assert_eq!(&hdr[16..18], &[0, 0]);
+        let FastPathPipeTxOutcome::Fast {
+            in_flight_segs,
+            seq_end: f1_end,
+            ..
+        } = srv.fast_path_tx_multi_commit_pipelined(prep1)
+        else {
+            panic!("expected fast GSO commit");
+        };
+        assert_eq!(in_flight_segs, 1);
+        assert_eq!(srv.fast_path_cold_meta[slot as usize].pipe_flights.len(), 1);
+        assert_eq!(srv.fast_path_cold_meta[slot as usize].in_flight_wire_segs, 44);
+        assert!(pipe_slot_cc_active(srv.fast_path_slot_hot(slot).unwrap()));
+
+        // Multi-packet PTO: 1 logical GSO with 44 full-MSS wire segments uses
+        // 2*SRTT + tlp_timer_margin_us (NOT single-packet 2*SRTT + peer_max_ack_delay_us!).
+        let srtt_us = u64::from(srv.fast_path_slot_hot(slot).unwrap().srtt_ticks);
+        let expected_multi_pto =
+            (srtt_us * 2 + srv.config.connection.tlp_timer_margin_us) as u32;
+        assert_eq!(srv.fast_path_effective_pto_us(slot), expected_multi_pto);
+
+        // 2. Stack 39 more 44-segment GSO flights (40 logical flights = 1,760 wire segments > 1024!).
+        let mut last_end = f1_end;
+        for k in 2..=40u16 {
+            let prep = srv
+                .fast_path_tx_multi_prepare_pipelined(
+                    slot,
+                    t,
+                    t as u32,
+                    (t / 1000) as u32,
+                    gso_len,
+                    mss,
+                    k == 40,
+                    true,
+                    0,
+                    0,
+                    0,
+                    &mut hdr,
+                )
+                .expect("40th 64 KiB GSO must fit easily in 1024 logical flight slots");
+            assert_eq!(prep.in_flight_segs, k);
+            let FastPathPipeTxOutcome::Fast {
+                in_flight_segs,
+                seq_end,
+                ..
+            } = srv.fast_path_tx_multi_commit_pipelined(prep)
+            else {
+                panic!("expected fast GSO commit #{k}");
+            };
+            assert_eq!(in_flight_segs, k);
+            last_end = seq_end;
+        }
+        assert_eq!(srv.fast_path_cold_meta[slot as usize].pipe_flights.len(), 40);
+        assert_eq!(
+            srv.fast_path_cold_meta[slot as usize].in_flight_wire_segs,
+            40 * u32::from(gso_segs)
+        );
+        // IPv4 total-length boundary (`20 + 32 (TS) + total_len <= 65_535`):
+        // `65_483` B prepares cleanly (tot_len = 65_535), while `65_484` B overflows
+        // 16-bit IPv4 `tot_len` and MUST be rejected with `PayloadLenInvalid`.
+        let max_ts_ok = srv
+            .fast_path_tx_multi_prepare_pipelined(
+                slot,
+                t,
+                t as u32,
+                (t / 1000) as u32,
+                65_483,
+                mss,
+                false,
+                true,
+                0,
+                0,
+                0,
+                &mut hdr,
+            )
+            .expect("65_483 B GSO with 32 B TCP header fits exact 65_535 B IPv4 tot_len");
+        assert_eq!(max_ts_ok.total_len, 65_483);
+        assert_eq!(max_ts_ok.seg_count, 65_483u32.div_ceil(u32::from(mss)) as u16);
+        assert_eq!(
+            srv.fast_path_tx_multi_prepare_pipelined(
+                slot,
+                t,
+                t as u32,
+                (t / 1000) as u32,
+                65_484,
+                mss,
+                false,
+                true,
+                0,
+                0,
+                0,
+                &mut hdr,
+            ),
+            Err(FastPathTxFallbackReason::PayloadLenInvalid)
+        );
+        // Oversized GSO (> u16::MAX) must also be rejected cleanly with PayloadLenInvalid.
+        assert_eq!(
+            srv.fast_path_tx_multi_prepare_pipelined(
+                slot,
+                t,
+                t as u32,
+                (t / 1000) as u32,
+                u32::from(u16::MAX) + 1,
+                mss,
+                false,
+                true,
+                0,
+                0,
+                0,
+                &mut hdr,
+            ),
+            Err(FastPathTxFallbackReason::PayloadLenInvalid)
+        );
+
+        // 3. Cumulative ACK retires all 40 logical GSO flights (1,760 wire segments).
+        t += 120;
+        let ack_all = build_client_segment(
+            c_seq,
+            last_end,
+            ACK,
+            peer_wnd,
+            Some((c_ts, 0)),
+            &[],
+        );
+        c_ts = c_ts.wrapping_add(1);
+        let _ = c_ts;
+        assert_eq!(
+            srv.fast_path_rx_accept_pipelined(slot, t as u32, key, &ack_all),
+            FastPathPipeRxOutcome::FastPureAck {
+                slot,
+                acked_to: last_end,
+                acked_bytes: 40 * gso_len,
+                acked_segs: 40 * u32::from(gso_segs),
+                retired_flights: 40,
+                partial_trimmed_bytes: 0,
+                in_flight_segs: 0,
+            }
+        );
+        assert_eq!(srv.fast_path_cold_meta[slot as usize].in_flight_wire_segs, 0);
+        // Drained back to idle -> PIPE_SLOT_CC_ACTIVE cleared for 1-CL single-flight small RPCs.
+        assert!(!pipe_slot_cc_active(srv.fast_path_slot_hot(slot).unwrap()));
+    }
+
+    #[test]
+    fn gso_partial_ack_splitting_parity_rtt_cubic_hystart_and_unaligned_fallback() {
+        let mut client_cfg = fast_path_endpoint_config(true, false);
+        client_cfg.connection.sack = true;
+        client_cfg.connection.receive_capacity = 524_288;
+        client_cfg.connection.send_capacity = 524_288;
+
+        let (_cf, mut fast_srv, _cid_f, sid_f, now_f) =
+            establish_pair_with_cfg(client_cfg.clone(), cubic_hystart_server_cfg(true));
+        let (_cn, mut norm_srv, _cid_n, sid_n, now_n) =
+            establish_pair_with_cfg(client_cfg, cubic_hystart_server_cfg(false));
+        assert_eq!(now_f, now_n);
+
+        let slot_f = sid_f.index() as u32;
+        let key = server_key();
+        fast_srv.fast_path_set_max_flight_payload(u16::MAX);
+        fast_srv.fast_path_set_egress(sid_f, 1, 1480);
+        assert!(fast_srv.fast_path_slot_hot(slot_f).unwrap().fast_ok());
+
+        let mss = fast_srv.fast_path_slot_hot(slot_f).unwrap().mss;
+        assert_eq!(mss, 1448);
+        let c_seq_f = fast_srv.fast_path_slot_hot(slot_f).unwrap().rcv_nxt;
+        let c_seq_n = norm_srv.slots[sid_n.index()]
+            .as_ref()
+            .unwrap()
+            .connection
+            .fast_path_test_receive_next()
+            .0;
+        let peer_wnd = fast_srv.fast_path_slot_hot(slot_f).unwrap().peer_wnd_wire;
+
+        // Enable reserved GSO on normal server so it emits identical super-segments into Rack.
+        norm_srv
+            .enable_output_reservations_with_gso(
+                8,
+                crate::GsoLimits {
+                    max_bytes: usize::from(mss) * 8,
+                    max_segments: 8,
+                },
+            )
+            .unwrap();
+        let gso_limits = crate::TransmitGroupLimits {
+            max_bytes: usize::from(mss) * 8,
+            max_segments: 8,
+            allow_psh: true,
+            allow_cwr: true,
+            allow_options: true,
+        };
+
+        let t0 = now_f + 20_000;
+        let mut c_ts = 500u32;
+        let mut hdr = [0u8; 32];
+
+        // Emit Flight 0 (6 x 1448 = 8,688 B) at t0 and Flight 1 (3 x 1448 + 500 = 4,844 B) at t1
+        // on BOTH fast_srv and norm_srv (total 13,532 B <= IW10 = 14,480 B).
+        let f0_len = u32::from(mss) * 6;
+        let f1_len = u32::from(mss) * 3 + 500;
+        let p0 = fast_srv
+            .fast_path_tx_multi_prepare_pipelined(
+                slot_f,
+                t0,
+                t0 as u32,
+                (t0 / 1000) as u32,
+                f0_len,
+                mss,
+                false,
+                true,
+                0,
+                0,
+                0,
+                &mut hdr,
+            )
+            .unwrap();
+        let FastPathPipeTxOutcome::Fast {
+            seq_start: f0_start,
+            in_flight_segs: infl0,
+            ..
+        } = fast_srv.fast_path_tx_multi_commit_pipelined(p0)
+        else {
+            panic!("expected fast GSO F0");
+        };
+        assert_eq!(infl0, 1);
+
+        norm_srv.write(sid_n, &vec![0xAAu8; f0_len as usize]).unwrap();
+        let mut scratch = vec![0u8; 2048];
+        let (_polled, att0) = norm_srv
+            .poll_reserved_transmit_for(t0, sid_n, &mut scratch, 16)
+            .unwrap();
+        let grp0 = norm_srv
+            .prepare_transmit_group(att0.unwrap(), gso_limits)
+            .unwrap()
+            .unwrap();
+        assert_eq!(norm_srv.transmit_group(grp0).unwrap().payload_len, f0_len as usize);
+        assert_eq!(norm_srv.transmit_group(grp0).unwrap().segment_count, 6);
+        assert!(norm_srv.accept_transmit_group(t0, grp0).unwrap());
+        let n0_end = norm_srv.slots[sid_n.index()]
+            .as_ref()
+            .unwrap()
+            .connection
+            .fast_path_test_pipe_state()
+            .6
+            .0;
+        let n0_start = n0_end.wrapping_sub(f0_len);
+
+        let t1 = t0 + 150;
+        let p1 = fast_srv
+            .fast_path_tx_multi_prepare_pipelined(
+                slot_f,
+                t1,
+                t1 as u32,
+                (t1 / 1000) as u32,
+                f1_len,
+                mss,
+                true,
+                true,
+                0,
+                0,
+                0,
+                &mut hdr,
+            )
+            .unwrap();
+        let FastPathPipeTxOutcome::Fast {
+            seq_end: f1_end,
+            in_flight_segs: infl1,
+            ..
+        } = fast_srv.fast_path_tx_multi_commit_pipelined(p1)
+        else {
+            panic!("expected fast GSO F1");
+        };
+        assert_eq!(infl1, 2);
+        assert_eq!(fast_srv.fast_path_cold_meta[slot_f as usize].in_flight_wire_segs, 10);
+        // Short tail (500 B < mss) must set Minshall `snd_sml`!
+        assert_eq!(fast_srv.fast_path_cold_meta[slot_f as usize].snd_sml, f1_end);
+
+        norm_srv.write(sid_n, &vec![0xBBu8; f1_len as usize]).unwrap();
+        let (_polled, att1) = norm_srv
+            .poll_reserved_transmit_for(t1, sid_n, &mut scratch, 16)
+            .unwrap();
+        let grp1 = norm_srv
+            .prepare_transmit_group(att1.unwrap(), gso_limits)
+            .unwrap()
+            .unwrap();
+        assert_eq!(norm_srv.transmit_group(grp1).unwrap().payload_len, f1_len as usize);
+        assert_eq!(norm_srv.transmit_group(grp1).unwrap().segment_count, 4);
+        assert!(norm_srv.accept_transmit_group(t1, grp1).unwrap());
+        let n1_end = norm_srv.slots[sid_n.index()]
+            .as_ref()
+            .unwrap()
+            .connection
+            .fast_path_test_pipe_state()
+            .6
+            .0;
+
+        // 1. Partial ACK covering first 2 segments of F0 at t0 + 500 -> RTT = 500 us!
+        let ack1_t = t0 + 500;
+        let step1 = u32::from(mss) * 2;
+        let pkt_f1 = build_client_segment(
+            c_seq_f,
+            f0_start.wrapping_add(step1),
+            ACK,
+            peer_wnd,
+            Some((c_ts, 0)),
+            &[],
+        );
+        let pkt_n1 = build_client_segment(
+            c_seq_n,
+            n0_start.wrapping_add(step1),
+            ACK,
+            peer_wnd,
+            Some((c_ts, 0)),
+            &[],
+        );
+        c_ts = c_ts.wrapping_add(1);
+        assert_eq!(
+            fast_srv.fast_path_rx_accept_pipelined(slot_f, ack1_t as u32, key, &pkt_f1),
+            FastPathPipeRxOutcome::FastPureAck {
+                slot: slot_f,
+                acked_to: f0_start.wrapping_add(step1),
+                acked_bytes: step1,
+                acked_segs: 2,
+                retired_flights: 0,
+                partial_trimmed_bytes: step1,
+                in_flight_segs: 2,
+            }
+        );
+        norm_srv.input(ack1_t, client_to_server_ip(), &pkt_n1).unwrap();
+        assert_eq!(fast_srv.fast_path_cold_meta[slot_f as usize].in_flight_wire_segs, 8);
+        assert_eq!(
+            fast_srv.fast_path_cold_meta[slot_f as usize].pipe_flights[0].tx_instant,
+            t0
+        );
+        assert_eq!(
+            fast_srv.fast_path_cold_meta[slot_f as usize].pipe_flights[0].seg_mss,
+            mss
+        );
+        assert_eq!(
+            fast_srv.fast_path_cold_meta[slot_f as usize].pipe_flights[0].seg_count,
+            4
+        );
+        // Bit-exact RTT, cwnd, and HyStart++ parity with normal TCP!
+        assert_eq!(
+            fast_srv.slots[sid_f.index()].as_ref().unwrap().connection.fast_path_test_rtt_state(),
+            norm_srv.slots[sid_n.index()].as_ref().unwrap().connection.fast_path_test_rtt_state(),
+            "partial GSO ACK #1 RTT mismatch vs normal TCP"
+        );
+        assert_eq!(
+            fast_srv.slots[sid_f.index()].as_ref().unwrap().connection.fast_path_test_pipe_state().0,
+            norm_srv.slots[sid_n.index()].as_ref().unwrap().connection.fast_path_test_pipe_state().0,
+            "partial GSO ACK #1 cwnd mismatch vs normal TCP"
+        );
+        assert_eq!(
+            fast_srv.slots[sid_f.index()].as_ref().unwrap().connection.fast_path_test_hystart_full().map(|h| (h.2, h.3, h.4, h.5, h.6)),
+            norm_srv.slots[sid_n.index()].as_ref().unwrap().connection.fast_path_test_hystart_full().map(|h| (h.2, h.3, h.4, h.5, h.6)),
+            "partial GSO ACK #1 HyStart++ state mismatch vs normal TCP"
+        );
+
+        // 2. Partial ACK retiring remaining 4 segs of F0 + first 3 full segs of F1,
+        //    leaving ONLY the 500 B scalar tail of F1!
+        let ack2_t = t1 + 600;
+        let f_ack2 = f1_end.wrapping_sub(500);
+        let n_ack2 = n1_end.wrapping_sub(500);
+        let pkt_f2 = build_client_segment(c_seq_f, f_ack2, ACK, peer_wnd, Some((c_ts, 0)), &[]);
+        let pkt_n2 = build_client_segment(c_seq_n, n_ack2, ACK, peer_wnd, Some((c_ts, 0)), &[]);
+        c_ts = c_ts.wrapping_add(1);
+        assert_eq!(
+            fast_srv.fast_path_rx_accept_pipelined(slot_f, ack2_t as u32, key, &pkt_f2),
+            FastPathPipeRxOutcome::FastPureAck {
+                slot: slot_f,
+                acked_to: f_ack2,
+                acked_bytes: u32::from(mss) * 7,
+                acked_segs: 7,
+                retired_flights: 1,
+                partial_trimmed_bytes: u32::from(mss) * 3,
+                in_flight_segs: 1,
+            }
+        );
+        norm_srv.input(ack2_t, client_to_server_ip(), &pkt_n2).unwrap();
+        assert_eq!(fast_srv.fast_path_cold_meta[slot_f as usize].in_flight_wire_segs, 1);
+        let tail_meta = fast_srv.fast_path_cold_meta[slot_f as usize].pipe_flights[0];
+        assert_eq!(tail_meta.seg_count, 1);
+        assert_eq!(tail_meta.seg_mss, 0, "1-seg remaining tail must demote cleanly to scalar");
+        assert_eq!(tail_meta.tx_instant, t1);
+        assert_eq!(
+            fast_srv.slots[sid_f.index()].as_ref().unwrap().connection.fast_path_test_rtt_state(),
+            norm_srv.slots[sid_n.index()].as_ref().unwrap().connection.fast_path_test_rtt_state(),
+            "partial GSO ACK #2 RTT mismatch vs normal TCP"
+        );
+        assert_eq!(
+            fast_srv.slots[sid_f.index()].as_ref().unwrap().connection.fast_path_test_pipe_state().0,
+            norm_srv.slots[sid_n.index()].as_ref().unwrap().connection.fast_path_test_pipe_state().0,
+            "partial GSO ACK #2 cwnd mismatch vs normal TCP"
+        );
+
+        // 3. Send another 3-segment GSO F2 and verify unaligned mid-segment partial ACK
+        //    returns SlowPath(AckOutOfRange) with ZERO mutation, then cold handoff +
+        //    cold input processes it cleanly!
+        let t2 = ack2_t + 100;
+        let f2_len = u32::from(mss) * 3;
+        let p2 = fast_srv
+            .fast_path_tx_multi_prepare_pipelined(
+                slot_f,
+                t2,
+                t2 as u32,
+                (t2 / 1000) as u32,
+                f2_len,
+                mss,
+                true,
+                true,
+                0,
+                0,
+                0,
+                &mut hdr,
+            )
+            .unwrap();
+        let FastPathPipeTxOutcome::Fast {
+            seq_start: f2_start,
+            seq_end: f2_end,
+            ..
+        } = fast_srv.fast_path_tx_multi_commit_pipelined(p2)
+        else {
+            panic!("expected fast GSO F2");
+        };
+        // Unaligned ACK lands 300 B into F2's first segment (after retiring F1's 500 B tail).
+        let unaligned_ack = f2_start.wrapping_add(300);
+        let unaligned_pkt = build_client_segment(
+            c_seq_f,
+            unaligned_ack,
+            ACK,
+            peer_wnd,
+            Some((c_ts, 0)),
+            &[],
+        );
+        let una_before = fast_srv.fast_path_slot_hot(slot_f).unwrap().snd_una;
+        assert_eq!(
+            fast_srv.fast_path_rx_accept_pipelined(slot_f, (t2 + 200) as u32, key, &unaligned_pkt),
+            FastPathPipeRxOutcome::SlowPath(FastPathRxFallbackReason::AckOutOfRange)
+        );
+        assert_eq!(
+            fast_srv.fast_path_slot_hot(slot_f).unwrap().snd_una,
+            una_before,
+            "unaligned GSO partial ACK fallback must not mutate hot state"
+        );
+        // Hand off F1 tail (scalar) + F2 (3-seg GSO) to cold Rack and feed the unaligned ACK.
+        let tail_payload = vec![0xBBu8; 500];
+        let f2_payload = vec![0xCCu8; f2_len as usize];
+        let slices = [
+            FastPathFlightSlice {
+                seq_start: f_ack2,
+                seq_end: f1_end,
+                payload: &tail_payload,
+                tx_instant: t1,
+                seg_mss: 0,
+            },
+            FastPathFlightSlice {
+                seq_start: f2_start,
+                seq_end: f2_end,
+                payload: &f2_payload,
+                tx_instant: t2,
+                seg_mss: mss,
+            },
+        ];
+        assert!(fast_srv.fast_path_inject_flights(slot_f, &slices));
+        fast_srv
+            .input(t2 + 200, client_to_server_ip(), &unaligned_pkt)
+            .unwrap();
+        #[cfg(debug_assertions)]
+        fast_srv.slots[sid_f.index()]
+            .as_ref()
+            .unwrap()
+            .connection
+            .fast_path_test_audit_rack();
+        assert_eq!(
+            fast_srv.slots[sid_f.index()]
+                .as_ref()
+                .unwrap()
+                .connection
+                .fast_path_test_pipe_state()
+                .5
+                .0,
+            unaligned_ack
+        );
+    }
+
+    #[test]
+    fn jumbo_9000_mtu_scalar_and_gso_tx_ack_rack_handoff_and_regraduation() {
+        let mut client_cfg = fast_path_endpoint_config(true, false);
+        client_cfg.connection.mss = 8960;
+        client_cfg.connection.receive_capacity = 2 * 1024 * 1024;
+        client_cfg.connection.send_capacity = 2 * 1024 * 1024;
+        client_cfg.max_buffer_bytes = 16 * 1024 * 1024;
+
+        let mut srv_cfg = fast_path_endpoint_config(true, true);
+        srv_cfg.connection.mss = 8960;
+        srv_cfg.connection.initial_window = crate::InitialWindow::Iw10;
+        srv_cfg.connection.receive_capacity = 2 * 1024 * 1024;
+        srv_cfg.connection.send_capacity = 2 * 1024 * 1024;
+        srv_cfg.max_buffer_bytes = 16 * 1024 * 1024;
+
+        let (_c, mut srv, _cid, sid, now) = establish_pair_with_cfg(client_cfg, srv_cfg);
+        let slot = sid.index() as u32;
+        let key = server_key();
+        let path_mtu_payload: u16 = 8980; // 9000 MTU - 20 B IPv4 header
+        let mut t = now + 5_000;
+        let mut c_ts = 200u32;
+
+        // 1. Regression check: cold 2000 B jumbo scalar flight is rejected by 1460 limit
+        //    and accepted by u16::MAX limit identically across pre-checks & graduation.
+        srv.write(sid, &[0x55u8; 2000]).unwrap();
+        let sent2k = drain_tx_sized(&mut srv, t, 16_384);
+        assert_eq!(sent2k.len(), 1);
+        let pkt2k = wire::parse_unchecked(sent2k[0].0, &sent2k[0].1).unwrap();
+        assert_eq!(pkt2k.payload.len(), 2000);
+        assert!(!srv.fast_path_candidate_with_flights_quick(sid, 16, 65_536));
+        assert!(!srv.fast_path_candidate_with_flights_bounded_quick(sid, 16, 1460, 65_536));
+        let mut extracted = [FastPathExtractedFlight::default(); 16];
+        let mut pbuf = vec![0u8; 131_072];
+        assert_eq!(
+            srv.fast_path_graduate_with_cold_flights(
+                sid,
+                1,
+                path_mtu_payload,
+                1460,
+                &mut extracted,
+                &mut pbuf,
+            ),
+            None
+        );
+        assert!(srv.fast_path_candidate_with_flights_bounded_quick(sid, 16, u16::MAX, 65_536));
+
+        // Drain the 2000 B flight, then graduate idle with u16::MAX limit.
+        let c_seq = srv.slots[sid.index()]
+            .as_ref()
+            .unwrap()
+            .connection
+            .fast_path_test_receive_next()
+            .0;
+        t += 100;
+        let ack2k = build_client_segment(
+            c_seq,
+            pkt2k.header.sequence.wrapping_add(2000),
+            ACK,
+            32_768,
+            Some((c_ts, 0)),
+            &[],
+        );
+        c_ts = c_ts.wrapping_add(1);
+        srv.input(t, client_to_server_ip(), &ack2k).unwrap();
+
+        srv.fast_path_set_max_flight_payload(u16::MAX);
+        assert!(srv.fast_path_candidate_quick(sid));
+        srv.fast_path_set_egress(sid, 1, path_mtu_payload);
+        let hot = *srv.fast_path_slot_hot(slot).unwrap();
+        assert!(hot.fast_ok());
+        assert_eq!(hot.mss, 8948, "9000 MTU with RFC 7323 TS must yield 8948 B eff_mss");
+
+        let peer_wnd = hot.peer_wnd_wire;
+        let mss = hot.mss;
+
+        // 2. Jumbo 8948 B single-segment scalar TX via fast_path_tx_multi_prepare_pipelined
+        //    (is_gso=false, seg_count=1) + exact wire checksum validation + full ACK retirement.
+        t += 100;
+        let mut hdr = [0u8; 32];
+        let jumbo_payload = vec![0x7Au8; usize::from(mss)];
+        let prep_scalar = srv
+            .fast_path_tx_multi_prepare_pipelined(
+                slot,
+                t,
+                t as u32,
+                (t / 1000) as u32,
+                u32::from(mss),
+                mss,
+                true,
+                false,
+                0,
+                0,
+                0,
+                &mut hdr,
+            )
+            .expect("8948 B jumbo scalar TX must succeed");
+        assert_eq!(prep_scalar.seg_count, 1);
+        assert_eq!(prep_scalar.in_flight_segs, 1);
+        let wire_seg = finalize_partial_tcp_checksum(&hdr[..32], &jumbo_payload);
+        let parsed = wire::parse(server_to_client_ip(), &wire_seg).unwrap();
+        assert_eq!(parsed.payload.len(), 8948);
+        let FastPathPipeTxOutcome::Fast {
+            seq_end: scalar_end,
+            in_flight_segs,
+            ..
+        } = srv.fast_path_tx_multi_commit_pipelined(prep_scalar)
+        else {
+            panic!("expected fast jumbo scalar commit");
+        };
+        assert_eq!(in_flight_segs, 1);
+
+        t += 100;
+        let ack_scalar = build_client_segment(
+            c_seq,
+            scalar_end,
+            ACK,
+            peer_wnd,
+            Some((c_ts, 0)),
+            &[],
+        );
+        c_ts = c_ts.wrapping_add(1);
+        assert_eq!(
+            srv.fast_path_rx_accept_pipelined(slot, t as u32, key, &ack_scalar),
+            FastPathPipeRxOutcome::FastPureAck {
+                slot,
+                acked_to: scalar_end,
+                acked_bytes: u32::from(mss),
+                acked_segs: 1,
+                retired_flights: 1,
+                partial_trimmed_bytes: 0,
+                in_flight_segs: 0,
+            }
+        );
+
+        // 3. Grow cwnd organically above 128 KiB (IW10 at 8948 B MSS starts at 2*MSS = 17,896 B),
+        //    then exercise jumbo 9000 MTU GSO (7 x 8948 = 62,636 B) TX -> partial ACK (3 x 8948) ->
+        //    cold handoff to Rack (1:1 super-segment!) -> cold->fast re-graduation with u16::MAX!
+        (t, c_ts) = grow_fast_cwnd_to(
+            &mut srv,
+            slot,
+            key,
+            c_seq,
+            peer_wnd,
+            true,
+            c_ts,
+            t + 100,
+            128 * 1024,
+        );
+        t += 100;
+        let gso_tx_t = t;
+        let gso_total = 7 * u32::from(mss); // 62,636 B <= 65,535 B
+        let prep_gso = srv
+            .fast_path_tx_multi_prepare_pipelined(
+                slot,
+                gso_tx_t,
+                gso_tx_t as u32,
+                (gso_tx_t / 1000) as u32,
+                gso_total,
+                mss,
+                true,
+                true,
+                0,
+                0,
+                0,
+                &mut hdr,
+            )
+            .expect("7 x 8948 B jumbo GSO must prepare");
+        assert_eq!(prep_gso.seg_count, 7);
+        assert_eq!(prep_gso.in_flight_segs, 1);
+        let FastPathPipeTxOutcome::Fast {
+            seq_start: gso_start,
+            seq_end: gso_end,
+            ..
+        } = srv.fast_path_tx_multi_commit_pipelined(prep_gso)
+        else {
+            panic!("expected fast jumbo GSO commit");
+        };
+        assert_eq!(srv.fast_path_cold_meta[slot as usize].in_flight_wire_segs, 7);
+
+        // Partial ACK first 3 jumbo segments (3 x 8948 = 26,844 B), leaving 4 x 8948 = 35,792 B.
+        t += 250;
+        let partial_end = gso_start.wrapping_add(3 * u32::from(mss));
+        let ack_partial = build_client_segment(
+            c_seq,
+            partial_end,
+            ACK,
+            peer_wnd,
+            Some((c_ts, 0)),
+            &[],
+        );
+        c_ts = c_ts.wrapping_add(1);
+        assert_eq!(
+            srv.fast_path_rx_accept_pipelined(slot, t as u32, key, &ack_partial),
+            FastPathPipeRxOutcome::FastPureAck {
+                slot,
+                acked_to: partial_end,
+                acked_bytes: 3 * u32::from(mss),
+                acked_segs: 3,
+                retired_flights: 0,
+                partial_trimmed_bytes: 3 * u32::from(mss),
+                in_flight_segs: 1,
+            }
+        );
+
+        // Cold handoff of surviving 4 x 8948 B GSO super-segment into Rack 1:1 (NOT exploded!).
+        let rem_len = 4 * usize::from(mss);
+        let rem_payload: Vec<u8> = (0..rem_len).map(|i| (i & 0xff) as u8).collect();
+        let slice = [FastPathFlightSlice {
+            seq_start: partial_end,
+            seq_end: gso_end,
+            payload: &rem_payload,
+            tx_instant: gso_tx_t,
+            seg_mss: mss,
+        }];
+        assert!(srv.fast_path_inject_flights(slot, &slice));
+        assert!(!srv.fast_path_slot_hot(slot).unwrap().fast_ok());
+        let (phys_len, logical_len, pipe_bytes, unacked_pkts) = srv.slots[sid.index()]
+            .as_ref()
+            .unwrap()
+            .connection
+            .fast_path_test_rack_shape();
+        assert_eq!(phys_len, 1, "4 x 8948 B GSO must import 1:1 into Rack without exploding");
+        assert_eq!(logical_len, 4);
+        assert_eq!(pipe_bytes, rem_len as u32);
+        assert_eq!(unacked_pkts, 4);
+        #[cfg(debug_assertions)]
+        srv.slots[sid.index()]
+            .as_ref()
+            .unwrap()
+            .connection
+            .fast_path_test_audit_rack();
+
+        // Fixed-1460 caller MUST reject re-graduation of live 4 x 8948 B GSO flight,
+        // while u16::MAX caller MUST accept identically and preserve exact seg_mss = 8948!
+        assert!(!srv.fast_path_candidate_with_flights_quick(sid, 16, 131_072));
+        assert!(!srv.fast_path_candidate_with_flights_bounded_quick(sid, 16, 1460, 131_072));
+        assert_eq!(
+            srv.fast_path_graduate_with_cold_flights(
+                sid,
+                1,
+                path_mtu_payload,
+                1460,
+                &mut extracted,
+                &mut pbuf,
+            ),
+            None
+        );
+        assert!(srv.fast_path_candidate_with_flights_bounded_quick(sid, 16, u16::MAX, 131_072));
+        let count = srv
+            .fast_path_graduate_with_cold_flights(
+                sid,
+                1,
+                path_mtu_payload,
+                u16::MAX,
+                &mut extracted,
+                &mut pbuf,
+            )
+            .expect("u16::MAX caller must re-graduate live 4 x 8948 B GSO flight");
+        assert_eq!(count, 1);
+        assert_eq!(extracted[0].seq_start, partial_end);
+        assert_eq!(extracted[0].seq_end, gso_end);
+        assert_eq!(extracted[0].tx_instant, gso_tx_t);
+        assert_eq!(extracted[0].payload_len, rem_len as u16);
+        assert_eq!(extracted[0].seg_mss, mss);
+        assert_eq!(&pbuf[..rem_len], &rem_payload[..]);
+        assert!(srv.fast_path_slot_hot(slot).unwrap().fast_ok());
+        assert_eq!(srv.fast_path_cold_meta[slot as usize].pipe_flights.len(), 1);
+        assert_eq!(srv.fast_path_cold_meta[slot as usize].in_flight_wire_segs, 4);
+
+        // Final ACK on fast path drains all 4 remaining jumbo GSO segments cleanly.
+        t += 200;
+        let ack_done = build_client_segment(c_seq, gso_end, ACK, peer_wnd, Some((c_ts, 0)), &[]);
+        assert_eq!(
+            srv.fast_path_rx_accept_pipelined(slot, t as u32, key, &ack_done),
+            FastPathPipeRxOutcome::FastPureAck {
+                slot,
+                acked_to: gso_end,
+                acked_bytes: rem_len as u32,
+                acked_segs: 4,
+                retired_flights: 1,
+                partial_trimmed_bytes: 0,
+                in_flight_segs: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn large_bdp_4mib_and_16mib_graduation_and_sustained_fast_path() {
+        let win_16m: usize = 16 * 1024 * 1024;
+        let mut client_cfg = fast_path_endpoint_config(true, false);
+        client_cfg.connection.mss = 8960;
+        client_cfg.connection.receive_capacity = win_16m;
+        client_cfg.connection.send_capacity = win_16m;
+        client_cfg.max_buffer_bytes = 64 * 1024 * 1024;
+
+        let mut srv_cfg = fast_path_endpoint_config(true, true);
+        srv_cfg.connection.mss = 8960;
+        srv_cfg.connection.congestion_algorithm = crate::CongestionAlgorithm::Cubic;
+        srv_cfg.connection.cubic_hystart = false;
+        srv_cfg.connection.initial_window = crate::InitialWindow::Iw10;
+        srv_cfg.connection.receive_capacity = win_16m;
+        srv_cfg.connection.send_capacity = win_16m;
+        srv_cfg.max_buffer_bytes = 64 * 1024 * 1024;
+
+        let (_c, mut srv, _cid, sid, now) = establish_pair_with_cfg(client_cfg, srv_cfg);
+        let slot = sid.index() as u32;
+        let key = server_key();
+        let path_mtu_payload: u16 = 8980;
+
+        // Start with u16::MAX idle limit and ramp cwnd organically past 4 MiB, then 16 MiB!
+        srv.fast_path_set_max_flight_payload(u16::MAX);
+        srv.fast_path_set_egress(sid, 1, path_mtu_payload);
+        assert!(srv.fast_path_slot_hot(slot).unwrap().fast_ok());
+
+        let c_seq = srv.fast_path_slot_hot(slot).unwrap().rcv_nxt;
+        let peer_wnd = srv.fast_path_slot_hot(slot).unwrap().peer_wnd_wire;
+        let mss = srv.fast_path_slot_hot(slot).unwrap().mss;
+        assert_eq!(mss, 8948);
+
+        // Ramp cwnd above 5 MiB (> 4 MiB BDP).
+        let (mut t, mut c_ts) = grow_fast_cwnd_to(
+            &mut srv,
+            slot,
+            key,
+            c_seq,
+            peer_wnd,
+            true,
+            10,
+            now + 5_000,
+            5 * 1024 * 1024,
+        );
+
+        // Sync to cold and verify graduation gates at > 4 MiB effective send window:
+        // - 1460 limit MUST reject with WindowExceedsFastCap;
+        // - u16::MAX limit MUST accept identically across idle quick, bounded quick, and graduation!
+        assert!(srv.fast_path_invalidate_slot(slot).is_some());
+        assert!(!srv.fast_path_candidate_bounded_quick(sid, 1460));
+        assert!(!srv.fast_path_candidate_with_flights_quick(sid, 1024, 4 * 1024 * 1024));
+        assert_eq!(
+            srv.fast_path_diagnose_graduate_reject(sid, 1024, 1460, 4 * 1024 * 1024, true),
+            FastPathGraduateRejectReason::WindowExceedsFastCap
+        );
+        assert!(srv.fast_path_candidate_bounded_quick(sid, u16::MAX));
+        assert!(srv.fast_path_candidate_with_flights_bounded_quick(
+            sid,
+            1024,
+            u16::MAX,
+            16 * 1024 * 1024,
+        ));
+        let mut extracted = [FastPathExtractedFlight::default(); 8];
+        let mut pbuf = vec![0u8; 4096];
+        assert_eq!(
+            srv.fast_path_graduate_with_cold_flights(
+                sid,
+                1,
+                path_mtu_payload,
+                1460,
+                &mut extracted,
+                &mut pbuf,
+            ),
+            None
+        );
+        assert_eq!(
+            srv.fast_path_graduate_with_cold_flights(
+                sid,
+                1,
+                path_mtu_payload,
+                u16::MAX,
+                &mut extracted,
+                &mut pbuf,
+            ),
+            Some(0)
+        );
+        assert!(srv.fast_path_slot_hot(slot).unwrap().fast_ok());
+
+        // Ramp cwnd all the way to >= 16 MiB effective window!
+        (t, c_ts) = grow_fast_cwnd_to(
+            &mut srv,
+            slot,
+            key,
+            c_seq,
+            peer_wnd,
+            true,
+            c_ts,
+            t + 50,
+            win_16m as u32,
+        );
+        // Re-verify cold->fast re-graduation at full 16 MiB effective window!
+        assert!(srv.fast_path_invalidate_slot(slot).is_some());
+        assert!(!srv.fast_path_candidate_bounded_quick(sid, 1460));
+        assert!(srv.fast_path_candidate_bounded_quick(sid, u16::MAX));
+        assert!(srv.fast_path_candidate_with_flights_bounded_quick(
+            sid,
+            1024,
+            u16::MAX,
+            win_16m as u32,
+        ));
+        srv.fast_path_set_egress(sid, 1, path_mtu_payload);
+        assert!(srv.fast_path_slot_hot(slot).unwrap().fast_ok());
+
+        // Sustained fast-path operation at > 10 MiB simultaneously in flight:
+        // 180 x (7 x 8948 = 62,636 B) = 11,274,480 B (~10.75 MiB) in only 180 flight slots!
+        let gso_len = 7 * u32::from(mss);
+        let mut hdr = [0u8; 32];
+        let mut flight_ends = Vec::new();
+        for i in 0..180u16 {
+            let prep = srv
+                .fast_path_tx_multi_prepare_pipelined(
+                    slot,
+                    t,
+                    t as u32,
+                    (t / 1000) as u32,
+                    gso_len,
+                    mss,
+                    i == 179,
+                    true,
+                    0,
+                    0,
+                    0,
+                    &mut hdr,
+                )
+                .expect("sustained 10.75 MiB BDP GSO flight must prepare");
+            assert_eq!(prep.in_flight_segs, i + 1);
+            let FastPathPipeTxOutcome::Fast { seq_end, .. } =
+                srv.fast_path_tx_multi_commit_pipelined(prep)
+            else {
+                panic!("expected fast tx");
+            };
+            flight_ends.push(seq_end);
+        }
+        assert_eq!(srv.fast_path_slot_hot(slot).unwrap().flight_bytes(), 180 * gso_len);
+        assert_eq!(srv.fast_path_cold_meta[slot as usize].pipe_flights.len(), 180);
+        assert_eq!(srv.fast_path_cold_meta[slot as usize].in_flight_wire_segs, 180 * 7);
+
+        // Rolling ACKs across the 180 flights + refilling 20 more flights stays on FAST_PATH_OK.
+        t += 150;
+        let ack_half = build_client_segment(
+            c_seq,
+            flight_ends[89],
+            ACK,
+            peer_wnd,
+            Some((c_ts, 0)),
+            &[],
+        );
+        c_ts = c_ts.wrapping_add(1);
+        assert_eq!(
+            srv.fast_path_rx_accept_pipelined(slot, t as u32, key, &ack_half),
+            FastPathPipeRxOutcome::FastPureAck {
+                slot,
+                acked_to: flight_ends[89],
+                acked_bytes: 90 * gso_len,
+                acked_segs: 90 * 7,
+                retired_flights: 90,
+                partial_trimmed_bytes: 0,
+                in_flight_segs: 90,
+            }
+        );
+        for _ in 0..20 {
+            let prep = srv
+                .fast_path_tx_multi_prepare_pipelined(
+                    slot,
+                    t,
+                    t as u32,
+                    (t / 1000) as u32,
+                    gso_len,
+                    mss,
+                    false,
+                    true,
+                    0,
+                    0,
+                    0,
+                    &mut hdr,
+                )
+                .unwrap();
+            let FastPathPipeTxOutcome::Fast { seq_end, .. } =
+                srv.fast_path_tx_multi_commit_pipelined(prep)
+            else {
+                panic!("expected refill fast tx");
+            };
+            flight_ends.push(seq_end);
+        }
+        assert_eq!(srv.fast_path_cold_meta[slot as usize].pipe_flights.len(), 110);
+        t += 150;
+        let final_end = *flight_ends.last().unwrap();
+        let ack_end = build_client_segment(c_seq, final_end, ACK, peer_wnd, Some((c_ts, 0)), &[]);
+        assert_eq!(
+            srv.fast_path_rx_accept_pipelined(slot, t as u32, key, &ack_end),
+            FastPathPipeRxOutcome::FastPureAck {
+                slot,
+                acked_to: final_end,
+                acked_bytes: 110 * gso_len,
+                acked_segs: 110 * 7,
+                retired_flights: 110,
+                partial_trimmed_bytes: 0,
+                in_flight_segs: 0,
+            }
+        );
+        assert!(srv.fast_path_slot_hot(slot).unwrap().fast_ok());
+    }
+
+    #[test]
+    fn debug_rack_audit_mixed_scalar_gso_and_partial_acked_gso_handoff() {
+        let mut client_cfg = fast_path_endpoint_config(true, false);
+        client_cfg.connection.sack = true;
+        client_cfg.connection.receive_capacity = 524_288;
+        client_cfg.connection.send_capacity = 524_288;
+
+        let mut srv_cfg = cubic_hystart_server_cfg(true);
+        srv_cfg.connection.cubic_hystart = false;
+
+        let (_c, mut srv, _cid, sid, now) = establish_pair_with_cfg(client_cfg, srv_cfg);
+        let slot = sid.index() as u32;
+        let key = server_key();
+        srv.fast_path_set_max_flight_payload(u16::MAX);
+        srv.fast_path_set_egress(sid, 1, 1480);
+        assert!(srv.fast_path_slot_hot(slot).unwrap().fast_ok());
+
+        let c_seq = srv.fast_path_slot_hot(slot).unwrap().rcv_nxt;
+        let peer_wnd = srv.fast_path_slot_hot(slot).unwrap().peer_wnd_wire;
+        let mss = srv.fast_path_slot_hot(slot).unwrap().mss;
+        assert_eq!(mss, 1448);
+
+        // Ramp cwnd above 64 KiB so all mixed flights fit comfortably in window.
+        let (mut t, mut c_ts) = grow_fast_cwnd_to(
+            &mut srv,
+            slot,
+            key,
+            c_seq,
+            peer_wnd,
+            true,
+            300,
+            now + 5_000,
+            65_536,
+        );
+
+        let mut hdr = [0u8; 32];
+        // F0: GSO 6 x 1448 = 8,688 B at t0
+        let t0 = t;
+        let f0_len = 6 * u32::from(mss);
+        let p0 = srv
+            .fast_path_tx_multi_prepare_pipelined(
+                slot, t0, t0 as u32, (t0 / 1000) as u32, f0_len, mss, false, true, 0, 0, 0, &mut hdr,
+            )
+            .unwrap();
+        let FastPathPipeTxOutcome::Fast { seq_start: f0_s, seq_end: f0_e, .. } =
+            srv.fast_path_tx_multi_commit_pipelined(p0)
+        else {
+            panic!("F0 commit failed");
+        };
+
+        // F1: short scalar 512 B at t1
+        let t1 = t0 + 50;
+        let f1_len = 512u32;
+        let p1 = srv
+            .fast_path_tx_multi_prepare_pipelined(
+                slot, t1, t1 as u32, (t1 / 1000) as u32, f1_len, mss, false, false, 0, 0, 0, &mut hdr,
+            )
+            .unwrap();
+        let FastPathPipeTxOutcome::Fast { seq_start: f1_s, seq_end: f1_e, .. } =
+            srv.fast_path_tx_multi_commit_pipelined(p1)
+        else {
+            panic!("F1 commit failed");
+        };
+
+        // F2: GSO with short tail (3 x 1448 + 400 = 4,744 B) at t2
+        let t2 = t1 + 50;
+        let f2_len = 3 * u32::from(mss) + 400;
+        let p2 = srv
+            .fast_path_tx_multi_prepare_pipelined(
+                slot, t2, t2 as u32, (t2 / 1000) as u32, f2_len, mss, false, true, 0, 0, 0, &mut hdr,
+            )
+            .unwrap();
+        let FastPathPipeTxOutcome::Fast { seq_start: f2_s, seq_end: f2_e, .. } =
+            srv.fast_path_tx_multi_commit_pipelined(p2)
+        else {
+            panic!("F2 commit failed");
+        };
+
+        // F3: full-MSS scalar 1448 B at t3
+        let t3 = t2 + 50;
+        let f3_len = u32::from(mss);
+        let p3 = srv
+            .fast_path_tx_multi_prepare_pipelined(
+                slot, t3, t3 as u32, (t3 / 1000) as u32, f3_len, mss, true, false, 0, 0, 0, &mut hdr,
+            )
+            .unwrap();
+        let FastPathPipeTxOutcome::Fast { seq_start: f3_s, seq_end: f3_e, .. } =
+            srv.fast_path_tx_multi_commit_pipelined(p3)
+        else {
+            panic!("F3 commit failed");
+        };
+
+        // Partial ACK first 2 segments of F0 (leaving 4 x 1448 B of F0 + F1 + F2 + F3).
+        t = t3 + 200;
+        let f0_rem_s = f0_s.wrapping_add(2 * u32::from(mss));
+        let ack_part = build_client_segment(c_seq, f0_rem_s, ACK, peer_wnd, Some((c_ts, 0)), &[]);
+        c_ts = c_ts.wrapping_add(1);
+        assert_eq!(
+            srv.fast_path_rx_accept_pipelined(slot, t as u32, key, &ack_part),
+            FastPathPipeRxOutcome::FastPureAck {
+                slot,
+                acked_to: f0_rem_s,
+                acked_bytes: 2 * u32::from(mss),
+                acked_segs: 2,
+                retired_flights: 0,
+                partial_trimmed_bytes: 2 * u32::from(mss),
+                in_flight_segs: 4,
+            }
+        );
+
+        // Hand off all 4 mixed flights (partial-ACKed GSO + scalar + short-tail GSO + scalar)
+        // to cold Rack: triggers batch-boundary `Rack::verify()` under debug assertions!
+        let buf0 = vec![0x10u8; 4 * usize::from(mss)];
+        let buf1 = vec![0x20u8; f1_len as usize];
+        let buf2 = vec![0x30u8; f2_len as usize];
+        let buf3 = vec![0x40u8; f3_len as usize];
+        let slices = [
+            FastPathFlightSlice {
+                seq_start: f0_rem_s,
+                seq_end: f0_e,
+                payload: &buf0,
+                tx_instant: t0,
+                seg_mss: mss,
+            },
+            FastPathFlightSlice {
+                seq_start: f1_s,
+                seq_end: f1_e,
+                payload: &buf1,
+                tx_instant: t1,
+                seg_mss: 0,
+            },
+            FastPathFlightSlice {
+                seq_start: f2_s,
+                seq_end: f2_e,
+                payload: &buf2,
+                tx_instant: t2,
+                seg_mss: mss,
+            },
+            FastPathFlightSlice {
+                seq_start: f3_s,
+                seq_end: f3_e,
+                payload: &buf3,
+                tx_instant: t3,
+                seg_mss: 0,
+            },
+        ];
+        assert!(srv.fast_path_inject_flights(slot, &slices));
+        assert!(!srv.fast_path_slot_hot(slot).unwrap().fast_ok());
+
+        let (phys_len, logical_len, pipe_bytes, unacked_pkts) = srv.slots[sid.index()]
+            .as_ref()
+            .unwrap()
+            .connection
+            .fast_path_test_rack_shape();
+        let expected_bytes = (buf0.len() + buf1.len() + buf2.len() + buf3.len()) as u32;
+        assert_eq!(phys_len, 4, "mixed flights must import 1:1 into Rack without exploding");
+        assert_eq!(logical_len, 4 + 1 + 4 + 1, "Rack must reserve exact 10 wire-segment slots");
+        assert_eq!(pipe_bytes, expected_bytes);
+        assert_eq!(unacked_pkts, 10);
+        // Minshall `snd_sml` must point to F2's end (short 400 B tail of GSO!).
+        assert_eq!(
+            srv.slots[sid.index()]
+                .as_ref()
+                .unwrap()
+                .connection
+                .fast_path_test_snd_sml(),
+            Seq(f2_e)
+        );
+        #[cfg(debug_assertions)]
+        srv.slots[sid.index()]
+            .as_ref()
+            .unwrap()
+            .connection
+            .fast_path_test_audit_rack();
+
+        // Feed a SACK touching the middle of F2's GSO super-segment + final cumulative ACK
+        // on cold TCP to prove super_extra splits and Rack audit stay clean post-handoff!
+        t += 100;
+        let sack_hdr = Header {
+            source_port: CLIENT_PORT,
+            destination_port: SERVER_PORT,
+            sequence: c_seq,
+            acknowledgment: f0_rem_s,
+            flags: ACK,
+            window: peer_wnd,
+            urgent_pointer: 0,
+        };
+        let mut opts_buf = [0u8; 40];
+        let opt_len = wire::write_options(
+            &Options {
+                timestamps: Some((c_ts, 0)),
+                sack_blocks: [
+                    Some((
+                        f2_s.wrapping_add(u32::from(mss)),
+                        f2_s.wrapping_add(2 * u32::from(mss)),
+                    )),
+                    None,
+                    None,
+                    None,
+                ],
+                ..Options::default()
+            },
+            &mut opts_buf,
+        );
+        c_ts = c_ts.wrapping_add(1);
+        let mut sack_seg = vec![0u8; 20 + opt_len];
+        let n = wire::encode(
+            client_to_server_ip(),
+            sack_hdr,
+            &opts_buf[..opt_len],
+            &[],
+            &mut sack_seg,
+        )
+        .unwrap();
+        sack_seg.truncate(n);
+        srv.input(t, client_to_server_ip(), &sack_seg).unwrap();
+        #[cfg(debug_assertions)]
+        srv.slots[sid.index()]
+            .as_ref()
+            .unwrap()
+            .connection
+            .fast_path_test_audit_rack();
+        assert!(srv.transport_info(sid).unwrap().ledger_valid);
+
+        // Final cumulative ACK clears the entire mixed flight cleanly.
+        t += 100;
+        let ack_all = build_client_segment(c_seq, f3_e, ACK, peer_wnd, Some((c_ts, 0)), &[]);
+        srv.input(t, client_to_server_ip(), &ack_all).unwrap();
+        #[cfg(debug_assertions)]
+        srv.slots[sid.index()]
+            .as_ref()
+            .unwrap()
+            .connection
+            .fast_path_test_audit_rack();
+        assert_eq!(srv.transport_info(sid).unwrap().unacked, 0);
+        assert!(srv.transport_info(sid).unwrap().ledger_valid);
+    }
+
+    #[test]
+    fn cubic_ca_fractional_window_gso_and_single_flight_cwnd_limited_growth() {
+        let mut client_cfg = fast_path_endpoint_config(true, false);
+        client_cfg.connection.mss = 8960;
+        client_cfg.connection.sack = true;
+        client_cfg.connection.receive_capacity = 2 * 1024 * 1024;
+        client_cfg.connection.send_capacity = 2 * 1024 * 1024;
+        client_cfg.max_buffer_bytes = 16 * 1024 * 1024;
+
+        let mut srv_cfg = fast_path_endpoint_config(true, true);
+        srv_cfg.connection.mss = 8960;
+        srv_cfg.connection.sack = true;
+        srv_cfg.connection.congestion_algorithm = crate::CongestionAlgorithm::Cubic;
+        srv_cfg.connection.cubic_hystart = false;
+        srv_cfg.connection.initial_window = crate::InitialWindow::Iw10;
+        srv_cfg.connection.receive_capacity = 2 * 1024 * 1024;
+        srv_cfg.connection.send_capacity = 2 * 1024 * 1024;
+        srv_cfg.max_buffer_bytes = 16 * 1024 * 1024;
+
+        let (_c, mut srv, _cid, sid, now) = establish_pair_with_cfg(client_cfg, srv_cfg);
+        let slot = sid.index() as u32;
+        let key = server_key();
+        let path_mtu_payload: u16 = 8980;
+        srv.fast_path_set_max_flight_payload(u16::MAX);
+        srv.fast_path_set_egress(sid, 1, path_mtu_payload);
+        let hot = *srv.fast_path_slot_hot(slot).unwrap();
+        assert!(hot.fast_ok());
+        let mss = hot.mss;
+        assert_eq!(mss, 8948);
+        let c_seq = hot.rcv_nxt;
+        let peer_wnd = hot.peer_wnd_wire;
+
+        // Part A: Multi-segment GSO in CUBIC Congestion Avoidance with fractional cwnd
+        // (`cwnd % 8948 != 0`). First ramp cwnd to >= 9 * 8948, then induce a real
+        // 3-dupACK SACK loss on 9 full-MSS segments so beta = 0.7 produces fractional
+        // `cwnd = ssthresh = 0.7 * 80_532 = 56_372` (`6 * 8948 < 56_372 < 7 * 8948`).
+        let (mut t, mut c_ts) = grow_fast_cwnd_to(
+            &mut srv,
+            slot,
+            key,
+            c_seq,
+            peer_wnd,
+            true,
+            100,
+            now + 5_000,
+            10 * u32::from(mss),
+        );
+        assert!(srv.fast_path_invalidate_slot(slot).is_some());
+
+        t += 1_000;
+        srv.on_timeout(t, 16).unwrap();
+        let payload9 = vec![0x33u8; 9 * usize::from(mss)];
+        srv.write(sid, &payload9).unwrap();
+        let sent9 = drain_tx_sized(&mut srv, t, 16_384);
+        assert_eq!(sent9.len(), 9);
+        let seg_starts: Vec<u32> = sent9
+            .iter()
+            .map(|(ip, buf)| wire::parse_unchecked(*ip, buf).unwrap().header.sequence)
+            .collect();
+        let s0 = seg_starts[0];
+        let s_end = s0.wrapping_add(payload9.len() as u32);
+
+        // Deliver 3 dupACKs with SACK blocks for segments 1..=3 to enter CUBIC SACK recovery.
+        for dup in 1..=3usize {
+            t += 200;
+            let sack_end = seg_starts[dup].wrapping_add(u32::from(mss));
+            let hdr = Header {
+                source_port: CLIENT_PORT,
+                destination_port: SERVER_PORT,
+                sequence: c_seq,
+                acknowledgment: s0,
+                flags: ACK,
+                window: peer_wnd,
+                urgent_pointer: 0,
+            };
+            let mut opts_buf = [0u8; 40];
+            let opt_len = wire::write_options(
+                &Options {
+                    timestamps: Some((c_ts, 0)),
+                    sack_blocks: [Some((seg_starts[1], sack_end)), None, None, None],
+                    ..Options::default()
+                },
+                &mut opts_buf,
+            );
+            c_ts = c_ts.wrapping_add(1);
+            let mut pkt = vec![0u8; 20 + opt_len];
+            let n = wire::encode(client_to_server_ip(), hdr, &opts_buf[..opt_len], &[], &mut pkt)
+                .unwrap();
+            pkt.truncate(n);
+            srv.input(t, client_to_server_ip(), &pkt).unwrap();
+            let _ = drain_tx_sized(&mut srv, t, 16_384);
+        }
+        // Cumulative ACK exits recovery cleanly into CUBIC Congestion Avoidance.
+        t += 5_000;
+        let ack_recover =
+            build_client_segment(c_seq, s_end, ACK, peer_wnd, Some((c_ts, 0)), &[]);
+        c_ts = c_ts.wrapping_add(1);
+        srv.input(t, client_to_server_ip(), &ack_recover).unwrap();
+
+        let info_ca = srv.transport_info(sid).unwrap();
+        assert_eq!(info_ca.unacked, 0);
+        assert!(
+            info_ca.ssthresh < 9 * u32::from(mss),
+            "CUBIC beta reduction must lower ssthresh (got {})",
+            info_ca.ssthresh
+        );
+        // Recovery exit sets `congestion_avoidance = true` cleanly; once the first
+        // CA round increments `cwnd`, `cwnd % eff_mss != 0` and every subsequent
+        // full-MSS bulk round fills `floor(cwnd / mss) * mss < cwnd`, requiring
+        // `cwnd_limited = true` to avoid freezing CUBIC growth at 0 forever.
+        srv.fast_path_set_egress(sid, 1, path_mtu_payload);
+        assert!(srv.fast_path_slot_hot(slot).unwrap().fast_ok());
+        let mut hdr = [0u8; 32];
+        let mut first_fractional_cwnd: Option<u32> = None;
+        let mut fractional_rounds = 0u32;
+        for round in 0..25u32 {
+            let lim = srv.fast_path_tx_limits(slot, t).unwrap();
+            if lim.cwnd % u32::from(mss) != 0 {
+                first_fractional_cwnd.get_or_insert(lim.cwnd);
+                fractional_rounds += 1;
+            }
+            let full_segs = lim.cwnd / u32::from(mss);
+            assert!(full_segs >= 2);
+            let max_gso_segs = ((u32::from(u16::MAX) - 52) / u32::from(mss)).max(1);
+            let mut rem_segs = full_segs;
+            let mut sent_ranges = Vec::new();
+            while rem_segs > 0 {
+                let take = rem_segs.min(max_gso_segs);
+                let len = take * u32::from(mss);
+                let is_gso = take >= 2;
+                let prep = srv
+                    .fast_path_tx_multi_prepare_pipelined(
+                        slot,
+                        t,
+                        t as u32,
+                        (t / 1000) as u32,
+                        len,
+                        mss,
+                        rem_segs == take,
+                        is_gso,
+                        65_536,
+                        0,
+                        0,
+                        &mut hdr,
+                    )
+                    .unwrap();
+                if rem_segs == take && lim.cwnd % u32::from(mss) != 0 {
+                    assert!(
+                        prep.cwnd_limited,
+                        "fractional CA round {round} must flag cwnd_limited when unsent_after > 0"
+                    );
+                }
+                let FastPathPipeTxOutcome::Fast {
+                    seq_start,
+                    seq_end,
+                    ..
+                } = srv.fast_path_tx_multi_commit_pipelined(prep)
+                else {
+                    panic!("expected fast CA bulk tx");
+                };
+                sent_ranges.push((seq_start, seq_end));
+                rem_segs -= take;
+            }
+            t += 25_000;
+            c_ts = c_ts.wrapping_add(25);
+            for (f_start, f_end) in sent_ranges {
+                let mut pos = f_start;
+                while pos != f_end {
+                    let step = f_end.wrapping_sub(pos).min(u32::from(mss));
+                    pos = pos.wrapping_add(step);
+                    let ack =
+                        build_client_segment(c_seq, pos, ACK, peer_wnd, Some((c_ts, 0)), &[]);
+                    assert!(matches!(
+                        srv.fast_path_rx_accept_pipelined(slot, t as u32, key, &ack),
+                        FastPathPipeRxOutcome::FastPureAck { .. }
+                    ));
+                }
+            }
+        }
+        let first_frac = first_fractional_cwnd
+            .expect("CUBIC CA must reach a fractional cwnd (cwnd % eff_mss != 0)");
+        assert!(fractional_rounds >= 5);
+        let ca_end_cwnd = srv.fast_path_tx_limits(slot, t).unwrap().cwnd;
+        assert!(
+            ca_end_cwnd > first_frac + u32::from(mss),
+            "CUBIC CA fractional window must grow across sustained bulk GSO rounds (first_frac={first_frac}, end={ca_end_cwnd})"
+        );
+
+        // Part B: Single-flight fractional window (`eff_mss < cwnd < 2 * eff_mss`).
+        // Trigger a real RTO (past TLP + RTO) -> cwnd = 1*MSS (8948 B), then send 1 full-MSS
+        // segment, partially ACK 4000 B (-> cwnd = 12,948 B), close the remaining 4948 B while
+        // temporarily rwnd-paused, and reopen rwnd so idle `cwnd = 12,948` (`8948 < cwnd < 2*8948`).
+        assert!(srv.fast_path_invalidate_slot(slot).is_some());
+        t += 1_000;
+        srv.on_timeout(t, 16).unwrap();
+        srv.write(sid, &[0x44u8; 4000]).unwrap();
+        let sent_rto = drain_tx_sized(&mut srv, t, 16_384);
+        assert_eq!(sent_rto.len(), 1);
+        let rto_seg = wire::parse_unchecked(sent_rto[0].0, &sent_rto[0].1).unwrap();
+        // First timeout fires TLP probe; second timeout past RTO drops cwnd to 1 * eff_mss.
+        t += 200_000;
+        srv.on_timeout(t, 16).unwrap();
+        let _ = drain_tx_sized(&mut srv, t, 16_384);
+        t += 2_000_000;
+        srv.on_timeout(t, 16).unwrap();
+        let retx = drain_tx_sized(&mut srv, t, 16_384);
+        assert_eq!(retx.len(), 1);
+        t += 10_000;
+        c_ts = c_ts.wrapping_add(2210);
+        let ack_rto = build_client_segment(
+            c_seq,
+            rto_seg.header.sequence.wrapping_add(4000),
+            ACK,
+            peer_wnd,
+            Some((c_ts, 0)),
+            &[],
+        );
+        srv.input(t, client_to_server_ip(), &ack_rto).unwrap();
+        assert_eq!(srv.transport_info(sid).unwrap().cwnd, u32::from(mss));
+
+        // Send 1 full-MSS segment (flight == cwnd == 8948), partial-ACK 4000 B -> cwnd = 12,948.
+        t += 1_000;
+        srv.on_timeout(t, 16).unwrap();
+        srv.write(sid, &vec![0x55u8; usize::from(mss)]).unwrap();
+        let sent1 = drain_tx_sized(&mut srv, t, 16_384);
+        assert_eq!(sent1.len(), 1);
+        let seg1 = wire::parse_unchecked(sent1[0].0, &sent1[0].1).unwrap();
+        t += 10_000;
+        c_ts = c_ts.wrapping_add(11);
+        let ack_part4k = build_client_segment(
+            c_seq,
+            seg1.header.sequence.wrapping_add(4000),
+            ACK,
+            peer_wnd,
+            Some((c_ts, 0)),
+            &[],
+        );
+        srv.input(t, client_to_server_ip(), &ack_part4k).unwrap();
+        // Finish the remaining 4948 B under a momentarily small advertised window (so CUBIC
+        // pauses growth on that ACK), then restore peer_wnd so idle cwnd stays 12,948 B.
+        t += 1_000;
+        c_ts = c_ts.wrapping_add(1);
+        let ack_rest = build_client_segment(
+            c_seq,
+            seg1.header.sequence.wrapping_add(u32::from(mss)),
+            ACK,
+            1,
+            Some((c_ts, 0)),
+            &[],
+        );
+        srv.input(t, client_to_server_ip(), &ack_rest).unwrap();
+        t += 1_000;
+        c_ts = c_ts.wrapping_add(1);
+        let ack_reopen = build_client_segment(
+            c_seq,
+            seg1.header.sequence.wrapping_add(u32::from(mss)),
+            ACK,
+            peer_wnd,
+            Some((c_ts, 0)),
+            &[],
+        );
+        srv.input(t, client_to_server_ip(), &ack_reopen).unwrap();
+        let info_sub2 = srv.transport_info(sid).unwrap();
+        assert_eq!(info_sub2.unacked, 0);
+        assert!(
+            info_sub2.cwnd > u32::from(mss) && info_sub2.cwnd < 2 * u32::from(mss),
+            "expected eff_mss < cwnd < 2*eff_mss after partial-MSS post-RTO ACK, got {}",
+            info_sub2.cwnd
+        );
+        let sub2_start_cwnd = info_sub2.cwnd;
+
+        srv.fast_path_set_egress(sid, 1, path_mtu_payload);
+        assert!(srv.fast_path_slot_hot(slot).unwrap().fast_ok());
+
+        // App-limited single scalar (`unsent_after = 0`) does NOT set cwnd_limited.
+        let prep_app = srv
+            .fast_path_tx_multi_prepare_pipelined(
+                slot,
+                t,
+                t as u32,
+                (t / 1000) as u32,
+                u32::from(mss),
+                mss,
+                true,
+                false,
+                0,
+                0,
+                0,
+                &mut hdr,
+            )
+            .unwrap();
+        assert!(!prep_app.cwnd_limited);
+
+        // Bulk single scalar (`unsent_after = 65_536`) in `eff_mss < cwnd < 2*eff_mss`
+        // MUST set `cwnd_limited = true`, enter `PIPE_SLOT_CC_ACTIVE` on commit even
+        // with `in_flight_segs == 1 && seg_count == 1`, and grow `cwnd` on ACK!
+        let prep_bulk = srv
+            .fast_path_tx_multi_prepare_pipelined(
+                slot,
+                t,
+                t as u32,
+                (t / 1000) as u32,
+                u32::from(mss),
+                mss,
+                false,
+                false,
+                65_536,
+                0,
+                0,
+                &mut hdr,
+            )
+            .unwrap();
+        assert!(prep_bulk.cwnd_limited);
+        assert_eq!(prep_bulk.seg_count, 1);
+        assert_eq!(prep_bulk.in_flight_segs, 1);
+        let FastPathPipeTxOutcome::Fast { seq_end, .. } =
+            srv.fast_path_tx_multi_commit_pipelined(prep_bulk)
+        else {
+            panic!("expected fast single-flight jumbo commit");
+        };
+        assert!(
+            pipe_slot_cc_active(srv.fast_path_slot_hot(slot).unwrap()),
+            "cwnd_limited single-flight jumbo TX must activate PIPE_SLOT_CC_ACTIVE"
+        );
+        t += 10_000;
+        c_ts = c_ts.wrapping_add(10);
+        let ack_sub2 = build_client_segment(c_seq, seq_end, ACK, peer_wnd, Some((c_ts, 0)), &[]);
+        assert!(matches!(
+            srv.fast_path_rx_accept_pipelined(slot, t as u32, key, &ack_sub2),
+            FastPathPipeRxOutcome::FastPureAck { .. }
+        ));
+        let sub2_end_cwnd = srv.fast_path_tx_limits(slot, t).unwrap().cwnd;
+        assert!(
+            sub2_end_cwnd > sub2_start_cwnd,
+            "single-flight cwnd_limited jumbo TX must grow cwnd (start={sub2_start_cwnd}, end={sub2_end_cwnd})"
         );
     }
 }

@@ -17784,12 +17784,13 @@ impl Connection {
     /// instructions before route/neighbor/egress preparation so ineligible or
     /// mid-flight cold connections pay zero egress-lookup cost.
     #[inline]
-    pub(crate) fn fast_path_eligible_quick(&self) -> bool {
+    pub(crate) fn fast_path_eligible_quick(&self, max_payload_per_flight: u16) -> bool {
         if self.state != State::Established
             || !self.handshake_complete
             || self.shutdown
             || self.read_closed
             || self.ip_header_len != 20
+            || max_payload_per_flight == 0
             || !matches!(
                 (self.ip.source, self.ip.destination),
                 (core::net::IpAddr::V4(_), core::net::IpAddr::V4(_))
@@ -17839,21 +17840,27 @@ impl Connection {
         {
             return false;
         }
-        let eff_mss = self.mss.min(usize::from(u16::MAX)) as u32;
+        let opt_len: usize = if self.timestamps { 12 } else { 0 };
+        let configured_limit = self
+            .configured_path_payload_limit()
+            .saturating_sub(20 + opt_len);
+        let eff_mss = self
+            .mss
+            .min(configured_limit)
+            .min(usize::from(u16::MAX)) as u16;
         let peer_shift = if self.scaling { self.peer_scale } else { 0 };
-        let fast_mss = eff_mss.min(u32::from(crate::fast_path::FAST_PATH_RETX_SLOT_BYTES));
         let max_fast_window =
-            u32::from(crate::fast_path::FAST_PATH_MAX_PIPE_FLIGHT).saturating_mul(fast_mss);
+            crate::fast_path::fast_path_max_window(eff_mss, max_payload_per_flight);
         let eff_send_window = self
             .congestion
             .cwnd()
             .min(self.snd_wnd)
             .min(self.send.capacity().min(u32::MAX as usize) as u32);
         if eff_mss == 0
-            || self.snd_wnd < eff_mss
+            || self.snd_wnd < u32::from(eff_mss)
             || (self.snd_wnd >> peer_shift) > u32::from(u16::MAX)
-            || self.congestion.cwnd() < eff_mss
-            || self.send.capacity() < eff_mss as usize
+            || self.congestion.cwnd() < u32::from(eff_mss)
+            || self.send.capacity() < usize::from(eff_mss)
             || eff_send_window > max_fast_window
         {
             return false;
@@ -17993,15 +18000,15 @@ impl Connection {
             u32::from(eff_mss)
         };
         let peer_shift = if self.scaling { self.peer_scale } else { 0 };
-        let fast_mss = u32::from(eff_mss.min(crate::fast_path::FAST_PATH_RETX_SLOT_BYTES));
         let max_fast_window =
-            u32::from(crate::fast_path::FAST_PATH_MAX_PIPE_FLIGHT).saturating_mul(fast_mss);
+            crate::fast_path::fast_path_max_window(eff_mss, max_payload_per_flight);
         let eff_send_window = self
             .congestion
             .cwnd()
             .min(self.snd_wnd)
             .min(self.send.capacity().min(u32::MAX as usize) as u32);
         if eff_mss == 0
+            || max_payload_per_flight == 0
             || self.snd_wnd < u32::from(eff_mss)
             || (self.snd_wnd >> peer_shift) > u32::from(u16::MAX)
             || self.congestion.cwnd() < min_cwnd
@@ -18020,13 +18027,15 @@ impl Connection {
         if old_wnd > candidate_bytes || old_wnd < u32::from(eff_mss) {
             return false;
         }
-        let per_flight_limit =
-            crate::fast_path::fast_path_flight_payload_limit(eff_mss, max_payload_per_flight);
+        let allow_gso =
+            crate::fast_path::fast_path_allows_gso_flights(eff_mss, max_payload_per_flight);
         self.rack.can_extract_clean_flights_quick(
             self.snd_una,
             self.snd_nxt,
             max_flights,
-            per_flight_limit,
+            eff_mss,
+            max_payload_per_flight,
+            allow_gso,
         )
     }
 
@@ -18081,9 +18090,8 @@ impl Connection {
             .mss
             .min(configured_limit)
             .min(usize::from(u16::MAX)) as u16;
-        let fast_mss = u32::from(eff_mss.min(crate::fast_path::FAST_PATH_RETX_SLOT_BYTES));
         let max_fast_window =
-            u32::from(crate::fast_path::FAST_PATH_MAX_PIPE_FLIGHT).saturating_mul(fast_mss);
+            crate::fast_path::fast_path_max_window(eff_mss, max_payload_per_flight);
         let eff_send_window = self
             .congestion
             .cwnd()
@@ -18206,13 +18214,15 @@ impl Connection {
             {
                 return Some(R::SendOrFlightIneligible);
             }
-            let per_flight_limit =
-                crate::fast_path::fast_path_flight_payload_limit(eff_mss, max_payload_per_flight);
+            let allow_gso =
+                crate::fast_path::fast_path_allows_gso_flights(eff_mss, max_payload_per_flight);
             if !self.rack.can_extract_clean_flights_quick(
                 self.snd_una,
                 self.snd_nxt,
                 max_flights,
-                per_flight_limit,
+                eff_mss,
+                max_payload_per_flight,
+                allow_gso,
             ) {
                 return Some(R::SendOrFlightIneligible);
             }
@@ -18229,6 +18239,7 @@ impl Connection {
 
     /// Evaluate all RPC fast-path eligibility invariants and build a 64-byte
     /// [`crate::HotFastPathConn`] snapshot plus cold graduation metadata when eligible.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn fast_path_candidate(
         &self,
         neigh_id: u16,
@@ -18237,6 +18248,7 @@ impl Connection {
         rto_min_16us: u16,
         ack_floor_quarter_us: u32,
         defer_pending_ack: bool,
+        max_payload_per_flight: u16,
     ) -> Option<(crate::HotFastPathConn, crate::fast_path::FastPathCandidateMeta)> {
         self.fast_path_build_hot_candidate(
             neigh_id,
@@ -18246,6 +18258,7 @@ impl Connection {
             ack_floor_quarter_us,
             defer_pending_ack,
             false,
+            max_payload_per_flight,
         )
     }
 
@@ -18259,6 +18272,7 @@ impl Connection {
         ack_floor_quarter_us: u32,
         defer_pending_ack: bool,
         allow_live_flights: bool,
+        max_payload_per_flight: u16,
     ) -> Option<(crate::HotFastPathConn, crate::fast_path::FastPathCandidateMeta)> {
         use crate::fast_path::{
             HotFastPathConn, FAST_PATH_OK, FAST_PATH_FLAG_ADAPTIVE_ACK, FAST_PATH_FLAG_ATO_AT_FLOOR,
@@ -18413,15 +18427,15 @@ impl Connection {
         } else {
             u32::from(eff_mss)
         };
-        let fast_mss = u32::from(eff_mss.min(crate::fast_path::FAST_PATH_RETX_SLOT_BYTES));
         let max_fast_window =
-            u32::from(crate::fast_path::FAST_PATH_MAX_PIPE_FLIGHT).saturating_mul(fast_mss);
+            crate::fast_path::fast_path_max_window(eff_mss, max_payload_per_flight);
         let eff_send_window = self
             .congestion
             .cwnd()
             .min(self.snd_wnd)
             .min(self.send.capacity().min(u32::MAX as usize) as u32);
         if eff_mss == 0
+            || max_payload_per_flight == 0
             || self.snd_wnd < u32::from(eff_mss)
             || self.congestion.cwnd() < min_cwnd
             || self.send.capacity() < usize::from(eff_mss)
@@ -18614,6 +18628,7 @@ impl Connection {
             ack_floor_quarter_us,
             true,
             true,
+            max_payload_per_flight,
         )?;
         let flight_bytes = self.snd_nxt.distance_from(self.snd_una) as usize;
         if flight_bytes == 0 {
@@ -18622,11 +18637,14 @@ impl Connection {
         if flight_bytes > payload_buf.len() || out_flights.is_empty() {
             return None;
         }
-        let max_len = crate::fast_path::fast_path_flight_payload_limit(hot.mss, max_payload_per_flight);
+        let allow_gso =
+            crate::fast_path::fast_path_allows_gso_flights(hot.mss, max_payload_per_flight);
         let count = self.rack.extract_clean_original_flights(
             self.snd_una,
             self.snd_nxt,
-            max_len,
+            hot.mss,
+            max_payload_per_flight,
+            allow_gso,
             payload_buf.len(),
             out_flights,
         )?;
@@ -18780,7 +18798,7 @@ impl Connection {
     }
 
     /// Mirror `Connection::account_data_flight` + `on_startup_sent` for one
-    /// multi-in-flight pipelined fast-path TX segment.
+    /// multi-in-flight pipelined fast-path TX segment or GSO super-segment.
     #[inline]
     pub(crate) fn fast_path_on_pipelined_tx(
         &mut self,
@@ -18788,8 +18806,9 @@ impl Connection {
         flight_after: u32,
         new_snd_nxt: Seq,
         cwnd_limited: bool,
+        paced: bool,
     ) -> u32 {
-        self.congestion.on_startup_sent(new_snd_nxt, false);
+        self.congestion.on_startup_sent(new_snd_nxt, paced);
         self.congestion
             .on_data_sent(now, flight_after, new_snd_nxt, cwnd_limited);
         self.congestion.cwnd()
@@ -18825,7 +18844,7 @@ impl Connection {
         srtt_var_ticks: Option<(u64, u64)>,
         rtt_sample_after: Instant,
         rtt_updated: bool,
-    ) -> u32 {
+    ) -> (u32, u32) {
         if rtt_updated && let Some((srtt, var)) = srtt_var_ticks {
             self.rtt.sync_from_fast(srtt, var);
             self.rtt_sample_after = rtt_sample_after;
@@ -18844,7 +18863,7 @@ impl Connection {
             .then(|| crate::hystart::StartupAck {
                 rtt: raw_rtt_ticks,
                 snd_nxt,
-                paced: false,
+                paced: self.pacing_enabled(),
             });
         let flight_after = snd_nxt.distance_from(ack);
         if flight_after == 0 {
@@ -18863,7 +18882,7 @@ impl Connection {
             ep.open = false;
             self.iw_open = false;
         }
-        self.congestion.cwnd()
+        (self.congestion.cwnd(), self.congestion.ssthresh())
     }
 
     /// Record a fast-path minimum RTT sample directly into RACK's sliding window
@@ -19351,12 +19370,15 @@ impl Connection {
         };
         let last = flights.last().unwrap();
         let mut total_bytes = 0usize;
+        let mut total_wire_segs = 0usize;
         let mut expect_seq = first.seq_start;
         for f in flights {
             let flen = f.payload.len();
+            let segs = f.wire_seg_count();
             if flen == 0
                 || f.seq_start != expect_seq
                 || flen != Seq(f.seq_end).distance_from(Seq(f.seq_start)) as usize
+                || (f.gso_size() != 0 && segs > usize::from(u16::MAX))
             {
                 return Err((old_charge, old_charge));
             }
@@ -19364,7 +19386,11 @@ impl Connection {
             let Some(next_total) = total_bytes.checked_add(flen) else {
                 return Err((old_charge, old_charge));
             };
+            let Some(next_segs) = total_wire_segs.checked_add(segs) else {
+                return Err((old_charge, old_charge));
+            };
             total_bytes = next_total;
+            total_wire_segs = next_segs;
         }
         if total_bytes == 0
             || total_bytes > self.send.capacity()
@@ -19379,9 +19405,10 @@ impl Connection {
         }
 
         // Combined ledger requirement: cover BOTH byte-based ledger growth AND
-        // every individual fast-path flight entry (up to 1024 small replies) + SPARE.
+        // every pre-reserved wire segment slot across all scalar + GSO flights
+        // (so `Rack::len() == intervals.len() + super_extra <= capacity`) + SPARE.
         let (byte_wanted, byte_target) = self.ledger_growth(total_bytes);
-        let flight_needed = flights.len().saturating_add(SPARE);
+        let flight_needed = total_wire_segs.saturating_add(SPARE);
         let wanted_ledgers = byte_wanted.max(flight_needed);
         let target_ledgers = byte_target.max(
             flight_needed
@@ -19500,18 +19527,30 @@ impl Connection {
         let tcp_hdr_len = if self.timestamps { 32u32 } else { 20u32 };
         let snd_wnd = self.snd_wnd;
         let mut rack_flight = 0u32;
-        self.rack.record_submitted_originals_batch(flights.iter().map(|f| {
+        self.rack.record_submitted_flights_batch(flights.iter().map(|f| {
             let flen = f.payload.len() as u32;
             rack_flight = rack_flight.wrapping_add(flen);
             let in_window = rack_flight <= snd_wnd;
-            (Seq(f.seq_start), Seq(f.seq_end), f.tx_instant, in_window)
+            (
+                Seq(f.seq_start),
+                Seq(f.seq_end),
+                f.gso_size(),
+                f.tx_instant,
+                in_window,
+            )
         }));
         let mut running_flight = 0u32;
         for f in flights {
             let flen = f.payload.len() as u32;
+            let gso_size = f.gso_size();
             running_flight = running_flight.wrapping_add(flen);
             if let Some(p) = &mut self.cold.pmtud {
-                let ip_len = u32::from(self.ip_header_len) + tcp_hdr_len + flen;
+                let wire_seg_len = if gso_size != 0 {
+                    u32::from(gso_size)
+                } else {
+                    flen
+                };
+                let ip_len = u32::from(self.ip_header_len) + tcp_hdr_len + wire_seg_len;
                 p.record_fast_flight_if_absent(
                     Seq(f.seq_start),
                     Seq(f.seq_end),
@@ -19529,7 +19568,13 @@ impl Connection {
                     running_flight >= self.congestion.cwnd(),
                 );
             }
-            if f.payload.len() < self.mss {
+            let tail_len = if gso_size != 0 {
+                let rem = flen % u32::from(gso_size);
+                if rem == 0 { u32::from(gso_size) } else { rem }
+            } else {
+                flen
+            };
+            if (tail_len as usize) < self.mss {
                 self.snd_sml = Seq(f.seq_end);
             }
         }
@@ -19908,6 +19953,26 @@ impl Connection {
     #[cfg(test)]
     pub(crate) fn fast_path_test_ack_quick(&self) -> u8 {
         self.ack_quick
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fast_path_test_rack_shape(&self) -> (usize, usize, u32, u32) {
+        (
+            self.rack.physical_len(),
+            self.rack.len(),
+            self.rack.pipe(),
+            self.rack.packet_counts().unacked,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fast_path_test_snd_sml(&self) -> Seq {
+        self.snd_sml
+    }
+
+    #[cfg(all(test, debug_assertions))]
+    pub(crate) fn fast_path_test_audit_rack(&self) {
+        self.rack.audit_test_flight();
     }
 }
 

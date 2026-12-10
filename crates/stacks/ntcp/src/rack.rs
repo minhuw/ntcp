@@ -841,7 +841,7 @@ impl Rack {
 
     // Physical interval entries currently stored (1 per compressed super-segment).
     #[inline]
-    fn physical_len(&self) -> usize {
+    pub(crate) fn physical_len(&self) -> usize {
         if self.departure.is_single() {
             1
         } else {
@@ -1364,9 +1364,13 @@ impl Rack {
     }
 
     #[inline(always)]
-    fn is_clean_original_interval(r: &Interval, max_payload_per_flight: u16) -> bool {
-        if r.is_super()
-            || !r.end.after(r.start)
+    fn is_clean_original_interval(
+        r: &Interval,
+        eff_mss: u16,
+        max_payload_per_flight: u16,
+        allow_gso: bool,
+    ) -> bool {
+        if !r.end.after(r.start)
             || r.retransmitted
             || r.sacked
             || r.original_lost
@@ -1385,29 +1389,41 @@ impl Rack {
                     | DIAGNOSTIC_RETRY
                     | DIAGNOSTIC_LOST))
                 != 0
-            || r.start != r.original_start
-            || r.end != r.original_end
+            || r.start != r.original_wire_start
+            || r.end != r.original_wire_end
             || r.start != r.transmission_start
             || r.end != r.transmission_end
         {
             return false;
         }
         let seg_len = r.end.distance_from(r.start);
-        seg_len != 0 && seg_len <= u32::from(max_payload_per_flight)
+        if r.is_super() {
+            allow_gso
+                && r.gso_size != 0
+                && r.gso_size <= eff_mss
+                && seg_len > u32::from(r.gso_size)
+                && seg_len <= u32::from(max_payload_per_flight)
+        } else {
+            let scalar_cap = u32::from(eff_mss.min(max_payload_per_flight));
+            seg_len != 0 && seg_len <= scalar_cap
+        }
     }
 
     /// Exact O(1)-first pre-check whether `self` currently holds at most
-    /// `max_flights` clean, unsplit, non-GSO, never-retransmitted/SACKed/lost
-    /// original single-segment flights covering `[snd_una, snd_nxt)` with every
-    /// flight `<= max_payload_per_flight` bytes. Guarantees zero false positives
-    /// against [`Rack::extract_clean_original_flights`].
+    /// `max_flights` clean, unsplit, never-retransmitted/SACKed/lost original
+    /// flights covering `[snd_una, snd_nxt)` — scalar segments
+    /// `<= min(eff_mss, max_payload_per_flight)` and (when `allow_gso` is true)
+    /// GSO super-segments `<= max_payload_per_flight` with `gso_size <= eff_mss`.
+    /// Guarantees zero false positives against [`Rack::extract_clean_original_flights`].
     #[inline]
     pub(crate) fn can_extract_clean_flights_quick(
         &self,
         snd_una: Seq,
         snd_nxt: Seq,
         max_flights: u16,
+        eff_mss: u16,
         max_payload_per_flight: u16,
+        allow_gso: bool,
     ) -> bool {
         let flight_bytes = snd_nxt.distance_from(snd_una);
         if flight_bytes == 0 {
@@ -1415,20 +1431,33 @@ impl Rack {
         }
         if !self.valid()
             || self.deadline.is_some()
-            || self.super_extra != 0
+            || (!allow_gso && self.super_extra != 0)
             || max_flights == 0
+            || eff_mss == 0
             || max_payload_per_flight == 0
         {
             return false;
         }
         if let Some(s) = self.single() {
-            return s.gso_segs == 1
-                && s.start == snd_una
-                && s.end == snd_nxt
-                && s.sent >= self.sample_floor
-                && flight_bytes <= u32::from(max_payload_per_flight);
+            if s.start != snd_una || s.end != snd_nxt || s.sent < self.sample_floor {
+                return false;
+            }
+            return if s.is_super() {
+                allow_gso
+                    && s.gso_size != 0
+                    && s.gso_size <= eff_mss
+                    && flight_bytes > u32::from(s.gso_size)
+                    && flight_bytes <= u32::from(max_payload_per_flight)
+            } else {
+                flight_bytes <= u32::from(eff_mss.min(max_payload_per_flight))
+            };
         }
         let len = self.intervals.len();
+        let max_entry_bytes = if allow_gso {
+            u64::from(max_payload_per_flight)
+        } else {
+            u64::from(eff_mss.min(max_payload_per_flight))
+        };
         if len == 0
             || len > usize::from(max_flights)
             || self.tally.packets.sacked != 0
@@ -1436,7 +1465,7 @@ impl Rack {
             || self.tally.packets.retransmitted != 0
             || self.tally.lost != 0
             || self.tally.ptb_lost != 0
-            || u64::from(flight_bytes) > (len as u64).saturating_mul(u64::from(max_payload_per_flight))
+            || u64::from(flight_bytes) > (len as u64).saturating_mul(max_entry_bytes)
         {
             return false;
         }
@@ -1446,30 +1475,43 @@ impl Rack {
             || last.end != snd_nxt
             || first.sent < self.sample_floor
             || last.sent < first.sent
-            || !Self::is_clean_original_interval(first, max_payload_per_flight)
-            || !Self::is_clean_original_interval(last, max_payload_per_flight)
+            || !Self::is_clean_original_interval(first, eff_mss, max_payload_per_flight, allow_gso)
+            || !Self::is_clean_original_interval(last, eff_mss, max_payload_per_flight, allow_gso)
         {
             return false;
         }
         if len <= 2 {
             return len == 1 || first.end == last.start;
         }
-        self.can_extract_clean_flights_middle(len, max_payload_per_flight)
+        self.can_extract_clean_flights_middle(len, eff_mss, max_payload_per_flight, allow_gso)
     }
 
     #[cold]
     #[inline(never)]
-    fn can_extract_clean_flights_middle(&self, len: usize, max_payload_per_flight: u16) -> bool {
+    fn can_extract_clean_flights_middle(
+        &self,
+        len: usize,
+        eff_mss: u16,
+        max_payload_per_flight: u16,
+        allow_gso: bool,
+    ) -> bool {
         let max_len = u32::from(max_payload_per_flight);
+        let scalar_cap = u32::from(eff_mss.min(max_payload_per_flight));
         if self.intervals.originals == len && self.ptb_some_len == 0 && !self.ptb_some_all {
-            // `originals == len` and `super_extra == 0` already prove contiguity,
-            // monotonic departure times, and clean scalar flags for all intervals.
+            // `originals == len` already proves contiguity, monotonic departure
+            // times, committed original flags, and intact wire boundaries.
             for r in self.intervals.range(1, len - 1) {
                 let seg_len = r.end.distance_from(r.start);
-                if seg_len == 0
-                    || seg_len > max_len
-                    || r.start != r.original_start
-                    || r.end != r.original_end
+                let size_ok = if r.is_super() {
+                    allow_gso
+                        && r.gso_size != 0
+                        && r.gso_size <= eff_mss
+                        && seg_len > u32::from(r.gso_size)
+                        && seg_len <= max_len
+                } else {
+                    seg_len != 0 && seg_len <= scalar_cap
+                };
+                if !size_ok
                     || !r.timestamp_eligible()
                     || r.loss_response_pending()
                     || r.successful_retries != 0
@@ -1485,7 +1527,7 @@ impl Rack {
         for r in self.intervals.range(1, len - 1) {
             if r.start != expect_seq
                 || r.sent < prev_sent
-                || !Self::is_clean_original_interval(r, max_payload_per_flight)
+                || !Self::is_clean_original_interval(r, eff_mss, max_payload_per_flight, allow_gso)
             {
                 return false;
             }
@@ -1496,17 +1538,22 @@ impl Rack {
         expect_seq == last.start && last.sent >= prev_sent
     }
 
-    /// Read-only extraction of all clean live original single-segment intervals
-    /// covering `[snd_una, snd_nxt)` into `out`. Returns `Some(count)` only when
-    /// every byte in `[snd_una, snd_nxt)` is represented by contiguous, unsplit,
-    /// non-GSO, non-retransmitted, non-SACKed, non-FIN/SYN/PTB original segments
-    /// each `<= max_payload_per_flight` bytes with monotonic departure instants
+    /// Read-only extraction of all clean live original flights covering
+    /// `[snd_una, snd_nxt)` into `out`. Returns `Some(count)` only when every
+    /// byte in `[snd_una, snd_nxt)` is represented by contiguous, unsplit,
+    /// non-retransmitted, non-SACKed, non-FIN/SYN/PTB original flights —
+    /// scalar segments `<= min(eff_mss, max_payload_per_flight)` and (when
+    /// `allow_gso` is true) GSO super-segments `<= max_payload_per_flight` with
+    /// `gso_size <= eff_mss` — with monotonic departure instants
     /// `>= sample_floor` and total bytes `<= max_payload_bytes`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn extract_clean_original_flights(
         &self,
         snd_una: Seq,
         snd_nxt: Seq,
+        eff_mss: u16,
         max_payload_per_flight: u16,
+        allow_gso: bool,
         max_payload_bytes: usize,
         out: &mut [crate::FastPathExtractedFlight],
     ) -> Option<usize> {
@@ -1516,28 +1563,44 @@ impl Rack {
         }
         if !self.valid()
             || self.deadline.is_some()
-            || self.super_extra != 0
+            || (!allow_gso && self.super_extra != 0)
+            || eff_mss == 0
             || max_payload_per_flight == 0
             || (flight_bytes as usize) > max_payload_bytes
         {
             return None;
         }
         if let Some(s) = self.single() {
-            if s.gso_segs != 1
-                || out.is_empty()
+            if out.is_empty()
                 || s.start != snd_una
                 || s.end != snd_nxt
                 || s.sent < self.sample_floor
-                || flight_bytes > u32::from(max_payload_per_flight)
             {
                 return None;
             }
+            let seg_mss = if s.is_super() {
+                if !allow_gso
+                    || s.gso_size == 0
+                    || s.gso_size > eff_mss
+                    || flight_bytes <= u32::from(s.gso_size)
+                    || flight_bytes > u32::from(max_payload_per_flight)
+                {
+                    return None;
+                }
+                s.gso_size
+            } else {
+                if flight_bytes > u32::from(eff_mss.min(max_payload_per_flight)) {
+                    return None;
+                }
+                flight_bytes as u16
+            };
             out[0] = crate::FastPathExtractedFlight {
                 seq_start: s.start.0,
                 seq_end: s.end.0,
                 tx_instant: s.sent,
                 payload_offset: 0,
                 payload_len: flight_bytes as u16,
+                seg_mss,
             };
             return Some(1);
         }
@@ -1558,17 +1621,23 @@ impl Rack {
         for (i, r) in self.intervals.iter().enumerate() {
             if r.start != expect_seq
                 || r.sent < prev_sent
-                || !Self::is_clean_original_interval(r, max_payload_per_flight)
+                || !Self::is_clean_original_interval(r, eff_mss, max_payload_per_flight, allow_gso)
             {
                 return None;
             }
             let seg_len = r.end.distance_from(r.start);
+            let seg_mss = if r.is_super() {
+                r.gso_size
+            } else {
+                seg_len as u16
+            };
             out[i] = crate::FastPathExtractedFlight {
                 seq_start: r.start.0,
                 seq_end: r.end.0,
                 tx_instant: r.sent,
                 payload_offset: offset,
                 payload_len: seg_len as u16,
+                seg_mss,
             };
             offset = offset.checked_add(seg_len)?;
             expect_seq = r.end;
@@ -2982,17 +3051,33 @@ impl Rack {
         self.record::<true, STAGED>(start, end, now, false, originally_in_window)
     }
 
-    /// Record a batch of submitted original segments in O(N), running full
-    /// ledger invariant verification once at the batch boundary (while retaining
-    /// immediate verification on any non-clean append path).
+    /// Record a batch of submitted original flights (scalar segments with
+    /// `gso_size == 0` and GSO super-segments with `gso_size > 0`) 1:1 in O(N),
+    /// running full ledger invariant verification once at the batch boundary
+    /// (while retaining immediate verification on any non-clean append path).
     #[cold]
     #[inline(never)]
-    pub(crate) fn record_submitted_originals_batch<I>(&mut self, items: I)
+    pub(crate) fn record_submitted_flights_batch<I>(&mut self, items: I)
     where
-        I: IntoIterator<Item = (Seq, Seq, u64, bool)>,
+        I: IntoIterator<Item = (Seq, Seq, u16, u64, bool)>,
     {
-        for (start, end, now, originally_in_window) in items {
-            self.record_submitted_original_inner::<true>(start, end, now, originally_in_window);
+        for (start, end, gso_size, now, originally_in_window) in items {
+            if gso_size == 0 || end.distance_from(start) <= u32::from(gso_size) {
+                self.record_submitted_original_inner::<true>(
+                    start,
+                    end,
+                    now,
+                    originally_in_window,
+                );
+            } else {
+                self.record_submitted_group_inner::<true>(
+                    start,
+                    end,
+                    u32::from(gso_size),
+                    now,
+                    originally_in_window,
+                );
+            }
         }
         self.verify();
     }
@@ -3013,9 +3098,25 @@ impl Rack {
         now: u64,
         originally_in_window: bool,
     ) -> bool {
+        self.record_submitted_group_inner::<false>(start, end, gso_size, now, originally_in_window)
+    }
+
+    fn record_submitted_group_inner<const STAGED: bool>(
+        &mut self,
+        start: Seq,
+        end: Seq,
+        gso_size: u32,
+        now: u64,
+        originally_in_window: bool,
+    ) -> bool {
         let bytes = end.distance_from(start);
         if gso_size == 0 || bytes <= gso_size {
-            return self.record_submitted_original(start, end, now, originally_in_window);
+            return self.record_submitted_original_inner::<STAGED>(
+                start,
+                end,
+                now,
+                originally_in_window,
+            );
         }
         let segs = bytes.div_ceil(gso_size);
         if gso_size > u32::from(u16::MAX) || segs > u32::from(u16::MAX) {
@@ -3069,7 +3170,9 @@ impl Rack {
                         gso_size: gso_size16,
                     };
                     self.mark_dirty(start, end);
-                    self.verify();
+                    if !STAGED {
+                        self.verify();
+                    }
                     return true;
                 };
                 let from = previous.last_seg_start();
@@ -3090,7 +3193,7 @@ impl Rack {
                 self.intervals.originals = self.intervals.len();
                 self.mark_dirty(from, end);
                 #[cfg(debug_assertions)]
-                {
+                if !STAGED {
                     debug_assert!(!self.departure.is_single());
                     debug_assert_eq!(self.intervals.originals, index + 1);
                     debug_assert_eq!(self.intervals.len(), index + 1);

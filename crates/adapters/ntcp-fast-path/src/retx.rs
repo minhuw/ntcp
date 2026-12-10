@@ -502,6 +502,7 @@ impl FastPathRetxRing {
             seq_end: owner.seq_end,
             payload: &self.payloads[idx][..usize::from(owner.payload_len)],
             tx_instant: owner.tx_instant,
+            seg_mss: 0,
         }
     }
 

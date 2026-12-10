@@ -607,13 +607,7 @@ impl Owner {
             return false;
         }
         payload_buf.resize(buf_len, 0);
-        let mut extracted = [FastPathExtractedFlight {
-            seq_start: 0,
-            seq_end: 0,
-            tx_instant: 0,
-            payload_offset: 0,
-            payload_len: 0,
-        }; FAST_REGRADUATE_MAX_FLIGHTS];
+        let mut extracted = [FastPathExtractedFlight::default(); FAST_REGRADUATE_MAX_FLIGHTS];
         let graduated = self.endpoint.fast_path_graduate_with_cold_flights(
             cid,
             neigh_id,
@@ -1679,6 +1673,7 @@ impl Owner {
                         eff_mss as u16,
                         push_end,
                         true,
+                        unsent_len.saturating_sub(gso_total).min(u32::MAX as usize) as u32,
                         unread_truesize,
                         unread_segs,
                         &mut tcp_hdr,
@@ -1845,6 +1840,7 @@ impl Owner {
                 eff_mss as u16,
                 push_end,
                 false,
+                unsent_len.saturating_sub(seg_len).min(u32::MAX as usize) as u32,
                 unread_truesize,
                 unread_segs,
                 &mut tcp_hdr,

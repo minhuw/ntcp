@@ -4183,6 +4183,7 @@ impl<P: PacketIo> Network<P> {
                                         acked_bytes,
                                         in_flight_segs,
                                         need_immediate_ack,
+                                        ..
                                     } => {
                                         let frame_payload_off =
                                             FAST_PATH_ETH_IPV4_LEN + usize::from(payload_offset);
@@ -4294,6 +4295,7 @@ impl<P: PacketIo> Network<P> {
                                         acked_to,
                                         acked_bytes,
                                         in_flight_segs,
+                                        ..
                                     } => {
                                         if acked_bytes != 0 {
                                             let wake_writer = {
@@ -6863,6 +6865,7 @@ impl<P: PacketIo> Network<P> {
                                             acked_bytes,
                                             in_flight_segs,
                                             need_immediate_ack,
+                                            ..
                                         } => {
                                             let frame_payload_off =
                                                 FAST_PATH_ETH_IPV4_LEN + usize::from(payload_offset);
@@ -6952,6 +6955,7 @@ impl<P: PacketIo> Network<P> {
                                             acked_to,
                                             acked_bytes,
                                             in_flight_segs,
+                                            ..
                                         } => {
                                             if acked_bytes != 0 {
                                                 let wake_writer = {
@@ -9399,6 +9403,7 @@ impl<P: PacketIo> Network<P> {
                         eff_mss as u16,
                         push_end,
                         true,
+                        unsent_len.saturating_sub(gso_total).min(u32::MAX as usize) as u32,
                         unread_rx_truesize,
                         unread_rx_segs,
                         tcp_hdr,
@@ -9595,6 +9600,7 @@ impl<P: PacketIo> Network<P> {
                     eff_mss as u16,
                     push_end,
                     false,
+                    unsent_len.saturating_sub(seg_len).min(u32::MAX as usize) as u32,
                     unread_rx_truesize,
                     unread_rx_segs,
                     tcp_hdr,
