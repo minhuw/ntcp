@@ -598,11 +598,14 @@ pub struct Network<P: PacketIo> {
     /// Inline fast-path activation flag mirrored from `self.fast_path` so unsupported
     /// or idle networks never dereference `Box<FastPathState>` on hot paths.
     fast_path_active_flag: bool,
-    /// Inline fast-path `drive()` dispatch flag: true while any flow is on `FAST_PATH_OK`
-    /// or residual fast-path queues/rings/handoffs exist; cleared by `drive_fast_enabled`
-    /// once all fast flows demote and drain so cold `drive()` dispatches directly to
-    /// `drive_ethernet_ordinary` in one scalar byte test (zero `Box` loads, zero AVX-512).
-    fast_path_drive_active: bool,
+    /// Inline fast-path `drive()` dispatch state:
+    /// - `FAST_PATH_DRIVE_INACTIVE` (0): fast mode never activated (zero `Endpoint` egress armed;
+    ///   ordinary `drive()` / cold-sync gates take a single byte test and never touch `Endpoint`),
+    /// - `FAST_PATH_DRIVE_QUIESCED` (1): previously active, currently quiesced with zero residual
+    ///   `FastPathState` work (ordinary `drive()` still runs via `drive_fast_quiesced`, checking
+    ///   for autonomous `Endpoint::fast_path_try_arm_slot_if_armed` re-arms),
+    /// - `FAST_PATH_DRIVE_ACTIVE` (2): live fast-path flows or residual fast-path work present.
+    fast_path_drive_mode: u8,
     /// Number of open Ethernet connections not marked high-BDP (`FAST_PATH_CONN_HIGH_BDP`).
     /// Drops to `0` once all bulk TX flows outgrow the 1,024-flight fast window so
     /// cold `write_turn`/`push` skip fast-path hooks and graduation checks completely.
@@ -625,6 +628,10 @@ pub struct Network<P: PacketIo> {
     // drops before it, so that a DPDK pool is full when its port goes.
     io: P,
 }
+
+pub(crate) const FAST_PATH_DRIVE_INACTIVE: u8 = 0;
+pub(crate) const FAST_PATH_DRIVE_QUIESCED: u8 = 1;
+pub(crate) const FAST_PATH_DRIVE_ACTIVE: u8 = 2;
 
 fn table<T>(capacity: usize) -> Result<Vec<Slot<T>>> {
     let mut result = Vec::new();
@@ -1491,7 +1498,7 @@ impl<P: PacketIo> Network<P> {
             stopped: false,
             stopped_event: false,
             fast_path_active_flag: false,
-            fast_path_drive_active: false,
+            fast_path_drive_mode: FAST_PATH_DRIVE_INACTIVE,
             fast_path_write_grad_candidates: 0,
             failure: None,
             frame_threshold,
@@ -1812,6 +1819,34 @@ impl<P: PacketIo> Network<P> {
                 .as_ref()
                 .map_or(0, |r| r.count_write_grad_tracked())
         );
+        if self.fast_path_drive_mode != FAST_PATH_DRIVE_INACTIVE {
+            debug_assert!(self.fast_path_active_flag);
+        }
+        if !self.fast_path_active_flag {
+            debug_assert_eq!(self.fast_path_drive_mode, FAST_PATH_DRIVE_INACTIVE);
+            debug_assert_eq!(self.endpoint.fast_path_active_count(), 0);
+            debug_assert_eq!(self.endpoint.fast_path_sync_pending_count(), 0);
+        }
+        if self.fast_path_drive_mode != FAST_PATH_DRIVE_ACTIVE
+            && let Some(fp) = self.fast_path.as_deref()
+        {
+            debug_assert_eq!(fp.active_rx_burst_len, 0);
+            debug_assert_eq!(fp.active_fast_rx_count, 0);
+            debug_assert_eq!(fp.active_fast_rx_live, 0);
+            debug_assert_eq!(fp.pending_fast_rx_count, 0);
+            debug_assert_eq!(fp.burst_immediate_ack_mask & !fp.burst_replied_mask, 0);
+            debug_assert_eq!(fp.pending_tx_live, 0);
+            debug_assert_eq!(fp.tx_staged_since_flush, 0);
+            debug_assert_eq!(fp.tx_packet_staged, 0);
+            debug_assert_eq!(fp.retx_ring.live_count(), 0);
+            debug_assert_eq!(fp.chunk_retx.live_count(), 0);
+            debug_assert_eq!(fp.delack_ring.live_count(), 0);
+            debug_assert!(fp.unsent_tx_conns.is_empty());
+            debug_assert!(fp.pending_imm_acks.is_empty());
+            debug_assert!(fp.pending_tx_spill.is_empty());
+            debug_assert!(fp.handoff.is_empty());
+            debug_assert!(!fp.egress_valid);
+        }
     }
     fn conn(&self, id: ConnId) -> Result<&Connection> {
         if id.instance != self.instance {
@@ -2387,7 +2422,7 @@ impl<P: PacketIo> Network<P> {
         {
             return res;
         }
-        if self.has_active_fast_path_flows() {
+        if self.has_fast_path_drive_work() {
             core::hint::cold_path();
             self.sync_fast_path_conn_for_write(id)?;
         }
@@ -2448,6 +2483,13 @@ impl<P: PacketIo> Network<P> {
         push_short: bool,
         now: impl FnOnce() -> Instant,
     ) -> Result<(usize, Option<TimedPush>)> {
+        if self.fast_path_drive_mode == FAST_PATH_DRIVE_QUIESCED
+            && (self.endpoint.fast_path_active_count() != 0
+                || self.endpoint.fast_path_sync_pending_count() != 0)
+        {
+            core::hint::cold_path();
+            self.set_fast_path_active(true);
+        }
         let mut now = Some(now);
         if !data.is_empty()
             && let Some(res) = self.write_turn_fast_path(id, data, push_short, &mut now)
@@ -2510,7 +2552,7 @@ impl<P: PacketIo> Network<P> {
         id: ConnId,
         bufs: &[std::io::IoSlice<'_>],
     ) -> Result<WriteReceipt> {
-        if self.has_active_fast_path_flows() {
+        if self.has_fast_path_drive_work() {
             core::hint::cold_path();
             self.sync_fast_path_conn_for_write(id)?;
         }
@@ -2863,6 +2905,12 @@ impl<P: PacketIo> Network<P> {
             {
                 self.note_read_fast_path_graduation(core, false);
             }
+            if self.fast_path_drive_mode == FAST_PATH_DRIVE_QUIESCED
+                && self.endpoint.fast_path_active_count() != 0
+            {
+                core::hint::cold_path();
+                self.set_fast_path_active(true);
+            }
             return match err {
                 Some(error) => Err(error),
                 None if frames != 0 => Ok(ReadFramesOutcome::Data {
@@ -3153,6 +3201,13 @@ impl<P: PacketIo> Network<P> {
                 core::hint::cold_path();
                 self.note_read_fast_path_graduation(core, unread);
             }
+            if FAST_PATH
+                && self.fast_path_drive_mode == FAST_PATH_DRIVE_QUIESCED
+                && self.endpoint.fast_path_active_count() != 0
+            {
+                core::hint::cold_path();
+                self.set_fast_path_active(true);
+            }
             return match error {
                 Some(error) => Err(error),
                 None => Ok(report(len, cursor, metadata)),
@@ -3177,7 +3232,7 @@ impl<P: PacketIo> Network<P> {
     // may still copy it; the remaining suffix stays in the caller's Payload.
     pub fn try_write_shared(&mut self, id: ConnId, payload: &mut Payload) -> Result<WriteReceipt> {
         self.running()?;
-        if self.has_active_fast_path_flows() {
+        if self.has_fast_path_drive_work() {
             core::hint::cold_path();
             self.sync_fast_path_conn_for_write(id)?;
         }
