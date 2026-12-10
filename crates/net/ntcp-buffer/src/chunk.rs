@@ -1,5 +1,16 @@
-use alloc::vec::Vec;
-use core::{fmt, mem::ManuallyDrop, ops::Range, ptr::NonNull, slice};
+use alloc::{
+    alloc::{Layout, alloc, dealloc},
+    vec::Vec,
+};
+use core::{
+    cell::UnsafeCell,
+    fmt,
+    mem::ManuallyDrop,
+    ops::Range,
+    ptr::{self, NonNull},
+    slice,
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence},
+};
 
 /// How a backend takes a transmit chunk's memory back.
 #[derive(Debug)]
@@ -289,18 +300,211 @@ pub trait TxChunkSource: Send {
     }
 }
 
+/// Bounded per-source LIFO capacity for recycled heap transmit chunks.
+const HEAP_RECYCLER_CAP: usize = 64;
+
+struct HeapRecycler {
+    chunk_size: usize,
+    closed: AtomicBool,
+    busy: AtomicBool,
+    refs: AtomicUsize,
+    // Inline fixed-capacity LIFO stack so recycler construction is a single
+    // fallible allocation and `release` never allocates. Every entry in
+    // `free[..len]` is an exclusively owned `Vec<u8>` buffer pointer with
+    // length 0 and exact capacity `self.chunk_size`.
+    len: UnsafeCell<usize>,
+    free: UnsafeCell<[*mut u8; HEAP_RECYCLER_CAP]>,
+}
+
+// SAFETY: `len` and `free` are accessed exclusively while `busy` is held via
+// Acquire/Release, or exclusively in `release_ref` after `refs` reaches 0
+// with an Acquire fence. Every stored `*mut u8` is an exclusively owned
+// `Vec<u8>` buffer of length 0 and exact capacity `self.chunk_size`.
+unsafe impl Send for HeapRecycler {}
+unsafe impl Sync for HeapRecycler {}
+
+impl HeapRecycler {
+    fn try_new(chunk_size: usize) -> Option<NonNull<Self>> {
+        let layout = Layout::new::<Self>();
+        // SAFETY: `Self` is non-zero-sized and `alloc` returns either null or
+        // an aligned allocation valid for `ptr::write`.
+        let raw = unsafe { alloc(layout).cast::<Self>() };
+        let ptr = NonNull::new(raw)?;
+        unsafe {
+            ptr.as_ptr().write(Self {
+                chunk_size,
+                closed: AtomicBool::new(false),
+                busy: AtomicBool::new(false),
+                refs: AtomicUsize::new(1),
+                len: UnsafeCell::new(0),
+                free: UnsafeCell::new([ptr::null_mut(); HEAP_RECYCLER_CAP]),
+            });
+        }
+        Some(ptr)
+    }
+
+    #[inline]
+    fn retain(ptr: NonNull<Self>) {
+        // SAFETY: caller holds a live reference to `ptr`.
+        let prev = unsafe { ptr.as_ref().refs.fetch_add(1, Ordering::Relaxed) };
+        debug_assert!(prev > 0 && prev < usize::MAX / 2);
+    }
+
+    #[inline]
+    unsafe fn release_ref(ptr: NonNull<Self>) {
+        // SAFETY: caller gives up one owned reference; Release pairs with the
+        // Acquire fence below before tearing down the final reference.
+        if unsafe { ptr.as_ref().refs.fetch_sub(1, Ordering::Release) } == 1 {
+            fence(Ordering::Acquire);
+            unsafe {
+                let recycler = ptr.as_ptr();
+                let count = *(*recycler).len.get();
+                let slots = &*(*recycler).free.get();
+                let chunk_size = (*recycler).chunk_size;
+                for &buf in &slots[..count] {
+                    if !buf.is_null() {
+                        drop(Vec::from_raw_parts(buf, 0, chunk_size));
+                    }
+                }
+                ptr::drop_in_place(recycler);
+                dealloc(recycler.cast::<u8>(), Layout::new::<Self>());
+            }
+        }
+    }
+
+    #[inline]
+    fn try_pop(&self) -> Option<*mut u8> {
+        if self.busy.swap(true, Ordering::Acquire) {
+            return None;
+        }
+        // SAFETY: `busy` transitioned `false -> true` with Acquire, granting
+        // exclusive access to `self.len` and `self.free`.
+        let ptr = unsafe {
+            let len = &mut *self.len.get();
+            if *len == 0 {
+                None
+            } else {
+                *len -= 1;
+                let slots = &mut *self.free.get();
+                let buf = slots[*len];
+                slots[*len] = ptr::null_mut();
+                Some(buf)
+            }
+        };
+        self.busy.store(false, Ordering::Release);
+        ptr
+    }
+
+    #[inline]
+    fn try_push(&self, ptr: *mut u8) -> bool {
+        if self.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        if self.busy.swap(true, Ordering::Acquire) {
+            return false;
+        }
+        // SAFETY: `busy` transitioned `false -> true` with Acquire, granting
+        // exclusive access to `self.len` and `self.free`. Inline array storage
+        // never allocates or panics.
+        let pushed = unsafe {
+            let len = &mut *self.len.get();
+            if !self.closed.load(Ordering::Relaxed) && *len < HEAP_RECYCLER_CAP {
+                (*self.free.get())[*len] = ptr;
+                *len += 1;
+                true
+            } else {
+                false
+            }
+        };
+        self.busy.store(false, Ordering::Release);
+        if pushed && self.closed.load(Ordering::Acquire) {
+            self.drain_free();
+        }
+        pushed
+    }
+
+    fn drain_free(&self) {
+        while let Some(ptr) = self.try_pop() {
+            // SAFETY: every pointer in `self.free` came from a `Vec<u8>` with
+            // length 0 and exact capacity `self.chunk_size`.
+            unsafe { drop(Vec::from_raw_parts(ptr, 0, self.chunk_size)) };
+        }
+    }
+}
+
+static RECYCLED_HEAP: TxChunkVtable = TxChunkVtable {
+    release: release_recycled_heap,
+};
+
+// SAFETY (caller): `context` is a `NonNull<HeapRecycler>` pointer carrying one
+// retained reference, and `token` is a `Vec<u8>` buffer pointer with exact
+// capacity `recycler.chunk_size` (0 initialized length).
+unsafe fn release_recycled_heap(context: *mut (), token: usize) {
+    let recycler = unsafe { NonNull::new_unchecked(context.cast::<HeapRecycler>()) };
+    let ptr = token as *mut u8;
+    // SAFETY: `recycler` is valid until `release_ref` below.
+    let pushed = unsafe { recycler.as_ref().try_push(ptr) };
+    if !pushed {
+        let chunk_size = unsafe { recycler.as_ref().chunk_size };
+        unsafe { drop(Vec::from_raw_parts(ptr, 0, chunk_size)) };
+    }
+    unsafe { HeapRecycler::release_ref(recycler) };
+}
+
 /// Heap chunks: the source for every backend that copies on transmit.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct HeapChunkSource {
     chunk_size: usize,
+    recycler: Option<NonNull<HeapRecycler>>,
 }
+
+// SAFETY: `HeapChunkSource` owns its `NonNull<HeapRecycler>` reference alone
+// and `HeapRecycler` is `Send + Sync`.
+unsafe impl Send for HeapChunkSource {}
 
 impl HeapChunkSource {
     /// 16 KiB, a few full-size segments and room for many small writes.
     pub const DEFAULT_CHUNK_SIZE: usize = 16 * 1024;
 
     pub fn new(chunk_size: usize) -> Self {
-        Self { chunk_size }
+        Self {
+            chunk_size,
+            recycler: None,
+        }
+    }
+}
+
+impl Clone for HeapChunkSource {
+    fn clone(&self) -> Self {
+        Self::new(self.chunk_size)
+    }
+}
+
+impl PartialEq for HeapChunkSource {
+    fn eq(&self, other: &Self) -> bool {
+        self.chunk_size == other.chunk_size
+    }
+}
+
+impl Eq for HeapChunkSource {}
+
+impl fmt::Debug for HeapChunkSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HeapChunkSource")
+            .field("chunk_size", &self.chunk_size)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for HeapChunkSource {
+    fn drop(&mut self) {
+        if let Some(recycler) = self.recycler.take() {
+            // SAFETY: `self` owns one reference to `recycler`.
+            unsafe {
+                recycler.as_ref().closed.store(true, Ordering::Release);
+                recycler.as_ref().drain_free();
+                HeapRecycler::release_ref(recycler);
+            }
+        }
     }
 }
 
@@ -315,7 +519,69 @@ impl TxChunkSource for HeapChunkSource {
         self.chunk_size
     }
     fn allocate(&mut self) -> Option<TxChunk> {
-        TxChunk::try_heap(self.chunk_size)
+        if self.chunk_size == 0 {
+            return TxChunk::try_heap(0);
+        }
+        let capacity = u32::try_from(self.chunk_size).ok()?;
+        let recycler = match self.recycler {
+            Some(recycler) => recycler,
+            None => {
+                let recycler = HeapRecycler::try_new(self.chunk_size)?;
+                self.recycler = Some(recycler);
+                recycler
+            }
+        };
+        // SAFETY: `self` owns a live reference to `recycler`.
+        if let Some(ptr) = unsafe { recycler.as_ref().try_pop() } {
+            HeapRecycler::retain(recycler);
+            // SAFETY: `ptr` came from a `Vec<u8>` of exact capacity
+            // `self.chunk_size` (= `capacity`) previously released into
+            // `recycler`; this chunk now owns the allocation and holds one
+            // retained reference until `release_recycled_heap` runs once.
+            return unsafe {
+                Some(TxChunk::from_raw_parts(
+                    NonNull::new_unchecked(ptr),
+                    capacity,
+                    &RECYCLED_HEAP,
+                    recycler.as_ptr().cast(),
+                    ptr as usize,
+                ))
+            };
+        }
+        let mut memory = Vec::<u8>::new();
+        memory.try_reserve_exact(self.chunk_size).ok()?;
+        let mut memory = ManuallyDrop::new(memory);
+        let data = memory.as_mut_ptr();
+        let alloc_cap = memory.capacity();
+        if alloc_cap == self.chunk_size {
+            HeapRecycler::retain(recycler);
+            // SAFETY: `data` is non-null with exact `Vec<u8>` capacity
+            // `self.chunk_size` (= `capacity`); this chunk owns the allocation
+            // and holds one retained reference until `release_recycled_heap`
+            // runs once.
+            unsafe {
+                Some(TxChunk::from_raw_parts(
+                    NonNull::new_unchecked(data),
+                    capacity,
+                    &RECYCLED_HEAP,
+                    recycler.as_ptr().cast(),
+                    data as usize,
+                ))
+            }
+        } else {
+            // SAFETY: allocator over-allocated beyond `self.chunk_size`; hand
+            // to `HEAP` with the exact `alloc_cap` so `Vec::from_raw_parts`
+            // always receives the matching capacity.
+            unsafe {
+                Some(TxChunk::from_raw_parts(
+                    NonNull::new_unchecked(data),
+                    capacity,
+                    &HEAP,
+                    data.cast(),
+                    alloc_cap,
+                ))
+            }
+        }
     }
 
     fn allocate_for_write(&mut self, bytes: usize) -> Option<TxChunk> {
@@ -443,5 +709,122 @@ mod tests {
         // Zero chunk_size falls back cleanly to single zero-byte chunk.
         let mut zero = HeapChunkSource::new(0);
         assert_eq!(zero.allocate_for_write(4096).unwrap().capacity(), 0);
+    }
+
+    #[test]
+    fn heap_source_recycles_chunks_lifo_per_source_and_bounds_cache() {
+        // Lazy init: construction does not allocate a recycler.
+        let mut source_a = HeapChunkSource::default();
+        assert!(source_a.recycler.is_none());
+
+        // Strict LIFO order: drop c1 then c2; next allocate returns c2 then c1,
+        // both reset to len=0 and capacity=16384.
+        let mut c1 = source_a.allocate().unwrap();
+        let mut c2 = source_a.allocate().unwrap();
+        assert_eq!(c1.append(b"chunk-one"), 9);
+        assert_eq!(c2.append(b"chunk-two"), 9);
+        let p1 = c1.as_ptr();
+        let p2 = c2.as_ptr();
+        assert_ne!(p1, p2);
+        drop(c1);
+        drop(c2);
+
+        let r1 = source_a.allocate().unwrap();
+        let r2 = source_a.allocate().unwrap();
+        assert_eq!(r1.as_ptr(), p2);
+        assert_eq!((r1.len(), r1.capacity()), (0, 16 * 1024));
+        assert_eq!(r2.as_ptr(), p1);
+        assert_eq!((r2.len(), r2.capacity()), (0, 16 * 1024));
+        drop(r1);
+        drop(r2);
+
+        // Per-source isolation (including cross-thread drop):
+        // Cloning gives a fresh source with its own isolated recycler.
+        let mut source_b = source_a.clone();
+        assert_eq!(source_a, source_b);
+        assert!(source_b.recycler.is_none());
+
+        let ca = source_a.allocate().unwrap();
+        let pa = ca.as_ptr();
+        std::thread::spawn(move || drop(ca)).join().unwrap();
+
+        // `pa` sits inside `source_a`'s recycler so `source_b` cannot get it,
+        // while `source_a` gets the exact recycled pointer back.
+        let cb = source_b.allocate().unwrap();
+        assert_ne!(cb.as_ptr(), pa);
+        let ca_reused = source_a.allocate().unwrap();
+        assert_eq!(ca_reused.as_ptr(), pa);
+        drop(cb);
+        drop(ca_reused);
+
+        // Bounded capacity: allocate 80 chunks, drop all 80 -> recycler holds
+        // at most HEAP_RECYCLER_CAP (64) and frees excess 16 cleanly.
+        let mut source_c = HeapChunkSource::default();
+        let mut batch = Vec::with_capacity(80);
+        let mut ptrs = Vec::with_capacity(80);
+        for _ in 0..80 {
+            let chunk = source_c.allocate().unwrap();
+            ptrs.push(chunk.as_ptr());
+            batch.push(chunk);
+        }
+        drop(batch);
+
+        let cached_len = {
+            let recycler = source_c.recycler.unwrap();
+            // SAFETY: exclusive test access after all chunks dropped.
+            unsafe {
+                assert!(!recycler.as_ref().busy.load(Ordering::Acquire));
+                *recycler.as_ref().len.get()
+            }
+        };
+        assert_eq!(cached_len, HEAP_RECYCLER_CAP);
+
+        let mut popped = Vec::with_capacity(HEAP_RECYCLER_CAP);
+        for expected in ptrs[..HEAP_RECYCLER_CAP].iter().rev() {
+            let chunk = source_c.allocate().unwrap();
+            assert_eq!(chunk.as_ptr(), *expected);
+            assert_eq!((chunk.len(), chunk.capacity()), (0, 16 * 1024));
+            popped.push(chunk);
+        }
+        // Cache is now empty; 65th allocation is fresh (distinct from all 64 live).
+        let extra = source_c.allocate().unwrap();
+        assert!(popped.iter().all(|c| c.as_ptr() != extra.as_ptr()));
+        drop(extra);
+        drop(popped);
+
+        // Oversized `allocate_for_write` (3 * 16 KiB = 48 KiB) does NOT enter
+        // the 16 KiB recycler.
+        let mut source_d = HeapChunkSource::default();
+        let big = source_d.allocate_for_write(3 * 16 * 1024).unwrap();
+        assert_eq!(big.capacity(), 48 * 1024);
+        assert!(source_d.recycler.is_none());
+        drop(big);
+        assert!(source_d.recycler.is_none());
+
+        let pinned = source_d.allocate().unwrap();
+        let big2 = source_d.allocate_for_write(3 * 16 * 1024).unwrap();
+        assert_eq!(big2.capacity(), 48 * 1024);
+        drop(big2);
+        let cached_after_big = {
+            let recycler = source_d.recycler.unwrap();
+            // SAFETY: exclusive test access.
+            unsafe { *recycler.as_ref().len.get() }
+        };
+        assert_eq!(cached_after_big, 0);
+        let next_unit = source_d.allocate().unwrap();
+        assert_eq!(next_unit.capacity(), 16 * 1024);
+        drop(next_unit);
+        drop(pinned);
+
+        // Live chunk outlives source (and drops on another thread): zero panic,
+        // zero leak, zero UB.
+        let mut source_e = HeapChunkSource::default();
+        let mut live = source_e.allocate().unwrap();
+        let cached = source_e.allocate().unwrap();
+        drop(cached);
+        drop(source_e);
+        assert_eq!(live.append(b"still-valid-after-source-drop"), 29);
+        assert_eq!(live.bytes(0..29), b"still-valid-after-source-drop");
+        std::thread::spawn(move || drop(live)).join().unwrap();
     }
 }
