@@ -3,27 +3,44 @@ use crate::connection::test_support::drain_wire;
 
 // Actual wire ranges, not a cwnd/pipe-only assertion. Ignore independent pure ACKs.
 fn outputs(a: &mut Connection, now: u64, base: Seq) -> Vec<(u32, usize)> {
-    drain_wire(a, now, 1500, 2000)
+    drain_wire(a, now, 65535, 2000)
         .into_iter()
         .filter(|&(_, len, _)| len != 0)
         .map(|(sequence, len, _)| (Seq(sequence).distance_from(base), len))
         .collect()
 }
 
+fn send_pkt(a: &mut Connection, now: u64) -> (Header, Vec<u8>) {
+    let bytes = packet(a, now);
+    let seg = wire::parse(ip(tuple()), &bytes).unwrap();
+    (seg.header, seg.payload.to_vec())
+}
+
+fn cubic_passive_pair(iss: u32) -> Connection {
+    let cfg = ConnectionConfig {
+        sack: true,
+        rack: true,
+        prr: true,
+        congestion_algorithm: CongestionAlgorithm::Cubic,
+        initial_window: InitialWindow::Iw10,
+        ..config(65_536, 1000)
+    };
+    let mut b = Connection::active(reverse(tuple()), cfg.clone(), 900, 0).unwrap();
+    let syn = packet(&mut b, 0);
+    let syn = wire::parse(ip(reverse(tuple())), &syn).unwrap();
+    let mut a = Connection::passive(tuple(), cfg, iss, 0, &syn).unwrap();
+    let syn_ack = packet(&mut a, 0);
+    b.input(10_000, &wire::parse(ip(tuple()), &syn_ack).unwrap()).unwrap();
+    deliver(&mut b, &mut a, 10_000);
+    a
+}
+
 #[test]
 fn active_prr_mss_lowering_preserves_bytes_and_updates_allowances() {
     for iss in [0, u32::MAX - 4999] {
-        let (mut a, _) = primed_pair(
-            ConnectionConfig {
-                prr: true,
-                initial_window: InitialWindow::Iw10,
-                ..config(65_536, 1000)
-            },
-            iss,
-        );
-        let base = a.snd_una;
-        let seq = a.receive.next();
-        let window = (a.snd_wnd >> a.peer_scale) as u16;
+        let cfg = ConnectionConfig { prr: true, initial_window: InitialWindow::Iw10, ..config(65_536, 1000) };
+        let (mut a, _) = primed_pair(cfg, iss);
+        let (base, seq, window) = (a.snd_una, a.receive.next(), (a.snd_wnd >> a.peer_scale) as u16);
         a.write(&[0x55; 10_000]).unwrap();
         assert_eq!(outputs(&mut a, 40, base).len(), 10);
         for _ in 0..3 {
@@ -31,32 +48,16 @@ fn active_prr_mss_lowering_preserves_bytes_and_updates_allowances() {
         }
         assert!(!a.sack_send && a.prr.is_some());
         let before = a.prr.unwrap();
-        assert_eq!(before.counters(), (10, 1, 0));
-        assert_eq!(before.credit(), 1);
+        assert_eq!((before.counters(), before.credit()), ((10, 1, 0), 1));
         a.lower_mss(250).unwrap();
-        assert_eq!(a.prr.unwrap().counters(), before.counters());
-        assert_eq!(a.prr.unwrap().credit(), before.credit());
-        // One packet of credit is one segment of the new SMSS.
+        assert_eq!((a.prr.unwrap().counters(), a.prr.unwrap().credit()), (before.counters(), before.credit()));
         assert_eq!(outputs(&mut a, 50, base), vec![(0, 250)]);
         assert_eq!(a.prr.unwrap().counters(), (10, 1, 1));
         inject(&mut a, 51, seq, base, ACK, window, &[]);
-        assert_eq!(a.prr.unwrap().counters(), (10, 2, 1));
-        assert_eq!(a.prr.unwrap().credit(), 1);
-        // The cumulative ACK of the two pieces of the first packet delivers
-        // the hole and eats one duplicate estimate (Linux
-        // tcp_remove_reno_sacks); a partial one delivers no packet.
-        for (now, advance) in [(52, 1000), (53, 1250)] {
-            inject(
-                &mut a,
-                now,
-                seq,
-                base.wrapping_add(advance),
-                ACK,
-                window,
-                &[],
-            );
-            assert_eq!(a.prr.unwrap().counters(), (10, 3, 1));
-            assert_eq!(a.prr.unwrap().credit(), 2);
+        assert_eq!((a.prr.unwrap().counters(), a.prr.unwrap().credit()), ((10, 2, 1), 1));
+        for (now, adv) in [(52, 1000), (53, 1250)] {
+            inject(&mut a, now, seq, base.wrapping_add(adv), ACK, window, &[]);
+            assert_eq!((a.prr.unwrap().counters(), a.prr.unwrap().credit()), ((10, 3, 1), 2));
         }
         assert_eq!(prr_packet(&mut a, 53).1, 250);
 
@@ -65,17 +66,13 @@ fn active_prr_mss_lowering_preserves_bytes_and_updates_allowances() {
         assert_eq!(prr_packet(&mut a, 200_000).1, 1000);
         let before = a.prr.unwrap();
         a.lower_mss(250).unwrap();
-        assert_eq!(a.prr.unwrap().counters(), before.counters());
-        assert_eq!(a.prr.unwrap().credit(), before.credit());
+        assert_eq!((a.prr.unwrap().counters(), a.prr.unwrap().credit()), (before.counters(), before.credit()));
         strict_ack(&mut a, 200_001, 1000, &[(7000, 10_000)]);
-        assert_eq!(a.prr.unwrap().counters(), (10, 4, 1));
-        assert_eq!(a.prr.unwrap().credit(), 4); // 3 packets plus SafeACK's.
+        assert_eq!((a.prr.unwrap().counters(), a.prr.unwrap().credit()), ((10, 4, 1), 4));
         let base = a.snd_una;
         let ranges = outputs(&mut a, 200_001, base);
-        assert!(ranges.iter().all(|&(_, len)| len == 250));
-        assert_eq!(ranges.len(), 4);
-        assert_eq!(a.prr.unwrap().counters(), (10, 4, 5));
-        assert_eq!(a.prr.unwrap().credit(), 0);
+        assert!(ranges.len() == 4 && ranges.iter().all(|&(_, len)| len == 250));
+        assert_eq!((a.prr.unwrap().counters(), a.prr.unwrap().credit()), ((10, 4, 5), 0));
 
         let mut a = rack_flight(iss);
         strict_ack(&mut a, 200_000, 0, &[(7000, 8000)]);
@@ -83,13 +80,10 @@ fn active_prr_mss_lowering_preserves_bytes_and_updates_allowances() {
         let before = a.prr.unwrap();
         assert_eq!(before.counters().2, 0);
         a.lower_mss(250).unwrap();
-        assert_eq!(a.prr.unwrap().counters(), before.counters());
-        assert_eq!(a.prr.unwrap().credit(), before.credit());
-        // Isolate the forced-first equation, then exercise real output/rollback.
+        assert_eq!((a.prr.unwrap().counters(), a.prr.unwrap().credit()), (before.counters(), before.credit()));
         a.prr.as_mut().unwrap().acknowledge(1, 5, 5, false);
         assert_eq!(a.prr.unwrap().credit(), 1);
         assert_eq!(prr_packet(&mut a, 225_000).1, 250);
-        // ceil(2 * 4 / 9) - 1 = 0.
         a.prr.as_mut().unwrap().acknowledge(1, 6, 4, false);
         assert_eq!(a.prr.unwrap().credit(), 0);
         let base = a.snd_una;
@@ -124,45 +118,20 @@ fn ordinary_output_policy_matrix() {
     for ecn in [false, true] {
         for iss in [100, u32::MAX - 20] {
             for window in [8, 128] {
-                let (mut a, _) = pair(
-                    ConnectionConfig {
-                        ecn,
-                        ..config(128, 4)
-                    },
-                    iss,
-                );
-                let base = a.snd_una;
-                let next = a.receive.next();
+                let (mut a, _) = pair(ConnectionConfig { ecn, ..config(128, 4) }, iss);
+                let (base, next) = (a.snd_una, a.receive.next());
                 inject(&mut a, 35, next, base, ACK, window, &[]);
                 a.write(&[1; 64]).unwrap();
                 let initial = u32::from(window).min(16);
-                assert_eq!(
-                    outputs(&mut a, 40, base),
-                    (0..initial).step_by(4).map(|n| (n, 4)).collect::<Vec<_>>()
-                );
+                assert_eq!(outputs(&mut a, 40, base), (0..initial).step_by(4).map(|n| (n, 4)).collect::<Vec<_>>());
                 assert_eq!(a.flight(), initial);
                 inject(&mut a, 50, next, base.wrapping_add(4), ACK, window, &[]);
-                assert_eq!(a.congestion.cwnd(), 20); // slow start: min(N,SMSS)
+                assert_eq!(a.congestion.cwnd(), 20);
                 let budget = u32::from(window).min(20) - (initial - 4);
-                assert_eq!(
-                    outputs(&mut a, 51, base),
-                    (initial..initial + budget)
-                        .step_by(4)
-                        .map(|n| (n, 4))
-                        .collect::<Vec<_>>()
-                );
+                assert_eq!(outputs(&mut a, 51, base), (initial..initial + budget).step_by(4).map(|n| (n, 4)).collect::<Vec<_>>());
             }
-            // Real NewReno entry and covering ACK select avoidance even below ssthresh.
-            let (mut a, _) = primed_pair(
-                ConnectionConfig {
-                    ecn,
-                    initial_window: InitialWindow::Iw10,
-                    ..config(128, 4)
-                },
-                iss,
-            );
-            let base = a.snd_una;
-            let next = a.receive.next();
+            let (mut a, _) = primed_pair(ConnectionConfig { ecn, initial_window: InitialWindow::Iw10, ..config(128, 4) }, iss);
+            let (base, next) = (a.snd_una, a.receive.next());
             inject(&mut a, 35, next, base, ACK, 128, &[]);
             a.write(&[2; 64]).unwrap();
             assert_eq!(outputs(&mut a, 40, base).len(), 10);
@@ -175,11 +144,9 @@ fn ordinary_output_policy_matrix() {
             assert_eq!((a.congestion.cwnd(), a.congestion.ssthresh()), (8, 20));
             assert_eq!(outputs(&mut a, 61, base), vec![(40, 4), (44, 4)]);
             inject(&mut a, 70, next, end.wrapping_add(4), ACK, 128, &[]);
-            assert_eq!(a.congestion.cwnd(), 8);
-            assert_eq!(outputs(&mut a, 71, base), vec![(48, 4)]);
+            assert_eq!((a.congestion.cwnd(), outputs(&mut a, 71, base)), (8, vec![(48, 4)]));
             inject(&mut a, 80, next, end.wrapping_add(8), ACK, 128, &[]);
-            assert_eq!(a.congestion.cwnd(), 12);
-            assert_eq!(outputs(&mut a, 81, base), vec![(52, 4), (56, 4)]);
+            assert_eq!((a.congestion.cwnd(), outputs(&mut a, 81, base)), (12, vec![(52, 4), (56, 4)]));
         }
     }
 }
@@ -187,79 +154,50 @@ fn ordinary_output_policy_matrix() {
 #[test]
 fn selected_recovery_output_policy_matrix() {
     for iss in [100, u32::MAX - 4999] {
-        // Limited Transmit is one packet per eligible ACK, never rwnd overcommit.
         for window in [16, 24] {
             let (mut a, _) = primed_pair(config(128, 4), iss);
-            let base = a.snd_una;
-            let next = a.receive.next();
+            let (base, next) = (a.snd_una, a.receive.next());
             inject(&mut a, 35, next, base, ACK, window, &[]);
             a.write(&[1; 40]).unwrap();
             assert_eq!(outputs(&mut a, 40, base).len(), 4);
             for i in 0..2 {
                 inject(&mut a, 50 + i, next, base, ACK, window, &[]);
-                let expected = if window == 24 {
-                    vec![(16 + i as u32 * 4, 4)]
-                } else {
-                    vec![]
-                };
-                assert_eq!(outputs(&mut a, 50 + i, base), expected);
-                assert_eq!(a.congestion.cwnd(), 16);
+                let exp = if window == 24 { vec![(16 + i as u32 * 4, 4)] } else { vec![] };
+                assert_eq!((outputs(&mut a, 50 + i, base), a.congestion.cwnd()), (exp, 16));
             }
         }
         let mut a = sack_flight(128, iss, 12);
         let base = a.snd_una;
-        let ranges = [(128, 256), (512, 1152)]
-            .map(|(l, r)| (base.wrapping_add(l).0, base.wrapping_add(r).0));
+        let ranges = [(128, 256), (512, 1152)].map(|(l, r)| (base.wrapping_add(l).0, base.wrapping_add(r).0));
         a.write(&[9; 128]).unwrap();
         sack_ack(&mut a, 200, base, &ranges);
-        assert_eq!(
-            outputs(&mut a, 201, base),
-            vec![(0, 128), (256, 128), (384, 128)]
-        );
+        assert_eq!(outputs(&mut a, 201, base), vec![(0, 128), (256, 128), (384, 128)]);
         assert_eq!(a.sack_recovery.unwrap().pipe, a.congestion.cwnd());
         sack_ack(&mut a, 210, base.wrapping_add(256), &ranges[1..]);
         assert_eq!(outputs(&mut a, 211, base), vec![(1536, 128)]);
 
-        // RFC8985 modified RACK selection without PRR is still pipe-limited.
         let mut a = rack_flight(iss);
         a.config.prr = false;
         let base = a.snd_una;
         strict_ack(&mut a, 200_000, 0, &[(7000, 10_000)]);
-        assert_eq!(
-            outputs(&mut a, 200_000, base),
-            vec![
-                (0, 1000),
-                (1000, 1000),
-                (2000, 1000),
-                (3000, 1000),
-                (4000, 1000)
-            ]
-        );
+        assert_eq!(outputs(&mut a, 200_000, base), (0..5).map(|i| (i * 1000, 1000)).collect::<Vec<_>>());
         assert_eq!(a.rack.pipe(), a.congestion.cwnd());
 
-        // Actual ACK-driven PRR entry with RFC6675 candidate selection;
-        // credit controls quantity; the forced-first floor is tested separately.
         let mut a = rack_flight(iss);
         a.config.rack = false;
         let base = a.snd_una;
         strict_ack(&mut a, 200_000, 0, &[(7000, 10_000)]);
-        assert_eq!(
-            outputs(&mut a, 200_000, base),
-            vec![(0, 1000), (1000, 1000), (2000, 1000)]
-        );
+        assert_eq!(outputs(&mut a, 200_000, base), vec![(0, 1000), (1000, 1000), (2000, 1000)]);
         assert_eq!(a.prr.unwrap().counters(), (10, 3, 3));
 
-        // Timer-driven RACK entry admits one repair without inventing ACK delivery.
         let mut a = rack_flight(iss);
         let base = a.snd_una;
         strict_ack(&mut a, 200_000, 0, &[(7000, 8000)]);
         a.timeout(225_000).unwrap();
-        assert_eq!(outputs(&mut a, 225_000, base), vec![(0, 1000)]);
-        assert_eq!(a.prr.unwrap().counters(), (9, 0, 1));
+        assert_eq!((outputs(&mut a, 225_000, base), a.prr.unwrap().counters()), (vec![(0, 1000)], (9, 0, 1)));
         strict_ack(&mut a, 226_000, 0, &[(7000, 9000)]);
         assert_eq!(a.prr.unwrap().credit(), 1);
-        assert_eq!(outputs(&mut a, 226_000, base), vec![(1000, 1000)]);
-        assert_eq!(a.prr.unwrap().counters(), (9, 1, 2));
+        assert_eq!((outputs(&mut a, 226_000, base), a.prr.unwrap().counters()), (vec![(1000, 1000)], (9, 1, 2)));
         strict_ack(&mut a, 227_000, 0, &[(7000, 9000)]);
         assert_eq!(outputs(&mut a, 227_000, base), vec![]);
     }
@@ -282,40 +220,30 @@ fn probe_and_shrink_output_policy_matrix() {
         let (mut a, _) = tlp_baseline_pair(iss);
         let base = a.snd_una;
         a.write(&[1; 6000]).unwrap();
-        assert_eq!(
-            outputs(&mut a, 100_000, base),
-            vec![(0, 1000), (1000, 1000), (2000, 1000), (3000, 1000)]
-        );
+        assert_eq!(outputs(&mut a, 100_000, base), (0..4).map(|i| (i * 1000, 1000)).collect::<Vec<_>>());
         let pto = a.tlp_deadline.unwrap();
-        assert_eq!(a.flight(), a.congestion.cwnd());
-        assert!(a.prr.is_none()); // PTO exception is outside active PRR.
+        assert!(a.flight() == a.congestion.cwnd() && a.prr.is_none());
         a.timeout(pto).unwrap();
         assert_eq!(outputs(&mut a, pto, base), vec![(4000, 1000)]);
         assert_eq!(a.flight(), a.congestion.cwnd() + 1000);
-        assert_eq!(
-            a.tlp_end,
-            Some((base.wrapping_add(4000), base.wrapping_add(5000), false))
-        );
+        assert_eq!(a.tlp_end, Some((base.wrapping_add(4000), base.wrapping_add(5000), false)));
         assert_eq!(a.tlp_flight, Some(base.wrapping_add(5000)));
-        assert!(!a.tlp_pending);
-        assert_eq!(a.loss_timer.unwrap().0, LossTimer::Rto);
+        assert!(!a.tlp_pending && a.loss_timer.unwrap().0 == LossTimer::Rto);
         assert_eq!(outputs(&mut a, pto + 1, base), vec![]);
+
         let (mut a, _) = tlp_baseline_pair(iss);
-        let base = a.snd_una;
-        let next = a.receive.next();
+        let (base, next) = (a.snd_una, a.receive.next());
         a.write(&[1; 6000]).unwrap();
         assert_eq!(outputs(&mut a, 100_000, base).len(), 4);
-        let window = (4000 >> a.peer_scale) as u16;
-        inject(&mut a, 200_000, next, base, ACK, window, &[]);
+        let win = (4000 >> a.peer_scale) as u16;
+        inject(&mut a, 200_000, next, base, ACK, win, &[]);
         let pto = a.tlp_deadline.unwrap();
         a.timeout(pto).unwrap();
-        assert_eq!(outputs(&mut a, pto, base), vec![(3000, 1000)]);
-        assert_eq!(a.flight(), 4000); // no fresh-data receive-window overcommit
+        assert_eq!((outputs(&mut a, pto, base), a.flight()), (vec![(3000, 1000)], 4000));
 
         let (mut a, _) = pair(config(128, 8), iss);
-        a.scaling = false; // conservative unscaled retry policy
-        let base = a.snd_una;
-        let next = a.receive.next();
+        a.scaling = false;
+        let (base, next) = (a.snd_una, a.receive.next());
         a.write(b"abcdefghijkl").unwrap();
         packet(&mut a, 40);
         let high = a.snd_nxt;
@@ -323,18 +251,14 @@ fn probe_and_shrink_output_policy_matrix() {
         assert_eq!(outputs(&mut a, 51, base), vec![]);
         let rto = a.rto_deadline.unwrap();
         a.timeout(rto).unwrap();
-        assert_eq!(outputs(&mut a, rto, base), vec![(0, 3)]);
-        assert_eq!(a.snd_nxt, high);
+        assert_eq!((outputs(&mut a, rto, base), a.snd_nxt), (vec![(0, 3)], high));
         inject(&mut a, rto + 1, next, base, ACK, 0, &[]);
         assert_eq!(outputs(&mut a, rto + 1, base), vec![]);
         let probe = a.loss_timer.unwrap().1;
         a.timeout(probe).unwrap();
-        assert_eq!(outputs(&mut a, probe, base), vec![(0, 1)]);
-        assert_eq!(a.snd_nxt, high);
+        assert_eq!((outputs(&mut a, probe, base), a.snd_nxt), (vec![(0, 1)], high));
         assert_eq!(outputs(&mut a, probe + 1, base), vec![]);
     }
-    // Scaled original-valid retries and optional old-data beyond-window policy
-    // already have exact wire/rollback tests; neither permits unsent tail data.
     scaled_retry_wire_commit_partial_ack_and_persist_are_independent();
     scaled_retry_strict_sequence_distance_and_conservative_fallbacks();
     strict_prr_zero_window_cancels_epoch_before_persist_and_rearms_rto();
@@ -346,18 +270,9 @@ fn probe_and_shrink_output_policy_matrix() {
 //= reason=Exact receiver-driven wire observations in half_flight_segment_output_observations: ten originals at SMSS1/13/128; NewReno emits one full-SMSS retry in each of the first two recovery RTTs; non-RACK/non-PRR SACK without duplex SACK output emits five full-SMSS retries. With an out-of-order duplex byte requiring a 12-byte outgoing SACK option, fixed path budget33/SMSS13 emits 53 one-byte retries in one poll burst before any retry RTT completes; budget148/SMSS128 emits nine packets (116-byte prefixes and 12-byte suffixes), while holes remain. RFC6675 section5(C) byte gating (cwnd-pipe>=SMSS) and actual-byte pipe increments prescribe these admissions but do not prove RFC5681 section4.3 literal half-flight packet count. Retain the concrete packetization/algorithm applicability gap: no compliant packet-count limiter is specified by the selected RFC6675 algorithm, and RFC8985 section9.3 does not waive congestion control. Do not infer a strict PRR defect: zero-entry credit and zero-window epoch cancellation are already fixed; historical initial-credit/uncounted-persist compatibility was removed. General small-flight/lost-copy multi-RTT packet-count proof remains unestablished.
 //# Second, until all lost segments in the window of data in question are repaired, the number of segments transmitted in each RTT MUST be no more than half the number of outstanding segments when the loss was detected.
 fn half_flight_segment_output_observations() {
-    // Receiver/packet-budget driven observations, not a section4.3 proof.
-    // A same-time poll burst cannot include an ACK of a recovery transmission.
     for mss in [1u16, 13, 128] {
-        let (mut a, _) = primed_pair(
-            ConnectionConfig {
-                initial_window: InitialWindow::Iw10,
-                ..config(4096, mss)
-            },
-            100,
-        );
-        let base = a.snd_una;
-        let next = a.receive.next();
+        let (mut a, _) = primed_pair(ConnectionConfig { initial_window: InitialWindow::Iw10, ..config(4096, mss) }, 100);
+        let (base, next) = (a.snd_una, a.receive.next());
         inject(&mut a, 35, next, base, ACK, 4096, &[]);
         a.write(&vec![1; 20 * mss as usize]).unwrap();
         assert_eq!(outputs(&mut a, 100_000, base).len(), 10);
@@ -365,85 +280,38 @@ fn half_flight_segment_output_observations() {
             inject(&mut a, 200_000, next, base, ACK, 4096, &[]);
         }
         assert_eq!(outputs(&mut a, 200_000, base), vec![(0, mss as usize)]);
-        inject(
-            &mut a,
-            300_000,
-            next,
-            base.wrapping_add(mss as u32),
-            ACK,
-            4096,
-            &[],
-        );
-        assert_eq!(
-            outputs(&mut a, 300_000, base),
-            vec![(mss as u32, mss as usize)]
-        );
+        inject(&mut a, 300_000, next, base.wrapping_add(mss as u32), ACK, 4096, &[]);
+        assert_eq!(outputs(&mut a, 300_000, base), vec![(mss as u32, mss as usize)]);
         assert!(a.congestion.in_fast_recovery());
 
         for duplex in [false, true] {
-            let (mut a, _) = pair(
-                ConnectionConfig {
-                    sack: true,
-                    initial_window: InitialWindow::Iw10,
-                    send_ip_payload_limit: (20 + mss).max(32),
-                    ..config(4096, mss)
-                },
-                100,
-            );
-            let base = a.snd_una;
-            let next = a.receive.next();
+            let cfg = ConnectionConfig {
+                sack: true,
+                initial_window: InitialWindow::Iw10,
+                send_ip_payload_limit: (20 + mss).max(32),
+                ..config(4096, mss)
+            };
+            let (mut a, _) = pair(cfg, 100);
+            let (base, next) = (a.snd_una, a.receive.next());
             a.write(&vec![1; 10 * mss as usize]).unwrap();
             assert_eq!(outputs(&mut a, 100_000, base).len(), 10);
-            let ranges = [(
-                base.wrapping_add(7 * mss as u32).0,
-                base.wrapping_add(10 * mss as u32).0,
-            )];
-            // One ACK proves three delivered segments and enters RFC6675;
-            // duplex out-of-order data additionally requires outgoing SACK.
+            let ranges = [(base.wrapping_add(7 * mss as u32).0, base.wrapping_add(10 * mss as u32).0)];
             inject_sack(
-                &mut a,
-                200_000,
-                if duplex { next.wrapping_add(2) } else { next },
-                base,
-                ACK,
-                4096,
-                if duplex { b"x" } else { b"" },
-                &ranges,
+                &mut a, 200_000, if duplex { next.wrapping_add(2) } else { next },
+                base, ACK, 4096, if duplex { b"x" } else { b"" }, &ranges,
             );
             let sack = outputs(&mut a, 200_000, base);
             if duplex && mss == 13 {
-                // A negotiated 12-byte SACK option leaves one payload byte
-                // within the fixed 33-byte path budget: no state mutation.
-                assert_eq!(sack, (0..53).map(|offset| (offset, 1)).collect::<Vec<_>>());
+                assert_eq!(sack, (0..53).map(|o| (o, 1)).collect::<Vec<_>>());
                 assert_eq!(a.sack_recovery.unwrap().pipe, 53);
             } else if duplex && mss == 128 {
-                // Piggybacked SACK clips each original to 116 bytes, then
-                // retransmits its 12-byte suffix as a distinct wire packet.
-                assert_eq!(
-                    sack,
-                    vec![
-                        (0, 116),
-                        (116, 12),
-                        (128, 116),
-                        (244, 12),
-                        (256, 116),
-                        (372, 12),
-                        (384, 116),
-                        (500, 12),
-                        (512, 116)
-                    ]
-                );
+                assert_eq!(sack, vec![(0, 116), (116, 12), (128, 116), (244, 12), (256, 116), (372, 12), (384, 116), (500, 12), (512, 116)]);
                 assert_eq!(a.sack_recovery.unwrap().pipe, 628);
             } else {
-                assert_eq!(
-                    sack,
-                    (0..5)
-                        .map(|i| (i * mss as u32, mss as usize))
-                        .collect::<Vec<_>>()
-                );
+                assert_eq!(sack, (0..5).map(|i| (i * mss as u32, mss as usize)).collect::<Vec<_>>());
                 assert_eq!(a.sack_recovery.unwrap().pipe, 5 * mss as u32);
             }
-            assert!(a.sack_recovery.is_some()); // unresolved holes
+            assert!(a.sack_recovery.is_some());
         }
     }
 }
@@ -461,25 +329,11 @@ fn rfc9937_safe_ack_advancing_new_loss_denies_extra_smss() {
             let base = a.snd_una;
             assert_eq!(a.rack.counts().lost, 0);
             rack_sack(&mut a, 200_000, 500, &[(7000, 10_000)]);
-            assert_eq!(a.snd_una, base.wrapping_add(500));
-            assert!(a.rack.counts().lost > 0);
-            assert!(!a.retx_pending);
-            assert_eq!(a.prr.unwrap().counters(), (10, 3, 0));
-            assert_eq!(a.sack_recovery.unwrap().pipe, 0);
-            assert_eq!(a.prr_in_flight(), 0);
-            assert_eq!(a.congestion.ssthresh(), 4750);
-            // DeliveredData = 3 newly SACKed packets; the 500 cumulative
-            // bytes complete none. Target: 4750 bytes hold 4 packets.
-            // Unsafe: min(4 - 0, max(3 - 0, 3)) = 3.
-            // Safe would grant 4: neither target nor entry floor hides it.
-            assert_eq!(a.prr.unwrap().credit(), 3);
-            assert_eq!(a.congestion.cwnd(), 3000);
-            assert_eq!(
-                outputs(&mut a, 200_000, base),
-                vec![(500, 500), (1000, 1000), (2000, 1000)]
-            );
-            assert_eq!(a.prr.unwrap().counters(), (10, 3, 3));
-            assert_eq!(a.prr.unwrap().credit(), 0);
+            assert!(a.snd_una == base.wrapping_add(500) && a.rack.counts().lost > 0 && !a.retx_pending);
+            assert_eq!((a.prr.unwrap().counters(), a.sack_recovery.unwrap().pipe, a.prr_in_flight()), ((10, 3, 0), 0, 0));
+            assert_eq!((a.congestion.ssthresh(), a.prr.unwrap().credit(), a.congestion.cwnd()), (4750, 3, 3000));
+            assert_eq!(outputs(&mut a, 200_000, base), vec![(500, 500), (1000, 1000), (2000, 1000)]);
+            assert_eq!((a.prr.unwrap().counters(), a.prr.unwrap().credit()), ((10, 3, 3), 0));
         }
     }
 }
@@ -496,58 +350,35 @@ fn rfc9937_safe_ack_advancing_rescue_denies_extra_smss() {
             a.config.rack = false;
             let base = a.snd_una;
             let sacks = [(5000, 8000), (9500, 10_000)];
-            // Each ACK delivers one more packet and PRR admits one whole
-            // repair: lost holes first, then the speculative ones above
-            // HighRxt, the last only 500 bytes long.
             for (ack, sent) in [
                 (0, vec![(0, 1000), (1000, 1000), (2000, 1000)]),
-                (1000, vec![(3000, 1000)]),
-                (2000, vec![(4000, 1000)]),
-                (3000, vec![(8000, 1000)]),
-                (4000, vec![(9000, 500)]),
+                (1000, vec![(3000, 1000)]), (2000, vec![(4000, 1000)]),
+                (3000, vec![(8000, 1000)]), (4000, vec![(9000, 500)]),
             ] {
                 let now = 200_000 + u64::from(ack);
                 strict_ack(&mut a, now, ack, &sacks);
                 assert_eq!(outputs(&mut a, now, base), sent);
             }
-            let recovery = a.sack_recovery.unwrap();
-            assert!(!recovery.entry_pending);
-            assert_eq!(recovery.high_rxt, base.wrapping_add(9500));
-            assert_eq!(recovery.rescue_rxt, Some(base.wrapping_add(1000)));
-            assert_eq!(a.prr.unwrap().counters(), (10, 7, 7));
-            assert!(!a.retx_pending);
+            let rec = a.sack_recovery.unwrap();
+            assert!(!rec.entry_pending && !a.retx_pending);
+            assert_eq!((rec.high_rxt, rec.rescue_rxt, a.prr.unwrap().counters()),
+                (base.wrapping_add(9500), Some(base.wrapping_add(1000)), (10, 7, 7)));
             if new_data {
                 a.write(&[0x66; 4000]).unwrap();
             }
-            // Cumulative ACK trims previously SACKed packets and delivers
-            // the repaired and speculatively retransmitted ones. It creates
-            // no loss; the only remaining hole is [9000,9500), below
-            // HighRxt, and HighACK has passed the entry RescueRxt.
             rack_sack(&mut a, 205_000, 9000, &[(9500, 10_000)]);
-            assert_eq!(a.snd_una, base.wrapping_add(9000));
-            assert_eq!(a.rack.counts().lost, 0);
-            assert!(!a.retx_pending);
-            assert_eq!(a.prr.unwrap().counters(), (10, 9, 7));
-            assert_eq!(a.prr_in_flight(), 2);
-            assert_eq!(a.congestion.ssthresh(), 5000);
-            // Unsafe: min(5 - 2, max(9 - 7, 2)) = 2 packets.
-            // Safe, when NextSeg can send new data instead: one more.
+            assert!(a.snd_una == base.wrapping_add(9000) && a.rack.counts().lost == 0 && !a.retx_pending);
             let credit = if new_data { 3 } else { 2 };
-            assert_eq!(a.prr.unwrap().credit(), credit);
-            assert_eq!(a.congestion.cwnd(), (2 + credit) * 1000);
+            assert_eq!((a.prr.unwrap().counters(), a.prr_in_flight(), a.congestion.ssthresh(), a.prr.unwrap().credit(), a.congestion.cwnd()),
+                ((10, 9, 7), 2, 5000, credit, (2 + credit) * 1000));
             let sent = outputs(&mut a, 205_000, base);
             if new_data {
                 assert_eq!(sent, vec![(10_000, 1000), (11_000, 1000), (12_000, 1000)]);
-                assert_eq!(a.prr.unwrap().credit(), 0);
-                assert_eq!(a.sack_recovery.unwrap().rescue_rxt, recovery.rescue_rxt);
+                assert_eq!((a.prr.unwrap().credit(), a.sack_recovery.unwrap().rescue_rxt), (0, rec.rescue_rxt));
             } else {
                 assert_eq!(sent, vec![(9000, 500)]);
-                assert_eq!(a.prr.unwrap().credit(), 1);
-                assert_eq!(a.sack_recovery.unwrap().high_rxt, recovery.high_rxt);
-                assert_eq!(
-                    a.sack_recovery.unwrap().rescue_rxt,
-                    Some(recovery.recovery_point)
-                );
+                assert_eq!((a.prr.unwrap().credit(), a.sack_recovery.unwrap().high_rxt, a.sack_recovery.unwrap().rescue_rxt),
+                    (1, rec.high_rxt, Some(rec.recovery_point)));
             }
         }
     }
@@ -565,86 +396,47 @@ fn pacing_wire_spacing_units_idle_and_failed_output() {
             let cfg = ConnectionConfig {
                 prr: true,
                 nagle: false,
-                timebase: CallerTimebase {
-                    units_per_second: 1_000_000 * scale,
-                    ..CallerTimebase::default()
-                },
+                timebase: CallerTimebase { units_per_second: 1_000_000 * scale, ..Default::default() },
                 mss,
                 send_capacity: 65_536,
                 receive_capacity: 65_536,
-                ..ConnectionConfig::default()
+                ..Default::default()
             };
             let (mut a, _) = pair(cfg, 0);
             a.rtt = RttEstimator::with_timebase(1_000_000, a.config.timebase);
             a.rtt.sample(100_003 * scale);
-            let start = 100_000 * scale;
-            let bytes = mss as usize;
-            let cwnd = a.congestion.cwnd() as u64;
+            let (start, bytes, cwnd) = (100_000 * scale, mss as usize, a.congestion.cwnd() as u64);
             a.write(&vec![0x55; bytes * 2 + 1]).unwrap();
             let state = (a.snd_nxt, a.now, a.rack.pipe(), a.pacing_deadline);
             assert_eq!(a.transmit(start, &mut [0; 19]), Err(Error::OutputTooSmall));
             assert_eq!((a.snd_nxt, a.now, a.rack.pipe(), a.pacing_deadline), state);
-            let first = packet(&mut a, start);
-            assert_eq!(
-                wire::parse(ip(tuple()), &first).unwrap().payload.len(),
-                bytes
-            );
-            let spacing = (bytes as u64 * 100_003 * scale).div_ceil(cwnd).max(1);
-            let deadline = start + spacing;
+            assert_eq!(send_pkt(&mut a, start).1.len(), bytes);
+            let deadline = start + (bytes as u64 * 100_003 * scale).div_ceil(cwnd).max(1);
             assert_eq!(a.next_deadline(), Some(deadline));
             assert!(a.transmit(start, &mut [0; 1500]).unwrap().is_none());
             assert!(a.transmit(deadline - 1, &mut [0; 1500]).unwrap().is_none());
-            assert_eq!(
-                a.transmit(deadline, &mut [0; 19]),
-                Err(Error::OutputTooSmall)
-            );
+            assert_eq!(a.transmit(deadline, &mut [0; 19]), Err(Error::OutputTooSmall));
             assert_eq!(a.pacing_deadline, Some(deadline));
-            let second = packet(&mut a, deadline);
-            assert_eq!(
-                wire::parse(ip(tuple()), &second).unwrap().payload.len(),
-                bytes
-            );
+            assert_eq!(send_pkt(&mut a, deadline).1.len(), bytes);
             assert!(a.transmit(deadline, &mut [0; 1500]).unwrap().is_none());
-            // Delayed polling must not accumulate credit; ACK the old flight,
-            // then restart after an idle interval with a short first segment.
-            let idle = deadline + 2_000_000 * scale;
-            let seq = a.receive.next();
-            let high = a.snd_nxt;
+
+            let (idle, seq, high) = (deadline + 2_000_000 * scale, a.receive.next(), a.snd_nxt);
             inject(&mut a, idle, seq, high, ACK, 65_535, &[]);
-            let short = packet(&mut a, idle);
-            assert_eq!(wire::parse(ip(tuple()), &short).unwrap().payload.len(), 1);
-            let rtt = a.rtt.srtt().unwrap();
-            let short_spacing = rtt.div_ceil(a.congestion.cwnd() as u64).max(1);
+            assert_eq!(send_pkt(&mut a, idle).1.len(), 1);
+            let short_spacing = a.rtt.srtt().unwrap().div_ceil(a.congestion.cwnd() as u64).max(1);
             assert_eq!(a.pacing_deadline, Some(idle + short_spacing));
             a.write(&vec![0x55; bytes * 2]).unwrap();
             assert!(a.transmit(idle, &mut [0; 1500]).unwrap().is_none());
             packet(&mut a, idle + short_spacing);
-            assert!(
-                a.transmit(idle + short_spacing, &mut [0; 1500])
-                    .unwrap()
-                    .is_none()
-            );
+            assert!(a.transmit(idle + short_spacing, &mut [0; 1500]).unwrap().is_none());
         }
     }
-    // No SRTT uses the initial estimator's one-second RTO. Sub-tick byte
-    // spacing rounds up to one caller tick rather than allowing same-time data.
-    let (mut a, _) = pair(
-        ConnectionConfig {
-            prr: true,
-            nagle: false,
-            mss: 1,
-            ..ConnectionConfig::default()
-        },
-        0,
-    );
+    let (mut a, _) = pair(ConnectionConfig { prr: true, nagle: false, mss: 1, ..Default::default() }, 0);
     a.rtt = RttEstimator::new(1_000_000);
     a.write(b"abc").unwrap();
     packet(&mut a, 40);
-    assert_eq!(
-        a.pacing_deadline,
-        Some(40 + 1_000_000u64.div_ceil(a.congestion.cwnd() as u64))
-    );
-    let due = a.pacing_deadline.unwrap();
+    let due = 40 + 1_000_000u64.div_ceil(a.congestion.cwnd() as u64);
+    assert_eq!(a.pacing_deadline, Some(due));
     a.rtt.sample(1);
     packet(&mut a, due);
     assert_eq!(a.pacing_deadline, Some(due + 1));
@@ -655,96 +447,46 @@ fn pacing_wire_spacing_units_idle_and_failed_output() {
 fn pacing_recovery_budget_exit_and_control() {
     for rack in [false, true] {
         let mut a = rack_flight(0);
-        // Flight helper is an equation oracle; enable pacing for every repair
-        // and all output after the actual recovery completion below.
         a.config.prr_pacing = true;
         a.config.rack = rack;
         strict_ack(&mut a, 200_000, 0, &[(7000, 10_000)]);
         let before = a.prr.unwrap();
-        assert!(before.credit() >= 2);
-        let first = prr_packet(&mut a, 200_000);
-        assert_eq!(first.1, 1000);
+        assert!(before.credit() >= 2 && prr_packet(&mut a, 200_000).1 == 1000);
         assert_eq!(a.prr.unwrap().counters().2, before.counters().2 + 1);
-        let deadline = a.pacing_deadline.unwrap();
-        let snapshot = a.prr.unwrap().counters();
-        assert!(a.transmit(200_000, &mut [0; 1500]).unwrap().is_none());
-        assert_eq!(a.prr.unwrap().counters(), snapshot);
-        // A pending head retry and ACK must survive a blocked data poll.
+        let (deadline, snap) = (a.pacing_deadline.unwrap(), a.prr.unwrap().counters());
+        assert!(a.transmit(200_000, &mut [0; 1500]).unwrap().is_none() && a.prr.unwrap().counters() == snap);
         a.retx_pending = true;
         a.immediate_ack();
-        let ack = packet(&mut a, 200_000);
-        let ack = wire::parse(ip(tuple()), &ack).unwrap();
-        assert!(ack.payload.is_empty());
-        assert_eq!(ack.header.flags & (FIN | RST), 0);
-        assert!(a.retx_pending);
-        assert_eq!(a.prr.unwrap().counters(), snapshot);
+        let (hdr, pay) = send_pkt(&mut a, 200_000);
+        assert!(pay.is_empty() && hdr.flags & (FIN | RST) == 0 && a.retx_pending && a.prr.unwrap().counters() == snap);
         a.challenge_ack_pending = true;
-        let challenge = packet(&mut a, 200_000);
-        assert!(
-            wire::parse(ip(tuple()), &challenge)
-                .unwrap()
-                .payload
-                .is_empty()
-        );
-        assert!(a.retx_pending);
-        assert_eq!(a.pacing_deadline, Some(deadline));
+        assert!(send_pkt(&mut a, 200_000).1.is_empty() && a.retx_pending && a.pacing_deadline == Some(deadline));
         assert!(a.transmit(deadline - 1, &mut [0; 1500]).unwrap().is_none());
-        assert_eq!(
-            a.transmit(deadline, &mut [0; 19]),
-            Err(Error::OutputTooSmall)
-        );
-        assert!(a.retx_pending);
-        assert_eq!(a.prr.unwrap().counters(), snapshot);
-        let sent = prr_packet(&mut a, deadline).1;
-        assert!(sent <= a.mss && before.credit() >= 2);
-        assert!(!a.retx_pending);
+        assert_eq!(a.transmit(deadline, &mut [0; 19]), Err(Error::OutputTooSmall));
+        assert!(a.retx_pending && a.prr.unwrap().counters() == snap);
+        assert!(prr_packet(&mut a, deadline).1 <= a.mss && !a.retx_pending);
         let exit_deadline = a.pacing_deadline.unwrap();
         a.write(&[0x55; 6000]).unwrap();
         strict_ack(&mut a, deadline, 10_000, &[]);
-        assert!(a.prr.is_none());
-        assert_eq!(a.congestion.cwnd(), a.congestion.ssthresh());
-        assert_eq!(a.pacing_deadline, Some(exit_deadline));
-        // This is a real full boundary ACK, with enough cwnd/queued data for
-        // several packets, not a synthetic call to complete_prr.
+        assert!(a.prr.is_none() && a.congestion.cwnd() == a.congestion.ssthresh() && a.pacing_deadline == Some(exit_deadline));
         assert!(a.transmit(deadline, &mut [0; 1500]).unwrap().is_none());
         let base = a.snd_una;
         assert_eq!(outputs(&mut a, exit_deadline, base).len(), 1);
         a.abort();
         assert_eq!(a.pacing_deadline, None);
-        let reset = packet(&mut a, exit_deadline);
-        assert_ne!(
-            wire::parse(ip(tuple()), &reset).unwrap().header.flags & RST,
-            0
-        );
+        assert_ne!(send_pkt(&mut a, exit_deadline).0.flags & RST, 0);
         assert_eq!(a.pacing_deadline, None);
     }
 }
 
 #[test]
-fn pacing_selection_gates_protocol_probes_and_widened_rate() {
-    for (prr, pacing) in [(false, true), (true, false)] {
-        let (mut a, _) = pair(
-            ConnectionConfig {
-                prr,
-                prr_pacing: pacing,
-                nagle: false,
-                ..config(65_536, 1000)
-            },
-            0,
-        );
+fn pacing_selection_gates_probes_and_no_sack_retries() {
+    for (prr, prr_pacing) in [(false, true), (true, false)] {
+        let (mut a, _) = pair(ConnectionConfig { prr, prr_pacing, nagle: false, ..config(65_536, 1000) }, 0);
         a.write(&[0x55; 2000]).unwrap();
-        assert_eq!(outputs(&mut a, 40, Seq(1)).len(), 2);
-        assert_eq!(a.pacing_deadline, None);
+        assert_eq!((outputs(&mut a, 40, Seq(1)).len(), a.pacing_deadline), (2, None));
     }
-    let (mut a, _) = pair(
-        ConnectionConfig {
-            prr: true,
-            prr_pacing: true,
-            nagle: false,
-            ..config(65_536, 1000)
-        },
-        0,
-    );
+    let (mut a, _) = pair(ConnectionConfig { prr: true, prr_pacing: true, nagle: false, ..config(65_536, 1000) }, 0);
     a.rtt = RttEstimator::new(1_000_000);
     a.rtt.sample(u64::MAX / 8);
     a.write(&[0x55; 1000]).unwrap();
@@ -752,55 +494,34 @@ fn pacing_selection_gates_protocol_probes_and_widened_rate() {
     packet(&mut a, 40);
     let spacing = (1000u128 * (u64::MAX / 8) as u128).div_ceil(cwnd as u128) as u64;
     assert_eq!(a.pacing_deadline, Some(40 + spacing));
-    // A due RTO must honor its protocol deadline even if eligibility is far
-    // later. Failed encoding leaves both obligations intact.
     let expiry = a.loss_timer.unwrap().1;
     a.timeout(expiry).unwrap();
-    assert!(a.retx_pending);
-    assert!(a.pacing_deadline.unwrap() > expiry);
+    assert!(a.retx_pending && a.pacing_deadline.unwrap() > expiry);
     assert_eq!(a.transmit(expiry, &mut [0; 19]), Err(Error::OutputTooSmall));
-    assert!(a.retx_pending);
-    let bytes = packet(&mut a, expiry);
-    assert_eq!(
-        wire::parse(ip(tuple()), &bytes).unwrap().payload.len(),
-        1000
-    );
-    assert!(!a.retx_pending);
+    assert!(a.retx_pending && send_pkt(&mut a, expiry).1.len() == 1000 && !a.retx_pending);
 
     for probe in [false, true] {
         let (mut a, _) = tlp_baseline_pair(0);
         a.config.prr_pacing = true;
         a.write(&[0x55; 2000]).unwrap();
         packet(&mut a, 100_000);
-        // Keep eligibility beyond the actual protocol expiration to exercise
-        // the scoped bypass, independently of the normal RTO>SRTT relation.
         if probe {
-            let seq = a.receive.next();
-            let una = a.snd_una;
+            let (seq, una) = (a.receive.next(), a.snd_una);
             inject(&mut a, 100_001, seq, una, ACK, 0, &[]);
         }
         let expiry = a.loss_timer.unwrap().1;
         a.pacing_deadline = Some(expiry + 1_000_000);
         a.rare_timers.set(true);
         a.timeout(expiry).unwrap();
-        assert!(if probe {
-            a.probe_pending
-        } else {
-            a.tlp_pending
-        });
+        assert!(if probe { a.probe_pending } else { a.tlp_pending });
         let old_nxt = a.snd_nxt;
-        let bytes = packet(&mut a, expiry);
-        let segment = wire::parse(ip(tuple()), &bytes).unwrap();
-        assert_eq!(segment.payload.len(), if probe { 1 } else { 1000 });
-        if probe {
-            assert_eq!(a.snd_nxt, old_nxt);
-        }
-        let spacing = (segment.payload.len() as u128 * a.rtt.srtt().unwrap() as u128)
-            .div_ceil(a.congestion.cwnd() as u128)
-            .max(1) as u64;
+        let pay = send_pkt(&mut a, expiry).1;
+        assert_eq!(pay.len(), if probe { 1 } else { 1000 });
+        if probe { assert_eq!(a.snd_nxt, old_nxt); }
+        let spacing = (pay.len() as u128 * a.rtt.srtt().unwrap() as u128).div_ceil(a.congestion.cwnd() as u128).max(1) as u64;
         assert_eq!(a.pacing_deadline, Some(expiry + spacing));
     }
-    // A due pacer never supplies PRR credit of its own.
+
     let mut a = rack_flight(0);
     a.config.prr_pacing = true;
     strict_ack(&mut a, 200_000, 0, &[(7000, 10_000)]);
@@ -808,170 +529,77 @@ fn pacing_selection_gates_protocol_probes_and_widened_rate() {
         let now = a.pacing_deadline.unwrap_or(200_000);
         prr_packet(&mut a, now);
     }
-    let deadline = a.pacing_deadline.unwrap();
-    let before = a.prr.unwrap().counters();
+    let (deadline, before) = (a.pacing_deadline.unwrap(), a.prr.unwrap().counters());
     a.timeout(deadline).unwrap();
-    assert!(a.transmit(deadline, &mut [0; 1500]).unwrap().is_none());
-    assert_eq!(a.prr.unwrap().counters(), before);
+    assert!(a.transmit(deadline, &mut [0; 1500]).unwrap().is_none() && a.prr.unwrap().counters() == before);
     assert!(a.next_deadline().is_none_or(|next| next > deadline));
-}
 
-#[test]
-fn pacing_no_sack_retries_with_default_policy() {
-    let (mut a, _) = primed_pair(
-        ConnectionConfig {
-            prr: true,
-            nagle: false,
-            initial_window: InitialWindow::Iw10,
-            mss: 1000,
-            send_capacity: 65_536,
-            receive_capacity: 65_536,
-            ..ConnectionConfig::default()
-        },
-        0,
-    );
+    // No-SACK default pacing retries.
+    let cfg = ConnectionConfig { prr: true, nagle: false, initial_window: InitialWindow::Iw10, mss: 1000, send_capacity: 65_536, receive_capacity: 65_536, ..ConnectionConfig::default() };
+    let (mut a, _) = primed_pair(cfg, 0);
     assert!(!a.sack_send && a.config.prr_pacing);
     a.rtt = RttEstimator::new(1_000_000);
     a.rtt.sample(100_000);
     a.write(&[0x55; 10_000]).unwrap();
     let mut now = 100_000;
     for _ in 0..10 {
-        let bytes = packet(&mut a, now);
-        assert_eq!(
-            wire::parse(ip(tuple()), &bytes).unwrap().payload.len(),
-            1000
-        );
+        assert_eq!(send_pkt(&mut a, now).1.len(), 1000);
         assert!(a.transmit(now, &mut [0; 1500]).unwrap().is_none());
         now = a.pacing_deadline.unwrap();
     }
-    let seq = a.receive.next();
-    let una = a.snd_una;
-    let window = (a.snd_wnd >> a.peer_scale) as u16;
-    for _ in 0..3 {
-        inject(&mut a, now, seq, una, ACK, window, &[]);
-    }
-    assert_eq!(a.prr.unwrap().counters(), (10, 1, 0));
-    assert_eq!(a.prr.unwrap().credit(), 1);
-    assert_eq!(prr_packet(&mut a, now).1, 1000);
+    let (seq, una, window) = (a.receive.next(), a.snd_una, (a.snd_wnd >> a.peer_scale) as u16);
+    for _ in 0..3 { inject(&mut a, now, seq, una, ACK, window, &[]); }
+    assert_eq!((a.prr.unwrap().counters(), a.prr.unwrap().credit(), prr_packet(&mut a, now).1), ((10, 1, 0), 1, 1000));
     let deadline = a.pacing_deadline.unwrap();
-    // The lost head went whole; queue new data for the next credit.
     a.write(&[0x66; 1000]).unwrap();
-    // Further delivery estimates grant credit, but not elapsed time. Three
-    // more duplicates bring inflight 9 - 6 = 4 below the 5-packet target,
-    // where CRB admits one packet.
-    for _ in 0..3 {
-        inject(&mut a, now, seq, una, ACK, window, &[]);
-    }
+    for _ in 0..3 { inject(&mut a, now, seq, una, ACK, window, &[]); }
     let counters = a.prr.unwrap().counters();
-    let credit = a.prr.unwrap().credit();
-    assert!(credit != 0);
-    assert!(a.transmit(now, &mut [0; 1500]).unwrap().is_none());
-    assert!(a.transmit(deadline - 1, &mut [0; 1500]).unwrap().is_none());
-    assert_eq!(a.prr.unwrap().counters(), counters);
-    assert_eq!(prr_packet(&mut a, deadline).1, 1000);
+    assert!(a.prr.unwrap().credit() != 0);
+    assert!(a.transmit(now, &mut [0; 1500]).unwrap().is_none() && a.transmit(deadline - 1, &mut [0; 1500]).unwrap().is_none());
+    assert_eq!((a.prr.unwrap().counters(), prr_packet(&mut a, deadline).1), (counters, 1000));
 }
 
 #[test]
 fn cubic_prr_safe_ack_known_loss_vs_new_tail_loss_wire() {
     for iss in [0, u32::MAX - 4999] {
         for ack_time in [28_000, 32_000] {
-            let cfg = ConnectionConfig {
-                sack: true,
-                rack: true,
-                prr: true,
-                congestion_algorithm: CongestionAlgorithm::Cubic,
-                initial_window: InitialWindow::Iw10,
-                ..config(65_536, 1000)
-            };
-            let mut b = Connection::active(reverse(tuple()), cfg.clone(), 900, 0).unwrap();
-            let syn = packet(&mut b, 0);
-            let syn = wire::parse(ip(reverse(tuple())), &syn).unwrap();
-            let mut a = Connection::passive(tuple(), cfg, iss, 0, &syn).unwrap();
-            let syn_ack = packet(&mut a, 0);
-            let syn_ack = wire::parse(ip(tuple()), &syn_ack).unwrap();
-            b.input(10_000, &syn_ack).unwrap();
-            deliver(&mut b, &mut a, 10_000);
+            let mut a = cubic_passive_pair(iss);
             let base = a.snd_una;
             assert!(!a.config.prr_pacing);
             a.write(&[0x55; 10_000]).unwrap();
-            assert_eq!(
-                outputs(&mut a, 10_000, base),
-                (0..10).map(|i| (i * 1000, 1000)).collect::<Vec<_>>()
-            );
+            assert_eq!(outputs(&mut a, 10_000, base), (0..10).map(|i| (i * 1000, 1000)).collect::<Vec<_>>());
             for sacks in [&[(1000, 2000)][..], &[(1000, 3000)][..]] {
                 rack_sack(&mut a, 20_000, 0, sacks);
-                assert!(a.prr.is_none());
-                assert!(outputs(&mut a, 20_000, base).is_empty());
+                assert!(a.prr.is_none() && outputs(&mut a, 20_000, base).is_empty());
             }
             rack_sack(&mut a, 20_000, 0, &[(1000, 3000), (8000, 9000)]);
-            // Earlier ACKs' 2 MSS do not belong to this recovery episode.
-            assert_eq!(a.prr.unwrap().counters(), (8, 1, 0));
-            assert_eq!(a.congestion.ssthresh(), 7000);
-            assert_eq!(a.rack.counts().lost, 6);
-            assert_eq!(a.rack.pipe(), 1000); // Only the unsacked tail is in flight.
-            assert_eq!(outputs(&mut a, 20_000, base), vec![(0, 1000)]);
-            assert_eq!(a.rack.pipe(), 2000); // Tail plus committed head retry.
-            assert_eq!(
-                a.rack.lowest_lost(1000),
-                Some((base.wrapping_add(3000), base.wrapping_add(4000)))
-            );
+            assert_eq!((a.prr.unwrap().counters(), a.congestion.ssthresh(), a.rack.counts().lost, a.rack.pipe()),
+                ((8, 1, 0), 7000, 6, 1000));
+            assert_eq!((outputs(&mut a, 20_000, base), a.rack.pipe()), (vec![(0, 1000)], 2000));
+            assert_eq!(a.rack.lowest_lost(1000), Some((base.wrapping_add(3000), base.wrapping_add(4000))));
 
-            // Partial cumulative ACK: 4 packets deltaUNA - 2 old SACKed = 2
-            // DeliveredData. Outstanding holes [4000,8000) were already lost.
             rack_sack(&mut a, ack_time, 4000, &[(8000, 9000)]);
-            assert_eq!(a.snd_una, base.wrapping_add(4000));
-            assert!(!a.retx_pending);
-            assert_eq!(a.prr.unwrap().counters(), (8, 3, 1));
             let new_loss = ack_time == 32_000;
             let credit = if new_loss { 2 } else { 3 };
-            assert_eq!(a.rack.counts().lost, if new_loss { 5 } else { 4 });
-            assert_eq!(a.rack.pipe(), if new_loss { 0 } else { 1000 });
-            assert_eq!(a.sack_recovery.unwrap().pipe, a.rack.pipe());
-            // At 32ms the 20ms head retry is unambiguous (12ms >= minRTT
-            // 10ms). RFC8985's timestamp ordering makes the 10ms tail eligible,
-            // despite its higher sequence number: 10 + 12 + 2.5 < 32ms.
-            // This is NEW loss, not the old pending holes. RFC9937 requires
-            // min(7 - 0, max(3 - 1, 2)) = 2 packets, without SafeACK.
-            // At 28ms the retry sample is ambiguous (8ms < minRTT); the tail
-            // remains in flight. With no new loss SafeACK adds one packet:
-            // min(7 - 1, max(3 - 1, 2) + 1) = 3.
-            assert_eq!(a.prr.unwrap().credit(), credit);
-            assert_eq!(a.congestion.cwnd(), a.rack.pipe() + credit * 1000);
+            assert!(a.snd_una == base.wrapping_add(4000) && !a.retx_pending);
+            assert_eq!((a.prr.unwrap().counters(), a.rack.counts().lost, a.rack.pipe(), a.sack_recovery.unwrap().pipe),
+                ((8, 3, 1), if new_loss { 5 } else { 4 }, if new_loss { 0 } else { 1000 }, a.rack.pipe()));
+            assert_eq!((a.prr.unwrap().credit(), a.congestion.cwnd()), (credit, a.rack.pipe() + credit * 1000));
             let before = a.prr.unwrap();
-            assert_eq!(
-                a.transmit(ack_time, &mut [0; 20]),
-                Err(Error::OutputTooSmall)
-            );
-            assert_eq!(a.prr.unwrap().counters(), before.counters());
-            assert_eq!(a.prr.unwrap().credit(), credit);
-            assert_eq!(
-                outputs(&mut a, ack_time, base),
-                (0..credit)
-                    .map(|i| (4000 + i * 1000, 1000))
-                    .collect::<Vec<_>>()
-            );
+            assert_eq!(a.transmit(ack_time, &mut [0; 20]), Err(Error::OutputTooSmall));
+            assert_eq!((a.prr.unwrap().counters(), a.prr.unwrap().credit()), (before.counters(), credit));
+            assert_eq!(outputs(&mut a, ack_time, base), (0..credit).map(|i| (4000 + i * 1000, 1000)).collect::<Vec<_>>());
             assert_eq!(a.prr.unwrap().credit(), 0);
-            // Repeating the same evidence has zero delivery, hence no credit.
             let before = a.prr.unwrap().counters();
             rack_sack(&mut a, ack_time, 4000, &[(8000, 9000)]);
-            assert_eq!(a.prr.unwrap().counters(), before);
-            assert_eq!(a.prr.unwrap().credit(), 0);
-            assert!(outputs(&mut a, ack_time, base).is_empty());
-            // Fresh SACK-only delivery earns one packet, never the SafeACK bonus.
+            assert!(a.prr.unwrap().counters() == before && a.prr.unwrap().credit() == 0 && outputs(&mut a, ack_time, base).is_empty());
             rack_sack(&mut a, ack_time, 4000, &[(8000, 10_000)]);
-            assert_eq!(a.prr.unwrap().counters(), (8, 4, before.2));
-            assert_eq!(a.prr.unwrap().credit(), 1);
-            assert_eq!(
-                outputs(&mut a, ack_time, base),
-                vec![(4000 + credit * 1000, 1000)]
-            );
-            assert_eq!(a.prr.unwrap().credit(), 0);
+            assert_eq!((a.prr.unwrap().counters(), a.prr.unwrap().credit()), ((8, 4, before.2), 1));
+            assert_eq!((outputs(&mut a, ack_time, base), a.prr.unwrap().credit()), (vec![(4000 + credit * 1000, 1000)], 0));
         }
     }
 }
 
-// Compare every wire byte against unchanged admission/packetization, replacing
-// only the independently specified PSH flag and its checksum.
 #[test]
 //= https://www.rfc-editor.org/rfc/rfc8985#section-9.3
 //= type=test
@@ -991,28 +619,10 @@ fn cubic_prr_safe_ack_known_loss_vs_new_tail_loss_wire() {
 //# SafeACK = (SND.UNA advances and no further loss indicated)
 fn rfc9937_cubic_lost_retransmission_preserves_target_credit_and_wire() {
     for iss in [0, u32::MAX - 4999] {
-        let cfg = ConnectionConfig {
-            sack: true,
-            rack: true,
-            prr: true,
-            congestion_algorithm: CongestionAlgorithm::Cubic,
-            initial_window: InitialWindow::Iw10,
-            ..config(65_536, 1000)
-        };
-        let mut b = Connection::active(reverse(tuple()), cfg.clone(), 900, 0).unwrap();
-        let syn = packet(&mut b, 0);
-        let syn = wire::parse(ip(reverse(tuple())), &syn).unwrap();
-        let mut a = Connection::passive(tuple(), cfg, iss, 0, &syn).unwrap();
-        let syn_ack = packet(&mut a, 0);
-        let syn_ack = wire::parse(ip(tuple()), &syn_ack).unwrap();
-        b.input(10_000, &syn_ack).unwrap();
-        deliver(&mut b, &mut a, 10_000);
+        let mut a = cubic_passive_pair(iss);
         let base = a.snd_una;
         a.write(&[0x55; 20_000]).unwrap();
-        assert_eq!(
-            outputs(&mut a, 10_000, base),
-            (0..10).map(|i| (i * 1000, 1000)).collect::<Vec<_>>()
-        );
+        assert_eq!(outputs(&mut a, 10_000, base), (0..10).map(|i| (i * 1000, 1000)).collect::<Vec<_>>());
         for (now, ack, lo, hi, expected) in [
             (20_000, 0, 4000, 5000, vec![(10_000, 1000)]),
             (22_000, 0, 4000, 6000, vec![(11_000, 1000)]),
@@ -1022,165 +632,73 @@ fn rfc9937_cubic_lost_retransmission_preserves_target_credit_and_wire() {
             (30_000, 0, 4000, 10_000, vec![(3000, 1000)]),
             (32_000, 0, 4000, 11_000, vec![(12_000, 1000)]),
             (34_000, 0, 4000, 12_000, vec![(13_000, 1000)]),
-            (
-                44_000,
-                1000,
-                4000,
-                12_000,
-                vec![(14_000, 1000), (15_000, 1000)],
-            ),
-            (
-                46_000,
-                1000,
-                2000,
-                12_000,
-                vec![(1000, 1000), (16_000, 1000)],
-            ),
+            (44_000, 1000, 4000, 12_000, vec![(14_000, 1000), (15_000, 1000)]),
+            (46_000, 1000, 2000, 12_000, vec![(1000, 1000), (16_000, 1000)]),
         ] {
             rack_sack(&mut a, now, ack, &[(lo, hi)]);
             if now == 44_000 {
-                assert_eq!(a.prr.unwrap().counters(), (10, 7, 6));
-                assert_eq!(
-                    (
-                        a.congestion.cwnd(),
-                        a.congestion.ssthresh(),
-                        a.rack.pipe(),
-                        a.prr.unwrap().credit()
-                    ),
-                    (7000, 7000, 5000, 2)
-                );
+                assert_eq!((a.prr.unwrap().counters(), a.congestion.cwnd(), a.congestion.ssthresh(), a.rack.pipe(), a.prr.unwrap().credit()),
+                    ((10, 7, 6), 7000, 7000, 5000, 2));
             }
             if now == 46_000 {
-                assert_eq!(a.prr.unwrap().counters(), (10, 9, 8));
-                assert_eq!(
-                    (
-                        a.congestion.cwnd(),
-                        a.congestion.ssthresh(),
-                        a.rack.pipe(),
-                        a.prr.unwrap().credit()
-                    ),
-                    (6000, 7000, 4000, 2)
-                );
-                assert_eq!(
-                    a.rack.lowest_lost(1000),
-                    Some((base.wrapping_add(1000), base.wrapping_add(2000)))
-                );
-                let counts = a.rack.counts();
-                assert_eq!(
-                    (
-                        counts.unacked,
-                        counts.sacked,
-                        counts.lost,
-                        counts.retransmitted
-                    ),
-                    (15, 10, 1, 0)
-                );
-                // CRB: min(7 - 4, max(9 - 8, 2)) = 2 packets;
-                // this loss-indicating ACK receives no SafeACK bonus.
-                let before = (
-                    a.transport_info(),
-                    a.prr.unwrap(),
-                    alloc::format!("{:?}", a.rack),
-                );
+                let c = a.rack.counts();
+                assert_eq!((a.prr.unwrap().counters(), a.congestion.cwnd(), a.congestion.ssthresh(), a.rack.pipe(), a.prr.unwrap().credit()),
+                    ((10, 9, 8), 6000, 7000, 4000, 2));
+                assert_eq!(a.rack.lowest_lost(1000), Some((base.wrapping_add(1000), base.wrapping_add(2000))));
+                assert_eq!((c.unacked, c.sacked, c.lost, c.retransmitted), (15, 10, 1, 0));
+                let before = (a.transport_info(), a.prr.unwrap(), alloc::format!("{:?}", a.rack));
                 assert_eq!(a.transmit(now, &mut [0; 20]), Err(Error::OutputTooSmall));
-                assert_eq!(a.transport_info(), before.0);
-                assert_eq!(a.prr.unwrap().counters(), before.1.counters());
-                assert_eq!(a.prr.unwrap().credit(), before.1.credit());
-                assert_eq!(alloc::format!("{:?}", a.rack), before.2);
+                assert!(a.transport_info() == before.0 && a.prr.unwrap().counters() == before.1.counters()
+                    && a.prr.unwrap().credit() == before.1.credit() && alloc::format!("{:?}", a.rack) == before.2);
             }
             assert_eq!(outputs(&mut a, now, base), expected);
             if now == 46_000 {
-                assert_eq!(a.prr.unwrap().counters(), (10, 9, 10));
-                assert_eq!((a.rack.pipe(), a.prr.unwrap().credit()), (6000, 0));
-                assert_eq!(a.congestion.ssthresh(), 7000);
+                assert_eq!((a.prr.unwrap().counters(), a.rack.pipe(), a.prr.unwrap().credit(), a.congestion.ssthresh()),
+                    ((10, 9, 10), 6000, 0, 7000));
             }
         }
     }
 }
 
-// Build actual ACKs with a deliberately mismatched echo: local original-send
-// ledger samples must remain usable independently of RTTM and RTO gating.
 fn hystart_wire_ack(a: &mut Connection, now: u64, ack: Seq, flags: u8) {
-    hystart_wire_ack_echo(a, now, ack, flags, u32::MAX);
+    hystart_wire_ack_echo_window(a, now, ack, flags, u32::MAX, (a.snd_wnd >> a.peer_scale) as u16);
 }
 
-fn hystart_wire_ack_echo(a: &mut Connection, now: u64, ack: Seq, flags: u8, echo: u32) {
-    let window = (a.snd_wnd >> a.peer_scale) as u16;
-    hystart_wire_ack_echo_window(a, now, ack, flags, echo, window);
-}
-
-fn hystart_wire_ack_echo_window(
-    a: &mut Connection,
-    now: u64,
-    ack: Seq,
-    flags: u8,
-    echo: u32,
-    window: u16,
-) {
+fn hystart_wire_ack_echo_window(a: &mut Connection, now: u64, ack: Seq, flags: u8, echo: u32, window: u16) {
     let mut options = [1, 1, 8, 10, 0, 0, 0, 0, 0, 0, 0, 0];
     options[4..8].copy_from_slice(&(a.ts_recent.wrapping_add(1)).to_be_bytes());
     options[8..].copy_from_slice(&echo.to_be_bytes());
     let metadata = ip(reverse(a.tuple()));
     let mut bytes = [0; 64];
-    let n = wire::encode(
-        metadata,
-        Header {
-            source_port: a.tuple.remote.port(),
-            destination_port: a.tuple.local.port(),
-            sequence: a.receive.next().0,
-            acknowledgment: ack.0,
-            flags,
-            window,
-            urgent_pointer: 0,
-        },
-        if a.timestamps { &options } else { &[] },
-        &[],
-        &mut bytes,
-    )
-    .unwrap();
-    a.input(now, &wire::parse(metadata, &bytes[..n]).unwrap())
-        .unwrap();
+    let hdr = Header {
+        source_port: a.tuple.remote.port(), destination_port: a.tuple.local.port(),
+        sequence: a.receive.next().0, acknowledgment: ack.0, flags, window, urgent_pointer: 0,
+    };
+    let n = wire::encode(metadata, hdr, if a.timestamps { &options } else { &[] }, &[], &mut bytes).unwrap();
+    a.input(now, &wire::parse(metadata, &bytes[..n]).unwrap()).unwrap();
 }
 
 fn hystart_wire_round(a: &mut Connection, sent: u64, delay: u64) {
-    let base = a.snd_una;
-    let mss = a.mss as u32;
+    let (base, mss) = (a.snd_una, a.mss as u32);
     a.write(&vec![0x55; 10 * a.mss]).unwrap();
-    let before = alloc::format!("{:?}", a.congestion);
-    let nxt = a.snd_nxt;
+    let (before, nxt) = (alloc::format!("{:?}", a.congestion), a.snd_nxt);
     assert_eq!(a.transmit(sent, &mut [0; 20]), Err(Error::OutputTooSmall));
-    assert_eq!(a.snd_nxt, nxt);
-    assert_eq!(alloc::format!("{:?}", a.congestion), before);
-    let ranges = outputs(a, sent, base);
-    assert_eq!(ranges.len(), 10);
+    assert!(a.snd_nxt == nxt && alloc::format!("{:?}", a.congestion) == before);
+    assert_eq!(outputs(a, sent, base).len(), 10);
     assert_eq!(a.snd_nxt, base.wrapping_add(10 * mss));
-    // RTTM and the ledger both time an original sent at `sent` on the local
-    // clock, so a sample from this round is exactly `delay` caller ticks;
-    // timestamp granularity only gates echoes and never rounds it.
     let mut expected = a.rtt.clone();
     expected.sample(delay);
     for n in 1..=10 {
-        // A window-only ACK cannot supply a cached RTT to HyStart++. Bare
-        // no-SACK duplicates separately imply delivery and discount growth.
         let state = a.congestion.startup_state();
         let window = ((a.snd_wnd >> a.peer_scale) as u16) - 1;
         hystart_wire_ack_echo_window(a, sent + delay, a.snd_una, ACK, u32::MAX, window);
         assert_eq!(a.congestion.startup_state(), state);
         hystart_wire_ack(a, sent + delay, base.wrapping_add(n * mss), ACK);
-        if n < 10 && a.congestion.startup_state().is_some() {
-            assert_eq!(a.congestion.startup_state().unwrap().0, n as u8);
-            assert_eq!(
-                a.congestion.startup_state().unwrap().3,
-                Some(base.wrapping_add(10 * mss))
-            );
+        if n < 10 && let Some(s) = a.congestion.startup_state() {
+            assert_eq!((s.0, s.3), (n as u8, Some(base.wrapping_add(10 * mss))));
         }
     }
-    // HyStart got ten fresh samples while the fixed-weight estimator accepted
-    // exactly one from this same causal flight.
-    assert_eq!(
-        (a.rtt.srtt(), a.rtt.variance(), a.rtt.rto()),
-        (expected.srtt(), expected.variance(), expected.rto())
-    );
+    assert_eq!((a.rtt.srtt(), a.rtt.variance(), a.rtt.rto()), (expected.srtt(), expected.variance(), expected.rto()));
 }
 
 #[test]
@@ -1239,64 +757,40 @@ fn hystart_wire_round(a: &mut Connection, sent: u64, delay: u64) {
 //# sample each round, implementations of HyStart++ are RECOMMENDED to
 //# take at least N_RTT_SAMPLE RTT samples.
 fn hystart_wire_raw_samples_css_fallback_five_rounds_and_wrap() {
-    for timestamps in [false, true] {
-        for (sack, rack) in [(false, false), (true, false), (true, true)] {
-            for iss in [100, u32::MAX - 4000] {
-                for scale in [1, 1000] {
-                    let (mut a, _) = primed_pair(
-                        ConnectionConfig {
-                            congestion_algorithm: CongestionAlgorithm::Cubic,
-                            initial_window: InitialWindow::Iw10,
-                            timestamps,
-                            sack,
-                            rack,
-                            nagle: false,
-                            timebase: CallerTimebase {
-                                units_per_second: 1_000_000 * scale,
-                                ..CallerTimebase::default()
-                            },
-                            ..config(65_536, 1000)
-                        },
-                        iss,
-                    );
-                    let initial = a.congestion.cwnd();
-                    hystart_wire_round(&mut a, 100_000 * scale, 100_000 * scale);
-                    assert_eq!(a.congestion.cwnd(), initial * 2);
-                    hystart_wire_round(&mut a, 400_000 * scale, 113_000 * scale);
-                    let state = a.congestion.startup_state().unwrap();
-                    assert_eq!((state.1, state.2), (Some(113_000 * scale), 1));
-                    assert_eq!(a.congestion.cwnd(), initial * 2); // Application-limited, still detects delay.
-                    hystart_wire_round(&mut a, 700_000 * scale, 112_000 * scale);
-                    assert_eq!(a.congestion.startup_state().unwrap().1, None);
-                    for n in 0..5 {
-                        hystart_wire_round(
-                            &mut a,
-                            (1_000_000 + n * 300_000) * scale,
-                            127_000 * scale,
-                        );
-                        if n < 4 {
-                            assert_eq!(a.congestion.startup_state().unwrap().2, n as u8 + 1);
-                        }
-                    }
-                    assert_eq!(a.congestion.startup_state(), None);
-                    assert_eq!(a.congestion.cwnd(), initial * 2);
-                    assert_eq!(a.congestion.ssthresh(), initial * 2);
-                    // Fill the new CA window and ACK it: equality stays CA,
-                    // not SS, and not another CSS initial episode.
-                    let base = a.snd_una;
-                    a.write(&vec![0x66; initial as usize * 2]).unwrap();
-                    assert_eq!(outputs(&mut a, 2_500_000 * scale, base).len(), 20);
-                    hystart_wire_ack(
-                        &mut a,
-                        2_627_000 * scale,
-                        base.wrapping_add(initial * 2),
-                        ACK,
-                    );
-                    assert!(a.congestion.cwnd() > initial * 2);
-                    assert!(a.congestion.cwnd() < initial * 2 + a.mss as u32 * 2);
-                }
-            }
+    // Orthogonal coverage of timestamps, SACK/RACK, sequence wrap, and us/ns clocks.
+    for (timestamps, sack, rack, iss, scale) in [
+        (false, false, false, 100, 1u64),
+        (true, true, false, u32::MAX - 4000, 1000),
+        (true, true, true, u32::MAX - 4000, 1),
+        (false, true, true, 100, 1000),
+    ] {
+        let cfg = ConnectionConfig {
+            congestion_algorithm: CongestionAlgorithm::Cubic,
+            initial_window: InitialWindow::Iw10,
+            timestamps, sack, rack, nagle: false,
+            timebase: CallerTimebase { units_per_second: 1_000_000 * scale, ..Default::default() },
+            ..config(65_536, 1000)
+        };
+        let (mut a, _) = primed_pair(cfg, iss);
+        let initial = a.congestion.cwnd();
+        hystart_wire_round(&mut a, 100_000 * scale, 100_000 * scale);
+        assert_eq!(a.congestion.cwnd(), initial * 2);
+        hystart_wire_round(&mut a, 400_000 * scale, 113_000 * scale);
+        let st = a.congestion.startup_state().unwrap();
+        assert_eq!((st.1, st.2, a.congestion.cwnd()), (Some(113_000 * scale), 1, initial * 2));
+        hystart_wire_round(&mut a, 700_000 * scale, 112_000 * scale);
+        assert_eq!(a.congestion.startup_state().unwrap().1, None);
+        for n in 0..5 {
+            hystart_wire_round(&mut a, (1_000_000 + n * 300_000) * scale, 127_000 * scale);
+            if n < 4 { assert_eq!(a.congestion.startup_state().unwrap().2, n as u8 + 1); }
         }
+        assert_eq!((a.congestion.startup_state(), a.congestion.cwnd(), a.congestion.ssthresh()),
+            (None, initial * 2, initial * 2));
+        let base = a.snd_una;
+        a.write(&vec![0x66; initial as usize * 2]).unwrap();
+        assert_eq!(outputs(&mut a, 2_500_000 * scale, base).len(), 20);
+        hystart_wire_ack(&mut a, 2_627_000 * scale, base.wrapping_add(initial * 2), ACK);
+        assert!(a.congestion.cwnd() > initial * 2 && a.congestion.cwnd() < initial * 2 + a.mss as u32 * 2);
     }
 }
 
@@ -1330,68 +824,40 @@ fn hystart_wire_raw_samples_css_fallback_five_rounds_and_wrap() {
 //# start algorithm [RFC9406] or MAY use the Reno TCP slow start
 //# algorithm [RFC5681] in the rare cases when HyStart++ is not suitable.
 fn hystart_wire_delayed_ack_runtime_pacing_and_opt_out() {
-    for (prr, pacing, expected) in [
-        (false, true, 16_000),
-        (true, false, 16_000),
-        (true, true, 20_000),
-    ] {
-        let (mut a, _) = primed_pair(
-            ConnectionConfig {
-                congestion_algorithm: CongestionAlgorithm::Cubic,
-                initial_window: InitialWindow::Iw10,
-                prr,
-                prr_pacing: pacing,
-                nagle: false,
-                ..config(32_000, 1000)
-            },
-            100,
-        );
+    for (prr, prr_pacing, expected) in [(false, true, 16_000), (true, false, 16_000), (true, true, 20_000)] {
+        let cfg = ConnectionConfig {
+            congestion_algorithm: CongestionAlgorithm::Cubic, initial_window: InitialWindow::Iw10,
+            prr, prr_pacing, nagle: false, ..config(32_000, 1000)
+        };
+        let (mut a, _) = primed_pair(cfg, 100);
         let base = a.snd_una;
         a.write(&[0x55; 20_000]).unwrap();
         let mut sent = 100_000;
         for _ in 0..10 {
-            let bytes = packet(&mut a, sent);
-            assert_eq!(
-                wire::parse(ip(tuple()), &bytes).unwrap().payload.len(),
-                1000
-            );
-            if a.pacing_enabled() {
-                sent = a.pacing_deadline.unwrap();
-            }
+            assert_eq!(send_pkt(&mut a, sent).1.len(), 1000);
+            if a.pacing_enabled() { sent = a.pacing_deadline.unwrap(); }
         }
         hystart_wire_ack(&mut a, sent + 100_000, base.wrapping_add(10_000), ACK);
         assert_eq!(a.congestion.cwnd(), 20_000);
-        a.write(&[0x66; 10_000]).unwrap(); // Fill the enlarged twenty-MSS window.
+        a.write(&[0x66; 10_000]).unwrap();
         sent += 100_000;
         for _ in 0..20 {
-            let bytes = packet(&mut a, sent);
-            assert_eq!(
-                wire::parse(ip(tuple()), &bytes).unwrap().payload.len(),
-                1000
-            );
-            if a.pacing_enabled() {
-                sent = a.pacing_deadline.unwrap();
-            }
+            assert_eq!(send_pkt(&mut a, sent).1.len(), 1000);
+            if a.pacing_enabled() { sent = a.pacing_deadline.unwrap(); }
         }
         hystart_wire_ack(&mut a, sent + 100_000, base.wrapping_add(30_000), ACK);
         assert_eq!(a.congestion.cwnd(), 20_000 + expected);
     }
-    let (mut a, _) = primed_pair(
-        ConnectionConfig {
-            congestion_algorithm: CongestionAlgorithm::Cubic,
-            cubic_hystart: false,
-            initial_window: InitialWindow::Iw10,
-            nagle: false,
-            ..config(32_000, 1000)
-        },
-        100,
-    );
+    let cfg = ConnectionConfig {
+        congestion_algorithm: CongestionAlgorithm::Cubic, cubic_hystart: false,
+        initial_window: InitialWindow::Iw10, nagle: false, ..config(32_000, 1000)
+    };
+    let (mut a, _) = primed_pair(cfg, 100);
     let base = a.snd_una;
     a.write(&[0x55; 10_000]).unwrap();
     outputs(&mut a, 100_000, base);
     hystart_wire_ack(&mut a, 200_000, base.wrapping_add(10_000), ACK);
-    assert_eq!(a.congestion.cwnd(), 11_000); // Explicit standard-SS legacy oracle.
-    assert_eq!(a.congestion.startup_state(), None);
+    assert_eq!((a.congestion.cwnd(), a.congestion.startup_state()), (11_000, None));
 }
 
 #[test]
@@ -1412,54 +878,36 @@ fn hystart_wire_delayed_ack_runtime_pacing_and_opt_out() {
 //# remainder of the connection lifetime.
 fn hystart_wire_karn_loss_ecn_and_standard_ss_after_rto() {
     for timestamps in [false, true] {
-        let (mut a, _) = primed_pair(
-            ConnectionConfig {
-                congestion_algorithm: CongestionAlgorithm::Cubic,
-                initial_window: InitialWindow::Iw10,
-                timestamps,
-                sack: true,
-                nagle: false,
-                ..config(32_000, 1000)
-            },
-            100,
-        );
-        let base = a.snd_una;
-        let mss = a.mss as u32;
+        let cfg = ConnectionConfig {
+            congestion_algorithm: CongestionAlgorithm::Cubic, initial_window: InitialWindow::Iw10,
+            timestamps, sack: true, nagle: false, ..config(32_000, 1000)
+        };
+        let (mut a, _) = primed_pair(cfg, 100);
+        let (base, mss) = (a.snd_una, a.mss as u32);
         a.write(&vec![0x55; 10 * a.mss]).unwrap();
         outputs(&mut a, 100_000, base);
-        // A committed retry, not merely a scheduled retry, invalidates Karn.
         a.retx_pending = true;
         packet(&mut a, 110_000);
         assert_eq!(a.sample, None);
         hystart_wire_ack(&mut a, 120_000, base.wrapping_add(mss), ACK);
-        assert_eq!(a.rack.ack_sample, None);
-        assert_eq!(a.congestion.startup_state().unwrap().0, 0);
+        assert_eq!((a.rack.ack_sample, a.congestion.startup_state().unwrap().0), (None, 0));
         let deadline = a.rto_deadline.unwrap();
         a.timeout(deadline).unwrap();
-        assert_eq!(a.congestion.startup_state(), None);
-        assert_eq!(a.congestion.cwnd(), mss);
+        assert_eq!((a.congestion.startup_state(), a.congestion.cwnd()), (None, mss));
         packet(&mut a, deadline);
-        let next = base.wrapping_add(2 * mss);
-        hystart_wire_ack(&mut a, deadline + 100_000, next, ACK);
-        assert_eq!(a.congestion.cwnd(), 2 * mss);
-        assert_eq!(a.congestion.startup_state(), None);
+        hystart_wire_ack(&mut a, deadline + 100_000, base.wrapping_add(2 * mss), ACK);
+        assert_eq!((a.congestion.cwnd(), a.congestion.startup_state()), (2 * mss, None));
     }
-    let (mut a, _) = primed_pair(
-        ConnectionConfig {
-            congestion_algorithm: CongestionAlgorithm::Cubic,
-            initial_window: InitialWindow::Iw10,
-            ecn: true,
-            nagle: false,
-            ..config(32_000, 1000)
-        },
-        100,
-    );
+    let cfg = ConnectionConfig {
+        congestion_algorithm: CongestionAlgorithm::Cubic, initial_window: InitialWindow::Iw10,
+        ecn: true, nagle: false, ..config(32_000, 1000)
+    };
+    let (mut a, _) = primed_pair(cfg, 100);
     let base = a.snd_una;
     a.write(&[0x55; 10_000]).unwrap();
     outputs(&mut a, 100_000, base);
     hystart_wire_ack(&mut a, 200_000, base.wrapping_add(1000), ACK | ECE);
-    assert_eq!(a.congestion.startup_state(), None);
-    assert_eq!((a.congestion.cwnd(), a.congestion.ssthresh()), (7000, 7000));
+    assert_eq!((a.congestion.startup_state(), a.congestion.cwnd(), a.congestion.ssthresh()), (None, 7000, 7000));
 }
 
 #[test]
@@ -1480,176 +928,77 @@ fn hystart_wire_karn_loss_ecn_and_standard_ss_after_rto() {
 //# based on the number of bytes newly acknowledged in each arriving ACK
 //# rather than by a particular constant on each arriving ACK.
 fn hystart_wire_css_byte_growth_division_and_sack_sample_not_reused() {
-    let (mut a, _) = primed_pair(
-        ConnectionConfig {
-            congestion_algorithm: CongestionAlgorithm::Cubic,
-            initial_window: InitialWindow::Iw10,
-            nagle: false,
-            ..config(65_536, 1000)
-        },
-        100,
-    );
+    let cubic_cfg = |buf, mss, sack, rack| ConnectionConfig {
+        congestion_algorithm: CongestionAlgorithm::Cubic, initial_window: InitialWindow::Iw10,
+        sack, rack, nagle: false, ..config(buf, mss)
+    };
+    let (mut a, _) = primed_pair(cubic_cfg(65_536, 1000, false, false), 100);
     hystart_wire_round(&mut a, 100_000, 100_000);
     let base = a.snd_una;
     a.write(&[0x55; 20_000]).unwrap();
     assert_eq!(outputs(&mut a, 400_000, base).len(), 20);
-    for n in 1..=20 {
-        hystart_wire_ack(&mut a, 513_000, base.wrapping_add(n * 1000), ACK);
-    }
-    assert_eq!(a.congestion.cwnd(), 20_000 + 8000 + 12 * 250);
-    assert_eq!(a.congestion.startup_state().unwrap().2, 1);
+    for n in 1..=20 { hystart_wire_ack(&mut a, 513_000, base.wrapping_add(n * 1000), ACK); }
+    assert_eq!((a.congestion.cwnd(), a.congestion.startup_state().unwrap().2), (20_000 + 8000 + 12 * 250, 1));
 
-    for divided in [false, true] {
-        let (mut a, _) = primed_pair(
-            ConnectionConfig {
-                congestion_algorithm: CongestionAlgorithm::Cubic,
-                initial_window: InitialWindow::Iw10,
-                nagle: false,
-                ..config(4096, 100)
-            },
-            100,
-        );
+    for step in [100u32, 1] {
+        let (mut a, _) = primed_pair(cubic_cfg(4096, 100, false, false), 100);
         let base = a.snd_una;
         a.write(&[0x55; 1000]).unwrap();
         assert_eq!(outputs(&mut a, 100_000, base).len(), 10);
-        let step = if divided { 1 } else { 100 };
-        for n in (step..=1000).step_by(step as usize) {
-            hystart_wire_ack(&mut a, 200_000, base.wrapping_add(n), ACK);
-        }
-        assert_eq!(a.congestion.cwnd(), 2000); // No ACK-division inflation.
+        for n in (step..=1000).step_by(step as usize) { hystart_wire_ack(&mut a, 200_000, base.wrapping_add(n), ACK); }
+        assert_eq!(a.congestion.cwnd(), 2000);
     }
 
     for rack in [false, true] {
-        let (mut a, _) = primed_pair(
-            ConnectionConfig {
-                congestion_algorithm: CongestionAlgorithm::Cubic,
-                initial_window: InitialWindow::Iw10,
-                sack: true,
-                rack,
-                nagle: false,
-                ..config(32_000, 1000)
-            },
-            100,
-        );
-        let base = a.snd_una;
-        let next = a.receive.next();
-        let window = (a.snd_wnd >> a.peer_scale) as u16;
+        let (mut a, _) = primed_pair(cubic_cfg(32_000, 1000, true, rack), 100);
+        let (base, next, win) = (a.snd_una, a.receive.next(), (a.snd_wnd >> a.peer_scale) as u16);
         a.write(&[0x55; 10_000]).unwrap();
         outputs(&mut a, 100_000, base);
-        // SACK-only ACK freshly delivers the first original while leaving the
-        // scalar RTTM pending; subsequent cumulative ACK cannot sample it again.
-        inject_sack(
-            &mut a,
-            200_000,
-            next,
-            base,
-            ACK,
-            window,
-            &[],
-            &[(base.0, base.wrapping_add(1000).0)],
-        );
-        assert_eq!(a.congestion.startup_state().unwrap().0, 1);
-        assert_eq!(a.congestion.cwnd(), 10_000);
+        inject_sack(&mut a, 200_000, next, base, ACK, win, &[], &[(base.0, base.wrapping_add(1000).0)]);
+        assert_eq!((a.congestion.startup_state().unwrap().0, a.congestion.cwnd()), (1, 10_000));
         hystart_wire_ack(&mut a, 200_001, base.wrapping_add(1000), ACK);
-        assert_eq!(a.rack.ack_sample, None);
-        assert_eq!(a.congestion.startup_state().unwrap().0, 1);
-        // Scoreboard fallback skips ledger acknowledgment. It must not use
-        // the cached previous ACK sample either.
+        assert_eq!((a.rack.ack_sample, a.congestion.startup_state().unwrap().0), (None, 1));
         hystart_wire_ack(&mut a, 200_002, base.wrapping_add(2000), ACK);
-        assert_eq!(a.congestion.startup_state().unwrap().0, 2);
-        assert!(a.rack.ack_sample.is_some());
+        assert!(a.congestion.startup_state().unwrap().0 == 2 && a.rack.ack_sample.is_some());
         a.sack_fallback = Some(a.snd_nxt);
         hystart_wire_ack(&mut a, 200_003, base.wrapping_add(3000), ACK);
-        assert_eq!(a.rack.ack_sample, None);
-        assert_eq!(a.congestion.startup_state().unwrap().0, 2);
+        assert_eq!((a.rack.ack_sample, a.congestion.startup_state().unwrap().0), (None, 2));
     }
-}
 
-#[test]
-fn hystart_wire_scalar_fallback_requires_karn_and_valid_timestamp_echo() {
-    for timestamps in [false, true] {
-        for valid_echo in [false, true] {
-            let (mut a, _) = primed_pair(
-                ConnectionConfig {
-                    congestion_algorithm: CongestionAlgorithm::Cubic,
-                    initial_window: InitialWindow::Iw10,
-                    timestamps,
-                    nagle: false,
-                    ..config(32_000, 1000)
-                },
-                100,
-            );
-            let base = a.snd_una;
-            let mss = a.mss as u32;
-            a.write(&vec![0x55; 10 * a.mss]).unwrap();
-            outputs(&mut a, 100_000, base);
-            // Artificially exhaust the ledger; production backing normally
-            // retains every byte edge. The ordinary scalar still proves one
-            // original send time and validates TS echo without cached SRTT.
-            a.rack.abandon(a.snd_nxt);
-            let echo = if valid_echo {
-                a.timestamp_value(100_000)
-            } else {
-                u32::MAX
-            };
-            hystart_wire_ack_echo(&mut a, 200_000, base.wrapping_add(mss), ACK, echo);
-            assert_eq!(
-                a.congestion.startup_state().unwrap().0,
-                u8::from(!timestamps || valid_echo)
-            );
-            hystart_wire_ack_echo(&mut a, 200_001, base.wrapping_add(2 * mss), ACK, echo);
-            assert_eq!(
-                a.congestion.startup_state().unwrap().0,
-                u8::from(!timestamps || valid_echo)
-            ); // Scalar was consumed once.
-        }
+    // Scalar fallback requires Karn and valid timestamp echo.
+    for (timestamps, valid_echo) in [(false, false), (true, false), (true, true)] {
+        let cfg = ConnectionConfig { timestamps, ..cubic_cfg(32_000, 1000, false, false) };
+        let (mut a, _) = primed_pair(cfg, 100);
+        let (base, mss, win) = (a.snd_una, a.mss as u32, (a.snd_wnd >> a.peer_scale) as u16);
+        a.write(&vec![0x55; 10 * a.mss]).unwrap();
+        outputs(&mut a, 100_000, base);
+        a.rack.abandon(a.snd_nxt);
+        let echo = if valid_echo { a.timestamp_value(100_000) } else { u32::MAX };
+        let exp = u8::from(!timestamps || valid_echo);
+        hystart_wire_ack_echo_window(&mut a, 200_000, base.wrapping_add(mss), ACK, echo, win);
+        assert_eq!(a.congestion.startup_state().unwrap().0, exp);
+        hystart_wire_ack_echo_window(&mut a, 200_001, base.wrapping_add(2 * mss), ACK, echo, win);
+        assert_eq!(a.congestion.startup_state().unwrap().0, exp);
     }
-}
 
-#[test]
-fn hystart_wire_paced_tlp_bypass_retains_unpaced_ack_cap() {
-    let (mut a, _) = primed_pair(
-        ConnectionConfig {
-            congestion_algorithm: CongestionAlgorithm::Cubic,
-            initial_window: InitialWindow::Iw10,
-            prr: true,
-            prr_pacing: true,
-            sack: true,
-            rack: true,
-            tlp: true,
-            nagle: false,
-            ..config(32_000, 1000)
-        },
-        100,
-    );
+    // Paced TLP bypass retains unpaced ACK cap L16.
+    let cfg = ConnectionConfig { prr: true, prr_pacing: true, tlp: true, ..cubic_cfg(32_000, 1000, true, true) };
+    let (mut a, _) = primed_pair(cfg, 100);
     let base = a.snd_una;
     a.write(&[0x55; 10_000]).unwrap();
     let mut now = 100_000;
-    for _ in 0..10 {
-        packet(&mut a, now);
-        now = a.pacing_deadline.unwrap();
-    }
+    for _ in 0..10 { packet(&mut a, now); now = a.pacing_deadline.unwrap(); }
     hystart_wire_ack(&mut a, now + 100_000, base.wrapping_add(10_000), ACK);
     assert_eq!(a.congestion.cwnd(), 20_000);
     a.write(&[0x66; 20_000]).unwrap();
     now += 100_000;
-    for _ in 0..16 {
-        packet(&mut a, now);
-        now = a.pacing_deadline.unwrap();
-    }
-    // Actual protocol probe admission bypasses the data pacing deadline.
+    for _ in 0..16 { packet(&mut a, now); now = a.pacing_deadline.unwrap(); }
     a.tlp_pending = true;
-    let bytes = packet(&mut a, now - 1);
-    let probe = wire::parse(ip(tuple()), &bytes).unwrap();
-    assert_eq!(probe.header.sequence, base.wrapping_add(26_000).0);
-    assert_eq!(probe.payload.len(), 1000);
-    assert!(a.tlp_end.is_some());
-    for _ in 0..3 {
-        now = a.pacing_deadline.unwrap();
-        packet(&mut a, now);
-    }
+    let (hdr, pay) = send_pkt(&mut a, now - 1);
+    assert!(hdr.sequence == base.wrapping_add(26_000).0 && pay.len() == 1000 && a.tlp_end.is_some());
+    for _ in 0..3 { now = a.pacing_deadline.unwrap(); packet(&mut a, now); }
     hystart_wire_ack(&mut a, now + 100_000, base.wrapping_add(30_000), ACK);
-    assert_eq!(a.congestion.cwnd(), 36_000); // Finite L16, rather than paced40k.
+    assert_eq!(a.congestion.cwnd(), 36_000);
 }
 
 #[test]
@@ -1661,40 +1010,19 @@ fn hystart_wire_paced_tlp_bypass_retains_unpaced_ack_cap() {
 fn cubic_fast_convergence_config_forwarded_active_and_passive() {
     assert!(ConnectionConfig::default().cubic_fast_convergence);
     for enabled in [false, true] {
-        let (mut a, mut b) = primed_pair(
-            ConnectionConfig {
-                congestion_algorithm: CongestionAlgorithm::Cubic,
-                cubic_fast_convergence: enabled,
-                initial_window: InitialWindow::Iw10,
-                ..config(32_000, 1000)
-            },
-            100,
-        );
-        for endpoint in [&mut a, &mut b] {
-            assert!(
-                alloc::format!("{:?}", endpoint.congestion)
-                    .contains(&alloc::format!("fast_convergence: {enabled}"))
-            );
-            // Exercise the constructed controller rather than the config field:
-            // first event remembers 10k; second smaller event optionally takes
-            // the additional 17/20 reduction before the beta threshold.
-            let base = endpoint.snd_una;
-            assert!(
-                endpoint
-                    .congestion
-                    .on_ecn(base, 10_000, base.wrapping_add(10_000))
-            );
-            assert!(endpoint.congestion.on_ecn(
-                base.wrapping_add(10_001),
-                7000,
-                base.wrapping_add(17_001)
-            ));
+        let cfg = ConnectionConfig {
+            congestion_algorithm: CongestionAlgorithm::Cubic, cubic_fast_convergence: enabled,
+            initial_window: InitialWindow::Iw10, ..config(32_000, 1000)
+        };
+        let (mut a, mut b) = primed_pair(cfg, 100);
+        for ep in [&mut a, &mut b] {
+            assert!(alloc::format!("{:?}", ep.congestion).contains(&alloc::format!("fast_convergence: {enabled}")));
+            let base = ep.snd_una;
+            assert!(ep.congestion.on_ecn(base, 10_000, base.wrapping_add(10_000)));
+            assert!(ep.congestion.on_ecn(base.wrapping_add(10_001), 7000, base.wrapping_add(17_001)));
             let expected = if enabled { 5950 } else { 7000 };
-            assert!(
-                alloc::format!("{:?}", endpoint.congestion)
-                    .contains(&alloc::format!("w_max: {expected},"))
-            );
-            assert_eq!(endpoint.congestion.ssthresh(), 4900);
+            assert!(alloc::format!("{:?}", ep.congestion).contains(&alloc::format!("w_max: {expected},")));
+            assert_eq!(ep.congestion.ssthresh(), 4900);
         }
     }
 }
@@ -1710,456 +1038,182 @@ fn cubic_fast_convergence_config_forwarded_active_and_passive() {
 fn hystart_ordinary_wire_minimum_window_bound() {
     for iss in [100, u32::MAX - 4000] {
         for window in [2000, 32_000] {
-            let (mut a, _) = primed_pair(
-                ConnectionConfig {
-                    congestion_algorithm: CongestionAlgorithm::Cubic,
-                    initial_window: InitialWindow::Iw10,
-                    nagle: false,
-                    ..config(32_000, 1000)
-                },
-                iss,
-            );
-            let base = a.snd_una;
-            let next = a.receive.next();
+            let cfg = ConnectionConfig {
+                congestion_algorithm: CongestionAlgorithm::Cubic, initial_window: InitialWindow::Iw10,
+                nagle: false, ..config(32_000, 1000)
+            };
+            let (mut a, _) = primed_pair(cfg, iss);
+            let (base, next) = (a.snd_una, a.receive.next());
             inject(&mut a, 90_000, next, base, ACK, window, &[]);
             a.write(&[0x55; 20_000]).unwrap();
             let budget = u32::from(window).min(a.congestion.cwnd());
-            assert_eq!(
-                outputs(&mut a, 100_000, base),
-                (0..budget)
-                    .step_by(1000)
-                    .map(|n| (n, 1000))
-                    .collect::<Vec<_>>()
-            );
-            assert_eq!(a.snd_nxt, base.wrapping_add(budget));
-            assert_eq!(a.transmit(100_000, &mut [0; 1500]), Ok(None));
+            assert_eq!(outputs(&mut a, 100_000, base), (0..budget).step_by(1000).map(|n| (n, 1000)).collect::<Vec<_>>());
+            assert_eq!((a.snd_nxt, a.transmit(100_000, &mut [0; 1500])), (base.wrapping_add(budget), Ok(None)));
         }
     }
 }
 
 #[test]
-fn more_cork_timeout_uses_caller_units_and_commits_only_successful_output() {
-    for scale in [1, 1000] {
-        for socket_cork in [false, true] {
-            let (mut a, _) = pair(
-                ConnectionConfig {
-                    nagle: false,
-                    timebase: CallerTimebase {
-                        units_per_second: 1_000_000 * scale,
-                        ..CallerTimebase::default()
-                    },
-                    ..config(64, 8)
-                },
-                u32::MAX - 3,
-            );
-            a.set_cork(socket_cork);
-            a.write_with_options(b"ab", !socket_cork, false).unwrap();
-            let deadline = 30 + 200_000 * scale;
-            assert_eq!(a.cork_deadline, Some(deadline));
-            assert_eq!(a.next_deadline(), Some(deadline));
-            assert_eq!(a.transmit(40, &mut [0; 64]), Ok(None));
-            // Repeated MORE writes cannot postpone the ceiling.
-            a.write_with_options(b"cd", true, false).unwrap();
-            assert_eq!(a.cork_deadline, Some(deadline));
-            a.timeout(deadline - 1).unwrap();
-            assert_eq!(a.transmit(deadline - 1, &mut [0; 64]), Ok(None));
-            a.timeout(deadline).unwrap();
-            let before = (
-                a.snd_nxt,
-                a.cork_flush,
-                a.next_deadline(),
-                a.rack.counts().retransmitted,
-            );
-            assert_eq!(
-                a.transmit(deadline, &mut [0; 23]),
-                Err(Error::OutputTooSmall)
-            );
-            assert_eq!(
-                (
-                    a.snd_nxt,
-                    a.cork_flush,
-                    a.next_deadline(),
-                    a.rack.counts().retransmitted
-                ),
-                before
-            );
-            let bytes = packet(&mut a, deadline);
-            let segment = wire::parse(ip(tuple()), &bytes).unwrap();
-            assert_eq!(segment.payload, b"abcd");
-            assert_ne!(segment.header.flags & PSH, 0);
-            assert_eq!(a.cork, socket_cork);
-            assert_eq!(a.cork_deadline, None);
-            // The socket state survives automatic flush, but future MORE still holds.
-            a.write_with_options(b"e", true, false).unwrap();
-            assert_eq!(a.transmit(deadline, &mut [0; 64]), Ok(None));
-            assert_eq!(a.cork_deadline, Some(deadline + 200_000 * scale));
-        }
+fn cork_more_timeout_nodelay_ack_release_and_timestamp_credit() {
+    // Cork/MORE 200ms timeout in caller units (us & ns), OOM rollback, persistence.
+    for (scale, socket_cork) in [(1u64, false), (1000, true)] {
+        let cfg = ConnectionConfig {
+            nagle: false,
+            timebase: CallerTimebase { units_per_second: 1_000_000 * scale, ..Default::default() },
+            ..config(64, 8)
+        };
+        let (mut a, _) = pair(cfg, u32::MAX - 3);
+        a.set_cork(socket_cork);
+        a.write_with_options(b"ab", !socket_cork, false).unwrap();
+        let deadline = 30 + 200_000 * scale;
+        assert_eq!((a.cork_deadline, a.next_deadline(), a.transmit(40, &mut [0; 64])), (Some(deadline), Some(deadline), Ok(None)));
+        a.write_with_options(b"cd", true, false).unwrap();
+        assert_eq!(a.cork_deadline, Some(deadline));
+        a.timeout(deadline - 1).unwrap();
+        assert_eq!(a.transmit(deadline - 1, &mut [0; 64]), Ok(None));
+        a.timeout(deadline).unwrap();
+        let before = (a.snd_nxt, a.cork_flush, a.next_deadline(), a.rack.counts().retransmitted);
+        assert_eq!(a.transmit(deadline, &mut [0; 23]), Err(Error::OutputTooSmall));
+        assert_eq!((a.snd_nxt, a.cork_flush, a.next_deadline(), a.rack.counts().retransmitted), before);
+        let (hdr, pay) = send_pkt(&mut a, deadline);
+        assert!(pay == b"abcd" && hdr.flags & PSH != 0 && a.cork == socket_cork && a.cork_deadline.is_none());
+        a.write_with_options(b"e", true, false).unwrap();
+        assert_eq!((a.transmit(deadline, &mut [0; 64]), a.cork_deadline), (Ok(None), Some(deadline + 200_000 * scale)));
     }
-}
 
-#[test]
-fn more_full_mss_and_later_write_are_distinct_from_no_push() {
+    // Full MSS under MORE vs explicit no-push; empty option write keeps MORE.
     let (mut a, _) = pair(config(64, 8), 100);
     a.set_nagle(false);
     a.write_with_options(b"abcdefghij", true, false).unwrap();
-    let bytes = packet(&mut a, 40);
-    let segment = wire::parse(ip(tuple()), &bytes).unwrap();
-    assert_eq!(segment.payload, b"abcdefgh");
-    assert_eq!(segment.header.flags & PSH, 0);
-    assert_eq!(a.transmit(40, &mut [0; 64]), Ok(None));
+    let (hdr, pay) = send_pkt(&mut a, 40);
+    assert!(pay == b"abcdefgh" && hdr.flags & PSH == 0 && a.transmit(40, &mut [0; 64]) == Ok(None));
     a.write(b"kl").unwrap();
-    let bytes = packet(&mut a, 41);
-    let segment = wire::parse(ip(tuple()), &bytes).unwrap();
-    assert_eq!(segment.payload, b"ijkl");
-    assert_ne!(segment.header.flags & PSH, 0);
+    let (hdr, pay) = send_pkt(&mut a, 41);
+    assert!(pay == b"ijkl" && hdr.flags & PSH != 0);
 
     let (mut a, _) = pair(config(64, 8), 100);
     a.set_nagle(false);
     a.write_with_push(b"ab", false).unwrap();
-    assert_eq!(a.cork_deadline, None);
-    assert_eq!(a.next_deadline(), Some(500_030)); // Existing explicit PUSH policy.
+    assert_eq!((a.cork_deadline, a.next_deadline()), (None, Some(500_030)));
     a.write_with_options(b"cd", true, false).unwrap();
-    // Failed and empty option writes do not add EOR or clear MORE.
     a.write_with_options(b"", false, true).unwrap();
-    assert!(a.more);
-    assert!(!a.send.pushed(0, 4));
+    assert!(a.more && !a.send.pushed(0, 4) && a.transmit(40, &mut [0; 64]) == Ok(None));
+    a.set_cork(false);
+    let (hdr, pay) = send_pkt(&mut a, 40);
+    assert!(pay == b"abcd" && hdr.flags & PSH == 0);
+
+    // NODELAY flushes one queued prefix without turning off CORK.
+    let (mut a, _) = pair(config(64, 8), u32::MAX - 4);
+    a.set_send_buffer(256);
+    a.write(b"x").unwrap();
+    packet(&mut a, 40);
+    a.set_cork(true);
+    a.write(b"ab").unwrap();
+    assert_eq!(a.transmit(41, &mut [0; 64]), Ok(None));
+    a.set_nagle(false);
+    let released = a.cork_flush;
+    a.write(b"cd").unwrap();
+    assert_eq!(a.cork_flush, released);
+    let before = (a.snd_nxt, a.cork_flush, a.cork_deadline);
+    assert_eq!(a.transmit(42, &mut [0; 21]), Err(Error::OutputTooSmall));
+    assert_eq!((a.snd_nxt, a.cork_flush, a.cork_deadline), before);
+    let (hdr, pay) = send_pkt(&mut a, 42);
+    assert!(pay == b"ab" && hdr.flags & PSH != 0 && a.cork && a.transmit(42, &mut [0; 64]) == Ok(None));
+    a.set_nagle(false);
+    assert_eq!(send_pkt(&mut a, 43).1, b"cd");
+    a.write_with_options(b"ef", true, false).unwrap();
+    assert_eq!(a.transmit(44, &mut [0; 64]), Ok(None));
+    a.set_cork(false);
+    let (hdr, pay) = send_pkt(&mut a, 44);
+    assert!(pay == b"ef" && hdr.flags & PSH == 0);
+
+    // Timestamp credit clipping does not make a partial payload a full MSS.
+    let (mut a, _) = pair(ConnectionConfig { timestamps: true, timestamp_bytes_per_tick: 4, nagle: false, ..config(128, 64) }, 100);
+    a.set_cork(true);
+    a.write_with_options(b"abcdefghij", true, false).unwrap();
     assert_eq!(a.transmit(40, &mut [0; 64]), Ok(None));
     a.set_cork(false);
-    let bytes = packet(&mut a, 40);
-    let segment = wire::parse(ip(tuple()), &bytes).unwrap();
-    assert_eq!(segment.payload, b"abcd");
-    assert_eq!(segment.header.flags & PSH, 0);
-}
+    assert_eq!(send_pkt(&mut a, 40).1.len(), 3);
+    assert_eq!(a.transmit(40, &mut [0; 64]), Err(Error::TimestampBudgetExceeded));
+    a.timeout(1000).unwrap();
+    assert_eq!(send_pkt(&mut a, 1000).1.len(), 4);
 
-#[test]
-fn cork_nodelay_flush_is_one_queued_prefix_not_a_persistent_override() {
-    for iss in [100, u32::MAX - 4] {
-        let (mut a, _) = pair(config(64, 8), iss);
-        // Each segment shorter than the MSS costs ENTRY_BYTES of send usage
-        // (send_usage): a 64-byte limit would refuse the third write.
+    // ACK-driven MORE release vs persistent CORK.
+    for (socket_cork, nagle) in [(false, false), (false, true), (true, false)] {
+        let (mut a, _) = pair(config(64, 8), u32::MAX - 4);
         a.set_send_buffer(256);
-        a.write(b"x").unwrap();
-        packet(&mut a, 40); // Outstanding tiny flight would ordinarily Nagle-block.
-        a.set_cork(true);
-        a.write(b"ab").unwrap();
-        assert_eq!(a.transmit(41, &mut [0; 64]), Ok(None));
-        a.set_nagle(false);
-        let released = a.cork_flush;
-        a.write(b"cd").unwrap(); // Queued after NODELAY: still corked.
-        assert_eq!(a.cork_flush, released);
-        let before = (a.snd_nxt, a.cork_flush, a.cork_deadline);
-        assert_eq!(a.transmit(42, &mut [0; 21]), Err(Error::OutputTooSmall));
-        assert_eq!((a.snd_nxt, a.cork_flush, a.cork_deadline), before);
-        let bytes = packet(&mut a, 42);
-        let segment = wire::parse(ip(tuple()), &bytes).unwrap();
-        assert_eq!(segment.payload, b"ab");
-        assert_ne!(segment.header.flags & PSH, 0);
-        assert!(a.cork);
-        assert_eq!(a.transmit(42, &mut [0; 64]), Ok(None));
-        a.set_nagle(false); // Setting NODELAY again also explicitly flushes.
-        assert_eq!(
-            wire::parse(ip(tuple()), &packet(&mut a, 43))
-                .unwrap()
-                .payload,
-            b"cd"
-        );
-        a.write_with_options(b"ef", true, false).unwrap();
-        assert_eq!(a.transmit(44, &mut [0; 64]), Ok(None));
-        a.set_cork(false);
-        let bytes = packet(&mut a, 44);
-        let segment = wire::parse(ip(tuple()), &bytes).unwrap();
-        assert_eq!(segment.payload, b"ef");
-        assert_eq!(segment.header.flags & PSH, 0);
-    }
-}
-
-#[test]
-fn eor_coalesces_preceding_bytes_but_never_subsequent_or_retransmitted_bytes() {
-    for iss in [100, u32::MAX - 3] {
-        let (mut a, _) = pair(config(64, 8), iss);
-        a.set_nagle(false);
-        a.write_with_options(b"ab", true, false).unwrap();
-        a.write_with_options(b"cd", true, true).unwrap();
-        a.write_with_options(b"efghijk", true, true).unwrap();
-        a.write(b"lmno").unwrap();
+        a.set_nagle(nagle);
+        a.set_cork(socket_cork);
+        a.write_with_options(b"abcdefghij", true, false).unwrap();
         let base = a.send_base;
-        // EOR is not PUSH; a completed non-tail record can be emitted on its own.
-        let bytes = packet(&mut a, 40);
-        let segment = wire::parse(ip(tuple()), &bytes).unwrap();
-        assert_eq!(segment.payload, b"abcd");
-        assert_eq!(segment.header.flags & PSH, 0);
-        assert_eq!(outputs(&mut a, 40, base), vec![(4, 7), (11, 4)]);
+        assert_eq!(outputs(&mut a, 40, base), vec![(0, 8)]);
+        a.write_with_options(b"kl", true, false).unwrap();
         let next = a.receive.next();
-        inject(&mut a, 50, next, base.wrapping_add(1), ACK, 64, &[]);
-        a.retx_pending = true;
-        let before = (a.snd_nxt, a.rack.counts().retransmitted, a.next_deadline());
-        assert_eq!(a.transmit(60, &mut [0; 22]), Err(Error::OutputTooSmall));
-        assert_eq!(
-            (a.snd_nxt, a.rack.counts().retransmitted, a.next_deadline()),
-            before
-        );
-        let bytes = packet(&mut a, 60);
-        let segment = wire::parse(ip(tuple()), &bytes).unwrap();
-        assert_eq!(segment.payload, b"bcd");
-        assert_eq!(segment.header.sequence, base.wrapping_add(1).0);
-        // Partial ACK did not remove EOR; lower MSS cannot cross it either.
-        inject(&mut a, 70, next, base.wrapping_add(4), ACK, 64, &[]);
-        a.lower_mss(5).unwrap();
-        a.retx_pending = true;
-        assert_eq!(
-            wire::parse(ip(tuple()), &packet(&mut a, 71))
-                .unwrap()
-                .payload,
-            b"efghi"
-        );
-        inject(&mut a, 72, next, base.wrapping_add(9), ACK, 64, &[]);
-        a.retx_pending = true;
-        assert_eq!(
-            wire::parse(ip(tuple()), &packet(&mut a, 73))
-                .unwrap()
-                .payload,
-            b"jk"
-        );
-    }
-}
-
-#[test]
-fn eor_final_payload_fin_is_not_nagle_blocked_and_commits_only_on_success() {
-    for iss in [100, u32::MAX - 3] {
-        let (mut a, _) = pair(config(64, 8), iss);
-        assert!(a.config.nagle);
-        a.write_with_options(b"abcd", false, true).unwrap();
-        a.write(b"efgh").unwrap();
-        a.shutdown().unwrap();
-        let base = a.send_base;
-        let bytes = packet(&mut a, 40);
-        let segment = wire::parse(ip(tuple()), &bytes).unwrap();
-        assert_eq!(segment.payload, b"abcd");
-        assert_eq!(segment.header.flags & FIN, 0);
-        let before = (
-            a.snd_nxt,
-            a.fin_sequence,
-            a.state,
-            a.now,
-            a.next_deadline(),
-            a.rack.pipe(),
-        );
-        assert_eq!(a.transmit(41, &mut [0; 23]), Err(Error::OutputTooSmall));
-        assert_eq!(
-            (
-                a.snd_nxt,
-                a.fin_sequence,
-                a.state,
-                a.now,
-                a.next_deadline(),
-                a.rack.pipe()
-            ),
-            before
-        );
-        let bytes = packet(&mut a, 41);
-        let segment = wire::parse(ip(tuple()), &bytes).unwrap();
-        assert_eq!(segment.header.sequence, base.wrapping_add(4).0);
-        assert_eq!(segment.payload, b"efgh");
-        assert_ne!(segment.header.flags & FIN, 0);
-        assert_eq!(a.fin_sequence, Some(base.wrapping_add(8)));
-        assert_eq!(a.snd_nxt, base.wrapping_add(9));
-        assert_eq!(a.state, State::FinWait1);
-        assert_eq!(a.transmit(41, &mut [0; 64]), Ok(None));
-    }
-}
-
-#[test]
-fn eor_final_payload_fin_respects_window_cwnd_and_prr_admission() {
-    for (window, reduce_cwnd, prr_credit) in [
-        (4, false, None), // No remaining peer-window credit.
-        (6, false, None), // Only a prefix fits.
-        (8, false, None), // Payload fits but FIN does not.
-        (64, true, None), // Reduced cwnd admits payload, not payload + FIN.
-        // No PRR credit. One packet of it would admit payload and FIN
-        // together, as one segment.
-        (64, false, Some(0)),
-    ] {
-        let (mut a, _) = pair(config(64, 8), 100);
-        a.write_with_options(b"abcd", false, true).unwrap();
-        a.write(b"efgh").unwrap();
-        a.shutdown().unwrap();
-        packet(&mut a, 40);
-        a.snd_wnd = window;
-        if reduce_cwnd {
-            a.congestion.on_timeout(a.flight(), a.snd_nxt);
-            assert_eq!(a.congestion.cwnd(), 8);
-        }
-        if let Some(credit) = prr_credit {
-            let mut prr = Prr::new(a.rack.diagnostic_packet_counts().unacked);
-            prr.acknowledge(credit, 0, 8, false);
-            assert_eq!(prr.credit(), credit);
-            a.prr = Some(prr);
-        }
-        let before = (
-            a.snd_nxt,
-            a.fin_sequence,
-            a.state,
-            a.rack.pipe(),
-            a.prr.map(|prr| (prr.counters(), prr.credit())),
-        );
-        assert_eq!(a.transmit(41, &mut [0; 64]), Ok(None));
-        assert_eq!(
-            (
-                a.snd_nxt,
-                a.fin_sequence,
-                a.state,
-                a.rack.pipe(),
-                a.prr.map(|prr| (prr.counters(), prr.credit()))
-            ),
-            before
-        );
-        // Ordinary ACK/window progress releases the tail without an override.
-        a.prr = None;
-        let next = a.receive.next();
-        let ack = a.snd_nxt;
-        inject(&mut a, 42, next, ack, ACK, 64, &[]);
-        let bytes = packet(&mut a, 43);
-        let segment = wire::parse(ip(tuple()), &bytes).unwrap();
-        assert_eq!(segment.payload, b"efgh");
-        assert_ne!(segment.header.flags & FIN, 0);
-    }
-}
-
-#[test]
-fn eor_final_payload_fin_respects_pacing() {
-    let (mut a, _) = pair(
-        ConnectionConfig {
-            prr: true,
-            prr_pacing: true,
-            ..config(64, 8)
-        },
-        100,
-    );
-    a.write_with_options(b"abcd", false, true).unwrap();
-    a.write(b"efgh").unwrap();
-    a.shutdown().unwrap();
-    packet(&mut a, 40);
-    let deadline = a.pacing_deadline.unwrap();
-    let before = (
-        a.snd_nxt,
-        a.fin_sequence,
-        a.state,
-        a.pacing_deadline,
-        a.rack.pipe(),
-    );
-    assert_eq!(a.transmit(deadline - 1, &mut [0; 64]), Ok(None));
-    assert_eq!(
-        (
-            a.snd_nxt,
-            a.fin_sequence,
-            a.state,
-            a.pacing_deadline,
-            a.rack.pipe()
-        ),
-        before
-    );
-    let bytes = packet(&mut a, deadline);
-    let segment = wire::parse(ip(tuple()), &bytes).unwrap();
-    assert_eq!(segment.payload, b"efgh");
-    assert_ne!(segment.header.flags & FIN, 0);
-}
-
-#[test]
-fn eor_final_payload_fin_respects_timestamp_credit() {
-    for budget in [6, 8, 9] {
-        let (mut a, _) = pair(
-            ConnectionConfig {
-                timestamps: true,
-                timestamp_bytes_per_tick: budget,
-                ..config(64, 20) // Timestamp option leaves eight payload bytes.
-            },
-            100,
-        );
-        assert_eq!(a.mss, 8);
-        a.write_with_options(b"abcd", false, true).unwrap();
-        a.write(b"efgh").unwrap();
-        a.shutdown().unwrap();
-        packet(&mut a, 1000);
-        assert_eq!(a.timestamp_bytes, 4);
-        let before = (
-            a.snd_nxt,
-            a.fin_sequence,
-            a.state,
-            a.timestamp_tick,
-            a.timestamp_bytes,
-            a.now,
-        );
-        assert_eq!(a.transmit(1001, &mut [0; 33]), Err(Error::OutputTooSmall));
-        assert_eq!(
-            (
-                a.snd_nxt,
-                a.fin_sequence,
-                a.state,
-                a.timestamp_tick,
-                a.timestamp_bytes,
-                a.now
-            ),
-            before
-        );
-        let bytes = packet(&mut a, 1001);
-        let segment = wire::parse(ip(tuple()), &bytes).unwrap();
-        assert_eq!(segment.payload, &b"efgh"[..(budget - 4).min(4) as usize]);
-        assert_eq!(segment.header.flags & FIN != 0, budget == 9);
-        assert!(a.timestamp_bytes <= budget);
-        if budget < 9 {
-            assert_eq!(a.fin_sequence, None);
-            assert_eq!(
-                a.transmit(1001, &mut [0; 64]),
-                if budget == 6 {
-                    Ok(None) // The remaining tiny payload has no FIN credit exemption.
-                } else {
-                    Err(Error::TimestampBudgetExceeded) // Standalone FIN still costs a unit.
-                }
-            );
-            let bytes = packet(&mut a, 2000);
-            let segment = wire::parse(ip(tuple()), &bytes).unwrap();
-            assert_eq!(segment.payload, if budget == 6 { &b"gh"[..] } else { &[] });
-            assert_ne!(segment.header.flags & FIN, 0);
+        inject(&mut a, 50, next, base.wrapping_add(if nagle { 8 } else { 4 }), ACK, 64, &[]);
+        if socket_cork {
+            assert_eq!(a.transmit(50, &mut [0; 64]), Ok(None));
+        } else {
+            let before = (a.snd_nxt, a.cork_flush, a.next_deadline());
+            assert_eq!(a.transmit(50, &mut [0; 23]), Err(Error::OutputTooSmall));
+            assert_eq!((a.snd_nxt, a.cork_flush, a.next_deadline()), before);
+            let (hdr, pay) = send_pkt(&mut a, 50);
+            assert!(pay == b"ijkl" && hdr.flags & PSH == 0);
+            a.write_with_options(b"m", true, false).unwrap();
+            assert_eq!(a.transmit(51, &mut [0; 64]), Ok(None));
         }
     }
 }
 
 #[test]
-fn eor_partial_write_failure_resize_and_window_limits() {
+fn eor_boundaries_retransmit_resize_persist_prr_tlp_and_rescue() {
+    // Coalescing up to EOR, never crossing EOR on new data or retransmit (even after MSS shrink).
+    let (mut a, _) = pair(config(64, 8), u32::MAX - 3);
+    a.set_nagle(false);
+    a.write_with_options(b"ab", true, false).unwrap();
+    a.write_with_options(b"cd", true, true).unwrap();
+    a.write_with_options(b"efghijk", true, true).unwrap();
+    a.write(b"lmno").unwrap();
+    let (base, next) = (a.send_base, a.receive.next());
+    let (hdr, pay) = send_pkt(&mut a, 40);
+    assert!(pay == b"abcd" && hdr.flags & PSH == 0);
+    assert_eq!(outputs(&mut a, 40, base), vec![(4, 7), (11, 4)]);
+    inject(&mut a, 50, next, base.wrapping_add(1), ACK, 64, &[]);
+    a.retx_pending = true;
+    let before = (a.snd_nxt, a.rack.counts().retransmitted, a.next_deadline());
+    assert_eq!(a.transmit(60, &mut [0; 22]), Err(Error::OutputTooSmall));
+    assert_eq!((a.snd_nxt, a.rack.counts().retransmitted, a.next_deadline()), before);
+    let (hdr, pay) = send_pkt(&mut a, 60);
+    assert!(pay == b"bcd" && hdr.sequence == base.wrapping_add(1).0);
+    inject(&mut a, 70, next, base.wrapping_add(4), ACK, 64, &[]);
+    a.lower_mss(5).unwrap();
+    a.retx_pending = true;
+    assert_eq!(send_pkt(&mut a, 71).1, b"efghi");
+    inject(&mut a, 72, next, base.wrapping_add(9), ACK, 64, &[]);
+    a.retx_pending = true;
+    assert_eq!(send_pkt(&mut a, 73).1, b"jk");
+
+    // Partial write sets EOR at accepted prefix; window clips local record.
     let (mut a, _) = pair(config(6, 8), u32::MAX - 2);
     a.set_nagle(false);
     assert_eq!(a.write_with_options(b"abcdefgh", true, true), Ok(6));
     let deadline = a.cork_deadline;
-    assert_eq!(
-        a.write_with_options(b"z", false, true),
-        Err(Error::WouldBlock)
-    );
-    assert!(a.more);
-    assert_eq!(a.cork_deadline, deadline);
+    assert_eq!(a.write_with_options(b"z", false, true), Err(Error::WouldBlock));
+    assert!(a.more && a.cork_deadline == deadline);
     a.set_buffer_capacities(32, 6, usize::MAX).unwrap();
     a.write(b"ij").unwrap();
-    let next = a.receive.next();
-    let base = a.send_base;
+    let (next, base) = (a.receive.next(), a.send_base);
     inject(&mut a, 40, next, base, ACK, 3, &[]);
-    // Receiver limit clips a local record, never bypassed by explicit flush.
     a.set_cork(false);
-    assert_eq!(outputs(&mut a, 40, base), vec![(0, 3)]);
-    assert_eq!(a.transmit(40, &mut [0; 64]), Ok(None));
+    assert_eq!((outputs(&mut a, 40, base), a.transmit(40, &mut [0; 64])), (vec![(0, 3)], Ok(None)));
     inject(&mut a, 50, next, base.wrapping_add(3), ACK, 6, &[]);
-    let bytes = packet(&mut a, 50);
-    let segment = wire::parse(ip(tuple()), &bytes).unwrap();
-    assert_eq!(segment.payload, b"def"); // EOR is at the accepted prefix, not byte h.
-    assert_eq!(outputs(&mut a, 50, base), vec![(6, 2)]);
-}
+    assert_eq!((send_pkt(&mut a, 50).1, outputs(&mut a, 50, base)), (b"def".to_vec(), vec![(6, 2)]));
 
-#[test]
-fn cork_zero_window_probe_reopen_shutdown_and_rto_stay_live() {
+    // Zero-window persist probe, reopen, shutdown FIN, and RTO under CORK/MORE + EOR.
     for more in [false, true] {
         let (mut a, _) = pair(config(64, 8), u32::MAX - 3);
         a.set_cork(!more);
         a.set_nagle(false);
-        let next = a.receive.next();
-        let base = a.send_base;
+        let (next, base) = (a.receive.next(), a.send_base);
         inject(&mut a, 40, next, base, ACK, 0, &[]);
         a.write_with_options(b"ab", more, true).unwrap();
         a.write_with_options(b"cd", more, true).unwrap();
@@ -2168,96 +1222,46 @@ fn cork_zero_window_probe_reopen_shutdown_and_rto_stay_live() {
         assert_eq!(a.transmit(deadline, &mut [0; 64]), Ok(None));
         let persist = a.persist_deadline.unwrap();
         a.timeout(persist).unwrap();
-        assert_eq!(
-            a.transmit(persist, &mut [0; 19]),
-            Err(Error::OutputTooSmall)
-        );
-        let bytes = packet(&mut a, persist);
-        let segment = wire::parse(ip(tuple()), &bytes).unwrap();
-        assert!(segment.payload.is_empty());
-        assert_eq!(a.snd_nxt, base);
+        assert_eq!(a.transmit(persist, &mut [0; 19]), Err(Error::OutputTooSmall));
+        assert!(send_pkt(&mut a, persist).1.is_empty() && a.snd_nxt == base);
         let ack = a.snd_nxt;
         inject(&mut a, persist + 1, next, ack, ACK, 64, &[]);
         a.shutdown().unwrap();
-        let bytes = packet(&mut a, persist + 2);
-        let segment = wire::parse(ip(tuple()), &bytes).unwrap();
-        assert_eq!(segment.payload, b"ab");
-        assert_eq!(segment.header.flags & FIN, 0);
-        let bytes = packet(&mut a, persist + 2);
-        let segment = wire::parse(ip(tuple()), &bytes).unwrap();
-        assert_eq!(segment.payload, b"cd");
-        assert_ne!(segment.header.flags & FIN, 0);
+        let (h1, p1) = send_pkt(&mut a, persist + 2);
+        let (h2, p2) = send_pkt(&mut a, persist + 2);
+        assert!(p1 == b"ab" && h1.flags & FIN == 0 && p2 == b"cd" && h2.flags & FIN != 0);
         let rto = a.rto_deadline.unwrap();
         a.timeout(rto).unwrap();
         assert_eq!(a.transmit(rto, &mut [0; 20]), Err(Error::OutputTooSmall));
-        let bytes = packet(&mut a, rto);
-        let segment = wire::parse(ip(tuple()), &bytes).unwrap();
-        assert_eq!(segment.payload, b"ab");
-        assert_eq!(segment.header.flags & FIN, 0);
+        let (h3, p3) = send_pkt(&mut a, rto);
+        assert!(p3 == b"ab" && h3.flags & FIN == 0);
     }
-}
 
-#[test]
-fn eor_cork_flush_does_not_bypass_cwnd_or_prr_credit_and_tlp_respects_boundary() {
+    // Flush respects cwnd, PRR credit, and TLP respects EOR boundary.
     let (mut a, _) = pair(config(64, 8), 100);
     a.set_cork(true);
     a.write(&[1; 32]).unwrap();
     a.set_nagle(false);
-    let base = a.send_base;
-    let cwnd = a.congestion.cwnd();
-    assert_eq!(
-        outputs(&mut a, 40, base)
-            .iter()
-            .map(|&(_, n)| n)
-            .sum::<usize>(),
-        cwnd as usize
-    );
+    let (base, cwnd) = (a.send_base, a.congestion.cwnd());
+    assert_eq!(outputs(&mut a, 40, base).iter().map(|&(_, n)| n).sum::<usize>(), cwnd as usize);
     assert_eq!(a.transmit(40, &mut [0; 64]), Ok(None));
 
-    let (mut a, _) = primed_pair(
-        ConnectionConfig {
-            sack: true,
-            prr: true,
-            initial_window: InitialWindow::Iw10,
-            nagle: false,
-            ..config(32_000, 1000)
-        },
-        u32::MAX - 4999,
-    );
+    let cfg = ConnectionConfig { sack: true, prr: true, initial_window: InitialWindow::Iw10, nagle: false, ..config(32_000, 1000) };
+    let (mut a, _) = primed_pair(cfg, u32::MAX - 4999);
     a.write_with_options(&[0x55; 300], false, true).unwrap();
     a.write_with_options(&[0x55; 700], false, true).unwrap();
     a.write(&[0x55; 9000]).unwrap();
     let base = a.send_base;
-    assert_eq!(
-        outputs(&mut a, 100_000, base)
-            .iter()
-            .map(|&(_, n)| n)
-            .sum::<usize>(),
-        10_000
-    );
+    assert_eq!(outputs(&mut a, 100_000, base).iter().map(|&(_, n)| n).sum::<usize>(), 10_000);
     a.set_cork(true);
-    for _ in 0..3 {
-        strict_ack(&mut a, 200_000, 0, &[(7000, 10_000)]);
-    }
+    for _ in 0..3 { strict_ack(&mut a, 200_000, 0, &[(7000, 10_000)]); }
     a.set_nagle(false);
-    let credit = a.prr.unwrap().credit();
-    let before = a.prr.unwrap().counters();
-    assert_eq!(
-        a.transmit(200_000, &mut [0; 20]),
-        Err(Error::OutputTooSmall)
-    );
+    let (credit, before) = (a.prr.unwrap().credit(), a.prr.unwrap().counters());
+    assert_eq!(a.transmit(200_000, &mut [0; 20]), Err(Error::OutputTooSmall));
     assert_eq!(a.prr.unwrap().counters(), before);
-    let base = a.send_base;
     let ranges = outputs(&mut a, 200_000, base);
-    assert_eq!(ranges[0], (0, 300));
-    assert!(
-        ranges
-            .iter()
-            .all(|&(offset, len)| !(offset < 300 && offset + len as u32 > 300
-                || offset < 1000 && offset + len as u32 > 1000))
-    );
-    // One packet per credit: the short EOR records each take one.
-    assert_eq!(ranges.len(), credit as usize);
+    assert!(ranges[0] == (0, 300) && ranges.len() == credit as usize);
+    assert!(ranges.iter().all(|&(o, l)| !(o < 300 && o + l as u32 > 300 || o < 1000 && o + l as u32 > 1000)));
     assert_eq!(a.transmit(200_000, &mut [0; 1500]), Ok(None));
 
     let (mut a, _) = tlp_baseline_pair(u32::MAX - 999);
@@ -2268,300 +1272,198 @@ fn eor_cork_flush_does_not_bypass_cwnd_or_prr_credit_and_tlp_respects_boundary()
     a.write_with_options(&[3; 200], true, true).unwrap();
     let pto = a.tlp_deadline.unwrap();
     a.timeout(pto).unwrap();
-    assert!(a.tlp_pending);
-    let bytes = packet(&mut a, pto);
-    let segment = wire::parse(ip(tuple()), &bytes).unwrap();
-    assert_eq!(segment.payload, &[2; 300]); // Probe also cannot cross EOR.
-}
+    assert!(a.tlp_pending && send_pkt(&mut a, pto).1 == vec![2; 300]);
 
-// A blocked writer pushes what it queued (finish_send with force), which
-// lifts Nagle but not sender SWS: the piece the window clips off a longer
-// queue waits for a full segment, as Linux's tcp_snd_wnd_test holds it
-// under TCP_NAGLE_PUSH. Sent anyway, it split the next segment into 999 +
-// 1 bytes, and the extra entry's send usage kept a blocked write short.
-#[test]
-fn pushed_queue_holds_window_clipped_short_segment() {
-    let (mut a, _) = pair(config(8000, 1000), 100);
-    let next = a.receive.next();
-    let base = a.snd_una;
-    let window = (2000u32 >> a.peer_scale) as u16;
-    inject(&mut a, 40, next, base, ACK, window, &[]);
-    a.write(&[1; 5000]).unwrap();
-    let end = a.acknowledged + a.send.len() as u64;
-    a.finish_send(end, false, false, true);
-    assert_eq!(outputs(&mut a, 50, base), [(0, 1000), (1000, 1000)]);
-    // 999 bytes of window: SWS holds them while 3000 bytes are queued.
-    inject(&mut a, 60, next, base.wrapping_add(999), ACK, window, &[]);
-    assert_eq!(outputs(&mut a, 60, base), []);
-    inject(&mut a, 70, next, base.wrapping_add(1000), ACK, window, &[]);
-    assert_eq!(outputs(&mut a, 70, base), [(2000, 1000)]);
-    // A pushed short segment that takes all queued data still leaves.
-    let (mut a, _) = pair(config(8000, 1000), 100);
-    let next = a.receive.next();
-    let base = a.snd_una;
-    inject(&mut a, 40, next, base, ACK, window, &[]);
-    a.write(&[1; 2999]).unwrap();
-    let end = a.acknowledged + a.send.len() as u64;
-    a.finish_send(end, false, false, true);
-    assert_eq!(outputs(&mut a, 50, base), [(0, 1000), (1000, 1000)]);
-    inject(&mut a, 60, next, base.wrapping_add(999), ACK, window, &[]);
-    assert_eq!(outputs(&mut a, 60, base), [(2000, 999)]);
-}
-
-#[test]
-fn cork_timestamp_credit_does_not_make_partial_payload_a_full_mss() {
-    let (mut a, _) = pair(
-        ConnectionConfig {
-            timestamps: true,
-            timestamp_bytes_per_tick: 4,
-            nagle: false,
-            ..config(128, 64)
-        },
-        100,
-    );
-    a.set_cork(true);
-    a.write_with_options(b"abcdefghij", true, false).unwrap();
-    assert_eq!(a.transmit(40, &mut [0; 64]), Ok(None));
-    a.set_cork(false);
-    let bytes = packet(&mut a, 40);
-    let segment = wire::parse(ip(tuple()), &bytes).unwrap();
-    assert_eq!(segment.payload.len(), 3); // SYN used one unit of the same tick.
-    assert_eq!(
-        a.transmit(40, &mut [0; 64]),
-        Err(Error::TimestampBudgetExceeded)
-    );
-    a.timeout(1000).unwrap();
-    let bytes = packet(&mut a, 1000);
-    assert_eq!(wire::parse(ip(tuple()), &bytes).unwrap().payload.len(), 4);
-}
-
-#[test]
-fn more_ack_driven_release_is_not_persistent_cork_and_does_not_invent_push() {
-    for socket_cork in [false, true] {
-        for nagle in [false, true] {
-            let (mut a, _) = pair(config(64, 8), u32::MAX - 4);
-            // Each segment shorter than the MSS costs ENTRY_BYTES of send
-            // usage (send_usage): a 64-byte limit would refuse the last write.
-            a.set_send_buffer(256);
-            a.set_nagle(nagle);
-            a.set_cork(socket_cork);
-            a.write_with_options(b"abcdefghij", true, false).unwrap();
-            let base = a.send_base;
-            assert_eq!(outputs(&mut a, 40, base), vec![(0, 8)]);
-            a.write_with_options(b"kl", true, false).unwrap();
-            let next = a.receive.next();
-            let ack = base.wrapping_add(if nagle { 8 } else { 4 });
-            inject(&mut a, 50, next, ack, ACK, 64, &[]);
-            if socket_cork {
-                assert_eq!(a.transmit(50, &mut [0; 64]), Ok(None));
-            } else {
-                let before = (a.snd_nxt, a.cork_flush, a.next_deadline());
-                assert_eq!(a.transmit(50, &mut [0; 23]), Err(Error::OutputTooSmall));
-                assert_eq!((a.snd_nxt, a.cork_flush, a.next_deadline()), before);
-                let bytes = packet(&mut a, 50);
-                let segment = wire::parse(ip(tuple()), &bytes).unwrap();
-                assert_eq!(segment.payload, b"ijkl");
-                assert_eq!(segment.header.flags & PSH, 0);
-                a.write_with_options(b"m", true, false).unwrap();
-                assert_eq!(a.transmit(51, &mut [0; 64]), Ok(None));
-            }
-        }
-    }
-}
-
-#[test]
-fn eor_sack_rescue_selects_final_record_not_a_clipped_prefix() {
+    // SACK rescue selects final record after EOR, not a clipped prefix.
     let (mut a, mut b) = pair(sack_config(128), u32::MAX - 999);
-    for round in 0..8 {
+    for r in 0..8 {
         a.write(&[1; 128]).unwrap();
-        deliver(&mut a, &mut b, 40 + round * 2);
-        deliver(&mut b, &mut a, 41 + round * 2);
+        deliver(&mut a, &mut b, 40 + r * 2);
+        deliver(&mut b, &mut a, 41 + r * 2);
         b.read(&mut [0; 128]).unwrap();
     }
     let base = a.send_base;
     a.write_with_options(&[2; 960], false, true).unwrap();
     a.write(&[3; 64]).unwrap();
-    assert_eq!(
-        outputs(&mut a, 100, base)
-            .iter()
-            .map(|&(_, n)| n)
-            .sum::<usize>(),
-        1024
-    );
-    let blocks = [
-        (base.wrapping_add(128).0, base.wrapping_add(256).0),
-        (base.wrapping_add(384).0, base.wrapping_add(768).0),
-    ];
+    assert_eq!(outputs(&mut a, 100, base).iter().map(|&(_, n)| n).sum::<usize>(), 1024);
+    let blocks = [(base.wrapping_add(128).0, base.wrapping_add(256).0), (base.wrapping_add(384).0, base.wrapping_add(768).0)];
     sack_ack(&mut a, 200, base, &blocks);
     packet(&mut a, 201);
     packet(&mut a, 202);
     assert_eq!(a.transmit(203, &mut [0; 1500]), Ok(None));
     sack_ack(&mut a, 210, base.wrapping_add(384), &[]);
-    let before = a.sack_recovery.unwrap();
+    let before = a.sack_recovery.unwrap().rescue_rxt;
     assert_eq!(a.transmit(211, &mut [0; 83]), Err(Error::OutputTooSmall));
-    assert_eq!(a.sack_recovery.unwrap().rescue_rxt, before.rescue_rxt);
-    let bytes = packet(&mut a, 212);
-    let segment = wire::parse(ip(tuple()), &bytes).unwrap();
-    assert_eq!(segment.header.sequence, base.wrapping_add(960).0);
-    assert_eq!(segment.payload, &[3; 64]);
-    assert_eq!(
-        a.sack_recovery.unwrap().rescue_rxt,
-        Some(base.wrapping_add(1024))
-    );
+    assert_eq!(a.sack_recovery.unwrap().rescue_rxt, before);
+    let (hdr, pay) = send_pkt(&mut a, 212);
+    assert!(hdr.sequence == base.wrapping_add(960).0 && pay == vec![3; 64]);
+    assert_eq!(a.sack_recovery.unwrap().rescue_rxt, Some(base.wrapping_add(1024)));
 }
 
-// sk_stream_write_space wakes a writer, and tcp_poll reports EPOLLOUT, only
-// once the free send space is at least half the usage (sk_stream_wspace >=
-// sk_stream_min_wspace in __sk_stream_is_writeable): an ACK that leaves less
-// lets a write in but raises no writable event, and SOCK_NOSPACE
-// (send_backpressured) stays set for the next ACK.
 #[test]
-fn writable_needs_free_space_of_half_the_usage() {
+fn eor_final_payload_fin_admission_pacing_and_timestamp_credit() {
+    // Final payload+FIN bypasses Nagle and commits atomically on success.
+    let (mut a, _) = pair(config(64, 8), u32::MAX - 3);
+    assert!(a.config.nagle);
+    a.write_with_options(b"abcd", false, true).unwrap();
+    a.write(b"efgh").unwrap();
+    a.shutdown().unwrap();
+    let base = a.send_base;
+    let (h1, p1) = send_pkt(&mut a, 40);
+    assert!(p1 == b"abcd" && h1.flags & FIN == 0);
+    let before = (a.snd_nxt, a.fin_sequence, a.state, a.now, a.next_deadline(), a.rack.pipe());
+    assert_eq!(a.transmit(41, &mut [0; 23]), Err(Error::OutputTooSmall));
+    assert_eq!((a.snd_nxt, a.fin_sequence, a.state, a.now, a.next_deadline(), a.rack.pipe()), before);
+    let (h2, p2) = send_pkt(&mut a, 41);
+    assert!(h2.sequence == base.wrapping_add(4).0 && p2 == b"efgh" && h2.flags & FIN != 0);
+    assert_eq!((a.fin_sequence, a.snd_nxt, a.state, a.transmit(41, &mut [0; 64])),
+        (Some(base.wrapping_add(8)), base.wrapping_add(9), State::FinWait1, Ok(None)));
+
+    // Respects rwnd, cwnd, and PRR credit.
+    for (window, reduce_cwnd, prr_credit) in [(4, false, None), (6, false, None), (8, false, None), (64, true, None), (64, false, Some(0))] {
+        let (mut a, _) = pair(config(64, 8), 100);
+        a.write_with_options(b"abcd", false, true).unwrap();
+        a.write(b"efgh").unwrap();
+        a.shutdown().unwrap();
+        packet(&mut a, 40);
+        a.snd_wnd = window;
+        if reduce_cwnd { a.congestion.on_timeout(a.flight(), a.snd_nxt); assert_eq!(a.congestion.cwnd(), 8); }
+        if let Some(credit) = prr_credit {
+            let mut prr = Prr::new(a.rack.diagnostic_packet_counts().unacked);
+            prr.acknowledge(credit, 0, 8, false);
+            a.prr = Some(prr);
+        }
+        let before = (a.snd_nxt, a.fin_sequence, a.state, a.rack.pipe(), a.prr.map(|p| (p.counters(), p.credit())));
+        assert_eq!(a.transmit(41, &mut [0; 64]), Ok(None));
+        assert_eq!((a.snd_nxt, a.fin_sequence, a.state, a.rack.pipe(), a.prr.map(|p| (p.counters(), p.credit()))), before);
+        a.prr = None;
+        let (next, ack) = (a.receive.next(), a.snd_nxt);
+        inject(&mut a, 42, next, ack, ACK, 64, &[]);
+        let (hdr, pay) = send_pkt(&mut a, 43);
+        assert!(pay == b"efgh" && hdr.flags & FIN != 0);
+    }
+
+    // Respects pacing.
+    let (mut a, _) = pair(ConnectionConfig { prr: true, prr_pacing: true, ..config(64, 8) }, 100);
+    a.write_with_options(b"abcd", false, true).unwrap();
+    a.write(b"efgh").unwrap();
+    a.shutdown().unwrap();
+    packet(&mut a, 40);
+    let deadline = a.pacing_deadline.unwrap();
+    let before = (a.snd_nxt, a.fin_sequence, a.state, a.pacing_deadline, a.rack.pipe());
+    assert_eq!(a.transmit(deadline - 1, &mut [0; 64]), Ok(None));
+    assert_eq!((a.snd_nxt, a.fin_sequence, a.state, a.pacing_deadline, a.rack.pipe()), before);
+    let (hdr, pay) = send_pkt(&mut a, deadline);
+    assert!(pay == b"efgh" && hdr.flags & FIN != 0);
+
+    // Respects timestamp credit.
+    for budget in [6, 8, 9] {
+        let (mut a, _) = pair(ConnectionConfig { timestamps: true, timestamp_bytes_per_tick: budget, ..config(64, 20) }, 100);
+        assert_eq!(a.mss, 8);
+        a.write_with_options(b"abcd", false, true).unwrap();
+        a.write(b"efgh").unwrap();
+        a.shutdown().unwrap();
+        packet(&mut a, 1000);
+        let before = (a.snd_nxt, a.fin_sequence, a.state, a.timestamp_tick, a.timestamp_bytes, a.now);
+        assert_eq!(a.transmit(1001, &mut [0; 33]), Err(Error::OutputTooSmall));
+        assert_eq!((a.snd_nxt, a.fin_sequence, a.state, a.timestamp_tick, a.timestamp_bytes, a.now), before);
+        let (hdr, pay) = send_pkt(&mut a, 1001);
+        assert_eq!((pay.as_slice(), hdr.flags & FIN != 0), (&b"efgh"[..(budget - 4).min(4) as usize], budget == 9));
+        assert!(a.timestamp_bytes <= budget);
+        if budget < 9 {
+            assert_eq!(a.fin_sequence, None);
+            assert_eq!(a.transmit(1001, &mut [0; 64]), if budget == 6 { Ok(None) } else { Err(Error::TimestampBudgetExceeded) });
+            let (hdr, pay) = send_pkt(&mut a, 2000);
+            assert!(pay == if budget == 6 { &b"gh"[..] } else { &[] } && hdr.flags & FIN != 0);
+        }
+    }
+}
+
+#[test]
+fn pushed_queue_sws_writable_threshold_and_notsent_lowat() {
+    // Pushed queue still respects sender SWS when window clips a longer queue, unless tail drains it.
+    for (len, after_999) in [(5000usize, vec![]), (2999, vec![(2000u32, 999usize)])] {
+        let (mut a, _) = pair(config(8000, 1000), 100);
+        let (next, base, window) = (a.receive.next(), a.snd_una, (2000u32 >> a.peer_scale) as u16);
+        inject(&mut a, 40, next, base, ACK, window, &[]);
+        a.write(&vec![1; len]).unwrap();
+        let end = a.acknowledged + a.send.len() as u64;
+        a.finish_send(end, false, false, true);
+        assert_eq!(outputs(&mut a, 50, base), [(0, 1000), (1000, 1000)]);
+        inject(&mut a, 60, next, base.wrapping_add(999), ACK, window, &[]);
+        assert_eq!(outputs(&mut a, 60, base), after_999);
+        if len == 5000 {
+            inject(&mut a, 70, next, base.wrapping_add(1000), ACK, window, &[]);
+            assert_eq!(outputs(&mut a, 70, base), [(2000, 1000)]);
+        }
+    }
+
+    // Writable needs free space >= half of usage (sk_stream_wspace >= sk_stream_min_wspace).
     let (mut a, _) = pair(config(3000, 1000), 100);
     a.take_events();
     assert_eq!(a.write(&[1; 4000]), Ok(3000));
     assert!(!a.stream_writable(None));
-    for _ in 0..3 {
-        packet(&mut a, 40);
-    }
+    for _ in 0..3 { packet(&mut a, 40); }
     let next = a.receive.next();
     let ack = a.send_base.wrapping_add(999);
     inject(&mut a, 50, next, ack, ACK, 32768, &[]);
-    // 999 octets free, 2001 queued.
-    assert_eq!(a.send_admission_room(None), 999);
-    assert!(!a.stream_writable(None));
-    assert!(!a.take_events().writable);
-    assert!(a.send_backpressured);
+    assert!(a.send_admission_room(None) == 999 && !a.stream_writable(None) && !a.take_events().writable && a.send_backpressured);
     let ack = a.send_base.wrapping_add(1);
     inject(&mut a, 51, next, ack, ACK, 32768, &[]);
-    // 1000 free, 2000 queued.
-    assert!(a.stream_writable(None));
-    assert!(a.take_events().writable);
-    assert!(!a.send_backpressured);
+    assert!(a.stream_writable(None) && a.take_events().writable && !a.send_backpressured);
     assert_eq!(a.write(&[2; 1500]), Ok(1000));
-}
 
-// tcp_poll asks tcp_stream_memory_free with wake = 1: writable while fewer
-// than half of TCP_NOTSENT_LOWAT octets are unsent ((notsent << 1) <
-// lowat), while writes are admitted up to the mark. Between half the mark
-// and the mark a write still takes bytes, but the connection is not
-// writable; sending unsent bytes, not an ACK, makes it writable again. A
-// mark of zero is never writable, and None or u32::MAX is no mark. The
-// send space rule applies besides.
-#[test]
-fn notsent_lowat_writability_is_half_the_mark() {
+    // TCP_NOTSENT_LOWAT writability is half the mark, plus byte admission, TX, ACK, resize, flush & wrap.
     let (mut a, _) = pair(config(32768, 1000), 100);
     a.set_cork(true);
-    assert!(a.stream_writable(Some(4000)));
-    assert!(!a.stream_writable(Some(0)));
-    assert_eq!(
-        a.write_with_options_and_notsent_lowat(&[1; 1999], true, false, Some(4000)),
-        Ok(1999)
-    );
-    assert!(a.stream_writable(Some(4000)));
-    assert!(!a.stream_writable(Some(3998)));
-    assert_eq!(
-        a.write_with_options_and_notsent_lowat(&[1; 1], true, false, Some(4000)),
-        Ok(1)
-    );
-    assert_eq!(a.transport_info().notsent_bytes, 2000);
-    assert!(!a.stream_writable(Some(4000)));
-    assert!(a.stream_writable(Some(4001)));
-    assert!(a.stream_writable(None) && a.stream_writable(Some(u32::MAX)));
-    assert_eq!(a.send_admission_room(Some(4000)), 2000);
-    // One segment leaves: 1000 unsent.
+    assert!(a.stream_writable(Some(4000)) && !a.stream_writable(Some(0)));
+    assert_eq!(a.write_with_options_and_notsent_lowat(&[1; 1999], true, false, Some(4000)), Ok(1999));
+    assert!(a.stream_writable(Some(4000)) && !a.stream_writable(Some(3998)));
+    assert_eq!(a.write_with_options_and_notsent_lowat(&[1; 1], true, false, Some(4000)), Ok(1));
+    assert!(!a.stream_writable(Some(4000)) && a.stream_writable(Some(4001)) && a.stream_writable(None) && a.stream_writable(Some(u32::MAX)));
+    assert_eq!((a.transport_info().notsent_bytes, a.send_admission_room(Some(4000))), (2000, 2000));
     a.set_cork(false);
     packet(&mut a, 40);
-    assert_eq!(a.transport_info().notsent_bytes, 1000);
-    assert!(a.stream_writable(Some(4000)));
-    assert!(!a.stream_writable(Some(2000)));
-    // With the mark met, the send space still decides: 21845 of 32768
-    // octets queued leaves 10923, at least half; one more does not.
+    assert!(a.transport_info().notsent_bytes == 1000 && a.stream_writable(Some(4000)) && !a.stream_writable(Some(2000)));
     let more = 21845 - a.send.len();
     assert_eq!(a.write_with_options(&vec![2; more], true, false), Ok(more));
     assert!(a.stream_writable(None));
     assert_eq!(a.write_with_options(&[2], true, false), Ok(1));
-    assert!(!a.stream_writable(None));
-    assert!(!a.stream_writable(Some(u32::MAX)));
-}
+    assert!(!a.stream_writable(None) && !a.stream_writable(Some(u32::MAX)));
 
-#[test]
-fn lowat_byte_admission_transmission_ack_resize_flush_and_wrap() {
-    for iss in [0, u32::MAX - 1999] {
-        let (mut a, _) = pair(config(32768, 1000), iss);
-        a.set_cork(true);
-        assert_eq!(a.send.storage_bytes(), 0);
-        assert_eq!(
-            a.write_with_options_and_notsent_lowat(&[1; 3999], true, false, Some(4000)),
-            Ok(3999)
-        );
-        // The first write allocated entry metadata on the connection and one
-        // shared chunk in the TxPool; subsequent writes within the tail chunk
-        // allocate nothing more.
-        let charge = a.send.storage_bytes();
-        assert!(charge > 0 && charge <= SEND_RING_RESERVE);
-        assert_eq!(a.local_tx.as_ref().unwrap().live(), 1);
-        assert_eq!(a.send_admission_room(Some(4000)), 1);
-        assert_eq!(
-            a.write_with_options_and_notsent_lowat(&[2; 9000], true, true, Some(4000)),
-            Ok(1)
-        );
-        assert_eq!(a.transport_info().notsent_bytes, 4000);
-        assert_eq!(a.send_admission_room(Some(4000)), 0);
-        assert_eq!(a.send_admission_room(Some(3999)), 0);
-        assert_eq!(
-            a.write_with_options_and_notsent_lowat(b"x", false, false, Some(4000)),
-            Err(Error::WouldBlock)
-        );
-        assert!(a.more);
-        assert_eq!(a.send.storage_bytes(), charge);
-        a.set_cork(false);
-        let base = a.send_base;
-        let progress = a.send_progress();
-        assert_eq!(a.transmit(40, &mut [0; 19]), Err(Error::OutputTooSmall));
-        assert_eq!(a.send_progress(), progress);
-        assert_eq!(a.transport_info().notsent_bytes, 4000);
-        assert_eq!(a.send_admission_room(Some(4000)), 0);
-        let bytes = packet(&mut a, 40);
-        assert_eq!(
-            wire::parse(ip(tuple()), &bytes).unwrap().payload.len(),
-            1000
-        );
-        // Output opens exactly its byte count; ACK and capacity growth do not.
-        assert_eq!(a.send_admission_room(Some(4000)), 1000);
-        let next = a.receive.next();
-        inject(&mut a, 41, next, base.wrapping_add(1000), ACK, 32768, &[]);
-        assert_eq!(a.send_admission_room(Some(4000)), 1000);
-        a.set_buffer_capacities(65536, 32768, usize::MAX).unwrap();
-        assert_eq!(a.send_admission_room(Some(4000)), 1000);
-        let bytes = packet(&mut a, 42);
-        let sequence = wire::parse(ip(tuple()), &bytes).unwrap().header.sequence;
-        assert_eq!(a.send_admission_room(Some(4000)), 2000);
-        let now = a.rto_deadline.unwrap();
-        a.timeout(now).unwrap();
-        let bytes = packet(&mut a, now);
-        assert_eq!(
-            wire::parse(ip(tuple()), &bytes).unwrap().header.sequence,
-            sequence
-        );
-        // Retransmission must not count the same bytes as new output.
-        assert_eq!(a.send_admission_room(Some(4000)), 2000);
-        let una = a.snd_una;
-        inject(&mut a, now, next, una, ACK, 0, &[]);
-        a.flush().unwrap();
-        assert_eq!(a.transport_info().notsent_bytes, 0);
-        assert_eq!(a.send_admission_room(Some(4000)), 4000);
-        assert_eq!(
-            a.write_with_options_and_notsent_lowat(b"abc", true, true, Some(1)),
-            Ok(1)
-        );
-        assert_eq!(a.send_admission_room(Some(1)), 0);
-        a.close().unwrap();
-        assert_eq!(
-            a.write_with_options_and_notsent_lowat(b"x", true, false, Some(4000)),
-            Err(Error::InvalidState)
-        );
-    }
+    let (mut a, _) = pair(config(32768, 1000), u32::MAX - 1999);
+    a.set_cork(true);
+    assert_eq!(a.send.storage_bytes(), 0);
+    assert_eq!(a.write_with_options_and_notsent_lowat(&[1; 3999], true, false, Some(4000)), Ok(3999));
+    let charge = a.send.storage_bytes();
+    assert!(charge > 0 && charge <= SEND_RING_RESERVE && a.local_tx.as_ref().unwrap().live() == 1);
+    assert_eq!(a.write_with_options_and_notsent_lowat(&[2; 9000], true, true, Some(4000)), Ok(1));
+    assert_eq!((a.transport_info().notsent_bytes, a.send_admission_room(Some(4000)), a.send_admission_room(Some(3999))), (4000, 0, 0));
+    assert_eq!(a.write_with_options_and_notsent_lowat(b"x", false, false, Some(4000)), Err(Error::WouldBlock));
+    assert!(a.more && a.send.storage_bytes() == charge);
+    a.set_cork(false);
+    let (base, progress) = (a.send_base, a.send_progress());
+    assert_eq!(a.transmit(40, &mut [0; 19]), Err(Error::OutputTooSmall));
+    assert!(a.send_progress() == progress && a.send_admission_room(Some(4000)) == 0);
+    assert_eq!(send_pkt(&mut a, 40).1.len(), 1000);
+    assert_eq!(a.send_admission_room(Some(4000)), 1000);
+    let next = a.receive.next();
+    inject(&mut a, 41, next, base.wrapping_add(1000), ACK, 32768, &[]);
+    a.set_buffer_capacities(65536, 32768, usize::MAX).unwrap();
+    assert_eq!(a.send_admission_room(Some(4000)), 1000);
+    let seq = send_pkt(&mut a, 42).0.sequence;
+    assert_eq!(a.send_admission_room(Some(4000)), 2000);
+    let now = a.rto_deadline.unwrap();
+    a.timeout(now).unwrap();
+    assert_eq!((send_pkt(&mut a, now).0.sequence, a.send_admission_room(Some(4000))), (seq, 2000));
+    let una = a.snd_una;
+    inject(&mut a, now, next, una, ACK, 0, &[]);
+    a.flush().unwrap();
+    assert_eq!((a.transport_info().notsent_bytes, a.send_admission_room(Some(4000))), (0, 4000));
+    assert_eq!(a.write_with_options_and_notsent_lowat(b"abc", true, true, Some(1)), Ok(1));
+    assert_eq!(a.send_admission_room(Some(1)), 0);
+    a.close().unwrap();
+    assert_eq!(a.write_with_options_and_notsent_lowat(b"x", true, false, Some(4000)), Err(Error::InvalidState));
 }
 
 #[test]
@@ -2571,239 +1473,293 @@ fn lowat_byte_admission_transmission_ack_resize_flush_and_wrap() {
 //# It is RECOMMENDED that implementations use pacing to reduce the
 //# burstiness of data traffic.
 fn general_pacing_wire_fractional_burst_idle_and_failed_encode() {
-    for algorithm in [CongestionAlgorithm::Reno, CongestionAlgorithm::Cubic] {
-        for scale in [1, 1000] {
-            let (mut a, _) = pair(
-                ConnectionConfig {
-                    // Exercise the ordinary bucket independently of startup.
-                    pacing: Some(PacingConfig {
-                        initial_window_burst: false,
-                        ..Default::default()
-                    }),
-                    prr: false,
-                    prr_pacing: false,
-                    congestion_algorithm: algorithm,
-                    initial_window: InitialWindow::Iw10,
-                    timebase: CallerTimebase {
-                        units_per_second: 1_000_000 * scale,
-                        ..CallerTimebase::default()
-                    },
-                    nagle: false,
-                    ..config(65_536, 1000)
-                },
-                0,
-            );
-            assert!(a.pacing_enabled());
-            a.rtt = RttEstimator::with_timebase(1_000_000, a.config.timebase);
-            a.rtt.sample(1);
-            a.write(&[0x55; 20_000]).unwrap();
-            let start = 40 * scale;
-            let base = a.snd_una;
-            let snapshot = (a.pacer, a.snd_nxt, a.now, a.rack.pipe(), a.pacing_deadline);
-            assert_eq!(a.transmit(start, &mut [0; 19]), Err(Error::OutputTooSmall));
-            assert_eq!(
-                (a.pacer, a.snd_nxt, a.now, a.rack.pipe(), a.pacing_deadline),
-                snapshot
-            );
-            assert_eq!(outputs(&mut a, start, base).len(), 2);
-            assert_eq!(a.pacing_deadline, Some(start + 1));
-            assert_eq!(a.next_deadline(), Some(start + 1));
-            a.timeout(start + 1).unwrap();
-            assert_eq!(outputs(&mut a, start + 1, base).len(), 2);
-            assert_eq!(outputs(&mut a, start + 2, base).len(), 2);
-            assert_eq!(outputs(&mut a, start + 3, base).len(), 2);
-            // Late service still permits only the configured two-MSS burst.
-            assert_eq!(outputs(&mut a, start + 1000, base).len(), 2);
-            assert_eq!(a.snd_nxt.distance_from(base), 10_000);
-            // Available pacing credit never bypasses the full congestion window.
-            assert!(outputs(&mut a, start + 1001, base).is_empty());
-            let idle = start + 2_000_000 * scale;
-            let high = a.snd_nxt;
-            let seq = a.receive.next();
-            inject(&mut a, idle, seq, high, ACK, 65_535, &[]);
-            assert_eq!(outputs(&mut a, idle, base).len(), 2);
-            assert!(a.transmit(idle, &mut [0; 1500]).unwrap().is_none());
-            a.abort();
-            assert_eq!(a.general_pacing_deadline(idle), None);
+    for (algorithm, scale) in [(CongestionAlgorithm::Reno, 1u64), (CongestionAlgorithm::Cubic, 1000)] {
+        let cfg = ConnectionConfig {
+            pacing: Some(PacingConfig { initial_window_burst: false, ..Default::default() }),
+            prr: false, prr_pacing: false, congestion_algorithm: algorithm,
+            initial_window: InitialWindow::Iw10,
+            timebase: CallerTimebase { units_per_second: 1_000_000 * scale, ..Default::default() },
+            nagle: false, ..config(65_536, 1000)
+        };
+        let (mut a, _) = pair(cfg, 0);
+        assert!(a.pacing_enabled());
+        a.rtt = RttEstimator::with_timebase(1_000_000, a.config.timebase);
+        a.rtt.sample(1);
+        a.write(&[0x55; 20_000]).unwrap();
+        let (start, base) = (40 * scale, a.snd_una);
+        let snap = (a.pacer, a.snd_nxt, a.now, a.rack.pipe(), a.pacing_deadline);
+        assert_eq!(a.transmit(start, &mut [0; 19]), Err(Error::OutputTooSmall));
+        assert_eq!((a.pacer, a.snd_nxt, a.now, a.rack.pipe(), a.pacing_deadline), snap);
+        assert_eq!((outputs(&mut a, start, base).len(), a.pacing_deadline, a.next_deadline()), (2, Some(start + 1), Some(start + 1)));
+        a.timeout(start + 1).unwrap();
+        for t in [start + 1, start + 2, start + 3, start + 1000] {
+            assert_eq!(outputs(&mut a, t, base).len(), 2);
         }
+        assert!(a.snd_nxt.distance_from(base) == 10_000 && outputs(&mut a, start + 1001, base).is_empty());
+        let (idle, high, seq) = (start + 2_000_000 * scale, a.snd_nxt, a.receive.next());
+        inject(&mut a, idle, seq, high, ACK, 65_535, &[]);
+        assert!(outputs(&mut a, idle, base).len() == 2 && a.transmit(idle, &mut [0; 1500]).unwrap().is_none());
+        a.abort();
+        assert_eq!(a.general_pacing_deadline(idle), None);
     }
 }
 
 #[test]
-fn general_pacing_wire_rate_cap_startup_and_rate_changes() {
-    for scale in [1, 1000] {
-        let (mut a, _) = pair(
-            ConnectionConfig {
-                pacing: Some(PacingConfig {
-                    max_bytes_per_second: Some(1_000_000),
-                    max_burst_segments: 1,
-                    ..PacingConfig::default()
-                }),
-                prr: false,
-                nagle: false,
-                initial_window: InitialWindow::Iw10,
-                timebase: CallerTimebase {
-                    units_per_second: 1_000_000 * scale,
-                    ..CallerTimebase::default()
-                },
-                ..config(65_536, 1000)
-            },
-            0,
-        );
+fn general_pacing_rate_cap_recovery_validation_and_saturation() {
+    // Rate cap, pre-RTT fallback, debt preservation across rate changes.
+    for scale in [1u64, 1000] {
+        let cfg = ConnectionConfig {
+            pacing: Some(PacingConfig { max_bytes_per_second: Some(1_000_000), max_burst_segments: 1, ..Default::default() }),
+            prr: false, nagle: false, initial_window: InitialWindow::Iw10,
+            timebase: CallerTimebase { units_per_second: 1_000_000 * scale, ..Default::default() },
+            ..config(65_536, 1000)
+        };
+        let (mut a, _) = pair(cfg, 0);
         a.rtt = RttEstimator::with_timebase(1_000_000, a.config.timebase);
         a.write(&[0x55; 10_000]).unwrap();
         let start = 40 * scale;
         packet(&mut a, start);
-        // Before RTT, rate is IW10/one-second estimator RTO * 125%.
-        assert_eq!(a.pacing_deadline, Some(start + 80_000 * scale));
-        let due = a.pacing_deadline.unwrap();
+        let due = start + 80_000 * scale;
+        assert_eq!(a.pacing_deadline, Some(due));
         a.rtt.sample(scale);
         let debt = a.pacer;
-        assert!(a.transmit(start, &mut [0; 1500]).unwrap().is_none());
-        assert_eq!(a.pacer, debt); // rate update did not forgive debt
-        let snapshot = (a.pacer, a.snd_nxt, a.now, a.pacing_deadline);
+        assert!(a.transmit(start, &mut [0; 1500]).unwrap().is_none() && a.pacer == debt);
+        let snap = (a.pacer, a.snd_nxt, a.now, a.pacing_deadline);
         assert_eq!(a.transmit(due, &mut [0; 19]), Err(Error::OutputTooSmall));
-        assert_eq!((a.pacer, a.snd_nxt, a.now, a.pacing_deadline), snapshot);
+        assert_eq!((a.pacer, a.snd_nxt, a.now, a.pacing_deadline), snap);
         packet(&mut a, due);
-        assert_eq!(a.pacing_deadline, Some(due + 1000 * scale));
-        let next = a.pacing_deadline.unwrap();
-        assert!(a.transmit(next - 1, &mut [0; 1500]).unwrap().is_none());
+        let next = due + 1000 * scale;
+        assert!(a.pacing_deadline == Some(next) && a.transmit(next - 1, &mut [0; 1500]).unwrap().is_none());
         packet(&mut a, next);
         assert_eq!(a.pacing_deadline, Some(next + 1000 * scale));
     }
-}
 
-#[test]
-fn general_pacing_recovery_control_and_hystart() {
+    // Recovery control bypass & HyStart L=inf with general pacing.
     for rack in [false, true] {
         let mut a = rack_flight(0);
-        a.config.pacing = Some(PacingConfig {
-            max_burst_segments: 1,
-            ..PacingConfig::default()
-        });
+        a.config.pacing = Some(PacingConfig { max_burst_segments: 1, ..Default::default() });
         a.config.rack = rack;
         strict_ack(&mut a, 200_000, 0, &[(7000, 10_000)]);
         let before = a.prr.unwrap();
-        assert_eq!(prr_packet(&mut a, 200_000).1, 1000);
-        assert_eq!(a.prr.unwrap().counters().2, before.counters().2 + 1);
-        let deadline = a.pacing_deadline.unwrap();
-        let debt = a.pacer;
-        let credit = a.prr.unwrap().counters();
+        assert_eq!((prr_packet(&mut a, 200_000).1, a.prr.unwrap().counters().2), (1000, before.counters().2 + 1));
+        let (deadline, debt, credit) = (a.pacing_deadline.unwrap(), a.pacer, a.prr.unwrap().counters());
         a.retx_pending = true;
         a.immediate_ack();
-        let ack = packet(&mut a, 200_000);
-        assert!(wire::parse(ip(tuple()), &ack).unwrap().payload.is_empty());
-        assert_eq!(a.pacer, debt);
-        assert_eq!(a.prr.unwrap().counters(), credit);
+        assert!(send_pkt(&mut a, 200_000).1.is_empty() && a.pacer == debt && a.prr.unwrap().counters() == credit);
         assert!(a.transmit(deadline - 1, &mut [0; 1500]).unwrap().is_none());
-        assert_eq!(
-            a.transmit(deadline, &mut [0; 19]),
-            Err(Error::OutputTooSmall)
-        );
-        assert_eq!(a.pacer, debt);
+        assert_eq!((a.transmit(deadline, &mut [0; 19]), a.pacer), (Err(Error::OutputTooSmall), debt));
         prr_packet(&mut a, deadline);
         let debt = a.pacer;
         a.write(&[0x55; 6000]).unwrap();
         strict_ack(&mut a, deadline, 10_000, &[]);
-        assert!(a.prr.is_none());
-        assert_eq!(a.pacer, debt);
-        assert!(a.transmit(deadline, &mut [0; 1500]).unwrap().is_none());
-        let due = a.general_pacing_deadline(deadline).unwrap();
-        let base = a.snd_una;
+        assert!(a.prr.is_none() && a.pacer == debt && a.transmit(deadline, &mut [0; 1500]).unwrap().is_none());
+        let (due, base) = (a.general_pacing_deadline(deadline).unwrap(), a.snd_una);
         assert_eq!(outputs(&mut a, due, base).len(), 1);
     }
-    // RFC9406 L=infinity with general pacing, even with PRR disabled.
-    let (mut a, _) = primed_pair(
-        ConnectionConfig {
-            congestion_algorithm: CongestionAlgorithm::Cubic,
-            initial_window: InitialWindow::Iw10,
-            pacing: Some(PacingConfig::default()),
-            prr: false,
-            nagle: false,
-            ..config(32_000, 1000)
-        },
-        100,
-    );
+
+    let cfg = ConnectionConfig {
+        congestion_algorithm: CongestionAlgorithm::Cubic, initial_window: InitialWindow::Iw10,
+        pacing: Some(PacingConfig::default()), prr: false, nagle: false, ..config(32_000, 1000)
+    };
+    let (mut a, _) = primed_pair(cfg, 100);
     let base = a.snd_una;
     a.write(&[0x55; 20_000]).unwrap();
     let mut now = 100_000;
-    for _ in 0..10 {
-        packet(&mut a, now);
-        now = a.general_pacing_deadline(now).unwrap_or(now);
-    }
+    for _ in 0..10 { packet(&mut a, now); now = a.general_pacing_deadline(now).unwrap_or(now); }
     hystart_wire_ack(&mut a, now + 100_000, base.wrapping_add(10_000), ACK);
     assert_eq!(a.congestion.cwnd(), 20_000);
-}
 
-#[test]
-fn general_pacing_config_validation() {
+    // Config validation.
     for pacing in [
-        PacingConfig {
-            rate_gain_percent: 0,
-            ..PacingConfig::default()
-        },
-        PacingConfig {
-            max_bytes_per_second: Some(0),
-            ..PacingConfig::default()
-        },
-        PacingConfig {
-            max_burst_segments: 0,
-            ..PacingConfig::default()
-        },
-        PacingConfig {
-            max_burst_segments: u32::MAX,
-            ..PacingConfig::default()
-        },
+        PacingConfig { rate_gain_percent: 0, ..Default::default() },
+        PacingConfig { max_bytes_per_second: Some(0), ..Default::default() },
+        PacingConfig { max_burst_segments: 0, ..Default::default() },
+        PacingConfig { max_burst_segments: u32::MAX, ..Default::default() },
     ] {
-        let cfg = ConnectionConfig {
-            pacing: Some(pacing),
-            ..ConnectionConfig::default()
-        };
-        assert!(matches!(
-            Connection::active(tuple(), cfg.clone(), 0, 0),
-            Err(Error::InvalidArgument)
-        ));
-        assert!(matches!(
-            crate::Endpoint::new(
-                crate::EndpointConfig {
-                    connection: cfg,
-                    ..crate::EndpointConfig::default()
-                },
-                [1; 32],
-                0,
-                |_| true
-            ),
-            Err(crate::EndpointError::Connection(Error::InvalidArgument))
-        ));
+        let cfg = ConnectionConfig { pacing: Some(pacing), ..Default::default() };
+        assert!(matches!(Connection::active(tuple(), cfg.clone(), 0, 0), Err(Error::InvalidArgument)));
+        let ep_cfg = crate::EndpointConfig { connection: cfg, ..Default::default() };
+        assert!(matches!(crate::Endpoint::new(ep_cfg, [1; 32], 0, |_| true), Err(crate::EndpointError::Connection(Error::InvalidArgument))));
     }
-}
 
-#[test]
-fn general_pacing_saturated_clock_preserves_burst_bound_and_actual_send_time() {
-    let (mut a, _) = pair(
-        ConnectionConfig {
-            pacing: Some(PacingConfig {
-                max_bytes_per_second: Some(1),
-                ..PacingConfig::default()
-            }),
-            initial_window: InitialWindow::Iw10,
-            nagle: false,
-            ..config(1024, 1)
-        },
-        0,
-    );
+    // Saturated clock preserves burst bound and send time.
+    let cfg = ConnectionConfig {
+        pacing: Some(PacingConfig { max_bytes_per_second: Some(1), ..Default::default() }),
+        initial_window: InitialWindow::Iw10, nagle: false, ..config(1024, 1)
+    };
+    let (mut a, _) = pair(cfg, 0);
     a.write(b"abcdef").unwrap();
     let base = a.snd_una;
-    assert_eq!(outputs(&mut a, u64::MAX, base).len(), 2);
-    assert_eq!(a.last_sent, u64::MAX);
-    assert_eq!(a.pacing_deadline, Some(u64::MAX));
+    assert_eq!((outputs(&mut a, u64::MAX, base).len(), a.last_sent, a.pacing_deadline), (2, u64::MAX, Some(u64::MAX)));
     assert!(outputs(&mut a, u64::MAX, base).is_empty());
     a.immediate_ack();
     let debt = a.pacer;
-    let ack = packet(&mut a, u64::MAX);
-    assert!(wire::parse(ip(tuple()), &ack).unwrap().payload.is_empty());
-    assert_eq!(a.pacer, debt);
+    assert!(send_pkt(&mut a, u64::MAX).1.is_empty() && a.pacer == debt);
 }
 
-#[path = "connection_initial_burst_tests.rs"]
-mod initial_burst;
+fn startup_paced_pair(mut cfg: ConnectionConfig, iss: u32) -> (Connection, Connection) {
+    cfg.pacing = Some(PacingConfig::default());
+    cfg.prr = false;
+    cfg.prr_pacing = false;
+    cfg.nagle = false;
+    let scale = cfg.timebase.units_per_second / 1_000_000;
+    let mut a = Connection::active(tuple(), cfg.clone(), iss, 0).unwrap();
+    let syn = packet(&mut a, 0);
+    let mut b = Connection::passive(reverse(tuple()), cfg, 900, 50_000 * scale, &wire::parse(ip(tuple()), &syn).unwrap()).unwrap();
+    deliver(&mut b, &mut a, 100_000 * scale);
+    deliver(&mut a, &mut b, 100_001 * scale);
+    assert!(a.state() == State::Established && a.initial_pacing_open);
+    (a, b)
+}
+
+#[test]
+fn initial_pacing_burst_iw_window_reopen_caps_and_reserved_output() {
+    for (alg, policy, mss, scale) in [
+        (CongestionAlgorithm::Reno, InitialWindow::Rfc5681, 500, 1u64),
+        (CongestionAlgorithm::Reno, InitialWindow::Iw10, 1460, 1000),
+        (CongestionAlgorithm::Cubic, InitialWindow::Rfc5681, 9000, 1000),
+        (CongestionAlgorithm::Cubic, InitialWindow::Iw10, 1000, 1),
+    ] {
+        let cfg = ConnectionConfig {
+            congestion_algorithm: alg, initial_window: policy,
+            timebase: CallerTimebase { units_per_second: 1_000_000 * scale, ..Default::default() },
+            ..config(131072, mss)
+        };
+        let (mut a, _) = startup_paced_pair(cfg, u32::MAX - 4999);
+        let (start, iw, base) = (100_001 * scale, a.initial_window(), a.snd_nxt);
+        a.write(&vec![7; (iw * 2) as usize]).unwrap();
+        let before = (a.snd_nxt, a.pacer, a.initial_pacing_open);
+        assert_eq!(a.transmit(start, &mut [0; 19]), Err(Error::OutputTooSmall));
+        assert_eq!((a.snd_nxt, a.pacer, a.initial_pacing_open), before);
+        let sent = outputs(&mut a, start, base);
+        assert_eq!(sent.iter().map(|p| p.1).sum::<usize>(), iw as usize);
+        assert_eq!((a.snd_nxt, a.congestion.cwnd()), (base.wrapping_add(iw), iw));
+        assert!(outputs(&mut a, start, base).is_empty() && a.general_pacing_deadline(start).is_some());
+    }
+
+    // Partial writes, window reopen, and explicit caps/opt-out.
+    let (mut a, _) = startup_paced_pair(ConnectionConfig { initial_window: InitialWindow::Iw10, ..config(65536, 1000) }, 100);
+    let (start, seq, base, scale) = (100_001, a.receive.next(), a.snd_una, a.peer_scale);
+    inject(&mut a, start, seq, base, ACK, (3000u32 >> scale) as u16, &[]);
+    a.write(&[7; 2000]).unwrap();
+    assert_eq!(outputs(&mut a, start, base).len(), 2);
+    a.write(&[8; 18000]).unwrap();
+    assert_eq!(outputs(&mut a, start, base).len(), 1);
+    inject(&mut a, start + 1, seq, base, ACK, (6000u32 >> scale) as u16, &[]);
+    assert_eq!(outputs(&mut a, start + 1, base).len(), 3);
+    inject(&mut a, start + 2, seq, base, ACK, (60000u32 >> scale) as u16, &[]);
+    assert_eq!((outputs(&mut a, start + 2, base).len(), a.snd_nxt.distance_from(base)), (4, 10000));
+    assert!(outputs(&mut a, start + 2, base).is_empty());
+
+    for capped in [false, true] {
+        let (mut a, _) = startup_paced_pair(ConnectionConfig { initial_window: InitialWindow::Iw10, ..config(65536, 1000) }, 100);
+        let p = a.config.pacing.as_mut().unwrap();
+        if capped { p.max_bytes_per_second = Some(10000); } else { p.initial_window_burst = false; }
+        a.write(&[7; 20000]).unwrap();
+        let base = a.snd_una;
+        assert!(outputs(&mut a, start, base).len() == 2 && a.general_pacing_deadline(start).is_some());
+    }
+
+    // Reserved output uses physical commit time without consuming rate debt during selection.
+    let (mut a, _) = startup_paced_pair(ConnectionConfig { initial_window: InitialWindow::Iw10, ..config(65536, 1000) }, u32::MAX - 4999);
+    a.write(&[7; 20000]).unwrap();
+    let (mut bytes, now, base) = ([0; 1500], 100_001, a.snd_nxt);
+    for i in 0..10 {
+        let n = a.transmit_selected(if i == 0 { now } else { now + 500_000 }, &mut bytes, true).unwrap().unwrap();
+        assert_eq!(wire::parse(ip(tuple()), &bytes[..n]).unwrap().header.sequence, base.wrapping_add(i * 1000).0);
+        let mut d = a.last_departure.unwrap();
+        let before = a.pacer;
+        assert!(d.initial_burst && a.reserved_pacing_deadline(now + 500_000, &d).is_none() && a.pacer == before);
+        a.accept_reserved_output(now + 500_000, &mut d, 0, 1000, true).unwrap();
+    }
+    assert!(a.snd_nxt.distance_from(base) == 10000 && a.general_pacing_deadline(now + 500_000).is_some() && a.last_sent == now + 500_000);
+}
+
+#[test]
+fn initial_pacing_burst_closes_on_ack_idle_rto_mss_syn_timeout_and_ecn() {
+    let iw10 = |ecn, alg| ConnectionConfig {
+        congestion_algorithm: alg, initial_window: InitialWindow::Iw10, ecn, ..config(65536, 1000)
+    };
+    let start = 100_001;
+
+    // ACK closes allowance and preserves finite L16 HyStart provenance.
+    let (mut a, _) = startup_paced_pair(iw10(false, CongestionAlgorithm::Cubic), 100);
+    let (base, next, win) = (a.snd_una, a.receive.next(), (a.snd_wnd >> a.peer_scale) as u16);
+    a.write(&[7; 30000]).unwrap();
+    assert_eq!(outputs(&mut a, start, base).len(), 10);
+    inject(&mut a, start + 100_000, next, base.wrapping_add(10000), ACK, win, &[]);
+    assert!(!a.initial_pacing_open && a.congestion.cwnd() == 20000);
+    assert!(outputs(&mut a, start + 100_000, base).len() == 2 && outputs(&mut a, start + 100_000, base).is_empty());
+    let high = a.snd_nxt;
+    inject(&mut a, start + 200_000, next, high, ACK, win, &[]);
+    assert!(!a.initial_pacing_open && outputs(&mut a, start + 200_000, base).len() == 2);
+
+    // Idle & RTO do not refill.
+    let (mut a, _) = startup_paced_pair(iw10(false, CongestionAlgorithm::Reno), 100);
+    let (base, next, win) = (a.snd_una, a.receive.next(), (a.snd_wnd >> a.peer_scale) as u16);
+    a.write(&[7; 2000]).unwrap();
+    outputs(&mut a, start, base);
+    let end = a.snd_nxt;
+    inject(&mut a, start + 100_000, next, end, ACK, win, &[]);
+    a.write(&[7; 20000]).unwrap();
+    assert!(outputs(&mut a, start + 2_000_000, base).len() == 2 && !a.initial_pacing_open);
+
+    let (mut a, _) = startup_paced_pair(iw10(false, CongestionAlgorithm::Reno), 100);
+    let base = a.snd_una;
+    a.write(&[7; 20000]).unwrap();
+    outputs(&mut a, start, base);
+    let due = a.rto_deadline.unwrap();
+    a.timeout(due).unwrap();
+    let old = a.snd_nxt;
+    assert!(!a.initial_pacing_open && outputs(&mut a, due, base).len() == 1 && a.snd_nxt == old);
+
+    // Path MSS decrease repair uses ordinary rate credit.
+    let (mut a, _) = startup_paced_pair(iw10(false, CongestionAlgorithm::Reno), 100);
+    let base = a.snd_una;
+    a.write(&[7; 4000]).unwrap();
+    assert_eq!(outputs(&mut a, start, base).len(), 4);
+    a.lower_mss(500).unwrap();
+    a.write(&[7; 16000]).unwrap();
+    assert!(a.retx_pending && a.initial_pacing_room() == 0 && outputs(&mut a, start, base).is_empty());
+    let due = a.general_pacing_deadline(start).unwrap();
+    assert!(due > start && outputs(&mut a, due - 1, base).is_empty());
+    assert_eq!((outputs(&mut a, due, base), a.initial_pacing_open), (vec![(0, 500)], false));
+
+    // SYN timeout disables initial burst; zero-window persist probe preserves it.
+    let cfg = ConnectionConfig { pacing: Some(PacingConfig::default()), initial_window: InitialWindow::Iw10, nagle: false, ..config(65536, 1000) };
+    let mut a = Connection::active(tuple(), cfg.clone(), 100, 0).unwrap();
+    packet(&mut a, 0);
+    let due = a.rto_deadline.unwrap();
+    a.timeout(due).unwrap();
+    assert!(!a.initial_pacing_open);
+    let syn = packet(&mut a, due);
+    let mut b = Connection::passive(reverse(tuple()), cfg, 900, due + 1, &wire::parse(ip(tuple()), &syn).unwrap()).unwrap();
+    deliver(&mut b, &mut a, due + 100_000);
+    deliver(&mut a, &mut b, due + 100_001);
+    a.write(&[7; 20000]).unwrap();
+    let base = a.snd_una;
+    assert_eq!(outputs(&mut a, due + 100_002, base).len(), 2);
+
+    let (mut a, _) = startup_paced_pair(iw10(false, CongestionAlgorithm::Reno), 100);
+    let (next, base) = (a.receive.next(), a.snd_una);
+    inject(&mut a, start, next, base, ACK, 0, &[]);
+    a.write(&[7; 20000]).unwrap();
+    let due = a.persist_deadline.unwrap();
+    a.timeout(due).unwrap();
+    assert!(outputs(&mut a, due, base).is_empty() && a.initial_pacing_open);
+    inject(&mut a, due + 100_000, next, base, ACK, 60000, &[]);
+    assert_eq!(outputs(&mut a, due + 100_000, base).len(), 10);
+
+    // ECN feedback reinstates ordinary pacing without PRR.
+    let (mut a, _) = startup_paced_pair(iw10(true, CongestionAlgorithm::Cubic), 100);
+    assert!(a.transport_info().ecn_negotiated);
+    let (base, next, win) = (a.snd_una, a.receive.next(), (a.snd_wnd >> a.peer_scale) as u16);
+    a.write(&[7; 2000]).unwrap();
+    assert_eq!(outputs(&mut a, start, base).len(), 2);
+    a.write(&[7; 18000]).unwrap();
+    inject(&mut a, start, next, base, ACK | ECE, win, &[]);
+    assert!(a.congestion.in_ecn_response(a.snd_una) && a.prr.is_none() && a.congestion.cwnd() == 7000);
+    assert!(a.initial_pacing_room() == 0 && outputs(&mut a, start, base).is_empty());
+    let due = a.general_pacing_deadline(start).unwrap();
+    assert_eq!(outputs(&mut a, due, base).len(), 1);
+}

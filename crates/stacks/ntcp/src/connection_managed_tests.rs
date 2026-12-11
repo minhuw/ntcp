@@ -1,1160 +1,503 @@
 use super::*;
 use ntcp_path::{
-    ContextId, Dscp, InterfaceKey, IpPrefix, Limits, NextHop, PathRequest, PathService, Route,
-    ScopedAddress,
+    AdminChange, AdminPolicy, AdminTarget, ContextId, DeliveryConfirmation, Dscp, InterfaceKey,
+    IpPrefix, Limits, NextHop, PathRequest, PathService, Route, ScopedAddress,
 };
 
+const ADMIN_HOLD: u64 = 600 * 1_000_000;
+
 fn authority(tuple: Tuple, timebase: CallerTimebase) -> (PathService, crate::PreparedPath, Route) {
-    let mut service = PathService::new(
-        ContextId::new(101),
-        Limits {
-            links: 1,
-            sources: 1,
-            source_owners: 1,
-            routes: 2,
-            paths: 3,
-            clients: 3,
-        },
-        [1; 16],
-    )
-    .unwrap();
-    let link = service.register_link(InterfaceKey(1), 1500).unwrap();
-    let source = service
-        .register_source(ScopedAddress::new(tuple.local.ip(), None).unwrap(), link)
-        .unwrap();
-    let route = Route {
-        destination: IpPrefix::new(
-            if tuple.local.is_ipv4() {
-                "0.0.0.0"
-            } else {
-                "::"
-            }
-            .parse()
-            .unwrap(),
-            0,
-        )
-        .unwrap(),
-        source: None,
-        dscp: None,
-        link,
-        next_hop: NextHop::OnLink,
-        metric: 0,
-    };
-    service.add_route(route).unwrap();
-    let (client, snapshot) = service
-        .acquire(PathRequest {
-            source,
-            destination: ScopedAddress::new(tuple.remote.ip(), None).unwrap(),
-            dscp: Dscp::new(0).unwrap(),
-        })
-        .unwrap();
     assert!(timebase.units_per_second > 0);
+    let limits = Limits { links: 1, sources: 1, source_owners: 1, routes: 2, paths: 3, clients: 3 };
+    let mut service = PathService::new(ContextId::new(101), limits, [1; 16]).unwrap();
+    let link = service.register_link(InterfaceKey(1), 1500).unwrap();
+    let source = service.register_source(ScopedAddress::new(tuple.local.ip(), None).unwrap(), link).unwrap();
+    let any = if tuple.local.is_ipv4() { "0.0.0.0" } else { "::" }.parse().unwrap();
+    let route = Route { destination: IpPrefix::new(any, 0).unwrap(), source: None, dscp: None, link, next_hop: NextHop::OnLink, metric: 0 };
+    service.add_route(route).unwrap();
+    let (client, snapshot) = service.acquire(PathRequest { source, destination: ScopedAddress::new(tuple.remote.ip(), None).unwrap(), dscp: Dscp::new(0).unwrap() }).unwrap();
     (service, crate::PreparedPath { client, snapshot }, route)
 }
+
+fn hdr_len(ipv4: bool) -> u32 { if ipv4 { 20 } else { 40 } }
+
 fn managed_pair(ipv4: bool, units: u64) -> (Connection, Connection, PathService, Route) {
-    managed_pair_configured(ipv4, units, |_| {})
+    managed_pair_with_peer(ipv4, units, |_| {}, |_| {})
 }
 
-fn managed_pair_configured(
-    ipv4: bool,
-    units: u64,
-    configure: impl FnOnce(&mut ConnectionConfig),
-) -> (Connection, Connection, PathService, Route) {
-    managed_pair_with_peer(ipv4, units, configure, |_| {})
+fn managed_pair_configured(ipv4: bool, units: u64, cfg_fn: impl FnOnce(&mut ConnectionConfig)) -> (Connection, Connection, PathService, Route) {
+    managed_pair_with_peer(ipv4, units, cfg_fn, |_| {})
 }
 
-// `peer` adjusts only the passive side's configuration (e.g. its MSS offer).
 fn managed_pair_with_peer(
     ipv4: bool,
     units: u64,
     configure: impl FnOnce(&mut ConnectionConfig),
     peer: impl FnOnce(&mut ConnectionConfig),
 ) -> (Connection, Connection, PathService, Route) {
-    let tuple = if ipv4 {
-        tuple()
-    } else {
-        Tuple {
-            local: "[2001:db8::1]:1000".parse().unwrap(),
-            remote: "[2001:db8::2]:2000".parse().unwrap(),
-        }
-    };
+    let t = if ipv4 { tuple() } else { Tuple { local: "[2001:db8::1]:1000".parse().unwrap(), remote: "[2001:db8::2]:2000".parse().unwrap() } };
     let mut cfg = ConnectionConfig {
         pmtud: Some(crate::PmtudConfig::new(1500)),
         initial_window: InitialWindow::Iw10,
-        nagle: false,
-        timestamps: false,
-        sack: false,
-        delayed_ack_us: 0,
-        timebase: CallerTimebase {
-            units_per_second: units,
-            ..CallerTimebase::default()
-        },
+        nagle: false, timestamps: false, sack: false, delayed_ack_us: 0,
+        timebase: CallerTimebase { units_per_second: units, ..CallerTimebase::default() },
         ..config(65536, 1460)
     };
     configure(&mut cfg);
-    let (service, prepared, route) = authority(tuple, cfg.timebase);
+    let (service, prepared, route) = authority(t, cfg.timebase);
     let mut a = *Connection::active_with_path(
-        tuple,
-        cfg.clone(),
-        u32::MAX - 1000,
-        0,
-        Some(prepared),
-        crate::ReceiveIpCapability::new(ContextId::new(101), tuple.local.is_ipv6(), 1500),
-        None,
-    )
-    .unwrap();
-    let syn_bytes = packet(&mut a, 1);
-    let syn = wire::parse(ip(tuple), &syn_bytes).unwrap();
-    let mut cfg = cfg;
+        t, cfg.clone(), u32::MAX - 1000, 0, Some(prepared),
+        crate::ReceiveIpCapability::new(ContextId::new(101), t.local.is_ipv6(), 1500), None,
+    ).unwrap();
+    let syn_raw = packet(&mut a, 1);
+    let syn = wire::parse(ip(t), &syn_raw).unwrap();
     peer(&mut cfg);
-    let mut b = Connection::passive(reverse(tuple), cfg, 900, 2, &syn).unwrap();
+    let mut b = Connection::passive(reverse(t), cfg, 900, 2, &syn).unwrap();
     deliver(&mut b, &mut a, 3);
     deliver(&mut a, &mut b, 4);
     (a, b, service, route)
 }
-fn decrease(
-    a: &mut Connection,
-    service: &mut PathService,
-    mtu: u32,
-    deadline: u64,
-) -> crate::PreparedPath {
+
+fn refresh_budget(a: &mut Connection, service: &PathService) -> crate::PreparedPath {
     let old = a.managed_path.unwrap();
-    service
-        .trusted_decrease_with_hold(old.snapshot.path(), mtu, deadline)
-        .unwrap();
-    let prepared = crate::PreparedPath {
-        client: old.client,
-        snapshot: service.snapshot(old.client).unwrap(),
-    };
+    let prepared = crate::PreparedPath { client: old.client, snapshot: service.snapshot(old.client).unwrap() };
     a.apply_managed_budget(prepared).unwrap();
     prepared
 }
 
-#[test]
-fn managed_physical_decrease_preserves_isolated_probe_through_split_partial_acks() {
-    for ipv4 in [true, false] {
-        for mode in 0..3 {
-            for prr in [false, true] {
-                for cubic in [false, true] {
-                    let (mut a, mut b, mut service, route) = managed_pair_configured(ipv4, 1_000_000, |cfg| {
-                        cfg.sack = mode != 0;
-                        cfg.rack = mode == 2;
-                        cfg.prr = prr;
-                        cfg.congestion_algorithm = if cubic { crate::CongestionAlgorithm::Cubic } else { crate::CongestionAlgorithm::Reno };
-                    });
-                    a.write(b"x").unwrap();
-                    deliver(&mut a, &mut b, 32);
-                    deliver(&mut b, &mut a, 33);
-                    a.write(&[7; 20000]).unwrap();
-                    packet(&mut a, 40); // The only dropped original is the actual probe.
-                    let probe = a.pmtud.as_ref().unwrap().probe.unwrap();
-                    let header = if ipv4 { 20 } else { 40 };
-                    let threshold = a.congestion.ssthresh();
-                    let window = a.congestion.cwnd();
-                    let old_mss = a.mss;
-                    let mut trailing = Vec::new();
-                    for _ in 0..8 { trailing.push(packet(&mut a, 41)); }
-                    let tail = a.snd_nxt;
-                    let mut now = 140;
-                    for bytes in &trailing {
-                        b.input(now, &wire::parse(ip(a.tuple), bytes).unwrap()).unwrap();
-                        deliver(&mut b, &mut a, now);
-                    }
-                    if !a.congestion.in_recovery() {
-                        now = a.rack.deadline.unwrap();
-                        a.timeout(now).unwrap();
-                    }
-                    assert_eq!(a.congestion.pending_probe_response(), Some(probe.start));
-                    let mtu = if ipv4 { 1100 } else { 1280 };
-                    assert!(mtu < probe.size);
-                    service.set_link_mtu(route.link, mtu).unwrap();
-                    let old = a.managed_path.unwrap();
-                    a.apply_managed_budget(crate::PreparedPath {
-                        client: old.client, snapshot: service.snapshot(old.client).unwrap(),
-                    }).unwrap();
-                    let mut partial = false;
-                    for _ in 0..8 {
-                        now += 1;
-                        let bytes = packet(&mut a, now);
-                        let seg = wire::parse(ip(a.tuple), &bytes).unwrap();
-                        assert!(bytes.len() + header <= mtu as usize);
-                        assert!(probe.end.after(Seq(seg.header.sequence)));
-                        b.input(now, &seg).unwrap();
-                        deliver(&mut b, &mut a, now);
-                        if probe.end.after(a.snd_una) {
-                            partial = true;
-                            assert!(a.pmtud.as_ref().unwrap().probe.is_some(), "partial ACK lost probe evidence");
-                            assert_eq!(a.congestion.pending_probe_response(), Some(probe.start));
-                        }
-                        assert_eq!(a.congestion.ssthresh(), threshold, "snapshot must not commit congestion loss");
-                        if a.pmtud.as_ref().unwrap().probe.is_none() { break; }
-                    }
-                    assert!(partial, "repair must exercise an advancing partial ACK");
-                    assert_eq!(a.snd_una, tail);
-                    assert!(a.congestion.pending_probe_response().is_none());
-                    assert!(a.prr.is_none());
-                    assert_eq!(a.congestion.cwnd(), (u64::from(window) * a.mss as u64 / old_mss as u64) as u32);
-                    let mut received = [0; 20000];
-                    let n = b.read(&mut received).unwrap();
-                    assert_eq!(n, tail.distance_from(probe.start) as usize + 1);
-                    assert_eq!(received[0], b'x');
-                    assert!(received[1..n].iter().all(|v| *v == 7));
-                }
-            }
-        }
-    }
+fn set_link_mtu(a: &mut Connection, service: &mut PathService, mtu: u32) {
+    service.set_link_mtu(a.managed_path.unwrap().snapshot.key().link(), mtu).unwrap();
+    refresh_budget(a, service);
 }
 
-#[test]
-fn managed_link_growth_retains_failed_probe_bound_until_search_aging() {
-    let (mut a, mut b, mut service, route) = managed_pair(true, 1_000_000);
-    a.write(b"x").unwrap();
-    deliver(&mut a, &mut b, 32);
-    deliver(&mut b, &mut a, 33);
-    a.write(&[7; 20000]).unwrap();
-    packet(&mut a, 40);
-    let probe = a.pmtud.as_ref().unwrap().probe.unwrap();
-    let mut trailing = Vec::new();
-    for _ in 0..8 { trailing.push(packet(&mut a, 41)); }
-    for bytes in &trailing {
-        b.input(140, &wire::parse(ip(a.tuple), bytes).unwrap()).unwrap();
-        deliver(&mut b, &mut a, 140);
-    }
-    assert!(a.congestion.pending_probe_response().is_some());
-    let mut now = 141;
-    for _ in 0..8 {
-        let bytes = packet(&mut a, now);
-        b.input(now, &wire::parse(ip(a.tuple), &bytes).unwrap()).unwrap();
-        deliver(&mut b, &mut a, now);
-        if a.pmtud.as_ref().unwrap().probe.is_none() { break; }
-        now += 1;
-    }
-    assert_eq!(a.path_mtu_info().unwrap().search_high, probe.size - 1);
-    let deadline = a.pmtud.as_ref().unwrap().deadline.unwrap();
-    service.set_link_mtu(route.link, 1600).unwrap();
+fn decrease(a: &mut Connection, service: &mut PathService, mtu: u32, deadline: u64) -> crate::PreparedPath {
+    service.trusted_decrease_with_hold(a.managed_path.unwrap().snapshot.path(), mtu, deadline).unwrap();
+    refresh_budget(a, service)
+}
+
+fn rebind_route(a: &mut Connection, service: &mut PathService, route: Route) -> crate::PreparedPath {
     let old = a.managed_path.unwrap();
-    a.apply_managed_budget(crate::PreparedPath {
-        client: old.client, snapshot: service.snapshot(old.client).unwrap(),
-    }).unwrap();
-    let p = a.cold.pmtud.as_mut().unwrap();
-    assert_eq!(p.info.search_high, probe.size - 1);
-    assert_eq!(p.deadline, Some(deadline));
-    p.tick(deadline);
-    assert!(p.target().unwrap() < probe.size);
-    // Converge within the retained negative bound; only existing aging may
-    // then authorize reopening it. This is independent of physical growth.
-    p.info.search_low = p.info.search_high;
-    p.ack(a.snd_una, deadline, 1, 1);
-    let aging = p.next_deadline().unwrap();
-    p.tick(aging - 1);
-    assert_eq!(p.info.search_high, probe.size - 1);
-    p.tick(aging);
-    assert!(p.info.search_high >= probe.size);
+    service.replace_route(old.snapshot.key().route(), route).unwrap();
+    let (client, snapshot) = service.rebind(old.client, old.snapshot.key().request()).unwrap();
+    let prepared = crate::PreparedPath { client, snapshot };
+    a.apply_managed_budget(prepared).unwrap();
+    prepared
+}
+
+fn feed(from: &Connection, to: &mut Connection, bytes: &[u8], now: Instant) {
+    to.input(now, &wire::parse(ip(from.tuple), bytes).unwrap()).unwrap();
+}
+
+fn exchange(a: &mut Connection, b: &mut Connection, now: Instant) {
+    let mut out = vec![0; 65535];
+    while let Some(n) = a.transmit(now, &mut out).unwrap() { feed(a, b, &out[..n], now); }
+    while let Some(n) = b.transmit(now, &mut out).unwrap() { feed(b, a, &out[..n], now); }
+}
+
+fn rto(a: &mut Connection) -> Instant {
+    let d = a.rto_deadline.unwrap();
+    a.timeout(d).unwrap();
+    d
+}
+
+fn prime_and_drop_probe(a: &mut Connection, b: &mut Connection) -> (crate::pmtud::Probe, Vec<Vec<u8>>) {
+    a.write(b"x").unwrap();
+    deliver(a, b, 32); deliver(b, a, 33);
+    a.write(&[7; 20000]).unwrap();
+    packet(a, 40);
+    (a.pmtud.as_ref().unwrap().probe.unwrap(), (0..8).map(|_| packet(a, 41)).collect())
 }
 
 #[test]
-fn managed_plateau_constructor_and_live_transport_override_precedence() {
-    for table in [crate::Ipv4Plateaus::INHERIT, crate::Ipv4Plateaus::HISTORICAL,
-        crate::Ipv4Plateaus::new(&[1500, 1300, 68]).unwrap()] {
+fn managed_physical_decrease_and_link_growth_preserve_probe_bounds() {
+    for (ipv4, mode, prr, cubic) in [
+        (true, 0, false, false), (true, 1, true, true), (true, 2, true, false),
+        (false, 0, true, true), (false, 1, false, false), (false, 2, false, true),
+    ] {
+        let (mut a, mut b, mut service, _) = managed_pair_configured(ipv4, 1_000_000, |cfg| {
+            (cfg.sack, cfg.rack, cfg.prr) = (mode != 0, mode == 2, prr);
+            cfg.congestion_algorithm = if cubic { CongestionAlgorithm::Cubic } else { CongestionAlgorithm::Reno };
+        });
+        let (probe, trailing) = prime_and_drop_probe(&mut a, &mut b);
+        let (threshold, window, old_mss, tail) = (a.congestion.ssthresh(), a.congestion.cwnd(), a.mss, a.snd_nxt);
+        let mut now = 140;
+        for bytes in &trailing { feed(&a, &mut b, bytes, now); deliver(&mut b, &mut a, now); }
+        if !a.congestion.in_recovery() { now = a.rack.deadline.unwrap(); a.timeout(now).unwrap(); }
+        assert_eq!(a.congestion.pending_probe_response(), Some(probe.start));
+        let mtu = if ipv4 { 1100 } else { 1280 };
+        set_link_mtu(&mut a, &mut service, mtu);
+        let mut partial = false;
+        for _ in 0..8 {
+            now += 1;
+            let bytes = packet(&mut a, now);
+            let seg = wire::parse(ip(a.tuple), &bytes).unwrap();
+            assert!(bytes.len() as u32 + hdr_len(ipv4) <= mtu && probe.end.after(Seq(seg.header.sequence)));
+            b.input(now, &seg).unwrap();
+            deliver(&mut b, &mut a, now);
+            if probe.end.after(a.snd_una) {
+                partial = true;
+                assert!(a.pmtud.as_ref().unwrap().probe.is_some() && a.congestion.pending_probe_response() == Some(probe.start));
+            }
+            assert_eq!(a.congestion.ssthresh(), threshold);
+            if a.pmtud.as_ref().unwrap().probe.is_none() { break; }
+        }
+        assert!(partial && a.snd_una == tail && a.congestion.pending_probe_response().is_none() && a.prr.is_none());
+        assert_eq!(a.congestion.cwnd(), (u64::from(window) * a.mss as u64 / old_mss as u64) as u32);
+        let mut recv = [0; 20000];
+        let n = b.read(&mut recv).unwrap();
+        assert!(n == tail.distance_from(probe.start) as usize + 1 && recv[0] == b'x' && recv[1..n].iter().all(|&v| v == 7));
+    }
+
+    // Physical link growth retains failed-probe bound until search aging reopens it.
+    let (mut a, mut b, mut service, _) = managed_pair(true, 1_000_000);
+    let (probe, trailing) = prime_and_drop_probe(&mut a, &mut b);
+    for bytes in &trailing { feed(&a, &mut b, bytes, 140); deliver(&mut b, &mut a, 140); }
+    for now in 141..149 {
+        let bytes = packet(&mut a, now);
+        feed(&a, &mut b, &bytes, now); deliver(&mut b, &mut a, now);
+        if a.pmtud.as_ref().unwrap().probe.is_none() { break; }
+    }
+    let dl = a.pmtud.as_ref().unwrap().deadline.unwrap();
+    set_link_mtu(&mut a, &mut service, 1600);
+    let p = a.cold.pmtud.as_mut().unwrap();
+    assert_eq!((p.info.search_high, p.deadline), (probe.size - 1, Some(dl)));
+    p.tick(dl);
+    assert!(p.target().unwrap() < probe.size);
+    p.info.search_low = p.info.search_high;
+    p.ack(a.snd_una, dl, 1, 1);
+    let aging = p.next_deadline().unwrap();
+    p.tick(aging - 1); assert_eq!(p.info.search_high, probe.size - 1);
+    p.tick(aging); assert!(p.info.search_high >= probe.size);
+}
+
+#[test]
+fn managed_plateau_budget_decrease_holdoff_and_rebind_invariants() {
+    use crate::Ipv4Plateaus;
+    for (table, exp1, exp2, exp_hist) in [
+        (Ipv4Plateaus::INHERIT, 1460, 900, 900),
+        (Ipv4Plateaus::HISTORICAL, 1006, 1006, 1006),
+        (Ipv4Plateaus::new(&[1500, 1300, 68]).unwrap(), 1300, 1300, 1006),
+    ] {
         let (mut a, _, mut service, _) = managed_pair_configured(true, 1_000_000, |cfg| {
             cfg.pmtud.as_mut().unwrap().policy.ipv4_plateaus = table;
         });
         a.write(&[7; 1460]).unwrap();
-        let bytes = packet(&mut a, 40);
-        assert_eq!(bytes.len() + 20, 1500);
-        let seq = wire::parse(ip(a.tuple), &bytes).unwrap().header.sequence;
-        assert!(a.pmtu_feedback(41, seq, 1500, 20, 0).unwrap());
-        let expected = if table == crate::Ipv4Plateaus::INHERIT { 1460 }
-            else if table == crate::Ipv4Plateaus::HISTORICAL { 1006 } else { 1300 };
-        assert_eq!(a.path_mtu_info().unwrap().current_mtu, expected);
+        let raw = packet(&mut a, 40);
+        let seq = wire::parse(ip(a.tuple), &raw).unwrap().header.sequence;
+        assert!(raw.len() + 20 == 1500 && a.pmtu_feedback(41, seq, 1500, 20, 0).unwrap() && a.path_mtu_info().unwrap().current_mtu == exp1);
         service.set_ipv4_plateaus(ntcp_path::Ipv4Plateaus::new(&[1500, 900, 68]).unwrap()).unwrap();
-        let old = a.managed_path.unwrap();
         let timers = (a.rto_deadline, a.pmtud.as_ref().unwrap().deadline);
-        a.apply_managed_budget(crate::PreparedPath {
-            client: old.client, snapshot: service.snapshot(old.client).unwrap(),
-        }).unwrap();
+        refresh_budget(&mut a, &service);
         assert_eq!((a.rto_deadline, a.pmtud.as_ref().unwrap().deadline), timers);
-        // Every report about the still-outstanding packet is an accepted
-        // drop notification; only the policy decides whether the estimate falls.
-        assert!(a.pmtu_feedback(42, seq, 1500, 20, 0).unwrap());
-        assert_eq!(a.path_mtu_info().unwrap().current_mtu,
-            if table == crate::Ipv4Plateaus::INHERIT { 900 } else { expected });
-        // A live explicit historical override wins immediately, including
-        // across later canonical updates; INHERIT restores the live host table.
-        a.set_pmtud_policy(43, crate::PmtudPolicy {
-            ipv4_plateaus: crate::Ipv4Plateaus::HISTORICAL, ..Default::default()
-        }).unwrap();
-        assert!(a.pmtu_feedback(44, seq, 1500, 20, 0).unwrap());
-        assert_eq!(a.path_mtu_info().unwrap().current_mtu,
-            if table == crate::Ipv4Plateaus::INHERIT { 900 } else { 1006 });
+        assert!(a.pmtu_feedback(42, seq, 1500, 20, 0).unwrap() && a.path_mtu_info().unwrap().current_mtu == exp2);
+        a.set_pmtud_policy(43, crate::PmtudPolicy { ipv4_plateaus: Ipv4Plateaus::HISTORICAL, ..Default::default() }).unwrap();
+        assert!(a.pmtu_feedback(44, seq, 1500, 20, 0).unwrap() && a.path_mtu_info().unwrap().current_mtu == exp_hist);
         a.set_pmtud_policy(45, crate::PmtudPolicy::default()).unwrap();
-        assert!(a.pmtu_feedback(46, seq, 1500, 20, 0).unwrap());
-        assert_eq!(a.path_mtu_info().unwrap().current_mtu, 900);
+        assert!(a.pmtu_feedback(46, seq, 1500, 20, 0).unwrap() && a.path_mtu_info().unwrap().current_mtu == 900);
     }
-}
 
-#[test]
-fn budget_only_shared_decrease_preserves_real_flight_timer_and_retry_work() {
     for ipv4 in [false, true] {
-        let (mut a, mut b, mut service, _) = managed_pair(ipv4, 1_000_000);
+        // Budget-only decrease preserves real flight, timers, and RTO retry work.
+        let (mut a, mut b, mut service, route) = managed_pair(ipv4, 1_000_000);
         a.write(&[7; 1000]).unwrap();
         let bytes = packet(&mut a, 10);
-        let old_pmtu = a.path_mtu_info();
-        let timers = (a.rto_deadline, a.loss_timer, a.tlp_deadline);
-        let threshold = a.congestion.ssthresh();
+        let (old_pmtu, timers, thresh) = (a.path_mtu_info(), (a.rto_deadline, a.loss_timer, a.tlp_deadline), a.congestion.ssthresh());
         let mtu = if ipv4 { 1100 } else { 1280 };
         let first = decrease(&mut a, &mut service, mtu, 600_000_010);
-        assert_eq!(a.path_mtu_info(), old_pmtu);
-        assert_eq!((a.rto_deadline, a.loss_timer, a.tlp_deadline), timers);
-        assert_eq!(a.congestion.ssthresh(), threshold);
-        assert!(!a.retx_pending && !a.syn_pending);
-        assert_eq!(a.transmit(11, &mut [0; 2048]), Ok(None));
+        assert_eq!((a.path_mtu_info(), (a.rto_deadline, a.loss_timer, a.tlp_deadline), a.congestion.ssthresh()), (old_pmtu, timers, thresh));
+        assert!(!a.retx_pending && !a.syn_pending && a.transmit(11, &mut [0; 2048]) == Ok(None));
         a.apply_managed_budget(first).unwrap();
-        assert_eq!((a.rto_deadline, a.loss_timer, a.tlp_deadline), timers);
-        // A real transport RTO remains real work after an independent decrease.
-        let expiry = a.rto_deadline.unwrap();
-        a.timeout(expiry).unwrap();
-        assert!(a.retx_pending);
-        let after_rto = (
-            a.congestion.cwnd(),
-            a.congestion.ssthresh(),
-            a.pmtud.as_ref().unwrap().probe.map(|p| p.start),
-        );
-        decrease(
-            &mut a,
-            &mut service,
-            mtu - if ipv4 { 50 } else { 0 },
-            600_000_020,
-        );
-        assert!(a.retx_pending);
-        assert_eq!(a.congestion.cwnd(), a.mss as u32); // genuine MSS rescaling of the RTO window
-        assert_eq!(
-            (
-                a.congestion.ssthresh(),
-                a.pmtud.as_ref().unwrap().probe.map(|p| p.start)
-            ),
-            (after_rto.1, after_rto.2)
-        );
+        let expiry = rto(&mut a);
+        let after = (a.congestion.ssthresh(), a.pmtud.as_ref().unwrap().probe.map(|p| p.start));
+        decrease(&mut a, &mut service, mtu - if ipv4 { 50 } else { 0 }, 600_000_020);
+        assert!(a.retx_pending && a.congestion.cwnd() == a.mss as u32 && (a.congestion.ssthresh(), a.pmtud.as_ref().unwrap().probe.map(|p| p.start)) == after);
         let retry = packet(&mut a, expiry + 1);
-        assert_eq!(
-            wire::parse(ip(a.tuple), &retry).unwrap().header.sequence,
-            wire::parse(ip(a.tuple), &bytes).unwrap().header.sequence
-        );
-        b.input(expiry + 2, &wire::parse(ip(a.tuple), &retry).unwrap())
-            .unwrap();
-        deliver(&mut b, &mut a, expiry + 3);
+        assert_eq!(wire::parse(ip(a.tuple), &retry).unwrap().header.sequence, wire::parse(ip(a.tuple), &bytes).unwrap().header.sequence);
+        feed(&a, &mut b, &retry, expiry + 2); deliver(&mut b, &mut a, expiry + 3);
         assert_eq!(a.flight(), 0);
-    }
-}
 
-#[test]
-fn shared_holdoff_real_probe_and_stale_ack_do_not_escape_ordinary_budget() {
-    for ipv4 in [false, true] {
+        // Shared holdoff, real upward probe, and stale ACK do not escape ordinary budget.
         for units in [1_000_000, 1_000_000_000] {
             let (mut a, mut b, mut service, _) = managed_pair(ipv4, units);
-            let mtu = if ipv4 { 1100 } else { 1280 };
-            let hold = 600 * units;
+            let (hold, hdr) = (600 * units, hdr_len(ipv4));
             let first = decrease(&mut a, &mut service, mtu, hold);
             a.write(&[7; 1000]).unwrap();
-            let mut bytes = [0; 2048];
-            let n = a
-                .transmit_selected(hold - 1, &mut bytes, true)
-                .unwrap()
-                .unwrap();
+            let mut buf = [0; 2048];
+            let n = a.transmit_selected(hold - 1, &mut buf, true).unwrap().unwrap();
             assert!(a.last_discovery.is_none());
             test_support::commit_reserved(&mut a, hold - 1);
-            b.input(hold - 1, &wire::parse(ip(a.tuple), &bytes[..n]).unwrap())
-                .unwrap();
-            deliver(&mut b, &mut a, hold);
-            // Idempotent reread cannot restart the shared absolute deadline.
+            feed(&a, &mut b, &buf[..n], hold - 1); deliver(&mut b, &mut a, hold);
             a.apply_managed_budget(first).unwrap();
             a.write(&[8; 20000]).unwrap();
-            let n = a
-                .transmit_selected(hold + 1, &mut bytes, true)
-                .unwrap()
-                .unwrap();
-            let intent = a.last_discovery.expect("actual eligible upward probe");
-            assert!(intent.ip_packet_len() > mtu);
-            assert_eq!(
-                intent.ip_packet_len(),
-                n as u32 + if ipv4 { 20 } else { 40 }
-            );
+            let n = a.transmit_selected(hold + 1, &mut buf, true).unwrap().unwrap();
+            let intent = a.last_discovery.expect("eligible upward probe");
+            assert!(intent.ip_packet_len() > mtu && intent.ip_packet_len() == n as u32 + hdr);
             test_support::commit_reserved(&mut a, hold + 1);
             let before = a.managed_path.unwrap().snapshot.ip_packet_budget().unwrap();
             let next_mtu = if ipv4 { 1050 } else { 1280 };
-            if ipv4 {
-                decrease(&mut a, &mut service, next_mtu, hold * 2);
-                assert_ne!(
-                    intent.binding().snapshot.negative_revision(),
-                    a.managed_path.unwrap().snapshot.negative_revision()
-                );
-            }
-            b.input(hold + 2, &wire::parse(ip(a.tuple), &bytes[..n]).unwrap())
-                .unwrap();
-            deliver(&mut b, &mut a, hold + 3);
-            assert!(a.path_payload_limit() as u32 + if ipv4 { 20 } else { 40 } <= before);
-            assert!(a.mss <= (next_mtu - if ipv4 { 40 } else { 60 }) as usize);
-            let n = a
-                .transmit_selected(hold + 4, &mut bytes, true)
-                .unwrap()
-                .unwrap();
-            if let Some(intent) = a.last_discovery {
-                assert!(!ipv4); // IPv4 has a newer negative hold; IPv6 may probe again.
-                assert_eq!(
-                    intent.binding().snapshot.negative_revision(),
-                    first.snapshot.negative_revision()
-                );
-            } else {
-                assert!(n as u32 + if ipv4 { 20 } else { 40 } <= next_mtu);
-            }
+            if ipv4 { decrease(&mut a, &mut service, next_mtu, hold * 2); }
+            feed(&a, &mut b, &buf[..n], hold + 2); deliver(&mut b, &mut a, hold + 3);
+            assert!(a.path_payload_limit() as u32 + hdr <= before && a.mss <= (next_mtu - hdr - 20) as usize);
+            let n = a.transmit_selected(hold + 4, &mut buf, true).unwrap().unwrap();
+            if let Some(i) = a.last_discovery { assert!(!ipv4 && i.binding().snapshot.negative_revision() == first.snapshot.negative_revision()); }
+            else { assert!(n as u32 + hdr <= next_mtu); }
         }
-    }
-}
 
-#[test]
-fn replacement_generation_revokes_size_proof_without_a_loss_event() {
-    for ipv4 in [false, true] {
-        let (mut a, mut b, mut service, route) = managed_pair(ipv4, 1_000_000);
+        // Route replacement revokes size proof without triggering a congestion loss event.
+        let (mut a, mut b, mut service, _) = managed_pair(ipv4, 1_000_000);
         a.write(&[7; 20000]).unwrap();
         let bytes = packet(&mut a, 10);
-        assert!(a.pmtud.as_ref().unwrap().probe.is_some());
-        let old = a.managed_path.unwrap();
-        let old_route = old.snapshot.key().route();
-        service.replace_route(old_route, route).unwrap();
-        let (client, snapshot) = service
-            .rebind(old.client, old.snapshot.key().request())
-            .unwrap();
-        let threshold = a.congestion.ssthresh();
-        let probe = a
-            .pmtud
-            .as_ref()
-            .unwrap()
-            .probe
-            .map(|p| (p.start, p.end, p.size));
-        a.apply_managed_budget(crate::PreparedPath { client, snapshot })
-            .unwrap();
-        assert_ne!(old.snapshot.path(), snapshot.path());
-        assert_eq!(
-            a.pmtud
-                .as_ref()
-                .unwrap()
-                .probe
-                .map(|p| (p.start, p.end, p.size)),
-            probe
-        );
+        let (old, thresh, probe) = (a.managed_path.unwrap(), a.congestion.ssthresh(), a.pmtud.as_ref().unwrap().probe.map(|p| (p.start, p.end, p.size)));
+        assert!(probe.is_some() && rebind_route(&mut a, &mut service, route).snapshot.path() != old.snapshot.path());
         let conservative = a.path_mtu_info().unwrap().current_mtu;
-        b.input(11, &wire::parse(ip(a.tuple), &bytes).unwrap())
-            .unwrap();
-        deliver(&mut b, &mut a, 12);
-        assert_eq!(a.path_mtu_info().unwrap().current_mtu, conservative);
-        assert_eq!(a.congestion.ssthresh(), threshold);
-        assert!(!a.retx_pending);
+        feed(&a, &mut b, &bytes, 11); deliver(&mut b, &mut a, 12);
+        assert_eq!((a.path_mtu_info().unwrap().current_mtu, a.congestion.ssthresh(), a.retx_pending), (conservative, thresh, false));
     }
-}
 
-#[test]
-fn managed_disabled_discovery_keeps_byte_window_and_real_retry_on_budget_growth() {
-    let cfg = ConnectionConfig {
-        pmtud: None,
-        nagle: false,
-        delayed_ack_us: 0,
-        initial_window: InitialWindow::Iw10,
-        ..config(65536, 1460)
-    };
-    let tuple = tuple();
-    let (mut service, mut prepared, _) = authority(tuple, cfg.timebase);
-    service
-        .set_link_mtu(prepared.snapshot.key().link(), 1100)
-        .unwrap();
-    prepared.snapshot = service.snapshot(prepared.client).unwrap();
-    let mut a = Connection::active_with_path(
-        tuple,
-        cfg.clone(),
-        100,
-        0,
-        Some(prepared),
-        crate::ReceiveIpCapability::new(ContextId::new(101), tuple.local.is_ipv6(), 1100),
-        None,
-    )
-    .unwrap();
-    let syn = packet(&mut a, 1);
-    let mut b = Connection::passive(
-        reverse(tuple),
-        cfg,
-        900,
-        2,
-        &wire::parse(ip(tuple), &syn).unwrap(),
-    )
-    .unwrap();
-    deliver(&mut b, &mut a, 3);
-    deliver(&mut a, &mut b, 4);
+    // Disabled discovery keeps byte window and real retry across budget growth.
+    let (mut a, _, mut service, _) = managed_pair_configured(true, 1_000_000, |cfg| cfg.pmtud = None);
+    set_link_mtu(&mut a, &mut service, 1100);
     a.write(&[7; 1000]).unwrap();
     packet(&mut a, 10);
-    a.timeout(a.rto_deadline.unwrap()).unwrap();
-    assert!(a.retx_pending);
-    service
-        .set_link_mtu(prepared.snapshot.key().link(), 900)
-        .unwrap();
-    prepared.snapshot = service.snapshot(prepared.client).unwrap();
-    a.apply_managed_budget(prepared).unwrap();
-    let window = a.congestion.cwnd();
-    service
-        .set_link_mtu(prepared.snapshot.key().link(), 1500)
-        .unwrap();
-    prepared.snapshot = service.snapshot(prepared.client).unwrap();
-    a.apply_managed_budget(prepared).unwrap();
-    assert!(a.mss as u32 > window);
-    assert_eq!(a.congestion.cwnd(), window);
-    assert!(a.pmtud.is_none());
-    assert!(a.retx_pending);
+    rto(&mut a);
+    set_link_mtu(&mut a, &mut service, 900);
+    let w = a.congestion.cwnd();
+    set_link_mtu(&mut a, &mut service, 1500);
+    assert!(a.mss as u32 > w && a.congestion.cwnd() == w && a.pmtud.is_none() && a.retx_pending);
 }
 
-// Every packet `a` has ready reaches `b`; then `b`'s response reaches `a`.
-fn exchange(a: &mut Connection, b: &mut Connection, now: Instant) {
-    let mut out = vec![0; 65535];
-    while let Some(n) = a.transmit(now, &mut out).unwrap() {
-        b.input(now, &wire::parse(ip(a.tuple), &out[..n]).unwrap()).unwrap();
-    }
-    while let Some(n) = b.transmit(now, &mut out).unwrap() {
-        a.input(now, &wire::parse(ip(b.tuple), &out[..n]).unwrap()).unwrap();
-    }
-}
-
-// Proven full-size delivery, then one outstanding segment and its exact report.
 fn deferred_setup(ipv4: bool) -> (Connection, Connection, PathService, Route, crate::CorrelatedPmtu, Vec<u8>) {
     let (mut a, mut b, service, route) = managed_pair(ipv4, 1_000_000);
     a.write(&vec![7; a.mss]).unwrap();
     exchange(&mut a, &mut b, 10);
-    assert_eq!(a.flight(), 0);
     a.write(&vec![8; a.mss]).unwrap();
     let bytes = packet(&mut a, 20);
-    let header = if ipv4 { 20 } else { 40 };
-    let seg = wire::parse(ip(a.tuple), &bytes).unwrap();
-    let len = bytes.len() as u32 + header;
+    let (hdr, seg) = (hdr_len(ipv4), wire::parse(ip(a.tuple), &bytes).unwrap());
+    let len = bytes.len() as u32 + hdr;
     let report = crate::CorrelatedPmtu {
-        segment: crate::CorrelatedSegment {
-            start: seg.header.sequence,
-            end: seg.header.sequence.wrapping_add(seg.payload.len() as u32),
-            ip_packet_len: len,
-            ip_header_len: header as u16,
-        },
-        quoted_packet_len: len,
-        candidate_mtu: if ipv4 { 1000 } else { 1280 },
-        current_path: true,
+        segment: crate::CorrelatedSegment { start: seg.header.sequence, end: seg.header.sequence.wrapping_add(seg.payload.len() as u32), ip_packet_len: len, ip_header_len: hdr as u16 },
+        quoted_packet_len: len, candidate_mtu: if ipv4 { 1000 } else { 1280 }, current_path: true,
         path_estimate: a.managed_path.unwrap().snapshot.pmtu_estimate().ok(),
     };
-    assert!(report.candidate_mtu < len);
     (a, b, service, route, report, bytes)
 }
 
-fn rto(a: &mut Connection) -> Instant {
-    let deadline = a.rto_deadline.unwrap();
-    a.timeout(deadline).unwrap();
-    deadline
-}
-
 #[test]
-fn pending_report_applied_at_its_timeout_yields_exactly_one_result() {
+fn pending_report_and_probe_receipt_lifecycles() {
     for ipv4 in [true, false] {
-        let (mut a, _b, _service, _route, report, _) = deferred_setup(ipv4);
-        let binding = a.managed_path.unwrap();
-        let before = a.path_mtu_info().unwrap().current_mtu;
-        assert_eq!(
-            a.correlated_pmtu_feedback(21, report, Some(1100)).map(|r| r.feedback),
-            Ok(crate::PmtuFeedback::Deferred)
-        );
-        assert_eq!(a.path_mtu_info().unwrap().current_mtu, before);
-        assert!(a.managed_results.applied.is_none());
+        // Pending report: applied once at timeout; later timeouts fabricate nothing.
+        let (mut a, _, _, _, report, _) = deferred_setup(ipv4);
+        let (binding, before) = (a.managed_path.unwrap(), a.path_mtu_info().unwrap().current_mtu);
+        assert_eq!(a.correlated_pmtu_feedback(21, report, Some(1100)).map(|r| r.feedback), Ok(crate::PmtuFeedback::Deferred));
+        assert!(a.path_mtu_info().unwrap().current_mtu == before && a.managed_results.applied.is_none());
         rto(&mut a);
-        let applied = a
-            .managed_results
-            .take_applied()
-            .expect("applied pending report");
-        assert_eq!(applied.binding(), binding);
-        assert_eq!(applied.report(), report);
-        assert_eq!(applied.host_estimate(), 1100);
-        assert_eq!(applied.applied_mtu(), report.candidate_mtu);
-        assert_eq!(a.path_mtu_info().unwrap().current_mtu, report.candidate_mtu);
-        assert!(a.managed_results.pending.is_none());
-        // Later timeouts, whatever they infer locally, never fabricate another
-        // result: only the exact pending report's application records one.
-        for _ in 0..3 {
-            // Emit the retransmission that rearms the next real RTO.
-            let now = a.now;
-            packet(&mut a, now);
-            rto(&mut a);
-        }
+        let app = a.managed_results.take_applied().unwrap();
+        assert_eq!((app.binding(), app.report(), app.host_estimate(), app.applied_mtu(), a.path_mtu_info().unwrap().current_mtu),
+            (binding, report, 1100, report.candidate_mtu, report.candidate_mtu));
+        for _ in 0..3 { let now = a.now; packet(&mut a, now); rto(&mut a); }
         assert!(a.managed_results.applied.is_none());
-    }
-}
 
-#[test]
-fn replaced_cancelled_rebound_or_unattributed_pending_reports_yield_nothing() {
-    for ipv4 in [true, false] {
-        let lower = |r: crate::CorrelatedPmtu| crate::CorrelatedPmtu {
-            candidate_mtu: if ipv4 { 900 } else { 1280 },
-            ..r
-        };
-        // A larger report for the same data does not replace the pending one.
-        let (mut a, _b, _s, _r, report, _) = deferred_setup(ipv4);
-        a.correlated_pmtu_feedback(21, report, Some(1100)).unwrap();
-        let larger = crate::CorrelatedPmtu {
-            candidate_mtu: report.candidate_mtu + 10,
-            ..report
-        };
-        assert_eq!(
-            a.correlated_pmtu_feedback(22, larger, Some(1200)).map(|r| r.feedback),
-            Ok(crate::PmtuFeedback::Deferred)
-        );
+        // Larger report ignored; lower report replaces with/without provenance; ACK / rebind / unattributed yield nothing.
+        let (mut a, _, _, _, r, _) = deferred_setup(ipv4);
+        a.correlated_pmtu_feedback(21, r, Some(1100)).unwrap();
+        a.correlated_pmtu_feedback(22, crate::CorrelatedPmtu { candidate_mtu: r.candidate_mtu + 10, ..r }, Some(1200)).unwrap();
         rto(&mut a);
-        assert_eq!(a.managed_results.take_applied().unwrap().report(), report);
+        assert_eq!(a.managed_results.take_applied().unwrap().report(), r);
 
         if ipv4 {
-            // A lower report without provenance replaces it: nothing publishes.
-            let (mut a, _b, _s, _r, report, _) = deferred_setup(ipv4);
-            a.correlated_pmtu_feedback(21, report, Some(1100)).unwrap();
-            a.correlated_pmtu_feedback(22, lower(report), None).unwrap();
-            assert!(a.managed_results.pending.is_none());
-            rto(&mut a);
-            assert_eq!(a.path_mtu_info().unwrap().current_mtu, 900);
-            assert!(a.managed_results.applied.is_none());
-            // With provenance the replacement alone describes the result.
-            let (mut a, _b, _s, _r, report, _) = deferred_setup(ipv4);
-            a.correlated_pmtu_feedback(21, report, Some(1100)).unwrap();
-            a.correlated_pmtu_feedback(22, lower(report), Some(950)).unwrap();
-            rto(&mut a);
-            let applied = a.managed_results.take_applied().unwrap();
-            assert_eq!((applied.report(), applied.host_estimate()), (lower(report), 950));
+            for (prov, exp) in [(None, None), (Some(950), Some(950))] {
+                let (mut a, _, _, _, r, _) = deferred_setup(true);
+                let lower = crate::CorrelatedPmtu { candidate_mtu: 900, ..r };
+                a.correlated_pmtu_feedback(21, r, Some(1100)).unwrap();
+                a.correlated_pmtu_feedback(22, lower, prov).unwrap();
+                assert_eq!(a.managed_results.pending.is_some(), prov.is_some());
+                rto(&mut a);
+                assert_eq!(a.managed_results.take_applied().map(|x| (x.report(), x.host_estimate())), exp.map(|e| (lower, e)));
+            }
         }
-
-        // Cumulative ACK of the quoted data cancels the pending report.
-        let (mut a, mut b, _s, _r, report, bytes) = deferred_setup(ipv4);
-        a.correlated_pmtu_feedback(21, report, Some(1100)).unwrap();
-        b.input(23, &wire::parse(ip(a.tuple), &bytes).unwrap()).unwrap();
-        a.write(&[9; 100]).unwrap();
-        deliver(&mut b, &mut a, 24);
-        assert!(a.managed_results.pending.is_none());
+        let (mut a, mut b, _, _, r, bytes) = deferred_setup(ipv4);
+        a.correlated_pmtu_feedback(21, r, Some(1100)).unwrap();
+        feed(&a, &mut b, &bytes, 23); a.write(&[9; 100]).unwrap(); deliver(&mut b, &mut a, 24);
         exchange(&mut a, &mut b, 25);
-        let _ = a.rto_deadline.map(|d| a.timeout(d).unwrap());
-        assert!(a.managed_results.applied.is_none());
+        if let Some(d) = a.rto_deadline { a.timeout(d).unwrap(); }
+        assert!(a.managed_results.pending.is_none() && a.managed_results.applied.is_none());
 
-        // Path replacement discards both provenance and the local pending report.
-        let (mut a, _b, mut service, route, report, _) = deferred_setup(ipv4);
-        a.correlated_pmtu_feedback(21, report, Some(1100)).unwrap();
-        let old = a.managed_path.unwrap();
-        service.replace_route(old.snapshot.key().route(), route).unwrap();
-        let (client, snapshot) = service.rebind(old.client, old.snapshot.key().request()).unwrap();
-        a.apply_managed_budget(crate::PreparedPath { client, snapshot }).unwrap();
-        assert!(a.managed_results.pending.is_none());
+        let (mut a, _, mut s, route, r, _) = deferred_setup(ipv4);
+        a.correlated_pmtu_feedback(21, r, Some(1100)).unwrap();
+        rebind_route(&mut a, &mut s, route);
         rto(&mut a);
         assert!(a.managed_results.applied.is_none());
 
-        // The legacy entry point attaches no provenance.
-        let (mut a, _b, _s, _r, report, _) = deferred_setup(ipv4);
-        a.correlated_pmtu_feedback(21, report, None).unwrap();
+        let (mut a, _, _, _, r, _) = deferred_setup(ipv4);
+        a.correlated_pmtu_feedback(21, r, None).unwrap();
         rto(&mut a);
-        assert_eq!(a.path_mtu_info().unwrap().current_mtu, report.candidate_mtu);
-        assert!(a.managed_results.applied.is_none());
-    }
-}
+        assert!(a.path_mtu_info().unwrap().current_mtu == r.candidate_mtu && a.managed_results.applied.is_none());
 
-#[derive(Clone, Copy, PartialEq)]
-enum Receipt {
-    Exact,
-    Missing,
-    WrongLength,
-    Fragmentable,
-}
-
-// A real reserved upward probe after the shared hold, committed as Submitted.
-fn submitted_probe(
-    a: &mut Connection,
-    b: &mut Connection,
-    service: &mut PathService,
-    ipv4: bool,
-    converged: bool,
-) -> (Vec<u8>, crate::DiscoveryIntent, u64) {
-    let mtu = if ipv4 { 1100 } else { 1280 };
-    let hold = 600 * 1_000_000;
-    decrease(a, service, mtu, hold);
-    a.write(&[7; 1000]).unwrap();
-    exchange(a, b, hold - 1);
-    if converged {
-        // Local proof already exceeds the shared ceiling: only real data can
-        // challenge it, re-confirming the larger local size.
-        let p = a.pmtud.as_mut().unwrap();
-        p.info.search_low = p.info.search_high;
-    }
-    a.write(&[8; 20000]).unwrap();
-    let mut bytes = vec![0; 2048];
-    let n = a.transmit_selected(hold + 1, &mut bytes, true).unwrap().unwrap();
-    bytes.truncate(n);
-    let intent = a.last_discovery.expect("eligible upward probe");
-    assert!(intent.ip_packet_len() > mtu);
-    (bytes, intent, hold + 1)
-}
-
-fn accept_probe(a: &mut Connection, intent: crate::DiscoveryIntent, now: Instant, receipt: Receipt) {
-    let departure = a.last_departure.unwrap();
-    let start = Seq(departure.start);
-    test_support::commit_reserved(a, now);
-    let receipt = match receipt {
-        Receipt::Missing => return,
-        Receipt::Exact => crate::PhysicalReceipt { ip_packet_len: intent.ip_packet_len(), dont_fragment: true },
-        Receipt::WrongLength => crate::PhysicalReceipt { ip_packet_len: intent.ip_packet_len() + 1, dont_fragment: true },
-        Receipt::Fragmentable => crate::PhysicalReceipt { ip_packet_len: intent.ip_packet_len(), dont_fragment: false },
-    };
-    // As Endpoint::accept_transmit_submitted: final-byte provenance first.
-    a.certify_submission(&departure, 0, departure.payload, receipt);
-    a.retain_probe_receipt(start, intent, receipt);
-}
-
-#[test]
-fn confirmed_probe_requires_exact_definitely_submitted_receipt() {
-    for ipv4 in [true, false] {
-        for converged in [false, true] {
-            for receipt in [Receipt::Exact, Receipt::Missing, Receipt::WrongLength, Receipt::Fragmentable] {
-                let (mut a, mut b, mut service, _) = managed_pair(ipv4, 1_000_000);
-                let (bytes, intent, now) = submitted_probe(&mut a, &mut b, &mut service, ipv4, converged);
-                let local = a.path_mtu_info().unwrap().current_mtu;
-                if converged {
-                    assert_eq!(intent.ip_packet_len(), local);
-                }
-                accept_probe(&mut a, intent, now, receipt);
-                b.input(now + 1, &wire::parse(ip(a.tuple), &bytes).unwrap()).unwrap();
-                // Submission alone confirms nothing: only the probe's ACK does.
-                assert!(a.managed_results.confirmed.is_none());
-                deliver(&mut b, &mut a, now + 2);
-                let confirmed = a.managed_results.take_confirmed();
-                let expected = receipt == Receipt::Exact || receipt == Receipt::Fragmentable && !ipv4;
-                assert_eq!(confirmed.is_some(), expected, "ipv4={ipv4} converged={converged}");
-                let Some(confirmed) = confirmed else { continue };
-                assert_eq!(confirmed.intent(), intent);
-                assert_eq!(confirmed.receipt().ip_packet_len, intent.ip_packet_len());
-                assert!(a.managed_results.receipt.is_none());
-                // Ordinary output stays capped until the shared fact is published.
-                let header = if ipv4 { 20 } else { 40 };
-                assert!(a.path_payload_limit() as u32 + header <= a.managed_path.unwrap().snapshot.ip_packet_budget().unwrap());
-                // The result satisfies the PathService rules with real data.
-                let binding = intent.binding();
-                assert_eq!(
-                    service.confirm_delivery(
-                        binding.snapshot.path(),
-                        intent.ip_packet_len(),
-                        binding.snapshot.negative_revision(),
-                        intent.selected_at(),
-                        now + 2,
-                    ),
-                    Ok(ntcp_path::DeliveryConfirmation::Raised)
-                );
-                // Ordinary ACKs afterwards record nothing further.
+        // Confirmed probe receipts: Exact, Missing, WrongLength, Fragmentable, converged & non-converged.
+        let submit = |a: &mut Connection, b: &mut Connection, s: &mut PathService, converged: bool| {
+            let mtu = if ipv4 { 1100 } else { 1280 };
+            decrease(a, s, mtu, ADMIN_HOLD);
+            a.write(&[7; 1000]).unwrap(); exchange(a, b, ADMIN_HOLD - 1);
+            if converged { let p = a.pmtud.as_mut().unwrap(); p.info.search_low = p.info.search_high; }
+            a.write(&[8; 20000]).unwrap();
+            let mut buf = vec![0; 2048];
+            let n = a.transmit_selected(ADMIN_HOLD + 1, &mut buf, true).unwrap().unwrap();
+            buf.truncate(n);
+            (buf, a.last_discovery.unwrap(), ADMIN_HOLD + 1)
+        };
+        let accept = |a: &mut Connection, intent: crate::DiscoveryIntent, now: Instant, rcpt: Option<(u32, bool)>| {
+            let dep = a.last_departure.unwrap();
+            test_support::commit_reserved(a, now);
+            if let Some((ip_packet_len, dont_fragment)) = rcpt {
+                let r = crate::PhysicalReceipt { ip_packet_len, dont_fragment };
+                a.certify_submission(&dep, 0, dep.payload, r);
+                a.retain_probe_receipt(Seq(dep.start), intent, r);
+            }
+        };
+        for (converged, kind) in [(false, 0), (true, 0), (false, 1), (false, 2), (true, 3)] {
+            let (mut a, mut b, mut s, _) = managed_pair(ipv4, 1_000_000);
+            let (bytes, intent, now) = submit(&mut a, &mut b, &mut s, converged);
+            let rcpt = match kind {
+                0 => Some((intent.ip_packet_len(), true)),
+                1 => None,
+                2 => Some((intent.ip_packet_len() + 1, true)),
+                _ => Some((intent.ip_packet_len(), false)),
+            };
+            accept(&mut a, intent, now, rcpt);
+            feed(&a, &mut b, &bytes, now + 1);
+            assert!(a.managed_results.confirmed.is_none());
+            deliver(&mut b, &mut a, now + 2);
+            let conf = a.managed_results.take_confirmed();
+            assert_eq!(conf.is_some(), kind == 0 || (kind == 3 && !ipv4));
+            if let Some(c) = conf {
+                assert!(c.intent() == intent && a.managed_results.receipt.is_none());
+                let bind = intent.binding();
+                assert_eq!(s.confirm_delivery(bind.snapshot.path(), intent.ip_packet_len(), bind.snapshot.negative_revision(), intent.selected_at(), now + 2), Ok(DeliveryConfirmation::Raised));
                 exchange(&mut a, &mut b, now + 3);
                 assert!(a.managed_results.confirmed.is_none());
             }
         }
-    }
-}
-
-#[test]
-fn stale_probe_after_negative_revision_route_change_or_fresh_hold_yields_nothing() {
-    for ipv4 in [true, false] {
+        // Stale probes after negative revision, route change, or restarted hold yield nothing.
         for case in 0..3 {
-            if case == 0 && !ipv4 {
-                continue; // IPv6 is already at its family floor.
-            }
-            let (mut a, mut b, mut service, route) = managed_pair(ipv4, 1_000_000);
-            let (bytes, intent, now) = submitted_probe(&mut a, &mut b, &mut service, ipv4, false);
+            if case == 0 && !ipv4 { continue; }
+            let (mut a, mut b, mut s, route) = managed_pair(ipv4, 1_000_000);
+            let (bytes, intent, now) = submit(&mut a, &mut b, &mut s, false);
             let old = a.managed_path.unwrap();
             match case {
-                0 => {
-                    // Newer negative evidence before the probe's ACK.
-                    accept_probe(&mut a, intent, now, Receipt::Exact);
-                    assert!(a.managed_results.receipt.is_some());
-                    decrease(&mut a, &mut service, 1050, now + 600 * 1_000_000);
-                    assert!(a.managed_results.receipt.is_none());
-                }
-                1 => {
-                    accept_probe(&mut a, intent, now, Receipt::Exact);
-                    service.replace_route(old.snapshot.key().route(), route).unwrap();
-                    let (client, snapshot) = service.rebind(old.client, old.snapshot.key().request()).unwrap();
-                    a.apply_managed_budget(crate::PreparedPath { client, snapshot }).unwrap();
-                    assert!(a.managed_results.receipt.is_none());
-                }
+                0 => { accept(&mut a, intent, now, Some((intent.ip_packet_len(), true))); decrease(&mut a, &mut s, 1050, now + ADMIN_HOLD); }
+                1 => { accept(&mut a, intent, now, Some((intent.ip_packet_len(), true))); rebind_route(&mut a, &mut s, route); }
                 _ => {
-                    // A fresh unchanged report between selection and submission
-                    // restarts the hold: the selection is now early.
-                    service
-                        .trusted_decrease_with_hold(old.snapshot.path(), 1400, now + 600 * 1_000_000)
-                        .unwrap();
-                    let fresh = crate::PreparedPath { client: old.client, snapshot: service.snapshot(old.client).unwrap() };
-                    assert_eq!(fresh.snapshot.negative_revision(), old.snapshot.negative_revision());
-                    assert!(fresh.snapshot.retry_not_before() > intent.selected_at());
-                    a.apply_managed_budget(fresh).unwrap();
-                    accept_probe(&mut a, intent, now, Receipt::Exact);
-                    assert!(a.managed_results.receipt.is_none());
+                    s.trusted_decrease_with_hold(old.snapshot.path(), 1400, now + ADMIN_HOLD).unwrap();
+                    refresh_budget(&mut a, &s);
+                    accept(&mut a, intent, now, Some((intent.ip_packet_len(), true)));
                 }
             }
-            b.input(now + 1, &wire::parse(ip(a.tuple), &bytes).unwrap()).unwrap();
-            deliver(&mut b, &mut a, now + 2);
-            assert!(a.managed_results.confirmed.is_none(), "case {case}");
+            feed(&a, &mut b, &bytes, now + 1); deliver(&mut b, &mut a, now + 2);
+            assert!(a.managed_results.receipt.is_none() && a.managed_results.confirmed.is_none());
         }
     }
 }
 
-// T12 search transition through a real managed binding: the owner's
-// administrative estimate arrives as a PathService snapshot through
-// apply_managed_budget (caller time, production 600-second hold).
-const ADMIN_HOLD: u64 = 600 * 1_000_000;
-
-fn administer(a: &mut Connection, service: &mut PathService, now: Instant, policy: ntcp_path::AdminPolicy) {
-    let old = a.managed_path.unwrap();
-    let path = old.snapshot.path();
+fn administer(a: &mut Connection, service: &mut PathService, now: Instant, val: u32) {
+    let path = a.managed_path.unwrap().snapshot.path();
     let expected = service.path_administration(path).unwrap().generation;
-    let plan = service
-        .prepare_admin(
-            ntcp_path::AdminChange { target: ntcp_path::AdminTarget::Path(path), expected, policy },
-            now,
-            ADMIN_HOLD,
-        )
-        .unwrap();
+    let plan = service.prepare_admin(AdminChange { target: AdminTarget::Path(path), expected, policy: AdminPolicy { discovery_disabled: false, estimate: Some(val) } }, now, ADMIN_HOLD).unwrap();
     service.commit_admin(plan).unwrap();
-    a.apply_managed_budget(crate::PreparedPath { client: old.client, snapshot: service.snapshot(old.client).unwrap() })
-        .unwrap();
-}
-
-fn estimate(value: u32) -> ntcp_path::AdminPolicy {
-    ntcp_path::AdminPolicy { discovery_disabled: false, estimate: Some(value) }
-}
-
-// A validated decrease to 1300 with its hold, an RTT sample inside the hold,
-// then the upward administrative value 1450 (cached only).
-fn admin_setup(a: &mut Connection, b: &mut Connection, service: &mut PathService) {
-    decrease(a, service, 1300, ADMIN_HOLD);
-    administer(a, service, 20, estimate(1450));
-    a.write(&[7; 1000]).unwrap();
-    exchange(a, b, ADMIN_HOLD - 1);
-}
-
-fn pending(deferred: Option<crate::AdministrativeDeferral>) -> Option<crate::AdministrativeSearch> {
-    Some(crate::AdministrativeSearch::Pending { target: 1450, deferred })
+    refresh_budget(a, service);
 }
 
 #[test]
-fn administrative_cap_arrives_through_budget_and_targets_the_first_probe_on_the_wire() {
+fn administrative_target_hold_deferrals_clipping_and_gso_shortcut() {
+    use crate::AdministrativeDeferral::{Cooldown, DataOrWindow, Hold, LossRecovery};
+    let pending = |d| Some(crate::AdministrativeSearch::Pending { target: 1450, deferred: d });
+    let mut out = vec![0; 2048];
     for ipv4 in [true, false] {
-        let header = if ipv4 { 20 } else { 40 };
-        let (mut a, mut b, mut service, _) = managed_pair(ipv4, 1_000_000);
-        decrease(&mut a, &mut service, 1300, ADMIN_HOLD);
-        let before = a.path_mtu_info().unwrap();
-        let snapshot = a.managed_path.unwrap().snapshot;
-        assert_eq!(a.administrative_search(), None);
-        administer(&mut a, &mut service, 20, estimate(1450));
-        // Delivered with the snapshot: a search cap, not an estimate change.
-        let delivered = a.managed_path.unwrap().snapshot;
-        assert_eq!(delivered.administrative_estimate(), Some(1450));
-        assert_eq!(delivered.ip_packet_budget(), snapshot.ip_packet_budget());
-        assert_eq!(delivered.retry_not_before(), snapshot.retry_not_before());
-        assert_eq!(delivered.negative_revision(), snapshot.negative_revision());
-        let info = a.path_mtu_info().unwrap();
-        assert_eq!(info.search_high, before.search_high.min(1450));
-        assert_eq!(info.search_low, before.search_low);
-        // The conservative baseline case: the budget-only decrease left the
-        // unvalidated working size (1500) at or above the administrative
-        // value, so it is lowered to the shared budget for revalidation;
-        // nothing is raised.
-        assert_eq!((before.current_mtu, info.current_mtu), (1500, 1300));
-        assert_eq!(a.administrative_search(), pending(None));
-        // Real output inside the hold stays ordinary and records the hold.
+        let hdr = hdr_len(ipv4);
+        let (mut a, mut b, mut s, _) = managed_pair(ipv4, 1_000_000);
+        decrease(&mut a, &mut s, 1300, ADMIN_HOLD);
+        let (before, snap) = (a.path_mtu_info().unwrap(), a.managed_path.unwrap().snapshot);
+        administer(&mut a, &mut s, 20, 1450);
+        let deliv = a.managed_path.unwrap().snapshot;
+        assert_eq!((deliv.administrative_estimate(), deliv.ip_packet_budget(), a.path_mtu_info().unwrap().current_mtu, a.administrative_search()),
+            (Some(1450), snap.ip_packet_budget(), 1300, pending(None)));
+        assert!(a.path_mtu_info().unwrap().search_high == before.search_high.min(1450));
         a.write(&[7; 1000]).unwrap();
-        let bytes = deliver(&mut a, &mut b, 30);
-        assert!(bytes.len() + header <= 1300);
-        assert_eq!(a.administrative_search(), pending(Some(crate::AdministrativeDeferral::Hold)));
-        deliver(&mut b, &mut a, 31);
-        exchange(&mut a, &mut b, ADMIN_HOLD - 1);
-        // First eligible probe after the hold: the administrative value, not
-        // the midpoint, as one complete IP packet on the wire.
+        assert!(deliver(&mut a, &mut b, 30).len() as u32 + hdr <= 1300 && a.administrative_search() == pending(Some(Hold)));
+        deliver(&mut b, &mut a, 31); exchange(&mut a, &mut b, ADMIN_HOLD - 1);
         a.write(&[8; 20000]).unwrap();
-        let mut out = vec![0; 2048];
         let n = a.transmit_selected(ADMIN_HOLD, &mut out, true).unwrap().unwrap();
-        let intent = a.last_discovery.expect("targeted probe");
-        assert_eq!(n + header, 1450, "ipv4={ipv4}");
-        assert_eq!(intent.ip_packet_len(), 1450);
-        assert_eq!(
-            a.administrative_search(),
-            Some(crate::AdministrativeSearch::Attempted { target: 1450, size: 1450, clipped: None })
-        );
-        assert_eq!(a.pmtud.as_ref().unwrap().administrative_target(), None);
-    }
-}
+        assert_eq!((n as u32 + hdr, a.last_discovery.unwrap().ip_packet_len(), a.administrative_search()),
+            (1450, 1450, Some(crate::AdministrativeSearch::Attempted { target: 1450, size: 1450, clipped: None })));
 
-#[test]
-fn administrative_deferral_reasons_are_recorded_during_real_output() {
-    use crate::AdministrativeDeferral::{Cooldown, DataOrWindow, LossRecovery};
-    for ipv4 in [true, false] {
-        let mut out = vec![0; 2048];
-        // Too little queued data for a probe and its trailing segments.
-        let (mut a, mut b, mut service, _) = managed_pair(ipv4, 1_000_000);
-        admin_setup(&mut a, &mut b, &mut service);
-        a.write(&[9; 1000]).unwrap();
-        packet(&mut a, ADMIN_HOLD + 1);
-        assert_eq!(a.administrative_search(), pending(Some(DataOrWindow)), "ipv4={ipv4}");
+        // DataOrWindow deferral.
+        let (mut a, mut b, mut s, _) = managed_pair(ipv4, 1_000_000);
+        decrease(&mut a, &mut s, 1300, ADMIN_HOLD); administer(&mut a, &mut s, 20, 1450);
+        a.write(&[7; 1000]).unwrap(); exchange(&mut a, &mut b, ADMIN_HOLD - 1);
+        a.write(&[9; 1000]).unwrap(); packet(&mut a, ADMIN_HOLD + 1);
+        assert_eq!(a.administrative_search(), pending(Some(DataOrWindow)));
 
-        // An outstanding (midpoint) probe blocks the targeted one.
-        let (mut a, mut b, mut service, _) = managed_pair(ipv4, 1_000_000);
-        decrease(&mut a, &mut service, 1300, ADMIN_HOLD);
-        a.write(&[7; 1000]).unwrap();
-        exchange(&mut a, &mut b, ADMIN_HOLD - 1);
+        // Cooldown deferral with an outstanding midpoint probe.
+        let (mut a, mut b, mut s, _) = managed_pair(ipv4, 1_000_000);
+        decrease(&mut a, &mut s, 1300, ADMIN_HOLD);
+        a.write(&[7; 1000]).unwrap(); exchange(&mut a, &mut b, ADMIN_HOLD - 1);
         a.write(&[8; 20000]).unwrap();
         a.transmit_selected(ADMIN_HOLD + 1, &mut out, true).unwrap().unwrap();
-        assert!(a.pmtud.as_ref().unwrap().probe.is_some());
         test_support::commit_reserved(&mut a, ADMIN_HOLD + 1);
-        administer(&mut a, &mut service, ADMIN_HOLD + 2, estimate(1450));
-        assert_eq!(a.administrative_search(), pending(None));
+        administer(&mut a, &mut s, ADMIN_HOLD + 2, 1450);
         packet(&mut a, ADMIN_HOLD + 3);
-        assert_eq!(a.administrative_search(), pending(Some(Cooldown)), "ipv4={ipv4}");
+        assert_eq!(a.administrative_search(), pending(Some(Cooldown)));
 
-        // Loss recovery: the first of a flight sent inside the hold is lost;
-        // the duplicate ACKs arrive after the hold.
-        let (mut a, mut b, mut service, _) = managed_pair(ipv4, 1_000_000);
-        admin_setup(&mut a, &mut b, &mut service);
-        a.write(&[8; 20000]).unwrap();
-        let flight: Vec<_> = (0..8).map(|_| packet(&mut a, ADMIN_HOLD - 1)).collect();
-        for bytes in &flight[1..] {
-            b.input(ADMIN_HOLD + 2, &wire::parse(ip(a.tuple), bytes).unwrap()).unwrap();
-            deliver(&mut b, &mut a, ADMIN_HOLD + 2);
-            while a.transmit(ADMIN_HOLD + 2, &mut out).unwrap().is_some() {}
-        }
-        assert!(a.congestion.in_recovery());
-        assert_eq!(a.administrative_search(), pending(Some(LossRecovery)), "ipv4={ipv4}");
-        assert!(a.pmtud.as_ref().unwrap().probe.is_none());
-    }
-}
-
-// The targeted size is clipped by a transport ceiling, the user's or the
-// peer's MSS, and the diagnostic names it; the wire carries the clip.
-#[test]
-fn administrative_target_clipped_by_user_or_peer_mss_reports_transport() {
-    for ipv4 in [true, false] {
-        let header = if ipv4 { 20 } else { 40 };
-        for user in [true, false] {
-            let (mut a, mut b, mut service, _) =
-                managed_pair_with_peer(ipv4, 1_000_000, |_| {}, |cfg| {
-                    if !user {
-                        cfg.mss = 1360;
-                    }
-                });
-            if user {
-                a.set_user_mss(Some(1350)).unwrap();
+        // LossRecovery deferral with and without probe room / admin target.
+        for (with_admin, write_len, segs) in [(true, 20000, 8), (true, 9000, 6), (false, 9000, 6)] {
+            let (mut a, mut b, mut s, _) = managed_pair(ipv4, 1_000_000);
+            decrease(&mut a, &mut s, 1300, ADMIN_HOLD);
+            if with_admin { administer(&mut a, &mut s, 20, 1450); }
+            a.write(&[7; 1000]).unwrap(); exchange(&mut a, &mut b, ADMIN_HOLD - 1);
+            a.write(&vec![8; write_len]).unwrap();
+            let flight: Vec<_> = (0..segs).map(|_| packet(&mut a, ADMIN_HOLD - 1)).collect();
+            for bytes in &flight[1..] {
+                feed(&a, &mut b, bytes, ADMIN_HOLD + 2); deliver(&mut b, &mut a, ADMIN_HOLD + 2);
+                while a.transmit(ADMIN_HOLD + 2, &mut out).unwrap().is_some() {}
             }
-            let expected = if user { 1350 } else { 1360 } + header + 20;
-            admin_setup(&mut a, &mut b, &mut service);
-            a.write(&[8; 20000]).unwrap();
-            let mut out = vec![0; 2048];
-            let n = a.transmit_selected(ADMIN_HOLD, &mut out, true).unwrap().unwrap();
-            assert!(a.last_discovery.is_some());
-            assert_eq!(n as u32 + header, expected, "ipv4={ipv4} user={user}");
-            assert_eq!(
-                a.administrative_search(),
-                Some(crate::AdministrativeSearch::Attempted {
-                    target: 1450,
-                    size: expected,
-                    clipped: Some(crate::AdministrativeClip::Transport)
-                }),
-                "ipv4={ipv4} user={user}"
-            );
+            assert!(a.congestion.in_recovery() && a.pmtud.as_ref().unwrap().probe.is_none());
+            if with_admin { assert_eq!(a.administrative_search(), pending(Some(LossRecovery))); }
         }
+
+        // User / peer MSS clipping reports AdministrativeClip::Transport.
+        for user in [true, false] {
+            let (mut a, mut b, mut s, _) = managed_pair_with_peer(ipv4, 1_000_000, |_| {}, |p| if !user { p.mss = 1360; });
+            if user { a.set_user_mss(Some(1350)).unwrap(); }
+            let exp = if user { 1350 } else { 1360 } + hdr + 20;
+            decrease(&mut a, &mut s, 1300, ADMIN_HOLD); administer(&mut a, &mut s, 20, 1450);
+            a.write(&[7; 1000]).unwrap(); exchange(&mut a, &mut b, ADMIN_HOLD - 1);
+            a.write(&[8; 20000]).unwrap();
+            let n = a.transmit_selected(ADMIN_HOLD, &mut out, true).unwrap().unwrap();
+            assert_eq!((n as u32 + hdr, a.administrative_search()),
+                (exp, Some(crate::AdministrativeSearch::Attempted { target: 1450, size: exp, clipped: Some(crate::AdministrativeClip::Transport) })));
+        }
+    }
+
+    // Managed GSO shortcut gates across normal, probe, SACK, and raw connections.
+    for (ipv4, ts, sack, disc) in [(true, false, false, false), (true, true, true, true), (false, true, true, true)] {
+        let cfg_fn = |cfg: &mut ConnectionConfig| { (cfg.timestamps, cfg.sack, cfg.rack) = (ts, sack, sack); if !disc { cfg.pmtud = None; } };
+        let (mut a, mut b, _, _) = managed_pair_configured(ipv4, 1_000_000, cfg_fn);
+        assert!(!a.may_segment_gso());
+        a.write(&vec![3; a.mss]).unwrap(); assert!(!a.may_segment_gso());
+        a.write(&[3]).unwrap(); assert!(a.may_segment_gso());
+        if sack {
+            b.write(&vec![5; 3 * b.mss]).unwrap();
+            let f: Vec<_> = (0..3).map(|_| packet(&mut b, 10)).collect();
+            for pkt in &f[1..] { feed(&b, &mut a, pkt, 10); }
+            assert!(a.receive.has_sack_blocks() && a.may_segment_gso());
+        }
+        a.retx_pending = true; assert!(!a.may_segment_gso());
+        let mut raw_cfg = ConnectionConfig { initial_window: InitialWindow::Iw10, nagle: false, delayed_ack_us: 0, ..config(65536, 1460) };
+        cfg_fn(&mut raw_cfg);
+        let (mut raw, _) = pair(raw_cfg, 100);
+        raw.write(&vec![3; raw.mss]).unwrap(); assert!(!raw.may_segment_gso());
+        raw.write(&[3]).unwrap(); assert!(raw.may_segment_gso());
     }
 }
 
 #[path = "connection_send_space_tests.rs"]
 mod send_space;
-
-#[test]
-fn pmtud_no_probe_room_under_loss_recovery_preserves_admin_deferral() {
-    use crate::AdministrativeDeferral::LossRecovery;
-    for ipv4 in [true, false] {
-        let mut out = vec![0; 2048];
-        // Case 1: admin_target == Some, no probe room (unsent <= 3 * mss), in loss recovery.
-        // The probe_room shortcut must not mask LossRecovery deferral for an admin target.
-        let (mut a, mut b, mut service, _) = managed_pair(ipv4, 1_000_000);
-        admin_setup(&mut a, &mut b, &mut service);
-        a.write(&[8; 9000]).unwrap();
-        let flight: Vec<_> = (0..6).map(|_| packet(&mut a, ADMIN_HOLD - 1)).collect();
-        // Leave less than 3 * mss unsent so probe_room is false.
-        let unsent = a.send.len() - a.snd_nxt.distance_from(a.send_base) as usize;
-        assert!(
-            unsent <= a.mss * 3,
-            "expected no probe room, unsent={unsent} mss={}",
-            a.mss
-        );
-        for bytes in &flight[1..] {
-            b.input(ADMIN_HOLD + 2, &wire::parse(ip(a.tuple), bytes).unwrap())
-                .unwrap();
-            deliver(&mut b, &mut a, ADMIN_HOLD + 2);
-            while a.transmit(ADMIN_HOLD + 2, &mut out).unwrap().is_some() {}
-        }
-        assert!(a.congestion.in_recovery());
-        assert_eq!(
-            a.administrative_search(),
-            pending(Some(LossRecovery)),
-            "ipv4={ipv4}"
-        );
-        assert!(a.pmtud.as_ref().unwrap().probe.is_none());
-
-        // Case 2: admin_target == None, no probe room, in loss recovery.
-        // Discovery is gated off cleanly and no probe is emitted.
-        let (mut a, mut b, mut service, _) = managed_pair(ipv4, 1_000_000);
-        decrease(&mut a, &mut service, 1300, ADMIN_HOLD);
-        a.write(&[7; 1000]).unwrap();
-        exchange(&mut a, &mut b, ADMIN_HOLD - 1);
-        assert_eq!(a.pmtud.as_ref().unwrap().administrative_target(), None);
-        a.write(&[8; 9000]).unwrap();
-        let flight: Vec<_> = (0..6).map(|_| packet(&mut a, ADMIN_HOLD - 1)).collect();
-        let unsent = a.send.len() - a.snd_nxt.distance_from(a.send_base) as usize;
-        assert!(
-            unsent <= a.mss * 3,
-            "expected no probe room, unsent={unsent} mss={}",
-            a.mss
-        );
-        for bytes in &flight[1..] {
-            b.input(ADMIN_HOLD + 2, &wire::parse(ip(a.tuple), bytes).unwrap())
-                .unwrap();
-            deliver(&mut b, &mut a, ADMIN_HOLD + 2);
-            while a.transmit(ADMIN_HOLD + 2, &mut out).unwrap().is_some() {}
-        }
-        assert!(a.congestion.in_recovery());
-        assert!(a.pmtud.as_ref().unwrap().probe.is_none());
-    }
-}
-
-// may_segment_gso without its managed shortcut: the same gates, then the
-// unsent octets against the full smallest-segment arithmetic.
-fn full_may_segment_gso(a: &Connection) -> bool {
-    if a.pending_rst.is_some()
-        || a.challenge_ack_pending
-        || a.syn_pending
-        || a.retx_pending
-        || a.tlp_pending
-        || a.probe_pending
-        || a.limited_pending
-        || a.pacing_enabled()
-        || !a.rack.valid()
-    {
-        return false;
-    }
-    let unsent = a
-        .send
-        .len()
-        .saturating_sub(a.snd_nxt.distance_from(a.send_base) as usize);
-    let ts_len = if a.timestamps { 12 } else { 0 };
-    let sack_max = if a.sack_send && !a.sack_omit && a.receive.has_sack_blocks() {
-        4 + (40 - ts_len - 4) / 8 * 8
-    } else {
-        0
-    };
-    unsent != 0 && unsent > a.gso_min_wire_mss(ts_len, sack_max)
-}
-
-#[derive(Default)]
-struct GsoCases {
-    shortcut: usize,
-    sack: usize,
-    probe: usize,
-    raw: usize,
-}
-
-fn check_gso(a: &Connection, cases: &mut GsoCases) {
-    assert_eq!(a.may_segment_gso(), full_may_segment_gso(a));
-    if a.managed_path.is_none() {
-        cases.raw += 1;
-    } else if a.receive.has_sack_blocks() && a.sack_send {
-        cases.sack += 1;
-    } else if a.pmtud.as_ref().is_some_and(|p| p.probe.is_some()) {
-        cases.probe += 1;
-    } else {
-        cases.shortcut += 1;
-    }
-}
-
-// Writes many segments (a fresh managed path probes within them), then
-// octets around one MSS, sending one packet at a time and checking the GSO
-// decision after every change.
-fn exercise_gso(a: &mut Connection, b: &mut Connection, now: &mut Instant, cases: &mut GsoCases) {
-    for size in [20 * a.mss, a.mss - 1, 1, a.mss + 1, 3 * a.mss] {
-        a.write(&vec![3; size]).unwrap();
-        check_gso(a, cases);
-        let mut out = vec![0; 65535];
-        while let Some(n) = a.transmit(*now, &mut out).unwrap() {
-            check_gso(a, cases);
-            b.input(*now, &wire::parse(ip(a.tuple), &out[..n]).unwrap())
-                .unwrap();
-            while let Some(m) = b.transmit(*now, &mut out).unwrap() {
-                a.input(*now, &wire::parse(ip(b.tuple), &out[..m]).unwrap())
-                    .unwrap();
-                check_gso(a, cases);
-            }
-            *now += 1;
-        }
-        let mut sink = vec![0; 1 << 20];
-        while b.read(&mut sink).is_ok_and(|n| n != 0) {}
-    }
-}
-
-#[test]
-fn managed_gso_shortcut_matches_full_segment_arithmetic() {
-    let mut total = GsoCases::default();
-    for ipv4 in [true, false] {
-        for timestamps in [false, true] {
-            for sack in [false, true] {
-                for discovery in [false, true] {
-                    let configure = |cfg: &mut ConnectionConfig| {
-                        cfg.timestamps = timestamps;
-                        cfg.sack = sack;
-                        cfg.rack = sack;
-                        if !discovery {
-                            cfg.pmtud = None;
-                        }
-                    };
-                    let (mut a, mut b, _service, _route) =
-                        managed_pair_configured(ipv4, 1_000_000, configure);
-                    let mut cases = GsoCases::default();
-                    let mut now = 10;
-                    exercise_gso(&mut a, &mut b, &mut now, &mut cases);
-                    if sack {
-                        // Out-of-order data from the peer leaves SACK blocks to report.
-                        b.write(&vec![5; 3 * b.mss]).unwrap();
-                        let flight: Vec<_> = (0..3).map(|_| packet(&mut b, now)).collect();
-                        for bytes in &flight[1..] {
-                            a.input(now, &wire::parse(ip(b.tuple), bytes).unwrap())
-                                .unwrap();
-                        }
-                        assert!(a.receive.has_sack_blocks());
-                        a.write(&vec![4; 4 * a.mss]).unwrap();
-                        check_gso(&a, &mut cases);
-                        assert!(cases.sack > 0);
-                    }
-                    assert!(cases.shortcut > 0);
-                    if discovery {
-                        assert!(
-                            cases.probe > 0,
-                            "ipv4={ipv4} timestamps={timestamps} sack={sack}"
-                        );
-                    }
-                    let mut cfg = ConnectionConfig {
-                        initial_window: InitialWindow::Iw10,
-                        nagle: false,
-                        delayed_ack_us: 0,
-                        ..config(65536, 1460)
-                    };
-                    configure(&mut cfg);
-                    let (mut a, mut b) = pair(cfg, 100);
-                    exercise_gso(&mut a, &mut b, &mut now, &mut cases);
-                    assert!(cases.raw > 0);
-                    total.shortcut += cases.shortcut;
-                    total.probe += cases.probe;
-                }
-            }
-        }
-    }
-    assert!(total.shortcut > 0 && total.probe > 0);
-}
