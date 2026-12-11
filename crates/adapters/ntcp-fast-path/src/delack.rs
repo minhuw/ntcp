@@ -233,14 +233,6 @@ impl LazyFastPathDelayedAckRing {
         Ok(Self { slots, inner: None })
     }
 
-    pub fn for_connections(max_connections: usize) -> Self {
-        let slots = max_connections
-            .checked_next_power_of_two()
-            .unwrap_or(FAST_PATH_DELACK_MAX_SLOTS)
-            .clamp(FAST_PATH_DELACK_MIN_SLOTS, FAST_PATH_DELACK_MAX_SLOTS);
-        Self { slots, inner: None }
-    }
-
     #[inline(always)]
     pub fn is_allocated(&self) -> bool {
         self.inner.is_some()

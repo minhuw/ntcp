@@ -3516,7 +3516,7 @@ impl<P: PacketIo> Network<P> {
             };
             let mut run = ring.free_tail_run();
             while run < FAST_PATH_GRADUATE_MAX_FLIGHTS && ring.active_cap() < FAST_PATH_RETX_SLOTS {
-                if !ring.expand_active_window(&mut fast_path.conn_tx_fifo) {
+                if !ring.expand_active_window() {
                     break;
                 }
                 fast_path.retx_ring_peak_slots =
@@ -6543,7 +6543,7 @@ impl<P: PacketIo> Network<P> {
             let fast_path = self.fast_path.as_deref_mut().unwrap();
             if let Some(ring) = fast_path.retx_ring.as_mut()
                 && ring.active_cap() < FAST_PATH_RETX_SLOTS
-                && ring.expand_active_window(&mut fast_path.conn_tx_fifo)
+                && ring.expand_active_window()
             {
                 fast_path.retx_ring_peak_slots = fast_path.retx_ring_peak_slots.max(ring.active_cap() as u32);
                 debug_assert!(ring.next_slot_occupied().is_none());
@@ -8390,7 +8390,7 @@ impl<P: PacketIo> Network<P> {
             };
             let mut free = ring.free_tail_run();
             while free < needed && ring.active_cap() < FAST_PATH_RETX_SLOTS {
-                if !ring.expand_active_window(&mut fast_path.conn_tx_fifo) {
+                if !ring.expand_active_window() {
                     break;
                 }
                 fast_path.retx_ring_peak_slots =
@@ -13071,7 +13071,7 @@ mod tests {
             let fast_path = server.fast_path.as_deref_mut().unwrap();
             let ring = fast_path.retx_ring.get_or_init().unwrap();
             while ring.active_cap() < FAST_PATH_RETX_SLOTS {
-                assert!(ring.expand_active_window(&mut fast_path.conn_tx_fifo));
+                assert!(ring.expand_active_window());
             }
             let mut i = 1usize;
             while ring.next_slot_occupied().is_none() && i < FAST_PATH_RETX_SLOTS {
@@ -13962,7 +13962,7 @@ mod tests {
             let fast_path = server.fast_path.as_deref_mut().unwrap();
             let ring = fast_path.retx_ring.get_or_init().unwrap();
             while ring.active_cap() < FAST_PATH_RETX_SLOTS {
-                assert!(ring.expand_active_window(&mut fast_path.conn_tx_fifo));
+                assert!(ring.expand_active_window());
             }
             let mut steps = 0usize;
             while ring.next_slot_occupied().is_none() && steps < FAST_PATH_RETX_SLOTS {
@@ -18650,10 +18650,6 @@ mod tests {
 
         assert!(server.is_fast_path_handoff_pending(core_slot));
         assert_eq!(server.fast_path.as_ref().unwrap().retx_ring.live_count(), 1);
-        assert!(
-            server.fast_path.as_ref().unwrap().handoff.has_pending_ptb(core_slot),
-            "smallest non-zero PTB MTU must be retained in HandoffTracker across OOM handoff refusal"
-        );
         assert_eq!(
             server
                 .endpoint
@@ -18672,7 +18668,6 @@ mod tests {
         server.drive(now, BUDGET).unwrap();
 
         assert!(!server.is_fast_path_handoff_pending(core_slot));
-        assert!(!server.fast_path.as_ref().unwrap().handoff.has_pending_ptb(core_slot));
         assert_eq!(server.fast_path.as_ref().unwrap().retx_ring.live_count(), 0);
         assert_eq!(
             server
@@ -19906,7 +19901,6 @@ mod tests {
         now += us_to_ticks(&server, 1_000);
         server.drive(now, BUDGET).unwrap();
         assert!(server.is_fast_path_handoff_pending(core_slot));
-        assert!(server.fast_path.as_ref().unwrap().handoff.has_pending_ptb(core_slot));
         assert_eq!(
             server
                 .endpoint
@@ -19923,7 +19917,6 @@ mod tests {
         now += us_to_ticks(&server, 1_000);
         server.drive(now, BUDGET).unwrap();
         assert!(!server.is_fast_path_handoff_pending(core_slot));
-        assert!(!server.fast_path.as_ref().unwrap().handoff.has_pending_ptb(core_slot));
         assert_eq!(
             server
                 .endpoint

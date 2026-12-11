@@ -1,20 +1,21 @@
 // SPDX-License-Identifier: MIT
-//! Shared adapter-agnostic RPC fast-path primitives for `ntcp-native` and `ntcp-socket`.
+//! Fast-path primitives for `ntcp-native`.
 //!
 //! Provides:
 //! - [`FastPathRetxRing`] / [`LazyFastPathRetxRing`] and [`ConnTxFifo`]: configurable
-//!   power-of-two sequential retransmit payload ring with L1D live bitmap,
-//!   infallible on-demand active-window doubling, O(1) amortized oldest-bit
-//!   PTO checks, and intrusive per-connection FIFO links (`1..=1,024` flights).
+//!   power-of-two sequential retransmit payload ring with LIFO freelist,
+//!   infallible on-demand active-window doubling, O(1) oldest-age PTO checks,
+//!   and intrusive per-connection FIFO links (`1..=1,024` flights).
 //! - [`FastPathDelayedAckRing`] / [`LazyFastPathDelayedAckRing`]: O(1) earliest-deadline
 //!   delayed-ACK tracker for unreplied fast-RX connections.
 //! - [`PendingFastRx`]: owned unread fast-RX `RxFrame` FIFO queue tracking
 //!   exact byte count and pinned truesize for SWS/DRS receive-window parity.
-//! - [`HandoffTracker`] and [`sync_core_slot_to_cold`]: single audited atomic
+//! - [`HandoffTracker`] and [`sync_core_slot_to_cold_with_chunks`]: single audited atomic
 //!   fast-to-cold handoff state machine for live TX flights, unread RX frames,
 //!   delayed ACKs, and latched PTO promotions under memory pressure.
 //! - Software IPv4/TCP checksum helpers and [`FastPathClockCache`].
 
+mod age_list;
 pub mod checksum;
 pub mod chunk_tx;
 pub mod delack;
@@ -37,7 +38,7 @@ pub use delack::{
 pub use handoff::{
     HandoffOutcome, HandoffTracker, MAX_PENDING_PTB_BYTES, PendingIcmpPtb,
     inject_conn_tx_fifo_to_cold, inject_conn_tx_with_chunks_to_cold,
-    inject_pending_fast_rx_to_cold, sync_core_slot_to_cold, sync_core_slot_to_cold_with_chunks,
+    inject_pending_fast_rx_to_cold, sync_core_slot_to_cold_with_chunks,
 };
 pub use retx::{
     ConnTxFifo, LazyFastPathRetxRing, FAST_PATH_RETX_INIT_SLOTS, FAST_PATH_RETX_MAX_SLOTS, FAST_PATH_RETX_MIN_SLOTS,

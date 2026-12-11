@@ -6,6 +6,7 @@
 //! BDP (`1024 × 64 KiB` logical flights) while keeping small `<= 1460 B` RPC
 //! workloads at zero allocation and zero hot-path overhead.
 
+use crate::age_list::{AgeList, AgeNode};
 use crate::AllocError;
 use ntcp::{FastPathFlightSlice, Instant};
 use ntcp_buffer::{ChunkArena, ChunkRef, ChunkSlice, TxChunk, TxChunkSource, TxPart};
@@ -857,22 +858,47 @@ impl Default for ChunkFlightNode {
     }
 }
 
+impl AgeNode<u32> for ChunkFlightNode {
+    #[inline(always)]
+    fn age_prev(&self) -> u32 {
+        self.age_prev
+    }
+    #[inline(always)]
+    fn age_next(&self) -> u32 {
+        self.age_next
+    }
+    #[inline(always)]
+    fn set_age_prev(&mut self, idx: u32) {
+        self.age_prev = idx;
+    }
+    #[inline(always)]
+    fn set_age_next(&mut self, idx: u32) {
+        self.age_next = idx;
+    }
+    #[inline(always)]
+    fn tx_instant(&self) -> Instant {
+        self.tx_instant
+    }
+    #[inline(always)]
+    fn core_slot(&self) -> u32 {
+        self.core_slot
+    }
+    #[inline(always)]
+    fn alloc_seq(&self) -> u32 {
+        self.alloc_seq
+    }
+}
+
 /// Lazily allocated zero-copy chunk flight retransmit table with:
-/// - LIFO freelist (`free_head`) for slab node reuse;
+/// - LIFO freelist (`age.free_head`) for slab node reuse;
 /// - Per-`core_slot` intrusive FIFO (`conn_fifos`);
-/// - O(1) global intrusive doubly-linked age list (`age_head..age_tail`) for
-///   accurate PTO/TLP expiration across chunk-only and mixed connections.
+/// - O(1) global intrusive doubly-linked age list (`age.age_head..age.age_tail`)
+///   for accurate PTO/TLP expiration across chunk-only and mixed connections.
 pub struct ChunkRetxTable {
     nodes: Vec<ChunkFlightNode>,
     conn_fifos: Vec<ChunkConnFifo>,
-    free_head: u32,
-    age_head: u32,
-    age_tail: u32,
-    live_count: usize,
+    age: AgeList<u32>,
     total_bytes: usize,
-    has_out_of_order_tx: bool,
-    alloc_seq: u32,
-    out_of_order_until_seq: u32,
 }
 
 impl Default for ChunkRetxTable {
@@ -888,20 +914,14 @@ impl ChunkRetxTable {
         Self {
             nodes: Vec::new(),
             conn_fifos: Vec::new(),
-            free_head: CHUNK_NODE_NONE,
-            age_head: CHUNK_NODE_NONE,
-            age_tail: CHUNK_NODE_NONE,
-            live_count: 0,
+            age: AgeList::new(CHUNK_NODE_NONE),
             total_bytes: 0,
-            has_out_of_order_tx: false,
-            alloc_seq: 0,
-            out_of_order_until_seq: 0,
         }
     }
 
     #[inline(always)]
     pub fn live_count(&self) -> usize {
-        self.live_count
+        self.age.live_count
     }
 
     #[inline(always)]
@@ -911,7 +931,7 @@ impl ChunkRetxTable {
 
     #[inline(always)]
     pub fn conn_has_flights(&self, core_slot: u32) -> bool {
-        self.live_count != 0
+        self.age.live_count != 0
             && self
                 .conn_fifos
                 .get(core_slot as usize)
@@ -920,7 +940,7 @@ impl ChunkRetxTable {
 
     #[inline(always)]
     pub fn conn_bytes(&self, core_slot: u32) -> usize {
-        if self.live_count == 0 {
+        if self.age.live_count == 0 {
             return 0;
         }
         self.conn_fifos
@@ -946,7 +966,7 @@ impl ChunkRetxTable {
                 .resize(max_connections, ChunkConnFifo::default());
         }
         if extra_nodes > 0 {
-            let need_growth = if extra_nodes == 1 && self.free_head != CHUNK_NODE_NONE {
+            let need_growth = if extra_nodes == 1 && self.age.free_head != CHUNK_NODE_NONE {
                 0
             } else {
                 extra_nodes
@@ -980,9 +1000,7 @@ impl ChunkRetxTable {
     ) -> u32 {
         debug_assert!((core_slot as usize) < self.conn_fifos.len());
         debug_assert!(payload_len > 0);
-        let seq = self.alloc_seq;
-        self.alloc_seq = seq.wrapping_add(1);
-        let old_tail = self.age_tail;
+        let seq = self.age.next_alloc_seq();
         let node_val = ChunkFlightNode {
             tx_instant,
             core_slot,
@@ -992,14 +1010,12 @@ impl ChunkRetxTable {
             seg_mss,
             live: true,
             next_in_conn: CHUNK_NODE_NONE,
-            age_prev: old_tail,
+            age_prev: self.age.age_tail,
             age_next: CHUNK_NODE_NONE,
             alloc_seq: seq,
             spans,
         };
-        let idx = if self.free_head != CHUNK_NODE_NONE {
-            let s = self.free_head;
-            self.free_head = self.nodes[s as usize].age_next;
+        let idx = if let Some(s) = self.age.pop_free(&self.nodes) {
             self.nodes[s as usize] = node_val;
             s
         } else {
@@ -1007,13 +1023,7 @@ impl ChunkRetxTable {
             self.nodes.push(node_val);
             s
         };
-        if old_tail != CHUNK_NODE_NONE {
-            self.nodes[old_tail as usize].age_next = idx;
-        } else {
-            self.age_head = idx;
-        }
-        self.age_tail = idx;
-        self.live_count += 1;
+        self.age.link_tail(&mut self.nodes, idx);
         self.total_bytes = self.total_bytes.saturating_add(payload_len as usize);
 
         let fifo = &mut self.conn_fifos[core_slot as usize];
@@ -1031,10 +1041,7 @@ impl ChunkRetxTable {
 
     #[inline]
     pub fn note_out_of_order_tx(&mut self) {
-        if self.live_count != 0 {
-            self.has_out_of_order_tx = true;
-            self.out_of_order_until_seq = self.alloc_seq;
-        }
+        self.age.note_out_of_order_tx();
     }
 
     #[inline]
@@ -1043,39 +1050,14 @@ impl ChunkRetxTable {
         if !node.live {
             return 0;
         }
-        let prev = node.age_prev;
-        let next = node.age_next;
         let payload_len = node.payload_len as usize;
         node.spans.release_all(pool);
         node.live = false;
         node.payload_len = 0;
         node.seg_mss = 0;
         node.next_in_conn = CHUNK_NODE_NONE;
-        node.age_prev = CHUNK_NODE_NONE;
-        node.age_next = self.free_head;
-        self.free_head = idx;
-
-        if prev != CHUNK_NODE_NONE {
-            self.nodes[prev as usize].age_next = next;
-        } else {
-            self.age_head = next;
-        }
-        if next != CHUNK_NODE_NONE {
-            self.nodes[next as usize].age_prev = prev;
-        } else {
-            self.age_tail = prev;
-        }
-
-        self.live_count -= 1;
+        self.age.unlink_and_free(&mut self.nodes, idx);
         self.total_bytes = self.total_bytes.saturating_sub(payload_len);
-        if self.live_count == 0 {
-            self.has_out_of_order_tx = false;
-        } else if self.has_out_of_order_tx {
-            let head_seq = self.nodes[self.age_head as usize].alloc_seq;
-            if (head_seq.wrapping_sub(self.out_of_order_until_seq) as i32) >= 0 {
-                self.has_out_of_order_tx = false;
-            }
-        }
         payload_len
     }
 
@@ -1166,7 +1148,7 @@ impl ChunkRetxTable {
 
     /// Release every live flight across all connections (teardown / drop).
     pub fn clear_all(&mut self, pool: &mut FastPathChunkPool) {
-        let mut cur = self.age_head;
+        let mut cur = self.age.age_head;
         while cur != CHUNK_NODE_NONE {
             let next = self.nodes[cur as usize].age_next;
             let _ = self.retire_node(cur, pool);
@@ -1175,7 +1157,7 @@ impl ChunkRetxTable {
         for fifo in &mut self.conn_fifos {
             *fifo = ChunkConnFifo::default();
         }
-        debug_assert_eq!(self.live_count, 0);
+        debug_assert_eq!(self.age.live_count, 0);
         debug_assert_eq!(self.total_bytes, 0);
     }
 
@@ -1183,14 +1165,7 @@ impl ChunkRetxTable {
     /// `pto_ticks` (or an out-of-order re-graduated flight may be present).
     #[inline(always)]
     pub fn oldest_reached_floor(&self, now: Instant, pto_ticks: u64) -> bool {
-        let head = self.age_head;
-        if head == CHUNK_NODE_NONE {
-            return false;
-        }
-        if self.has_out_of_order_tx {
-            return true;
-        }
-        now.saturating_sub(self.nodes[head as usize].tx_instant) >= pto_ticks
+        self.age.oldest_reached_floor(&self.nodes, now, pto_ticks)
     }
 
     /// Cold scan over live chunk flights in exact oldest-to-newest order whose
@@ -1201,40 +1176,11 @@ impl ChunkRetxTable {
         &self,
         now: Instant,
         pto_ticks: u64,
-        mut skip: impl FnMut(u32) -> bool,
-        mut visit: impl FnMut(u32) -> bool,
+        skip: impl FnMut(u32) -> bool,
+        visit: impl FnMut(u32) -> bool,
     ) -> Option<Instant> {
-        let mut cur = self.age_head;
-        let mut last_visited = u32::MAX;
-        let mut earliest_future: Option<Instant> = None;
-        while cur != CHUNK_NODE_NONE {
-            let node = &self.nodes[cur as usize];
-            cur = node.age_next;
-            if now.saturating_sub(node.tx_instant) < pto_ticks {
-                let due = node.tx_instant.saturating_add(pto_ticks);
-                earliest_future = Some(match earliest_future {
-                    Some(prev) => prev.min(due),
-                    None => due,
-                });
-                if !self.has_out_of_order_tx
-                    || (node.alloc_seq.wrapping_sub(self.out_of_order_until_seq) as i32) >= 0
-                {
-                    return earliest_future;
-                }
-                continue;
-            }
-            if node.core_slot == last_visited {
-                continue;
-            }
-            last_visited = node.core_slot;
-            if skip(node.core_slot) {
-                continue;
-            }
-            if !visit(node.core_slot) {
-                return None;
-            }
-        }
-        earliest_future
+        self.age
+            .scan_floor_expired(&self.nodes, now, pto_ticks, skip, visit)
     }
 
     /// Cold scan over all live chunk flights computing the earliest exact PTO
@@ -1243,26 +1189,9 @@ impl ChunkRetxTable {
     #[inline(never)]
     pub fn earliest_exact_deadline(
         &self,
-        mut deadline_for: impl FnMut(u32, Instant) -> Option<Instant>,
+        deadline_for: impl FnMut(u32, Instant) -> Option<Instant>,
     ) -> Option<Instant> {
-        let mut cur = self.age_head;
-        let mut last_cs = u32::MAX;
-        let mut best: Option<Instant> = None;
-        while cur != CHUNK_NODE_NONE {
-            let node = &self.nodes[cur as usize];
-            cur = node.age_next;
-            if node.core_slot == last_cs {
-                continue;
-            }
-            last_cs = node.core_slot;
-            if let Some(d) = deadline_for(node.core_slot, node.tx_instant) {
-                best = Some(match best {
-                    Some(prev) => prev.min(d),
-                    None => d,
-                });
-            }
-        }
-        best
+        self.age.earliest_exact_deadline(&self.nodes, deadline_for)
     }
 
     /// Non-destructively collect all live chunk node indices of `core_slot` in

@@ -3,6 +3,7 @@
 //! lazy wrapper (`LazyFastPathRetxRing`), and intrusive per-connection FIFO
 //! endpoints (`ConnTxFifo`).
 
+use crate::age_list::{AgeList, AgeNode};
 use crate::{AllocError, copy_small_payload};
 use ntcp::{Instant, FAST_PATH_NONE_U16, FastPathFlightSlice};
 
@@ -88,11 +89,42 @@ impl Default for RetxOwner {
     }
 }
 
+impl AgeNode<u16> for RetxOwner {
+    #[inline(always)]
+    fn age_prev(&self) -> u16 {
+        self.age_prev
+    }
+    #[inline(always)]
+    fn age_next(&self) -> u16 {
+        self.age_next
+    }
+    #[inline(always)]
+    fn set_age_prev(&mut self, idx: u16) {
+        self.age_prev = idx;
+    }
+    #[inline(always)]
+    fn set_age_next(&mut self, idx: u16) {
+        self.age_next = idx;
+    }
+    #[inline(always)]
+    fn tx_instant(&self) -> Instant {
+        self.tx_instant
+    }
+    #[inline(always)]
+    fn core_slot(&self) -> u32 {
+        self.core_slot
+    }
+    #[inline(always)]
+    fn alloc_seq(&self) -> u32 {
+        self.alloc_seq
+    }
+}
+
 /// Configurable up-to-8,192 × 1,460 B RPC retransmit payload pool with:
-/// - **LIFO freelist (`free_head`)** + bump cursor (`fresh_next`) so recycled
+/// - **LIFO freelist (`age.free_head`)** + bump cursor (`fresh_next`) so recycled
 ///   slots stay L1d/L2-hot and a single slow connection NEVER head-of-line
 ///   blocks or forces needless window expansion;
-/// - **O(1) intrusive doubly-linked global age list (`age_head`..`age_tail`)**
+/// - **O(1) intrusive doubly-linked global age list (`age.age_head`..`age.age_tail`)**
 ///   for exact O(1) eviction selection and O(expired) PTO scan;
 /// - **Intrusive per-connection FIFO links (`1..=FAST_PATH_MAX_PIPE_FLIGHT` flights)**;
 /// - **O(1) zero-copy `expand_active_window`** doubling `active_cap` up to
@@ -104,20 +136,8 @@ pub struct FastPathRetxRing {
     max_slots: u16,
     /// Next never-allocated slot index (`0..=active_cap`).
     fresh_next: u16,
-    /// LIFO freelist head (`FAST_PATH_NONE_U16` when empty; free slots chain via `age_next`).
-    free_head: u16,
-    /// Oldest live slot in global insertion order (`FAST_PATH_NONE_U16` when empty).
-    age_head: u16,
-    /// Newest live slot in global insertion order (`FAST_PATH_NONE_U16` when empty).
-    age_tail: u16,
-    /// Exact count of live slots (`0..=active_cap`).
-    live_count: u16,
-    /// Whether an in-flight cold->fast re-graduation inserted slots whose
-    /// `tx_instant` may precede earlier slots up to `out_of_order_until_seq`.
-    has_out_of_order_tx: bool,
-    /// Monotonic allocation ticket for `out_of_order_until_seq` aging.
-    alloc_seq: u32,
-    out_of_order_until_seq: u32,
+    /// Shared intrusive LIFO freelist + global insertion-order age list.
+    age: AgeList<u16>,
     /// Metadata and intrusive per-connection / age / free links, indexed by `slot`.
     owners: Box<[RetxOwner]>,
     /// Saved unacked reply payloads, indexed by `slot`.
@@ -159,13 +179,7 @@ impl FastPathRetxRing {
             active_cap: init_slots as u16,
             max_slots: max_slots as u16,
             fresh_next: 0,
-            free_head: FAST_PATH_NONE_U16,
-            age_head: FAST_PATH_NONE_U16,
-            age_tail: FAST_PATH_NONE_U16,
-            live_count: 0,
-            has_out_of_order_tx: false,
-            alloc_seq: 0,
-            out_of_order_until_seq: 0,
+            age: AgeList::new(FAST_PATH_NONE_U16),
             owners: owners_vec.into_boxed_slice(),
             payloads: payloads_vec.into_boxed_slice(),
         })
@@ -178,24 +192,21 @@ impl FastPathRetxRing {
 
     #[inline(always)]
     pub fn live_count(&self) -> u16 {
-        self.live_count
+        self.age.live_count as u16
     }
 
     /// Exact number of immediately allocatable free slots in the active window
     /// (`active_cap - live_count`; zero HOL blocking).
     #[inline(always)]
     pub fn free_tail_run(&mut self) -> usize {
-        usize::from(self.active_cap - self.live_count)
+        usize::from(self.active_cap) - self.age.live_count
     }
 
     /// Record that slots just appended up to `alloc_seq` may have `tx_instant`
     /// older than previously allocated live slots (cold->fast re-graduation).
     #[inline]
     pub fn note_out_of_order_tx(&mut self) {
-        if self.live_count != 0 {
-            self.has_out_of_order_tx = true;
-            self.out_of_order_until_seq = self.alloc_seq;
-        }
+        self.age.note_out_of_order_tx();
     }
 
     /// Double the active slot window in O(1) up to `max_slots` with zero heap
@@ -203,7 +214,7 @@ impl FastPathRetxRing {
     /// `next_slot_occupied()` becomes `None` whenever it returns `true`.
     #[cold]
     #[inline(never)]
-    pub fn expand_active_window(&mut self, _conn_tx_fifo: &mut [ConnTxFifo]) -> bool {
+    pub fn expand_active_window(&mut self) -> bool {
         let old_cap = usize::from(self.active_cap);
         if old_cap >= usize::from(self.max_slots) {
             return false;
@@ -218,10 +229,10 @@ impl FastPathRetxRing {
     /// BEFORE mutating `HotFastPathConn`. Returns `None` whenever any free slot exists.
     #[inline(always)]
     pub fn next_slot_occupied(&self) -> Option<u32> {
-        if self.live_count < self.active_cap {
+        if self.age.live_count < usize::from(self.active_cap) {
             return None;
         }
-        let oldest = self.age_head;
+        let oldest = self.age.age_head;
         debug_assert_ne!(oldest, FAST_PATH_NONE_U16);
         Some(self.owners[usize::from(oldest)].core_slot)
     }
@@ -231,7 +242,7 @@ impl FastPathRetxRing {
     /// refusal leaves the slot intact until the caller commits detachment.
     #[inline(always)]
     pub fn oldest_for_eviction(&self) -> Option<(u16, u32)> {
-        let head = self.age_head;
+        let head = self.age.age_head;
         if head == FAST_PATH_NONE_U16 {
             return None;
         }
@@ -247,38 +258,13 @@ impl FastPathRetxRing {
         }
         let idx = usize::from(slot);
         debug_assert!(idx < usize::from(self.active_cap));
-        let owner = self.owners[idx];
-        if owner.payload_len == FREE_PAYLOAD_LEN {
+        let entry = &mut self.owners[idx];
+        if entry.payload_len == FREE_PAYLOAD_LEN {
             return;
         }
-        let prev = owner.age_prev;
-        let next = owner.age_next;
-        if prev != FAST_PATH_NONE_U16 {
-            self.owners[usize::from(prev)].age_next = next;
-        } else {
-            self.age_head = next;
-        }
-        if next != FAST_PATH_NONE_U16 {
-            self.owners[usize::from(next)].age_prev = prev;
-        } else {
-            self.age_tail = prev;
-        }
-        let free_next = self.free_head;
-        let entry = &mut self.owners[idx];
         entry.payload_len = FREE_PAYLOAD_LEN;
         entry.next_in_conn = FAST_PATH_NONE_U16;
-        entry.age_prev = FAST_PATH_NONE_U16;
-        entry.age_next = free_next;
-        self.free_head = slot;
-        self.live_count -= 1;
-        if self.live_count == 0 {
-            self.has_out_of_order_tx = false;
-        } else if self.has_out_of_order_tx {
-            let head_seq = self.owners[usize::from(self.age_head)].alloc_seq;
-            if (head_seq.wrapping_sub(self.out_of_order_until_seq) as i32) >= 0 {
-                self.has_out_of_order_tx = false;
-            }
-        }
+        self.age.unlink_and_free(&mut self.owners, slot);
     }
 
     /// Retire all FIFO slots of a connection acknowledged by cumulative `acked_to`.
@@ -348,10 +334,8 @@ impl FastPathRetxRing {
         payload: &[u8],
     ) -> u16 {
         debug_assert!(payload.len() <= FAST_PATH_RETX_SLOT_BYTES);
-        debug_assert!(self.live_count < self.active_cap);
-        let slot = if self.free_head != FAST_PATH_NONE_U16 {
-            let s = self.free_head;
-            self.free_head = self.owners[usize::from(s)].age_next;
+        debug_assert!(self.age.live_count < usize::from(self.active_cap));
+        let slot = if let Some(s) = self.age.pop_free(&self.owners) {
             s
         } else {
             debug_assert!(self.fresh_next < self.active_cap);
@@ -362,9 +346,7 @@ impl FastPathRetxRing {
         let idx = usize::from(slot);
         debug_assert_eq!(self.owners[idx].payload_len, FREE_PAYLOAD_LEN);
         copy_small_payload(&mut self.payloads[idx], payload);
-        let seq = self.alloc_seq;
-        self.alloc_seq = seq.wrapping_add(1);
-        let old_tail = self.age_tail;
+        let seq = self.age.next_alloc_seq();
         self.owners[idx] = RetxOwner {
             tx_instant,
             core_slot,
@@ -372,17 +354,11 @@ impl FastPathRetxRing {
             seq_end,
             payload_len: payload.len() as u16,
             next_in_conn: FAST_PATH_NONE_U16,
-            age_prev: old_tail,
+            age_prev: self.age.age_tail,
             age_next: FAST_PATH_NONE_U16,
             alloc_seq: seq,
         };
-        if old_tail != FAST_PATH_NONE_U16 {
-            self.owners[usize::from(old_tail)].age_next = slot;
-        } else {
-            self.age_head = slot;
-        }
-        self.age_tail = slot;
-        self.live_count += 1;
+        self.age.link_tail(&mut self.owners, slot);
         if fifo.head == FAST_PATH_NONE_U16 {
             fifo.head = slot;
             fifo.tail = slot;
@@ -455,7 +431,7 @@ impl FastPathRetxRing {
     /// Read-only O(1) lookup of the oldest live slot's `tx_instant`.
     #[inline(always)]
     pub fn oldest_live_tx_instant(&self) -> Option<Instant> {
-        let head = self.age_head;
+        let head = self.age.age_head;
         (head != FAST_PATH_NONE_U16).then(|| self.owners[usize::from(head)].tx_instant)
     }
 
@@ -463,14 +439,7 @@ impl FastPathRetxRing {
     /// `pto_ticks` (or an out-of-order re-graduated slot may be present).
     #[inline(always)]
     pub fn oldest_reached_floor(&mut self, now: Instant, pto_ticks: u64) -> bool {
-        let head = self.age_head;
-        if head == FAST_PATH_NONE_U16 {
-            return false;
-        }
-        if self.has_out_of_order_tx {
-            return true;
-        }
-        now.saturating_sub(self.owners[usize::from(head)].tx_instant) >= pto_ticks
+        self.age.oldest_reached_floor(&self.owners, now, pto_ticks)
     }
 
     /// Cold scan over live slots in exact oldest-to-newest insertion order
@@ -484,40 +453,11 @@ impl FastPathRetxRing {
         &self,
         now: Instant,
         pto_ticks: u64,
-        mut skip: impl FnMut(u32) -> bool,
-        mut visit: impl FnMut(u32) -> bool,
+        skip: impl FnMut(u32) -> bool,
+        visit: impl FnMut(u32) -> bool,
     ) -> Option<Instant> {
-        let mut cur = self.age_head;
-        let mut last_visited = u32::MAX;
-        let mut earliest_future: Option<Instant> = None;
-        while cur != FAST_PATH_NONE_U16 {
-            let owner = self.owners[usize::from(cur)];
-            cur = owner.age_next;
-            if now.saturating_sub(owner.tx_instant) < pto_ticks {
-                let due = owner.tx_instant.saturating_add(pto_ticks);
-                earliest_future = Some(match earliest_future {
-                    Some(prev) => prev.min(due),
-                    None => due,
-                });
-                if !self.has_out_of_order_tx
-                    || (owner.alloc_seq.wrapping_sub(self.out_of_order_until_seq) as i32) >= 0
-                {
-                    return earliest_future;
-                }
-                continue;
-            }
-            if owner.core_slot == last_visited {
-                continue;
-            }
-            last_visited = owner.core_slot;
-            if skip(owner.core_slot) {
-                continue;
-            }
-            if !visit(owner.core_slot) {
-                return None;
-            }
-        }
-        earliest_future
+        self.age
+            .scan_floor_expired(&self.owners, now, pto_ticks, skip, visit)
     }
 
     /// Cold scan over all live slots computing the earliest exact promotion
@@ -526,26 +466,9 @@ impl FastPathRetxRing {
     #[inline(never)]
     pub fn earliest_exact_deadline(
         &self,
-        mut deadline_for: impl FnMut(u32, Instant) -> Option<Instant>,
+        deadline_for: impl FnMut(u32, Instant) -> Option<Instant>,
     ) -> Option<Instant> {
-        let mut cur = self.age_head;
-        let mut last_cs = u32::MAX;
-        let mut best: Option<Instant> = None;
-        while cur != FAST_PATH_NONE_U16 {
-            let owner = self.owners[usize::from(cur)];
-            cur = owner.age_next;
-            if owner.core_slot == last_cs {
-                continue;
-            }
-            last_cs = owner.core_slot;
-            if let Some(d) = deadline_for(owner.core_slot, owner.tx_instant) {
-                best = Some(match best {
-                    Some(prev) => prev.min(d),
-                    None => d,
-                });
-            }
-        }
-        best
+        self.age.earliest_exact_deadline(&self.owners, deadline_for)
     }
 }
 
@@ -573,24 +496,6 @@ impl LazyFastPathRetxRing {
             max_slots,
             inner: None,
         })
-    }
-
-    /// Size a bounded lazy ring for an endpoint with `max_connections`
-    /// (`max_slots = (max_connections * 4).next_power_of_two().clamp(256, 4096)`),
-    /// keeping `ntcp-socket` unit tests and `packetdrill` memory-bounded while
-    /// supporting full pipelining under real workloads.
-    pub fn for_connections(max_connections: usize) -> Self {
-        let max_slots = max_connections
-            .saturating_mul(4)
-            .checked_next_power_of_two()
-            .unwrap_or(4096)
-            .clamp(256, 4096);
-        let init_slots = max_slots.min(256);
-        Self {
-            init_slots,
-            max_slots,
-            inner: None,
-        }
     }
 
     /// Full DPDK capacity (`init = 512`, `max = 8,192`), lazily allocated.

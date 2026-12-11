@@ -26,7 +26,7 @@ fn lazy_retx_ring_zero_alloc_configurable_expansion_and_partial_ack() {
         Some(AllocError::InvalidCapacity)
     );
 
-    let mut lazy = LazyFastPathRetxRing::for_connections(128);
+    let mut lazy = LazyFastPathRetxRing::new(256, 512).unwrap();
     assert!(!lazy.is_allocated());
     assert_eq!(lazy.live_count(), 0);
     assert!(lazy.as_ref().is_none());
@@ -57,11 +57,11 @@ fn lazy_retx_ring_zero_alloc_configurable_expansion_and_partial_ack() {
     assert_eq!(ring.next_slot_occupied(), Some(0));
 
     // Double active window 256 -> 512 in place, preserving all FIFO links and payloads!
-    assert!(ring.expand_active_window(&mut fifos));
+    assert!(ring.expand_active_window());
     assert_eq!(ring.active_cap(), 512);
     assert_eq!(ring.next_slot_occupied(), None);
     // Cannot double past `max_slots = 512`.
-    assert!(!ring.expand_active_window(&mut fifos));
+    assert!(!ring.expand_active_window());
 
     // Verify FIFO order & payloads after expansion.
     let mut slots0 = Vec::new();
@@ -105,7 +105,7 @@ fn lazy_delack_ring_earliest_deadline_and_eviction() {
         FastPathDelayedAckRing::try_new_with_capacity(32).err(),
         Some(AllocError::InvalidCapacity)
     );
-    let mut lazy = LazyFastPathDelayedAckRing::for_connections(50);
+    let mut lazy = LazyFastPathDelayedAckRing::new(64).unwrap();
     assert!(!lazy.is_allocated());
     assert_eq!(lazy.live_count(), 0);
     assert_eq!(lazy.earliest_deadline(), None);
@@ -537,11 +537,17 @@ fn atomic_sync_core_slot_to_cold_handles_oom_block_and_retries_cleanly() {
 
     // Force OOM/budget exhaustion via `set_embedding_charge` so atomic handoff MUST block
     // non-destructively!
+    let mut chunk_retx = ChunkRetxTable::new();
+    let mut chunk_pool = FastPathChunkPool::new();
+    let mut scratch = Vec::new();
     server.set_embedding_charge(512 * 1024);
-    let outcome = sync_core_slot_to_cold(
+    let outcome = sync_core_slot_to_cold_with_chunks(
         &mut server,
         Some(&mut retx_ring),
         Some(&mut fifo),
+        &mut chunk_retx,
+        &mut chunk_pool,
+        &mut scratch,
         Some(&mut pending_rx),
         Some(&mut delack_ring),
         Some(&mut delack_slot),
@@ -561,10 +567,13 @@ fn atomic_sync_core_slot_to_cold_handles_oom_block_and_retries_cleanly() {
     handoff.mark_pending(slot, true, false);
     server.set_embedding_charge(0);
     now += 100_000;
-    let outcome2 = sync_core_slot_to_cold(
+    let outcome2 = sync_core_slot_to_cold_with_chunks(
         &mut server,
         Some(&mut retx_ring),
         Some(&mut fifo),
+        &mut chunk_retx,
+        &mut chunk_pool,
+        &mut scratch,
         Some(&mut pending_rx),
         Some(&mut delack_ring),
         Some(&mut delack_slot),
@@ -602,7 +611,6 @@ fn atomic_sync_core_slot_to_cold_handles_oom_block_and_retries_cleanly() {
 #[test]
 fn handoff_tracker_retains_smallest_pending_ptb_per_slot_and_clears_on_abort() {
     let mut tracker = HandoffTracker::try_new(8).unwrap();
-    assert!(!tracker.has_pending_ptb(2));
     assert!(tracker.take_pending_ptb(2).is_none());
 
     // First PTB (MTU=1300), then tighter PTB (MTU=1100), then looser PTB (MTU=1200) -> keeps 1100.
@@ -610,21 +618,17 @@ fn handoff_tracker_retains_smallest_pending_ptb_per_slot_and_clears_on_abort() {
     assert!(tracker.record_pending_ptb_with_envelope(2, 1100, None, &[0x45, 1, 1, 0]));
     assert!(tracker.record_pending_ptb_with_envelope(2, 1200, None, &[0x45, 1, 2, 0]));
     assert!(tracker.record_pending_ptb_with_envelope(2, 0, None, &[0x45, 0, 0, 0]));
-    assert!(tracker.has_pending_ptb(2));
 
     // Legacy MTU=0 replaced by explicit MTU=1280 on slot 5, then cleared on abort.
     assert!(tracker.record_pending_ptb_with_envelope(5, 0, None, &[0x45, 0, 0, 5]));
     assert!(tracker.record_pending_ptb_with_envelope(5, 1280, None, &[0x45, 1, 2, 8]));
-    assert!(tracker.has_pending_ptb(5));
     tracker.clear(5);
-    assert!(!tracker.has_pending_ptb(5));
     assert!(tracker.take_pending_ptb(5).is_none());
 
     // Slot 2's tightest PTB (1100) survives slot 5's clear and consumes once.
     let ptb = tracker.take_pending_ptb(2).expect("slot 2 PTB retained");
     assert_eq!(ptb.next_hop_mtu, 1100);
     assert_eq!(ptb.datagram, vec![0x45, 1, 1, 0]);
-    assert!(!tracker.has_pending_ptb(2));
     assert!(tracker.take_pending_ptb(2).is_none());
 
     // Out-of-bounds slot or oversized datagram rejected cleanly.
@@ -734,7 +738,7 @@ fn retx_ring_lifo_freelist_zero_hol_blocking_exact_age_order_and_true_occupancy_
         if ring.next_slot_occupied().is_some() {
             assert_eq!(ring.live_count() as usize, ring.active_cap());
             let prev_cap = ring.active_cap();
-            assert!(ring.expand_active_window(&mut bulk_fifos));
+            assert!(ring.expand_active_window());
             assert_eq!(ring.active_cap(), prev_cap * 2);
             assert_eq!(ring.next_slot_occupied(), None);
         }
@@ -750,7 +754,7 @@ fn retx_ring_lifo_freelist_zero_hol_blocking_exact_age_order_and_true_occupancy_
     }
     assert_eq!(ring.active_cap(), FAST_PATH_RETX_MAX_SLOTS);
     assert_eq!(ring.live_count(), FAST_PATH_RETX_MAX_SLOTS as u16);
-    assert!(!ring.expand_active_window(&mut bulk_fifos));
+    assert!(!ring.expand_active_window());
     // Full at 8192 -> eviction selects exact globally oldest live conn (0)!
     assert_eq!(ring.next_slot_occupied(), Some(0));
     // Verify zero slots moved across all 4 expansions!
@@ -1239,10 +1243,16 @@ fn sync_core_slot_to_cold_handles_closed_slot_terminally_without_blocking() {
     server.abort(s_id).unwrap();
     assert!(server.fast_path_slot_is_closed(core_slot));
 
-    let outcome = sync_core_slot_to_cold(
+    let mut chunk_retx = ChunkRetxTable::new();
+    let mut chunk_pool = FastPathChunkPool::new();
+    let mut scratch = Vec::new();
+    let outcome = sync_core_slot_to_cold_with_chunks(
         &mut server,
         Some(&mut ring),
         Some(&mut fifo),
+        &mut chunk_retx,
+        &mut chunk_pool,
+        &mut scratch,
         Some(&mut pending_rx),
         Some(&mut delack_ring),
         Some(&mut delack_slot),
