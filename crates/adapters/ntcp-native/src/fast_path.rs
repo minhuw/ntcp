@@ -98,6 +98,20 @@ const _: () = {
 /// `frame_hdr[FAST_PATH_ETH_IPV4_LEN..FAST_PATH_ETH_IPV4_LEN + tcp_len]` must
 /// already contain the prepared TCP header (with pseudo-header checksum seed).
 #[inline(always)]
+fn write_eth_ipv4_hdr(
+    dst: &mut [u8],
+    prefix: &EgressPrefix,
+    ipv4_dst_be: u32,
+    ip_total_len: u16,
+    ipv4_csum_offload: bool,
+) {
+    let l2l3: &mut [u8; FAST_PATH_ETH_IPV4_LEN] = (&mut dst[..FAST_PATH_ETH_IPV4_LEN])
+        .try_into()
+        .expect("exact 34 B L2+L3 header");
+    emit_tx_eth_ipv4_34b_with_csum(prefix, ipv4_dst_be, ip_total_len, ipv4_csum_offload, l2l3);
+}
+
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn transmit_fast_path_frame_staged<P: PacketIo>(
     io: &mut P,
@@ -115,30 +129,23 @@ fn transmit_fast_path_frame_staged<P: PacketIo>(
         complete_tcp_checksum_from_pseudo(&mut frame_hdr[FAST_PATH_ETH_IPV4_LEN..hdr_len], payload);
     }
 
+    let ipv4_csum_offload = *tx_ipv4_offload;
+    let flags = |ipv4_checksum_offload| FastPathTxFlags {
+        ipv4_checksum_offload,
+        tcp_checksum_offload: tcp_csum_offload,
+    };
+
     if io.fast_path_in_place_tx_supported() {
-        let ipv4_csum_offload = *tx_ipv4_offload;
         let total_len = hdr_len + payload.len();
         let tcp_hdr_full: &[u8; 32] = (&frame_hdr[FAST_PATH_ETH_IPV4_LEN..])
             .try_into()
             .expect("exact 32 B TCP header region");
         let mut result = io.transmit_fast_path_in_place_staged(
             total_len,
-            FastPathTxFlags {
-                ipv4_checksum_offload: ipv4_csum_offload,
-                tcp_checksum_offload: tcp_csum_offload,
-            },
+            flags(ipv4_csum_offload),
             |dst| {
                 debug_assert_eq!(dst.len(), total_len);
-                let l2l3: &mut [u8; FAST_PATH_ETH_IPV4_LEN] = (&mut dst[..FAST_PATH_ETH_IPV4_LEN])
-                    .try_into()
-                    .expect("exact 34 B L2+L3 header");
-                emit_tx_eth_ipv4_34b_with_csum(
-                    prefix,
-                    ipv4_dst_be,
-                    ip_total_len,
-                    ipv4_csum_offload,
-                    l2l3,
-                );
+                write_eth_ipv4_hdr(dst, prefix, ipv4_dst_be, ip_total_len, ipv4_csum_offload);
                 if tcp_len == 32 {
                     dst[FAST_PATH_ETH_IPV4_LEN..FAST_PATH_ETH_IPV4_LEN + 32]
                         .copy_from_slice(tcp_hdr_full);
@@ -156,106 +163,43 @@ fn transmit_fast_path_frame_staged<P: PacketIo>(
         if matches!(result, Err(TransmitError::Unsupported)) {
             core::hint::cold_path();
             // Fallback #1: preserve hardware IPv4 checksum offload when in-place
-            // declined this specific frame (e.g., `total_len` exceeds inline WQE
-            // limit or crosses an SQ wrap boundary).
-            {
-                let l2l3: &mut [u8; FAST_PATH_ETH_IPV4_LEN] =
-                    (&mut frame_hdr[..FAST_PATH_ETH_IPV4_LEN])
-                        .try_into()
-                        .expect("exact 34 B L2+L3 header");
-                emit_tx_eth_ipv4_34b_with_csum(
-                    prefix,
-                    ipv4_dst_be,
-                    ip_total_len,
-                    ipv4_csum_offload,
-                    l2l3,
-                );
-            }
+            // declined this specific frame (e.g., exceeds inline WQE limit).
+            write_eth_ipv4_hdr(frame_hdr, prefix, ipv4_dst_be, ip_total_len, ipv4_csum_offload);
             result = io.transmit_fast_path_copy_staged(
                 &frame_hdr[..hdr_len],
                 payload,
-                FastPathTxFlags {
-                    ipv4_checksum_offload: ipv4_csum_offload,
-                    tcp_checksum_offload: tcp_csum_offload,
-                },
+                flags(ipv4_csum_offload),
             );
-            // Fallback #2: if copy-staged also reports `Unsupported` while IPv4
-            // checksum offload was requested, latch IPv4 offload off, fill the
-            // software IPv4 checksum, and retry in-place (then copy-staged).
+            // Fallback #2: latch IPv4 offload off, fill SW IPv4 checksum, retry.
             if matches!(result, Err(TransmitError::Unsupported)) && ipv4_csum_offload {
                 *tx_ipv4_offload = false;
-                {
-                    let l2l3: &mut [u8; FAST_PATH_ETH_IPV4_LEN] =
-                        (&mut frame_hdr[..FAST_PATH_ETH_IPV4_LEN])
-                            .try_into()
-                            .expect("exact 34 B L2+L3 header");
-                    emit_tx_eth_ipv4_34b_with_csum(prefix, ipv4_dst_be, ip_total_len, false, l2l3);
-                }
+                write_eth_ipv4_hdr(frame_hdr, prefix, ipv4_dst_be, ip_total_len, false);
                 let hdr_slice = &frame_hdr[..hdr_len];
-                result = io.transmit_fast_path_in_place_staged(
-                    total_len,
-                    FastPathTxFlags {
-                        ipv4_checksum_offload: false,
-                        tcp_checksum_offload: tcp_csum_offload,
-                    },
-                    |dst| {
-                        debug_assert_eq!(dst.len(), total_len);
-                        dst[..hdr_len].copy_from_slice(hdr_slice);
-                        if !payload.is_empty() {
-                            copy_small_slice(&mut dst[hdr_len..total_len], payload);
-                        }
-                    },
-                );
+                result = io.transmit_fast_path_in_place_staged(total_len, flags(false), |dst| {
+                    debug_assert_eq!(dst.len(), total_len);
+                    dst[..hdr_len].copy_from_slice(hdr_slice);
+                    if !payload.is_empty() {
+                        copy_small_slice(&mut dst[hdr_len..total_len], payload);
+                    }
+                });
                 if matches!(result, Err(TransmitError::Unsupported)) {
-                    result = io.transmit_fast_path_copy_staged(
-                        hdr_slice,
-                        payload,
-                        FastPathTxFlags {
-                            ipv4_checksum_offload: false,
-                            tcp_checksum_offload: tcp_csum_offload,
-                        },
-                    );
+                    result = io.transmit_fast_path_copy_staged(hdr_slice, payload, flags(false));
                 }
             }
         }
         return result;
     }
 
-    let ipv4_csum_offload = *tx_ipv4_offload;
-    {
-        let l2l3: &mut [u8; FAST_PATH_ETH_IPV4_LEN] = (&mut frame_hdr[..FAST_PATH_ETH_IPV4_LEN])
-            .try_into()
-            .expect("exact 34 B L2+L3 header");
-        emit_tx_eth_ipv4_34b_with_csum(
-            prefix,
-            ipv4_dst_be,
-            ip_total_len,
-            ipv4_csum_offload,
-            l2l3,
-        );
-    }
-    let mut result = io.transmit_fast_path_copy_staged(
-        &frame_hdr[..hdr_len],
-        payload,
-        FastPathTxFlags {
-            ipv4_checksum_offload: ipv4_csum_offload,
-            tcp_checksum_offload: tcp_csum_offload,
-        },
-    );
+    write_eth_ipv4_hdr(frame_hdr, prefix, ipv4_dst_be, ip_total_len, ipv4_csum_offload);
+    let mut result =
+        io.transmit_fast_path_copy_staged(&frame_hdr[..hdr_len], payload, flags(ipv4_csum_offload));
     if matches!(result, Err(TransmitError::Unsupported)) && ipv4_csum_offload {
         core::hint::cold_path();
         *tx_ipv4_offload = false;
         let ip_hdr: &[u8; 20] = (&frame_hdr[14..34]).try_into().expect("20 B IPv4 header");
         let csum = ipv4_header_checksum_20b(ip_hdr);
         frame_hdr[24..26].copy_from_slice(&csum.to_be_bytes());
-        result = io.transmit_fast_path_copy_staged(
-            &frame_hdr[..hdr_len],
-            payload,
-            FastPathTxFlags {
-                ipv4_checksum_offload: false,
-                tcp_checksum_offload: tcp_csum_offload,
-            },
-        );
+        result = io.transmit_fast_path_copy_staged(&frame_hdr[..hdr_len], payload, flags(false));
     }
     result
 }
@@ -591,6 +535,14 @@ struct DrainFastTxResult {
     more_runnable: bool,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum DrainStep {
+    Submitted(usize),
+    GsoRefused,
+    TxBlocked,
+    FallbackToCold,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct ActiveFastRx {
     pub(crate) conn_slot: u32,
@@ -830,6 +782,20 @@ pub(crate) struct FastPathState {
     clock_cache: FastPathClockCache,
 }
 
+fn try_vec_clone<T: Clone>(len: usize, val: T) -> Result<Vec<T>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(len).map_err(|_| Error::Capacity)?;
+    v.resize(len, val);
+    Ok(v)
+}
+
+fn try_vec_with<T>(len: usize, f: impl FnMut() -> T) -> Result<Vec<T>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(len).map_err(|_| Error::Capacity)?;
+    v.resize_with(len, f);
+    Ok(v)
+}
+
 impl FastPathState {
     pub(crate) fn try_new(
         max_connections: usize,
@@ -842,98 +808,20 @@ impl FastPathState {
         let delack_ring =
             LazyFastPathDelayedAckRing::new(FAST_PATH_DELACK_MAX_SLOTS).map_err(|_| Error::Capacity)?;
         let handoff = HandoffTracker::try_new(max_connections).map_err(|_| Error::Capacity)?;
-        let mut conn_tx_fifo = Vec::new();
-        conn_tx_fifo
-            .try_reserve_exact(max_connections)
-            .map_err(|_| Error::Capacity)?;
-        conn_tx_fifo.resize(max_connections, ConnTxFifo::default());
-
-        let mut conn_delack_slot = Vec::new();
-        conn_delack_slot
-            .try_reserve_exact(max_connections)
-            .map_err(|_| Error::Capacity)?;
-        conn_delack_slot.resize(max_connections, FAST_PATH_NONE_U16);
-
-        let mut core_to_native = Vec::new();
-        core_to_native
-            .try_reserve_exact(max_connections)
-            .map_err(|_| Error::Capacity)?;
-        core_to_native.resize(max_connections, FastCoreMeta::default());
-
-        let mut native_to_core = Vec::new();
-        native_to_core
-            .try_reserve_exact(max_connections)
-            .map_err(|_| Error::Capacity)?;
-        native_to_core.resize(max_connections, FastNativeMeta::default());
-
-        let mut conn_flow_mark = Vec::new();
-        conn_flow_mark
-            .try_reserve_exact(max_connections)
-            .map_err(|_| Error::Capacity)?;
-        conn_flow_mark.resize(max_connections, 0u64);
-
-        let mut conn_egress_epoch = Vec::new();
-        conn_egress_epoch
-            .try_reserve_exact(max_connections)
-            .map_err(|_| Error::Capacity)?;
-        conn_egress_epoch.resize(max_connections, 0u32);
-
-        let mut conn_fast_path_flags = Vec::new();
-        conn_fast_path_flags
-            .try_reserve_exact(max_connections)
-            .map_err(|_| Error::Capacity)?;
-        conn_fast_path_flags.resize(max_connections, 0u16);
-
-        let mut fast_rx_slots = Vec::new();
-        fast_rx_slots
-            .try_reserve_exact(max_connections)
-            .map_err(|_| Error::Capacity)?;
-        fast_rx_slots.resize(max_connections, FastRxSlot::default());
-
-        let mut small_rx = Vec::new();
-        small_rx
-            .try_reserve_exact(max_connections)
-            .map_err(|_| Error::Capacity)?;
-        small_rx.resize(max_connections, SmallRxEntry::default());
-        let small_rx_pool = SmallRxPool::try_new()?;
-
-        let mut pending_fast_rx = Vec::new();
-        pending_fast_rx
-            .try_reserve_exact(max_connections)
-            .map_err(|_| Error::Capacity)?;
-        pending_fast_rx.resize_with(max_connections, PendingFastRx::default);
-
         let default_send_cap = conn_cfg.send_capacity.min(u32::MAX as usize) as u32;
-        let mut conn_send_cap = Vec::new();
-        conn_send_cap
-            .try_reserve_exact(max_connections)
-            .map_err(|_| Error::Capacity)?;
-        conn_send_cap.resize(max_connections, default_send_cap);
-
-        let mut pending_tx_meta = Vec::new();
-        pending_tx_meta
-            .try_reserve_exact(FAST_PATH_PENDING_TX_SLOTS)
-            .map_err(|_| Error::Capacity)?;
-        pending_tx_meta.resize(FAST_PATH_PENDING_TX_SLOTS, PendingTxMeta::default());
-
-        let mut pending_tx_bufs = Vec::new();
-        pending_tx_bufs
-            .try_reserve_exact(FAST_PATH_PENDING_TX_SLOTS)
-            .map_err(|_| Error::Capacity)?;
-        pending_tx_bufs.resize(FAST_PATH_PENDING_TX_SLOTS, [0u8; FAST_PATH_PENDING_TX_BUF_BYTES]);
 
         Ok(Self {
             retx_ring,
             retx_ring_peak_slots: 0,
-            conn_tx_fifo,
+            conn_tx_fifo: try_vec_clone(max_connections, ConnTxFifo::default())?,
             delack_ring,
-            conn_delack_slot,
-            core_to_native,
-            native_to_core,
-            conn_flow_mark,
+            conn_delack_slot: try_vec_clone(max_connections, FAST_PATH_NONE_U16)?,
+            core_to_native: try_vec_clone(max_connections, FastCoreMeta::default())?,
+            native_to_core: try_vec_clone(max_connections, FastNativeMeta::default())?,
+            conn_flow_mark: try_vec_clone(max_connections, 0u64)?,
             flow_marks_live: 0,
-            conn_egress_epoch,
-            conn_fast_path_flags,
+            conn_egress_epoch: try_vec_clone(max_connections, 0u32)?,
+            conn_fast_path_flags: try_vec_clone(max_connections, 0u16)?,
             write_waiting_live: 0,
             max_connections,
             chunk_pool: FastPathChunkPool::new(),
@@ -947,7 +835,7 @@ impl FastPathState {
             burst_active: false,
             burst_signaled_readable: false,
             in_rx_burst_loop: false,
-            fast_rx_slots,
+            fast_rx_slots: try_vec_clone(max_connections, FastRxSlot::default())?,
             active_fast_rx: [ActiveFastRx::default(); RX_BURST_MAX],
             active_fast_rx_count: 0,
             active_fast_rx_live: 0,
@@ -955,9 +843,9 @@ impl FastPathState {
             burst_now_instant: 0,
             burst_replied_mask: 0,
             burst_immediate_ack_mask: 0,
-            small_rx,
-            small_rx_pool,
-            pending_fast_rx,
+            small_rx: try_vec_clone(max_connections, SmallRxEntry::default())?,
+            small_rx_pool: SmallRxPool::try_new()?,
+            pending_fast_rx: try_vec_with(max_connections, PendingFastRx::default)?,
             pending_fast_rx_count: 0,
             tx_staged_since_flush: 0,
             tx_packet_staged: 0,
@@ -966,9 +854,14 @@ impl FastPathState {
             tx_ipv4_offload,
             pending_tx_mask: [0u64; FAST_PATH_PENDING_TX_WORDS],
             pending_tx_live: 0,
-            pending_tx_meta: pending_tx_meta.into_boxed_slice(),
-            pending_tx_bufs: pending_tx_bufs.into_boxed_slice(),
-            conn_send_cap,
+            pending_tx_meta: try_vec_clone(FAST_PATH_PENDING_TX_SLOTS, PendingTxMeta::default())?
+                .into_boxed_slice(),
+            pending_tx_bufs: try_vec_clone(
+                FAST_PATH_PENDING_TX_SLOTS,
+                [0u8; FAST_PATH_PENDING_TX_BUF_BYTES],
+            )?
+            .into_boxed_slice(),
+            conn_send_cap: try_vec_clone(max_connections, default_send_cap)?,
             pending_tx_spill: Vec::new(),
             pending_imm_acks: VecDeque::new(),
             extract_flights_scratch: Vec::new(),
@@ -979,6 +872,82 @@ impl FastPathState {
             stats: FastPathStats::default(),
             clock_cache: FastPathClockCache::new(),
         })
+    }
+
+    /// Try to copy `bytes` into `small_rx[conn_slot]` (allocating a pool slot, or
+    /// appending in-place when `allow_append` is true). Returns `true` if copied.
+    #[inline]
+    pub(crate) fn try_copybreak_small_rx(
+        &mut self,
+        conn_slot: usize,
+        bytes: &[u8],
+        orig_payload_len: u16,
+        allow_append: bool,
+    ) -> bool {
+        if bytes.len() > SMALL_RX_BYTES || !self.pending_fast_rx[conn_slot].is_empty() {
+            return false;
+        }
+        let seg_truesize = if self.rx_frame_truesize != 0 {
+            self.rx_frame_truesize
+        } else {
+            u32::from(orig_payload_len)
+        };
+        let entry = self.small_rx[conn_slot];
+        if !entry.is_active() {
+            let Some(pslot) = self.small_rx_pool.pop() else {
+                return false;
+            };
+            copy_small_slice(self.small_rx_pool.buf_mut(pslot), bytes);
+            self.small_rx[conn_slot] = SmallRxEntry {
+                pool_slot: pslot,
+                off: 0,
+                end: bytes.len() as u16,
+                segs: 1,
+                truesize: seg_truesize,
+            };
+            self.pending_fast_rx_count += 1;
+            true
+        } else if allow_append {
+            let end = usize::from(entry.end);
+            if end + bytes.len() > SMALL_RX_BYTES {
+                return false;
+            }
+            copy_small_slice(&mut self.small_rx_pool.buf_mut(entry.pool_slot)[end..], bytes);
+            let dst = &mut self.small_rx[conn_slot];
+            dst.end = (end + bytes.len()) as u16;
+            dst.segs = dst.segs.saturating_add(1);
+            dst.truesize = dst.truesize.saturating_add(seg_truesize);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push_pending_fast_rx_frame(&mut self, conn_slot: usize, frame: RxFrame) {
+        if frame.is_empty() {
+            return;
+        }
+        let was_active = self.conn_has_pending_rx(conn_slot);
+        self.pending_fast_rx[conn_slot].push_back(frame);
+        if !was_active {
+            self.pending_fast_rx_count += 1;
+        }
+    }
+
+    /// Clear all active RX burst tracking fields and return the previous
+    /// `active_rx_burst_len` so the caller can invoke `io.release_rx_burst`.
+    #[inline]
+    pub(crate) fn take_and_reset_active_rx_burst(&mut self) -> usize {
+        let n = self.active_rx_burst_len;
+        self.active_fast_rx_count = 0;
+        self.active_fast_rx_live = 0;
+        self.active_rx_burst_len = 0;
+        self.burst_replied_mask = 0;
+        self.burst_immediate_ack_mask = 0;
+        self.burst_signaled_readable = false;
+        self.in_rx_burst_loop = false;
+        n
     }
 
     #[inline(always)]
@@ -1035,6 +1004,45 @@ impl FastPathState {
             return Some(128 + (!self.pending_tx_mask[2]).trailing_zeros() as usize);
         }
         None
+    }
+
+    #[inline(always)]
+    pub(crate) fn store_pending_tx_slot(
+        &mut self,
+        slot_idx: usize,
+        id: ConnId,
+        core_slot: u32,
+        data: &[u8],
+        max_len: usize,
+        now: Instant,
+    ) {
+        debug_assert!(slot_idx < FAST_PATH_PENDING_TX_SLOTS);
+        copy_small_slice(&mut self.pending_tx_bufs[slot_idx], data);
+        self.pending_tx_meta[slot_idx] = PendingTxMeta {
+            generation: id.generation,
+            last_now: now,
+            conn_slot: id.slot as u32,
+            core_slot,
+            len: data.len() as u16,
+            max_len: max_len as u16,
+        };
+        self.pending_tx_mask[slot_idx >> 6] |= 1u64 << (slot_idx & 63);
+        self.pending_tx_live += 1;
+        self.native_to_core[id.slot].pending_tx_idx = slot_idx as u8;
+    }
+
+    #[inline(always)]
+    pub(crate) fn try_alloc_and_store_pending_tx(
+        &mut self,
+        id: ConnId,
+        core_slot: u32,
+        data: &[u8],
+        max_len: usize,
+        now: Instant,
+    ) -> Option<usize> {
+        let slot_idx = self.alloc_free_pending_tx_slot()?;
+        self.store_pending_tx_slot(slot_idx, id, core_slot, data, max_len, now);
+        Some(slot_idx)
     }
 
     #[inline(always)]
@@ -2468,20 +2476,7 @@ impl<P: PacketIo> Network<P> {
     /// `SendBuffer`, and unblock spill draining via `retry_pending_fast_path_handoffs`.
     #[cold]
     #[inline(never)]
-    pub(crate) fn fast_path_sync_or_drop_cold_tcp(
-        &mut self,
-        tcp: ntcp_ip::PlainTcp<'_>,
-        rss_hash: u32,
-    ) -> bool {
-        let tp = tcp.payload();
-        if tp.len() < 4 {
-            return false;
-        }
-        let (src_ip, _) = tcp.addresses();
-        let key = FastPathDemuxKey {
-            peer_ipv4_be: u32::from_ne_bytes(src_ip.octets()),
-            wire_ports: u32::from_be_bytes([tp[0], tp[1], tp[2], tp[3]]).rotate_left(16),
-        };
+    fn fast_path_sync_or_drop_cold_key(&mut self, rss_hash: u32, key: FastPathDemuxKey) -> bool {
         let Some(core_slot) = self.endpoint.fast_path_demux_lookup(0, rss_hash, key) else {
             return false;
         };
@@ -2496,46 +2491,39 @@ impl<P: PacketIo> Network<P> {
         self.fast_path_state_unsynced(core_slot)
     }
 
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn fast_path_sync_or_drop_cold_tcp(
+        &mut self,
+        tcp: ntcp_ip::PlainTcp<'_>,
+        rss_hash: u32,
+    ) -> bool {
+        let tp = tcp.payload();
+        if tp.len() < 4 {
+            return false;
+        }
+        let (src_ip, _) = tcp.addresses();
+        let key = FastPathDemuxKey {
+            peer_ipv4_be: u32::from_ne_bytes(src_ip.octets()),
+            wire_ports: u32::from_be_bytes([tp[0], tp[1], tp[2], tp[3]]).rotate_left(16),
+        };
+        self.fast_path_sync_or_drop_cold_key(rss_hash, key)
+    }
+
     /// Cold guard for general Ethernet fallback ingress (`deliver_promoted_frame`).
     #[cold]
     #[inline(never)]
     pub(crate) fn fast_path_sync_or_drop_cold_raw(&mut self, frame: &[u8]) -> bool {
-        let Some(key) = raw_eth_ipv4_tcp_demux_key(frame) else {
-            return false;
-        };
-        let Some(core_slot) = self.endpoint.fast_path_demux_lookup(0, 0, key) else {
-            return false;
-        };
-        if !self.fast_path_state_unsynced(core_slot) && !self.is_fast_path_handoff_pending(core_slot) {
-            return false;
-        }
-        let _ = self.sync_conn_fast_state_to_cold_with_reason(
-            core_slot,
-            self.now,
-            FastPathExitReason::RxFallback,
-        );
-        self.fast_path_state_unsynced(core_slot)
+        raw_eth_ipv4_tcp_demux_key(frame)
+            .is_some_and(|key| self.fast_path_sync_or_drop_cold_key(0, key))
     }
 
     /// Cold guard for IP-layer ingress (`input` / `SharedFlows::take_handoff`).
     #[cold]
     #[inline(never)]
     pub(crate) fn fast_path_sync_or_drop_cold_ip(&mut self, ip_bytes: &[u8]) -> bool {
-        let Some(key) = raw_ipv4_tcp_demux_key(ip_bytes) else {
-            return false;
-        };
-        let Some(core_slot) = self.endpoint.fast_path_demux_lookup(0, 0, key) else {
-            return false;
-        };
-        if !self.fast_path_state_unsynced(core_slot) && !self.is_fast_path_handoff_pending(core_slot) {
-            return false;
-        }
-        let _ = self.sync_conn_fast_state_to_cold_with_reason(
-            core_slot,
-            self.now,
-            FastPathExitReason::RxFallback,
-        );
-        self.fast_path_state_unsynced(core_slot)
+        raw_ipv4_tcp_demux_key(ip_bytes)
+            .is_some_and(|key| self.fast_path_sync_or_drop_cold_key(0, key))
     }
 
     /// Cold guard for ICMPv4 ingress (`dispatch_processed`, `#270` #2, `#297` §2.1,
@@ -3210,36 +3198,9 @@ impl<P: PacketIo> Network<P> {
         // borrowed slot just cleared.
         self.maybe_release_empty_fast_path_rx_burst();
 
-        if !is_abort {
-            // `#263` §3.2: graceful close MUST NOT emit wire TX from `close()`.
-            // Sync any unpushed/autocorked `pending_tx` and live `conn_tx_fifo`
-            // flights into cold `SendBuffer` non-destructively BEFORE clearing
-            // side-table mappings so the next `drive()` emits data + FIN cleanly.
-            let synced = self.sync_fast_path_conn_to_cold(core);
-            self.set_conn_write_grad_candidate(core_slot as usize, false);
-            if let Some(fast_path) = self.fast_path.as_deref_mut() {
-                let generation = fast_path.native_to_core[conn_slot].generation;
-                fast_path.native_to_core[conn_slot].active = false;
-                let cmeta = &mut fast_path.core_to_native[core_slot as usize];
-                if cmeta.conn_slot == conn_slot as u32 && cmeta.generation == generation {
-                    cmeta.active = false;
-                }
-                if let Some(entry) = fast_path.conn_egress_epoch.get_mut(core_slot as usize) {
-                    *entry = 0;
-                }
-                fast_path.clear_fast_write_waiting(core_slot);
-                if let Some(entry) = fast_path.conn_fast_path_flags.get_mut(core_slot as usize) {
-                    if synced {
-                        *entry = 0;
-                    }
-                }
-            }
-            if synced {
-                self.invalidate_fast_path_slot(core_slot);
-            }
-            return;
-        }
-
+        // `#263` §3.2: graceful close syncs unpushed/in-flight TX to cold BEFORE
+        // clearing side-table mappings; abort discards them cleanly.
+        let synced = is_abort || self.sync_fast_path_conn_to_cold(core);
         self.set_conn_write_grad_candidate(core_slot as usize, false);
         if let Some(fast_path) = self.fast_path.as_deref_mut() {
             let generation = fast_path.native_to_core[conn_slot].generation;
@@ -3251,23 +3212,31 @@ impl<P: PacketIo> Network<P> {
             if let Some(entry) = fast_path.conn_egress_epoch.get_mut(core_slot as usize) {
                 *entry = 0;
             }
-            fast_path.clear_delack_slot(core_slot);
-            fast_path.discard_pending_tx_for_core(core_slot);
-            fast_path.discard_chunk_retx_for_core(core_slot);
-            let _ = fast_path.clear_handoff_pending(core_slot);
-            if let Some(fifo) = fast_path.conn_tx_fifo.get_mut(core_slot as usize)
-                && !fifo.is_empty()
-                && let Some(ring) = fast_path.retx_ring.as_mut()
-            {
-                ring.commit_detach_conn_fifo(fifo);
+            if is_abort {
+                fast_path.clear_delack_slot(core_slot);
+                fast_path.discard_pending_tx_for_core(core_slot);
+                fast_path.discard_chunk_retx_for_core(core_slot);
+                let _ = fast_path.clear_handoff_pending(core_slot);
+                if let Some(fifo) = fast_path.conn_tx_fifo.get_mut(core_slot as usize)
+                    && !fifo.is_empty()
+                    && let Some(ring) = fast_path.retx_ring.as_mut()
+                {
+                    ring.commit_detach_conn_fifo(fifo);
+                }
             }
             fast_path.clear_fast_write_waiting(core_slot);
-            if let Some(entry) = fast_path.conn_fast_path_flags.get_mut(core_slot as usize) {
+            if synced
+                && let Some(entry) = fast_path.conn_fast_path_flags.get_mut(core_slot as usize)
+            {
                 *entry = 0;
             }
         }
-        self.remove_fast_path_flow_mark_for_slot(core_slot);
-        self.invalidate_fast_path_slot(core_slot);
+        if is_abort {
+            self.remove_fast_path_flow_mark_for_slot(core_slot);
+        }
+        if synced {
+            self.invalidate_fast_path_slot(core_slot);
+        }
     }
 
     /// Outlined fast-to-cold sync guard for cold `try_write` / `push_turn` so
@@ -3633,34 +3602,29 @@ impl<P: PacketIo> Network<P> {
                 std::mem::take(&mut fast_path.extract_payload_scratch),
             )
         };
+        let grow_scratch = |v_len: usize, cap: usize| cap.saturating_sub(v_len);
+        let flights_ok = out_flights
+            .try_reserve_exact(grow_scratch(out_flights.len(), flight_cap))
+            .is_ok();
+        let payload_ok = flights_ok
+            && payload_buf
+                .try_reserve_exact(grow_scratch(payload_buf.len(), payload_cap))
+                .is_ok();
+        if !payload_ok {
+            let fast_path = self.fast_path.as_deref_mut().unwrap();
+            fast_path.extract_flights_scratch = out_flights;
+            fast_path.extract_payload_scratch = payload_buf;
+            self.disarm_unused_egress_if_inactive(core, idx);
+            self.endpoint.fast_path_record_graduate_reject(
+                core,
+                FastPathGraduateRejectReason::MemoryPressureOrResource,
+            );
+            return;
+        }
         if out_flights.len() < flight_cap {
-            let extra = flight_cap - out_flights.len();
-            if out_flights.try_reserve_exact(extra).is_err() {
-                let fast_path = self.fast_path.as_deref_mut().unwrap();
-                fast_path.extract_flights_scratch = out_flights;
-                fast_path.extract_payload_scratch = payload_buf;
-                self.disarm_unused_egress_if_inactive(core, idx);
-                self.endpoint.fast_path_record_graduate_reject(
-                    core,
-                    FastPathGraduateRejectReason::MemoryPressureOrResource,
-                );
-                return;
-            }
             out_flights.resize(flight_cap, FastPathExtractedFlight::default());
         }
         if payload_buf.len() < payload_cap {
-            let extra = payload_cap - payload_buf.len();
-            if payload_buf.try_reserve_exact(extra).is_err() {
-                let fast_path = self.fast_path.as_deref_mut().unwrap();
-                fast_path.extract_flights_scratch = out_flights;
-                fast_path.extract_payload_scratch = payload_buf;
-                self.disarm_unused_egress_if_inactive(core, idx);
-                self.endpoint.fast_path_record_graduate_reject(
-                    core,
-                    FastPathGraduateRejectReason::MemoryPressureOrResource,
-                );
-                return;
-            }
             payload_buf.resize(payload_cap, 0u8);
         }
 
@@ -3677,6 +3641,40 @@ impl<P: PacketIo> Network<P> {
         if let Some(count) = count_opt
             && count != 0
         {
+            let slice_seg_mss = |f: &FastPathExtractedFlight| {
+                if f.seg_mss != 0 && f.seg_mss < f.payload_len {
+                    f.seg_mss
+                } else {
+                    0
+                }
+            };
+            let push_chunk_flight = |io: &mut P,
+                                     fast_path: &mut FastPathState,
+                                     f: &FastPathExtractedFlight,
+                                     payload: &[u8],
+                                     allow_heap_fallback: bool|
+             -> bool {
+                fast_path.chunk_pool.ensure_source(|| io.tx_chunk_source());
+                let mut reclaim = || io.reclaim_transmit(usize::MAX);
+                let Ok(spans) = fast_path.chunk_pool.alloc_flight_spans_from_slice(
+                    payload,
+                    allow_heap_fallback,
+                    &mut reclaim,
+                ) else {
+                    return false;
+                };
+                let _ = fast_path.chunk_retx.push_flight(
+                    core_slot,
+                    f.tx_instant,
+                    f.seq_start,
+                    f.seq_end,
+                    u32::from(f.payload_len),
+                    slice_seg_mss(f),
+                    spans,
+                );
+                fast_path.set_conn_has_chunk_retx(core_slot);
+                true
+            };
             let mut used_chunks = false;
             let mut ring_added = false;
             let mut chunk_added = false;
@@ -3693,15 +3691,12 @@ impl<P: PacketIo> Network<P> {
                 let off = f.payload_offset as usize;
                 let len = usize::from(f.payload_len);
                 let payload = &payload_buf[off..off + len];
-                let is_gso = f.seg_mss != 0 && f.seg_mss < f.payload_len;
-                let slice_seg_mss = if is_gso { f.seg_mss } else { 0 };
-                if !used_chunks && !is_gso && len <= FAST_PATH_RETX_SLOT_BYTES {
+                if !used_chunks && slice_seg_mss(f) == 0 && len <= FAST_PATH_RETX_SLOT_BYTES {
                     let fast_path = self.fast_path.as_deref_mut().unwrap();
                     let ring = fast_path.retx_ring.as_mut().expect("initialized above");
                     if ring.next_slot_occupied().is_none() {
-                        let fifo = &mut fast_path.conn_tx_fifo[idx];
                         let _ = ring.alloc_slot_for_conn(
-                            fifo,
+                            &mut fast_path.conn_tx_fifo[idx],
                             core_slot,
                             f.tx_instant,
                             f.seq_start,
@@ -3713,31 +3708,17 @@ impl<P: PacketIo> Network<P> {
                     }
                 }
                 used_chunks = true;
-                let io = &mut self.io;
-                let fast_path = self.fast_path.as_deref_mut().unwrap();
-                fast_path.chunk_pool.ensure_source(|| io.tx_chunk_source());
-                let mut reclaim = || io.reclaim_transmit(usize::MAX);
-                match fast_path
-                    .chunk_pool
-                    .alloc_flight_spans_from_slice(payload, false, &mut reclaim)
-                {
-                    Ok(spans) => {
-                        let _ = fast_path.chunk_retx.push_flight(
-                            core_slot,
-                            f.tx_instant,
-                            f.seq_start,
-                            f.seq_end,
-                            len as u32,
-                            slice_seg_mss,
-                            spans,
-                        );
-                        fast_path.set_conn_has_chunk_retx(core_slot);
-                        chunk_added = true;
-                    }
-                    Err(_) => {
-                        chunk_exhausted = true;
-                        break;
-                    }
+                if push_chunk_flight(
+                    &mut self.io,
+                    self.fast_path.as_deref_mut().unwrap(),
+                    f,
+                    payload,
+                    false,
+                ) {
+                    chunk_added = true;
+                } else {
+                    chunk_exhausted = true;
+                    break;
                 }
             }
 
@@ -3758,18 +3739,12 @@ impl<P: PacketIo> Network<P> {
                     .iter()
                     .map(|f| {
                         let off = f.payload_offset as usize;
-                        let len = usize::from(f.payload_len);
-                        let slice_seg_mss = if f.seg_mss != 0 && f.seg_mss < f.payload_len {
-                            f.seg_mss
-                        } else {
-                            0
-                        };
                         ntcp::FastPathFlightSlice {
                             seq_start: f.seq_start,
                             seq_end: f.seq_end,
-                            payload: &payload_buf[off..off + len],
+                            payload: &payload_buf[off..off + usize::from(f.payload_len)],
                             tx_instant: f.tx_instant,
-                            seg_mss: slice_seg_mss,
+                            seg_mss: slice_seg_mss(f),
                         }
                     })
                     .collect();
@@ -3778,34 +3753,18 @@ impl<P: PacketIo> Network<P> {
                 } else {
                     // Simultaneous DMA-slab + BufferMemory exhaustion: store retx-only
                     // flights via heap fallback (never submitted to NIC DMA).
-                    let io = &mut self.io;
                     let fast_path = self.fast_path.as_deref_mut().unwrap();
-                    fast_path.chunk_pool.ensure_source(|| io.tx_chunk_source());
-                    let mut reclaim = || io.reclaim_transmit(usize::MAX);
                     for f in &out_flights[..count] {
                         let off = f.payload_offset as usize;
-                        let len = usize::from(f.payload_len);
-                        let payload = &payload_buf[off..off + len];
-                        let slice_seg_mss = if f.seg_mss != 0 && f.seg_mss < f.payload_len {
-                            f.seg_mss
-                        } else {
-                            0
-                        };
-                        let spans = fast_path
-                            .chunk_pool
-                            .alloc_flight_spans_from_slice(payload, true, &mut reclaim)
-                            .expect("heap fallback for retx-only graduated flight");
-                        let _ = fast_path.chunk_retx.push_flight(
-                            core_slot,
-                            f.tx_instant,
-                            f.seq_start,
-                            f.seq_end,
-                            len as u32,
-                            slice_seg_mss,
-                            spans,
+                        let ok = push_chunk_flight(
+                            &mut self.io,
+                            fast_path,
+                            f,
+                            &payload_buf[off..off + usize::from(f.payload_len)],
+                            true,
                         );
+                        assert!(ok, "heap fallback for retx-only graduated flight");
                     }
-                    fast_path.set_conn_has_chunk_retx(core_slot);
                     if had_other_chunk_live {
                         fast_path.chunk_retx.note_out_of_order_tx();
                     }
@@ -3983,33 +3942,22 @@ impl<P: PacketIo> Network<P> {
             self.config.tcp.connection.timebase,
             u64::from(fast_path.min_pto_us),
         );
+        let mut deadline_for = |cs: u32, tx_at: Instant| {
+            (!fast_path.is_handoff_pending(cs)).then(|| {
+                self.endpoint
+                    .fast_path_flight_pto_deadline(cs)
+                    .unwrap_or_else(|| tx_at.saturating_add(pto_ticks))
+            })
+        };
         let mut best: Option<Instant> = None;
         if has_ring
             && let Some(ring) = fast_path.retx_ring.as_ref()
-            && let Some(d) = ring.earliest_exact_deadline(|cs, tx_at| {
-                if fast_path.is_handoff_pending(cs) {
-                    return None;
-                }
-                Some(
-                    self.endpoint
-                        .fast_path_flight_pto_deadline(cs)
-                        .unwrap_or_else(|| tx_at.saturating_add(pto_ticks)),
-                )
-            })
+            && let Some(d) = ring.earliest_exact_deadline(&mut deadline_for)
         {
             best = Some(d);
         }
         if has_chunks
-            && let Some(d) = fast_path.chunk_retx.earliest_exact_deadline(|cs, tx_at| {
-                if fast_path.is_handoff_pending(cs) {
-                    return None;
-                }
-                Some(
-                    self.endpoint
-                        .fast_path_flight_pto_deadline(cs)
-                        .unwrap_or_else(|| tx_at.saturating_add(pto_ticks)),
-                )
-            })
+            && let Some(d) = fast_path.chunk_retx.earliest_exact_deadline(&mut deadline_for)
         {
             best = Some(best.map_or(d, |prev| prev.min(d)));
         }
@@ -4038,59 +3986,45 @@ impl<P: PacketIo> Network<P> {
             let handoff = &fast_path.handoff;
             let endpoint = &self.endpoint;
             let mut best_future: Option<Instant> = None;
+            let visit_due = |cs: u32,
+                             due_conns: &mut [u32; MAX_TIMEOUT_PROMOTIONS_PER_BURST],
+                             due_len: &mut usize,
+                             min_deferred: &mut Option<Instant>|
+             -> bool {
+                if let Some(deadline) = endpoint.fast_path_flight_pto_deadline(cs)
+                    && now < deadline
+                {
+                    *min_deferred =
+                        Some((*min_deferred).map_or(deadline, |prev| prev.min(deadline)));
+                    return true;
+                }
+                if !due_conns[..*due_len].contains(&cs) {
+                    due_conns[*due_len] = cs;
+                    *due_len += 1;
+                }
+                *due_len < cap
+            };
             if let Some(ring) = fast_path.retx_ring.as_ref()
                 && ring.live_count() != 0
+                && let Some(d) = ring.scan_floor_expired(
+                    now,
+                    pto_ticks,
+                    |cs| handoff.is_pending(cs),
+                    |cs| visit_due(cs, &mut due_conns, &mut due_len, &mut min_deferred),
+                )
             {
-                let f = ring.scan_floor_expired(
-                    now,
-                    pto_ticks,
-                    |cs| handoff.is_pending(cs),
-                    |cs| {
-                        if let Some(deadline) = endpoint.fast_path_flight_pto_deadline(cs)
-                            && now < deadline
-                        {
-                            min_deferred = Some(match min_deferred {
-                                Some(prev) => prev.min(deadline),
-                                None => deadline,
-                            });
-                            return true;
-                        }
-                        if !due_conns[..due_len].contains(&cs) {
-                            due_conns[due_len] = cs;
-                            due_len += 1;
-                        }
-                        due_len < cap
-                    },
-                );
-                if let Some(d) = f {
-                    best_future = Some(best_future.map_or(d, |prev| prev.min(d)));
-                }
+                best_future = Some(d);
             }
-            if due_len < cap && fast_path.chunk_retx.live_count() != 0 {
-                let f = fast_path.chunk_retx.scan_floor_expired(
+            if due_len < cap
+                && fast_path.chunk_retx.live_count() != 0
+                && let Some(d) = fast_path.chunk_retx.scan_floor_expired(
                     now,
                     pto_ticks,
                     |cs| handoff.is_pending(cs),
-                    |cs| {
-                        if let Some(deadline) = endpoint.fast_path_flight_pto_deadline(cs)
-                            && now < deadline
-                        {
-                            min_deferred = Some(match min_deferred {
-                                Some(prev) => prev.min(deadline),
-                                None => deadline,
-                            });
-                            return true;
-                        }
-                        if !due_conns[..due_len].contains(&cs) {
-                            due_conns[due_len] = cs;
-                            due_len += 1;
-                        }
-                        due_len < cap
-                    },
-                );
-                if let Some(d) = f {
-                    best_future = Some(best_future.map_or(d, |prev| prev.min(d)));
-                }
+                    |cs| visit_due(cs, &mut due_conns, &mut due_len, &mut min_deferred),
+                )
+            {
+                best_future = Some(best_future.map_or(d, |prev| prev.min(d)));
             }
             best_future
         };
@@ -4118,6 +4052,75 @@ impl<P: PacketIo> Network<P> {
             fast_path.pto_deferred_until = next_check.min(max_defer);
         }
         Ok((promoted, blocked))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn promote_due_fast_path_delack_entries(&mut self, now: Instant) -> Result<(usize, bool)> {
+        let mut promoted = 0usize;
+        let mut blocked = false;
+        while promoted < MAX_TIMEOUT_PROMOTIONS_PER_BURST {
+            let core_slot = {
+                let fast_path = self.fast_path.as_deref_mut().unwrap();
+                let Some(ring) = fast_path.delack_ring.as_mut() else {
+                    break;
+                };
+                let Some((cs, dslot)) = ring.pop_due(now) else {
+                    break;
+                };
+                if let Some(entry) = fast_path.conn_delack_slot.get_mut(cs as usize)
+                    && *entry == dslot
+                {
+                    *entry = FAST_PATH_NONE_U16;
+                }
+                cs
+            };
+            if self
+                .endpoint
+                .fast_path_slot_hot(core_slot)
+                .is_some_and(|h| h.fast_ok())
+            {
+                if self.sync_conn_fast_state_and_promote_timeout(core_slot, now, true)? {
+                    promoted += 1;
+                } else {
+                    blocked = true;
+                }
+            }
+        }
+        Ok((promoted, blocked))
+    }
+
+    #[inline]
+    fn check_and_promote_due_fast_path_pto(&mut self, now: Instant) -> Result<(usize, bool)> {
+        if !self
+            .fast_path
+            .as_ref()
+            .is_some_and(|r| r.retx_ring.live_count() != 0 || r.chunk_retx.live_count() != 0)
+        {
+            return Ok((0, false));
+        }
+        let pto_ticks = ticks_from_us(
+            self.config.tcp.connection.timebase,
+            u64::from(self.fast_path.as_ref().unwrap().min_pto_us),
+        );
+        let needs_check = {
+            let fast_path = self.fast_path.as_deref_mut().unwrap();
+            now >= fast_path.pto_deferred_until
+                && (fast_path
+                    .retx_ring
+                    .as_mut()
+                    .is_some_and(|ring| ring.oldest_reached_floor(now, pto_ticks))
+                    || fast_path.chunk_retx.oldest_reached_floor(now, pto_ticks))
+        };
+        if needs_check {
+            core::hint::cold_path();
+            return self.promote_due_fast_path_retx_timeouts(
+                now,
+                pto_ticks,
+                MAX_TIMEOUT_PROMOTIONS_PER_BURST,
+            );
+        }
+        Ok((0, false))
     }
 
     /// Inline 1-byte guard for `Network::drive_inner`: retries memory-blocked
@@ -4148,34 +4151,7 @@ impl<P: PacketIo> Network<P> {
             let _ = self.retry_pending_fast_path_handoffs(now);
         }
         if self.fast_path.as_ref().is_some_and(|r| r.delack_ring.has_due(now)) {
-            let mut promoted = 0usize;
-            while promoted < MAX_TIMEOUT_PROMOTIONS_PER_BURST {
-                let popped = {
-                    let fast_path = self.fast_path.as_deref_mut().unwrap();
-                    let Some(ring) = fast_path.delack_ring.as_mut() else {
-                        break;
-                    };
-                    let Some((core_slot, dslot)) = ring.pop_due(now) else {
-                        break;
-                    };
-                    if let Some(entry) = fast_path.conn_delack_slot.get_mut(core_slot as usize)
-                        && *entry == dslot
-                    {
-                        *entry = FAST_PATH_NONE_U16;
-                    }
-                    core_slot
-                };
-                if self
-                    .endpoint
-                    .fast_path_slot_hot(popped)
-                    .is_some_and(|h| h.fast_ok())
-                    && self
-                        .sync_conn_fast_state_and_promote_timeout(popped, now, true)
-                        .unwrap_or(false)
-                {
-                    promoted += 1;
-                }
-            }
+            let _ = self.promote_due_fast_path_delack_entries(now);
         }
     }
 
@@ -4191,35 +4167,8 @@ impl<P: PacketIo> Network<P> {
 
     #[inline(never)]
     fn drive_promote_due_fast_path_pto_active(&mut self, now: Instant) -> bool {
-        let has_flights = self
-            .fast_path
-            .as_ref()
-            .is_some_and(|r| r.retx_ring.live_count() != 0 || r.chunk_retx.live_count() != 0);
-        if !has_flights {
-            return false;
-        }
-        let timebase = self.config.tcp.connection.timebase;
-        let pto_ticks = ticks_from_us(timebase, u64::from(self.fast_path.as_ref().unwrap().min_pto_us));
-        let needs_check = {
-            let fast_path = self.fast_path.as_deref_mut().unwrap();
-            now >= fast_path.pto_deferred_until
-                && (fast_path
-                    .retx_ring
-                    .as_mut()
-                    .is_some_and(|ring| ring.oldest_reached_floor(now, pto_ticks))
-                    || fast_path.chunk_retx.oldest_reached_floor(now, pto_ticks))
-        };
-        if needs_check {
-            core::hint::cold_path();
-            if let Ok((promoted, _)) = self.promote_due_fast_path_retx_timeouts(
-                now,
-                pto_ticks,
-                MAX_TIMEOUT_PROMOTIONS_PER_BURST,
-            ) {
-                return promoted != 0;
-            }
-        }
-        false
+        self.check_and_promote_due_fast_path_pto(now)
+            .is_ok_and(|(promoted, _)| promoted != 0)
     }
 
     /// Internal: release any active RX burst and remove installed hardware
@@ -4235,7 +4184,6 @@ impl<P: PacketIo> Network<P> {
                 }
                 fast_path.flow_marks_live = 0;
             }
-            let burst_len = fast_path.active_rx_burst_len;
             fast_path.clear_all_pending_tx();
             fast_path.release_all_chunks();
             if !std::thread::panicking() {
@@ -4246,15 +4194,34 @@ impl<P: PacketIo> Network<P> {
                 );
             }
             fast_path.pending_tx_spill.clear();
-            fast_path.active_fast_rx_count = 0;
-            fast_path.active_fast_rx_live = 0;
-            fast_path.active_rx_burst_len = 0;
-            fast_path.burst_replied_mask = 0;
-            fast_path.burst_immediate_ack_mask = 0;
-            fast_path.burst_signaled_readable = false;
-            fast_path.in_rx_burst_loop = false;
+            let burst_len = fast_path.take_and_reset_active_rx_burst();
             if burst_len != 0 {
                 self.io.release_rx_burst(burst_len);
+            }
+        }
+    }
+
+    /// Promote a full active `FastRxSlot` out of the active RX burst into an
+    /// owned payload-trimmed [`RxFrame`].
+    #[inline]
+    fn promote_fast_rx_slot_frame(&mut self, slot: FastRxSlot) -> Result<RxFrame> {
+        let payload_len = usize::from(slot.payload_len);
+        let payload_off = usize::from(slot.frame_payload_off);
+        match self.io.promote_rx_slot(slot.slot_token) {
+            Ok(Some(mut promoted)) if payload_off + payload_len <= promoted.len() => {
+                promoted.advance(payload_off);
+                promoted.truncate(payload_len);
+                Ok(promoted)
+            }
+            Ok(_) => {
+                #[allow(unsafe_code)]
+                // SAFETY: `slot.payload_ptr` is valid inside the active burst.
+                let bytes = unsafe { core::slice::from_raw_parts(slot.payload_ptr, payload_len) };
+                Ok(RxFrame::copy_from_slice(bytes))
+            }
+            Err(error) => {
+                self.maybe_release_empty_fast_path_rx_burst();
+                Err(self.stop_with_error(error))
             }
         }
     }
@@ -4317,34 +4284,7 @@ impl<P: PacketIo> Network<P> {
         }
         fast_path.fast_rx_slots[id.slot].clear();
         fast_path.active_fast_rx_live -= 1;
-        let payload_len = usize::from(slot.payload_len);
-        let payload_off = usize::from(slot.frame_payload_off);
-        let frame = match self.io.promote_rx_slot(slot.slot_token) {
-            Ok(Some(mut promoted)) => {
-                if payload_off + payload_len <= promoted.len() {
-                    promoted.advance(payload_off);
-                    promoted.truncate(payload_len);
-                    promoted
-                } else {
-                    #[allow(unsafe_code)]
-                    // SAFETY: `slot.payload_ptr` is valid inside the active burst.
-                    let bytes =
-                        unsafe { core::slice::from_raw_parts(slot.payload_ptr, payload_len) };
-                    RxFrame::copy_from_slice(bytes)
-                }
-            }
-            Ok(None) => {
-                #[allow(unsafe_code)]
-                // SAFETY: `slot.payload_ptr` is valid inside the active burst
-                // and `promote_rx_slot` did not free ownership.
-                let bytes = unsafe { core::slice::from_raw_parts(slot.payload_ptr, payload_len) };
-                RxFrame::copy_from_slice(bytes)
-            }
-            Err(error) => {
-                self.maybe_release_empty_fast_path_rx_burst();
-                return Err(self.stop_with_error(error));
-            }
-        };
+        let frame = self.promote_fast_rx_slot_frame(slot)?;
         // `#263` §3.3: release active RX burst mbufs immediately once the last
         // borrowed slot is promoted/copied out of the burst.
         self.maybe_release_empty_fast_path_rx_burst();
@@ -4393,136 +4333,82 @@ impl<P: PacketIo> Network<P> {
     /// Callers MUST invoke [`Self::finish_fast_path_rx_burst`] after reading ready
     /// requests (or before the next blocking wait) to flush staged TX replies,
     /// promote any unconsumed fast-RX slots, and bulk-free the burst's mbufs.
-    pub fn drive_fast_path(
+    #[inline(always)]
+    fn retire_fast_path_acked(
+        &mut self,
+        conn_slot: usize,
+        accepted_slot: u32,
+        acked_to: u32,
+        acked_bytes: u32,
+        in_flight_segs: u16,
+    ) {
+        if acked_bytes == 0 {
+            return;
+        }
+        let wake_writer = {
+            let fast_path = self.fast_path.as_deref_mut().unwrap();
+            let fifo = &mut fast_path.conn_tx_fifo[accepted_slot as usize];
+            if let Some(ring) = fast_path.retx_ring.as_mut() {
+                ring.retire_conn_acked(fifo, acked_to, in_flight_segs);
+            }
+            if fast_path.chunk_retx.live_count() != 0 {
+                core::hint::cold_path();
+                fast_path.retire_conn_chunk_acked(accepted_slot, acked_to, in_flight_segs);
+            }
+            fast_path.write_waiting_live != 0
+        };
+        if wake_writer {
+            core::hint::cold_path();
+            self.on_fast_path_ack_write_waiting(conn_slot, accepted_slot);
+        }
+    }
+
+    #[inline(always)]
+    fn begin_fast_path_rx_burst(
         &mut self,
         now: Instant,
-        max_burst: usize,
-        out_ready: &mut [FastPathReadyEvent],
-    ) -> Result<FastPathDriveSummary> {
-        self.running()?;
-        if self.has_active_fast_path_rx_burst() {
-            self.finish_fast_path_rx_burst()?;
-        }
-        self.flush_pending_fast_path_tx_if_any()?;
-        if self.fast_path.is_none() {
-            return Ok(FastPathDriveSummary {
-                slow_work_pending: self.fast_path_slow_work_pending(now),
-                ..Default::default()
-            });
-        }
-        self.set_fast_path_active(true);
-        self.tx_epoch += 1;
-        match advance_clock(
-            &mut self.endpoint,
-            &mut self.empty_reader,
-            &mut self.now,
-            now,
-        ) {
-            Ok(()) => {}
-            Err(error @ Error::Tcp(ntcp::EndpointError::Connection(ntcp::Error::AmbiguousTimeJump))) => {
-                return Err(self.stop_with_cause(error));
-            }
-            Err(error) => return Err(error),
-        }
-
-        let mut summary = FastPathDriveSummary::default();
+        received: usize,
+        signaled_readable: bool,
+    ) -> u32 {
         let timebase = self.config.tcp.connection.timebase;
         let granularity = self.config.tcp.connection.timestamp_granularity;
-        let now_us = {
-            let egress_ok = self.host.fast_path_egress_table().is_some();
-            let fast_path = self.fast_path.as_deref_mut().unwrap();
-            if !egress_ok && fast_path.egress_valid {
-                fast_path.bump_egress_epoch();
-            }
-            fast_path.egress_valid = egress_ok;
-            let us = fast_path.cached_now_us(now, timebase);
-            let _ = fast_path.cached_ts_tick(now, timebase, granularity);
-            us
-        };
-
-        // 0. Retry any connections whose previous cold handoff was blocked by
-        //    memory pressure (1 predicted-not-taken branch on the common path).
-        if self.fast_path_has_handoff_pending() {
-            core::hint::cold_path();
-            let completed = self.retry_pending_fast_path_handoffs(now)?;
-            if completed != 0 || self.fast_path_has_handoff_pending() {
-                summary.slow_work_pending = true;
-            }
+        let egress_ok = self.host.fast_path_egress_table().is_some();
+        let fast_path = self.fast_path.as_deref_mut().unwrap();
+        if !egress_ok && fast_path.egress_valid {
+            fast_path.bump_egress_epoch();
         }
-
-        // 0b. Replay any retained cold packets whose owning connection's output
-        //     reservation has cleared, without perturbing unrelated `FAST_PATH_OK`
-        //     connections or requiring slow `drive(receive > 0)`.
-        if !self.retained.is_empty() {
-            core::hint::cold_path();
-            let (_, delivered) = self.replay_retained_inputs(now, self.retained.len());
-            if delivered != 0 {
-                summary.slow_packets += delivered;
-                summary.slow_work_pending = true;
-            }
-        }
-
-        // 1. O(1) earliest-deadline delayed-ACK check over prior unreplied
-        //    fast-RX requests (each connection carries its own exact ATO from
-        //    `Endpoint::fast_path_delayed_ack_us(slot)`; checking before RX ensures a
-        //    `delayed_ack_us == 0` request arriving in THIS burst still gets a
-        //    chance to piggyback its ACK on the application reply).
-        if self.fast_path.as_ref().unwrap().delack_ring.has_due(now) {
-            core::hint::cold_path();
-            while summary.timeouts_promoted < MAX_TIMEOUT_PROMOTIONS_PER_BURST {
-                let core_slot = {
-                    let fast_path = self.fast_path.as_deref_mut().unwrap();
-                    let Some(ring) = fast_path.delack_ring.as_mut() else {
-                        break;
-                    };
-                    let Some((cs, dslot)) = ring.pop_due(now) else {
-                        break;
-                    };
-                    if let Some(entry) = fast_path.conn_delack_slot.get_mut(cs as usize)
-                        && *entry == dslot
-                    {
-                        *entry = FAST_PATH_NONE_U16;
-                    }
-                    cs
-                };
-                if self
-                    .endpoint
-                    .fast_path_slot_hot(core_slot)
-                    .is_some_and(|h| h.fast_ok())
-                {
-                    if self.sync_conn_fast_state_and_promote_timeout(core_slot, now, true)? {
-                        summary.timeouts_promoted += 1;
-                    } else {
-                        summary.slow_work_pending = true;
-                    }
-                }
-            }
-        }
-
-        // 2. Drain a bounded RX burst BEFORE checking TX PTO timeouts so ACKs
-        //    already present in the NIC ring retire their `FastPathRetxRing` slots first.
-        let burst_cap = max_burst.min(out_ready.len()).min(RX_BURST_MAX);
-        let mut slots = [RxBurstSlot::default(); RX_BURST_MAX];
-        let received = if burst_cap != 0 {
-            match self.io.receive_rx_burst(&mut slots[..burst_cap]) {
-                Ok(n) => n,
-                Err(error) => return Err(self.stop_with_error(error)),
-            }
-        } else {
-            0
-        };
+        fast_path.egress_valid = egress_ok;
         if received != 0 {
-            let fast_path = self.fast_path.as_deref_mut().unwrap();
             fast_path.active_rx_burst_len = received;
             fast_path.active_fast_rx_count = 0;
             fast_path.active_fast_rx_live = 0;
             fast_path.burst_now_instant = now;
             fast_path.burst_replied_mask = 0;
             fast_path.burst_immediate_ack_mask = 0;
-            fast_path.burst_signaled_readable = false;
+            fast_path.burst_signaled_readable = signaled_readable;
             fast_path.in_rx_burst_loop = true;
         }
+        let us = fast_path.cached_now_us(now, timebase);
+        let _ = fast_path.cached_ts_tick(now, timebase, granularity);
+        us
+    }
 
+    /// Shared hot RX burst loop for both explicit [`Self::drive_fast_path`]
+    /// (`EXPLICIT = true`) and transparent [`Self::drive_rx_burst_fast_path`]
+    /// (`EXPLICIT = false`). Zero-overhead monomorphized via `#[inline(always)]`.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn drive_rx_burst_core<const EXPLICIT: bool>(
+        &mut self,
+        slots: &[RxBurstSlot],
+        now: Instant,
+        now_us: u32,
+        mut out_ready: Option<&mut [FastPathReadyEvent]>,
+        mut summary: Option<&mut FastPathDriveSummary>,
+        mut receive_work: Option<&mut usize>,
+        mut report: Option<&mut DriveReport>,
+    ) -> Result<()> {
+        let received = slots.len();
         let Link::Ethernet { local_mac, .. } = self.config.link else {
             unreachable!("RPC fast path requires Ethernet link")
         };
@@ -4531,9 +4417,6 @@ impl<P: PacketIo> Network<P> {
         };
         let local_ipv4_be = u32::from_ne_bytes(local_ipv4.octets());
 
-        // 3. Process each packet in the burst with 2-ahead RX data prefetch and
-        //    1-ahead `HotFastPathConn` / `FastPathDemuxTable` prefetch (A2).
-        let loop_res: Result<()> = (|| {
         let mut i = 0usize;
         while i < received {
             if i + 2 < received {
@@ -4583,8 +4466,10 @@ impl<P: PacketIo> Network<P> {
             }
 
             let slot = slots[i];
-            summary.rx_packets += 1;
-            self.counters.received += 1;
+            if EXPLICIT {
+                summary.as_deref_mut().unwrap().rx_packets += 1;
+                self.counters.received += 1;
+            }
             let mut rx_classified = false;
 
             if !slot.data.is_null() && slot.len >= (FAST_PATH_ETH_IPV4_LEN + 20) as u16 {
@@ -4624,9 +4509,8 @@ impl<P: PacketIo> Network<P> {
                             .fast_path_demux_lookup(slot.fdir_mark, slot.rss_hash, key)
                     {
                         rx_classified = true;
-                        // A1: flat 32 B lookup — zero touch of 224 B `Endpoint::Slot`,
-                        // `core_slots`, or cold `self.connections[conn_slot]`.
-                        let core_meta = self.fast_path.as_ref().unwrap().core_to_native[core_slot as usize];
+                        let core_meta =
+                            self.fast_path.as_ref().unwrap().core_to_native[core_slot as usize];
                         if !core_meta.active {
                             core::hint::cold_path();
                             self.fast_path.as_deref_mut().unwrap().stats.rx_slot_fallback += 1;
@@ -4648,7 +4532,12 @@ impl<P: PacketIo> Network<P> {
                                     FastPathExitReason::RxFallback,
                                 )? && self.fast_path_state_unsynced(core_slot)
                                 {
-                                    summary.slow_work_pending = true;
+                                    if EXPLICIT {
+                                        summary.as_deref_mut().unwrap().slow_work_pending = true;
+                                    } else {
+                                        *receive_work.as_deref_mut().unwrap() += 1;
+                                        report.as_deref_mut().unwrap().received += 1;
+                                    }
                                     i += 1;
                                     continue;
                                 }
@@ -4676,40 +4565,13 @@ impl<P: PacketIo> Network<P> {
                                                 <= usize::from(slot.len)
                                         );
                                         let generation = core_meta.generation;
-                                        let record = core_meta.record();
-                                        if acked_bytes != 0 {
-                                            let wake_writer = {
-                                                let fast_path = self.fast_path.as_deref_mut().unwrap();
-                                                let fifo = &mut fast_path.conn_tx_fifo
-                                                    [accepted_slot as usize];
-                                                if let Some(ring) = fast_path.retx_ring.as_mut() {
-                                                    ring.retire_conn_acked(
-                                                        fifo,
-                                                        acked_to,
-                                                        in_flight_segs,
-                                                    );
-                                                }
-                                                if fast_path.chunk_retx.live_count() != 0 {
-                                                    core::hint::cold_path();
-                                                    fast_path.retire_conn_chunk_acked(
-                                                        accepted_slot,
-                                                        acked_to,
-                                                        in_flight_segs,
-                                                    );
-                                                }
-                                                fast_path.write_waiting_live != 0
-                                            };
-                                            if wake_writer {
-                                                core::hint::cold_path();
-                                                self.on_fast_path_ack_write_waiting(
-                                                    conn_slot,
-                                                    accepted_slot,
-                                                );
-                                            }
-                                        }
-                                        // Pipelined multi-segment RX within one burst:
-                                        // spill the older active slot to `pending_fast_rx`
-                                        // while keeping `FAST_PATH_OK` armed!
+                                        self.retire_fast_path_acked(
+                                            conn_slot,
+                                            accepted_slot,
+                                            acked_to,
+                                            acked_bytes,
+                                            in_flight_segs,
+                                        );
                                         if self.fast_path.as_ref().unwrap().fast_rx_slots[conn_slot]
                                             .is_active()
                                         {
@@ -4718,8 +4580,6 @@ impl<P: PacketIo> Network<P> {
                                         }
                                         let emit_new_idx = {
                                             let fast_path = self.fast_path.as_deref_mut().unwrap();
-                                            // A3: defer `delack_ring` arming until
-                                            // `finish_fast_path_rx_burst` for unreplied slots.
                                             if fast_path.delack_ring.live_count() != 0 {
                                                 fast_path.clear_delack_slot(accepted_slot);
                                             }
@@ -4735,49 +4595,58 @@ impl<P: PacketIo> Network<P> {
                                             fast_path.active_fast_rx_live += 1;
                                             let existing_bidx =
                                                 fast_path.native_to_core[conn_slot].burst_idx;
-                                            if existing_bidx == u8::MAX {
-                                                let bidx = fast_path.active_fast_rx_count;
-                                                fast_path.active_fast_rx[bidx] = ActiveFastRx {
+                                            let (bidx, is_new) = if existing_bidx == u8::MAX {
+                                                let b = fast_path.active_fast_rx_count;
+                                                fast_path.active_fast_rx[b] = ActiveFastRx {
                                                     conn_slot: conn_slot as u32,
                                                     core_slot: accepted_slot,
                                                 };
                                                 fast_path.native_to_core[conn_slot].burst_idx =
-                                                    bidx as u8;
-                                                fast_path.active_fast_rx_count = bidx + 1;
-                                                if need_immediate_ack {
-                                                    fast_path.burst_immediate_ack_mask |= 1u64 << bidx;
-                                                }
-                                                Ok(bidx)
+                                                    b as u8;
+                                                fast_path.active_fast_rx_count = b + 1;
+                                                (b, true)
                                             } else {
-                                                let bidx = usize::from(existing_bidx);
-                                                if need_immediate_ack {
-                                                    fast_path.burst_immediate_ack_mask |= 1u64 << bidx;
-                                                }
-                                                Err(bidx)
+                                                (usize::from(existing_bidx), false)
+                                            };
+                                            if need_immediate_ack {
+                                                fast_path.burst_immediate_ack_mask |= 1u64 << bidx;
                                             }
+                                            if is_new { Ok(bidx) } else { Err(bidx) }
                                         };
-                                        self.clear_empty_reader_slot(conn_slot);
-                                        match emit_new_idx {
-                                            Ok(bidx) => {
-                                                debug_assert_eq!(bidx, summary.fast_ready);
-                                                out_ready[bidx] = FastPathReadyEvent {
-                                                    conn_id: ConnId {
-                                                        instance: self.instance,
-                                                        slot: conn_slot,
-                                                        generation,
-                                                    },
-                                                    record,
-                                                    payload_len,
-                                                };
-                                                summary.fast_ready += 1;
+                                        if EXPLICIT {
+                                            self.clear_empty_reader_slot(conn_slot);
+                                            let out = out_ready.as_deref_mut().unwrap();
+                                            let sum = summary.as_deref_mut().unwrap();
+                                            match emit_new_idx {
+                                                Ok(bidx) => {
+                                                    debug_assert_eq!(bidx, sum.fast_ready);
+                                                    out[bidx] = FastPathReadyEvent {
+                                                        conn_id: ConnId {
+                                                            instance: self.instance,
+                                                            slot: conn_slot,
+                                                            generation,
+                                                        },
+                                                        record: core_meta.record(),
+                                                        payload_len,
+                                                    };
+                                                    sum.fast_ready += 1;
+                                                }
+                                                Err(bidx) => {
+                                                    out[bidx].payload_len = out[bidx]
+                                                        .payload_len
+                                                        .saturating_add(payload_len);
+                                                }
                                             }
-                                            Err(bidx) => {
-                                                // Deduplicate `out_ready` per connection within
-                                                // one burst so epoll never sees duplicate EPOLLIN.
-                                                out_ready[bidx].payload_len = out_ready[bidx]
-                                                    .payload_len
-                                                    .saturating_add(payload_len);
+                                        } else {
+                                            if let Some(conn) =
+                                                self.connections[conn_slot].value.as_mut()
+                                            {
+                                                conn.pending_events |= READABLE;
+                                                self.ready.push(conn_slot);
                                             }
+                                            self.clear_empty_reader_slot(conn_slot);
+                                            *receive_work.as_deref_mut().unwrap() += 1;
+                                            report.as_deref_mut().unwrap().received += 1;
                                         }
                                         i += 1;
                                         continue;
@@ -4789,37 +4658,19 @@ impl<P: PacketIo> Network<P> {
                                         in_flight_segs,
                                         ..
                                     } => {
-                                        if acked_bytes != 0 {
-                                            let wake_writer = {
-                                                let fast_path = self.fast_path.as_deref_mut().unwrap();
-                                                let fifo = &mut fast_path.conn_tx_fifo
-                                                    [accepted_slot as usize];
-                                                if let Some(ring) = fast_path.retx_ring.as_mut() {
-                                                    ring.retire_conn_acked(
-                                                        fifo,
-                                                        acked_to,
-                                                        in_flight_segs,
-                                                    );
-                                                }
-                                                if fast_path.chunk_retx.live_count() != 0 {
-                                                    core::hint::cold_path();
-                                                    fast_path.retire_conn_chunk_acked(
-                                                        accepted_slot,
-                                                        acked_to,
-                                                        in_flight_segs,
-                                                    );
-                                                }
-                                                fast_path.write_waiting_live != 0
-                                            };
-                                            if wake_writer {
-                                                core::hint::cold_path();
-                                                self.on_fast_path_ack_write_waiting(
-                                                    conn_slot,
-                                                    accepted_slot,
-                                                );
-                                            }
+                                        self.retire_fast_path_acked(
+                                            conn_slot,
+                                            accepted_slot,
+                                            acked_to,
+                                            acked_bytes,
+                                            in_flight_segs,
+                                        );
+                                        if EXPLICIT {
+                                            summary.as_deref_mut().unwrap().fast_acks += 1;
+                                        } else {
+                                            *receive_work.as_deref_mut().unwrap() += 1;
+                                            report.as_deref_mut().unwrap().received += 1;
                                         }
-                                        summary.fast_acks += 1;
                                         i += 1;
                                         continue;
                                     }
@@ -4833,9 +4684,13 @@ impl<P: PacketIo> Network<P> {
                                             FastPathExitReason::RxFallback,
                                         )? && self.fast_path_state_unsynced(core_slot)
                                         {
-                                            // Cold handoff blocked (e.g., memory pressure):
-                                            // never feed an unsynced cold `Connection`.
-                                            summary.slow_work_pending = true;
+                                            if EXPLICIT {
+                                                summary.as_deref_mut().unwrap().slow_work_pending =
+                                                    true;
+                                            } else {
+                                                *receive_work.as_deref_mut().unwrap() += 1;
+                                                report.as_deref_mut().unwrap().received += 1;
+                                            }
                                             i += 1;
                                             continue;
                                         }
@@ -4847,32 +4702,124 @@ impl<P: PacketIo> Network<P> {
                 }
             }
 
-            // Slow/non-fast packet: outline the entire slow/GRO fallback so
-            // `BatchSegments` stack frames and register pressure never inflate
-            // `drive_fast_path`'s hot loop.
             core::hint::cold_path();
             if !rx_classified {
                 self.fast_path.as_deref_mut().unwrap().stats.rx_native_non_fast += 1;
             }
-            i += self.drive_fast_path_slow_from_burst(&slots[..received], i, now, &mut summary)?;
+            let consumed = self.drive_fast_path_slow_from_burst_inner(slots, i, now)?;
+            if EXPLICIT {
+                let sum = summary.as_deref_mut().unwrap();
+                sum.rx_packets += consumed - 1;
+                self.counters.received += (consumed - 1) as u64;
+                sum.slow_packets += consumed;
+                sum.slow_work_pending = true;
+            } else {
+                *receive_work.as_deref_mut().unwrap() += consumed;
+                report.as_deref_mut().unwrap().received += consumed;
+            }
+            i += consumed;
         }
         Ok(())
-        })();
+    }
+
+    pub fn drive_fast_path(
+        &mut self,
+        now: Instant,
+        max_burst: usize,
+        out_ready: &mut [FastPathReadyEvent],
+    ) -> Result<FastPathDriveSummary> {
+        self.running()?;
+        if self.has_active_fast_path_rx_burst() {
+            self.finish_fast_path_rx_burst()?;
+        }
+        self.flush_pending_fast_path_tx_if_any()?;
+        if self.fast_path.is_none() {
+            return Ok(FastPathDriveSummary {
+                slow_work_pending: self.fast_path_slow_work_pending(now),
+                ..Default::default()
+            });
+        }
+        self.set_fast_path_active(true);
+        self.tx_epoch += 1;
+        self.advance_fast_path_clock_raw(now)?;
+
+        let mut summary = FastPathDriveSummary::default();
+        let now_us = self.begin_fast_path_rx_burst(now, 0, false);
+
+        // 0. Retry any connections whose previous cold handoff was blocked by
+        //    memory pressure (1 predicted-not-taken branch on the common path).
+        if self.fast_path_has_handoff_pending() {
+            core::hint::cold_path();
+            let completed = self.retry_pending_fast_path_handoffs(now)?;
+            if completed != 0 || self.fast_path_has_handoff_pending() {
+                summary.slow_work_pending = true;
+            }
+        }
+
+        // 0b. Replay any retained cold packets whose owning connection's output
+        //     reservation has cleared.
+        if !self.retained.is_empty() {
+            core::hint::cold_path();
+            let (_, delivered) = self.replay_retained_inputs(now, self.retained.len());
+            if delivered != 0 {
+                summary.slow_packets += delivered;
+                summary.slow_work_pending = true;
+            }
+        }
+
+        // 1. O(1) earliest-deadline delayed-ACK check over prior unreplied requests.
+        if self.fast_path.as_ref().unwrap().delack_ring.has_due(now) {
+            core::hint::cold_path();
+            let (promoted, blocked) = self.promote_due_fast_path_delack_entries(now)?;
+            summary.timeouts_promoted += promoted;
+            if blocked {
+                summary.slow_work_pending = true;
+            }
+        }
+
+        // 2. Drain a bounded RX burst BEFORE checking TX PTO timeouts so ACKs
+        //    already present in the NIC ring retire their `FastPathRetxRing` slots first.
+        let burst_cap = max_burst.min(out_ready.len()).min(RX_BURST_MAX);
+        let mut slots = [RxBurstSlot::default(); RX_BURST_MAX];
+        let received = if burst_cap != 0 {
+            match self.io.receive_rx_burst(&mut slots[..burst_cap]) {
+                Ok(n) => n,
+                Err(error) => return Err(self.stop_with_error(error)),
+            }
+        } else {
+            0
+        };
+        if received != 0 {
+            let fast_path = self.fast_path.as_deref_mut().unwrap();
+            fast_path.active_rx_burst_len = received;
+            fast_path.active_fast_rx_count = 0;
+            fast_path.active_fast_rx_live = 0;
+            fast_path.burst_now_instant = now;
+            fast_path.burst_replied_mask = 0;
+            fast_path.burst_immediate_ack_mask = 0;
+            fast_path.burst_signaled_readable = false;
+            fast_path.in_rx_burst_loop = true;
+        }
+
+        // 3. Process each packet in the burst via shared monomorphized RX core.
+        let loop_res = self.drive_rx_burst_core::<true>(
+            &slots[..received],
+            now,
+            now_us,
+            Some(out_ready),
+            Some(&mut summary),
+            None,
+            None,
+        );
         if received != 0 {
             self.fast_path.as_deref_mut().unwrap().in_rx_burst_loop = false;
         }
         if let Err(err) = loop_res {
-            let release_len = {
-                let fast_path = self.fast_path.as_deref_mut().unwrap();
-                let n = fast_path.active_rx_burst_len;
-                fast_path.active_fast_rx_count = 0;
-                fast_path.active_fast_rx_live = 0;
-                fast_path.active_rx_burst_len = 0;
-                fast_path.burst_replied_mask = 0;
-                fast_path.burst_immediate_ack_mask = 0;
-                fast_path.burst_signaled_readable = false;
-                n
-            };
+            let release_len = self
+                .fast_path
+                .as_deref_mut()
+                .unwrap()
+                .take_and_reset_active_rx_burst();
             if release_len != 0 {
                 self.io.release_rx_burst(release_len);
             }
@@ -4890,53 +4837,20 @@ impl<P: PacketIo> Network<P> {
         }
 
         // 4. O(1) FIFO oldest-bit TX PTO timeout check over `FastPathRetxRing` and
-        //    `ChunkRetxTable` after draining the RX burst so already-arrived ACKs
-        //    retire first. Gated against exact RFC 8985 §7.2 / RFC 6298 §5.3
-        //    `fast_path_flight_pto_deadline` on the cold path so live progressing
-        //    pipelined flows never spuriously promote.
-        if self
-            .fast_path
-            .as_ref()
-            .is_some_and(|r| r.retx_ring.live_count() != 0 || r.chunk_retx.live_count() != 0)
-        {
-            let pto_ticks = ticks_from_us(timebase, u64::from(self.fast_path.as_ref().unwrap().min_pto_us));
-            let needs_check = {
-                let fast_path = self.fast_path.as_deref_mut().unwrap();
-                now >= fast_path.pto_deferred_until
-                    && (fast_path
-                        .retx_ring
-                        .as_mut()
-                        .is_some_and(|ring| ring.oldest_reached_floor(now, pto_ticks))
-                        || fast_path.chunk_retx.oldest_reached_floor(now, pto_ticks))
-            };
-            if needs_check {
-                core::hint::cold_path();
-                let (promoted, pending_blocked) = self.promote_due_fast_path_retx_timeouts(
-                    now,
-                    pto_ticks,
-                    MAX_TIMEOUT_PROMOTIONS_PER_BURST,
-                )?;
-                summary.timeouts_promoted += promoted;
-                if pending_blocked {
-                    summary.slow_work_pending = true;
-                }
-            }
-        }
-        if summary.timeouts_promoted > 0 {
+        //    `ChunkRetxTable` after draining the RX burst.
+        let (pto_promoted, pending_blocked) = self.check_and_promote_due_fast_path_pto(now)?;
+        summary.timeouts_promoted += pto_promoted;
+        if pending_blocked || summary.timeouts_promoted > 0 {
             summary.slow_work_pending = true;
         }
 
-        // If the burst produced no active fast-RX slots (e.g., pure ACKs and/or
-        // promoted slow packets only), bulk-release the burst immediately.
+        // If the burst produced no active fast-RX slots, bulk-release immediately.
         if received != 0 && self.fast_path.as_ref().is_some_and(|r| r.active_fast_rx_live == 0) {
-            let fast_path = self.fast_path.as_deref_mut().unwrap();
-            let burst_len = fast_path.active_rx_burst_len;
-            fast_path.active_fast_rx_count = 0;
-            fast_path.active_rx_burst_len = 0;
-            fast_path.burst_replied_mask = 0;
-            fast_path.burst_immediate_ack_mask = 0;
-            fast_path.burst_signaled_readable = false;
-            fast_path.in_rx_burst_loop = false;
+            let burst_len = self
+                .fast_path
+                .as_deref_mut()
+                .unwrap()
+                .take_and_reset_active_rx_burst();
             if burst_len != 0 {
                 self.io.release_rx_burst(burst_len);
             }
@@ -4954,25 +4868,23 @@ impl<P: PacketIo> Network<P> {
         Ok(summary)
     }
 
-    /// Out-of-line slow/bulk RX fallback for `drive_fast_path`: tries consecutive
-    /// same-flow batching (`deliver_burst_slow_run`) when the next slot shares
-    /// the 4-tuple, otherwise promotes the single slow slot.
+    /// Out-of-line slow/bulk RX fallback for both `drive_fast_path` and
+    /// `drive_rx_burst_fast_path`: tries consecutive same-flow batching
+    /// (`deliver_burst_slow_run`) when the next slot shares the 4-tuple,
+    /// otherwise promotes the single slow slot. Returns slots consumed.
     #[cold]
     #[inline(never)]
-    fn drive_fast_path_slow_from_burst(
+    fn drive_fast_path_slow_from_burst_inner(
         &mut self,
         slots: &[RxBurstSlot],
         index: usize,
         now: Instant,
-        summary: &mut FastPathDriveSummary,
     ) -> Result<usize> {
         if index + 1 < slots.len()
             && crate::driver::burst_pair_may_batch(slots[index], slots[index + 1])
         {
             // Capture pure-ACK graduation metadata from `slots[index]` BEFORE
-            // `deliver_burst_slow_run` promotes or frees any burst slot mbuf
-            // (every slot in a same-flow run shares the 4-tuple; never read
-            // `slots[..].data` after `deliver_burst_slow_run` returns!).
+            // `deliver_burst_slow_run` promotes or frees any burst slot mbuf.
             let first_slot = slots[index];
             let pure_ack_grad = if !first_slot.data.is_null() {
                 #[allow(unsafe_code)]
@@ -5000,16 +4912,10 @@ impl<P: PacketIo> Network<P> {
                         self.endpoint.fast_path_demux_lookup(fdir_mark, rss_hash, key);
                     self.maybe_graduate_pure_ack_flow(target_core_slot, Some(key));
                 }
-                summary.rx_packets += consumed - 1;
-                self.counters.received += (consumed - 1) as u64;
-                summary.slow_packets += consumed;
-                summary.slow_work_pending = true;
                 return Ok(consumed);
             }
         }
         self.drive_fast_path_slow_slot(slots[index], now)?;
-        summary.slow_packets += 1;
-        summary.slow_work_pending = true;
         Ok(1)
     }
 
@@ -5047,19 +4953,9 @@ impl<P: PacketIo> Network<P> {
                 .fast_path_demux_lookup(slot.fdir_mark, slot.rss_hash, key)
         });
         if let Some(core_slot) = target_core_slot {
-            let needs_sync = self
-                .endpoint
-                .fast_path_slot_hot(core_slot)
-                .is_some_and(|h| h.fast_ok())
+            let needs_sync = self.fast_path_state_unsynced(core_slot)
                 || self.fast_path.as_ref().is_some_and(|r| {
-                    let idx = core_slot as usize;
-                    r.is_handoff_pending(core_slot)
-                        || r.conn_has_pending_tx(core_slot)
-                        || r.conn_has_unsent_tx(core_slot)
-                        || r.conn_tx_fifo.get(idx).is_some_and(|f| !f.is_empty())
-                        || r.core_to_native
-                            .get(idx)
-                            .is_some_and(|m| m.active && self.has_fast_path_rx_slot(m.conn_slot as usize))
+                    r.is_handoff_pending(core_slot) || r.conn_has_unsent_tx(core_slot)
                 });
             if needs_sync
                 && !self.sync_conn_fast_state_to_cold_with_reason(
@@ -5098,53 +4994,40 @@ impl<P: PacketIo> Network<P> {
         target_core_slot: Option<u32>,
         raw_key: Option<FastPathDemuxKey>,
     ) {
+        let live_core_at = |idx: usize| -> Option<ntcp::ConnectionId> {
+            let cmeta = self
+                .fast_path
+                .as_ref()
+                .and_then(|r| r.core_to_native.get(idx).copied())?;
+            if !cmeta.active {
+                return None;
+            }
+            let slot_entry = self.connections.get(cmeta.conn_slot as usize)?;
+            if slot_entry.generation != cmeta.generation {
+                return None;
+            }
+            let conn = slot_entry.value.as_ref()?;
+            (!conn.close_requested && !conn.abort_requested && !conn.released).then_some(conn.core)
+        };
         let grad_core = target_core_slot
-            .and_then(|core_slot| {
-                let cmeta = self
-                    .fast_path
-                    .as_ref()
-                    .and_then(|r| r.core_to_native.get(core_slot as usize).copied())?;
-                if !cmeta.active {
-                    return None;
-                }
-                let slot_entry = self.connections.get(cmeta.conn_slot as usize)?;
-                if slot_entry.generation != cmeta.generation {
-                    return None;
-                }
-                let conn = slot_entry.value.as_ref()?;
-                (!conn.close_requested && !conn.abort_requested && !conn.released)
-                    .then_some(conn.core)
-            })
+            .and_then(|core_slot| live_core_at(core_slot as usize))
             .or_else(|| {
-                // First-time graduation on pure ACK (e.g. `delayed_ack_us == 0`,
-                // `adaptive_ack` quick phase, or initial batched ACK run before
-                // the connection was ever inserted into `fast_path_demux`).
                 let key = raw_key?;
                 let IpAddr::V4(local_ip) = self.config.local_address else {
                     return None;
                 };
-                let local_port = (key.wire_ports >> 16) as u16;
-                let remote_port = (key.wire_ports & 0xffff) as u16;
-                let peer_ip = std::net::Ipv4Addr::from(key.peer_ipv4_be.to_ne_bytes());
                 let tuple = ntcp::Tuple {
-                    local: std::net::SocketAddr::new(IpAddr::V4(local_ip), local_port),
-                    remote: std::net::SocketAddr::new(IpAddr::V4(peer_ip), remote_port),
+                    local: std::net::SocketAddr::new(
+                        IpAddr::V4(local_ip),
+                        (key.wire_ports >> 16) as u16,
+                    ),
+                    remote: std::net::SocketAddr::new(
+                        IpAddr::V4(std::net::Ipv4Addr::from(key.peer_ipv4_be.to_ne_bytes())),
+                        (key.wire_ports & 0xffff) as u16,
+                    ),
                 };
                 let core = self.endpoint.connection_id(tuple)?;
-                let cmeta = self
-                    .fast_path
-                    .as_ref()
-                    .and_then(|r| r.core_to_native.get(core.index()).copied())?;
-                if !cmeta.active {
-                    return None;
-                }
-                let slot_entry = self.connections.get(cmeta.conn_slot as usize)?;
-                if slot_entry.generation != cmeta.generation {
-                    return None;
-                }
-                let conn = slot_entry.value.as_ref()?;
-                (!conn.close_requested && !conn.abort_requested && !conn.released)
-                    .then_some(conn.core)
+                live_core_at(core.index())
             });
         if let Some(core) = grad_core {
             self.clear_conn_reject_logged(core.index());
@@ -5239,46 +5122,67 @@ impl<P: PacketIo> Network<P> {
         Some(self.try_read_fast_rx_partial_slot(id, out))
     }
 
+    /// Spill the unread tail `[consumed..]` of an active burst `FastRxSlot` into
+    /// copybreak `small_rx` (or promoted `pending_fast_rx`) and release empty burst.
+    /// Returns `true` if unread bytes remain queued.
+    #[cold]
+    #[inline(never)]
+    fn spill_active_fast_rx_tail(
+        &mut self,
+        conn_slot: usize,
+        slot: FastRxSlot,
+        consumed: usize,
+    ) -> bool {
+        let payload_len = usize::from(slot.payload_len);
+        #[allow(unsafe_code)]
+        // SAFETY: `slot` is active inside the current RX burst and `consumed < payload_len`.
+        let tail_bytes =
+            unsafe { core::slice::from_raw_parts(slot.payload_ptr, payload_len) };
+        let copied_tail = {
+            let fast_path = self.fast_path.as_deref_mut().unwrap();
+            let ok = fast_path.try_copybreak_small_rx(
+                conn_slot,
+                &tail_bytes[consumed..payload_len],
+                slot.payload_len,
+                false,
+            );
+            fast_path.fast_rx_slots[conn_slot].clear();
+            fast_path.active_fast_rx_live -= 1;
+            ok
+        };
+        if copied_tail {
+            self.maybe_release_empty_fast_path_rx_burst();
+            return true;
+        }
+        let tail = self.promote_partial_fast_rx_frame(slot, consumed);
+        // `#263` §3.3: release active RX burst mbufs AFTER `promote_partial_fast_rx_frame`
+        // finishes reading/promoting `slot`.
+        self.maybe_release_empty_fast_path_rx_burst();
+        if let Some(frame) = tail
+            && !frame.is_empty()
+        {
+            self.fast_path
+                .as_deref_mut()
+                .unwrap()
+                .push_pending_fast_rx_frame(conn_slot, frame);
+            return true;
+        }
+        false
+    }
+
     #[cold]
     #[inline(never)]
     fn try_read_fast_rx_partial_slot(&mut self, id: ConnId, out: &mut [u8]) -> usize {
         let take = out.len();
-        let (slot, copied_tail) = {
+        let slot = {
             let fast_path = self.fast_path.as_deref_mut().unwrap();
             let s = fast_path.fast_rx_slots[id.slot];
-            let payload_len = usize::from(s.payload_len);
             #[allow(unsafe_code)]
-            // SAFETY: `s` is active inside the current RX burst and `take < payload_len`.
-            let src = unsafe { core::slice::from_raw_parts(s.payload_ptr, payload_len) };
+            // SAFETY: `s` is active inside the current RX burst and `take < s.payload_len`.
+            let src = unsafe { core::slice::from_raw_parts(s.payload_ptr, usize::from(s.payload_len)) };
             out.copy_from_slice(&src[..take]);
-            let rem_len = payload_len - take;
-            let copied_tail = if rem_len <= SMALL_RX_BYTES
-                && fast_path.pending_fast_rx[id.slot].is_empty()
-                && !fast_path.small_rx[id.slot].is_active()
-                && let Some(pslot) = fast_path.small_rx_pool.pop()
-            {
-                let seg_truesize = if fast_path.rx_frame_truesize != 0 {
-                    fast_path.rx_frame_truesize
-                } else {
-                    u32::from(s.payload_len)
-                };
-                copy_small_slice(fast_path.small_rx_pool.buf_mut(pslot), &src[take..payload_len]);
-                fast_path.small_rx[id.slot] = SmallRxEntry {
-                    pool_slot: pslot,
-                    off: 0,
-                    end: rem_len as u16,
-                    segs: 1,
-                    truesize: seg_truesize,
-                };
-                fast_path.pending_fast_rx_count += 1;
-                true
-            } else {
-                false
-            };
-            fast_path.fast_rx_slots[id.slot].clear();
-            fast_path.active_fast_rx_live -= 1;
             fast_path.native_to_core[id.slot].read_cursor_delta += take as u64;
-            (s, copied_tail)
+            s
         };
         let in_burst = {
             let fast_path = self.fast_path.as_ref().unwrap();
@@ -5286,36 +5190,12 @@ impl<P: PacketIo> Network<P> {
                 && !fast_path.burst_signaled_readable
                 && fast_path.native_to_core[id.slot].burst_idx != u8::MAX
         };
-        if copied_tail {
-            self.maybe_release_empty_fast_path_rx_burst();
-            if !in_burst
-                && let Some(conn) = self.connections[id.slot].value.as_mut()
-            {
-                conn.pending_events |= READABLE;
-                self.ready.push(id.slot);
-            }
-            self.clear_empty_reader_slot(id.slot);
-            return take;
-        }
-        let tail = self.promote_partial_fast_rx_frame(slot, take);
-        // `#263` §3.3: release active RX burst mbufs AFTER `promote_partial_fast_rx_frame`
-        // finishes reading/promoting `slot`.
-        self.maybe_release_empty_fast_path_rx_burst();
-        if let Some(frame) = tail
-            && !frame.is_empty()
+        if self.spill_active_fast_rx_tail(id.slot, slot, take)
+            && !in_burst
+            && let Some(conn) = self.connections[id.slot].value.as_mut()
         {
-            let fast_path = self.fast_path.as_deref_mut().unwrap();
-            let was_active = fast_path.conn_has_pending_rx(id.slot);
-            fast_path.pending_fast_rx[id.slot].push_back(frame);
-            if !was_active {
-                fast_path.pending_fast_rx_count += 1;
-            }
-            if !in_burst
-                && let Some(conn) = self.connections[id.slot].value.as_mut()
-            {
-                conn.pending_events |= READABLE;
-                self.ready.push(id.slot);
-            }
+            conn.pending_events |= READABLE;
+            self.ready.push(id.slot);
         }
         self.clear_empty_reader_slot(id.slot);
         take
@@ -5349,25 +5229,7 @@ impl<P: PacketIo> Network<P> {
                 }
             }
             if copied < out.len() {
-                let q = &mut fast_path.pending_fast_rx[id.slot];
-                while copied < out.len() {
-                    let Some(front) = q.frames.front_mut() else {
-                        break;
-                    };
-                    let rem = out.len() - copied;
-                    let flen = front.len();
-                    if flen <= rem {
-                        out[copied..copied + flen].copy_from_slice(&front[..flen]);
-                        copied += flen;
-                        let _ = q.pop_front();
-                    } else {
-                        out[copied..copied + rem].copy_from_slice(&front[..rem]);
-                        front.advance(rem);
-                        q.bytes -= rem;
-                        copied += rem;
-                        break;
-                    }
-                }
+                copied += fast_path.pending_fast_rx[id.slot].read_into(&mut out[copied..]);
             }
             if had_pending && !fast_path.conn_has_pending_rx(id.slot) {
                 fast_path.pending_fast_rx_count -= 1;
@@ -5401,55 +5263,7 @@ impl<P: PacketIo> Network<P> {
                 } else {
                     out[copied..copied + rem].copy_from_slice(&src[..rem]);
                     copied += rem;
-                    let tail_len = payload_len - rem;
-                    let copied_tail = {
-                        let fast_path = self.fast_path.as_deref_mut().unwrap();
-                        let ok = if tail_len <= SMALL_RX_BYTES
-                            && fast_path.pending_fast_rx[id.slot].is_empty()
-                            && !fast_path.small_rx[id.slot].is_active()
-                            && let Some(pslot) = fast_path.small_rx_pool.pop()
-                        {
-                            let seg_truesize = if fast_path.rx_frame_truesize != 0 {
-                                fast_path.rx_frame_truesize
-                            } else {
-                                u32::from(slot.payload_len)
-                            };
-                            copy_small_slice(
-                                fast_path.small_rx_pool.buf_mut(pslot),
-                                &src[rem..payload_len],
-                            );
-                            fast_path.small_rx[id.slot] = SmallRxEntry {
-                                pool_slot: pslot,
-                                off: 0,
-                                end: tail_len as u16,
-                                segs: 1,
-                                truesize: seg_truesize,
-                            };
-                            fast_path.pending_fast_rx_count += 1;
-                            true
-                        } else {
-                            false
-                        };
-                        fast_path.fast_rx_slots[id.slot].clear();
-                        fast_path.active_fast_rx_live -= 1;
-                        ok
-                    };
-                    if copied_tail {
-                        self.maybe_release_empty_fast_path_rx_burst();
-                    } else {
-                        let tail = self.promote_partial_fast_rx_frame(slot, rem);
-                        self.maybe_release_empty_fast_path_rx_burst();
-                        if let Some(tail) = tail
-                            && !tail.is_empty()
-                        {
-                            let fast_path = self.fast_path.as_deref_mut().unwrap();
-                            let was_active = fast_path.conn_has_pending_rx(id.slot);
-                            fast_path.pending_fast_rx[id.slot].push_back(tail);
-                            if !was_active {
-                                fast_path.pending_fast_rx_count += 1;
-                            }
-                        }
-                    }
+                    let _ = self.spill_active_fast_rx_tail(id.slot, slot, rem);
                 }
             }
         }
@@ -5545,6 +5359,314 @@ impl<P: PacketIo> Network<P> {
     ///   the fast path; may accept only a prefix and return `Ok(n)` when
     ///   send-buffer capacity is tight.
     /// - `Some(Err(err))` on a fatal backend error (which stops the network).
+    #[inline(always)]
+    fn advance_fast_path_clock_raw(&mut self, now: Instant) -> Result<()> {
+        match advance_clock(
+            &mut self.endpoint,
+            &mut self.empty_reader,
+            &mut self.now,
+            now,
+        ) {
+            Ok(()) => Ok(()),
+            Err(
+                error @ Error::Tcp(ntcp::EndpointError::Connection(
+                    ntcp::Error::AmbiguousTimeJump,
+                )),
+            ) => {
+                core::hint::cold_path();
+                Err(self.stop_with_cause(error))
+            }
+            Err(error) => {
+                core::hint::cold_path();
+                Err(error)
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn advance_fast_path_clock_if_needed(&mut self, now: Instant) -> Result<()> {
+        if now != self.now {
+            return self.advance_fast_path_clock_raw(now);
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn try_advance_fast_path_clock(&mut self, now: Instant) -> bool {
+        if now != self.now
+            && advance_clock(
+                &mut self.endpoint,
+                &mut self.empty_reader,
+                &mut self.now,
+                now,
+            )
+            .is_err()
+        {
+            core::hint::cold_path();
+            self.fast_path.as_deref_mut().unwrap().stats.tx_slow_queue_busy += 1;
+            return false;
+        }
+        true
+    }
+
+    #[inline(always)]
+    fn ensure_fast_path_drive_active(&mut self) {
+        if self.fast_path_drive_mode != crate::FAST_PATH_DRIVE_ACTIVE || !self.fast_path_active_flag
+        {
+            core::hint::cold_path();
+            self.set_fast_path_active(true);
+        }
+    }
+
+    #[inline(always)]
+    fn ensure_fast_path_egress_valid<const RECORD_STAT: bool>(&mut self) -> bool {
+        if self.fast_path.as_ref().unwrap().egress_valid {
+            return true;
+        }
+        self.refresh_fast_path_egress_valid_cold::<RECORD_STAT>()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn refresh_fast_path_egress_valid_cold<const RECORD_STAT: bool>(&mut self) -> bool {
+        let valid = self.host.fast_path_egress_table().is_some();
+        let fast_path = self.fast_path.as_deref_mut().unwrap();
+        fast_path.egress_valid = valid;
+        if !valid && RECORD_STAT {
+            fast_path.stats.tx_egress_not_ready += 1;
+        }
+        valid
+    }
+
+    #[inline(always)]
+    fn flush_opposite_staged_tx<const CHECK_PACKET: bool>(&mut self) -> Result<bool> {
+        let has_opposite = {
+            let fp = self.fast_path.as_ref().unwrap();
+            if CHECK_PACKET {
+                fp.tx_packet_staged != 0
+            } else {
+                fp.tx_staged_since_flush != 0
+            }
+        };
+        if !has_opposite {
+            return Ok(true);
+        }
+        self.flush_opposite_staged_tx_cold()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn flush_opposite_staged_tx_cold(&mut self) -> Result<bool> {
+        if self.flush_fast_path_staged_only()? != 0 {
+            self.counters.backend_backpressure += 1;
+            self.fast_path.as_deref_mut().unwrap().stats.tx_ring_would_block += 1;
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    #[inline(always)]
+    fn fast_path_tx_mark(&self) -> u64 {
+        match self.tx_completion {
+            ntcp_io::TxCompletion::Counter => self.tx_submitted,
+            _ => self.tx_epoch,
+        }
+    }
+
+    #[inline(always)]
+    fn fast_path_conn_in_device(&self, conn_slot: usize) -> bool {
+        match self.tx_completion {
+            ntcp_io::TxCompletion::Synchronous => false,
+            ntcp_io::TxCompletion::Counter => {
+                let mark =
+                    self.fast_path.as_ref().unwrap().native_to_core[conn_slot].tx_mark & !HELD;
+                mark > self.io.tx_submissions_completed()
+            }
+            ntcp_io::TxCompletion::NextPoll => {
+                let mark =
+                    self.fast_path.as_ref().unwrap().native_to_core[conn_slot].tx_mark & !HELD;
+                mark == self.tx_epoch
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn mark_fast_path_autocork_held(&mut self, conn_slot: usize) {
+        let nmeta = &mut self.fast_path.as_deref_mut().unwrap().native_to_core[conn_slot];
+        if (nmeta.tx_mark & HELD) == 0 {
+            nmeta.tx_mark |= HELD;
+            nmeta.fast_tx_dirty = true;
+            self.counters.autocorked += 1;
+        }
+    }
+
+    #[inline(always)]
+    fn take_fast_path_nodelay_push(&mut self, core_slot: u32) -> bool {
+        let f =
+            &mut self.fast_path.as_deref_mut().unwrap().conn_fast_path_flags[core_slot as usize];
+        let had = (*f & FAST_PATH_CONN_NODELAY_PUSH) != 0;
+        *f &= !FAST_PATH_CONN_NODELAY_PUSH;
+        had
+    }
+
+    #[inline(always)]
+    fn resolve_or_graduate_fast_path_hot(
+        &mut self,
+        id: ConnId,
+        core_slot: u32,
+    ) -> Option<ntcp::HotFastPathConn> {
+        match self.endpoint.fast_path_slot_hot(core_slot) {
+            Some(h) if h.fast_ok() => Some(*h),
+            _ => self.graduate_and_get_fast_path_hot_cold(id, core_slot),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn graduate_and_get_fast_path_hot_cold(
+        &mut self,
+        id: ConnId,
+        core_slot: u32,
+    ) -> Option<ntcp::HotFastPathConn> {
+        if let Ok(core) = self.open_core(id) {
+            self.maybe_graduate_fast_path(core);
+        }
+        let h = self.endpoint.fast_path_slot_hot(core_slot)?;
+        h.fast_ok().then_some(*h)
+    }
+
+    #[inline(always)]
+    fn check_fast_path_pipe_flight_room(
+        &mut self,
+        core_slot: u32,
+        hot: &ntcp::HotFastPathConn,
+    ) -> bool {
+        if !hot.has_flight() {
+            return true;
+        }
+        let in_flight = if hot.tx_slot == FAST_PATH_NONE_U16 {
+            1
+        } else {
+            hot.tx_slot & PIPE_SLOT_COUNT_MASK
+        };
+        if in_flight >= FAST_PATH_MAX_PIPE_FLIGHT {
+            core::hint::cold_path();
+            self.fast_path.as_deref_mut().unwrap().stats.tx_fallbacks
+                [FastPathTxFallbackReason::FlightQueueFull.index()] += 1;
+            if hot.flight_bytes() >= self.fast_path_high_bdp_flight_threshold(hot.mss) {
+                self.mark_conn_high_bdp(core_slot as usize);
+            }
+            return false;
+        }
+        true
+    }
+
+    #[inline(always)]
+    fn record_fast_path_tx_submitted<const PACKET_STAGED: bool>(
+        &mut self,
+        conn_slot: usize,
+        core_slot: u32,
+        wire_segs: u64,
+        is_gso: bool,
+        unsent_consumed: usize,
+    ) -> Result<()> {
+        count_tcp_frame(&mut self.tx_submitted, &mut self.tcp_delta, wire_segs);
+        if is_gso {
+            self.counters.segmented += 1;
+        }
+        self.counters.transmitted += wire_segs;
+        let tx_mark = self.fast_path_tx_mark();
+        let should_flush = {
+            let fast_path = self.fast_path.as_deref_mut().unwrap();
+            fast_path.mark_burst_conn_done(conn_slot);
+            if fast_path.delack_ring.live_count() != 0 {
+                fast_path.clear_delack_slot(core_slot);
+            }
+            if unsent_consumed != 0 {
+                fast_path.unsent_tx_total_bytes =
+                    fast_path.unsent_tx_total_bytes.saturating_sub(unsent_consumed);
+                fast_path.mark_unsent_empty_if_needed(core_slot);
+            }
+            let meta = &mut fast_path.native_to_core[conn_slot];
+            meta.tx_mark = tx_mark;
+            meta.fast_tx_dirty = true;
+            fast_path.stats.tx_fast_wire_packets += wire_segs;
+            let staged = if PACKET_STAGED {
+                &mut fast_path.tx_packet_staged
+            } else {
+                &mut fast_path.tx_staged_since_flush
+            };
+            *staged += 1;
+            *staged >= fast_path.tx_flush_threshold
+        };
+        if should_flush {
+            let _ = self.flush_fast_path_staged_only()?;
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn finish_fast_path_push_report(
+        &mut self,
+        transmitted: usize,
+        tx_blocked: bool,
+        more: bool,
+        defer: bool,
+    ) -> Result<PushReport> {
+        if defer {
+            return Ok(PushReport {
+                transmitted,
+                tx_blocked,
+                more,
+                more_work: true,
+            });
+        }
+        let rem = self.flush_fast_path_staged_only()?;
+        Ok(PushReport {
+            transmitted,
+            tx_blocked,
+            more,
+            more_work: more
+                || tx_blocked
+                || rem != 0
+                || self.tx_staged != 0
+                || self.has_staged_fast_path_tx(),
+        })
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn finish_cold_handoff_push(
+        &mut self,
+        id: ConnId,
+        now: Instant,
+        emitted: usize,
+        synced: bool,
+        had_nodelay_push: bool,
+        flush_staged: bool,
+    ) -> Result<PushReport> {
+        if flush_staged {
+            let _ = self.flush_fast_path_staged_only()?;
+        }
+        if had_nodelay_push
+            && let Some(c) = self.connections[id.slot].value.as_mut()
+        {
+            c.nodelay_push = true;
+        }
+        if !synced {
+            return Ok(PushReport {
+                transmitted: emitted,
+                tx_blocked: true,
+                more: false,
+                more_work: true,
+            });
+        }
+        self.push(id, now).map(|mut rep| {
+            rep.transmitted = rep.transmitted.saturating_add(emitted);
+            rep
+        })
+    }
+
     pub fn try_write_fast_path(
         &mut self,
         id: ConnId,
@@ -5628,17 +5750,8 @@ impl<P: PacketIo> Network<P> {
             fast_path.stats.tx_slow_queue_busy += 1;
             return None;
         }
-        // A4: burst-hoisted egress check (validated once per burst in `drive_fast_path`;
-        // cold fallback refreshes here if caller writes before `drive_fast_path`).
-        if !fast_path.egress_valid {
-            core::hint::cold_path();
-            let valid = self.host.fast_path_egress_table().is_some();
-            let fast_path = self.fast_path.as_deref_mut().unwrap();
-            fast_path.egress_valid = valid;
-            if !valid {
-                fast_path.stats.tx_egress_not_ready += 1;
-                return None;
-            }
+        if !self.ensure_fast_path_egress_valid::<true>() {
+            return None;
         }
 
         // Early 1-CL hot-record pre-validation BEFORE `advance_clock` /
@@ -5659,9 +5772,7 @@ impl<P: PacketIo> Network<P> {
         }
 
         // Idle-direct path (0 bytes in flight) OR pin-and-bypass when all 192
-        // coalescing slots are already occupied by other active connections
-        // (avoids FIFO/Belady thrashing when >192 connections round-robin in
-        // one burst while keeping all 192 pinned connections coalescing to MSS).
+        // coalescing slots are already occupied by other active connections.
         let nodelay = (self.fast_path.as_ref().unwrap().conn_fast_path_flags[core_slot as usize]
             & FAST_PATH_CONN_NODELAY)
             != 0;
@@ -5677,17 +5788,7 @@ impl<P: PacketIo> Network<P> {
                     [FastPathTxFallbackReason::CwndOrWindowLimited.index()] += 1;
                 return None;
             }
-            if now != self.now
-                && advance_clock(
-                    &mut self.endpoint,
-                    &mut self.empty_reader,
-                    &mut self.now,
-                    now,
-                )
-                .is_err()
-            {
-                core::hint::cold_path();
-                self.fast_path.as_deref_mut().unwrap().stats.tx_slow_queue_busy += 1;
+            if !self.try_advance_fast_path_clock(now) {
                 return None;
             }
             return self.emit_fast_path_tx(id, core_slot, data, now);
@@ -5737,17 +5838,7 @@ impl<P: PacketIo> Network<P> {
         let hot_last_tx_us = hot.last_tx_us;
         let hot_rto_16us = hot.rto_16us;
 
-        if now != self.now
-            && advance_clock(
-                &mut self.endpoint,
-                &mut self.empty_reader,
-                &mut self.now,
-                now,
-            )
-            .is_err()
-        {
-            core::hint::cold_path();
-            self.fast_path.as_deref_mut().unwrap().stats.tx_slow_queue_busy += 1;
+        if !self.try_advance_fast_path_clock(now) {
             return None;
         }
 
@@ -5792,25 +5883,15 @@ impl<P: PacketIo> Network<P> {
         }
 
         let fast_path = self.fast_path.as_deref_mut().unwrap();
-        let Some(slot_idx) = fast_path.alloc_free_pending_tx_slot() else {
+        if fast_path
+            .try_alloc_and_store_pending_tx(id, core_slot, data, max_room, now)
+            .is_none()
+        {
             if !nodelay && data.len() < hot_mss {
                 return None;
             }
             return self.emit_fast_path_tx(id, core_slot, data, now);
-        };
-        debug_assert!(slot_idx < FAST_PATH_PENDING_TX_SLOTS);
-        copy_small_slice(&mut fast_path.pending_tx_bufs[slot_idx], data);
-        fast_path.pending_tx_meta[slot_idx] = PendingTxMeta {
-            generation: id.generation,
-            last_now: now,
-            conn_slot: id.slot as u32,
-            core_slot,
-            len: data.len() as u16,
-            max_len: max_room as u16,
-        };
-        fast_path.pending_tx_mask[slot_idx >> 6] |= 1u64 << (slot_idx & 63);
-        fast_path.pending_tx_live += 1;
-        fast_path.native_to_core[id.slot].pending_tx_idx = slot_idx as u8;
+        }
         fast_path.stats.tx_fast_writes += 1;
         Some(Ok(data.len()))
     }
@@ -5850,23 +5931,11 @@ impl<P: PacketIo> Network<P> {
         now: Instant,
     ) -> Result<FastTxEmit> {
         debug_assert!(!self.fast_path.as_ref().unwrap().conn_has_chunk_retx(core_slot));
-        if self.fast_path.as_ref().unwrap().tx_packet_staged != 0 {
-            core::hint::cold_path();
-            if self.flush_fast_path_staged_only()? != 0 {
-                self.counters.backend_backpressure += 1;
-                self.fast_path.as_deref_mut().unwrap().stats.tx_ring_would_block += 1;
-                return Ok(FastTxEmit::FallbackToCold);
-            }
+        if !self.flush_opposite_staged_tx::<true>()? {
+            return Ok(FastTxEmit::FallbackToCold);
         }
-        if !self.fast_path.as_ref().unwrap().egress_valid {
-            core::hint::cold_path();
-            let valid = self.host.fast_path_egress_table().is_some();
-            let fast_path = self.fast_path.as_deref_mut().unwrap();
-            fast_path.egress_valid = valid;
-            if !valid {
-                fast_path.stats.tx_egress_not_ready += 1;
-                return Ok(FastTxEmit::FallbackToCold);
-            }
+        if !self.ensure_fast_path_egress_valid::<true>() {
+            return Ok(FastTxEmit::FallbackToCold);
         }
         // Ensure `FastPathRetxRing` is allocated BEFORE mutating `HotFastPathConn`.
         if self
@@ -5880,9 +5949,7 @@ impl<P: PacketIo> Network<P> {
             core::hint::cold_path();
             return Ok(FastTxEmit::FallbackToCold);
         }
-        // Pre-check `FastPathRetxRing` wrap collision BEFORE mutating `HotFastPathConn`:
-        // evicts any other connection's full FIFO cleanly, or falls back safely
-        // if the ring wrapped onto this same connection's still-live flight.
+        // Pre-check `FastPathRetxRing` wrap collision BEFORE mutating `HotFastPathConn`.
         if let Some(evicted_core_slot) = self
             .fast_path
             .as_ref()
@@ -5962,40 +6029,23 @@ impl<P: PacketIo> Network<P> {
         match result {
             Ok(TxOutcome::Submitted) => {
                 // Backend accepted the frame: commit `HotFastPathConn` + `FastPathRetxRing`.
+                let seq_start = prepared.seq_start;
+                let seq_end = prepared.seq_end;
                 let _ = self.endpoint.fast_path_tx_reply_commit_pipelined(prepared);
-                count_tcp_frame(&mut self.tx_submitted, &mut self.tcp_delta, 1);
-                self.counters.transmitted += 1;
-                let tx_mark = match self.tx_completion {
-                    ntcp_io::TxCompletion::Counter => self.tx_submitted,
-                    _ => self.tx_epoch,
-                };
-                let should_flush = {
+                {
                     let fast_path = self.fast_path.as_deref_mut().unwrap();
-                    // A3: mark burst slot replied; skip `delack_ring` unless nonempty.
-                    fast_path.mark_burst_conn_done(id.slot);
-                    if fast_path.delack_ring.live_count() != 0 {
-                        fast_path.clear_delack_slot(core_slot);
-                    }
                     let fifo = &mut fast_path.conn_tx_fifo[core_slot as usize];
                     let ring = fast_path.retx_ring.as_mut().expect("initialized above");
                     let _slot = ring.alloc_slot_for_conn(
                         fifo,
                         core_slot,
                         now,
-                        prepared.seq_start,
-                        prepared.seq_end,
+                        seq_start,
+                        seq_end,
                         data,
                     );
-                    let meta = &mut fast_path.native_to_core[id.slot];
-                    meta.tx_mark = tx_mark;
-                    meta.fast_tx_dirty = true;
-                    fast_path.stats.tx_fast_wire_packets += 1;
-                    fast_path.tx_staged_since_flush += 1;
-                    fast_path.tx_staged_since_flush >= fast_path.tx_flush_threshold
-                };
-                if should_flush {
-                    let _ = self.flush_fast_path_staged_only()?;
                 }
+                self.record_fast_path_tx_submitted::<false>(id.slot, core_slot, 1, false, 0)?;
                 Ok(FastTxEmit::Submitted)
             }
             Ok(TxOutcome::WouldBlock | TxOutcome::Rejected)
@@ -6260,21 +6310,13 @@ impl<P: PacketIo> Network<P> {
             FastTxEmit::Submitted => {
                 if len > chunk {
                     let tail = &payload[chunk..len];
-                    let fast_path = self.fast_path.as_deref_mut().unwrap();
-                    if let Some(tail_slot) = fast_path.alloc_free_pending_tx_slot() {
-                        copy_small_slice(&mut fast_path.pending_tx_bufs[tail_slot], tail);
-                        fast_path.pending_tx_meta[tail_slot] = PendingTxMeta {
-                            generation: id.generation,
-                            last_now: tx_now,
-                            conn_slot: id.slot as u32,
-                            core_slot,
-                            len: tail.len() as u16,
-                            max_len: chunk_cap as u16,
-                        };
-                        fast_path.pending_tx_mask[tail_slot >> 6] |= 1u64 << (tail_slot & 63);
-                        fast_path.pending_tx_live += 1;
-                        fast_path.native_to_core[id.slot].pending_tx_idx = tail_slot as u8;
-                    } else {
+                    if self
+                        .fast_path
+                        .as_deref_mut()
+                        .unwrap()
+                        .try_alloc_and_store_pending_tx(id, core_slot, tail, chunk_cap, tx_now)
+                        .is_none()
+                    {
                         let _ = self.flush_pending_fast_path_tx_cold_fallback(
                             id, core_slot, tail, tx_now,
                         )?;
@@ -6760,24 +6802,29 @@ impl<P: PacketIo> Network<P> {
     /// fast path and drains on the next drive (or piggybacks on a reply).
     #[cold]
     #[inline(never)]
+    fn prepare_fast_path_ack_batch_ctx(&mut self) -> (u32, u32, bool) {
+        let timebase = self.config.tcp.connection.timebase;
+        let granularity = self.config.tcp.connection.timestamp_granularity;
+        let tcp_csum_offload = self.config.tcp.connection.tcp_checksum_offload;
+        let egress_ok = self.host.fast_path_egress_table().is_some();
+        let fast_path = self.fast_path.as_deref_mut().unwrap();
+        fast_path.egress_valid = egress_ok;
+        let now = self.now;
+        (
+            fast_path.cached_now_us(now, timebase),
+            fast_path.cached_ts_tick(now, timebase, granularity),
+            tcp_csum_offload,
+        )
+    }
+
+    #[cold]
+    #[inline(never)]
     fn emit_immediate_burst_acks_budgeted(
         &mut self,
         mut imm_mask: u64,
         max_tx: usize,
     ) -> Result<usize> {
-        let timebase = self.config.tcp.connection.timebase;
-        let granularity = self.config.tcp.connection.timestamp_granularity;
-        let tcp_csum_offload = self.config.tcp.connection.tcp_checksum_offload;
-        let (now_us, ts_tick) = {
-            let egress_ok = self.host.fast_path_egress_table().is_some();
-            let fast_path = self.fast_path.as_deref_mut().unwrap();
-            fast_path.egress_valid = egress_ok;
-            let now = self.now;
-            (
-                fast_path.cached_now_us(now, timebase),
-                fast_path.cached_ts_tick(now, timebase, granularity),
-            )
-        };
+        let (now_us, ts_tick, tcp_csum_offload) = self.prepare_fast_path_ack_batch_ctx();
         let mut emitted = 0usize;
         while imm_mask != 0 {
             let idx = imm_mask.trailing_zeros() as usize;
@@ -6829,19 +6876,7 @@ impl<P: PacketIo> Network<P> {
     #[cold]
     #[inline(never)]
     fn drain_pending_imm_acks_budgeted(&mut self, max_tx: usize) -> Result<usize> {
-        let timebase = self.config.tcp.connection.timebase;
-        let granularity = self.config.tcp.connection.timestamp_granularity;
-        let tcp_csum_offload = self.config.tcp.connection.tcp_checksum_offload;
-        let (now_us, ts_tick) = {
-            let egress_ok = self.host.fast_path_egress_table().is_some();
-            let fast_path = self.fast_path.as_deref_mut().unwrap();
-            fast_path.egress_valid = egress_ok;
-            let now = self.now;
-            (
-                fast_path.cached_now_us(now, timebase),
-                fast_path.cached_ts_tick(now, timebase, granularity),
-            )
-        };
+        let (now_us, ts_tick, tcp_csum_offload) = self.prepare_fast_path_ack_batch_ctx();
         let mut emitted = 0usize;
         while emitted < max_tx {
             let Some(core_slot) = self
@@ -6892,20 +6927,13 @@ impl<P: PacketIo> Network<P> {
         ts_tick: u32,
         tcp_csum_offload: bool,
     ) -> Result<bool> {
-        if !self.fast_path.as_ref().unwrap().egress_valid {
-            self.fast_path.as_deref_mut().unwrap().stats.tx_egress_not_ready += 1;
-            let _ = self.sync_conn_fast_state_to_cold_with_reason(
-                core_slot,
-                self.now,
-                FastPathExitReason::TxFallback,
-            )?;
-            return Ok(false);
-        }
-        let (unread_rx_truesize, unread_rx_segs) =
-            self.fast_path_unread_rx_accounting(conn_slot, generation);
-
         let mut frame_hdr = [0u8; FAST_PATH_ETH_IPV4_LEN + 32];
-        let prepared = {
+        let prepared = if !self.fast_path.as_ref().unwrap().egress_valid {
+            self.fast_path.as_deref_mut().unwrap().stats.tx_egress_not_ready += 1;
+            None
+        } else {
+            let (unread_rx_truesize, unread_rx_segs) =
+                self.fast_path_unread_rx_accounting(conn_slot, generation);
             let tcp_hdr: &mut [u8; 32] = (&mut frame_hdr[FAST_PATH_ETH_IPV4_LEN..])
                 .try_into()
                 .expect("exact 32 B TCP header region");
@@ -6917,19 +6945,21 @@ impl<P: PacketIo> Network<P> {
                 unread_rx_segs,
                 tcp_hdr,
             ) {
-                Ok(p) => p,
+                Ok(p) => Some(p),
                 Err(reason) => {
                     self.fast_path.as_deref_mut().unwrap().stats.tx_fallbacks[reason.index()] += 1;
-                    let _ = self.sync_conn_fast_state_to_cold_with_reason(
-                        core_slot,
-                        self.now,
-                        FastPathExitReason::TxFallback,
-                    )?;
-                    return Ok(false);
+                    None
                 }
             }
         };
-
+        let Some(prepared) = prepared else {
+            let _ = self.sync_conn_fast_state_to_cold_with_reason(
+                core_slot,
+                self.now,
+                FastPathExitReason::TxFallback,
+            )?;
+            return Ok(false);
+        };
         let tcp_len = usize::from(prepared.tcp_header_len);
         let Some(prefix) = self.host.fast_path_egress_table_unchecked().get(prepared.neigh_id) else {
             self.fast_path.as_deref_mut().unwrap().stats.tx_egress_not_ready += 1;
@@ -7085,54 +7115,15 @@ impl<P: PacketIo> Network<P> {
 
         let payload_len = usize::from(slot.payload_len);
         if payload_len <= SMALL_RX_BYTES {
-            let copied = {
-                let fast_path = self.fast_path.as_deref_mut().unwrap();
-                if fast_path.pending_fast_rx[conn_slot].is_empty() {
-                    let seg_truesize = if fast_path.rx_frame_truesize != 0 {
-                        fast_path.rx_frame_truesize
-                    } else {
-                        u32::from(slot.payload_len)
-                    };
-                    #[allow(unsafe_code)]
-                    // SAFETY: `slot.payload_ptr` is valid inside the active
-                    // burst prior to `maybe_release_empty_fast_path_rx_burst`.
-                    let src = unsafe { core::slice::from_raw_parts(slot.payload_ptr, payload_len) };
-                    let entry = fast_path.small_rx[conn_slot];
-                    if !entry.is_active() {
-                        if let Some(pslot) = fast_path.small_rx_pool.pop() {
-                            copy_small_slice(fast_path.small_rx_pool.buf_mut(pslot), src);
-                            fast_path.small_rx[conn_slot] = SmallRxEntry {
-                                pool_slot: pslot,
-                                off: 0,
-                                end: payload_len as u16,
-                                segs: 1,
-                                truesize: seg_truesize,
-                            };
-                            fast_path.pending_fast_rx_count += 1;
-                            true
-                        } else {
-                            false
-                        }
-                    } else {
-                        let end = usize::from(entry.end);
-                        if end + payload_len <= SMALL_RX_BYTES {
-                            copy_small_slice(
-                                &mut fast_path.small_rx_pool.buf_mut(entry.pool_slot)[end..],
-                                src,
-                            );
-                            let dst = &mut fast_path.small_rx[conn_slot];
-                            dst.end = (end + payload_len) as u16;
-                            dst.segs = dst.segs.saturating_add(1);
-                            dst.truesize = dst.truesize.saturating_add(seg_truesize);
-                            true
-                        } else {
-                            false
-                        }
-                    }
-                } else {
-                    false
-                }
-            };
+            #[allow(unsafe_code)]
+            // SAFETY: `slot.payload_ptr` is valid inside the active
+            // burst prior to `maybe_release_empty_fast_path_rx_burst`.
+            let src = unsafe { core::slice::from_raw_parts(slot.payload_ptr, payload_len) };
+            let copied = self
+                .fast_path
+                .as_deref_mut()
+                .unwrap()
+                .try_copybreak_small_rx(conn_slot, src, slot.payload_len, true);
             if copied {
                 self.maybe_release_empty_fast_path_rx_burst();
                 return Ok(());
@@ -7149,49 +7140,14 @@ impl<P: PacketIo> Network<P> {
         conn_slot: usize,
         slot: FastRxSlot,
     ) -> Result<()> {
-        let frame_opt = match self.io.promote_rx_slot(slot.slot_token) {
-            Ok(Some(mut frame)) => {
-                let off = usize::from(slot.frame_payload_off);
-                let len = usize::from(slot.payload_len);
-                if off + len <= frame.len() {
-                    frame.advance(off);
-                    frame.truncate(len);
-                    Some(frame)
-                } else {
-                    #[allow(unsafe_code)]
-                    // SAFETY: `slot.payload_ptr` is valid inside the active burst.
-                    let bytes = unsafe { core::slice::from_raw_parts(slot.payload_ptr, len) };
-                    Some(RxFrame::copy_from_slice(bytes))
-                }
-            }
-            Ok(None) => {
-                #[allow(unsafe_code)]
-                // SAFETY: `slot.payload_ptr` is valid inside the active burst
-                // and `promote_rx_slot` did not release ownership.
-                let bytes = unsafe {
-                    core::slice::from_raw_parts(slot.payload_ptr, usize::from(slot.payload_len))
-                };
-                Some(RxFrame::copy_from_slice(bytes))
-            }
-            Err(error) => {
-                self.maybe_release_empty_fast_path_rx_burst();
-                return Err(self.stop_with_error(error));
-            }
-        };
+        let frame = self.promote_fast_rx_slot_frame(slot)?;
         // `#263` §3.3: release active RX burst mbufs AFTER `promote_rx_slot` and
         // any `slot.payload_ptr` copy finish.
         self.maybe_release_empty_fast_path_rx_burst();
-
-        if let Some(frame) = frame_opt
-            && !frame.is_empty()
-        {
-            let fast_path = self.fast_path.as_deref_mut().unwrap();
-            let was_active = fast_path.conn_has_pending_rx(conn_slot);
-            fast_path.pending_fast_rx[conn_slot].push_back(frame);
-            if !was_active {
-                fast_path.pending_fast_rx_count += 1;
-            }
-        }
+        self.fast_path
+            .as_deref_mut()
+            .unwrap()
+            .push_pending_fast_rx_frame(conn_slot, frame);
         Ok(())
     }
 
@@ -7275,347 +7231,18 @@ impl<P: PacketIo> Network<P> {
             Err(e) => return Err(Error::Backend(e)),
         };
 
-        let timebase = self.config.tcp.connection.timebase;
-        let granularity = self.config.tcp.connection.timestamp_granularity;
-        let now_us = {
-            let egress_ok = self.host.fast_path_egress_table().is_some();
-            let fast_path = self.fast_path.as_deref_mut().unwrap();
-            if !egress_ok && fast_path.egress_valid {
-                fast_path.bump_egress_epoch();
-            }
-            fast_path.egress_valid = egress_ok;
-            fast_path.active_rx_burst_len = received;
-            fast_path.active_fast_rx_count = 0;
-            fast_path.active_fast_rx_live = 0;
-            fast_path.burst_now_instant = now;
-            fast_path.burst_replied_mask = 0;
-            fast_path.burst_immediate_ack_mask = 0;
-            fast_path.burst_signaled_readable = true;
-            fast_path.in_rx_burst_loop = true;
-            let us = fast_path.cached_now_us(now, timebase);
-            let _ = fast_path.cached_ts_tick(now, timebase, granularity);
-            us
-        };
-
-        let Link::Ethernet { local_mac, .. } = self.config.link else {
-            unreachable!("RPC fast path requires Ethernet link")
-        };
-        let IpAddr::V4(local_ipv4) = self.config.local_address else {
-            unreachable!("RPC fast path requires IPv4 address")
-        };
-        let local_ipv4_be = u32::from_ne_bytes(local_ipv4.octets());
+        let now_us = self.begin_fast_path_rx_burst(now, received, true);
 
         let result: Result<()> = (|| {
-            let mut i = 0usize;
-            while i < received {
-                if i + 2 < received {
-                    let ahead = slots[i + 2].data;
-                    if !ahead.is_null() {
-                        prefetch_t0(ahead);
-                    }
-                }
-                if i + 1 < received {
-                    let next = slots[i + 1];
-                    if next.fdir_mark != 0 {
-                        let next_slot = next.fdir_mark - 1;
-                        self.endpoint.fast_path_prefetch_hot(next_slot);
-                        if let Some(meta) = self
-                            .fast_path
-                            .as_ref()
-                            .unwrap()
-                            .core_to_native
-                            .get(next_slot as usize)
-                        {
-                            prefetch_t0(meta);
-                        }
-                    } else if !next.data.is_null() && next.len >= (FAST_PATH_ETH_IPV4_LEN + 20) as u16 {
-                        #[allow(unsafe_code)]
-                        // SAFETY: `receive_rx_burst` guarantees `next.data` has
-                        // `next.len >= 54` initialized bytes valid for this burst.
-                        let next_hdr =
-                            unsafe { core::slice::from_raw_parts(next.data, FAST_PATH_ETH_IPV4_LEN + 4) };
-                        let next_key = FastPathDemuxKey {
-                            peer_ipv4_be: u32::from_ne_bytes([
-                                next_hdr[26],
-                                next_hdr[27],
-                                next_hdr[28],
-                                next_hdr[29],
-                            ]),
-                            wire_ports: u32::from_be_bytes([
-                                next_hdr[34],
-                                next_hdr[35],
-                                next_hdr[36],
-                                next_hdr[37],
-                            ])
-                            .rotate_left(16),
-                        };
-                        self.endpoint
-                            .fast_path_prefetch_demux(next_key, next.rss_hash, 0);
-                    }
-                }
-
-                let slot = slots[i];
-                let mut rx_classified = false;
-
-                if !slot.data.is_null() && slot.len >= (FAST_PATH_ETH_IPV4_LEN + 20) as u16 {
-                    #[allow(unsafe_code)]
-                    // SAFETY: `receive_rx_burst` guarantees `slot.data` points to
-                    // `slot.len` initialized frame bytes valid until `release_rx_burst`
-                    // or `promote_rx_slot`, neither of which has run for `slot.slot_token`.
-                    let frame =
-                        unsafe { core::slice::from_raw_parts(slot.data, usize::from(slot.len)) };
-
-                    let l2l3_opt = if slot.l4_good {
-                        validate_rx_eth_ipv4_tcp(
-                            frame,
-                            local_mac,
-                            local_ipv4_be,
-                            slot.l3_good,
-                            true,
-                        )
-                    } else {
-                        validate_rx_eth_ipv4_tcp_sw_l4(
-                            frame,
-                            local_mac,
-                            local_ipv4_be,
-                            slot.l3_good,
-                            false,
-                        )
-                    };
-                    if let Some(l2l3) = l2l3_opt
-                        && l2l3.tcp_bytes.len() >= 20
-                    {
-                        let wire_ports = u32::from_be_bytes([
-                            l2l3.tcp_bytes[0],
-                            l2l3.tcp_bytes[1],
-                            l2l3.tcp_bytes[2],
-                            l2l3.tcp_bytes[3],
-                        ])
-                        .rotate_left(16);
-                        let key = FastPathDemuxKey {
-                            peer_ipv4_be: l2l3.peer_ipv4_be,
-                            wire_ports,
-                        };
-                        if let Some(core_slot) =
-                            self.endpoint
-                                .fast_path_demux_lookup(slot.fdir_mark, slot.rss_hash, key)
-                        {
-                            rx_classified = true;
-                            let core_meta =
-                                self.fast_path.as_ref().unwrap().core_to_native[core_slot as usize];
-                            if !core_meta.active {
-                                core::hint::cold_path();
-                                self.fast_path.as_deref_mut().unwrap().stats.rx_slot_fallback += 1;
-                            } else {
-                                let conn_slot = core_meta.conn_slot as usize;
-                                let queue_full = {
-                                    let fast_path = self.fast_path.as_ref().unwrap();
-                                    fast_path.pending_fast_rx_count != 0
-                                        && fast_path.conn_pending_rx_segs(conn_slot)
-                                            >= usize::from(FAST_PATH_MAX_PIPE_FLIGHT)
-                                };
-                                if queue_full {
-                                    core::hint::cold_path();
-                                    self.fast_path.as_deref_mut().unwrap().stats.rx_fallbacks
-                                        [FastPathRxFallbackReason::RxQueueDepthLimit.index()] += 1;
-                                    if !self.sync_conn_fast_state_to_cold_with_reason(
-                                        core_slot,
-                                        now,
-                                        FastPathExitReason::RxFallback,
-                                    )? && self.fast_path_state_unsynced(core_slot)
-                                    {
-                                        *receive_work += 1;
-                                        report.received += 1;
-                                        i += 1;
-                                        continue;
-                                    }
-                                } else {
-                                    match self.endpoint.fast_path_rx_accept_pipelined(
-                                        core_slot,
-                                        now_us,
-                                        key,
-                                        l2l3.tcp_bytes,
-                                    ) {
-                                        FastPathPipeRxOutcome::FastData {
-                                            slot: accepted_slot,
-                                            payload_offset,
-                                            payload_len,
-                                            acked_to,
-                                            acked_bytes,
-                                            in_flight_segs,
-                                            need_immediate_ack,
-                                            ..
-                                        } => {
-                                            let frame_payload_off =
-                                                FAST_PATH_ETH_IPV4_LEN + usize::from(payload_offset);
-                                            debug_assert!(
-                                                frame_payload_off + usize::from(payload_len)
-                                                    <= usize::from(slot.len)
-                                            );
-                                            let generation = core_meta.generation;
-                                            if acked_bytes != 0 {
-                                                let wake_writer = {
-                                                    let fast_path =
-                                                        self.fast_path.as_deref_mut().unwrap();
-                                                    let fifo = &mut fast_path.conn_tx_fifo
-                                                        [accepted_slot as usize];
-                                                    if let Some(ring) = fast_path.retx_ring.as_mut()
-                                                    {
-                                                        ring.retire_conn_acked(
-                                                            fifo,
-                                                            acked_to,
-                                                            in_flight_segs,
-                                                        );
-                                                    }
-                                                    if fast_path.chunk_retx.live_count() != 0 {
-                                                        core::hint::cold_path();
-                                                        fast_path.retire_conn_chunk_acked(
-                                                            accepted_slot,
-                                                            acked_to,
-                                                            in_flight_segs,
-                                                        );
-                                                    }
-                                                    fast_path.write_waiting_live != 0
-                                                };
-                                                if wake_writer {
-                                                    core::hint::cold_path();
-                                                    self.on_fast_path_ack_write_waiting(
-                                                        conn_slot,
-                                                        accepted_slot,
-                                                    );
-                                                }
-                                            }
-                                            if self.fast_path.as_ref().unwrap().fast_rx_slots[conn_slot]
-                                                .is_active()
-                                            {
-                                                core::hint::cold_path();
-                                                self.move_active_fast_rx_to_pending(conn_slot)?;
-                                            }
-                                            {
-                                                let fast_path = self.fast_path.as_deref_mut().unwrap();
-                                                if fast_path.delack_ring.live_count() != 0 {
-                                                    fast_path.clear_delack_slot(accepted_slot);
-                                                }
-                                                fast_path.fast_rx_slots[conn_slot] = FastRxSlot {
-                                                    payload_ptr: slot
-                                                        .data
-                                                        .wrapping_add(frame_payload_off),
-                                                    generation,
-                                                    slot_token: slot.slot_token,
-                                                    payload_len,
-                                                    frame_payload_off: frame_payload_off as u16,
-                                                };
-                                                fast_path.active_fast_rx_live += 1;
-                                                let existing_bidx =
-                                                    fast_path.native_to_core[conn_slot].burst_idx;
-                                                let bidx = if existing_bidx == u8::MAX {
-                                                    let b = fast_path.active_fast_rx_count;
-                                                    fast_path.active_fast_rx[b] = ActiveFastRx {
-                                                        conn_slot: conn_slot as u32,
-                                                        core_slot: accepted_slot,
-                                                    };
-                                                    fast_path.native_to_core[conn_slot].burst_idx =
-                                                        b as u8;
-                                                    fast_path.active_fast_rx_count = b + 1;
-                                                    b
-                                                } else {
-                                                    usize::from(existing_bidx)
-                                                };
-                                                if need_immediate_ack {
-                                                    fast_path.burst_immediate_ack_mask |= 1u64 << bidx;
-                                                }
-                                            }
-                                            if let Some(conn) =
-                                                self.connections[conn_slot].value.as_mut()
-                                            {
-                                                conn.pending_events |= READABLE;
-                                                self.ready.push(conn_slot);
-                                            }
-                                            self.clear_empty_reader_slot(conn_slot);
-                                            *receive_work += 1;
-                                            report.received += 1;
-                                            i += 1;
-                                            continue;
-                                        }
-                                        FastPathPipeRxOutcome::FastPureAck {
-                                            slot: accepted_slot,
-                                            acked_to,
-                                            acked_bytes,
-                                            in_flight_segs,
-                                            ..
-                                        } => {
-                                            if acked_bytes != 0 {
-                                                let wake_writer = {
-                                                    let fast_path =
-                                                        self.fast_path.as_deref_mut().unwrap();
-                                                    let fifo = &mut fast_path.conn_tx_fifo
-                                                        [accepted_slot as usize];
-                                                    if let Some(ring) = fast_path.retx_ring.as_mut()
-                                                    {
-                                                        ring.retire_conn_acked(
-                                                            fifo,
-                                                            acked_to,
-                                                            in_flight_segs,
-                                                        );
-                                                    }
-                                                    if fast_path.chunk_retx.live_count() != 0 {
-                                                        core::hint::cold_path();
-                                                        fast_path.retire_conn_chunk_acked(
-                                                            accepted_slot,
-                                                            acked_to,
-                                                            in_flight_segs,
-                                                        );
-                                                    }
-                                                    fast_path.write_waiting_live != 0
-                                                };
-                                                if wake_writer {
-                                                    core::hint::cold_path();
-                                                    self.on_fast_path_ack_write_waiting(
-                                                        conn_slot,
-                                                        accepted_slot,
-                                                    );
-                                                }
-                                            }
-                                            *receive_work += 1;
-                                            report.received += 1;
-                                            i += 1;
-                                            continue;
-                                        }
-                                        FastPathPipeRxOutcome::SlowPath(reason) => {
-                                            core::hint::cold_path();
-                                            self.fast_path.as_deref_mut().unwrap().stats.rx_fallbacks
-                                                [reason.index()] += 1;
-                                            if !self
-                                                .sync_conn_fast_state_to_cold_with_reason(
-                                                    core_slot,
-                                                    now,
-                                                    FastPathExitReason::RxFallback,
-                                                )?
-                                                && self.fast_path_state_unsynced(core_slot)
-                                            {
-                                                *receive_work += 1;
-                                                report.received += 1;
-                                                i += 1;
-                                                continue;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                core::hint::cold_path();
-                if !rx_classified {
-                    self.fast_path.as_deref_mut().unwrap().stats.rx_native_non_fast += 1;
-                }
-                let consumed =
-                    self.drive_fast_path_slow_from_burst_for_drive(&slots[..received], i, now)?;
-                *receive_work += consumed;
-                report.received += consumed;
-                i += consumed;
-            }
+            self.drive_rx_burst_core::<false>(
+                &slots[..received],
+                now,
+                now_us,
+                None,
+                None,
+                Some(receive_work),
+                Some(report),
+            )?;
 
             // All slots[..received] have been processed: clear `in_rx_burst_loop`
             // BEFORE emitting immediate ACKs or returning so early mbuf release
@@ -7625,10 +7252,7 @@ impl<P: PacketIo> Network<P> {
             // Emit immediate pure ACKs (RFC 5681 §4.2 / delayed_ack_us == 0)
             // inline on Synchronous backends, and defer on async backends
             // (`NextPoll` / `Counter`) so replies written in the same poll turn
-            // piggyback the ACK for free (`#327` §1(a) / `#328` §1.2). Any
-            // unreplied connection reports `more_work = true` and
-            // `next_deadline() == Some(now)` and emits in `prepare_drive_fast_path`
-            // on the next `drive()`.
+            // piggyback the ACK for free (`#327` §1(a) / `#328` §1.2).
             if self.tx_completion == ntcp_io::TxCompletion::Synchronous {
                 let imm_mask = {
                     let fast_path = self.fast_path.as_deref_mut().unwrap();
@@ -7659,18 +7283,11 @@ impl<P: PacketIo> Network<P> {
         })();
 
         if let Err(err) = result {
-            let release_len = {
-                let fast_path = self.fast_path.as_deref_mut().unwrap();
-                let n = fast_path.active_rx_burst_len;
-                fast_path.active_fast_rx_count = 0;
-                fast_path.active_fast_rx_live = 0;
-                fast_path.active_rx_burst_len = 0;
-                fast_path.burst_replied_mask = 0;
-                fast_path.burst_immediate_ack_mask = 0;
-                fast_path.burst_signaled_readable = false;
-                fast_path.in_rx_burst_loop = false;
-                n
-            };
+            let release_len = self
+                .fast_path
+                .as_deref_mut()
+                .unwrap()
+                .take_and_reset_active_rx_burst();
             if release_len != 0 {
                 self.io.release_rx_burst(release_len);
             }
@@ -7696,55 +7313,6 @@ impl<P: PacketIo> Network<P> {
             }
         }
         Ok((received, fast_tx))
-    }
-
-    /// Out-of-line slow/bulk RX fallback for [`Self::drive_rx_burst_fast_path`]:
-    /// preserves SW GRO / pure-ACK batching (`deliver_burst_slow_run`) and
-    /// returns the number of burst slots consumed without touching
-    /// `self.counters.received`.
-    #[cold]
-    #[inline(never)]
-    fn drive_fast_path_slow_from_burst_for_drive(
-        &mut self,
-        slots: &[RxBurstSlot],
-        index: usize,
-        now: Instant,
-    ) -> Result<usize> {
-        if index + 1 < slots.len()
-            && crate::driver::burst_pair_may_batch(slots[index], slots[index + 1])
-        {
-            let first_slot = slots[index];
-            let pure_ack_grad = if !first_slot.data.is_null() {
-                #[allow(unsafe_code)]
-                // SAFETY: `slots[index]` is live and unpromoted prior to
-                // `deliver_burst_slow_run`.
-                let raw0 = unsafe {
-                    core::slice::from_raw_parts(first_slot.data, usize::from(first_slot.len))
-                };
-                if promoted_tcp_is_pure_ack(raw0) {
-                    raw_eth_ipv4_tcp_demux_key(raw0)
-                        .map(|key| (key, first_slot.fdir_mark, first_slot.rss_hash))
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            let consumed = self.deliver_burst_slow_run(slots, index, now, true)?;
-            if consumed != 0 {
-                if let Some(fast_path) = self.fast_path.as_deref_mut() {
-                    fast_path.egress_valid = false;
-                }
-                if let Some((key, fdir_mark, rss_hash)) = pure_ack_grad {
-                    let target_core_slot =
-                        self.endpoint.fast_path_demux_lookup(fdir_mark, rss_hash, key);
-                    self.maybe_graduate_pure_ack_flow(target_core_slot, Some(key));
-                }
-                return Ok(consumed);
-            }
-        }
-        self.drive_fast_path_slow_slot(slots[index], now)?;
-        Ok(1)
     }
 
     /// Transparent fast-path buffering for [`Network::try_write`] (unmodified
@@ -7778,25 +7346,8 @@ impl<P: PacketIo> Network<P> {
                 fast_path.conn_has_chunk_retx(meta.core_slot),
             )
         };
-        let hot = match self.endpoint.fast_path_slot_hot(core_slot) {
-            Some(h) if h.fast_ok() => *h,
-            _ => {
-                // First write on a newly established or recovered connection:
-                // check per-connection TCP eligibility before route/neighbor/prefix.
-                if let Ok(core) = self.open_core(id) {
-                    self.maybe_graduate_fast_path(core);
-                }
-                let h = self.endpoint.fast_path_slot_hot(core_slot)?;
-                if !h.fast_ok() {
-                    return None;
-                }
-                *h
-            }
-        };
-        if self.fast_path_drive_mode != crate::FAST_PATH_DRIVE_ACTIVE || !self.fast_path_active_flag {
-            core::hint::cold_path();
-            self.set_fast_path_active(true);
-        }
+        let hot = self.resolve_or_graduate_fast_path_hot(id, core_slot)?;
+        self.ensure_fast_path_drive_active();
         let fast_path = self.fast_path.as_ref()?;
         if fast_path.is_handoff_pending(core_slot) {
             return None;
@@ -7826,9 +7377,8 @@ impl<P: PacketIo> Network<P> {
                 && let Some(stream_end) = self.endpoint.fast_path_tx_stream_end(core_slot)
             {
                 let fast_path = self.fast_path.as_deref_mut().unwrap();
-                if pending_idx != u8::MAX {
+                let stored = if pending_idx != u8::MAX {
                     let slot_idx = usize::from(pending_idx);
-                    let start = stream_end.wrapping_add(pend_len as u64);
                     copy_small_slice(
                         &mut fast_path.pending_tx_bufs[slot_idx][pend_len..new_len],
                         data,
@@ -7837,29 +7387,20 @@ impl<P: PacketIo> Network<P> {
                     pmeta.len = new_len as u16;
                     pmeta.max_len = pmeta.max_len.max(max_coalesce as u16);
                     pmeta.last_now = pmeta.last_now.max(self.now);
-                    fast_path.stats.tx_fast_writes += 1;
-                    return Some(Ok(WriteReceipt {
-                        accepted: data.len(),
-                        range: TxStreamRange {
-                            start,
-                            end: start + data.len() as u64,
-                        },
-                    }));
-                }
-                if let Some(slot_idx) = fast_path.alloc_free_pending_tx_slot() {
-                    let start = stream_end;
-                    copy_small_slice(&mut fast_path.pending_tx_bufs[slot_idx], data);
-                    fast_path.pending_tx_meta[slot_idx] = PendingTxMeta {
-                        generation: id.generation,
-                        last_now: self.now,
-                        conn_slot: id.slot as u32,
-                        core_slot,
-                        len: data.len() as u16,
-                        max_len: max_coalesce as u16,
-                    };
-                    fast_path.pending_tx_mask[slot_idx >> 6] |= 1u64 << (slot_idx & 63);
-                    fast_path.pending_tx_live += 1;
-                    fast_path.native_to_core[id.slot].pending_tx_idx = slot_idx as u8;
+                    true
+                } else {
+                    fast_path
+                        .try_alloc_and_store_pending_tx(
+                            id,
+                            core_slot,
+                            data,
+                            max_coalesce,
+                            self.now,
+                        )
+                        .is_some()
+                };
+                if stored {
+                    let start = stream_end.wrapping_add(pend_len as u64);
                     fast_path.stats.tx_fast_writes += 1;
                     return Some(Ok(WriteReceipt {
                         accepted: data.len(),
@@ -7896,45 +7437,39 @@ impl<P: PacketIo> Network<P> {
             }
             meta.core_slot
         };
-        let hot = match self.endpoint.fast_path_slot_hot(core_slot) {
-            Some(h) if h.fast_ok() => *h,
-            _ => {
-                if let Ok(core) = self.open_core(id) {
-                    self.maybe_graduate_fast_path(core);
-                }
-                let h = self.endpoint.fast_path_slot_hot(core_slot)?;
-                if !h.fast_ok() {
-                    return None;
-                }
-                *h
-            }
-        };
-        if self.fast_path_drive_mode != crate::FAST_PATH_DRIVE_ACTIVE || !self.fast_path_active_flag {
-            core::hint::cold_path();
-            self.set_fast_path_active(true);
-        }
-        if hot.has_flight() {
-            let in_flight = if hot.tx_slot == FAST_PATH_NONE_U16 {
-                1
-            } else {
-                hot.tx_slot & PIPE_SLOT_COUNT_MASK
-            };
-            if in_flight >= FAST_PATH_MAX_PIPE_FLIGHT {
-                self.fast_path.as_deref_mut().unwrap().stats.tx_fallbacks
-                    [FastPathTxFallbackReason::FlightQueueFull.index()] += 1;
-                if hot.flight_bytes() >= self.fast_path_high_bdp_flight_threshold(hot.mss) {
-                    self.mark_conn_high_bdp(core_slot as usize);
-                }
-                return None;
-            }
-        }
-        if self
-            .fast_path
-            .as_ref()
-            .is_none_or(|r| r.is_handoff_pending(core_slot))
+        let hot = self.resolve_or_graduate_fast_path_hot(id, core_slot)?;
+        self.ensure_fast_path_drive_active();
+        if !self.check_fast_path_pipe_flight_room(core_slot, &hot)
+            || self
+                .fast_path
+                .as_ref()
+                .is_none_or(|r| r.is_handoff_pending(core_slot))
         {
             return None;
         }
+        self.try_write_slices_fast_path_unsent(id, core_slot, bufs, total_offered)
+    }
+
+    /// Queue arbitrary-length write bytes onto `conn_unsent_tx[core_slot]` on a
+    /// `FAST_PATH_OK` connection without leaving the fast path.
+    #[inline(always)]
+    fn try_write_fast_path_unsent(
+        &mut self,
+        id: ConnId,
+        core_slot: u32,
+        data: &[u8],
+    ) -> Option<Result<WriteReceipt>> {
+        self.try_write_slices_fast_path_unsent(id, core_slot, &[io::IoSlice::new(data)], data.len())
+    }
+
+    #[inline(never)]
+    fn try_write_slices_fast_path_unsent(
+        &mut self,
+        id: ConnId,
+        core_slot: u32,
+        bufs: &[io::IoSlice<'_>],
+        total_offered: usize,
+    ) -> Option<Result<WriteReceipt>> {
         // Reject closed/aborted/released handles identically to cold `writer()`.
         if self
             .connections
@@ -7951,9 +7486,13 @@ impl<P: PacketIo> Network<P> {
             Err(err) => return Some(Err(err)),
         }
         let hot = *self.endpoint.fast_path_slot_hot(core_slot)?;
+        if !hot.fast_ok() {
+            return None;
+        }
         let unsent_len = self.fast_path.as_ref().unwrap().conn_unsent_tx_len(core_slot);
         let used = (hot.flight_bytes() as usize).saturating_add(unsent_len);
-        let mut send_cap = self.fast_path.as_ref().unwrap().conn_send_cap[core_slot as usize] as usize;
+        let mut send_cap =
+            self.fast_path.as_ref().unwrap().conn_send_cap[core_slot as usize] as usize;
         if used >= send_cap
             && let Some(new_cap) = self.endpoint.fast_path_maybe_expand_send(core_slot, unsent_len)
         {
@@ -8013,6 +7552,7 @@ impl<P: PacketIo> Network<P> {
                 break;
             }
         }
+        self.ensure_fast_path_drive_active();
         self.fast_path.as_deref_mut().unwrap().stats.tx_fast_writes += 1;
         if accepted < total_offered {
             if let Some(c) = self.connections[id.slot].value.as_mut() {
@@ -8032,101 +7572,6 @@ impl<P: PacketIo> Network<P> {
             range: TxStreamRange {
                 start,
                 end: start + accepted as u64,
-            },
-        }))
-    }
-
-    /// Queue arbitrary-length write bytes onto `conn_unsent_tx[core_slot]` on a
-    /// `FAST_PATH_OK` connection without leaving the fast path.
-    #[inline(never)]
-    fn try_write_fast_path_unsent(
-        &mut self,
-        id: ConnId,
-        core_slot: u32,
-        data: &[u8],
-    ) -> Option<Result<WriteReceipt>> {
-        if self
-            .connections
-            .get(id.slot)
-            .filter(|s| s.generation == id.generation)
-            .and_then(|s| s.value.as_ref())
-            .is_none_or(|c| c.close_requested || c.abort_requested || c.released)
-        {
-            return None;
-        }
-        match self.migrate_pending_tx_to_unsent(id, core_slot) {
-            Ok(true) => {}
-            Ok(false) => return None,
-            Err(err) => return Some(Err(err)),
-        }
-        let hot = *self.endpoint.fast_path_slot_hot(core_slot)?;
-        if !hot.fast_ok() {
-            return None;
-        }
-        let unsent_len = self.fast_path.as_ref().unwrap().conn_unsent_tx_len(core_slot);
-        let used = (hot.flight_bytes() as usize).saturating_add(unsent_len);
-        let mut send_cap = self.fast_path.as_ref().unwrap().conn_send_cap[core_slot as usize] as usize;
-        if used >= send_cap
-            && let Some(new_cap) = self.endpoint.fast_path_maybe_expand_send(core_slot, unsent_len)
-        {
-            self.fast_path.as_deref_mut().unwrap().conn_send_cap[core_slot as usize] = new_cap;
-            send_cap = new_cap as usize;
-        }
-        let room = send_cap.saturating_sub(used);
-        if room == 0 {
-            if let Some(c) = self.connections[id.slot].value.as_mut() {
-                c.write_waiting = Some(crate::TxTimestampRequest::default());
-            }
-            self.fast_path
-                .as_deref_mut()
-                .unwrap()
-                .set_fast_write_waiting(core_slot);
-            return Some(Err(Error::WouldBlock(BlockReason::SendBuffer)));
-        }
-        let accept = data.len().min(room);
-        let mem_need = self.fast_path.as_ref().unwrap().fast_path_tx_mem_need(
-            core_slot,
-            hot.flight_bytes(),
-            accept,
-        );
-        if !self.endpoint.fast_path_tx_memory_ok(mem_need) {
-            return None;
-        }
-        let stream_end = self.endpoint.fast_path_tx_stream_end(core_slot)?;
-        let start = stream_end.wrapping_add(unsent_len as u64);
-        let push_res = {
-            let io = &mut self.io;
-            let fast_path = self.fast_path.as_deref_mut().unwrap();
-            fast_path.push_unsent_tx(id, core_slot, &data[..accept], self.now, io)
-        };
-        match push_res {
-            Ok(()) => {}
-            Err(ChunkAllocError::Io(io_err)) => return Some(Err(self.stop_with_error(io_err))),
-            Err(ChunkAllocError::Exhausted | ChunkAllocError::OutOfMemory) => return None,
-        }
-        if self.fast_path_drive_mode != crate::FAST_PATH_DRIVE_ACTIVE || !self.fast_path_active_flag {
-            core::hint::cold_path();
-            self.set_fast_path_active(true);
-        }
-        self.fast_path.as_deref_mut().unwrap().stats.tx_fast_writes += 1;
-        if accept < data.len() {
-            if let Some(c) = self.connections[id.slot].value.as_mut() {
-                c.write_waiting = Some(crate::TxTimestampRequest::default());
-            }
-            self.fast_path
-                .as_deref_mut()
-                .unwrap()
-                .set_fast_write_waiting(core_slot);
-            let core = self.connections[id.slot].value.as_ref().unwrap().core;
-            if self.fast_path_writable_override(id.slot, core) == Some(true) {
-                self.ready.push(id.slot);
-            }
-        }
-        Some(Ok(WriteReceipt {
-            accepted: accept,
-            range: TxStreamRange {
-                start,
-                end: start + accept as u64,
             },
         }))
     }
@@ -8218,40 +7663,22 @@ impl<P: PacketIo> Network<P> {
         if now < self.now {
             return Some(Err(Error::TimeWentBackwards));
         }
-        if self.fast_path_drive_mode != crate::FAST_PATH_DRIVE_ACTIVE || !self.fast_path_active_flag {
-            core::hint::cold_path();
-            self.set_fast_path_active(true);
-        }
+        self.ensure_fast_path_drive_active();
 
         if has_unsent {
             return self.push_fast_path_unsent(id, core_slot, now);
         }
 
         if pending_idx == u8::MAX {
-            if now != self.now {
-                match advance_clock(
-                    &mut self.endpoint,
-                    &mut self.empty_reader,
-                    &mut self.now,
-                    now,
-                ) {
-                    Ok(()) => {}
-                    Err(
-                        error @ Error::Tcp(ntcp::EndpointError::Connection(
-                            ntcp::Error::AmbiguousTimeJump,
-                        )),
-                    ) => {
-                        return Some(Err(self.stop_with_cause(error)));
-                    }
-                    Err(error) => return Some(Err(error)),
-                }
+            if let Err(err) = self.advance_fast_path_clock_if_needed(now) {
+                return Some(Err(err));
             }
             self.fast_path.as_deref_mut().unwrap().conn_fast_path_flags[core_slot as usize] &=
                 !FAST_PATH_CONN_NODELAY_PUSH;
-            if self.has_staged_fast_path_tx() {
-                if let Err(err) = self.flush_fast_path_staged_only() {
-                    return Some(Err(err));
-                }
+            if self.has_staged_fast_path_tx()
+                && let Err(err) = self.flush_fast_path_staged_only()
+            {
+                return Some(Err(err));
             }
             return Some(Ok(PushReport {
                 transmitted: 0,
@@ -8273,58 +7700,20 @@ impl<P: PacketIo> Network<P> {
         if !nodelay && has_flight && pend_len < hot_mss {
             return None;
         }
-
-        if now != self.now {
-            match advance_clock(
-                &mut self.endpoint,
-                &mut self.empty_reader,
-                &mut self.now,
-                now,
-            ) {
-                Ok(()) => {}
-                Err(
-                    error @ Error::Tcp(ntcp::EndpointError::Connection(
-                        ntcp::Error::AmbiguousTimeJump,
-                    )),
-                ) => {
-                    return Some(Err(self.stop_with_cause(error)));
-                }
-                Err(error) => return Some(Err(error)),
-            }
+        if let Err(err) = self.advance_fast_path_clock_if_needed(now) {
+            return Some(Err(err));
         }
 
-        let had_nodelay_push = {
-            let f = &mut self.fast_path.as_deref_mut().unwrap().conn_fast_path_flags[core_slot as usize];
-            let had = (*f & FAST_PATH_CONN_NODELAY_PUSH) != 0;
-            *f &= !FAST_PATH_CONN_NODELAY_PUSH;
-            had
-        };
-        let in_device = match self.tx_completion {
-            ntcp_io::TxCompletion::Synchronous => false,
-            ntcp_io::TxCompletion::Counter => {
-                let mark = self.fast_path.as_ref().unwrap().native_to_core[id.slot].tx_mark & !HELD;
-                mark > self.io.tx_submissions_completed()
-            }
-            ntcp_io::TxCompletion::NextPoll => {
-                let mark = self.fast_path.as_ref().unwrap().native_to_core[id.slot].tx_mark & !HELD;
-                mark == self.tx_epoch
-            }
-        };
+        let had_nodelay_push = self.take_fast_path_nodelay_push(core_slot);
         let should_autocork = self.config.tcp.autocorking
             && !had_nodelay_push
-            && in_device
+            && self.fast_path_conn_in_device(id.slot)
             && has_flight
             && pend_len < max_coalesce;
         if should_autocork {
-            let fast_path = self.fast_path.as_deref_mut().unwrap();
-            fast_path.pending_tx_meta[slot_idx].last_now =
-                fast_path.pending_tx_meta[slot_idx].last_now.max(now);
-            let nmeta = &mut fast_path.native_to_core[id.slot];
-            if (nmeta.tx_mark & HELD) == 0 {
-                nmeta.tx_mark |= HELD;
-                nmeta.fast_tx_dirty = true;
-                self.counters.autocorked += 1;
-            }
+            let pmeta = &mut self.fast_path.as_deref_mut().unwrap().pending_tx_meta[slot_idx];
+            pmeta.last_now = pmeta.last_now.max(now);
+            self.mark_fast_path_autocork_held(id.slot);
             return Some(Ok(PushReport {
                 transmitted: 0,
                 tx_blocked: false,
@@ -8346,136 +7735,50 @@ impl<P: PacketIo> Network<P> {
                     let tslot = usize::from(tail_idx);
                     let rem_len =
                         usize::from(self.fast_path.as_ref().unwrap().pending_tx_meta[tslot].len);
-                    let in_device_now = match self.tx_completion {
-                        ntcp_io::TxCompletion::Synchronous => false,
-                        ntcp_io::TxCompletion::Counter => {
-                            let mark =
-                                self.fast_path.as_ref().unwrap().native_to_core[id.slot].tx_mark & !HELD;
-                            mark > self.io.tx_submissions_completed()
-                        }
-                        ntcp_io::TxCompletion::NextPoll => {
-                            let mark =
-                                self.fast_path.as_ref().unwrap().native_to_core[id.slot].tx_mark & !HELD;
-                            mark == self.tx_epoch
-                        }
-                    };
                     let autocork_tail = self.config.tcp.autocorking
                         && !had_nodelay_push
-                        && in_device_now
+                        && self.fast_path_conn_in_device(id.slot)
                         && rem_len < max_coalesce;
                     if autocork_tail {
-                        let fast_path = self.fast_path.as_deref_mut().unwrap();
-                        let nmeta = &mut fast_path.native_to_core[id.slot];
-                        if (nmeta.tx_mark & HELD) == 0 {
-                            nmeta.tx_mark |= HELD;
-                            nmeta.fast_tx_dirty = true;
-                            self.counters.autocorked += 1;
-                        }
+                        self.mark_fast_path_autocork_held(id.slot);
                     } else {
                         match self.flush_pending_fast_path_tx_slot_outcome(tslot) {
-                            Ok(FastTxEmit::Submitted) => {
-                                emitted += 1;
-                            }
-                            Ok(FastTxEmit::QueuedUnsent(n)) => {
-                                emitted += n;
-                            }
+                            Ok(FastTxEmit::Submitted) => emitted += 1,
+                            Ok(FastTxEmit::QueuedUnsent(n)) => emitted += n,
                             Ok(FastTxEmit::HandedOffToCold { emitted: n, synced }) => {
-                                emitted += n;
-                                if let Err(err) = self.flush_fast_path_staged_only() {
-                                    return Some(Err(err));
-                                }
-                                if had_nodelay_push
-                                    && let Some(c) = self.connections[id.slot].value.as_mut()
-                                {
-                                    c.nodelay_push = true;
-                                }
-                                if !synced {
-                                    return Some(Ok(PushReport {
-                                        transmitted: emitted,
-                                        tx_blocked: true,
-                                        more: false,
-                                        more_work: true,
-                                    }));
-                                }
-                                return Some(self.push(id, now).map(|mut rep| {
-                                    rep.transmitted = rep.transmitted.saturating_add(emitted);
-                                    rep
-                                }));
+                                return Some(self.finish_cold_handoff_push(
+                                    id,
+                                    now,
+                                    emitted + n,
+                                    synced,
+                                    had_nodelay_push,
+                                    true,
+                                ));
                             }
                             Ok(FastTxEmit::FallbackToCold) => {
-                                if let Err(err) = self.flush_fast_path_staged_only() {
-                                    return Some(Err(err));
-                                }
-                                if had_nodelay_push
-                                    && let Some(c) = self.connections[id.slot].value.as_mut()
-                                {
-                                    c.nodelay_push = true;
-                                }
-                                return Some(self.push(id, now).map(|mut rep| {
-                                    rep.transmitted = rep.transmitted.saturating_add(emitted);
-                                    rep
-                                }));
+                                return Some(self.finish_cold_handoff_push(
+                                    id,
+                                    now,
+                                    emitted,
+                                    true,
+                                    had_nodelay_push,
+                                    true,
+                                ));
                             }
                             Err(err) => return Some(Err(err)),
                         }
                     }
                 }
-                if self.should_defer_fast_path_tx_flush(was_in_rx_burst) {
-                    return Some(Ok(PushReport {
-                        transmitted: emitted,
-                        tx_blocked: false,
-                        more: false,
-                        more_work: true,
-                    }));
-                }
-                match self.flush_fast_path_staged_only() {
-                    Ok(rem) => Some(Ok(PushReport {
-                        transmitted: emitted,
-                        tx_blocked: false,
-                        more: false,
-                        more_work: rem != 0 || self.tx_staged != 0 || self.has_staged_fast_path_tx(),
-                    })),
-                    Err(err) => Some(Err(err)),
-                }
+                let defer = self.should_defer_fast_path_tx_flush(was_in_rx_burst);
+                Some(self.finish_fast_path_push_report(emitted, false, false, defer))
             }
             Ok(FastTxEmit::QueuedUnsent(emitted)) => {
-                if self.should_defer_fast_path_tx_flush(was_in_rx_burst) {
-                    return Some(Ok(PushReport {
-                        transmitted: emitted,
-                        tx_blocked: false,
-                        more: false,
-                        more_work: true,
-                    }));
-                }
-                match self.flush_fast_path_staged_only() {
-                    Ok(rem) => Some(Ok(PushReport {
-                        transmitted: emitted,
-                        tx_blocked: false,
-                        more: false,
-                        more_work: rem != 0 || self.tx_staged != 0 || self.has_staged_fast_path_tx(),
-                    })),
-                    Err(err) => Some(Err(err)),
-                }
+                let defer = self.should_defer_fast_path_tx_flush(was_in_rx_burst);
+                Some(self.finish_fast_path_push_report(emitted, false, false, defer))
             }
-            Ok(FastTxEmit::HandedOffToCold { emitted, synced }) => {
-                if had_nodelay_push
-                    && let Some(c) = self.connections[id.slot].value.as_mut()
-                {
-                    c.nodelay_push = true;
-                }
-                if !synced {
-                    return Some(Ok(PushReport {
-                        transmitted: emitted,
-                        tx_blocked: true,
-                        more: false,
-                        more_work: true,
-                    }));
-                }
-                Some(self.push(id, now).map(|mut rep| {
-                    rep.transmitted = rep.transmitted.saturating_add(emitted);
-                    rep
-                }))
-            }
+            Ok(FastTxEmit::HandedOffToCold { emitted, synced }) => Some(
+                self.finish_cold_handoff_push(id, now, emitted, synced, had_nodelay_push, false),
+            ),
             Ok(FastTxEmit::FallbackToCold) => {
                 if had_nodelay_push
                     && let Some(c) = self.connections[id.slot].value.as_mut()
@@ -8532,19 +7835,7 @@ impl<P: PacketIo> Network<P> {
             core::hint::cold_path();
             return self.write_turn_fast_path_general(id, core_slot, data, push_short, now);
         }
-        let hot = match self.endpoint.fast_path_slot_hot(core_slot) {
-            Some(h) if h.fast_ok() => *h,
-            _ => {
-                if let Ok(core) = self.open_core(id) {
-                    self.maybe_graduate_fast_path(core);
-                }
-                let h = self.endpoint.fast_path_slot_hot(core_slot)?;
-                if !h.fast_ok() {
-                    return None;
-                }
-                *h
-            }
-        };
+        let hot = self.resolve_or_graduate_fast_path_hot(id, core_slot)?;
         debug_assert!(
             self.fast_path_drive_mode == crate::FAST_PATH_DRIVE_ACTIVE
                 && self.fast_path_active_flag
@@ -8555,14 +7846,8 @@ impl<P: PacketIo> Network<P> {
         {
             return None;
         }
-        if !self.fast_path.as_ref().unwrap().egress_valid {
-            core::hint::cold_path();
-            let valid = self.host.fast_path_egress_table().is_some();
-            let fast_path = self.fast_path.as_deref_mut().unwrap();
-            fast_path.egress_valid = valid;
-            if !valid {
-                return None;
-            }
+        if !self.ensure_fast_path_egress_valid::<false>() {
+            return None;
         }
         let max_coalesce = usize::from(hot.mss).min(FAST_PATH_RETX_SLOT_BYTES);
         if data.len() > max_coalesce {
@@ -8597,10 +7882,6 @@ impl<P: PacketIo> Network<P> {
         if in_flight_pre >= FAST_PATH_MAX_PIPE_FLIGHT {
             return None;
         }
-        // Route Nagle-held, send_cap-tight, or snd_wnd-tight writes through
-        // `write_turn_fast_path_general` so streaming/bulk writes stay on the fast path.
-        // Skip the `conn_send_cap` load and window arithmetic on the single-segment
-        // idle RPC case (`!hot.has_flight() && !wrap_pending`, where `new_len <= eff_mss <= send_cap`).
         if hot.has_flight() || wrap_pending {
             let send_cap =
                 self.fast_path.as_ref().unwrap().conn_send_cap[core_slot as usize] as usize;
@@ -8641,557 +7922,269 @@ impl<P: PacketIo> Network<P> {
         }
 
         let had_nodelay_push = (flags & FAST_PATH_CONN_NODELAY_PUSH) != 0;
-        let in_device = match self.tx_completion {
-            ntcp_io::TxCompletion::Synchronous => false,
-            ntcp_io::TxCompletion::Counter => {
-                let mark = self.fast_path.as_ref().unwrap().native_to_core[id.slot].tx_mark & !HELD;
-                mark > self.io.tx_submissions_completed()
-            }
-            ntcp_io::TxCompletion::NextPoll => {
-                let mark = self.fast_path.as_ref().unwrap().native_to_core[id.slot].tx_mark & !HELD;
-                mark == self.tx_epoch
-            }
-        };
         let should_autocork = !wrap_pending
             && self.config.tcp.autocorking
             && !had_nodelay_push
-            && in_device
+            && self.fast_path_conn_in_device(id.slot)
             && hot.has_flight()
             && new_len < max_coalesce;
         if should_autocork
             && pending_idx == u8::MAX
-            && usize::from(self.fast_path.as_ref().unwrap().pending_tx_live) >= FAST_PATH_PENDING_TX_SLOTS
+            && usize::from(self.fast_path.as_ref().unwrap().pending_tx_live)
+                >= FAST_PATH_PENDING_TX_SLOTS
         {
             return None;
         }
 
         // All pre-write gates passed: sample `now()` once and never return `None`.
         let t = (now.take().expect("clock closure available"))();
-        if t < self.now {
-            core::hint::cold_path();
-            self.buffer_fast_or_cold_after_clock_err(id, core_slot, data, max_coalesce);
-            return Some(Ok((data.len(), Some((t, Err(Error::TimeWentBackwards))))));
-        }
-        if t != self.now {
-            match advance_clock(
-                &mut self.endpoint,
-                &mut self.empty_reader,
-                &mut self.now,
-                t,
-            ) {
-                Ok(()) => {}
-                Err(
-                    error @ Error::Tcp(ntcp::EndpointError::Connection(
-                        ntcp::Error::AmbiguousTimeJump,
-                    )),
-                ) => {
-                    core::hint::cold_path();
-                    self.buffer_fast_or_cold_after_clock_err(id, core_slot, data, max_coalesce);
-                    let err = self.stop_with_cause(error);
-                    return Some(Ok((data.len(), Some((t, Err(err))))));
-                }
-                Err(error) => {
-                    core::hint::cold_path();
-                    self.buffer_fast_or_cold_after_clock_err(id, core_slot, data, max_coalesce);
-                    return Some(Ok((data.len(), Some((t, Err(error))))));
-                }
+        let push_res: Result<PushReport> = (|| {
+            if t < self.now {
+                core::hint::cold_path();
+                self.buffer_fast_or_cold_after_clock_err(id, core_slot, data, max_coalesce);
+                return Err(Error::TimeWentBackwards);
             }
-        }
-
-        if should_autocork {
-            let fast_path = self.fast_path.as_deref_mut().unwrap();
-            if pending_idx != u8::MAX {
-                let slot_idx = usize::from(pending_idx);
-                copy_small_slice(&mut fast_path.pending_tx_bufs[slot_idx][pend_len..new_len], data);
-                let pmeta = &mut fast_path.pending_tx_meta[slot_idx];
-                pmeta.len = new_len as u16;
-                pmeta.max_len = pmeta.max_len.max(max_coalesce as u16);
-                pmeta.last_now = pmeta.last_now.max(t);
-            } else {
-                let slot_idx = fast_path
-                    .alloc_free_pending_tx_slot()
-                    .expect("checked pending_tx_live < RPC_PENDING_TX_SLOTS above");
-                copy_small_slice(&mut fast_path.pending_tx_bufs[slot_idx], data);
-                fast_path.pending_tx_meta[slot_idx] = PendingTxMeta {
-                    generation: id.generation,
-                    last_now: t,
-                    conn_slot: id.slot as u32,
-                    core_slot,
-                    len: data.len() as u16,
-                    max_len: max_coalesce as u16,
-                };
-                fast_path.pending_tx_mask[slot_idx >> 6] |= 1u64 << (slot_idx & 63);
-                fast_path.pending_tx_live += 1;
-                fast_path.native_to_core[id.slot].pending_tx_idx = slot_idx as u8;
-            }
-            let nmeta = &mut fast_path.native_to_core[id.slot];
-            if (nmeta.tx_mark & HELD) == 0 {
-                nmeta.tx_mark |= HELD;
-                nmeta.fast_tx_dirty = true;
-                self.counters.autocorked += 1;
-            }
-            fast_path.stats.tx_fast_writes += 1;
-            return Some(Ok((
-                data.len(),
-                Some((
+            if t != self.now
+                && let Err(error) = advance_clock(
+                    &mut self.endpoint,
+                    &mut self.empty_reader,
+                    &mut self.now,
                     t,
-                    Ok(PushReport {
-                        transmitted: 0,
-                        tx_blocked: false,
-                        more: false,
-                        more_work: true,
-                    }),
-                )),
-            )));
-        }
-
-        if had_nodelay_push {
-            self.fast_path.as_deref_mut().unwrap().conn_fast_path_flags[core_slot as usize] &=
-                !FAST_PATH_CONN_NODELAY_PUSH;
-        }
-
-        let was_in_rx_burst =
-            self.fast_path.as_ref().unwrap().native_to_core[id.slot].burst_idx != u8::MAX;
-        if wrap_pending {
-            let slot_idx = usize::from(pending_idx);
-            self.fast_path.as_deref_mut().unwrap().pending_tx_meta[slot_idx].last_now = t;
-            match self.flush_pending_fast_path_tx_slot_outcome(slot_idx) {
-                Ok(FastTxEmit::Submitted) => {
-                    let mut emitted = 1usize;
-                    let in_device_now = match self.tx_completion {
-                        ntcp_io::TxCompletion::Synchronous => false,
-                        ntcp_io::TxCompletion::Counter => {
-                            let mark =
-                                self.fast_path.as_ref().unwrap().native_to_core[id.slot].tx_mark & !HELD;
-                            mark > self.io.tx_submissions_completed()
-                        }
-                        ntcp_io::TxCompletion::NextPoll => {
-                            let mark =
-                                self.fast_path.as_ref().unwrap().native_to_core[id.slot].tx_mark & !HELD;
-                            mark == self.tx_epoch
-                        }
-                    };
-                    let autocork_tail = self.config.tcp.autocorking
-                        && !had_nodelay_push
-                        && in_device_now
-                        && data.len() < max_coalesce;
-                    if autocork_tail {
-                        let fast_path = self.fast_path.as_deref_mut().unwrap();
-                        let tail_slot = fast_path
-                            .alloc_free_pending_tx_slot()
-                            .expect("pending_tx slot_idx was just freed");
-                        copy_small_slice(&mut fast_path.pending_tx_bufs[tail_slot], data);
-                        fast_path.pending_tx_meta[tail_slot] = PendingTxMeta {
-                            generation: id.generation,
-                            last_now: t,
-                            conn_slot: id.slot as u32,
-                            core_slot,
-                            len: data.len() as u16,
-                            max_len: max_coalesce as u16,
-                        };
-                        fast_path.pending_tx_mask[tail_slot >> 6] |= 1u64 << (tail_slot & 63);
-                        fast_path.pending_tx_live += 1;
-                        let nmeta = &mut fast_path.native_to_core[id.slot];
-                        nmeta.pending_tx_idx = tail_slot as u8;
-                        if (nmeta.tx_mark & HELD) == 0 {
-                            nmeta.tx_mark |= HELD;
-                            nmeta.fast_tx_dirty = true;
-                            self.counters.autocorked += 1;
-                        }
-                        fast_path.stats.tx_fast_writes += 1;
-                    } else {
-                        let tail_nagle_blocks = !nodelay && data.len() < usize::from(hot.mss);
-                        let tail_res = if tail_nagle_blocks {
-                            Ok(FastTxEmit::FallbackToCold)
-                        } else {
-                            self.emit_fast_path_tx_outcome(id, core_slot, data, t)
-                        };
-                        match tail_res {
-                            Ok(FastTxEmit::Submitted) => {
-                                emitted += 1;
-                                self.fast_path.as_deref_mut().unwrap().stats.tx_fast_writes += 1;
-                            }
-                            Ok(FastTxEmit::QueuedUnsent(n)) => {
-                                emitted += n;
-                                self.fast_path.as_deref_mut().unwrap().stats.tx_fast_writes += 1;
-                            }
-                            Ok(FastTxEmit::HandedOffToCold { emitted: n, synced }) => {
-                                emitted += n;
-                                core::hint::cold_path();
-                                if let Err(err) = self.flush_fast_path_staged_only() {
-                                    return Some(Ok((data.len(), Some((t, Err(err))))));
-                                }
-                                if had_nodelay_push
-                                    && let Some(c) = self.connections[id.slot].value.as_mut()
-                                {
-                                    c.nodelay_push = true;
-                                }
-                                if !synced {
-                                    return Some(Ok((
-                                        data.len(),
-                                        Some((
-                                            t,
-                                            Ok(PushReport {
-                                                transmitted: emitted,
-                                                tx_blocked: true,
-                                                more: false,
-                                                more_work: true,
-                                            }),
-                                        )),
-                                    )));
-                                }
-                                let push_res = self.push(id, t).map(|mut rep| {
-                                    rep.transmitted = rep.transmitted.saturating_add(emitted);
-                                    rep
-                                });
-                                return Some(Ok((data.len(), Some((t, push_res)))));
-                            }
-                            Ok(FastTxEmit::FallbackToCold) => {
-                                core::hint::cold_path();
-                                if let Err(err) = self.flush_fast_path_staged_only() {
-                                    return Some(Ok((data.len(), Some((t, Err(err))))));
-                                }
-                                if let Err(err) =
-                                    self.flush_pending_fast_path_tx_cold_fallback(id, core_slot, data, t)
-                                {
-                                    return Some(Ok((data.len(), Some((t, Err(err))))));
-                                }
-                                if had_nodelay_push
-                                    && let Some(c) = self.connections[id.slot].value.as_mut()
-                                {
-                                    c.nodelay_push = true;
-                                }
-                                let push_res = self.push(id, t).map(|mut rep| {
-                                    rep.transmitted = rep.transmitted.saturating_add(emitted);
-                                    rep
-                                });
-                                return Some(Ok((data.len(), Some((t, push_res)))));
-                            }
-                            Err(err) => return Some(Ok((data.len(), Some((t, Err(err)))))),
-                        }
-                    }
-                    if self.should_defer_fast_path_tx_flush(was_in_rx_burst) {
-                        return Some(Ok((
-                            data.len(),
-                            Some((
-                                t,
-                                Ok(PushReport {
-                                    transmitted: emitted,
-                                    tx_blocked: false,
-                                    more: false,
-                                    more_work: true,
-                                }),
-                            )),
-                        )));
-                    }
-                    return match self.flush_fast_path_staged_only() {
-                        Ok(rem) => Some(Ok((
-                            data.len(),
-                            Some((
-                                t,
-                                Ok(PushReport {
-                                    transmitted: emitted,
-                                    tx_blocked: false,
-                                    more: false,
-                                    more_work: rem != 0
-                                        || self.tx_staged != 0
-                                        || self.has_staged_fast_path_tx(),
-                                }),
-                            )),
-                        ))),
-                        Err(err) => Some(Ok((data.len(), Some((t, Err(err)))))),
-                    };
-                }
-                Ok(FastTxEmit::QueuedUnsent(mut emitted)) => {
-                    match self.queue_cwnd_limited_fast_tx(id, core_slot, data, t) {
-                        Ok(FastTxEmit::QueuedUnsent(n2)) => {
-                            emitted += n2;
-                            self.fast_path.as_deref_mut().unwrap().stats.tx_fast_writes += 1;
-                            if self.should_defer_fast_path_tx_flush(was_in_rx_burst) {
-                                return Some(Ok((
-                                    data.len(),
-                                    Some((
-                                        t,
-                                        Ok(PushReport {
-                                            transmitted: emitted,
-                                            tx_blocked: false,
-                                            more: false,
-                                            more_work: true,
-                                        }),
-                                    )),
-                                )));
-                            }
-                            return match self.flush_fast_path_staged_only() {
-                                Ok(rem) => Some(Ok((
-                                    data.len(),
-                                    Some((
-                                        t,
-                                        Ok(PushReport {
-                                            transmitted: emitted,
-                                            tx_blocked: false,
-                                            more: false,
-                                            more_work: rem != 0
-                                                || self.tx_staged != 0
-                                                || self.has_staged_fast_path_tx(),
-                                        }),
-                                    )),
-                                ))),
-                                Err(err) => Some(Ok((data.len(), Some((t, Err(err)))))),
-                            };
-                        }
-                        Ok(FastTxEmit::HandedOffToCold {
-                            emitted: n2,
-                            synced,
-                        }) => {
-                            emitted += n2;
-                            if had_nodelay_push
-                                && let Some(c) = self.connections[id.slot].value.as_mut()
-                            {
-                                c.nodelay_push = true;
-                            }
-                            if !synced {
-                                return Some(Ok((
-                                    data.len(),
-                                    Some((
-                                        t,
-                                        Ok(PushReport {
-                                            transmitted: emitted,
-                                            tx_blocked: true,
-                                            more: false,
-                                            more_work: true,
-                                        }),
-                                    )),
-                                )));
-                            }
-                            let push_res = self.push(id, t).map(|mut rep| {
-                                rep.transmitted = rep.transmitted.saturating_add(emitted);
-                                rep
-                            });
-                            return Some(Ok((data.len(), Some((t, push_res)))));
-                        }
-                        Ok(FastTxEmit::Submitted) => {
-                            emitted += 1;
-                            self.fast_path.as_deref_mut().unwrap().stats.tx_fast_writes += 1;
-                            return match self.flush_fast_path_staged_only() {
-                                Ok(rem) => Some(Ok((
-                                    data.len(),
-                                    Some((
-                                        t,
-                                        Ok(PushReport {
-                                            transmitted: emitted,
-                                            tx_blocked: false,
-                                            more: false,
-                                            more_work: rem != 0
-                                                || self.tx_staged != 0
-                                                || self.has_staged_fast_path_tx(),
-                                        }),
-                                    )),
-                                ))),
-                                Err(err) => Some(Ok((data.len(), Some((t, Err(err)))))),
-                            };
-                        }
-                        Ok(FastTxEmit::FallbackToCold) => {
-                            if let Err(err) =
-                                self.flush_pending_fast_path_tx_cold_fallback(id, core_slot, data, t)
-                            {
-                                return Some(Ok((data.len(), Some((t, Err(err))))));
-                            }
-                            if had_nodelay_push
-                                && let Some(c) = self.connections[id.slot].value.as_mut()
-                            {
-                                c.nodelay_push = true;
-                            }
-                            let push_res = self.push(id, t).map(|mut rep| {
-                                rep.transmitted = rep.transmitted.saturating_add(emitted);
-                                rep
-                            });
-                            return Some(Ok((data.len(), Some((t, push_res)))));
-                        }
-                        Err(err) => return Some(Ok((data.len(), Some((t, Err(err)))))),
-                    }
-                }
-                Ok(FastTxEmit::HandedOffToCold { emitted, synced }) => {
-                    core::hint::cold_path();
-                    let fully_synced = if synced {
-                        self.write_pending_tx_to_cold_or_spill(id, core_slot, data)
-                    } else {
-                        self.spill_pending_fast_path_tx(id, core_slot, data);
-                        false
-                    };
-                    if had_nodelay_push
-                        && let Some(c) = self.connections[id.slot].value.as_mut()
-                    {
-                        c.nodelay_push = true;
-                    }
-                    if !fully_synced {
-                        return Some(Ok((
-                            data.len(),
-                            Some((
-                                t,
-                                Ok(PushReport {
-                                    transmitted: emitted,
-                                    tx_blocked: true,
-                                    more: false,
-                                    more_work: true,
-                                }),
-                            )),
-                        )));
-                    }
-                    let push_res = self.push(id, t).map(|mut rep| {
-                        rep.transmitted = rep.transmitted.saturating_add(emitted);
-                        rep
-                    });
-                    return Some(Ok((data.len(), Some((t, push_res)))));
-                }
-                Ok(FastTxEmit::FallbackToCold) => {
-                    core::hint::cold_path();
-                    if let Err(err) =
-                        self.flush_pending_fast_path_tx_cold_fallback(id, core_slot, data, t)
-                    {
-                        return Some(Ok((data.len(), Some((t, Err(err))))));
-                    }
-                    if had_nodelay_push
-                        && let Some(c) = self.connections[id.slot].value.as_mut()
-                    {
-                        c.nodelay_push = true;
-                    }
-                    let push_res = self.push(id, t);
-                    return Some(Ok((data.len(), Some((t, push_res)))));
-                }
-                Err(err) => {
-                    self.buffer_fast_or_cold_after_clock_err(id, core_slot, data, max_coalesce);
-                    return Some(Ok((data.len(), Some((t, Err(err))))));
-                }
-            }
-        }
-
-        let emit_res = if pending_idx == u8::MAX {
-            self.emit_fast_path_tx_outcome(id, core_slot, data, t)
-        } else {
-            let slot_idx = usize::from(pending_idx);
+                )
             {
-                let fast_path = self.fast_path.as_deref_mut().unwrap();
-                copy_small_slice(&mut fast_path.pending_tx_bufs[slot_idx][pend_len..new_len], data);
-                let pmeta = &mut fast_path.pending_tx_meta[slot_idx];
-                pmeta.len = new_len as u16;
-                pmeta.last_now = t;
-            }
-            self.flush_pending_fast_path_tx_slot_outcome(slot_idx)
-        };
-
-        match emit_res {
-            Ok(FastTxEmit::Submitted) => {
-                self.fast_path.as_deref_mut().unwrap().stats.tx_fast_writes += 1;
-                if self.should_defer_fast_path_tx_flush(was_in_rx_burst) {
-                    return Some(Ok((
-                        data.len(),
-                        Some((
-                            t,
-                            Ok(PushReport {
-                                transmitted: 1,
-                                tx_blocked: false,
-                                more: false,
-                                more_work: true,
-                            }),
-                        )),
-                    )));
-                }
-                match self.flush_fast_path_staged_only() {
-                    Ok(rem) => Some(Ok((
-                        data.len(),
-                        Some((
-                            t,
-                            Ok(PushReport {
-                                transmitted: 1,
-                                tx_blocked: false,
-                                more: false,
-                                more_work: rem != 0
-                                    || self.tx_staged != 0
-                                    || self.has_staged_fast_path_tx(),
-                            }),
-                        )),
-                    ))),
-                    Err(err) => Some(Ok((data.len(), Some((t, Err(err)))))),
-                }
-            }
-            Ok(FastTxEmit::QueuedUnsent(emitted)) => {
-                self.fast_path.as_deref_mut().unwrap().stats.tx_fast_writes += 1;
-                if self.should_defer_fast_path_tx_flush(was_in_rx_burst) {
-                    return Some(Ok((
-                        data.len(),
-                        Some((
-                            t,
-                            Ok(PushReport {
-                                transmitted: emitted,
-                                tx_blocked: false,
-                                more: false,
-                                more_work: true,
-                            }),
-                        )),
-                    )));
-                }
-                match self.flush_fast_path_staged_only() {
-                    Ok(rem) => Some(Ok((
-                        data.len(),
-                        Some((
-                            t,
-                            Ok(PushReport {
-                                transmitted: emitted,
-                                tx_blocked: false,
-                                more: false,
-                                more_work: rem != 0
-                                    || self.tx_staged != 0
-                                    || self.has_staged_fast_path_tx(),
-                            }),
-                        )),
-                    ))),
-                    Err(err) => Some(Ok((data.len(), Some((t, Err(err)))))),
-                }
-            }
-            Ok(FastTxEmit::HandedOffToCold { emitted, synced }) => {
                 core::hint::cold_path();
-                if had_nodelay_push
-                    && let Some(c) = self.connections[id.slot].value.as_mut()
-                {
-                    c.nodelay_push = true;
-                }
-                if !synced {
-                    return Some(Ok((
-                        data.len(),
-                        Some((
-                            t,
-                            Ok(PushReport {
-                                transmitted: emitted,
-                                tx_blocked: true,
-                                more: false,
-                                more_work: true,
-                            }),
-                        )),
-                    )));
-                }
-                let push_res = self.push(id, t).map(|mut rep| {
-                    rep.transmitted = rep.transmitted.saturating_add(emitted);
-                    rep
+                self.buffer_fast_or_cold_after_clock_err(id, core_slot, data, max_coalesce);
+                return Err(if matches!(
+                    error,
+                    Error::Tcp(ntcp::EndpointError::Connection(
+                        ntcp::Error::AmbiguousTimeJump
+                    ))
+                ) {
+                    self.stop_with_cause(error)
+                } else {
+                    error
                 });
-                Some(Ok((data.len(), Some((t, push_res)))))
             }
-            Ok(FastTxEmit::FallbackToCold) => {
-                core::hint::cold_path();
-                if pending_idx == u8::MAX {
-                    if let Err(err) = self.flush_pending_fast_path_tx_cold_fallback(id, core_slot, data, t) {
-                        return Some(Ok((data.len(), Some((t, Err(err))))));
-                    }
-                }
-                if had_nodelay_push
-                    && let Some(c) = self.connections[id.slot].value.as_mut()
+
+            if should_autocork {
                 {
-                    c.nodelay_push = true;
+                    let fast_path = self.fast_path.as_deref_mut().unwrap();
+                    if pending_idx != u8::MAX {
+                        let slot_idx = usize::from(pending_idx);
+                        copy_small_slice(
+                            &mut fast_path.pending_tx_bufs[slot_idx][pend_len..new_len],
+                            data,
+                        );
+                        let pmeta = &mut fast_path.pending_tx_meta[slot_idx];
+                        pmeta.len = new_len as u16;
+                        pmeta.max_len = pmeta.max_len.max(max_coalesce as u16);
+                        pmeta.last_now = pmeta.last_now.max(t);
+                    } else {
+                        fast_path
+                            .try_alloc_and_store_pending_tx(id, core_slot, data, max_coalesce, t)
+                            .expect("checked pending_tx_live < FAST_PATH_PENDING_TX_SLOTS above");
+                    }
+                    fast_path.stats.tx_fast_writes += 1;
                 }
-                let push_res = self.push(id, t);
-                Some(Ok((data.len(), Some((t, push_res)))))
+                self.mark_fast_path_autocork_held(id.slot);
+                return Ok(PushReport {
+                    transmitted: 0,
+                    tx_blocked: false,
+                    more: false,
+                    more_work: true,
+                });
             }
-            Err(err) => Some(Ok((data.len(), Some((t, Err(err)))))),
-        }
+
+            if had_nodelay_push {
+                self.fast_path.as_deref_mut().unwrap().conn_fast_path_flags[core_slot as usize] &=
+                    !FAST_PATH_CONN_NODELAY_PUSH;
+            }
+
+            let was_in_rx_burst =
+                self.fast_path.as_ref().unwrap().native_to_core[id.slot].burst_idx != u8::MAX;
+            if wrap_pending {
+                let slot_idx = usize::from(pending_idx);
+                self.fast_path.as_deref_mut().unwrap().pending_tx_meta[slot_idx].last_now = t;
+                return match self.flush_pending_fast_path_tx_slot_outcome(slot_idx) {
+                    Ok(FastTxEmit::Submitted) => {
+                        let mut emitted = 1usize;
+                        let autocork_tail = self.config.tcp.autocorking
+                            && !had_nodelay_push
+                            && self.fast_path_conn_in_device(id.slot)
+                            && data.len() < max_coalesce;
+                        if autocork_tail {
+                            {
+                                let fast_path = self.fast_path.as_deref_mut().unwrap();
+                                fast_path
+                                    .try_alloc_and_store_pending_tx(
+                                        id,
+                                        core_slot,
+                                        data,
+                                        max_coalesce,
+                                        t,
+                                    )
+                                    .expect("pending_tx slot_idx was just freed");
+                                fast_path.stats.tx_fast_writes += 1;
+                            }
+                            self.mark_fast_path_autocork_held(id.slot);
+                        } else {
+                            let tail_res = if !nodelay && data.len() < usize::from(hot.mss) {
+                                FastTxEmit::FallbackToCold
+                            } else {
+                                self.emit_fast_path_tx_outcome(id, core_slot, data, t)?
+                            };
+                            match tail_res {
+                                FastTxEmit::Submitted => {
+                                    emitted += 1;
+                                    self.fast_path.as_deref_mut().unwrap().stats.tx_fast_writes += 1;
+                                }
+                                FastTxEmit::QueuedUnsent(n) => {
+                                    emitted += n;
+                                    self.fast_path.as_deref_mut().unwrap().stats.tx_fast_writes += 1;
+                                }
+                                FastTxEmit::HandedOffToCold { emitted: n, synced } => {
+                                    core::hint::cold_path();
+                                    return self.finish_cold_handoff_push(
+                                        id,
+                                        t,
+                                        emitted + n,
+                                        synced,
+                                        had_nodelay_push,
+                                        true,
+                                    );
+                                }
+                                FastTxEmit::FallbackToCold => {
+                                    core::hint::cold_path();
+                                    let _ = self.flush_fast_path_staged_only()?;
+                                    let _ = self.flush_pending_fast_path_tx_cold_fallback(
+                                        id, core_slot, data, t,
+                                    )?;
+                                    return self.finish_cold_handoff_push(
+                                        id,
+                                        t,
+                                        emitted,
+                                        true,
+                                        had_nodelay_push,
+                                        false,
+                                    );
+                                }
+                            }
+                        }
+                        let defer = self.should_defer_fast_path_tx_flush(was_in_rx_burst);
+                        self.finish_fast_path_push_report(emitted, false, false, defer)
+                    }
+                    Ok(FastTxEmit::QueuedUnsent(emitted)) => {
+                        match self.queue_cwnd_limited_fast_tx(id, core_slot, data, t)? {
+                            FastTxEmit::QueuedUnsent(n2) => {
+                                self.fast_path.as_deref_mut().unwrap().stats.tx_fast_writes += 1;
+                                let defer = self.should_defer_fast_path_tx_flush(was_in_rx_burst);
+                                self.finish_fast_path_push_report(emitted + n2, false, false, defer)
+                            }
+                            FastTxEmit::Submitted => {
+                                self.fast_path.as_deref_mut().unwrap().stats.tx_fast_writes += 1;
+                                self.finish_fast_path_push_report(emitted + 1, false, false, false)
+                            }
+                            FastTxEmit::HandedOffToCold {
+                                emitted: n2,
+                                synced,
+                            } => self.finish_cold_handoff_push(
+                                id,
+                                t,
+                                emitted + n2,
+                                synced,
+                                had_nodelay_push,
+                                false,
+                            ),
+                            FastTxEmit::FallbackToCold => {
+                                let _ = self.flush_pending_fast_path_tx_cold_fallback(
+                                    id, core_slot, data, t,
+                                )?;
+                                self.finish_cold_handoff_push(
+                                    id,
+                                    t,
+                                    emitted,
+                                    true,
+                                    had_nodelay_push,
+                                    false,
+                                )
+                            }
+                        }
+                    }
+                    Ok(FastTxEmit::HandedOffToCold { emitted, synced }) => {
+                        core::hint::cold_path();
+                        let fully_synced = if synced {
+                            self.write_pending_tx_to_cold_or_spill(id, core_slot, data)
+                        } else {
+                            self.spill_pending_fast_path_tx(id, core_slot, data);
+                            false
+                        };
+                        self.finish_cold_handoff_push(
+                            id,
+                            t,
+                            emitted,
+                            fully_synced,
+                            had_nodelay_push,
+                            false,
+                        )
+                    }
+                    Ok(FastTxEmit::FallbackToCold) => {
+                        core::hint::cold_path();
+                        let _ = self.flush_pending_fast_path_tx_cold_fallback(
+                            id, core_slot, data, t,
+                        )?;
+                        self.finish_cold_handoff_push(id, t, 0, true, had_nodelay_push, false)
+                    }
+                    Err(err) => {
+                        self.buffer_fast_or_cold_after_clock_err(id, core_slot, data, max_coalesce);
+                        Err(err)
+                    }
+                };
+            }
+
+            let emit_res = if pending_idx == u8::MAX {
+                self.emit_fast_path_tx_outcome(id, core_slot, data, t)?
+            } else {
+                let slot_idx = usize::from(pending_idx);
+                {
+                    let fast_path = self.fast_path.as_deref_mut().unwrap();
+                    copy_small_slice(
+                        &mut fast_path.pending_tx_bufs[slot_idx][pend_len..new_len],
+                        data,
+                    );
+                    let pmeta = &mut fast_path.pending_tx_meta[slot_idx];
+                    pmeta.len = new_len as u16;
+                    pmeta.last_now = t;
+                }
+                self.flush_pending_fast_path_tx_slot_outcome(slot_idx)?
+            };
+
+            match emit_res {
+                FastTxEmit::Submitted => {
+                    self.fast_path.as_deref_mut().unwrap().stats.tx_fast_writes += 1;
+                    let defer = self.should_defer_fast_path_tx_flush(was_in_rx_burst);
+                    self.finish_fast_path_push_report(1, false, false, defer)
+                }
+                FastTxEmit::QueuedUnsent(emitted) => {
+                    self.fast_path.as_deref_mut().unwrap().stats.tx_fast_writes += 1;
+                    let defer = self.should_defer_fast_path_tx_flush(was_in_rx_burst);
+                    self.finish_fast_path_push_report(emitted, false, false, defer)
+                }
+                FastTxEmit::HandedOffToCold { emitted, synced } => {
+                    core::hint::cold_path();
+                    self.finish_cold_handoff_push(id, t, emitted, synced, had_nodelay_push, false)
+                }
+                FastTxEmit::FallbackToCold => {
+                    core::hint::cold_path();
+                    if pending_idx == u8::MAX {
+                        let _ = self.flush_pending_fast_path_tx_cold_fallback(
+                            id, core_slot, data, t,
+                        )?;
+                    }
+                    self.finish_cold_handoff_push(id, t, 0, true, had_nodelay_push, false)
+                }
+            }
+        })();
+        Some(Ok((data.len(), Some((t, push_res)))))
     }
 
     #[cold]
@@ -9214,25 +8207,13 @@ impl<P: PacketIo> Network<P> {
                 fast_path.pending_tx_meta[slot_idx].len = new_len as u16;
                 return;
             }
-        } else if let Some(slot_idx) = self
+        } else if self
             .fast_path
             .as_deref_mut()
             .unwrap()
-            .alloc_free_pending_tx_slot()
+            .try_alloc_and_store_pending_tx(id, core_slot, data, max_coalesce, self.now)
+            .is_some()
         {
-            let fast_path = self.fast_path.as_deref_mut().unwrap();
-            copy_small_slice(&mut fast_path.pending_tx_bufs[slot_idx], data);
-            fast_path.pending_tx_meta[slot_idx] = PendingTxMeta {
-                generation: id.generation,
-                last_now: self.now,
-                conn_slot: id.slot as u32,
-                core_slot,
-                len: data.len() as u16,
-                max_len: max_coalesce as u16,
-            };
-            fast_path.pending_tx_mask[slot_idx >> 6] |= 1u64 << (slot_idx & 63);
-            fast_path.pending_tx_live += 1;
-            fast_path.native_to_core[id.slot].pending_tx_idx = slot_idx as u8;
             return;
         }
         let _ = self.flush_pending_fast_path_tx_cold_fallback(id, core_slot, data, self.now);
@@ -9267,36 +8248,26 @@ impl<P: PacketIo> Network<P> {
         } else {
             usage < space && space - usage >= usage / 2
         };
-        if !writable {
-            let readable = self.has_fast_path_rx_slot(id.slot);
+        let readable = self.has_fast_path_rx_slot(id.slot);
+        if !readable || !writable {
             if let Some(c) = self.connections[id.slot].value.as_mut() {
                 if !readable {
                     c.read_waiting = true;
                 }
-                if c.write_waiting.is_none() {
+                if !writable && c.write_waiting.is_none() {
                     c.write_waiting = Some(crate::TxTimestampRequest::default());
                 }
             }
-            self.fast_path
-                .as_deref_mut()
-                .unwrap()
-                .set_fast_write_waiting(core_slot);
-            return Some(Readiness {
-                readable,
-                writable: false,
-                read_closed: false,
-                closed: false,
-            });
-        }
-        let readable = self.has_fast_path_rx_slot(id.slot);
-        if !readable
-            && let Some(c) = self.connections[id.slot].value.as_mut()
-        {
-            c.read_waiting = true;
+            if !writable {
+                self.fast_path
+                    .as_deref_mut()
+                    .unwrap()
+                    .set_fast_write_waiting(core_slot);
+            }
         }
         Some(Readiness {
             readable,
-            writable: true,
+            writable,
             read_closed: false,
             closed: false,
         })
@@ -9503,15 +8474,8 @@ impl<P: PacketIo> Network<P> {
                 [FastPathTxFallbackReason::SlotNotFast.index()] += 1;
             return None;
         }
-        if !self.fast_path.as_ref().unwrap().egress_valid {
-            core::hint::cold_path();
-            let valid = self.host.fast_path_egress_table().is_some();
-            let fast_path = self.fast_path.as_deref_mut().unwrap();
-            fast_path.egress_valid = valid;
-            if !valid {
-                fast_path.stats.tx_egress_not_ready += 1;
-                return None;
-            }
+        if !self.ensure_fast_path_egress_valid::<true>() {
+            return None;
         }
         // Check `IdleRestart` BEFORE accepting/mutating `conn_unsent_tx` so
         // an idle connection refuses cleanly without leaving uncommitted bytes.
@@ -9534,16 +8498,7 @@ impl<P: PacketIo> Network<P> {
                 [FastPathTxFallbackReason::SlotNotFast.index()] += 1;
             return None;
         }
-        if now != self.now
-            && advance_clock(
-                &mut self.endpoint,
-                &mut self.empty_reader,
-                &mut self.now,
-                now,
-            )
-            .is_err()
-        {
-            self.fast_path.as_deref_mut().unwrap().stats.tx_slow_queue_busy += 1;
+        if !self.try_advance_fast_path_clock(now) {
             return None;
         }
         let receipt = match self.try_write_fast_path_unsent(id, core_slot, data)? {
@@ -9575,35 +8530,10 @@ impl<P: PacketIo> Network<P> {
         push_short: bool,
         now: &mut Option<F>,
     ) -> Option<Result<(usize, Option<TimedPush>)>> {
-        let hot = match self.endpoint.fast_path_slot_hot(core_slot) {
-            Some(h) if h.fast_ok() => *h,
-            _ => {
-                if let Ok(core) = self.open_core(id) {
-                    self.maybe_graduate_fast_path(core);
-                }
-                let h = self.endpoint.fast_path_slot_hot(core_slot)?;
-                if !h.fast_ok() {
-                    return None;
-                }
-                *h
-            }
-        };
-        if hot.has_flight() {
-            let in_flight = if hot.tx_slot == FAST_PATH_NONE_U16 {
-                1
-            } else {
-                hot.tx_slot & PIPE_SLOT_COUNT_MASK
-            };
-            if in_flight >= FAST_PATH_MAX_PIPE_FLIGHT {
-                self.fast_path.as_deref_mut().unwrap().stats.tx_fallbacks
-                    [FastPathTxFallbackReason::FlightQueueFull.index()] += 1;
-                if hot.flight_bytes() >= self.fast_path_high_bdp_flight_threshold(hot.mss) {
-                    self.mark_conn_high_bdp(core_slot as usize);
-                }
-                return None;
-            }
-        }
-        if self.fast_path.as_ref().unwrap().is_handoff_pending(core_slot) {
+        let hot = self.resolve_or_graduate_fast_path_hot(id, core_slot)?;
+        if !self.check_fast_path_pipe_flight_room(core_slot, &hot)
+            || self.fast_path.as_ref().unwrap().is_handoff_pending(core_slot)
+        {
             return None;
         }
         let receipt = match self.try_write_fast_path_unsent(id, core_slot, data)? {
@@ -9611,8 +8541,7 @@ impl<P: PacketIo> Network<P> {
             Err(err) => return Some(Err(err)),
         };
         let accepted = receipt.accepted;
-        let should_push = accepted != 0 && (accepted == data.len() || push_short);
-        if !should_push {
+        if accepted == 0 || (accepted != data.len() && !push_short) {
             return Some(Ok((accepted, None)));
         }
         let t = (now.take().expect("clock closure available"))();
@@ -9628,49 +8557,15 @@ impl<P: PacketIo> Network<P> {
         core_slot: u32,
         now: Instant,
     ) -> Option<Result<PushReport>> {
-        if self.fast_path_drive_mode != crate::FAST_PATH_DRIVE_ACTIVE || !self.fast_path_active_flag {
-            core::hint::cold_path();
-            self.set_fast_path_active(true);
+        self.ensure_fast_path_drive_active();
+        if let Err(err) = self.advance_fast_path_clock_if_needed(now) {
+            return Some(Err(err));
         }
-        if now != self.now {
-            match advance_clock(
-                &mut self.endpoint,
-                &mut self.empty_reader,
-                &mut self.now,
-                now,
-            ) {
-                Ok(()) => {}
-                Err(
-                    error @ Error::Tcp(ntcp::EndpointError::Connection(
-                        ntcp::Error::AmbiguousTimeJump,
-                    )),
-                ) => {
-                    return Some(Err(self.stop_with_cause(error)));
-                }
-                Err(error) => return Some(Err(error)),
-            }
-        }
-        let had_nodelay_push = {
-            let f = &mut self.fast_path.as_deref_mut().unwrap().conn_fast_path_flags
-                [core_slot as usize];
-            let had = (*f & FAST_PATH_CONN_NODELAY_PUSH) != 0;
-            *f &= !FAST_PATH_CONN_NODELAY_PUSH;
-            had
-        };
-        let in_device = match self.tx_completion {
-            ntcp_io::TxCompletion::Synchronous => false,
-            ntcp_io::TxCompletion::Counter => {
-                let mark =
-                    self.fast_path.as_ref().unwrap().native_to_core[id.slot].tx_mark & !HELD;
-                mark > self.io.tx_submissions_completed()
-            }
-            ntcp_io::TxCompletion::NextPoll => {
-                let mark =
-                    self.fast_path.as_ref().unwrap().native_to_core[id.slot].tx_mark & !HELD;
-                mark == self.tx_epoch
-            }
-        };
-        if self.config.tcp.autocorking && !had_nodelay_push && in_device {
+        let had_nodelay_push = self.take_fast_path_nodelay_push(core_slot);
+        if self.config.tcp.autocorking
+            && !had_nodelay_push
+            && self.fast_path_conn_in_device(id.slot)
+        {
             let unsent_len = self.fast_path.as_ref().unwrap().conn_unsent_tx_len(core_slot);
             if let Some(limits) = self.endpoint.fast_path_tx_limits(core_slot, now)
                 && limits.flight_bytes != 0
@@ -9679,16 +8574,16 @@ impl<P: PacketIo> Network<P> {
                 let eff_mss = usize::from(limits.mss).max(1);
                 let size_goal = self.fast_path_size_goal(eff_mss, limits.max_snd_wnd);
                 if unsent_len < size_goal {
-                    let fast_path = self.fast_path.as_deref_mut().unwrap();
-                    if let Some(Some(q)) = fast_path.conn_unsent_tx.get_mut(core_slot as usize) {
+                    if let Some(Some(q)) = self
+                        .fast_path
+                        .as_deref_mut()
+                        .unwrap()
+                        .conn_unsent_tx
+                        .get_mut(core_slot as usize)
+                    {
                         q.last_now = q.last_now.max(now);
                     }
-                    let nmeta = &mut fast_path.native_to_core[id.slot];
-                    if (nmeta.tx_mark & HELD) == 0 {
-                        nmeta.tx_mark |= HELD;
-                        nmeta.fast_tx_dirty = true;
-                        self.counters.autocorked += 1;
-                    }
+                    self.mark_fast_path_autocork_held(id.slot);
                     return Some(Ok(PushReport {
                         transmitted: 0,
                         tx_blocked: false,
@@ -9709,57 +8604,34 @@ impl<P: PacketIo> Network<P> {
             if let Err(err) = self.flush_fast_path_staged_only() {
                 return Some(Err(err));
             }
-            match self.sync_conn_fast_state_to_cold_with_reason(
+            let synced = match self.sync_conn_fast_state_to_cold_with_reason(
                 core_slot,
                 now,
                 FastPathExitReason::TxFallback,
             ) {
-                Ok(true) => {}
-                Ok(false) => {
-                    return Some(Ok(PushReport {
-                        transmitted: res.transmitted_segs,
-                        tx_blocked: true,
-                        more: false,
-                        more_work: true,
-                    }));
-                }
+                Ok(s) => s,
                 Err(err) => return Some(Err(err)),
-            }
-            if had_nodelay_push
-                && let Some(c) = self.connections[id.slot].value.as_mut()
-            {
-                c.nodelay_push = true;
-            }
-            if res.transmitted_segs == 0 {
+            };
+            if synced && res.transmitted_segs == 0 {
+                if had_nodelay_push
+                    && let Some(c) = self.connections[id.slot].value.as_mut()
+                {
+                    c.nodelay_push = true;
+                }
                 return None;
             }
-            return Some(self.push(id, now).map(|mut rep| {
-                rep.transmitted = rep.transmitted.saturating_add(res.transmitted_segs);
-                rep
-            }));
+            return Some(self.finish_cold_handoff_push(
+                id,
+                now,
+                res.transmitted_segs,
+                synced,
+                synced && had_nodelay_push,
+                false,
+            ));
         }
         let more = res.more_runnable && res.submissions == PUSH_FRAMES && !res.tx_blocked;
-        if self.should_defer_fast_path_tx_flush(was_in_rx_burst) {
-            return Some(Ok(PushReport {
-                transmitted: res.transmitted_segs,
-                tx_blocked: res.tx_blocked,
-                more,
-                more_work: true,
-            }));
-        }
-        match self.flush_fast_path_staged_only() {
-            Ok(rem) => Some(Ok(PushReport {
-                transmitted: res.transmitted_segs,
-                tx_blocked: res.tx_blocked,
-                more,
-                more_work: more
-                    || res.tx_blocked
-                    || rem != 0
-                    || self.tx_staged != 0
-                    || self.has_staged_fast_path_tx(),
-            })),
-            Err(err) => Some(Err(err)),
-        }
+        let defer = self.should_defer_fast_path_tx_flush(was_in_rx_burst);
+        Some(self.finish_fast_path_push_report(res.transmitted_segs, res.tx_blocked, more, defer))
     }
 
     /// Drain all runnable `unsent_tx_conns` across the network during `Network::drive`
@@ -9884,6 +8756,409 @@ impl<P: PacketIo> Network<P> {
     ///   `FastPathSlotMeta::pipe_flights`.
     /// - Falls back to ordered scalar segments on the fast path if the backend
     ///   refuses a GSO aggregate (`Unsupported`/`InvalidInput`).
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_fast_path_multi_tx(
+        &mut self,
+        id: ConnId,
+        core_slot: u32,
+        now: Instant,
+        now_us: u32,
+        ts_tick: u32,
+        payload_len: usize,
+        eff_mss: usize,
+        push_end: bool,
+        is_gso: bool,
+        unsent_len: usize,
+        frame_hdr: &mut [u8; FAST_PATH_ETH_IPV4_LEN + 32],
+    ) -> Option<ntcp::FastPathMultiTxPrepared> {
+        let (unread_rx_truesize, unread_rx_segs) =
+            self.fast_path_unread_rx_accounting(id.slot, id.generation);
+        let tcp_hdr: &mut [u8; 32] = (&mut frame_hdr[FAST_PATH_ETH_IPV4_LEN..])
+            .try_into()
+            .expect("exact 32 B TCP header region");
+        match self.endpoint.fast_path_tx_multi_prepare_pipelined(
+            core_slot,
+            now,
+            now_us,
+            ts_tick,
+            payload_len as u32,
+            eff_mss as u16,
+            push_end,
+            is_gso,
+            unsent_len.saturating_sub(payload_len).min(u32::MAX as usize) as u32,
+            unread_rx_truesize,
+            unread_rx_segs,
+            tcp_hdr,
+        ) {
+            Ok(p) => Some(p),
+            Err(reason) => {
+                self.fast_path.as_deref_mut().unwrap().stats.tx_fallbacks[reason.index()] += 1;
+                None
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn map_drain_tx_non_submit(
+        &mut self,
+        res: core::result::Result<TxOutcome, TransmitError>,
+        is_gso: bool,
+    ) -> Result<DrainStep> {
+        match res {
+            Ok(TxOutcome::WouldBlock) => {
+                self.counters.backend_backpressure += 1;
+                self.fast_path.as_deref_mut().unwrap().stats.tx_ring_would_block += 1;
+                Ok(DrainStep::TxBlocked)
+            }
+            Err(TransmitError::Unsupported | TransmitError::InvalidInput) if is_gso => {
+                self.counters.segmentation_refused += 1;
+                Ok(DrainStep::GsoRefused)
+            }
+            Ok(TxOutcome::Rejected)
+            | Err(TransmitError::Unsupported | TransmitError::InvalidInput) => {
+                self.fast_path.as_deref_mut().unwrap().stats.tx_ring_would_block += 1;
+                Ok(DrainStep::FallbackToCold)
+            }
+            Err(TransmitError::Other(io_err)) => Err(self.stop_with_error(io_err)),
+            Ok(TxOutcome::Submitted) => unreachable!("handled by caller"),
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn emit_fast_path_chunk_tx<const IS_GSO: bool>(
+        &mut self,
+        id: ConnId,
+        core_slot: u32,
+        now: Instant,
+        now_us: u32,
+        ts_tick: u32,
+        tcp_csum_offload: bool,
+        segs: usize,
+        payload_len: usize,
+        eff_mss: usize,
+        push_end: bool,
+        unsent_len: usize,
+    ) -> Result<DrainStep> {
+        // Pre-reserve 1 `chunk_retx` node BEFORE submitting to NIC so commit is infallible.
+        if {
+            let fast_path = self.fast_path.as_deref_mut().unwrap();
+            let max_conns = fast_path.max_connections;
+            fast_path.chunk_retx.try_reserve_for_push(max_conns, 1)
+        }
+        .is_err()
+        {
+            return Ok(DrainStep::FallbackToCold);
+        }
+        if !IS_GSO {
+            let sge_fit = {
+                let fast_path = self.fast_path.as_ref().unwrap();
+                let q = fast_path.conn_unsent_tx[core_slot as usize]
+                    .as_deref()
+                    .expect("unsent queue active");
+                q.max_bytes_within_parts(
+                    &fast_path.chunk_pool,
+                    payload_len,
+                    MAX_FAST_PATH_TX_PARTS,
+                )
+            };
+            if sge_fit < payload_len {
+                let compact_res = {
+                    let io = &mut self.io;
+                    let fast_path = self.fast_path.as_deref_mut().unwrap();
+                    let q = fast_path.conn_unsent_tx[core_slot as usize]
+                        .as_deref_mut()
+                        .expect("unsent queue active");
+                    let mut reclaim = || io.reclaim_transmit(usize::MAX);
+                    q.compact_prefix(&mut fast_path.chunk_pool, payload_len, &mut reclaim)
+                };
+                match compact_res {
+                    Ok(()) => {}
+                    Err(ChunkAllocError::Io(io_err)) => return Err(self.stop_with_error(io_err)),
+                    Err(ChunkAllocError::Exhausted | ChunkAllocError::OutOfMemory) => {
+                        return Ok(DrainStep::FallbackToCold);
+                    }
+                }
+            }
+        }
+        // Flush any previously staged scalar frames FIRST for strict wire FIFO order.
+        if !self.flush_opposite_staged_tx::<false>()? {
+            return Ok(DrainStep::TxBlocked);
+        }
+        let mut frame_hdr = [0u8; FAST_PATH_ETH_IPV4_LEN + 32];
+        let Some(prepared) = self.prepare_fast_path_multi_tx(
+            id,
+            core_slot,
+            now,
+            now_us,
+            ts_tick,
+            payload_len,
+            eff_mss,
+            push_end,
+            IS_GSO,
+            unsent_len,
+            &mut frame_hdr,
+        ) else {
+            return Ok(DrainStep::FallbackToCold);
+        };
+        let tcp_len = usize::from(prepared.tcp_header_len);
+        let Some(prefix) = self
+            .host
+            .fast_path_egress_table_unchecked()
+            .get(prepared.neigh_id)
+        else {
+            self.fast_path.as_deref_mut().unwrap().stats.tx_egress_not_ready += 1;
+            return Ok(DrainStep::FallbackToCold);
+        };
+        let ip_total_len = (20 + tcp_len + payload_len) as u16;
+        if IS_GSO {
+            let l2l3: &mut [u8; FAST_PATH_ETH_IPV4_LEN] = (&mut frame_hdr
+                [..FAST_PATH_ETH_IPV4_LEN])
+                .try_into()
+                .expect("exact 34 B L2+L3 header");
+            emit_tx_eth_ipv4_34b(prefix, prepared.ipv4_dst_be, ip_total_len, l2l3);
+        } else {
+            write_eth_ipv4_hdr(
+                &mut frame_hdr,
+                prefix,
+                prepared.ipv4_dst_be,
+                ip_total_len,
+                false,
+            );
+        }
+        let hdr_len = FAST_PATH_ETH_IPV4_LEN + tcp_len;
+        let tx_res = {
+            let io = &mut self.io;
+            let fast_path = self.fast_path.as_ref().unwrap();
+            let q = fast_path.conn_unsent_tx[core_slot as usize]
+                .as_deref()
+                .expect("unsent queue active");
+            q.with_prefix_tx_parts(&fast_path.chunk_pool, payload_len, |parts| {
+                if IS_GSO {
+                    // CRITICAL backend contract (DPDK & mlx5): BOTH `ipv4_checksum_offload`
+                    // and `tcp_checksum_offload` MUST be `false` when `segmentation.is_some()`.
+                    io.transmit_packet(
+                        &ntcp::TxPacket {
+                            header: &frame_hdr[..hdr_len],
+                            payload: parts,
+                        },
+                        TransmitRequest {
+                            segmentation: Some(TcpSegmentationRequest {
+                                segment_payload_len: eff_mss,
+                            }),
+                            ipv4_checksum_offload: false,
+                            tcp_checksum_offload: false,
+                            ..Default::default()
+                        },
+                    )
+                } else {
+                    if !tcp_csum_offload {
+                        complete_tcp_checksum_from_pseudo_parts(
+                            &mut frame_hdr[FAST_PATH_ETH_IPV4_LEN..hdr_len],
+                            parts,
+                        );
+                    }
+                    let req = TransmitRequest {
+                        tcp_checksum_offload: tcp_csum_offload,
+                        ..Default::default()
+                    };
+                    if hdr_len + payload_len < 60 {
+                        let mut padded = [0u8; 60];
+                        padded[..hdr_len].copy_from_slice(&frame_hdr[..hdr_len]);
+                        let mut dst = hdr_len;
+                        for part in parts {
+                            let b = part.bytes();
+                            padded[dst..dst + b.len()].copy_from_slice(b);
+                            dst += b.len();
+                        }
+                        io.transmit_packet(
+                            &ntcp::TxPacket {
+                                header: &padded[..60],
+                                payload: &[],
+                            },
+                            req,
+                        )
+                    } else {
+                        io.transmit_packet(
+                            &ntcp::TxPacket {
+                                header: &frame_hdr[..hdr_len],
+                                payload: parts,
+                            },
+                            req,
+                        )
+                    }
+                }
+            })
+        };
+        match tx_res {
+            Ok(TxOutcome::Submitted) => {
+                let seq_start = prepared.seq_start;
+                let seq_end = prepared.seq_end;
+                let _ = self.endpoint.fast_path_tx_multi_commit_pipelined(prepared);
+                {
+                    let fast_path = self.fast_path.as_deref_mut().unwrap();
+                    let spans = fast_path.conn_unsent_tx[core_slot as usize]
+                        .as_deref_mut()
+                        .expect("unsent queue active")
+                        .take_prefix_flight_spans(&mut fast_path.chunk_pool, payload_len);
+                    let _ = fast_path.chunk_retx.push_flight(
+                        core_slot,
+                        now,
+                        seq_start,
+                        seq_end,
+                        payload_len as u32,
+                        if IS_GSO { eff_mss as u16 } else { 0 },
+                        spans,
+                    );
+                    fast_path.set_conn_has_chunk_retx(core_slot);
+                }
+                self.record_fast_path_tx_submitted::<true>(
+                    id.slot,
+                    core_slot,
+                    segs as u64,
+                    IS_GSO,
+                    payload_len,
+                )?;
+                Ok(DrainStep::Submitted(segs))
+            }
+            other => self.map_drain_tx_non_submit(other, IS_GSO),
+        }
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn emit_fast_path_small_tx(
+        &mut self,
+        id: ConnId,
+        core_slot: u32,
+        now: Instant,
+        now_us: u32,
+        ts_tick: u32,
+        tcp_csum_offload: bool,
+        seg_len: usize,
+        eff_mss: usize,
+        push_end: bool,
+        unsent_len: usize,
+    ) -> Result<DrainStep> {
+        if !self.flush_opposite_staged_tx::<true>()? {
+            return Ok(DrainStep::TxBlocked);
+        }
+        if self.ensure_fast_path_retx_room(core_slot, 1) == 0 {
+            let stats = &mut self.fast_path.as_deref_mut().unwrap().stats;
+            stats.tx_retx_ring_full += 1;
+            stats.tx_fallbacks[FastPathTxFallbackReason::RetxRingFull.index()] += 1;
+            return Ok(DrainStep::FallbackToCold);
+        }
+        if !self
+            .endpoint
+            .fast_path_slot_hot(core_slot)
+            .is_some_and(|h| h.fast_ok())
+        {
+            return Ok(DrainStep::FallbackToCold);
+        }
+        let mut frame_hdr = [0u8; FAST_PATH_ETH_IPV4_LEN + 32];
+        let Some(prepared) = self.prepare_fast_path_multi_tx(
+            id,
+            core_slot,
+            now,
+            now_us,
+            ts_tick,
+            seg_len,
+            eff_mss,
+            push_end,
+            false,
+            unsent_len,
+            &mut frame_hdr,
+        ) else {
+            return Ok(DrainStep::FallbackToCold);
+        };
+        let tcp_len = usize::from(prepared.tcp_header_len);
+        let Some(prefix) = self
+            .host
+            .fast_path_egress_table_unchecked()
+            .get(prepared.neigh_id)
+        else {
+            self.fast_path.as_deref_mut().unwrap().stats.tx_egress_not_ready += 1;
+            return Ok(DrainStep::FallbackToCold);
+        };
+        let mut seg_scratch = [0u8; FAST_PATH_RETX_SLOT_BYTES];
+        let used_scratch = {
+            let fast_path = self.fast_path.as_ref().unwrap();
+            let q = fast_path.conn_unsent_tx[core_slot as usize]
+                .as_deref()
+                .expect("unsent queue active");
+            if q.front_contiguous_slice(&fast_path.chunk_pool, seg_len).is_some() {
+                false
+            } else {
+                q.copy_prefix_into(&fast_path.chunk_pool, &mut seg_scratch[..seg_len]);
+                true
+            }
+        };
+        let was_ipv4_offload = self.fast_path.as_ref().unwrap().tx_ipv4_offload;
+        let mut ipv4_csum_offload = was_ipv4_offload;
+        let tx_res = {
+            let fast_path = self.fast_path.as_ref().unwrap();
+            let payload_slice: &[u8] = if used_scratch {
+                &seg_scratch[..seg_len]
+            } else {
+                fast_path.conn_unsent_tx[core_slot as usize]
+                    .as_deref()
+                    .unwrap()
+                    .front_contiguous_slice(&fast_path.chunk_pool, seg_len)
+                    .expect("contiguous front span")
+            };
+            transmit_fast_path_frame_staged(
+                &mut self.io,
+                &mut ipv4_csum_offload,
+                prefix,
+                prepared.ipv4_dst_be,
+                &mut frame_hdr,
+                tcp_len,
+                payload_slice,
+                tcp_csum_offload,
+            )
+        };
+        if was_ipv4_offload && !ipv4_csum_offload {
+            core::hint::cold_path();
+            self.fast_path.as_deref_mut().unwrap().tx_ipv4_offload = false;
+        }
+        match tx_res {
+            Ok(TxOutcome::Submitted) => {
+                let seq_start = prepared.seq_start;
+                let seq_end = prepared.seq_end;
+                let _ = self.endpoint.fast_path_tx_multi_commit_pipelined(prepared);
+                {
+                    let fast_path = self.fast_path.as_deref_mut().unwrap();
+                    let ring = fast_path.retx_ring.as_mut().expect("initialized above");
+                    let fifo = &mut fast_path.conn_tx_fifo[core_slot as usize];
+                    let q = fast_path.conn_unsent_tx[core_slot as usize]
+                        .as_deref_mut()
+                        .expect("unsent queue active");
+                    let payload_slice: &[u8] = if used_scratch {
+                        &seg_scratch[..seg_len]
+                    } else {
+                        q.front_contiguous_slice(&fast_path.chunk_pool, seg_len)
+                            .expect("contiguous front span")
+                    };
+                    let _ = ring.alloc_slot_for_conn(
+                        fifo,
+                        core_slot,
+                        now,
+                        seq_start,
+                        seq_end,
+                        payload_slice,
+                    );
+                    q.consume_prefix(&mut fast_path.chunk_pool, seg_len);
+                }
+                self.record_fast_path_tx_submitted::<false>(id.slot, core_slot, 1, false, seg_len)?;
+                Ok(DrainStep::Submitted(1))
+            }
+            other => self.map_drain_tx_non_submit(other, false),
+        }
+    }
+
     #[inline(never)]
     fn drain_fast_path_tx_conn(
         &mut self,
@@ -9904,16 +9179,9 @@ impl<P: PacketIo> Network<P> {
             );
             return Ok(out);
         }
-        if !self.fast_path.as_ref().unwrap().egress_valid {
-            core::hint::cold_path();
-            let valid = self.host.fast_path_egress_table().is_some();
-            let fast_path = self.fast_path.as_deref_mut().unwrap();
-            fast_path.egress_valid = valid;
-            if !valid {
-                fast_path.stats.tx_egress_not_ready += 1;
-                out.fallback_to_cold = true;
-                return Ok(out);
-            }
+        if !self.ensure_fast_path_egress_valid::<true>() {
+            out.fallback_to_cold = true;
+            return Ok(out);
         }
 
         let timebase = self.config.tcp.connection.timebase;
@@ -9997,8 +9265,6 @@ impl<P: PacketIo> Network<P> {
             }
 
             // Try zero-copy hardware GSO/TSO aggregate when >= 2 segments fit.
-            // 1 GSO super-segment consumes 1 logical flight slot (`pipe_room >= 1`)
-            // and 0 `FastPathRetxRing` slots (stored as 1 entry in `chunk_retx`).
             let allow_burst_push = !limits.output_group_flush
                 || self.segmentation.is_none()
                 || limits.startup_flush;
@@ -10063,8 +9329,6 @@ impl<P: PacketIo> Network<P> {
                             if segs <= 2 {
                                 segs = 0;
                             } else {
-                                // Match `connection.rs:13740`: drop final pushed segment
-                                // so PSH stays on a scalar tail segment.
                                 segs -= 1;
                                 total = segs * eff_mss;
                                 push_end = false;
@@ -10078,173 +9342,33 @@ impl<P: PacketIo> Network<P> {
             }
 
             if let Some((gso_segs, gso_total, push_end)) = gso_plan {
-                // Pre-reserve 1 `chunk_retx` node BEFORE submitting to NIC so commit is infallible.
-                if {
-                    let fast_path = self.fast_path.as_deref_mut().unwrap();
-                    let max_conns = fast_path.max_connections;
-                    fast_path.chunk_retx.try_reserve_for_push(max_conns, 1)
-                }
-                .is_err()
-                {
-                    out.fallback_to_cold = true;
-                    break;
-                }
-                // Flush any previously staged scalar frames FIRST to guarantee strict
-                // wire FIFO ordering ahead of `transmit_packet(segmentation: Some(..))`.
-                if self.fast_path.as_ref().unwrap().tx_staged_since_flush != 0
-                    && self.flush_fast_path_staged_only()? != 0
-                {
-                    self.counters.backend_backpressure += 1;
-                    self.fast_path.as_deref_mut().unwrap().stats.tx_ring_would_block += 1;
-                    out.tx_blocked = true;
-                    out.more_runnable = true;
-                    break;
-                }
-                let (unread_rx_truesize, unread_rx_segs) =
-                    self.fast_path_unread_rx_accounting(id.slot, id.generation);
-                let mut frame_hdr = [0u8; FAST_PATH_ETH_IPV4_LEN + 32];
-                let prepared = {
-                    let tcp_hdr: &mut [u8; 32] = (&mut frame_hdr[FAST_PATH_ETH_IPV4_LEN..])
-                        .try_into()
-                        .expect("exact 32 B TCP header region");
-                    match self.endpoint.fast_path_tx_multi_prepare_pipelined(
-                        core_slot,
-                        now,
-                        now_us,
-                        ts_tick,
-                        gso_total as u32,
-                        eff_mss as u16,
-                        push_end,
-                        true,
-                        unsent_len.saturating_sub(gso_total).min(u32::MAX as usize) as u32,
-                        unread_rx_truesize,
-                        unread_rx_segs,
-                        tcp_hdr,
-                    ) {
-                        Ok(p) => p,
-                        Err(reason) => {
-                            self.fast_path.as_deref_mut().unwrap().stats.tx_fallbacks
-                                [reason.index()] += 1;
-                            out.fallback_to_cold = true;
-                            break;
-                        }
-                    }
-                };
-                let tcp_len = usize::from(prepared.tcp_header_len);
-                let Some(prefix) = self
-                    .host
-                    .fast_path_egress_table_unchecked()
-                    .get(prepared.neigh_id)
-                else {
-                    self.fast_path.as_deref_mut().unwrap().stats.tx_egress_not_ready += 1;
-                    out.fallback_to_cold = true;
-                    break;
-                };
-                let ip_total_len = (20 + tcp_len + gso_total) as u16;
-                {
-                    let l2l3: &mut [u8; FAST_PATH_ETH_IPV4_LEN] = (&mut frame_hdr
-                        [..FAST_PATH_ETH_IPV4_LEN])
-                        .try_into()
-                        .expect("exact 34 B L2+L3 header");
-                    emit_tx_eth_ipv4_34b(prefix, prepared.ipv4_dst_be, ip_total_len, l2l3);
-                }
-                let hdr_len = FAST_PATH_ETH_IPV4_LEN + tcp_len;
-                // CRITICAL backend contract (DPDK & mlx5): BOTH `ipv4_checksum_offload`
-                // and `tcp_checksum_offload` MUST be `false` when `segmentation.is_some()`.
-                let tx_res = {
-                    let io = &mut self.io;
-                    let fast_path = self.fast_path.as_ref().unwrap();
-                    let q = fast_path.conn_unsent_tx[core_slot as usize]
-                        .as_deref()
-                        .expect("unsent queue active");
-                    q.with_prefix_tx_parts(&fast_path.chunk_pool, gso_total, |parts| {
-                        io.transmit_packet(
-                            &ntcp::TxPacket {
-                                header: &frame_hdr[..hdr_len],
-                                payload: parts,
-                            },
-                            TransmitRequest {
-                                segmentation: Some(TcpSegmentationRequest {
-                                    segment_payload_len: eff_mss,
-                                }),
-                                ipv4_checksum_offload: false,
-                                tcp_checksum_offload: false,
-                                ..Default::default()
-                            },
-                        )
-                    })
-                };
-                match tx_res {
-                    Ok(TxOutcome::Submitted) => {
-                        let seq_start = prepared.seq_start;
-                        let seq_end = prepared.seq_end;
-                        let _ = self.endpoint.fast_path_tx_multi_commit_pipelined(prepared);
-                        count_tcp_frame(&mut self.tx_submitted, &mut self.tcp_delta, gso_segs as u64);
-                        self.counters.segmented += 1;
-                        self.counters.transmitted += gso_segs as u64;
-                        let tx_mark = match self.tx_completion {
-                            ntcp_io::TxCompletion::Counter => self.tx_submitted,
-                            _ => self.tx_epoch,
-                        };
-                        let should_flush = {
-                            let fast_path = self.fast_path.as_deref_mut().unwrap();
-                            fast_path.mark_burst_conn_done(id.slot);
-                            if fast_path.delack_ring.live_count() != 0 {
-                                fast_path.clear_delack_slot(core_slot);
-                            }
-                            let spans = {
-                                let q = fast_path.conn_unsent_tx[core_slot as usize]
-                                    .as_deref_mut()
-                                    .expect("unsent queue active");
-                                q.take_prefix_flight_spans(&mut fast_path.chunk_pool, gso_total)
-                            };
-                            let _ = fast_path.chunk_retx.push_flight(
-                                core_slot,
-                                now,
-                                seq_start,
-                                seq_end,
-                                gso_total as u32,
-                                eff_mss as u16,
-                                spans,
-                            );
-                            fast_path.set_conn_has_chunk_retx(core_slot);
-                            fast_path.unsent_tx_total_bytes =
-                                fast_path.unsent_tx_total_bytes.saturating_sub(gso_total);
-                            fast_path.mark_unsent_empty_if_needed(core_slot);
-                            let meta = &mut fast_path.native_to_core[id.slot];
-                            meta.tx_mark = tx_mark;
-                            meta.fast_tx_dirty = true;
-                            fast_path.stats.tx_fast_wire_packets += gso_segs as u64;
-                            fast_path.tx_packet_staged += 1;
-                            fast_path.tx_packet_staged >= fast_path.tx_flush_threshold
-                        };
-                        if should_flush {
-                            let _ = self.flush_fast_path_staged_only()?;
-                        }
-                        out.transmitted_segs += gso_segs;
+                match self.emit_fast_path_chunk_tx::<true>(
+                    id,
+                    core_slot,
+                    now,
+                    now_us,
+                    ts_tick,
+                    tcp_csum_offload,
+                    gso_segs,
+                    gso_total,
+                    eff_mss,
+                    push_end,
+                    unsent_len,
+                )? {
+                    DrainStep::Submitted(n) => {
+                        out.transmitted_segs += n;
                         out.submissions += 1;
                         continue;
                     }
-                    Ok(TxOutcome::WouldBlock) => {
-                        self.counters.backend_backpressure += 1;
-                        self.fast_path.as_deref_mut().unwrap().stats.tx_ring_would_block += 1;
+                    DrainStep::GsoRefused => gso_refused_this_call = true,
+                    DrainStep::TxBlocked => {
                         out.tx_blocked = true;
                         out.more_runnable = true;
                         break;
                     }
-                    Ok(TxOutcome::Rejected) => {
-                        self.fast_path.as_deref_mut().unwrap().stats.tx_ring_would_block += 1;
+                    DrainStep::FallbackToCold => {
                         out.fallback_to_cold = true;
                         break;
-                    }
-                    Err(TransmitError::Unsupported | TransmitError::InvalidInput) => {
-                        // Refused GSO aggregate: count and immediately emit ordered
-                        // scalar segments (including jumbo scalar!) on the fast path.
-                        self.counters.segmentation_refused += 1;
-                        gso_refused_this_call = true;
-                    }
-                    Err(TransmitError::Other(io_err)) => {
-                        return Err(self.stop_with_error(io_err));
                     }
                 }
             }
@@ -10258,411 +9382,47 @@ impl<P: PacketIo> Network<P> {
                     && (limits.flight_bytes as usize).saturating_add(seg_len) == win_limit);
             let use_chunk_retx = seg_len > FAST_PATH_RETX_SLOT_BYTES
                 || self.fast_path.as_ref().unwrap().conn_has_chunk_retx(core_slot);
-
-            if use_chunk_retx {
-                // Zero-copy chunk-backed scalar (jumbo `> 1460 B`, OR small scalar
-                // on a connection that already holds live chunk flights to preserve
-                // strict `[ring prefix, chunk suffix]` FIFO order).
-                if {
-                    let fast_path = self.fast_path.as_deref_mut().unwrap();
-                    let max_conns = fast_path.max_connections;
-                    fast_path.chunk_retx.try_reserve_for_push(max_conns, 1)
-                }
-                .is_err()
-                {
-                    out.fallback_to_cold = true;
-                    break;
-                }
-                let sge_fit = {
-                    let fast_path = self.fast_path.as_ref().unwrap();
-                    let q = fast_path.conn_unsent_tx[core_slot as usize]
-                        .as_deref()
-                        .expect("unsent queue active");
-                    q.max_bytes_within_parts(
-                        &fast_path.chunk_pool,
-                        seg_len,
-                        MAX_FAST_PATH_TX_PARTS,
-                    )
-                };
-                if sge_fit < seg_len {
-                    let compact_res = {
-                        let io = &mut self.io;
-                        let fast_path = self.fast_path.as_deref_mut().unwrap();
-                        let q = fast_path.conn_unsent_tx[core_slot as usize]
-                            .as_deref_mut()
-                            .expect("unsent queue active");
-                        let mut reclaim = || io.reclaim_transmit(usize::MAX);
-                        q.compact_prefix(&mut fast_path.chunk_pool, seg_len, &mut reclaim)
-                    };
-                    match compact_res {
-                        Ok(()) => {}
-                        Err(ChunkAllocError::Io(io_err)) => {
-                            return Err(self.stop_with_error(io_err));
-                        }
-                        Err(ChunkAllocError::Exhausted | ChunkAllocError::OutOfMemory) => {
-                            out.fallback_to_cold = true;
-                            break;
-                        }
-                    }
-                }
-                // Flush staged scalar frames BEFORE `io.transmit_packet` for strict wire FIFO.
-                if self.fast_path.as_ref().unwrap().tx_staged_since_flush != 0
-                    && self.flush_fast_path_staged_only()? != 0
-                {
-                    self.counters.backend_backpressure += 1;
-                    self.fast_path.as_deref_mut().unwrap().stats.tx_ring_would_block += 1;
-                    out.tx_blocked = true;
-                    out.more_runnable = true;
-                    break;
-                }
-
-                let (unread_rx_truesize, unread_rx_segs) =
-                    self.fast_path_unread_rx_accounting(id.slot, id.generation);
-                let mut frame_hdr = [0u8; FAST_PATH_ETH_IPV4_LEN + 32];
-                let prepared = {
-                    let tcp_hdr: &mut [u8; 32] = (&mut frame_hdr[FAST_PATH_ETH_IPV4_LEN..])
-                        .try_into()
-                        .expect("exact 32 B TCP header region");
-                    match self.endpoint.fast_path_tx_multi_prepare_pipelined(
-                        core_slot,
-                        now,
-                        now_us,
-                        ts_tick,
-                        seg_len as u32,
-                        eff_mss as u16,
-                        push_end,
-                        false,
-                        unsent_len.saturating_sub(seg_len).min(u32::MAX as usize) as u32,
-                        unread_rx_truesize,
-                        unread_rx_segs,
-                        tcp_hdr,
-                    ) {
-                        Ok(p) => p,
-                        Err(reason) => {
-                            self.fast_path.as_deref_mut().unwrap().stats.tx_fallbacks
-                                [reason.index()] += 1;
-                            out.fallback_to_cold = true;
-                            break;
-                        }
-                    }
-                };
-                let tcp_len = usize::from(prepared.tcp_header_len);
-                let Some(prefix) = self
-                    .host
-                    .fast_path_egress_table_unchecked()
-                    .get(prepared.neigh_id)
-                else {
-                    self.fast_path.as_deref_mut().unwrap().stats.tx_egress_not_ready += 1;
-                    out.fallback_to_cold = true;
-                    break;
-                };
-                let ip_total_len = (20 + tcp_len + seg_len) as u16;
-                {
-                    let l2l3: &mut [u8; FAST_PATH_ETH_IPV4_LEN] = (&mut frame_hdr
-                        [..FAST_PATH_ETH_IPV4_LEN])
-                        .try_into()
-                        .expect("exact 34 B L2+L3 header");
-                    emit_tx_eth_ipv4_34b_with_csum(
-                        prefix,
-                        prepared.ipv4_dst_be,
-                        ip_total_len,
-                        false,
-                        l2l3,
-                    );
-                }
-                let hdr_len = FAST_PATH_ETH_IPV4_LEN + tcp_len;
-                let tx_res = {
-                    let io = &mut self.io;
-                    let fast_path = self.fast_path.as_ref().unwrap();
-                    let q = fast_path.conn_unsent_tx[core_slot as usize]
-                        .as_deref()
-                        .expect("unsent queue active");
-                    q.with_prefix_tx_parts(&fast_path.chunk_pool, seg_len, |parts| {
-                        if !tcp_csum_offload {
-                            complete_tcp_checksum_from_pseudo_parts(
-                                &mut frame_hdr[FAST_PATH_ETH_IPV4_LEN..hdr_len],
-                                parts,
-                            );
-                        }
-                        let req = TransmitRequest {
-                            tcp_checksum_offload: tcp_csum_offload,
-                            ..Default::default()
-                        };
-                        if hdr_len + seg_len < 60 {
-                            let mut padded = [0u8; 60];
-                            padded[..hdr_len].copy_from_slice(&frame_hdr[..hdr_len]);
-                            let mut dst = hdr_len;
-                            for part in parts {
-                                let b = part.bytes();
-                                padded[dst..dst + b.len()].copy_from_slice(b);
-                                dst += b.len();
-                            }
-                            io.transmit_packet(
-                                &ntcp::TxPacket {
-                                    header: &padded[..60],
-                                    payload: &[],
-                                },
-                                req,
-                            )
-                        } else {
-                            io.transmit_packet(
-                                &ntcp::TxPacket {
-                                    header: &frame_hdr[..hdr_len],
-                                    payload: parts,
-                                },
-                                req,
-                            )
-                        }
-                    })
-                };
-                match tx_res {
-                    Ok(TxOutcome::Submitted) => {
-                        let seq_start = prepared.seq_start;
-                        let seq_end = prepared.seq_end;
-                        let _ = self.endpoint.fast_path_tx_multi_commit_pipelined(prepared);
-                        count_tcp_frame(&mut self.tx_submitted, &mut self.tcp_delta, 1);
-                        self.counters.transmitted += 1;
-                        let tx_mark = match self.tx_completion {
-                            ntcp_io::TxCompletion::Counter => self.tx_submitted,
-                            _ => self.tx_epoch,
-                        };
-                        let should_flush = {
-                            let fast_path = self.fast_path.as_deref_mut().unwrap();
-                            fast_path.mark_burst_conn_done(id.slot);
-                            if fast_path.delack_ring.live_count() != 0 {
-                                fast_path.clear_delack_slot(core_slot);
-                            }
-                            let spans = {
-                                let q = fast_path.conn_unsent_tx[core_slot as usize]
-                                    .as_deref_mut()
-                                    .expect("unsent queue active");
-                                q.take_prefix_flight_spans(&mut fast_path.chunk_pool, seg_len)
-                            };
-                            let _ = fast_path.chunk_retx.push_flight(
-                                core_slot,
-                                now,
-                                seq_start,
-                                seq_end,
-                                seg_len as u32,
-                                0,
-                                spans,
-                            );
-                            fast_path.set_conn_has_chunk_retx(core_slot);
-                            fast_path.unsent_tx_total_bytes =
-                                fast_path.unsent_tx_total_bytes.saturating_sub(seg_len);
-                            fast_path.mark_unsent_empty_if_needed(core_slot);
-                            let meta = &mut fast_path.native_to_core[id.slot];
-                            meta.tx_mark = tx_mark;
-                            meta.fast_tx_dirty = true;
-                            fast_path.stats.tx_fast_wire_packets += 1;
-                            fast_path.tx_packet_staged += 1;
-                            fast_path.tx_packet_staged >= fast_path.tx_flush_threshold
-                        };
-                        if should_flush {
-                            let _ = self.flush_fast_path_staged_only()?;
-                        }
-                        out.transmitted_segs += 1;
-                        out.submissions += 1;
-                        continue;
-                    }
-                    Ok(TxOutcome::WouldBlock) => {
-                        self.counters.backend_backpressure += 1;
-                        self.fast_path.as_deref_mut().unwrap().stats.tx_ring_would_block += 1;
-                        out.tx_blocked = true;
-                        out.more_runnable = true;
-                        break;
-                    }
-                    Ok(TxOutcome::Rejected)
-                    | Err(TransmitError::Unsupported | TransmitError::InvalidInput) => {
-                        self.fast_path.as_deref_mut().unwrap().stats.tx_ring_would_block += 1;
-                        out.fallback_to_cold = true;
-                        break;
-                    }
-                    Err(TransmitError::Other(io_err)) => {
-                        return Err(self.stop_with_error(io_err));
-                    }
-                }
-            }
-
-            // Small scalar (`seg_len <= 1460`) on a connection with no live chunk flights:
-            // preserve existing `FastPathRetxRing` + `transmit_fast_path_frame_staged`.
-            if self.fast_path.as_ref().unwrap().tx_packet_staged != 0
-                && self.flush_fast_path_staged_only()? != 0
-            {
-                self.counters.backend_backpressure += 1;
-                self.fast_path.as_deref_mut().unwrap().stats.tx_ring_would_block += 1;
-                out.tx_blocked = true;
-                out.more_runnable = true;
-                break;
-            }
-            if self.ensure_fast_path_retx_room(core_slot, 1) == 0 {
-                let stats = &mut self.fast_path.as_deref_mut().unwrap().stats;
-                stats.tx_retx_ring_full += 1;
-                stats.tx_fallbacks[FastPathTxFallbackReason::RetxRingFull.index()] += 1;
-                out.fallback_to_cold = true;
-                break;
-            }
-            if !self
-                .endpoint
-                .fast_path_slot_hot(core_slot)
-                .is_some_and(|h| h.fast_ok())
-            {
-                out.fallback_to_cold = true;
-                break;
-            }
-
-            let (unread_rx_truesize, unread_rx_segs) =
-                self.fast_path_unread_rx_accounting(id.slot, id.generation);
-            let mut frame_hdr = [0u8; FAST_PATH_ETH_IPV4_LEN + 32];
-            let prepared = {
-                let tcp_hdr: &mut [u8; 32] = (&mut frame_hdr[FAST_PATH_ETH_IPV4_LEN..])
-                    .try_into()
-                    .expect("exact 32 B TCP header region");
-                match self.endpoint.fast_path_tx_multi_prepare_pipelined(
+            let step = if use_chunk_retx {
+                self.emit_fast_path_chunk_tx::<false>(
+                    id,
                     core_slot,
                     now,
                     now_us,
                     ts_tick,
-                    seg_len as u32,
-                    eff_mss as u16,
-                    push_end,
-                    false,
-                    unsent_len.saturating_sub(seg_len).min(u32::MAX as usize) as u32,
-                    unread_rx_truesize,
-                    unread_rx_segs,
-                    tcp_hdr,
-                ) {
-                    Ok(p) => p,
-                    Err(reason) => {
-                        self.fast_path.as_deref_mut().unwrap().stats.tx_fallbacks
-                            [reason.index()] += 1;
-                        out.fallback_to_cold = true;
-                        break;
-                    }
-                }
-            };
-            let tcp_len = usize::from(prepared.tcp_header_len);
-            let Some(prefix) = self
-                .host
-                .fast_path_egress_table_unchecked()
-                .get(prepared.neigh_id)
-            else {
-                self.fast_path.as_deref_mut().unwrap().stats.tx_egress_not_ready += 1;
-                out.fallback_to_cold = true;
-                break;
-            };
-            let mut seg_scratch = [0u8; FAST_PATH_RETX_SLOT_BYTES];
-            let used_scratch = {
-                let fast_path = self.fast_path.as_ref().unwrap();
-                let q = fast_path.conn_unsent_tx[core_slot as usize]
-                    .as_deref()
-                    .expect("unsent queue active");
-                if q.front_contiguous_slice(&fast_path.chunk_pool, seg_len).is_some() {
-                    false
-                } else {
-                    q.copy_prefix_into(&fast_path.chunk_pool, &mut seg_scratch[..seg_len]);
-                    true
-                }
-            };
-            let was_ipv4_offload = self.fast_path.as_ref().unwrap().tx_ipv4_offload;
-            let mut ipv4_csum_offload = was_ipv4_offload;
-            let tx_res = {
-                let fast_path = self.fast_path.as_ref().unwrap();
-                let payload_slice: &[u8] = if used_scratch {
-                    &seg_scratch[..seg_len]
-                } else {
-                    fast_path.conn_unsent_tx[core_slot as usize]
-                        .as_deref()
-                        .unwrap()
-                        .front_contiguous_slice(&fast_path.chunk_pool, seg_len)
-                        .expect("contiguous front span")
-                };
-                transmit_fast_path_frame_staged(
-                    &mut self.io,
-                    &mut ipv4_csum_offload,
-                    prefix,
-                    prepared.ipv4_dst_be,
-                    &mut frame_hdr,
-                    tcp_len,
-                    payload_slice,
                     tcp_csum_offload,
-                )
+                    1,
+                    seg_len,
+                    eff_mss,
+                    push_end,
+                    unsent_len,
+                )?
+            } else {
+                self.emit_fast_path_small_tx(
+                    id,
+                    core_slot,
+                    now,
+                    now_us,
+                    ts_tick,
+                    tcp_csum_offload,
+                    seg_len,
+                    eff_mss,
+                    push_end,
+                    unsent_len,
+                )?
             };
-            if was_ipv4_offload && !ipv4_csum_offload {
-                core::hint::cold_path();
-                self.fast_path.as_deref_mut().unwrap().tx_ipv4_offload = false;
-            }
-
-            match tx_res {
-                Ok(TxOutcome::Submitted) => {
-                    let seq_start = prepared.seq_start;
-                    let seq_end = prepared.seq_end;
-                    let _ = self.endpoint.fast_path_tx_multi_commit_pipelined(prepared);
-                    count_tcp_frame(&mut self.tx_submitted, &mut self.tcp_delta, 1);
-                    self.counters.transmitted += 1;
-                    let tx_mark = match self.tx_completion {
-                        ntcp_io::TxCompletion::Counter => self.tx_submitted,
-                        _ => self.tx_epoch,
-                    };
-                    let should_flush = {
-                        let fast_path = self.fast_path.as_deref_mut().unwrap();
-                        fast_path.mark_burst_conn_done(id.slot);
-                        if fast_path.delack_ring.live_count() != 0 {
-                            fast_path.clear_delack_slot(core_slot);
-                        }
-                        {
-                            let ring = fast_path.retx_ring.as_mut().expect("initialized above");
-                            let fifo = &mut fast_path.conn_tx_fifo[core_slot as usize];
-                            let q = fast_path.conn_unsent_tx[core_slot as usize]
-                                .as_deref_mut()
-                                .expect("unsent queue active");
-                            let payload_slice: &[u8] = if used_scratch {
-                                &seg_scratch[..seg_len]
-                            } else {
-                                q.front_contiguous_slice(&fast_path.chunk_pool, seg_len)
-                                    .expect("contiguous front span")
-                            };
-                            let _ = ring.alloc_slot_for_conn(
-                                fifo,
-                                core_slot,
-                                now,
-                                seq_start,
-                                seq_end,
-                                payload_slice,
-                            );
-                            q.consume_prefix(&mut fast_path.chunk_pool, seg_len);
-                        }
-                        fast_path.unsent_tx_total_bytes =
-                            fast_path.unsent_tx_total_bytes.saturating_sub(seg_len);
-                        fast_path.mark_unsent_empty_if_needed(core_slot);
-                        let meta = &mut fast_path.native_to_core[id.slot];
-                        meta.tx_mark = tx_mark;
-                        meta.fast_tx_dirty = true;
-                        fast_path.stats.tx_fast_wire_packets += 1;
-                        fast_path.tx_staged_since_flush += 1;
-                        fast_path.tx_staged_since_flush >= fast_path.tx_flush_threshold
-                    };
-                    if should_flush {
-                        let _ = self.flush_fast_path_staged_only()?;
-                    }
-                    out.transmitted_segs += 1;
+            match step {
+                DrainStep::Submitted(n) => {
+                    out.transmitted_segs += n;
                     out.submissions += 1;
                 }
-                Ok(TxOutcome::WouldBlock) => {
-                    self.counters.backend_backpressure += 1;
-                    self.fast_path.as_deref_mut().unwrap().stats.tx_ring_would_block += 1;
+                DrainStep::TxBlocked => {
                     out.tx_blocked = true;
                     out.more_runnable = true;
                     break;
                 }
-                Ok(TxOutcome::Rejected)
-                | Err(TransmitError::Unsupported | TransmitError::InvalidInput) => {
-                    self.fast_path.as_deref_mut().unwrap().stats.tx_ring_would_block += 1;
+                DrainStep::FallbackToCold | DrainStep::GsoRefused => {
                     out.fallback_to_cold = true;
                     break;
-                }
-                Err(TransmitError::Other(io_err)) => {
-                    return Err(self.stop_with_error(io_err));
                 }
             }
         }
