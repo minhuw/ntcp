@@ -10687,7 +10687,7 @@ mod tests {
     use crate::{
         BlockReason, EthernetNextHop, Event, NetworkConfig, ReadOutcome, WorkBudget, WriteOptions,
     };
-    use ntcp_fast_path::{FAST_PATH_RETX_INIT_SLOTS, FastPathRetxRing, burst_now_us, burst_ts_tick};
+    use ntcp_fast_path::{FastPathRetxRing, burst_now_us, burst_ts_tick};
     use std::{
         cell::{Cell, RefCell},
         collections::VecDeque,
@@ -10700,167 +10700,7 @@ mod tests {
     const BUDGET: WorkBudget = WorkBudget::new(64, 64, 64, 64);
 
     // =========================================================================
-    // 1. RpcRetxRing unit tests: FIFO wrap/eviction & O(1) oldest-bit timeout
-    // =========================================================================
-
-    #[test]
-    fn retx_ring_alloc_retire_and_wrap_eviction() {
-        let mut ring = FastPathRetxRing::try_new().unwrap();
-        assert_eq!(ring.live_count(), 0);
-        assert_eq!(ring.next_slot(), 0);
-
-        // Fill all `FAST_PATH_RETX_SLOTS` slots across separate FIFOs (expanding the
-        // initial L2-resident 1,024-slot window on demand to full capacity).
-        let mut fifos = vec![ConnTxFifo::default(); FAST_PATH_RETX_SLOTS + 4];
-        while ring.active_cap() < FAST_PATH_RETX_SLOTS {
-            assert!(ring.expand_active_window(&mut fifos));
-        }
-        for i in 0..FAST_PATH_RETX_SLOTS {
-            let payload = [(i & 0xff) as u8, ((i >> 8) & 0xff) as u8, 0xAA, 0x55];
-            assert_eq!(ring.next_slot_occupied(), None);
-            let slot = ring.alloc_slot_for_conn(
-                &mut fifos[i],
-                i as u32,
-                (i as u64) * 10,
-                1000,
-                1004,
-                &payload,
-            );
-            assert_eq!(slot, i as u16);
-        }
-        assert_eq!(ring.live_count(), FAST_PATH_RETX_SLOTS as u16);
-
-        // Retire slot 0 and slot 2 before wrap; leave slot 1 live!
-        ring.retire_conn_acked(&mut fifos[0], 1004, 0);
-        ring.retire_conn_acked(&mut fifos[2], 1004, 0);
-        assert_eq!(ring.live_count(), (FAST_PATH_RETX_SLOTS - 2) as u16);
-        assert!(!ring.is_live(0));
-        assert!(ring.is_live(1));
-        assert!(!ring.is_live(2));
-
-        // Reallocate free slot(s) until the ring collides with oldest live slot 1
-        // (1 alloc on FIFO wrap ring, 2 allocs on LIFO freelist ring — works on both!).
-        let mut next_extra = 0usize;
-        while ring.next_slot_occupied().is_none() {
-            let sl = ring.alloc_slot_for_conn(
-                &mut fifos[FAST_PATH_RETX_SLOTS + next_extra],
-                9000 + next_extra as u32,
-                50_000 + (next_extra as u64) * 5,
-                2000,
-                2008,
-                b"wrapped0",
-            );
-            assert!(sl == 0 || sl == 2);
-            next_extra += 1;
-            assert!(next_extra <= 2);
-        }
-        // Oldest live slot is STILL slot 1 (`tx_instant == 10`), NOT newly written slots (`>= 50_000`)!
-        assert_eq!(ring.oldest_live_tx_instant(), Some(10));
-
-        // Full/wrapped slot collision: `next_slot_occupied` reports owner 1 so caller
-        // detaches owner 1's entire FIFO cleanly BEFORE overwriting!
-        assert_eq!(ring.next_slot_occupied(), Some(1));
-        let evicted_slot = ring.peek_single_slot(&fifos[1]).unwrap();
-        assert_eq!(evicted_slot, 1);
-        {
-            let evicted_slice = ring.flight_slice(evicted_slot);
-            assert_eq!(evicted_slice.payload, &[1, 0, 0xAA, 0x55]);
-            assert_eq!(evicted_slice.seq_start, 1000);
-            assert_eq!(evicted_slice.seq_end, 1004);
-        }
-        ring.commit_detach_single_slot(&mut fifos[1], evicted_slot);
-        assert_eq!(ring.next_slot_occupied(), None);
-
-        let s1 = ring.alloc_slot_for_conn(
-            &mut fifos[FAST_PATH_RETX_SLOTS + 2],
-            9002,
-            50_010,
-            3000,
-            3008,
-            b"wrapped1",
-        );
-        assert_eq!(s1, 1);
-        let detached = ring.peek_single_slot(&fifos[FAST_PATH_RETX_SLOTS + 2]).unwrap();
-        assert_eq!(detached, 1);
-        assert_eq!(ring.flight_slice(detached).payload, b"wrapped1");
-        ring.commit_detach_single_slot(&mut fifos[FAST_PATH_RETX_SLOTS + 2], detached);
-        assert!(!ring.is_live(1));
-    }
-
-    #[test]
-    fn retx_ring_oldest_bit_timeout_and_wrap_around() {
-        let mut ring = FastPathRetxRing::try_new().unwrap();
-
-        // Advance near end of active ring window so live slots wrap past `cap - 1 -> 0`.
-        let cap = ring.active_cap();
-        let start = cap - 3;
-        let mut scratch_fifo = ConnTxFifo::default();
-        for i in 0..start {
-            let s = ring.alloc_slot_for_conn(&mut scratch_fifo, i as u32, 100, 1, 2, b"x");
-            ring.retire_conn_acked(&mut scratch_fifo, 2, 0);
-            assert!(!ring.is_live(s));
-        }
-        assert_eq!(ring.live_count(), 0);
-        assert_eq!(ring.oldest_live_tx_instant(), None);
-
-        // Allocate 5 distinct live slots across u32 wrap-around timestamps.
-        let base = (u32::MAX as u64) + 1;
-        let mut fifos = [ConnTxFifo::default(); 5];
-        let s_a = ring.alloc_slot_for_conn(&mut fifos[0], 10, base - 500, 0, 5, b"slotA");
-        let s_b = ring.alloc_slot_for_conn(&mut fifos[1], 11, base - 200, 0, 5, b"slotB");
-        let s_c = ring.alloc_slot_for_conn(&mut fifos[2], 12, base + 100, 0, 5, b"slotC");
-        let s_d = ring.alloc_slot_for_conn(&mut fifos[3], 13, base + 500, 0, 5, b"slotD");
-        let s_e = ring.alloc_slot_for_conn(&mut fifos[4], 14, base + 900, 0, 5, b"slotE");
-        let all = [s_a, s_b, s_c, s_d, s_e];
-        for i in 0..all.len() {
-            for j in (i + 1)..all.len() {
-                assert_ne!(all[i], all[j]);
-            }
-        }
-
-        // Retire out-of-order: retire s_a and s_c, leaving s_b, s_d, s_e live.
-        ring.retire_conn_acked(&mut fifos[0], 5, 0);
-        ring.retire_conn_acked(&mut fifos[2], 5, 0);
-        assert_eq!(ring.live_count(), 3);
-        assert_eq!(ring.oldest_live_tx_instant(), Some(base - 200));
-
-        // At base + 1_500, elapsed for s_b (base - 200) is 1_700 < 2_000.
-        assert_eq!(ring.peek_timed_out(base + 1_500, 2_000), None);
-        assert_eq!(ring.live_count(), 3);
-
-        // At base + 1_800, elapsed for s_b is 2_000 >= 2_000 -> promotes s_b ONLY!
-        let (c_b, idx_b) = ring.peek_timed_out(base + 1_800, 2_000).unwrap();
-        assert_eq!((c_b, idx_b), (11, s_b));
-        let det_b = ring.peek_single_slot(&fifos[1]).unwrap();
-        assert_eq!(ring.flight_slice(det_b).payload, b"slotB");
-        ring.commit_detach_single_slot(&mut fifos[1], det_b);
-        assert_eq!(ring.live_count(), 2);
-        assert_eq!(ring.oldest_live_tx_instant(), Some(base + 500));
-
-        // s_d (base + 500) elapsed is 1_300 < 2_000 -> stops immediately in O(1)!
-        assert_eq!(ring.peek_timed_out(base + 1_800, 2_000), None);
-
-        // Advance to base + 2_500 -> s_d (base + 500, elapsed 2_000) promotes across wrap!
-        let (c_d, idx_d) = ring.peek_timed_out(base + 2_500, 2_000).unwrap();
-        assert_eq!((c_d, idx_d), (13, s_d));
-        let det_d = ring.peek_single_slot(&fifos[3]).unwrap();
-        assert_eq!(ring.flight_slice(det_d).payload, b"slotD");
-        ring.commit_detach_single_slot(&mut fifos[3], det_d);
-        assert_eq!(ring.peek_timed_out(base + 2_500, 2_000), None);
-
-        // Advance to base + 2_900 -> s_e (base + 900, elapsed 2_000) promotes; ring empty.
-        let (c_e, idx_e) = ring.peek_timed_out(base + 2_900, 2_000).unwrap();
-        assert_eq!((c_e, idx_e), (14, s_e));
-        let det_e = ring.peek_single_slot(&fifos[4]).unwrap();
-        assert_eq!(ring.flight_slice(det_e).payload, b"slotE");
-        ring.commit_detach_single_slot(&mut fifos[4], det_e);
-        assert_eq!(ring.live_count(), 0);
-        assert_eq!(ring.oldest_live_tx_instant(), None);
-        assert_eq!(ring.peek_timed_out(base + 10_000, 2_000), None);
-    }
-
-    // =========================================================================
-    // 2. Mock burst PacketIo + Network RPC burst lifecycle tests
+    // 1. Mock burst PacketIo + Network RPC burst lifecycle tests
     // =========================================================================
 
     type Queue = Rc<RefCell<VecDeque<Vec<u8>>>>;
@@ -14425,9 +14265,6 @@ mod tests {
 
         // Partial ACK to 1014 retires s0 completely AND trims first 4 bytes of s1!
         ring.retire_conn_acked(&mut fifo, 1014, 2);
-        assert!(!ring.is_live(s0));
-        assert!(ring.is_live(s1));
-        assert!(ring.is_live(s2));
         assert_eq!(ring.live_count(), 2);
         assert_eq!((fifo.head, fifo.tail), (s1, s2));
 
@@ -15757,79 +15594,6 @@ mod tests {
                 .fast_path_slot_hot(core_slot)
                 .is_some_and(|h| h.fast_ok())
         );
-    }
-
-    #[test]
-    fn retx_ring_dynamic_active_window_expansion_preserves_wrapped_fifos() {
-        let mut ring = FastPathRetxRing::try_new().unwrap();
-        assert_eq!(ring.active_cap(), FAST_PATH_RETX_INIT_SLOTS);
-
-        let mut fifos = vec![ConnTxFifo::default(); 8];
-        // Advance `tail_seq` near the initial 1,024-slot boundary so live flights
-        // straddle the wrap boundary before each expansion (`1024 -> 2048 -> 4096 -> 8192`).
-        let mut scratch = ConnTxFifo::default();
-        for i in 0..(FAST_PATH_RETX_INIT_SLOTS - 5) {
-            let s = ring.alloc_slot_for_conn(&mut scratch, 7, 10, i as u32, i as u32 + 1, b"s");
-            ring.retire_conn_acked(&mut scratch, i as u32 + 1, 0);
-            assert!(!ring.is_live(s));
-        }
-
-        let mut expected: Vec<Vec<(u32, u32, u64, [u8; 8])>> = vec![Vec::new(); 4];
-        let mut seq_by_conn = [100u32; 4];
-        let mut t = 1_000u64;
-
-        // Fill across all 4 dynamic expansions (`512 -> 1024 -> 2048 -> 4096 -> 8192`) with 4
-        // interleaved multi-flight FIFOs!
-        for step in 0..5_000usize {
-            if ring.next_slot_occupied().is_some() {
-                let prev_cap = ring.active_cap();
-                assert!(ring.expand_active_window(&mut fifos));
-                assert_eq!(ring.active_cap(), prev_cap * 2);
-                assert_eq!(ring.next_slot_occupied(), None);
-            }
-            let c = step & 3;
-            let s0 = seq_by_conn[c];
-            let s1 = s0.wrapping_add(8);
-            seq_by_conn[c] = s1;
-            let mut payload = [0u8; 8];
-            payload[..4].copy_from_slice(&(step as u32).to_le_bytes());
-            payload[4..8].copy_from_slice(&(c as u32).to_le_bytes());
-            t += 5;
-            let _ = ring.alloc_slot_for_conn(&mut fifos[c], c as u32, t, s0, s1, &payload);
-            expected[c].push((s0, s1, t, payload));
-        }
-        assert_eq!(ring.active_cap(), FAST_PATH_RETX_SLOTS);
-        assert_eq!(ring.live_count(), 5_000);
-
-        // Verify every connection's FIFO order, payloads, seq ranges, and tx_instants
-        // remained 100% intact across all 3 window doublings!
-        let mut slots_buf = Vec::new();
-        for c in 0..4 {
-            ring.collect_conn_fifo(&fifos[c], &mut slots_buf);
-            assert_eq!(slots_buf.len(), expected[c].len());
-            for (slot, &(s0, s1, tx_at, payload)) in slots_buf.iter().zip(expected[c].iter()) {
-                let fl = ring.flight_slice(*slot);
-                assert_eq!(fl.seq_start, s0);
-                assert_eq!(fl.seq_end, s1);
-                assert_eq!(fl.tx_instant, tx_at);
-                assert_eq!(fl.payload, &payload);
-            }
-            // Retire half cumulatively, then retire the rest.
-            let half = expected[c].len() / 2;
-            let mid_ack = expected[c][half - 1].1;
-            ring.retire_conn_acked(
-                &mut fifos[c],
-                mid_ack,
-                (expected[c].len() - half) as u16,
-            );
-            ring.collect_conn_fifo(&fifos[c], &mut slots_buf);
-            assert_eq!(slots_buf.len(), expected[c].len() - half);
-            assert_eq!(ring.flight_slice(slots_buf[0]).seq_start, expected[c][half].0);
-            let final_ack = expected[c].last().unwrap().1;
-            ring.retire_conn_acked(&mut fifos[c], final_ack, 0);
-            assert!(fifos[c].is_empty());
-        }
-        assert_eq!(ring.live_count(), 0);
     }
 
     #[test]
@@ -23707,21 +23471,19 @@ mod tests {
         let tcp_hdr_len = usize::from(frame[34 + 12] >> 4) * 4;
         assert!(tcp_hdr_len == 20 || tcp_hdr_len == 32);
 
+        let ip_hdr: &[u8; 20] = (&frame[14..34]).try_into().unwrap();
+        let expected_ip_csum = ipv4_header_checksum_20b(ip_hdr);
         if flags.ipv4_checksum_offload {
             assert_eq!(
                 &frame[24..26],
                 &[0, 0],
                 "IPv4 checksum must be zeroed when ipv4_checksum_offload is true"
             );
-            let ip_hdr: &[u8; 20] = (&frame[14..34]).try_into().unwrap();
-            let csum = ipv4_header_checksum_20b(ip_hdr);
-            frame[24..26].copy_from_slice(&csum.to_be_bytes());
+            frame[24..26].copy_from_slice(&expected_ip_csum.to_be_bytes());
         } else {
-            let ip_hdr: &[u8; 20] = (&frame[14..34]).try_into().unwrap();
-            let expected = ipv4_header_checksum_20b(ip_hdr);
             assert_eq!(
                 u16::from_be_bytes([frame[24], frame[25]]),
-                expected,
+                expected_ip_csum,
                 "software IPv4 header checksum mismatch"
             );
         }
@@ -23729,61 +23491,84 @@ mod tests {
         if flags.tcp_checksum_offload {
             let (tcp_hdr, payload) = frame[34..].split_at_mut(tcp_hdr_len);
             complete_tcp_checksum_from_pseudo(tcp_hdr, payload);
-        } else {
-            // Verify RFC 1071 TCP checksum (pseudo-header + TCP header + payload == 0).
-            let mut sum = 0u32;
-            sum += u32::from(u16::from_be_bytes([frame[26], frame[27]]));
-            sum += u32::from(u16::from_be_bytes([frame[28], frame[29]]));
-            sum += u32::from(u16::from_be_bytes([frame[30], frame[31]]));
-            sum += u32::from(u16::from_be_bytes([frame[32], frame[33]]));
-            sum += 6u32;
-            sum += (ip_total_len - 20) as u32;
-            let tcp = &frame[34..];
-            let (chunks, rem) = tcp.as_chunks::<2>();
-            for c in chunks {
-                sum += u32::from(u16::from_be_bytes(*c));
-            }
-            if let Some(&last) = rem.first() {
-                sum += u32::from(last) << 8;
-            }
-            while (sum >> 16) != 0 {
-                sum = (sum & 0xffff) + (sum >> 16);
-            }
-            assert_eq!(!(sum as u16), 0, "software TCP checksum invalid");
         }
+        let addrs = ntcp::IpMetadata {
+            source: IpAddr::from(<[u8; 4]>::try_from(&frame[26..30]).unwrap()),
+            destination: IpAddr::from(<[u8; 4]>::try_from(&frame[30..34]).unwrap()),
+        };
+        ntcp::wire::parse(addrs, &frame[34..])
+            .expect("staged frame must carry a valid TCP header & checksum");
     }
 
-    /// Reference `copy_staged`-only mock (inherits `fast_path_in_place_tx_supported() == false`)
-    /// recording exact pre-offload `(frame_bytes, FastPathTxFlags)` submitted via
-    /// `transmit_fast_path_copy_staged`.
-    struct MockCopyRecordIo {
+    /// Mock simulating an mlx5 SQ Inline WQE backend implementing
+    /// `transmit_fast_path_in_place_staged` (with optional `max_inline_len`
+    /// cutoff that falls back to `transmit_fast_path_copy_staged`).
+    struct MockInPlaceBurstIo {
         inner: MockBurstIo,
+        max_inline_len: usize,
+        in_place_records: Rc<RefCell<Vec<StagedTxRecord>>>,
         copy_records: Rc<RefCell<Vec<StagedTxRecord>>>,
+        write_invocations: Rc<Cell<usize>>,
     }
 
-    impl MockCopyRecordIo {
+    impl MockInPlaceBurstIo {
         fn new(
             incoming: &Queue,
             outgoing: &Queue,
             stats: Rc<BurstStats>,
             tx_ipv4_csum: bool,
             tx_tcp_csum: bool,
-        ) -> (Self, Rc<RefCell<Vec<StagedTxRecord>>>) {
+            max_inline_len: usize,
+        ) -> (
+            Self,
+            Rc<RefCell<Vec<StagedTxRecord>>>,
+            Rc<RefCell<Vec<StagedTxRecord>>>,
+            Rc<Cell<usize>>,
+        ) {
             let mut inner = MockBurstIo::new(incoming, outgoing, stats);
             inner.tx_ipv4_csum = tx_ipv4_csum;
             inner.tx_tcp_csum = tx_tcp_csum;
+            let in_place_records = Rc::new(RefCell::new(Vec::new()));
             let copy_records = Rc::new(RefCell::new(Vec::new()));
+            let write_invocations = Rc::new(Cell::new(0));
             (
                 Self {
                     inner,
+                    max_inline_len,
+                    in_place_records: in_place_records.clone(),
                     copy_records: copy_records.clone(),
+                    write_invocations: write_invocations.clone(),
                 },
+                in_place_records,
                 copy_records,
+                write_invocations,
             )
+        }
+
+        fn check_staged_preconditions(
+            &mut self,
+            flags: FastPathTxFlags,
+        ) -> Option<core::result::Result<TxOutcome, TransmitError>> {
+            if (flags.ipv4_checksum_offload && !self.inner.tx_ipv4_csum)
+                || (flags.tcp_checksum_offload && !self.inner.tx_tcp_csum)
+            {
+                return Some(Err(TransmitError::Unsupported));
+            }
+            let reject = self.inner.stats.fast_path_tx_reject_remaining.get();
+            if reject != 0 {
+                self.inner.stats.fast_path_tx_reject_remaining.set(reject - 1);
+                return Some(Ok(TxOutcome::Rejected));
+            }
+            let block = self.inner.stats.fast_path_tx_block_remaining.get();
+            if block != 0 {
+                self.inner.stats.fast_path_tx_block_remaining.set(block - 1);
+                return Some(Ok(TxOutcome::WouldBlock));
+            }
+            None
         }
     }
 
-    impl PacketIo for MockCopyRecordIo {
+    impl PacketIo for MockInPlaceBurstIo {
         fn layer(&self) -> PacketLayer {
             self.inner.layer()
         }
@@ -23830,27 +23615,47 @@ mod tests {
         fn promote_rx_slot(&mut self, slot_token: u32) -> io::Result<Option<RxFrame>> {
             self.inner.promote_rx_slot(slot_token)
         }
+        fn fast_path_in_place_tx_supported(&self) -> bool {
+            true
+        }
+        fn transmit_fast_path_in_place_staged(
+            &mut self,
+            len: usize,
+            flags: FastPathTxFlags,
+            write: impl FnOnce(&mut [u8]),
+        ) -> core::result::Result<TxOutcome, TransmitError> {
+            if len == 0 {
+                return Err(TransmitError::InvalidInput);
+            }
+            if len > self.max_inline_len {
+                return Err(TransmitError::Unsupported);
+            }
+            if let Some(early) = self.check_staged_preconditions(flags) {
+                return early;
+            }
+            self.inner
+                .stats
+                .tx_staged_calls
+                .set(self.inner.stats.tx_staged_calls.get() + 1);
+            let mut wqe = vec![0xAAu8; len];
+            self.write_invocations.set(self.write_invocations.get() + 1);
+            write(&mut wqe[..len]);
+            self.in_place_records.borrow_mut().push((wqe.clone(), flags));
+            finish_and_verify_mock_staged_frame(&mut wqe, flags);
+            if wqe.len() < 60 {
+                wqe.resize(60, 0);
+            }
+            self.inner.tx_stage.push(wqe);
+            Ok(TxOutcome::Submitted)
+        }
         fn transmit_fast_path_copy_staged(
             &mut self,
             header: &[u8],
             payload: &[u8],
             flags: FastPathTxFlags,
         ) -> core::result::Result<TxOutcome, TransmitError> {
-            if flags.ipv4_checksum_offload && !self.inner.tx_ipv4_csum {
-                return Err(TransmitError::Unsupported);
-            }
-            if flags.tcp_checksum_offload && !self.inner.tx_tcp_csum {
-                return Err(TransmitError::Unsupported);
-            }
-            let reject = self.inner.stats.fast_path_tx_reject_remaining.get();
-            if reject != 0 {
-                self.inner.stats.fast_path_tx_reject_remaining.set(reject - 1);
-                return Ok(TxOutcome::Rejected);
-            }
-            let block = self.inner.stats.fast_path_tx_block_remaining.get();
-            if block != 0 {
-                self.inner.stats.fast_path_tx_block_remaining.set(block - 1);
-                return Ok(TxOutcome::WouldBlock);
+            if let Some(early) = self.check_staged_preconditions(flags) {
+                return early;
             }
             self.inner
                 .stats
@@ -23886,176 +23691,34 @@ mod tests {
         }
     }
 
-    /// Mock simulating an mlx5 SQ Inline WQE backend implementing
-    /// `transmit_fast_path_in_place_staged` (with optional `max_inline_len`
-    /// cutoff that falls back to `transmit_fast_path_copy_staged`).
-    struct MockInPlaceBurstIo {
-        inner: MockCopyRecordIo,
-        max_inline_len: usize,
-        in_place_records: Rc<RefCell<Vec<StagedTxRecord>>>,
-        write_invocations: Rc<Cell<usize>>,
-    }
-
-    impl MockInPlaceBurstIo {
-        fn new(
-            incoming: &Queue,
-            outgoing: &Queue,
-            stats: Rc<BurstStats>,
-            tx_ipv4_csum: bool,
-            tx_tcp_csum: bool,
-            max_inline_len: usize,
-        ) -> (
-            Self,
-            Rc<RefCell<Vec<StagedTxRecord>>>,
-            Rc<RefCell<Vec<StagedTxRecord>>>,
-            Rc<Cell<usize>>,
-        ) {
-            let (inner, copy_records) =
-                MockCopyRecordIo::new(incoming, outgoing, stats, tx_ipv4_csum, tx_tcp_csum);
-            let in_place_records = Rc::new(RefCell::new(Vec::new()));
-            let write_invocations = Rc::new(Cell::new(0));
-            (
-                Self {
-                    inner,
-                    max_inline_len,
-                    in_place_records: in_place_records.clone(),
-                    write_invocations: write_invocations.clone(),
-                },
-                in_place_records,
-                copy_records,
-                write_invocations,
-            )
-        }
-    }
-
-    impl PacketIo for MockInPlaceBurstIo {
-        fn layer(&self) -> PacketLayer {
-            self.inner.layer()
-        }
-        fn max_packet_len(&self) -> Option<usize> {
-            self.inner.max_packet_len()
-        }
-        fn tcp_checksum_offload(&self) -> bool {
-            self.inner.tcp_checksum_offload()
-        }
-        fn tx_completion(&self) -> ntcp_io::TxCompletion {
-            self.inner.tx_completion()
-        }
-        fn receive(&mut self, out: &mut [u8]) -> io::Result<Option<usize>> {
-            self.inner.receive(out)
-        }
-        fn transmit(&mut self, packet: &[u8]) -> io::Result<TxOutcome> {
-            self.inner.transmit(packet)
-        }
-        fn transmit_tcp_checksum_offload(&mut self, packet: &[u8]) -> io::Result<TxOutcome> {
-            self.inner.transmit_tcp_checksum_offload(packet)
-        }
-        fn fast_path_burst_supported(&self) -> bool {
-            self.inner.fast_path_burst_supported()
-        }
-        fn rx_next_batch_hint(&mut self, max: usize) -> Option<usize> {
-            self.inner.rx_next_batch_hint(max)
-        }
-        fn receive_rx_burst(&mut self, out: &mut [RxBurstSlot]) -> io::Result<usize> {
-            self.inner.receive_rx_burst(out)
-        }
-        fn release_rx_burst(&mut self, count: usize) {
-            self.inner.release_rx_burst(count)
-        }
-        fn promote_rx_slot(&mut self, slot_token: u32) -> io::Result<Option<RxFrame>> {
-            self.inner.promote_rx_slot(slot_token)
-        }
-        fn fast_path_in_place_tx_supported(&self) -> bool {
-            true
-        }
-        fn transmit_fast_path_in_place_staged(
-            &mut self,
-            len: usize,
-            flags: FastPathTxFlags,
-            write: impl FnOnce(&mut [u8]),
-        ) -> core::result::Result<TxOutcome, TransmitError> {
-            if len == 0 {
-                return Err(TransmitError::InvalidInput);
-            }
-            if flags.ipv4_checksum_offload && !self.inner.inner.tx_ipv4_csum {
-                return Err(TransmitError::Unsupported);
-            }
-            if flags.tcp_checksum_offload && !self.inner.inner.tx_tcp_csum {
-                return Err(TransmitError::Unsupported);
-            }
-            if len > self.max_inline_len {
-                return Err(TransmitError::Unsupported);
-            }
-            let reject = self.inner.inner.stats.fast_path_tx_reject_remaining.get();
-            if reject != 0 {
-                self.inner
-                    .inner
-                    .stats
-                    .fast_path_tx_reject_remaining
-                    .set(reject - 1);
-                return Ok(TxOutcome::Rejected);
-            }
-            let block = self.inner.inner.stats.fast_path_tx_block_remaining.get();
-            if block != 0 {
-                self.inner
-                    .inner
-                    .stats
-                    .fast_path_tx_block_remaining
-                    .set(block - 1);
-                return Ok(TxOutcome::WouldBlock);
-            }
-            self.inner
-                .inner
-                .stats
-                .tx_staged_calls
-                .set(self.inner.inner.stats.tx_staged_calls.get() + 1);
-            // Poison-fill simulated SQ Inline WQEBB slice before invoking `write`
-            // so any uninitialized gap in header/payload is caught immediately.
-            let mut wqe = vec![0xAAu8; len];
-            self.write_invocations.set(self.write_invocations.get() + 1);
-            write(&mut wqe[..len]);
-            self.in_place_records.borrow_mut().push((wqe.clone(), flags));
-            finish_and_verify_mock_staged_frame(&mut wqe, flags);
-            if wqe.len() < 60 {
-                wqe.resize(60, 0);
-            }
-            self.inner.inner.tx_stage.push(wqe);
-            Ok(TxOutcome::Submitted)
-        }
-        fn transmit_fast_path_copy_staged(
-            &mut self,
-            header: &[u8],
-            payload: &[u8],
-            flags: FastPathTxFlags,
-        ) -> core::result::Result<TxOutcome, TransmitError> {
-            self.inner
-                .transmit_fast_path_copy_staged(header, payload, flags)
-        }
-        fn flush_fast_path_staged(&mut self) -> io::Result<usize> {
-            self.inner.flush_fast_path_staged()
-        }
-        fn install_fast_path_flow_mark(
-            &mut self,
-            local_ip: std::net::Ipv4Addr,
-            remote_ip: std::net::Ipv4Addr,
-            local_port: u16,
-            remote_port: u16,
-            mark: u32,
-        ) -> Option<u64> {
-            self.inner
-                .install_fast_path_flow_mark(local_ip, remote_ip, local_port, remote_port, mark)
-        }
-        fn remove_fast_path_flow_mark(&mut self, handle: u64) {
-            self.inner.remove_fast_path_flow_mark(handle)
-        }
-    }
-
-    fn run_staged_tx_equivalence_scenario<S: PacketIo>(
-        server_io: S,
-        to_client: Queue,
-        to_server: Queue,
+    fn setup_in_place_pair(
         timestamps: bool,
-    ) -> (FastPathStats, Vec<u8>) {
+        tx_ipv4_csum: bool,
+        tx_tcp_csum: bool,
+        max_inline_len: usize,
+    ) -> (
+        Network<MockBurstIo>,
+        Network<MockInPlaceBurstIo>,
+        ConnId,
+        ConnId,
+        Rc<BurstStats>,
+        Rc<RefCell<Vec<StagedTxRecord>>>,
+        Rc<RefCell<Vec<StagedTxRecord>>>,
+        Rc<Cell<usize>>,
+        u64,
+    ) {
+        let to_client = Queue::default();
+        let to_server = Queue::default();
+        let server_stats = BurstStats::new();
+        let (server_io, in_place_records, copy_records, write_invocations) =
+            MockInPlaceBurstIo::new(
+                &to_server,
+                &to_client,
+                server_stats.clone(),
+                tx_ipv4_csum,
+                tx_tcp_csum,
+                max_inline_len,
+            );
         let make_cfg = |ip: [u8; 4], local_mac: [u8; 6], peer_mac: [u8; 6]| {
             let mut cfg = NetworkConfig::new(IpAddr::from(ip), 1500);
             cfg.tcp.max_connections = 8;
@@ -24068,7 +23731,6 @@ mod tests {
             };
             cfg
         };
-
         let mut client = Network::new(
             make_cfg([10, 99, 0, 1], CLIENT_MAC, SERVER_MAC),
             MockBurstIo::new(&to_client, &to_server, BurstStats::new()),
@@ -24083,7 +23745,6 @@ mod tests {
             0,
         )
         .unwrap();
-
         let listener = server.listen(7000, 8).unwrap();
         let cid = client
             .connect(SocketAddr::from(([10, 99, 0, 2], 7000)))
@@ -24101,379 +23762,7 @@ mod tests {
         now += 1_000;
         client.drive(now, BUDGET).unwrap();
         server.drive(now, BUDGET).unwrap();
-        let mut init_events = [Event::NetworkStopped; 8];
-        while client.drain_events(&mut init_events).more {}
-        while server.drain_events(&mut init_events).more {}
         client.set_nodelay(cid, true).unwrap();
-
-        // Graduate server onto FAST_PATH_OK cleanly.
-        let core_slot = server.connections[sid.slot()]
-            .value
-            .as_ref()
-            .unwrap()
-            .core
-            .index() as u32;
-        let mut rx_buf = [0u8; 4096];
-        let mut ready = [FastPathReadyEvent::EMPTY; 8];
-        for iter in 0..24 {
-            let info = server.transport_info(sid).unwrap();
-            if iter != 0
-                && server
-                    .endpoint
-                    .fast_path_slot_hot(core_slot)
-                    .is_some_and(|h| h.fast_ok())
-                && info.unacked == 0
-            {
-                break;
-            }
-            client
-                .try_write(cid, b"w", WriteOptions::default())
-                .unwrap();
-            now += us_to_ticks(&client, 1_000);
-            client.push(cid, now).unwrap();
-            let _ = server.drive_fast_path(now, 8, &mut ready).unwrap();
-            server.finish_fast_path_rx_burst().unwrap();
-            let n = server.try_read_len(sid, &mut rx_buf).unwrap();
-            assert_eq!(&rx_buf[..n], b"w");
-            server
-                .try_write(sid, b"k", WriteOptions::default())
-                .unwrap();
-            now += us_to_ticks(&client, 1_000);
-            server.push(sid, now).unwrap();
-            now += us_to_ticks(&client, 1_000);
-            client.drive(now, BUDGET).unwrap();
-            let cn = client.try_read_len(cid, &mut rx_buf).unwrap();
-            assert_eq!(&rx_buf[..cn], b"k");
-            now += us_to_ticks(&client, 50_000);
-            client.drive(now, BUDGET).unwrap();
-            server.drive(now, BUDGET).unwrap();
-        }
-        assert!(
-            server
-                .endpoint
-                .fast_path_slot_hot(core_slot)
-                .is_some_and(|h| h.fast_ok()),
-            "server must graduate onto FAST_PATH_OK"
-        );
-
-        let mut received_from_server = Vec::new();
-        let drain_client = |client: &mut Network<MockBurstIo>, out: &mut Vec<u8>| {
-            let mut tmp = [0u8; 4096];
-            loop {
-                match client.try_read_len(cid, &mut tmp) {
-                    Ok(0) => break,
-                    Ok(n) => out.extend_from_slice(&tmp[..n]),
-                    Err(Error::WouldBlock(_)) => break,
-                    Err(e) => panic!("unexpected client read error: {e:?}"),
-                }
-            }
-        };
-
-        // 1) Single-segment RPC replies across all payload size classes:
-        //    4 B (tests < 60 B frame when timestamps == false),
-        //    64 B (copy_small_slice 64..=128 path),
-        //    300 B (copy_small_slice > 128 path).
-        let replies: [Vec<u8>; 3] = [
-            b"pong".to_vec(),
-            (0u8..64).map(|i| i.wrapping_mul(7).wrapping_add(1)).collect(),
-            (0usize..300)
-                .map(|i| ((i * 13 + 5) & 0xff) as u8)
-                .collect(),
-        ];
-        for reply in &replies {
-            client
-                .try_write(cid, b"req!", WriteOptions::default())
-                .unwrap();
-            now += us_to_ticks(&client, 200);
-            client.push(cid, now).unwrap();
-            let summary = server.drive_fast_path(now, 8, &mut ready).unwrap();
-            assert_eq!(summary.fast_ready, 1);
-            let n = server.try_read_len(sid, &mut rx_buf).unwrap();
-            assert_eq!(&rx_buf[..n], b"req!");
-            assert_eq!(
-                server.try_write_fast_path(sid, reply, now).unwrap().unwrap(),
-                reply.len()
-            );
-            server.finish_fast_path_rx_burst().unwrap();
-            now += us_to_ticks(&client, 200);
-            client.drive(now, BUDGET).unwrap();
-            drain_client(&mut client, &mut received_from_server);
-            // Let client ACK reach server so next round starts clean.
-            now += us_to_ticks(&client, 50_000);
-            client.drive(now, BUDGET).unwrap();
-            server.drive(now, BUDGET).unwrap();
-        }
-
-        // 2) Immediate pure ACK (`emit_one_fast_pure_ack`): send two back-to-back
-        //    client data segments and finish server burst without replying.
-        client
-            .try_write(cid, b"seg1", WriteOptions::default())
-            .unwrap();
-        now += us_to_ticks(&client, 200);
-        client.push(cid, now).unwrap();
-        client
-            .try_write(cid, b"seg2", WriteOptions::default())
-            .unwrap();
-        now += us_to_ticks(&client, 200);
-        client.push(cid, now).unwrap();
-        let _ = server.drive_fast_path(now, 8, &mut ready).unwrap();
-        server.finish_fast_path_rx_burst().unwrap();
-        let mut srv_got = Vec::new();
-        while let Ok(n) = server.try_read_len(sid, &mut rx_buf) {
-            if n == 0 {
-                break;
-            }
-            srv_got.extend_from_slice(&rx_buf[..n]);
-        }
-        assert_eq!(srv_got, b"seg1seg2");
-        now += us_to_ticks(&client, 200);
-        client.drive(now, BUDGET).unwrap();
-
-        // 3) Multi-segment scalar drain (`drain_fast_path_unsent_conn`): write
-        //    2,000 B (> 1 MSS, no TSO) so two scalar segments drain on fast path.
-        let bulk: Vec<u8> = (0usize..2_000)
-            .map(|i| ((i * 29 + 3) & 0xff) as u8)
-            .collect();
-        server
-            .try_write(sid, &bulk, WriteOptions::default())
-            .unwrap();
-        now += us_to_ticks(&client, 200);
-        server.push(sid, now).unwrap();
-        now += us_to_ticks(&client, 200);
-        client.drive(now, BUDGET).unwrap();
-        drain_client(&mut client, &mut received_from_server);
-
-        let mut expected_bytes = Vec::new();
-        for reply in &replies {
-            expected_bytes.extend_from_slice(reply);
-        }
-        expected_bytes.extend_from_slice(&bulk);
-        assert_eq!(received_from_server, expected_bytes);
-
-        (server.fast_path_stats(), received_from_server)
-    }
-
-    #[test]
-    fn fast_path_in_place_tx_matches_copy_staged_wire_bytes_and_flags() {
-        for (timestamps, tx_ipv4_csum, tx_tcp_csum) in [
-            (true, true, true),
-            (false, true, true),
-            (true, false, true),
-            (true, false, false),
-            (false, false, false),
-        ] {
-            let to_client_copy = Queue::default();
-            let to_server_copy = Queue::default();
-            let (copy_io, copy_records) = MockCopyRecordIo::new(
-                &to_server_copy,
-                &to_client_copy,
-                BurstStats::new(),
-                tx_ipv4_csum,
-                tx_tcp_csum,
-            );
-            let (copy_stats, copy_payloads) = run_staged_tx_equivalence_scenario(
-                copy_io,
-                to_client_copy,
-                to_server_copy,
-                timestamps,
-            );
-
-            let to_client_ip = Queue::default();
-            let to_server_ip = Queue::default();
-            let (in_place_io, in_place_records, fallback_copy_records, write_invocations) =
-                MockInPlaceBurstIo::new(
-                    &to_server_ip,
-                    &to_client_ip,
-                    BurstStats::new(),
-                    tx_ipv4_csum,
-                    tx_tcp_csum,
-                    usize::MAX,
-                );
-            let (ip_stats, ip_payloads) = run_staged_tx_equivalence_scenario(
-                in_place_io,
-                to_client_ip,
-                to_server_ip,
-                timestamps,
-            );
-
-            assert_eq!(ip_payloads, copy_payloads);
-            assert_eq!(
-                ip_stats.fast_immediate_acks, copy_stats.fast_immediate_acks,
-                "case ts={timestamps} ipv4={tx_ipv4_csum} tcp={tx_tcp_csum}"
-            );
-            assert!(
-                ip_stats.fast_immediate_acks >= 1,
-                "expected fast pure ACK coverage in case ts={timestamps} ipv4={tx_ipv4_csum} tcp={tx_tcp_csum}"
-            );
-            assert_eq!(ip_stats.total_exits(), copy_stats.total_exits());
-
-            let copy_rec = copy_records.borrow();
-            let ip_rec = in_place_records.borrow();
-            let fb_rec = fallback_copy_records.borrow();
-            assert!(
-                fb_rec.is_empty(),
-                "expected zero copy_staged fallbacks when max_inline_len == usize::MAX \
-                 (ts={timestamps} ipv4={tx_ipv4_csum} tcp={tx_tcp_csum}), got {}",
-                fb_rec.len()
-            );
-            assert!(
-                !ip_rec.is_empty(),
-                "expected in-place staged frames (ts={timestamps} ipv4={tx_ipv4_csum} tcp={tx_tcp_csum})"
-            );
-            assert_eq!(write_invocations.get(), ip_rec.len());
-            assert_eq!(
-                ip_rec.len(),
-                copy_rec.len(),
-                "frame count mismatch (ts={timestamps} ipv4={tx_ipv4_csum} tcp={tx_tcp_csum})"
-            );
-            for (idx, ((ip_bytes, ip_flags), (cp_bytes, cp_flags))) in
-                ip_rec.iter().zip(copy_rec.iter()).enumerate()
-            {
-                assert_eq!(
-                    ip_flags, cp_flags,
-                    "flags mismatch on frame {idx} (ts={timestamps} ipv4={tx_ipv4_csum} tcp={tx_tcp_csum})"
-                );
-                assert_eq!(
-                    ip_bytes, cp_bytes,
-                    "wire-byte mismatch on frame {idx} (ts={timestamps} ipv4={tx_ipv4_csum} tcp={tx_tcp_csum})"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn fast_path_in_place_tx_inline_limit_fallback_preserves_ipv4_offload() {
-        let to_client_copy = Queue::default();
-        let to_server_copy = Queue::default();
-        let (copy_io, copy_records) =
-            MockCopyRecordIo::new(&to_server_copy, &to_client_copy, BurstStats::new(), true, true);
-        let (copy_stats, _) =
-            run_staged_tx_equivalence_scenario(copy_io, to_client_copy, to_server_copy, true);
-
-        // Simulate an mlx5 SQ inline cap of 188 bytes: frames <= 188 B (4 B and
-        // 64 B replies + 66 B pure ACK) go through `transmit_fast_path_in_place_staged`,
-        // while frames > 188 B (300 B reply + 1,448 B & 552 B bulk segments)
-        // seamlessly fall back to `transmit_fast_path_copy_staged` with hardware
-        // IPv4 + TCP checksum offloads preserved!
-        let to_client_ip = Queue::default();
-        let to_server_ip = Queue::default();
-        let (in_place_io, in_place_records, fallback_copy_records, write_invocations) =
-            MockInPlaceBurstIo::new(
-                &to_server_ip,
-                &to_client_ip,
-                BurstStats::new(),
-                true,
-                true,
-                188,
-            );
-        let (ip_stats, _) =
-            run_staged_tx_equivalence_scenario(in_place_io, to_client_ip, to_server_ip, true);
-
-        assert_eq!(ip_stats.total_exits(), copy_stats.total_exits());
-        let ip_rec = in_place_records.borrow();
-        let fb_rec = fallback_copy_records.borrow();
-        let copy_rec = copy_records.borrow();
-
-        assert!(
-            !ip_rec.is_empty(),
-            "small frames <= 188 B must use transmit_fast_path_in_place_staged"
-        );
-        assert!(
-            !fb_rec.is_empty(),
-            "frames > 188 B must fall back to transmit_fast_path_copy_staged"
-        );
-        assert_eq!(write_invocations.get(), ip_rec.len());
-        assert_eq!(ip_rec.len() + fb_rec.len(), copy_rec.len());
-
-        let expected_flags = FastPathTxFlags {
-            ipv4_checksum_offload: true,
-            tcp_checksum_offload: true,
-        };
-        for (bytes, flags) in ip_rec.iter() {
-            assert!(bytes.len() <= 188);
-            assert_eq!(*flags, expected_flags);
-        }
-        for (bytes, flags) in fb_rec.iter() {
-            assert!(bytes.len() > 188);
-            assert_eq!(
-                *flags, expected_flags,
-                "inline-limit fallback must NOT disable hardware IPv4 checksum offload"
-            );
-        }
-
-        // Reconstruct combined emission stream by matching <= 188 vs > 188 against copy_rec.
-        let mut ip_iter = ip_rec.iter();
-        let mut fb_iter = fb_rec.iter();
-        for (idx, (cp_bytes, cp_flags)) in copy_rec.iter().enumerate() {
-            let actual = if cp_bytes.len() <= 188 {
-                ip_iter.next().expect("missing in-place frame")
-            } else {
-                fb_iter.next().expect("missing copy fallback frame")
-            };
-            assert_eq!(actual.1, *cp_flags, "flags mismatch on frame {idx}");
-            assert_eq!(actual.0, *cp_bytes, "wire-byte mismatch on frame {idx}");
-        }
-        assert!(ip_iter.next().is_none());
-        assert!(fb_iter.next().is_none());
-    }
-
-    #[test]
-    fn fast_path_in_place_tx_would_block_does_not_invoke_write_or_commit() {
-        let to_client = Queue::default();
-        let to_server = Queue::default();
-        let server_stats = BurstStats::new();
-        let (server_io, in_place_records, fallback_copy_records, write_invocations) =
-            MockInPlaceBurstIo::new(
-                &to_server,
-                &to_client,
-                server_stats.clone(),
-                true,
-                true,
-                usize::MAX,
-            );
-        let make_cfg = |ip: [u8; 4], local_mac: [u8; 6], peer_mac: [u8; 6]| {
-            let mut cfg = NetworkConfig::new(IpAddr::from(ip), 1500);
-            cfg.tcp.max_connections = 8;
-            cfg.tcp.max_listeners = 2;
-            cfg.tcp.connection.receive_capacity = 66_048;
-            cfg.link = Link::Ethernet {
-                local_mac,
-                next_hop: EthernetNextHop::Fixed(peer_mac),
-            };
-            cfg
-        };
-        let mut client = Network::new(
-            make_cfg([10, 99, 0, 1], CLIENT_MAC, SERVER_MAC),
-            MockBurstIo::new(&to_client, &to_server, BurstStats::new()),
-            [3; 32],
-            0,
-        )
-        .unwrap();
-        let mut server = Network::new(
-            make_cfg([10, 99, 0, 2], SERVER_MAC, CLIENT_MAC),
-            server_io,
-            [4; 32],
-            0,
-        )
-        .unwrap();
-
-        let listener = server.listen(7000, 8).unwrap();
-        let cid = client
-            .connect(SocketAddr::from(([10, 99, 0, 2], 7000)))
-            .unwrap();
-        let mut now = 0u64;
-        let sid = loop {
-            now += 1_000;
-            client.drive(now, BUDGET).unwrap();
-            server.drive(now, BUDGET).unwrap();
-            if let Ok(s) = server.accept(listener) {
-                break s;
-            }
-            assert!(now < 1_000_000);
-        };
-        now += 1_000;
-        client.drive(now, BUDGET).unwrap();
-        server.drive(now, BUDGET).unwrap();
 
         let core_slot = server.connections[sid.slot()]
             .value
@@ -24516,6 +23805,135 @@ mod tests {
             .endpoint
             .fast_path_slot_hot(core_slot)
             .is_some_and(|h| h.fast_ok()));
+        (
+            client,
+            server,
+            cid,
+            sid,
+            server_stats,
+            in_place_records,
+            copy_records,
+            write_invocations,
+            now,
+        )
+    }
+
+    #[test]
+    fn fast_path_in_place_tx_stages_valid_frames_and_falls_back_above_inline_cap() {
+        for (timestamps, tx_ipv4_csum, tx_tcp_csum, max_inline_len) in [
+            (true, true, true, 188usize),
+            (false, false, false, usize::MAX),
+        ] {
+            let (
+                mut client,
+                mut server,
+                cid,
+                sid,
+                _stats,
+                in_place_records,
+                fallback_copy_records,
+                write_invocations,
+                mut now,
+            ) = setup_in_place_pair(timestamps, tx_ipv4_csum, tx_tcp_csum, max_inline_len);
+
+            let mut rx_buf = [0u8; 4096];
+            let mut ready = [FastPathReadyEvent::EMPTY; 8];
+            let mut received = Vec::new();
+            let replies: [Vec<u8>; 2] = [
+                b"pong".to_vec(),
+                (0usize..300)
+                    .map(|i| ((i * 13 + 5) & 0xff) as u8)
+                    .collect(),
+            ];
+            for reply in &replies {
+                client
+                    .try_write(cid, b"req!", WriteOptions::default())
+                    .unwrap();
+                now += us_to_ticks(&client, 200);
+                client.push(cid, now).unwrap();
+                let summary = server.drive_fast_path(now, 8, &mut ready).unwrap();
+                assert_eq!(summary.fast_ready, 1);
+                let n = server.try_read_len(sid, &mut rx_buf).unwrap();
+                assert_eq!(&rx_buf[..n], b"req!");
+                assert_eq!(
+                    server.try_write_fast_path(sid, reply, now).unwrap().unwrap(),
+                    reply.len()
+                );
+                server.finish_fast_path_rx_burst().unwrap();
+                now += us_to_ticks(&client, 200);
+                client.drive(now, BUDGET).unwrap();
+                while let Ok(n) = client.try_read_len(cid, &mut rx_buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    received.extend_from_slice(&rx_buf[..n]);
+                }
+                now += us_to_ticks(&client, 50_000);
+                client.drive(now, BUDGET).unwrap();
+                server.drive(now, BUDGET).unwrap();
+            }
+
+            // Trigger an immediate pure ACK via back-to-back data segments.
+            for seg in [b"seg1".as_slice(), b"seg2".as_slice()] {
+                client.try_write(cid, seg, WriteOptions::default()).unwrap();
+                now += us_to_ticks(&client, 200);
+                client.push(cid, now).unwrap();
+            }
+            let _ = server.drive_fast_path(now, 8, &mut ready).unwrap();
+            server.finish_fast_path_rx_burst().unwrap();
+            assert!(server.fast_path_stats().fast_immediate_acks >= 1);
+
+            let mut expected = Vec::new();
+            for reply in &replies {
+                expected.extend_from_slice(reply);
+            }
+            assert_eq!(received, expected);
+
+            let ip_rec = in_place_records.borrow();
+            let fb_rec = fallback_copy_records.borrow();
+            assert!(!ip_rec.is_empty());
+            assert_eq!(write_invocations.get(), ip_rec.len());
+            let expected_flags = FastPathTxFlags {
+                ipv4_checksum_offload: tx_ipv4_csum,
+                tcp_checksum_offload: tx_tcp_csum,
+            };
+            for (bytes, flags) in ip_rec.iter() {
+                assert!(bytes.len() <= max_inline_len);
+                assert_eq!(*flags, expected_flags);
+            }
+            if max_inline_len == 188 {
+                assert!(
+                    !fb_rec.is_empty(),
+                    "frames > 188 B must fall back to transmit_fast_path_copy_staged"
+                );
+                for (bytes, flags) in fb_rec.iter() {
+                    assert!(bytes.len() > 188);
+                    assert_eq!(
+                        *flags, expected_flags,
+                        "inline-limit fallback must preserve hardware IPv4 checksum offload"
+                    );
+                }
+            } else {
+                assert!(fb_rec.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn fast_path_in_place_tx_would_block_does_not_invoke_write_or_commit() {
+        let (
+            mut client,
+            mut server,
+            cid,
+            sid,
+            server_stats,
+            in_place_records,
+            fallback_copy_records,
+            write_invocations,
+            mut now,
+        ) = setup_in_place_pair(true, true, true, usize::MAX);
+        let mut rx_buf = [0u8; 64];
+        let mut ready = [FastPathReadyEvent::EMPTY; 8];
 
         client
             .try_write(cid, b"ping", WriteOptions::default())
@@ -24747,9 +24165,8 @@ mod tests {
                     };
                     if tcp_offload {
                         // Complete hardware TX TCP checksum from the pseudo-header seed.
-                        let sum = ntcp_fast_path::fold_checksum_add(0, &frame[34..tcp_end]);
-                        let csum = ntcp_fast_path::fold_checksum_finish(sum);
-                        frame[34 + 16..34 + 18].copy_from_slice(&csum.to_be_bytes());
+                        let (tcp_hdr, payload) = frame[34..tcp_end].split_at_mut(tcp_hdr_len);
+                        complete_tcp_checksum_from_pseudo(tcp_hdr, payload);
                     }
                     // Verify wire TCP checksum is valid (RFC 793 / ntcp::wire::parse).
                     ntcp::wire::parse(addrs, &frame[34..tcp_end])

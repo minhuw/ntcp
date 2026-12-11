@@ -33,7 +33,6 @@ fn lazy_retx_ring_zero_alloc_configurable_expansion_and_partial_ack() {
 
     let ring = lazy.get_or_init().unwrap();
     assert_eq!(ring.active_cap(), 256);
-    assert_eq!(ring.max_cap(), 512);
     assert!(lazy.is_allocated());
 
     let ring = lazy.as_mut().unwrap();
@@ -89,10 +88,15 @@ fn lazy_retx_ring_zero_alloc_configurable_expansion_and_partial_ack() {
     assert_eq!(ring.live_count(), 128);
 
     // Oldest live entry now belongs to conn 1 (slot 1 at tx_instant = 10_010).
-    assert_eq!(ring.oldest_live_entry(), Some((1, 10_010)));
+    assert_eq!(ring.oldest_live_tx_instant(), Some(10_010));
     assert!(!ring.oldest_reached_floor(10_050, 100));
     assert!(ring.oldest_reached_floor(10_110, 100));
-    assert_eq!(ring.peek_timed_out(10_110, 100).map(|(cs, _)| cs), Some(1));
+    let mut expired = Vec::new();
+    let _ = ring.scan_floor_expired(10_110, 100, |_| false, |cs| {
+        expired.push(cs);
+        false
+    });
+    assert_eq!(expired, vec![1]);
 }
 
 #[test]
@@ -133,12 +137,12 @@ fn lazy_delack_ring_earliest_deadline_and_eviction() {
 }
 
 #[test]
-fn pending_fast_rx_partial_read_truesize_and_fault_safe_sink() {
+fn pending_fast_rx_partial_read_truesize_and_drain_restore() {
     let mut q = PendingFastRx::new();
     assert!(q.is_empty());
-    q.try_push_back_slice(b"hello ").unwrap();
-    q.try_push_back_slice(b"world!").unwrap();
-    assert_eq!(q.frame_count(), 2);
+    q.push_back(RxFrame::copy_from_slice(b"hello "));
+    q.push_back(RxFrame::copy_from_slice(b"world!"));
+    assert_eq!(q.frame_count_u16(), 2);
     assert_eq!(q.bytes(), 12);
     let initial_ts = q.truesize();
     assert!(initial_ts >= 12);
@@ -149,34 +153,19 @@ fn pending_fast_rx_partial_read_truesize_and_fault_safe_sink() {
     assert_eq!(&peek_buf, b"hello wo");
     assert_eq!(q.bytes(), 12);
 
-    // Fault on first chunk returns Err without consuming bytes.
-    let err: Result<usize, i32> = q.read_with(8, |_| Err(14));
-    assert_eq!(err, Err(14));
-    assert_eq!(q.bytes(), 12);
-
     // Partial read of 3 bytes inside frame 0 keeps frame 0 pinned (same truesize!).
     let mut buf = [0u8; 3];
     assert_eq!(q.read_into(&mut buf), 3);
     assert_eq!(&buf, b"hel");
     assert_eq!(q.bytes(), 9);
-    assert_eq!(q.frame_count(), 2);
+    assert_eq!(q.frame_count_u16(), 2);
     assert_eq!(q.truesize(), initial_ts);
 
-    // Fault after first chunk succeeds returns Ok(3) and pops frame 0 cleanly!
-    let mut out = Vec::new();
-    let mut calls = 0usize;
-    let res: Result<usize, i32> = q.read_with(9, |chunk| {
-        calls += 1;
-        if calls == 1 {
-            out.extend_from_slice(chunk);
-            Ok(chunk.len())
-        } else {
-            Err(14)
-        }
-    });
-    assert_eq!(res, Ok(3));
-    assert_eq!(&out, b"lo ");
-    assert_eq!(q.frame_count(), 1);
+    // Finishing frame 0 pops it and lowers truesize.
+    let mut buf2 = [0u8; 3];
+    assert_eq!(q.read_into(&mut buf2), 3);
+    assert_eq!(&buf2, b"lo ");
+    assert_eq!(q.frame_count_u16(), 1);
     assert_eq!(q.bytes(), 6);
     assert!(q.truesize() < initial_ts);
 
@@ -240,22 +229,15 @@ fn checksum_and_header_helpers_and_clock_cache() {
         full_tcp.extend_from_slice(&hdr);
         full_tcp.extend_from_slice(&payload);
 
-        // Cross-check with ntcp::wire::checksum AND our verify_tcp_checksum_from_pseudo.
-        assert!(verify_tcp_checksum_from_pseudo(pseudo_base, &full_tcp));
+        // Cross-check with ntcp::wire::checksum.
         let mut zeroed = full_tcp.clone();
         zeroed[16] = 0;
         zeroed[17] = 0;
         let expected_csum = wire::checksum(ip_meta, &zeroed).unwrap();
         assert_eq!(u16::from_be_bytes([hdr[16], hdr[17]]), expected_csum);
-
-        // Single-bit corruption MUST fail verification.
-        let mut bad = full_tcp.clone();
-        let flip_idx = if payload_len > 0 { 20 + payload_len - 1 } else { 13 };
-        bad[flip_idx] ^= 0x01;
-        assert!(!verify_tcp_checksum_from_pseudo(pseudo_base, &bad));
     }
 
-    // L3 IPv4 pure ACK + demux key (exact length enforced!).
+    // L3 IPv4 header checksum + demux key.
     let mut ip_ack = [0u8; 40];
     ip_ack[0] = 0x45;
     ip_ack[2..4].copy_from_slice(&40u16.to_be_bytes());
@@ -264,12 +246,11 @@ fn checksum_and_header_helpers_and_clock_cache() {
     ip_ack[16..20].copy_from_slice(&dst.octets());
     let ip_csum = ipv4_header_checksum_20b(ip_ack[..20].try_into().unwrap());
     ip_ack[10..12].copy_from_slice(&ip_csum.to_be_bytes());
-    assert_eq!(fold_checksum_finish(fold_checksum_add(0, &ip_ack[..20])), 0);
+    assert_eq!(ntcp_ip_common::checksum(&ip_ack[..20]), 0);
     ip_ack[20..22].copy_from_slice(&40000u16.to_be_bytes());
     ip_ack[22..24].copy_from_slice(&8080u16.to_be_bytes());
     ip_ack[32] = 0x50;
     ip_ack[33] = 0x10; // pure ACK
-    assert!(promoted_ipv4_tcp_is_pure_ack(&ip_ack));
     assert_eq!(
         raw_ipv4_tcp_demux_key(&ip_ack),
         Some(FastPathDemuxKey {
@@ -277,10 +258,6 @@ fn checksum_and_header_helpers_and_clock_cache() {
             wire_ports: (8080u32 << 16) | 40000u32,
         })
     );
-    // Trailing garbage byte MUST be rejected on L3 IP (`ip_total != datagram.len()`).
-    let mut ip_trailing = ip_ack.to_vec();
-    ip_trailing.push(0);
-    assert!(!promoted_ipv4_tcp_is_pure_ack(&ip_trailing));
 
     // Ethernet frame WITH 60 B trailer padding MUST still be recognized as pure ACK.
     let mut eth_ack = [0u8; 60];
@@ -403,14 +380,30 @@ fn raw_ipv4_icmp_quoted_tcp_demux_key_matches_outbound_and_rejects_invalid() {
     assert_eq!(raw_ipv4_icmp_quoted_tcp_demux_key(&zero_dst_port), None);
 }
 
-#[test]
-fn atomic_sync_core_slot_to_cold_handles_oom_block_and_retries_cleanly() {
+fn drain_endpoint(ep: &mut Endpoint, at: u64, buf: &mut [u8; 2048]) -> Vec<(IpMetadata, Vec<u8>)> {
+    let mut pkts = Vec::new();
+    for _ in 0..32 {
+        let polled = ep.poll_transmit(at, buf, 16).unwrap();
+        if let Some(pkt) = polled.packet {
+            pkts.push((pkt.ip, buf[..pkt.len].to_vec()));
+        }
+        if !polled.more_work {
+            break;
+        }
+    }
+    pkts
+}
+
+fn setup_fast_path_pair(
+    client_port: u16,
+    server_port: u16,
+    max_flight_payload: Option<u16>,
+) -> (Endpoint, Endpoint, ntcp::ConnectionId, ntcp::ConnectionId, u32, u64) {
     let client_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
     let server_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
-    let client_addr = SocketAddr::new(client_ip, 40_000);
-    let server_addr = SocketAddr::new(server_ip, 8080);
-
-    let srv_cfg = EndpointConfig {
+    let c_addr = SocketAddr::new(client_ip, client_port);
+    let s_addr = SocketAddr::new(server_ip, server_port);
+    let cfg = EndpointConfig {
         max_connections: 4,
         max_listeners: 2,
         max_buffer_bytes: 512 * 1024,
@@ -432,48 +425,37 @@ fn atomic_sync_core_slot_to_cold_handles_oom_block_and_retries_cleanly() {
         },
         ..EndpointConfig::default()
     };
-    let cli_cfg = srv_cfg.clone();
-
     let mut now = 1_000_000u64;
-    let mut client =
-        Endpoint::for_local_address(cli_cfg, [1u8; 32], now, client_ip).unwrap();
-    let mut server =
-        Endpoint::for_local_address(srv_cfg, [2u8; 32], now, server_ip).unwrap();
-    let lid = server.listen(server_addr, 4).unwrap();
-    let cid = client.connect(now, client_addr, server_addr).unwrap();
-
+    let mut client = Endpoint::for_local_address(cfg.clone(), [1u8; 32], now, client_ip).unwrap();
+    let mut server = Endpoint::for_local_address(cfg, [2u8; 32], now, server_ip).unwrap();
+    if let Some(max_payload) = max_flight_payload {
+        server.fast_path_set_max_flight_payload(max_payload);
+    }
+    let lid = server.listen(s_addr, 4).unwrap();
+    let cid = client.connect(now, c_addr, s_addr).unwrap();
     let mut out = [0u8; 2048];
-    let drain = |ep: &mut Endpoint, at: u64, buf: &mut [u8; 2048]| {
-        let mut pkts = Vec::new();
-        for _ in 0..32 {
-            let polled = ep.poll_transmit(at, buf, 16).unwrap();
-            if let Some(pkt) = polled.packet {
-                pkts.push((pkt.ip, buf[..pkt.len].to_vec()));
-            }
-            if !polled.more_work {
-                break;
-            }
-        }
-        pkts
-    };
-
-    // Complete 3-way handshake.
     for _ in 0..6 {
         now += 100;
-        for (ip, pkt) in drain(&mut client, now, &mut out) {
+        for (ip, pkt) in drain_endpoint(&mut client, now, &mut out) {
             server.input(now, ip, &pkt).unwrap();
         }
         now += 100;
-        for (ip, pkt) in drain(&mut server, now, &mut out) {
+        for (ip, pkt) in drain_endpoint(&mut server, now, &mut out) {
             client.input(now, ip, &pkt).unwrap();
         }
     }
     let sid = server.accept(lid).unwrap();
     let slot = sid.index() as u32;
-
-    // Graduate server connection onto RPC fast path.
     server.fast_path_set_egress(sid, 1, 1480);
     assert!(server.fast_path_slot_hot(slot).unwrap().fast_ok());
+    (client, server, cid, sid, slot, now)
+}
+
+#[test]
+fn atomic_sync_core_slot_to_cold_handles_oom_block_and_retries_cleanly() {
+    let client_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+    let server_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+    let (_client, mut server, cid, sid, slot, mut now) = setup_fast_path_pair(40_000, 8080, None);
 
     let mut retx_ring = FastPathRetxRing::try_new_with_capacity(64, 128).unwrap();
     let mut fifo = ConnTxFifo::default();
@@ -624,15 +606,15 @@ fn handoff_tracker_retains_smallest_pending_ptb_per_slot_and_clears_on_abort() {
     assert!(tracker.take_pending_ptb(2).is_none());
 
     // First PTB (MTU=1300), then tighter PTB (MTU=1100), then looser PTB (MTU=1200) -> keeps 1100.
-    assert!(tracker.record_pending_ptb(2, 1300, &[0x45, 1, 3, 0]));
-    assert!(tracker.record_pending_ptb(2, 1100, &[0x45, 1, 1, 0]));
-    assert!(tracker.record_pending_ptb(2, 1200, &[0x45, 1, 2, 0]));
-    assert!(tracker.record_pending_ptb(2, 0, &[0x45, 0, 0, 0]));
+    assert!(tracker.record_pending_ptb_with_envelope(2, 1300, None, &[0x45, 1, 3, 0]));
+    assert!(tracker.record_pending_ptb_with_envelope(2, 1100, None, &[0x45, 1, 1, 0]));
+    assert!(tracker.record_pending_ptb_with_envelope(2, 1200, None, &[0x45, 1, 2, 0]));
+    assert!(tracker.record_pending_ptb_with_envelope(2, 0, None, &[0x45, 0, 0, 0]));
     assert!(tracker.has_pending_ptb(2));
 
     // Legacy MTU=0 replaced by explicit MTU=1280 on slot 5, then cleared on abort.
-    assert!(tracker.record_pending_ptb(5, 0, &[0x45, 0, 0, 5]));
-    assert!(tracker.record_pending_ptb(5, 1280, &[0x45, 1, 2, 8]));
+    assert!(tracker.record_pending_ptb_with_envelope(5, 0, None, &[0x45, 0, 0, 5]));
+    assert!(tracker.record_pending_ptb_with_envelope(5, 1280, None, &[0x45, 1, 2, 8]));
     assert!(tracker.has_pending_ptb(5));
     tracker.clear(5);
     assert!(!tracker.has_pending_ptb(5));
@@ -646,18 +628,17 @@ fn handoff_tracker_retains_smallest_pending_ptb_per_slot_and_clears_on_abort() {
     assert!(tracker.take_pending_ptb(2).is_none());
 
     // Out-of-bounds slot or oversized datagram rejected cleanly.
-    assert!(!tracker.record_pending_ptb(99, 1200, &[0x45; 32]));
-    assert!(!tracker.record_pending_ptb(1, 1200, &[]));
-    assert!(!tracker.record_pending_ptb(1, 1200, &[0u8; MAX_PENDING_PTB_BYTES + 1]));
+    assert!(!tracker.record_pending_ptb_with_envelope(99, 1200, None, &[0x45; 32]));
+    assert!(!tracker.record_pending_ptb_with_envelope(1, 1200, None, &[]));
+    assert!(!tracker.record_pending_ptb_with_envelope(1, 1200, None, &[0u8; MAX_PENDING_PTB_BYTES + 1]));
 }
 
 #[test]
 fn retx_ring_lifo_freelist_zero_hol_blocking_exact_age_order_and_true_occupancy_expand() {
     let mut ring = FastPathRetxRing::try_new().unwrap();
     assert_eq!(ring.active_cap(), FAST_PATH_RETX_INIT_SLOTS);
-    assert_eq!(ring.max_cap(), FAST_PATH_RETX_MAX_SLOTS);
     assert_eq!(ring.live_count(), 0);
-    assert_eq!(ring.oldest_live(), None);
+    assert_eq!(ring.oldest_live_tx_instant(), None);
     assert_eq!(ring.oldest_for_eviction(), None);
 
     // 1. Pin slot 0 on slow connection 0, then cycle 10,000 flights across 127
@@ -667,7 +648,7 @@ fn retx_ring_lifo_freelist_zero_hol_blocking_exact_age_order_and_true_occupancy_
     let mut fifos = vec![ConnTxFifo::default(); 128];
     let pinned_slot = ring.alloc_slot_for_conn(&mut fifos[0], 0, 1_000, 100, 116, b"pinned-slow-0000");
     assert_eq!(pinned_slot, 0);
-    assert_eq!(ring.oldest_live(), Some((0, 0, 1_000)));
+    assert_eq!(ring.oldest_live_tx_instant(), Some(1_000));
     assert_eq!(ring.oldest_for_eviction(), Some((0, 0)));
 
     let mut seqs = vec![10_000u32; 128];
@@ -694,7 +675,8 @@ fn retx_ring_lifo_freelist_zero_hol_blocking_exact_age_order_and_true_occupancy_
         max_slot_seen = max_slot_seen.max(slot);
         peak_slots = peak_slots.max(ring.active_cap());
         // Oldest live MUST remain pinned slot 0 throughout all 10,000 cycles!
-        assert_eq!(ring.oldest_live(), Some((0, 0, 1_000)));
+        assert_eq!(ring.oldest_live_tx_instant(), Some(1_000));
+        assert_eq!(ring.oldest_for_eviction(), Some((0, 0)));
     }
     assert_eq!(ring.active_cap(), FAST_PATH_RETX_INIT_SLOTS);
     assert_eq!(peak_slots, FAST_PATH_RETX_INIT_SLOTS);
@@ -704,16 +686,16 @@ fn retx_ring_lifo_freelist_zero_hol_blocking_exact_age_order_and_true_occupancy_
     );
     assert_eq!(ring.live_count(), 128);
 
-    // Retire slow conn 0 -> oldest_live advances in O(1) to the oldest remaining
+    // Retire slow conn 0 -> oldest advances in O(1) to the oldest remaining
     // live connection in exact global insertion order!
     let expected_oldest_conn = 1 + ((10_000usize - 127) % 127);
     let expected_oldest_ts = 2_000 + (10_000 - 127 + 1) as u64 * 10;
     ring.retire_conn_acked(&mut fifos[0], 116, 0);
-    assert!(!ring.is_live(pinned_slot));
     assert_eq!(ring.live_count(), 127);
+    assert_eq!(ring.oldest_live_tx_instant(), Some(expected_oldest_ts));
     assert_eq!(
-        ring.oldest_live_entry(),
-        Some((expected_oldest_conn as u32, expected_oldest_ts))
+        ring.oldest_for_eviction().map(|(_, cs)| cs),
+        Some(expected_oldest_conn as u32)
     );
     // LIFO check: next alloc MUST immediately reuse just-retired `pinned_slot` (0)!
     let reused = ring.alloc_slot_for_conn(&mut fifos[0], 0, now + 10, 116, 120, b"lifo");
@@ -723,7 +705,7 @@ fn retx_ring_lifo_freelist_zero_hol_blocking_exact_age_order_and_true_occupancy_
         ring.commit_detach_conn_fifo(&mut fifos[c]);
     }
     assert_eq!(ring.live_count(), 0);
-    assert_eq!(ring.oldest_live(), None);
+    assert_eq!(ring.oldest_live_tx_instant(), None);
 
     // 2. Out-of-order re-graduation (`note_out_of_order_tx`): older tx_instant
     //    inserted after newer live flight MUST be discovered by timeout scans,
@@ -734,7 +716,6 @@ fn retx_ring_lifo_freelist_zero_hol_blocking_exact_age_order_and_true_occupancy_
     let s_old = ring.alloc_slot_for_conn(&mut f_old, 11, 40_000, 1, 5, b"old!");
     ring.note_out_of_order_tx();
     assert!(ring.oldest_reached_floor(45_000, 5_000));
-    assert_eq!(ring.peek_timed_out(45_000, 5_000), Some((11, s_old)));
     let mut visited = Vec::new();
     let _ = ring.scan_floor_expired(45_000, 5_000, |_| false, |cs| {
         visited.push(cs);
@@ -989,7 +970,8 @@ fn stage2_chunk_retx_partial_ack_multi_chunk_trim_and_age_pto() {
     let node0 = table.push_flight(0, 10_000, 100, 3_100, 3_000, 1000, spans);
     assert_eq!(table.live_count(), 1);
     assert_eq!(table.conn_bytes(0), 3_000);
-    assert_eq!(table.oldest_live(), Some((node0, 0, 10_000)));
+    assert!(table.oldest_reached_floor(15_000, 5_000));
+    assert!(!table.oldest_reached_floor(14_999, 5_000));
 
     // Partial ACK trims 1,500 B -> leading chunk (1024 B) MUST be released immediately,
     // remaining 1,500 B > seg_mss (1000) keeps `seg_mss = 1000`.
@@ -1055,67 +1037,9 @@ fn stage2_chunk_retx_partial_ack_multi_chunk_trim_and_age_pto() {
 
 #[test]
 fn stage2_sync_core_slot_to_cold_with_chunks_mixed_order_and_blocked_rollback() {
-    let client_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
-    let server_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
-    let c_addr = SocketAddr::new(client_ip, 40_000);
-    let s_addr = SocketAddr::new(server_ip, 7000);
-    let cfg = EndpointConfig {
-        max_connections: 4,
-        max_listeners: 2,
-        max_buffer_bytes: 512 * 1024,
-        connection: ConnectionConfig {
-            mss: 1460,
-            send_capacity: 65_536,
-            receive_capacity: 65_536,
-            timestamps: true,
-            sack: true,
-            rack: true,
-            tlp: true,
-            ecn: true,
-            ecn_initiate: false,
-            rto_min_us: 200_000,
-            tcp_checksum_offload: false,
-            nagle: false,
-            delayed_ack_us: 40_000,
-            ..ConnectionConfig::default()
-        },
-        ..EndpointConfig::default()
-    };
-    let mut now = 1_000_000u64;
-    let mut server = Endpoint::for_local_address(cfg.clone(), [1; 32], now, server_ip).unwrap();
-    server.fast_path_set_max_flight_payload(u16::MAX);
-    let mut client = Endpoint::for_local_address(cfg, [2; 32], now, client_ip).unwrap();
-
-    let listener = server.listen(s_addr, 4).unwrap();
-    let c_id = client.connect(now, c_addr, s_addr).unwrap();
+    let (mut client, mut server, c_id, s_id, core_slot, mut now) =
+        setup_fast_path_pair(40_000, 7000, Some(u16::MAX));
     let mut out = [0u8; 2048];
-    let drain = |ep: &mut Endpoint, at: u64, buf: &mut [u8; 2048]| {
-        let mut pkts = Vec::new();
-        for _ in 0..32 {
-            let polled = ep.poll_transmit(at, buf, 16).unwrap();
-            if let Some(pkt) = polled.packet {
-                pkts.push((pkt.ip, buf[..pkt.len].to_vec()));
-            }
-            if !polled.more_work {
-                break;
-            }
-        }
-        pkts
-    };
-    for _ in 0..6 {
-        now += 100;
-        for (ip, pkt) in drain(&mut client, now, &mut out) {
-            server.input(now, ip, &pkt).unwrap();
-        }
-        now += 100;
-        for (ip, pkt) in drain(&mut server, now, &mut out) {
-            client.input(now, ip, &pkt).unwrap();
-        }
-    }
-    let s_id = server.accept(listener).unwrap();
-    let core_slot = s_id.index() as u32;
-    server.fast_path_set_egress(s_id, 1, 1480);
-    assert!(server.fast_path_slot_hot(core_slot).unwrap().fast_ok());
 
     let mut ring = FastPathRetxRing::try_new_with_capacity(64, 64).unwrap();
     let mut fifo = ConnTxFifo::default();
@@ -1249,7 +1173,7 @@ fn stage2_sync_core_slot_to_cold_with_chunks_mixed_order_and_blocked_rollback() 
     for _ in 0..32 {
         now += 50_000;
         let _ = server.on_timeout(now, 16);
-        for (ip, pkt) in drain(&mut server, now, &mut out) {
+        for (ip, pkt) in drain_endpoint(&mut server, now, &mut out) {
             client.input(now, ip, &pkt).unwrap();
         }
         while let Ok(n) = client.read(c_id, &mut rbuf) {
@@ -1258,7 +1182,7 @@ fn stage2_sync_core_slot_to_cold_with_chunks_mixed_order_and_blocked_rollback() 
             }
             got.extend_from_slice(&rbuf[..n]);
         }
-        for (ip, pkt) in drain(&mut client, now, &mut out) {
+        for (ip, pkt) in drain_endpoint(&mut client, now, &mut out) {
             server.input(now, ip, &pkt).unwrap();
         }
         if got.len() == total_len && server.transport_info(s_id).unwrap().unacked == 0 {
@@ -1273,65 +1197,8 @@ fn stage2_sync_core_slot_to_cold_with_chunks_mixed_order_and_blocked_rollback() 
 
 #[test]
 fn sync_core_slot_to_cold_handles_closed_slot_terminally_without_blocking() {
-    let client_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
-    let server_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
-    let c_addr = SocketAddr::new(client_ip, 40_001);
-    let s_addr = SocketAddr::new(server_ip, 7001);
-    let cfg = EndpointConfig {
-        max_connections: 4,
-        max_listeners: 2,
-        max_buffer_bytes: 512 * 1024,
-        connection: ConnectionConfig {
-            mss: 1460,
-            send_capacity: 65_536,
-            receive_capacity: 65_536,
-            timestamps: true,
-            sack: true,
-            rack: true,
-            tlp: true,
-            ecn: true,
-            ecn_initiate: false,
-            rto_min_us: 200_000,
-            tcp_checksum_offload: false,
-            nagle: false,
-            delayed_ack_us: 40_000,
-            ..ConnectionConfig::default()
-        },
-        ..EndpointConfig::default()
-    };
-    let mut now = 1_000_000u64;
-    let mut server = Endpoint::for_local_address(cfg.clone(), [1; 32], now, server_ip).unwrap();
-    let mut client = Endpoint::for_local_address(cfg, [2; 32], now, client_ip).unwrap();
-
-    let listener = server.listen(s_addr, 4).unwrap();
-    let _c_id = client.connect(now, c_addr, s_addr).unwrap();
-    let mut out = [0u8; 2048];
-    let drain = |ep: &mut Endpoint, at: u64, buf: &mut [u8; 2048]| {
-        let mut pkts = Vec::new();
-        for _ in 0..32 {
-            let polled = ep.poll_transmit(at, buf, 16).unwrap();
-            if let Some(pkt) = polled.packet {
-                pkts.push((pkt.ip, buf[..pkt.len].to_vec()));
-            }
-            if !polled.more_work {
-                break;
-            }
-        }
-        pkts
-    };
-    for _ in 0..6 {
-        now += 100;
-        for (ip, pkt) in drain(&mut client, now, &mut out) {
-            server.input(now, ip, &pkt).unwrap();
-        }
-        now += 100;
-        for (ip, pkt) in drain(&mut server, now, &mut out) {
-            client.input(now, ip, &pkt).unwrap();
-        }
-    }
-    let s_id = server.accept(listener).unwrap();
-    let core_slot = s_id.index() as u32;
-    server.fast_path_set_egress(s_id, 1, 1480);
+    let (_client, mut server, _c_id, s_id, core_slot, mut now) =
+        setup_fast_path_pair(40_001, 7001, None);
 
     let mut ring = FastPathRetxRing::try_new_with_capacity(64, 64).unwrap();
     let mut fifo = ConnTxFifo::default();

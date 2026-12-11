@@ -3926,12 +3926,6 @@ impl<P: PacketIo> Network<P> {
             || (c.write_waiting.is_some()
                 && self.slot_write_waiting_ready_with_stream(slot, self.stopped, Some(stream)))
     }
-    #[cfg(test)]
-    // Whether next_connection_event would give an event, without taking it.
-    fn connection_has_event(&self, slot: usize) -> bool {
-        let c = self.connections[slot].value.as_ref().unwrap();
-        c.pending_events != 0 || (c.write_waiting.is_some() && self.slot_write_waiting_ready(slot))
-    }
     fn stage_timestamp(&mut self) -> bool {
         if self.staged_timestamp.is_some() {
             return true;

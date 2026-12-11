@@ -2,7 +2,6 @@
 //! Owned unread fast-RX `RxFrame` FIFO staging queue shared by `ntcp-native`
 //! and `ntcp-socket`.
 
-use crate::AllocError;
 use ntcp_io::RxFrame;
 use std::collections::VecDeque;
 
@@ -31,11 +30,6 @@ impl PendingFastRx {
     }
 
     #[inline(always)]
-    pub fn frame_count(&self) -> usize {
-        self.frames.len()
-    }
-
-    #[inline(always)]
     pub fn frame_count_u16(&self) -> u16 {
         self.frames.len().min(usize::from(u16::MAX)) as u16
     }
@@ -60,20 +54,6 @@ impl PendingFastRx {
             .truesize
             .saturating_add(frame.truesize().min(u32::MAX as usize) as u32);
         self.frames.push_back(frame);
-    }
-
-    /// Fallibly copy `data` into a heap-backed [`RxFrame`] and append it.
-    #[inline]
-    pub fn try_push_back_slice(&mut self, data: &[u8]) -> Result<(), AllocError> {
-        if data.is_empty() {
-            return Ok(());
-        }
-        let mut buf = Vec::new();
-        buf.try_reserve_exact(data.len())
-            .map_err(|_| AllocError::OutOfMemory)?;
-        buf.extend_from_slice(data);
-        self.push_back(RxFrame::from_vec(buf));
-        Ok(())
     }
 
     #[inline(always)]
@@ -112,54 +92,6 @@ impl PendingFastRx {
             }
         }
         copied
-    }
-
-    /// Fault-safe drain up to `cap` bytes through a caller-supplied sink `copy`
-    /// (e.g. `ntcp-socket`'s `copy_out` to user memory). Advances the queue
-    /// ONLY by bytes that `copy` actually accepted; returns `Err(e)` if the
-    /// very first chunk fails before any byte was copied, or `Ok(copied)` once
-    /// at least one byte was copied.
-    #[inline]
-    pub fn read_with<E>(
-        &mut self,
-        cap: usize,
-        mut copy: impl FnMut(&[u8]) -> Result<usize, E>,
-    ) -> Result<usize, E> {
-        let mut total = 0usize;
-        while total < cap {
-            let Some(front) = self.frames.front_mut() else {
-                break;
-            };
-            let slice = front.as_slice();
-            let want = slice.len().min(cap - total);
-            let copied = match copy(&slice[..want]) {
-                Ok(n) => n.min(want),
-                Err(e) => {
-                    if total != 0 {
-                        return Ok(total);
-                    }
-                    return Err(e);
-                }
-            };
-            if copied == 0 {
-                break;
-            }
-            total += copied;
-            if copied == slice.len() {
-                let popped = self.frames.pop_front().expect("front exists");
-                self.bytes -= copied;
-                self.truesize = self
-                    .truesize
-                    .saturating_sub(popped.truesize().min(u32::MAX as usize) as u32);
-            } else {
-                front.advance(copied);
-                self.bytes -= copied;
-                if copied < want {
-                    break;
-                }
-            }
-        }
-        Ok(total)
     }
 
     /// Non-destructively copy up to `dst.len()` bytes from the front of the queue.

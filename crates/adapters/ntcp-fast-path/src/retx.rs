@@ -93,7 +93,7 @@ impl Default for RetxOwner {
 ///   slots stay L1d/L2-hot and a single slow connection NEVER head-of-line
 ///   blocks or forces needless window expansion;
 /// - **O(1) intrusive doubly-linked global age list (`age_head`..`age_tail`)**
-///   for exact O(1) `oldest_live()` / eviction selection and O(expired) PTO scan;
+///   for exact O(1) eviction selection and O(expired) PTO scan;
 /// - **Intrusive per-connection FIFO links (`1..=FAST_PATH_MAX_PIPE_FLIGHT` flights)**;
 /// - **O(1) zero-copy `expand_active_window`** doubling `active_cap` up to
 ///   `max_slots` ONLY on true full occupancy (`live_count == active_cap`).
@@ -177,32 +177,8 @@ impl FastPathRetxRing {
     }
 
     #[inline(always)]
-    pub fn max_cap(&self) -> usize {
-        usize::from(self.max_slots)
-    }
-
-    #[inline(always)]
     pub fn live_count(&self) -> u16 {
         self.live_count
-    }
-
-    /// Slot index that the next allocation will use (LIFO `free_head` first,
-    /// then fresh bump cursor `fresh_next`, or `age_head` when full).
-    #[inline(always)]
-    pub fn next_slot(&self) -> u16 {
-        if self.free_head != FAST_PATH_NONE_U16 {
-            self.free_head
-        } else if self.fresh_next < self.active_cap {
-            self.fresh_next
-        } else {
-            self.age_head
-        }
-    }
-
-    #[inline(always)]
-    pub fn is_live(&self, slot: u16) -> bool {
-        let idx = usize::from(slot);
-        idx < usize::from(self.active_cap) && self.owners[idx].payload_len != FREE_PAYLOAD_LEN
     }
 
     /// Exact number of immediately allocatable free slots in the active window
@@ -248,17 +224,6 @@ impl FastPathRetxRing {
         let oldest = self.age_head;
         debug_assert_ne!(oldest, FAST_PATH_NONE_U16);
         Some(self.owners[usize::from(oldest)].core_slot)
-    }
-
-    /// Exact O(1) lookup of the globally oldest live slot `(slot, core_slot, tx_instant)`.
-    #[inline(always)]
-    pub fn oldest_live(&self) -> Option<(u16, u32, Instant)> {
-        let head = self.age_head;
-        if head == FAST_PATH_NONE_U16 {
-            return None;
-        }
-        let owner = self.owners[usize::from(head)];
-        Some((head, owner.core_slot, owner.tx_instant))
     }
 
     /// Exact O(1) lookup of `(slot, core_slot)` for the globally oldest live
@@ -472,25 +437,6 @@ impl FastPathRetxRing {
         }
     }
 
-    /// Non-destructively collect the unique `core_slot`s of all live slots
-    /// currently in the pool (visits only the `live_count` live slots).
-    pub fn collect_live_core_slots(&self, out: &mut Vec<u32>) {
-        out.clear();
-        let mut cur = self.age_head;
-        while cur != FAST_PATH_NONE_U16 {
-            let owner = self.owners[usize::from(cur)];
-            let cs = owner.core_slot;
-            if out.last().copied() != Some(cs) {
-                out.push(cs);
-            }
-            cur = owner.age_next;
-        }
-        if out.len() > 1 {
-            out.sort_unstable();
-            out.dedup();
-        }
-    }
-
     /// Borrow one pool slot as an [`FastPathFlightSlice`] for `fast_path_inject_flights`.
     #[inline(always)]
     pub fn flight_slice(&self, slot: u16) -> FastPathFlightSlice<'_> {
@@ -511,17 +457,6 @@ impl FastPathRetxRing {
     pub fn oldest_live_tx_instant(&self) -> Option<Instant> {
         let head = self.age_head;
         (head != FAST_PATH_NONE_U16).then(|| self.owners[usize::from(head)].tx_instant)
-    }
-
-    /// Read-only O(1) lookup of `(core_slot, tx_instant)` for the oldest live slot.
-    #[inline(always)]
-    pub fn oldest_live_entry(&self) -> Option<(u32, Instant)> {
-        let head = self.age_head;
-        if head == FAST_PATH_NONE_U16 {
-            return None;
-        }
-        let owner = self.owners[usize::from(head)];
-        Some((owner.core_slot, owner.tx_instant))
     }
 
     /// Exact O(1) pre-check for whether the oldest live slot has reached
@@ -611,65 +546,6 @@ impl FastPathRetxRing {
             }
         }
         best
-    }
-
-    /// Peek `(core_slot, slot)` if the oldest live slot's elapsed time since
-    /// `tx_instant` meets or exceeds `pto_ticks`.
-    #[inline(always)]
-    pub fn peek_timed_out(&mut self, now: Instant, pto_ticks: u64) -> Option<(u32, u16)> {
-        self.peek_timed_out_skipping(now, pto_ticks, |_| false)
-    }
-
-    /// Like `peek_timed_out`, keeping the exact O(1) oldest-entry fast path
-    /// when the oldest live slot is not skipped, and scanning forward along
-    /// the age list only past skipped connections or out-of-order entries.
-    #[inline(always)]
-    pub fn peek_timed_out_skipping(
-        &mut self,
-        now: Instant,
-        pto_ticks: u64,
-        mut skip: impl FnMut(u32) -> bool,
-    ) -> Option<(u32, u16)> {
-        let head = self.age_head;
-        if head == FAST_PATH_NONE_U16 {
-            return None;
-        }
-        let owner = self.owners[usize::from(head)];
-        if now.saturating_sub(owner.tx_instant) < pto_ticks && !self.has_out_of_order_tx {
-            return None;
-        }
-        if now.saturating_sub(owner.tx_instant) >= pto_ticks && !skip(owner.core_slot) {
-            return Some((owner.core_slot, head));
-        }
-        self.peek_timed_out_scan_after_head(owner.age_next, now, pto_ticks, skip)
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn peek_timed_out_scan_after_head(
-        &self,
-        mut cur: u16,
-        now: Instant,
-        pto_ticks: u64,
-        mut skip: impl FnMut(u32) -> bool,
-    ) -> Option<(u32, u16)> {
-        while cur != FAST_PATH_NONE_U16 {
-            let slot = cur;
-            let owner = self.owners[usize::from(slot)];
-            cur = owner.age_next;
-            if now.saturating_sub(owner.tx_instant) < pto_ticks {
-                if !self.has_out_of_order_tx
-                    || (owner.alloc_seq.wrapping_sub(self.out_of_order_until_seq) as i32) >= 0
-                {
-                    return None;
-                }
-                continue;
-            }
-            if !skip(owner.core_slot) {
-                return Some((owner.core_slot, slot));
-            }
-        }
-        None
     }
 }
 

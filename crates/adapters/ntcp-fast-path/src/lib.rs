@@ -23,10 +23,9 @@ pub mod retx;
 pub mod rx;
 
 pub use checksum::{
-    complete_tcp_checksum_from_pseudo, complete_tcp_checksum_from_pseudo_parts, fold_checksum_add,
-    fold_checksum_finish, ipv4_header_checksum_20b, promoted_ipv4_tcp_is_pure_ack,
-    promoted_tcp_is_pure_ack, raw_eth_ipv4_tcp_demux_key, raw_ipv4_icmp_quoted_tcp_demux_key,
-    raw_ipv4_tcp_demux_key, verify_tcp_checksum_from_pseudo,
+    complete_tcp_checksum_from_pseudo, complete_tcp_checksum_from_pseudo_parts,
+    ipv4_header_checksum_20b, promoted_tcp_is_pure_ack, raw_eth_ipv4_tcp_demux_key,
+    raw_ipv4_icmp_quoted_tcp_demux_key, raw_ipv4_tcp_demux_key,
 };
 pub use chunk_tx::{
     ChunkAllocError, ChunkRetxTable, ChunkSpan, ChunkUnsentQueue, FastPathChunkPool, FlightSpans,

@@ -55,7 +55,6 @@ pub struct FastPathChunkPool {
     source: Option<Box<dyn TxChunkSource>>,
     tail: Option<ChunkRef>,
     tail_remaining: u32,
-    chunk_bytes: usize,
 }
 
 impl Default for FastPathChunkPool {
@@ -73,7 +72,6 @@ impl FastPathChunkPool {
             source: None,
             tail: None,
             tail_remaining: 0,
-            chunk_bytes: 0,
         }
     }
 
@@ -86,11 +84,6 @@ impl FastPathChunkPool {
     }
 
     #[inline(always)]
-    pub fn is_initialized(&self) -> bool {
-        self.source.is_some()
-    }
-
-    #[inline(always)]
     pub fn arena(&self) -> &ChunkArena {
         &self.arena
     }
@@ -99,12 +92,6 @@ impl FastPathChunkPool {
     #[inline(always)]
     pub fn live(&self) -> usize {
         self.arena.live()
-    }
-
-    /// Total capacity bytes of live chunks currently in this pool's arena.
-    #[inline(always)]
-    pub fn chunk_bytes(&self) -> usize {
-        self.chunk_bytes
     }
 
     #[inline(always)]
@@ -124,19 +111,11 @@ impl FastPathChunkPool {
         self.arena.get(&span.chunk).bytes(start..end)
     }
 
-    #[inline(always)]
-    pub fn span_chunk_slice<'a>(&'a self, span: &ChunkSpan) -> ChunkSlice<'a> {
-        let start = span.offset as usize;
-        let end = start + span.len as usize;
-        ChunkSlice::new(self.arena.get(&span.chunk), start..end).expect("valid chunk span range")
-    }
-
     /// Release one [`ChunkRef`]. When the last arena reference drops, returns
     /// the [`TxChunk`] to its backend source (dropping it invokes `vtable.release`).
     #[inline]
     pub fn release_ref(&mut self, handle: ChunkRef) {
         if let Some(chunk) = self.arena.release(handle) {
-            self.chunk_bytes = self.chunk_bytes.saturating_sub(chunk.capacity());
             drop(chunk);
         }
     }
@@ -204,7 +183,6 @@ impl FastPathChunkPool {
                 return Err(ChunkAllocError::OutOfMemory);
             }
         };
-        self.chunk_bytes = self.chunk_bytes.saturating_add(cap);
         self.tail_remaining = cap as u32;
         self.tail = Some(handle);
         Ok(())
@@ -314,7 +292,6 @@ impl FastPathChunkPool {
                 let mut chunk = TxChunk::try_heap(data.len()).ok_or(ChunkAllocError::OutOfMemory)?;
                 let taken = chunk.append(data);
                 debug_assert_eq!(taken, data.len());
-                let cap = chunk.capacity();
                 let handle = match self.arena.try_insert(chunk) {
                     Ok(h) => h,
                     Err(c) => {
@@ -322,7 +299,6 @@ impl FastPathChunkPool {
                         return Err(ChunkAllocError::OutOfMemory);
                     }
                 };
-                self.chunk_bytes = self.chunk_bytes.saturating_add(cap);
                 Ok(FlightSpans::One(ChunkSpan {
                     chunk: handle,
                     offset: 0,
@@ -1201,17 +1177,6 @@ impl ChunkRetxTable {
         }
         debug_assert_eq!(self.live_count, 0);
         debug_assert_eq!(self.total_bytes, 0);
-    }
-
-    /// Exact O(1) lookup of the globally oldest live flight `(node_idx, core_slot, tx_instant)`.
-    #[inline(always)]
-    pub fn oldest_live(&self) -> Option<(u32, u32, Instant)> {
-        let head = self.age_head;
-        if head == CHUNK_NODE_NONE {
-            return None;
-        }
-        let n = &self.nodes[head as usize];
-        Some((head, n.core_slot, n.tx_instant))
     }
 
     /// Exact O(1) pre-check for whether the oldest live chunk flight reached

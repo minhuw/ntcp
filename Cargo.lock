@@ -150,6 +150,7 @@ dependencies = [
  "ntcp-buffer",
  "ntcp-host",
  "ntcp-io",
+ "ntcp-ip-common",
 ]
 
 [[package]]

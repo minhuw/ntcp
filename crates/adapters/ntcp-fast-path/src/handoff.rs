@@ -107,19 +107,6 @@ impl HandoffTracker {
         (existing_mtu == 0 && new_mtu != 0) || (new_mtu != 0 && new_mtu < existing_mtu)
     }
 
-    /// Retain an incoming ICMPv4 Packet Too Big datagram for an OOM-blocked
-    /// `core_slot`, keeping only the smallest positive `next_hop_mtu` per slot.
-    #[cold]
-    #[inline(never)]
-    pub fn record_pending_ptb(
-        &mut self,
-        core_slot: u32,
-        next_hop_mtu: u16,
-        datagram: &[u8],
-    ) -> bool {
-        self.record_pending_ptb_with_envelope(core_slot, next_hop_mtu, None, datagram)
-    }
-
     /// Retain an incoming ICMPv4 Packet Too Big datagram (and optional
     /// pre-processed `ntcp_host::ProcessedEnvelope`) for an OOM-blocked
     /// `core_slot`, keeping only the smallest positive `next_hop_mtu` per slot.
