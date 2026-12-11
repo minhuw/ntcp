@@ -997,40 +997,21 @@ impl PacketIo for AfXdp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ntcp_io::{
+        ChunkSlice, ClockDescriptor, ClockDomain, Payload, PayloadSlice, TcpSegmentationRequest,
+        TimestampUnit, TransmitTime, TxChunk, TxPart, TxTimestampRequest,
+    };
 
     fn config() -> Config {
-        Config {
-            ifindex: 1,
-            queue_id: 0,
-            frame_size: 4096,
-            frame_count: 8,
-            ring_size: 4,
-            headroom: 32,
-            mtu: 1500,
-        }
+        Config { ifindex: 1, queue_id: 0, frame_size: 4096, frame_count: 8, ring_size: 4, headroom: 32, mtu: 1500 }
     }
     fn ring<T: Copy>(size: u32) -> Ring<T> {
-        Ring::new(
-            -1,
-            0,
-            RingOffset {
-                producer: 0,
-                consumer: 4,
-                flags: 8,
-                desc: 16,
-            },
-            size,
-        )
-        .unwrap()
+        Ring::new(-1, 0, RingOffset { producer: 0, consumer: 4, flags: 8, desc: 16 }, size).unwrap()
     }
-    fn adapter() -> AfXdp {
-        adapter_with_config(config())
-    }
+    fn adapter() -> AfXdp { adapter_with_config(config()) }
     fn adapter_with_config(config: Config) -> AfXdp {
         let len = config.validate().unwrap();
         let umem = Umem::new(Mapping::new(-1, 0, len).unwrap(), config.frame_count);
-        // Miri models no sockets; an eventfd stands in for the frame tests,
-        // which never wake the socket.
         let raw = if cfg!(miri) {
             unsafe { libc::eventfd(0, libc::EFD_CLOEXEC) }
         } else {
@@ -1045,15 +1026,7 @@ mod tests {
             completion: ring(config.ring_size),
             umem,
             config,
-            frames: (0..config.frame_count)
-                .map(|i| {
-                    if i < config.ring_size {
-                        Frame::Rx
-                    } else {
-                        Frame::Free
-                    }
-                })
-                .collect(),
+            frames: (0..config.frame_count).map(|i| if i < config.ring_size { Frame::Rx } else { Frame::Free }).collect(),
             free: (config.ring_size..config.frame_count).collect(),
             poisoned: false,
             rx_backlog: None,
@@ -1061,85 +1034,43 @@ mod tests {
             _not_send_sync: PhantomData,
         }
     }
-    fn large_adapter() -> AfXdp {
-        adapter_with_config(Config {
-            ring_size: 128,
-            frame_count: 256,
-            ..config()
-        })
-    }
-    // Connected socket makes the wakeup syscall succeed without a real AF_XDP socket.
+    fn large_adapter() -> AfXdp { adapter_with_config(Config { ring_size: 128, frame_count: 256, ..config() }) }
+    fn frame_adapter() -> AfXdp { adapter_with_config(Config { frame_count: 8, ring_size: 2, ..config() }) }
     fn wakeup_peer(a: &mut AfXdp) -> OwnedFd {
         let mut pair = [-1; 2];
-        assert_eq!(
-            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_DGRAM, 0, pair.as_mut_ptr()) },
-            0
-        );
+        assert_eq!(unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_DGRAM, 0, pair.as_mut_ptr()) }, 0);
         a.fd = unsafe { OwnedFd::from_raw_fd(pair[0]) };
         unsafe { OwnedFd::from_raw_fd(pair[1]) }
     }
     fn inject(a: &mut AfXdp, index: u32, packet: &[u8]) {
         let addr = index as usize * a.config.frame_size as usize + a.data_offset() as usize;
-        unsafe {
-            ptr::copy_nonoverlapping(packet.as_ptr(), a.umem.ptr().add(addr), packet.len());
-        }
-        assert!(
-            a.rx.push(Descriptor {
-                addr: addr as u64,
-                len: packet.len() as u32,
-                options: 0
-            })
-            .unwrap()
-        );
+        unsafe { ptr::copy_nonoverlapping(packet.as_ptr(), a.umem.ptr().add(addr), packet.len()) };
+        assert!(a.rx.push(Descriptor { addr: addr as u64, len: packet.len() as u32, options: 0 }).unwrap());
     }
-    // 8 frames, 2 posted to RX and 2 for TX: F = 4.
-    fn frame_adapter() -> AfXdp {
-        adapter_with_config(Config {
-            frame_count: 8,
-            ring_size: 2,
-            ..config()
-        })
-    }
-    // The fill ring's entries, oldest first, as frame indices.
     fn fill_frames(a: &mut AfXdp) -> Vec<u64> {
-        let mut frames = Vec::new();
+        let mut out = Vec::new();
         while let Some(addr) = a.fill.peek().unwrap() {
-            frames.push(addr / u64::from(a.config.frame_size));
+            out.push(addr / u64::from(a.config.frame_size));
             a.fill.consume();
         }
-        frames
+        out
     }
 
     #[test]
     fn a_held_frame_is_its_umem_bytes_and_a_free_frame_refills_for_it() {
         let mut a = frame_adapter();
-        assert_eq!(a.rx_frame_budget(), Some(4));
-        assert_eq!(a.rx_frames_outstanding(), Some(0));
+        assert_eq!((a.rx_frame_budget(), a.rx_frames_outstanding()), (Some(4), Some(0)));
         inject(&mut a, 0, &[42; 100]);
         let frame = a.receive_held().unwrap().unwrap();
-        assert_eq!(frame.as_slice(), &[42; 100]);
-        let at = a.umem.ptr().wrapping_add(a.data_offset() as usize);
-        assert_eq!(
-            frame.as_ptr(),
-            at.cast_const(),
-            "the UMEM itself, not a copy"
-        );
-        assert_eq!(frame.truesize(), 4096);
-        assert!(!frame.is_heap());
-        assert!(a.frames[0] == Frame::Held);
-        // The last free frame went to the fill ring in its place.
-        assert_eq!(fill_frames(&mut a), [7]);
-        assert!(a.frames[7] == Frame::Rx);
-        assert_eq!(a.free, [2, 3, 4, 5, 6]);
-        assert_eq!(a.rx_frames_outstanding(), Some(1));
+        assert_eq!((frame.as_slice(), frame.as_ptr(), frame.truesize(), frame.is_heap()),
+            (&[42; 100][..], a.umem.ptr().wrapping_add(a.data_offset() as usize).cast_const(), 4096, false));
+        assert!(a.frames[0] == Frame::Held && fill_frames(&mut a) == [7] && a.frames[7] == Frame::Rx);
+        assert_eq!((&a.free[..], a.rx_frames_outstanding()), (&[2, 3, 4, 5, 6][..], Some(1)));
         assert!(a.receive_held().unwrap().is_none());
-        // Back, and free again for TX or a refill once the adapter looks.
         drop(frame);
-        assert_eq!(a.rx_frames_outstanding(), Some(0));
-        assert!(a.frames[0] == Frame::Held);
+        assert!(a.rx_frames_outstanding() == Some(0) && a.frames[0] == Frame::Held);
         a.take_returns().unwrap();
-        assert!(a.frames[0] == Frame::Free);
-        assert_eq!(a.free, [2, 3, 4, 5, 6, 0]);
+        assert!(a.frames[0] == Frame::Free && a.free == [2, 3, 4, 5, 6, 0]);
         a.take_returns().unwrap();
         assert_eq!(a.free.len(), 6);
     }
@@ -1147,33 +1078,23 @@ mod tests {
     #[test]
     fn with_every_frame_held_the_fill_ring_runs_short_until_one_returns() {
         let mut a = frame_adapter();
-        let mut held = Vec::new();
-        // Frames 0 and 1 posted, 2..8 free: every receive refills until
-        // the free frames run out.
-        let mut posted = vec![0u32, 1];
+        let (mut held, mut posted) = (Vec::new(), vec![0u32, 1]);
         for round in 0..8u8 {
-            let index = posted.remove(0);
-            inject(&mut a, index, &[round; 64]);
+            let idx = posted.remove(0);
+            inject(&mut a, idx, &[round; 64]);
             let frame = a.receive_held().unwrap().unwrap();
             assert_eq!(frame.as_slice(), &[round; 64]);
             held.push(frame);
             posted.extend(fill_frames(&mut a).into_iter().map(|f| f as u32));
         }
-        assert!(posted.is_empty() && a.free.is_empty());
-        assert!(a.frames.iter().all(|f| *f == Frame::Held));
-        assert_eq!(a.rx_frames_outstanding(), Some(8));
-        // TX finds no frame either: backpressure, as the ring full.
-        assert_eq!(a.transmit_one(&[1; 64]).unwrap(), TxOutcome::WouldBlock);
-        // Released on another thread; the next look frees them.
+        assert!(posted.is_empty() && a.free.is_empty() && a.frames.iter().all(|f| *f == Frame::Held));
+        assert_eq!((a.rx_frames_outstanding(), a.transmit_one(&[1; 64]).unwrap()), (Some(8), TxOutcome::WouldBlock));
         let last = held.pop().unwrap();
         std::thread::spawn(move || drop(held)).join().unwrap();
         assert_eq!(a.rx_frames_outstanding(), Some(1));
         a.take_returns().unwrap();
-        assert_eq!(a.free.len(), 7);
         let still = (last.as_ptr() as usize - a.umem.ptr() as usize) / 4096;
-        assert!(!a.free.contains(&(still as u32)) && a.frames[still] == Frame::Held);
-        assert_eq!(last.as_slice(), &[7; 64]);
-        drop(last);
+        assert!(a.free.len() == 7 && !a.free.contains(&(still as u32)) && a.frames[still] == Frame::Held && last.as_slice() == &[7; 64]);
     }
 
     #[test]
@@ -1181,26 +1102,17 @@ mod tests {
         let mut a = frame_adapter();
         inject(&mut a, 1, &[9; 1500]);
         inject(&mut a, 0, &[8; 60]);
-        let first = a.receive_held().unwrap().unwrap();
-        let second = a.receive_held().unwrap().unwrap();
+        let (first, second) = (a.receive_held().unwrap().unwrap(), a.receive_held().unwrap().unwrap());
         drop(a);
-        // The adapter has gone: the frames still read the UMEM, and the
-        // last release frees the block with the mapping (Miri checks the
-        // leak and the use after free).
         assert_eq!(first.as_slice(), &[9; 1500]);
         drop(first);
         assert_eq!(second.as_slice(), &[8; 60]);
         std::thread::spawn(move || drop(second)).join().unwrap();
-        // An adapter that leaves with nothing out frees it itself.
         let mut a = frame_adapter();
         inject(&mut a, 0, &[1; 64]);
         drop(a.receive_held().unwrap().unwrap());
-        drop(a);
     }
 
-    // Through PacketIo: each receive first frees what was released, and
-    // reports the frame's length. A socket that is not AF_XDP reports no
-    // statistics. (Its socket calls are beyond Miri.)
     #[test]
     #[cfg_attr(miri, ignore)]
     fn receive_frame_takes_releases_back_first() {
@@ -1209,437 +1121,236 @@ mod tests {
         assert_eq!(a.device_counters(), DeviceCounters::default());
         inject(&mut a, 0, &[5; 70]);
         let mut frame = None;
-        let metadata = a.receive_frame(&mut [], &mut frame).unwrap().unwrap();
-        assert_eq!(metadata.len, 70);
-        assert_eq!(frame.as_ref().unwrap().as_slice(), &[5; 70]);
+        let meta = a.receive_frame(&mut [], &mut frame).unwrap().unwrap();
+        assert_eq!((meta.len, frame.as_ref().unwrap().as_slice()), (70, &[5; 70][..]));
         drop(frame.take());
-        assert!(a.receive_frame(&mut [], &mut frame).unwrap().is_none());
-        assert!(frame.is_none());
+        assert!(a.receive_frame(&mut [], &mut frame).unwrap().is_none() && frame.is_none());
         assert!(a.frames[0] == Frame::Free && a.free.contains(&0));
     }
 
     #[test]
     fn capacity_is_not_live_mtu_and_oversize_never_publishes() {
         let mut a = adapter();
-        // Model rings/UMEM, but query a real loopback interface, not config.mtu.
         a.config.ifindex = unsafe { libc::if_nametoindex(c"lo".as_ptr()) };
         assert_ne!(a.config.ifindex, 0);
-        assert_eq!(
-            a.local_ip_mtu().unwrap(),
-            ntcp_io::linux::local_ip_mtu(a.config.ifindex).unwrap()
-        );
+        assert_eq!(a.local_ip_mtu().unwrap(), ntcp_io::linux::local_ip_mtu(a.config.ifindex).unwrap());
         assert_eq!(a.max_packet_len(), Some(1514));
-        let before = a.tx.indices().unwrap();
-        let free = a.free.clone();
-        assert_eq!(
-            a.transmit(&[0; 1515]).unwrap_err().raw_os_error(),
-            Some(libc::EMSGSIZE)
-        );
-        assert_eq!(a.tx.indices().unwrap(), before);
-        assert_eq!(a.free, free);
-        assert!(!a.poisoned);
-        // Validated jumbo UMEM capacity remains a frame limit, including L2.
-        let jumbo = adapter_with_config(Config {
-            frame_size: 4096,
-            mtu: 3500,
-            ..config()
-        });
-        assert_eq!(jumbo.max_packet_len(), Some(3514));
+        let (before, free) = (a.tx.indices().unwrap(), a.free.clone());
+        assert_eq!(a.transmit(&[0; 1515]).unwrap_err().raw_os_error(), Some(libc::EMSGSIZE));
+        assert!(a.tx.indices().unwrap() == before && a.free == free && !a.poisoned);
+        assert_eq!(adapter_with_config(Config { frame_size: 4096, mtu: 3500, ..config() }).max_packet_len(), Some(3514));
     }
 
     #[test]
     fn configuration_and_offset_validation() {
         assert!(config().validate().is_ok());
         for bad in [
-            Config {
-                ifindex: 0,
-                ..config()
-            },
-            Config {
-                frame_count: 3,
-                ..config()
-            },
-            Config {
-                ring_size: 8,
-                ..config()
-            },
-            Config {
-                ring_size: 0,
-                ..config()
-            },
-            Config {
-                headroom: u32::MAX,
-                ..config()
-            },
-            Config {
-                mtu: u32::MAX,
-                ..config()
-            },
-            Config {
-                frame_size: 1024,
-                ..config()
-            },
+            Config { ifindex: 0, ..config() }, Config { frame_count: 3, ..config() },
+            Config { ring_size: 8, ..config() }, Config { ring_size: 0, ..config() },
+            Config { headroom: u32::MAX, ..config() }, Config { mtu: u32::MAX, ..config() },
+            Config { frame_size: 1024, ..config() },
         ] {
             assert!(bad.validate().is_err());
         }
-        // The largest IP packet a 4096-octet frame without headroom holds.
-        let fits = Config {
-            headroom: 0,
-            mtu: 3826,
-            ..config()
-        };
+        let fits = Config { headroom: 0, mtu: 3826, ..config() };
         assert!(fits.validate().is_ok());
-        let error = Config { mtu: 3827, ..fits }.validate().unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-        assert!(error.to_string().contains("exceeds 3826"), "{error}");
-        let error = Config {
-            mtu: 3827,
-            ..config()
-        }
-        .validate()
-        .unwrap_err();
-        assert!(error.to_string().contains("exceeds 3794"), "{error}");
-        for offsets in [
-            RingOffset {
-                producer: 1,
-                consumer: 4,
-                flags: 8,
-                desc: 16,
-            },
-            RingOffset {
-                producer: 0,
-                consumer: 0,
-                flags: 8,
-                desc: 16,
-            },
-            RingOffset {
-                producer: 0,
-                consumer: 4,
-                flags: 8,
-                desc: 17,
-            },
-            RingOffset {
-                producer: u64::MAX,
-                consumer: 4,
-                flags: 8,
-                desc: 16,
-            },
-            RingOffset {
-                producer: 0,
-                consumer: 4,
-                flags: 8,
-                desc: u64::MAX,
-            },
+        let err = Config { mtu: 3827, ..fits }.validate().unwrap_err();
+        assert!(err.kind() == io::ErrorKind::InvalidInput && err.to_string().contains("exceeds 3826"));
+        assert!(Config { mtu: 3827, ..config() }.validate().unwrap_err().to_string().contains("exceeds 3794"));
+        for off in [
+            RingOffset { producer: 1, consumer: 4, flags: 8, desc: 16 },
+            RingOffset { producer: 0, consumer: 0, flags: 8, desc: 16 },
+            RingOffset { producer: 0, consumer: 4, flags: 8, desc: 17 },
+            RingOffset { producer: u64::MAX, consumer: 4, flags: 8, desc: 16 },
+            RingOffset { producer: 0, consumer: 4, flags: 8, desc: u64::MAX },
         ] {
-            assert!(Ring::<u64>::new(-1, 0, offsets, 4).is_err());
+            assert!(Ring::<u64>::new(-1, 0, off, 4).is_err());
         }
     }
+
     #[test]
     fn ring_wrap_full_empty_and_corrupt_indices() {
         let mut r = ring::<u64>(4);
-        r.control(r.offsets.producer)
-            .store(u32::MAX - 1, Ordering::Relaxed);
-        r.control(r.offsets.consumer)
-            .store(u32::MAX - 1, Ordering::Relaxed);
-        for n in 0..4 {
-            assert!(r.push(n).unwrap());
-        }
+        r.control(r.offsets.producer).store(u32::MAX - 1, Ordering::Relaxed);
+        r.control(r.offsets.consumer).store(u32::MAX - 1, Ordering::Relaxed);
+        for n in 0..4 { assert!(r.push(n).unwrap()); }
         assert!(!r.push(99).unwrap());
-        for n in 0..4 {
-            assert_eq!(r.peek().unwrap(), Some(n));
-            r.consume();
-        }
-        assert_eq!(r.peek().unwrap(), None);
-        assert!(r.push(10).unwrap());
+        for n in 0..4 { assert_eq!(r.peek().unwrap(), Some(n)); r.consume(); }
+        assert!(r.peek().unwrap().is_none() && r.push(10).unwrap());
         r.control(r.offsets.producer).store(100, Ordering::Relaxed);
-        assert!(r.peek().is_err());
-        assert!(r.push(10).is_err());
+        assert!(r.peek().is_err() && r.push(10).is_err());
     }
+
     #[test]
     fn receive_copy_and_short_buffer_recycles_whole_frame() {
-        let mut a = adapter();
-        let packet = [42; 100];
-        inject(&mut a, 0, &packet);
-        assert!(a.receive_one(&mut [0; 99]).is_err());
-        assert!(a.rx.peek().unwrap().is_none());
-        assert_eq!(a.fill.peek().unwrap(), Some(0));
+        let (mut a, pkt) = (adapter(), [42; 100]);
+        inject(&mut a, 0, &pkt);
+        assert!(a.receive_one(&mut [0; 99]).is_err() && a.rx.peek().unwrap().is_none() && a.fill.peek().unwrap() == Some(0));
         a.fill.consume();
-        inject(&mut a, 0, &packet);
+        inject(&mut a, 0, &pkt);
         let mut out = [0; 128];
-        assert_eq!(a.receive_one(&mut out).unwrap(), Some(100));
-        assert_eq!(&out[..100], &packet);
+        assert_eq!((a.receive_one(&mut out).unwrap(), &out[..100]), (Some(100), &pkt[..]));
         assert_eq!(a.receive_one(&mut out).unwrap(), None);
     }
+
     #[test]
     fn duplicate_rx_backlog_never_reads_or_refills_and_poison_is_permanent() {
-        // Same frame with different legal offsets must still count as duplicate.
-        for short_buffer in [false, true] {
+        for short_buf in [false, true] {
             let mut a = adapter();
             let _peer = wakeup_peer(&mut a);
             inject(&mut a, 0, &[42; 64]);
-            a.rx.push(Descriptor {
-                addr: u64::from(a.data_offset()) + 1,
-                len: 63,
-                options: 0,
-            })
-            .unwrap();
-            let mut out = vec![73; if short_buffer { 1 } else { 64 }];
-            assert_eq!(
-                a.receive(&mut out).unwrap_err().kind(),
-                io::ErrorKind::InvalidData
-            );
-            assert!(out.iter().all(|&b| b == 73));
-            assert_eq!(a.rx.indices().unwrap(), (2, 0));
-            assert!(a.fill.peek().unwrap().is_none());
-            assert!(a.poisoned);
-            assert!(a.receive(&mut out).is_err());
-            assert!(a.transmit(&[1; 64]).is_err());
-            assert_eq!(a.rx.indices().unwrap(), (2, 0));
-            assert!(a.fill.peek().unwrap().is_none());
+            a.rx.push(Descriptor { addr: u64::from(a.data_offset()) + 1, len: 63, options: 0 }).unwrap();
+            let mut out = vec![73; if short_buf { 1 } else { 64 }];
+            assert_eq!(a.receive(&mut out).unwrap_err().kind(), io::ErrorKind::InvalidData);
+            assert!(out.iter().all(|&b| b == 73) && a.rx.indices().unwrap() == (2, 0) && a.fill.peek().unwrap().is_none() && a.poisoned);
+            assert!(a.receive(&mut out).is_err() && a.transmit(&[1; 64]).is_err() && a.rx.indices().unwrap() == (2, 0) && a.fill.peek().unwrap().is_none());
         }
     }
+
     #[test]
     fn rx_validation_is_bounded_and_detects_duplicates_across_calls() {
         for duplicate in [false, true] {
             let mut a = large_adapter();
             let _peer = wakeup_peer(&mut a);
-            for i in 0..RX_VALIDATION_BUDGET {
-                inject(&mut a, i, &[42; 64]);
-            }
-            inject(
-                &mut a,
-                if duplicate { 0 } else { RX_VALIDATION_BUDGET },
-                &[42; 64],
-            );
+            for i in 0..RX_VALIDATION_BUDGET { inject(&mut a, i, &[42; 64]); }
+            inject(&mut a, if duplicate { 0 } else { RX_VALIDATION_BUDGET }, &[42; 64]);
             let mut out = [73; 64];
-            assert_eq!(a.receive(&mut out).unwrap(), None);
-            assert_eq!(out, [73; 64]);
-            assert!(a.fill.peek().unwrap().is_none());
-            assert_eq!(a.rx.indices().unwrap(), (65, 0));
-            assert!(a.frames[..64].iter().all(|f| *f == Frame::RxValidated));
-            assert!(a.frames[64] == Frame::Rx);
+            assert!(a.receive(&mut out).unwrap().is_none() && out == [73; 64] && a.fill.peek().unwrap().is_none() && a.rx.indices().unwrap() == (65, 0));
+            assert!(a.frames[..64].iter().all(|f| *f == Frame::RxValidated) && a.frames[64] == Frame::Rx);
             if duplicate {
-                assert_eq!(
-                    a.receive(&mut out).unwrap_err().kind(),
-                    io::ErrorKind::InvalidData
-                );
-                assert!(a.poisoned);
-                assert_eq!(out, [73; 64]);
-                assert!(a.fill.peek().unwrap().is_none());
+                assert_eq!(a.receive(&mut out).unwrap_err().kind(), io::ErrorKind::InvalidData);
+                assert!(a.poisoned && out == [73; 64] && a.fill.peek().unwrap().is_none());
             } else {
                 for _ in 0..65 {
-                    assert_eq!(a.receive(&mut out).unwrap(), Some(64));
-                    assert_eq!(out, [42; 64]);
+                    assert_eq!((a.receive(&mut out).unwrap(), out), (Some(64), [42; 64]));
                     a.fill.consume();
                 }
                 assert!(a.rx_backlog.is_none());
-                // Reuse is allowed in a subsequent kernel publication/snapshot.
                 inject(&mut a, 0, &[17; 64]);
-                assert_eq!(a.receive(&mut out).unwrap(), Some(64));
-                assert_eq!(out, [17; 64]);
+                assert_eq!((a.receive(&mut out).unwrap(), out), (Some(64), [17; 64]));
             }
         }
     }
+
     #[test]
     fn malformed_rx_never_reads_umem_or_recycles() {
         for desc in [
-            Descriptor {
-                addr: u64::MAX,
-                len: 1,
-                options: 0,
-            },
-            Descriptor {
-                addr: 0,
-                len: 10,
-                options: 0,
-            },
-            Descriptor {
-                addr: 4095,
-                len: 2,
-                options: 0,
-            },
-            Descriptor {
-                addr: 288,
-                len: u32::MAX,
-                options: 0,
-            },
-            Descriptor {
-                addr: 288,
-                len: 0,
-                options: 0,
-            },
-            Descriptor {
-                addr: 288,
-                len: 1,
-                options: 1,
-            },
-            Descriptor {
-                addr: 4 * 4096 + 288,
-                len: 1,
-                options: 0,
-            },
+            Descriptor { addr: u64::MAX, len: 1, options: 0 },
+            Descriptor { addr: 0, len: 10, options: 0 },
+            Descriptor { addr: 4095, len: 2, options: 0 },
+            Descriptor { addr: 288, len: u32::MAX, options: 0 },
+            Descriptor { addr: 288, len: 0, options: 0 },
+            Descriptor { addr: 288, len: 1, options: 1 },
+            Descriptor { addr: 4 * 4096 + 288, len: 1, options: 0 },
         ] {
             let mut a = adapter();
             a.rx.push(desc).unwrap();
             let mut out = [73; 32];
-            assert!(a.receive_one(&mut out).is_err());
-            assert_eq!(out, [73; 32]);
-            assert!(a.fill.peek().unwrap().is_none());
+            assert!(a.receive_one(&mut out).is_err() && out == [73; 32] && a.fill.peek().unwrap().is_none());
         }
     }
+
     #[test]
     fn corrupt_rx_and_fill_indices_fail_before_copy() {
         let mut a = adapter();
         inject(&mut a, 0, &[42; 64]);
-        // More fill entries than twice the RX frames: impossible from the kernel.
-        for i in 0..8 {
-            a.fill.push(i % 4 * 4096).unwrap();
-        }
+        for i in 0..8 { a.fill.push(i % 4 * 4096).unwrap(); }
         let mut out = [17; 64];
-        assert_eq!(
-            a.receive_one(&mut out).unwrap_err().kind(),
-            io::ErrorKind::InvalidData
-        );
+        assert_eq!(a.receive_one(&mut out).unwrap_err().kind(), io::ErrorKind::InvalidData);
         assert_eq!(out, [17; 64]);
         a.fill.consume();
-        a.rx.control(a.rx.offsets.producer)
-            .store(10, Ordering::Relaxed);
-        assert!(a.receive_one(&mut out).is_err());
-        assert_eq!(out, [17; 64]);
-        a.rx.control(a.rx.offsets.producer)
-            .store(1, Ordering::Relaxed);
-        a.fill
-            .control(a.fill.offsets.consumer)
-            .store(100, Ordering::Relaxed);
-        assert!(a.receive_one(&mut out).is_err());
-        assert_eq!(out, [17; 64]);
+        a.rx.control(a.rx.offsets.producer).store(10, Ordering::Relaxed);
+        assert!(a.receive_one(&mut out).is_err() && out == [17; 64]);
+        a.rx.control(a.rx.offsets.producer).store(1, Ordering::Relaxed);
+        a.fill.control(a.fill.offsets.consumer).store(100, Ordering::Relaxed);
+        assert!(a.receive_one(&mut out).is_err() && out == [17; 64]);
     }
 
     #[test]
     fn received_frame_refills_before_kernel_publishes_fill_consumption() {
         let mut a = adapter();
-        // Every RX frame is in the fill ring; the kernel took frame 0 for a
-        // packet and published the descriptor, not yet its fill consumption.
-        for i in 0..4 {
-            a.fill.push(i * 4096).unwrap();
-        }
+        for i in 0..4 { a.fill.push(i * 4096).unwrap(); }
         inject(&mut a, 0, &[42; 64]);
         let mut out = [0; 64];
-        assert_eq!(a.receive_one(&mut out).unwrap(), Some(64));
-        assert_eq!(out, [42; 64]);
-        assert_eq!(a.fill.indices().unwrap(), (5, 0));
-        assert!(!a.poisoned);
+        assert_eq!((a.receive_one(&mut out).unwrap(), out, a.fill.indices().unwrap(), a.poisoned), (Some(64), [42; 64], (5, 0), false));
     }
 
     #[test]
     fn transmit_backpressure_partial_completions_and_copy() {
         let mut a = adapter();
-        let mut packet = [17; 64];
-        let free_before = a.free.clone();
-        assert!(a.transmit_one(&[]).is_err());
-        assert!(a.transmit_one(&[0; 1515]).is_err());
-        assert_eq!(a.free, free_before);
-        for _ in 0..4 {
-            assert_eq!(a.transmit_one(&packet).unwrap(), TxOutcome::Submitted);
-        }
+        let (mut pkt, free0) = ([17; 64], a.free.clone());
+        assert!(a.transmit_one(&[]).is_err() && a.transmit_one(&[0; 1515]).is_err() && a.free == free0);
+        for _ in 0..4 { assert_eq!(a.transmit_one(&pkt).unwrap(), TxOutcome::Submitted); }
         let first = a.tx.peek().unwrap().unwrap();
-        packet.fill(99);
-        let copy = unsafe { std::slice::from_raw_parts(a.umem.ptr().add(first.addr as usize), 64) };
-        assert_eq!(copy, &[17; 64]);
-        assert_eq!(a.transmit_one(&packet).unwrap(), TxOutcome::WouldBlock);
+        pkt.fill(99);
+        assert_eq!(unsafe { std::slice::from_raw_parts(a.umem.ptr().add(first.addr as usize), 64) }, &[17; 64]);
+        assert_eq!(a.transmit_one(&pkt).unwrap(), TxOutcome::WouldBlock);
         a.tx.consume();
-        // TX ring consumed does not release a UMEM frame until completion.
-        assert_eq!(a.transmit_one(&packet).unwrap(), TxOutcome::WouldBlock);
+        assert_eq!(a.transmit_one(&pkt).unwrap(), TxOutcome::WouldBlock);
         a.completion.push(first.addr).unwrap();
         a.reclaim().unwrap();
-        assert_eq!(a.free.len(), 1);
-        assert_eq!(a.transmit_one(&packet).unwrap(), TxOutcome::Submitted);
-        assert!(a.free.is_empty());
+        assert_eq!((a.free.len(), a.transmit_one(&pkt).unwrap(), a.free.is_empty()), (1, TxOutcome::Submitted, true));
     }
+
     #[test]
     fn full_tx_ring_does_not_reserve_a_free_frame() {
         let mut a = adapter();
-        for _ in 0..4 {
-            a.tx.push(Descriptor::default()).unwrap();
-        }
+        for _ in 0..4 { a.tx.push(Descriptor::default()).unwrap(); }
         let before = a.free.clone();
-        assert_eq!(a.transmit_one(&[1; 64]).unwrap(), TxOutcome::WouldBlock);
-        assert_eq!(a.free, before);
+        assert_eq!((a.transmit_one(&[1; 64]).unwrap(), &a.free), (TxOutcome::WouldBlock, &before));
     }
+
     #[test]
     fn malformed_completions_and_duplicate_fail_closed() {
         for addr in [u64::MAX, 288, 4 * 4096 + 289, 4 * 4096] {
             let mut a = adapter();
             a.completion.push(addr).unwrap();
             let free = a.free.clone();
-            assert!(a.service().is_err());
-            assert!(a.poisoned);
-            assert_eq!(a.free, free);
-            assert!(a.service().is_err());
+            assert!(a.service().is_err() && a.poisoned && a.free == free && a.service().is_err());
         }
         let mut a = adapter();
         a.transmit_one(&[1; 64]).unwrap();
         let addr = a.tx.peek().unwrap().unwrap().addr;
         a.completion.push(addr).unwrap();
         a.completion.push(addr).unwrap();
-        assert!(a.reclaim().is_err());
-        assert_eq!(a.free.len(), 3, "duplicate snapshot must release no frames");
+        assert!(a.reclaim().is_err() && a.free.len() == 3);
     }
+
     #[test]
     fn completion_duplicate_across_budget_prevents_tx_reuse() {
         let mut a = large_adapter();
-        let mut duplicate = 0;
+        let mut dup = 0;
         for i in 0..128 {
             assert_eq!(a.transmit_one(&[1; 64]).unwrap(), TxOutcome::Submitted);
             let desc = a.tx.peek().unwrap().unwrap();
             a.tx.consume();
-            if i < COMPLETION_BUDGET {
-                assert!(a.completion.push(desc.addr).unwrap());
-                duplicate = desc.addr;
-            }
+            if i < COMPLETION_BUDGET { assert!(a.completion.push(desc.addr).unwrap()); dup = desc.addr; }
         }
-        assert!(a.completion.push(duplicate).unwrap());
+        assert!(a.completion.push(dup).unwrap());
         a.reclaim().unwrap();
-        assert!(
-            a.free.is_empty(),
-            "entire snapshot must be validated before reuse"
-        );
-        assert!(a.frames[(duplicate / 4096) as usize] == Frame::Completed);
-        assert_eq!(a.completion.indices().unwrap(), (65, 0));
-        // Before the fix, the last reclaimed frame was immediately reused here;
-        // the queued duplicate then freed that new, still-outstanding transmission.
-        assert_eq!(a.transmit_one(&[2; 64]).unwrap(), TxOutcome::WouldBlock);
-        assert!(a.tx.peek().unwrap().is_none());
-        assert_eq!(
-            a.transmit(&[2; 64]).unwrap_err().kind(),
-            io::ErrorKind::InvalidData
-        );
-        assert!(a.poisoned);
-        assert!(a.free.is_empty());
-        assert!(a.transmit(&[2; 64]).is_err());
+        assert!(a.free.is_empty() && a.frames[(dup / 4096) as usize] == Frame::Completed && a.completion.indices().unwrap() == (65, 0));
+        assert_eq!((a.transmit_one(&[2; 64]).unwrap(), a.tx.peek().unwrap().is_none()), (TxOutcome::WouldBlock, true));
+        assert_eq!(a.transmit(&[2; 64]).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert!(a.poisoned && a.free.is_empty() && a.transmit(&[2; 64]).is_err());
     }
+
     #[test]
     fn completion_roundtrip_allows_reuse_and_new_snapshots() {
         let mut a = adapter();
         let _peer = wakeup_peer(&mut a);
         for byte in 1..=12 {
-            let free_before = a.free.len();
+            let free0 = a.free.len();
             assert_eq!(a.transmit(&[byte; 64]).unwrap(), TxOutcome::Submitted);
             let desc = a.tx.peek().unwrap().unwrap();
-            let index = (desc.addr / 4096) as usize;
-            assert!(a.frames[index] == Frame::Tx);
-            let copy =
-                unsafe { std::slice::from_raw_parts(a.umem.ptr().add(desc.addr as usize), 64) };
-            assert_eq!(copy, &[byte; 64]);
+            let idx = (desc.addr / 4096) as usize;
+            assert!(a.frames[idx] == Frame::Tx && unsafe { std::slice::from_raw_parts(a.umem.ptr().add(desc.addr as usize), 64) } == &[byte; 64]);
             a.tx.consume();
             a.completion.push(desc.addr).unwrap();
             a.service().unwrap();
-            assert!(a.frames[index] == Frame::Free);
-            assert_eq!(a.free.len(), free_before);
-            assert!(a.completion_backlog.is_none());
-            assert!(a.completion.peek().unwrap().is_none());
+            assert!(a.frames[idx] == Frame::Free && a.free.len() == free0 && a.completion_backlog.is_none() && a.completion.peek().unwrap().is_none());
         }
     }
+
     #[test]
     fn completion_service_is_bounded() {
         let mut a = adapter();
@@ -1647,68 +1358,36 @@ mod tests {
         a.frames = vec![Frame::Tx; 256];
         a.free.clear();
         a.completion = ring(128);
-        for i in 0..100 {
-            a.completion.push(i * 4096 + 288).unwrap();
+        for i in 0..100 { a.completion.push(i * 4096 + 288).unwrap(); }
+        a.reclaim().unwrap();
+        assert!(a.free.is_empty() && a.completion.indices().unwrap() == (100, 0));
+        assert!(a.frames[..64].iter().all(|f| *f == Frame::Completed) && a.frames[64..100].iter().all(|f| *f == Frame::Tx));
+        for expected in [28, 92, 100] {
+            a.reclaim().unwrap();
+            assert_eq!(a.free.len(), expected);
         }
-        a.reclaim().unwrap();
-        assert!(a.free.is_empty());
-        assert_eq!(a.completion.indices().unwrap(), (100, 0));
-        assert!(a.frames[..64].iter().all(|f| *f == Frame::Completed));
-        assert!(a.frames[64..100].iter().all(|f| *f == Frame::Tx));
-        a.reclaim().unwrap();
-        assert_eq!(a.free.len(), 28); // 36 validations + 28 releases = 64 work.
-        a.reclaim().unwrap();
-        assert_eq!(a.free.len(), 92);
-        a.reclaim().unwrap();
-        assert_eq!(a.free.len(), 100);
         assert!(a.completion_backlog.is_none());
     }
+
     #[test]
     fn drop_with_inflight_packets_closes_fd() {
         let mut a = adapter();
         a.transmit_one(&[1; 64]).unwrap();
         inject(&mut a, 0, &[2; 64]);
         let mut pair = [-1; 2];
-        assert_eq!(
-            unsafe {
-                libc::socketpair(
-                    libc::AF_UNIX,
-                    libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
-                    0,
-                    pair.as_mut_ptr(),
-                )
-            },
-            0
-        );
+        assert_eq!(unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0, pair.as_mut_ptr()) }, 0);
         a.fd = unsafe { OwnedFd::from_raw_fd(pair[0]) };
         let peer = unsafe { OwnedFd::from_raw_fd(pair[1]) };
         drop(a);
         let mut byte = 0u8;
-        assert_eq!(
-            unsafe {
-                libc::recv(
-                    peer.as_raw_fd(),
-                    (&mut byte as *mut u8).cast(),
-                    1,
-                    libc::MSG_DONTWAIT,
-                )
-            },
-            0
-        );
+        assert_eq!(unsafe { libc::recv(peer.as_raw_fd(), (&mut byte as *mut u8).cast(), 1, libc::MSG_DONTWAIT) }, 0);
     }
 
     #[test]
     #[cfg_attr(miri, ignore)]
     fn transmit_packet_copies_parts_directly_into_umem_and_enforces_i8() {
-        use ntcp_io::{
-            ChunkSlice, ClockDescriptor, ClockDomain, Payload, PayloadSlice,
-            TcpSegmentationRequest, TimestampUnit, TransmitTime, TxChunk, TxPart,
-            TxTimestampRequest,
-        };
-
         let mut a = adapter();
         let _peer = wakeup_peer(&mut a);
-
         let mut chunk = TxChunk::heap(64);
         chunk.append(b"XXchunk-bodyYY");
         let shared = Payload::from_vec(b"ZZshared-tailWW".to_vec());
@@ -1718,197 +1397,76 @@ mod tests {
             TxPart::Shared(PayloadSlice::new(&shared, 4..4).unwrap()),
             TxPart::Shared(PayloadSlice::new(&shared, 2..13).unwrap()),
         ];
-        let packet = TxPacket {
-            header: b"ETH:",
-            payload: &parts,
-        };
-        let expected = b"ETH:chunk-bodyshared-tail";
-        let free_before = a.free.len();
-        assert_eq!(
-            a.transmit_packet(&packet, TransmitRequest::default())
-                .unwrap(),
-            TxOutcome::Submitted
-        );
-        assert_eq!(a.free.len(), free_before - 1);
-        let desc = a.tx.peek().unwrap().unwrap();
-        assert_eq!(desc.len as usize, expected.len());
-        assert_eq!(desc.options, 0);
-        assert_eq!(
-            desc.addr % u64::from(a.config.frame_size),
-            u64::from(a.data_offset())
-        );
-        let index = (desc.addr / u64::from(a.config.frame_size)) as usize;
-        assert!(a.frames[index] == Frame::Tx);
-        let written = unsafe {
-            std::slice::from_raw_parts(a.umem.ptr().add(desc.addr as usize), desc.len as usize)
-        };
-        assert_eq!(written, expected);
+        let packet = TxPacket { header: b"ETH:", payload: &parts };
+        let free0 = a.free.len();
 
-        // Complete the TX frame and verify reuse.
-        a.tx.consume();
-        a.completion.push(desc.addr).unwrap();
-        a.service().unwrap();
-        assert!(a.frames[index] == Frame::Free);
-        assert_eq!(a.free.len(), free_before);
+        // Multi-part gather + payload-only send + completion reuse.
+        for (pkt, exp) in [
+            (packet, &b"ETH:chunk-bodyshared-tail"[..]),
+            (TxPacket { header: &[], payload: &[TxPart::Shared(PayloadSlice::new(&shared, 2..8).unwrap())] }, &b"shared"[..]),
+        ] {
+            assert_eq!(a.transmit_packet(&pkt, TransmitRequest::default()).unwrap(), TxOutcome::Submitted);
+            assert_eq!(a.free.len(), free0 - 1);
+            let desc = a.tx.peek().unwrap().unwrap();
+            let idx = (desc.addr / u64::from(a.config.frame_size)) as usize;
+            assert_eq!((desc.len as usize, desc.options, desc.addr % u64::from(a.config.frame_size)), (exp.len(), 0, u64::from(a.data_offset())));
+            assert!(a.frames[idx] == Frame::Tx);
+            assert_eq!(unsafe { std::slice::from_raw_parts(a.umem.ptr().add(desc.addr as usize), desc.len as usize) }, exp);
+            a.tx.consume();
+            a.completion.push(desc.addr).unwrap();
+            a.service().unwrap();
+            assert!(a.frames[idx] == Frame::Free && a.free.len() == free0);
+        }
 
-        // Payload-only packet (empty header).
-        let payload_only = TxPacket {
-            header: &[],
-            payload: &[TxPart::Shared(PayloadSlice::new(&shared, 2..8).unwrap())],
-        };
-        assert_eq!(
-            a.transmit_packet(&payload_only, TransmitRequest::default())
-                .unwrap(),
-            TxOutcome::Submitted
-        );
-        let desc = a.tx.peek().unwrap().unwrap();
-        let written = unsafe {
-            std::slice::from_raw_parts(a.umem.ptr().add(desc.addr as usize), desc.len as usize)
-        };
-        assert_eq!(written, b"shared");
-        a.tx.consume();
-        a.completion.push(desc.addr).unwrap();
-        a.service().unwrap();
-
-        // Empty packet rejected with InvalidInput (wrapped in Other, matching transmit()).
-        let empty = TxPacket {
-            header: &[],
-            payload: &[TxPart::Chunk(ChunkSlice::new(&chunk, 0..0).unwrap())],
-        };
+        // Empty and oversize packets rejected cleanly.
+        let empty = TxPacket { header: &[], payload: &[TxPart::Chunk(ChunkSlice::new(&chunk, 0..0).unwrap())] };
         match a.transmit_packet(&empty, TransmitRequest::default()) {
             Err(TransmitError::Other(e)) => assert_eq!(e.kind(), io::ErrorKind::InvalidInput),
-            other => panic!("unexpected result for empty packet: {other:?}"),
+            other => panic!("unexpected empty result: {other:?}"),
         }
-        assert!(a.tx.peek().unwrap().is_none());
-        assert_eq!(a.free.len(), free_before);
+        assert!(a.tx.peek().unwrap().is_none() && a.free.len() == free0);
 
-        // Oversize packet rejected with EMSGSIZE before service or publication.
         let big = Payload::from_vec(vec![0xAB; 1500]);
-        let oversize = TxPacket {
-            header: &[0u8; 15],
-            payload: &[TxPart::Shared(PayloadSlice::new(&big, 0..1500).unwrap())],
-        };
-        let tx_before = a.tx.indices().unwrap();
-        let free_snapshot = a.free.clone();
+        let oversize = TxPacket { header: &[0u8; 15], payload: &[TxPart::Shared(PayloadSlice::new(&big, 0..1500).unwrap())] };
+        let (tx0, free_snap) = (a.tx.indices().unwrap(), a.free.clone());
         match a.transmit_packet(&oversize, TransmitRequest::default()) {
             Err(TransmitError::Other(e)) => assert_eq!(e.raw_os_error(), Some(libc::EMSGSIZE)),
-            other => panic!("unexpected result for oversize packet: {other:?}"),
+            other => panic!("unexpected oversize result: {other:?}"),
         }
-        assert_eq!(a.tx.indices().unwrap(), tx_before);
-        assert_eq!(a.free, free_snapshot);
-        assert!(!a.poisoned);
+        assert!(a.tx.indices().unwrap() == tx0 && a.free == free_snap && !a.poisoned);
 
-        // I8 unsupported features & combinations reject without submitting.
-        let when = Some(TransmitTime {
-            value: 100,
-            clock: ClockDescriptor {
-                domain: ClockDomain::Monotonic,
-                unit: TimestampUnit::Nanoseconds,
-            },
-        });
-        let segmentation = Some(TcpSegmentationRequest {
-            segment_payload_len: 10,
-        });
-        let timestamp = Some(TxTimestampRequest {
-            cookie: 7,
-            software: true,
-            hardware: false,
-        });
-        let empty_timestamp = Some(TxTimestampRequest {
-            cookie: 8,
-            software: false,
-            hardware: false,
-        });
-        for unsupported in [
-            TransmitRequest {
-                segmentation,
-                ..Default::default()
-            },
-            TransmitRequest {
-                segmentation,
-                when,
-                ..Default::default()
-            },
-            TransmitRequest {
-                segmentation,
-                timestamp,
-                ..Default::default()
-            },
-            TransmitRequest {
-                segmentation,
-                timestamp: empty_timestamp,
-                ..Default::default()
-            },
-            TransmitRequest {
-                tcp_checksum_offload: true,
-                ..Default::default()
-            },
-            TransmitRequest {
-                tcp_checksum_offload: true,
-                when,
-                ..Default::default()
-            },
-            TransmitRequest {
-                tcp_checksum_offload: true,
-                timestamp,
-                ..Default::default()
-            },
-            TransmitRequest {
-                tcp_checksum_offload: true,
-                timestamp: empty_timestamp,
-                ..Default::default()
-            },
-            TransmitRequest {
-                when,
-                ..Default::default()
-            },
-            TransmitRequest {
-                when,
-                timestamp,
-                ..Default::default()
-            },
-            TransmitRequest {
-                timestamp,
-                ..Default::default()
-            },
+        // I8 unsupported combinations + empty timestamp check.
+        let when = Some(TransmitTime { value: 100, clock: ClockDescriptor { domain: ClockDomain::Monotonic, unit: TimestampUnit::Nanoseconds } });
+        let seg = Some(TcpSegmentationRequest { segment_payload_len: 10 });
+        let ts = Some(TxTimestampRequest { cookie: 7, software: true, hardware: false });
+        let empty_ts = Some(TxTimestampRequest { cookie: 8, software: false, hardware: false });
+        for req in [
+            TransmitRequest { segmentation: seg, ..Default::default() },
+            TransmitRequest { segmentation: seg, when, ..Default::default() },
+            TransmitRequest { segmentation: seg, timestamp: ts, ..Default::default() },
+            TransmitRequest { segmentation: seg, timestamp: empty_ts, ..Default::default() },
+            TransmitRequest { tcp_checksum_offload: true, ..Default::default() },
+            TransmitRequest { tcp_checksum_offload: true, when, ..Default::default() },
+            TransmitRequest { tcp_checksum_offload: true, timestamp: ts, ..Default::default() },
+            TransmitRequest { tcp_checksum_offload: true, timestamp: empty_ts, ..Default::default() },
+            TransmitRequest { when, ..Default::default() },
+            TransmitRequest { when, timestamp: ts, ..Default::default() },
+            TransmitRequest { timestamp: ts, ..Default::default() },
         ] {
-            assert!(matches!(
-                a.transmit_packet(&packet, unsupported),
-                Err(TransmitError::Unsupported)
-            ));
+            assert!(matches!(a.transmit_packet(&packet, req), Err(TransmitError::Unsupported)));
         }
-        assert!(matches!(
-            a.transmit_packet(
-                &packet,
-                TransmitRequest {
-                    timestamp: empty_timestamp,
-                    ..Default::default()
-                }
-            ),
-            Err(TransmitError::InvalidInput)
-        ));
-        assert!(a.tx.peek().unwrap().is_none());
-        assert_eq!(a.free.len(), free_before);
+        assert!(matches!(a.transmit_packet(&packet, TransmitRequest { timestamp: empty_ts, ..Default::default() }), Err(TransmitError::InvalidInput)));
+        assert!(a.tx.peek().unwrap().is_none() && a.free.len() == free0);
 
-        // Exhausting free frames yields WouldBlock.
-        for _ in 0..free_before {
-            assert_eq!(
-                a.transmit_packet(&packet, TransmitRequest::default())
-                    .unwrap(),
-                TxOutcome::Submitted
-            );
+        for _ in 0..free0 {
+            assert_eq!(a.transmit_packet(&packet, TransmitRequest::default()).unwrap(), TxOutcome::Submitted);
         }
-        assert_eq!(
-            a.transmit_packet(&packet, TransmitRequest::default())
-                .unwrap(),
-            TxOutcome::WouldBlock
-        );
+        assert_eq!(a.transmit_packet(&packet, TransmitRequest::default()).unwrap(), TxOutcome::WouldBlock);
 
-        // Poisoned adapter returns Other(InvalidData) on plain transmit_packet.
         a.poisoned = true;
         match a.transmit_packet(&packet, TransmitRequest::default()) {
             Err(TransmitError::Other(e)) => assert_eq!(e.kind(), io::ErrorKind::InvalidData),
-            other => panic!("unexpected result on poisoned adapter: {other:?}"),
+            other => panic!("unexpected poisoned result: {other:?}"),
         }
     }
 }

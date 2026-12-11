@@ -1132,217 +1132,122 @@ impl AsRawFd for AfPacket {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use ntcp_io::RX_BURST_MAX;
+    use ntcp_io::{
+        ChunkSlice, ClockDescriptor, ClockDomain, Payload, PayloadSlice, RX_BURST_MAX,
+        TcpSegmentationRequest, TimestampUnit, TransmitTime, TxChunk, TxPart,
+    };
 
-    pub(crate) fn backpressure(a: &mut impl PacketIo, b: &mut impl PacketIo) {
+    fn backpressure(a: &mut impl PacketIo, b: &mut impl PacketIo) {
         let mut out = [0; 1024];
-        for submitted in 0..10000 {
-            let packet = [submitted as u8; 1024];
-            if b.transmit(&packet).unwrap() == TxOutcome::WouldBlock {
-                for sequence in 0..submitted {
-                    assert_eq!(a.receive(&mut out).unwrap(), Some(1024));
-                    assert_eq!(out, [sequence as u8; 1024]);
+        for submitted in 0..10_000 {
+            let pkt = [submitted as u8; 1024];
+            if b.transmit(&pkt).unwrap() == TxOutcome::WouldBlock {
+                for seq in 0..submitted {
+                    assert_eq!((a.receive(&mut out).unwrap(), out), (Some(1024), [seq as u8; 1024]));
                 }
-                // The rejected send did not enqueue another copy.
-                assert_eq!(a.receive(&mut out).unwrap(), None);
-                assert_eq!(b.transmit(&packet).unwrap(), TxOutcome::Submitted);
-                assert_eq!(a.receive(&mut out).unwrap(), Some(packet.len()));
-                assert_eq!(out, packet);
-                assert_eq!(a.receive(&mut out).unwrap(), None);
+                assert_eq!((a.receive(&mut out).unwrap(), b.transmit(&pkt).unwrap()), (None, TxOutcome::Submitted));
+                assert_eq!((a.receive(&mut out).unwrap(), out, a.receive(&mut out).unwrap()), (Some(1024), pkt, None));
                 return;
             }
         }
         panic!("queue never filled");
     }
 
-    #[test]
-    fn interrupted_transmit_is_unsubmitted() {
-        // SAFETY: errno is thread-local; model the failed syscall result.
-        unsafe { *libc::__errno_location() = libc::EINTR };
-        assert_eq!(transmitted(-1, 4).unwrap(), TxOutcome::WouldBlock);
-        assert_eq!(transmitted(4, 4).unwrap(), TxOutcome::Submitted);
-        assert_eq!(
-            transmitted(1, 4).unwrap_err().kind(),
-            io::ErrorKind::WriteZero
-        );
-    }
-
-    #[test]
-    fn validation() {
-        for (index, protocol) in [(0, 3), (u32::MAX, 3), (1, 0)] {
-            assert_eq!(
-                AfPacket::bind(index, protocol).err().unwrap().kind(),
-                io::ErrorKind::InvalidInput
-            );
-        }
-        assert!(AfPacket::bind(i32::MAX as u32, 3).is_err());
-        for protocols in [&[][..], &[0x0800, 0], &[3], &[0x0800; 9]] {
-            assert_eq!(
-                AfPacket::bind_protocols(1, protocols).err().unwrap().kind(),
-                io::ErrorKind::InvalidInput
-            );
-        }
-        // Loopback is not Ethernet, even when CAP_NET_RAW is available.
-        let name = c"lo";
-        let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
-        assert!(index != 0);
-        assert_eq!(
-            AfPacket::bind(index, 3).err().unwrap().kind(),
-            io::ErrorKind::InvalidInput
-        );
-    }
-
     pub(crate) fn pair() -> (OwnedFd, OwnedFd) {
         let mut fds = [-1; 2];
-        // SAFETY: socketpair initializes two distinct owned fds on success.
-        assert_eq!(
-            unsafe {
-                libc::socketpair(
-                    libc::AF_UNIX,
-                    libc::SOCK_DGRAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
-                    0,
-                    fds.as_mut_ptr(),
-                )
-            },
-            0
-        );
+        assert_eq!(unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_DGRAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC, 0, fds.as_mut_ptr()) }, 0);
         let size: libc::c_int = 4096;
         for fd in fds {
-            // SAFETY: size is a correctly sized socket option integer.
-            assert_eq!(
-                unsafe {
-                    libc::setsockopt(
-                        fd,
-                        libc::SOL_SOCKET,
-                        libc::SO_SNDBUF,
-                        (&size as *const libc::c_int).cast(),
-                        std::mem::size_of_val(&size) as libc::socklen_t,
-                    )
-                },
-                0
-            );
+            assert_eq!(unsafe { libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_SNDBUF, (&size as *const libc::c_int).cast(), std::mem::size_of_val(&size) as libc::socklen_t) }, 0);
         }
         unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
     }
 
-    pub(crate) fn flags(fd: RawFd) {
-        assert_ne!(
-            unsafe { libc::fcntl(fd, libc::F_GETFL) } & libc::O_NONBLOCK,
-            0
-        );
-        assert_ne!(
-            unsafe { libc::fcntl(fd, libc::F_GETFD) } & libc::FD_CLOEXEC,
-            0
-        );
+    fn flags(fd: RawFd) {
+        assert_ne!(unsafe { libc::fcntl(fd, libc::F_GETFL) } & libc::O_NONBLOCK, 0);
+        assert_ne!(unsafe { libc::fcntl(fd, libc::F_GETFD) } & libc::FD_CLOEXEC, 0);
+    }
+
+    #[test]
+    fn interrupted_transmit_is_unsubmitted() {
+        unsafe { *libc::__errno_location() = libc::EINTR };
+        assert_eq!((transmitted(-1, 4).unwrap(), transmitted(4, 4).unwrap()), (TxOutcome::WouldBlock, TxOutcome::Submitted));
+        assert_eq!(transmitted(1, 4).unwrap_err().kind(), io::ErrorKind::WriteZero);
+    }
+
+    #[test]
+    fn validation() {
+        for (idx, proto) in [(0, 3), (u32::MAX, 3), (1, 0)] {
+            assert_eq!(AfPacket::bind(idx, proto).err().unwrap().kind(), io::ErrorKind::InvalidInput);
+        }
+        assert!(AfPacket::bind(i32::MAX as u32, 3).is_err());
+        for protos in [&[][..], &[0x0800, 0], &[3], &[0x0800; 9]] {
+            assert_eq!(AfPacket::bind_protocols(1, protos).err().unwrap().kind(), io::ErrorKind::InvalidInput);
+        }
+        let lo = unsafe { libc::if_nametoindex(c"lo".as_ptr()) };
+        assert!(lo != 0);
+        assert_eq!(AfPacket::bind(lo, 3).err().unwrap().kind(), io::ErrorKind::InvalidInput);
     }
 
     #[test]
     fn receive_aggregation_option_is_socket_local_and_failure_is_atomic() {
         let fd = match socket(libc::AF_PACKET, libc::SOCK_RAW, 0) {
             Ok(fd) => fd,
-            Err(e) => {
-                assert_eq!(e.raw_os_error(), Some(libc::EPERM));
-                return;
-            }
+            Err(e) => { assert_eq!(e.raw_os_error(), Some(libc::EPERM)); return; }
         };
         let mut io = AfPacket::from_test_fd(fd, false);
         io.enable_receive_aggregation().unwrap();
         io.enable_receive_aggregation().unwrap();
-        let mut actual = 0;
-        let mut len = std::mem::size_of_val(&actual) as libc::socklen_t;
-        // SAFETY: private live socket and correctly sized writable option buffer.
-        assert_eq!(
-            unsafe {
-                libc::getsockopt(
-                    io.as_raw_fd(),
-                    libc::SOL_PACKET,
-                    libc::PACKET_VNET_HDR,
-                    (&mut actual as *mut libc::c_int).cast(),
-                    &mut len,
-                )
-            },
-            0
-        );
-        assert_eq!(actual, 1);
-        assert!(io.vnet_header);
-        assert!(!io.fast_path_burst_supported());
+        let (mut actual, mut len) = (0, std::mem::size_of::<libc::c_int>() as libc::socklen_t);
+        assert_eq!(unsafe { libc::getsockopt(io.as_raw_fd(), libc::SOL_PACKET, libc::PACKET_VNET_HDR, (&mut actual as *mut libc::c_int).cast(), &mut len) }, 0);
+        assert!(actual == 1 && io.vnet_header && !io.fast_path_burst_supported());
         let (fd, _peer) = pair();
         let mut wrong = AfPacket::from_test_fd(fd, false);
-        assert!(wrong.enable_receive_aggregation().is_err());
-        assert!(!wrong.vnet_header);
+        assert!(wrong.enable_receive_aggregation().is_err() && !wrong.vnet_header);
     }
 
     #[test]
     fn output_mark_reaches_private_kernel_socket_and_can_be_cleared() {
         let mut io = AfPacket::from_test_fd(socket(libc::AF_INET, libc::SOCK_DGRAM, 0).unwrap(), false);
         assert!(io.packet_mark_supported());
-        if let Err(error) = io.set_packet_mark(u32::MAX) {
-            assert_eq!(error.raw_os_error(), Some(libc::EPERM));
-            assert_eq!(io.packet_mark, 0);
-            return; // Unprivileged test process; packet metadata isolation is tested separately.
+        if let Err(err) = io.set_packet_mark(u32::MAX) {
+            assert_eq!((err.raw_os_error(), io.packet_mark), (Some(libc::EPERM), 0));
+            return;
         }
         for mark in [u32::MAX, 0, 666] {
             io.set_packet_mark(mark).unwrap();
-            let mut actual = 0u32;
-            let mut len = std::mem::size_of_val(&actual) as libc::socklen_t;
-            // SAFETY: live socket and correctly sized writable option buffers.
-            assert_eq!(
-                unsafe {
-                    libc::getsockopt(
-                        io.fd.as_raw_fd(),
-                        libc::SOL_SOCKET,
-                        libc::SO_MARK,
-                        (&mut actual as *mut u32).cast(),
-                        &mut len,
-                    )
-                },
-                0
-            );
+            let (mut actual, mut len) = (0u32, std::mem::size_of::<u32>() as libc::socklen_t);
+            assert_eq!(unsafe { libc::getsockopt(io.fd.as_raw_fd(), libc::SOL_SOCKET, libc::SO_MARK, (&mut actual as *mut u32).cast(), &mut len) }, 0);
             assert_eq!(actual, mark);
         }
     }
+
     #[test]
     fn packets_and_ownership() {
         let (a, b) = pair();
-        let mut a = AfPacket::from_test_fd(a, false);
-        let mut b = AfPacket::from_test_fd(b, false);
+        let (mut a, mut b) = (AfPacket::from_test_fd(a, false), AfPacket::from_test_fd(b, false));
         flags(a.as_raw_fd());
-        assert_eq!(a.layer(), PacketLayer::Ethernet);
-        assert_eq!(a.receive(&mut [0; 8]).unwrap(), None);
+        assert_eq!((a.layer(), a.receive(&mut [0; 8]).unwrap()), (PacketLayer::Ethernet, None));
         let mut packet = *b"12345678";
         assert_eq!(b.transmit(&packet).unwrap(), TxOutcome::Submitted);
         packet.fill(0);
         let mut out = [0; 8];
-        assert_eq!(a.receive(&mut out).unwrap(), Some(8));
-        assert_eq!(&out, b"12345678");
-        for capacity in [0, 7] {
+        assert_eq!((a.receive(&mut out).unwrap(), &out), (Some(8), b"12345678"));
+        for cap in [0, 7] {
             b.transmit(b"12345678").unwrap();
-            assert_eq!(
-                a.receive(&mut out[..capacity]).unwrap_err().kind(),
-                io::ErrorKind::InvalidData
-            );
+            assert_eq!(a.receive(&mut out[..cap]).unwrap_err().kind(), io::ErrorKind::InvalidData);
             assert_eq!(a.receive(&mut out).unwrap(), None);
         }
-        assert_eq!(
-            transmitted(3, 4).unwrap_err().kind(),
-            io::ErrorKind::WriteZero
-        );
+        assert_eq!(transmitted(3, 4).unwrap_err().kind(), io::ErrorKind::WriteZero);
         backpressure(&mut a, &mut b);
         drop(a);
-        assert!(b.transmit(b"x").is_err()); // peer fd was closed
+        assert!(b.transmit(b"x").is_err());
     }
 
     #[test]
     fn transmit_packet_gathers_with_and_without_vnet_handles_backpressure_and_i8() {
-        use ntcp_io::{
-            ChunkSlice, ClockDescriptor, ClockDomain, Payload, PayloadSlice,
-            TcpSegmentationRequest, TimestampUnit, TransmitTime, TxChunk, TxPart,
-        };
-
         let (a, b) = pair();
-        let mut a = AfPacket::from_test_fd(a, false);
-        let mut b = AfPacket::from_test_fd(b, false);
-
+        let (mut a, mut b) = (AfPacket::from_test_fd(a, false), AfPacket::from_test_fd(b, false));
         let mut chunk = TxChunk::heap(64);
         chunk.append(b"XXchunk-bodyYY");
         let shared = Payload::from_vec(b"ZZshared-tailWW".to_vec());
@@ -1352,324 +1257,117 @@ pub(crate) mod tests {
             TxPart::Shared(PayloadSlice::new(&shared, 4..4).unwrap()),
             TxPart::Shared(PayloadSlice::new(&shared, 2..13).unwrap()),
         ];
-        let packet = TxPacket {
-            header: b"ETH:",
-            payload: &parts,
-        };
-
-        // Plain multi-part send (no vnet_header).
-        assert_eq!(
-            b.transmit_packet(&packet, TransmitRequest::default())
-                .unwrap(),
-            TxOutcome::Submitted
-        );
+        let packet = TxPacket { header: b"ETH:", payload: &parts };
         let mut out = [0u8; 64];
+
+        // Plain, zero-length, > 16 iovecs (heap spill), > UIO_MAXIOV (gather + vnet), and vnet roundtrips.
+        assert_eq!(b.transmit_packet(&packet, TransmitRequest::default()).unwrap(), TxOutcome::Submitted);
         let n = a.receive(&mut out).unwrap().unwrap();
         assert_eq!(&out[..n], b"ETH:chunk-bodyshared-tail");
 
-        // Zero-length packet without vnet_header.
-        let empty_packet = TxPacket {
-            header: &[],
-            payload: &[TxPart::Chunk(ChunkSlice::new(&chunk, 0..0).unwrap())],
-        };
-        assert_eq!(
-            b.transmit_packet(&empty_packet, TransmitRequest::default())
-                .unwrap(),
-            TxOutcome::Submitted
-        );
+        let empty = TxPacket { header: &[], payload: &[TxPart::Chunk(ChunkSlice::new(&chunk, 0..0).unwrap())] };
+        assert_eq!(b.transmit_packet(&empty, TransmitRequest::default()).unwrap(), TxOutcome::Submitted);
         assert_eq!(a.receive(&mut out).unwrap(), Some(0));
 
-        // > 16 iovecs (heap spill path).
-        let many_storage = Payload::from_vec((0..20u8).collect());
-        let many_parts: Vec<TxPart<'_>> = (0..20)
-            .map(|i| TxPart::Shared(PayloadSlice::new(&many_storage, i..i + 1).unwrap()))
-            .collect();
-        let many_packet = TxPacket {
-            header: b"H",
-            payload: &many_parts,
-        };
-        assert_eq!(
-            b.transmit_packet(&many_packet, TransmitRequest::default())
-                .unwrap(),
-            TxOutcome::Submitted
-        );
+        let many_s = Payload::from_vec((0..20u8).collect());
+        let many_p: Vec<_> = (0..20).map(|i| TxPart::Shared(PayloadSlice::new(&many_s, i..i + 1).unwrap())).collect();
+        assert_eq!(b.transmit_packet(&TxPacket { header: b"H", payload: &many_p }, TransmitRequest::default()).unwrap(), TxOutcome::Submitted);
         let n = a.receive(&mut out).unwrap().unwrap();
-        let mut expected = vec![b'H'];
-        expected.extend(0..20u8);
-        assert_eq!(&out[..n], expected.as_slice());
+        assert_eq!((out[0], &out[1..n]), (b'H', many_s.as_slice()));
 
-        // > UIO_MAXIOV (1024) iovecs (gather fallback path, with vnet_header).
         b.vnet_header = true;
-        let huge_storage = Payload::from_vec((0..1025).map(|i| (i & 0xff) as u8).collect());
-        let huge_parts: Vec<TxPart<'_>> = (0..1025)
-            .map(|i| TxPart::Shared(PayloadSlice::new(&huge_storage, i..i + 1).unwrap()))
-            .collect();
-        let huge_packet = TxPacket {
-            header: b"!",
-            payload: &huge_parts,
-        };
-        assert_eq!(
-            b.transmit_packet(&huge_packet, TransmitRequest::default())
-                .unwrap(),
-            TxOutcome::Submitted
-        );
+        let huge_s = Payload::from_vec((0..1025).map(|i| (i & 0xff) as u8).collect());
+        let huge_p: Vec<_> = (0..1025).map(|i| TxPart::Shared(PayloadSlice::new(&huge_s, i..i + 1).unwrap())).collect();
+        assert_eq!(b.transmit_packet(&TxPacket { header: b"!", payload: &huge_p }, TransmitRequest::default()).unwrap(), TxOutcome::Submitted);
         let mut huge_out = vec![0u8; vnet::LEN + 1026];
-        let n = a.receive(&mut huge_out).unwrap().unwrap();
-        assert_eq!(n, vnet::LEN + 1026);
-        assert_eq!(&huge_out[..vnet::LEN], &[0u8; vnet::LEN]);
-        assert_eq!(huge_out[vnet::LEN], b'!');
-        assert_eq!(&huge_out[vnet::LEN + 1..], huge_storage.as_slice());
-        b.vnet_header = false;
+        assert_eq!(a.receive(&mut huge_out).unwrap(), Some(vnet::LEN + 1026));
+        assert_eq!((&huge_out[..vnet::LEN], huge_out[vnet::LEN], &huge_out[vnet::LEN + 1..]), (&[0u8; vnet::LEN][..], b'!', huge_s.as_slice()));
 
-        // With vnet_header enabled on sender: prepends zeroed vnet header in iov[0].
-        b.vnet_header = true;
-        assert_eq!(
-            b.transmit_packet(&packet, TransmitRequest::default())
-                .unwrap(),
-            TxOutcome::Submitted
-        );
+        assert_eq!(b.transmit_packet(&packet, TransmitRequest::default()).unwrap(), TxOutcome::Submitted);
         let n = a.receive(&mut out).unwrap().unwrap();
-        assert_eq!(n, vnet::LEN + b"ETH:chunk-bodyshared-tail".len());
-        assert_eq!(&out[..vnet::LEN], &[0u8; vnet::LEN]);
-        assert_eq!(&out[vnet::LEN..n], b"ETH:chunk-bodyshared-tail");
+        assert_eq!((&out[..vnet::LEN], &out[vnet::LEN..n]), (&[0u8; vnet::LEN][..], &b"ETH:chunk-bodyshared-tail"[..]));
 
-        // With vnet_header enabled on both sender and receiver: stripped cleanly.
         a.vnet_header = true;
-        assert_eq!(
-            b.transmit_packet(&packet, TransmitRequest::default())
-                .unwrap(),
-            TxOutcome::Submitted
-        );
+        assert_eq!(b.transmit_packet(&packet, TransmitRequest::default()).unwrap(), TxOutcome::Submitted);
         let n = a.receive(&mut out).unwrap().unwrap();
         assert_eq!(&out[..n], b"ETH:chunk-bodyshared-tail");
-        a.vnet_header = false;
-        b.vnet_header = false;
+        (a.vnet_header, b.vnet_header) = (false, false);
 
-        // I8 unsupported combinations and timestamp validation submit nothing.
-        let when = Some(TransmitTime {
-            value: 100,
-            clock: ClockDescriptor {
-                domain: ClockDomain::Monotonic,
-                unit: TimestampUnit::Nanoseconds,
-            },
-        });
-        let segmentation = Some(TcpSegmentationRequest {
-            segment_payload_len: 10,
-        });
-        let timestamp = Some(TxTimestampRequest {
-            cookie: 7,
-            software: true,
-            hardware: false,
-        });
-        let empty_timestamp = Some(TxTimestampRequest {
-            cookie: 8,
-            software: false,
-            hardware: false,
-        });
-        for unsupported in [
-            TransmitRequest {
-                segmentation,
-                ..Default::default()
-            },
-            TransmitRequest {
-                segmentation,
-                when,
-                ..Default::default()
-            },
-            TransmitRequest {
-                segmentation,
-                timestamp,
-                ..Default::default()
-            },
-            TransmitRequest {
-                segmentation,
-                timestamp: empty_timestamp,
-                ..Default::default()
-            },
-            TransmitRequest {
-                tcp_checksum_offload: true,
-                ..Default::default()
-            },
-            TransmitRequest {
-                tcp_checksum_offload: true,
-                when,
-                ..Default::default()
-            },
-            TransmitRequest {
-                tcp_checksum_offload: true,
-                timestamp,
-                ..Default::default()
-            },
-            TransmitRequest {
-                tcp_checksum_offload: true,
-                timestamp: empty_timestamp,
-                ..Default::default()
-            },
-            TransmitRequest {
-                when,
-                ..Default::default()
-            },
-            TransmitRequest {
-                when,
-                timestamp,
-                ..Default::default()
-            },
-            // Timestamp requested when timestamps not enabled on socket.
-            TransmitRequest {
-                timestamp,
-                ..Default::default()
-            },
+        // I8 unsupported combinations + empty timestamp check.
+        let when = Some(TransmitTime { value: 100, clock: ClockDescriptor { domain: ClockDomain::Monotonic, unit: TimestampUnit::Nanoseconds } });
+        let seg = Some(TcpSegmentationRequest { segment_payload_len: 10 });
+        let ts = Some(TxTimestampRequest { cookie: 7, software: true, hardware: false });
+        let empty_ts = Some(TxTimestampRequest { cookie: 8, software: false, hardware: false });
+        for req in [
+            TransmitRequest { segmentation: seg, ..Default::default() },
+            TransmitRequest { segmentation: seg, when, ..Default::default() },
+            TransmitRequest { segmentation: seg, timestamp: ts, ..Default::default() },
+            TransmitRequest { segmentation: seg, timestamp: empty_ts, ..Default::default() },
+            TransmitRequest { tcp_checksum_offload: true, ..Default::default() },
+            TransmitRequest { tcp_checksum_offload: true, when, ..Default::default() },
+            TransmitRequest { tcp_checksum_offload: true, timestamp: ts, ..Default::default() },
+            TransmitRequest { tcp_checksum_offload: true, timestamp: empty_ts, ..Default::default() },
+            TransmitRequest { when, ..Default::default() },
+            TransmitRequest { when, timestamp: ts, ..Default::default() },
+            TransmitRequest { timestamp: ts, ..Default::default() },
         ] {
-            assert!(matches!(
-                b.transmit_packet(&packet, unsupported),
-                Err(TransmitError::Unsupported)
-            ));
+            assert!(matches!(b.transmit_packet(&packet, req), Err(TransmitError::Unsupported)));
         }
-        assert!(matches!(
-            b.transmit_packet(
-                &packet,
-                TransmitRequest {
-                    timestamp: empty_timestamp,
-                    ..Default::default()
-                }
-            ),
-            Err(TransmitError::InvalidInput)
-        ));
+        assert!(matches!(b.transmit_packet(&packet, TransmitRequest { timestamp: empty_ts, ..Default::default() }), Err(TransmitError::InvalidInput)));
         assert_eq!(a.receive(&mut out).unwrap(), None);
 
-        // Timestamp capacity / unsupported source / duplicate cookie checks with State.
-        b.timestamps = Some(
-            State::new(TimestampConfig {
-                tx_software: true,
-                tx_completion_capacity: 1,
-                ..Default::default()
-            })
-            .unwrap(),
-        );
-        // Hardware timestamp requested on software-only config -> Unsupported.
-        assert!(matches!(
-            b.transmit_packet(
-                &packet,
-                TransmitRequest {
-                    timestamp: Some(TxTimestampRequest {
-                        cookie: 1,
-                        software: false,
-                        hardware: true,
-                    }),
-                    ..Default::default()
-                }
-            ),
-            Err(TransmitError::Unsupported)
-        ));
-        // Reserve capacity with a pending entry -> duplicate cookie is InvalidInput,
-        // new cookie hits capacity WouldBlock without touching the socket.
-        let pending_req = TxTimestampRequest {
-            cookie: 10,
-            software: true,
-            hardware: false,
-        };
-        let id = b
-            .timestamps
-            .as_ref()
-            .unwrap()
-            .prepare(pending_req)
-            .unwrap()
-            .unwrap();
-        b.timestamps.as_mut().unwrap().submitted(id, pending_req);
-        assert!(matches!(
-            b.transmit_packet(
-                &packet,
-                TransmitRequest {
-                    timestamp: Some(pending_req),
-                    ..Default::default()
-                }
-            ),
-            Err(TransmitError::InvalidInput)
-        ));
-        assert_eq!(
-            b.transmit_packet(
-                &packet,
-                TransmitRequest {
-                    timestamp: Some(TxTimestampRequest {
-                        cookie: 11,
-                        software: true,
-                        hardware: false,
-                    }),
-                    ..Default::default()
-                }
-            )
-            .unwrap(),
-            TxOutcome::WouldBlock
-        );
+        // Timestamp capacity, unsupported HW source, duplicate cookie checks.
+        b.timestamps = Some(State::new(TimestampConfig { tx_software: true, tx_completion_capacity: 1, ..Default::default() }).unwrap());
+        assert!(matches!(b.transmit_packet(&packet, TransmitRequest { timestamp: Some(TxTimestampRequest { cookie: 1, software: false, hardware: true }), ..Default::default() }), Err(TransmitError::Unsupported)));
+        let pending = TxTimestampRequest { cookie: 10, software: true, hardware: false };
+        let id = b.timestamps.as_ref().unwrap().prepare(pending).unwrap().unwrap();
+        b.timestamps.as_mut().unwrap().submitted(id, pending);
+        assert!(matches!(b.transmit_packet(&packet, TransmitRequest { timestamp: Some(pending), ..Default::default() }), Err(TransmitError::InvalidInput)));
+        assert_eq!(b.transmit_packet(&packet, TransmitRequest { timestamp: Some(TxTimestampRequest { cookie: 11, software: true, hardware: false }), ..Default::default() }).unwrap(), TxOutcome::WouldBlock);
         assert_eq!(a.receive(&mut out).unwrap(), None);
         b.timestamps = None;
 
-        // Backpressure (WouldBlock) with multi-part TxPacket.
-        let mut rx_buf = [0u8; 1024];
-        let mut hit_would_block = false;
-        let fill_shared = Payload::from_vec(vec![0xA5u8; 768]);
-        let fill_parts = [TxPart::Shared(
-            PayloadSlice::new(&fill_shared, 0..768).unwrap(),
-        )];
-        for submitted in 0..10000usize {
+        // Multi-part backpressure (WouldBlock).
+        let fill = Payload::from_vec(vec![0xA5u8; 768]);
+        let fill_parts = [TxPart::Shared(PayloadSlice::new(&fill, 0..768).unwrap())];
+        let (mut rx_buf, mut hit) = ([0u8; 1024], false);
+        for submitted in 0..10_000usize {
             let hdr = [submitted as u8; 256];
-            let pkt = TxPacket {
-                header: &hdr,
-                payload: &fill_parts,
-            };
-            if b.transmit_packet(&pkt, TransmitRequest::default()).unwrap() == TxOutcome::WouldBlock
-            {
-                hit_would_block = true;
+            let pkt = TxPacket { header: &hdr, payload: &fill_parts };
+            if b.transmit_packet(&pkt, TransmitRequest::default()).unwrap() == TxOutcome::WouldBlock {
+                hit = true;
                 for i in 0..submitted {
                     assert_eq!(a.receive(&mut rx_buf).unwrap(), Some(1024));
-                    assert_eq!(&rx_buf[..256], &[i as u8; 256]);
-                    assert_eq!(&rx_buf[256..], &[0xA5u8; 768]);
+                    assert_eq!((&rx_buf[..256], &rx_buf[256..]), (&[i as u8; 256][..], &[0xA5u8; 768][..]));
                 }
-                assert_eq!(a.receive(&mut rx_buf).unwrap(), None);
-                assert_eq!(
-                    b.transmit_packet(&pkt, TransmitRequest::default()).unwrap(),
-                    TxOutcome::Submitted
-                );
+                assert_eq!((a.receive(&mut rx_buf).unwrap(), b.transmit_packet(&pkt, TransmitRequest::default()).unwrap()), (None, TxOutcome::Submitted));
                 assert_eq!(a.receive(&mut rx_buf).unwrap(), Some(1024));
-                assert_eq!(&rx_buf[..256], &[submitted as u8; 256]);
-                assert_eq!(&rx_buf[256..], &[0xA5u8; 768]);
+                assert_eq!((&rx_buf[..256], &rx_buf[256..]), (&[submitted as u8; 256][..], &[0xA5u8; 768][..]));
                 break;
             }
         }
-        assert!(hit_would_block, "queue never filled");
+        assert!(hit, "queue never filled");
     }
 
     #[test]
     fn burst_slot_cap_gating_for_mtu_and_vnet_header() {
-        assert_eq!(burst_slot_cap_for_mtu(None), 0);
-        assert_eq!(burst_slot_cap_for_mtu(Some(0)), 0);
-        assert_eq!(burst_slot_cap_for_mtu(Some(576)), DEFAULT_BURST_SLOT_CAP);
-        assert_eq!(burst_slot_cap_for_mtu(Some(1500)), DEFAULT_BURST_SLOT_CAP);
-        assert_eq!(burst_slot_cap_for_mtu(Some(2030)), DEFAULT_BURST_SLOT_CAP);
-        assert_eq!(burst_slot_cap_for_mtu(Some(2031)), 2112);
-        assert_eq!(burst_slot_cap_for_mtu(Some(9000)), 9024);
-        assert_eq!(burst_slot_cap_for_mtu(Some(9200)), 9280);
-        assert_eq!(burst_slot_cap_for_mtu(Some(9201)), 0);
-        assert_eq!(burst_slot_cap_for_mtu(Some(16_384)), 0);
-
+        for (mtu, exp) in [
+            (None, 0), (Some(0), 0), (Some(576), DEFAULT_BURST_SLOT_CAP), (Some(1500), DEFAULT_BURST_SLOT_CAP),
+            (Some(2030), DEFAULT_BURST_SLOT_CAP), (Some(2031), 2112), (Some(9000), 9024),
+            (Some(9200), 9280), (Some(9201), 0), (Some(16_384), 0),
+        ] {
+            assert_eq!(burst_slot_cap_for_mtu(mtu), exp);
+        }
         let (fd_a, fd_b) = pair();
         let mut vnet_io = AfPacket::from_test_fd(fd_a, true);
-        assert!(!vnet_io.fast_path_burst_supported());
+        let mut unknown = AfPacket::from_test_fd(fd_b, false);
+        unknown.burst_slot_cap = 0;
         let mut slots = [RxBurstSlot::default(); 4];
-        assert_eq!(vnet_io.receive_rx_burst(&mut slots).unwrap(), 0);
-        assert!(matches!(
-            vnet_io.transmit_fast_path_copy_staged(b"hdr", b"body", FastPathTxFlags::default()),
-            Err(TransmitError::Unsupported)
-        ));
-
-        let mut unknown_mtu = AfPacket::from_test_fd(fd_b, false);
-        unknown_mtu.burst_slot_cap = 0;
-        assert!(!unknown_mtu.fast_path_burst_supported());
-        assert_eq!(unknown_mtu.receive_rx_burst(&mut slots).unwrap(), 0);
-        assert!(matches!(
-            unknown_mtu.transmit_fast_path_copy_staged(b"hdr", b"body", FastPathTxFlags::default()),
-            Err(TransmitError::Unsupported)
-        ));
+        for io in [&mut vnet_io, &mut unknown] {
+            assert!(!io.fast_path_burst_supported());
+            assert_eq!(io.receive_rx_burst(&mut slots).unwrap(), 0);
+            assert!(matches!(io.transmit_fast_path_copy_staged(b"hdr", b"body", FastPathTxFlags::default()), Err(TransmitError::Unsupported)));
+        }
     }
 
     #[test]
@@ -1677,311 +1375,138 @@ pub(crate) mod tests {
         let (rx_fd, tx_fd) = pair();
         let buf_sz: libc::c_int = 131_072;
         for fd in [rx_fd.as_raw_fd(), tx_fd.as_raw_fd()] {
-            // SAFETY: live socket and properly sized option integer.
-            assert_eq!(
-                unsafe {
-                    libc::setsockopt(
-                        fd,
-                        libc::SOL_SOCKET,
-                        libc::SO_SNDBUF,
-                        (&buf_sz as *const libc::c_int).cast(),
-                        std::mem::size_of_val(&buf_sz) as libc::socklen_t,
-                    )
-                },
-                0
-            );
-            assert_eq!(
-                unsafe {
-                    libc::setsockopt(
-                        fd,
-                        libc::SOL_SOCKET,
-                        libc::SO_RCVBUF,
-                        (&buf_sz as *const libc::c_int).cast(),
-                        std::mem::size_of_val(&buf_sz) as libc::socklen_t,
-                    )
-                },
-                0
-            );
+            for opt in [libc::SO_SNDBUF, libc::SO_RCVBUF] {
+                assert_eq!(unsafe { libc::setsockopt(fd, libc::SOL_SOCKET, opt, (&buf_sz as *const libc::c_int).cast(), std::mem::size_of_val(&buf_sz) as libc::socklen_t) }, 0);
+            }
         }
-        let mut rx = AfPacket::from_test_fd(rx_fd, false);
-        let mut tx = AfPacket::from_test_fd(tx_fd, false);
-        assert!(rx.fast_path_burst_supported());
-        assert!(rx.burst.is_none());
-        assert!(tx.burst.is_none());
+        let (mut rx, mut tx) = (AfPacket::from_test_fd(rx_fd, false), AfPacket::from_test_fd(tx_fd, false));
+        assert!(rx.fast_path_burst_supported() && rx.burst.is_none() && tx.burst.is_none());
 
-        // Validation rejects offloads, empty packets, and oversized packets without allocating/sending.
         for flags in [
-            FastPathTxFlags {
-                ipv4_checksum_offload: true,
-                tcp_checksum_offload: false,
-            },
-            FastPathTxFlags {
-                ipv4_checksum_offload: false,
-                tcp_checksum_offload: true,
-            },
+            FastPathTxFlags { ipv4_checksum_offload: true, tcp_checksum_offload: false },
+            FastPathTxFlags { ipv4_checksum_offload: false, tcp_checksum_offload: true },
         ] {
-            assert!(matches!(
-                tx.transmit_fast_path_copy_staged(b"hdr", b"payload", flags),
-                Err(TransmitError::Unsupported)
-            ));
+            assert!(matches!(tx.transmit_fast_path_copy_staged(b"hdr", b"payload", flags), Err(TransmitError::Unsupported)));
         }
-        assert!(matches!(
-            tx.transmit_fast_path_copy_staged(b"", b"", FastPathTxFlags::default()),
-            Err(TransmitError::InvalidInput)
-        ));
-        let oversized = vec![0xEEu8; DEFAULT_BURST_SLOT_CAP + 1];
-        assert!(matches!(
-            tx.transmit_fast_path_copy_staged(&oversized, b"", FastPathTxFlags::default()),
-            Err(TransmitError::Unsupported)
-        ));
+        assert!(matches!(tx.transmit_fast_path_copy_staged(b"", b"", FastPathTxFlags::default()), Err(TransmitError::InvalidInput)));
+        assert!(matches!(tx.transmit_fast_path_copy_staged(&vec![0xEEu8; DEFAULT_BURST_SLOT_CAP + 1], b"", FastPathTxFlags::default()), Err(TransmitError::Unsupported)));
         assert!(tx.burst.is_none());
 
-        // Stage 20 frames; none appear on wire until flush_rpc_staged().
         for seq in 0..20u8 {
-            let hdr = [seq, 0xA0, 0xB0, seq.wrapping_mul(3)];
-            let body = vec![seq.wrapping_add(1); usize::from(seq) * 5];
-            assert_eq!(
-                tx.transmit_fast_path_copy_staged(&hdr, &body, FastPathTxFlags::default())
-                    .unwrap(),
-                TxOutcome::Submitted
-            );
+            assert_eq!(tx.transmit_fast_path_copy_staged(&[seq, 0xA0, 0xB0, seq.wrapping_mul(3)], &vec![seq.wrapping_add(1); usize::from(seq) * 5], FastPathTxFlags::default()).unwrap(), TxOutcome::Submitted);
         }
         let mut slots = [RxBurstSlot::default(); RX_BURST_MAX];
-        assert_eq!(rx.receive_rx_burst(&mut slots).unwrap(), 0);
-        assert_eq!(tx.flush_fast_path_staged().unwrap(), 0);
-
+        assert_eq!((rx.receive_rx_burst(&mut slots).unwrap(), tx.flush_fast_path_staged().unwrap()), (0, 0));
         let n = rx.receive_rx_burst(&mut slots).unwrap();
         assert_eq!(n, 20);
         for (i, slot) in slots[..n].iter().enumerate() {
             let seq = i as u8;
-            let expected_len = 4 + usize::from(seq) * 5;
-            assert_eq!(usize::from(slot.len), expected_len);
-            assert!(!slot.l3_good);
-            assert!(!slot.l4_good);
-            assert_eq!(slot.slot_token, i as u32);
-            // SAFETY: active burst slot remains valid until release_rx_burst.
+            assert_eq!((usize::from(slot.len), slot.l3_good, slot.l4_good, slot.slot_token), (4 + usize::from(seq) * 5, false, false, i as u32));
             let bytes = unsafe { std::slice::from_raw_parts(slot.data, usize::from(slot.len)) };
             assert_eq!(&bytes[..4], &[seq, 0xA0, 0xB0, seq.wrapping_mul(3)]);
             assert!(bytes[4..].iter().all(|&b| b == seq.wrapping_add(1)));
         }
 
-        // Promote a couple of slots and verify double-promotion and out-of-range return None.
         let (frame3, meta3) = rx.promote_rx_slot_with_metadata(3).unwrap().unwrap();
-        assert_eq!(meta3.len, 4 + 15);
-        assert_eq!(meta3.timestamps, PacketTimestamps::default());
-        assert_eq!(meta3.tcp_segment_size, None);
+        assert_eq!((meta3.len, meta3.timestamps, meta3.tcp_segment_size), (19, PacketTimestamps::default(), None));
         assert!(rx.promote_rx_slot_with_metadata(3).unwrap().is_none());
         let frame19 = rx.promote_rx_slot(19).unwrap().unwrap();
-        assert_eq!(frame19.len(), 4 + 95);
-        assert!(rx.promote_rx_slot(19).unwrap().is_none());
-        assert!(rx.promote_rx_slot(20).unwrap().is_none());
+        assert!(frame19.len() == 99 && rx.promote_rx_slot(19).unwrap().is_none() && rx.promote_rx_slot(20).unwrap().is_none());
         rx.release_rx_burst(n);
-        // Owned frames remain intact after releasing the burst.
-        assert_eq!(&frame3.as_slice()[..4], &[3, 0xA0, 0xB0, 9]);
-        assert_eq!(&frame19.as_slice()[..4], &[19, 0xA0, 0xB0, 57]);
+        assert_eq!((&frame3.as_slice()[..4], &frame19.as_slice()[..4]), (&[3, 0xA0, 0xB0, 9][..], &[19, 0xA0, 0xB0, 57][..]));
         assert!(rx.promote_rx_slot(0).unwrap().is_none());
 
-        // Oversized packet exceeding slot_cap is dropped via MSG_TRUNC while neighbors survive.
+        // Oversized packet dropped via MSG_TRUNC while neighbors survive.
         assert_eq!(tx.transmit(b"before-trunc").unwrap(), TxOutcome::Submitted);
-        let big = vec![0x5Au8; DEFAULT_BURST_SLOT_CAP + 64];
-        assert_eq!(tx.transmit(&big).unwrap(), TxOutcome::Submitted);
+        assert_eq!(tx.transmit(&vec![0x5Au8; DEFAULT_BURST_SLOT_CAP + 64]).unwrap(), TxOutcome::Submitted);
         assert_eq!(tx.transmit(b"after-trunc").unwrap(), TxOutcome::Submitted);
         let n = rx.receive_rx_burst(&mut slots).unwrap();
         assert_eq!(n, 2);
-        let (f0, _) = rx.promote_rx_slot_with_metadata(0).unwrap().unwrap();
-        let (f1, _) = rx.promote_rx_slot_with_metadata(1).unwrap().unwrap();
-        assert_eq!(f0.as_slice(), b"before-trunc");
-        assert_eq!(f1.as_slice(), b"after-trunc");
+        assert_eq!(rx.promote_rx_slot_with_metadata(0).unwrap().unwrap().0.as_slice(), b"before-trunc");
+        assert_eq!(rx.promote_rx_slot_with_metadata(1).unwrap().unwrap().0.as_slice(), b"after-trunc");
         rx.release_rx_burst(n);
     }
 
     #[test]
     fn burst_tx_fifo_ordering_backpressure_and_mark_serialization() {
         let (rx_fd, tx_fd) = pair();
-        let mut rx = AfPacket::from_test_fd(rx_fd, false);
-        let mut tx = AfPacket::from_test_fd(tx_fd, false);
+        let (mut rx, mut tx) = (AfPacket::from_test_fd(rx_fd, false), AfPacket::from_test_fd(tx_fd, false));
 
-        // Interleave staged RPC TX with direct transmit and transmit_packet: FIFO order holds.
-        assert_eq!(
-            tx.transmit_fast_path_copy_staged(b"S0:", b"alpha", FastPathTxFlags::default())
-                .unwrap(),
-            TxOutcome::Submitted
-        );
-        assert_eq!(
-            tx.transmit_fast_path_copy_staged(b"S1:", b"beta", FastPathTxFlags::default())
-                .unwrap(),
-            TxOutcome::Submitted
-        );
-        // Direct transmit flushes S0 and S1 first before sending D2.
+        assert_eq!(tx.transmit_fast_path_copy_staged(b"S0:", b"alpha", FastPathTxFlags::default()).unwrap(), TxOutcome::Submitted);
+        assert_eq!(tx.transmit_fast_path_copy_staged(b"S1:", b"beta", FastPathTxFlags::default()).unwrap(), TxOutcome::Submitted);
         assert_eq!(tx.transmit(b"D2:gamma").unwrap(), TxOutcome::Submitted);
-        assert_eq!(
-            tx.transmit_fast_path_copy_staged(b"S3:", b"delta", FastPathTxFlags::default())
-                .unwrap(),
-            TxOutcome::Submitted
-        );
-        // Direct transmit_packet flushes S3 first before sending P4.
-        let direct_pkt = TxPacket {
-            header: b"P4:epsilon",
-            payload: &[],
-        };
-        assert_eq!(
-            tx.transmit_packet(&direct_pkt, TransmitRequest::default())
-                .unwrap(),
-            TxOutcome::Submitted
-        );
+        assert_eq!(tx.transmit_fast_path_copy_staged(b"S3:", b"delta", FastPathTxFlags::default()).unwrap(), TxOutcome::Submitted);
+        let direct = TxPacket { header: b"P4:epsilon", payload: &[] };
+        assert_eq!(tx.transmit_packet(&direct, TransmitRequest::default()).unwrap(), TxOutcome::Submitted);
         let mut out = [0u8; 64];
-        for expected in [
-            &b"S0:alpha"[..],
-            &b"S1:beta"[..],
-            &b"D2:gamma"[..],
-            &b"S3:delta"[..],
-            &b"P4:epsilon"[..],
-        ] {
+        for exp in [&b"S0:alpha"[..], b"S1:beta", b"D2:gamma", b"S3:delta", b"P4:epsilon"] {
             let len = rx.receive(&mut out).unwrap().unwrap();
-            assert_eq!(&out[..len], expected);
+            assert_eq!(&out[..len], exp);
         }
         assert_eq!(rx.receive(&mut out).unwrap(), None);
 
-        // Fill the small socketpair buffer + 32-slot TX stage until WouldBlock.
-        let mut submitted = 0u32;
-        let mut hit_would_block = false;
-        let payload = [0x33u8; 508];
+        let (mut submitted, mut hit, payload) = (0u32, false, [0x33u8; 508]);
         for seq in 0..4000u32 {
-            let hdr = seq.to_be_bytes();
-            match tx
-                .transmit_fast_path_copy_staged(&hdr, &payload, FastPathTxFlags::default())
-                .unwrap()
-            {
+            match tx.transmit_fast_path_copy_staged(&seq.to_be_bytes(), &payload, FastPathTxFlags::default()).unwrap() {
                 TxOutcome::Submitted => submitted += 1,
-                TxOutcome::WouldBlock => {
-                    hit_would_block = true;
-                    break;
-                }
+                TxOutcome::WouldBlock => { hit = true; break; }
                 TxOutcome::Rejected => panic!("unexpected Rejected"),
             }
         }
-        assert!(hit_would_block, "staged TX queue never filled");
+        assert!(hit);
+        assert_eq!((tx.transmit(b"overtake").unwrap(), tx.transmit_packet(&direct, TransmitRequest::default()).unwrap()), (TxOutcome::WouldBlock, TxOutcome::WouldBlock));
+        assert_eq!((tx.set_packet_mark(42).unwrap_err().kind(), tx.enable_receive_aggregation().unwrap_err().kind()), (io::ErrorKind::WouldBlock, io::ErrorKind::WouldBlock));
 
-        // While staged frames remain blocked, direct TX and mark mutation must not overtake them.
-        assert_eq!(tx.transmit(b"overtake").unwrap(), TxOutcome::WouldBlock);
-        assert_eq!(
-            tx.transmit_packet(&direct_pkt, TransmitRequest::default())
-                .unwrap(),
-            TxOutcome::WouldBlock
-        );
-        assert_eq!(
-            tx.set_packet_mark(42).unwrap_err().kind(),
-            io::ErrorKind::WouldBlock
-        );
-        assert_eq!(
-            tx.enable_receive_aggregation().unwrap_err().kind(),
-            io::ErrorKind::WouldBlock
-        );
-
-        // Drain receiver and flush repeatedly: every submitted packet arrives once in strict FIFO order.
-        let mut received = 0u32;
-        let mut rx_slots = [RxBurstSlot::default(); RX_BURST_MAX];
+        let (mut received, mut rx_slots) = (0u32, [RxBurstSlot::default(); RX_BURST_MAX]);
         loop {
             let n = rx.receive_rx_burst(&mut rx_slots).unwrap();
             for slot in &rx_slots[..n] {
                 assert_eq!(usize::from(slot.len), 512);
-                // SAFETY: active burst slot valid until release_rx_burst.
-                let bytes = unsafe { std::slice::from_raw_parts(slot.data, usize::from(slot.len)) };
-                let seq = u32::from_be_bytes(bytes[..4].try_into().unwrap());
-                assert_eq!(seq, received);
+                let bytes = unsafe { std::slice::from_raw_parts(slot.data, 512) };
+                assert_eq!(u32::from_be_bytes(bytes[..4].try_into().unwrap()), received);
                 assert!(bytes[4..].iter().all(|&b| b == 0x33));
                 received += 1;
             }
             rx.release_rx_burst(n);
             let remaining = tx.flush_transmit().unwrap();
-            if n == 0 && remaining == 0 {
-                break;
-            }
+            if n == 0 && remaining == 0 { break; }
         }
         assert_eq!(received, submitted);
     }
 
     #[test]
     fn burst_rx_preserves_software_timestamps_on_promote() {
-        let rx_fd = socket(libc::AF_INET, libc::SOCK_DGRAM, 0).unwrap();
-        let tx_fd = socket(libc::AF_INET, libc::SOCK_DGRAM, 0).unwrap();
-        // Bind receiver to 127.0.0.1:0.
+        let (rx_fd, tx_fd) = (socket(libc::AF_INET, libc::SOCK_DGRAM, 0).unwrap(), socket(libc::AF_INET, libc::SOCK_DGRAM, 0).unwrap());
         let mut addr: libc::sockaddr_in = unsafe { std::mem::zeroed() };
         addr.sin_family = libc::AF_INET as u16;
         addr.sin_addr.s_addr = u32::from_ne_bytes([127, 0, 0, 1]);
-        addr.sin_port = 0;
-        assert_eq!(
-            unsafe {
-                libc::bind(
-                    rx_fd.as_raw_fd(),
-                    (&addr as *const libc::sockaddr_in).cast(),
-                    std::mem::size_of_val(&addr) as libc::socklen_t,
-                )
-            },
-            0
-        );
         let mut addr_len = std::mem::size_of_val(&addr) as libc::socklen_t;
-        assert_eq!(
-            unsafe {
-                libc::getsockname(
-                    rx_fd.as_raw_fd(),
-                    (&mut addr as *mut libc::sockaddr_in).cast(),
-                    &mut addr_len,
-                )
-            },
-            0
-        );
-        assert_eq!(
-            unsafe {
-                libc::connect(
-                    tx_fd.as_raw_fd(),
-                    (&addr as *const libc::sockaddr_in).cast(),
-                    std::mem::size_of_val(&addr) as libc::socklen_t,
-                )
-            },
-            0
-        );
+        assert_eq!(unsafe { libc::bind(rx_fd.as_raw_fd(), (&addr as *const libc::sockaddr_in).cast(), addr_len) }, 0);
+        assert_eq!(unsafe { libc::getsockname(rx_fd.as_raw_fd(), (&mut addr as *mut libc::sockaddr_in).cast(), &mut addr_len) }, 0);
+        assert_eq!(unsafe { libc::connect(tx_fd.as_raw_fd(), (&addr as *const libc::sockaddr_in).cast(), addr_len) }, 0);
 
-        let mut rx = AfPacket::from_test_fd(rx_fd, false);
-        let mut tx = AfPacket::from_test_fd(tx_fd, false);
-        rx.enable_timestamps(TimestampConfig {
-            rx_software: true,
-            ..Default::default()
-        })
-        .unwrap();
+        let (mut rx, mut tx) = (AfPacket::from_test_fd(rx_fd, false), AfPacket::from_test_fd(tx_fd, false));
+        rx.enable_timestamps(TimestampConfig { rx_software: true, ..Default::default() }).unwrap();
         assert!(rx.fast_path_burst_supported());
 
         for i in 0..4u8 {
-            assert_eq!(
-                tx.transmit_fast_path_copy_staged(b"ts-", &[i; 8], FastPathTxFlags::default())
-                    .unwrap(),
-                TxOutcome::Submitted
-            );
+            assert_eq!(tx.transmit_fast_path_copy_staged(b"ts-", &[i; 8], FastPathTxFlags::default()).unwrap(), TxOutcome::Submitted);
         }
         assert_eq!(tx.flush_fast_path_staged().unwrap(), 0);
 
-        let mut slots = [RxBurstSlot::default(); 8];
-        let mut received = 0usize;
+        let (mut slots, mut received) = ([RxBurstSlot::default(); 8], 0usize);
         for _ in 0..10 {
             let n = rx.receive_rx_burst(&mut slots).unwrap();
             for s in 0..n {
                 let (frame, meta) = rx.promote_rx_slot_with_metadata(s as u32).unwrap().unwrap();
-                assert_eq!(&frame.as_slice()[..3], b"ts-");
-                assert_eq!(frame.as_slice()[3..], [received as u8; 8]);
-                let sw = meta
-                    .timestamps
-                    .software
-                    .expect("promoted burst slot should preserve RX software timestamp");
-                assert_eq!(sw.source, ntcp_io::TimestampSource::Software);
-                assert_eq!(sw.point, ntcp_io::TimestampPoint::KernelReceive);
+                assert_eq!((&frame.as_slice()[..3], &frame.as_slice()[3..]), (&b"ts-"[..], &[received as u8; 8][..]));
+                let sw = meta.timestamps.software.expect("RX software timestamp");
+                assert_eq!((sw.source, sw.point, meta.timestamps.hardware), (ntcp_io::TimestampSource::Software, ntcp_io::TimestampPoint::KernelReceive, None));
                 assert!(sw.value > 0);
-                assert!(meta.timestamps.hardware.is_none());
                 received += 1;
             }
             rx.release_rx_burst(n);
-            if received == 4 {
-                break;
-            }
+            if received == 4 { break; }
             std::thread::yield_now();
         }
         assert_eq!(received, 4);
