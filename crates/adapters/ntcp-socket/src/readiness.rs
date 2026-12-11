@@ -256,6 +256,29 @@ fn remaining(deadline: Option<Instant>) -> i32 {
 fn deadline(timeout: i32) -> Option<Instant> {
     (timeout >= 0).then(|| Instant::now() + Duration::from_millis(timeout as u64))
 }
+fn wait_slice_ms(deadline: Option<Instant>, immediate: bool, timeout: i32, max_ms: i32) -> i32 {
+    if immediate || timeout == 0 {
+        0
+    } else if deadline.is_none() {
+        max_ms
+    } else {
+        remaining(deadline).clamp(0, max_ms)
+    }
+}
+fn load_timespec(t: *const timespec) -> Result<Option<timespec>> {
+    if t.is_null() {
+        Ok(None)
+    } else {
+        Ok(Some(load(t)?))
+    }
+}
+fn check_poll_size(n: nfds_t, size: usize) {
+    if n > (size / std::mem::size_of::<pollfd>()) as nfds_t {
+        unsafe {
+            __chk_fail();
+        }
+    }
+}
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ntcp_managed_epoll_create(size: i32) -> i32 {
     ffi(|| {
@@ -603,13 +626,7 @@ unsafe fn epwait(
         drop(map);
         drop(tokens);
         let delivered = native_count + output.len();
-        let wait = if delivered != 0 || unprobed || timeout == 0 {
-            0
-        } else if deadline.is_none() {
-            10
-        } else {
-            remaining(deadline).clamp(0, 10)
-        };
+        let wait = wait_slice_ms(deadline, delivered != 0 || unprobed, timeout, 10);
         // Virtual-first must finish faultable copyout before consuming native
         // ONESHOT. Let the kernel copy directly to the remaining caller buffer.
         let native_cap = cap - delivered;
@@ -718,15 +735,8 @@ unsafe fn poll_impl(p: *mut pollfd, n: nfds_t, timeout: i32, mask: *const sigset
             original[i].revents = revents;
             virtual_ready |= revents != 0;
         }
-        // ponytail: 1ms readiness polling matches the owner's packet/timer
-        // cadence; add per-waiter wakefds if this polling CPU cost matters.
-        let ms = if virtual_ready || timeout == 0 {
-            0
-        } else if deadline.is_none() {
-            1
-        } else {
-            remaining(deadline).clamp(0, 1)
-        };
+        // ponytail: 1ms readiness polling matches the owner's packet/timer cadence.
+        let ms = wait_slice_ms(deadline, virtual_ready, timeout, 1);
         let ts = timespec {
             tv_sec: 0,
             tv_nsec: ms as i64 * 1_000_000,
@@ -807,21 +817,15 @@ pub unsafe extern "C" fn ntcp_managed_select(
         if n > FD_SETSIZE as i32 {
             return Err(EINVAL);
         }
-        let mut rs = input_set(r, n)?;
-        let mut ws = input_set(w, n)?;
-        let mut es = input_set(e, n)?;
+        let ptrs = [r, w, e];
+        let mut sets = [input_set(r, n)?, input_set(w, n)?, input_set(e, n)?];
+        let masks = [POLLIN, POLLOUT, POLLPRI];
         let mut polls = Vec::new();
         for fd in 0..n {
             let mut events = 0;
-            unsafe {
-                if !r.is_null() && FD_ISSET(fd, &rs) {
-                    events |= POLLIN;
-                }
-                if !w.is_null() && FD_ISSET(fd, &ws) {
-                    events |= POLLOUT;
-                }
-                if !e.is_null() && FD_ISSET(fd, &es) {
-                    events |= POLLPRI;
+            for i in 0..3 {
+                if !ptrs[i].is_null() && unsafe { FD_ISSET(fd, &sets[i]) } {
+                    events |= masks[i];
                 }
             }
             if events != 0 {
@@ -871,40 +875,24 @@ pub unsafe extern "C" fn ntcp_managed_select(
         if polls.iter().any(|p| p.revents & POLLNVAL != 0) {
             return Err(EBADF);
         }
-        unsafe {
-            if !r.is_null() {
-                FD_ZERO(&mut rs);
-            }
-            if !w.is_null() {
-                FD_ZERO(&mut ws);
-            }
-            if !e.is_null() {
-                FD_ZERO(&mut es);
+        for i in 0..3 {
+            if !ptrs[i].is_null() {
+                unsafe { FD_ZERO(&mut sets[i]) };
             }
         }
+        let rev_masks = [POLLIN | POLLHUP | POLLERR, POLLOUT | POLLERR, POLLPRI];
         let mut count = 0;
         for p in polls {
-            unsafe {
-                if !r.is_null()
-                    && p.events & POLLIN != 0
-                    && p.revents & (POLLIN | POLLHUP | POLLERR) != 0
-                {
-                    FD_SET(p.fd, &mut rs);
-                    count += 1;
-                }
-                if !w.is_null() && p.events & POLLOUT != 0 && p.revents & (POLLOUT | POLLERR) != 0 {
-                    FD_SET(p.fd, &mut ws);
-                    count += 1;
-                }
-                if !e.is_null() && p.events & POLLPRI != 0 && p.revents & POLLPRI != 0 {
-                    FD_SET(p.fd, &mut es);
+            for i in 0..3 {
+                if !ptrs[i].is_null() && p.events & masks[i] != 0 && p.revents & rev_masks[i] != 0 {
+                    unsafe { FD_SET(p.fd, &mut sets[i]) };
                     count += 1;
                 }
             }
         }
-        output_set(r, &rs, n)?;
-        output_set(w, &ws, n)?;
-        output_set(e, &es, n)?;
+        for i in 0..3 {
+            output_set(ptrs[i], &sets[i], n)?;
+        }
         Ok(count)
     }) as i32
 }
@@ -981,28 +969,9 @@ pub unsafe extern "C" fn ntcp_managed_ppoll(
             return Err(EOPNOTSUPP);
         }
         // Kernel ppoll mutates timeout; libc's interface does not.
-        let mut timeout = if t.is_null() {
-            timespec {
-                tv_sec: 0,
-                tv_nsec: 0,
-            }
-        } else {
-            load(t)?
-        };
-        raw(unsafe {
-            syscall(
-                SYS_ppoll,
-                p,
-                n,
-                if t.is_null() {
-                    ptr::null_mut()
-                } else {
-                    &mut timeout
-                },
-                mask,
-                8,
-            )
-        })
+        let mut timeout = load_timespec(t)?;
+        let tp = timeout.as_mut().map_or(ptr::null_mut(), |ts| ts as *mut _);
+        raw(unsafe { syscall(SYS_ppoll, p, n, tp, mask, 8) })
     }) as i32
 }
 #[unsafe(no_mangle)]
@@ -1024,29 +993,9 @@ pub unsafe extern "C" fn ntcp_managed_pselect(
             len: usize,
         }
         let mask = Mask { ptr: mask, len: 8 };
-        let mut timeout = if t.is_null() {
-            timespec {
-                tv_sec: 0,
-                tv_nsec: 0,
-            }
-        } else {
-            load(t)?
-        };
-        raw(unsafe {
-            syscall(
-                SYS_pselect6,
-                n,
-                r,
-                w,
-                e,
-                if t.is_null() {
-                    ptr::null_mut()
-                } else {
-                    &mut timeout
-                },
-                &mask,
-            )
-        })
+        let mut timeout = load_timespec(t)?;
+        let tp = timeout.as_mut().map_or(ptr::null_mut(), |ts| ts as *mut _);
+        raw(unsafe { syscall(SYS_pselect6, n, r, w, e, tp, &mask) })
     }) as i32
 }
 #[unsafe(no_mangle)]
@@ -1072,11 +1021,7 @@ pub unsafe extern "C" fn ntcp_managed___poll_chk(
     timeout: i32,
     size: usize,
 ) -> i32 {
-    if n > (size / std::mem::size_of::<pollfd>()) as nfds_t {
-        unsafe {
-            __chk_fail();
-        }
-    }
+    check_poll_size(n, size);
     unsafe { ntcp_managed_poll(p, n, timeout) }
 }
 #[unsafe(no_mangle)]
@@ -1087,11 +1032,7 @@ pub unsafe extern "C" fn ntcp_managed___ppoll_chk(
     mask: *const sigset_t,
     size: usize,
 ) -> i32 {
-    if n > (size / std::mem::size_of::<pollfd>()) as nfds_t {
-        unsafe {
-            __chk_fail();
-        }
-    }
+    check_poll_size(n, size);
     unsafe { ntcp_managed_ppoll(p, n, t, mask) }
 }
 
@@ -1253,38 +1194,14 @@ mod tests {
 }
 
 boundary_entry!(poll, "ntcp_c_poll", (p: *mut pollfd, n: nfds_t, timeout: i32) -> i32);
-boundary_entry!(ppoll, "ntcp_c_ppoll", (p: *mut pollfd,
-    n: nfds_t,
-    t: *const timespec,
-    mask: *const sigset_t) -> i32);
-boundary_entry!(select, "ntcp_c_select", (n: i32,
-    r: *mut fd_set,
-    w: *mut fd_set,
-    e: *mut fd_set,
-    t: *mut timeval) -> i32);
-boundary_entry!(pselect, "ntcp_c_pselect", (n: i32,
-    r: *mut fd_set,
-    w: *mut fd_set,
-    e: *mut fd_set,
-    t: *const timespec,
-    mask: *const sigset_t) -> i32);
+boundary_entry!(ppoll, "ntcp_c_ppoll", (p: *mut pollfd, n: nfds_t, t: *const timespec, mask: *const sigset_t) -> i32);
+boundary_entry!(select, "ntcp_c_select", (n: i32, r: *mut fd_set, w: *mut fd_set, e: *mut fd_set, t: *mut timeval) -> i32);
+boundary_entry!(pselect, "ntcp_c_pselect", (n: i32, r: *mut fd_set, w: *mut fd_set, e: *mut fd_set, t: *const timespec, mask: *const sigset_t) -> i32);
 boundary_entry!(epoll_wait, "ntcp_c_epoll_wait", (epfd: i32, p: *mut epoll_event, max: i32, timeout: i32) -> i32);
-boundary_entry!(epoll_pwait, "ntcp_c_epoll_pwait", (epfd: i32,
-    p: *mut epoll_event,
-    max: i32,
-    timeout: i32,
-    mask: *const sigset_t) -> i32);
-boundary_entry!(epoll_pwait2, "ntcp_c_epoll_pwait2", (epfd: i32,
-    p: *mut epoll_event,
-    max: i32,
-    t: *const timespec,
-    mask: *const sigset_t) -> i32);
+boundary_entry!(epoll_pwait, "ntcp_c_epoll_pwait", (epfd: i32, p: *mut epoll_event, max: i32, timeout: i32, mask: *const sigset_t) -> i32);
+boundary_entry!(epoll_pwait2, "ntcp_c_epoll_pwait2", (epfd: i32, p: *mut epoll_event, max: i32, t: *const timespec, mask: *const sigset_t) -> i32);
 boundary_entry!(__poll_chk, "ntcp_c___poll_chk", (p: *mut pollfd, n: nfds_t, timeout: i32, size: usize) -> i32);
-boundary_entry!(__ppoll_chk, "ntcp_c___ppoll_chk", (p: *mut pollfd,
-    n: nfds_t,
-    t: *const timespec,
-    mask: *const sigset_t,
-    size: usize) -> i32);
+boundary_entry!(__ppoll_chk, "ntcp_c___ppoll_chk", (p: *mut pollfd, n: nfds_t, t: *const timespec, mask: *const sigset_t, size: usize) -> i32);
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ntcp_boundary_poll(p: *const pollfd, n: nfds_t) -> i32 {

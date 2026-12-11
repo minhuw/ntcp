@@ -1040,21 +1040,12 @@ impl Owner {
         let name = &config.io.interface;
         let local = config.io.address;
         let tun = Tun::open(name).map_err(|e| e.raw_os_error().unwrap_or(EIO))?;
-        let ifname = std::ffi::CString::new(name.as_str()).map_err(|_| EINVAL)?;
-        let index = unsafe { libc::if_nametoindex(ifname.as_ptr()) };
-        if index == 0 {
-            return Err(errno());
-        }
+        let index = backend::interface_index(name)?;
         let subnet = context(&config.io)?;
-        let secret = random_secret()?;
         let tcp = backend::backend_config_family(config.tcp.clone(), &tun, local)?;
         let mut ports = Vec::new();
-        ports
-            .try_reserve_exact(1 + config.ports.len())
-            .map_err(|_| ENOMEM)?;
+        ports.try_reserve_exact(1 + config.ports.len()).map_err(|_| ENOMEM)?;
         ports.push(backend::Port::new(local, subnet, Some(tun)));
-        // Each additional TUN port is a kernel interface owning its address,
-        // exactly like the `io.*` one.
         for port in &config.ports {
             let tun = Tun::open(&port.interface).map_err(|e| e.raw_os_error().unwrap_or(EIO))?;
             let subnet = port_context(&port.interface, port.address, port.prefix)?;
@@ -1062,11 +1053,7 @@ impl Owner {
             extra.index = backend::interface_index(&port.interface)?;
             ports.push(extra);
         }
-        let mut owner = Self::with_ports(ports, secret, tcp)?;
-        owner.initialize_socket_config(config)?;
-        owner.attach_backend_host(u64::from(index))?;
-        owner.enable_reservations(&config.io)?;
-        Ok(owner)
+        Self::finish_backend(ports, config, tcp, u64::from(index), true)
     }
     fn initialize_socket_config(&mut self, config: &SocketConfig) -> Result<()> {
         // Startup setup consumes lease time from the owner's first sample; it

@@ -184,6 +184,13 @@ impl Port {
             self.tun.as_ref().map(|tun| tun as &dyn PacketIo)
         }
     }
+    pub(super) fn io_mut(&mut self) -> Option<&mut dyn PacketIo> {
+        if let Some(backend) = &mut self.ethernet {
+            Some(&mut *backend.io)
+        } else {
+            self.tun.as_mut().map(|tun| tun as &mut dyn PacketIo)
+        }
+    }
 }
 // The fixed next hop each legacy port forwards through.
 pub(super) const FORWARDER: ntcp_host::path::ForwarderId = ntcp_host::path::ForwarderId(1);
@@ -280,6 +287,27 @@ pub(super) enum BackendReceive<'a> {
     Skipped,
     Empty,
 }
+// Startup link geometry: (mtu, l2_overhead, max_ip_packet, packet_capacity).
+fn io_geometry(io: &dyn PacketIo, local: IpAddr, cap_zero_copy: bool) -> Result<(u32, usize, usize)> {
+    let minimum = if local.is_ipv4() { 68 } else { 1280 };
+    let mtu = io
+        .local_ip_mtu()
+        .map_err(|e| e.raw_os_error().unwrap_or(EIO))?
+        .ok_or(EOPNOTSUPP)?;
+    if mtu < minimum {
+        return Err(EINVAL);
+    }
+    let overhead = if io.layer() == ntcp_io::PacketLayer::Ethernet { 14 } else { 0 };
+    let mut packet_capacity = io.max_packet_len().unwrap_or(65535 + overhead);
+    if cap_zero_copy
+        && let Some(caps) = io.zero_copy_capabilities()
+    {
+        packet_capacity = packet_capacity.min(caps.max_packet_len);
+    }
+    let ip_capacity = packet_capacity.checked_sub(overhead).ok_or(EINVAL)?.min(65535);
+    Ok((mtu, overhead, ip_capacity))
+}
+
 // Startup only: local_ip_mtu may block on the backend's control plane.
 #[cfg(test)]
 pub(super) fn backend_config(config: EndpointConfig, io: &dyn PacketIo) -> Result<EndpointConfig> {
@@ -292,26 +320,7 @@ pub(super) fn backend_config_family(
 ) -> Result<EndpointConfig> {
     let header = crate::ip::header_len(local);
     let minimum = if local.is_ipv4() { 68 } else { 1280 };
-    let mtu = io
-        .local_ip_mtu()
-        .map_err(|e| e.raw_os_error().unwrap_or(EIO))?
-        .ok_or(EOPNOTSUPP)?;
-    if mtu < minimum {
-        return Err(EINVAL);
-    }
-    let overhead = if io.layer() == ntcp_io::PacketLayer::Ethernet {
-        14
-    } else {
-        0
-    };
-    let packet_capacity = io.max_packet_len().unwrap_or(65535 + overhead);
-    let packet_capacity = io.zero_copy_capabilities().map_or(packet_capacity, |caps| {
-        packet_capacity.min(caps.max_packet_len)
-    });
-    let ip_capacity = packet_capacity
-        .checked_sub(overhead)
-        .ok_or(EINVAL)?
-        .min(65535);
+    let (mtu, _, ip_capacity) = io_geometry(io, local, true)?;
     if ip_capacity < minimum as usize {
         return Err(EINVAL);
     }
@@ -319,10 +328,7 @@ pub(super) fn backend_config_family(
         .connection
         .send_ip_payload_limit
         .min((ip_capacity - header) as u16);
-    let mut policy = config
-        .connection
-        .pmtud
-        .unwrap_or(ntcp::PmtudConfig::new(mtu));
+    let mut policy = config.connection.pmtud.unwrap_or(ntcp::PmtudConfig::new(mtu));
     policy.first_hop_mtu = mtu;
     config.connection.pmtud = Some(policy);
     config.validate().map_err(engine)?;
@@ -510,30 +516,12 @@ impl Owner {
         let mut links = Vec::new();
         links.try_reserve_exact(self.ports.len()).map_err(|_| ENOMEM)?;
         for i in 0..self.ports.len() {
-            let min_mtu = if self.local.is_ipv4() { 68 } else { 1280 };
-            let (mtu, overhead, max_ip_packet) = if let Some(io) = self.port_io(i) {
-                let mtu = io
-                    .local_ip_mtu()
-                    .map_err(|e| e.raw_os_error().unwrap_or(EIO))?
-                    .ok_or(EOPNOTSUPP)?;
-                if mtu < min_mtu {
-                    return Err(EINVAL);
-                }
-                let overhead = if io.layer() == ntcp_io::PacketLayer::Ethernet {
-                    14
-                } else {
-                    0
-                };
-                let max_ip_packet = io
-                    .max_packet_len()
-                    .unwrap_or(65535 + overhead)
-                    .checked_sub(overhead)
-                    .ok_or(EINVAL)?
-                    .min(65535);
-                (mtu, overhead, max_ip_packet)
+            let geom = if let Some(io) = self.port_io(i) {
+                io_geometry(io, self.local, false)?
             } else {
                 #[cfg(test)]
                 {
+                    let min_mtu = if self.local.is_ipv4() { 68 } else { 1280 };
                     let mtu = self.defaults.connection.pmtud.map_or_else(
                         || {
                             (u32::from(self.defaults.connection.send_ip_payload_limit)
@@ -552,7 +540,7 @@ impl Owner {
                     return Err(EOPNOTSUPP);
                 }
             };
-            links.push((mtu, overhead, max_ip_packet));
+            links.push(geom);
         }
         // The Host-wide receive storage serves the largest port.
         let mtu = links.iter().map(|l| l.0).max().ok_or(EINVAL)?;
@@ -771,7 +759,7 @@ impl Owner {
     }
     // The backend of port `i`; the in-process packet-test queue is the
     // `io.*` port's.
-    fn port_io(&self, i: usize) -> Option<&dyn PacketIo> {
+    pub(super) fn port_io(&self, i: usize) -> Option<&dyn PacketIo> {
         #[cfg(feature = "packet-test")]
         if i == 0
             && let Some(packets) = &self.packets
@@ -849,6 +837,24 @@ impl Owner {
         }
         Ok(routes)
     }
+    pub(super) fn finish_backend(
+        ports: Vec<Port>,
+        config: &SocketConfig,
+        tcp: EndpointConfig,
+        interface: u64,
+        kernel_mtu: bool,
+    ) -> Result<Self> {
+        let mut owner = Self::with_ports(ports, random_secret()?, tcp)?;
+        owner.initialize_socket_config(config)?;
+        owner.attach_backend_host(interface)?;
+        if kernel_mtu {
+            owner.enable_reservations(&config.io)?;
+        } else {
+            owner.enable_egress(config.io.egress_capacity, config.io.gso)?;
+            owner.reservation_timeout_us = u64::from(config.io.output_reservation_timeout_ms) * 1000;
+        }
+        Ok(owner)
+    }
     // The one-port form of `external_backends`.
     #[cfg(test)]
     pub(super) fn external_backend(
@@ -860,8 +866,7 @@ impl Owner {
         backends.push(backend);
         Self::external_backends(config, backends)
     }
-    // Userspace-owned ports: the `io.*` port's backend first, then one for
-    // each `port.<name>` in configuration order.
+    // Userspace-owned ports: the `io.*` port's backend first, then each `port.<name>`.
     pub(super) fn external_backends(
         config: &SocketConfig,
         backends: Vec<crate::EthernetPacketIo>,
@@ -873,16 +878,10 @@ impl Owner {
         {
             return Err(EINVAL);
         }
-        // A userspace-owned port need not have a kernel interface/address.
-        // The embedding host explicitly assigns its address and subnet instead
-        // of consulting getifaddrs (used by borrowed TUN/AF_PACKET interfaces).
         let subnet = |local: IpAddr, prefix: Option<u8>| -> Result<(IpAddr, u8)> {
             let prefix = prefix.ok_or(EINVAL)?;
             let network = crate::ip::network(local, prefix).ok_or(EINVAL)?;
-            if !unicast(local) {
-                return Err(EADDRNOTAVAIL);
-            }
-            if crate::ip::network_or_broadcast(local, prefix) {
+            if !unicast(local) || crate::ip::network_or_broadcast(local, prefix) {
                 return Err(EADDRNOTAVAIL);
             }
             Ok((network, prefix))
@@ -893,15 +892,10 @@ impl Owner {
         ports.try_reserve_exact(backends.len()).map_err(|_| ENOMEM)?;
         for (i, backend) in backends.into_iter().enumerate() {
             let (address, prefix, gateways, neighbors) = match i.checked_sub(1) {
-                None => (
-                    local,
-                    config.io.prefix,
-                    &config.io.gateways[..],
-                    &config.io.neighbors[..],
-                ),
+                None => (local, config.io.prefix, &config.io.gateways[..], &config.io.neighbors[..]),
                 Some(j) => {
-                    let port = &config.ports[j];
-                    (port.address, port.prefix, &port.gateways[..], &port.neighbors[..])
+                    let p = &config.ports[j];
+                    (p.address, p.prefix, &p.gateways[..], &p.neighbors[..])
                 }
             };
             let mut port = Port::ethernet(
@@ -911,18 +905,11 @@ impl Owner {
             )
             .resolving(gateways, neighbors)?;
             if i > 0 {
-                // The embedding's assignment, like the `io.*` port's 1.
                 port.index = u32::try_from(i + 1).map_err(|_| EINVAL)?;
             }
             ports.push(port);
         }
-        let secret = random_secret()?;
-        let mut owner = Self::with_ports(ports, secret, tcp)?;
-        owner.initialize_socket_config(config)?;
-        owner.attach_backend_host(1)?;
-        owner.enable_egress(config.io.egress_capacity, config.io.gso)?;
-        owner.reservation_timeout_us = u64::from(config.io.output_reservation_timeout_ms) * 1000;
-        Ok(owner)
+        Self::finish_backend(ports, config, tcp, 1, false)
     }
 
     pub(super) fn af_packet(config: &SocketConfig) -> Result<Self> {
@@ -937,15 +924,7 @@ impl Owner {
             neighbors: config.io.neighbors.clone(),
         };
         let mut ports = Vec::new();
-        ports
-            .try_reserve_exact(1 + config.ports.len())
-            .map_err(|_| ENOMEM)?;
-        // Every port is a kernel interface opened alike, the `io.*` one
-        // first. A port with a fixed next hop owns its address in the kernel
-        // (identical address ownership and prefix policy to TUN); a port
-        // resolving its next hops owns its address itself (the kernel must
-        // not answer for it, and Neighbor Discovery defends it), on its
-        // configured prefix.
+        ports.try_reserve_exact(1 + config.ports.len()).map_err(|_| ENOMEM)?;
         let mut first = None;
         let mut tcp = None;
         for port in core::iter::once(&io_port).chain(&config.ports) {
@@ -984,52 +963,48 @@ impl Owner {
         let (Some(index), Some(tcp)) = (first, tcp) else {
             return Err(EINVAL);
         };
-        let secret = random_secret()?;
-        let mut owner = Self::with_ports(ports, secret, tcp)?;
-        owner.initialize_socket_config(config)?;
-        owner.attach_backend_host(u64::from(index))?;
-        owner.enable_reservations(&config.io)?;
-        Ok(owner)
+        Self::finish_backend(ports, config, tcp, u64::from(index), true)
     }
     pub(super) fn receive_backend(
         &mut self,
         port: usize,
         out: &mut [u8],
     ) -> std::io::Result<Option<ReceivedPacket>> {
-        if let Some(backend) = &mut self.ports[port].ethernet {
-            return backend.io.receive_with_metadata(out);
-        }
-        let software = self.software_rx_enabled();
-        let Some(mut packet) = self.receive_ip_backend(port, out)? else {
+        let is_eth = self.ports[port].ethernet.is_some();
+        let software = !is_eth && self.software_rx_enabled();
+        let packet = {
+            #[cfg(feature = "packet-test")]
+            if !is_eth && let Some(packets) = &mut self.packets {
+                packets.receive_with_metadata(out)?
+            } else if let Some(io) = self.ports[port].io_mut() {
+                io.receive_with_metadata(out)?
+            } else {
+                None
+            }
+            #[cfg(not(feature = "packet-test"))]
+            match self.ports[port].io_mut() {
+                Some(io) => io.receive_with_metadata(out)?,
+                None => None,
+            }
+        };
+        let Some(mut packet) = packet else {
             return Ok(None);
         };
-        packet.timestamps = PacketTimestamps {
-            software: software.then(|| PacketTimestamp {
-                value: timestamps::realtime(),
-                source: TimestampSource::Software,
-                point: TimestampPoint::UserReceive,
-                clock: ntcp_io::ClockDescriptor {
-                    domain: ClockDomain::Realtime,
-                    unit: TimestampUnit::Nanoseconds,
-                },
-            }),
-            hardware: None,
-        };
+        if !is_eth {
+            packet.timestamps = PacketTimestamps {
+                software: software.then(|| PacketTimestamp {
+                    value: timestamps::realtime(),
+                    source: TimestampSource::Software,
+                    point: TimestampPoint::UserReceive,
+                    clock: ntcp_io::ClockDescriptor {
+                        domain: ClockDomain::Realtime,
+                        unit: TimestampUnit::Nanoseconds,
+                    },
+                }),
+                hardware: None,
+            };
+        }
         Ok(Some(packet))
-    }
-    fn receive_ip_backend(
-        &mut self,
-        port: usize,
-        out: &mut [u8],
-    ) -> std::io::Result<Option<ReceivedPacket>> {
-        #[cfg(feature = "packet-test")]
-        if let Some(packets) = &mut self.packets {
-            return packets.receive_with_metadata(out);
-        }
-        match &mut self.ports[port].tun {
-            Some(tun) => tun.receive_with_metadata(out),
-            None => Ok(None),
-        }
     }
     // Whether this owner's ports carry Ethernet frames (all ports share
     // `io.backend`), and the frame header ahead of each IP packet.
@@ -1044,15 +1019,7 @@ impl Owner {
         self.ports.iter().position(|port| port.link() == Some(link))
     }
     pub(super) fn packet_mark_supported(&self) -> bool {
-        #[cfg(feature = "packet-test")]
-        if let Some(packets) = &self.packets {
-            return packets.packet_mark_supported();
-        }
-        self.ports.iter().all(|port| {
-            port.ethernet
-                .as_ref()
-                .is_some_and(|b| b.io.packet_mark_supported())
-        })
+        (0..self.ports.len()).all(|i| self.port_io(i).is_some_and(PacketIo::packet_mark_supported))
     }
     // The mark applies to whichever port the next packet leaves through.
     pub(super) fn set_backend_mark(&mut self, mark: u32) -> std::io::Result<()> {
@@ -1063,10 +1030,8 @@ impl Owner {
             return Ok(());
         }
         for port in &mut self.ports {
-            if let Some(backend) = &mut port.ethernet {
-                backend.io.set_packet_mark(mark)?;
-            } else if let Some(tun) = &mut port.tun {
-                tun.set_packet_mark(mark)?;
+            if let Some(io) = port.io_mut() {
+                io.set_packet_mark(mark)?;
             } else if mark != 0 {
                 return Err(std::io::Error::from(std::io::ErrorKind::Unsupported));
             }

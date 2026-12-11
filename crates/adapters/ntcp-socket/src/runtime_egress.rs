@@ -196,6 +196,27 @@ impl Egress {
             .min(std::time::Duration::from_millis(1))
     }
 }
+fn schedule_retry(
+    scheduler: &mut Scheduler<usize>,
+    token: ntcp_egress::TryToken,
+    entry: &mut Entry,
+    deadline_from: Option<(u64, u64)>,
+    not_before: u64,
+    blocked: Option<Option<ntcp_host::Error>>,
+) -> Result<()> {
+    if let Some(b) = blocked {
+        entry.blocked = b;
+    }
+    if let Some((now, timeout)) = deadline_from {
+        entry.deadline.get_or_insert(now.saturating_add(timeout));
+    }
+    entry.not_before = not_before;
+    scheduler
+        .resolve(token, Outcome::Retry { not_before })
+        .map(|_| ())
+        .map_err(|_| EIO)
+}
+
 impl Owner {
     pub(super) fn enable_egress(
         &mut self,
@@ -205,19 +226,12 @@ impl Owner {
         // A slot holds a packet for whichever port it leaves through.
         let offset = self.link_offset();
         let mut packet_capacity = 0;
-        for port in &self.ports {
-            let capacity = if let Some(backend) = &port.ethernet {
-                let capacity = backend.io.max_packet_len().unwrap_or(65535 + 14);
-                backend
-                    .io
-                    .zero_copy_capabilities()
-                    .map_or(capacity, |caps| capacity.min(caps.max_packet_len))
-            } else {
-                port.tun
-                    .as_ref()
-                    .and_then(|io| io.max_packet_len())
-                    .unwrap_or(65535 + offset)
-            };
+        for i in 0..self.ports.len() {
+            let capacity = self.port_io(i).map_or(65535 + offset, |io| {
+                let c = io.max_packet_len().unwrap_or(65535 + offset);
+                io.zero_copy_capabilities()
+                    .map_or(c, |caps| c.min(caps.max_packet_len))
+            });
             packet_capacity = packet_capacity.max(capacity);
         }
         // Zero-copy output is chosen before the packet's port is: only when
@@ -703,59 +717,35 @@ impl Owner {
                         .egress_context(&mut self.endpoint, entry.attempt)
                         .ok();
                 }
+                let mut rewritten = false;
                 if self.df_cleared(entry.owner, entry.attempt, entry.context) {
                     let header = &mut slot.bytes[offset..offset + entry.ip_len];
                     match self.lease_dont_identification(now, header) {
-                        Ok(()) => {
-                            if shared_len != 0 {
-                                // The zero-copy header is a copy of the
-                                // resident bytes: it carries the rewrite too.
-                                slot.shared.header[offset..offset + entry.ip_len]
-                                    .copy_from_slice(&slot.bytes[offset..offset + entry.ip_len]);
-                            }
-                            if shared_len == 0 {
-                                self.timestamp_packet(
-                                    entry.timestamp,
-                                    &slot.bytes[offset..offset + entry.ip_len],
-                                );
-                            }
-                        }
+                        Ok(()) => rewritten = true,
                         Err(backpressure) => {
-                            // Certainly not submitted: the reservation is
-                            // held (bounded by the reservation timeout) and
-                            // retried once an identifier can be issued.
-                            entry.blocked = Some(ntcp_host::Error::Capacity);
-                            entry
-                                .deadline
-                                .get_or_insert(now.saturating_add(self.reservation_timeout_us));
-                            entry.not_before = match backpressure {
+                            let not_before = match backpressure {
                                 ntcp_host::IdentifierBackpressure::Exhausted { retry_at } => {
                                     retry_at.max(now.saturating_add(1))
                                 }
                                 _ => now.saturating_add(1000),
                             };
-                            egress
-                                .scheduler
-                                .resolve(
-                                    token,
-                                    Outcome::Retry {
-                                        not_before: entry.not_before,
-                                    },
-                                )
-                                .map_err(|_| EIO)?;
+                            schedule_retry(
+                                &mut egress.scheduler,
+                                token,
+                                entry,
+                                Some((now, self.reservation_timeout_us)),
+                                not_before,
+                                Some(Some(ntcp_host::Error::Capacity)),
+                            )?;
                             continue;
                         }
                     }
                 } else if ntcp_host::Host::restore_atomic_header(
                     &mut slot.bytes[offset..offset + entry.ip_len],
                 ) {
-                    // The final bytes follow the current decision: a packet
-                    // rewritten DF clear for an earlier attempt that did not
-                    // leave (WouldBlock) no longer needs it after the owner
-                    // re-enabled discovery and its socket does not ask for
-                    // IP_PMTUDISC_DONT, so it leaves with the atomic header
-                    // (DF set, Identification 0) like any packet of the
-                    // enabled path.
+                    rewritten = true;
+                }
+                if rewritten {
                     if shared_len != 0 {
                         slot.shared.header[offset..offset + entry.ip_len]
                             .copy_from_slice(&slot.bytes[offset..offset + entry.ip_len]);
@@ -817,23 +807,15 @@ impl Owner {
                 let (called, accepted) = match prepared {
                     Err(error) => (Err(error), false),
                     Ok(None) => {
-                        // Held while its next hop is resolved: not a
-                        // transmission and no backend call, so no
-                        // reservation deadline either (resolution
-                        // ends in success or Address Unreachable,
-                        // `release_unresolved`). Polled again at the
-                        // owner's cadence.
-                        entry.blocked = None;
-                        entry.not_before = now.saturating_add(1000);
-                        egress
-                            .scheduler
-                            .resolve(
-                                token,
-                                Outcome::Retry {
-                                    not_before: entry.not_before,
-                                },
-                            )
-                            .map_err(|_| EIO)?;
+                        // Held while its next hop is resolved: no deadline (`release_unresolved`).
+                        schedule_retry(
+                            &mut egress.scheduler,
+                            token,
+                            entry,
+                            None,
+                            now.saturating_add(1000),
+                            Some(None),
+                        )?;
                         continue;
                     }
                     Ok(Some((context, port, ticket, destination))) => {
@@ -921,20 +903,14 @@ impl Owner {
                         continue;
                     }
                     Err(error) => {
-                        entry.blocked = Some(error);
-                        entry
-                            .deadline
-                            .get_or_insert(now.saturating_add(self.reservation_timeout_us));
-                        entry.not_before = now.saturating_add(1000);
-                        egress
-                            .scheduler
-                            .resolve(
-                                token,
-                                Outcome::Retry {
-                                    not_before: entry.not_before,
-                                },
-                            )
-                            .map_err(|_| EIO)?;
+                        schedule_retry(
+                            &mut egress.scheduler,
+                            token,
+                            entry,
+                            Some((now, self.reservation_timeout_us)),
+                            now.saturating_add(1000),
+                            Some(Some(error)),
+                        )?;
                         continue;
                     }
                 };
@@ -989,19 +965,14 @@ impl Owner {
                     }
                     Ok(TxOutcome::WouldBlock | TxOutcome::Rejected) => {
                         let now = self.clock()?;
-                        entry
-                            .deadline
-                            .get_or_insert(now.saturating_add(self.reservation_timeout_us));
-                        entry.not_before = now.saturating_add(1000);
-                        egress
-                            .scheduler
-                            .resolve(
-                                token,
-                                Outcome::Retry {
-                                    not_before: entry.not_before,
-                                },
-                            )
-                            .map_err(|_| EIO)?;
+                        schedule_retry(
+                            &mut egress.scheduler,
+                            token,
+                            entry,
+                            Some((now, self.reservation_timeout_us)),
+                            now.saturating_add(1000),
+                            None,
+                        )?;
                     }
                     Err(error) if error.raw_os_error() == Some(EMSGSIZE) => {
                         let now = self.clock()?;
@@ -1349,7 +1320,7 @@ impl Owner {
             ..
         } = self;
         let host = host.as_mut().expect("host attached");
-        let link = Link {
+        let mut link = Link {
             ports,
             #[cfg(feature = "packet-test")]
             packets,
@@ -1387,12 +1358,8 @@ impl Owner {
                     frame[14..14 + packet.len()].copy_from_slice(packet);
                     backend.transmit_frame(None, (false, false), frame)
                 } else {
-                    #[cfg(feature = "packet-test")]
-                    if let Some(packets) = link.packets {
-                        return backend_outcome(&packets.transmit(packet));
-                    }
-                    match &mut link.ports[port].tun {
-                        Some(tun) => tun.transmit(packet),
+                    match link.transmit_ip(port, packet) {
+                        Some(res) => res,
                         None => return ntcp_host::BackendOutcome::NotSubmitted,
                     }
                 };
@@ -1474,6 +1441,13 @@ impl Link<'_> {
             _ => Err(ntcp_host::Error::Unsupported),
         }
     }
+    fn transmit_ip(&mut self, port: usize, bytes: &[u8]) -> Option<std::io::Result<TxOutcome>> {
+        #[cfg(feature = "packet-test")]
+        if let Some(packets) = self.packets {
+            return Some(packets.transmit(bytes));
+        }
+        self.ports[port].tun.as_mut().map(|tun| tun.transmit(bytes))
+    }
     // Scalar or zero-copy shared header/payload through `port`; Ethernet
     // timestamp fallback happens inside this one call.
     fn transmit(
@@ -1484,24 +1458,17 @@ impl Link<'_> {
         timestamp: Option<ntcp::TxTimestampToken>,
         sources: (bool, bool),
     ) -> std::io::Result<TxOutcome> {
-        let port = &mut self.ports[port];
         if !shared.payload.is_empty() {
-            return match &mut port.ethernet {
+            return match &mut self.ports[port].ethernet {
                 Some(backend) => backend.io.transmit_zero_copy(shared),
                 None => Err(std::io::Error::from_raw_os_error(EIO)),
             };
         }
-        if let Some(backend) = &mut port.ethernet {
+        if let Some(backend) = &mut self.ports[port].ethernet {
             return backend.transmit_frame(timestamp, sources, bytes);
         }
-        #[cfg(feature = "packet-test")]
-        if let Some(packets) = self.packets {
-            return packets.transmit(bytes);
-        }
-        match &mut port.tun {
-            Some(tun) => tun.transmit(bytes),
-            None => Err(std::io::Error::from_raw_os_error(EIO)),
-        }
+        self.transmit_ip(port, bytes)
+            .unwrap_or_else(|| Err(std::io::Error::from_raw_os_error(EIO)))
     }
 }
 // The backend's own statement mapped to the Host's outcome vocabulary. A
