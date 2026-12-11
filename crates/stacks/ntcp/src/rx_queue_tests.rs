@@ -691,12 +691,16 @@ fn wraps_trims_overlaps_and_reuses_read_credit() {
 //# in which it occurs.
 fn pending_fin_waits_for_gap_and_only_consumes_once() {
     let mut recv = Window::new(Seq(u32::MAX - 1), 8).unwrap();
+    assert!(recv.can_reset_start());
     let pending = recv.insert(Seq(0), b"cd", true);
     assert_eq!(pending.new_bytes, 2);
     assert!(pending.out_of_order);
     assert!(!pending.fin);
     assert!(!pending.advanced);
     assert_eq!(recv.fin_sequence, Some(Seq(2)));
+    assert!(recv.has_fin());
+    assert!(!recv.can_reset_start());
+    assert!(!recv.eof());
     assert!(!recv.insert(Seq(2), b"", true).fin);
     assert_eq!(recv.insert(Seq(2), b"ignored", false).new_bytes, 0);
     let completed = recv.insert(Seq(u32::MAX - 1), b"abXXtail", false);
@@ -705,6 +709,8 @@ fn pending_fin_waits_for_gap_and_only_consumes_once() {
     assert!(!completed.out_of_order);
     assert_eq!(recv.next(), Seq(3));
     assert!(recv.eof());
+    assert!(recv.has_fin());
+    assert!(!recv.can_reset_start());
     let duplicate = recv.insert(Seq(2), b"", true);
     assert!(duplicate.out_of_order);
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.4

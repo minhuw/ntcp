@@ -6310,6 +6310,17 @@ impl Endpoint {
             } else {
                 None
             };
+            debug_assert!(
+                !endpoint
+                    .hot_fast_path
+                    .get(index)
+                    .is_some_and(crate::HotFastPathConn::fast_ok)
+                    && !endpoint
+                        .fast_path_cold_meta
+                        .get(index)
+                        .is_some_and(|m| m.sync_pending),
+                "cold GRO input entered Connection::input_gro_run_in while slot {index} remained fast-armed or sync_pending"
+            );
             let committed = slot.connection.input_gro_run_in(
                 &mut endpoint.tx_pool,
                 now,
@@ -6520,6 +6531,17 @@ impl Endpoint {
         finish: bool,
     ) -> Result<InputDisposition, EndpointError> {
         debug_assert!(!PREDICTED || (segment.header.flags & SYN == 0 && received_options.is_none()));
+        debug_assert!(
+            !self
+                .hot_fast_path
+                .get(index)
+                .is_some_and(crate::HotFastPathConn::fast_ok)
+                && !self
+                    .fast_path_cold_meta
+                    .get(index)
+                    .is_some_and(|m| m.sync_pending),
+            "cold input entered Endpoint::input_connection_turn while slot {index} remained fast-armed or sync_pending"
+        );
         let reserved = self.slot_output_reserved(index);
         debug_assert_eq!(reserved, self.is_output_reserved(self.id(index)));
         if reserved {

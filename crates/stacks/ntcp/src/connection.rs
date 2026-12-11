@@ -17816,9 +17816,8 @@ impl Connection {
         if self.send.len() != 0
             || self.snd_una != self.snd_nxt
             || self.send_base != self.snd_una
-            || self.receive.has_data()
+            || !self.receive.can_reset_start()
             || self.receive.has_held_frames()
-            || self.receive.eof()
             || self.receive.has_sack_blocks()
             || self.receive.dsack_pending()
             || self.receive.has_pending_report()
@@ -17928,9 +17927,8 @@ impl Connection {
             || self.send.has_shared()
             || self.send.has_ptb_marks()
             || self.send.record_ends_after(0)
-            || self.receive.has_data()
+            || !self.receive.can_reset_start()
             || self.receive.has_held_frames()
-            || self.receive.eof()
             || self.receive.has_sack_blocks()
             || self.receive.dsack_pending()
             || self.receive.has_pending_report()
@@ -18134,9 +18132,8 @@ impl Connection {
         {
             return Some(R::RecoveryOrEcn);
         }
-        if self.receive.has_data()
+        if !self.receive.can_reset_start()
             || self.receive.has_held_frames()
-            || self.receive.eof()
             || self.receive.has_sack_blocks()
             || self.receive.dsack_pending()
             || self.receive.has_pending_report()
@@ -18337,9 +18334,8 @@ impl Connection {
         }
         // Empty receive queue and no active recovery, SACK, OOO, URG, ECN,
         // PMTUD, PTB, pacing, keepalive, cork, timestamps, or pending control work.
-        if self.receive.has_data()
+        if !self.receive.can_reset_start()
             || self.receive.has_held_frames()
-            || self.receive.eof()
             || self.receive.has_sack_blocks()
             || self.receive.dsack_pending()
             || self.receive.has_pending_report()
@@ -20142,6 +20138,11 @@ impl Connection {
     #[cfg(test)]
     pub(crate) fn fast_path_test_reset_start_predicates(&self) -> (usize, usize, bool, bool, bool) {
         self.receive.reset_start_predicates()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fast_path_test_receive_fin_state(&self) -> (bool, bool) {
+        (self.receive.has_fin(), self.receive.eof())
     }
 
     #[cfg(all(test, debug_assertions))]

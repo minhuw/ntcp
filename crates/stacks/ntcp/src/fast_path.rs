@@ -4818,6 +4818,8 @@ impl Endpoint {
         let mut updated_flags = hot.hot_flags;
         hot.snd_una = ack;
         let tx_wrapped = ack < old_snd_una;
+        // Retire `meta.snd_sml` per-ACK (not lazily at sync time) so live
+        // pipelined `minshall_blocked` checks cannot alias a 4 GiB-stale mark.
         if rem_flights == 0 || ack_seq.at_or_after(crate::seq::Seq(meta.snd_sml)) {
             meta.snd_sml = ack;
         }
@@ -5321,6 +5323,17 @@ impl Endpoint {
         if self.fast_path_live != 0 {
             return self.fast_path_ensure_cold_input_slow(index);
         }
+        debug_assert!(
+            !self
+                .hot_fast_path
+                .get(index)
+                .is_some_and(HotFastPathConn::fast_ok)
+                && !self
+                    .fast_path_cold_meta
+                    .get(index)
+                    .is_some_and(|m| m.sync_pending),
+            "fast_path_live == 0 while slot {index} remained fast-armed or sync_pending"
+        );
         true
     }
 
@@ -5330,10 +5343,24 @@ impl Endpoint {
         if self.hot_fast_path.get(index).is_some_and(HotFastPathConn::fast_ok) {
             self.fast_path_sync_to_cold_slot_cold(index, FastPathExitReason::EndpointColdInput);
         }
-        !self
+        let cold_owned = !self
             .fast_path_cold_meta
             .get(index)
-            .is_some_and(|m| m.sync_pending)
+            .is_some_and(|m| m.sync_pending);
+        if cold_owned {
+            // Enforce the cold-input sync invariant required for
+            // `RxQueue::can_reset_start()` at graduation to guarantee no later
+            // `reset_start` refusal on sync: after syncing to cold, the slot
+            // must no longer be fast-armed.
+            assert!(
+                !self
+                    .hot_fast_path
+                    .get(index)
+                    .is_some_and(HotFastPathConn::fast_ok),
+                "cold input passed fast_path_ensure_cold_input while slot {index} remained fast-armed after sync"
+            );
+        }
+        cold_owned
     }
 
     /// Cold helper keeping `fast_path_cold_meta`/`hot_fast_path` indexing and bounds checks
@@ -16039,6 +16066,307 @@ mod tests {
             HotFastPathConn::default(),
             (0, 0, false, true, false),
         );
+    }
+
+    #[test]
+    fn ooo_fin_only_blocks_fast_path_graduation_and_completes_cleanly() {
+        let (_client, mut server, _cid, sid, mut now) = establish_pair(true, false);
+        let idx = sid.index();
+        let slot = idx as u32;
+        let key = server_key();
+
+        // 1. Establish and graduate server onto `FAST_PATH_OK`.
+        server.fast_path_set_egress(sid, 1, 1480);
+        let hot0 = *server.fast_path_slot_hot(slot).unwrap();
+        assert!(hot0.fast_ok());
+        assert_eq!(server.fast_path_graduations(), 1);
+
+        let rcv0 = hot0.rcv_nxt;
+        let snd0 = hot0.snd_nxt;
+        let wnd = hot0.peer_wnd_wire;
+        let mut ts = hot0.ts_recent.wrapping_add(1);
+        let part1 = [0xA1u8; 32];
+        let part2 = [0xB2u8; 32];
+        let gap_len = (part1.len() + part2.len()) as u32;
+
+        // 2. An out-of-order FIN-only segment (`ACK|FIN` at `rcv0 + gap_len`, 0 payload)
+        //    must fall back from fast RX and exit `FAST_PATH_OK` via cold `input`.
+        now += 100;
+        let ooo_fin = build_client_segment(
+            rcv0.wrapping_add(gap_len),
+            snd0,
+            ACK | FIN,
+            wnd,
+            Some((ts, 0)),
+            &[],
+        );
+        assert!(matches!(
+            server.fast_path_rx_accept(slot, now as u32, key, &ooo_fin),
+            FastPathRxOutcome::SlowPath
+        ));
+        assert!(matches!(
+            server.fast_path_rx_accept_pipelined(slot, now as u32, key, &ooo_fin),
+            FastPathPipeRxOutcome::SlowPath(FastPathRxFallbackReason::HeaderFlagsOrOptions)
+        ));
+        assert!(server.fast_path_slot_hot(slot).unwrap().fast_ok());
+
+        server
+            .input(now, client_to_server_ip(), &ooo_fin)
+            .unwrap();
+        assert_eq!(server.state(sid).unwrap(), State::Established);
+        assert_eq!(
+            server.fast_path_exits()[FastPathExitReason::EndpointColdInput.index()],
+            1
+        );
+
+        // Drain the dupACK (`retire_empty_output` invokes `fast_path_try_arm_slot_if_armed`).
+        let dup_acks = drain_tx(&mut server, now);
+        assert!(!dup_acks.is_empty(), "OOO FIN-only must elicit a dupACK");
+
+        // 3. With `fin_sequence.is_some()` and `eof() == false`, EVERY graduation /
+        //    eligibility / reject-reason entry point MUST reject re-graduation.
+        let conn = &server.slots[idx].as_ref().unwrap().connection;
+        assert_eq!(conn.fast_path_test_receive_fin_state(), (true, false));
+        assert_eq!(
+            conn.fast_path_test_reset_start_predicates(),
+            (0, 0, true, false, false)
+        );
+        assert!(
+            !server.fast_path_slot_hot(slot).unwrap().fast_ok(),
+            "connection must NOT auto-re-graduate while RxQueue has pending fin_sequence"
+        );
+        assert_eq!(server.fast_path_graduations(), 1);
+        assert!(!server.fast_path_candidate_quick(sid));
+        assert!(!server.fast_path_candidate_bounded_quick(sid, 1460));
+        assert!(!server.fast_path_candidate_with_flights_quick(sid, 16, 16 * 1460));
+        assert!(!server.fast_path_candidate_with_flights_bounded_quick(sid, 16, 1460, 16 * 1460));
+        assert_eq!(
+            server.fast_path_diagnose_graduate_reject(sid, 0, 1460, 0, false),
+            FastPathGraduateRejectReason::ReceiveQueueOrSack
+        );
+        assert_eq!(
+            server.fast_path_diagnose_graduate_reject(sid, 16, 1460, 16 * 1460, true),
+            FastPathGraduateRejectReason::ReceiveQueueOrSack
+        );
+        let mut extracted = [FastPathExtractedFlight::default(); 4];
+        let mut payload_buf = [0u8; 4096];
+        assert!(
+            server
+                .fast_path_graduate_with_cold_flights(
+                    sid,
+                    1,
+                    1480,
+                    1460,
+                    &mut extracted,
+                    &mut payload_buf,
+                )
+                .is_none()
+        );
+        assert_eq!(
+            server.fast_path_conn_state(sid).unwrap().last_graduate_reject,
+            Some(FastPathGraduateRejectReason::ReceiveQueueOrSack)
+        );
+        server.fast_path_set_egress(sid, 1, 1480);
+        assert!(!server.fast_path_slot_hot(slot).unwrap().fast_ok());
+        assert_eq!(server.drop_counts()[crate::DropReason::FastPathRxRewind], 0);
+
+        // 4. Perform further cold RX, `read()`, cold TX, and peer ACK while the
+        //    OOO FIN is still pending (gap only half-filled). Without the fix,
+        //    auto-re-graduation followed by this cold input aborted the connection
+        //    with `DropReason::FastPathRxRewind` via `RxQueue::reset_start` refusal.
+        now += 100;
+        ts = ts.wrapping_add(1);
+        let seg1 = build_client_segment(rcv0, snd0, ACK | PSH, wnd, Some((ts, 0)), &part1);
+        server.input(now, client_to_server_ip(), &seg1).unwrap();
+        assert_eq!(server.state(sid).unwrap(), State::Established);
+        assert_eq!(server.drop_counts()[crate::DropReason::FastPathRxRewind], 0);
+
+        let mut read_buf = [0u8; 64];
+        assert_eq!(server.read(sid, &mut read_buf).unwrap(), part1.len());
+        assert_eq!(&read_buf[..part1.len()], &part1);
+
+        let reply = b"cold-reply-while-ooo-fin";
+        assert_eq!(server.write(sid, reply).unwrap(), reply.len());
+        let tx_reply = drain_tx(&mut server, now);
+        assert!(!tx_reply.is_empty());
+
+        now += 100;
+        ts = ts.wrapping_add(1);
+        let snd1 = snd0.wrapping_add(reply.len() as u32);
+        let ack_reply = build_client_segment(
+            rcv0.wrapping_add(part1.len() as u32),
+            snd1,
+            ACK,
+            wnd,
+            Some((ts, 0)),
+            &[],
+        );
+        server
+            .input(now, client_to_server_ip(), &ack_reply)
+            .unwrap();
+        let _ = drain_tx(&mut server, now);
+
+        let conn = &server.slots[idx].as_ref().unwrap().connection;
+        assert_eq!(server.state(sid).unwrap(), State::Established);
+        assert_eq!(conn.fast_path_test_receive_fin_state(), (true, false));
+        assert_eq!(
+            conn.fast_path_test_reset_start_predicates(),
+            (0, 0, true, false, false)
+        );
+        assert!(!server.fast_path_slot_hot(slot).unwrap().fast_ok());
+        assert!(!server.fast_path_candidate_quick(sid));
+        assert!(!server.fast_path_candidate_with_flights_quick(sid, 16, 16 * 1460));
+        assert_eq!(
+            server.fast_path_diagnose_graduate_reject(sid, 0, 1460, 0, false),
+            FastPathGraduateRejectReason::ReceiveQueueOrSack
+        );
+        assert_eq!(server.fast_path_graduations(), 1);
+        assert_eq!(server.drop_counts()[crate::DropReason::FastPathRxRewind], 0);
+
+        // 5. Deliver the remaining missing bytes in-order to close the gap up to
+        //    the recorded FIN and verify clean transition to `CloseWait` / `eof() == true`.
+        now += 100;
+        ts = ts.wrapping_add(1);
+        let seg2 = build_client_segment(
+            rcv0.wrapping_add(part1.len() as u32),
+            snd1,
+            ACK | PSH,
+            wnd,
+            Some((ts, 0)),
+            &part2,
+        );
+        server.input(now, client_to_server_ip(), &seg2).unwrap();
+        assert_eq!(server.state(sid).unwrap(), State::CloseWait);
+
+        now += 40_000;
+        let _ = server.on_timeout(now, 16).unwrap();
+        let fin_acks = drain_tx(&mut server, now);
+        let expected_ack = rcv0.wrapping_add(gap_len + 1);
+        assert!(
+            fin_acks.iter().any(|(ip, seg)| {
+                wire::parse_unchecked(*ip, seg)
+                    .is_ok_and(|p| p.header.acknowledgment == expected_ack)
+            }),
+            "server must ACK past the recorded FIN ({expected_ack:#x})"
+        );
+
+        assert_eq!(server.read(sid, &mut read_buf).unwrap(), part2.len());
+        assert_eq!(&read_buf[..part2.len()], &part2);
+        assert_eq!(server.read(sid, &mut read_buf).unwrap(), 0);
+
+        let conn = &server.slots[idx].as_ref().unwrap().connection;
+        assert_eq!(server.state(sid).unwrap(), State::CloseWait);
+        assert_eq!(conn.fast_path_test_receive_fin_state(), (true, true));
+        assert!(!server.fast_path_slot_hot(slot).unwrap().fast_ok());
+        assert!(!server.fast_path_candidate_quick(sid));
+        assert_eq!(
+            server.fast_path_diagnose_graduate_reject(sid, 0, 1460, 0, false),
+            FastPathGraduateRejectReason::NotEstablishedOrClosing
+        );
+        assert_eq!(server.fast_path_graduations(), 1);
+        assert_eq!(server.drop_counts()[crate::DropReason::FastPathRxRewind], 0);
+        assert_eq!(conn.fast_path_test_last_rewind_abort_route(), None);
+        assert_eq!(conn.close_reason(), None);
+    }
+
+    #[test]
+    fn unread_cold_data_blocks_fast_path_graduation_and_rearms_after_read() {
+        let (_client, mut server, _cid, sid, mut now) = establish_pair(true, false);
+        let idx = sid.index();
+        let slot = idx as u32;
+
+        // 1. Establish and graduate server onto `FAST_PATH_OK`.
+        server.fast_path_set_egress(sid, 1, 1480);
+        let hot0 = *server.fast_path_slot_hot(slot).unwrap();
+        assert!(hot0.fast_ok());
+        assert_eq!(server.fast_path_graduations(), 1);
+
+        let rcv0 = hot0.rcv_nxt;
+        let snd0 = hot0.snd_nxt;
+        let wnd = hot0.peer_wnd_wire;
+        let ts = hot0.ts_recent.wrapping_add(1);
+        let payload = [0x5Au8; 48];
+
+        // 2. Deliver an in-order cold segment via `Endpoint::input`: it must sync
+        //    to cold first (`EndpointColdInput`) and leave 48 unread in-order bytes
+        //    in `receive` (`can_reset_start() == false`, Route 3a predicate isolated).
+        now += 100;
+        let seg = build_client_segment(rcv0, snd0, ACK | PSH, wnd, Some((ts, 0)), &payload);
+        server.input(now, client_to_server_ip(), &seg).unwrap();
+        assert_eq!(server.state(sid).unwrap(), State::Established);
+        assert_eq!(
+            server.fast_path_exits()[FastPathExitReason::EndpointColdInput.index()],
+            1
+        );
+        // Drain any quick-ACK (`retire_empty_output` attempts re-graduation).
+        let _ = drain_tx(&mut server, now);
+
+        // 3. With unread in-order data in `receive`, EVERY graduation / eligibility /
+        //    reject-reason entry point MUST reject re-graduation.
+        let conn = &server.slots[idx].as_ref().unwrap().connection;
+        assert_eq!(
+            conn.fast_path_test_reset_start_predicates(),
+            (48, 0, false, false, true)
+        );
+        assert!(
+            !server.fast_path_slot_hot(slot).unwrap().fast_ok(),
+            "connection must NOT re-graduate while RxQueue has unread in-order data"
+        );
+        assert_eq!(server.fast_path_graduations(), 1);
+        assert!(!server.fast_path_candidate_quick(sid));
+        assert!(!server.fast_path_candidate_bounded_quick(sid, 1460));
+        assert!(!server.fast_path_candidate_with_flights_quick(sid, 16, 16 * 1460));
+        assert!(!server.fast_path_candidate_with_flights_bounded_quick(sid, 16, 1460, 16 * 1460));
+        assert_eq!(
+            server.fast_path_diagnose_graduate_reject(sid, 0, 1460, 0, false),
+            FastPathGraduateRejectReason::ReceiveQueueOrSack
+        );
+        assert_eq!(
+            server.fast_path_diagnose_graduate_reject(sid, 16, 1460, 16 * 1460, true),
+            FastPathGraduateRejectReason::ReceiveQueueOrSack
+        );
+        let mut extracted = [FastPathExtractedFlight::default(); 4];
+        let mut payload_buf = [0u8; 4096];
+        assert!(
+            server
+                .fast_path_graduate_with_cold_flights(
+                    sid,
+                    1,
+                    1480,
+                    1460,
+                    &mut extracted,
+                    &mut payload_buf,
+                )
+                .is_none()
+        );
+        assert_eq!(
+            server.fast_path_conn_state(sid).unwrap().last_graduate_reject,
+            Some(FastPathGraduateRejectReason::ReceiveQueueOrSack)
+        );
+        server.fast_path_set_egress(sid, 1, 1480);
+        assert!(!server.fast_path_slot_hot(slot).unwrap().fast_ok());
+        assert_eq!(server.drop_counts()[crate::DropReason::FastPathRxRewind], 0);
+
+        // 4. Drain the unread cold data via `read()` and verify clean re-graduation.
+        let mut read_buf = [0u8; 64];
+        assert_eq!(server.read(sid, &mut read_buf).unwrap(), payload.len());
+        assert_eq!(&read_buf[..payload.len()], &payload);
+
+        let hot1 = *server.fast_path_slot_hot(slot).unwrap();
+        assert!(
+            hot1.fast_ok(),
+            "connection must re-graduate cleanly after read() drains unread data"
+        );
+        assert_eq!(hot1.rcv_nxt, rcv0.wrapping_add(payload.len() as u32));
+        assert_eq!(server.fast_path_graduations(), 2);
+        assert_eq!(server.drop_counts()[crate::DropReason::FastPathRxRewind], 0);
+        let conn = &server.slots[idx].as_ref().unwrap().connection;
+        assert_eq!(
+            conn.fast_path_test_reset_start_predicates(),
+            (0, 0, false, false, false)
+        );
+        assert_eq!(conn.fast_path_test_last_rewind_abort_route(), None);
+        assert_eq!(conn.close_reason(), None);
     }
 
     #[test]

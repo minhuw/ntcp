@@ -536,8 +536,24 @@ impl RxQueue {
         self.entries = 0;
     }
 
+    /// Single source of truth for whether `RxQueue::reset_start` will accept
+    /// advancing `read_base` on the next fast→cold sync.
+    ///
+    /// Shared directly between `reset_start` and the four fast-path graduation
+    /// predicates so graduation and sync cannot drift apart. Because
+    /// graduation checks this at arm time while `reset_start` runs at the next
+    /// cold sync, sharing this predicate is sufficient only together with the
+    /// cold-input sync invariant (`Endpoint::fast_path_ensure_cold_input` and
+    /// the post-sync assert at cold-input entry): no cold ingress may mutate
+    /// `receive` (adding data or recording `fin_sequence`) while a slot is
+    /// still fast-armed or `sync_pending`.
+    pub(crate) fn can_reset_start(&self) -> bool {
+        debug_assert!(!self.eof || self.fin_sequence.is_some());
+        self.fin_sequence.is_none() && !self.has_data() && self.deferred_syn.is_none()
+    }
+
     pub(crate) fn reset_start(&mut self, start: Seq) -> Result<(), ()> {
-        if self.fin_sequence.is_some() || self.has_data() || self.deferred_syn.is_some() {
+        if !self.can_reset_start() {
             return Err(());
         }
         self.read_base = start;
@@ -591,6 +607,12 @@ impl RxQueue {
 
     pub(crate) fn eof(&self) -> bool {
         self.eof
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_fin(&self) -> bool {
+        debug_assert!(!self.eof || self.fin_sequence.is_some());
+        self.fin_sequence.is_some()
     }
 
     // Call once on the raw packet, before trimming or inserting; insertion must not
