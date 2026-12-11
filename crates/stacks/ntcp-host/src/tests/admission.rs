@@ -1,5 +1,4 @@
 use super::*;
-use std::println;
 
 // Counts provider transactions while delegating to the real Host authority.
 struct Counting<'a> {
@@ -111,7 +110,6 @@ fn rejected_managed_syns_prepare_no_path_and_valid_syn_still_establishes() {
             };
             let tcp = syn(ip, 40000 + index as u16);
             let (result, prepared) = core_input(&mut b, 1, ip, &tcp);
-            println!("core SYN from {source}: {result:?}, provider prepares {prepared}");
             assert_eq!(result, Ok(ntcp::InputDisposition::Dropped));
             assert_eq!(prepared, 0);
             if !v6 {
@@ -124,7 +122,6 @@ fn rejected_managed_syns_prepare_no_path_and_valid_syn_still_establishes() {
                     12,
                     None,
                 );
-                println!("framed SYN from {source}: {host:?}");
                 assert_eq!(host, Ok(ntcp::InputDisposition::Dropped));
             }
             assert_eq!(usage(&b.0), before);
@@ -173,7 +170,6 @@ fn full_endpoint_backlog_or_uncollected_bindings_do_not_turn_admissible_syns_int
         let before = usage(&b.0);
         let (ip, tcp, frame) = request(&mut a, second, &cfg, 5000);
         let (result, prepared) = core_input(&mut b, 6000, ip, &tcp);
-        println!("{case}: {result:?}, provider prepares {prepared}");
         assert_eq!(result, Ok(ntcp::InputDisposition::Dropped));
         assert_eq!(prepared, 0);
         assert_eq!(
@@ -225,7 +221,6 @@ fn full_endpoint_backlog_or_uncollected_bindings_do_not_turn_admissible_syns_int
         12,
         None,
     );
-    println!("uncollected bindings: {result:?}");
     assert_eq!(result, Ok(ntcp::InputDisposition::Processed));
     assert_eq!(b.0.binding_count(), 1);
     let mut now = 10;
@@ -308,7 +303,6 @@ fn managed_syn_without_a_path_to_answer_is_a_listen_drop() {
             destination: remote.ip(),
         };
         let (result, prepared) = core_input(&mut b, 1, ip, &syn(ip, local.port()));
-        println!("unrouted SYN v6={v6}: {result:?}");
         assert_eq!(
             result,
             Err(ManagedError::Provider(Error::Path(path::Error::NoRoute)))
@@ -344,7 +338,6 @@ fn managed_active_open_keeps_endpoint_admission_errors_and_reserves_no_route_for
             FastOpenClientPolicy::ApplicationProtected,
             &mut a.0,
         );
-        println!("unowned source v6={v6}: {ordinary:?} / {fast_open:?}");
         assert_eq!(
             ordinary,
             Err(ManagedError::Endpoint(EndpointError::InvalidAddress))
@@ -363,7 +356,6 @@ fn managed_active_open_keeps_endpoint_admission_errors_and_reserves_no_route_for
         a.0.remove_route(route).unwrap();
         let unrouted =
             a.1.connect_with_path_provider(2, local, remote, options(&cfg, 24), &mut a.0);
-        println!("unrouted owned source v6={v6}: {unrouted:?}");
         assert_eq!(
             unrouted,
             Err(ManagedError::Provider(Error::Path(path::Error::NoRoute)))

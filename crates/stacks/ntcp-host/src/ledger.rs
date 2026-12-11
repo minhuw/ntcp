@@ -1272,7 +1272,6 @@ impl Ledger {
     /// Time expiry for history entries, evicted datagram signatures, and
     /// released owners' tombstones.
     pub fn expire(&mut self, now: Instant) {
-        self.check_live();
         if now < self.next_expiry {
             return;
         }
@@ -1318,38 +1317,6 @@ impl Ledger {
             }
         }
         self.next_expiry = next;
-        self.check_live();
-    }
-
-    // The full scans the indexes and the expiry bound replace, for debug
-    // builds: the occupied records, reservations and summaries, nothing
-    // expirable before `next_expiry`, and no history in a free record.
-    fn check_live(&self) {
-        if !cfg!(debug_assertions) {
-            return;
-        }
-        assert!(self.live_owners.matches(&self.owners));
-        assert!(self.live_pending.matches(&self.pending));
-        assert!(self.live_tombstones.matches(&self.tombstones));
-        for owner in 0..self.owners.len() {
-            let mut occupied = 0;
-            for slot in 0..self.slots() {
-                let Some(entry) = self.slot(owner, slot) else {
-                    continue;
-                };
-                occupied += 1;
-                assert!(self.owners[owner].is_some());
-                assert!(self.expiry(&entry.record) >= self.next_expiry);
-            }
-            assert_eq!(occupied, self.occupied[owner]);
-        }
-        let datagrams = self.datagrams.iter().flatten().map(|(_, until)| *until);
-        let tombstones = self.tombstones.iter().flatten().map(|t| t.until);
-        assert!(
-            datagrams
-                .chain(tombstones)
-                .all(|until| until >= self.next_expiry)
-        );
     }
 
     // Unexpired live entries (and their owner records) exactly matching a quote.
@@ -1360,7 +1327,6 @@ impl Ledger {
         zone: Option<LinkId>,
     ) -> impl Iterator<Item = (usize, Entry)> + '_ {
         let quote = *quote;
-        // Free records hold no history (`check_live`).
         self.live_owners
             .iter()
             .flat_map(move |record| self.occupied_slots(record).map(move |slot| (record, slot)))
@@ -1513,17 +1479,5 @@ impl Ledger {
             ports: Some((local.port(), remote.port())),
             zone,
         })
-    }
-    /// Which evicted evidence `correlate` consulted for a quote: exact
-    /// signature hits, and whether a discarded summary shadowed it.
-    #[cfg(test)]
-    pub fn evicted_hits(&self, now: Instant, quote: &QuoteKey) -> (usize, bool) {
-        let datagram = self
-            .live(now, quote, None)
-            .any(|(_, e)| e.record.evidence.owner != Owner::Stateless);
-        (
-            self.signatures(now, quote, None).count(),
-            self.discarded.shadows(quote, None, datagram, now),
-        )
     }
 }

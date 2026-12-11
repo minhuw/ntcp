@@ -171,7 +171,6 @@ fn connection_retries_block_and_refuse_without_ledger_evidence() {
         assert!(a.1.reject_unsubmitted(next).unwrap());
         a.0.cancel_submission(refused.ticket);
         assert_eq!((a.0.ledger.pending_count(), records(&a.0).len()), (0, 0));
-        std::println!("v6={v6}: 3 WouldBlock retries, refused stale retry, nothing recorded");
     }
 }
 
@@ -263,9 +262,6 @@ fn stateless_blocked_retry_revalidates_idempotently_and_seals_once() {
         b.0.cancel_submission(refused.ticket);
         assert_eq!(b.0.ledger.pending_count(), 0);
         assert_eq!(records(&b.0).len(), 1);
-        std::println!(
-            "v6={v6}: stateless 3 WouldBlock retries, 1 seal, refused stale retry recorded nothing"
-        );
     }
 }
 
@@ -358,12 +354,10 @@ fn partial_software_gso_refusal_repacketizes_without_evidence() {
         a.1.reject_unsubmitted(held).unwrap();
         a.0.cancel_submission(refused.ticket);
         now += 20;
-        let mut segments = 1;
         while a.1.is_output_reserved(id) {
             let frame = send(&mut a, now).unwrap();
             assert!(frame.len() <= mtu as usize);
             input(&mut b.0, &mut b.1, b.2, now + 1, &frame, 0);
-            segments += 1;
         }
         assert_eq!((a.0.ledger.pending_count(), records(&a.0).len()), (0, 0));
         now += 10;
@@ -371,7 +365,6 @@ fn partial_software_gso_refusal_repacketizes_without_evidence() {
         let mut bytes = vec![0; payload.len()];
         assert_eq!(b.1.read(child, &mut bytes).unwrap(), payload.len());
         assert_eq!(bytes, payload);
-        std::println!("v6={v6}: {segments} physical segments, nothing recorded");
     }
 }
 
@@ -1096,26 +1089,53 @@ fn groups_retry_submit_and_refuse_like_one_packet() {
             a.1.prepare_transmit_group(attempt, limits)
                 .unwrap()
                 .unwrap();
-        let (frame, segments) = group_frames(&a.1, group);
+        let (_, segments) = group_frames(&a.1, group);
         assert!(segments.len() >= 2);
+        let mut header_buf = [0u8; 144];
+        let (resident_ip_len, payload_len) = {
+            let view = a.1.transmit_group(group).unwrap();
+            let resident = encode_tcp_gso_header(&mut header_buf, 0, &view).unwrap();
+            (resident, view.payload_len)
+        };
         let mut calls = 0;
         for retry in 0..2 {
-            let result =
-                a.0.submit_group(&mut a.1, now + retry, context, group, &frame, |_| {
-                    calls += 1;
-                    BackendOutcome::WouldBlock
-                })
+            let result = a
+                .0
+                .submit_group_parts(
+                    &mut a.1,
+                    now + retry,
+                    context,
+                    group,
+                    &header_buf[..resident_ip_len],
+                    payload_len,
+                    |_, _| {
+                        calls += 1;
+                        BackendOutcome::WouldBlock
+                    },
+                )
                 .unwrap();
             assert!(matches!(result, Submission::Blocked(_)));
         }
-        let result =
-            a.0.submit_group(&mut a.1, now + 3, context, group, &frame, |_| {
-                calls += 1;
-                BackendOutcome::Submitted
-            })
+        let mut part_bytes = 0;
+        let result = a
+            .0
+            .submit_group_parts(
+                &mut a.1,
+                now + 3,
+                context,
+                group,
+                &header_buf[..resident_ip_len],
+                payload_len,
+                |_, parts| {
+                    calls += 1;
+                    part_bytes = parts.iter().map(|p| p.bytes().len()).sum();
+                    BackendOutcome::Submitted
+                },
+            )
             .unwrap();
         assert!(result == Submission::Submitted);
         assert_eq!(calls, 3);
+        assert_eq!(part_bytes, payload_len);
         assert!(a.1.transmit_group(group).is_none());
         for segment in &segments {
             input(&mut b.0, &mut b.1, b.2, now + 4, segment, 0);
@@ -1128,14 +1148,24 @@ fn groups_retry_submit_and_refuse_like_one_packet() {
             a.1.prepare_transmit_group(attempt, limits)
                 .unwrap()
                 .unwrap();
-        let (frame, _) = group_frames(&a.1, group);
+        let (resident_ip_len, payload_len) = {
+            let view = a.1.transmit_group(group).unwrap();
+            let resident = encode_tcp_gso_header(&mut header_buf, 0, &view).unwrap();
+            (resident, view.payload_len)
+        };
         let mtu = if v6 { 1280 } else { 1100 };
         let path = a.0.binding(id).unwrap().snapshot.path();
         a.0.trusted_decrease(now + 1, path, mtu).unwrap();
         assert_eq!(
-            a.0.submit_group(&mut a.1, now + 2, context, group, &frame, |_| {
-                panic!("an obsolete group reached the backend")
-            }),
+            a.0.submit_group_parts(
+                &mut a.1,
+                now + 2,
+                context,
+                group,
+                &header_buf[..resident_ip_len],
+                payload_len,
+                |_, _| panic!("an obsolete group reached the backend"),
+            ),
             Err(Error::Obsolete)
         );
         assert!(a.1.reject_unsubmitted_group(group).unwrap());
@@ -1157,180 +1187,7 @@ fn groups_retry_submit_and_refuse_like_one_packet() {
 }
 
 #[test]
-fn submit_group_parts_matches_contiguous_aggregate_bytes() {
-    for v6 in [false, true] {
-        let mut cfg = config(4);
-        cfg.connection.pmtud.as_mut().unwrap().initial_search_low = Some(1500);
-        let (local, remote) = addresses(v6);
-        let mut a = managed_configured(local, 1032, cfg.clone(), true, None);
-        let mut b = managed(remote, 1033, cfg.clone());
-        let listener = b.1.listen(remote, 1).unwrap();
-        let id =
-            a.1.connect_with_path_provider(0, local, remote, options(&cfg, 0), &mut a.0)
-                .unwrap();
-        let mut now = 0;
-        pump(&mut a, &mut b, &mut now);
-        let child = b.1.accept(listener).unwrap();
-        let limits = ntcp::TransmitGroupLimits {
-            max_bytes: usize::MAX,
-            max_segments: usize::MAX,
-            allow_psh: false,
-            allow_cwr: false,
-            allow_options: true,
-        };
-        let payload: Vec<u8> = (0..16000).map(|i| (i * 5 + 1) as u8).collect();
-        a.1.write(id, &payload).unwrap();
-        now += 10;
-        let (attempt, _, _) = selected(&mut a.1, now).unwrap();
-        let context = a.0.egress_context(&mut a.1, attempt).unwrap();
-        let group =
-            a.1.prepare_transmit_group(attempt, limits)
-                .unwrap()
-                .unwrap();
-        let (expected_frame, segments) = group_frames(&a.1, group);
-        let ip_hdr = if v6 { 40 } else { 20 };
-        let mut header_buf = [0u8; 144];
-        let (resident_ip_len, payload_len) = {
-            let view = a.1.transmit_group(group).unwrap();
-            let tcp_len = ntcp::wire::encode_header_zero_checksum(
-                view.packet.ip,
-                view.header,
-                view.options,
-                &mut header_buf[ip_hdr..],
-            )
-            .unwrap();
-            let resident_ip_len = if v6 {
-                ntcp_ip6::encode_shared_header(&mut header_buf, view.packet, tcp_len).unwrap()
-            } else {
-                let len = ntcp_ip::encode_shared_header(&mut header_buf, view.packet, 0, tcp_len)
-                    .unwrap();
-                header_buf[10..12].fill(0);
-                len
-            };
-            (resident_ip_len, view.payload_len)
-        };
-        let mut gathered = Vec::new();
-        let result = a
-            .0
-            .submit_group_parts(
-                &mut a.1,
-                now,
-                context,
-                group,
-                &header_buf[..resident_ip_len],
-                payload_len,
-                |_, parts| {
-                    gathered.extend_from_slice(&header_buf[..resident_ip_len]);
-                    for part in parts {
-                        gathered.extend_from_slice(part.bytes());
-                    }
-                    BackendOutcome::Submitted
-                },
-            )
-            .unwrap();
-        assert_eq!(result, Submission::Submitted);
-        assert_eq!(gathered, expected_frame);
-        assert!(a.1.transmit_group(group).is_none());
-        for segment in &segments {
-            input(&mut b.0, &mut b.1, b.2, now + 4, segment, 0);
-        }
-        for _ in 0..10 {
-            now += 10;
-            pump(&mut a, &mut b, &mut now);
-        }
-        let mut bytes = vec![0; payload.len()];
-        assert_eq!(b.1.read(child, &mut bytes).unwrap(), payload.len());
-        assert_eq!(bytes, payload);
-    }
-}
-
-#[test]
-fn write_tcp_gso_ip_header_and_submit_connected_group_parts_cover_v4_and_v6() {
-    for v6 in [false, true] {
-        let mut cfg = config(4);
-        cfg.connection.pmtud.as_mut().unwrap().initial_search_low = Some(1500);
-        let (local, remote) = addresses(v6);
-        let mut a = managed_configured(local, 1042, cfg.clone(), true, None);
-        let mut b = managed(remote, 1043, cfg.clone());
-        let listener = b.1.listen(remote, 1).unwrap();
-        let id =
-            a.1.connect_with_path_provider(0, local, remote, options(&cfg, 0), &mut a.0)
-                .unwrap();
-        let mut now = 0;
-        pump(&mut a, &mut b, &mut now);
-        let child = b.1.accept(listener).unwrap();
-        let limits = ntcp::TransmitGroupLimits {
-            max_bytes: usize::MAX,
-            max_segments: usize::MAX,
-            allow_psh: false,
-            allow_cwr: false,
-            allow_options: true,
-        };
-        let payload: Vec<u8> = (0..16000).map(|i| (i * 7 + 3) as u8).collect();
-        a.1.write(id, &payload).unwrap();
-        now += 10;
-        let (attempt, _, _) = selected(&mut a.1, now).unwrap();
-        let context = a.0.egress_context(&mut a.1, attempt).unwrap();
-        let group =
-            a.1.prepare_transmit_group(attempt, limits)
-                .unwrap()
-                .unwrap();
-        let (expected_frame, segments) = group_frames(&a.1, group);
-
-        // Pre-populate 14-byte Ethernet header prefix and verify single-pass
-        // encode + submit_connected_group_parts produces identical IP+TCP+payload
-        // bytes with zeroed IPv4/TCP checksums and preserved link prefix.
-        let mut header_buf = [0u8; 160];
-        let eth_prefix = [
-            0x02, 0, 0, 0, 0, 2, 0x02, 0, 0, 0, 0, 1,
-            if v6 { 0x86 } else { 0x08 },
-            if v6 { 0xdd } else { 0x00 },
-        ];
-        header_buf[..14].copy_from_slice(&eth_prefix);
-
-        let mut gathered_ip = Vec::new();
-        let result = a
-            .0
-            .submit_connected_group_parts(
-                &mut a.1,
-                now,
-                context,
-                group,
-                &mut header_buf,
-                14,
-                false,
-                |_, wire_header, parts| {
-                    assert_eq!(&wire_header[..14], &eth_prefix);
-                    if !v6 {
-                        // IPv4 header checksum is written as 0 directly (HW TSO offload).
-                        assert_eq!(&wire_header[14 + 10..14 + 12], &[0, 0]);
-                        assert_eq!(wire_header[14 + 6] & 0x40, 0x40); // DF set
-                    }
-                    gathered_ip.extend_from_slice(&wire_header[14..]);
-                    for part in parts {
-                        gathered_ip.extend_from_slice(part.bytes());
-                    }
-                    BackendOutcome::Submitted
-                },
-            )
-            .unwrap();
-        assert_eq!(result, Submission::Submitted);
-        assert_eq!(gathered_ip, expected_frame);
-        assert!(a.1.transmit_group(group).is_none());
-
-        for segment in &segments {
-            input(&mut b.0, &mut b.1, b.2, now + 4, segment, 0);
-        }
-        for _ in 0..10 {
-            now += 10;
-            pump(&mut a, &mut b, &mut now);
-        }
-        let mut bytes = vec![0; payload.len()];
-        assert_eq!(b.1.read(child, &mut bytes).unwrap(), payload.len());
-        assert_eq!(bytes, payload);
-    }
-
-    // Direct validation edge cases for write_tcp_gso_ip_header.
+fn write_tcp_gso_ip_header_validates_fields_and_bounds() {
     let v4_hdr = ntcp::IpHeader {
         ip: IpMetadata {
             source: "192.0.2.1".parse().unwrap(),

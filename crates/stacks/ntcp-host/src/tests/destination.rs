@@ -236,9 +236,6 @@ fn tcp_receives_every_option_recorded_once_for_whole_and_reassembled_datagrams()
             pump(&mut b, &mut a, &mut now);
         }
         assert_eq!(a.0.reassembly_counters().completed, 4);
-        std::println!(
-            "interpretation={interpretation}: TCP received {expected:?} once per datagram"
-        );
     }
 }
 

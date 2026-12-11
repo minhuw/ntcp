@@ -237,7 +237,6 @@ fn identical_link_local_pairs_on_two_links_are_separate_connections() {
     assert!(ScopedTuple::new(tuple(), None).is_none());
     let (local, remote) = addresses(true);
     assert!(ScopedTuple::new(Tuple { local, remote }, Some(a.2[0].link())).is_none());
-    std::println!("two links: {ids:?} established on the same link-local tuple");
 }
 
 //= https://www.rfc-editor.org/rfc/rfc8201#section-5.2
@@ -289,7 +288,6 @@ fn ptb_lowers_only_the_link_whose_submission_it_quotes() {
     for id in ids {
         assert_eq!(a.0.binding(id).unwrap().snapshot.first_hop_mtu(), 1500);
     }
-    std::println!("PTB on {link:?} lowered only {owner:?}; {sibling:?} keeps its estimate");
 }
 
 // Lossy history is scoped like exact records: the discarded summary of a
@@ -383,10 +381,6 @@ fn discarded_history_of_one_link_leaves_the_other_links_ptb_attributable() {
             .owner
             .is_some()
     );
-    std::println!(
-        "link 1 summary discarded after {} closed flows; link 0 PTB still attributable",
-        sent.len()
-    );
 }
 
 #[test]
@@ -443,7 +437,6 @@ fn wildcard_listener_children_carry_their_arrival_link_and_exact_scope_wins() {
         );
         assert_eq!(server.0.binding(child).unwrap().snapshot.key().link(), zone);
     }
-    std::println!("wildcard child {first:?} on link 0; exact child {second:?} on link 1");
 }
 
 // Identical exact link-local listeners on two links coexist in one
@@ -561,7 +554,7 @@ fn removed_and_replaced_links_reject_stale_ingress_feedback_and_opens() {
         )))
     );
     let before = a.1.state(ids[0]);
-    let result = a.0.input_ip(
+    let _ = a.0.input_ip(
         &mut a.1,
         replacement,
         now + 14,
@@ -570,7 +563,6 @@ fn removed_and_replaced_links_reject_stale_ingress_feedback_and_opens() {
         0,
         None,
     );
-    std::println!("old-zone data on the replacement link: {result:?}");
     assert_eq!(a.1.state(ids[0]), before);
     assert_eq!(
         a.1.scoped_connection_id(ScopedTuple::new(tuple(), Some(replacement.link())).unwrap()),
@@ -718,7 +710,6 @@ fn fast_open_cookies_and_peer_mss_are_learned_per_link() {
             .has_fast_open_cookie(now + 10, "fe80::1".parse().unwrap(), "fe80::2".parse().unwrap())
             .unwrap()
     );
-    std::println!("early data with the learned cookie: link 0 {first}, link 1 {second}");
 }
 
 #[test]
@@ -804,7 +795,6 @@ fn time_wait_reuse_stays_within_its_scoped_identity() {
     assert_ne!(reused, old);
     assert_eq!(server.1.scoped_connection_id(zoned(&server, 0)), Some(reused));
     assert_eq!(server.1.scoped_connection_id(zoned(&server, 1)), Some(beside));
-    std::println!("TIME-WAIT {old:?} replaced by {reused:?}; link 1 connection {beside:?} kept");
 }
 
 // A client's first SYN for the shared link-local tuple.
@@ -860,7 +850,6 @@ fn stateless_resets_to_link_local_peers_leave_on_their_arrival_link() {
         assert!(emit_on(&mut server, now + 4).is_none());
     }
     assert_eq!(server.1.undeliverable_control_replies(), 0);
-    std::println!("RSTs for identical link-local SYNs left on their arrival links");
 }
 
 #[test]
@@ -931,7 +920,6 @@ fn stateless_reset_queued_before_its_link_is_replaced_is_dropped_and_counted() {
     let (link, frame) = emit_on(&mut server, 14).unwrap();
     assert_eq!(link, replacement.link());
     assert_reset_for(&syn, &frame);
-    std::println!("reply for the replaced link dropped once; replacement link answered");
 }
 
 #[test]

@@ -257,13 +257,6 @@ pub(crate) struct Udp {
 const UNSPECIFIED: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
 
 impl Udp {
-    // Each flow holding a path, by slot, with its client.
-    pub(crate) fn clients(&self) -> impl Iterator<Item = (usize, ntcp_path::ClientId)> + '_ {
-        self.slots
-            .iter()
-            .enumerate()
-            .filter_map(|(slot, s)| Some((slot, s.flow.as_ref()?.path?.client)))
-    }
     pub fn new(limits: UdpLimits) -> Result<Self, Error> {
         if limits.flows != 0
             && (limits.receive_datagrams == 0
@@ -559,145 +552,28 @@ impl Host {
         packet: &mut [u8],
         submit: impl FnOnce(UdpEgress, &[u8]) -> BackendOutcome,
     ) -> Result<UdpSent, UdpSendError> {
-        self.check_endpoint(endpoint)?;
-        let flow = self.udp.flow(id)?;
-        let remote = match (flow.remote, remote) {
-            (Some(fixed), None) => fixed,
-            (Some(fixed), Some(remote)) if fixed == remote => fixed,
-            (None, Some(remote)) => remote,
-            _ => return Err(Error::InvalidContext.into()),
-        };
-        if remote.port() == 0
-            || !supported(remote)
-            || !admits_remote(endpoint, flow, remote.ip())
-        {
-            return Err(Error::from(EndpointError::InvalidAddress).into());
-        }
-        let (prepared, limits) = self.udp_path(id.slot, flow, remote.ip())?;
-        let snapshot = prepared.snapshot;
-        let ipv4 = remote.is_ipv4();
-        let plan = self.header_plan(snapshot.key())?;
-        let header = plan.len;
-        let overhead = header + ntcp_ip::UDP_HEADER;
-        let max_payload = limits.max_payload;
-        if payload.len() > max_payload {
-            return Err(UdpSendError::TooBig { max_payload });
-        }
-        let len = overhead + payload.len();
-        let packet = packet.get_mut(..len).ok_or(Error::Capacity)?;
-        packet[overhead..].copy_from_slice(payload);
-        let ip = IpMetadata {
-            source: flow.local.ip(),
-            destination: remote.ip(),
-        };
-        let (dscp, hop_limit) = (flow.options.dscp, flow.options.hop_limit);
-        let encoded = if ipv4 {
-            ntcp_ip::encode_udp(
-                packet,
-                ntcp_ip::Header {
-                    ip,
-                    hop_limit,
-                    dscp,
-                    ecn: 0,
-                    ipv4_options: Default::default(),
-                },
-                flow.local.port(),
-                remote.port(),
-                payload.len(),
-                0,
-            )
-        } else {
-            ntcp_ip6::encode_udp_routed(
-                packet,
-                ntcp_ip6::Header {
-                    ip,
-                    hop_limit,
-                    dscp,
-                    ecn: 0,
-                },
-                plan.segments,
-                flow.local.port(),
-                remote.port(),
-                payload.len(),
-            )
-        };
-        if encoded.map_err(Error::Codec)? != len {
-            return Err(Error::Obsolete.into());
-        }
-        let udp = &packet[header..];
-        let owner = Owner::Datagram {
-            flow: id.slot,
-            generation: id.generation,
-        };
-        let evidence = Evidence {
-            link: snapshot.key().link(),
-            path: snapshot.path(),
-            owner,
-            source: ip.source,
-            destination: ip.destination,
-            dscp,
-            header_len: header as u32,
-            packet_len: len as u32,
-            protocol: ntcp_ip::PROTOCOL_UDP,
-            transport: Selector::Udp {
-                source_port: flow.local.port(),
-                destination_port: remote.port(),
-                length: u16::from_be_bytes([udp[4], udp[5]]),
-                checksum: u16::from_be_bytes([udp[6], udp[7]]),
-            },
-        };
-        let ticket = self.reserve_datagram(endpoint, owner, evidence)?;
-        if snapshot.clears_dont_fragment() {
-            // RFC 1191 section 6.6: on a route or path whose owner disabled
-            // discovery the datagram leaves without DF whatever the caller
-            // requests, a non-atomic datagram with its own leased
-            // Identification. No identifier is output backpressure: nothing
-            // was recorded and the caller may retry.
-            if let Err(backpressure) = self.lease_df_clear(now, packet) {
-                self.ledger.cancel(ticket);
-                return Err(UdpSendError::Backpressure(backpressure));
-            }
-        }
-        self.now = self.now.max(now);
-        let egress = UdpEgress {
-            link: snapshot.key().link(),
-            next_hop: snapshot.key().next_hop(),
-            link_layer: None,
-        };
-        match submit(egress, packet) {
-            BackendOutcome::Submitted => {
-                self.ledger.seal(ticket, now, false);
-                Ok(UdpSent::Submitted(len))
-            }
-            BackendOutcome::Unknown => {
-                self.ledger.seal(ticket, now, true);
-                Ok(UdpSent::PossiblySubmitted(len))
-            }
-            outcome => {
-                self.ledger.cancel(ticket);
-                Err(UdpSendError::NotSubmitted(outcome))
-            }
-        }
-    }
-
-    // Owner admission and the single reservation, reclaiming dead TCP
-    // generations and unusable reservations once before backpressuring.
-    fn reserve_datagram(
-        &mut self,
-        endpoint: &Endpoint,
-        owner: Owner,
-        evidence: Evidence,
-    ) -> Result<u64, Error> {
-        let reserve = |host: &mut Self| {
-            let index = host.ledger.admit(owner)?;
-            host.ledger.reserve_group(index, &[evidence])
-        };
-        match reserve(self) {
-            Err(Error::Capacity) => {
-                self.maintain_ledger(endpoint);
-                reserve(self)
-            }
-            result => result,
+        let mut submit = Some(submit);
+        let send = Some(UdpSend {
+            mode: UdpSendMode::Refuse,
+            peer_capability: None,
+        });
+        match self.udp_send_datagram(
+            endpoint,
+            now,
+            id,
+            remote,
+            send,
+            payload,
+            packet,
+            |egress, bytes| submit.take().unwrap()(egress, bytes),
+        ) {
+            Ok(report) if report.submitted == 1 => Ok(UdpSent::Submitted(report.ip_len)),
+            Ok(report) => Ok(UdpSent::PossiblySubmitted(report.ip_len)),
+            Err(DatagramError::TooBig { max_payload }) => Err(UdpSendError::TooBig { max_payload }),
+            Err(DatagramError::NotSubmitted(outcome)) => Err(UdpSendError::NotSubmitted(outcome)),
+            Err(DatagramError::Backpressure(bp)) => Err(UdpSendError::Backpressure(bp)),
+            Err(DatagramError::Host(err)) => Err(UdpSendError::Host(err)),
+            Err(_) => Err(UdpSendError::Host(Error::Unsupported)),
         }
     }
 

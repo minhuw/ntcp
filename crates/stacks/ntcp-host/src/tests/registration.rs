@@ -308,10 +308,6 @@ fn planned_opens_check_the_plan_before_any_path_or_connection_allocation() {
             let registration = a.0.registration(id).unwrap();
             assert_eq!(registration.authorized, binding.snapshot.key());
             assert_eq!(registration.plan, open.registration.unwrap());
-            assert_eq!(
-                a.0.registration_candidate(&a.1, id),
-                Ok(Some(binding.snapshot.key()))
-            );
             let (attempt, packet, frame) = selected(&mut a.1, 1).unwrap();
             assert_eq!(packet.connection, Some(id));
             assert_eq!(packet.ipv4_options, request);
@@ -346,7 +342,6 @@ fn pmtu_only_changes_keep_the_authorized_route() {
     assert_eq!(binding.snapshot.pmtu_estimate(), Ok(1100));
     assert_eq!(binding.snapshot.key(), authorized);
     assert_eq!(a.0.registration(id).unwrap().authorized, authorized);
-    assert_eq!(a.0.registration_candidate(&a.1, id), Ok(Some(authorized)));
     assert_eq!(read_all(&mut b, child, payload.len()), payload);
 }
 
@@ -387,10 +382,9 @@ fn route_replacement_holds_option_output_until_revalidated_with_fitting_expectat
     assert_eq!(a.1.send_progress(id).unwrap(), progress);
     assert_eq!(a.1.transmit_attempt_packet(attempt), Some(packet));
     // Refresh moved the live path and budget, not the authorization.
-    let candidate = a.0.registration_candidate(&a.1, id).unwrap().unwrap();
+    let candidate = a.0.binding(id).unwrap().snapshot.key();
     assert_eq!(candidate.route(), replacement);
     assert_ne!(candidate, authorized);
-    assert_eq!(a.0.binding(id).unwrap().snapshot.key(), candidate);
     assert_eq!(a.0.registration(id).unwrap().authorized, authorized);
 
     // Expectations beyond the connection's fixed capacities need a new
@@ -458,7 +452,6 @@ fn route_removal_reports_stale_route_without_candidate_until_resolution_returns(
     let authorized = a.0.registration(id).unwrap().authorized;
     let route = a.0.paths().route(authorized.route()).unwrap();
     a.0.remove_route(authorized.route()).unwrap();
-    assert_eq!(a.0.registration_candidate(&a.1, id), Ok(None));
     a.1.write(id, b"held").unwrap();
     now += 10;
     let (attempt, _, frame) = selected(&mut a.1, now).unwrap();
@@ -472,13 +465,13 @@ fn route_removal_reports_stale_route_without_candidate_until_resolution_returns(
     );
     // A restored route is a new authority the owner has not yet confirmed.
     let restored = a.0.add_route(route).unwrap();
-    let candidate = a.0.registration_candidate(&a.1, id).unwrap().unwrap();
-    assert_eq!(candidate.route(), restored);
-    assert_ne!(candidate, authorized);
     assert_eq!(
         a.0.egress_context(&mut a.1, attempt).err(),
         Some(Error::StaleRoute)
     );
+    let candidate = a.0.binding(id).unwrap().snapshot.key();
+    assert_eq!(candidate.route(), restored);
+    assert_ne!(candidate, authorized);
     a.0.revalidate_registration(&mut a.1, id, candidate, &expected(2, 2))
         .unwrap();
     let context = a.0.egress_context(&mut a.1, attempt).unwrap();

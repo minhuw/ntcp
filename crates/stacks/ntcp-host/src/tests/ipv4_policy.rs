@@ -553,7 +553,7 @@ fn disabling_one_ipv4_route_leaves_a_neighbor_route_keeping_df_on_fragments() {
     let defaulted = a.0.udp_open(&a.1, local, Some(remote), UdpOptions { dscp: 0, hop_limit: 64 }).unwrap();
     let path = a.0.udp_path_limits(&a.1, defaulted, None).unwrap().path;
     let default_route = a.0.paths().path_snapshot(path).unwrap().key().route();
-    let definition = a.0.paths().route_administration(default_route).unwrap().definition;
+    let definition = a.0.paths().route(default_route).unwrap();
     let neighbor_route = a
         .0
         .add_route(path::Route {

@@ -28,6 +28,93 @@ use crate::ident::IdentifierBackpressure;
 use crate::reassembly::{Arrival, Input, Piece, admissible_source};
 use crate::{BackendOutcome, Error, Host, IcmpDispatch, IcmpOutcome, IngressContext, UdpEgress};
 
+trait PlainIngressFamily: Copy + Eq + Into<IpAddr> {
+    type Limit: Copy;
+    const MAX_LRO: usize;
+    fn cached(host: &Host) -> Option<crate::PlainIngress<Self, Self::Limit>>;
+    fn store_cache(host: &mut Host, entry: crate::PlainIngress<Self, Self::Limit>);
+    fn from_port(
+        link: LinkId,
+        address: Self,
+        revision: u64,
+        port: crate::ReceiveCapabilities,
+    ) -> crate::PlainIngress<Self, Self::Limit>;
+    fn limit_usize(limit: Self::Limit) -> usize;
+    fn refused_drop(port: crate::ReceiveCapabilities) -> Option<DropReason>;
+}
+
+impl PlainIngressFamily for core::net::Ipv4Addr {
+    type Limit = u16;
+    const MAX_LRO: usize = u16::MAX as usize;
+    #[inline]
+    fn cached(host: &Host) -> Option<crate::PlainIngress<Self, Self::Limit>> {
+        host.plain_ingress
+    }
+    #[inline]
+    fn store_cache(host: &mut Host, entry: crate::PlainIngress<Self, Self::Limit>) {
+        host.plain_ingress = Some(entry);
+    }
+    #[inline]
+    fn from_port(
+        link: LinkId,
+        address: Self,
+        revision: u64,
+        port: crate::ReceiveCapabilities,
+    ) -> crate::PlainIngress<Self, Self::Limit> {
+        crate::PlainIngress {
+            link,
+            revision,
+            address,
+            max_ip_packet: port.max_ip_packet.min(u16::MAX as usize) as u16,
+            max_lro_packet: if port.gro { u16::MAX } else { 0 },
+        }
+    }
+    #[inline]
+    fn limit_usize(limit: Self::Limit) -> usize {
+        usize::from(limit)
+    }
+    #[inline]
+    fn refused_drop(port: crate::ReceiveCapabilities) -> Option<DropReason> {
+        port.ipv4.source_routes().is_none().then_some(DropReason::UnhandledProto)
+    }
+}
+
+impl PlainIngressFamily for core::net::Ipv6Addr {
+    type Limit = u32;
+    const MAX_LRO: usize = ntcp_ip6::IPV6_HEADER + u16::MAX as usize;
+    #[inline]
+    fn cached(host: &Host) -> Option<crate::PlainIngress<Self, Self::Limit>> {
+        host.plain_ingress6
+    }
+    #[inline]
+    fn store_cache(host: &mut Host, entry: crate::PlainIngress<Self, Self::Limit>) {
+        host.plain_ingress6 = Some(entry);
+    }
+    #[inline]
+    fn from_port(
+        link: LinkId,
+        address: Self,
+        revision: u64,
+        port: crate::ReceiveCapabilities,
+    ) -> crate::PlainIngress<Self, Self::Limit> {
+        crate::PlainIngress {
+            link,
+            revision,
+            address,
+            max_ip_packet: port.max_ip_packet.min(u32::MAX as usize) as u32,
+            max_lro_packet: if port.gro { Self::MAX_LRO as u32 } else { 0 },
+        }
+    }
+    #[inline]
+    fn limit_usize(limit: Self::Limit) -> usize {
+        limit as usize
+    }
+    #[inline]
+    fn refused_drop(port: crate::ReceiveCapabilities) -> Option<DropReason> {
+        (port.ipv6 == crate::Ipv6Receive::Disabled).then_some(DropReason::Ipv6Disabled)
+    }
+}
+
 /// Storage for ICMP messages this Host originates. Zero `messages` (the
 /// `managed_limits` default) originates none: an embedding enables the
 /// queue only together with a drain (`Host::icmp_output`), since queued
@@ -842,17 +929,17 @@ impl Host {
     }
 
     #[inline]
-    fn admit_plain_tcp_inner(
+    fn admit_plain_tcp_inner<A: PlainIngressFamily>(
         &mut self,
         endpoint: &ntcp::Endpoint,
         context: IngressContext,
         now: Instant,
         bytes: &[u8],
-        destination: core::net::Ipv4Addr,
+        destination: A,
         metadata: RxPacketMetadata,
     ) -> Result<(), Error> {
         let revision = self.paths.revision();
-        if let Some(cached) = self.plain_ingress
+        if let Some(cached) = A::cached(self)
             && cached.matches(context.link, destination, revision)
         {
             let max_len = if metadata.tcp_segment_size.is_none() {
@@ -860,7 +947,7 @@ impl Host {
             } else {
                 cached.max_lro_packet
             };
-            if bytes.len() <= usize::from(max_len) {
+            if bytes.len() <= A::limit_usize(max_len) {
                 // A cached entry identifies a link on this host.
                 debug_assert_eq!(context.context(), self.paths.context());
                 if endpoint.managed_context() == Some(context.context()) {
@@ -883,29 +970,29 @@ impl Host {
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    fn admit_plain_tcp_slow(
+    fn admit_plain_tcp_slow<A: PlainIngressFamily>(
         &mut self,
         endpoint: &ntcp::Endpoint,
         context: IngressContext,
         now: Instant,
         bytes: &[u8],
-        destination: core::net::Ipv4Addr,
+        destination: A,
         revision: u64,
         lro: bool,
     ) -> Result<(), Error> {
         let port = self.port(context.link)?.receive;
         let max_len = if lro && port.gro {
-            usize::from(u16::MAX)
+            A::MAX_LRO
         } else {
             port.max_ip_packet
         };
         if bytes.len() > max_len {
             return Err(Error::Unsupported);
         }
-        if port.ipv4.source_routes().is_none() {
-            return Err(self.version_refused(now, bytes, DropReason::UnhandledProto));
+        if let Some(reason) = A::refused_drop(port) {
+            return Err(self.version_refused(now, bytes, reason));
         }
-        let ip_destination = core::net::IpAddr::V4(destination);
+        let ip_destination = destination.into();
         let owned = crate::LocalDestination {
             link: context.link,
             address: ip_destination,
@@ -922,12 +1009,10 @@ impl Host {
         if lro && !port.gro {
             return Err(Error::Unsupported);
         }
-        self.plain_ingress = Some(crate::PlainIngressV4::from_port(
-            context.link,
-            destination,
-            revision,
-            port,
-        ));
+        A::store_cache(
+            self,
+            A::from_port(context.link, destination, revision, port),
+        );
         Ok(())
     }
 
@@ -989,97 +1074,7 @@ impl Host {
             return Err(Error::Codec(ntcp_ip::Error::Truncated));
         };
         let destination = core::net::Ipv6Addr::from(<[u8; 16]>::try_from(&header[24..40]).unwrap());
-        self.admit_plain_tcp6_inner(endpoint, context, now, bytes, destination, metadata)
-    }
-
-    #[inline]
-    fn admit_plain_tcp6_inner(
-        &mut self,
-        endpoint: &ntcp::Endpoint,
-        context: IngressContext,
-        now: Instant,
-        bytes: &[u8],
-        destination: core::net::Ipv6Addr,
-        metadata: RxPacketMetadata,
-    ) -> Result<(), Error> {
-        let revision = self.paths.revision();
-        if let Some(cached) = self.plain_ingress6
-            && cached.matches(context.link, destination, revision)
-        {
-            let max_len = if metadata.tcp_segment_size.is_none() {
-                cached.max_ip_packet
-            } else {
-                cached.max_lro_packet
-            };
-            if bytes.len() <= max_len as usize {
-                debug_assert_eq!(context.context(), self.paths.context());
-                if endpoint.managed_context() == Some(context.context()) {
-                    return Ok(());
-                }
-                return Self::invalid_context_err();
-            }
-        }
-        self.admit_plain_tcp6_slow(
-            endpoint,
-            context,
-            now,
-            bytes,
-            destination,
-            revision,
-            metadata.tcp_segment_size.is_some(),
-        )
-    }
-
-    #[cold]
-    #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    fn admit_plain_tcp6_slow(
-        &mut self,
-        endpoint: &ntcp::Endpoint,
-        context: IngressContext,
-        now: Instant,
-        bytes: &[u8],
-        destination: core::net::Ipv6Addr,
-        revision: u64,
-        lro: bool,
-    ) -> Result<(), Error> {
-        const MAX_IPV6_LRO: usize = ntcp_ip6::IPV6_HEADER + u16::MAX as usize;
-        let port = self.port(context.link)?.receive;
-        let max_len = if lro && port.gro {
-            MAX_IPV6_LRO
-        } else {
-            port.max_ip_packet
-        };
-        if bytes.len() > max_len {
-            return Err(Error::Unsupported);
-        }
-        if port.ipv6 == crate::Ipv6Receive::Disabled {
-            return Err(self.version_refused(now, bytes, DropReason::Ipv6Disabled));
-        }
-        let ip_destination = core::net::IpAddr::V6(destination);
-        let owned = crate::LocalDestination {
-            link: context.link,
-            address: ip_destination,
-            revision,
-        };
-        if self.local.get() != Some(owned) {
-            self.owned_in_context(context, ip_destination)?;
-        }
-        debug_assert_eq!(context.context(), self.paths.context());
-        if endpoint.managed_context() != Some(context.context()) {
-            return Err(Error::InvalidContext);
-        }
-        self.owned_on_link(context, ip_destination)?;
-        if lro && !port.gro {
-            return Err(Error::Unsupported);
-        }
-        self.plain_ingress6 = Some(crate::PlainIngressV6::from_port(
-            context.link,
-            destination,
-            revision,
-            port,
-        ));
-        Ok(())
+        self.admit_plain_tcp_inner(endpoint, context, now, bytes, destination, metadata)
     }
 
     /// Deliver an extension-free, unfragmented IPv6/TCP header validated in
@@ -1105,7 +1100,7 @@ impl Host {
         let source = core::net::Ipv6Addr::from(<[u8; 16]>::try_from(&header[8..24]).unwrap());
         let destination = core::net::Ipv6Addr::from(<[u8; 16]>::try_from(&header[24..40]).unwrap());
         let traffic_class = (header[0] << 4) | (header[1] >> 4);
-        self.admit_plain_tcp6_inner(endpoint, context, now, bytes, destination, metadata)?;
+        self.admit_plain_tcp_inner(endpoint, context, now, bytes, destination, metadata)?;
         self.make_binding_room(endpoint)?;
         let disposition = endpoint.input_backed_with_path_provider(
             now,
@@ -1143,35 +1138,12 @@ impl Host {
         out: &'a mut [u8],
         timestamps: Option<&mut dyn Ipv4TimestampProvider>,
     ) -> Result<Option<Processed<'a>>, Error> {
-        self.receive_processed_lro(context, now, frame, link_multicast, false, out, timestamps)
-    }
-
-    /// [`Host::receive_processed`] with an explicit HW LRO / GRO flag: when
-    /// `lro` is true and the arrival port advertises `gro`, coalesced
-    /// unfragmented IPv4/IPv6 packets up to the family wire limit (65,535 /
-    /// 65,575 octets) are admitted even when larger than `max_ip_packet`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn receive_processed_lro<'a>(
-        &mut self,
-        context: IngressContext,
-        now: Instant,
-        frame: &'a [u8],
-        link_multicast: bool,
-        lro: bool,
-        out: &'a mut [u8],
-        timestamps: Option<&mut dyn Ipv4TimestampProvider>,
-    ) -> Result<Option<Processed<'a>>, Error> {
         if frame
             .get(..8)
             .is_some_and(|h| h[0] >> 4 == 4 && u16::from_be_bytes([h[6], h[7]]) & !0x4000 == 0)
         {
             let capabilities = self.port(context.link)?.receive;
-            let max_len = if lro && capabilities.gro {
-                usize::from(u16::MAX)
-            } else {
-                capabilities.max_ip_packet
-            };
-            if frame.len() > max_len {
+            if frame.len() > capabilities.max_ip_packet {
                 return Err(Error::Unsupported);
             }
             let packet = self.receive_ipv4(now, frame, capabilities.ipv4)?;
@@ -1194,7 +1166,7 @@ impl Host {
             return processed.map(Some).ok_or(ntcp_ip::Error::Options.into());
         }
         if let Some(processed) =
-            self.try_receive_plain_ipv6_processed(context, now, frame, link_multicast, lro)?
+            self.try_receive_plain_ipv6_processed(context, now, frame, link_multicast, false)?
         {
             return Ok(Some(processed));
         }

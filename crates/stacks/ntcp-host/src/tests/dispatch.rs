@@ -225,11 +225,6 @@ fn router_ptb_publishes_after_tcp_decrease_and_forgeries_change_nothing() {
         }
         let repair = send(&mut a, 104).unwrap();
         assert!(repair.len() <= mtu as usize);
-        std::println!(
-            "v6={v6}: router PTB {} -> TCP {mtu}, shared {mtu}; 4 forged quotes, another protocol, foreign context discarded; in-window forgeries accepted; repair {} bytes",
-            original.len(),
-            repair.len()
-        );
     }
 }
 
@@ -256,7 +251,6 @@ fn deferred_tcp_report_is_not_preempted_by_shared_publication() {
         assert_eq!(current_mtu(&a, id), before);
         a.0.refresh(&mut a.1, id).unwrap();
         assert_eq!(current_mtu(&a, id), before);
-        std::println!("v6={v6}: deferred below proven delivery, shared estimate untouched");
     }
 }
 
@@ -320,9 +314,6 @@ fn unchanged_estimate_drop_advice_is_consumed_without_side_effects() {
         );
         assert!(selected(&mut a.1, now).is_none(), "no repeated head retry");
         assert!(drain_events(&mut a.1).is_empty(), "no fabricated error");
-        std::println!(
-            "v6={v6}: 2 unchanged reports consumed as advice restarting the shared hold, impossible rejected"
-        );
     }
 }
 
@@ -472,7 +463,6 @@ fn reserved_owner_defers_without_effect_and_replay_revalidates_generation() {
         // Fresh input about the released generation names no connection.
         a.0.collect(&a.1).unwrap();
         assert_eq!(dispatch(&mut a, 106, &report), UNCORRELATED);
-        std::println!("v6={v6}: deferred while reserved, replay decreased, ended generation stale");
     }
 }
 
@@ -530,7 +520,6 @@ fn replay_never_applies_a_deferred_report_to_another_live_generation() {
             dispatch(&mut a, 106, &icmp(&syn, unreachable, 0)),
             IcmpDispatch::Completed(IcmpOutcome::Tcp { owner, .. }) if owner == other
         ));
-        std::println!("v6={v6}: replay for released {id:?} stale; {other:?} untouched");
     }
 }
 
@@ -676,6 +665,5 @@ fn asymmetric_arrival_admits_unscoped_errors_only() {
                 UNCORRELATED
             );
         }
-        std::println!("v6={v6}: PTB via second link accepted; TCP and scoped ICMP there refused");
     }
 }

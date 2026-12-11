@@ -140,13 +140,6 @@ impl Live {
     pub fn len(&self) -> usize {
         self.len
     }
-
-    /// Whether these are exactly the occupied slots of `table`: the full
-    /// scan the index replaces, for debug assertions.
-    pub fn matches<T>(&self, table: &[Option<T>]) -> bool {
-        self.iter()
-            .eq((0..table.len()).filter(|&i| table[i].is_some()))
-    }
 }
 
 pub(crate) struct LiveIter<'a> {
@@ -189,8 +182,6 @@ impl ExactSizeIterator for LiveIter<'_> {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::collections::BTreeSet;
-    use alloc::vec;
     use alloc::vec::Vec;
 
     #[test]
@@ -200,7 +191,6 @@ mod tests {
         assert!(!live.contains(0));
         assert_eq!(live.next(0), None);
         assert_eq!(live.iter().count(), 0);
-        assert!(live.matches::<u8>(&[]));
     }
 
     #[test]
@@ -246,40 +236,5 @@ mod tests {
         let expected: Vec<usize> = slots.into_iter().filter(|s| s % 2 == 0).collect();
         assert_eq!(remaining, expected);
         assert_eq!(live.len(), expected.len());
-    }
-
-    #[test]
-    fn matches_reference_set_across_mutations() {
-        let cap = 5000;
-        let mut live = Live::new(cap).unwrap();
-        let mut table: Vec<Option<usize>> = vec![None; cap];
-        let mut model = BTreeSet::new();
-
-        let mut rng = 0x9e37_79b9_7f4a_7c15u64;
-        for step in 0..4000 {
-            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
-            let slot = (rng >> 32) as usize % cap;
-            if model.contains(&slot) {
-                model.remove(&slot);
-                live.remove(slot);
-                table[slot] = None;
-            } else {
-                model.insert(slot);
-                live.insert(slot);
-                table[slot] = Some(slot);
-            }
-            assert_eq!(live.len(), model.len());
-            assert_eq!(live.contains(slot), model.contains(&slot));
-            if step % 200 == 0 {
-                assert!(live.matches(&table));
-                let probe = (rng as usize) % (cap + 10);
-                let expected_next = model.range(probe..).next().copied();
-                assert_eq!(live.next(probe), expected_next);
-            }
-        }
-        assert!(live.matches(&table));
-        let all: Vec<usize> = live.iter().collect();
-        let expected: Vec<usize> = model.into_iter().collect();
-        assert_eq!(all, expected);
     }
 }

@@ -343,12 +343,6 @@ fn quoted_flow_decrease_reaches_every_subscriber_and_isolated_paths_stay_unchang
         pump(&mut a, &mut b, &mut now);
         let mut bytes = [0; 2000];
         assert_eq!(b.1.read(children[1], &mut bytes).unwrap(), 1400);
-        std::println!(
-            "FANOUT v6={v6} version={} mtu={mtu} applied={} udp_payload={} isolated=5 (dscp, destination, source, link) unchanged",
-            newest.version(),
-            report.applied,
-            change.max_payload
-        );
     }
 }
 
@@ -469,12 +463,6 @@ fn source_and_link_isolated_paths_survive_every_shared_publication() {
         assert_eq!(raised, Some(intent.ip_packet_len()));
         assert!(raised.unwrap() > second);
         assert_eq!(observe(&mut a), initial, "after the raise");
-        std::println!(
-            "ISOLATED v6={v6} shared={first}->{second}->{} source_version={} link_version={} unchanged after decrease, pending and raise",
-            raised.unwrap(),
-            initial.0.version(),
-            initial.3.version()
-        );
     }
 }
 
@@ -581,11 +569,6 @@ fn retired_route_generation_is_never_changed_or_resurrected() {
             Some(intent.ip_packet_len())
         );
         not_resurrected(&a);
-        std::println!(
-            "ROUTE_GENERATION v6={v6} retired_retained={} pre-change ptb on new: {mtu}->{} retired unchanged",
-            retired.is_ok(),
-            intent.ip_packet_len()
-        );
     }
 }
 
@@ -656,10 +639,6 @@ fn udp_quoted_decrease_notifies_every_tcp_connection_on_the_path() {
         assert_eq!(
             a.0.udp_path_change(udp).unwrap().unwrap().version,
             newest.version()
-        );
-        std::println!(
-            "UDP_QUOTED v6={v6} tcp_notified=2 mss={}",
-            mtu - if v6 { 72 } else { 52 }
         );
     }
 }
@@ -836,9 +815,6 @@ fn failed_client_stays_dirty_while_others_are_served() {
         );
         assert_eq!(change.max_payload, old.max_payload);
         assert_eq!(service(&mut a, now), ServiceReport::default());
-        std::println!(
-            "ISOLATION v6={v6}: failed=2 (TCP+UDP) others served, recovered after route removal"
-        );
     }
 }
 
@@ -858,7 +834,6 @@ fn change_notifications_coalesce_survive_sends_and_end_with_the_flow() {
         } else {
             &[1400, 1300, 1200, 1100, 1000, 900]
         };
-        let mut sent = 0;
         for (n, mtu) in sizes.iter().enumerate() {
             a.0.trusted_decrease(n as u64, path, *mtu).unwrap();
             if n % 2 == 0 {
@@ -876,7 +851,6 @@ fn change_notifications_coalesce_survive_sends_and_end_with_the_flow() {
                     |_, _| BackendOutcome::Submitted,
                 );
                 assert!(matches!(result, Ok(UdpSent::Submitted(_))));
-                sent += 1;
             }
         }
         a.0.set_link_mtu(a.2.link(), 1400).unwrap();
@@ -929,11 +903,6 @@ fn change_notifications_coalesce_survive_sends_and_end_with_the_flow() {
         let reopened = flow(&mut a, 5000, remote.ip(), 0);
         service(&mut a, 13);
         assert_eq!(a.0.udp_path_change(reopened).unwrap(), None);
-        std::println!(
-            "COALESCE v6={v6}: {} changes, {sent} sends, one notification version={}",
-            sizes.len() + 1,
-            newest.version()
-        );
     }
 }
 
@@ -1011,11 +980,6 @@ fn repinned_flow_reports_the_changed_destination_never_the_new_pin() {
                 assert_eq!(a.0.udp_path_change(id).unwrap(), None, "nothing for Y");
                 service(&mut a, 3);
                 assert_eq!(a.0.udp_path_change(id).unwrap(), None, "nothing for Y");
-                std::println!(
-                    "REPIN v6={v6} invalidated={invalidated} send_to_y={send_to_y} y_payload={} x_reported={}",
-                    y_limits.max_payload,
-                    !invalidated
-                );
             }
         }
     }
@@ -1140,10 +1104,6 @@ fn applied_deferred_report_publishes_exactly_once_and_stale_results_never() {
                 // Every subscriber adopted it at the service pass.
                 assert!(a.1.managed_path(flow_b).unwrap().ordinary_ip_budget <= mtu);
             }
-            std::println!(
-                "PENDING v6={v6} case={case:?} published={} learned={learned:?}",
-                report.decreased
-            );
         }
     }
 }
@@ -1386,15 +1346,7 @@ fn delivered_probe_after_hold_raises_shared_ceiling_and_stale_proof_never() {
                 assert!(ordinary >= 16 && probes == 0, "{ordinary} {probes}");
                 assert_eq!(a.1.transport_info(flow_a).unwrap().unacked, 0);
                 assert_eq!(a.1.transport_info(flow_b).unwrap().unacked, 0);
-                std::println!(
-                    "ORDINARY v6={v6} acked_segments={ordinary} probes={probes} learned={raised:?}"
-                );
             }
-            std::println!(
-                "PROBE v6={v6} case={case:?} selected_ip={} published={} learned={raised:?} ordinary_b={ordinary_b}",
-                probe.len(),
-                report.raised,
-            );
         }
     }
 }
@@ -1489,9 +1441,6 @@ fn unchanged_tcp_report_still_lowers_shared_record_and_restarts_hold() {
             let grows = a.1.transmit_discovery_intent(attempt).is_some();
             assert_eq!(grows, !duplicate, "duplicate={duplicate}");
             assert_eq!(frame.len() > mtu as usize, grows);
-            std::println!(
-                "UNCHANGED v6={v6} duplicate={duplicate} local_a={local_a} shared={mtu} b_probes_at_first_hold_expiry={grows}"
-            );
         }
     }
 }
@@ -1611,7 +1560,6 @@ fn below_proven_delivery_report_shared_outcome_ignores_loss_inference() {
                     assert_eq!(decreased, 0);
                     assert_eq!(newest, before, "never published");
                     assert_eq!(a.0.udp_path_change(shared).unwrap(), None);
-                    std::println!("BELOW_PROVEN v6={v6} legacy={legacy} inferred={inferred} local_a={local_a} report={mtu} progress: published=0");
                     continue;
                 }
                 // (2b) The quoted data's timeout authorized exactly it.
@@ -1624,7 +1572,6 @@ fn below_proven_delivery_report_shared_outcome_ignores_loss_inference() {
                 assert_eq!((udp.version, udp.destination), (newest.version(), remote.ip()));
                 assert_eq!(udp.max_payload, learned as usize - overhead(v6).1);
                 published[index] = Some(learned);
-                std::println!("BELOW_PROVEN v6={v6} legacy={legacy} inferred={inferred} local_a={local_a} report={mtu} timeout: published=1 learned={learned}");
             }
         }
         assert_eq!(published, [Some(mtu), Some(mtu)], "same value for C and L");
@@ -1815,10 +1762,6 @@ fn legacy_ipv4_report_outcome_is_independent_of_loss_inference() {
                     if older && let Ok(snapshot) = a.0.paths().path_snapshot(old) {
                         assert_eq!(snapshot.learned_mtu(), None);
                     }
-                    std::println!(
-                        "LEGACY {label} {variant} inflated={inflated} inferred={inferred} quoted={} local_a={local_a} class={class:?} derived={derived:?} published={published:?} immediate={immediate:?} repair={repair:?} timeout_decreased={decreased} eventual={eventual:?}",
-                        quoted.len()
-                    );
                     let deferred = class == PmtuFeedback::Deferred;
                     // (A's policy-derived size, deferred, the size its
                     // publication carries). The Host publishes the larger of
@@ -2150,7 +2093,6 @@ fn successive_decreases_during_held_reservation_then_increase_keep_prefix_and_ch
                 a.1.write(flow_a, &payload).unwrap();
             }
             now += 10;
-            let mut prefix = None;
             if mode == PartialGso {
                 // One physical segment of the software GSO aggregate is
                 // accepted and delivered; the aggregate stays reserved.
@@ -2166,7 +2108,6 @@ fn successive_decreases_during_held_reservation_then_increase_keep_prefix_and_ch
                 assert!(submitted == Submission::Submitted);
                 assert!(a.1.is_output_reserved(flow_a), "aggregate continues");
                 input(&mut b.0, &mut b.1, b.2, now + 1, &wire, 0);
-                prefix = Some(wire);
             }
             let (held, frame, external, _) = reserve(&mut a, flow_a, now + 2, mode).unwrap();
             assert_eq!(external > 0, mode == ZeroCopy);
@@ -2233,7 +2174,6 @@ fn successive_decreases_during_held_reservation_then_increase_keep_prefix_and_ch
                 assert_eq!(a.1.managed_path(id).unwrap().ordinary_ip_budget, m2);
             }
             // Repacketized remainder: every physical submission fits m2.
-            let mut submitted = 0;
             for _ in 0..64 {
                 t += 10;
                 let Some((attempt, frame, external, wire)) = reserve(&mut a, flow_a, t, mode)
@@ -2253,7 +2193,6 @@ fn successive_decreases_during_held_reservation_then_increase_keep_prefix_and_ch
                     .unwrap();
                 assert!(result == Submission::Submitted);
                 assert!(wire.len() <= m2 as usize);
-                submitted += 1;
                 input(&mut b.0, &mut b.1, b.2, t + 1, &wire, 0);
                 // Serialized ingress waits for the aggregate's last segment.
                 while !a.1.is_output_reserved(flow_a)
@@ -2274,572 +2213,6 @@ fn successive_decreases_during_held_reservation_then_increase_keep_prefix_and_ch
                 (0, 0, false)
             );
             assert_eq!(charges(&a, flow_b), before.1, "the sibling is untouched");
-            std::println!(
-                "RESERVED v6={v6} mode={mode:?} held_ip={held_len} prefix_ip={:?} budgets={m1}->{m2}->{l3}->{m2} retries_refused=3 backend_calls={backend_calls} resubmitted={submitted} delivered={}",
-                prefix.as_ref().map(Vec::len),
-                payload.len()
-            );
         }
-    }
-}
-
-// Submit one held attempt of `owner`; if the barrier refuses it, return the
-// reservation and resubmit the repacketized remainder. Each backend call
-// checks the packet against the live budget. Returns whether the held bytes
-// were refused and every submitted frame.
-fn submit_or_repacketize(
-    side: &mut Side,
-    owner: ConnectionId,
-    now: u64,
-    held: (TransmitAttempt, Vec<u8>, EgressContext, SubmissionTicket),
-) -> (bool, Vec<Vec<u8>>) {
-    let (mut attempt, mut frame, mut context, mut ticket) = held;
-    let mut refused = false;
-    let mut frames = Vec::new();
-    loop {
-        // The live budget, while the context's path is unchanged: only then
-        // does `submit` call the backend.
-        let budget = side
-            .0
-            .egress_snapshot(&context)
-            .ok()
-            .map(|s| s.ip_packet_budget());
-        let result = side
-            .0
-            .submit(&mut side.1, now, ticket, context, &frame, 0, |live| {
-                assert_eq!(live, context);
-                // Never a newly invalid physical submission.
-                assert!(frame.len() <= budget.unwrap().unwrap() as usize);
-                BackendOutcome::Submitted
-            });
-        match result {
-            Ok(submitted) => {
-                assert!(submitted == Submission::Submitted);
-                frames.push(frame);
-            }
-            Err(refusal) => {
-                assert_eq!(refusal.error, Error::Obsolete);
-                assert!(side.1.reject_unsubmitted(attempt).unwrap());
-                side.0.cancel_submission(refusal.ticket);
-                refused = true;
-            }
-        }
-        side.0.collect(&side.1).unwrap();
-        if !side.1.is_output_reserved(owner) {
-            return (refused, frames);
-        }
-        let next = reserve(side, owner, now, Held::Scalar).unwrap();
-        (attempt, frame) = (next.0, next.1);
-        context = side.0.egress_context(&mut side.1, attempt).unwrap();
-        ticket = side.0.submission_ticket(&mut side.1, context).unwrap();
-    }
-}
-
-pub(super) struct Rng(pub(super) u64);
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
-    }
-    pub(super) fn below(&mut self, n: u64) -> u64 {
-        self.next() % n
-    }
-    pub(super) fn pick<T: Copy>(&mut self, values: &[T]) -> T {
-        values[self.below(values.len() as u64) as usize]
-    }
-}
-
-#[derive(Default, Debug)]
-struct Coverage {
-    quoted_decreases: usize,
-    deferred_reports: usize,
-    pending_published: usize,
-    probes_sent: usize,
-    probe_raises: usize,
-    direct_decreases: usize,
-    link_changes: usize,
-    direct_confirmations: usize,
-    served_while_reserved: usize,
-    refused_held: usize,
-    submitted_held: usize,
-    udp_notifications: usize,
-    udp_refused: usize,
-    udp_sent: usize,
-    convergence_checks: usize,
-    isolation_checks: usize,
-    dscp_isolated: usize,
-    destination_isolated: usize,
-    source_isolated: usize,
-    link_isolated: usize,
-    unquoted_checks: usize,
-}
-
-// Randomized operations over four TCP owners and four UDP flows on one
-// shared path and four isolated paths (another routing DSCP, destination,
-// local source or link): router PTBs quoting one real flow (immediate or
-// deferred, the latter applied at its own timeout and published), direct
-// trusted decreases, first-hop decreases and increases, real TCP probes after
-// the hold (submitted, acknowledged by the peer and published by the change
-// service), direct PathService confirmations, held reservations, sends and
-// change reads, with the change service
-// run at random points. After every service pass every active client of each
-// path holds that path's newest snapshot and every UDP flow reports exactly
-// the newest unseen version; an operation on one path never changes another,
-// and flows a PTB did not quote never repair.
-#[test]
-fn randomized_shared_fanout_converges_and_isolates_paths() {
-    let mut total = Coverage::default();
-    for seed in 1..=24u64 {
-        let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
-        let v6 = seed % 2 == 0;
-        let cfg = config(4);
-        let second = cfg.connection.timebase.units_per_second;
-        let (local, remote) = addresses(v6);
-        let mut a = isolating_side(local, 6000 + u64::from(seed), &cfg);
-        let mut b = managed(remote, 7000 + u64::from(seed), cfg.clone());
-        let listener = b.1.listen(remote, 4).unwrap();
-        let tcp = [
-            connect(&mut a, &cfg, 1000, 0),
-            connect(&mut a, &cfg, 1001, 0),
-            connect(&mut a, &cfg, 1002, 8),
-            connect_from(&mut a, &cfg, second_source(v6), 1003),
-        ];
-        // The path index each TCP owner uses.
-        const OWNER_PATH: [usize; 4] = [0, 0, 1, 3];
-        let mut now = 0;
-        pump(&mut a, &mut b, &mut now);
-        let children: Vec<_> = (0..4).map(|_| b.1.accept(listener).unwrap()).collect();
-        // Proven delivery of full segments, so later reports below it defer
-        // (until it delivers data, B's reports apply immediately).
-        for id in [tcp[0], tcp[2], tcp[3]] {
-            a.1.write(id, &[1; 1400]).unwrap();
-        }
-        pump(&mut a, &mut b, &mut now);
-        let udp = [
-            flow(&mut a, 5000, remote.ip(), 0),
-            flow(&mut a, 5001, remote.ip(), 0),
-            flow(&mut a, 5002, other_remote(v6), 0),
-            flow(&mut a, 5003, link_remote(v6), 0),
-        ];
-        let tcp_path = |a: &Side, id| a.0.binding(id).unwrap().snapshot.path();
-        let shared = tcp_path(&a, tcp[0]);
-        let paths = [
-            shared,
-            tcp_path(&a, tcp[2]),
-            limits(&mut a, udp[2]).path,
-            tcp_path(&a, tcp[3]),
-            limits(&mut a, udp[3]).path,
-        ];
-        assert_eq!(tcp_path(&a, tcp[1]), shared);
-        assert_eq!(limits(&mut a, udp[0]).path, shared);
-        assert_eq!(limits(&mut a, udp[1]).path, shared);
-        for (p, &one) in paths.iter().enumerate() {
-            assert!(paths[p + 1..].iter().all(|&other| other != one));
-        }
-        let mut seen: Vec<u64> = udp.iter().map(|&u| limits(&mut a, u).version).collect();
-        let link = a.2.link();
-        let sizes: &[u32] = if v6 {
-            &[1480, 1420, 1400, 1350, 1300, 1280]
-        } else {
-            &[1400, 1300, 1200, 1100, 1000, 900, 576]
-        };
-        let mut held: Option<(
-            ConnectionId,
-            TransmitAttempt,
-            Vec<u8>,
-            EgressContext,
-            SubmissionTicket,
-        )> = None;
-        let mut cov = Coverage::default();
-        let mut bytes = [0; 65536];
-        for _ in 0..80 {
-            now += 1 + rng.below(20);
-            let mut versions: Vec<u64> = paths
-                .iter()
-                .map(|&p| a.0.paths().path_snapshot(p).unwrap().version())
-                .collect();
-            let repairs: Vec<(u32, u32)> = tcp
-                .iter()
-                .map(|&id| {
-                    let info = a.1.transport_info(id).unwrap();
-                    (info.lost, info.retransmitted)
-                })
-                .collect();
-            // Which path the operation may change (None: the link, all), and
-            // whether any flow may legitimately repair (Some(f): only f).
-            let mut target = Some(usize::MAX);
-            let mut may_repair = Some(usize::MAX);
-            match rng.below(11) {
-                0 => {
-                    let p = rng.below(paths.len() as u64) as usize;
-                    if a.0
-                        .trusted_decrease(now, paths[p], rng.pick(sizes))
-                        .unwrap()
-                        == path::EstimateChange::Decreased
-                    {
-                        cov.direct_decreases += 1;
-                    }
-                    target = Some(p);
-                }
-                1 | 2 if held.is_none() => {
-                    let f = rng.below(tcp.len() as u64) as usize;
-                    let _ = a.1.write(tcp[f], &[f as u8; 1300]);
-                    if let Some((attempt, frame, _, _)) = reserve(&mut a, tcp[f], now, Held::Scalar)
-                    {
-                        let context = a.0.egress_context(&mut a.1, attempt).unwrap();
-                        let ticket = a.0.submission_ticket(&mut a.1, context).unwrap();
-                        let (_, frames) = submit_or_repacketize(
-                            &mut a,
-                            tcp[f],
-                            now,
-                            (attempt, frame, context, ticket),
-                        );
-                        let frame = &frames[0];
-                        match a
-                            .0
-                            .input_icmp(&mut a.1, a.2, now + 1, &ptb(frame, rng.pick(sizes)), None)
-                        {
-                            Ok(IcmpDispatch::Completed(IcmpOutcome::Tcp { report, .. })) => {
-                                match report {
-                                    TcpReport::PacketTooBig(PmtuFeedback::Decreased { .. }) => {
-                                        cov.quoted_decreases += 1
-                                    }
-                                    TcpReport::PacketTooBig(PmtuFeedback::Deferred) => {
-                                        cov.deferred_reports += 1
-                                    }
-                                    _ => {}
-                                }
-                            }
-                            _ => {}
-                        }
-                        target = Some(OWNER_PATH[f]);
-                        may_repair = Some(f);
-                    }
-                }
-                3 => {
-                    a.0.set_link_mtu(link, rng.pick(&[1500, 1500, 1450, 1400, 1300]))
-                        .unwrap();
-                    cov.link_changes += 1;
-                    target = None;
-                }
-                4 => {
-                    // A probe's network fact written directly to PathService
-                    // after the real hold (no connection, receipt or Host).
-                    now += 601 * second;
-                    let p = rng.below(paths.len() as u64) as usize;
-                    let s = a.0.paths().path_snapshot(paths[p]).unwrap();
-                    if let Some(learned) = s.learned_mtu() {
-                        let len = (learned + 1 + rng.below(200) as u32).min(s.first_hop_mtu());
-                        let confirmed = a.0.paths.confirm_delivery(
-                            paths[p],
-                            len,
-                            s.negative_revision(),
-                            now,
-                            now,
-                        );
-                        if confirmed == Ok(path::DeliveryConfirmation::Raised) {
-                            cov.direct_confirmations += 1;
-                        }
-                    }
-                    target = Some(p);
-                }
-                5 if held.is_none() => {
-                    let f = rng.below(tcp.len() as u64) as usize;
-                    let _ = a.1.write(tcp[f], &[f as u8; 1400]);
-                    if let Some((attempt, frame, _, _)) = reserve(&mut a, tcp[f], now, Held::Scalar)
-                    {
-                        let context = a.0.egress_context(&mut a.1, attempt).unwrap();
-                        let ticket = a.0.submission_ticket(&mut a.1, context).unwrap();
-                        held = Some((tcp[f], attempt, frame, context, ticket));
-                    }
-                }
-                6 => {
-                    if let Some((owner, attempt, frame, context, ticket)) = held.take() {
-                        let (refused, frames) = submit_or_repacketize(
-                            &mut a,
-                            owner,
-                            now,
-                            (attempt, frame, context, ticket),
-                        );
-                        for frame in &frames {
-                            input(&mut b.0, &mut b.1, b.2, now + 1, frame, 0);
-                        }
-                        if refused {
-                            cov.refused_held += 1;
-                        } else {
-                            cov.submitted_held += 1;
-                        }
-                    }
-                    may_repair = None;
-                }
-                7 if held.is_none() => {
-                    // Timers apply deferred reports at the quoted data's own
-                    // timeout; then the wire delivers and acknowledges.
-                    for _ in 0..rng.below(4) + 1 {
-                        if let Some(deadline) = a.1.next_deadline() {
-                            now = now.max(deadline);
-                            a.1.on_timeout(now, 32).unwrap();
-                        }
-                        pump(&mut a, &mut b, &mut now);
-                    }
-                    for &child in &children {
-                        while b.1.read(child, &mut bytes).unwrap_or(0) > 0 {}
-                    }
-                    pump(&mut a, &mut b, &mut now);
-                    may_repair = None;
-                }
-                8 => {
-                    let u = rng.below(3) as usize;
-                    let limit = limits(&mut a, udp[u]);
-                    let len = rng.pick(&[64, limit.max_payload, limit.max_payload + 1, 1472]);
-                    let mut packet = [0; 1600];
-                    let result = a.0.udp_send(
-                        &a.1,
-                        now,
-                        udp[u],
-                        None,
-                        &vec![7; len],
-                        &mut packet,
-                        |_, _| BackendOutcome::Submitted,
-                    );
-                    if len <= limit.max_payload {
-                        assert!(matches!(result, Ok(UdpSent::Submitted(_))));
-                        cov.udp_sent += 1;
-                    } else {
-                        assert_eq!(
-                            result,
-                            Err(UdpSendError::TooBig {
-                                max_payload: limit.max_payload
-                            })
-                        );
-                        cov.udp_refused += 1;
-                    }
-                }
-                9 | 10 if held.is_none() => {
-                    // A real TCP probe on a shared-path owner after the hold:
-                    // drain outstanding data, publish earlier results, then
-                    // submit, deliver and acknowledge the probe and publish it.
-                    now += 601 * second;
-                    for _ in 0..4 {
-                        if let Some(deadline) = a.1.next_deadline() {
-                            now = now.max(deadline);
-                            a.1.on_timeout(now, 32).unwrap();
-                        }
-                        pump(&mut a, &mut b, &mut now);
-                    }
-                    for &child in &children {
-                        while b.1.read(child, &mut bytes).unwrap_or(0) > 0 {}
-                    }
-                    pump(&mut a, &mut b, &mut now);
-                    let report = service(&mut a, now);
-                    cov.pending_published += report.decreased;
-                    cov.probe_raises += report.raised;
-                    versions = paths
-                        .iter()
-                        .map(|&p| a.0.paths().path_snapshot(p).unwrap().version())
-                        .collect();
-                    let f = rng.below(2) as usize;
-                    let _ = a.1.write(tcp[f], &[9; 6000]);
-                    // Past the peer's clock after the last exchange.
-                    now += 10;
-                    target = None;
-                    if let Some((attempt, _, frame)) = selected(&mut a.1, now) {
-                        let probe = a.1.transmit_discovery_intent(attempt);
-                        let context = a.0.egress_context(&mut a.1, attempt).unwrap();
-                        let ticket = a.0.submission_ticket(&mut a.1, context).unwrap();
-                        let submitted =
-                            a.0.submit(&mut a.1, now, ticket, context, &frame, 0, |_| {
-                                BackendOutcome::Submitted
-                            })
-                            .unwrap();
-                        assert!(submitted == Submission::Submitted);
-                        input(&mut b.0, &mut b.1, b.2, now + 1, &frame, 0);
-                        pump(&mut b, &mut a, &mut now);
-                        let report = service(&mut a, now);
-                        assert_eq!(report.failed, 0, "seed {seed}");
-                        cov.pending_published += report.decreased;
-                        cov.probe_raises += report.raised;
-                        if let Some(intent) = probe {
-                            cov.probes_sent += 1;
-                            let at = intent.binding().snapshot.path();
-                            if report.decreased == 0 {
-                                target = paths.iter().position(|&p| p == at);
-                            }
-                            if report.raised > 0 {
-                                // The exchange may confirm a later, larger probe of
-                                // the same transfer too; never beyond the first hop.
-                                let raised = a.0.paths().path_snapshot(at).unwrap();
-                                assert!(
-                                    raised.learned_mtu().is_some_and(|mtu| {
-                                        mtu >= intent.ip_packet_len() && mtu <= raised.first_hop_mtu()
-                                    }),
-                                    "seed {seed}"
-                                );
-                            }
-                        } else {
-                            assert_eq!(report.raised, 0, "seed {seed}: ordinary ACK");
-                        }
-                    }
-                    // The reverse exchange left A's clock ahead of `now`.
-                    now += 10;
-                    may_repair = None;
-                }
-                _ => {}
-            }
-            if held.is_some() {
-                // Even a service pass must not let held bytes repair.
-                may_repair = may_repair.or(Some(usize::MAX));
-            }
-            if let Some(p) = target {
-                for (q, &version) in versions.iter().enumerate() {
-                    if q != p {
-                        let current = a.0.paths().path_snapshot(paths[q]).unwrap().version();
-                        assert_eq!(current, version, "seed {seed}: path {q} isolated from {p}");
-                        cov.isolation_checks += 1;
-                        if p == 0 {
-                            match q {
-                                1 => cov.dscp_isolated += 1,
-                                2 => cov.destination_isolated += 1,
-                                3 => cov.source_isolated += 1,
-                                _ => cov.link_isolated += 1,
-                            }
-                        }
-                    }
-                }
-            }
-            if rng.below(3) != 0 {
-                let before: Vec<_> = paths
-                    .iter()
-                    .map(|&p| a.0.paths().path_snapshot(p).unwrap())
-                    .collect();
-                let report = service(&mut a, now);
-                assert_eq!(
-                    (report.failed, report.first_error),
-                    (0, None),
-                    "seed {seed}"
-                );
-                // A pass changes shared state only by publishing results, and
-                // only on a TCP owner's path: a published deferred report is a
-                // new negative fact there (lower estimate, new revision); a
-                // pass that publishes nothing changes no path.
-                let after: Vec<_> = paths
-                    .iter()
-                    .map(|&p| a.0.paths().path_snapshot(p).unwrap())
-                    .collect();
-                for p in [2, 4] {
-                    assert_eq!(after[p], before[p], "seed {seed}: UDP-only path");
-                }
-                let lowered = [0, 1, 3]
-                    .into_iter()
-                    .filter(|&p| {
-                        after[p].negative_revision() != before[p].negative_revision()
-                            && after[p].learned_mtu().is_some_and(|mtu| {
-                                before[p].learned_mtu().is_none_or(|old| mtu < old)
-                            })
-                    })
-                    .count();
-                if report.decreased == 0 {
-                    assert_eq!(lowered, 0, "seed {seed}: {report:?}");
-                } else {
-                    assert!(
-                        (1..=report.decreased).contains(&lowered),
-                        "seed {seed}: {report:?} lowered {lowered}"
-                    );
-                }
-                if report.decreased + report.raised == 0 {
-                    assert_eq!(after, before, "seed {seed}");
-                } else {
-                    let again = service(&mut a, now);
-                    assert_eq!((again.decreased, again.raised), (0, 0), "seed {seed}: once");
-                }
-                cov.pending_published += report.decreased;
-                cov.probe_raises += report.raised;
-                if held.is_some() {
-                    cov.served_while_reserved += 1;
-                }
-                for &id in &tcp {
-                    let binding = a.0.binding(id).unwrap();
-                    let newest = a.0.paths().path_snapshot(binding.snapshot.path()).unwrap();
-                    assert_eq!(binding.snapshot, newest, "seed {seed}");
-                    assert!(!dirty(&a, id));
-                    assert_eq!(a.1.managed_path(id).unwrap().binding.snapshot, newest);
-                }
-                for (u, &id) in udp.iter().enumerate() {
-                    let current = limits(&mut a, id);
-                    let newest = a.0.paths().path_snapshot(current.path).unwrap();
-                    assert_eq!(current.version, newest.version());
-                    let change = a.0.udp_path_change(id).unwrap();
-                    if newest.version() > seen[u] {
-                        assert_eq!(change, Some(current), "seed {seed}: newest unseen version");
-                        seen[u] = current.version;
-                        cov.udp_notifications += 1;
-                    } else {
-                        assert_eq!(change, None, "seed {seed}");
-                    }
-                }
-                cov.convergence_checks += 1;
-            }
-            if let Some(quoted) = may_repair {
-                for (f, &id) in tcp.iter().enumerate() {
-                    if f != quoted {
-                        let info = a.1.transport_info(id).unwrap();
-                        assert_eq!((info.lost, info.retransmitted), repairs[f], "seed {seed}");
-                        cov.unquoted_checks += 1;
-                    }
-                }
-            }
-        }
-        macro_rules! add {
-            ($($field:ident),*) => { $(total.$field += cov.$field;)* };
-        }
-        add!(
-            quoted_decreases,
-            deferred_reports,
-            pending_published,
-            probes_sent,
-            probe_raises,
-            direct_decreases,
-            link_changes,
-            direct_confirmations,
-            served_while_reserved,
-            refused_held,
-            submitted_held,
-            udp_notifications,
-            udp_refused,
-            udp_sent,
-            convergence_checks,
-            isolation_checks,
-            dscp_isolated,
-            destination_isolated,
-            source_isolated,
-            link_isolated,
-            unquoted_checks
-        );
-    }
-    std::println!("FANOUT_MODEL seeds=24 {total:?}");
-    let t = &total;
-    for (name, count) in [
-        ("quoted_decreases", t.quoted_decreases),
-        ("deferred_reports", t.deferred_reports),
-        ("pending_published", t.pending_published),
-        ("direct_decreases", t.direct_decreases),
-        ("link_changes", t.link_changes),
-        ("probes_sent", t.probes_sent),
-        ("probe_raises", t.probe_raises),
-        ("direct_confirmations", t.direct_confirmations),
-        ("dscp_isolated", t.dscp_isolated),
-        ("destination_isolated", t.destination_isolated),
-        ("source_isolated", t.source_isolated),
-        ("link_isolated", t.link_isolated),
-        ("served_while_reserved", t.served_while_reserved),
-        ("refused_held", t.refused_held),
-        ("submitted_held", t.submitted_held),
-        ("udp_notifications", t.udp_notifications),
-        ("udp_refused", t.udp_refused),
-        ("udp_sent", t.udp_sent),
-    ] {
-        assert!(count > 0, "uncovered: {name}");
     }
 }

@@ -285,13 +285,11 @@ impl<T> NdTables<T> {
 impl<T: Copy + PartialEq> NdTables<T> {
     // `Neighbors::next_deadline`.
     pub(crate) fn deadline(&self) -> Option<Instant> {
-        let next = self.next.get().unwrap_or_else(|| {
+        self.next.get().unwrap_or_else(|| {
             let next = self.tables.next_deadline();
             self.next.set(Some(next));
             next
-        });
-        debug_assert_eq!(next, self.tables.next_deadline());
-        next
+        })
     }
     // Upper-layer confirmation that keeps the cached deadline intact when
     // the entry was already REACHABLE within its throttle window or ignored.

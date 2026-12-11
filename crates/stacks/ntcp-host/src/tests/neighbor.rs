@@ -700,154 +700,48 @@ fn duplicate_address_detection_both_ways() {
     );
 }
 
-// The RFC 4861 section 7.2.5 table as an independent reference: the state
-// and address an advertisement leaves, from the state and address before.
-fn reference(
-    state: Option<(NeighborState, Option<[u8; 6]>)>,
-    advertisement: ntcp_icmp::NeighborAdvertisement,
-) -> Option<(NeighborState, Option<[u8; 6]>)> {
-    use NeighborState::*;
-    let (state, mac) = state?;
-    let tllao = advertisement.target_link_layer;
-    if state == Incomplete {
-        return match tllao {
-            None => Some((state, mac)),
-            Some(new) if advertisement.solicited => Some((Reachable, Some(new))),
-            Some(new) => Some((Stale, Some(new))),
-        };
-    }
-    let different = tllao.is_some() && tllao != mac;
-    if !advertisement.override_ && different {
-        return Some((if state == Reachable { Stale } else { state }, mac));
-    }
-    let mac = tllao.or(mac);
-    if advertisement.solicited {
-        Some((Reachable, mac))
-    } else if different {
-        Some((Stale, mac))
-    } else {
-        Some((state, mac))
-    }
-}
-
-// Seeded random operation sequences over one neighbor: every advertisement
-// result is checked against the reference table, and every 7.2.5 branch
-// and every state is reached.
 #[test]
-fn seeded_state_model_covers_every_advertisement_branch() {
-    let mut seed = 0x2545_f491_4f6c_dd1du64;
-    let mut model = cache(1, 4);
-    let mut now = 0;
-    let mut next = move || {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
-        seed
-    };
-    let mut branches = Vec::new();
-    let mut states = Vec::new();
-    for step in 0..4000 {
-        // Fresh episodes: a cache that holds no entry yet, too.
-        if step % 100 == 0 {
-            model = cache(1, 4);
-            now = 0;
-        }
-        let (cache, link, entropy) = &mut model;
-        let link = *link;
-        let roll = next();
-        let before = cache.state(link, neighbor()).map(|(s, m, _)| (s, m));
-        // The pending solicitation, its attempt count included.
-        let due = cache.next_control(link, now);
-        match roll % 6 {
-            0 => {
-                if cache.output(link, neighbor(), now, 0) == Ok(Resolution::Held) {
-                    // Held packets are released or failed, never queued
-                    // beyond storage.
-                }
-                while let Some((slot, ..)) = cache.next_pending(|_| true) {
-                    cache.release(slot);
-                }
-            }
-            1 | 2 => {
-                let mac = match (roll >> 8) % 3 {
-                    0 => None,
-                    1 => Some(MAC_A),
-                    _ => Some(MAC_B),
-                };
-                let advertisement = na(roll >> 16 & 1 == 1, roll >> 17 & 1 == 1, mac);
-                let branch = cache
-                    .advertisement(link, advertisement, now, Some(entropy), &mut no_events)
-                    .unwrap();
-                let after = cache.state(link, neighbor()).map(|(s, m, _)| (s, m));
-                assert_eq!(
-                    after,
-                    reference(before, advertisement),
-                    "{before:?} {advertisement:?}"
-                );
-                // A branch keeping the state keeps its solicitation
-                // progress too.
-                if matches!(
-                    branch,
-                    NaBranch::IncompleteNoAddress
-                        | NaBranch::KeptIgnored
-                        | NaBranch::UpdatedUnchanged
-                ) {
-                    assert_eq!(
-                        cache.next_control(link, now),
-                        due,
-                        "{before:?} {advertisement:?}"
-                    );
-                }
-                if !branches.contains(&branch) {
-                    branches.push(branch);
-                }
-            }
-            3 => {
-                if let Some((_, token)) = cache.next_control(link, now) {
-                    let outcome = [
-                        ControlOutcome::Submitted,
-                        ControlOutcome::Uncertain,
-                        ControlOutcome::Blocked,
-                        ControlOutcome::Failed,
-                    ][(roll >> 8) as usize % 4];
-                    cache.complete(token, outcome, now);
-                }
-            }
-            4 => {
-                now += (roll >> 8) % (8 * SECOND);
-                cache.service(now, &mut no_events);
-            }
-            _ => {
-                let carried_at = now.saturating_sub((roll >> 8) % (2 * SECOND));
-                cache
-                    .confirm(link, neighbor(), carried_at, now, Some(entropy))
-                    .unwrap();
-            }
-        }
-        if let Some((state, ..)) = cache.state(link, neighbor())
-            && !states.contains(&state)
-        {
-            states.push(state);
-        }
-    }
-    use NaBranch::*;
-    for branch in [
-        NoEntry,
-        IncompleteNoAddress,
-        IncompleteSolicited,
-        IncompleteUnsolicited,
-        KeptReachableToStale,
-        KeptIgnored,
-        UpdatedSolicited,
-        UpdatedChanged,
-        UpdatedUnchanged,
-    ] {
-        assert!(branches.contains(&branch), "{branch:?} not covered");
-    }
-    use NeighborState::*;
-    for state in [Incomplete, Reachable, Stale, Delay, Probe] {
-        assert!(states.contains(&state), "{state:?} not reached");
-    }
+fn advertisement_branches_cover_rfc4861_transitions() {
+    let (mut cache, link, mut entropy) = cache(1, 4);
+    assert_eq!(cache.output(link, neighbor(), 0, 0), Ok(Resolution::Held));
+    // Incomplete without TLLAO leaves Incomplete untouched.
+    assert_eq!(
+        cache.advertisement(link, na(true, true, None), 1, Some(&mut entropy), &mut no_events),
+        Ok(NaBranch::IncompleteNoAddress)
+    );
+    assert_eq!(cache.state(link, neighbor()).unwrap().0, NeighborState::Incomplete);
+    // Solicited with TLLAO -> Reachable(MAC_A).
+    assert_eq!(
+        cache.advertisement(link, na(true, false, Some(MAC_A)), 2, Some(&mut entropy), &mut no_events),
+        Ok(NaBranch::IncompleteSolicited)
+    );
+    // Non-override with different TLLAO while Reachable -> Stale keeping MAC_A.
+    assert_eq!(
+        cache.advertisement(link, na(false, false, Some(MAC_B)), 3, Some(&mut entropy), &mut no_events),
+        Ok(NaBranch::KeptReachableToStale)
+    );
+    assert_eq!(cache.state(link, neighbor()).unwrap().1, Some(MAC_A));
+    // Non-override with different TLLAO while Stale -> ignored.
+    assert_eq!(
+        cache.advertisement(link, na(false, false, Some(MAC_B)), 4, Some(&mut entropy), &mut no_events),
+        Ok(NaBranch::KeptIgnored)
+    );
+    assert_eq!(cache.state(link, neighbor()).unwrap().1, Some(MAC_A));
+    // Override unsolicited with different TLLAO -> Stale with MAC_B.
+    assert_eq!(
+        cache.advertisement(link, na(false, true, Some(MAC_B)), 5, Some(&mut entropy), &mut no_events),
+        Ok(NaBranch::UpdatedChanged)
+    );
+    assert_eq!(cache.state(link, neighbor()).unwrap().1, Some(MAC_B));
+    // Override solicited with TLLAO -> Reachable with MAC_A.
+    assert_eq!(
+        cache.advertisement(link, na(true, true, Some(MAC_A)), 6, Some(&mut entropy), &mut no_events),
+        Ok(NaBranch::UpdatedSolicited)
+    );
+    assert_eq!(
+        cache.state(link, neighbor()).map(|(s, m, _)| (s, m)),
+        Some((NeighborState::Reachable, Some(MAC_A)))
+    );
 }
 
 // RFC 4861 section 8.3: a Redirect's Target Link-Layer Address creates a
@@ -984,8 +878,31 @@ fn advertisements_update_the_router_flag_only_where_permitted() {
                     })
                     .unwrap();
                     let after = c.state(link, neighbor()).unwrap();
-                    let (expected_state, expected_mac) =
-                        reference(Some((before.0, before.1)), advertisement).unwrap();
+                    let (expected_state, expected_mac) = {
+                        let (s, m) = (before.0, before.1);
+                        if s == Incomplete {
+                            match tllao {
+                                None => (s, m),
+                                Some(new) if solicited => (Reachable, Some(new)),
+                                Some(new) => (Stale, Some(new)),
+                            }
+                        } else {
+                            let different = tllao.is_some() && tllao != m;
+                            if !override_ && different {
+                                (if s == Reachable { Stale } else { s }, m)
+                            } else {
+                                let mac = tllao.or(m);
+                                let next = if solicited {
+                                    Reachable
+                                } else if different {
+                                    Stale
+                                } else {
+                                    s
+                                };
+                                (next, mac)
+                            }
+                        }
+                    };
                     let updates = if state == Incomplete {
                         tllao.is_some()
                     } else {

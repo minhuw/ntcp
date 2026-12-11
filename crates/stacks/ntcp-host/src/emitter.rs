@@ -306,17 +306,6 @@ pub struct ConnectedGsoGrant {
     pub receipt: ntcp::PhysicalReceipt,
 }
 
-/// Outcome of offering a synchronous TCP GSO aggregate on its live connected
-/// route.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum FreshGroupSubmission {
-    /// Handed to the backend; pass this receipt to commit the group.
-    Submitted(ntcp::PhysicalReceipt),
-    /// Not submitted by the backend (`WouldBlock`, `Rejected`, `NotSubmitted`,
-    /// or `Unknown`).
-    NotSubmitted(BackendOutcome),
-}
-
 /// Write the outer IP header of an unfragmentable TCP GSO/TSO aggregate into
 /// `space` in one pass.
 ///

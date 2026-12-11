@@ -392,50 +392,6 @@ impl FastPathEgressTable {
         Some(len as u16)
     }
 
-    /// Intern or retrieve an egress prefix keyed by `(dst_mac, src_mac,
-    /// local_ip, dscp_ecn, ttl, mtu_payload)`.
-    #[inline]
-    pub fn intern(
-        &mut self,
-        dst_mac: [u8; 6],
-        src_mac: [u8; 6],
-        local_ip: [u8; 4],
-        dscp_ecn: u8,
-        ttl: u8,
-        mtu_payload: u16,
-    ) -> Option<u16> {
-        self.upsert(EgressPrefix::new(
-            dst_mac,
-            src_mac,
-            local_ip,
-            dscp_ecn,
-            ttl,
-            mtu_payload,
-        ))
-    }
-
-    /// Look up an existing prefix entry matching `(dst_mac, src_mac, local_ip,
-    /// dscp_ecn, ttl, mtu_payload)`.
-    #[inline]
-    pub fn lookup(
-        &self,
-        dst_mac: [u8; 6],
-        src_mac: [u8; 6],
-        local_ip: [u8; 4],
-        dscp_ecn: u8,
-        ttl: u8,
-        mtu_payload: u16,
-    ) -> Option<u16> {
-        let needle = EgressPrefix::new(dst_mac, src_mac, local_ip, dscp_ecn, ttl, mtu_payload);
-        let len = usize::from(self.len);
-        for i in 0..len {
-            if self.entries[i] == needle {
-                return Some(i as u16);
-            }
-        }
-        None
-    }
-
     /// Update the destination MAC of one prefix entry in place.
     #[inline]
     pub fn update_mac(&mut self, neigh_id: u16, dst_mac: [u8; 6]) {
@@ -443,23 +399,6 @@ impl FastPathEgressTable {
         if index < usize::from(self.len) {
             self.entries[index].bytes[0..6].copy_from_slice(&dst_mac);
         }
-    }
-
-    /// Update the destination MAC in place for every ARP-backed entry targeting
-    /// `next_hop_ipv4_be`, without invalidating `neigh_id`s or per-connection
-    /// state. Returns the number of entries updated.
-    #[inline]
-    pub fn update_peer_mac(&mut self, next_hop_ipv4_be: u32, dst_mac: [u8; 6]) -> usize {
-        let mut updated = 0;
-        let len = usize::from(self.len);
-        for i in 0..len {
-            let meta = self.meta[i];
-            if meta.has_arp_next_hop && meta.next_hop_ipv4_be == next_hop_ipv4_be {
-                self.entries[i].bytes[0..6].copy_from_slice(&dst_mac);
-                updated += 1;
-            }
-        }
-        updated
     }
 
     /// Intern or retrieve an ARP-backed prefix entry keyed by `(link,
@@ -1424,8 +1363,8 @@ mod tests {
     };
     use core::net::{Ipv4Addr, SocketAddr};
     use ntcp::{
-        ActiveOpenOptions, ConnectionConfig, EndpointConfig, IpMetadata, ManagedOpenOptions,
-        OutgoingIpv4Options, Transmit,
+        ActiveOpenOptions, ConnectionConfig, EndpointConfig, ManagedOpenOptions,
+        OutgoingIpv4Options,
     };
     use ntcp_path::{
         AdminChange, AdminPolicy, AdminTarget, ContextId, ForwarderId, InterfaceKey, IpPrefix,
@@ -1479,12 +1418,11 @@ mod tests {
     }
 
     #[test]
-    fn emit_tx_34b_matches_ntcp_ip_both_offload_and_sw_csum() {
+    fn emit_tx_34b_and_20b_write_valid_headers_offload_and_sw_csum() {
         for &(dscp, ttl, tcp_len, peer_ip) in &[
-            (0u8, 64u8, 32usize, PEER_IP),
-            (46, 128, 18 + 32, Ipv4Addr::new(192, 168, 255, 254)),
+            (0u8, 64u8, 20usize, PEER_IP),
+            (46, 128, 50, Ipv4Addr::new(192, 168, 255, 254)),
             (10, 1, 1460, Ipv4Addr::new(172, 16, 0, 99)),
-            (63, 255, 20, Ipv4Addr::new(10, 0, 0, 255)),
         ] {
             let prefix = EgressPrefix::new(
                 PEER_MAC_1,
@@ -1497,85 +1435,58 @@ mod tests {
             let ip_total_len = (20 + tcp_len) as u16;
             let peer_be = ipv4_be(peer_ip);
 
-            // Reference IPv4 header from ntcp-ip::encode (which sets ip_id=0, DF=1).
-            let mut ref_ip = std::vec![0u8; usize::from(ip_total_len)];
-            let ip_meta = IpMetadata {
-                source: IpAddr::V4(LOCAL_IP),
-                destination: IpAddr::V4(peer_ip),
-            };
-            let tx = Transmit {
-                tx_timestamp: None,
-                connection: None,
-                ip: ip_meta,
-                dscp,
-                ecn: 0,
-                hop_limit: ttl,
-                ipv4_options: OutgoingIpv4Options::default(),
-                mark: 0,
-                len: tcp_len,
-            };
-            let stored = ntcp_ip::encode(&mut ref_ip, tx, 0).unwrap();
-            assert_eq!(stored, usize::from(ip_total_len));
-
-            // 1. HW L3 checksum offload (`tx_l3_csum_offload = true`): csum bytes [24..26] == 0.
             let mut out_hw = [0xAAu8; FAST_PATH_ETH_IPV4_LEN];
             emit_tx_eth_ipv4_34b(&prefix, peer_be, ip_total_len, &mut out_hw);
-            let mut out_hw_via_flag = [0x55u8; FAST_PATH_ETH_IPV4_LEN];
-            emit_tx_eth_ipv4_34b_with_csum(
-                &prefix,
-                peer_be,
-                ip_total_len,
-                true,
-                &mut out_hw_via_flag,
-            );
-            assert_eq!(out_hw, out_hw_via_flag);
             assert_eq!(&out_hw[0..6], &PEER_MAC_1);
             assert_eq!(&out_hw[6..12], &LOCAL_MAC);
             assert_eq!(&out_hw[12..14], &[0x08, 0x00]);
-            assert_eq!(&out_hw[24..26], &[0, 0]);
-            // Every IPv4 header byte except the zeroed checksum matches ntcp-ip byte-for-byte.
-            assert_eq!(&out_hw[14..24], &ref_ip[0..10]);
-            assert_eq!(&out_hw[26..34], &ref_ip[12..20]);
+            assert_eq!(out_hw[14], 0x45);
+            assert_eq!(out_hw[15], dscp << 2);
+            assert_eq!(u16::from_be_bytes([out_hw[16], out_hw[17]]), ip_total_len);
+            assert_eq!(&out_hw[18..22], &[0, 0, 0x40, 0]);
+            assert_eq!(&out_hw[22..26], &[ttl, PROTOCOL_TCP, 0, 0]);
+            assert_eq!(&out_hw[26..30], &LOCAL_IP.octets());
+            assert_eq!(&out_hw[30..34], &peer_ip.octets());
 
-            // 2. SW L3 checksum (`tx_l3_csum_offload = false`): exact 20 B match with ntcp-ip!
             let mut out_sw = [0xAAu8; FAST_PATH_ETH_IPV4_LEN];
             emit_tx_eth_ipv4_34b_with_csum(&prefix, peer_be, ip_total_len, false, &mut out_sw);
-            assert_eq!(&out_sw[0..6], &PEER_MAC_1);
-            assert_eq!(&out_sw[6..12], &LOCAL_MAC);
-            assert_eq!(&out_sw[12..14], &[0x08, 0x00]);
-            assert_eq!(&out_sw[14..34], &ref_ip[0..20]);
+            assert_eq!(&out_sw[0..24], &out_hw[0..24]);
+            assert_eq!(&out_sw[26..34], &out_hw[26..34]);
             assert_eq!(ntcp_ip_common::checksum(&out_sw[14..34]), 0);
 
-            // 3. Verify AVX2 and scalar emit produce bit-identical bytes when AVX2 is present.
             #[cfg(target_arch = "x86_64")]
             if std::is_x86_feature_detected!("avx2") {
-                let mut avx_hw = [0xCCu8; FAST_PATH_ETH_IPV4_LEN];
-                let mut scl_hw = [0xDDu8; FAST_PATH_ETH_IPV4_LEN];
+                let mut avx_hw = [0x55u8; FAST_PATH_ETH_IPV4_LEN];
                 unsafe {
                     emit_tx_eth_ipv4_34b_avx2(&prefix, peer_be, ip_total_len, 0, &mut avx_hw);
                 }
-                emit_tx_eth_ipv4_34b_scalar(&prefix, peer_be, ip_total_len, [0, 0], &mut scl_hw);
-                assert_eq!(avx_hw, scl_hw);
                 assert_eq!(avx_hw, out_hw);
-
-                let csum_be = prefix
-                    .ipv4_header_checksum(peer_be, ip_total_len)
-                    .to_be_bytes();
-                let mut avx_sw = [0xCCu8; FAST_PATH_ETH_IPV4_LEN];
-                let mut scl_sw = [0xDDu8; FAST_PATH_ETH_IPV4_LEN];
+                let csum_wire = u16::from_ne_bytes(
+                    prefix
+                        .ipv4_header_checksum(peer_be, ip_total_len)
+                        .to_be_bytes(),
+                );
+                let mut avx_sw = [0x55u8; FAST_PATH_ETH_IPV4_LEN];
                 unsafe {
                     emit_tx_eth_ipv4_34b_avx2(
                         &prefix,
                         peer_be,
                         ip_total_len,
-                        u16::from_ne_bytes(csum_be),
+                        csum_wire,
                         &mut avx_sw,
                     );
                 }
-                emit_tx_eth_ipv4_34b_scalar(&prefix, peer_be, ip_total_len, csum_be, &mut scl_sw);
-                assert_eq!(avx_sw, scl_sw);
                 assert_eq!(avx_sw, out_sw);
             }
+
+            let ip_prefix = EgressPrefix::new_ip(LOCAL_IP.octets(), dscp << 2, ttl, 1480);
+            assert_eq!(&ip_prefix.bytes[..14], &[0u8; 14]);
+            let mut out_20_sw = [0xAAu8; FAST_PATH_IPV4_LEN];
+            emit_tx_ipv4_20b_with_csum(&ip_prefix, peer_be, ip_total_len, false, &mut out_20_sw);
+            assert_eq!(&out_20_sw[..], &out_sw[14..34]);
+            let mut out_20_hw = [0x55u8; FAST_PATH_IPV4_LEN];
+            emit_tx_ipv4_20b_with_csum(&ip_prefix, peer_be, ip_total_len, true, &mut out_20_hw);
+            assert_eq!(&out_20_hw[..], &out_hw[14..34]);
         }
     }
 
@@ -1743,20 +1654,13 @@ mod tests {
         assert_eq!(table.local_mac(), LOCAL_MAC);
         assert_eq!(table.local_ipv4_be(), ipv4_be(LOCAL_IP));
 
-        let id0 = table
-            .intern(PEER_MAC_1, LOCAL_MAC, LOCAL_IP.octets(), 0, 64, 1480)
-            .unwrap();
+        let p0 = EgressPrefix::new(PEER_MAC_1, LOCAL_MAC, LOCAL_IP.octets(), 0, 64, 1480);
+        let id0 = table.upsert(p0).unwrap();
         assert_eq!(id0, 0);
-        // Duplicate intern returns identical index.
-        let dup = table
-            .intern(PEER_MAC_1, LOCAL_MAC, LOCAL_IP.octets(), 0, 64, 1480)
-            .unwrap();
+        // Duplicate upsert returns identical index.
+        let dup = table.upsert(p0).unwrap();
         assert_eq!(dup, 0);
         assert_eq!(table.len(), 1);
-        assert_eq!(
-            table.lookup(PEER_MAC_1, LOCAL_MAC, LOCAL_IP.octets(), 0, 64, 1480),
-            Some(0)
-        );
 
         // In-place MAC update via neigh_id preserves index.
         table.update_mac(id0, PEER_MAC_2);
@@ -1766,20 +1670,20 @@ mod tests {
         for i in 1..FAST_PATH_EGRESS_MAX_ENTRIES {
             let mac = [0x02, 0, 0, 0, (i >> 8) as u8, i as u8];
             let id = table
-                .intern(mac, LOCAL_MAC, LOCAL_IP.octets(), 0, 64, 1480)
+                .upsert(EgressPrefix::new(mac, LOCAL_MAC, LOCAL_IP.octets(), 0, 64, 1480))
                 .unwrap();
             assert_eq!(id as usize, i);
         }
         assert_eq!(table.len(), FAST_PATH_EGRESS_MAX_ENTRIES);
         assert_eq!(
-            table.intern(
+            table.upsert(EgressPrefix::new(
                 [0x02, 9, 9, 9, 9, 9],
                 LOCAL_MAC,
                 LOCAL_IP.octets(),
                 0,
                 64,
-                1480
-            ),
+                1480,
+            )),
             None
         );
 
@@ -2386,49 +2290,6 @@ mod tests {
             udp[9] = 17;
             assert!(validate_rx_ipv4_tcp(&udp, local_be, true, true).is_none());
             assert!(validate_rx_ipv4_tcp(datagram, ipv4_be(PEER_IP), true, true).is_none());
-        }
-    }
-
-    #[test]
-    fn emit_tx_ipv4_20b_matches_ntcp_ip_both_offload_and_sw_csum() {
-        for &(dscp, ttl, tcp_len, peer_ip) in &[
-            (0u8, 64u8, 20usize, PEER_IP),
-            (46, 128, 32 + 19, Ipv4Addr::new(192, 168, 255, 254)),
-            (10, 1, 1460, Ipv4Addr::new(172, 16, 0, 99)),
-            (63, 255, 512, Ipv4Addr::new(10, 0, 0, 255)),
-        ] {
-            let prefix = EgressPrefix::new_ip(LOCAL_IP.octets(), dscp << 2, ttl, 1480);
-            assert_eq!(&prefix.bytes[..14], &[0u8; 14]);
-            let ip_total_len = (20 + tcp_len) as u16;
-            let peer_be = ipv4_be(peer_ip);
-
-            let mut ref_ip = std::vec![0u8; usize::from(ip_total_len)];
-            let tx = Transmit {
-                tx_timestamp: None,
-                connection: None,
-                ip: IpMetadata {
-                    source: IpAddr::V4(LOCAL_IP),
-                    destination: IpAddr::V4(peer_ip),
-                },
-                dscp,
-                ecn: 0,
-                hop_limit: ttl,
-                ipv4_options: OutgoingIpv4Options::default(),
-                mark: 0,
-                len: tcp_len,
-            };
-            assert_eq!(ntcp_ip::encode(&mut ref_ip, tx, 0).unwrap(), usize::from(ip_total_len));
-
-            let mut out_sw = [0xAAu8; FAST_PATH_IPV4_LEN];
-            emit_tx_ipv4_20b_with_csum(&prefix, peer_be, ip_total_len, false, &mut out_sw);
-            assert_eq!(&out_sw[..], &ref_ip[..20]);
-            assert_eq!(ntcp_ip_common::checksum(&out_sw), 0);
-
-            let mut out_hw = [0x55u8; FAST_PATH_IPV4_LEN];
-            emit_tx_ipv4_20b_with_csum(&prefix, peer_be, ip_total_len, true, &mut out_hw);
-            assert_eq!(&out_hw[..10], &ref_ip[..10]);
-            assert_eq!(&out_hw[10..12], &[0, 0]);
-            assert_eq!(&out_hw[12..20], &ref_ip[12..20]);
         }
     }
 

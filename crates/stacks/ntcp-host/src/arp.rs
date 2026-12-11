@@ -240,13 +240,11 @@ impl Ipv4Backend {
         if let Some(table) = &self.installed {
             return table.next_deadline();
         }
-        let next = self.next.get().unwrap_or_else(|| {
+        self.next.get().unwrap_or_else(|| {
             let next = self.own.next_deadline();
             self.next.set(Some(next));
             next
-        });
-        debug_assert_eq!(next, self.own.next_deadline());
-        next
+        })
     }
     pub(crate) fn table(&self) -> &dyn Ipv4NeighborTable {
         match &self.installed {

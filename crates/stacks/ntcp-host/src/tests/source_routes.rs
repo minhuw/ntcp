@@ -583,7 +583,6 @@ fn rejected_received_return_route_is_dropped_before_path_preparation() {
         24,
         None,
     );
-    std::println!("rejected received route: {result:?}");
     assert_eq!(result, Ok(ntcp::InputDisposition::Dropped));
     assert_eq!((b.0.binding_count(), b.0.paths().usage().clients), before);
     assert!(emit(&mut b.0, &mut b.1, 3).is_none(), "no SYN-ACK or RST");
