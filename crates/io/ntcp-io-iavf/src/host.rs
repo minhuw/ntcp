@@ -1067,7 +1067,7 @@ impl<D: IavfDevice> HostedQueue<D> {
     }
 
     /// Queue-local counters (no lock or Admin Queue command).
-    pub fn device_counters(&self) -> DeviceCounters {
+    pub fn device_counters(&self) -> io::Result<DeviceCounters> {
         self.io.device_counters()
     }
 
@@ -1120,7 +1120,7 @@ impl<D: IavfDevice> PacketIo for HostedQueue<D> {
     fn take_rx_poll_window(&self) -> Option<ntcp_io::RxPollWindow> {
         self.io.take_rx_poll_window()
     }
-    fn device_counters(&self) -> DeviceCounters {
+    fn device_counters(&self) -> io::Result<DeviceCounters> {
         self.io.device_counters()
     }
     #[inline]

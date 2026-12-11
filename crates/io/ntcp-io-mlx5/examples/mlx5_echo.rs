@@ -666,7 +666,9 @@ fn run(args: Args) -> Result<(), String> {
         }
     }
 
-    let dev_counters = port.device_counters();
+    let dev_counters = port
+        .device_counters()
+        .map_err(|e| format!("device_counters: {e}"))?;
     println!("METRIC accepted={total_accepted}");
     println!("METRIC bytes_echoed={total_echoed}");
     println!("METRIC fast_path_bytes={total_fast}");

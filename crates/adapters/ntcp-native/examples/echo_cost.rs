@@ -326,9 +326,11 @@ fn main() -> ExitCode {
     for _ in 0..args.repetitions {
         if !args.idle_only {
             let drives = bench.drives;
-            let sent = bench.client.counters().transmitted + bench.server.counters().transmitted;
+            let sent = bench.client.stack_counters().transmitted
+                + bench.server.stack_counters().transmitted;
             let elapsed = bench.run(&clock, args.requests);
-            let total = bench.client.counters().transmitted + bench.server.counters().transmitted;
+            let total = bench.client.stack_counters().transmitted
+                + bench.server.stack_counters().transmitted;
             packets = (total - sent) as f64 / args.requests as f64;
             best_ns = best_ns.min(elapsed as f64 / args.requests as f64);
             best_drives = best_drives.min((bench.drives - drives) as f64 / args.requests as f64);

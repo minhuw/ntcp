@@ -154,6 +154,7 @@ struct PfConfig {
     phc_ns: u64,
     phc_step: u64,
     rx_discards: u64,
+    stats_error: Option<i32>,
 }
 
 impl PfConfig {
@@ -172,6 +173,7 @@ impl PfConfig {
             phc_ns: 0x0000_0005_FFFF_FF00,
             phc_step: 1_000_000,
             rx_discards: 17,
+            stats_error: None,
         }
     }
 
@@ -196,6 +198,7 @@ impl PfConfig {
             phc_ns: 0,
             phc_step: 0,
             rx_discards: 0,
+            stats_error: None,
         }
     }
 }
@@ -501,6 +504,10 @@ impl MockPf {
             }
             OP_GET_RSS_HENA_CAPS => ok(self, st, &u64::MAX.to_le_bytes()),
             OP_GET_STATS => {
+                if let Some(status) = st.cfg.stats_error {
+                    self.push_arq(&st.dma, OP_GET_STATS, status, &[]);
+                    return;
+                }
                 let stats = VirtchnlEthStats {
                     rx_bytes: 0,
                     rx_unicast: 0,
@@ -1433,7 +1440,7 @@ fn e2e_tso_zero_copy_chunk_bulk_transfer() {
     assert!(received == payload, "TSO payload must match byte for byte");
 
     assert!(
-        client.counters().segmented > 0,
+        client.counters().unwrap().segmented > 0,
         "ntcp must hand TSO aggregates to the NIC"
     );
     assert!(cs.stats.tso_aggregates > 0 && cs.stats.tso_segments > cs.stats.tso_aggregates);
@@ -1670,6 +1677,13 @@ fn e2e_e810_port_boot_flex22_fdir_mark_to_ntcp() {
     assert_eq!(port.rss().unwrap().reta, reta);
     assert_eq!(pf.st().rss_lut[0], 1);
     assert_eq!(port.device_counters().unwrap().rx_missed, 17);
+    // Negative control: PF stats failure must return Err, never silent zeros.
+    pf.st().cfg.stats_error = Some(STATUS_ERR_NOT_SUPPORTED);
+    assert_eq!(
+        port.device_counters().unwrap_err().kind(),
+        io::ErrorKind::Unsupported
+    );
+    pf.st().cfg.stats_error = None;
 
     // Explicit RAII flow: created on the PF, deleted on drop.
     let flow = port

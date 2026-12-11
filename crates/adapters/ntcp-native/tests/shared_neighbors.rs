@@ -464,7 +464,7 @@ fn any_member_answers_for_every_members_address_and_for_no_other() {
     for member in &mut members {
         member.drive(20);
         assert!(member.sent().is_empty());
-        assert_eq!(member.network.counters().out_segments, 0);
+        assert_eq!(member.network.counters().unwrap().out_segments, 0);
     }
     assert_eq!(shared.counters().replies_sent, 3);
 }
@@ -608,7 +608,7 @@ fn a_silent_next_hop_fails_every_members_held_syn_without_busy_loops() {
             member.network.connection_info(clients[k]).unwrap().state,
             State::SynSent
         );
-        assert_eq!(member.network.counters().resolution_failures, 1);
+        assert_eq!(member.network.counters().unwrap().resolution_failures, 1);
     }
     assert_eq!(shared.counters().resolution_failures, 1);
     // Over a minute the retried SYNs resolve again, together, at a bounded

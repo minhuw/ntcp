@@ -207,7 +207,7 @@ fn boot_capabilities_and_queue_packet_io() {
     assert_eq!(tso.max_aggregate_len, MAX_PACKET_LEN);
     assert!(tso.max_segments > 0);
     assert!(!queue.reset_detected());
-    let qc = queue.device_counters();
+    let qc = queue.device_counters().expect("HostedQueue::device_counters");
     assert_eq!(qc.tx_nombuf, 0);
     let rxs = queue.rx_queue_stats();
     eprintln!(

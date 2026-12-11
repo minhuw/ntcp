@@ -301,7 +301,7 @@ fn real_ring_pmd_copy_and_ownership() {
             assert_eq!(stats.unaccepted_packets - before.unaccepted_packets, 96);
             assert_eq!(stats.partial_bursts, before.partial_bursts);
             // A full TX ring is not a pool shortage.
-            assert_eq!(io.device_counters(), DeviceCounters::default());
+            assert_eq!(io.device_counters().unwrap(), DeviceCounters::default());
             for _ in 0..7 {
                 io.flush_transmit().unwrap();
                 ntcp_test_loopback();
@@ -347,7 +347,7 @@ fn real_ring_pmd_copy_and_ownership() {
             // later one of the chain; the borrowed adapter reports no port
             // counters (its host owns the port).
             assert_eq!(
-                io.device_counters(),
+                io.device_counters().unwrap(),
                 DeviceCounters {
                     tx_nombuf: 2,
                     ..DeviceCounters::default()
@@ -1075,7 +1075,7 @@ unsafe fn transmit_rewrite_and_midchain_nombuf(port: u16, pool: *mut c_void) {
             assert_eq!(ntcp_test_tx_count(), 0);
             assert_eq!(ntcp_test_available(), leave);
             assert_eq!(io.tx_nombuf(), (attempt + 1) as u64);
-            assert_eq!(io.device_counters().tx_nombuf, (attempt + 1) as u64);
+            assert_eq!(io.device_counters().unwrap().tx_nombuf, (attempt + 1) as u64);
             ntcp_test_release();
             assert_eq!(ntcp_test_available(), 1023);
         }

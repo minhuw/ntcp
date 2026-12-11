@@ -736,7 +736,7 @@ impl PacketIo for HostedQueue {
     fn rx_frames_outstanding(&self) -> Option<usize> {
         self.io.rx_frames_outstanding()
     }
-    fn device_counters(&self) -> DeviceCounters {
+    fn device_counters(&self) -> io::Result<DeviceCounters> {
         self.io.device_counters()
     }
     fn transmit(&mut self, packet: &[u8]) -> io::Result<TxOutcome> {

@@ -418,8 +418,9 @@ struct Report {
     // PSH and FIN (on the last segment: mlx5 only), None without TCP
     // segmentation.
     tso: Option<(usize, bool)>,
-    // Network::counters at the end.
+    // Network::counters (or stack_counters on device counter failure) at the end.
     counters: ntcp_native::Counters,
+    device_counters_ok: bool,
     clock: Option<String>,
     fit: Option<ClockFit>,
     calibration_rejected: u64,
@@ -991,12 +992,15 @@ fn summarize(reports: &[Report], neighbors: &SharedNeighbors, steering: Option<S
     println!("METRIC transmitted={}", sum(|r| r.counters.transmitted));
     println!("METRIC received={}", sum(|r| r.counters.received));
     // The port's, which every queue reports: the latest read is the largest.
-    let port = |f: fn(&ntcp_native::Counters) -> u64| {
-        reports.iter().map(|r| f(&r.counters)).max().unwrap_or(0)
-    };
-    println!("METRIC rx_nombuf={}", port(|c| c.rx_nombuf));
-    println!("METRIC rx_missed={}", port(|c| c.rx_missed));
-    println!("METRIC tx_nombuf={}", sum(|r| r.counters.tx_nombuf));
+    // Omit device counter metrics if any worker failed to read them.
+    if reports.iter().all(|r| r.device_counters_ok) {
+        let port = |f: fn(&ntcp_native::Counters) -> u64| {
+            reports.iter().map(|r| f(&r.counters)).max().unwrap_or(0)
+        };
+        println!("METRIC rx_nombuf={}", port(|c| c.rx_nombuf));
+        println!("METRIC rx_missed={}", port(|c| c.rx_missed));
+        println!("METRIC tx_nombuf={}", sum(|r| r.counters.tx_nombuf));
+    }
     for (index, report) in reports.iter().enumerate() {
         // Per worker (member k, or the k-th --ip): its queue's segmentation
         // and its Network's counters.
@@ -1021,7 +1025,9 @@ fn summarize(reports: &[Report], neighbors: &SharedNeighbors, steering: Option<S
             "METRIC t{index}_backend_backpressure={}",
             c.backend_backpressure
         );
-        println!("METRIC t{index}_tx_nombuf={}", c.tx_nombuf);
+        if report.device_counters_ok {
+            println!("METRIC t{index}_tx_nombuf={}", c.tx_nombuf);
+        }
         println!("METRIC t{index}_arp_sent={}", c.arp_sent);
         println!("METRIC t{index}_arp_received={}", c.arp_received);
         println!("METRIC t{index}_handed_off={}", c.handed_off);
@@ -1128,14 +1134,23 @@ fn serve_into(
     worker.finished.mark();
     serve_others(&mut network, &worker.finished);
     // Counters and fit also describe a failed run.
-    let counters = network.counters();
-    report.arp_sent = counters.arp_sent;
-    report.arp_received = counters.arp_received;
-    report.handed_off = counters.handed_off;
-    report.handoffs_received = counters.handoffs_received;
-    report.handoffs_dropped = counters.handoffs_dropped;
-    report.counters = counters;
+    let stack = network.stack_counters();
+    report.arp_sent = stack.arp_sent;
+    report.arp_received = stack.arp_received;
+    report.handed_off = stack.handed_off;
+    report.handoffs_received = stack.handoffs_received;
+    report.handoffs_dropped = stack.handoffs_dropped;
     report.fit = calibration.fit().copied();
+    match network.counters() {
+        Ok(counters) => {
+            report.counters = counters;
+            report.device_counters_ok = true;
+        }
+        Err(error) => {
+            report.counters = stack;
+            report.errors.push(format!("device counters: {error}"));
+        }
+    }
     outcome
 }
 

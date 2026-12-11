@@ -908,9 +908,10 @@ impl PacketIo for AfXdp {
     // empty) as rx_nombuf, and the packets it dropped for want of one or
     // with its RX ring full (rx_dropped plus rx_ring_full, the sum a
     // kernel reports as rx_dropped to a caller of the version 1 struct) as
-    // rx_missed. A failed query, or a kernel without the extended struct,
-    // leaves what it cannot report zero.
-    fn device_counters(&self) -> DeviceCounters {
+    // rx_missed. Returns an error when `getsockopt(SOL_XDP, XDP_STATISTICS)`
+    // fails rather than fabricating zeros; a kernel returning the shorter
+    // version 1 struct leaves the unpopulated trailing fields zero.
+    fn device_counters(&self) -> io::Result<DeviceCounters> {
         let mut stats = XdpStatistics::default();
         let mut size = size_of::<XdpStatistics>() as libc::socklen_t;
         // SAFETY: the output buffer has the supplied length.
@@ -924,13 +925,13 @@ impl PacketIo for AfXdp {
             )
         };
         if result < 0 {
-            return DeviceCounters::default();
+            return Err(io::Error::last_os_error());
         }
-        DeviceCounters {
+        Ok(DeviceCounters {
             rx_nombuf: stats.rx_fill_ring_empty_descs,
             rx_missed: stats.rx_dropped + stats.rx_ring_full,
             tx_nombuf: 0,
-        }
+        })
     }
     fn transmit(&mut self, packet: &[u8]) -> io::Result<TxOutcome> {
         // Reject before service/kick or any descriptor publication.
@@ -1199,14 +1200,16 @@ mod tests {
     }
 
     // Through PacketIo: each receive first frees what was released, and
-    // reports the frame's length. A socket that is not AF_XDP reports no
-    // statistics. (Its socket calls are beyond Miri.)
+    // reports the frame's length. A socket that is not AF_XDP fails
+    // `device_counters` with EOPNOTSUPP rather than returning zeros.
+    // (Its socket calls are beyond Miri.)
     #[test]
     #[cfg_attr(miri, ignore)]
     fn receive_frame_takes_releases_back_first() {
         let mut a = frame_adapter();
         let _peer = wakeup_peer(&mut a);
-        assert_eq!(a.device_counters(), DeviceCounters::default());
+        let err = a.device_counters().unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EOPNOTSUPP), "{err}");
         inject(&mut a, 0, &[5; 70]);
         let mut frame = None;
         let metadata = a.receive_frame(&mut [], &mut frame).unwrap().unwrap();
@@ -1216,6 +1219,22 @@ mod tests {
         assert!(a.receive_frame(&mut [], &mut frame).unwrap().is_none());
         assert!(frame.is_none());
         assert!(a.frames[0] == Frame::Free && a.free.contains(&0));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn device_counters_propagates_getsockopt_errors() {
+        // Non-AF_XDP AF_UNIX socket -> EOPNOTSUPP.
+        let mut a = frame_adapter();
+        let err = a.device_counters().unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EOPNOTSUPP), "{err}");
+
+        // Non-socket fd (eventfd) -> ENOTSOCK.
+        let efd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC) };
+        assert!(efd >= 0);
+        a.fd = unsafe { OwnedFd::from_raw_fd(efd) };
+        let err = a.device_counters().unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ENOTSOCK), "{err}");
     }
 
     #[test]

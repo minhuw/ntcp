@@ -1351,12 +1351,12 @@ impl PacketIo for Mlx5 {
     }
 
     #[inline]
-    fn device_counters(&self) -> DeviceCounters {
+    fn device_counters(&self) -> io::Result<DeviceCounters> {
         // Pure in-memory queue-local counter only (no syscall or lock).
-        DeviceCounters {
+        Ok(DeviceCounters {
             tx_nombuf: self.sq.stats.tx_nombuf,
             ..DeviceCounters::default()
-        }
+        })
     }
 
     #[cfg(feature = "rx-poll-window")]

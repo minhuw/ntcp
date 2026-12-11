@@ -190,7 +190,7 @@ fn stations_resolve_each_other_and_exchange_data_both_ways() {
     assert_eq!(report.transmitted, 1);
     assert!(!report.more_work && !report.tx_blocked);
     assert_eq!(a.network.next_deadline(), Some(10 + SECOND));
-    assert_eq!(a.network.counters().out_segments, 0);
+    assert_eq!(a.network.counters().unwrap().out_segments, 0);
     // Waiting neither spins nor reports backpressure.
     for now in [20, 1000, 500_000] {
         let report = a.drive(now);
@@ -225,7 +225,7 @@ fn stations_resolve_each_other_and_exchange_data_both_ways() {
     assert_eq!(report.transmitted, 1);
     b.deliver(&syn);
     let mut now = 500_010;
-    assert_eq!(a.network.counters().out_segments, 1);
+    assert_eq!(a.network.counters().unwrap().out_segments, 1);
     let server = established(&mut a, &mut b, &mut now, listener);
     // Both directions carry data; B learned A from its request and never
     // asks, and neither probes while TCP makes progress.
@@ -265,7 +265,7 @@ fn stations_resolve_each_other_and_exchange_data_both_ways() {
     for frame in ipv4(&from_b) {
         assert_eq!(frame[..6], MAC_A);
     }
-    let (ca, cb) = (a.network.counters(), b.network.counters());
+    let (ca, cb) = (a.network.counters().unwrap(), b.network.counters().unwrap());
     assert_eq!(
         (ca.arp_sent, ca.arp_received, ca.resolution_failures),
         (1, 1, 0)
@@ -382,7 +382,7 @@ fn a_silent_peer_fails_resolution_and_the_syn_is_never_sent() {
     assert!(drives <= 4);
     let report = a.drive(now);
     assert!(a.sent().is_empty());
-    assert_eq!(a.network.counters().resolution_failures, 1);
+    assert_eq!(a.network.counters().unwrap().resolution_failures, 1);
     // The SYN was withdrawn unsubmitted: TCP retries on its own clock, no
     // earlier than its RTO, resolving again.
     assert!(!report.more_work && !report.tx_blocked);
@@ -471,7 +471,7 @@ fn static_neighbors_need_no_arp_and_bad_configurations_are_refused() {
     assert_eq!(read_all(&mut b, server), b"static");
     assert!(arps(&from_a).is_empty() && arps(&from_b).is_empty());
     assert_eq!(
-        a.network.counters().arp_sent + b.network.counters().arp_sent,
+        a.network.counters().unwrap().arp_sent + b.network.counters().unwrap().arp_sent,
         0
     );
 
@@ -569,14 +569,14 @@ fn only_requests_for_the_local_address_are_answered() {
             }
         )]
     );
-    assert_eq!(a.network.counters().arp_received, 2);
+    assert_eq!(a.network.counters().unwrap().arp_received, 2);
     // Addressed to another station: not ours to learn from or answer.
-    let discarded = a.network.counters().discarded;
+    let discarded = a.network.counters().unwrap().discarded;
     a.deliver(&[frame([2, 0, 0, 0, 0, 0x55], &request(from, IP_A))]);
     a.drive(2);
     assert!(a.sent().is_empty());
-    assert_eq!(a.network.counters().arp_received, 2);
-    assert_eq!(a.network.counters().discarded, discarded + 1);
+    assert_eq!(a.network.counters().unwrap().arp_received, 2);
+    assert_eq!(a.network.counters().unwrap().discarded, discarded + 1);
     // A broadcast IP frame is still dropped as before.
     let mut broadcast = vec![0; 60];
     broadcast[..6].copy_from_slice(&ntcp_ethernet::BROADCAST);
@@ -586,7 +586,7 @@ fn only_requests_for_the_local_address_are_answered() {
     a.deliver(&[broadcast]);
     a.drive(3);
     assert!(a.sent().is_empty());
-    assert_eq!(a.network.counters().discarded, discarded + 2);
+    assert_eq!(a.network.counters().unwrap().discarded, discarded + 2);
 }
 
 //= https://www.rfc-editor.org/rfc/rfc826#name-abstract
@@ -682,7 +682,7 @@ fn idle_entries_are_validated_by_probe_unless_tcp_confirms_them() {
         assert_eq!(probe, request((MAC_A, IP_A), IP_B));
         assert_eq!(sent, at + index as u64 * SECOND);
     }
-    assert_eq!(a.network.counters().resolution_failures, 1);
+    assert_eq!(a.network.counters().unwrap().resolution_failures, 1);
 }
 
 // Forward progress confirms the neighbor at the connection's next
@@ -726,7 +726,7 @@ fn forward_progress_without_a_later_transmission_leaves_the_entry_to_its_probe()
         at >= start + 5 * SECOND && at <= start + 5 * SECOND + 200_000,
         "{at} {start}"
     );
-    assert_eq!(a.network.counters().resolution_failures, 0);
+    assert_eq!(a.network.counters().unwrap().resolution_failures, 0);
 }
 
 // A confirmation pending when the connection goes idle is carried by its
@@ -807,7 +807,7 @@ fn held_records_of_aborted_connections_do_not_block_later_resolution() {
         a.drive(now);
         now += SECOND / 4;
     }
-    assert!(a.network.counters().resolution_failures >= 1);
+    assert!(a.network.counters().unwrap().resolution_failures >= 1);
     a.sent();
     // A live station is resolved and reached.
     let client = a.network.connect(SocketAddr::new(IP_B.into(), 80)).unwrap();

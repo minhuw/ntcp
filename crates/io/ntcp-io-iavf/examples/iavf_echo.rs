@@ -710,7 +710,10 @@ fn run(args: Args) -> Result<(), String> {
             println!("METRIC rx_missed={}", dev_counters.rx_missed);
             println!("METRIC rx_nombuf={}", dev_counters.rx_nombuf);
         }
-        Err(err) => eprintln!("iavf_echo: device_counters failed: {err}"),
+        Err(err) => {
+            eprintln!("iavf_echo: device_counters failed: {err}");
+            errors.push(format!("device_counters: {err}"));
+        }
     }
     println!("METRIC tx_nombuf={total_tx_nombuf}");
 

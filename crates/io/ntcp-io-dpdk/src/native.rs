@@ -1727,11 +1727,11 @@ impl PacketIo for Dpdk {
         Some(window)
     }
 
-    fn device_counters(&self) -> DeviceCounters {
-        DeviceCounters {
+    fn device_counters(&self) -> io::Result<DeviceCounters> {
+        Ok(DeviceCounters {
             tx_nombuf: self.tx_nombuf,
             ..DeviceCounters::default()
-        }
+        })
     }
 
     fn local_ip_mtu(&self) -> io::Result<Option<u32>> {

@@ -634,16 +634,11 @@ unsafe impl Send for PortInner {}
 unsafe impl Sync for PortInner {}
 
 impl PortInner {
-    fn port_stats(&self) -> (u64, u64) {
-        let (mut rx_nombuf, mut imissed) = (0, 0);
+    fn port_stats(&self) -> io::Result<(u64, u64)> {
         let _serial = self.stats.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: the port is started and kept so by `PortInner`; calls on it
-        // are serialized by the lock; outputs are writable.
-        if unsafe { ntcp_dpdk_port_stats(self.port, &mut rx_nombuf, &mut imissed) } == 0 {
-            (rx_nombuf, imissed)
-        } else {
-            (0, 0)
-        }
+        // are serialized by the lock.
+        read_port_stats(self.port)
     }
 }
 
@@ -982,17 +977,18 @@ impl Port {
     /// from rte_eth_stats `rx_nombuf` and `imissed`), leaving `tx_nombuf` at
     /// zero because transmit pool shortages are per queue
     /// (`HostedQueue::tx_nombuf`). Zero where the PMD reports nothing (the
-    /// ring PMD's stats count packets only). A control-plane call, serialized
+    /// ring PMD's stats count packets only); returns an error if
+    /// `rte_eth_stats_get` fails. A control-plane call, serialized
     /// with queue reads via the port's stats lock; mlx5 serves `imissed` with
     /// a system call, so prefer reading this from a non-owner or single
     /// publisher thread rather than every worker queue.
-    pub fn device_counters(&self) -> DeviceCounters {
-        let (rx_nombuf, rx_missed) = self.inner.port_stats();
-        DeviceCounters {
+    pub fn device_counters(&self) -> io::Result<DeviceCounters> {
+        let (rx_nombuf, rx_missed) = self.inner.port_stats()?;
+        Ok(DeviceCounters {
             rx_nombuf,
             rx_missed,
             tx_nombuf: 0,
-        }
+        })
     }
 
     /// Steer IPv4 packets with destination `dst` to `queue`, with three rules:
@@ -1241,6 +1237,26 @@ fn query_resized<T>(
             result => return result.map_err(|(result, _)| dpdk_error("rss query", result)),
         }
     }
+}
+
+fn port_stats_from_result(result: i32, rx_nombuf: u64, imissed: u64) -> io::Result<(u64, u64)> {
+    if result < 0 {
+        return Err(dpdk_error("rte_eth_stats_get", result));
+    }
+    if result != 0 {
+        return Err(io::Error::other(format!(
+            "rte_eth_stats_get returned unexpected status {result}"
+        )));
+    }
+    Ok((rx_nombuf, imissed))
+}
+
+fn read_port_stats(port: u16) -> io::Result<(u64, u64)> {
+    let (mut rx_nombuf, mut imissed) = (0, 0);
+    // SAFETY: outputs are writable; ethdev validates `port` and returns -ENODEV
+    // for an invalid port. Callers on a started port serialize via `PortInner::stats`.
+    let result = unsafe { ntcp_dpdk_port_stats(port, &mut rx_nombuf, &mut imissed) };
+    port_stats_from_result(result, rx_nombuf, imissed)
 }
 
 fn read_clock(port: u16) -> io::Result<u64> {
@@ -1554,17 +1570,18 @@ impl HostedQueue {
     /// port's `rx_nombuf` and `rx_missed` (rte_eth_stats `rx_nombuf` and
     /// `imissed`), the same in every queue of the port, as DPDK reports them
     /// per port only. Zero where the PMD reports nothing (the ring PMD's
-    /// stats count packets only). A control-plane call, serialized among the
+    /// stats count packets only); returns an error if `rte_eth_stats_get`
+    /// fails. A control-plane call, serialized among the
     /// port's queues; mlx5 serves `imissed` with a system call. Prefer
     /// `Port::device_counters` from a non-owner reader plus
     /// `HostedQueue::tx_nombuf` on worker threads.
-    pub fn device_counters(&self) -> DeviceCounters {
-        let (rx_nombuf, rx_missed) = self.port.port_stats();
-        DeviceCounters {
+    pub fn device_counters(&self) -> io::Result<DeviceCounters> {
+        let (rx_nombuf, rx_missed) = self.port.port_stats()?;
+        Ok(DeviceCounters {
             rx_nombuf,
             rx_missed,
             tx_nombuf: self.io.tx_nombuf(),
-        }
+        })
     }
 
     /// See `Dpdk::enable_zero_copy`; multi-segment TX is enabled when supported.
@@ -1684,7 +1701,7 @@ impl PacketIo for HostedQueue {
         self.io.take_rx_poll_window()
     }
 
-    fn device_counters(&self) -> DeviceCounters {
+    fn device_counters(&self) -> io::Result<DeviceCounters> {
         HostedQueue::device_counters(self)
     }
     fn tx_completion(&self) -> ntcp_io::TxCompletion {
@@ -2222,5 +2239,37 @@ mod tests {
         assert_eq!(calls.len(), 1);
         let (result, _) = run(vec![Err((-95, (40, 64)))]);
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Unsupported);
+    }
+
+    #[test]
+    fn port_stats_error_propagates_instead_of_returning_zeros() {
+        assert_eq!(port_stats_from_result(0, 17, 42).unwrap(), (17, 42));
+
+        let err = port_stats_from_result(-19 /* ENODEV */, 99, 88).unwrap_err();
+        assert!(
+            err.to_string().starts_with("rte_eth_stats_get:"),
+            "{err}"
+        );
+
+        let err = port_stats_from_result(EINVAL, 0, 0).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().starts_with("rte_eth_stats_get:"), "{err}");
+
+        let err = port_stats_from_result(-95 /* EOPNOTSUPP */, 0, 0).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+
+        let err = port_stats_from_result(ENOSYS, 0, 0).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+
+        let err = port_stats_from_result(1, 0, 0).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+
+        // Live shim call against an out-of-range port id must fail with
+        // -ENODEV from rte_eth_stats_get rather than returning zeros.
+        let err = read_port_stats(u16::MAX).unwrap_err();
+        assert!(
+            err.to_string().starts_with("rte_eth_stats_get:"),
+            "{err}"
+        );
     }
 }

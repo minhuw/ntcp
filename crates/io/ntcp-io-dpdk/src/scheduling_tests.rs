@@ -313,7 +313,7 @@ fn scheduled_mbuf_encoding_and_rejection_not_live_launch() {
                 ntcp_test_check_tso(l3 as u32, l4 as u32, 100, packet.len() as u32)
             });
             assert_eq!(ntcp_test_available(), 1023);
-            let full = io.device_counters().tx_nombuf;
+            let full = io.device_counters().unwrap().tx_nombuf;
             for leave in [0, 1, 2] {
                 ntcp_test_hold(leave);
                 assert_eq!(
@@ -324,7 +324,7 @@ fn scheduled_mbuf_encoding_and_rejection_not_live_launch() {
                 ntcp_test_release();
             }
             // An aggregate whose chain the pool could not complete.
-            assert_eq!(io.device_counters().tx_nombuf, full + 3);
+            assert_eq!(io.device_counters().unwrap().tx_nombuf, full + 3);
             io.tso.as_mut().unwrap().max_descriptors = 1;
             assert!(matches!(
                 io.transmit_segmented(&packet, request),
@@ -488,7 +488,7 @@ fn scheduled_mbuf_encoding_and_rejection_not_live_launch() {
         drain_ring(&mut io, frames, |_| {
             ntcp_test_check_scheduled(when.value, 64)
         });
-        let full = io.device_counters().tx_nombuf;
+        let full = io.device_counters().unwrap().tx_nombuf;
         for leave in [0, 1] {
             ntcp_test_hold(leave);
             assert_eq!(
@@ -498,7 +498,7 @@ fn scheduled_mbuf_encoding_and_rejection_not_live_launch() {
             assert_eq!(ntcp_test_available(), leave);
             ntcp_test_release();
         }
-        assert_eq!(io.device_counters().tx_nombuf, full + 2);
+        assert_eq!(io.device_counters().unwrap().tx_nombuf, full + 2);
         // Recycled mbufs do not retain the launch flag for ordinary transmit.
         assert_eq!(io.transmit(&[7; 64]).unwrap(), TxOutcome::Submitted);
         io.flush_transmit().unwrap();
@@ -934,9 +934,9 @@ unsafe fn segmented_network(mut io: Dpdk) {
             targets.push((writes, receipt.range.end - 1));
             writes += 1;
         }
-        let pressure = a.counters().backend_backpressure;
+        let pressure = a.counters().unwrap().backend_backpressure;
         a.drive(now, budget).unwrap();
-        blocked += usize::from(a.counters().backend_backpressure > pressure);
+        blocked += usize::from(a.counters().unwrap().backend_backpressure > pressure);
         // Mbufs come back once an aggregate waited for them.
         if holding && blocked != 0 {
             unsafe { ntcp_test_release() };
@@ -1013,7 +1013,7 @@ unsafe fn segmented_network(mut io: Dpdk) {
         while unsafe { ntcp_test_take(frame.as_mut_ptr(), frame.len() as u32, &mut mss) } != 0 {}
     }
     assert!(aggregates > 0);
-    assert_eq!(a.counters().segmented, aggregates as u64);
+    assert_eq!(a.counters().unwrap().segmented, aggregates as u64);
     assert!(blocked > 0, "no aggregate waited for the pool");
     eprintln!("ring PMD: {aggregates} TSO chains, {blocked} drives blocked, {writes} writes");
     drop(a);
@@ -1109,7 +1109,7 @@ unsafe fn checksummed_network(mut io: Dpdk, offload: bool) {
         }
     }
     assert_eq!(received, data);
-    assert_eq!(b.counters().tcp_checksum_errors, 0);
+    assert_eq!(b.counters().unwrap().tcp_checksum_errors, 0);
     let checksummed = unsafe { ntcp_test_checksummed() } - before;
     assert_eq!(checksummed, if offload { frames } else { 0 });
     assert!(frames > 70);
@@ -1316,7 +1316,7 @@ unsafe fn pool_exhausted_network(io: Dpdk) {
     }
     let server = server.unwrap();
     exchange(&mut a, &mut b, 200_000);
-    let before = a.counters();
+    let before = a.counters().unwrap();
     assert_eq!(before.tx_nombuf, 0);
 
     let data: Vec<u8> = (0..3000).map(|i| (i * 11 % 251) as u8).collect();
@@ -1331,7 +1331,7 @@ unsafe fn pool_exhausted_network(io: Dpdk) {
         a.drive(300_000, budget).unwrap();
     }
     assert_eq!(unsafe { ntcp_test_tx_count() }, 0);
-    let held = a.counters();
+    let held = a.counters().unwrap();
     // Each drive tried the frame at the head of its slots again.
     assert!(held.tx_nombuf >= 3, "{}", held.tx_nombuf);
     assert_eq!(
@@ -1357,7 +1357,7 @@ unsafe fn pool_exhausted_network(io: Dpdk) {
         }
     }
     assert_eq!(received, data);
-    let after = a.counters();
+    let after = a.counters().unwrap();
     assert_eq!(after.tx_nombuf, held.tx_nombuf);
     // Never counted sent while it waited, so nothing was repaired.
     assert_eq!(after.retransmitted_segments, 0);
@@ -1897,7 +1897,7 @@ unsafe fn chunk_and_transmit_packet_ring_test(io: &mut Dpdk) {
             TxPart::Shared(PayloadSlice::new(&p2, 0..300).unwrap()),
         ];
         for leave in [0u32, 1, 2] {
-            let before = io.device_counters().tx_nombuf;
+            let before = io.device_counters().unwrap().tx_nombuf;
             let external = io.tx_external();
             unsafe { ntcp_test_hold(leave) };
             assert_eq!(
@@ -1911,7 +1911,7 @@ unsafe fn chunk_and_transmit_packet_ring_test(io: &mut Dpdk) {
                 .unwrap(),
                 TxOutcome::WouldBlock
             );
-            assert_eq!(io.device_counters().tx_nombuf, before + 1);
+            assert_eq!(io.device_counters().unwrap().tx_nombuf, before + 1);
             assert_eq!(io.tx_external(), external); // Not submitted.
             assert_eq!(chunk::chunk_refcnt(&c), 1);
             assert_eq!(unsafe { ntcp_test_available() }, leave);
@@ -2382,7 +2382,7 @@ unsafe fn dpdk_chunk_source_network(mut io: Dpdk) {
     }
 
     assert_eq!(received, expected);
-    assert_eq!(b.counters().tcp_checksum_errors, 0);
+    assert_eq!(b.counters().unwrap().tcp_checksum_errors, 0);
     assert!(
         small_copy_segs >= 4,
         "expected >=4 copybreak segments, got {small_copy_segs}"
@@ -2625,7 +2625,7 @@ unsafe fn later_burst_network(mut io: Dpdk, hold: bool) -> usize {
     let (mut refused, mut resumed, mut waiting) = (0, 0, false);
     for step in 0..20_000u64 {
         while sent < data.len() {
-            let throttled = a.counters().memory_throttled_writes;
+            let throttled = a.counters().unwrap().memory_throttled_writes;
             match a.try_write(
                 client,
                 &data[sent..data.len().min(sent + 4096)],
@@ -2638,7 +2638,7 @@ unsafe fn later_burst_network(mut io: Dpdk, hold: bool) -> usize {
                 }
                 Err(error) => {
                     assert!(error.is_would_block(), "{error:?}");
-                    if a.counters().memory_throttled_writes > throttled {
+                    if a.counters().unwrap().memory_throttled_writes > throttled {
                         refused += 1;
                         waiting = true;
                     }
@@ -2662,7 +2662,7 @@ unsafe fn later_burst_network(mut io: Dpdk, hold: bool) -> usize {
     assert_eq!(received, data);
     assert!(refused > 0, "no write was refused for memory");
     assert!(a.backend().tx_external() > 0);
-    let charge = a.counters().buffer_bytes;
+    let charge = a.counters().unwrap().buffer_bytes;
     if hold {
         assert!(
             resumed > 0,

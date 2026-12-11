@@ -411,23 +411,23 @@ pub(super) fn ring_test(io: &mut Dpdk) {
         assert!(io.zero_copy_payload_supported(&packet.payload[0]));
         assert!(!io.zero_copy_payload_supported(&Payload::from_vec(vec![1])));
         for leave in [0, 1] {
-            let before = io.device_counters().tx_nombuf;
+            let before = io.device_counters().unwrap().tx_nombuf;
             unsafe { ntcp_test_hold(leave) };
             assert_eq!(
                 io.transmit_zero_copy(&packet).unwrap(),
                 TxOutcome::WouldBlock
             );
             assert_eq!(unsafe { ntcp_test_available() }, leave);
-            assert_eq!(io.device_counters().tx_nombuf, before + 1);
+            assert_eq!(io.device_counters().unwrap().tx_nombuf, before + 1);
             unsafe { ntcp_test_release() };
         }
         // A lease freed on failure is not out.
         assert_eq!(io.tx_out(), 0);
-        let before = io.device_counters().tx_nombuf;
+        let before = io.device_counters().unwrap().tx_nombuf;
         let frames = unsafe {
             super::scheduling_tests::fill_ring(io, |io| io.transmit_zero_copy(&packet).unwrap())
         };
-        assert_eq!(io.device_counters().tx_nombuf, before); // The ring was full.
+        assert_eq!(io.device_counters().unwrap().tx_nombuf, before); // The ring was full.
         // One per lease mbuf, staged or in the ring: reclaim reaches the PMD.
         assert_eq!(io.tx_out(), frames as u64);
         let mut expected = io.tx_queue_stats().clone();

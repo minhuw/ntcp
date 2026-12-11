@@ -466,7 +466,7 @@ impl PortInner {
             .sum()
     }
 
-    fn port_device_counters(&self) -> DeviceCounters {
+    fn port_device_counters(&self) -> io::Result<DeviceCounters> {
         self.ethtool
             .device_counters_with_rx_nombuf(self.sum_rx_nombuf())
     }
@@ -1089,7 +1089,7 @@ impl Port {
     /// `rx_missed` via `SIOCETHTOOL` (`rx_out_of_buffer` / `rx_missed_errors`)
     /// plus lock-free aggregated `rx_nombuf`, leaving `tx_nombuf: 0` (read
     /// per-queue via [`HostedQueue::tx_nombuf`] without touching workers).
-    pub fn device_counters(&self) -> DeviceCounters {
+    pub fn device_counters(&self) -> io::Result<DeviceCounters> {
         self.inner.port_device_counters()
     }
 
@@ -1676,10 +1676,10 @@ impl HostedQueue {
 
     /// Combines this queue's pure-memory `tx_nombuf` with port-level hardware
     /// `rx_missed` / `rx_nombuf` from [`Port::device_counters`].
-    pub fn device_counters(&self) -> DeviceCounters {
-        let mut counters = self.port.port_device_counters();
+    pub fn device_counters(&self) -> io::Result<DeviceCounters> {
+        let mut counters = self.port.port_device_counters()?;
         counters.tx_nombuf = self.io.tx_nombuf();
-        counters
+        Ok(counters)
     }
 
     #[inline]
@@ -1776,7 +1776,7 @@ impl PacketIo for HostedQueue {
     fn take_rx_poll_window(&self) -> Option<ntcp_io::RxPollWindow> {
         self.io.take_rx_poll_window()
     }
-    fn device_counters(&self) -> DeviceCounters {
+    fn device_counters(&self) -> io::Result<DeviceCounters> {
         HostedQueue::device_counters(self)
     }
     #[inline]

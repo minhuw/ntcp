@@ -567,10 +567,10 @@ fn dpdk_mtu_9000_bidirectional_fast_path(eal: &'static Eal) {
     assert_eq!(s_fp.active_flows, 1, "server fast path must stay armed");
 
     // 3. Zero RX frame copies (single-segment direct mbufs) and zero checksum errors.
-    assert_eq!(client.counters().rx_frames_copied, 0);
-    assert_eq!(server.counters().rx_frames_copied, 0);
-    assert_eq!(client.counters().tcp_checksum_errors, 0);
-    assert_eq!(server.counters().tcp_checksum_errors, 0);
+    assert_eq!(client.counters().unwrap().rx_frames_copied, 0);
+    assert_eq!(server.counters().unwrap().rx_frames_copied, 0);
+    assert_eq!(client.counters().unwrap().tcp_checksum_errors, 0);
+    assert_eq!(server.counters().unwrap().tcp_checksum_errors, 0);
 
     eprintln!(
         "DPDK MTU 9000 bidir: c_tx_max={c_max} ({} x 8948B), s_tx_max={s_max} ({} x 8948B), \
@@ -585,8 +585,8 @@ fn dpdk_mtu_9000_bidirectional_fast_path(eal: &'static Eal) {
         s_fp.graduations,
         c_fp.rx_fallback_count(FastPathRxFallbackReason::PayloadTooLarge),
         s_fp.rx_fallback_count(FastPathRxFallbackReason::PayloadTooLarge),
-        client.counters().rx_frames_copied,
-        server.counters().rx_frames_copied,
+        client.counters().unwrap().rx_frames_copied,
+        server.counters().unwrap().rx_frames_copied,
     );
 
     // Teardown and verify zero leaked DPDK mbufs or pools.
@@ -710,8 +710,8 @@ fn dpdk_mtu_9000_clamps_to_1500_peer_syn_mss(eal: &'static Eal) {
     );
     assert_eq!(peer_max, 1448);
     assert_eq!(local.transport_info(cid).unwrap().mss, 1448);
-    assert_eq!(local.counters().tcp_checksum_errors, 0);
-    assert_eq!(peer.counters().tcp_checksum_errors, 0);
+    assert_eq!(local.counters().unwrap().tcp_checksum_errors, 0);
+    assert_eq!(peer.counters().unwrap().tcp_checksum_errors, 0);
 
     let _ = local.close(cid);
     if let Some(s) = sid {

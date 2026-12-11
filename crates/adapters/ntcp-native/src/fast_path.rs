@@ -12651,7 +12651,7 @@ mod tests {
         let n = client.try_read_len(c, &mut buf).unwrap();
         assert_eq!(&buf[..n], b"VAL-recovered");
         assert_eq!(server.fast_path_stats().retx_ring_evictions, 0);
-        assert_eq!(server.counters().dsack_received, 0);
+        assert_eq!(server.counters().unwrap().dsack_received, 0);
     }
 
     #[test]
@@ -13178,9 +13178,9 @@ mod tests {
 
         assert_eq!(got, payload);
         assert!(
-            server.counters().segmented >= 1,
+            server.counters().unwrap().segmented >= 1,
             "expected synchronous fresh GSO segmented count >= 1, got {}",
-            server.counters().segmented
+            server.counters().unwrap().segmented
         );
         assert!(server_stats.tso_calls.get() >= 1 && server_stats.tso_segments.get() >= 8);
     }
@@ -13440,19 +13440,19 @@ mod tests {
 
         // Subtest A: `drive_rx_burst` (`Network::drive`)
         let promotes_before = server_stats.rx_promote_calls.get();
-        let drops_before = server.counters().discarded;
+        let drops_before = server.counters().unwrap().discarded;
         to_server.borrow_mut().push_back(seg0.clone());
         to_server.borrow_mut().push_back(seg1.clone());
         let report = server.drive(now, BUDGET).unwrap();
         assert_eq!(report.received, 2);
         assert_eq!(server_stats.rx_promote_calls.get() - promotes_before, 2);
         assert_eq!(server_stats.duplicate_promote_calls.get(), 0);
-        assert_eq!(server.counters().discarded - drops_before, 2);
+        assert_eq!(server.counters().unwrap().discarded - drops_before, 2);
 
         // Subtest B: `drive_fast_path`
         let promotes_before = server_stats.rx_promote_calls.get();
-        let drops_before = server.counters().discarded;
-        let received_before = server.counters().received;
+        let drops_before = server.counters().unwrap().discarded;
+        let received_before = server.counters().unwrap().received;
         to_server.borrow_mut().push_back(seg0);
         to_server.borrow_mut().push_back(seg1);
         let mut ready = [FastPathReadyEvent::EMPTY; 8];
@@ -13461,10 +13461,10 @@ mod tests {
         assert_eq!(summary.fast_ready, 0);
         assert_eq!(summary.rx_packets, 2);
         assert_eq!(summary.slow_packets, 2);
-        assert_eq!(server.counters().received - received_before, 2);
+        assert_eq!(server.counters().unwrap().received - received_before, 2);
         assert_eq!(server_stats.rx_promote_calls.get() - promotes_before, 2);
         assert_eq!(server_stats.duplicate_promote_calls.get(), 0);
-        assert_eq!(server.counters().discarded - drops_before, 2);
+        assert_eq!(server.counters().unwrap().discarded - drops_before, 2);
 
         // Subtest C: IPv6 foreign dst IP contiguous data frames via `drive_rx_burst`
         let v6_in: Queue = Rc::new(RefCell::new(VecDeque::new()));
@@ -13506,7 +13506,7 @@ mod tests {
         assert_eq!(report6.received, 2);
         assert_eq!(v6_stats.rx_promote_calls.get(), 2);
         assert_eq!(v6_stats.duplicate_promote_calls.get(), 0);
-        assert_eq!(v6_server.counters().discarded, 2);
+        assert_eq!(v6_server.counters().unwrap().discarded, 2);
     }
 
     #[test]
@@ -13541,13 +13541,13 @@ mod tests {
         );
 
         let promotes_before = server_stats.rx_promote_calls.get();
-        let drops_before = server.counters().discarded;
+        let drops_before = server.counters().unwrap().discarded;
         server_stats.fail_promote_slot.set(Some(1));
         let report = server.drive(now, BUDGET).unwrap();
         assert_eq!(report.received, 3);
         assert_eq!(server_stats.rx_promote_calls.get() - promotes_before, 3);
         assert_eq!(server_stats.duplicate_promote_calls.get(), 0);
-        assert_eq!(server.counters().discarded - drops_before, 1);
+        assert_eq!(server.counters().unwrap().discarded - drops_before, 1);
 
         // Segment 0 was flushed before returning `Ok(2)`, so its bytes are readable now.
         let mut got = vec![0u8; chunk_len * 3];
@@ -13585,7 +13585,7 @@ mod tests {
         to_server.borrow_mut().push_back(seg_a);
         to_server.borrow_mut().push_back(seg_b);
         let promotes_before = server_stats.rx_promote_calls.get();
-        let drops_before = server.counters().discarded;
+        let drops_before = server.counters().unwrap().discarded;
         server_stats.fail_promote_slot.set(Some(0));
         let mut ready = [FastPathReadyEvent::EMPTY; 8];
         let summary = server.drive_fast_path(now, 8, &mut ready).unwrap();
@@ -13594,7 +13594,7 @@ mod tests {
         assert_eq!(summary.slow_packets, 2);
         assert_eq!(server_stats.rx_promote_calls.get() - promotes_before, 2);
         assert_eq!(server_stats.duplicate_promote_calls.get(), 0);
-        assert!(server.counters().discarded > drops_before);
+        assert!(server.counters().unwrap().discarded > drops_before);
     }
 
     #[test]
@@ -17652,8 +17652,8 @@ mod tests {
 
         // Track exact cumulative reports vs `server.counters()` from the very start
         // (zero double-counting on either fast or slow frames!).
-        let mut expected_rx = server.counters().received;
-        let mut expected_tx = server.counters().transmitted;
+        let mut expected_rx = server.counters().unwrap().received;
+        let mut expected_tx = server.counters().unwrap().transmitted;
 
         // Warmup round 0 over standard APIs graduates both client & server automatically.
         client
@@ -17761,12 +17761,12 @@ mod tests {
             "all 10 replies must go through fast staged TX"
         );
         assert_eq!(
-            server.counters().received,
+            server.counters().unwrap().received,
             expected_rx,
             "counters.received must match sum(DriveReport.received) with zero double-counting"
         );
         assert_eq!(
-            server.counters().transmitted,
+            server.counters().unwrap().transmitted,
             expected_tx,
             "counters.transmitted must match sum(DriveReport + PushReport) with zero double-counting"
         );
@@ -17892,7 +17892,7 @@ mod tests {
         let p2 = server.push(s, now).unwrap();
         assert_eq!(p2.transmitted, 0);
         assert!(p2.more_work);
-        assert_eq!(server.counters().autocorked, 1);
+        assert_eq!(server.counters().unwrap().autocorked, 1);
         assert_eq!(server.next_deadline(), Some(now));
         assert_eq!(to_client.borrow().len(), 1);
 
@@ -17904,7 +17904,7 @@ mod tests {
         assert_eq!(p3.transmitted, 0);
         assert!(p3.more_work);
         assert_eq!(
-            server.counters().autocorked,
+            server.counters().unwrap().autocorked,
             1,
             "repeated holds before TX submission must increment autocorked only once"
         );
@@ -22328,7 +22328,7 @@ mod tests {
                 "allow_psh={allow_psh}: clean bulk ACKs must incur zero RX core fallbacks"
             );
             assert!(
-                server.counters().segmented >= 1 && server_stats.tso_calls.get() >= 1,
+                server.counters().unwrap().segmented >= 1 && server_stats.tso_calls.get() >= 1,
                 "allow_psh={allow_psh}: expected fast-path GSO/TSO offloads"
             );
             assert!(server_stats.tso_segments.get() >= 30);
@@ -22359,7 +22359,7 @@ mod tests {
         let st_burst = server.fast_path_stats();
         assert!(st_burst.tx_fast_writes >= 1);
         assert!(st_burst.tx_fast_wire_packets >= 8);
-        assert!(server.counters().segmented >= 1);
+        assert!(server.counters().unwrap().segmented >= 1);
         assert!(server_stats.tso_calls.get() >= 1);
         assert_eq!(st_burst.retx_ring_live, 0);
         assert!(st_burst.chunk_retx_live >= 1);
@@ -22412,7 +22412,7 @@ mod tests {
 
         // Follow-up 16 KiB bulk transfer must re-graduate and run back on `FAST_PATH_OK`!
         let st_before = server.fast_path_stats();
-        let seg_before = server.counters().segmented;
+        let seg_before = server.counters().unwrap().segmented;
         let payload2: Vec<u8> = (0..16_384usize).map(|i| ((i * 23 + 1) & 0xff) as u8).collect();
         drive_bulk_transfer(&mut server, &mut client, s, c, &payload2, &mut now, 1_000);
         assert!(
@@ -22424,7 +22424,7 @@ mod tests {
         );
         let st_after = server.fast_path_stats();
         assert!(st_after.tx_fast_wire_packets > st_before.tx_fast_wire_packets + 8);
-        assert!(server.counters().segmented > seg_before);
+        assert!(server.counters().unwrap().segmented > seg_before);
     }
 
     #[test]
@@ -22515,7 +22515,7 @@ mod tests {
         server.push(s, now).unwrap();
         let st1 = server.fast_path_stats();
         assert!(st1.tx_fast_wire_packets >= 8);
-        assert!(server.counters().segmented >= 1);
+        assert!(server.counters().unwrap().segmented >= 1);
         assert_eq!(st1.retx_ring_live, 0);
         assert!(st1.chunk_retx_live >= 1);
         to_client.borrow_mut().clear();
@@ -22611,7 +22611,7 @@ mod tests {
         }
         assert!(server.fast_path_stats().tx_fast_writes > 0);
         assert!(server.fast_path_stats().tx_fast_wire_packets > 0);
-        assert!(server.counters().segmented >= 1);
+        assert!(server.counters().unwrap().segmented >= 1);
         assert!(server.transport_info(s).unwrap().notsent_bytes > 0);
 
         // Exercise zero-window persist probes while peer window stays closed.
@@ -23135,8 +23135,8 @@ mod tests {
             if !force_handoff {
                 assert_eq!(server.fast_path_active_flows(), 1, "in-order partial ACK keeps flow on FAST_PATH_OK");
             }
-            assert_eq!(server.counters().loss_probes, 0);
-            assert_eq!(server.counters().timeouts, 0);
+            assert_eq!(server.counters().unwrap().loss_probes, 0);
+            assert_eq!(server.counters().unwrap().timeouts, 0);
 
             // Advance to `t_ack + 2 * SRTT + margin + small slack` (still << 200 ms min RTO!).
             let pto_wait_us = srtt_us * 2 + margin_us + 200;
@@ -23150,12 +23150,12 @@ mod tests {
                 );
             }
             assert!(
-                server.counters().loss_probes >= 1,
+                server.counters().unwrap().loss_probes >= 1,
                 "expected TLP probe within ~2*SRTT (margin_us={margin_us}, force_handoff={force_handoff}), got loss_probes={}, timeouts={}",
-                server.counters().loss_probes,
-                server.counters().timeouts
+                server.counters().unwrap().loss_probes,
+                server.counters().unwrap().timeouts
             );
-            assert_eq!(server.counters().timeouts, 0, "must fire TLP, not RTO");
+            assert_eq!(server.counters().unwrap().timeouts, 0, "must fire TLP, not RTO");
             assert!(!to_client.borrow().is_empty(), "TLP probe packet must be transmitted on wire");
         }
     }
@@ -25173,7 +25173,7 @@ mod tests {
             server_stats.tx_packet_chunk_calls.get() >= 1,
             "expected TxPart::Chunk parts backed by backend TxChunkSource"
         );
-        assert!(server.counters().segmented >= 1);
+        assert!(server.counters().unwrap().segmented >= 1);
         assert_eq!(
             st_mid.retx_ring_live, 0,
             "zero-copy fast-path GSO must consume 0 FastPathRetxRing slots"
@@ -25393,7 +25393,7 @@ mod tests {
         server_stats.gso_refuse_remaining.set(1);
         let p_refuse: Vec<u8> = (0..26_844usize).map(|i| ((i * 31 + 5) & 0xff) as u8).collect();
         drive_exact(&mut server, &mut client, &mut now, &p_refuse);
-        assert!(server.counters().segmentation_refused >= 1);
+        assert!(server.counters().unwrap().segmentation_refused >= 1);
         assert!(
             server_stats.tx_packet_jumbo_scalar_calls.get() > jumbo_before,
             "refused 9000 MTU GSO must fall back to fast-path jumbo scalar"
@@ -25907,7 +25907,7 @@ mod tests {
             .expect("chunk-only fast-path flight must expose PTO next_deadline()");
         let pto_before = server.fast_path_stats().pto_promotions;
         let rto_before = server.endpoint.loss_counters().timeouts;
-        let probes_before = server.counters().loss_probes;
+        let probes_before = server.counters().unwrap().loss_probes;
         // Advance to ~50 ms (well below 200 ms RTO, past 2xSRTT ~8-16 ms)!
         let max_tlp_wait = now + us_to_ticks(&server, 50_000);
         assert!(
@@ -25934,7 +25934,7 @@ mod tests {
             "chunk-only tail loss must promote via PTO"
         );
         assert!(
-            server.counters().loss_probes > probes_before,
+            server.counters().unwrap().loss_probes > probes_before,
             "chunk-only tail loss must emit TLP probe within ~2xSRTT"
         );
         assert_eq!(

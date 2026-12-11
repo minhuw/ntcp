@@ -1676,6 +1676,7 @@ int ntcp_dpdk_port_stats(uint16_t port, uint64_t *rx_nombuf, uint64_t *imissed) 
     struct rte_eth_stats stats;
     int result = rte_eth_stats_get(port, &stats);
     if (result < 0) return result;
+    if (result != 0) return -EIO;
     *rx_nombuf = stats.rx_nombuf;
     *imissed = stats.imissed;
     return 0;

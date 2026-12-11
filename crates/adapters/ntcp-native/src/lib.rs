@@ -1620,22 +1620,24 @@ impl<P: PacketIo> Network<P> {
     }
     /// The backend's device counters (`PacketIo::device_counters`), a
     /// control-plane call on a DPDK port or AF_XDP socket: call it on demand,
-    /// not per packet or from every worker thread concurrently.
-    pub fn device_counters(&self) -> ntcp_io::DeviceCounters {
+    /// not per packet or from every worker thread concurrently. Propagates any
+    /// backend error rather than fabricating zeros.
+    pub fn device_counters(&self) -> io::Result<ntcp_io::DeviceCounters> {
         self.io.device_counters()
     }
     /// This Network's counters, including the backend's device counters
     /// (`PacketIo::device_counters`), a control-plane call on a DPDK port
     /// or AF_XDP socket: call it on demand, not per packet or from every
     /// worker thread concurrently (use `stack_counters` on data threads).
-    pub fn counters(&self) -> Counters {
-        let device = self.io.device_counters();
-        Counters {
+    /// Propagates any backend error rather than fabricating zeros.
+    pub fn counters(&self) -> io::Result<Counters> {
+        let device = self.device_counters()?;
+        Ok(Counters {
             rx_nombuf: device.rx_nombuf,
             rx_missed: device.rx_missed,
             tx_nombuf: device.tx_nombuf,
             ..self.stack_counters()
-        }
+        })
     }
     // Every discard of this Network, by reason: the Endpoint's, the Host's
     // and the driver's.

@@ -91,11 +91,11 @@ impl Station {
         &mut self,
         frames: Vec<std::result::Result<Vec<u8>, io::ErrorKind>>,
     ) -> Vec<DropReason> {
-        let before = self.network.counters();
+        let before = self.network.counters().unwrap();
         self.incoming.borrow_mut().extend(frames);
         self.now += 100;
         let report = self.network.drive(self.now, BUDGET).unwrap();
-        let after = self.network.counters();
+        let after = self.network.counters().unwrap();
         assert_eq!(after.discarded, after.drops.total());
         assert_eq!(report.discarded as u64, after.discarded - before.discarded);
         DropReason::ALL
@@ -208,7 +208,7 @@ fn the_backend_and_the_ip_layer() {
         s.ip(ipv4(17, &[])[..12].to_vec()),
         [DropReason::PktTooSmall]
     );
-    assert_eq!(s.network.counters().ip_header_errors, 2);
+    assert_eq!(s.network.counters().unwrap().ip_header_errors, 2);
     let elsewhere = ipv4_with(REMOTE, [192, 0, 2, 99], 17, 0x4000, &udp(9, b"x"));
     assert_eq!(s.ip(elsewhere), [DropReason::IpInaddrerrors]);
     assert_eq!(s.ip(ipv4(99, b"payload")), [DropReason::IpNoproto]);
@@ -225,7 +225,7 @@ fn udp_and_tcp_without_a_socket() {
     let mut bad = syn(9);
     bad[16] ^= 1;
     assert_eq!(s.ip(ipv4(6, &bad)), [DropReason::TcpCsum]);
-    assert_eq!(s.network.counters().tcp_checksum_errors, 1);
+    assert_eq!(s.network.counters().unwrap().tcp_checksum_errors, 1);
 }
 
 #[test]
@@ -344,7 +344,7 @@ fn neighbor_discovery_and_mld_this_host_does_not_process() {
                 "{layer:?} type {kind}"
             );
         }
-        assert_eq!(s.network.counters().drops[DropReason::IcmpInvalid], 0);
+        assert_eq!(s.network.counters().unwrap().drops[DropReason::IcmpInvalid], 0);
     }
 }
 
@@ -424,14 +424,14 @@ fn the_feed_is_off_by_default_bounded_and_drained_oldest_first() {
             destination: (Ipv4Addr::from(LOCAL), 9).into(),
         }
     );
-    assert_eq!(s.network.counters().drop_events_lost, 2);
+    assert_eq!(s.network.counters().unwrap().drop_events_lost, 2);
     // Disabled again: counted, not reported.
     s.network.set_drop_feed(0).unwrap();
     s.ip(ipv4(6, &syn(9)));
     events.clear();
     s.network.drain_drop_events(|e| events.push(e));
     assert!(events.is_empty());
-    assert_eq!(s.network.counters().drops[DropReason::NoSocket], 6);
+    assert_eq!(s.network.counters().unwrap().drops[DropReason::NoSocket], 6);
 }
 
 // Buffers the device ran short of (`PacketIo::device_counters`) are the
@@ -452,14 +452,14 @@ fn device_buffer_shortage_is_reported_apart_from_discards() {
         fn transmit(&mut self, _: &[u8]) -> io::Result<TxOutcome> {
             Ok(TxOutcome::Submitted)
         }
-        fn device_counters(&self) -> ntcp_io::DeviceCounters {
-            self.0.get()
+        fn device_counters(&self) -> io::Result<ntcp_io::DeviceCounters> {
+            Ok(self.0.get())
         }
     }
     let device = Rc::new(std::cell::Cell::new(ntcp_io::DeviceCounters::default()));
     let config = NetworkConfig::new(IpAddr::V4(Ipv4Addr::from(LOCAL)), 1500);
     let mut network = Network::new(config, Device(device.clone()), [5; 32], 0).unwrap();
-    let c = network.counters();
+    let c = network.counters().unwrap();
     assert_eq!((c.rx_nombuf, c.rx_missed, c.tx_nombuf), (0, 0, 0));
     device.set(ntcp_io::DeviceCounters {
         rx_nombuf: 7,
@@ -467,7 +467,7 @@ fn device_buffer_shortage_is_reported_apart_from_discards() {
         tx_nombuf: 3,
     });
     network.drive(100, BUDGET).unwrap();
-    let c = network.counters();
+    let c = network.counters().unwrap();
     assert_eq!((c.rx_nombuf, c.rx_missed, c.tx_nombuf), (7, 11, 3));
     assert_eq!((c.discarded, c.drops.total()), (0, 0));
 }
@@ -492,9 +492,9 @@ fn stack_counters_skips_device_counters_call() {
         fn rx_frames_outstanding(&self) -> Option<usize> {
             Some(self.rx_frames_held)
         }
-        fn device_counters(&self) -> ntcp_io::DeviceCounters {
+        fn device_counters(&self) -> io::Result<ntcp_io::DeviceCounters> {
             self.calls.set(self.calls.get() + 1);
-            self.counters.get()
+            Ok(self.counters.get())
         }
     }
 
@@ -523,7 +523,7 @@ fn stack_counters_skips_device_counters_call() {
     assert_eq!((stack.rx_nombuf, stack.rx_missed, stack.tx_nombuf), (0, 0, 0));
     assert_eq!(stack.rx_frames_held, 4);
 
-    let dev = network.device_counters();
+    let dev = network.device_counters().unwrap();
     assert_eq!(calls.get(), 1);
     assert_eq!(
         dev,
@@ -534,7 +534,7 @@ fn stack_counters_skips_device_counters_call() {
         }
     );
 
-    let full = network.counters();
+    let full = network.counters().unwrap();
     assert_eq!(calls.get(), 2);
     assert_eq!(
         full,
@@ -545,4 +545,65 @@ fn stack_counters_skips_device_counters_call() {
             ..stack
         }
     );
+}
+
+#[test]
+fn device_counters_error_propagates_while_stack_counters_succeeds() {
+    struct FailingDevice {
+        calls: Rc<std::cell::Cell<usize>>,
+        rx_frames_held: usize,
+    }
+    impl PacketIo for FailingDevice {
+        fn layer(&self) -> PacketLayer {
+            PacketLayer::Ip
+        }
+        fn receive(&mut self, _: &mut [u8]) -> io::Result<Option<usize>> {
+            Ok(None)
+        }
+        fn transmit(&mut self, _: &[u8]) -> io::Result<TxOutcome> {
+            Ok(TxOutcome::Submitted)
+        }
+        fn rx_frames_outstanding(&self) -> Option<usize> {
+            Some(self.rx_frames_held)
+        }
+        fn device_counters(&self) -> io::Result<ntcp_io::DeviceCounters> {
+            self.calls.set(self.calls.get() + 1);
+            Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "device counter read failed",
+            ))
+        }
+    }
+
+    let calls = Rc::new(std::cell::Cell::new(0));
+    let config = NetworkConfig::new(IpAddr::V4(Ipv4Addr::from(LOCAL)), 1500);
+    let mut network = Network::new(
+        config,
+        FailingDevice {
+            calls: calls.clone(),
+            rx_frames_held: 3,
+        },
+        [7; 32],
+        0,
+    )
+    .unwrap();
+    network.drive(100, BUDGET).unwrap();
+
+    // Infallible stack_counters succeeds without querying the failing backend.
+    let stack = network.stack_counters();
+    assert_eq!(calls.get(), 0);
+    assert_eq!(stack.rx_frames_held, 3);
+    assert_eq!((stack.rx_nombuf, stack.rx_missed, stack.tx_nombuf), (0, 0, 0));
+
+    // Network::device_counters propagates the backend's error instead of zeros.
+    let err = network.device_counters().unwrap_err();
+    assert_eq!(calls.get(), 1);
+    assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+    assert_eq!(err.to_string(), "device counter read failed");
+
+    // Network::counters also propagates the backend's error instead of zeros.
+    let err = network.counters().unwrap_err();
+    assert_eq!(calls.get(), 2);
+    assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+    assert_eq!(err.to_string(), "device counter read failed");
 }

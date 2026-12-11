@@ -364,26 +364,26 @@ fn a_drive_with_no_receive_budget_leaves_retained_input_retained() {
         .unwrap();
     for _ in 0..100 {
         pair.step();
-        if pair.server.counters().retained_input != 0 {
+        if pair.server.counters().unwrap().retained_input != 0 {
             break;
         }
     }
-    assert!(pair.server.counters().retained_input != 0);
+    assert!(pair.server.counters().unwrap().retained_input != 0);
     drain(&mut pair.server);
     blocked.set(false);
     pair.now += 1000;
     let report = pair.server.drive(pair.now, NO_RECEIVE).unwrap();
     assert_eq!(report.received, 0);
     assert!(report.transmitted != 0);
-    assert!(pair.server.counters().retained_input != 0);
+    assert!(pair.server.counters().unwrap().retained_input != 0);
     // The reservation over, the next such drive could replay the input,
     // and does not.
     pair.server.drive(pair.now, NO_RECEIVE).unwrap();
-    assert!(pair.server.counters().retained_input != 0);
+    assert!(pair.server.counters().unwrap().retained_input != 0);
     assert_eq!(readables(&next_drain(&mut pair.server), server), 0);
     assert!(!pair.server.readiness(server).unwrap().readable);
     pair.server.drive(pair.now, BUDGET).unwrap();
-    assert_eq!(pair.server.counters().retained_input, 0);
+    assert_eq!(pair.server.counters().unwrap().retained_input, 0);
     assert_eq!(readables(&next_drain(&mut pair.server), server), 1);
     assert!(matches!(
         read(&mut pair.server, server, 1024),

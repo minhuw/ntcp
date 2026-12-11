@@ -887,13 +887,13 @@ impl<B: BarAccess> PacketIo for Iavf<B> {
     }
 
     #[inline]
-    fn device_counters(&self) -> DeviceCounters {
+    fn device_counters(&self) -> io::Result<DeviceCounters> {
         // Queue-local in-memory counters only (no syscall, lock or AQ command).
-        DeviceCounters {
+        Ok(DeviceCounters {
             rx_nombuf: self.rx.stats.rx_nombuf,
             rx_missed: 0,
             tx_nombuf: self.tx.stats.tx_nombuf,
-        }
+        })
     }
 
     #[cfg(feature = "rx-poll-window")]

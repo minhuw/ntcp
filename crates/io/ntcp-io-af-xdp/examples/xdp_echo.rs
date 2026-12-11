@@ -865,7 +865,7 @@ fn serve_into(mut worker: Worker, args: &Args, report: &mut Report) -> Result<()
     worker.finished.mark();
     serve_others(&mut network, &worker.finished);
     // Counters also describe a failed run.
-    let counters = network.counters();
+    let counters = network.stack_counters();
     report.arp_sent = counters.arp_sent;
     report.arp_received = counters.arp_received;
     report.handed_off = counters.handed_off;

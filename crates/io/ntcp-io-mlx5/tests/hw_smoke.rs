@@ -114,7 +114,7 @@ fn unprivileged_connectx_devx_prm_probe() {
         assert!(mmio >= c0, "MMIO clock {mmio} behind rt_clock {c0}");
     }
     let ethtool = EthtoolStatsReader::new(&resolved.netdev_name);
-    let counters = ethtool.device_counters();
+    let counters = ethtool.device_counters().expect("EthtoolStatsReader::device_counters");
     eprintln!(
         "HW_PROBE rt_clock={c1} rx_missed={} rx_nombuf={}",
         counters.rx_missed, counters.rx_nombuf
@@ -536,7 +536,7 @@ fn isolated_single_queue_devx_lifecycle() {
         eprintln!("HW_SMOKE read_clock_mmio={mmio} (vs read_clock={t1})");
     }
 
-    let port_counters = port.device_counters();
+    let port_counters = port.device_counters().expect("Port::device_counters");
     assert_eq!(port_counters.tx_nombuf, 0);
 
     // Install isolated dummy-IP steering rules.
@@ -560,7 +560,7 @@ fn isolated_single_queue_devx_lifecycle() {
     assert!(!queue.fast_path_burst_supported());
     let qt = queue.read_clock().expect("HostedQueue::read_clock");
     assert!(qt >= t0);
-    let _qc = queue.device_counters();
+    let _qc = queue.device_counters().expect("HostedQueue::device_counters");
 
     // Install & remove a hardware FLOW_TAG fast-path mark rule on our dummy 4-tuple.
     let mark_handle = queue

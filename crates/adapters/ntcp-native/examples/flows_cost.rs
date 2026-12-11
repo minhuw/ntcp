@@ -552,11 +552,11 @@ impl Bench {
 
     fn totals(&self) -> Totals {
         let mut totals = Totals {
-            server_received: self.server.counters().received,
+            server_received: self.server.stack_counters().received,
             ..Totals::default()
         };
         for client in &self.clients {
-            let counters = client.counters();
+            let counters = client.stack_counters();
             totals.received += counters.received;
             totals.handed_off += counters.handed_off;
             totals.handoffs_received += counters.handoffs_received;
@@ -1462,7 +1462,7 @@ mod threaded {
                 now = meter.turn(worked);
             }
             meter.sample(Totals {
-                server_received: network.counters().received,
+                server_received: network.stack_counters().received,
                 ..Totals::default()
             })
         }
@@ -1489,7 +1489,7 @@ mod threaded {
             let mut sent = vec![false; mine.len()];
             let mut received = vec![0; mine.len()];
             let mut finished = false;
-            let mut handoffs = network.counters().handoffs_received;
+            let mut handoffs = network.stack_counters().handoffs_received;
             let mut buffer = [0u8; 64];
             while meter.polling(command, remaining) {
                 let mut worked = false;
@@ -1505,7 +1505,7 @@ mod threaded {
                 }
                 let report = network.drive(now, BUDGET).unwrap();
                 while network.drain_events(&mut events).more {}
-                let taken = network.counters().handoffs_received;
+                let taken = network.stack_counters().handoffs_received;
                 worked |= report.received + report.transmitted != 0 || taken != handoffs;
                 handoffs = taken;
                 for (j, &(index, id)) in mine.iter().enumerate() {
@@ -1534,7 +1534,7 @@ mod threaded {
                 }
                 now = meter.turn(worked);
             }
-            let counters = network.counters();
+            let counters = network.stack_counters();
             meter.sample(Totals {
                 received: counters.received,
                 handed_off: counters.handed_off,

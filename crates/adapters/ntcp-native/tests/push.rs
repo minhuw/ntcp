@@ -595,14 +595,14 @@ fn a_push_sends_aggregates_and_the_segments_of_refused_ones() {
     assert_eq!(net.push(id).transmitted, 0);
     assert_eq!(net.read(id).len(), 10_000);
 
-    let refused = net.server.counters().segmentation_refused;
+    let refused = net.server.counters().unwrap().segmentation_refused;
     net.wire.mode.set(Mode::Refuse);
     net.write(id, 5000);
     let report = net.push(id);
     assert_eq!(report.transmitted, 4);
     assert!(!report.more);
     assert_eq!(lengths(&net.sent()), [1448, 1448, 1448, 656]);
-    assert!(net.server.counters().segmentation_refused > refused);
+    assert!(net.server.counters().unwrap().segmentation_refused > refused);
     assert_eq!(net.push(id).transmitted, 0);
     net.wire.mode.set(Mode::Submit);
     assert_eq!(net.read(id).len(), 5000);
@@ -946,7 +946,7 @@ fn a_push_refuses_as_a_drive_does() {
 fn autocorking_holds_small_writes_while_a_data_frame_is_in_the_device() {
     let mut net = Net::completing(true, TxCompletion::NextPoll);
     let id = net.connect(true);
-    let before = net.server.counters();
+    let before = net.server.counters().unwrap();
     net.write(id, 24 + 4096);
     let report = net.push(id);
     assert_eq!(report.transmitted, 3);
@@ -960,7 +960,7 @@ fn autocorking_holds_small_writes_while_a_data_frame_is_in_the_device() {
     let report = net.push(id);
     assert_eq!(report.transmitted, 0);
     assert!(report.more_work);
-    let counters = net.server.counters();
+    let counters = net.server.counters().unwrap();
     assert_eq!(counters.autocorked - before.autocorked, 1);
     assert_eq!(lengths(&net.sent()), [1448, 1448, 1224]);
     net.now += 10;
@@ -971,7 +971,7 @@ fn autocorking_holds_small_writes_while_a_data_frame_is_in_the_device() {
     // a new hold.
     net.write(id, 24);
     assert_eq!(net.push(id).transmitted, 0);
-    let counters = net.server.counters();
+    let counters = net.server.counters().unwrap();
     assert_eq!(counters.autocorked - before.autocorked, 2);
     // Segments the backend took, none retransmitted.
     assert_eq!(counters.out_segments - before.out_segments, 4);
@@ -996,7 +996,7 @@ fn autocorking_never_holds_on_a_synchronous_device_or_when_off() {
             assert_eq!(report.transmitted, 1);
             assert!(!report.more_work);
         }
-        assert_eq!(net.server.counters().autocorked, 0);
+        assert_eq!(net.server.counters().unwrap().autocorked, 0);
     }
 }
 
@@ -1052,7 +1052,7 @@ fn autocorking_follows_a_counter_devices_completions() {
     net.now += 10;
     net.server.drive(net.now, FLUSH).unwrap();
     assert_eq!(lengths(&net.sent()), [100, 100, 100]);
-    assert_eq!(net.server.counters().autocorked, 1);
+    assert_eq!(net.server.counters().unwrap().autocorked, 1);
     assert_eq!(net.read(id).len(), 300);
 }
 
@@ -1099,6 +1099,6 @@ fn autocorked_pushes_deliver_every_byte() {
             }
         }
         assert!(read == written, "seed {seed}");
-        assert!(net.server.counters().autocorked > 0, "seed {seed}");
+        assert!(net.server.counters().unwrap().autocorked > 0, "seed {seed}");
     }
 }

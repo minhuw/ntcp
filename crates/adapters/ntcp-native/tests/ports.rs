@@ -158,7 +158,7 @@ impl Pair {
         for _ in 0..100 + bound / 1000 {
             self.step();
             if matches!(self.client.connection_info(id), Err(Error::InvalidHandle))
-                && self.client.counters().time_wait_connections == 0
+                && self.client.counters().unwrap().time_wait_connections == 0
             {
                 return;
             }
@@ -219,13 +219,13 @@ fn a_closed_connections_tuple_is_taken_until_its_time_wait_ends() {
     pair.server.close(server).unwrap();
     for _ in 0..100 {
         pair.step();
-        if pair.client.counters().time_wait_connections == 1 {
+        if pair.client.counters().unwrap().time_wait_connections == 1 {
             break;
         }
     }
     pair.steps(4);
     // The application closed it and drained its events: the slot is free.
-    assert_eq!(pair.client.counters().time_wait_connections, 1);
+    assert_eq!(pair.client.counters().unwrap().time_wait_connections, 1);
     assert!(matches!(
         pair.client.connection_info(client),
         Err(Error::InvalidHandle)
@@ -242,7 +242,7 @@ fn a_closed_connections_tuple_is_taken_until_its_time_wait_ends() {
     pair.client.abort(elsewhere).unwrap();
     pair.steps(4);
     pair.reclaim(client);
-    assert_eq!(pair.client.counters().time_wait_connections, 0);
+    assert_eq!(pair.client.counters().unwrap().time_wait_connections, 0);
     let next = pair.client.connect(server_address).unwrap();
     assert_eq!(local_port(&pair.client, next), 40000);
     pair.accepted();
@@ -451,7 +451,7 @@ fn server_closed_connections_beyond_the_slots_within_one_time_wait() {
         pair.client.close(client).unwrap();
         for _ in 0..100 {
             pair.step();
-            if pair.server.counters().time_wait_connections == n
+            if pair.server.counters().unwrap().time_wait_connections == n
                 && matches!(
                     pair.server.connection_info(server),
                     Err(Error::InvalidHandle)
@@ -460,7 +460,7 @@ fn server_closed_connections_beyond_the_slots_within_one_time_wait() {
                 break;
             }
         }
-        assert_eq!(pair.server.counters().time_wait_connections, n);
+        assert_eq!(pair.server.counters().unwrap().time_wait_connections, n);
     }
     assert!(pair.now < pair.server.config().tcp.connection.time_wait_us);
 }
@@ -494,7 +494,7 @@ fn server_closed_connections_past_the_records_overflow() {
                 break;
             }
         }
-        let counters = pair.server.counters();
+        let counters = pair.server.counters().unwrap();
         assert_eq!(counters.time_wait_connections, n.min(2), "{n}");
         assert_eq!(
             counters.time_wait_overflows,
@@ -607,7 +607,7 @@ fn a_proxy_keeps_connecting_with_17k_connections_in_time_wait() {
                     closed[i] = true;
                 }
             }
-            if client.counters().time_wait_connections == opened + BATCH
+            if client.counters().unwrap().time_wait_connections == opened + BATCH
                 && clients
                     .iter()
                     .all(|&id| matches!(client.connection_info(id), Err(Error::InvalidHandle)))
@@ -616,11 +616,11 @@ fn a_proxy_keeps_connecting_with_17k_connections_in_time_wait() {
             }
         }
         opened += BATCH;
-        assert_eq!(client.counters().time_wait_connections, opened);
+        assert_eq!(client.counters().unwrap().time_wait_connections, opened);
     }
     // All within one TIME-WAIT, none reopened or expired.
     assert!(now < client.config().tcp.connection.time_wait_us);
-    assert_eq!(client.counters().time_wait_overflows, 0);
+    assert_eq!(client.counters().unwrap().time_wait_overflows, 0);
     assert!(ports.len() < RECORDS, "{} ports", ports.len());
 }
 

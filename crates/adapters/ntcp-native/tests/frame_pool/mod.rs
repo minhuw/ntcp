@@ -188,11 +188,11 @@ impl<W: PacketIo> PacketIo for FramePool<W> {
     fn rx_frames_outstanding(&self) -> Option<usize> {
         Some(self.outstanding())
     }
-    fn device_counters(&self) -> DeviceCounters {
-        DeviceCounters {
+    fn device_counters(&self) -> io::Result<DeviceCounters> {
+        Ok(DeviceCounters {
             rx_missed: self.pool.missed(),
-            ..self.inner.device_counters()
-        }
+            ..self.inner.device_counters()?
+        })
     }
     fn transmit(&mut self, packet: &[u8]) -> io::Result<TxOutcome> {
         self.inner.transmit(packet)

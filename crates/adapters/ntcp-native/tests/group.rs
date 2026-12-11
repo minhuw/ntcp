@@ -294,11 +294,11 @@ fn backend_backpressure_retains_received_datagrams_and_retries_without_duplicati
         .unwrap();
     for _ in 0..100 {
         pair.step();
-        if pair.a.counters().retained_input > 0 {
+        if pair.a.counters().unwrap().retained_input > 0 {
             break;
         }
     }
-    assert!(pair.a.counters().retained_input > 0);
+    assert!(pair.a.counters().unwrap().retained_input > 0);
     pair.a.backend().blocked.set(false);
     let mut from_a = Vec::new();
     let mut from_b = Vec::new();
@@ -317,8 +317,8 @@ fn backend_backpressure_retains_received_datagrams_and_retries_without_duplicati
     }
     assert_eq!(from_a, b"client payload suffix");
     assert_eq!(from_b, b"server payload");
-    assert!(pair.a.counters().backend_backpressure > 0);
-    assert_eq!(pair.a.counters().retained_input, 0);
+    assert!(pair.a.counters().unwrap().backend_backpressure > 0);
+    assert_eq!(pair.a.counters().unwrap().retained_input, 0);
 }
 
 #[test]
@@ -657,7 +657,7 @@ fn device_clock_metadata_preserves_calibration_identity_and_counts_capacity_loss
             assert_eq!(pair.b.backend_clock(clock), Some(descriptor));
         } else {
             assert!(hardware.is_none());
-            assert!(pair.b.counters().timestamp_metadata_lost > 0);
+            assert!(pair.b.counters().unwrap().timestamp_metadata_lost > 0);
         }
     }
 }
@@ -774,11 +774,11 @@ fn link_local_ipv6_uses_the_groups_link_and_preserves_held_input_scope() {
             .unwrap();
         for _ in 0..100 {
             pair.step();
-            if pair.a.counters().retained_input != 0 {
+            if pair.a.counters().unwrap().retained_input != 0 {
                 break;
             }
         }
-        assert!(pair.a.counters().retained_input != 0);
+        assert!(pair.a.counters().unwrap().retained_input != 0);
         pair.a.backend().blocked.set(false);
         let mut received = Vec::new();
         let mut out = [0; 32];
@@ -787,12 +787,12 @@ fn link_local_ipv6_uses_the_groups_link_and_preserves_held_input_scope() {
             if let Ok(ReadOutcome::Data { len, .. }) = pair.a.try_read(pair.client, &mut out) {
                 received.extend_from_slice(&out[..len]);
             }
-            if received.len() == 7 && pair.a.counters().retained_input == 0 {
+            if received.len() == 7 && pair.a.counters().unwrap().retained_input == 0 {
                 break;
             }
         }
         assert_eq!(received, b"inbound");
-        assert_eq!(pair.a.counters().retained_input, 0);
+        assert_eq!(pair.a.counters().unwrap().retained_input, 0);
     }
 }
 
@@ -820,7 +820,7 @@ fn abort_withdraws_a_certainly_unsubmitted_frame_without_transmitting_its_data()
         }
     }
     assert!(reset);
-    assert_eq!(pair.a.counters().retained_input, 0);
+    assert_eq!(pair.a.counters().unwrap().retained_input, 0);
 }
 
 #[test]
@@ -1159,7 +1159,7 @@ fn the_buffer_budget_admits_exactly_its_connections() {
         let mut network = Network::new(config, wire, [1; 32], 0).unwrap();
         let count = (0..9).take_while(|_| network.connect(peer).is_ok()).count();
         let refusal = network.connect(peer).unwrap_err();
-        (count, refusal, network.counters())
+        (count, refusal, network.counters().unwrap())
     };
     // Each connect refused for memory counts: the one that ends the count
     // and the one after. An exhausted budget is past its pressure
@@ -1350,7 +1350,7 @@ fn listen_overflows_and_drops_count_refused_syns() {
         let first = a.connect(peer).unwrap();
         let second = a.connect(peer).unwrap();
         step(&mut a, &mut b);
-        let counters = b.counters();
+        let counters = b.counters().unwrap();
         assert_eq!((counters.listen_overflows, counters.listen_drops), (0, 1));
         if !full_syn_queue {
             assert!(matches!(
@@ -1367,7 +1367,7 @@ fn listen_overflows_and_drops_count_refused_syns() {
         let state = |id| a.connection_info(id).unwrap().state;
         assert_eq!(state(first), State::Established);
         assert_eq!(accepted.len(), 2);
-        let counters = b.counters();
+        let counters = b.counters().unwrap();
         if full_syn_queue {
             assert_eq!(state(second), State::Established);
             assert_eq!((counters.listen_overflows, counters.listen_drops), (0, 1));
@@ -1413,7 +1413,7 @@ fn accept_queue_overflow_holds_the_handshake_until_accept() {
     for id in [first, second, third] {
         assert_eq!(state(&a, id), State::Established);
     }
-    let counters = b.counters();
+    let counters = b.counters().unwrap();
     assert_eq!((counters.listen_overflows, counters.listen_drops), (1, 1));
     let mut accepted = vec![b.accept(listener).unwrap(), b.accept(listener).unwrap()];
     assert!(matches!(b.accept(listener), Err(Error::WouldBlock(_))));
@@ -1427,7 +1427,7 @@ fn accept_queue_overflow_holds_the_handshake_until_accept() {
     for id in accepted {
         assert_eq!(b.connection_info(id).unwrap().state, State::Established);
     }
-    let counters = b.counters();
+    let counters = b.counters().unwrap();
     assert_eq!((counters.listen_overflows, counters.listen_drops), (1, 1));
 }
 
@@ -1436,7 +1436,7 @@ fn accept_queue_overflow_holds_the_handshake_until_accept() {
 #[test]
 fn time_wait_connections_count_the_connections_waiting() {
     let mut pair = Pair::new(false, false);
-    assert_eq!(pair.a.counters().time_wait_connections, 0);
+    assert_eq!(pair.a.counters().unwrap().time_wait_connections, 0);
     pair.a.close(pair.client).unwrap();
     for _ in 0..10 {
         pair.step();
@@ -1445,7 +1445,7 @@ fn time_wait_connections_count_the_connections_waiting() {
         pair.b.try_read(pair.server, &mut [0; 8]),
         Ok(ReadOutcome::Eof)
     ));
-    assert_eq!(pair.a.counters().time_wait_connections, 0);
+    assert_eq!(pair.a.counters().unwrap().time_wait_connections, 0);
     pair.b.close(pair.server).unwrap();
     for _ in 0..10 {
         pair.step();
@@ -1459,8 +1459,8 @@ fn time_wait_connections_count_the_connections_waiting() {
             ..
         }) | Err(Error::InvalidHandle)
     ));
-    assert_eq!(pair.a.counters().time_wait_connections, 1);
-    assert_eq!(pair.b.counters().time_wait_connections, 0);
+    assert_eq!(pair.a.counters().unwrap().time_wait_connections, 1);
+    assert_eq!(pair.b.counters().unwrap().time_wait_connections, 0);
     // TIME-WAIT ends once its duration passed: a released connection's
     // record at its timer wheel bucket's expiry, less than its level's
     // bound later, one step of the pair at most after that.
@@ -1474,7 +1474,7 @@ fn time_wait_connections_count_the_connections_waiting() {
     pair.now += time_wait;
     let end = pair.now + bound + 10_000;
     pair.step();
-    while pair.a.counters().time_wait_connections != 0 {
+    while pair.a.counters().unwrap().time_wait_connections != 0 {
         assert!(pair.now < end, "TIME-WAIT outlived its wheel bound");
         pair.step();
     }
@@ -1537,7 +1537,7 @@ fn counters_report_retransmissions_through_real_loss() {
         panic!("transfer stalled at {received} of {target}");
     };
     transfer(&mut a, &mut b, 200, 0);
-    let counters = a.counters();
+    let counters = a.counters().unwrap();
     assert_eq!(
         (
             counters.retransmitted_segments,
@@ -1554,7 +1554,7 @@ fn counters_report_retransmissions_through_real_loss() {
     // whole (a byte credit sent it as 1104 + 344): one retransmitted
     // segment.
     transfer(&mut a, &mut b, 4000, 0);
-    let counters = a.counters();
+    let counters = a.counters().unwrap();
     assert_eq!(
         (
             counters.retransmitted_segments,
@@ -1566,5 +1566,5 @@ fn counters_report_retransmissions_through_real_loss() {
         ),
         (2, 0, 1, 0, 1, 0)
     );
-    assert_eq!(b.counters().retransmitted_segments, 0);
+    assert_eq!(b.counters().unwrap().retransmitted_segments, 0);
 }

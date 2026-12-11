@@ -501,14 +501,14 @@ fn a_receive_size_past_the_budget_is_a_limit() {
     });
     let id = pair.client.connect(pair.peer()).unwrap();
     pair.accept();
-    let charged = pair.client.counters().buffer_bytes;
+    let charged = pair.client.counters().unwrap().buffer_bytes;
     pair.client.set_receive_buffer(id, 32 << 20).unwrap();
     assert_eq!(
         pair.client.buffer_capacities(id).unwrap(),
         (INITIAL, 32 << 20)
     );
-    assert_eq!(pair.client.counters().buffer_bytes, charged);
-    let refused = pair.client.counters().memory_refused_opens;
+    assert_eq!(pair.client.counters().unwrap().buffer_bytes, charged);
+    let refused = pair.client.counters().unwrap().memory_refused_opens;
     let other = pair
         .client
         .connect_with(
@@ -520,7 +520,7 @@ fn a_receive_size_past_the_budget_is_a_limit() {
             },
         )
         .unwrap();
-    assert_eq!(pair.client.counters().memory_refused_opens, refused);
+    assert_eq!(pair.client.counters().unwrap().memory_refused_opens, refused);
     assert_eq!(
         pair.client.buffer_capacities(other).unwrap(),
         (INITIAL, 32 << 20)

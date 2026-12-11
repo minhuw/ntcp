@@ -98,7 +98,7 @@ impl PacketIo for Server {
     fn rx_frames_outstanding(&self) -> Option<usize> {
         both!(self, io => io.rx_frames_outstanding())
     }
-    fn device_counters(&self) -> ntcp_io::DeviceCounters {
+    fn device_counters(&self) -> io::Result<ntcp_io::DeviceCounters> {
         both!(self, io => io.device_counters())
     }
     fn transmit(&mut self, packet: &[u8]) -> io::Result<TxOutcome> {
@@ -187,7 +187,7 @@ impl Net {
         out
     }
     fn held(&self) -> usize {
-        self.server.counters().rx_frames_held
+        self.server.counters().unwrap().rx_frames_held
     }
 }
 fn data(len: usize) -> Vec<u8> {
@@ -234,7 +234,7 @@ fn frames_by_reference_are_the_copying_wire() {
             }
         }
         assert!(received.ends_with(&bulk));
-        let counters = net.server.counters();
+        let counters = net.server.counters().unwrap();
         if pool.is_some() {
             assert_eq!(counters.rx_frames_held, 0, "every frame back");
             assert_eq!(counters.rx_frames_copied, 0);
@@ -301,7 +301,7 @@ fn a_stalled_reader_never_holds_past_three_quarters_of_the_budget() {
         most = most.max(net.held());
         assert!(net.held() <= budget * 3 / 4, "{}", net.held());
     }
-    let stalled = net.server.counters();
+    let stalled = net.server.counters().unwrap();
     // Up to ¾ F; past it the queue is collapsed down to ½ F and refills.
     assert!(most >= budget / 2 && most <= budget * 3 / 4, "{most}");
     assert!(stalled.rx_frames_collapsed > 0);
@@ -344,14 +344,14 @@ fn retained_input_keeps_its_frame() {
         .try_write(client, b"request", WriteOptions::default())
         .unwrap();
     net.step();
-    let counters = net.server.counters();
+    let counters = net.server.counters().unwrap();
     assert_eq!(counters.retained_input, 1);
     assert_eq!((counters.rx_frames_held, counters.rx_frames_copied), (1, 0));
     net.blocked.set(false);
     net.step();
     net.step();
     assert_eq!(net.read(server), b"request");
-    assert_eq!(net.server.counters().retained_input, 0);
+    assert_eq!(net.server.counters().unwrap().retained_input, 0);
     assert_eq!(net.held(), 0);
 }
 
@@ -405,7 +405,7 @@ fn holders_past_three_quarters_are_collapsed_and_arrivals_held_again() {
         net.step();
         assert!(net.held() <= budget * 3 / 4, "{}", net.held());
     }
-    let before = net.server.counters();
+    let before = net.server.counters().unwrap();
     assert!(before.rx_frames_collapsed > 0, "the stall reached ¾ F");
     // The active connection's requests while the reader stays stopped.
     for round in 0..64 {
@@ -422,7 +422,7 @@ fn holders_past_three_quarters_are_collapsed_and_arrivals_held_again() {
             }
         }
         if got != request {
-            let c = net.server.counters();
+            let c = net.server.counters().unwrap();
             let reasons: Vec<_> = DropReason::ALL
                 .iter()
                 .filter(|&&r| c.drops[r] != 0)
@@ -438,7 +438,7 @@ fn holders_past_three_quarters_are_collapsed_and_arrivals_held_again() {
             );
         }
     }
-    let after = net.server.counters();
+    let after = net.server.counters().unwrap();
     let copied = after.rx_frames_copied - before.rx_frames_copied;
     eprintln!(
         "stall: held {} copied {} collapsed {}; active rounds copied {copied}",

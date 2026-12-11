@@ -6,8 +6,9 @@
 //!   `/sys/class/infiniband` and `/sys/class/net` without EAL or global locks.
 //! - Reads hardware `rx_out_of_buffer` / `rx_missed_errors` via `SIOCETHTOOL`
 //!   (`ETHTOOL_GSSET_INFO` / `ETHTOOL_GSTRINGS` / `ETHTOOL_GSTATS`) from any
-//!   control/publisher thread without touching worker queues, matching
-//!   `Port::device_counters()` semantics with safe fallback to sysfs or `0`.
+//!   control/publisher thread without touching worker queues, falling back to
+//!   sysfs `statistics/rx_missed_errors` only when the driver does not expose
+//!   the stat via ethtool and propagating real syscall/I/O errors.
 
 use ntcp_io::DeviceCounters;
 use std::{
@@ -520,8 +521,9 @@ struct EthtoolCache {
 }
 
 /// Non-owner port hardware counter reader using Linux `SIOCETHTOOL` ioctls
-/// (`ETHTOOL_GSSET_INFO` / `ETHTOOL_GSTRINGS` / `ETHTOOL_GSTATS`) with safe
-/// fallback to sysfs `statistics/rx_missed_errors` and finally `0`.
+/// (`ETHTOOL_GSSET_INFO` / `ETHTOOL_GSTRINGS` / `ETHTOOL_GSTATS`), falling
+/// back to sysfs `statistics/rx_missed_errors` only when the driver does not
+/// expose those stats via ethtool and propagating real syscall/I/O errors.
 ///
 /// Safe to share across threads (`Send + Sync`); never locks or touches any
 /// worker RX/TX queue thread.
@@ -529,7 +531,9 @@ pub struct EthtoolStatsReader {
     netdev_name: String,
     ifr_name: [c_char; libc::IFNAMSIZ],
     sysfs_rx_missed_path: PathBuf,
-    sock: Option<OwnedFd>,
+    // `Ok(fd)` on success; `Err(None)` for invalid netdev name; `Err(Some(errno))`
+    // if creating the control socket failed.
+    sock: Result<OwnedFd, Option<i32>>,
     cache: Mutex<EthtoolCache>,
 }
 
@@ -537,7 +541,7 @@ impl std::fmt::Debug for EthtoolStatsReader {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("EthtoolStatsReader")
             .field("netdev_name", &self.netdev_name)
-            .field("has_socket", &self.sock.is_some())
+            .field("has_socket", &self.sock.is_ok())
             .finish()
     }
 }
@@ -545,9 +549,9 @@ impl std::fmt::Debug for EthtoolStatsReader {
 impl EthtoolStatsReader {
     /// Construct a non-owner stats reader for `netdev_name` (e.g. `"data0"`).
     ///
-    /// Never fails due to unsupported ethtool; if opening the ioctl socket
-    /// fails or the interface does not expose `ETHTOOL_GSTATS`, subsequent
-    /// [`Self::device_counters`] calls fall back safely to sysfs or `0`.
+    /// Any socket creation or query failure is reported when
+    /// [`Self::read_rx_missed`] / [`Self::device_counters`] is called rather
+    /// than silently returning zeros.
     pub fn new(netdev_name: impl Into<String>) -> Self {
         Self::new_with_sysfs_root(netdev_name, Path::new(SYSFS_ROOT))
     }
@@ -576,12 +580,12 @@ impl EthtoolStatsReader {
             };
             if fd >= 0 {
                 // SAFETY: `fd` is a newly created valid file descriptor.
-                Some(unsafe { OwnedFd::from_raw_fd(fd) })
+                Ok(unsafe { OwnedFd::from_raw_fd(fd) })
             } else {
-                None
+                Err(io::Error::last_os_error().raw_os_error())
             }
         } else {
-            None
+            Err(None)
         };
         let sysfs_rx_missed_path = sysfs_root
             .join("class/net")
@@ -604,12 +608,16 @@ impl EthtoolStatsReader {
     /// Query hardware `ETHTOOL_GSTATS` counters directly, returning any ioctl
     /// error to the caller.
     pub fn query_ethtool(&self) -> io::Result<EthtoolStatsSnapshot> {
-        let sock = self.sock.as_ref().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("no ioctl socket available for netdev {:?}", self.netdev_name),
-            )
-        })?;
+        let sock = match &self.sock {
+            Ok(sock) => sock,
+            Err(Some(errno)) => return Err(io::Error::from_raw_os_error(*errno)),
+            Err(None) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid netdev name {:?}", self.netdev_name),
+                ));
+            }
+        };
         let fd = sock.as_raw_fd();
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -659,32 +667,29 @@ impl EthtoolStatsReader {
     }
 
     /// Read cumulative hardware `rx_missed` packets (`rx_out_of_buffer`,
-    /// falling back to `rx_missed_errors`, then sysfs
-    /// `statistics/rx_missed_errors`, then `0`).
-    pub fn read_rx_missed(&self) -> u64 {
-        if let Ok(snap) = self.query_ethtool()
-            && let Some(val) = snap.rx_missed()
-        {
-            return val;
-        }
-        read_u64_file(&self.sysfs_rx_missed_path).unwrap_or(0)
+    /// falling back to `rx_missed_errors`, or to sysfs
+    /// `statistics/rx_missed_errors` only when the driver does not expose
+    /// those stats via ethtool). Propagates real ethtool and sysfs errors
+    /// instead of silently returning `0`.
+    pub fn read_rx_missed(&self) -> io::Result<u64> {
+        resolve_rx_missed(self.query_ethtool(), &self.sysfs_rx_missed_path)
     }
 
     /// Read port-level [`DeviceCounters`] matching `Port::device_counters()`
     /// semantics (`rx_nombuf: 0`, `rx_missed` from hardware ethtool/sysfs,
     /// `tx_nombuf: 0`), never touching worker threads.
-    pub fn device_counters(&self) -> DeviceCounters {
+    pub fn device_counters(&self) -> io::Result<DeviceCounters> {
         self.device_counters_with_rx_nombuf(0)
     }
 
     /// Same as [`Self::device_counters`], combining hardware `rx_missed` with
     /// caller-aggregated software `rx_nombuf` across queues.
-    pub fn device_counters_with_rx_nombuf(&self, rx_nombuf: u64) -> DeviceCounters {
-        DeviceCounters {
+    pub fn device_counters_with_rx_nombuf(&self, rx_nombuf: u64) -> io::Result<DeviceCounters> {
+        Ok(DeviceCounters {
             rx_nombuf,
-            rx_missed: self.read_rx_missed(),
+            rx_missed: self.read_rx_missed()?,
             tx_nombuf: 0,
-        }
+        })
     }
 
     fn query_stat_count(&self, fd: i32) -> io::Result<usize> {
@@ -729,6 +734,32 @@ impl EthtoolStatsReader {
             return Err(io::Error::last_os_error());
         }
         Ok(())
+    }
+}
+
+fn is_ethtool_unsupported(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::Unsupported
+        || matches!(err.raw_os_error(), Some(libc::EOPNOTSUPP | libc::ENOSYS))
+}
+
+fn resolve_rx_missed(
+    ethtool: io::Result<EthtoolStatsSnapshot>,
+    sysfs_rx_missed_path: &Path,
+) -> io::Result<u64> {
+    match ethtool {
+        Ok(snap) => match snap.rx_missed() {
+            Some(val) => Ok(val),
+            // Driver supports ethtool stats (or reports 0 stats) without
+            // `rx_out_of_buffer` / `rx_missed_errors`: read standard netdev
+            // sysfs `statistics/rx_missed_errors`.
+            None => read_u64_file(sysfs_rx_missed_path),
+        },
+        // Driver does not implement ethtool stats: fall back to sysfs
+        // `statistics/rx_missed_errors` (propagating any sysfs error).
+        Err(err) if is_ethtool_unsupported(&err) => read_u64_file(sysfs_rx_missed_path),
+        // Real syscall / device / permission / invalid-data error: propagate
+        // without masking it behind sysfs or a fabricated zero.
+        Err(err) => Err(err),
     }
 }
 
@@ -888,23 +919,90 @@ mod tests {
             io::ErrorKind::InvalidInput
         );
 
-        // Fake netdev name that cannot match a live host interface so
-        // `query_ethtool()` returns ENODEV and exercises the sysfs fallback.
-        let fake_stats_dir = root.join("class/net/ntcp_fake0/statistics");
-        fs::create_dir_all(&fake_stats_dir).unwrap();
-        fs::write(fake_stats_dir.join("rx_missed_errors"), "4242\n").unwrap();
-        let reader = EthtoolStatsReader::new_with_sysfs_root("ntcp_fake0", &root);
+        // `lo` exists on Linux and exposes no ethtool `rx_out_of_buffer` /
+        // `rx_missed_errors` stat (0 stats or EOPNOTSUPP), exercising the
+        // legitimate sysfs fallback against our custom sysfs root.
+        let lo_stats_dir = root.join("class/net/lo/statistics");
+        fs::create_dir_all(&lo_stats_dir).unwrap();
+        fs::write(lo_stats_dir.join("rx_missed_errors"), "4242\n").unwrap();
+        let reader = EthtoolStatsReader::new_with_sysfs_root("lo", &root);
         assert_eq!(
-            reader.device_counters_with_rx_nombuf(7),
+            reader.device_counters_with_rx_nombuf(7).unwrap(),
             DeviceCounters {
                 rx_nombuf: 7,
                 rx_missed: 4242,
                 tx_nombuf: 0,
             }
         );
-        // Nonexistent interface falls back safely to 0
+        // Nonexistent interface MUST return Err (ENODEV), never silently 0.
         let missing = EthtoolStatsReader::new_with_sysfs_root("nonexistent_if0", &root);
-        assert_eq!(missing.device_counters(), DeviceCounters::default());
+        let err = missing.device_counters().unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ENODEV), "{err}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rx_missed_propagates_errors_and_only_falls_back_when_unsupported() {
+        let root = std::env::temp_dir().join(format!(
+            "ntcp_mlx5_sysfs_err_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let stats_dir = root.join("class/net/test0/statistics");
+        fs::create_dir_all(&stats_dir).unwrap();
+        let sysfs_path = stats_dir.join("rx_missed_errors");
+        let missing_path = root.join("class/net/missing/statistics/rx_missed_errors");
+        fs::write(&sysfs_path, "4242\n").unwrap();
+
+        // 1. Ethtool stat present wins without needing sysfs.
+        let snap = EthtoolStatsSnapshot {
+            rx_out_of_buffer: Some(11),
+            rx_missed_errors: Some(22),
+            ..Default::default()
+        };
+        assert_eq!(resolve_rx_missed(Ok(snap), &missing_path).unwrap(), 11);
+
+        // 2. Driver reports ethtool stats without rx_missed keys -> falls back to sysfs.
+        assert_eq!(
+            resolve_rx_missed(Ok(EthtoolStatsSnapshot::default()), &sysfs_path).unwrap(),
+            4242
+        );
+        assert_eq!(
+            resolve_rx_missed(Ok(EthtoolStatsSnapshot::default()), &missing_path)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+
+        // 3. Driver reports EOPNOTSUPP / ENOSYS -> falls back to sysfs, propagates sysfs Err.
+        for errno in [libc::EOPNOTSUPP, libc::ENOSYS] {
+            assert_eq!(
+                resolve_rx_missed(Err(io::Error::from_raw_os_error(errno)), &sysfs_path).unwrap(),
+                4242
+            );
+            assert_eq!(
+                resolve_rx_missed(Err(io::Error::from_raw_os_error(errno)), &missing_path)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::NotFound
+            );
+        }
+
+        // 4. Real syscall/device/permission errors MUST propagate even if sysfs exists.
+        for errno in [libc::EIO, libc::EPERM, libc::ENODEV, libc::EINVAL] {
+            let err =
+                resolve_rx_missed(Err(io::Error::from_raw_os_error(errno)), &sysfs_path)
+                    .unwrap_err();
+            assert_eq!(err.raw_os_error(), Some(errno), "{err}");
+        }
+
+        // 5. Invalid netdev name fails with InvalidInput instead of fabricating 0.
+        let invalid = EthtoolStatsReader::new_with_sysfs_root("", &root);
+        assert_eq!(
+            invalid.device_counters().unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

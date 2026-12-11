@@ -630,8 +630,8 @@ fn receive_pool_exhausted(eal: &'static Eal) {
     let port = Port::start(eal, config).unwrap();
     assert_eq!(port.driver_name().unwrap(), "net_pcap");
     let mut queue = port.take_queue(0).unwrap().attach().unwrap();
-    assert_eq!(port.device_counters(), DeviceCounters::default());
-    assert_eq!(queue.device_counters(), DeviceCounters::default());
+    assert_eq!(port.device_counters().unwrap(), DeviceCounters::default());
+    assert_eq!(queue.device_counters().unwrap(), DeviceCounters::default());
     assert_eq!(queue.tx_nombuf(), 0);
     let mut out = vec![0; 2048];
     // SAFETY: EAL is initialized and the port's single pool exists.
@@ -640,10 +640,11 @@ fn receive_pool_exhausted(eal: &'static Eal) {
         assert_eq!(queue.receive(&mut out).unwrap(), None);
     }
     // One frame read and lost per burst the pool could not serve.
-    let starved_port = std::thread::scope(|s| s.spawn(|| port.device_counters()).join().unwrap());
+    let starved_port =
+        std::thread::scope(|s| s.spawn(|| port.device_counters().unwrap()).join().unwrap());
     assert_eq!(starved_port.rx_nombuf, 2);
     assert_eq!((starved_port.rx_missed, starved_port.tx_nombuf), (0, 0));
-    let starved = queue.device_counters();
+    let starved = queue.device_counters().unwrap();
     assert_eq!(starved, starved_port);
     assert_eq!(queue.tx_nombuf(), 0);
     // SAFETY: as above.
@@ -653,8 +654,8 @@ fn receive_pool_exhausted(eal: &'static Eal) {
         assert_eq!(&out[..60], frame(index, 60).as_slice());
     }
     assert_eq!(queue.receive(&mut out).unwrap(), None);
-    assert_eq!(port.device_counters().rx_nombuf, 2);
-    assert_eq!(queue.device_counters().rx_nombuf, 2);
+    assert_eq!(port.device_counters().unwrap().rx_nombuf, 2);
+    assert_eq!(queue.device_counters().unwrap().rx_nombuf, 2);
     drop((port, queue));
     drop(pcap);
     assert_eq!(pools(), (0, 0));
@@ -947,8 +948,8 @@ fn hosted_network_e2e(eal: &'static Eal) {
 
     assert_eq!(got_s, c_to_s);
     assert_eq!(got_c, s_to_c);
-    assert_eq!(a.counters().tcp_checksum_errors, 0);
-    assert_eq!(b.counters().tcp_checksum_errors, 0);
+    assert_eq!(a.counters().unwrap().tcp_checksum_errors, 0);
+    assert_eq!(b.counters().unwrap().tcp_checksum_errors, 0);
     // Bulk payloads above copybreak were copied too.
     assert_eq!(
         (q0.borrow().tx_external(), q1.borrow().tx_external()),

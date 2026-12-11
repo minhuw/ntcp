@@ -68,7 +68,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok(())
     };
     let print_counters = |network: &Network<AfPacket>| {
-        let c = network.counters();
+        let c = network.stack_counters();
         println!(
             "COUNTERS arp_sent={} arp_received={} resolution_failures={}",
             c.arp_sent, c.arp_received, c.resolution_failures

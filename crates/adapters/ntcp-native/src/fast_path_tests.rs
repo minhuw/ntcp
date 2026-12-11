@@ -1042,8 +1042,8 @@ fn run_burst_workload(pair: &mut Pair) -> (Vec<u8>, Vec<u8>, Counters, Counters)
     (
         s_recv,
         c_recv,
-        pair.client.counters(),
-        pair.server.counters(),
+        pair.client.counters().unwrap(),
+        pair.server.counters().unwrap(),
     )
 }
 
@@ -1161,7 +1161,7 @@ fn egress_offer_fresh_blocked_retry_and_arp_resolution() {
     assert_eq!(push_rep.transmitted, 0);
     assert!(push_rep.tx_blocked);
     assert_eq!(pair.client.tx_pending, 1);
-    assert!(pair.client.counters().backend_backpressure >= 1);
+    assert!(pair.client.counters().unwrap().backend_backpressure >= 1);
 
     // Drive while still blocked -> retries reserved path, stays blocked.
     pair.now += 1_000;
@@ -1320,7 +1320,7 @@ fn tso_enabled_network_uses_offer_fresh_for_single_segment_and_tso_for_multi_seg
         assert_eq!(rep.transmitted, 1);
         assert_eq!(scalars.get(), before_scalars + 1);
         assert_eq!(aggregates.get(), before_aggregates);
-        assert_eq!(pair.client.counters().segmented, 0);
+        assert_eq!(pair.client.counters().unwrap().segmented, 0);
         assert_eq!(read_all(&mut pair, s, fast_path.len()), fast_path);
 
         // Exact 1 wire MSS (1448 bytes with timestamps): also stays scalar via offer_fresh.
@@ -1333,7 +1333,7 @@ fn tso_enabled_network_uses_offer_fresh_for_single_segment_and_tso_for_multi_seg
         assert_eq!(rep.transmitted, 1);
         assert_eq!(scalars.get(), before_scalars + 1);
         assert_eq!(aggregates.get(), before_aggregates);
-        assert_eq!(pair.client.counters().segmented, 0);
+        assert_eq!(pair.client.counters().unwrap().segmented, 0);
         assert_eq!(read_all(&mut pair, s, one_mss.len()), one_mss);
 
         // Multi-MSS bulk write (6 KiB): offer_fresh returns Unavailable and
@@ -1345,11 +1345,11 @@ fn tso_enabled_network_uses_offer_fresh_for_single_segment_and_tso_for_multi_seg
         let rep = pair.client.push(c, pair.now).unwrap();
         assert!(rep.transmitted >= 2);
         assert!(aggregates.get() > before_aggregates);
-        assert!(pair.client.counters().segmented >= 1);
+        assert!(pair.client.counters().unwrap().segmented >= 1);
         assert_eq!(read_all(&mut pair, s, bulk.len()), bulk);
 
         // Follow-up small RPC after a TSO burst returns to scalar offer_fresh.
-        let seg_after_bulk = pair.client.counters().segmented;
+        let seg_after_bulk = pair.client.counters().unwrap().segmented;
         let agg_after_bulk = aggregates.get();
         let rpc2 = [0x43u8; 128];
         pair.client
@@ -1358,7 +1358,7 @@ fn tso_enabled_network_uses_offer_fresh_for_single_segment_and_tso_for_multi_seg
         let rep = pair.client.push(c, pair.now).unwrap();
         assert_eq!(rep.transmitted, 1);
         assert_eq!(aggregates.get(), agg_after_bulk);
-        assert_eq!(pair.client.counters().segmented, seg_after_bulk);
+        assert_eq!(pair.client.counters().unwrap().segmented, seg_after_bulk);
         assert_eq!(read_all(&mut pair, s, rpc2.len()), rpc2);
     }
 
@@ -1418,7 +1418,7 @@ fn tso_enabled_network_uses_offer_fresh_for_single_segment_and_tso_for_multi_seg
         pair.client_blocked.set(false);
         assert_eq!(read_all(&mut pair, s, large.len()), large);
         assert!(aggregates.get() >= 1);
-        assert!(pair.client.counters().segmented >= 1);
+        assert!(pair.client.counters().unwrap().segmented >= 1);
     }
 }
 
