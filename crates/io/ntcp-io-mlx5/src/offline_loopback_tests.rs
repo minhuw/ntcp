@@ -9,13 +9,14 @@ use ntcp_io::{
     ClockDescriptor, ClockDomain, PacketIo, RX_BURST_MAX, TimestampPoint, TimestampUnit,
     TransmitTime, TxCompletion, TxOutcome, TxTimestampRequest,
 };
-use ntcp_io_mlx5::{
-    Mlx5, Mlx5Config, RxQueueKind,
+use crate::{
+    Mlx5, Mlx5Config,
     cqe::{
         Cqe64, MLX5_CQE_L2_OK, MLX5_CQE_L3_OK, MLX5_CQE_L4_OK, MLX5_CQE_RESP_SEND, build_rx_cqe,
         build_tx_cqe, cqe64_ptr_at,
     },
     mem::{AlignedRegion, HugepagePolicy},
+    native::RxQueueKind,
     prm::{CqeSize, InlineMode, MiniCqeResFormat},
     ring::{
         CqRing, MPRQ_WQE_SIZE, Mlx5ChunkPool, MprqPool, MprqRing, RegularRqRing, RegularRxPool,
@@ -215,7 +216,7 @@ impl SimEndpointMem {
 
     fn read_sq_dbr(&self) -> u16 {
         let ptr = self.sq_dbr.as_ptr().cast::<u32>();
-        unsafe { u32::from_be(ptr::read_volatile(ptr.add(crate::wqe_snd_dbr()))) as u16 }
+        unsafe { u32::from_be(ptr::read_volatile(ptr.add(wqe_snd_dbr()))) as u16 }
     }
 
     fn write_tx_cqe(&mut self, wqe_bb: u16) {
@@ -491,7 +492,7 @@ impl SimEndpointMem {
 }
 
 fn wqe_snd_dbr() -> usize {
-    ntcp_io_mlx5::wqe::MLX5_SND_DBR
+    crate::wqe::MLX5_SND_DBR
 }
 
 fn is_ipv4_tcp_frame(pkt: &[u8]) -> bool {
@@ -902,7 +903,7 @@ fn end_to_end_tso_zero_copy_chunks_and_mprq_hardware_lro() {
     assert!(server_io.rx_lro_enabled());
     assert!(matches!(
         server_io.rx_mode(),
-        ntcp_io_mlx5::RxMode::StridingMprq { .. }
+        crate::RxMode::StridingMprq { .. }
     ));
 
     let mut client = Network::new(

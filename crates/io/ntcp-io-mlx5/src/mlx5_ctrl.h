@@ -26,11 +26,8 @@ enum ntcp_mlx5_access_flags {
 
 /* Requested UAR allocation policy. */
 enum ntcp_mlx5_uar_pref {
-    NTCP_MLX5_UAR_PREF_BF           = 0, /* Try WC/BlueFlame, fall back to NC */
-    NTCP_MLX5_UAR_PREF_NC           = 1, /* Try NC, fall back to WC/BlueFlame */
-    NTCP_MLX5_UAR_PREF_NC_DEDICATED = 2, /* Try NC_DEDICATED, then NC, then BF */
-    NTCP_MLX5_UAR_ONLY_BF           = 3, /* Strict WC/BlueFlame only */
-    NTCP_MLX5_UAR_ONLY_NC           = 4, /* Strict NC only */
+    NTCP_MLX5_UAR_PREF_BF = 0, /* Try WC/BlueFlame, fall back to NC */
+    NTCP_MLX5_UAR_PREF_NC = 1, /* Try NC, fall back to WC/BlueFlame */
 };
 
 /* Actual UAR allocation mode granted by libmlx5. */
@@ -85,15 +82,6 @@ struct ntcp_mlx5_device_caps {
     uint8_t _pad[3];
 };
 
-struct ntcp_mlx5_clock_info {
-    uint64_t nsec;
-    uint64_t last_cycles;
-    uint64_t frac;
-    uint64_t mask;
-    uint32_t mult;
-    uint32_t shift;
-};
-
 struct ntcp_mlx5_uar_info {
     void *handle;
     void *reg_addr;
@@ -107,7 +95,6 @@ int ntcp_mlx5_open(const char *ibdev_name, void **ctx_out);
 int ntcp_mlx5_close(void *ctx);
 int ntcp_mlx5_query_device_caps(void *ctx, struct ntcp_mlx5_device_caps *caps_out);
 int ntcp_mlx5_query_rt_clock(void *ctx, uint64_t *raw_clock_out);
-int ntcp_mlx5_get_clock_info(void *ctx, struct ntcp_mlx5_clock_info *info_out);
 
 /* PD, MR, DevX UMEM, DevX UAR, EQN */
 int ntcp_mlx5_alloc_pd(void *ctx, void **pd_out, uint32_t *pdn_out);
@@ -133,10 +120,7 @@ int ntcp_mlx5_devx_obj_create(void *ctx, const void *in, size_t inlen,
                               void *out, size_t outlen, void **obj_out);
 int ntcp_mlx5_devx_obj_modify(void *obj, const void *in, size_t inlen,
                               void *out, size_t outlen);
-int ntcp_mlx5_devx_obj_query(void *obj, const void *in, size_t inlen,
-                             void *out, size_t outlen);
 int ntcp_mlx5_devx_obj_destroy(void *obj);
-int ntcp_mlx5_devx_obj_handle(void *obj, uint32_t *handle_out);
 
 /* mlx5dv_dr software steering (NIC_RX) */
 int ntcp_mlx5_dr_domain_create_nic_rx(void *ctx, void **domain_out);

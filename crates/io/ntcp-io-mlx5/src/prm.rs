@@ -14,26 +14,16 @@ use std::{fmt, io};
 
 pub const MLX5_CMD_OP_QUERY_HCA_CAP: u16 = 0x0100;
 pub const MLX5_CMD_OP_CREATE_CQ: u16 = 0x0400;
-pub const MLX5_CMD_OP_DESTROY_CQ: u16 = 0x0401;
-pub const MLX5_CMD_OP_MODIFY_CQ: u16 = 0x0403;
 pub const MLX5_CMD_OP_QUERY_NIC_VPORT_CONTEXT: u16 = 0x0754;
 pub const MLX5_CMD_OP_ALLOC_TRANSPORT_DOMAIN: u16 = 0x0816;
-pub const MLX5_CMD_OP_DEALLOC_TRANSPORT_DOMAIN: u16 = 0x0817;
 pub const MLX5_CMD_OP_CREATE_TIR: u16 = 0x0900;
-pub const MLX5_CMD_OP_MODIFY_TIR: u16 = 0x0901;
-pub const MLX5_CMD_OP_DESTROY_TIR: u16 = 0x0902;
 pub const MLX5_CMD_OP_CREATE_SQ: u16 = 0x0904;
 pub const MLX5_CMD_OP_MODIFY_SQ: u16 = 0x0905;
-pub const MLX5_CMD_OP_DESTROY_SQ: u16 = 0x0906;
 pub const MLX5_CMD_OP_CREATE_RQ: u16 = 0x0908;
 pub const MLX5_CMD_OP_MODIFY_RQ: u16 = 0x0909;
-pub const MLX5_CMD_OP_DESTROY_RQ: u16 = 0x090a;
 pub const MLX5_CMD_OP_CREATE_TIS: u16 = 0x0912;
-pub const MLX5_CMD_OP_MODIFY_TIS: u16 = 0x0913;
-pub const MLX5_CMD_OP_DESTROY_TIS: u16 = 0x0914;
 pub const MLX5_CMD_OP_CREATE_RQT: u16 = 0x0916;
 pub const MLX5_CMD_OP_MODIFY_RQT: u16 = 0x0917;
-pub const MLX5_CMD_OP_DESTROY_RQT: u16 = 0x0918;
 
 // ---------------------------------------------------------------------------
 // Mailbox Byte Sizes
@@ -46,19 +36,14 @@ pub const QUERY_NIC_VPORT_CONTEXT_IN_LEN: usize = 16;
 pub const QUERY_NIC_VPORT_CONTEXT_OUT_LEN: usize = 272;
 pub const ALLOC_TD_IN_LEN: usize = 16;
 pub const ALLOC_TD_OUT_LEN: usize = 16;
-pub const DEALLOC_TD_IN_LEN: usize = 16;
 pub const CREATE_CQ_IN_LEN: usize = 272;
-pub const MODIFY_CQ_IN_LEN: usize = 272;
 pub const CREATE_RQ_IN_LEN: usize = 272;
 pub const MODIFY_RQ_IN_LEN: usize = 272;
 pub const CREATE_SQ_IN_LEN: usize = 272;
 pub const MODIFY_SQ_IN_LEN: usize = 272;
 pub const CREATE_RQT_HEADER_LEN: usize = 272;
 pub const CREATE_TIR_IN_LEN: usize = 272;
-pub const MODIFY_TIR_IN_LEN: usize = 272;
 pub const CREATE_TIS_IN_LEN: usize = 192;
-pub const MODIFY_TIS_IN_LEN: usize = 192;
-pub const DESTROY_OBJ_IN_LEN: usize = 16;
 
 // Striding RQ PRM encoding bases (Linux `device.h`).
 pub const MLX5_MPWQE_LOG_STRIDE_SZ_BASE: u8 = 6;
@@ -207,6 +192,7 @@ pub fn set_bits(buf: &mut [u8], bit_off: usize, bit_sz: usize, value: u32) {
 }
 
 /// Read a 64-bit big-endian integer at byte-aligned `bit_off`.
+#[cfg(test)]
 #[inline]
 pub fn get_u64(buf: &[u8], bit_off: usize) -> u64 {
     assert!(bit_off.is_multiple_of(8), "get_u64 requires byte alignment");
@@ -256,14 +242,12 @@ pub enum CapType {
     General = 0x00,
     EthernetOffloads = 0x01,
     Qos = 0x0c,
-    General2 = 0x20,
 }
 
 /// `QUERY_HCA_CAP` query mode (`HCA_CAP_OPMOD_GET_*`).
 #[repr(u16)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CapMode {
-    Max = 0,
     Current = 1,
 }
 
@@ -271,10 +255,8 @@ pub enum CapMode {
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WqType {
-    LinkedList = 0,
     Cyclic = 1,
     LinkedListStridingRq = 2,
-    CyclicStridingRq = 3,
 }
 
 /// Work queue end padding mode (`wq.end_padding_mode`).
@@ -282,7 +264,6 @@ pub enum WqType {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WqEndPadMode {
     None = 0,
-    Align = 1,
 }
 
 /// SQ lifecycle state (`sqc.state` / `modify_sq_in.sq_state`).
@@ -328,8 +309,6 @@ pub enum MiniCqeResFormat {
     /// Each 8-byte mini-CQE carries `(rx_hash_result: be32, byte_cnt: be32)`.
     #[default]
     Hash = 0,
-    /// Each 8-byte mini-CQE carries `(checksum: be16, rsvd: be16, byte_cnt: be32)`.
-    Csum = 1,
     /// Striding RQ format: `(checksum: be16, stridx: be16, byte_cnt: be32)`.
     CsumStridx = 3,
 }
@@ -340,7 +319,6 @@ pub enum MiniCqeResFormat {
 pub enum CqeCompLayout {
     #[default]
     Basic = 0,
-    Enhanced = 1,
 }
 
 /// Minimum WQE inline header mode (`sqc.min_wqe_inline_mode` /
@@ -382,8 +360,6 @@ impl InlineMode {
 pub enum TsFormat {
     #[default]
     FreeRunning = 0,
-    Default = 1,
-    RealTime = 2,
 }
 
 /// TIR dispatch mode (`tirc.disp_type`).
@@ -400,7 +376,6 @@ pub enum TirDispType {
 pub enum RxHashFn {
     #[default]
     None = 0,
-    InvertedXor8 = 1,
     Toeplitz = 2,
 }
 
@@ -410,7 +385,6 @@ pub enum RxHashFn {
 pub enum L3ProtType {
     #[default]
     Ipv4 = 0,
-    Ipv6 = 1,
 }
 
 /// L4 protocol selector for `rx_hash_field_select`.
@@ -419,7 +393,6 @@ pub enum L3ProtType {
 pub enum L4ProtType {
     #[default]
     Tcp = 0,
-    Udp = 1,
 }
 
 /// Hash input field bitmask (`MLX5_HASH_FIELD_SEL_*`).
@@ -427,7 +400,6 @@ pub const HASH_FIELD_SEL_SRC_IP: u32 = 1 << 0;
 pub const HASH_FIELD_SEL_DST_IP: u32 = 1 << 1;
 pub const HASH_FIELD_SEL_L4_SPORT: u32 = 1 << 2;
 pub const HASH_FIELD_SEL_L4_DPORT: u32 = 1 << 3;
-pub const HASH_FIELD_SEL_IPSEC_SPI: u32 = 1 << 4;
 
 /// 4-tuple hash selector for TCP/UDP flows.
 pub const HASH_FIELD_SEL_4TUPLE: u32 = HASH_FIELD_SEL_SRC_IP
@@ -437,11 +409,6 @@ pub const HASH_FIELD_SEL_4TUPLE: u32 = HASH_FIELD_SEL_SRC_IP
 
 /// TIR LRO packet merge mask bits (`MLX5_TIRC_PACKET_MERGE_MASK_*`).
 pub const TIRC_PACKET_MERGE_IPV4_LRO: u32 = 1 << 0;
-pub const TIRC_PACKET_MERGE_IPV6_LRO: u32 = 1 << 1;
-
-/// TIR self-loopback block flags (`MLX5_TIRC_SELF_LB_BLOCK_*`).
-pub const TIRC_SELF_LB_BLOCK_UC: u32 = 1 << 0;
-pub const TIRC_SELF_LB_BLOCK_MC: u32 = 1 << 1;
 
 // ---------------------------------------------------------------------------
 // 1. QUERY_HCA_CAP & HcaCapabilities
@@ -708,18 +675,6 @@ pub fn decode_alloc_transport_domain_out(out: &[u8]) -> Result<u32, PrmError> {
     Ok(get_bits(out, 72, 24))
 }
 
-pub fn encode_dealloc_transport_domain_in(tdn: u32) -> [u8; DEALLOC_TD_IN_LEN] {
-    let mut buf = [0u8; DEALLOC_TD_IN_LEN];
-    set_bits(
-        &mut buf,
-        0,
-        16,
-        u32::from(MLX5_CMD_OP_DEALLOC_TRANSPORT_DOMAIN),
-    );
-    set_bits(&mut buf, 72, 24, tdn);
-    buf
-}
-
 // ---------------------------------------------------------------------------
 // 3. QUERY_NIC_VPORT_CONTEXT
 // ---------------------------------------------------------------------------
@@ -864,44 +819,6 @@ pub fn decode_create_cq_out(out: &[u8]) -> Result<u32, PrmError> {
     Ok(get_bits(out, 72, 24))
 }
 
-pub const MLX5_CQ_MODIFY_PERIOD: u32 = 1 << 0;
-pub const MLX5_CQ_MODIFY_COUNT: u32 = 1 << 1;
-pub const MLX5_CQ_MODIFY_OVERRUN: u32 = 1 << 2;
-pub const MLX5_CQ_MODIFY_PERIOD_MODE: u32 = 1 << 4;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ModifyCqModerationParams {
-    pub cqn: u32,
-    pub cq_period: u16,
-    pub cq_max_count: u16,
-    pub cq_period_mode: u8,
-}
-
-/// Encode `MODIFY_CQ` input mailbox (`op_mod = 0` moderation update; `op_mod = 1`
-/// is reserved for CQ resize per Linux `include/linux/mlx5/cq.h`).
-pub fn encode_modify_cq_moderation_in(p: &ModifyCqModerationParams) -> [u8; MODIFY_CQ_IN_LEN] {
-    let mut buf = [0u8; MODIFY_CQ_IN_LEN];
-    set_bits(&mut buf, 0, 16, u32::from(MLX5_CMD_OP_MODIFY_CQ));
-    set_bits(&mut buf, 48, 16, 0x0000); // moderation modify (op_mod 1 = RESIZE)
-    set_bits(&mut buf, 72, 24, p.cqn);
-    // modify_field_select sits at bits 96..128 (bytes 12..16).
-    let mask = MLX5_CQ_MODIFY_PERIOD | MLX5_CQ_MODIFY_COUNT | MLX5_CQ_MODIFY_PERIOD_MODE;
-    set_bits(&mut buf, 96, 32, mask);
-    // modify_cq_in embeds cq_context (`cqc`) at bytes 16..80 (bits 128..640).
-    let cqc = &mut buf[16..80];
-    set_bits(cqc, 15, 2, u32::from(p.cq_period_mode));
-    set_bits(cqc, 132, 12, u32::from(p.cq_period));
-    set_bits(cqc, 144, 16, u32::from(p.cq_max_count));
-    buf
-}
-
-pub fn encode_destroy_cq_in(cqn: u32) -> [u8; DESTROY_OBJ_IN_LEN] {
-    let mut buf = [0u8; DESTROY_OBJ_IN_LEN];
-    set_bits(&mut buf, 0, 16, u32::from(MLX5_CMD_OP_DESTROY_CQ));
-    set_bits(&mut buf, 72, 24, cqn);
-    buf
-}
-
 // ---------------------------------------------------------------------------
 // Shared `wq` Sub-Context Encoder (embedded in `rqc` and `sqc`)
 // ---------------------------------------------------------------------------
@@ -1021,15 +938,8 @@ pub fn encode_modify_rq_state_in(
     buf
 }
 
-pub fn encode_destroy_rq_in(rqn: u32) -> [u8; DESTROY_OBJ_IN_LEN] {
-    let mut buf = [0u8; DESTROY_OBJ_IN_LEN];
-    set_bits(&mut buf, 0, 16, u32::from(MLX5_CMD_OP_DESTROY_RQ));
-    set_bits(&mut buf, 72, 24, rqn);
-    buf
-}
-
 // ---------------------------------------------------------------------------
-// 6. CREATE / MODIFY / DESTROY SQ
+// 6. CREATE / MODIFY SQ
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1083,15 +993,8 @@ pub fn encode_modify_sq_state_in(
     buf
 }
 
-pub fn encode_destroy_sq_in(sqn: u32) -> [u8; DESTROY_OBJ_IN_LEN] {
-    let mut buf = [0u8; DESTROY_OBJ_IN_LEN];
-    set_bits(&mut buf, 0, 16, u32::from(MLX5_CMD_OP_DESTROY_SQ));
-    set_bits(&mut buf, 72, 24, sqn);
-    buf
-}
-
 // ---------------------------------------------------------------------------
-// 7. CREATE / MODIFY / DESTROY RQT
+// 7. CREATE / MODIFY RQT
 // ---------------------------------------------------------------------------
 
 pub fn encode_create_rqt_in(rqt_max_size: u16, rqns: &[u32]) -> Vec<u8> {
@@ -1133,15 +1036,8 @@ pub fn encode_modify_rqt_in(rqtn: u32, rqns: &[u32]) -> Vec<u8> {
     buf
 }
 
-pub fn encode_destroy_rqt_in(rqtn: u32) -> [u8; DESTROY_OBJ_IN_LEN] {
-    let mut buf = [0u8; DESTROY_OBJ_IN_LEN];
-    set_bits(&mut buf, 0, 16, u32::from(MLX5_CMD_OP_DESTROY_RQT));
-    set_bits(&mut buf, 72, 24, rqtn);
-    buf
-}
-
 // ---------------------------------------------------------------------------
-// 8. CREATE / MODIFY / DESTROY TIR
+// 8. CREATE TIR
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -1180,13 +1076,6 @@ pub struct CreateTirParams {
     pub dispatch: TirDispatch,
     pub lro: Option<TirLroParams>,
     pub self_lb_block: u8,
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct ModifyTirBitmask {
-    pub self_lb_en: bool,
-    pub hash: bool,
-    pub packet_merge: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1248,30 +1137,8 @@ pub fn decode_create_tir_out(out: &[u8]) -> Result<CreateTirOut, PrmError> {
     Ok(CreateTirOut { tirn, icm_address })
 }
 
-pub fn encode_modify_tir_in(
-    tirn: u32,
-    bitmask: ModifyTirBitmask,
-    p: &CreateTirParams,
-) -> [u8; MODIFY_TIR_IN_LEN] {
-    let mut buf = [0u8; MODIFY_TIR_IN_LEN];
-    set_bits(&mut buf, 0, 16, u32::from(MLX5_CMD_OP_MODIFY_TIR));
-    set_bits(&mut buf, 72, 24, tirn);
-    set_bits(&mut buf, 128 + 59, 1, u32::from(bitmask.self_lb_en));
-    set_bits(&mut buf, 128 + 61, 1, u32::from(bitmask.hash));
-    set_bits(&mut buf, 128 + 63, 1, u32::from(bitmask.packet_merge));
-    encode_tirc(&mut buf[32..272], p);
-    buf
-}
-
-pub fn encode_destroy_tir_in(tirn: u32) -> [u8; DESTROY_OBJ_IN_LEN] {
-    let mut buf = [0u8; DESTROY_OBJ_IN_LEN];
-    set_bits(&mut buf, 0, 16, u32::from(MLX5_CMD_OP_DESTROY_TIR));
-    set_bits(&mut buf, 72, 24, tirn);
-    buf
-}
-
 // ---------------------------------------------------------------------------
-// 9. CREATE / MODIFY / DESTROY TIS
+// 9. CREATE TIS
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -1298,23 +1165,6 @@ pub fn encode_create_tis_in(p: &CreateTisParams) -> [u8; CREATE_TIS_IN_LEN] {
 pub fn decode_create_tis_out(out: &[u8]) -> Result<u32, PrmError> {
     check_cmd_out(MLX5_CMD_OP_CREATE_TIS, out, CMD_OUT_MIN_LEN)?;
     Ok(get_bits(out, 72, 24))
-}
-
-pub fn encode_modify_tis_prio_in(tisn: u32, prio: u8) -> [u8; MODIFY_TIS_IN_LEN] {
-    let mut buf = [0u8; MODIFY_TIS_IN_LEN];
-    set_bits(&mut buf, 0, 16, u32::from(MLX5_CMD_OP_MODIFY_TIS));
-    set_bits(&mut buf, 72, 24, tisn);
-    // modify_tis_bitmask.prio is bit 63 of the 64-bit bitmask at bit 128.
-    set_bits(&mut buf, 128 + 63, 1, 1);
-    set_bits(&mut buf[32..192], 12, 4, u32::from(prio));
-    buf
-}
-
-pub fn encode_destroy_tis_in(tisn: u32) -> [u8; DESTROY_OBJ_IN_LEN] {
-    let mut buf = [0u8; DESTROY_OBJ_IN_LEN];
-    set_bits(&mut buf, 0, 16, u32::from(MLX5_CMD_OP_DESTROY_TIS));
-    set_bits(&mut buf, 72, 24, tisn);
-    buf
 }
 
 // ---------------------------------------------------------------------------
@@ -1487,26 +1337,6 @@ mod tests {
         assert_eq!(get_u64(&buf, 640), 0x1000);
         assert_eq!(get_bits(&buf, 704, 32), 0xaa_bbcc);
         assert_eq!(get_bits(&buf, 736, 1), 1);
-
-        // Verify MODIFY_CQ moderation layout (272 B, op_mod = 0, field_select @ byte 12, cqc @ byte 16).
-        let mod_buf = encode_modify_cq_moderation_in(&ModifyCqModerationParams {
-            cqn: 0x05_4321,
-            cq_period: 25,
-            cq_max_count: 128,
-            cq_period_mode: 1,
-        });
-        assert_eq!(mod_buf.len(), 272);
-        assert_eq!(get_bits(&mod_buf, 0, 16), u32::from(MLX5_CMD_OP_MODIFY_CQ));
-        assert_eq!(get_bits(&mod_buf, 48, 16), 0);
-        assert_eq!(get_bits(&mod_buf, 72, 24), 0x05_4321);
-        assert_eq!(
-            get_bits(&mod_buf, 96, 32),
-            MLX5_CQ_MODIFY_PERIOD | MLX5_CQ_MODIFY_COUNT | MLX5_CQ_MODIFY_PERIOD_MODE
-        );
-        let mod_cqc = &mod_buf[16..80];
-        assert_eq!(get_bits(mod_cqc, 15, 2), 1);
-        assert_eq!(get_bits(mod_cqc, 132, 12), 25);
-        assert_eq!(get_bits(mod_cqc, 144, 16), 128);
     }
 
     #[test]
@@ -1606,7 +1436,7 @@ mod tests {
                 max_ip_payload_size_units: 255,
                 packet_merge_mask: TIRC_PACKET_MERGE_IPV4_LRO as u8,
             }),
-            self_lb_block: TIRC_SELF_LB_BLOCK_UC as u8,
+            self_lb_block: 1,
         });
         let tirc = &tir_in[32..272];
         assert_eq!(get_bits(tirc, 32, 4), TirDispType::Indirect as u32);

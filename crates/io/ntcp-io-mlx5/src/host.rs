@@ -11,7 +11,7 @@
 //! -> `CQ`s -> `TIS` -> `TD` -> `MR`s/`UMEM`s/`UAR`s -> ring `AlignedRegion`s
 //! -> `PD` -> `DevxContext`.
 
-use crate::{HcaCapabilities, PortConfig, RxMode, prm::InlineMode};
+use crate::{HcaCapabilities, PortConfig, RxMode};
 use std::io;
 
 #[cfg(feature = "native")]
@@ -27,7 +27,7 @@ use crate::{
     prm::{
         self, CMD_OUT_MIN_LEN, CapMode, CapType, CqeCompLayout, CqeSize, CreateCqParams,
         CreateRqParams, CreateSqParams, CreateTirParams, CreateTisParams, HASH_FIELD_SEL_4TUPLE,
-        L3ProtType, L4ProtType, MLX5_CMD_OP_MODIFY_RQ, MLX5_CMD_OP_MODIFY_RQT,
+        InlineMode, L3ProtType, L4ProtType, MLX5_CMD_OP_MODIFY_RQ, MLX5_CMD_OP_MODIFY_RQT,
         MLX5_CMD_OP_MODIFY_SQ, MiniCqeResFormat, RqState, RxHashFieldSelect, RxHashFn, SqState,
         StridingRqParams, TIRC_PACKET_MERGE_IPV4_LRO, TirDispatch, TirLroParams, TsFormat,
         WqEndPadMode, WqParams, WqType,
@@ -200,6 +200,7 @@ pub fn select_lro_timeout_usecs(caps: &HcaCapabilities) -> u16 {
 
 /// Resolve the required minimum SQ WQE inline header mode from HCA capabilities
 /// and optional NIC vport context.
+#[cfg(feature = "native")]
 pub fn resolve_min_inline_mode(
     caps: &HcaCapabilities,
     vport_inline: Option<InlineMode>,
@@ -224,6 +225,7 @@ pub fn resolve_bf_size(caps: &HcaCapabilities, is_write_combining: bool) -> usiz
 }
 
 /// Compute RX CQ slot count (power of two) bounded by `HcaCapabilities::log_max_cq_sz`.
+#[cfg(feature = "native")]
 pub fn compute_rx_cq_size(rq_desc: u16, rx_mode: RxMode, log_max_cq_sz: u8) -> usize {
     let max_slots = 1usize << log_max_cq_sz.clamp(6, 16);
     let desired = match rx_mode {
@@ -234,6 +236,7 @@ pub fn compute_rx_cq_size(rq_desc: u16, rx_mode: RxMode, log_max_cq_sz: u8) -> u
 }
 
 /// Compute TX CQ slot count (power of two) bounded by `HcaCapabilities::log_max_cq_sz`.
+#[cfg(feature = "native")]
 pub fn compute_tx_cq_size(tx_desc: u16, log_max_cq_sz: u8) -> usize {
     let max_slots = 1usize << log_max_cq_sz.clamp(6, 16);
     (usize::from(tx_desc) * 2)

@@ -17,20 +17,14 @@ use std::{
 
 /// One Send Queue Work Queue Element Building Block (64 bytes).
 pub const WQEBB_SIZE: usize = 64;
-pub const WQEBB_SHIFT: u32 = 6;
 
 /// One WQE Data Segment / octoword unit (16 bytes).
 pub const DS_SIZE: usize = 16;
 pub const DS_PER_WQEBB: usize = WQEBB_SIZE / DS_SIZE;
 
-/// Maximum size of a single SQ WQE (16 WQEBBs = 1024 bytes; 63 DS max because
-/// `WqeCtrlSeg::qpn_ds[5:0]` is a 6-bit field where `0` is invalid).
-pub const MAX_WQE_WQEBBS: usize = 16;
-pub const MAX_WQE_SIZE: usize = MAX_WQE_WQEBBS * WQEBB_SIZE;
+/// Maximum size of a single SQ WQE (63 DS max because `WqeCtrlSeg::qpn_ds[5:0]`
+/// is a 6-bit field where `0` is invalid).
 pub const MAX_WQE_DS: usize = 63;
-
-/// Sentinel `lkey` terminating a multi-SGE RQ scatter list.
-pub const MLX5_INVALID_LKEY: u32 = 0x100;
 
 /// Bit 31 in `WqeInlineHeader::byte_count` marking an inline data segment.
 pub const MLX5_INLINE_SEG_FLAG: u32 = 0x8000_0000;
@@ -40,7 +34,6 @@ pub const MLX5_RCV_DBR: usize = 0;
 pub const MLX5_SND_DBR: usize = 1;
 
 // SQ WQE Opcodes
-pub const MLX5_OPCODE_NOP: u8 = 0x00;
 pub const MLX5_OPCODE_SEND: u8 = 0x0a;
 pub const MLX5_OPCODE_LSO: u8 = 0x0e;
 pub const MLX5_OPCODE_WAIT: u8 = 0x0f;
@@ -51,15 +44,9 @@ pub const MLX5_OPC_MOD_WAIT_TIME: u8 = 0x02;
 pub const MLX5_WAIT_COND_CYCLIC_BIGGER: u32 = 0x04;
 
 // Control Segment `fm_ce_se` flags
-pub const MLX5_WQE_CTRL_SOLICITED: u8 = 1 << 1;
 pub const MLX5_WQE_CTRL_CQ_UPDATE: u8 = 2 << 2;
-pub const MLX5_WQE_CTRL_CQ_UPDATE_AND_EQE: u8 = 3 << 2;
-pub const MLX5_WQE_CTRL_INITIATOR_SMALL_FENCE: u8 = 1 << 5;
-pub const MLX5_WQE_CTRL_FENCE: u8 = 2 << 5;
 
 // Ethernet Segment `cs_flags`
-pub const MLX5_ETH_WQE_L3_INNER_CSUM: u8 = 1 << 4;
-pub const MLX5_ETH_WQE_L4_INNER_CSUM: u8 = 1 << 5;
 pub const MLX5_ETH_WQE_L3_CSUM: u8 = 1 << 6;
 pub const MLX5_ETH_WQE_L4_CSUM: u8 = 1 << 7;
 
@@ -120,31 +107,37 @@ impl WqeCtrlSeg {
         }
     }
 
+    #[cfg(test)]
     #[inline]
     pub fn opmod(&self) -> u8 {
         (u32::from_be(self.opmod_idx_opcode) >> 24) as u8
     }
 
+    #[cfg(test)]
     #[inline]
     pub fn wqe_index(&self) -> u16 {
         ((u32::from_be(self.opmod_idx_opcode) >> 8) & 0xffff) as u16
     }
 
+    #[cfg(test)]
     #[inline]
     pub fn opcode(&self) -> u8 {
         (u32::from_be(self.opmod_idx_opcode) & 0xff) as u8
     }
 
+    #[cfg(test)]
     #[inline]
     pub fn sqn(&self) -> u32 {
         u32::from_be(self.qpn_ds) >> 8
     }
 
+    #[cfg(test)]
     #[inline]
     pub fn ds_count(&self) -> u8 {
         (u32::from_be(self.qpn_ds) & 0x3f) as u8
     }
 
+    #[cfg(test)]
     #[inline]
     pub fn set_ds_count(&mut self, ds_cnt: u8) {
         assert!(
@@ -158,15 +151,6 @@ impl WqeCtrlSeg {
     #[inline]
     pub fn set_fm_ce_se(&mut self, fm_ce_se: u8) {
         self.fm_ce_se = fm_ce_se;
-    }
-
-    /// Return the first 8 bytes of this control segment in memory byte order
-    /// as a native `u64` ready for a 64-bit UAR doorbell write (`mlx5_write64`).
-    #[inline]
-    pub fn doorbell_be64(&self) -> u64 {
-        let lo = self.opmod_idx_opcode.to_ne_bytes();
-        let hi = self.qpn_ds.to_ne_bytes();
-        u64::from_ne_bytes([lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]])
     }
 
     /// Serialize this control segment to 16 wire bytes.
@@ -248,11 +232,13 @@ impl WqeEthSeg {
         }
     }
 
+    #[cfg(test)]
     #[inline]
     pub fn mss(&self) -> u16 {
         u16::from_be(self.mss)
     }
 
+    #[cfg(test)]
     #[inline]
     pub fn inline_hdr_sz(&self) -> u16 {
         u16::from_be(self.inline_hdr_sz)
@@ -274,6 +260,7 @@ impl WqeEthSeg {
         out
     }
 
+    #[cfg(test)]
     #[inline]
     pub fn from_bytes(bytes: &[u8; 16]) -> Self {
         Self {
@@ -342,22 +329,19 @@ impl WqeDataSeg {
         }
     }
 
-    /// Sentinel terminating entry for multi-SGE receive WQEs.
-    #[inline]
-    pub fn terminator() -> Self {
-        Self::new(0, MLX5_INVALID_LKEY, 0)
-    }
-
+    #[cfg(test)]
     #[inline]
     pub fn byte_count(&self) -> u32 {
         u32::from_be(self.byte_count)
     }
 
+    #[cfg(test)]
     #[inline]
     pub fn lkey(&self) -> u32 {
         u32::from_be(self.lkey)
     }
 
+    #[cfg(test)]
     #[inline]
     pub fn addr(&self) -> u64 {
         u64::from_be(self.addr)
@@ -372,6 +356,7 @@ impl WqeDataSeg {
         out
     }
 
+    #[cfg(test)]
     #[inline]
     pub fn from_bytes(bytes: &[u8; 16]) -> Self {
         Self {
@@ -405,19 +390,16 @@ impl WqeInlineHeader {
         }
     }
 
+    #[cfg(test)]
     #[inline]
     pub fn is_inline(&self) -> bool {
         (u32::from_be(self.byte_count) & MLX5_INLINE_SEG_FLAG) != 0
     }
 
+    #[cfg(test)]
     #[inline]
     pub fn len(&self) -> u32 {
         u32::from_be(self.byte_count) & !MLX5_INLINE_SEG_FLAG
-    }
-
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
     }
 
     #[inline]
@@ -425,6 +407,7 @@ impl WqeInlineHeader {
         self.byte_count.to_ne_bytes()
     }
 
+    #[cfg(test)]
     #[inline]
     pub fn from_bytes(bytes: &[u8; 4]) -> Self {
         Self {
@@ -481,16 +464,19 @@ impl WqeWaitSeg {
         }
     }
 
+    #[cfg(test)]
     #[inline]
     pub fn operation(&self) -> u32 {
         u32::from_be(self.operation)
     }
 
+    #[cfg(test)]
     #[inline]
     pub fn value(&self) -> u64 {
         u64::from_be(self.value)
     }
 
+    #[cfg(test)]
     #[inline]
     pub fn mask(&self) -> u64 {
         u64::from_be(self.mask)
@@ -508,6 +494,7 @@ impl WqeWaitSeg {
         out
     }
 
+    #[cfg(test)]
     #[inline]
     pub fn from_bytes(bytes: &[u8; 32]) -> Self {
         Self {
@@ -535,23 +522,6 @@ const _: () = {
     assert!(size_of::<WqeSrqNextSeg>() == 16);
     assert!(offset_of!(WqeSrqNextSeg, next_wqe_index) == 2);
 };
-
-impl WqeSrqNextSeg {
-    #[inline]
-    pub fn new(next_wqe_index: u16) -> Self {
-        Self {
-            rsvd0: [0; 2],
-            next_wqe_index: next_wqe_index.to_be(),
-            signature: 0,
-            rsvd1: [0; 11],
-        }
-    }
-
-    #[inline]
-    pub fn next_wqe_index(&self) -> u16 {
-        u16::from_be(self.next_wqe_index)
-    }
-}
 
 /// 32-byte Linked-List Striding MPRQ WQE (`struct mlx5_mprq_wqe`).
 /// (For Cyclic Striding RQ, each WQE is a single 16-byte [`WqeDataSeg`].)

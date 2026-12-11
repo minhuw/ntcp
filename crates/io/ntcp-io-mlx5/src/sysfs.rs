@@ -138,25 +138,6 @@ pub fn resolve_device_under(sysfs_root: &Path, spec: &str) -> io::Result<Resolve
     ))
 }
 
-/// Enumerate all RDMA devices backed by a PCI device and Linux netdev under
-/// `/sys`. Devices that lack a netdev or PCI address are skipped.
-pub fn enumerate_devices() -> io::Result<Vec<ResolvedDevice>> {
-    enumerate_devices_under(Path::new(SYSFS_ROOT))
-}
-
-/// Enumerate all resolved RDMA devices under `sysfs_root`.
-pub fn enumerate_devices_under(sysfs_root: &Path) -> io::Result<Vec<ResolvedDevice>> {
-    let ib_class = sysfs_root.join("class/infiniband");
-    let mut entries = sorted_dir_names(&ib_class)?;
-    let mut devices = Vec::with_capacity(entries.len());
-    for ibdev_name in entries.drain(..) {
-        if let Ok(resolved) = resolve_device_under(sysfs_root, &ibdev_name) {
-            devices.push(resolved);
-        }
-    }
-    Ok(devices)
-}
-
 fn validate_device_spec(spec: &str) -> io::Result<()> {
     if spec.is_empty()
         || spec.contains('\0')
@@ -523,11 +504,6 @@ impl EthtoolStatsReader {
         }
     }
 
-    #[inline]
-    pub fn netdev_name(&self) -> &str {
-        &self.netdev_name
-    }
-
     /// Query hardware `ETHTOOL_GSTATS` counters directly, returning any ioctl
     /// error to the caller.
     pub fn query_ethtool(&self) -> io::Result<EthtoolStatsSnapshot> {
@@ -796,9 +772,6 @@ mod tests {
         assert_eq!(resolve_device_under(&root, "3B:00.1").unwrap(), expected1);
         assert_eq!(resolve_device_under(&root, "data1").unwrap(), expected1);
         assert_eq!(resolve_device_under(&root, "mlx5_1").unwrap(), expected1);
-
-        let all = enumerate_devices_under(&root).unwrap();
-        assert_eq!(all, vec![expected0, expected1]);
 
         // Non-PCI virtual interface fails cleanly with NotFound
         assert_eq!(

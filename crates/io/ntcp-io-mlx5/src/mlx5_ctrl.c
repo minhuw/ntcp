@@ -194,28 +194,6 @@ int ntcp_mlx5_query_rt_clock(void *ctx, uint64_t *raw_clock_out) {
     return 0;
 }
 
-int ntcp_mlx5_get_clock_info(void *ctx, struct ntcp_mlx5_clock_info *info_out) {
-    if (!ctx || !info_out) {
-        return -EINVAL;
-    }
-    memset(info_out, 0, sizeof(*info_out));
-    struct mlx5dv_clock_info ci;
-    memset(&ci, 0, sizeof(ci));
-
-    errno = 0;
-    int rc = mlx5dv_get_clock_info((struct ibv_context *)ctx, &ci);
-    if (rc != 0) {
-        return err_from_rc(rc);
-    }
-    info_out->nsec = ci.nsec;
-    info_out->last_cycles = ci.last_cycles;
-    info_out->frac = ci.frac;
-    info_out->mask = ci.mask;
-    info_out->mult = ci.mult;
-    info_out->shift = ci.shift;
-    return 0;
-}
-
 int ntcp_mlx5_alloc_pd(void *ctx, void **pd_out, uint32_t *pdn_out) {
     if (!ctx || !pd_out || !pdn_out) {
         return -EINVAL;
@@ -340,25 +318,6 @@ int ntcp_mlx5_alloc_uar(void *ctx, uint32_t pref, struct ntcp_mlx5_uar_info *uar
         types[1] = NTCP_MLX5_UAR_TYPE_BF;
         n = 2;
         break;
-    case NTCP_MLX5_UAR_PREF_NC_DEDICATED:
-        attempts[0] = MLX5DV_UAR_ALLOC_TYPE_NC_DEDICATED;
-        types[0] = NTCP_MLX5_UAR_TYPE_NC_DEDICATED;
-        attempts[1] = MLX5DV_UAR_ALLOC_TYPE_NC;
-        types[1] = NTCP_MLX5_UAR_TYPE_NC;
-        attempts[2] = MLX5DV_UAR_ALLOC_TYPE_BF;
-        types[2] = NTCP_MLX5_UAR_TYPE_BF;
-        n = 3;
-        break;
-    case NTCP_MLX5_UAR_ONLY_BF:
-        attempts[0] = MLX5DV_UAR_ALLOC_TYPE_BF;
-        types[0] = NTCP_MLX5_UAR_TYPE_BF;
-        n = 1;
-        break;
-    case NTCP_MLX5_UAR_ONLY_NC:
-        attempts[0] = MLX5DV_UAR_ALLOC_TYPE_NC;
-        types[0] = NTCP_MLX5_UAR_TYPE_NC;
-        n = 1;
-        break;
     default:
         return -EINVAL;
     }
@@ -431,42 +390,12 @@ int ntcp_mlx5_devx_obj_modify(void *obj, const void *in, size_t inlen,
         mlx5dv_devx_obj_modify((struct mlx5dv_devx_obj *)obj, in, inlen, out, outlen));
 }
 
-int ntcp_mlx5_devx_obj_query(void *obj, const void *in, size_t inlen,
-                             void *out, size_t outlen) {
-    if (!obj || !in || inlen == 0 || !out || outlen == 0) {
-        return -EINVAL;
-    }
-    errno = 0;
-    return err_from_rc(
-        mlx5dv_devx_obj_query((struct mlx5dv_devx_obj *)obj, in, inlen, out, outlen));
-}
-
 int ntcp_mlx5_devx_obj_destroy(void *obj) {
     if (!obj) {
         return -EINVAL;
     }
     errno = 0;
     return err_from_rc(mlx5dv_devx_obj_destroy((struct mlx5dv_devx_obj *)obj));
-}
-
-int ntcp_mlx5_devx_obj_handle(void *obj, uint32_t *handle_out) {
-    if (!obj || !handle_out) {
-        return -EINVAL;
-    }
-    struct mlx5dv_devx dv_devx;
-    struct mlx5dv_obj dv_obj;
-    memset(&dv_devx, 0, sizeof(dv_devx));
-    memset(&dv_obj, 0, sizeof(dv_obj));
-    dv_obj.devx.in = (struct mlx5dv_devx_obj *)obj;
-    dv_obj.devx.out = &dv_devx;
-
-    errno = 0;
-    int rc = mlx5dv_init_obj(&dv_obj, MLX5DV_OBJ_DEVX);
-    if (rc != 0) {
-        return err_from_rc(rc);
-    }
-    *handle_out = dv_devx.handle;
-    return 0;
 }
 
 /* ---- mlx5dv_dr software steering ---- */

@@ -21,30 +21,20 @@ use std::{
 pub const MLX5_CQE_OWNER_MASK: u8 = 0x01;
 
 // CQE Opcodes (`op_own >> 4`)
+#[cfg(test)]
 pub const MLX5_CQE_REQ: u8 = 0x0;
-pub const MLX5_CQE_RESP_WR_IMM: u8 = 0x1;
 pub const MLX5_CQE_RESP_SEND: u8 = 0x2;
-pub const MLX5_CQE_RESP_SEND_IMM: u8 = 0x3;
-pub const MLX5_CQE_RESP_SEND_INV: u8 = 0x4;
-pub const MLX5_CQE_RESIZE_CQ: u8 = 0x5;
-pub const MLX5_CQE_NO_PACKET: u8 = 0x6;
 pub const MLX5_CQE_SIG_ERR: u8 = 0x0c;
 pub const MLX5_CQE_REQ_ERR: u8 = 0x0d;
 pub const MLX5_CQE_RESP_ERR: u8 = 0x0e;
 pub const MLX5_CQE_INVALID: u8 = 0x0f;
 
 // CQE Formats (`(op_own >> 2) & 0x3`)
-pub const MLX5_CQE_FORMAT_NO_INLINE: u8 = 0x0;
-pub const MLX5_CQE_FORMAT_INLINE_32: u8 = 0x1;
-pub const MLX5_CQE_FORMAT_INLINE_64: u8 = 0x2;
 pub const MLX5_CQE_FORMAT_COMPRESSED: u8 = 0x3;
 
 // Error CQE Syndromes
-pub const MLX5_CQE_SYNDROME_LOCAL_LENGTH_ERR: u8 = 0x01;
-pub const MLX5_CQE_SYNDROME_LOCAL_QP_OP_ERR: u8 = 0x02;
+#[cfg(test)]
 pub const MLX5_CQE_SYNDROME_LOCAL_PROT_ERR: u8 = 0x04;
-pub const MLX5_CQE_SYNDROME_WR_FLUSH_ERR: u8 = 0x05;
-pub const MLX5_CQE_SYNDROME_LOCAL_ACCESS_ERR: u8 = 0x11;
 
 // `hds_ip_ext` flags (byte 28)
 pub const MLX5_CQE_L2_OK: u8 = 1 << 0;
@@ -216,6 +206,7 @@ const _: () = {
 
 impl MiniCqe8 {
     /// Construct a mini-CQE in [`MiniCqeResFormat::Hash`] format.
+    #[cfg(test)]
     #[inline]
     pub fn with_hash(rss_hash: u32, byte_cnt: u32) -> Self {
         Self {
@@ -224,8 +215,8 @@ impl MiniCqe8 {
         }
     }
 
-    /// Construct a mini-CQE in [`MiniCqeResFormat::Csum`] or
-    /// [`MiniCqeResFormat::CsumStridx`] format.
+    /// Construct a mini-CQE in [`MiniCqeResFormat::CsumStridx`] format.
+    #[cfg(test)]
     #[inline]
     pub fn with_csum_stridx(checksum: u16, stridx: u16, byte_cnt: u32) -> Self {
         let packed = (u32::from(checksum) << 16) | u32::from(stridx);
@@ -238,11 +229,6 @@ impl MiniCqe8 {
     #[inline]
     pub fn rss_hash(&self) -> u32 {
         u32::from_be(self.word0)
-    }
-
-    #[inline]
-    pub fn checksum(&self) -> u16 {
-        (u32::from_be(self.word0) >> 16) as u16
     }
 
     #[inline]
@@ -281,14 +267,6 @@ pub enum L4HdrType {
 }
 
 impl L4HdrType {
-    #[inline]
-    pub const fn is_tcp(self) -> bool {
-        matches!(
-            self,
-            Self::TcpNoAck | Self::TcpAckNoData | Self::TcpAckAndData
-        )
-    }
-
     #[inline]
     pub const fn is_tcp_or_udp(self) -> bool {
         !matches!(self, Self::None)
@@ -357,6 +335,7 @@ pub struct RxCqeInfo {
 
 impl RxCqeInfo {
     /// Hardware IPv4 header checksum verdict.
+    #[cfg(test)]
     #[inline]
     pub fn l3_checksum(&self) -> RxChecksum {
         if self.l3_hdr_type == L3HdrType::Ipv4 {
@@ -421,12 +400,6 @@ impl Cqe64 {
     #[inline]
     pub fn format(&self) -> u8 {
         (self.op_own >> 2) & 0x3
-    }
-
-    /// Extract the 1-bit owner bit (`op_own & 1`).
-    #[inline]
-    pub fn owner(&self) -> u8 {
-        self.op_own & MLX5_CQE_OWNER_MASK
     }
 
     /// Return `true` if hardware has finished writing this CQE for consumer
@@ -597,11 +570,6 @@ impl CqeDecompressor {
         self.left > 0
     }
 
-    #[inline]
-    pub fn remaining(&self) -> u32 {
-        self.left
-    }
-
     /// Start a new compressed CQE session from the Title CQE at `*cq_ci`,
     /// returning the first expanded [`RxCqeInfo`] and advancing `*cq_ci` by 1.
     ///
@@ -700,10 +668,6 @@ impl CqeDecompressor {
         match format {
             MiniCqeResFormat::Hash => {
                 info.rss_hash = mini.rss_hash();
-                info.wqe_counter = self.next_wqe_counter;
-                self.next_wqe_counter = self.next_wqe_counter.wrapping_add(1);
-            }
-            MiniCqeResFormat::Csum => {
                 info.wqe_counter = self.next_wqe_counter;
                 self.next_wqe_counter = self.next_wqe_counter.wrapping_add(1);
             }
@@ -823,6 +787,7 @@ pub fn apply_lro_header_fixup(packet: &mut [u8], cqe: &RxCqeInfo) -> Option<NonZ
 // ---------------------------------------------------------------------------
 
 /// Build a wire-exact RX [`Cqe64`] matching ConnectX hardware output.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn build_rx_cqe(
     owner: u8,
@@ -857,6 +822,7 @@ pub fn build_rx_cqe(
 }
 
 /// Build a wire-exact TX [`Cqe64`] matching ConnectX hardware output.
+#[cfg(test)]
 pub fn build_tx_cqe(owner: u8, wqe_counter: u16, sqn: u32, timestamp: u64) -> Cqe64 {
     Cqe64 {
         wqe_counter: wqe_counter.to_be(),
@@ -869,6 +835,7 @@ pub fn build_tx_cqe(owner: u8, wqe_counter: u16, sqn: u32, timestamp: u64) -> Cq
 }
 
 /// Build a wire-exact error [`Cqe64`] (`REQ_ERR` or `RESP_ERR`).
+#[cfg(test)]
 pub fn build_err_cqe(
     owner: u8,
     opcode: u8,

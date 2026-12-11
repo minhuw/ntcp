@@ -7,7 +7,7 @@
 //! DevX objects, and steering domains destroy before closing the device
 //! context.
 //!
-//! Pure-Rust metadata types ([`HcaClockInfo`], [`KernelClockInfo`],
+//! Pure-Rust metadata types ([`HcaClockInfo`],
 //! [`DeviceCaps`], [`MrAccessFlags`], [`UarPreference`], [`UarKind`]) are
 //! always compiled so offline unit tests and non-native builds work without
 //! `libmlx5`.
@@ -32,12 +32,8 @@ use std::{
 pub struct MrAccessFlags(u32);
 
 impl MrAccessFlags {
-    pub const EMPTY: Self = Self(0);
     pub const LOCAL_WRITE: Self = Self(1 << 0);
-    pub const REMOTE_WRITE: Self = Self(1 << 1);
-    pub const REMOTE_READ: Self = Self(1 << 2);
     pub const RELAXED_ORDERING: Self = Self(1 << 3);
-    pub const HUGETLB: Self = Self(1 << 4);
 
     /// Standard DMA access flags for RX/TX packet buffers and rings.
     pub const DEFAULT_DMA: Self = Self(Self::LOCAL_WRITE.0 | Self::RELAXED_ORDERING.0);
@@ -47,6 +43,7 @@ impl MrAccessFlags {
         self.0
     }
 
+    #[cfg(test)]
     #[inline]
     pub const fn contains(self, other: Self) -> bool {
         (self.0 & other.0) == other.0
@@ -77,12 +74,6 @@ pub enum UarPreference {
     PreferBf = 0,
     /// Try Non-Cacheable first, falling back to Write-Combining BlueFlame.
     PreferNc = 1,
-    /// Try dedicated Non-Cacheable first, then shared NC, then WC BlueFlame.
-    PreferNcDedicated = 2,
-    /// Require Write-Combining BlueFlame; fail if unavailable.
-    OnlyBf = 3,
-    /// Require Non-Cacheable; fail if unavailable.
-    OnlyNc = 4,
 }
 
 /// Actual DevX UAR mapping mode granted by `libmlx5`.
@@ -119,11 +110,9 @@ impl UarKind {
 /// `mlx5dv_context_flags` bits returned in [`DeviceCaps::dv_flags`].
 pub mod dv_flags {
     pub const CQE_V1: u64 = 1 << 0;
-    pub const MPW_ALLOWED: u64 = 1 << 2;
     pub const ENHANCED_MPW: u64 = 1 << 3;
     pub const CQE_128B_COMP: u64 = 1 << 4;
     pub const CQE_128B_PAD: u64 = 1 << 5;
-    pub const PACKET_BASED_CREDIT_MODE: u64 = 1 << 6;
     pub const REAL_TIME_TS: u64 = 1 << 7;
     pub const BLUEFLAME: u64 = 1 << 8;
 }
@@ -133,9 +122,6 @@ pub mod dv_comp_mask {
     pub const CQE_COMPRESSION: u64 = 1 << 0;
     pub const SWP: u64 = 1 << 1;
     pub const STRIDING_RQ: u64 = 1 << 2;
-    pub const DYN_BFREGS: u64 = 1 << 4;
-    pub const CLOCK_INFO_UPDATE: u64 = 1 << 5;
-    pub const HCA_CORE_CLOCK: u64 = 1 << 8;
 }
 
 /// Hardware free-running HCA core clock metadata queried from `libibverbs` /
@@ -212,37 +198,6 @@ pub(crate) unsafe fn read_hca_timer_mmio(base: NonNull<u32>) -> u64 {
     let hi = u32::from_be(hi_raw) as u64;
     let lo = u32::from_be(lo_raw) as u64;
     (hi << 32) | lo
-}
-
-/// Snapshot of kernel-maintained `mlx5dv_clock_info` parameters for converting
-/// device cycle timestamps to nanoseconds.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct KernelClockInfo {
-    pub nsec: u64,
-    pub last_cycles: u64,
-    pub frac: u64,
-    pub mask: u64,
-    pub mult: u32,
-    pub shift: u32,
-}
-
-impl KernelClockInfo {
-    /// Translate a raw device timestamp to nanoseconds using the exact signed
-    /// delta formula from `mlx5dv_ts_to_ns` in `<infiniband/mlx5dv.h>`.
-    #[inline]
-    pub fn ts_to_ns(&self, device_timestamp: u64) -> u64 {
-        let delta = device_timestamp.wrapping_sub(self.last_cycles) & self.mask;
-        let mult = u128::from(self.mult);
-        let frac = u128::from(self.frac);
-        if delta > self.mask / 2 {
-            let back = self.last_cycles.wrapping_sub(device_timestamp) & self.mask;
-            let adj = ((u128::from(back) * mult).saturating_sub(frac) >> self.shift) as u64;
-            self.nsec.wrapping_sub(adj)
-        } else {
-            let adj = ((u128::from(delta) * mult).saturating_add(frac) >> self.shift) as u64;
-            self.nsec.wrapping_add(adj)
-        }
-    }
 }
 
 /// Device capabilities combined from `ibv_query_device_ex` and
@@ -379,16 +334,6 @@ pub(crate) mod raw {
     }
 
     #[repr(C)]
-    pub(crate) struct RawClockInfo {
-        pub nsec: u64,
-        pub last_cycles: u64,
-        pub frac: u64,
-        pub mask: u64,
-        pub mult: u32,
-        pub shift: u32,
-    }
-
-    #[repr(C)]
     pub(crate) struct RawUarInfo {
         pub handle: *mut c_void,
         pub reg_addr: *mut c_void,
@@ -405,10 +350,6 @@ pub(crate) mod raw {
             caps_out: *mut RawDeviceCaps,
         ) -> i32;
         pub(crate) fn ntcp_mlx5_query_rt_clock(ctx: *mut c_void, raw_clock_out: *mut u64) -> i32;
-        pub(crate) fn ntcp_mlx5_get_clock_info(
-            ctx: *mut c_void,
-            info_out: *mut RawClockInfo,
-        ) -> i32;
 
         pub(crate) fn ntcp_mlx5_alloc_pd(
             ctx: *mut c_void,
@@ -473,15 +414,7 @@ pub(crate) mod raw {
             output: *mut c_void,
             outlen: usize,
         ) -> i32;
-        pub(crate) fn ntcp_mlx5_devx_obj_query(
-            obj: *mut c_void,
-            input: *const c_void,
-            inlen: usize,
-            output: *mut c_void,
-            outlen: usize,
-        ) -> i32;
         pub(crate) fn ntcp_mlx5_devx_obj_destroy(obj: *mut c_void) -> i32;
-        pub(crate) fn ntcp_mlx5_devx_obj_handle(obj: *mut c_void, handle_out: *mut u32) -> i32;
 
         pub(crate) fn ntcp_mlx5_dr_domain_create_nic_rx(
             ctx: *mut c_void,
@@ -622,11 +555,6 @@ impl DevxContext {
     }
 
     #[inline]
-    pub fn ibdev_name(&self) -> &str {
-        &self.ibdev_name
-    }
-
-    #[inline]
     pub(crate) fn as_raw(&self) -> *mut c_void {
         self.raw.as_ptr()
     }
@@ -699,26 +627,6 @@ impl DevxContext {
         Some(unsafe { read_hca_timer_mmio(ptr) })
     }
 
-    /// Query kernel-maintained `mlx5dv_clock_info` conversion parameters.
-    pub fn query_kernel_clock_info(&self) -> io::Result<KernelClockInfo> {
-        let mut out = std::mem::MaybeUninit::<raw::RawClockInfo>::zeroed();
-        // SAFETY: `self.raw` is live; `out` is writable.
-        let rc = unsafe { raw::ntcp_mlx5_get_clock_info(self.raw.as_ptr(), out.as_mut_ptr()) };
-        if rc < 0 {
-            return Err(errno_to_io_error("mlx5dv_get_clock_info", rc));
-        }
-        // SAFETY: initialized on 0 return.
-        let out = unsafe { out.assume_init() };
-        Ok(KernelClockInfo {
-            nsec: out.nsec,
-            last_cycles: out.last_cycles,
-            frac: out.frac,
-            mask: out.mask,
-            mult: out.mult,
-            shift: out.shift,
-        })
-    }
-
     /// Allocate a Protection Domain and resolve its hardware `pdn`.
     pub fn alloc_pd(self: &Arc<Self>) -> io::Result<Arc<ProtectionDomain>> {
         let mut pd_ptr = std::ptr::null_mut();
@@ -731,7 +639,7 @@ impl DevxContext {
         let raw = NonNull::new(pd_ptr)
             .ok_or_else(|| io::Error::other("ibv_alloc_pd returned NULL"))?;
         Ok(Arc::new(ProtectionDomain {
-            ctx: Arc::clone(self),
+            _ctx: Arc::clone(self),
             raw,
             pdn,
         }))
@@ -910,7 +818,7 @@ impl Drop for DevxContext {
 pub struct ProtectionDomain {
     raw: NonNull<c_void>,
     pdn: u32,
-    ctx: Arc<DevxContext>,
+    _ctx: Arc<DevxContext>,
 }
 
 #[cfg(feature = "native")]
@@ -938,11 +846,6 @@ impl ProtectionDomain {
     #[inline]
     pub const fn pdn(&self) -> u32 {
         self.pdn
-    }
-
-    #[inline]
-    pub fn context(&self) -> &Arc<DevxContext> {
-        &self.ctx
     }
 
     /// Register a memory region (`ibv_reg_mr`) for DMA packet buffers.
@@ -1040,21 +943,6 @@ impl MemoryRegion {
     pub const fn lkey(&self) -> u32 {
         self.lkey
     }
-
-    #[inline]
-    pub const fn rkey(&self) -> u32 {
-        self.rkey
-    }
-
-    #[inline]
-    pub const fn addr(&self) -> usize {
-        self.addr
-    }
-
-    #[inline]
-    pub const fn length(&self) -> usize {
-        self.length
-    }
 }
 
 #[cfg(feature = "native")]
@@ -1101,16 +989,6 @@ impl DevxUmem {
     #[inline]
     pub const fn umem_id(&self) -> u32 {
         self.umem_id
-    }
-
-    #[inline]
-    pub const fn addr(&self) -> usize {
-        self.addr
-    }
-
-    #[inline]
-    pub const fn size(&self) -> usize {
-        self.size
     }
 }
 
@@ -1166,23 +1044,10 @@ impl DevxUar {
         self.reg_addr.as_ptr().cast::<u8>()
     }
 
-    /// Base virtual address of the mapped UAR MMIO page (`uar->base_addr`).
-    /// CQ doorbells sit at `base_addr + 0x20` (`MLX5_CQ_DOORBELL`).
-    #[inline]
-    pub fn base_addr(&self) -> *mut u8 {
-        self.base_addr.as_ptr().cast::<u8>()
-    }
-
     /// Hardware UAR page index (`uar->page_id`) passed to PRM CQ/SQ creation.
     #[inline]
     pub const fn page_id(&self) -> u32 {
         self.page_id
-    }
-
-    /// Actual mapping mode granted by `libmlx5`.
-    #[inline]
-    pub const fn kind(&self) -> UarKind {
-        self.kind
     }
 
     /// True if this UAR uses Write-Combining BlueFlame mapping.
@@ -1254,41 +1119,6 @@ impl DevxObject {
         }
         Ok(())
     }
-
-    /// Query this DevX hardware object (`mlx5dv_devx_obj_query`).
-    pub fn query(&self, cmd_in: &[u8], cmd_out: &mut [u8]) -> io::Result<()> {
-        if cmd_in.is_empty() || cmd_out.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "DevX object query buffers must be non-empty",
-            ));
-        }
-        // SAFETY: `self.raw` is live; slices are valid for the synchronous ioctl.
-        let rc = unsafe {
-            raw::ntcp_mlx5_devx_obj_query(
-                self.raw.as_ptr(),
-                cmd_in.as_ptr().cast::<c_void>(),
-                cmd_in.len(),
-                cmd_out.as_mut_ptr().cast::<c_void>(),
-                cmd_out.len(),
-            )
-        };
-        if rc < 0 {
-            return Err(devx_cmd_error("mlx5dv_devx_obj_query", rc, cmd_out));
-        }
-        Ok(())
-    }
-
-    /// Query the underlying kernel uverbs object handle via `mlx5dv_init_obj`.
-    pub fn uverbs_handle(&self) -> io::Result<u32> {
-        let mut handle = 0u32;
-        // SAFETY: `self.raw` is live; `handle` is writable.
-        let rc = unsafe { raw::ntcp_mlx5_devx_obj_handle(self.raw.as_ptr(), &mut handle) };
-        if rc < 0 {
-            return Err(errno_to_io_error("mlx5dv_init_obj(DEVX)", rc));
-        }
-        Ok(handle)
-    }
 }
 
 #[cfg(feature = "native")]
@@ -1310,7 +1140,6 @@ mod tests {
         assert_eq!(flags, MrAccessFlags::DEFAULT_DMA);
         assert!(flags.contains(MrAccessFlags::LOCAL_WRITE));
         assert!(flags.contains(MrAccessFlags::RELAXED_ORDERING));
-        assert!(!flags.contains(MrAccessFlags::HUGETLB));
     }
 
     #[test]
@@ -1327,27 +1156,6 @@ mod tests {
         assert_eq!(clock.freq_hz(), 1_000_000_000);
         // SAFETY: `regs` lives on the stack for the duration of this call.
         assert_eq!(unsafe { clock.read_mmio_clock() }, Some(0x0123_4567_89ab_cdef));
-    }
-
-    #[test]
-    fn kernel_clock_info_converts_forward_and_backward_deltas() {
-        // 1 GHz clock: mult = 1 << 20, shift = 20 => 1 ns per cycle.
-        let ci = KernelClockInfo {
-            nsec: 10_000,
-            last_cycles: 1_000,
-            frac: 0,
-            mask: (1u64 << 48) - 1,
-            mult: 1 << 20,
-            shift: 20,
-        };
-        assert_eq!(ci.ts_to_ns(1_250), 10_250);
-        assert_eq!(ci.ts_to_ns(750), 9_750);
-        // Wrap-around across the 48-bit boundary:
-        let wrap = KernelClockInfo {
-            last_cycles: (1u64 << 48) - 10,
-            ..ci
-        };
-        assert_eq!(wrap.ts_to_ns(5), 10_015);
     }
 
     #[test]
@@ -1370,7 +1178,6 @@ mod tests {
     fn wrappers_are_send_and_sync() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<HcaClockInfo>();
-        assert_send_sync::<KernelClockInfo>();
         assert_send_sync::<DeviceCaps>();
         #[cfg(feature = "native")]
         {

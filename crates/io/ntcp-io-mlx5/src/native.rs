@@ -60,6 +60,7 @@ const MAX_STACK_SGES: usize = 56;
 type RegisteredSgeLease = ((u64, u32, u32), TxRetentions);
 
 /// Dual-mode RX queue state machine owned by [`Mlx5`].
+#[cfg_attr(not(any(feature = "native", test)), allow(dead_code))]
 pub enum RxQueueKind {
     /// Fixed-slot Regular RQ (`RxMode::Regular`, zero HOL chunk pinning).
     Regular(RegularRqRing),
@@ -310,7 +311,8 @@ pub struct Mlx5 {
 impl Mlx5 {
     /// Construct an [`Mlx5`] packet I/O queue from initialized CQ, RX, SQ rings
     /// and pre-registered TX pools.
-    pub fn new(
+    #[cfg(any(feature = "native", test))]
+    pub(crate) fn new(
         rx_cq: CqRing,
         tx_cq: CqRing,
         rx: RxQueueKind,
@@ -383,54 +385,22 @@ impl Mlx5 {
         self.rx.stats()
     }
 
+    #[cfg(test)]
     #[inline]
-    pub fn rx_cq(&self) -> &CqRing {
-        &self.rx_cq
-    }
-
-    #[inline]
-    pub fn rx_cq_mut(&mut self) -> &mut CqRing {
-        &mut self.rx_cq
-    }
-
-    #[inline]
-    pub fn tx_cq(&self) -> &CqRing {
-        &self.tx_cq
-    }
-
-    #[inline]
-    pub fn tx_cq_mut(&mut self) -> &mut CqRing {
-        &mut self.tx_cq
-    }
-
-    #[inline]
-    pub fn rx(&self) -> &RxQueueKind {
+    pub(crate) fn rx(&self) -> &RxQueueKind {
         &self.rx
     }
 
+    #[cfg(test)]
     #[inline]
-    pub fn rx_mut(&mut self) -> &mut RxQueueKind {
+    pub(crate) fn rx_mut(&mut self) -> &mut RxQueueKind {
         &mut self.rx
     }
 
+    #[cfg(test)]
     #[inline]
-    pub fn sq(&self) -> &SqRing {
+    pub(crate) fn sq(&self) -> &SqRing {
         &self.sq
-    }
-
-    #[inline]
-    pub fn sq_mut(&mut self) -> &mut SqRing {
-        &mut self.sq
-    }
-
-    #[inline]
-    pub fn tx_chunks(&self) -> &Mlx5ChunkPool {
-        &self.tx_chunks
-    }
-
-    #[inline]
-    pub fn tx_bounce(&self) -> &TxBouncePool {
-        &self.tx_bounce
     }
 
     #[inline]

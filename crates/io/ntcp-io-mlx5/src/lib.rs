@@ -22,17 +22,22 @@
 //!   Wait-on-Time pacing).
 //! - [`host`]: EAL-free [`Port`], [`QueueHandle`], [`HostedQueue`], and [`Flow`].
 
-pub mod cqe;
-pub mod dr;
+pub(crate) mod cqe;
+#[cfg(any(feature = "native", test))]
+pub(crate) mod dr;
 pub mod ffi;
-pub mod host;
-pub mod native;
+#[cfg(any(feature = "native", test))]
+pub(crate) mod host;
+pub(crate) mod native;
 pub mod prm;
-pub mod ring;
+pub(crate) mod ring;
 pub mod sysfs;
-pub mod wqe;
+pub(crate) mod wqe;
 
-pub use native::{Mlx5, Mlx5Config, RX_BURST_LEN, RxQueueKind, TX_TIMESTAMP_CAPACITY};
+#[cfg(test)]
+mod offline_loopback_tests;
+
+pub use native::{Mlx5, Mlx5Config, RX_BURST_LEN, TX_TIMESTAMP_CAPACITY};
 pub use ntcp_io::mem::{
     self, AlignedRegion, HUGEPAGE_SIZE_2M, HugepagePolicy, PAGE_SIZE_4K, PageBacking,
 };
@@ -44,6 +49,9 @@ pub use prm::{HcaCapabilities, PrmError};
 
 #[cfg(feature = "native")]
 pub use host::{Flow, HostedQueue, Port, QueueHandle};
+#[cfg(feature = "native")]
+#[doc(hidden)]
+pub use host::select_lro_timeout_usecs;
 
 use std::io;
 

@@ -20,9 +20,11 @@ use ntcp_io_mlx5::{
         TirDispatch, TsFormat, WqEndPadMode, WqParams, WqType,
     },
     sysfs::{EthtoolStatsReader, resolve_device},
-    wqe::DS_SIZE,
 };
 use std::{io, net::Ipv4Addr};
+
+const DS_SIZE: usize = 16;
+const MPRQ_WQE_SIZE: usize = 32;
 
 const TEST_LOCAL_IP: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 77);
 const TEST_REMOTE_IP: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 78);
@@ -361,7 +363,7 @@ fn unprivileged_connectx_devx_prm_probe() {
         let mprq_cqn = prm::decode_create_cq_out(&mprq_cq_out).expect("decode mprq CQ");
 
         let mprq_region = AlignedRegion::allocate_ring(
-            16 * ntcp_io_mlx5::ring::MPRQ_WQE_SIZE,
+            16 * MPRQ_WQE_SIZE,
             HugepagePolicy::RegularOnly,
         )
         .expect("mprq_region");
@@ -419,7 +421,7 @@ fn unprivileged_connectx_devx_prm_probe() {
             transport_domain: tdn,
             dispatch: TirDispatch::Direct { rqn: mprq_rqn },
             lro: Some(prm::TirLroParams {
-                timeout_period_usecs: ntcp_io_mlx5::host::select_lro_timeout_usecs(&caps),
+                timeout_period_usecs: ntcp_io_mlx5::select_lro_timeout_usecs(&caps),
                 max_ip_payload_size_units: 250,
                 packet_merge_mask: prm::TIRC_PACKET_MERGE_IPV4_LRO as u8,
             }),

@@ -20,8 +20,7 @@
 use crate::{
     RxQueueStats, TX_STAGE_LEN, TxQueueStats,
     cqe::{
-        CqeDecompressor, ErrCqeInfo, MLX5_CQE_INIT_OP_OWN, RxCqeInfo, TxCqeInfo,
-        apply_lro_header_fixup, cqe64_ptr_at,
+        CqeDecompressor, ErrCqeInfo, RxCqeInfo, TxCqeInfo, apply_lro_header_fixup, cqe64_ptr_at,
     },
     prm::{CqeSize, InlineMode, MiniCqeResFormat},
     wqe::{
@@ -32,18 +31,22 @@ use crate::{
         write_sq_dbr, zero_circular,
     },
 };
+#[cfg(any(feature = "native", test))]
+use crate::cqe::MLX5_CQE_INIT_OP_OWN;
 use ntcp_io::{
-    FreeIndexRing, Payload, RX_BURST_MAX, RxFrame, RxFrameVtable, TcpSegmentationError,
-    TransmitError, TxChunk, TxChunkSource, TxChunkVtable, TxOutcome,
-    mem::{AlignedRegion, HugepagePolicy},
+    FreeIndexRing, RX_BURST_MAX, RxFrame, RxFrameVtable, TcpSegmentationError, TransmitError,
+    TxChunk, TxChunkSource, TxChunkVtable, TxOutcome, mem::AlignedRegion,
 };
+#[cfg(any(feature = "native", test))]
+use ntcp_io::mem::HugepagePolicy;
 use std::{
-    io,
     num::NonZeroU16,
     ptr::{self, NonNull},
     slice,
-    sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering, fence},
+    sync::atomic::{AtomicU32, AtomicUsize, Ordering, fence},
 };
+#[cfg(any(feature = "native", test))]
+use std::{io, sync::atomic::AtomicU64};
 
 // ---------------------------------------------------------------------------
 // 1. Completion Queue Ring (`CqRing`)
@@ -75,6 +78,7 @@ impl CqRing {
     ///   bytes of readable/writable memory aligned to `cqe_size.bytes()`.
     /// - `dbr` must point to a valid 4-byte-aligned CQ doorbell record (`>= 8` B).
     /// - Both pointers must remain valid for the lifetime of this [`CqRing`].
+    #[cfg(any(feature = "native", test))]
     pub unsafe fn new(
         buf: *mut u8,
         dbr: *mut u32,
@@ -102,24 +106,10 @@ impl CqRing {
         }
     }
 
+    #[cfg(test)]
     #[inline]
     pub fn ci(&self) -> u32 {
         self.ci
-    }
-
-    #[inline]
-    pub fn size(&self) -> usize {
-        1usize << self.log_cq_size
-    }
-
-    #[inline]
-    pub fn log_cq_size(&self) -> u8 {
-        self.log_cq_size
-    }
-
-    #[inline]
-    pub fn cqe_size(&self) -> CqeSize {
-        self.cqe_size
     }
 
     /// Poll one RX completion (normal, compressed mini-CQE, or error CQE).
@@ -271,6 +261,7 @@ unsafe impl Sync for RegularRxPool {}
 
 impl RegularRxPool {
     /// Allocate a fixed-slot RX buffer slab (`num_slots * slot_size` bytes).
+    #[cfg(any(feature = "native", test))]
     pub fn new(
         num_slots: u32,
         slot_size: u32,
@@ -304,6 +295,7 @@ impl RegularRxPool {
     }
 
     /// Update the MR `lkey` after `ibv_reg_mr` registers [`Self::region`].
+    #[cfg(feature = "native")]
     pub fn set_lkey(&self, lkey: u32) {
         // SAFETY: `self` holds a live `pool_refs` reference; `lkey` is atomic.
         unsafe {
@@ -311,6 +303,7 @@ impl RegularRxPool {
         }
     }
 
+    #[cfg(feature = "native")]
     #[inline]
     pub fn region(&self) -> &AlignedRegion {
         // SAFETY: `self` holds a live `pool_refs` reference.
@@ -342,6 +335,7 @@ impl RegularRxPool {
         }
     }
 
+    #[cfg(test)]
     #[inline]
     pub fn free_count(&self) -> usize {
         unsafe { self.inner.as_ref().free_slots.approx_len() }
@@ -365,22 +359,11 @@ impl RegularRxPool {
         inner.slot_ptr(slot_idx) as usize as u64
     }
 
-    /// Immutable byte slice covering `len` bytes of a completed slot.
-    ///
-    /// # Safety
-    /// Caller must own `slot_idx` exclusively (hardware has completed DMA write
-    /// and slot has not been released back to `free_slots`).
-    #[inline]
-    pub unsafe fn slot_bytes(&self, slot_idx: u32, len: usize) -> &[u8] {
-        let inner = unsafe { self.inner.as_ref() };
-        debug_assert!(len <= inner.slot_size as usize);
-        unsafe { slice::from_raw_parts(inner.slot_ptr(slot_idx), len) }
-    }
-
     /// Mutable byte slice for offline test hardware simulation.
     ///
     /// # Safety
     /// Caller must guarantee exclusive access to `slot_idx`.
+    #[cfg(test)]
     #[inline]
     pub unsafe fn slot_bytes_mut(&mut self, slot_idx: u32, len: usize) -> &mut [u8] {
         let inner = unsafe { self.inner.as_ref() };
@@ -453,6 +436,7 @@ impl RegularRqRing {
     /// # Safety
     /// `rq_buf` must be valid for `rq_size as usize * 16` bytes and `dbr` valid
     /// for 8 bytes for the lifetime of this ring.
+    #[cfg(any(feature = "native", test))]
     pub unsafe fn new(rq_buf: *mut u8, dbr: *mut u32, rq_size: u16, pool: RegularRxPool) -> Self {
         assert!(rq_size >= 2 && rq_size.is_power_of_two());
         let sw_slots = vec![u32::MAX; usize::from(rq_size)].into_boxed_slice();
@@ -470,24 +454,16 @@ impl RegularRqRing {
         }
     }
 
+    #[cfg(test)]
     #[inline]
     pub fn pool(&self) -> &RegularRxPool {
         &self.pool
     }
 
+    #[cfg(test)]
     #[inline]
     pub fn pool_mut(&mut self) -> &mut RegularRxPool {
         &mut self.pool
-    }
-
-    #[inline]
-    pub fn pi(&self) -> u16 {
-        self.pi
-    }
-
-    #[inline]
-    pub fn ci(&self) -> u16 {
-        self.ci
     }
 
     #[inline]
@@ -604,6 +580,7 @@ impl RegularRqRing {
     }
 
     /// Inspect the WQE posted at `wqe_idx` (for offline hardware simulation).
+    #[cfg(test)]
     pub fn posted_wqe_at(&self, wqe_idx: u16) -> (u32, WqeDataSeg) {
         let idx = usize::from(wqe_idx) & (usize::from(self.rq_size) - 1);
         // SAFETY: `idx < rq_size`.
@@ -712,6 +689,7 @@ unsafe impl Send for MprqPool {}
 unsafe impl Sync for MprqPool {}
 
 impl MprqPool {
+    #[cfg(any(feature = "native", test))]
     pub fn new(
         num_chunks: u32,
         log_stride_bytes: u8,
@@ -757,18 +735,15 @@ impl MprqPool {
         })
     }
 
+    #[cfg(feature = "native")]
     pub fn set_lkey(&self, lkey: u32) {
         unsafe { self.inner.as_ref().lkey.store(lkey, Ordering::Release) };
     }
 
+    #[cfg(feature = "native")]
     #[inline]
     pub fn region(&self) -> &AlignedRegion {
         unsafe { &self.inner.as_ref().region }
-    }
-
-    #[inline]
-    pub fn lkey(&self) -> u32 {
-        unsafe { self.inner.as_ref().lkey.load(Ordering::Acquire) }
     }
 
     #[inline]
@@ -791,6 +766,7 @@ impl MprqPool {
         unsafe { self.inner.as_ref().num_chunks }
     }
 
+    #[cfg(test)]
     #[inline]
     pub fn free_chunk_count(&self) -> usize {
         unsafe { self.inner.as_ref().free_chunks.approx_len() }
@@ -806,6 +782,7 @@ impl MprqPool {
         }
     }
 
+    #[cfg(test)]
     #[inline]
     pub fn chunk_refcnt(&self, chunk_idx: u32) -> u32 {
         unsafe { self.inner.as_ref().chunk_refs[chunk_idx as usize].load(Ordering::Acquire) }
@@ -833,17 +810,6 @@ impl MprqPool {
         let inner = unsafe { self.inner.as_ref() };
         debug_assert!(byte_offset + len <= inner.chunk_bytes);
         unsafe { slice::from_raw_parts_mut(inner.chunk_ptr(chunk_idx).add(byte_offset), len) }
-    }
-
-    /// Immutable slice covering `byte_offset..byte_offset + len` inside a chunk.
-    ///
-    /// # Safety
-    /// Caller must hold a live reference to `chunk_idx` and DMA write must be complete.
-    #[inline]
-    pub unsafe fn chunk_slice(&self, chunk_idx: u32, byte_offset: usize, len: usize) -> &[u8] {
-        let inner = unsafe { self.inner.as_ref() };
-        debug_assert!(byte_offset + len <= inner.chunk_bytes);
-        unsafe { slice::from_raw_parts(inner.chunk_ptr(chunk_idx).add(byte_offset), len) }
     }
 
     /// Borrow a contiguous multi-stride packet inside `chunk_idx` as an owned
@@ -941,6 +907,7 @@ impl MprqRing {
     /// # Safety
     /// `rq_buf` must be valid for `rq_size as usize * MPRQ_WQE_SIZE` (32 B per WQE)
     /// bytes and `dbr` valid for 8 bytes for the lifetime of this ring.
+    #[cfg(any(feature = "native", test))]
     pub unsafe fn new(
         rq_buf: *mut u8,
         dbr: *mut u32,
@@ -983,6 +950,7 @@ impl MprqRing {
         &self.pool
     }
 
+    #[cfg(test)]
     #[inline]
     pub fn pool_mut(&mut self) -> &mut MprqPool {
         &mut self.pool
@@ -996,11 +964,6 @@ impl MprqRing {
     #[inline]
     pub fn rq_size(&self) -> u16 {
         self.rq_size
-    }
-
-    #[inline]
-    pub fn two_byte_shift(&self) -> bool {
-        self.two_byte_shift
     }
 
     #[inline]
@@ -1188,6 +1151,7 @@ impl MprqRing {
     }
 
     /// Inspect posted WQE (for offline software-ring tests).
+    #[cfg(test)]
     pub fn posted_wqe_at(&self, wqe_idx: u16) -> (u32, WqeDataSeg) {
         let idx = usize::from(wqe_idx) & (usize::from(self.rq_size) - 1);
         let dseg = unsafe {
@@ -1220,6 +1184,7 @@ impl Drop for MprqRing {
 // 4. Pre-Registered MR `Mlx5ChunkSource` & `TxBouncePool`
 // ---------------------------------------------------------------------------
 
+#[cfg(any(feature = "native", test))]
 static NEXT_SLAB_ID: AtomicU64 = AtomicU64::new(1);
 
 struct Mlx5ChunkPoolInner {
@@ -1334,6 +1299,7 @@ impl Drop for Mlx5ChunkPool {
 
 impl Mlx5ChunkPool {
     /// Allocate a pre-registered MR TX chunk slab (`chunk_count * chunk_size`).
+    #[cfg(any(feature = "native", test))]
     pub fn new(
         chunk_count: u32,
         chunk_size: usize,
@@ -1372,15 +1338,18 @@ impl Mlx5ChunkPool {
         })
     }
 
+    #[cfg(any(feature = "native", test))]
     pub fn set_lkey(&self, lkey: u32) {
         unsafe { self.inner.as_ref().lkey.store(lkey, Ordering::Release) };
     }
 
+    #[cfg(feature = "native")]
     #[inline]
     pub fn region(&self) -> &AlignedRegion {
         unsafe { &self.inner.as_ref().region }
     }
 
+    #[cfg(test)]
     #[inline]
     pub fn lkey(&self) -> u32 {
         unsafe { self.inner.as_ref().lkey.load(Ordering::Acquire) }
@@ -1391,11 +1360,13 @@ impl Mlx5ChunkPool {
         unsafe { self.inner.as_ref().chunk_size }
     }
 
+    #[cfg(test)]
     #[inline]
     pub fn free_count(&self) -> usize {
         unsafe { self.inner.as_ref().free_chunks.approx_len() }
     }
 
+    #[cfg(test)]
     #[inline]
     pub fn chunk_refcnt(&self, chunk_idx: u32) -> u32 {
         unsafe { self.inner.as_ref().chunk_refs[chunk_idx as usize].load(Ordering::Acquire) }
@@ -1590,6 +1561,7 @@ impl Drop for TxBouncePool {
 }
 
 impl TxBouncePool {
+    #[cfg(any(feature = "native", test))]
     pub fn new(
         buf_count: u32,
         buf_size: usize,
@@ -1621,18 +1593,15 @@ impl TxBouncePool {
         })
     }
 
+    #[cfg(feature = "native")]
     pub fn set_lkey(&self, lkey: u32) {
         unsafe { self.inner.as_ref().lkey.store(lkey, Ordering::Release) };
     }
 
+    #[cfg(feature = "native")]
     #[inline]
     pub fn region(&self) -> &AlignedRegion {
         unsafe { &self.inner.as_ref().region }
-    }
-
-    #[inline]
-    pub fn lkey(&self) -> u32 {
-        unsafe { self.inner.as_ref().lkey.load(Ordering::Acquire) }
     }
 
     #[inline]
@@ -1640,6 +1609,7 @@ impl TxBouncePool {
         unsafe { self.inner.as_ref().buf_size }
     }
 
+    #[cfg(test)]
     #[inline]
     pub fn free_count(&self) -> usize {
         unsafe { self.inner.as_ref().free_bufs.approx_len() }
@@ -1675,10 +1645,10 @@ impl TxBouncePool {
 // ---------------------------------------------------------------------------
 
 /// One resource pinned in the SQ shadow ring until TX CQ completion.
+#[allow(dead_code)]
 pub enum TxRetention {
     Bounce(TxBounceLease),
     Chunk(Mlx5ChunkDmaRef),
-    Payload(Payload),
 }
 
 /// Compact inline storage for up to 4 TX retentions without heap allocation.
@@ -1712,11 +1682,6 @@ impl TxRetentions {
         }
         self.inline_len = 0;
         self.extra.clear();
-    }
-
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.inline_len == 0 && self.extra.is_empty()
     }
 }
 
@@ -1879,6 +1844,7 @@ impl SqRing {
     /// - `dbr` must point to a valid 8-byte doorbell record (`dbr[0..2]`).
     /// - `uar_bf_reg` must point to at least `max(8, 2 * cfg.bf_size)` bytes of
     ///   mapped UAR / BlueFlame register space (or test buffer).
+    #[cfg(any(feature = "native", test))]
     pub unsafe fn new(
         sq_buf: *mut u8,
         dbr: *mut u32,
@@ -1915,26 +1881,19 @@ impl SqRing {
         }
     }
 
+    #[cfg(test)]
     #[inline]
     pub fn pi(&self) -> u16 {
         self.pi
     }
 
+    #[cfg(test)]
     #[inline]
     pub fn ci(&self) -> u16 {
         self.ci
     }
 
-    #[inline]
-    pub fn sqn(&self) -> u32 {
-        self.cfg.sqn
-    }
-
-    #[inline]
-    pub fn ring_bytes(&self) -> usize {
-        self.ring_bytes
-    }
-
+    #[cfg(test)]
     #[inline]
     pub fn submissions_posted(&self) -> u64 {
         self.submissions_posted
@@ -1945,16 +1904,19 @@ impl SqRing {
         self.submissions_completed
     }
 
+    #[cfg(test)]
     #[inline]
     pub fn in_flight_submissions(&self) -> u64 {
         self.submissions_posted - self.submissions_completed
     }
 
+    #[cfg(any(feature = "native", test))]
     #[inline]
     pub fn wait_on_time_enabled(&self) -> bool {
         self.cfg.wait_on_time_enabled
     }
 
+    #[cfg(test)]
     #[inline]
     pub fn has_open_empw(&self) -> bool {
         self.empw.is_some()
@@ -1978,11 +1940,6 @@ impl SqRing {
     #[inline]
     pub fn min_inline_mode(&self) -> InlineMode {
         self.cfg.min_inline_mode
-    }
-
-    #[inline]
-    pub fn sq_wqebbs(&self) -> u16 {
-        self.cfg.sq_wqebbs
     }
 
     #[inline]
@@ -2190,6 +2147,7 @@ impl SqRing {
     /// Returns `None` if eMPW is disabled, `len` exceeds `tx_inline_max`, the
     /// SQ lacks free WQEBBs, or the inline data would straddle the circular ring
     /// end (in which case callers fall back to [`Self::post_empw_inline`]).
+    #[cfg(test)]
     pub fn reserve_empw_inline_mut(
         &mut self,
         len: usize,
@@ -2619,6 +2577,7 @@ impl SqRing {
     ///
     /// Fails closed with [`TransmitError::Unsupported`] when
     /// `HcaCapabilities::wait_on_time` is false, certifying nothing was submitted.
+    #[cfg(test)]
     pub fn post_scheduled_inline(
         &mut self,
         timestamp: u64,
@@ -2695,22 +2654,9 @@ impl SqRing {
         Ok(TxOutcome::Submitted)
     }
 
-    /// Post a hardware-scheduled SGE packet using Wait-on-Time (`MLX5_OPCODE_WAIT`).
-    /// Fails closed with [`TransmitError::Unsupported`] when `wait_on_time` is
-    /// not supported by the HCA.
-    pub fn post_scheduled_sge(
-        &mut self,
-        timestamp: u64,
-        header: &[u8],
-        sges: &[(u64, u32, u32)],
-        retentions: TxRetentions,
-        cs_flags: u8,
-    ) -> Result<TxOutcome, TransmitError> {
-        self.post_scheduled_sge_signaled(timestamp, header, sges, retentions, cs_flags, false)
-    }
-
-    /// Like [`Self::post_scheduled_sge`], optionally forcing a TX CQE on the
-    /// packet WQE.
+    /// Post a hardware-scheduled SGE packet using Wait-on-Time (`MLX5_OPCODE_WAIT`),
+    /// optionally forcing a TX CQE on the packet WQE. Fails closed with
+    /// [`TransmitError::Unsupported`] when `wait_on_time` is not supported by the HCA.
     pub fn post_scheduled_sge_signaled(
         &mut self,
         timestamp: u64,
@@ -2785,14 +2731,8 @@ impl SqRing {
     }
 
     /// Finalize any open eMPW WQE, update the SQ doorbell record, and ring the
-    /// BlueFlame / UAR doorbell register. Returns the number of newly flushed
-    /// packets.
-    pub fn flush_doorbell(&mut self) -> usize {
-        self.flush_doorbell_ex(false)
-    }
-
-    /// Like [`Self::flush_doorbell`], optionally forcing a TX CQE request on
-    /// the last WQE (ensuring prompt completion advancement for idle queues).
+    /// BlueFlame / UAR doorbell register, optionally forcing a TX CQE request
+    /// on the last WQE. Returns the number of newly flushed packets.
     pub fn flush_doorbell_ex(&mut self, force_cqe: bool) -> usize {
         self.close_empw(force_cqe);
         let flushed = self.pending_packets;
@@ -2852,6 +2792,7 @@ impl SqRing {
     /// bounce buffers, shared payloads), and update `submissions_completed`.
     ///
     /// Returns the number of submissions completed during this poll.
+    #[cfg(test)]
     pub fn poll_completions(&mut self, tx_cq: &mut CqRing) -> Result<usize, ErrCqeInfo> {
         self.poll_completions_with(tx_cq, usize::MAX, |_, _| {})
     }
@@ -2930,6 +2871,7 @@ impl SqRing {
 
     /// Read `len` raw bytes from the SQ ring starting at `bb` (wrapping cleanly)
     /// for offline software-ring verification tests.
+    #[cfg(test)]
     pub fn inspect_wqe_bytes(&self, start_bb: u16, len: usize) -> Vec<u8> {
         let mut out = vec![0u8; len];
         let off = self.bb_byte_offset(start_bb);
@@ -2954,10 +2896,6 @@ mod tests {
         wqe::{
             MLX5_ETH_WQE_L3_CSUM, MLX5_ETH_WQE_L4_CSUM, MLX5_WAIT_COND_CYCLIC_BIGGER, WqeWaitSeg,
         },
-    };
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering as AOrd},
     };
 
     /// Helper owning software-simulated CQ/RQ/SQ/DBR/BF backing memory.
@@ -3266,7 +3204,7 @@ mod tests {
         assert_eq!(chunk_pool.chunk_refcnt(chunk_idx), 0);
         assert_eq!(chunk_pool.free_count(), 8);
 
-        // Also test TX bounce slab + Payload lease retention & release.
+        // Also test TX bounce slab retention & release on completion.
         let bounce = TxBouncePool::new(4, 2048, 0xbeef_0001, HugepagePolicy::RegularOnly).unwrap();
         assert_eq!(bounce.free_count(), 4);
         assert_eq!(
@@ -3276,32 +3214,16 @@ mod tests {
         assert_eq!(bounce.free_count(), 3);
         let bounce_bb = sq.last_wqe_start_bb;
 
-        let released = Arc::new(AtomicUsize::new(0));
-        let rel_clone = released.clone();
-        let lease = Payload::from_vec(vec![0xcc; 1024]).with_release(move || {
-            rel_clone.fetch_add(1, AOrd::SeqCst);
-        });
-        let p_addr = lease.as_slice().as_ptr() as usize as u64;
-        let mut p_ret = TxRetentions::new();
-        p_ret.push(TxRetention::Payload(lease));
-        assert_eq!(
-            sq.post_sge(&[0xdd; 54], &[(p_addr, 0x7777, 1024)], p_ret, cs),
-            TxOutcome::Submitted
-        );
-        let payload_bb = sq.last_wqe_start_bb;
-        assert_eq!(released.load(AOrd::SeqCst), 0);
         sq.flush_doorbell_ex(true);
         write_hw_cqe(
             &cq_mem,
             1,
             5,
             CqeSize::Bytes64,
-            build_tx_cqe(0, payload_bb, 0x99, 777),
+            build_tx_cqe(0, bounce_bb, 0x99, 777),
         );
-        assert_eq!(sq.poll_completions(&mut tx_cq).unwrap(), 2);
-        assert_ne!(bounce_bb, payload_bb);
+        assert_eq!(sq.poll_completions(&mut tx_cq).unwrap(), 1);
         assert_eq!(bounce.free_count(), 4);
-        assert_eq!(released.load(AOrd::SeqCst), 1);
     }
 
     #[test]

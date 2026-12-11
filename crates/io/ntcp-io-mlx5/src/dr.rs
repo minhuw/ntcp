@@ -23,11 +23,7 @@
 //!   4. [`PRIO_CATCH_ALL`] (`3`): catch-all default TIR (`isolate: false` only)
 //!   5. [`PRIO_DEFAULT_MISS`] (`4`): SW-table fallback to kernel (`isolate: true` only)
 
-use std::{
-    io,
-    net::Ipv4Addr,
-    ops::{BitOr, BitOrAssign},
-};
+use std::{io, net::Ipv4Addr};
 
 #[cfg(feature = "native")]
 use std::{
@@ -43,9 +39,6 @@ use crate::ffi::{DevxContext, DevxObject, errno_to_io_error, raw};
 /// Size in bytes of `struct mlx5_ifc_fte_match_set_lyr_2_4_bits` (`outer_headers`).
 pub const OUTER_HEADERS_LEN: usize = 64;
 
-/// Maximum `match_sz` accepted by rdma-core `mlx5dv_dr` (`sizeof(struct dr_match_param)`).
-pub const DR_MAX_MATCH_SZ: usize = 448;
-
 /// Match no criteria (empty catch-all matcher).
 pub const MATCH_CRITERIA_NONE: u8 = 0;
 
@@ -55,7 +48,6 @@ pub const MATCH_CRITERIA_OUTER_HEADERS: u8 = 1 << 0;
 pub const ETHERTYPE_IPV4: u16 = 0x0800;
 pub const ETHERTYPE_ARP: u16 = 0x0806;
 pub const IPPROTO_TCP: u8 = 6;
-pub const IPPROTO_UDP: u8 = 17;
 
 /// Maximum valid 24-bit ConnectX hardware `FLOW_TAG` mark (`1..=0x00FF_FFFE`).
 /// `0x00FF_FFFF` is ConnectX's hardware unmarked-packet sentinel (`MLX5_FLOW_MARK_DEFAULT`,
@@ -74,47 +66,28 @@ pub const PRIO_CATCH_ALL: u16 = 3;
 pub const PRIO_DEFAULT_MISS: u16 = 4;
 
 // Byte offsets inside `struct mlx5_ifc_fte_match_set_lyr_2_4_bits` (ConnectX PRM).
-const OFF_SMAC: usize = 0; // bytes 0..6 (smac_47_16 + smac_15_0)
 const OFF_ETHERTYPE: usize = 6; // bytes 6..8
-const OFF_DMAC: usize = 8; // bytes 8..14 (dmac_47_16 + dmac_15_0)
 const OFF_IP_PROTOCOL: usize = 16; // byte 16
 const OFF_IP_VERSION_BYTE: usize = 18; // byte 18, bits 4..1 (mask 0x1e)
 const OFF_TCP_SPORT: usize = 20; // bytes 20..22
 const OFF_TCP_DPORT: usize = 22; // bytes 22..24
-const OFF_UDP_SPORT: usize = 28; // bytes 28..30
-const OFF_UDP_DPORT: usize = 30; // bytes 30..32
 const OFF_SRC_IPV4: usize = 44; // bytes 32..48 union, ipv4 at +12 => 44..48
 const OFF_DST_IPV4: usize = 60; // bytes 48..64 union, ipv4 at +12 => 60..64
 
-/// Flags for [`DrSteering::sync`] (`mlx5dv_dr_domain_sync`).
+/// Flags for `mlx5dv_dr_domain_sync`.
+#[cfg(feature = "native")]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct DrSyncFlags(u32);
 
+#[cfg(feature = "native")]
 impl DrSyncFlags {
     pub const SW: Self = Self(1 << 0);
     pub const HW: Self = Self(1 << 1);
-    pub const MEM: Self = Self(1 << 2);
     pub const SW_HW: Self = Self(Self::SW.0 | Self::HW.0);
 
     #[inline]
     pub const fn bits(self) -> u32 {
         self.0
-    }
-}
-
-impl BitOr for DrSyncFlags {
-    type Output = Self;
-
-    #[inline]
-    fn bitor(self, rhs: Self) -> Self::Output {
-        Self(self.0 | rhs.0)
-    }
-}
-
-impl BitOrAssign for DrSyncFlags {
-    #[inline]
-    fn bitor_assign(&mut self, rhs: Self) {
-        self.0 |= rhs.0;
     }
 }
 
@@ -214,16 +187,6 @@ impl DrMatchSpec {
         Self::tcp_4tuple(remote_ip, local_ip, remote_port, local_port)
     }
 
-    /// Set outer source MAC match (`smac_47_16` + `smac_15_0`, bytes 0..6).
-    pub fn set_smac(&mut self, mac: [u8; 6], mask: [u8; 6]) {
-        self.write_masked_bytes(OFF_SMAC, &mac, &mask);
-    }
-
-    /// Set outer destination MAC match (`dmac_47_16` + `dmac_15_0`, bytes 8..14).
-    pub fn set_dmac(&mut self, mac: [u8; 6], mask: [u8; 6]) {
-        self.write_masked_bytes(OFF_DMAC, &mac, &mask);
-    }
-
     /// Set outer innermost EtherType match (bytes 6..8, big-endian).
     pub fn set_ethertype(&mut self, ethertype: u16, mask: u16) {
         self.write_masked_u16(OFF_ETHERTYPE, ethertype, mask);
@@ -255,16 +218,6 @@ impl DrMatchSpec {
         self.write_masked_u16(OFF_TCP_DPORT, port, mask);
     }
 
-    /// Set outer UDP source port match (bytes 28..30, big-endian).
-    pub fn set_udp_sport(&mut self, port: u16, mask: u16) {
-        self.write_masked_u16(OFF_UDP_SPORT, port, mask);
-    }
-
-    /// Set outer UDP destination port match (bytes 30..32, big-endian).
-    pub fn set_udp_dport(&mut self, port: u16, mask: u16) {
-        self.write_masked_u16(OFF_UDP_DPORT, port, mask);
-    }
-
     /// Set outer IPv4 source address match (bytes 44..48, network order).
     pub fn set_src_ipv4(&mut self, ip: Ipv4Addr, mask: Ipv4Addr) {
         self.write_masked_bytes(OFF_SRC_IPV4, &ip.octets(), &mask.octets());
@@ -278,6 +231,7 @@ impl DrMatchSpec {
     /// Verify ConnectX DR invariants:
     /// - Every bit set in `value` must also be set in `mask`.
     /// - If `criteria_enable == 0`, both `mask` and `value` must be all zeros.
+    #[cfg(test)]
     pub fn validate(&self) -> io::Result<()> {
         if self.criteria_enable == MATCH_CRITERIA_NONE {
             if self.mask.iter().any(|&b| b != 0) || self.value.iter().any(|&b| b != 0) {
@@ -994,12 +948,6 @@ impl std::fmt::Debug for DrSteering {
 
 #[cfg(feature = "native")]
 impl DrSteering {
-    /// Create a steering manager in the safe default isolated mode
-    /// (`isolate: true`). Only explicitly installed rules receive traffic.
-    pub fn new_isolated(ctx: &Arc<DevxContext>) -> io::Result<Self> {
-        Self::new(ctx, DrSteeringConfig::default(), None)
-    }
-
     /// Create a `mlx5dv_dr` `NIC_RX` steering manager.
     ///
     /// - When `config.isolate == true`, `default_tir` must be `None`.
@@ -1186,27 +1134,6 @@ impl DrSteering {
                 sw_steering,
             }),
         })
-    }
-
-    #[inline]
-    pub fn is_isolated(&self) -> bool {
-        self.inner.isolate
-    }
-
-    #[inline]
-    pub fn is_sw_steering(&self) -> bool {
-        self.inner.sw_steering
-    }
-
-    /// Synchronize SW steering updates / HW steering cache (`mlx5dv_dr_domain_sync`).
-    /// No-op when running in root-table-only fallback mode.
-    pub fn sync(&self, flags: DrSyncFlags) -> io::Result<()> {
-        let state = self
-            .inner
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        state.sync_if_sw(flags)
     }
 
     /// Steer all IPv4 packets addressed to `dst` to `dest_tir` at [`PRIO_IPV4`].
@@ -1430,36 +1357,6 @@ impl DrSteering {
         let _ = state.sync_if_sw(DrSyncFlags::SW_HW);
         true
     }
-
-    /// Remove all active fast-path 4-tuple `FLOW_TAG` mark rules.
-    pub fn clear_fast_path_flow_marks(&self) {
-        let mut state = self
-            .inner
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let entries: Vec<FastPathMarkEntry> =
-            state.fast_path_marks.drain().map(|(_, e)| e).collect();
-        let had_entries = !entries.is_empty();
-        for entry in entries {
-            state.release_root_ipv4_jump(entry.local_ip);
-            drop(entry._rule);
-            state.release_tir_action(entry.tir_key);
-        }
-        if had_entries {
-            let _ = state.sync_if_sw(DrSyncFlags::SW_HW);
-        }
-    }
-
-    /// Number of currently installed fast-path 4-tuple `FLOW_TAG` mark rules.
-    pub fn fast_path_flow_marks_len(&self) -> usize {
-        let state = self
-            .inner
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        state.fast_path_marks.len()
-    }
 }
 
 /// RAII handle for steering rule(s) installed by [`DrSteering::steer_ipv4`],
@@ -1612,20 +1509,6 @@ mod tests {
         assert_eq!(validate_flow_mark(1), Some(1));
         assert_eq!(validate_flow_mark(MAX_FLOW_TAG), Some(MAX_FLOW_TAG));
         assert_eq!(validate_flow_mark(MAX_FLOW_TAG + 1), None);
-    }
-
-    #[test]
-    fn l2_mac_and_udp_setters_place_fields_at_exact_prm_offsets() {
-        let mut spec = DrMatchSpec::catch_all();
-        spec.set_smac([0x04, 0x3f, 0x72, 0xdc, 0x20, 0xb4], [0xff; 6]);
-        spec.set_dmac([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff], [0xff; 6]);
-        spec.set_udp_sport(1234, 0xffff);
-        spec.set_udp_dport(5678, 0xffff);
-        spec.validate().unwrap();
-        assert_eq!(&spec.value[0..6], &[0x04, 0x3f, 0x72, 0xdc, 0x20, 0xb4]);
-        assert_eq!(&spec.value[8..14], &[0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]);
-        assert_eq!(&spec.value[28..30], &1234u16.to_be_bytes());
-        assert_eq!(&spec.value[30..32], &5678u16.to_be_bytes());
     }
 
     #[test]
