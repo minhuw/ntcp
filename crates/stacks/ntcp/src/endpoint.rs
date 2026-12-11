@@ -16114,6 +16114,7 @@ mod deferred_timer_model_tests {
         assert_timer_oracle(&srv, "server after rst/release");
 
         // Corked empty poll clears output_checked; settled read restores it.
+        now = due + 20;
         let (c3, s3) = open_pair(&mut cli, &mut srv, listener, 40003, &mut now);
         cli.write(c3, b"keep-c3-deferred").unwrap();
         deliver(&mut srv, now + 5, &drain_tx(&mut cli, now));
