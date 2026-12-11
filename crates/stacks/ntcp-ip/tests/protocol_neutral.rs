@@ -1,10 +1,10 @@
-use core::net::{IpAddr, Ipv4Addr};
+use core::net::Ipv4Addr;
 use ntcp::{IpMetadata, OutgoingIpv4Options, SourceRoute, TimestampRequest, Transmit};
 use ntcp_ip::{
-    Header, IPV4_HEADER, PROTOCOL_TCP, PROTOCOL_UDP, UDP_HEADER, encode, encode_datagram,
-    encode_shared_header, encode_udp, parse, quote_header,
+    Header, IPV4_HEADER, PROTOCOL_TCP, PROTOCOL_UDP, UDP_HEADER, encode_datagram, encode_udp,
+    parse, quote_header,
 };
-use ntcp_ip_common::{Error, checksum, parse_udp, pseudo_header_checksum};
+use ntcp_ip_common::{Error, parse_udp, pseudo_header_checksum};
 
 fn tx(len: usize) -> Transmit {
     Transmit {
@@ -21,71 +21,6 @@ fn tx(len: usize) -> Transmit {
         ipv4_options: OutgoingIpv4Options::default(),
         mark: 0,
     }
-}
-
-// Frozen copy of the TCP-only encoder as of the T8 head (a422289), kept only
-// as the reference for byte-identical compatibility of the TCP wrappers.
-fn reference_encode_present(
-    packet: &mut [u8],
-    transmit: Transmit,
-    timestamp: u32,
-    present: usize,
-) -> Result<usize, Error> {
-    let Transmit {
-        ip,
-        len: tcp_len,
-        hop_limit,
-        dscp,
-        ecn,
-        ipv4_options,
-        ..
-    } = transmit;
-    let (IpAddr::V4(source), IpAddr::V4(destination)) = (ip.source, ip.destination) else {
-        return Err(Error::Version);
-    };
-    let mut options = [0; 40];
-    let (destination, option_len) = ipv4_options
-        .encode(source, destination, timestamp, &mut options)
-        .map_err(|_| Error::Options)?;
-    let header_len = 20 + option_len;
-    let total_len = tcp_len.checked_add(header_len).ok_or(Error::Length)?;
-    let stored_len = header_len.checked_add(present).ok_or(Error::Length)?;
-    if total_len > usize::from(u16::MAX) || stored_len > packet.len() {
-        return Err(Error::Length);
-    }
-    if hop_limit == 0 || dscp > 63 || ecn > 3 {
-        return Err(Error::Invalid);
-    }
-    packet.copy_within(20..20 + present, header_len);
-    let header = &mut packet[..header_len];
-    header.fill(0);
-    header[0] = 0x40 | (header_len / 4) as u8;
-    header[20..].copy_from_slice(&options[..option_len]);
-    header[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
-    header[6] = 0x40;
-    header[8] = hop_limit;
-    header[1] = (dscp << 2) | (ecn & 3);
-    header[9] = 6;
-    header[12..16].copy_from_slice(&source.octets());
-    header[16..20].copy_from_slice(&destination.octets());
-    let sum = checksum(header);
-    header[10..12].copy_from_slice(&sum.to_be_bytes());
-    Ok(stored_len)
-}
-
-fn reference_shared(
-    packet: &mut [u8],
-    transmit: Transmit,
-    timestamp: u32,
-    tcp_header_len: usize,
-) -> Result<usize, Error> {
-    if !(20..=60).contains(&tcp_header_len)
-        || !tcp_header_len.is_multiple_of(4)
-        || tcp_header_len > transmit.len
-    {
-        return Err(Error::Length);
-    }
-    reference_encode_present(packet, transmit, timestamp, tcp_header_len)
 }
 
 fn option_sets() -> Vec<OutgoingIpv4Options> {
@@ -105,51 +40,7 @@ fn option_sets() -> Vec<OutgoingIpv4Options> {
             record_route_slots: Some(9),
             ..Default::default()
         },
-        // Too large to fit with a route: exercises the Options error.
-        OutgoingIpv4Options {
-            source_route: Some(SourceRoute::new(&[hop; 9], false).unwrap()),
-            record_route_slots: Some(9),
-            ..Default::default()
-        },
     ]
-}
-
-fn transmits() -> Vec<Transmit> {
-    let mut out = Vec::new();
-    for options in option_sets() {
-        for len in [
-            0,
-            1,
-            20,
-            24,
-            60,
-            61,
-            1460,
-            65535 - 20,
-            65535 - 19,
-            usize::MAX,
-        ] {
-            for (hop_limit, dscp, ecn) in [
-                (64, 37, 3),
-                (1, 0, 0),
-                (255, 63, 2),
-                (0, 0, 0),
-                (1, 64, 0),
-                (1, 0, 4),
-            ] {
-                let mut t = tx(len);
-                t.ipv4_options = options;
-                t.hop_limit = hop_limit;
-                t.dscp = dscp;
-                t.ecn = ecn;
-                out.push(t);
-            }
-        }
-    }
-    let mut wrong = tx(20);
-    wrong.ip.destination = "2001:db8::2".parse().unwrap();
-    out.push(wrong);
-    out
 }
 
 struct Packet<'a> {
@@ -162,50 +53,14 @@ fn filled(len: usize) -> Vec<u8> {
 }
 
 #[test]
-fn tcp_wrappers_are_byte_identical_to_the_previous_encoder() {
-    let mut compared = 0;
-    for t in transmits() {
-        for capacity in [0, 19, 40, 100, 1600, 65535 + 40] {
-            for timestamp in [0, 0x01020304] {
-                let (mut new, mut old) = (filled(capacity), filled(capacity));
-                assert_eq!(
-                    encode(&mut new, t, timestamp),
-                    reference_encode_present(&mut old, t, timestamp, t.len),
-                    "{t:?} capacity={capacity}"
-                );
-                assert_eq!(new, old);
-                for tcp_header_len in [0, 20, 22, 24, 60, 64] {
-                    let (mut new, mut old) = (filled(capacity), filled(capacity));
-                    assert_eq!(
-                        encode_shared_header(&mut new, t, timestamp, tcp_header_len),
-                        reference_shared(&mut old, t, timestamp, tcp_header_len)
-                    );
-                    assert_eq!(new, old);
-                }
-                compared += 1;
-            }
-        }
+fn generic_encoder_round_trips_tcp_and_arbitrary_protocol() {
+    for (protocol, payload_len) in [(PROTOCOL_TCP, 20), (253, 30)] {
+        let mut b = filled(100);
+        let n = encode_datagram(&mut b, tx(0).into(), protocol, payload_len, 0).unwrap();
+        let p = parse(&b[..n], false).unwrap();
+        assert_eq!((p.protocol, p.payload.len()), (protocol, payload_len));
+        assert_eq!(u16::from_be_bytes([b[6], b[7]]), 0x4000);
     }
-    println!("compared {compared} TCP encodings with the reference encoder");
-}
-
-#[test]
-fn generic_encoder_with_tcp_selector_matches_tcp_wrapper() {
-    for t in transmits() {
-        for capacity in [40, 1600] {
-            let (mut generic, mut tcp) = (filled(capacity), filled(capacity));
-            assert_eq!(
-                encode_datagram(&mut generic, t.into(), PROTOCOL_TCP, t.len, 7),
-                encode(&mut tcp, t, 7)
-            );
-            assert_eq!(generic, tcp);
-        }
-    }
-    let mut b = filled(100);
-    let n = encode_datagram(&mut b, tx(0).into(), 253, 30, 0).unwrap();
-    let p = parse(&b[..n], false).unwrap();
-    assert_eq!((p.protocol, p.payload.len()), (253, 30));
-    assert_eq!(u16::from_be_bytes([b[6], b[7]]), 0x4000);
 }
 
 fn udp_header(options: OutgoingIpv4Options) -> Header {

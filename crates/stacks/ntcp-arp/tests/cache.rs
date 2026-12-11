@@ -739,9 +739,6 @@ fn permanent_entries_are_never_overwritten_or_evicted() {
         cache.add_permanent(0, fourth, OTHER, 0),
         Err(Error::Capacity)
     );
-    assert!(cache.remove_entry(0, PEER_IP));
-    assert!(!cache.remove_entry(0, PEER_IP));
-    assert_eq!(cache.entry(0, PEER_IP), None);
 }
 
 #[test]
@@ -1032,7 +1029,6 @@ fn mappings_stay_valid_until_their_deadline_or_an_epoch_change() {
             .map(|m| (m.state, m.until)),
         Some((ArpState::Permanent, u64::MAX))
     );
-    changes(&mut cache, &|c| assert!(c.remove_entry(0, OTHER_IP)));
     assert_eq!(
         cache.resolve(0, PEER_IP, 37 * S, 1),
         Ok(Resolution::Ready(OTHER))
@@ -1115,7 +1111,4 @@ fn the_generation_moves_when_a_connected_mapping_ends() {
     assert_eq!(cache.connected(0, PEER_IP), Some(OTHER));
     let replaced = cache.neighbor_generation();
     assert_ne!(replaced, permanent);
-    assert!(cache.remove_entry(0, PEER_IP));
-    assert_eq!(cache.connected(0, PEER_IP), None);
-    assert_ne!(cache.neighbor_generation(), replaced);
 }

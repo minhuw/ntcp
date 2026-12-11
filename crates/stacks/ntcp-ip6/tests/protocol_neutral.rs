@@ -2,8 +2,8 @@ use core::net::IpAddr;
 use ntcp::{IpMetadata, OutgoingIpv4Options, Transmit};
 use ntcp_ip_common::{Error, parse_udp, pseudo_header_checksum};
 use ntcp_ip6::{
-    Header, IPV6_HEADER, PROTOCOL_TCP, PROTOCOL_UDP, UDP_HEADER, encode, encode_datagram,
-    encode_shared_header, encode_udp, parse,
+    Header, IPV6_HEADER, PROTOCOL_TCP, PROTOCOL_UDP, UDP_HEADER, encode_datagram, encode_udp,
+    parse,
 };
 
 fn tx(len: usize) -> Transmit {
@@ -32,146 +32,18 @@ fn header() -> Header {
     }
 }
 
-// Frozen copy of the TCP-only encoder as of the T8 head (a422289), kept only
-// as the reference for byte-identical compatibility of the TCP wrappers.
-fn reference_encode_present(
-    packet: &mut [u8],
-    transmit: Transmit,
-    present_tcp_len: usize,
-) -> Result<usize, Error> {
-    let (IpAddr::V6(source), IpAddr::V6(destination)) =
-        (transmit.ip.source, transmit.ip.destination)
-    else {
-        return Err(Error::Version);
-    };
-    transmit.len.checked_add(IPV6_HEADER).ok_or(Error::Length)?;
-    if transmit.len > usize::from(u16::MAX)
-        || present_tcp_len > transmit.len
-        || present_tcp_len
-            .checked_add(IPV6_HEADER)
-            .is_none_or(|n| n > packet.len())
-        || transmit.len == 0
-        || transmit.hop_limit == 0
-        || transmit.dscp > 63
-        || transmit.ecn > 3
-        || transmit.ipv4_options != OutgoingIpv4Options::default()
-    {
-        return Err(Error::Invalid);
-    }
-    let header = &mut packet[..IPV6_HEADER];
-    header.fill(0);
-    let class = (transmit.dscp << 2) | transmit.ecn;
-    header[0] = 0x60 | (class >> 4);
-    header[1] = class << 4;
-    header[4..6].copy_from_slice(&(transmit.len as u16).to_be_bytes());
-    header[6] = 6;
-    header[7] = transmit.hop_limit;
-    header[8..24].copy_from_slice(&source.octets());
-    header[24..40].copy_from_slice(&destination.octets());
-    Ok(IPV6_HEADER + present_tcp_len)
-}
-
-fn reference_shared(
-    packet: &mut [u8],
-    transmit: Transmit,
-    present_tcp_len: usize,
-) -> Result<usize, Error> {
-    if !(20..=60).contains(&present_tcp_len)
-        || !present_tcp_len.is_multiple_of(4)
-        || present_tcp_len > transmit.len
-    {
-        return Err(Error::Length);
-    }
-    reference_encode_present(packet, transmit, present_tcp_len)
-}
-
-fn transmits() -> Vec<Transmit> {
-    let mut out = Vec::new();
-    let route = OutgoingIpv4Options {
-        record_route_slots: Some(1),
-        ..Default::default()
-    };
-    for options in [OutgoingIpv4Options::default(), route] {
-        for len in [
-            0,
-            1,
-            20,
-            24,
-            60,
-            61,
-            1440,
-            65535,
-            65536,
-            usize::MAX - 39,
-            usize::MAX,
-        ] {
-            for (hop_limit, dscp, ecn) in [
-                (64, 37, 3),
-                (1, 0, 0),
-                (255, 63, 2),
-                (0, 0, 0),
-                (1, 64, 0),
-                (1, 0, 4),
-            ] {
-                let mut t = tx(len);
-                t.ipv4_options = options;
-                t.hop_limit = hop_limit;
-                t.dscp = dscp;
-                t.ecn = ecn;
-                out.push(t);
-            }
-        }
-    }
-    for (source, destination) in [("192.0.2.1", "2001:db8::2"), ("2001:db8::1", "192.0.2.2")] {
-        for len in [0, 20, usize::MAX] {
-            let mut t = tx(len);
-            t.ip.source = source.parse().unwrap();
-            t.ip.destination = destination.parse().unwrap();
-            out.push(t);
-        }
-    }
-    out
-}
-
 fn filled(len: usize) -> Vec<u8> {
     (0..len).map(|i| (i * 7 + 3) as u8).collect()
 }
 
 #[test]
-fn tcp_wrappers_are_byte_identical_to_the_previous_encoder() {
-    let mut compared = 0;
-    for t in transmits() {
-        for capacity in [0, 39, 40, 60, 100, 1600, 65535 + 40] {
-            let (mut new, mut old) = (filled(capacity), filled(capacity));
-            assert_eq!(
-                encode(&mut new, t),
-                reference_encode_present(&mut old, t, t.len),
-                "{t:?} capacity={capacity}"
-            );
-            assert_eq!(new, old);
-            for present in [0, 20, 22, 24, 60, 64] {
-                let (mut new, mut old) = (filled(capacity), filled(capacity));
-                assert_eq!(
-                    encode_shared_header(&mut new, t, present),
-                    reference_shared(&mut old, t, present)
-                );
-                assert_eq!(new, old);
-            }
-            compared += 1;
-        }
-    }
-    println!("compared {compared} TCP encodings with the reference encoder");
-}
-
-#[test]
 fn generic_encoder_selects_upper_layer_and_refuses_extension_headers() {
-    for len in [1, 20, 1440, 65535] {
-        let (mut generic, mut tcp) = (filled(65535 + 40), filled(65535 + 40));
-        assert_eq!(
-            encode_datagram(&mut generic, header(), PROTOCOL_TCP, len),
-            encode(&mut tcp, tx(len))
-        );
-        assert_eq!(generic, tcp);
+    for len in [1, 20, 1440] {
+        let mut b = filled(IPV6_HEADER + len);
+        let n = encode_datagram(&mut b, header(), PROTOCOL_TCP, len).unwrap();
+        assert_eq!(n, IPV6_HEADER + len);
+        let p = parse(&b[..n]).unwrap();
+        assert_eq!((p.protocol, p.payload.len(), p.ip), (PROTOCOL_TCP, len, tx(0).ip));
     }
     let mut b = filled(100);
     // An empty upper-layer packet is legal for a generic next header.

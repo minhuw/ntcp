@@ -651,18 +651,6 @@ impl<L: Copy + Eq, T: Copy + PartialEq> ArpCache<L, T> {
         Ok(())
     }
 
-    /// Remove the entry for `address`, permanent or dynamic; its held
-    /// output fails.
-    pub fn remove_entry(&mut self, link: L, address: Ipv4Addr) -> bool {
-        match self.find(link, address) {
-            Some(slot) => {
-                self.fail(slot);
-                true
-            }
-            None => false,
-        }
-    }
-
     /// The state and mapping of the entry for `address` on `link`.
     pub fn entry(&self, link: L, address: Ipv4Addr) -> Option<(ArpState, Option<[u8; 6]>)> {
         let e = self.entries[self.find(link, address)?]?;

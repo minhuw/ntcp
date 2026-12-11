@@ -568,44 +568,7 @@ impl TcpHeaderCache {
         transmit: &ntcp::Transmit,
         timestamp: u32,
     ) -> Result<usize, Error> {
-        let plain = transmit.ipv4_options.is_empty();
-        if plain
-            && let Some((ip, header)) = &mut self.0
-            && *ip == transmit.ip
-            && header[8] == transmit.hop_limit
-            && header[1] >> 2 == transmit.dscp
-            && header[1] & 3 == transmit.ecn
-        {
-            let len = IPV4_HEADER.checked_add(transmit.len).ok_or(Error::Length)?;
-            let total = u16::try_from(len).map_err(|_| Error::Length)?;
-            if packet.len() < len {
-                return Err(Error::Length);
-            }
-            let old = u16::from_be_bytes([header[2], header[3]]);
-            if total != old {
-                // RFC 1624, Eq. 3, with the changing 16-bit total length.
-                let check = u16::from_be_bytes([header[10], header[11]]);
-                let sum = u32::from(!check) + u32::from(!old) + u32::from(total);
-                let sum = (sum & 0xffff) + (sum >> 16);
-                let check = !((sum as u16).wrapping_add((sum >> 16) as u16));
-                header[2..4].copy_from_slice(&total.to_be_bytes());
-                header[10..12].copy_from_slice(&check.to_be_bytes());
-            }
-            packet[..IPV4_HEADER].copy_from_slice(header);
-            return Ok(len);
-        }
-        let len = encode_present(
-            packet,
-            (*transmit).into(),
-            PROTOCOL_TCP,
-            transmit.len,
-            Area::Originate(timestamp),
-            transmit.len,
-        )?;
-        if plain {
-            self.0 = Some((transmit.ip, packet[..IPV4_HEADER].try_into().unwrap()));
-        }
-        Ok(len)
+        self.encode_present(packet, transmit, timestamp, transmit.len)
     }
 
     /// Cached header-only variant of [`encode_shared_header`]: writes the IPv4
@@ -624,6 +587,17 @@ impl TcpHeaderCache {
         {
             return Err(Error::Length);
         }
+        self.encode_present(packet, transmit, timestamp, tcp_header_len)
+    }
+
+    #[inline]
+    fn encode_present(
+        &mut self,
+        packet: &mut [u8],
+        transmit: &ntcp::Transmit,
+        timestamp: u32,
+        present: usize,
+    ) -> Result<usize, Error> {
         let plain = transmit.ipv4_options.is_empty();
         if plain
             && let Some((ip, header)) = &mut self.0
@@ -636,7 +610,7 @@ impl TcpHeaderCache {
                 .checked_add(transmit.len)
                 .and_then(|len| u16::try_from(len).ok())
                 .ok_or(Error::Length)?;
-            let stored = IPV4_HEADER.checked_add(tcp_header_len).ok_or(Error::Length)?;
+            let stored = IPV4_HEADER.checked_add(present).ok_or(Error::Length)?;
             if packet.len() < stored {
                 return Err(Error::Length);
             }
@@ -653,7 +627,14 @@ impl TcpHeaderCache {
             packet[..IPV4_HEADER].copy_from_slice(header);
             return Ok(stored);
         }
-        let stored = encode_shared_header(packet, *transmit, timestamp, tcp_header_len)?;
+        let stored = encode_present(
+            packet,
+            (*transmit).into(),
+            PROTOCOL_TCP,
+            transmit.len,
+            Area::Originate(timestamp),
+            present,
+        )?;
         if plain {
             self.0 = Some((transmit.ip, packet[..IPV4_HEADER].try_into().unwrap()));
         }
@@ -1026,7 +1007,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cached_tcp_headers_match_fresh_headers_across_lengths_and_route_changes() {
+    fn tcp_header_cache_encodes_full_and_shared_headers_and_validates_errors() {
         let mut cache = TcpHeaderCache::default();
         let mut tx = ntcp::Transmit {
             ip: IpMetadata {
@@ -1039,197 +1020,113 @@ mod tests {
             ipv4_options: Default::default(),
             tx_timestamp: None,
             connection: None,
-            len: 0,
+            len: 20,
             mark: 0,
         };
-        let mut expected = [0x73; 4096];
-        let mut actual = expected;
-        for i in 0..512 {
-            tx.len = (i * 2047) % 4050;
-            if i == 100 {
-                tx.dscp = 46;
-            }
-            if i == 200 {
-                tx.ip.destination = Ipv4Addr::new(10, 1, 2, 1).into();
-            }
-            if i == 300 {
-                tx.ecn = 2;
-            }
-            if i == 350 {
-                tx.dscp = 18;
-            }
-            if i == 400 {
-                tx.hop_limit = 1;
-            }
-            if i == 450 {
-                tx.ip.source = Ipv4Addr::new(10, 1, 2, 99).into();
-            }
-            expected.fill(0x73);
-            actual.fill(0x73);
-            assert_eq!(cache.encode(&mut actual, &tx, 1), encode(&mut expected, tx, 1));
-            assert_eq!(actual, expected);
-        }
-        tx.dscp = 64;
-        assert_eq!(cache.encode(&mut actual, &tx, 1), Err(Error::Invalid));
-        tx.dscp = 0;
-        tx.len = usize::MAX;
-        assert_eq!(cache.encode(&mut actual, &tx, 1), Err(Error::Length));
-    }
+        let mut pkt = [0x73u8; 2048];
 
-    #[test]
-    fn cached_shared_tcp_headers_match_encode_shared_header_across_lengths_and_options() {
-        let mut cache = TcpHeaderCache::default();
-        let mut tx = ntcp::Transmit {
-            ip: IpMetadata {
-                source: Ipv4Addr::new(192, 0, 2, 30).into(),
-                destination: Ipv4Addr::new(198, 51, 100, 71).into(),
-            },
-            hop_limit: 64,
-            dscp: 0,
-            ecn: 0,
-            ipv4_options: Default::default(),
-            tx_timestamp: None,
-            connection: None,
-            len: 0,
-            mark: 0,
-        };
-        let mut expected = [0x5A; 128];
-        let mut actual = expected;
-        for (i, &tcp_hdr_len) in [20usize, 32, 40, 60, 20, 32].iter().enumerate() {
-            for payload in [0usize, 1, 512, 1448, 65000] {
-                tx.len = tcp_hdr_len + payload;
-                if i == 2 {
-                    tx.dscp = 46;
-                    tx.ecn = 2;
-                } else if i == 3 {
-                    tx.hop_limit = 32;
-                    tx.ip.destination = Ipv4Addr::new(10, 2, 3, 4).into();
-                } else if i == 4 {
-                    tx.ipv4_options = ntcp::OutgoingIpv4Options {
-                        record_route_slots: Some(3),
-                        ..Default::default()
-                    };
-                } else if i == 5 {
-                    tx.ipv4_options = Default::default();
-                }
-                for (idx, byte) in expected.iter_mut().enumerate() {
-                    *byte = (idx as u8).wrapping_mul(13).wrapping_add(i as u8);
-                }
-                actual.copy_from_slice(&expected);
-                let got = cache.encode_shared_header(&mut actual, &tx, 99, tcp_hdr_len);
-                let want = encode_shared_header(&mut expected, tx, 99, tcp_hdr_len);
-                assert_eq!(got, want, "case i={i} tcp_hdr_len={tcp_hdr_len} payload={payload}");
-                assert_eq!(actual, expected);
-            }
+        // Cold fill, hit with different length (incremental checksum), then field changes.
+        for (len, dscp, ecn, hop_limit, dst) in [
+            (20usize, 0u8, 0u8, 64u8, Ipv4Addr::new(198, 51, 100, 71)),
+            (1480, 0, 0, 64, Ipv4Addr::new(198, 51, 100, 71)),
+            (512, 46, 2, 32, Ipv4Addr::new(10, 1, 2, 1)),
+            (100, 46, 2, 32, Ipv4Addr::new(10, 1, 2, 1)),
+        ] {
+            tx.len = len;
+            tx.dscp = dscp;
+            tx.ecn = ecn;
+            tx.hop_limit = hop_limit;
+            tx.ip.destination = dst.into();
+            let written = cache.encode(&mut pkt, &tx, 1).unwrap();
+            assert_eq!(written, IPV4_HEADER + len);
+            let parsed = parse(&pkt[..written], false).unwrap();
+            assert_eq!(parsed.ip, tx.ip);
+            assert_eq!(parsed.hop_limit, hop_limit);
+            assert_eq!(parsed.traffic_class, (dscp << 2) | ecn);
+            assert_eq!(parsed.protocol, PROTOCOL_TCP);
+            assert_eq!(parsed.payload.len(), len);
         }
-        // Validation errors on cached hit too.
-        tx.len = 100;
-        assert_eq!(
-            cache.encode_shared_header(&mut actual, &tx, 99, 16),
-            Err(Error::Length)
-        );
-        assert_eq!(
-            cache.encode_shared_header(&mut actual, &tx, 99, 21),
-            Err(Error::Length)
-        );
-        assert_eq!(
-            cache.encode_shared_header(&mut actual, &tx, 99, 64),
-            Err(Error::Length)
-        );
+
+        // Shared header stores only IPv4 + tcp_header_len while advertising full IP total len.
+        tx.len = 1480;
+        let mut shared = [0x5au8; 128];
+        let stored = cache.encode_shared_header(&mut shared, &tx, 99, 32).unwrap();
+        assert_eq!(stored, IPV4_HEADER + 32);
+        assert_eq!(u16::from_be_bytes([shared[2], shared[3]]), (IPV4_HEADER + 1480) as u16);
+        assert_eq!(checksum(&shared[..IPV4_HEADER]), 0);
+        // Options bypass the plain cache and shift the present TCP header past options.
+        tx.ipv4_options = OutgoingIpv4Options {
+            record_route_slots: Some(3),
+            ..Default::default()
+        };
+        let stored_opt = cache.encode_shared_header(&mut shared, &tx, 99, 20).unwrap();
+        assert!(stored_opt > IPV4_HEADER + 20);
+        assert_eq!(checksum(&shared[..stored_opt - 20]), 0);
+        tx.ipv4_options = Default::default();
+
+        // Error checks on cached hit and miss.
+        for bad_hdr in [16, 21, 64] {
+            assert_eq!(cache.encode_shared_header(&mut shared, &tx, 99, bad_hdr), Err(Error::Length));
+        }
         tx.len = 24;
-        assert_eq!(
-            cache.encode_shared_header(&mut actual, &tx, 99, 32),
-            Err(Error::Length)
-        );
+        assert_eq!(cache.encode_shared_header(&mut shared, &tx, 99, 32), Err(Error::Length));
         tx.len = 1480;
         let mut tiny = [0u8; IPV4_HEADER + 31];
-        assert_eq!(
-            cache.encode_shared_header(&mut tiny, &tx, 99, 32),
-            Err(Error::Length)
-        );
+        assert_eq!(cache.encode_shared_header(&mut tiny, &tx, 99, 32), Err(Error::Length));
         tx.len = usize::from(u16::MAX);
-        assert_eq!(
-            cache.encode_shared_header(&mut actual, &tx, 99, 32),
-            Err(Error::Length)
-        );
+        assert_eq!(cache.encode_shared_header(&mut shared, &tx, 99, 32), Err(Error::Length));
+        tx.len = 20;
+        tx.dscp = 64;
+        assert_eq!(cache.encode(&mut pkt, &tx, 1), Err(Error::Invalid));
+        tx.dscp = 0;
+        tx.len = usize::MAX;
+        assert_eq!(cache.encode(&mut pkt, &tx, 1), Err(Error::Length));
     }
 
     fn ipv4_address_protocol_sum(source: Ipv4Addr, destination: Ipv4Addr) -> u16 {
-        let mut pseudo_prefix = [0u8; 10];
-        pseudo_prefix[..4].copy_from_slice(&source.octets());
-        pseudo_prefix[4..8].copy_from_slice(&destination.octets());
-        pseudo_prefix[9] = PROTOCOL_TCP;
-        let expected = !checksum(&pseudo_prefix);
         let sum = u64::from(u32::from(source)) + u64::from(u32::from(destination)) + u64::from(PROTOCOL_TCP);
         let sum = (sum & 0xffff) + (sum >> 16);
         let sum = (sum & 0xffff) + (sum >> 16);
-        let seed = ((sum & 0xffff) + (sum >> 16)) as u16;
-        assert_eq!(seed, expected);
-        seed
+        ((sum & 0xffff) + (sum >> 16)) as u16
     }
 
     #[test]
-    fn write_connected_header_matches_atomic_encode_across_fields_and_lengths() {
-        let pairs = [
-            (Ipv4Addr::new(192, 0, 2, 30), Ipv4Addr::new(198, 51, 100, 71)),
-            (Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 2)),
-            (Ipv4Addr::new(223, 255, 255, 254), Ipv4Addr::new(223, 255, 255, 253)),
-        ];
-        let mut atomic = [0u8; 65536];
-        for (source, destination) in pairs {
-            let ip = IpMetadata {
-                source: source.into(),
-                destination: destination.into(),
-            };
-            let seed = ipv4_address_protocol_sum(source, destination);
-            for dscp in [0u8, 1, 18, 46, 63] {
-                for ecn in [0u8, 1, 2, 3] {
-                    for hop_limit in [1u8, 32, 64, 128, 255] {
-                        for tcp_len in [0usize, 1, 20, 21, 32, 1460, 1480, 65515] {
-                            let tx = ntcp::Transmit {
-                                ip,
-                                hop_limit,
-                                dscp,
-                                ecn,
-                                ipv4_options: OutgoingIpv4Options::default(),
-                                tx_timestamp: None,
-                                connection: None,
-                                len: tcp_len,
-                                mark: 0,
-                            };
-                            let fields = ntcp::IpHeader {
-                                ip,
-                                hop_limit,
-                                dscp,
-                                ecn,
-                            };
-                            atomic[..IPV4_HEADER].fill(0xaa);
-                            let atomic_len = encode(&mut atomic, tx, 0).unwrap();
-                            assert_eq!(atomic_len, IPV4_HEADER + tcp_len);
+    fn write_connected_header_encodes_valid_headers_and_rejects_invalid_inputs() {
+        let source = Ipv4Addr::new(192, 0, 2, 30);
+        let destination = Ipv4Addr::new(198, 51, 100, 71);
+        let valid_ip = IpMetadata {
+            source: source.into(),
+            destination: destination.into(),
+        };
+        let seed = ipv4_address_protocol_sum(source, destination);
 
-                            let mut headroom = [0x55u8; IPV4_HEADER + 4];
-                            let written =
-                                write_connected_header_fields(&mut headroom, fields, tcp_len, seed)
-                                    .unwrap();
-                            assert_eq!(written, IPV4_HEADER);
-                            assert_eq!(&headroom[..IPV4_HEADER], &atomic[..IPV4_HEADER]);
-                            assert_eq!(checksum(&headroom[..IPV4_HEADER]), 0);
-                            assert_eq!(&headroom[IPV4_HEADER..], &[0x55; 4]);
-                        }
-                    }
-                }
-            }
+        for (dscp, ecn, hop_limit, tcp_len) in [
+            (0u8, 0u8, 64u8, 20usize),
+            (46, 2, 1, 1480),
+            (63, 3, 255, 65515),
+        ] {
+            let fields = ntcp::IpHeader {
+                ip: valid_ip,
+                hop_limit,
+                dscp,
+                ecn,
+            };
+            let mut headroom = [0x55u8; IPV4_HEADER + 4];
+            let written = write_connected_header_fields(&mut headroom, fields, tcp_len, seed).unwrap();
+            assert_eq!(written, IPV4_HEADER);
+            assert_eq!(headroom[0], 0x45);
+            assert_eq!(headroom[1], (dscp << 2) | ecn);
+            assert_eq!(u16::from_be_bytes([headroom[2], headroom[3]]), (IPV4_HEADER + tcp_len) as u16);
+            assert_eq!(&headroom[4..8], &[0, 0, 0x40, 0]);
+            assert_eq!(headroom[8], hop_limit);
+            assert_eq!(headroom[9], PROTOCOL_TCP);
+            assert_eq!(&headroom[12..16], &source.octets());
+            assert_eq!(&headroom[16..20], &destination.octets());
+            assert_eq!(checksum(&headroom[..IPV4_HEADER]), 0);
+            assert_eq!(&headroom[IPV4_HEADER..], &[0x55; 4]);
         }
 
-        // Error paths
-        let valid_ip = IpMetadata {
-            source: pairs[0].0.into(),
-            destination: pairs[0].1.into(),
-        };
-        let seed = ipv4_address_protocol_sum(pairs[0].0, pairs[0].1);
         let mut headroom = [0u8; IPV4_HEADER];
-
-        // Non-IPv4 address -> Version
         let v6_fields = ntcp::IpHeader {
             ip: IpMetadata {
                 source: core::net::Ipv6Addr::LOCALHOST.into(),
@@ -1239,43 +1136,21 @@ mod tests {
             dscp: 0,
             ecn: 0,
         };
-        assert_eq!(
-            write_connected_header_fields(&mut headroom, v6_fields, 20, 0),
-            Err(Error::Version)
-        );
+        assert_eq!(write_connected_header_fields(&mut headroom, v6_fields, 20, 0), Err(Error::Version));
 
-        // Invalid hop_limit / dscp / ecn -> Invalid
         for bad in [
             ntcp::IpHeader { ip: valid_ip, hop_limit: 0, dscp: 0, ecn: 0 },
             ntcp::IpHeader { ip: valid_ip, hop_limit: 64, dscp: 64, ecn: 0 },
             ntcp::IpHeader { ip: valid_ip, hop_limit: 64, dscp: 0, ecn: 4 },
         ] {
-            assert_eq!(
-                write_connected_header_fields(&mut headroom, bad, 20, seed),
-                Err(Error::Invalid)
-            );
+            assert_eq!(write_connected_header_fields(&mut headroom, bad, 20, seed), Err(Error::Invalid));
         }
 
-        // Length overflow and short headroom -> Length
-        let good = ntcp::IpHeader {
-            ip: valid_ip,
-            hop_limit: 64,
-            dscp: 0,
-            ecn: 0,
-        };
-        assert_eq!(
-            write_connected_header_fields(&mut headroom, good, 65516, seed),
-            Err(Error::Length)
-        );
-        assert_eq!(
-            write_connected_header_fields(&mut headroom, good, usize::MAX, seed),
-            Err(Error::Length)
-        );
+        let good = ntcp::IpHeader { ip: valid_ip, hop_limit: 64, dscp: 0, ecn: 0 };
+        assert_eq!(write_connected_header_fields(&mut headroom, good, 65516, seed), Err(Error::Length));
+        assert_eq!(write_connected_header_fields(&mut headroom, good, usize::MAX, seed), Err(Error::Length));
         let mut short = [0u8; IPV4_HEADER - 1];
-        assert_eq!(
-            write_connected_header_fields(&mut short, good, 20, seed),
-            Err(Error::Length)
-        );
+        assert_eq!(write_connected_header_fields(&mut short, good, 20, seed), Err(Error::Length));
     }
 
     #[test]

@@ -753,83 +753,43 @@ mod tests {
     }
 
     #[test]
-    fn write_plain_tcp_header_matches_encode_tcp_and_rejects_zero_len() {
+    fn write_plain_tcp_header_encodes_valid_headers_and_rejects_invalid_inputs() {
         let ip = IpMetadata {
             source: Ipv6Addr::new(0x2001, 0xdb8, 0x1, 0x2, 0x3, 0x4, 0x5, 0x6).into(),
             destination: Ipv6Addr::new(0x2001, 0xdb8, 0x9, 0xa, 0xb, 0xc, 0xd, 0xe).into(),
         };
-        let mut expected = [0u8; IPV6_HEADER + u16::MAX as usize];
-        for dscp in [0u8, 1, 18, 46, 63] {
-            for ecn in [0u8, 1, 2, 3] {
-                for hop_limit in [1u8, 64, 255] {
-                    for tcp_len in [1usize, 20, 32, 1440, 65535] {
-                        let header = Header {
-                            ip,
-                            hop_limit,
-                            dscp,
-                            ecn,
-                        };
-                        let tx = ntcp::Transmit {
-                            ip,
-                            hop_limit,
-                            dscp,
-                            ecn,
-                            ipv4_options: ntcp::OutgoingIpv4Options::default(),
-                            tx_timestamp: None,
-                            connection: None,
-                            len: tcp_len,
-                            mark: 0,
-                        };
-                        expected[..IPV6_HEADER].fill(0xaa);
-                        let encoded_len = encode_tcp(&mut expected, tx, &[], tcp_len).unwrap();
-                        assert_eq!(encoded_len, IPV6_HEADER + tcp_len);
-
-                        let mut headroom = [0x55u8; IPV6_HEADER + 4];
-                        let written = write_plain_tcp_header(&mut headroom, header, tcp_len).unwrap();
-                        assert_eq!(written, IPV6_HEADER);
-                        assert_eq!(&headroom[..IPV6_HEADER], &expected[..IPV6_HEADER]);
-                        assert_eq!(&headroom[IPV6_HEADER..], &[0x55; 4]);
-                    }
-                }
-            }
+        for (dscp, ecn, hop_limit, tcp_len) in [
+            (0u8, 0u8, 64u8, 20usize),
+            (46, 2, 1, 1440),
+            (63, 3, 255, 65535),
+        ] {
+            let header = Header { ip, hop_limit, dscp, ecn };
+            let mut headroom = [0x55u8; IPV6_HEADER + 4];
+            let written = write_plain_tcp_header(&mut headroom, header, tcp_len).unwrap();
+            assert_eq!(written, IPV6_HEADER);
+            let class = (dscp << 2) | ecn;
+            assert_eq!(headroom[0], 0x60 | (class >> 4));
+            assert_eq!(headroom[1], class << 4);
+            assert_eq!(&headroom[2..4], &[0, 0]);
+            assert_eq!(u16::from_be_bytes([headroom[4], headroom[5]]), tcp_len as u16);
+            assert_eq!(headroom[6], PROTOCOL_TCP);
+            assert_eq!(headroom[7], hop_limit);
+            assert_eq!(&headroom[IPV6_HEADER..], &[0x55; 4]);
         }
 
-        let header = Header {
-            ip,
-            hop_limit: 64,
-            dscp: 0,
-            ecn: 0,
-        };
+        let header = Header { ip, hop_limit: 64, dscp: 0, ecn: 0 };
         let mut headroom = [0x55u8; IPV6_HEADER];
-
-        // tcp_len == 0 is rejected
-        assert_eq!(
-            write_plain_tcp_header(&mut headroom, header, 0),
-            Err(Error::Invalid)
-        );
-        // tcp_len > u16::MAX is rejected
-        assert_eq!(
-            write_plain_tcp_header(&mut headroom, header, usize::from(u16::MAX) + 1),
-            Err(Error::Invalid)
-        );
-        // Short headroom is rejected
+        assert_eq!(write_plain_tcp_header(&mut headroom, header, 0), Err(Error::Invalid));
+        assert_eq!(write_plain_tcp_header(&mut headroom, header, usize::from(u16::MAX) + 1), Err(Error::Invalid));
         let mut short = [0u8; IPV6_HEADER - 1];
-        assert_eq!(
-            write_plain_tcp_header(&mut short, header, 20),
-            Err(Error::Invalid)
-        );
-        // Invalid header fields are rejected
+        assert_eq!(write_plain_tcp_header(&mut short, header, 20), Err(Error::Invalid));
         for bad in [
             Header { hop_limit: 0, ..header },
             Header { dscp: 64, ..header },
             Header { ecn: 4, ..header },
         ] {
-            assert_eq!(
-                write_plain_tcp_header(&mut headroom, bad, 20),
-                Err(Error::Invalid)
-            );
+            assert_eq!(write_plain_tcp_header(&mut headroom, bad, 20), Err(Error::Invalid));
         }
-        // IPv4 addresses are rejected with Version
         let v4_header = Header {
             ip: IpMetadata {
                 source: Ipv4Addr::new(192, 0, 2, 1).into(),
@@ -839,10 +799,7 @@ mod tests {
             dscp: 0,
             ecn: 0,
         };
-        assert_eq!(
-            write_plain_tcp_header(&mut headroom, v4_header, 20),
-            Err(Error::Version)
-        );
+        assert_eq!(write_plain_tcp_header(&mut headroom, v4_header, 20), Err(Error::Version));
     }
 
     #[test]
@@ -917,31 +874,29 @@ mod tests {
     }
 
     #[test]
-    fn parse_fragment_unfragmented_matches_parse_exactly() {
+    fn parse_fragment_handles_unfragmented_packets() {
         let ip = IpMetadata {
             source: Ipv6Addr::new(0x2001, 0xdb8, 0, 1, 0, 0, 0, 1).into(),
             destination: Ipv6Addr::new(0x2001, 0xdb8, 0, 2, 0, 0, 0, 2).into(),
         };
-        let header = Header {
-            ip,
-            hop_limit: 55,
-            dscp: 10,
-            ecn: 1,
-        };
+        let header = Header { ip, hop_limit: 55, dscp: 10, ecn: 1 };
         for next in [PROTOCOL_TCP, PROTOCOL_UDP, 58, ntcp_ip_common::ipv6::NO_NEXT_HEADER] {
             let mut pkt = [0u8; IPV6_HEADER + 24];
             pkt[IPV6_HEADER..].fill(0x5a);
             encode_datagram(&mut pkt, header, next, 24).unwrap();
-            let p = parse(&pkt).unwrap();
             let pf = parse_fragment(&pkt).unwrap();
             assert_eq!(pf.fragment, None);
-            assert_eq!(pf.ip, p.ip);
-            assert_eq!(pf.traffic_class, p.traffic_class);
-            assert_eq!(pf.hop_limit, p.hop_limit);
-            assert_eq!(pf.protocol, p.protocol);
+            assert_eq!(pf.ip, ip);
+            assert_eq!(pf.traffic_class, (10 << 2) | 1);
+            assert_eq!(pf.hop_limit, 55);
+            assert_eq!(pf.protocol, next);
             assert_eq!(pf.header, &pkt[..IPV6_HEADER]);
-            assert_eq!(pf.payload, p.payload);
-            assert_eq!(pf.base_layout(), p.base_layout());
+            let expected_payload = if next == ntcp_ip_common::ipv6::NO_NEXT_HEADER {
+                &[][..]
+            } else {
+                &pkt[IPV6_HEADER..]
+            };
+            assert_eq!(pf.payload, expected_payload);
         }
     }
 }

@@ -145,7 +145,6 @@ fn udp_quotes_at_every_truncation_length() {
         let udp = udp_packet(v6, 1200, Default::default());
         let wire_sum = u16::from_be_bytes([udp[header + 6], udp[header + 7]]);
         assert_ne!(wire_sum, 0);
-        let mut accepted = 0;
         for cut in 0..=udp.len() {
             let result = decode_icmp_quote(&ptb(v6, &udp[..cut]));
             if cut < header + 8 {
@@ -174,7 +173,6 @@ fn udp_quotes_at_every_truncation_length() {
                 decode_icmp(&ptb(v6, &udp[..cut])).unwrap_err(),
                 Error::Quote
             );
-            accepted += 1;
         }
         // Quote cannot exceed the original packet.
         let mut long = udp.clone();
@@ -182,10 +180,6 @@ fn udp_quotes_at_every_truncation_length() {
         assert_eq!(
             decode_icmp_quote(&ptb(v6, &long)).unwrap_err(),
             Error::Quote
-        );
-        println!(
-            "v6={v6}: UDP quotes accepted for {accepted} of {} cuts",
-            udp.len() + 1
         );
     }
 }
