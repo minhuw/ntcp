@@ -4,7 +4,7 @@ use ntcp_io::{
 };
 use ntcp_io_dpdk::{Eal, HostedQueue, Port, PortConfig};
 use ntcp_native::{
-    BlockReason, Error, EthernetNextHop, FastPathExitReason, FastPathReadyEvent,
+    BlockReason, Error, EthernetNextHop, FastPathExitReason,
     FastPathRxFallbackReason, Link, Network, NetworkConfig, ReadOutcome, WorkBudget, WriteOptions,
 };
 use std::{
@@ -216,25 +216,14 @@ fn make_network_cfg(addr: &str, mtu: u32, side: u8) -> NetworkConfig {
     cfg
 }
 
-fn drive_both_fast(
+fn drive_both(
     now: u64,
     a: &mut Network<FastCrossQueue>,
     b: &mut Network<FastCrossQueue>,
-    ready_a: &mut [FastPathReadyEvent; 16],
-    ready_b: &mut [FastPathReadyEvent; 16],
     budget: WorkBudget,
-) -> (usize, usize) {
-    let sa = a.drive_fast_path(now, 16, ready_a).unwrap();
-    a.finish_fast_path_rx_burst().unwrap();
-    let _ = a
-        .drive(now, WorkBudget::new(0, budget.transmit, budget.timers, budget.reclaim))
-        .unwrap();
-    let sb = b.drive_fast_path(now, 16, ready_b).unwrap();
-    b.finish_fast_path_rx_burst().unwrap();
-    let _ = b
-        .drive(now, WorkBudget::new(0, budget.transmit, budget.timers, budget.reclaim))
-        .unwrap();
-    (sa.fast_ready, sb.fast_ready)
+) {
+    a.drive(now, budget).unwrap();
+    b.drive(now, budget).unwrap();
 }
 
 #[test]
@@ -321,8 +310,6 @@ fn dpdk_mtu_9000_bidirectional_fast_path(eal: &'static Eal) {
     let cid = client.connect("10.88.0.2:9300".parse().unwrap()).unwrap();
     let budget = WorkBudget::new(64, 64, 64, 64);
     let mut now = 0u64;
-    let mut ready_c = [FastPathReadyEvent::EMPTY; 16];
-    let mut ready_s = [FastPathReadyEvent::EMPTY; 16];
 
     // Complete 3-way handshake.
     let sid = loop {
@@ -353,17 +340,17 @@ fn dpdk_mtu_9000_bidirectional_fast_path(eal: &'static Eal) {
         client.try_write(cid, b"w", WriteOptions::default()).unwrap();
         now += 1_000;
         client.push(cid, now).unwrap();
-        let _ = drive_both_fast(now, &mut client, &mut server, &mut ready_c, &mut ready_s, budget);
+        drive_both(now, &mut client, &mut server, budget);
         let _ = server.try_read_len(sid, &mut warmup_buf);
 
         server.try_write(sid, b"k", WriteOptions::default()).unwrap();
         now += 1_000;
         server.push(sid, now).unwrap();
-        let _ = drive_both_fast(now, &mut client, &mut server, &mut ready_c, &mut ready_s, budget);
+        drive_both(now, &mut client, &mut server, budget);
         let _ = client.try_read_len(cid, &mut warmup_buf);
 
         now += 50_000;
-        let _ = drive_both_fast(now, &mut client, &mut server, &mut ready_c, &mut ready_s, budget);
+        drive_both(now, &mut client, &mut server, budget);
     }
     assert_eq!(client.fast_path_stats().active_flows, 1, "client must graduate onto fast path");
     assert_eq!(server.fast_path_stats().active_flows, 1, "server must graduate onto fast path");
@@ -412,39 +399,31 @@ fn dpdk_mtu_9000_bidirectional_fast_path(eal: &'static Eal) {
             server_accepted_writes += 1;
         }
 
-        let sc = client.drive_fast_path(now, 16, &mut ready_c).unwrap();
-        client_fast_rx_hits += sc.fast_ready;
-        for ev in &ready_c[..sc.fast_ready] {
-            client_max_fast_rx_bytes = client_max_fast_rx_bytes.max(usize::from(ev.payload_len));
-        }
+        client.drive(now, budget).unwrap();
         loop {
             match client.try_read_len(cid, &mut out) {
-                Ok(n) if n > 0 => got_c.extend_from_slice(&out[..n]),
+                Ok(n) if n > 0 => {
+                    client_fast_rx_hits += 1;
+                    client_max_fast_rx_bytes = client_max_fast_rx_bytes.max(n);
+                    got_c.extend_from_slice(&out[..n]);
+                }
                 Ok(_) | Err(Error::WouldBlock(BlockReason::Receive)) => break,
                 Err(e) => panic!("client read failed: {e:?}"),
             }
         }
-        client.finish_fast_path_rx_burst().unwrap();
-        client
-            .drive(now, WorkBudget::new(0, budget.transmit, budget.timers, budget.reclaim))
-            .unwrap();
 
-        let ss = server.drive_fast_path(now, 16, &mut ready_s).unwrap();
-        server_fast_rx_hits += ss.fast_ready;
-        for ev in &ready_s[..ss.fast_ready] {
-            server_max_fast_rx_bytes = server_max_fast_rx_bytes.max(usize::from(ev.payload_len));
-        }
+        server.drive(now, budget).unwrap();
         loop {
             match server.try_read_len(sid, &mut out) {
-                Ok(n) if n > 0 => got_s.extend_from_slice(&out[..n]),
+                Ok(n) if n > 0 => {
+                    server_fast_rx_hits += 1;
+                    server_max_fast_rx_bytes = server_max_fast_rx_bytes.max(n);
+                    got_s.extend_from_slice(&out[..n]);
+                }
                 Ok(_) | Err(Error::WouldBlock(BlockReason::Receive)) => break,
                 Err(e) => panic!("server read failed: {e:?}"),
             }
         }
-        server.finish_fast_path_rx_burst().unwrap();
-        server
-            .drive(now, WorkBudget::new(0, budget.transmit, budget.timers, budget.reclaim))
-            .unwrap();
 
         if got_s.len() == c_to_s.len() && got_c.len() == s_to_c.len() {
             break;

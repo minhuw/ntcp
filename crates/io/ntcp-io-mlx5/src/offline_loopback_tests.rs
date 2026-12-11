@@ -6,7 +6,7 @@
 //! timestamps, and Wait-on-Time scheduled TX — with zero real hardware required.
 
 use ntcp_io::{
-    ClockDescriptor, ClockDomain, PacketIo, RX_BURST_MAX, TimestampPoint, TimestampUnit,
+    ClockDescriptor, ClockDomain, PacketIo, TimestampPoint, TimestampUnit,
     TransmitTime, TxCompletion, TxOutcome, TxTimestampRequest,
 };
 use crate::{
@@ -30,7 +30,7 @@ use crate::{
     },
 };
 use ntcp_native::{
-    CallerTimebase, EthernetNextHop, Event, FastPathReadyEvent, Link, Network, NetworkConfig,
+    CallerTimebase, EthernetNextHop, Event, Link, Network, NetworkConfig,
     ReadOutcome, WorkBudget, WriteOptions,
 };
 use std::{
@@ -786,7 +786,6 @@ fn end_to_end_tcp_handshake_fast_path_burst_rx_and_in_place_tx() {
 
     // Exchange 16 small RPC echoes (64 B, fits `tx_inline_max` -> in-place SQ eMPW TX)
     // plus 4 medium echoes (600 B, > `tx_inline_max = 256` -> clean fallback to bounce/copy_staged!).
-    let mut fast_ready = [FastPathReadyEvent::EMPTY; RX_BURST_MAX];
     let mut buf = vec![0u8; 4096];
 
     for round in 0..20usize {
@@ -795,19 +794,10 @@ fn end_to_end_tcp_handshake_fast_path_burst_rx_and_in_place_tx() {
             .map(|i| ((round * 31 + i * 7) & 0xff) as u8)
             .collect();
 
-        // Client sends request (via fast-path TX when graduated, else try_write).
-        if client
-            .try_write_fast_path(client_conn, &payload, now)
-            .is_none()
-        {
-            assert_eq!(
-                client
-                    .try_write(client_conn, &payload, WriteOptions::default())
-                    .unwrap()
-                    .accepted,
-                msg_len
-            );
-        }
+        let (accepted, _) = client
+            .write_turn(client_conn, &payload, true, || now)
+            .unwrap();
+        assert_eq!(accepted, msg_len);
 
         let mut received = Vec::with_capacity(msg_len);
         for _ in 0..20 {
@@ -815,41 +805,18 @@ fn end_to_end_tcp_handshake_fast_path_burst_rx_and_in_place_tx() {
             client.drive(now, budget).unwrap();
             pump_wire(&mut client, &mut client_mem, &mut server, &mut server_mem, false);
 
-            // Server runs burst fast-path RX + in-place fast-path TX echo!
-            let summary = server
-                .drive_fast_path(now, RX_BURST_MAX, &mut fast_ready)
-                .unwrap();
-            for r in &fast_ready[..summary.fast_ready] {
-                if let Some(n) = server.try_read_fast_rx(r.conn_id, &mut buf)
-                    && server
-                        .try_write_fast_path(r.conn_id, &buf[..n], now)
-                        .is_none()
-                {
-                    assert_eq!(
-                        server
-                            .try_write(r.conn_id, &buf[..n], WriteOptions::default())
-                            .unwrap()
-                            .accepted,
-                        n
-                    );
+            // Server runs transparent fast-path burst RX + in-place fast-path TX echo.
+            server.drive(now, budget).unwrap();
+            while let Ok(ReadOutcome::Data { len, .. }) = server.try_read(server_conn, &mut buf) {
+                if len == 0 {
+                    break;
                 }
+                let (echoed, _) = server
+                    .write_turn(server_conn, &buf[..len], true, || now)
+                    .unwrap();
+                assert_eq!(echoed, len);
             }
-            server.finish_fast_path_rx_burst().unwrap();
-            if summary.slow_work_pending || summary.slow_packets > 0 {
-                server.drive(now, budget).unwrap();
-                if let Ok(ReadOutcome::Data { len, .. }) = server.try_read(server_conn, &mut buf)
-                    && len > 0
-                {
-                    assert_eq!(
-                        server
-                            .try_write(server_conn, &buf[..len], WriteOptions::default())
-                            .unwrap()
-                            .accepted,
-                        len
-                    );
-                }
-                let _ = server.drain_events(&mut evs);
-            }
+            let _ = server.drain_events(&mut evs);
 
             pump_wire(&mut client, &mut client_mem, &mut server, &mut server_mem, false);
             client.drive(now, budget).unwrap();
@@ -866,6 +833,8 @@ fn end_to_end_tcp_handshake_fast_path_burst_rx_and_in_place_tx() {
         }
         assert_eq!(received, payload, "echo mismatch on round {round}");
     }
+
+    assert!(server.fast_path_stats().tx_fast_writes > 0);
 
     // Verify TX completions advanced via Counter, eMPW + inline + bounce paths all ran!
     assert!(client.backend().tx_submissions_completed() > 0);

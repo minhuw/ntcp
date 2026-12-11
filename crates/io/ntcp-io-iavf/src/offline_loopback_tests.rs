@@ -10,7 +10,7 @@
 //! Legacy (RXDID 1) writebacks, splitting frames larger than one RX buffer
 //! across `EOF = 0` descriptor chains.
 
-use ntcp_io::{ClockCalibration, ClockDomain, PacketIo, RX_BURST_MAX, TimestampUnit, TxCompletion};
+use ntcp_io::{ClockCalibration, ClockDomain, PacketIo, TimestampUnit, TxCompletion};
 use crate::{
     DeviceGeneration, HostedQueue, Iavf, IavfConfig, IavfDevice, Port, PortConfig,
     RXDID_COMMS_OVS_1, RXDID_LEGACY_32B, RxDescriptorFormat,
@@ -46,7 +46,7 @@ use crate::{
     },
 };
 use ntcp_native::{
-    CallerTimebase, ConnId, EthernetNextHop, Event, FastPathReadyEvent, Link, Network,
+    CallerTimebase, ConnId, EthernetNextHop, Event, Link, Network,
     NetworkConfig, ReadOutcome, WorkBudget, WriteOptions,
 };
 use std::{
@@ -1288,61 +1288,27 @@ fn e2e_handshake_fast_path_burst_rx_and_in_place_tx() {
         true,
     );
 
-    let mut fast_ready = [FastPathReadyEvent::EMPTY; RX_BURST_MAX];
     let mut buf = vec![0u8; 4096];
     let mut evs = [Event::NetworkStopped; 32];
-    let mut fast_rx_events = 0usize;
     for round in 0..24usize {
         let len = if round < 18 { 64 } else { 1200 };
         let payload = pattern(len, round);
-        if client.try_write_fast_path(cconn, &payload, now).is_none() {
-            assert_eq!(
-                client
-                    .try_write(cconn, &payload, WriteOptions::default())
-                    .unwrap()
-                    .accepted,
-                len
-            );
-        }
+        let (accepted, _) = client.write_turn(cconn, &payload, true, || now).unwrap();
+        assert_eq!(accepted, len);
         let mut received = Vec::with_capacity(len);
         for _ in 0..30 {
             now += 500_000;
             client.drive(now, BUDGET).unwrap();
             pump(&client, &mut cs, &server, &mut ss);
-            let summary = server
-                .drive_fast_path(now, RX_BURST_MAX, &mut fast_ready)
-                .unwrap();
-            fast_rx_events += summary.fast_ready;
-            for r in &fast_ready[..summary.fast_ready] {
-                if let Some(n) = server.try_read_fast_rx(r.conn_id, &mut buf)
-                    && server
-                        .try_write_fast_path(r.conn_id, &buf[..n], now)
-                        .is_none()
-                {
-                    assert_eq!(
-                        server
-                            .try_write(r.conn_id, &buf[..n], WriteOptions::default())
-                            .unwrap()
-                            .accepted,
-                        n
-                    );
+            server.drive(now, BUDGET).unwrap();
+            while let Ok(ReadOutcome::Data { len, .. }) = server.try_read(sconn, &mut buf) {
+                if len == 0 {
+                    break;
                 }
+                let (echoed, _) = server.write_turn(sconn, &buf[..len], true, || now).unwrap();
+                assert_eq!(echoed, len);
             }
-            server.finish_fast_path_rx_burst().unwrap();
-            if summary.slow_work_pending || summary.slow_packets > 0 {
-                server.drive(now, BUDGET).unwrap();
-                while let Ok(ReadOutcome::Data { len, .. }) = server.try_read(sconn, &mut buf) {
-                    if len == 0 {
-                        break;
-                    }
-                    let echoed = server
-                        .try_write(sconn, &buf[..len], WriteOptions::default())
-                        .unwrap()
-                        .accepted;
-                    assert_eq!(echoed, len);
-                }
-                let _ = server.drain_events(&mut evs);
-            }
+            let _ = server.drain_events(&mut evs);
             pump(&client, &mut cs, &server, &mut ss);
             client.drive(now, BUDGET).unwrap();
             let _ = client.drain_events(&mut evs);
@@ -1361,8 +1327,8 @@ fn e2e_handshake_fast_path_burst_rx_and_in_place_tx() {
 
     let st = server.fast_path_stats();
     assert!(
-        fast_rx_events > 0,
-        "fast-path burst RX must deliver ready events"
+        st.graduations > 0,
+        "server connection must graduate onto transparent fast path"
     );
     assert!(
         st.tx_fast_wire_packets > 0,
@@ -1495,7 +1461,6 @@ fn jumbo_transfer(server_rx_buf: u16) -> (SimNic, SimNic, Network<Iavf<Arc<MockB
     let mut sent = 0usize;
     let mut received = Vec::with_capacity(payload.len());
     let mut buf = vec![0u8; 64 * 1024];
-    let mut fast_ready = [FastPathReadyEvent::EMPTY; RX_BURST_MAX];
     let mut evs = [Event::NetworkStopped; 32];
     let mut fast_rx_bytes = 0usize;
 
@@ -1521,27 +1486,15 @@ fn jumbo_transfer(server_rx_buf: u16) -> (SimNic, SimNic, Network<Iavf<Arc<MockB
         client.drive(now, BUDGET).unwrap();
         pump(&client, &mut cs, &server, &mut ss);
 
-        let summary = server
-            .drive_fast_path(now, RX_BURST_MAX, &mut fast_ready)
-            .unwrap();
-        for r in &fast_ready[..summary.fast_ready] {
-            while let Some(n) = server.try_read_fast_rx(r.conn_id, &mut buf) {
-                if n == 0 {
-                    break;
-                }
-                fast_rx_bytes += n;
-                received.extend_from_slice(&buf[..n]);
+        server.drive(now, BUDGET).unwrap();
+        while let Ok(ReadOutcome::Data { len, .. }) = server.try_read(sconn, &mut buf) {
+            if len == 0 {
+                break;
             }
-        }
-        server.finish_fast_path_rx_burst().unwrap();
-        if summary.slow_work_pending || summary.slow_packets > 0 {
-            server.drive(now, BUDGET).unwrap();
-            while let Ok(ReadOutcome::Data { len, .. }) = server.try_read(sconn, &mut buf) {
-                if len == 0 {
-                    break;
-                }
-                received.extend_from_slice(&buf[..len]);
+            if server.fast_path_stats().active_flows > 0 {
+                fast_rx_bytes += len;
             }
+            received.extend_from_slice(&buf[..len]);
         }
         pump(&client, &mut cs, &server, &mut ss);
         let _ = client.drain_events(&mut evs);
@@ -1725,48 +1678,26 @@ fn e2e_e810_port_boot_flex22_fdir_mark_to_ntcp() {
 
     // RPC rounds through the server fast path: ntcp installs an FDIR mark
     // for the graduated connection and demuxes on `RxBurstSlot::fdir_mark`.
-    let mut fast_ready = [FastPathReadyEvent::EMPTY; RX_BURST_MAX];
     let mut buf = vec![0u8; 4096];
     let mut evs = [Event::NetworkStopped; 32];
     for round in 0..16usize {
         let payload = pattern(96, round);
-        if client.try_write_fast_path(cconn, &payload, now).is_none() {
-            client
-                .try_write(cconn, &payload, WriteOptions::default())
-                .unwrap();
-        }
+        let (accepted, _) = client.write_turn(cconn, &payload, true, || now).unwrap();
+        assert_eq!(accepted, payload.len());
         let mut received = Vec::new();
         for _ in 0..30 {
             now += 500_000;
             client.drive(now, BUDGET).unwrap();
             pump(&client, &mut cs, &server, &mut ss);
-            let summary = server
-                .drive_fast_path(now, RX_BURST_MAX, &mut fast_ready)
-                .unwrap();
-            for r in &fast_ready[..summary.fast_ready] {
-                if let Some(n) = server.try_read_fast_rx(r.conn_id, &mut buf)
-                    && server
-                        .try_write_fast_path(r.conn_id, &buf[..n], now)
-                        .is_none()
-                {
-                    server
-                        .try_write(r.conn_id, &buf[..n], WriteOptions::default())
-                        .unwrap();
+            server.drive(now, BUDGET).unwrap();
+            while let Ok(ReadOutcome::Data { len, .. }) = server.try_read(sconn, &mut buf) {
+                if len == 0 {
+                    break;
                 }
+                let (echoed, _) = server.write_turn(sconn, &buf[..len], true, || now).unwrap();
+                assert_eq!(echoed, len);
             }
-            server.finish_fast_path_rx_burst().unwrap();
-            if summary.slow_work_pending || summary.slow_packets > 0 {
-                server.drive(now, BUDGET).unwrap();
-                while let Ok(ReadOutcome::Data { len, .. }) = server.try_read(sconn, &mut buf) {
-                    if len == 0 {
-                        break;
-                    }
-                    server
-                        .try_write(sconn, &buf[..len], WriteOptions::default())
-                        .unwrap();
-                }
-                let _ = server.drain_events(&mut evs);
-            }
+            let _ = server.drain_events(&mut evs);
             pump(&client, &mut cs, &server, &mut ss);
             client.drive(now, BUDGET).unwrap();
             let _ = client.drain_events(&mut evs);
