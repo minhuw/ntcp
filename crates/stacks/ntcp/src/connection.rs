@@ -1625,6 +1625,19 @@ pub(crate) struct Connection {
     // test can compare a twin connection that takes the single-segment one.
     #[cfg(test)]
     general_plan_only: bool,
+    // Records which fail-closed abort route in `fast_path_sync_from_hot` fired,
+    // if any, so unit tests can assert exact route attribution without changing
+    // production codegen.
+    #[cfg(test)]
+    last_fast_path_rewind_abort_route: Option<FastPathRewindAbortRoute>,
+}
+
+#[cfg(test)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) enum FastPathRewindAbortRoute {
+    DeltaUnderflow,
+    ReceiveNextMismatch,
+    ResetStartRefused,
 }
 
 #[cfg(test)]
@@ -2192,6 +2205,8 @@ impl Connection {
             local_tx: with_local_tx.then(TxPool::heap_default),
             #[cfg(test)]
             general_plan_only: false,
+            #[cfg(test)]
+            last_fast_path_rewind_abort_route: None,
         };
         let mut connection = Box::write(storage, connection);
         connection.refresh_managed_ip_payload_budget();
@@ -19168,9 +19183,18 @@ impl Connection {
         //    across arbitrary >= 2 GiB / >= 4 GiB fast-path wraps without
         //    modular sign-flip false positives or 4 GiB false negatives), OR
         // 3. cold `self.receive` is non-empty / refused `reset_start`.
+        #[cfg(test)]
+        {
+            self.last_fast_path_rewind_abort_route = None;
+        }
         let hot_rcv_nxt = Seq(hot.rcv_nxt);
         let tx_sent_delta = tx_acked_delta.saturating_add(u64::from(hot.flight_bytes()));
         let Some(rx_bytes_delta) = rx_bytes_delta else {
+            #[cfg(test)]
+            {
+                self.last_fast_path_rewind_abort_route =
+                    Some(FastPathRewindAbortRoute::DeltaUnderflow);
+            }
             self.fast_path_advance_snd_nxt_for_abort(Seq(hot.snd_nxt), tx_sent_delta);
             self.abort();
             return false;
@@ -19178,6 +19202,20 @@ impl Connection {
         if self.receive.next() != Seq(enter_rcv_nxt)
             || self.receive.reset_start(hot_rcv_nxt).is_err()
         {
+            #[cfg(test)]
+            {
+                // `reset_start` returns `Err` without mutating `self.receive`,
+                // so `self.receive.next() != Seq(enter_rcv_nxt)` still holds iff
+                // the LHS short-circuited (Route 2); otherwise `reset_start`
+                // refused (Route 3).
+                self.last_fast_path_rewind_abort_route = Some(
+                    if self.receive.next() != Seq(enter_rcv_nxt) {
+                        FastPathRewindAbortRoute::ReceiveNextMismatch
+                    } else {
+                        FastPathRewindAbortRoute::ResetStartRefused
+                    },
+                );
+            }
             self.fast_path_advance_snd_nxt_for_abort(Seq(hot.snd_nxt), tx_sent_delta);
             self.abort();
             return false;
@@ -20092,6 +20130,18 @@ impl Connection {
     #[cfg(test)]
     pub(crate) fn fast_path_test_rack_reordering_seen(&self) -> bool {
         self.rack.reordering_seen_for_test()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fast_path_test_last_rewind_abort_route(
+        &self,
+    ) -> Option<FastPathRewindAbortRoute> {
+        self.last_fast_path_rewind_abort_route
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fast_path_test_reset_start_predicates(&self) -> (usize, usize, bool, bool, bool) {
+        self.receive.reset_start_predicates()
     }
 
     #[cfg(all(test, debug_assertions))]

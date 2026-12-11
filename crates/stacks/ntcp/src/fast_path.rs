@@ -6011,6 +6011,7 @@ mod tests {
 
     use crate::{
         ConnectionConfig, EndpointConfig, IpMetadata, State,
+        connection::FastPathRewindAbortRoute,
         seq::Seq,
         wire::{self, ACK, FIN, Header, Options, PSH},
     };
@@ -15394,7 +15395,8 @@ mod tests {
 
     #[test]
     fn fast_path_sync_from_hot_fails_closed_on_backward_or_refused_reset_start() {
-        // --- Case 1: Empty cold receive queue with `cold.receive.next() > hot.rcv_nxt` ---
+        // --- Case 1 (Route 1 — DeltaUnderflow): Empty cold receive queue with
+        //     `hot.rcv_nxt` behind `enter_rcv_nxt` (`rx_bytes_delta_checked == None`) ---
         {
             let (_client, mut server, _cid, sid, mut now) = establish_pair(true, false);
             let slot = sid.index() as u32;
@@ -15420,9 +15422,17 @@ mod tests {
                 FastPathPipeRxOutcome::FastData { .. }
             ));
             assert!(server.fast_path_sync_to_cold_slot(slot as usize).is_some());
+            assert_eq!(
+                server.slots[sid.index()]
+                    .as_ref()
+                    .unwrap()
+                    .connection
+                    .fast_path_test_last_rewind_abort_route(),
+                None
+            );
 
-            // Re-graduate, then artificially rewind `hot.rcv_nxt` behind cold
-            // `receive.next()` (empty cold queue).
+            // Re-graduate, then artificially rewind `hot.rcv_nxt` behind
+            // `enter_rcv_nxt` (empty cold queue).
             server.fast_path_set_egress(sid, 1, 1480);
             assert!(server.fast_path_slot_hot(slot).unwrap().fast_ok());
             let (rcv_before, (read_before, total_before)) = {
@@ -15433,14 +15443,25 @@ mod tests {
                 )
             };
             assert_eq!(server.readable_bytes(sid).unwrap(), 0);
+            let rewind_before = server.drop_counts()[crate::DropReason::FastPathRxRewind];
             server.hot_fast_path[sid.index()].rcv_nxt = rcv_before.0.wrapping_sub(32);
+            let expected_rst_seq = server.hot_fast_path[sid.index()].snd_nxt;
+            assert_eq!(
+                server.fast_path_cold_meta[sid.index()]
+                    .rx_bytes_delta_checked(server.hot_fast_path[sid.index()].rcv_nxt),
+                None
+            );
 
-            // Sync MUST fail closed: abort connection, record `FastPathRxRewind`,
-            // never rewind `receive.next()`, never advance `received_read`/`total`.
+            // Sync MUST fail closed via Route 1 (`DeltaUnderflow`): abort
+            // connection, record `FastPathRxRewind`, emit live RST at
+            // `hot.snd_nxt`, never rewind `receive.next()`, never mutate totals.
             let synced = server
                 .fast_path_sync_to_cold_slot_with_reason(sid.index(), FastPathExitReason::ApiControl);
             assert!(synced.is_none());
-            assert_eq!(server.drop_counts()[crate::DropReason::FastPathRxRewind], 1);
+            assert_eq!(
+                server.drop_counts()[crate::DropReason::FastPathRxRewind] - rewind_before,
+                1
+            );
             assert!(!server.fast_path_slot_hot(slot).unwrap().fast_ok());
             assert!(!server.fast_path_slot_sync_pending(slot));
             assert!(server.fast_path_slot_is_closed(slot));
@@ -15449,20 +15470,27 @@ mod tests {
             assert_eq!(server.fast_path_live, 0);
             assert_eq!(server.state(sid).unwrap(), State::Closed);
             let conn = &server.slots[sid.index()].as_ref().unwrap().connection;
+            assert_eq!(
+                conn.fast_path_test_last_rewind_abort_route(),
+                Some(FastPathRewindAbortRoute::DeltaUnderflow)
+            );
             assert_eq!(conn.close_reason(), Some(crate::CloseReason::Aborted));
             assert_eq!(conn.fast_path_test_receive_next(), rcv_before);
             assert_eq!(conn.fast_path_test_received_counts(), (read_before, total_before));
             let tx = drain_tx(&mut server, now + 10);
             assert!(
                 tx.iter().any(|(ip, seg)| {
-                    wire::parse_unchecked(*ip, seg)
-                        .is_ok_and(|p| (p.header.flags & wire::RST) != 0)
+                    wire::parse_unchecked(*ip, seg).is_ok_and(|p| {
+                        (p.header.flags & wire::RST) != 0 && p.header.sequence == expected_rst_seq
+                    })
                 }),
-                "expected abort RST on wire after fail-closed rewind"
+                "expected abort RST at {expected_rst_seq:#x} on wire after Route 1 rewind"
             );
         }
 
-        // --- Case 2: Non-empty cold receive queue (`reset_start` refuses even forward jump) ---
+        // --- Case 2a (Route 2 — ReceiveNextMismatch): Cold receive queue advanced
+        //     `receive.next()` past stale `enter_rcv_nxt`, short-circuiting at
+        //     `self.receive.next() != Seq(enter_rcv_nxt)` before `reset_start` ---
         {
             let (_client, mut server, _cid, sid, mut now) = establish_pair(true, false);
             let slot = sid.index() as u32;
@@ -15472,7 +15500,9 @@ mod tests {
             let hot0 = *server.fast_path_slot_hot(slot).unwrap();
             assert!(server.fast_path_sync_to_cold_slot(slot as usize).is_some());
 
-            // Deliver 32 unread bytes onto the cold receive queue.
+            // Deliver 32 unread bytes onto the cold receive queue, advancing
+            // cold `receive.next()` to `hot0.rcv_nxt + 32` while `meta.enter_rcv_nxt`
+            // stays stale at `hot0.rcv_nxt`.
             now += 100;
             let cold_seg = build_client_segment(
                 hot0.rcv_nxt,
@@ -15486,6 +15516,7 @@ mod tests {
                 .input(now, client_to_server_ip(), &cold_seg)
                 .unwrap();
             assert_eq!(server.readable_bytes(sid).unwrap(), 32);
+            let _ = drain_tx(&mut server, now);
 
             let (rcv_before, (read_before, total_before)) = {
                 let conn = &server.slots[sid.index()].as_ref().unwrap().connection;
@@ -15494,19 +15525,33 @@ mod tests {
                     conn.fast_path_test_received_counts(),
                 )
             };
+            assert_eq!(rcv_before, Seq(hot0.rcv_nxt.wrapping_add(32)));
+            assert_eq!(server.fast_path_cold_meta[sid.index()].enter_rcv_nxt, hot0.rcv_nxt);
 
-            // Simulate a stale `hot` slot parked/armed while cold queue is non-empty,
-            // even with `hot.rcv_nxt >= cold.receive.next()`.
+            // Simulate a stale `hot` slot parked/armed with `enter_rcv_nxt == hot0.rcv_nxt`
+            // (32 B behind `self.receive.next()`), even with `hot.rcv_nxt` ahead of both.
+            let rewind_before = server.drop_counts()[crate::DropReason::FastPathRxRewind];
             let mut corrupt_hot = hot0;
-            corrupt_hot.rcv_nxt = rcv_before.0.wrapping_add(16);
+            let rx_abs = u64::from(hot0.rcv_nxt) + 48;
+            corrupt_hot.rcv_nxt = rx_abs as u32;
             corrupt_hot.hot_flags |= FAST_PATH_OK;
             server.hot_fast_path[sid.index()] = corrupt_hot;
+            server.fast_path_cold_meta[sid.index()].rx_wrap_hi = rx_abs & !u64::from(u32::MAX);
+            assert_eq!(
+                server.fast_path_cold_meta[sid.index()]
+                    .rx_bytes_delta_checked(server.hot_fast_path[sid.index()].rcv_nxt),
+                Some(48)
+            );
+            let expected_rst_seq = corrupt_hot.snd_nxt;
             server.record_fast_path_graduation(sid.index());
 
             let synced = server
                 .fast_path_sync_to_cold_slot_with_reason(sid.index(), FastPathExitReason::ApiControl);
             assert!(synced.is_none());
-            assert_eq!(server.drop_counts()[crate::DropReason::FastPathRxRewind], 1);
+            assert_eq!(
+                server.drop_counts()[crate::DropReason::FastPathRxRewind] - rewind_before,
+                1
+            );
             assert!(!server.fast_path_slot_hot(slot).unwrap().fast_ok());
             assert!(!server.fast_path_slot_sync_pending(slot));
             assert!(server.fast_path_slot_is_closed(slot));
@@ -15515,12 +15560,64 @@ mod tests {
             assert_eq!(server.fast_path_live, 0);
             assert_eq!(server.state(sid).unwrap(), State::Closed);
             let conn = &server.slots[sid.index()].as_ref().unwrap().connection;
+            assert_eq!(
+                conn.fast_path_test_last_rewind_abort_route(),
+                Some(FastPathRewindAbortRoute::ReceiveNextMismatch)
+            );
             assert_eq!(conn.close_reason(), Some(crate::CloseReason::Aborted));
             assert_eq!(conn.fast_path_test_receive_next(), rcv_before);
             assert_eq!(conn.fast_path_test_received_counts(), (read_before, total_before));
+            let tx = drain_tx(&mut server, now + 10);
+            assert!(
+                tx.iter().any(|(ip, seg)| {
+                    wire::parse_unchecked(*ip, seg).is_ok_and(|p| {
+                        (p.header.flags & wire::RST) != 0 && p.header.sequence == expected_rst_seq
+                    })
+                }),
+                "expected abort RST at {expected_rst_seq:#x} on wire after Route 2 mismatch"
+            );
         }
 
-        // --- Case 3: Fail-closed abort during live-flight `fast_path_inject_flights` ---
+        // --- Case 2b (Route 3 — ResetStartRefused): Non-empty cold receive queue
+        //     with `enter_rcv_nxt == self.receive.next().0` and forward `hot.rcv_nxt`,
+        //     genuinely reaching `RxQueue::reset_start` refusal ---
+        {
+            let (_client, mut server, _cid, sid, mut now) = establish_pair(true, false);
+            let idx = sid.index();
+            let slot = idx as u32;
+
+            server.fast_path_set_egress(sid, 1, 1480);
+            let hot0 = *server.fast_path_slot_hot(slot).unwrap();
+            assert!(server.fast_path_sync_to_cold_slot(idx).is_some());
+            server.fast_path_drop_slot_egress(idx);
+
+            now += 100;
+            let cold_seg = build_client_segment(
+                hot0.rcv_nxt,
+                hot0.snd_nxt,
+                ACK | PSH,
+                hot0.peer_wnd_wire,
+                Some((hot0.ts_recent.wrapping_add(1), 0)),
+                &[0x22u8; 32],
+            );
+            server
+                .input(now, client_to_server_ip(), &cold_seg)
+                .unwrap();
+            assert_eq!(server.readable_bytes(sid).unwrap(), 32);
+            let _ = drain_tx(&mut server, now);
+
+            assert_route3_reset_start_refused(
+                "case2b_unread_in_order",
+                &mut server,
+                idx,
+                now,
+                hot0,
+                (32, 0, false, false, true),
+            );
+            assert_eq!(server.state(sid).unwrap(), State::Closed);
+        }
+
+        // --- Case 3 (Route 1 — DeltaUnderflow during live-flight `fast_path_inject_flights`) ---
         {
             let (_client, mut server, _cid, sid, mut now) = establish_pair(true, false);
             let slot = sid.index() as u32;
@@ -15561,9 +15658,9 @@ mod tests {
                 panic!("tx failed");
             };
 
-            // Park the slot, then artificially corrupt `hot.rcv_nxt` behind cold
-            // `receive.next()` so `fast_path_inject_flights` hits fail-closed abort
-            // after staging Phase 1 send storage.
+            // Park the slot, then artificially corrupt `hot.rcv_nxt` behind
+            // `enter_rcv_nxt` so `fast_path_inject_flights` hits Route 1
+            // fail-closed abort after staging Phase 1 send storage.
             assert!(server.fast_path_sync_to_cold_slot(sid.index()).is_none());
             assert!(server.fast_path_slot_sync_pending(slot));
             let cold_rcv = server.slots[sid.index()]
@@ -15571,7 +15668,15 @@ mod tests {
                 .unwrap()
                 .connection
                 .fast_path_test_receive_next();
+            let rewind_before = server.drop_counts()[crate::DropReason::FastPathRxRewind];
             server.hot_fast_path[sid.index()].rcv_nxt = cold_rcv.0.wrapping_sub(16);
+            let expected_rst_seq = server.hot_fast_path[sid.index()].snd_nxt;
+            assert_eq!(expected_rst_seq, r_end);
+            assert_eq!(
+                server.fast_path_cold_meta[sid.index()]
+                    .rx_bytes_delta_checked(server.hot_fast_path[sid.index()].rcv_nxt),
+                None
+            );
 
             let slice = [FastPathFlightSlice {
                 seq_start: r_start,
@@ -15583,15 +15688,357 @@ mod tests {
             // Must return `true` (terminal cleanup, NOT Blocked) and leave buffer
             // accounting consistent with zero leaked send storage.
             assert!(server.fast_path_inject_flights(slot, &slice));
-            assert_eq!(server.drop_counts()[crate::DropReason::FastPathRxRewind], 1);
+            assert_eq!(
+                server.drop_counts()[crate::DropReason::FastPathRxRewind] - rewind_before,
+                1
+            );
             assert!(server.fast_path_slot_is_closed(slot));
             assert!(!server.fast_path_slot_sync_pending(slot));
             assert_eq!(server.fast_path_live, 0);
             assert_eq!(server.state(sid).unwrap(), State::Closed);
             let conn = &server.slots[sid.index()].as_ref().unwrap().connection;
+            assert_eq!(
+                conn.fast_path_test_last_rewind_abort_route(),
+                Some(FastPathRewindAbortRoute::DeltaUnderflow)
+            );
             assert_eq!(conn.close_reason(), Some(crate::CloseReason::Aborted));
             assert_eq!(conn.fast_path_test_receive_next(), cold_rcv);
+            let tx = drain_tx(&mut server, now + 10);
+            assert!(
+                tx.iter().any(|(ip, seg)| {
+                    wire::parse_unchecked(*ip, seg).is_ok_and(|p| {
+                        (p.header.flags & wire::RST) != 0 && p.header.sequence == expected_rst_seq
+                    })
+                }),
+                "expected abort RST at live-flight hot.snd_nxt {expected_rst_seq:#x}"
+            );
         }
+    }
+
+    /// Shared Route 3 (`ResetStartRefused`) harness: verifies the exact cold
+    /// `RxQueue::reset_start` predicate tuple is isolated, sets
+    /// `enter_rcv_nxt == self.receive.next().0` and forward `hot.rcv_nxt`
+    /// (`rx_bytes_delta_checked == Some(16)`) + forward `hot.snd_nxt` (`+128`),
+    /// then asserts all four fail-closed invariants:
+    /// 1. `FastPathRewindAbortRoute::ResetStartRefused`,
+    /// 2. `FastPathRxRewind` delta == 1,
+    /// 3. `CloseReason::Aborted` (and no state mutation),
+    /// 4. live wire RST carrying `hot.snd_nxt`.
+    fn assert_route3_reset_start_refused(
+        label: &str,
+        server: &mut Endpoint,
+        idx: usize,
+        now: Instant,
+        base_hot: HotFastPathConn,
+        expected_predicates: (usize, usize, bool, bool, bool),
+    ) {
+        let slot = idx as u32;
+        assert!(
+            !server.hot_fast_path[idx].fast_ok(),
+            "{label}: slot must be cold before corrupt hot injection"
+        );
+        let rewind_before = server.drop_counts()[crate::DropReason::FastPathRxRewind];
+        let (rcv_before, (read_before, total_before), cold_snd_nxt) = {
+            let conn = &server.slots[idx].as_ref().unwrap().connection;
+            assert_eq!(
+                conn.fast_path_test_reset_start_predicates(),
+                expected_predicates,
+                "{label}: unexpected RxQueue::reset_start predicate isolation tuple"
+            );
+            (
+                conn.fast_path_test_receive_next(),
+                conn.fast_path_test_received_counts(),
+                conn.fast_path_test_seq_state().2,
+            )
+        };
+
+        let rx_abs = u64::from(rcv_before.0) + 16;
+        let tx_abs = u64::from(cold_snd_nxt.0) + 128;
+        let mut corrupt_hot = base_hot;
+        corrupt_hot.rcv_nxt = rx_abs as u32;
+        corrupt_hot.snd_una = tx_abs as u32;
+        corrupt_hot.snd_nxt = tx_abs as u32;
+        corrupt_hot.last_tx_us = now as u32;
+        corrupt_hot.hot_flags = (corrupt_hot.hot_flags & !FAST_PATH_FLAG_HAS_FLIGHT) | FAST_PATH_OK;
+        server.hot_fast_path[idx] = corrupt_hot;
+        {
+            let meta = &mut server.fast_path_cold_meta[idx];
+            meta.enter_rcv_nxt = rcv_before.0;
+            meta.rx_wrap_hi = rx_abs & !u64::from(u32::MAX);
+            meta.enter_snd_una = cold_snd_nxt.0;
+            meta.tx_wrap_hi = tx_abs & !u64::from(u32::MAX);
+            meta.enter_now_us64 = now;
+            assert_eq!(
+                meta.rx_bytes_delta_checked(corrupt_hot.rcv_nxt),
+                Some(16),
+                "{label}: Route 1 guard must pass"
+            );
+        }
+        let expected_rst_seq = corrupt_hot.snd_nxt;
+        assert_ne!(
+            Seq(expected_rst_seq),
+            cold_snd_nxt,
+            "{label}: hot.snd_nxt should differ from cold snd_nxt to verify RST seq update"
+        );
+        server.record_fast_path_graduation(idx);
+
+        let synced = server
+            .fast_path_sync_to_cold_slot_with_reason(idx, FastPathExitReason::ApiControl);
+        assert!(synced.is_none(), "{label}: Route 3 refusal must fail closed");
+        assert_eq!(
+            server.drop_counts()[crate::DropReason::FastPathRxRewind] - rewind_before,
+            1,
+            "{label}: expected FastPathRxRewind delta == 1"
+        );
+        assert!(!server.fast_path_slot_hot(slot).unwrap().fast_ok(), "{label}");
+        assert!(!server.fast_path_slot_sync_pending(slot), "{label}");
+        assert!(server.fast_path_slot_is_closed(slot), "{label}");
+        assert_eq!(server.fast_path_active_count(), 0, "{label}");
+        assert_eq!(server.fast_path_sync_pending_count(), 0, "{label}");
+        assert_eq!(server.fast_path_live, 0, "{label}");
+        {
+            let conn = &server.slots[idx].as_ref().unwrap().connection;
+            assert_eq!(conn.state(), State::Closed, "{label}");
+            assert_eq!(
+                conn.fast_path_test_last_rewind_abort_route(),
+                Some(FastPathRewindAbortRoute::ResetStartRefused),
+                "{label}: must attribute abort to Route 3 (ResetStartRefused)"
+            );
+            assert_eq!(
+                conn.close_reason(),
+                Some(crate::CloseReason::Aborted),
+                "{label}: expected CloseReason::Aborted"
+            );
+            assert_eq!(conn.fast_path_test_receive_next(), rcv_before, "{label}");
+            assert_eq!(
+                conn.fast_path_test_received_counts(),
+                (read_before, total_before),
+                "{label}: received counters mutated on Route 3 abort"
+            );
+        }
+        let tx = drain_tx(server, now + 10);
+        assert!(
+            tx.iter().any(|(ip, seg)| {
+                wire::parse_unchecked(*ip, seg).is_ok_and(|p| {
+                    (p.header.flags & wire::RST) != 0 && p.header.sequence == expected_rst_seq
+                })
+            }),
+            "{label}: expected live RST with seq={expected_rst_seq:#x} (hot.snd_nxt)"
+        );
+    }
+
+    #[test]
+    fn fast_path_sync_route3a_reset_start_refused_unread_in_order_data() {
+        let (_client, mut server, _cid, sid, mut now) = establish_pair(true, false);
+        let idx = sid.index();
+        let slot = idx as u32;
+
+        server.fast_path_set_egress(sid, 1, 1480);
+        let hot0 = *server.fast_path_slot_hot(slot).unwrap();
+        assert!(server.fast_path_sync_to_cold_slot(idx).is_some());
+        server.fast_path_drop_slot_egress(idx);
+
+        // Deliver 32 unread in-order bytes onto cold `receive`:
+        // `readable == 32`, `ofo_bytes == 0`, `fin_sequence == None`, `deferred_syn == None`.
+        now += 100;
+        let cold_seg = build_client_segment(
+            hot0.rcv_nxt,
+            hot0.snd_nxt,
+            ACK | PSH,
+            hot0.peer_wnd_wire,
+            Some((hot0.ts_recent.wrapping_add(1), 0)),
+            &[0x3Au8; 32],
+        );
+        server
+            .input(now, client_to_server_ip(), &cold_seg)
+            .unwrap();
+        assert_eq!(server.readable_bytes(sid).unwrap(), 32);
+        let _ = drain_tx(&mut server, now);
+
+        assert_route3_reset_start_refused(
+            "route3a_unread_in_order",
+            &mut server,
+            idx,
+            now,
+            hot0,
+            (32, 0, false, false, true),
+        );
+        assert_eq!(server.state(sid).unwrap(), State::Closed);
+    }
+
+    #[test]
+    fn fast_path_sync_route3b_reset_start_refused_out_of_order_bytes() {
+        let (_client, mut server, _cid, sid, mut now) = establish_pair(true, false);
+        let idx = sid.index();
+        let slot = idx as u32;
+
+        server.fast_path_set_egress(sid, 1, 1480);
+        let hot0 = *server.fast_path_slot_hot(slot).unwrap();
+        assert!(server.fast_path_sync_to_cold_slot(idx).is_some());
+        server.fast_path_drop_slot_egress(idx);
+
+        // Deliver 32 out-of-order bytes at `next + 100`:
+        // `readable == 0`, `ofo_bytes == 32`, `fin_sequence == None`, `deferred_syn == None`.
+        now += 100;
+        let ooo_seg = build_client_segment(
+            hot0.rcv_nxt.wrapping_add(100),
+            hot0.snd_nxt,
+            ACK | PSH,
+            hot0.peer_wnd_wire,
+            Some((hot0.ts_recent.wrapping_add(1), 0)),
+            &[0x3Bu8; 32],
+        );
+        server
+            .input(now, client_to_server_ip(), &ooo_seg)
+            .unwrap();
+        assert_eq!(server.readable_bytes(sid).unwrap(), 0);
+        let _ = drain_tx(&mut server, now);
+
+        assert_route3_reset_start_refused(
+            "route3b_out_of_order_bytes",
+            &mut server,
+            idx,
+            now,
+            hot0,
+            (0, 32, false, false, true),
+        );
+        assert_eq!(server.state(sid).unwrap(), State::Closed);
+    }
+
+    #[test]
+    fn fast_path_sync_route3c_reset_start_refused_fin_recorded() {
+        // Subcase 1: out-of-order FIN-only segment past `next` (`next + 100`)
+        // -> `State::Established`, `eof == false`, `fin_sequence.is_some()`,
+        //    `readable == 0`, `ofo_bytes == 0`, `has_data() == false`, `deferred_syn == None`.
+        {
+            let (_client, mut server, _cid, sid, mut now) = establish_pair(true, false);
+            let idx = sid.index();
+            let slot = idx as u32;
+
+            server.fast_path_set_egress(sid, 1, 1480);
+            let hot0 = *server.fast_path_slot_hot(slot).unwrap();
+            assert!(server.fast_path_sync_to_cold_slot(idx).is_some());
+            // Drop cached egress so cold `input`/`poll_transmit` does not
+            // auto-re-graduate the slot before our explicit corrupt injection.
+            server.fast_path_drop_slot_egress(idx);
+
+            now += 100;
+            let ooo_fin = build_client_segment(
+                hot0.rcv_nxt.wrapping_add(100),
+                hot0.snd_nxt,
+                ACK | FIN,
+                hot0.peer_wnd_wire,
+                Some((hot0.ts_recent.wrapping_add(1), 0)),
+                &[],
+            );
+            server
+                .input(now, client_to_server_ip(), &ooo_fin)
+                .unwrap();
+            assert_eq!(server.state(sid).unwrap(), State::Established);
+            let _ = drain_tx(&mut server, now);
+
+            assert_route3_reset_start_refused(
+                "route3c_ooo_fin_recorded",
+                &mut server,
+                idx,
+                now,
+                hot0,
+                (0, 0, true, false, false),
+            );
+            assert_eq!(server.state(sid).unwrap(), State::Closed);
+        }
+
+        // Subcase 2: in-order FIN-only segment at `next`
+        // -> `State::CloseWait`, `eof == true`, `fin_sequence.is_some()`,
+        //    `readable == 0`, `ofo_bytes == 0`, `has_data() == false`, `deferred_syn == None`.
+        {
+            let (_client, mut server, _cid, sid, mut now) = establish_pair(true, false);
+            let idx = sid.index();
+            let slot = idx as u32;
+
+            server.fast_path_set_egress(sid, 1, 1480);
+            let hot0 = *server.fast_path_slot_hot(slot).unwrap();
+            assert!(server.fast_path_sync_to_cold_slot(idx).is_some());
+            server.fast_path_drop_slot_egress(idx);
+
+            now += 100;
+            let in_order_fin = build_client_segment(
+                hot0.rcv_nxt,
+                hot0.snd_nxt,
+                ACK | FIN,
+                hot0.peer_wnd_wire,
+                Some((hot0.ts_recent.wrapping_add(1), 0)),
+                &[],
+            );
+            server
+                .input(now, client_to_server_ip(), &in_order_fin)
+                .unwrap();
+            assert_eq!(server.state(sid).unwrap(), State::CloseWait);
+            let _ = drain_tx(&mut server, now);
+
+            assert_route3_reset_start_refused(
+                "route3c_in_order_fin_recorded",
+                &mut server,
+                idx,
+                now,
+                hot0,
+                (0, 0, true, false, false),
+            );
+            assert_eq!(server.state(sid).unwrap(), State::Closed);
+        }
+    }
+
+    #[test]
+    fn fast_path_sync_route3d_reset_start_refused_deferred_syn() {
+        let mut server = Endpoint::for_local_address(
+            fast_path_endpoint_config(true, false),
+            [2; 32],
+            1_000,
+            IpAddr::V4(SERVER_IP),
+        )
+        .unwrap();
+        let server_addr = SocketAddr::new(IpAddr::V4(SERVER_IP), SERVER_PORT);
+        let _listener = server.listen(server_addr, 8).unwrap();
+
+        let client_iss = 0x1000_0000u32;
+        let now = 1_050u64;
+        // Passive SYN|FIN with empty payload stages `RxQueue::deferred_syn` with
+        // `len == 0`: `fin_sequence == None`, `has_data() == false`, and ONLY
+        // `self.deferred_syn.is_some() == true` refuses `RxQueue::reset_start`.
+        let syn_fin = build_client_segment(
+            client_iss,
+            0,
+            wire::SYN | FIN,
+            65_535,
+            Some((100, 0)),
+            &[],
+        );
+        server
+            .input(now, client_to_server_ip(), &syn_fin)
+            .unwrap();
+        // Drain the SYN-ACK so post-abort `drain_tx` observes only the abort RST.
+        let syn_ack = drain_tx(&mut server, now);
+        assert_eq!(syn_ack.len(), 1);
+
+        let idx = server
+            .slots
+            .iter()
+            .enumerate()
+            .find_map(|(i, s)| s.as_ref().map(|_| i))
+            .expect("passive SYN|FIN must create a SynReceived slot");
+        assert_eq!(
+            server.slots[idx].as_ref().unwrap().connection.state(),
+            State::SynReceived
+        );
+
+        assert_route3_reset_start_refused(
+            "route3d_deferred_syn",
+            &mut server,
+            idx,
+            now,
+            HotFastPathConn::default(),
+            (0, 0, false, true, false),
+        );
     }
 
     #[test]
@@ -15884,14 +16331,17 @@ mod tests {
                 (read1, total1),
                 (send_base, snd_una, snd_nxt, snd_sml, wl1, wl2, adv_edge, ack1),
                 rcv_next,
+                abort_route,
             ) = {
                 let conn = &server.slots[idx].as_ref().unwrap().connection;
                 (
                     conn.fast_path_test_received_counts(),
                     conn.fast_path_test_seq_state(),
                     conn.fast_path_test_receive_next(),
+                    conn.fast_path_test_last_rewind_abort_route(),
                 )
             };
+            assert_eq!(abort_route, None, "{label}: unexpected abort route on clean sync");
             assert_eq!(rcv_next, Seq(expected_rcv), "{label}: receive.next mismatch");
             assert_eq!(read1, read0 + rx_delta, "{label}: received_read mismatch");
             assert_eq!(total1, total0 + rx_delta, "{label}: received_total mismatch");
@@ -16096,12 +16546,22 @@ mod tests {
         //     2.5 GiB, AND 4.5 GiB wraps (including 2.5 GiB TX abort RST seq!).
         //     Specifically tests 4.5 GiB where old `hot_rcv_nxt.at_or_after(cold_next)`
         //     wrapped back to `true` and silently missed the rewind! ---
-        let rewind_cases: &[(&str, i64, u64)] = &[
-            ("behind_16B", -16, 0),
-            ("ahead_2.5GiB_rx_and_tx", 0xA000_0000, 0xA000_0000),
-            ("ahead_4.5GiB_rx_and_tx", 0x1_2000_0000, 0x1_2000_0000),
+        let rewind_cases: &[(&str, i64, u64, FastPathRewindAbortRoute)] = &[
+            ("behind_16B", -16, 0, FastPathRewindAbortRoute::DeltaUnderflow),
+            (
+                "ahead_2.5GiB_rx_and_tx",
+                0xA000_0000,
+                0xA000_0000,
+                FastPathRewindAbortRoute::ReceiveNextMismatch,
+            ),
+            (
+                "ahead_4.5GiB_rx_and_tx",
+                0x1_2000_0000,
+                0x1_2000_0000,
+                FastPathRewindAbortRoute::ReceiveNextMismatch,
+            ),
         ];
-        for &(label, rx_delta_signed, tx_delta) in rewind_cases {
+        for &(label, rx_delta_signed, tx_delta, expected_route) in rewind_cases {
             let (_client, mut server, _cid, sid, mut now) = establish_pair(true, false);
             let idx = sid.index();
             let slot = idx as u32;
@@ -16143,6 +16603,7 @@ mod tests {
             // Re-arm corrupt fast state whose `enter_rcv_nxt` is still stale
             // `hot0.rcv_nxt` (100 B behind cold `receive.next()`), while
             // `hot.rcv_nxt` is behind (-16 B), +2.5 GiB, or +4.5 GiB ahead!
+            let rewind_before = server.drop_counts()[crate::DropReason::FastPathRxRewind];
             let mut corrupt_hot = hot0;
             corrupt_hot.hot_flags |= FAST_PATH_OK;
             server.hot_fast_path[idx] = corrupt_hot;
@@ -16163,12 +16624,17 @@ mod tests {
                 .fast_path_sync_to_cold_slot_with_reason(idx, FastPathExitReason::RxFallback);
             assert!(synced.is_none(), "{label}: rewind must fail closed");
             assert_eq!(
-                server.drop_counts()[crate::DropReason::FastPathRxRewind],
+                server.drop_counts()[crate::DropReason::FastPathRxRewind] - rewind_before,
                 1,
                 "{label}: expected exactly 1 FastPathRxRewind drop"
             );
             assert_eq!(server.state(sid).unwrap(), State::Closed, "{label}");
             let conn = &server.slots[idx].as_ref().unwrap().connection;
+            assert_eq!(
+                conn.fast_path_test_last_rewind_abort_route(),
+                Some(expected_route),
+                "{label}: wrong fail-closed abort route"
+            );
             assert_eq!(conn.close_reason(), Some(crate::CloseReason::Aborted), "{label}");
             assert_eq!(conn.fast_path_test_receive_next(), rcv_before, "{label}");
             assert_eq!(
@@ -16215,6 +16681,7 @@ mod tests {
             assert!(synced.is_some());
             assert_eq!(server.drop_counts()[crate::DropReason::FastPathRxRewind], 0);
             let conn = &server.slots[idx].as_ref().unwrap().connection;
+            assert_eq!(conn.fast_path_test_last_rewind_abort_route(), None);
             assert_eq!(conn.fast_path_test_received_counts(), (1u64 << 32, 1u64 << 32));
             assert_eq!(conn.fast_path_test_seq_state().7, 1u64 << 32);
         }

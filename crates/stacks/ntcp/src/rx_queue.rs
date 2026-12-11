@@ -1988,6 +1988,18 @@ impl RxQueue {
         }
         held
     }
+
+    // Inspect the exact refusal predicates checked by `RxQueue::reset_start`:
+    // `(readable, ofo_bytes, has_fin, has_deferred_syn, has_data)`.
+    pub(crate) fn reset_start_predicates(&self) -> (usize, usize, bool, bool, bool) {
+        (
+            self.readable,
+            self.ofo_bytes,
+            self.fin_sequence.is_some(),
+            self.deferred_syn.is_some(),
+            self.has_data(),
+        )
+    }
 }
 
 #[cfg(debug_assertions)]
