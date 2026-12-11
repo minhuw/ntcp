@@ -184,8 +184,15 @@ fn cookie_request_fallback_trace_keeps_fast_open_and_stream_progress() {
             // Nothing disables Fast Open: the next connect requests a cookie.
             let cookie = Some(wire::FastOpenCookie::request());
             assert!(
-                a.can_defer_fast_open_with_server_cookie(timeout + 8, local.ip(), remote, cookie)
-                    .unwrap()
+                a.can_defer_scoped_fast_open(
+                    timeout + 8,
+                    local.ip(),
+                    remote,
+                    None,
+                    cookie,
+                    crate::FastOpenClientPolicy::RequireCookie,
+                )
+                .unwrap()
             );
             let (next_local, _) = addresses(v6, 40001);
             let (next, n) = a
@@ -264,11 +271,13 @@ fn cookie_request_fallback_trace_keeps_fast_open_and_stream_progress() {
                             returned_cookie
                         );
                         assert!(
-                            a.can_defer_fast_open_with_server_cookie(
+                            a.can_defer_scoped_fast_open(
                                 now,
                                 local.ip(),
                                 remote,
-                                Some(wire::FastOpenCookie::request())
+                                None,
+                                Some(wire::FastOpenCookie::request()),
+                                crate::FastOpenClientPolicy::RequireCookie,
                             )
                             .unwrap()
                         );
@@ -417,11 +426,13 @@ fn cookie_request_local_output_failures_do_not_train_service() {
                 let now = 4_000_000 * scale;
                 a.on_timeout(now, 64).unwrap();
                 assert!(
-                    a.can_defer_fast_open_with_server_cookie(
+                    a.can_defer_scoped_fast_open(
                         now,
                         local.ip(),
                         remote,
-                        Some(wire::FastOpenCookie::request())
+                        None,
+                        Some(wire::FastOpenCookie::request()),
+                        crate::FastOpenClientPolicy::RequireCookie,
                     )
                     .unwrap()
                 );
@@ -441,22 +452,26 @@ fn cookie_request_local_output_failures_do_not_train_service() {
                 assert_eq!(deadline, now + 1_000_000 * scale);
                 a.on_timeout(deadline - 1, 64).unwrap();
                 assert!(
-                    a.can_defer_fast_open_with_server_cookie(
+                    a.can_defer_scoped_fast_open(
                         deadline - 1,
                         local.ip(),
                         remote,
-                        Some(wire::FastOpenCookie::request())
+                        None,
+                        Some(wire::FastOpenCookie::request()),
+                        crate::FastOpenClientPolicy::RequireCookie,
                     )
                     .unwrap()
                 );
                 // Nor does the transmitted request's timeout (Linux 6.12).
                 a.on_timeout(deadline, 64).unwrap();
                 assert!(
-                    a.can_defer_fast_open_with_server_cookie(
+                    a.can_defer_scoped_fast_open(
                         deadline,
                         local.ip(),
                         remote,
-                        Some(wire::FastOpenCookie::request())
+                        None,
+                        Some(wire::FastOpenCookie::request()),
+                        crate::FastOpenClientPolicy::RequireCookie,
                     )
                     .unwrap()
                 );
@@ -480,8 +495,15 @@ fn cookie_request_committed_timeouts_with_reserved_retry_keep_fast_open() {
             a.on_timeout(first, 64).unwrap();
             let request = Some(wire::FastOpenCookie::request());
             assert!(
-                a.can_defer_fast_open_with_server_cookie(first, local.ip(), remote, request)
-                    .unwrap()
+                a.can_defer_scoped_fast_open(
+                    first,
+                    local.ip(),
+                    remote,
+                    None,
+                    request,
+                    crate::FastOpenClientPolicy::RequireCookie,
+                )
+                .unwrap()
             );
             let mut bytes = [0; 2048];
             let (poll, attempt) = a
@@ -497,8 +519,15 @@ fn cookie_request_committed_timeouts_with_reserved_retry_keep_fast_open() {
             assert_eq!(second, 6_000_000 * scale);
             a.on_timeout(second, 64).unwrap();
             assert!(
-                a.can_defer_fast_open_with_server_cookie(second, local.ip(), remote, request)
-                    .unwrap()
+                a.can_defer_scoped_fast_open(
+                    second,
+                    local.ip(),
+                    remote,
+                    None,
+                    request,
+                    crate::FastOpenClientPolicy::RequireCookie,
+                )
+                .unwrap()
             );
             let (other_local, _) = addresses(v6, 40001);
             let (warm, _) = a

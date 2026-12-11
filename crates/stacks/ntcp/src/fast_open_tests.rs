@@ -854,15 +854,32 @@ fn fast_open_early_child_reservation_protects_listener_close_not_accept() {
     }
 }
 
+fn connect_fast_open_caps(
+    a: &mut Endpoint,
+    now: Instant,
+    local: SocketAddr,
+    remote: SocketAddr,
+    initial: &[u8],
+    send_capacity: usize,
+    receive_capacity: usize,
+) -> Result<(ConnectionId, usize), EndpointError> {
+    let options = ActiveOpenOptions {
+        send_capacity,
+        receive_capacity,
+        ..ActiveOpenOptions::from(&a.config.connection)
+    };
+    a.connect_fast_open_with_server_cookie(now, local, remote, initial, options, None)
+}
+
 #[test]
 fn fast_open_explicit_capacities_bound_initial_data_before_publication() {
     for v6 in [false, true] {
         for send in [17, 2048] {
             let (mut a, mut b, listener) = warm(v6);
             let (local, remote) = addresses(v6, 40001);
-            let (id, accepted) = a
-                .connect_fast_open_with_buffer_capacities(100, local, remote, &[7; 4096], send, 257)
-                .unwrap();
+            let (id, accepted) =
+                connect_fast_open_caps(&mut a, 100, local, remote, &[7; 4096], send, 257)
+                    .unwrap();
             assert_eq!(accepted, send.min(if v6 { 1180 } else { 496 }));
             assert_eq!(a.buffer_capacities(id).unwrap(), (send, 257));
             assert_eq!(a.transport_info(id).unwrap().send_used, accepted);
@@ -904,9 +921,7 @@ fn fast_open_explicit_capacity_admission_failure_preserves_tuple_and_budget() {
         let (local, remote) = addresses(false, 40001);
         let before = a.buffer_bytes();
         assert_eq!(
-            a.connect_fast_open_with_buffer_capacities(
-                100, local, remote, &[7; 128], send, receive,
-            ),
+            connect_fast_open_caps(&mut a, 100, local, remote, &[7; 128], send, receive),
             Err(error)
         );
         assert_eq!(a.buffer_bytes(), before);
@@ -916,9 +931,8 @@ fn fast_open_explicit_capacity_admission_failure_preserves_tuple_and_budget() {
                 .packet
                 .is_none()
         );
-        let (id, accepted) = a
-            .connect_fast_open_with_buffer_capacities(100, local, remote, &[7; 128], 31, 257)
-            .unwrap();
+        let (id, accepted) =
+            connect_fast_open_caps(&mut a, 100, local, remote, &[7; 128], 31, 257).unwrap();
         assert_eq!(accepted, 31);
         assert_eq!(a.buffer_capacities(id).unwrap(), (31, 257));
     }
@@ -928,9 +942,8 @@ fn fast_open_explicit_capacity_admission_failure_preserves_tuple_and_budget() {
     let (mut a, _, _) = warm(false);
     let (local, remote) = addresses(false, 40001);
     let before = a.buffer_bytes();
-    let (id, accepted) = a
-        .connect_fast_open_with_buffer_capacities(100, local, remote, &[7; 128], 1 << 29, 257)
-        .unwrap();
+    let (id, accepted) =
+        connect_fast_open_caps(&mut a, 100, local, remote, &[7; 128], 1 << 29, 257).unwrap();
     assert_eq!(accepted, 128);
     assert_eq!(a.buffer_capacities(id).unwrap(), (1 << 29, 257));
     assert!(a.buffer_bytes() - before < 1 << 20);
@@ -958,7 +971,7 @@ fn fast_open_explicit_capacity_allocation_rollback_restores_the_budget() {
             a.enable_fast_open().unwrap();
             let before = a.buffer_bytes();
             let result = fail_after(failure, || {
-                a.connect_fast_open_with_buffer_capacities(0, local, remote, b"cache miss", 31, 257)
+                connect_fast_open_caps(&mut a, 0, local, remote, b"cache miss", 31, 257)
             });
             if let Ok((id, accepted)) = result {
                 assert_eq!(accepted, 0);
@@ -974,16 +987,9 @@ fn fast_open_explicit_capacity_allocation_rollback_restores_the_budget() {
                     .packet
                     .is_none()
             );
-            let (id, accepted) = a
-                .connect_fast_open_with_buffer_capacities(
-                    0,
-                    local,
-                    remote,
-                    b"cache miss retry",
-                    31,
-                    257,
-                )
-                .unwrap();
+            let (id, accepted) =
+                connect_fast_open_caps(&mut a, 0, local, remote, b"cache miss retry", 31, 257)
+                    .unwrap();
             assert_eq!(accepted, 0);
             assert_eq!(a.buffer_capacities(id).unwrap(), (31, 257));
         }
@@ -995,7 +1001,7 @@ fn fast_open_explicit_capacity_allocation_rollback_restores_the_budget() {
         let (mut a, _, _) = warm(false);
         let before = a.buffer_bytes();
         let result = fail_after(failure, || {
-            a.connect_fast_open_with_buffer_capacities(100, local, remote, &[7; 128], 31, 257)
+            connect_fast_open_caps(&mut a, 100, local, remote, &[7; 128], 31, 257)
         });
         if let Ok((id, accepted)) = result {
             assert_eq!(a.buffer_capacities(id).unwrap(), (31, 257));
@@ -1014,9 +1020,8 @@ fn fast_open_explicit_capacity_allocation_rollback_restores_the_budget() {
                 .packet
                 .is_none()
         );
-        let (_, accepted) = a
-            .connect_fast_open_with_buffer_capacities(100, local, remote, &[7; 128], 31, 257)
-            .unwrap();
+        let (_, accepted) =
+            connect_fast_open_caps(&mut a, 100, local, remote, &[7; 128], 31, 257).unwrap();
         assert_eq!(accepted, 31);
     }
     assert!(completed);
@@ -1115,8 +1120,7 @@ fn fast_open_cache_charge_constrains_subsequent_admission() {
             assert_eq!(a.buffer_bytes(), 0);
             a.enable_fast_open().unwrap();
             assert_eq!(a.buffer_bytes(), cache);
-            let result =
-                a.connect_fast_open_with_buffer_capacities(0, local, remote, b"miss", 64, 257);
+            let result = connect_fast_open_caps(&mut a, 0, local, remote, b"miss", 64, 257);
             if budget < connection + cache {
                 assert_eq!(result, Err(EndpointError::Connection(Error::NoMemory)));
                 assert_eq!(a.buffer_bytes(), cache);
@@ -1552,9 +1556,7 @@ fn fast_open_validated_mss_without_cookie_replacement() {
                     let now = round * 10;
                     let (local, remote) = addresses(v6, 40000 + round as u16);
                     let (id, accepted) = if explicit {
-                        a.connect_fast_open_with_buffer_capacities(
-                            now, local, remote, &[7; 1000], 8192, 8192,
-                        )
+                        connect_fast_open_caps(&mut a, now, local, remote, &[7; 1000], 8192, 8192)
                     } else {
                         a.connect_fast_open(now, local, remote, &[7; 1000])
                     }
@@ -2111,9 +2113,6 @@ fn inventory_tfo_syn_only_rejection_keeps_cookie_and_fast_open() {
             .connect_fast_open(43_000, next, other, &[42; 5000])
             .unwrap();
         assert_eq!(other_accepted, 1000);
-        std::eprintln!(
-            "TFO_INVENTORY {{\"probe\":\"syn_only_cache\",\"v6\":{v6},\"original_bytes\":700,\"repaired_bytes\":700,\"ordinary_data_acked\":700,\"cookie_retained\":true,\"next_same_service_accepted\":{same_accepted},\"other_service_accepted\":{other_accepted}}}"
-        );
     }
 }
 

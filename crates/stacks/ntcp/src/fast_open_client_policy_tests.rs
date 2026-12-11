@@ -240,10 +240,12 @@ fn protected_client_timeout_retries_plain_and_keeps_fast_open() {
             assert!(retry.payload.is_empty() && retry.options.fast_open.is_none());
             let (local, _) = addresses(v6, 40001);
             let allowed = a
-                .can_defer_fast_open_with_policy(
+                .can_defer_scoped_fast_open(
                     deadline,
                     local.ip(),
                     remote,
+                    None,
+                    None,
                     FastOpenClientPolicy::ApplicationProtected,
                 )
                 .unwrap();
@@ -261,11 +263,13 @@ fn protected_client_timeout_retries_plain_and_keeps_fast_open() {
             assert_ne!(n, 0);
             let (local, _) = addresses(v6, 40002);
             assert!(
-                a.can_defer_fast_open_with_policy(
+                a.can_defer_scoped_fast_open(
                     deadline,
                     local.ip(),
                     SocketAddr::new(remote.ip(), 8081),
-                    FastOpenClientPolicy::ApplicationProtected
+                    None,
+                    None,
+                    FastOpenClientPolicy::ApplicationProtected,
                 )
                 .unwrap()
             );
@@ -381,11 +385,13 @@ fn optionless_syn_only_ack_keeps_fast_open_and_learns_mss() {
         assert!(!a.has_fast_open_cookie(10, local.ip(), remote.ip()).unwrap());
         let (other, _) = addresses(v6, 40001);
         assert!(
-            a.can_defer_fast_open_with_policy(
+            a.can_defer_scoped_fast_open(
                 10,
                 other.ip(),
                 remote,
-                FastOpenClientPolicy::ApplicationProtected
+                None,
+                None,
+                FastOpenClientPolicy::ApplicationProtected,
             )
             .unwrap()
         );

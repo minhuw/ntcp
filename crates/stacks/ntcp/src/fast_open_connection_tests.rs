@@ -1480,13 +1480,6 @@ fn inventory_tfo_partial_synack_resegmentation_counts_original_identity() {
             assert_eq!(a.send.len(), 0);
             assert_eq!(final_info.unacked, 0);
             assert_eq!(final_info.retransmitted, 0);
-            std::eprintln!(
-                "TFO_INVENTORY {{\"probe\":\"partial_resegmentation\",\"iss\":{iss},\"reserved\":{reserved},\"syn_bytes\":1420,\"syn_data_acked\":100,\"new_mss\":1000,\"repair_lengths\":[1000,320],\"unacked\":{},\"retransmitted\":{},\"final_unacked\":{},\"final_delivered_segments\":{}}}",
-                info.unacked,
-                info.retransmitted,
-                final_info.unacked,
-                final_info.delivered_segments
-            );
         }
     }
 }

@@ -235,10 +235,10 @@ fn cancelled_local_rack_repair_releases_input_without_credit_or_stale_tokens() {
         let token = token.unwrap();
         assert_eq!(a.transport_info(id).unwrap().retransmitted, 0);
         crate::allocation_tests::fail_after(0, || {
-            assert!(a.cancel_unsubmitted_repair(token).unwrap());
+            assert!(a.cancel_local_output(token, None).unwrap());
         });
         assert!(!a.is_output_reserved(id));
-        assert!(!a.cancel_unsubmitted_repair(token).unwrap());
+        assert!(!a.cancel_local_output(token, None).unwrap());
         assert!(!a.accept_transmit(at, token).unwrap());
         assert!(!a.reject_unsubmitted(token).unwrap());
         let info = a.transport_info(id).unwrap();
@@ -286,7 +286,7 @@ fn local_repair_cancellation_declines_changed_mss_without_restoring_old_units() 
         .unwrap();
     let token = token.unwrap();
     a.slot_mut(id).unwrap().connection.lower_mss(500).unwrap();
-    assert!(!a.cancel_unsubmitted_repair(token).unwrap());
+    assert!(!a.cancel_local_output(token, None).unwrap());
     assert_eq!(a.transport_info(id).unwrap().mss, 500);
     assert!(a.is_output_reserved(id));
 }
@@ -301,7 +301,7 @@ fn local_repair_cancel_then_covering_ack_cannot_resurrect_old_retransmission() {
             .1
             .unwrap()
     });
-    assert!(a.cancel_unsubmitted_repair(token).unwrap());
+    assert!(a.cancel_local_output(token, None).unwrap());
     assert_eq!(a.next_deadline(), Some(265_000));
     local_failure_input(
         &mut a,

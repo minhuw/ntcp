@@ -311,7 +311,6 @@ fn group_validation_rejection_and_abandonment_leave_tcp_state_unchanged() {
     assert_eq!(snapshot(&a, id), before);
     // The group replaced the scalar attempt.
     assert_eq!(a.transmit_segmentation(attempt), None);
-    assert!(!a.preflight_accept_transmit(3, attempt).unwrap());
     assert!(!a.accept_transmit(3, attempt).unwrap());
     assert!(!a.reject_unsubmitted(attempt).unwrap());
     assert!(!a.abandon_transmit(attempt).unwrap());

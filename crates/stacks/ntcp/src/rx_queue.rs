@@ -2107,7 +2107,7 @@ mod tests {
             for step in 0..80 {
                 let limit = counted.queue.read_base.wrapping_add(1024);
                 match next(8) {
-                    0 if !syn_deferred && counted.queue.occupied() == 0 => {
+                    0 if !syn_deferred && counted.queue.occupied() == 0 && !counted.queue.eof() => {
                         let len = 1 + next(48);
                         let spare = if next(2) == 0 { 0 } else { 64 };
                         let frame = counted.adopt(heap_frame(&alloc::vec![step as u8; len], spare));
@@ -2120,7 +2120,7 @@ mod tests {
                         let _ = counted.with(|q| q.promote_syn());
                         syn_deferred = false;
                     }
-                    2..=4 => {
+                    2..=4 if !syn_deferred => {
                         let off = next(512) as u32;
                         let len = 1 + next(96);
                         let spare = if next(2) == 0 { 0 } else { 128 };

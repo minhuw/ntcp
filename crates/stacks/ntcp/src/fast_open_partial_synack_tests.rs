@@ -218,11 +218,6 @@ fn public_first_ack_capacity_conflicts_and_receiver_driven_completion() {
                     b.read(child, &mut bytes),
                     Err(EndpointError::Connection(Error::WouldBlock))
                 );
-                std::eprintln!(
-                    "T3_FIRST_ACK {{\"v6\":{v6},\"reserved\":{reserved},\"syn_bytes\":400,\"accepted\":{accepted},\"advertised_mss\":{},\"effective_mss\":{effective},\"cwnd\":{},\"offered_window\":{offered},\"first_ack_bytes\":{lawful_first},\"before_data_ack\":{before_ack},\"delivered_once\":400}}",
-                    validated.options.mss.unwrap(),
-                    info.cwnd
-                );
             }
         }
     }

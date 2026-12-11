@@ -45,8 +45,15 @@ fn supplied_cookie_cold_limits_options_and_real_mss_learning() {
             let (local, remote) = addresses(v6, 49000);
             assert!(!a.has_fast_open_cookie(0, local.ip(), remote.ip()).unwrap());
             assert!(
-                a.can_defer_fast_open_with_server_cookie(0, local.ip(), remote, Some(cookie))
-                    .unwrap()
+                a.can_defer_scoped_fast_open(
+                    0,
+                    local.ip(),
+                    remote,
+                    None,
+                    Some(cookie),
+                    crate::FastOpenClientPolicy::RequireCookie,
+                )
+                .unwrap()
             );
             let (id, n) = a
                 .connect_fast_open_with_server_cookie(
@@ -466,8 +473,15 @@ fn supplied_cookie_timeout_retries_without_option_or_data_and_keeps_fast_open() 
         assert!(parsed.payload.is_empty());
         assert_eq!(parsed.options.fast_open, None);
         assert!(
-            a.can_defer_fast_open_with_server_cookie(1_000_000, local.ip(), remote, Some(zero))
-                .unwrap()
+            a.can_defer_scoped_fast_open(
+                1_000_000,
+                local.ip(),
+                remote,
+                None,
+                Some(zero),
+                crate::FastOpenClientPolicy::RequireCookie,
+            )
+            .unwrap()
         );
         deliver(&mut a, 1_000_010, &cache_reply(&retry, 1460, None));
         assert!(!a.transport_info(id).unwrap().syn_data_acked);
@@ -492,8 +506,15 @@ fn supplied_cookie_timeout_retries_without_option_or_data_and_keeps_fast_open() 
         assert_eq!(parsed.options.fast_open, Some(zero));
         assert_eq!(parsed.payload, b"later");
         assert!(
-            a.can_defer_fast_open_with_server_cookie(61_000_000, local.ip(), remote, Some(zero))
-                .unwrap()
+            a.can_defer_scoped_fast_open(
+                61_000_000,
+                local.ip(),
+                remote,
+                None,
+                Some(zero),
+                crate::FastOpenClientPolicy::RequireCookie,
+            )
+            .unwrap()
         );
     }
 }

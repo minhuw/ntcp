@@ -59,7 +59,9 @@ fn invalid_active_options_preserve_tuple_budget_clock_and_defaults() {
             ] {
                 let result = if fast_open {
                     endpoint
-                        .connect_fast_open_with_options(100, local, remote, b"x", invalid)
+                        .connect_fast_open_with_server_cookie(
+                            100, local, remote, b"x", invalid, None,
+                        )
                         .map(|p| p.0)
                 } else {
                     endpoint.connect_with_options(100, local, remote, invalid)
@@ -92,7 +94,7 @@ fn invalid_active_options_preserve_tuple_budget_clock_and_defaults() {
             };
             let id = if fast_open {
                 endpoint
-                    .connect_fast_open_with_options(0, local, remote, b"x", explicit)
+                    .connect_fast_open_with_server_cookie(0, local, remote, b"x", explicit, None)
                     .unwrap()
                     .0
             } else {
@@ -119,7 +121,7 @@ fn fast_open_active_options_bound_copy_and_preserve_raw_peer_mss() {
             let expected: Vec<u8> = (0..2000).map(|n| (n % 251) as u8).collect();
             let mut source = expected.clone();
             let (id, accepted) = endpoint
-                .connect_fast_open_with_options(2, local, remote, &source, options)
+                .connect_fast_open_with_server_cookie(2, local, remote, &source, options, None)
                 .unwrap();
             assert_eq!(accepted, 1000);
             source.fill(0); // Admission owns its copy before publishing the ID.
@@ -139,12 +141,13 @@ fn fast_open_active_options_bound_copy_and_preserve_raw_peer_mss() {
             // Per-open user MSS does not overwrite the raw peer-MSS cache.
             let (local, remote) = addresses(v6, 49002);
             let (_, accepted) = endpoint
-                .connect_fast_open_with_options(
+                .connect_fast_open_with_server_cookie(
                     4,
                     local,
                     remote,
                     &expected,
                     ActiveOpenOptions::from(&config.connection),
+                    None,
                 )
                 .unwrap();
             assert_eq!(accepted, 1300);
@@ -168,7 +171,7 @@ fn fast_open_active_options_retain_owned_tail_after_later_mtu_reduction() {
         };
         let data: Vec<u8> = (0..2000).map(|n| (n % 251) as u8).collect();
         let (id, accepted) = endpoint
-            .connect_fast_open_with_options(2, local, remote, &data, options)
+            .connect_fast_open_with_server_cookie(2, local, remote, &data, options, None)
             .unwrap();
         assert_eq!(accepted, 1400);
         let mtu = if v6 { 1280 } else { 800 };

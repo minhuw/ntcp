@@ -308,16 +308,6 @@ impl Endpoint {
         !self.progress.is_empty()
     }
 
-    /// The next live connection that came to hold a result to take since
-    /// this last gave it: what a provider learns of results without polling
-    /// every owner. A connection is given once per change, however many
-    /// came before the call. Forward progress is not reported here: the
-    /// connection's next transmission takes it
-    /// (`take_neighbor_confirmation`).
-    pub fn next_progress(&mut self) -> Option<ConnectionId> {
-        self.next_managed_progress().map(|p| p.owner)
-    }
-
     #[inline]
     pub fn next_managed_progress(&mut self) -> Option<ManagedProgress> {
         let index = self.progress.pop()?;
@@ -510,20 +500,11 @@ impl Endpoint {
         self.managed_context
     }
 
-    /// Address admission for a managed Host's datagram users: the same base
-    /// unicast/family checks and caller policy TCP applies to binds, opens and
-    /// received packets, so a datagram flow binds, sends and receives only
-    /// where a TCP connection in this network context could. Route requests
-    /// are TCP source-route policy and are never admitted here.
-    pub fn admits_datagram(&self, check: AddressValidation) -> bool {
-        self.admits_scoped_datagram(check, None)
-    }
-
-    /// `admits_datagram` for a scoped datagram flow: an IPv6 link-local
-    /// address is admitted only with `zone`, a link of this managed context
-    /// (RFC 4007: the address names an interface of that link only), and a
-    /// zone only when one of the checked addresses is link-local, as for a
-    /// `ScopedTuple`. None keeps the unscoped admission.
+    /// Address admission for a managed Host's scoped datagram flow: an IPv6
+    /// link-local address is admitted only with `zone`, a link of this managed
+    /// context (RFC 4007: the address names an interface of that link only),
+    /// and a zone only when one of the checked addresses is link-local, as for
+    /// a `ScopedTuple`. None keeps the unscoped admission.
     pub fn admits_scoped_datagram(
         &self,
         check: AddressValidation,
@@ -946,60 +927,6 @@ impl Endpoint {
         )
     }
 
-    /// TCP from a complete, unfragmented IPv4 datagram (`datagram`, starting
-    /// at the IPv4 header). An option-free header (`version == 4`, `IHL == 5`)
-    /// uses the predicted IPv4 fast path directly; any datagram carrying IPv4
-    /// options (`IHL > 5`) is parsed and routed through the full admission
-    /// path so option and source-route checks cannot be bypassed.
-    #[inline]
-    #[allow(clippy::too_many_arguments)]
-    pub fn input_ipv4_backed_with_path_provider<P: PathProvider>(
-        &mut self,
-        now: Instant,
-        arrival: ntcp_path::LinkId,
-        datagram: &[u8],
-        backing: &mut Option<RxFrame>,
-        metadata: crate::RxPacketMetadata,
-        outgoing_dscp: u8,
-        provider: &mut P,
-    ) -> Result<InputDisposition, ManagedError<P::Error>> {
-        let Some(header) = datagram.first_chunk::<20>() else {
-            return Err(EndpointError::Connection(Error::InvalidArgument).into());
-        };
-        if header[0] == 0x45
-            && header[9] == 6
-            && u16::from_be_bytes([header[6], header[7]]) & !0x4000 == 0
-            && usize::from(u16::from_be_bytes([header[2], header[3]])) == datagram.len()
-        {
-            let source =
-                core::net::Ipv4Addr::from([header[12], header[13], header[14], header[15]]);
-            let destination =
-                core::net::Ipv4Addr::from([header[16], header[17], header[18], header[19]]);
-            return self.input_plain_ipv4_tcp_backed(
-                now,
-                arrival,
-                source,
-                destination,
-                header[1],
-                &datagram[20..],
-                backing,
-                metadata,
-                outgoing_dscp,
-                provider,
-            );
-        }
-        self.input_ipv4_non_plain_backed(
-            now,
-            arrival,
-            header,
-            datagram,
-            backing,
-            metadata,
-            outgoing_dscp,
-            provider,
-        )
-    }
-
     /// Deliver a TCP segment from a complete, optionless IPv4 datagram after
     /// the caller has parsed the IP header. `bytes` begins at the TCP header.
     #[inline]
@@ -1034,66 +961,6 @@ impl Endpoint {
             outgoing_dscp,
             provider,
             index,
-        )
-    }
-
-    #[cold]
-    #[allow(clippy::too_many_arguments)]
-    fn input_ipv4_non_plain_backed<P: PathProvider>(
-        &mut self,
-        now: Instant,
-        arrival: ntcp_path::LinkId,
-        header: &[u8; 20],
-        datagram: &[u8],
-        backing: &mut Option<RxFrame>,
-        metadata: crate::RxPacketMetadata,
-        outgoing_dscp: u8,
-        provider: &mut P,
-    ) -> Result<InputDisposition, ManagedError<P::Error>> {
-        if self.managed_context != Some(arrival.context()) {
-            return Err(EndpointError::Connection(Error::InvalidState).into());
-        }
-        let version = header[0] >> 4;
-        let ihl = usize::from(header[0] & 0x0f) * 4;
-        let total_len = usize::from(u16::from_be_bytes([header[2], header[3]]));
-        let unfragmented = u16::from_be_bytes([header[6], header[7]]) & !0x4000 == 0;
-        if version != 4
-            || ihl < 20
-            || ihl > datagram.len()
-            || total_len != datagram.len()
-            || header[9] != 6
-            || !unfragmented
-        {
-            return Err(EndpointError::Connection(Error::InvalidArgument).into());
-        }
-        let ip = IpMetadata {
-            source: core::net::Ipv4Addr::from([header[12], header[13], header[14], header[15]])
-                .into(),
-            destination: core::net::Ipv4Addr::from([
-                header[16], header[17], header[18], header[19],
-            ])
-            .into(),
-        };
-        let payload = &datagram[ihl..];
-        let Ok(options) = Ipv4Options::parse(&datagram[20..ihl], true) else {
-            self.drop_input::<()>(DropReason::IpInhdr, ip, payload);
-            return Ok(InputDisposition::Dropped);
-        };
-        let held = backing
-            .as_mut()
-            .is_some_and(|frame| frame.retain_slice(payload));
-        self.input_unpredicted_backed(
-            now,
-            arrival,
-            ip,
-            header[1],
-            Some(&options),
-            payload,
-            backing,
-            held,
-            metadata,
-            outgoing_dscp,
-            provider,
         )
     }
 
@@ -1998,10 +1865,13 @@ mod commit7_managed_ingress_tests {
             invalid
         );
         assert_eq!(
-            b.input_ipv4_backed_with_path_provider(
+            b.input_plain_ipv4_tcp_backed(
                 210,
                 pa.link,
-                warm_slice,
+                a_ip,
+                b_ip,
+                0,
+                &warm_slice[20..],
                 &mut warm_frame,
                 Default::default(),
                 0,
@@ -2012,10 +1882,13 @@ mod commit7_managed_ingress_tests {
         assert_eq!(warm_frame.as_deref(), Some(&warm_slice[20..]));
         assert_eq!(b.readable_bytes(server).unwrap(), 0);
         assert_eq!(
-            b.input_ipv4_backed_with_path_provider(
+            b.input_plain_ipv4_tcp_backed(
                 210,
                 pb.link,
-                warm_slice,
+                a_ip,
+                b_ip,
+                0,
+                &warm_slice[20..],
                 &mut warm_frame,
                 Default::default(),
                 0,
@@ -2035,6 +1908,7 @@ mod commit7_managed_ingress_tests {
         a.write(client, b"source-routed").unwrap();
         let sr_tcp = drain(&mut a, 300);
         let lsrr = [131u8, 7, 8, 10, 0, 0, 99, 0]; // LSRR + EOOL padding to 8 bytes
+        let lsrr_opts = Ipv4Options::parse(&lsrr, true).unwrap();
         let sr_ip = build_ipv4_packet(a_ip, b_ip, &lsrr, &sr_tcp[0].1);
         let mut sr_frame = Some(RxFrame::copy_from_slice(&sr_ip));
         let sr_slice = unsafe {
@@ -2045,10 +1919,16 @@ mod commit7_managed_ingress_tests {
         };
         let refused_before = b.drop_counts().get(DropReason::IpSourceRouteRefused);
         let disp = b
-            .input_ipv4_backed_with_path_provider(
+            .input_backed_with_path_provider(
                 310,
                 pb.link,
-                sr_slice,
+                IpMetadata {
+                    source: a_ip.into(),
+                    destination: b_ip.into(),
+                },
+                0,
+                Some(&lsrr_opts),
+                &sr_slice[28..],
                 &mut sr_frame,
                 Default::default(),
                 0,
@@ -2059,37 +1939,19 @@ mod commit7_managed_ingress_tests {
         assert_eq!(
             b.drop_counts().get(DropReason::IpSourceRouteRefused),
             refused_before + 1,
-            "LSRR packet must be refused via ingress_admission, never admitted on option-free fast path"
+            "LSRR packet must be refused via ingress_admission"
         );
         assert_eq!(b.readable_bytes(server).unwrap(), 0);
         assert!(sr_frame.is_some());
 
-        // Malformed / non-TCP datagram must fail fast with InvalidArgument.
-        let mut bad_proto = sr_ip.clone();
-        bad_proto[9] = 17; // UDP
-        let mut none_frame = None;
-        assert_eq!(
-            b.input_ipv4_backed_with_path_provider(
-                320,
-                pb.link,
-                &bad_proto,
-                &mut none_frame,
-                Default::default(),
-                0,
-                &mut pb,
-            ),
-            Err(ManagedError::Endpoint(EndpointError::Connection(
-                Error::InvalidArgument
-            )))
-        );
-
         // Case 2: ipv4_options_enabled = true with Record Route option (IHL = 7).
-        // Verify received IPv4 options ARE recorded on the socket (not bypassed by option-free fast path).
+        // Verify received IPv4 options ARE recorded on the socket.
         let (mut a2, _pa2, mut b2, mut pb2, client2, server2) = setup_managed_pair(true);
         a2.write(client2, b"rr-data").unwrap();
         let rr_tcp = drain(&mut a2, 400);
         // Record Route option: kind=7, len=7, ptr=8, 1 recorded addr (10.0.0.5), EOOL pad.
         let rr = [7u8, 7, 8, 10, 0, 0, 5, 0];
+        let rr_opts = Ipv4Options::parse(&rr, true).unwrap();
         let rr_ip = build_ipv4_packet(a_ip, b_ip, &rr, &rr_tcp[0].1);
         let mut rr_frame = Some(RxFrame::copy_from_slice(&rr_ip));
         let rr_slice = unsafe {
@@ -2099,10 +1961,16 @@ mod commit7_managed_ingress_tests {
             )
         };
         assert_eq!(
-            b2.input_ipv4_backed_with_path_provider(
+            b2.input_backed_with_path_provider(
                 410,
                 pb2.link,
-                rr_slice,
+                IpMetadata {
+                    source: a_ip.into(),
+                    destination: b_ip.into(),
+                },
+                0,
+                Some(&rr_opts),
+                &rr_slice[28..],
                 &mut rr_frame,
                 Default::default(),
                 0,

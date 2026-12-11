@@ -374,11 +374,6 @@ fn simultaneous_independent_authorities_complete_both_streams() {
             deliver(&mut p.a, 100, &rb);
             deliver(&mut p.b, 100, &ra);
             p.complete(ids, 100, early_a.to_vec(), early_b.to_vec());
-            std::println!(
-                "T4_STREAM {{\"v6\":{v6},\"reserved\":{reserved},\"nano\":{nano},\"linux\":{linux},\"syn_a\":{:?},\"syn_b\":{:?},\"early\":[2,3],\"complete_each\":3006}}",
-                p.cb.as_bytes(),
-                p.ca.as_bytes()
-            );
         }
     }
 }
@@ -469,8 +464,8 @@ fn simultaneous_plain_final_ack_keeps_fast_open_and_positive_progress() {
                         deliver(&mut p.a, now, &bad);
                     }
                     assert_eq!(p.a.state(ids.0), Ok(State::SynReceived), "{invalid}");
-                    assert!(p.a.can_defer_fast_open_with_server_cookie(
-                        now, p.aa.ip(), p.ba, Some(p.cb),
+                    assert!(p.a.can_defer_scoped_fast_open(
+                        now, p.aa.ip(), p.ba, None, Some(p.cb), crate::FastOpenClientPolicy::RequireCookie,
                     ).unwrap(), "{invalid}");
                     // Discard challenges/resets caused by deliberately invalid
                     // input rather than deliver them to the real peer.
@@ -478,8 +473,8 @@ fn simultaneous_plain_final_ack_keeps_fast_open_and_positive_progress() {
                 }
                 deliver(&mut p.a, now, &final_ack);
                 assert_eq!(p.a.state(ids.0), Ok(State::Established));
-                let allowed = p.a.can_defer_fast_open_with_server_cookie(
-                    now, p.aa.ip(), p.ba, Some(p.cb),
+                let allowed = p.a.can_defer_scoped_fast_open(
+                    now, p.aa.ip(), p.ba, None, Some(p.cb), crate::FastOpenClientPolicy::RequireCookie,
                 ).unwrap();
                 let after = p.a.fast_open.as_ref().unwrap().get(
                     now, p.a.fast_open_lifetime(), p.aa.ip(), p.ba.ip(),
@@ -530,10 +525,6 @@ fn simultaneous_plain_final_ack_keeps_fast_open_and_positive_progress() {
                     allowed != expected_allowed
                         || n != if expected_allowed { 4 } else { 0 }
                         || next_syn.options.fast_open.is_some() != expected_allowed,
-                );
-                std::println!(
-                    "T4_FINAL_ACK_ORDER {{\"v6\":{v6},\"reserved\":{reserved},\"accepted_at_b\":{accepted_at_b},\"ack\":{},\"expected_defer\":{expected_allowed},\"actual_defer\":{allowed},\"next_accepted\":{n},\"next_cookie\":{},\"cache_unchanged\":true,\"invalid_guards\":5,\"delivered_each\":6,\"rto_serviced\":false}}",
-                    s.header.acknowledgment, next_syn.options.fast_open.is_some(),
                 );
             }
         }
@@ -670,9 +661,6 @@ fn simultaneous_rejection_is_frozen_and_other_direction_survives() {
         );
         assert_eq!(p.a.readable_bytes(ids.0), Ok(0));
         p.complete(ids, now, vec![], vec![]);
-        std::println!(
-            "T4_FALLBACK {{\"cause\":\"{mode}\",\"early_b\":{valid_b},\"complete_each\":3006}}"
-        );
     }
 }
 
@@ -1363,7 +1351,6 @@ fn simultaneous_zero_window_synack_blocks_repair_until_real_reads() {
         assert_eq!(got_b, data_a);
         assert_eq!(p.a.transport_info(a).unwrap().unacked, 0);
         assert_eq!(p.b.transport_info(b).unwrap().unacked, 0);
-        std::println!("T4_ZERO_WINDOW {{\"reserved\":{reserved},\"syn_bytes\":400,\"accepted\":128,\"synack_window\":0,\"first_ack_bytes\":0,\"complete_each\":400}}");
     }
 }
 
@@ -1563,8 +1550,15 @@ fn simultaneous_response_only_timeout_keeps_client_fast_open() {
     let deadline = p.a.next_deadline().unwrap();
     p.a.on_timeout(deadline, 128).unwrap();
     assert!(
-        p.a.can_defer_fast_open_with_server_cookie(deadline, p.aa.ip(), p.ba, Some(p.cb))
-            .unwrap()
+        p.a.can_defer_scoped_fast_open(
+            deadline,
+            p.aa.ip(),
+            p.ba,
+            None,
+            Some(p.cb),
+            crate::FastOpenClientPolicy::RequireCookie,
+        )
+        .unwrap()
     );
     let retry = packet(&mut p.a, deadline, true);
     assert!(

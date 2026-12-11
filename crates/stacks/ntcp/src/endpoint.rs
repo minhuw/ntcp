@@ -1017,7 +1017,6 @@ impl PreparedTransmit<'_> {
     /// Validation completed when this permit was constructed under an
     /// exclusive borrow of the endpoint, so commitment is infallible.
     pub fn submitted(self, receipt: crate::PhysicalReceipt) {
-        self.endpoint.preflighted.set(None);
         self.endpoint
             .commit_validated_transmit_receipt(self.now, self.index, Some(receipt));
     }
@@ -2125,10 +2124,6 @@ pub struct Endpoint {
     stateless_reservation: Option<usize>,
     free_reservations: usize,
     unattempted_reservations: ReadyQueue,
-    // The attempt and instant of the last `preflight_accept_transmit` that
-    // found the attempt acceptable; `accept_transmit` consumes it (a Cell,
-    // since a preflight reads only, and the Endpoint is !Sync anyway).
-    preflighted: core::cell::Cell<Option<(crate::TransmitAttempt, Instant)>>,
     address_policy: AddressPolicy,
     pub(crate) config: EndpointConfig,
     shared_connection_config: crate::connection::SharedConfig,
@@ -2507,7 +2502,6 @@ impl Endpoint {
             stateless_reservation: None,
             free_reservations: 0,
             unattempted_reservations: ReadyQueue::new(0).map_err(|_| Error::NoMemory)?,
-            preflighted: core::cell::Cell::new(None),
             address_policy,
             passive_errors,
             tuples: TupleTable::new(
@@ -4294,42 +4288,19 @@ impl Endpoint {
         local: IpAddr,
         remote: SocketAddr,
     ) -> Result<bool, EndpointError> {
-        self.can_defer_fast_open_with_server_cookie(now, local, remote, None)
-    }
-
-    /// A supplied cookie must have been obtained from this target server.
-    /// This checks eligibility only; it does not enable TFO.
-    pub fn can_defer_fast_open_with_server_cookie(
-        &self,
-        now: Instant,
-        local: IpAddr,
-        remote: SocketAddr,
-        cookie: Option<wire::FastOpenCookie>,
-    ) -> Result<bool, EndpointError> {
-        self.check_clock(now)?;
-        Ok(self.fast_open.is_some()
-            && (cookie.is_some() || self.has_fast_open_cookie(now, local, remote.ip())?))
-    }
-
-    /// Check a protected-service agreement independently of cookie possession.
-    pub fn can_defer_fast_open_with_policy(
-        &self,
-        now: Instant,
-        local: IpAddr,
-        remote: SocketAddr,
-        policy: crate::FastOpenClientPolicy,
-    ) -> Result<bool, EndpointError> {
-        self.check_clock(now)?;
-        Ok(self.fast_open.is_some()
-            && (policy == crate::FastOpenClientPolicy::ApplicationProtected
-                || self.has_fast_open_cookie(now, local, remote.ip())?))
+        self.can_defer_scoped_fast_open(
+            now,
+            local,
+            remote,
+            None,
+            None,
+            crate::FastOpenClientPolicy::RequireCookie,
+        )
     }
 
     /// Deferral eligibility for a peer whose tuple has `zone` (Some exactly
-    /// when an address is IPv6 link-local): a supplied `cookie` as
-    /// [`Self::can_defer_fast_open_with_server_cookie`], otherwise `policy`
-    /// as [`Self::can_defer_fast_open_with_policy`], with that zone's cookie
-    /// cache.
+    /// when an address is IPv6 link-local): a supplied `cookie`, otherwise
+    /// `policy`, with that zone's cookie cache.
     pub fn can_defer_scoped_fast_open(
         &self,
         now: Instant,
@@ -4357,47 +4328,7 @@ impl Endpoint {
         remote: SocketAddr,
         initial: &[u8],
     ) -> Result<(ConnectionId, usize), EndpointError> {
-        self.connect_fast_open_with_buffer_capacities(
-            now,
-            local,
-            remote,
-            initial,
-            self.config.connection.send_capacity,
-            self.config.connection.receive_capacity,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn connect_fast_open_with_buffer_capacities(
-        &mut self,
-        now: Instant,
-        local: SocketAddr,
-        remote: SocketAddr,
-        initial: &[u8],
-        send_capacity: usize,
-        receive_capacity: usize,
-    ) -> Result<(ConnectionId, usize), EndpointError> {
-        self.connect_fast_open_with_options(
-            now,
-            local,
-            remote,
-            initial,
-            ActiveOpenOptions {
-                send_capacity,
-                receive_capacity,
-                ..ActiveOpenOptions::from(&self.config.connection)
-            },
-        )
-    }
-
-    pub fn connect_fast_open_with_options(
-        &mut self,
-        now: Instant,
-        local: SocketAddr,
-        remote: SocketAddr,
-        initial: &[u8],
-        options: ActiveOpenOptions,
-    ) -> Result<(ConnectionId, usize), EndpointError> {
+        let options = ActiveOpenOptions::from(&self.config.connection);
         self.connect_fast_open_with_server_cookie(now, local, remote, initial, options, None)
     }
 
@@ -5657,18 +5588,19 @@ impl Endpoint {
         options: Ipv4Options,
         bytes: &[u8],
     ) -> Result<InputDisposition, EndpointError> {
-        self.input_with_timestamps(
+        self.input_with_metadata(
             now,
             ip,
             traffic_class,
             options,
             bytes,
-            RxPacketTimestamps::default(),
+            crate::RxPacketMetadata::default(),
         )
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
-    pub fn input_with_timestamps(
+    pub(crate) fn input_with_timestamps(
         &mut self,
         now: Instant,
         ip: IpMetadata,
@@ -9153,18 +9085,7 @@ impl Endpoint {
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.8
     //# However, the conditions that are reported asynchronously to the application MUST include:
     pub fn next_event(&mut self) -> Option<Event> {
-        self.next_event_with(core::convert::identity)
-    }
-
-    /// Takes the next event, projecting its connection signals into the
-    /// consumer's representation. Filtering errors and clearing pending
-    /// signals follow the same rules as `next_event`.
-    #[inline]
-    pub fn next_event_with<C>(
-        &mut self,
-        connection: impl FnOnce(ConnectionEvents) -> C,
-    ) -> Option<Event<C>> {
-        self.next_event_with_state(|events, _| connection(events))
+        self.next_event_with_state(|events, _| events)
     }
 
     /// Inspect the stream that raised a notification while its slot is in
@@ -10486,25 +10407,6 @@ impl Endpoint {
     /// zero TCP state is mutated and [`FreshGroupPoll::Unavailable`] is
     /// returned so the caller can fall back to `offer_fresh_transmit` or the
     /// reserved scheduler.
-    /// Fast O(1) pre-check for [`Self::offer_fresh_transmit_group`]: returns
-    /// `true` only when `id` is an output-ready connection with more than one
-    /// wire-MSS of unsent fresh payload bytes ready (so `<= MSS` writes and
-    /// pure ACKs skip GSO route/group setup in a handful of instructions).
-    #[inline(always)]
-    pub fn has_multi_segment_fresh(&self, id: ConnectionId) -> bool {
-        let Ok(slot) = id.retained_slot(&self.slots) else {
-            return false;
-        };
-        let index = id.slot;
-        if !self.cleanup.is_empty()
-            || !self.output.contains(index)
-            || (self.has_output_reservations() && self.reservation_owners[index].is_some())
-        {
-            return false;
-        }
-        slot.connection.has_multi_segment_fresh()
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub fn offer_fresh_transmit_group(
         &mut self,
@@ -10600,7 +10502,6 @@ impl Endpoint {
         };
         self.now = now;
         self.control_turn = true;
-        self.preflighted.set(None);
         let segments = plan.segments;
         let payload_bytes = plan.payload_len;
         let connection = &mut slot.connection;
@@ -10765,7 +10666,6 @@ impl Endpoint {
             return Ok(offer.capture_unsubmitted());
         };
         offer.reservation = None;
-        ep.preflighted.set(None);
         let owner_drained = if let Some(d) = departure {
             ep.output.move_to_back(index);
             slot.connection
@@ -11191,22 +11091,6 @@ impl Endpoint {
         Ok(())
     }
 
-    /// Read-only form of every check `accept_transmit` performs. Ok(true)
-    /// means an immediately following `accept_transmit` with the same `now`
-    /// and no intervening Endpoint call succeeds and returns true, so an
-    /// embedding can finish all fallible work before a physical submission.
-    pub fn preflight_accept_transmit(
-        &self,
-        now: Instant,
-        attempt: crate::TransmitAttempt,
-    ) -> Result<bool, EndpointError> {
-        let valid = self.validate_transmit_submission(now, attempt)?;
-        if valid {
-            self.preflighted.set(Some((attempt, now)));
-        }
-        Ok(valid)
-    }
-
     fn validate_transmit_submission(
         &self,
         now: Instant,
@@ -11260,18 +11144,6 @@ impl Endpoint {
         now: Instant,
         attempt: crate::TransmitAttempt,
     ) -> Result<bool, EndpointError> {
-        // The checks of `preflight_accept_transmit`, but the connection's
-        // validation of the departure, which `accept_reserved_output` makes
-        // first, before it changes anything, unless a preflight of this
-        // attempt at this instant made it already. Nothing it reads can
-        // change while the attempt is current: the departure, offset and
-        // count belong to the attempt (every change to them replaces or
-        // ends it), and the connection takes no input, timer, selection or
-        // clock update while its output is reserved, so RACK's departure
-        // selection and intervals and the connection's clock stay as they
-        // were (input and timers refuse a reserved connection, refresh
-        // unschedules its deadline, and slot_mut skips update_time). A
-        // later endpoint clock fails check_clock below.
         self.accept_transmit_receipt(now, attempt, None)
     }
 
@@ -11281,29 +11153,7 @@ impl Endpoint {
         attempt: crate::TransmitAttempt,
         receipt: Option<crate::PhysicalReceipt>,
     ) -> Result<bool, EndpointError> {
-        let preflighted = self.preflighted.take() == Some((attempt, now));
-        if preflighted {
-            let Some(r) = self
-                .reservations
-                .get(attempt.reservation)
-                .and_then(|slot| slot.current.as_ref())
-            else {
-                return Ok(false);
-            };
-            if r.attempt != Some(attempt) {
-                return Ok(false);
-            }
-            let connection = r.packet.connection;
-            if let Some(id) = connection
-                && r.departure.is_none()
-            {
-                self.retained_slot(id)?.connection.check_time(now)?;
-            }
-            self.check_clock(now)?;
-            if let Some(id) = connection {
-                self.retained_slot(id)?;
-            }
-        } else if !self.validate_transmit_submission(now, attempt)? {
+        if !self.validate_transmit_submission(now, attempt)? {
             return Ok(false);
         }
         self.commit_validated_transmit_receipt(now, attempt.reservation, receipt);
@@ -11426,16 +11276,6 @@ impl Endpoint {
         self.set_reservation_attempt(index, None);
         self.reservations[index].current.as_mut().unwrap().repaired = true;
         Ok(true)
-    }
-
-    // Synchronous, certainly-unsubmitted first RACK repair only. Unlike MTU
-    // rejection, discard the old attempt and resume connection input without
-    // aborting. False leaves unsupported selections/prefixes wholly unchanged.
-    pub fn cancel_unsubmitted_repair(
-        &mut self,
-        attempt: crate::TransmitAttempt,
-    ) -> Result<bool, EndpointError> {
-        self.cancel_local_output(attempt, None)
     }
 
     /// Whether the embedding's backend can refuse output synchronously,
@@ -19038,12 +18878,19 @@ mod route2_bulk_tests {
             now,
         );
         let mss = a.transport_info(cid).unwrap().mss as usize;
+        let multi_fresh = |ep: &Endpoint| {
+            ep.slots[cid.slot]
+                .as_ref()
+                .unwrap()
+                .connection
+                .has_multi_segment_fresh()
+        };
         // Idle connection (0 unsent): false.
-        assert!(!a.has_multi_segment_fresh(cid));
+        assert!(!multi_fresh(&a));
 
         // 64 B small write (<= MSS): false, and offer_fresh_transmit_group bails Unavailable.
         assert_eq!(a.write(cid, &[0x42u8; 64]), Ok(64));
-        assert!(!a.has_multi_segment_fresh(cid));
+        assert!(!multi_fresh(&a));
         let mut hdr_buf = [0u8; 128];
         let mut called = false;
         let polled = a
@@ -19070,7 +18917,7 @@ mod route2_bulk_tests {
         // Exact 1 MSS write: still single segment -> false, bails Unavailable.
         let one_mss = vec![0x43u8; mss];
         assert_eq!(a.write(cid, &one_mss), Ok(mss));
-        assert!(!a.has_multi_segment_fresh(cid));
+        assert!(!multi_fresh(&a));
         let polled = a
             .offer_fresh_transmit_group(
                 now + 40,
@@ -19094,7 +18941,7 @@ mod route2_bulk_tests {
         // Multi-segment write (2 * MSS): true, and group offer submits 2 segments.
         let two_mss = vec![0x45u8; mss * 2];
         assert_eq!(a.write(cid, &two_mss), Ok(two_mss.len()));
-        assert!(a.has_multi_segment_fresh(cid));
+        assert!(multi_fresh(&a));
         let polled = a
             .offer_fresh_transmit_group(
                 now + 70,
@@ -19118,7 +18965,7 @@ mod route2_bulk_tests {
             polled,
             FreshGroupPoll::Submitted { segments: 2, .. }
         ));
-        assert!(!a.has_multi_segment_fresh(cid));
+        assert!(!multi_fresh(&a));
     }
 
     #[test]

@@ -60,9 +60,12 @@ fn single_segment_plan_handles_short_replies_and_edge_fits() {
             ..test_support::upstream_config()
         };
         let mut c = established(&config);
-        let mss = c.mss;
+        let payload_mss = c.mss.min(
+            c.configured_path_payload_limit()
+                .saturating_sub(20 + if timestamps { 12 } else { 0 }),
+        );
         let mut out = [0u8; 2048];
-        for len in [70, mss, 100] {
+        for len in [70, payload_mss, 100] {
             c.write_with_push(&vec![0x5a; len], true).unwrap();
             assert!(c.single_segment_plan(3_000).is_some());
             let mut record = None;
@@ -71,6 +74,25 @@ fn single_segment_plan_handles_short_replies_and_edge_fits() {
             assert_eq!(seg.payload.len(), len);
             assert_ne!(seg.header.flags & PSH, 0);
             c.submit_immediate_stream(3_000, record.unwrap());
+            let ack = Segment {
+                header: Header {
+                    source_port: 80,
+                    destination_port: 40001,
+                    sequence: PEER_ISS.wrapping_add(1),
+                    acknowledgment: c.snd_nxt.0,
+                    flags: ACK,
+                    window: 65_535,
+                    urgent_pointer: 0,
+                },
+                options: wire::Options {
+                    timestamps: timestamps
+                        .then(|| (70_100, seg.options.timestamps.unwrap().0)),
+                    ..wire::Options::default()
+                },
+                raw_options: &[],
+                payload: &[],
+            };
+            c.input_with_traffic_class(3_000, 0, &ack).unwrap();
         }
     }
 }
@@ -106,7 +128,7 @@ fn pushed_tail_collapses_interior_mark_only_after_encoding() {
 fn single_segment_plan_declines_fallback_conditions() {
     let cfg = test_support::upstream_config();
     type Setup = fn(&mut Connection);
-    let cases: [(&str, Setup); 10] = [
+    let cases: [(&str, Setup); 9] = [
         ("> MSS", |c| { c.write_with_push(&vec![1; 2 * c.mss + 3], true).unwrap(); }),
         ("CORK", |c| { c.set_cork(true); c.write_with_push(b"x", true).unwrap(); }),
         ("MSG_MORE", |c| { c.write_with_options(b"x", true, false).unwrap(); }),
@@ -125,10 +147,6 @@ fn single_segment_plan_declines_fallback_conditions() {
             c.config.timestamp_bytes_per_tick = 50;
             c.write_with_push(&[1; 60], true).unwrap();
         }),
-        ("FIN", |c| {
-            c.write_with_push(b"x", true).unwrap();
-            c.shutdown().unwrap();
-        }),
         ("path payload limit", |c| {
             let limit = (c.mss + 20 + 12 - 8) as u16;
             c.send_ip_payload_limit = limit;
@@ -140,6 +158,15 @@ fn single_segment_plan_declines_fallback_conditions() {
         setup(&mut c);
         assert!(c.single_segment_plan(3_100).is_none(), "{name}");
     }
+    // FIN after shutdown bypasses the offered single-segment path in transmit_offered.
+    let mut c = established(&cfg);
+    c.write_with_push(b"x", true).unwrap();
+    c.shutdown().unwrap();
+    let mut out = [0u8; 256];
+    let mut record = None;
+    let n = c.transmit_offered(3_100, &mut out, &mut record).unwrap().unwrap();
+    assert!(record.is_none());
+    assert_ne!(wire::parse(local_ip(), &out[..n]).unwrap().header.flags & FIN, 0);
 }
 
 #[test]

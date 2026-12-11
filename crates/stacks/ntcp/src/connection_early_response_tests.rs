@@ -469,9 +469,6 @@ fn early_response_public_iw10_wire_witness() {
                 received.extend_from_slice(&got[..n]);
             }
             let sent: usize = lengths.iter().sum();
-            std::eprintln!(
-                "T3_SERVER_IW {{\"v6\":{v6},\"linux\":{linux},\"protected\":{protected},\"empty\":{empty},\"reserved\":{reserved},\"cwnd\":{cwnd},\"mss\":1000,\"bytes\":{sent},\"lengths\":{lengths:?}}}"
-            );
             assert_eq!(cwnd, 4000);
             assert_eq!(sent, 4000);
             assert_eq!(b.state(child).unwrap(), State::SynReceived);
@@ -512,14 +509,19 @@ fn early_response_public_tight_peer_window_and_path_credit() {
                 b.enable_output_reservations().unwrap();
             }
             let local = core::net::SocketAddr::new(tuple().remote.ip(), 2001);
+            let opts = crate::ActiveOpenOptions {
+                send_capacity: 8192,
+                receive_capacity: window,
+                ..crate::ActiveOpenOptions::from(&a.config.connection)
+            };
             let (client, n) = a
-                .connect_fast_open_with_buffer_capacities(
+                .connect_fast_open_with_server_cookie(
                     100,
                     local,
                     tuple().local,
                     b"request",
-                    8192,
-                    window,
+                    opts,
+                    None,
                 )
                 .unwrap();
             assert_eq!(n, 7);
@@ -1399,7 +1401,6 @@ fn inventory_tfo_server_early_policy_and_pre_handshake_payload_cap() {
                 assert_eq!(a.read(&mut vec![0; 1000]).unwrap(), request.len());
                 assert_eq!(a.write(&vec![7; response_bytes]).unwrap(), response_bytes);
                 let mut lengths = Vec::new();
-                let mut grouped = false;
                 for _ in 0..16 {
                     let mut bytes = vec![0; 65535];
                     let Some(n) = a
@@ -1421,7 +1422,6 @@ fn inventory_tfo_server_early_policy_and_pre_handshake_payload_cap() {
                     if reserved {
                         let mut d = a.last_departure.unwrap();
                         let total = d.payload;
-                        grouped |= d.segmentation.is_some();
                         let size = d.segmentation.map_or(total, |s| s.segment_payload_len);
                         for offset in (0..total).step_by(size.max(1)) {
                             let n = size.min(total - offset);
@@ -1436,8 +1436,6 @@ fn inventory_tfo_server_early_policy_and_pre_handshake_payload_cap() {
                 }
                 let sent: usize = lengths.iter().sum();
                 assert_eq!(sent, if enabled { response_bytes.min(4000) } else { 0 });
-                let before_ack_cwnd = a.congestion.cwnd();
-                let mss = a.mss;
                 let state = a.state();
                 assert_eq!(state, State::SynReceived);
                 let options = wire::Options {
@@ -1478,9 +1476,6 @@ fn inventory_tfo_server_early_policy_and_pre_handshake_payload_cap() {
                 a.write(b"after").unwrap();
                 let bytes = emit_at_us(&mut a, 1_210_000, reserved);
                 assert!(!wire::parse(ip(tuple()), &bytes).unwrap().payload.is_empty());
-                std::eprintln!(
-                    "TFO_INVENTORY {{\"probe\":\"server_early_policy\",\"enabled\":{enabled},\"reserved\":{reserved},\"write_bytes\":{response_bytes},\"timestamps\":{timestamps},\"mss\":{mss},\"cwnd_bytes\":{before_ack_cwnd},\"pre_handshake_sent\":{sent},\"lengths\":{lengths:?},\"gso\":{grouped},\"handshake_completed_on_control_ack\":true}}"
-                );
             }
         }
     }
