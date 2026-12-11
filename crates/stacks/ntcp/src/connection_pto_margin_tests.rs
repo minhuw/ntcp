@@ -171,9 +171,13 @@ fn pto_margin_preserves_single_short_and_unsampled_budgets() {
             a.set_nagle(false);
             a.write(&[42; 500]).unwrap();
             packet(&mut a, t.ticks_from_us(200));
+            // Single short packet uses `2 * SRTT + peer_max_ack_delay`.
+            assert_eq!(a.tlp_deadline, Some(t.ticks_from_us(10_400)));
             a.write(&[43; 500]).unwrap();
             packet(&mut a, t.ticks_from_us(201));
-            assert_eq!(a.tlp_deadline, Some(t.ticks_from_us(10_301)));
+            // Multi-packet flight uses `2 * SRTT + margin` without a
+            // short-packet peer-delay floor (Linux `tcp_output.c:2864-2911`).
+            assert_eq!(a.tlp_deadline, Some(t.ticks_from_us(201 + 200 + margin)));
         }
     }
 }
@@ -186,11 +190,14 @@ fn oversized_peer_ack_budget_caps_single_and_short_flights_at_rto() {
             let (mut a, _) = sampled(0, delay, units, 0);
             let t = a.config.timebase;
             a.set_nagle(false);
-            for sent in [200, 201] {
-                a.write(&[42; 500]).unwrap();
-                packet(&mut a, t.ticks_from_us(sent));
-                assert_eq!(a.tlp_deadline, Some(a.rto_deadline.unwrap()));
-            }
+            // Single short segment applies oversized peer delay -> capped at RTO.
+            a.write(&[42; 500]).unwrap();
+            packet(&mut a, t.ticks_from_us(200));
+            assert_eq!(a.tlp_deadline, Some(a.rto_deadline.unwrap()));
+            // Multi-segment flight uses `2 * SRTT + margin` (0), unaffected by peer delay.
+            a.write(&[42; 500]).unwrap();
+            packet(&mut a, t.ticks_from_us(201));
+            assert_eq!(a.tlp_deadline, Some(t.ticks_from_us(401)));
         }
     }
 }

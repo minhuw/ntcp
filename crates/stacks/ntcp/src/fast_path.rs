@@ -881,9 +881,9 @@ pub(crate) struct FastPathPipeFlightMeta {
     pub(crate) seg_mss: u16,
     /// Remaining unacknowledged wire segments in this logical flight (`>= 1`).
     pub(crate) seg_count: u16,
-    /// Leading wire segment IPv4 length (`20 + tcp_hdr + first_seg_len`) for PMTUD & PTO.
+    /// Leading wire segment IPv4 length (`20 + tcp_hdr + first_seg_len`) for PMTUD.
     pub(crate) ip_len: u16,
-    /// Trailing wire segment IPv4 length (`20 + tcp_hdr + last_seg_len`) for short-segment PTO.
+    /// Trailing wire segment IPv4 length (`20 + tcp_hdr + last_seg_len`) for PMTUD.
     pub(crate) tail_ip_len: u16,
 }
 
@@ -892,10 +892,11 @@ const _: () = {
 };
 
 /// Lower bound (microseconds) for the O(1) FIFO oldest-slot timeout check.
-/// Matches the default `tlp_timer_margin_us` (`2 ms`) so multi-segment full-MSS
-/// flights can promote at `2 * SRTT + margin` without waiting for a single-packet
-/// delayed-ACK floor, while per-connection `fast_path_effective_pto_us()` still
-/// applies `srtt + peer_max_ack_delay_us` to single/short-segment flights.
+/// Matches the default `tlp_timer_margin_us` (`2 ms`) so multi-segment
+/// flights can promote at `2 * SRTT + margin` without waiting for a
+/// single-packet delayed-ACK floor, while per-connection
+/// `fast_path_effective_pto_us()` still applies `2 * SRTT + peer_max_ack_delay_us`
+/// to single-segment flights.
 pub const FAST_PATH_DEFAULT_MIN_PTO_US: u32 = 2_000;
 
 /// Snapshot synchronized from `HotFastPathConn` back into cold `Connection` state
@@ -3891,8 +3892,8 @@ impl Endpoint {
 
     /// Effective PTO interval (microseconds) for `slot`, matching
     /// `Connection::single_tlp_interval` (1 packet: `2 * SRTT + peer_max_ack_delay_us`)
-    /// and `Connection::tlp_fallback_interval` (`>1` short packets:
-    /// `max(2 * SRTT + tlp_timer_margin_us, SRTT + peer_max_ack_delay_us)`),
+    /// and `Connection::tlp_fallback_interval` (`>1` packets:
+    /// `2 * SRTT + tlp_timer_margin_us`, matching Linux `tcp_output.c:2864-2911`),
     /// capped by `RTO` (RFC 8985 §7.2).
     #[inline]
     pub fn fast_path_effective_pto_us(&self, slot: u32) -> u32 {
@@ -3921,24 +3922,12 @@ impl Endpoint {
             let multi_flight = pipe_slot_cc_active(hot)
                 && meta.map_or(pipe_slot_in_flight(hot) > 1, |m| m.in_flight_wire_segs > 1);
             if multi_flight {
-                let mut pto = srtt_us
+                // Multi-segment flights use `2 * SRTT + tlp_timer_margin_us`
+                // without a short-segment peer-delay floor (Linux
+                // `tcp_output.c:2864-2911`, RFC 8985 §7.2).
+                srtt_us
                     .saturating_mul(2)
-                    .saturating_add(cfg.tlp_timer_margin_us);
-                let has_short = meta.is_some_and(|meta| {
-                    let tcp_hdr: u16 = if (hot.hot_flags & FAST_PATH_FLAG_TIMESTAMPS) != 0 {
-                        32
-                    } else {
-                        20
-                    };
-                    let full_ip_len = 20u16.saturating_add(tcp_hdr).saturating_add(hot.mss);
-                    meta.pipe_flights
-                        .iter()
-                        .any(|f| f.ip_len < full_ip_len || f.tail_ip_len < full_ip_len)
-                });
-                if has_short {
-                    pto = pto.max(srtt_us.saturating_add(peer_delay_us));
-                }
-                pto
+                    .saturating_add(cfg.tlp_timer_margin_us)
             } else {
                 srtt_us.saturating_mul(2).saturating_add(peer_delay_us)
             }
@@ -11079,9 +11068,10 @@ mod tests {
             FastPathPipeRxOutcome::FastPureAck { in_flight_segs: 10, .. }
         ));
 
-        // Verify `fast_path_effective_pto_us` uses multi-packet formula (`max(2*srtt + 2ms, srtt + 40ms)`).
+        // Verify `fast_path_effective_pto_us` uses multi-packet formula (`2*srtt + 2ms`,
+        // matching Linux `tcp_output.c:2864-2911` with no short-segment peer-delay floor).
         let srtt_us = u64::from(srv.fast_path_slot_hot(slot).unwrap().srtt_ticks);
-        let expected_pto_us = (srtt_us * 2 + 2_000).max(srtt_us + 40_000) as u32;
+        let expected_pto_us = (srtt_us * 2 + 2_000) as u32;
         assert_eq!(srv.fast_path_effective_pto_us(slot), expected_pto_us);
 
         // Verify `fast_path_flight_pto_deadline` anchors to `max(last_tx, t_ack) + pto = t_ack + pto`,
@@ -17013,5 +17003,119 @@ mod tests {
             assert_eq!(conn.fast_path_test_received_counts(), (1u64 << 32, 1u64 << 32));
             assert_eq!(conn.fast_path_test_seq_state().7, 1u64 << 32);
         }
+    }
+
+    #[test]
+    fn short_tail_multi_flight_and_single_flight_pto_parity() {
+        let mut srv_cfg = cubic_hystart_server_cfg(true);
+        srv_cfg.connection.rto_min_us = 200_000;
+        srv_cfg.connection.peer_max_ack_delay_us = 499_999;
+        srv_cfg.connection.tlp_timer_margin_us = 2_000;
+
+        let mut cli_cfg = fast_path_endpoint_config(true, false);
+        cli_cfg.connection.sack = true;
+        cli_cfg.connection.receive_capacity = 262_144;
+
+        let (_c, mut srv, _cid, sid, now) = establish_pair_with_cfg(cli_cfg, srv_cfg);
+        let slot = sid.index() as u32;
+        let key = server_key();
+        srv.fast_path_set_egress(sid, 1, 1480);
+
+        let hot0 = *srv.fast_path_slot_hot(slot).unwrap();
+        let mss = hot0.mss;
+        let peer_wnd = hot0.peer_wnd_wire;
+        let c_seq = hot0.rcv_nxt;
+        let mut c_ts = hot0.ts_recent.wrapping_add(1);
+        let mut t = now + 5_000;
+        let mut hdr_out = [0u8; 32];
+
+        // Warmup RTT sample = 100 us.
+        let FastPathPipeTxOutcome::Fast { seq_end: w_end, .. } =
+            srv.fast_path_tx_reply_pipelined(slot, t as u32, (t / 1000) as u32, mss, 0, 0, &mut hdr_out)
+        else {
+            panic!("warmup TX failed");
+        };
+        t += 100;
+        let w_ack = build_client_segment(c_seq, w_end, ACK, peer_wnd, Some((c_ts, 0)), &[]);
+        assert!(matches!(
+            srv.fast_path_rx_accept_pipelined(slot, t as u32, key, &w_ack),
+            FastPathPipeRxOutcome::FastPureAck { in_flight_segs: 0, .. }
+        ));
+        c_ts = c_ts.wrapping_add(1);
+
+        // 1. Single short segment (472 B, FlightSize == 1): MUST keep
+        // single-segment `2 * SRTT + peer_max_ack_delay_us`, capped at RTO (200 ms).
+        t += 1_000;
+        let FastPathPipeTxOutcome::Fast { seq_end: s1_end, .. } =
+            srv.fast_path_tx_reply_pipelined(slot, t as u32, (t / 1000) as u32, 472, 0, 0, &mut hdr_out)
+        else {
+            panic!("single short TX failed");
+        };
+        assert_eq!(
+            srv.fast_path_effective_pto_us(slot),
+            200_000,
+            "FlightSize == 1 short segment must stay capped at 200 ms RTO via peer_max_ack_delay"
+        );
+        // ACK single short segment to return to idle.
+        t += 100;
+        let s1_ack = build_client_segment(c_seq, s1_end, ACK, peer_wnd, Some((c_ts, 0)), &[]);
+        assert!(matches!(
+            srv.fast_path_rx_accept_pipelined(slot, t as u32, key, &s1_ack),
+            FastPathPipeRxOutcome::FastPureAck { in_flight_segs: 0, .. }
+        ));
+
+        // 2. Multi-segment flight ending in a 472 B short tail (1448 + 472 B):
+        // MUST compute `2 * SRTT + tlp_timer_margin_us` (~2.2 ms), NOT 200 ms!
+        let t_tx = t + 1_000;
+        let FastPathPipeTxOutcome::Fast { seq_start: f0_s, seq_end: f0_e, .. } =
+            srv.fast_path_tx_reply_pipelined(slot, t_tx as u32, (t_tx / 1000) as u32, mss, 0, 0, &mut hdr_out)
+        else {
+            panic!("full MSS TX failed");
+        };
+        let FastPathPipeTxOutcome::Fast { seq_start: f1_s, seq_end: f1_e, .. } =
+            srv.fast_path_tx_reply_pipelined(slot, t_tx as u32, (t_tx / 1000) as u32, 472, 0, 0, &mut hdr_out)
+        else {
+            panic!("short tail TX failed");
+        };
+        let srtt_us = u64::from(srv.fast_path_slot_hot(slot).unwrap().srtt_ticks);
+        let expected_multi_pto = (srtt_us * 2 + 2_000) as u32;
+        assert!(expected_multi_pto < 5_000);
+        assert_eq!(
+            srv.fast_path_effective_pto_us(slot),
+            expected_multi_pto,
+            "multi-segment short-tail fast-path PTO must be 2*SRTT + margin (no peer-delay floor)"
+        );
+        assert_eq!(
+            srv.fast_path_flight_pto_deadline(slot),
+            Some(t_tx + u64::from(expected_multi_pto))
+        );
+
+        // Demote to cold and verify cold `Connection` arms the exact same PTO deadline!
+        let p0 = vec![0x41u8; usize::from(mss)];
+        let p1 = vec![0x42u8; 472];
+        let slices = [
+            FastPathFlightSlice {
+                seq_start: f0_s,
+                seq_end: f0_e,
+                payload: &p0,
+                tx_instant: t_tx,
+                seg_mss: 0,
+            },
+            FastPathFlightSlice {
+                seq_start: f1_s,
+                seq_end: f1_e,
+                payload: &p1,
+                tx_instant: t_tx,
+                seg_mss: 0,
+            },
+        ];
+        assert!(srv.fast_path_inject_flights(slot, &slices));
+        let (cold_tlp, cold_rto) = srv.slots[sid.index()]
+            .as_ref()
+            .unwrap()
+            .connection
+            .fast_path_test_loss_deadlines();
+        assert_eq!(cold_tlp, Some(t_tx + u64::from(expected_multi_pto)));
+        assert_eq!(cold_rto, Some(t_tx + 200_000));
     }
 }

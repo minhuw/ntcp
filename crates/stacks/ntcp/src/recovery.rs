@@ -1669,10 +1669,12 @@ impl Congestion {
         reduced.max(self.mss.saturating_mul(2)).min(MAX_WINDOW)
     }
 
-    // Called only after successful output, not when retransmission is scheduled.
-    // Retain the furthest end, including arbitrary SACK ranges: a cumulative ACK
-    // covering it covers all retransmissions (live spans must remain below 2^31).
-    // This conservatively tracks unacknowledged retransmissions, not SACK delivery.
+    // Called only after successful recovery/timeout retransmission output (not
+    // when scheduled, and not for Open/CWR TLP probes: matching Linux
+    // `tcp_enter_loss` at `tcp_input.c:2201-2206`). Retain the furthest end,
+    // including arbitrary SACK ranges: a cumulative ACK covering it covers all
+    // retransmissions (live spans must remain below 2^31). This conservatively
+    // tracks unacknowledged recovery retransmissions, not SACK delivery.
     pub(crate) fn on_retransmit(&mut self, end: Seq) {
         if self.retransmitted_end.is_none_or(|old| end.after(old)) {
             self.retransmitted_end = Some(end);
@@ -1756,8 +1758,9 @@ impl Congestion {
                 || self.retransmitted_end.is_some())
         {
             let flight = if self.retransmitted_end.is_some() {
-                // Loss of a fast/SACK retransmission is a second congestion
-                // event; unchanged cumulative flight must not undo the first.
+                // Loss of a fast/SACK recovery retransmission is a second
+                // congestion event; unchanged cumulative flight must not undo
+                // the first. Open/CWR TLP probes do not set `retransmitted_end`.
                 flight.min(self.cwnd).min(self.ssthresh)
             } else {
                 flight

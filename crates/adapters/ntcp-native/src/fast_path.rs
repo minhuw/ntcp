@@ -15696,13 +15696,25 @@ mod tests {
         assert_eq!(info.unacked, PIPE_DEPTH as u32);
         assert!(info.send_used >= PIPE_DEPTH * REQ_BYTES);
 
-        // Verify cold RTO timer is anchored to Flight 0's exact original `base_tx`!
+        // Verify cold multi-segment TLP PTO timer is anchored to Flight 1023's
+        // exact original `tx_instant` (no short-packet peer-delay floor, so PTO
+        // fires ahead of the Flight-0-anchored RTO deadline).
         let rto_ticks = us_to_ticks(&server, info.rto_us);
         let expected_rto_at = base_tx + rto_ticks;
-        let deadline = server.next_deadline().expect("RTO deadline must be armed");
+        let last_tx = base_tx + ((PIPE_DEPTH - 1) as u64) * step_10us;
+        let srtt_ticks = us_to_ticks(&server, info.rtt_us.expect("sampled SRTT"));
+        let pto_ticks = srtt_ticks
+            .saturating_mul(2)
+            .saturating_add(us_to_ticks(&server, server.config.tcp.connection.tlp_timer_margin_us));
+        let expected_tlp_at = last_tx.saturating_add(pto_ticks).min(expected_rto_at);
+        let deadline = server.next_deadline().expect("loss deadline must be armed");
         assert_eq!(
-            deadline, expected_rto_at,
-            "1024-flight RTO deadline must be anchored to Flight 0's exact original tx_instant"
+            deadline, expected_tlp_at,
+            "1024-flight TLP PTO deadline must be anchored to Flight 1023's exact original tx_instant"
+        );
+        assert!(
+            deadline < expected_rto_at,
+            "multi-segment PTO ({deadline}) must fire before Flight-0 RTO ({expected_rto_at})"
         );
 
         // 5. Fire RTO at `expected_rto_at` and drive client + server to full recovery!
@@ -16251,14 +16263,25 @@ mod tests {
 
     #[test]
     fn pipelined_progressing_flow_past_40ms_does_not_spurious_pto_promote() {
-        let (mut client, mut server, c, s, _stats, _to_server, to_client) =
-            make_pair_with_server_cfg(false, |cfg| {
-                cfg.tcp.connection.adaptive_ack = false;
-                cfg.tcp.connection.delayed_ack_us = 200_000;
-                cfg.tcp.connection.send_capacity = 256 * 1024;
-                cfg.tcp.connection.receive_capacity = 256 * 1024;
-            });
-        let mut now = server.now();
+        // Hold server replies on the wire while client piggybacks advancing
+        // ACKs on small requests every 8 ms; disable client-side TLP so the
+        // deliberately unacked client requests do not trigger client-side
+        // multi-segment probes while testing server-side fast-path PTO progress.
+        let (mut client, mut server, c, s, _stats, _to_server, to_client, mut now) =
+            make_eth_bulk_pair(
+                |cfg| {
+                    cfg.tcp.connection.tlp = false;
+                    cfg.tcp.connection.receive_capacity = 66_048;
+                },
+                |cfg| {
+                    cfg.tcp.connection.adaptive_ack = false;
+                    cfg.tcp.connection.delayed_ack_us = 200_000;
+                    cfg.tcp.connection.send_capacity = 256 * 1024;
+                    cfg.tcp.connection.receive_capacity = 256 * 1024;
+                },
+                None,
+                7099,
+            );
         graduate_adaptive_ack(&mut client, &mut server, c, s, &mut now);
         client.set_nodelay(c, true).unwrap();
         server.set_nodelay(s, true).unwrap();

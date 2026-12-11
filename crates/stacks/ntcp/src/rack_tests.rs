@@ -2030,8 +2030,6 @@ fn single_interval_departure_fast_path_and_empty_clean_ack() {
     );
     assert_eq!(empty_ack, 0);
 
-    // Seed short_mss = 1000 so a 500-byte transmission is short and 1000-byte is not.
-    assert!(!rack.has_short_transmission(1000));
     rack.transmit(Seq(100), Seq(600), 10, false);
     let sel1 = rack.departure_selection().unwrap();
     // Single-interval validate_departure covered shortcut: boundaries and mismatches.
@@ -2043,39 +2041,29 @@ fn single_interval_departure_fast_path_and_empty_clean_ack() {
     // Commit single short interval via fast path.
     assert!(rack.commit_departure(sel1, Seq(100), Seq(600), 11));
     assert!(!rack.validate_departure(sel1, Seq(100), Seq(600), 11));
-    assert!(rack.has_short_transmission(1000));
     assert_eq!(rack.diagnostic_packet_counts().unacked, 1);
 
     // Add a full-sized second interval; commit via fast path (non-short).
     rack.transmit(Seq(600), Seq(1600), 20, false);
     let sel2 = rack.departure_selection().unwrap();
     assert!(rack.commit_departure(sel2, Seq(600), Seq(1600), 20));
-    assert_eq!(rack.tally.short, 1);
     assert_eq!(rack.diagnostic_packet_counts().unacked, 2);
 
     // Retransmit the first interval as a whole interval (DELIVERY_END stays true,
     // DIAGNOSTIC_LOST flips true -> false, DIAGNOSTIC_RETRY flips false -> true).
     rack.mark_head_lost();
-    assert!(!rack.has_short_transmission(400));
-    assert!(rack.has_short_transmission(600)); // 500 < 600 so 1 short
     rack.transmit(Seq(100), Seq(600), 30, true);
     let retry1 = rack.departure_selection().unwrap();
     assert!(rack.commit_departure(retry1, Seq(100), Seq(600), 31));
-    assert_eq!(rack.tally.short, 1);
     assert_eq!(rack.diagnostic_packet_counts().retransmitted, 1);
     assert_eq!(rack.diagnostic_packet_counts().unacked, 2);
 
-    // Retransmit both intervals as one larger selection [100, 1600) (transmission_len = 1500,
-    // not short under short_mss = 1000), then commit only the first interval [100, 600)
-    // (len = 500 < 1000): takes the fast path and flips tally.short 0 -> 1.
-    assert!(rack.has_short_transmission(1000));
+    // Retransmit both intervals as one larger selection [100, 1600), then commit
+    // each interval individually via the fast path.
     rack.transmit(Seq(100), Seq(1600), 40, true);
-    assert_eq!(rack.tally.short, 0);
     let retry_both = rack.departure_selection().unwrap();
     assert!(rack.commit_departure(retry_both, Seq(100), Seq(600), 41));
-    assert_eq!(rack.tally.short, 1);
     assert!(rack.commit_departure(retry_both, Seq(600), Seq(1600), 42));
-    assert_eq!(rack.tally.short, 1);
     assert_eq!(rack.diagnostic_packet_counts().unacked, 2);
     assert_eq!(rack.diagnostic_packet_counts().retransmitted, 2);
 }
@@ -2104,7 +2092,6 @@ fn super_segment_gso_commit_originals_and_fresh_group_segments() {
     assert_eq!(rack.pipe(), 8400);
     assert_eq!(rack.packet_counts().unacked, 9);
     assert_eq!(rack.diagnostic_packet_counts().unacked, 9);
-    assert!(rack.has_short_transmission(mss));
     assert_eq!(
         rack.head_transmission(base),
         Some((base.wrapping_add(mss), 100))
@@ -2123,8 +2110,6 @@ fn super_segment_gso_commit_originals_and_fresh_group_segments() {
     assert_eq!(rack.pipe(), 14_400);
     assert_eq!(rack.packet_counts().unacked, 15);
     assert_eq!(rack.diagnostic_packet_counts().unacked, 15);
-    assert!(rack.has_short_transmission(mss));
-    assert_eq!(rack.tally.short, 1);
 
     // 3) commit_validated_group on a fresh reserved selection commits O(1) and extends originals.
     let g3_end = g2_end.wrapping_add(10 * mss);

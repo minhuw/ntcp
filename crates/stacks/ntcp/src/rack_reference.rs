@@ -918,12 +918,6 @@ impl Reference {
             })
     }
 
-    pub(super) fn has_short_transmission(&self, mss: u32) -> bool {
-        self.intervals
-            .iter()
-            .any(|r| r.transmission_end.distance_from(r.transmission_start) < mss)
-    }
-
     pub(super) fn empty_valid(&self) -> bool {
         self.valid() && self.intervals.is_empty()
     }

@@ -836,7 +836,10 @@ fn pmtud_full_stop_r1_halving_and_normal_congestion_response() {
 //# unrecovered losses).
 fn pmtud_probe_isolated_and_multiple_loss_wait_for_trailing_ack() {
     for multiple in [false, true] {
-        let (mut a, _) = family_pair(cfg(1500), true, 0);
+        // Non-SACK NewReno connection: block-less duplicate ACKs infer fast
+        // retransmit and a partial recovery ACK exposes a second trailing hole
+        // (with SACK negotiated, block-less dup ACKs stay in Open per RFC 6675 §2).
+        let (mut a, _) = family_pair(ConnectionConfig { sack: false, ..cfg(1500) }, true, 0);
         a.write(b"x").unwrap();
         packet(&mut a, 32);
         let end = a.snd_nxt;

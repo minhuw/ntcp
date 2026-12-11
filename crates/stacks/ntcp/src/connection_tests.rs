@@ -159,14 +159,25 @@ fn pto_peer_ack_budget_covers_delayed_and_stretched_short_packets() {
             packet(&mut a, 100_001);
         }
         let deadline = a.loss_timer.unwrap().1;
-        assert!(deadline >= 600_000);
-        a.timeout(599_999).unwrap();
-        assert!(!a.tlp_pending);
-        let next = a.receive.next();
-        let ack = a.snd_nxt;
-        inject(&mut a, 600_000, next, ack, ACK, 16_000, &[]);
-        assert_eq!(a.loss_timer, None);
-        assert_eq!(a.tlp_end, None);
+        if !stretched {
+            // Single-segment flight adds `peer_max_ack_delay` (RFC 8985 §7.2/§9.4).
+            assert!(deadline >= 600_000);
+            a.timeout(599_999).unwrap();
+            assert!(!a.tlp_pending);
+            let next = a.receive.next();
+            let ack = a.snd_nxt;
+            inject(&mut a, 600_000, next, ack, ACK, 16_000, &[]);
+            assert_eq!(a.loss_timer, None);
+            assert_eq!(a.tlp_end, None);
+        } else {
+            // Multi-segment flight uses `2 * SRTT + tlp_timer_margin` (0 here)
+            // without a short-packet peer-delay floor (Linux `tcp_output.c:2864-2911`).
+            assert_eq!(deadline, 300_001);
+            a.timeout(300_000).unwrap();
+            assert!(!a.tlp_pending);
+            a.timeout(300_001).unwrap();
+            assert!(a.tlp_pending);
+        }
     }
 }
 
@@ -193,13 +204,11 @@ fn full_mss_flight_partial_sack_preserves_two_srtt_pto_and_rto_fallback() {
                 &[(base.wrapping_add(3999).0, base.wrapping_add(4000).0)],
             );
             // Only the last byte is SACKed, not a complete transmission:
-            // no RACK timer, recovery, or new RTT sample. Interval splits
-            // do not turn the original full-sized packets into short ones.
+            // no RACK timer, recovery, or new RTT sample.
             assert_eq!(a.rack.counts().sacked, 0);
             assert_eq!(a.rack.ack_sample, None);
             assert_eq!(a.rack.deadline, None);
             assert!(a.sack_recovery.is_none());
-            assert!(!a.rack.has_short_transmission(a.mss as u32));
             let pto = if acknowledged == 0 { 300_000 } else { 400_000 };
             assert_eq!(a.loss_timer, Some((LossTimer::Pto, pto)));
             let rto = a.rto();
@@ -1056,6 +1065,9 @@ mod sender_metadata;
 
 #[path = "connection_pto_margin_tests.rs"]
 mod pto_margin;
+
+#[path = "connection_tlp_sack_tests.rs"]
+mod tlp_sack_tests;
 
 #[path = "connection_adaptive_ack_tests.rs"]
 mod adaptive_ack_tests;
@@ -4814,24 +4826,52 @@ fn rfc9937_negotiated_sack_bare_duplicates_do_not_estimate_delivery() {
         let mut a = rack_flight(iss);
         a.config.rack = false;
         rack_sack(&mut a, 200_000, 1000, &[]); // Clear the first-flight guard.
+        let cwnd_before = a.congestion.cwnd();
+        let ssthresh_before = a.congestion.ssthresh();
+        // With SACK bidirectionally negotiated, block-less dup ACKs must not
+        // enter Reno fast recovery or cut cwnd/ssthresh (Linux tcp_is_reno() /
+        // RFC 6675 §2).
         for _ in 0..3 {
             rack_sack(&mut a, 201_000, 1000, &[]);
         }
-        assert!(a.prr.is_some() && a.sack_recovery.is_none());
-        assert_eq!(a.prr.unwrap().counters(), (9, 0, 0));
-        assert_eq!(a.prr.unwrap().credit(), 0);
+        assert!(a.prr.is_none() && a.sack_recovery.is_none() && !a.congestion.in_recovery());
+        assert_eq!(a.duplicate_acks, 0);
+        assert_eq!(a.cold.loss_events.reno_recoveries, 0);
+        assert_eq!(a.congestion.cwnd(), cwnd_before);
+        assert_eq!(a.congestion.ssthresh(), ssthresh_before);
         assert_eq!(a.transmit(201_000, &mut [0; 1500]), Ok(None));
-        rack_sack(&mut a, 202_000, 1000, &[(7000, 8000)]);
-        // ceil(1 * 4 / 9) = 1 packet: the lost head goes whole, where a
-        // byte credit (ceil(1000 * 4500 / 9000) = 500) would cut it.
-        assert_eq!(a.prr.unwrap().counters(), (9, 1, 0));
+
+        // Real SACK blocks enter SACK/PRR recovery cleanly; subsequent bare
+        // duplicate ACKs inside SACK recovery must still estimate zero delivery.
+        rack_sack(&mut a, 202_000, 1000, &[(3000, 4000)]);
+        rack_sack(&mut a, 202_010, 1000, &[(3000, 5000)]);
+        rack_sack(&mut a, 202_020, 1000, &[(3000, 6000)]);
+        assert!(a.prr.is_some() && a.sack_recovery.is_some());
+        // Seven unSACKed packets at recovery entry (two already SACKed);
+        // entry SACK delivers one packet -> ceil(1 * 4 / 7) = 1 packet credit.
+        assert_eq!(a.prr.unwrap().counters(), (7, 1, 0));
         assert_eq!(a.prr.unwrap().credit(), 1);
-        assert_eq!(a.congestion.cwnd(), 8000);
         assert_eq!(
-            prr_packet(&mut a, 202_000),
+            prr_packet(&mut a, 202_020),
             (a.iss.wrapping_add(1001).0, 1000)
         );
-        assert_eq!(a.prr.unwrap().counters(), (9, 1, 1));
+        assert_eq!(a.prr.unwrap().counters(), (7, 1, 1));
+        assert_eq!(a.prr.unwrap().credit(), 0);
+        // Bare duplicate ACKs during SACK/PRR recovery must not add delivery or credit.
+        for _ in 0..3 {
+            rack_sack(&mut a, 202_030, 1000, &[]);
+        }
+        assert_eq!(a.prr.unwrap().counters(), (7, 1, 1));
+        assert_eq!(a.prr.unwrap().credit(), 0);
+        assert_eq!(a.transmit(202_030, &mut [0; 1500]), Ok(None));
+        // Fresh SACK block delivers one whole packet and grants one repair packet.
+        rack_sack(&mut a, 202_040, 1000, &[(3000, 6000), (7000, 8000)]);
+        assert_eq!(a.prr.unwrap().counters(), (7, 2, 1));
+        assert_eq!(a.prr.unwrap().credit(), 1);
+        assert_eq!(
+            prr_packet(&mut a, 202_040),
+            (a.iss.wrapping_add(2001).0, 1000)
+        );
         rack_sack(&mut a, 203_000, 10_000, &[]);
         assert!(a.prr.is_none());
         assert_eq!(a.congestion.cwnd(), 4500);

@@ -3497,7 +3497,7 @@ impl Connection {
     //# Summarizing these considerations in pseudocode form, a sender SHOULD
     //# use the following logic to select the duration of a PTO:
     //= https://www.rfc-editor.org/rfc/rfc8985#section-7.2
-    //= reason=RTO cap, no-SRTT fallback and peer ACK budget are retained. The configurable multi-packet scheduling margin is scoped to the 2*SRTT line by duvet/rfc8985-additions.toml; it does not waive expiry gating, probe bounds or accounting. Short-packet flights retain their section9.4 peer-delay floor.
+    //= reason=RTO cap, no-SRTT fallback and single-packet peer ACK budget are retained. The configurable multi-packet scheduling margin is scoped to the 2*SRTT line by duvet/rfc8985-additions.toml; multi-segment flights compute 2*SRTT + margin (matching Linux tcp_output.c:2891-2897) without a short-packet floor.
     //# TLP_calc_PTO():
     //# If SRTT is available:
     //# PTO = 2 * SRTT
@@ -3509,7 +3509,7 @@ impl Connection {
     //# If Now() + PTO > TCP_RTO_expiration():
     //# PTO = TCP_RTO_expiration() - Now()
     //= https://www.rfc-editor.org/rfc/rfc8985#section-9.4
-    //= reason=Peer-delay inflation plus a short-packet-flight floor cover delayed and stretched short-packet ACKs; PTO is still capped by the unarmed RTO reference.
+    //= reason=Single-packet peer-delay inflation covers delayed ACKs on FlightSize==1 flights; multi-segment flights use 2*SRTT+margin (matching Linux tcp_output.c:2891-2897) with at most one outstanding probe per flight; PTO is still capped by the unarmed RTO reference.
     //# To mitigate this
     //# complication, before sending a TLP loss probe retransmission, the
     //# sender should attempt to wait long enough that the receiver has sent
@@ -3532,12 +3532,16 @@ impl Connection {
         )
     }
 
+    // Multi-segment PTO matches Linux `tcp_schedule_loss_probe`
+    // (`tcp_output.c:2864-2911`: `(srtt_us >> 2) + TCP_TIMEOUT_MIN_US`) and
+    // RFC 8985 §7.2 (`2 * SRTT`) without a short-segment `peer_max_ack_delay`
+    // floor (which previously stretched multi-segment flights ending in a
+    // sub-MSS tail out to the RTO deadline). Single-segment (`packets == 1`)
+    // delayed-ACK inflation stays in `single_tlp_interval`.
     fn tlp_fallback_interval(
         config: &ConnectionConfig,
-        peer_delay: u64,
         srtt: Option<u64>,
         packets: u32,
-        has_short: impl FnOnce() -> bool,
     ) -> u64 {
         let Some(srtt) = srtt else {
             return config.timebase.ticks_from_us(1_000_000);
@@ -3545,11 +3549,6 @@ impl Connection {
         let mut pto = srtt.saturating_mul(2);
         if packets > 1 {
             pto = pto.saturating_add(config.timebase.ticks_from_us(config.tlp_timer_margin_us));
-        }
-        // Short originals retain their peer-delay floor even when ledger
-        // splits leave no whole outstanding packet.
-        if has_short() {
-            pto = pto.max(srtt.saturating_add(peer_delay));
         }
         pto.max(1)
     }
@@ -3563,19 +3562,13 @@ impl Connection {
         data_packets + u32::from(fin_packet)
     }
 
-    // Keep the timebase, MSS and ledger reads off the sampled single-packet path.
+    // Keep the timebase read off the sampled single-packet path.
     #[inline(never)]
-    fn other_tlp_interval(&mut self, packets: u32) -> u64 {
-        Self::tlp_fallback_interval(
-            &self.config,
-            self.peer_max_ack_delay_ticks,
-            self.rtt.srtt(),
-            packets,
-            || self.rack.has_short_transmission(self.mss as u32),
-        )
+    fn other_tlp_interval(&self, packets: u32) -> u64 {
+        Self::tlp_fallback_interval(&self.config, self.rtt.srtt(), packets)
     }
 
-    fn capped_tlp_deadline(&mut self, packets: u32, rto: Instant) -> Instant {
+    fn capped_tlp_deadline(&self, packets: u32, rto: Instant) -> Instant {
         let pto = self
             .single_tlp_interval(packets)
             .unwrap_or_else(|| self.other_tlp_interval(packets));
@@ -3586,16 +3579,7 @@ impl Connection {
     fn expected_tlp_deadline(&self, data_packets: u32) -> Option<Instant> {
         let rto = self.rto_deadline?;
         let packets = self.tlp_flight_packets(data_packets);
-        let pto = self.single_tlp_interval(packets).unwrap_or_else(|| {
-            Self::tlp_fallback_interval(
-                &self.config,
-                self.peer_max_ack_delay_ticks,
-                self.rtt.srtt(),
-                packets,
-                || self.rack.has_short_transmission_ref(self.mss as u32),
-            )
-        });
-        Some(self.now.saturating_add(pto).min(rto))
+        Some(self.capped_tlp_deadline(packets, rto))
     }
 
     // The PTO deadline for `packets`, tlp_arm_packets() as the caller has
@@ -11336,45 +11320,56 @@ impl Connection {
                 }
             }
         } else if duplicate {
-            self.duplicate_acks = self.duplicate_acks.saturating_add(1);
-            //= https://www.rfc-editor.org/rfc/rfc3042#section-2
-            //= reason=Non-SACK first two consecutive duplicates grant fresh output; advancing/ineligible ACKs reset the epoch. Wire tests assert fresh sequence, one packet per grant, cwnd invariance, and denial with exhausted window or queue. Negotiated SACK uses RFC6675 SetPipe, not a claim of one output packet per SACK ACK.
-            //# When a TCP sender has previously unsent data queued for transmission it SHOULD use the
-            //# Limited Transmit algorithm, which calls for a TCP sender to transmit new data upon the
-            //# arrival of the first two consecutive duplicate ACKs when the following conditions are
-            //# satisfied:
-            // RFC 5681 limited transmit: one new segment on each of the first
-            // two duplicate ACKs, bounded by cwnd + 2 MSS and the peer window.
-            self.limited_pending =
-                self.duplicate_acks <= 2 && (!self.sack_receive || sack_evidence);
-            if self.duplicate_acks == 3 {
-                self.note_probe_loss(self.snd_una, false);
-            }
-            let probe = self.cold.pmtud.as_ref().and_then(|p| p.eligible_probe_loss());
-            if self.congestion.on_duplicate_ack_with_probe(
-                ack,
-                self.data_flight().saturating_sub(self.limited_sent),
-                self.data_high(),
-                ece,
-                probe,
-            ) {
-                self.cold.loss_events.reno_recoveries += 1;
-                self.refresh_work = true;
-                if self.config.prr {
-                    let mut prr = Prr::new(self.rack.diagnostic_packet_counts().unacked);
-                    if !self.sack_recovery_enabled() {
-                        // This ACK's duplicate is its delivery estimate below.
-                        prr.include_prior_duplicates(
-                            u32::from(self.duplicate_acks).saturating_sub(1),
-                        );
-                    }
-                    self.prr = Some(prr);
+            // Linux `tcp_is_reno()` (`tcp_input.c:3144-3147`, `:2376-2389`,
+            // `tcp_recovery.c:100`), RFC 6675 §2, and RFC 6582 §1: when SACK
+            // was bidirectionally negotiated (`sack_receive && sack_send`),
+            // block-less duplicate ACKs carry no SACK evidence and must not
+            // count as Reno dup ACKs or enter Reno fast recovery. Stay in
+            // Open (cwnd/ssthresh untouched, TLP unblocked; RTO repairs
+            // mid-window holes).
+            if !(self.sack_receive && self.sack_send) {
+                self.duplicate_acks = self.duplicate_acks.saturating_add(1);
+                //= https://www.rfc-editor.org/rfc/rfc3042#section-2
+                //= reason=Non-SACK first two consecutive duplicates grant fresh output; advancing/ineligible ACKs reset the epoch. Wire tests assert fresh sequence, one packet per grant, cwnd invariance, and denial with exhausted window or queue. Negotiated SACK uses RFC6675 SetPipe, not a claim of one output packet per SACK ACK.
+                //# When a TCP sender has previously unsent data queued for transmission it SHOULD use the
+                //# Limited Transmit algorithm, which calls for a TCP sender to transmit new data upon the
+                //# arrival of the first two consecutive duplicate ACKs when the following conditions are
+                //# satisfied:
+                // RFC 5681 limited transmit: one new segment on each of the first
+                // two duplicate ACKs, bounded by cwnd + 2 MSS and the peer window.
+                self.limited_pending =
+                    self.duplicate_acks <= 2 && (!self.sack_receive || sack_evidence);
+                if self.duplicate_acks == 3 {
+                    self.note_probe_loss(self.snd_una, false);
                 }
-                self.note_iw_loss(self.snd_una);
-                self.note_probe_loss(self.snd_una, false);
-                self.retx_pending = true;
-                self.ecn_cwr_pending |= self.ecn_feedback();
-                self.limited_pending = false;
+                let probe = self.cold.pmtud.as_ref().and_then(|p| p.eligible_probe_loss());
+                if self.congestion.on_duplicate_ack_with_probe(
+                    ack,
+                    self.data_flight().saturating_sub(self.limited_sent),
+                    self.data_high(),
+                    ece,
+                    probe,
+                ) {
+                    self.cold.loss_events.reno_recoveries += 1;
+                    self.refresh_work = true;
+                    if self.config.prr {
+                        let mut prr = Prr::new(self.rack.diagnostic_packet_counts().unacked);
+                        if !self.sack_recovery_enabled() {
+                            // This ACK's duplicate is its delivery estimate below.
+                            prr.include_prior_duplicates(
+                                u32::from(self.duplicate_acks).saturating_sub(1),
+                            );
+                        }
+                        self.prr = Some(prr);
+                    }
+                    self.note_iw_loss(self.snd_una);
+                    self.note_probe_loss(self.snd_una, false);
+                    self.retx_pending = true;
+                    self.ecn_cwr_pending |= self.ecn_feedback();
+                    self.limited_pending = false;
+                }
+            } else {
+                self.congestion.observe_ack(ack);
             }
         } else if !advancing {
             self.reset_limited_transmit();
@@ -16917,7 +16912,12 @@ impl Connection {
         if length != 0 && !keepalive {
             let end = seq.wrapping_add(length);
             if retransmitted {
-                if !syn && !probe && !deferred_ptb {
+                // A TLP retransmission is an Open/CWR speculative probe, not a
+                // recovery retransmission after a prior congestion cut. Leaving
+                // it out of `retransmitted_end` keeps a subsequent RTO from
+                // compounding `ssthresh` by beta on every loss, matching Linux
+                // `tcp_enter_loss` (`tcp_input.c:2201-2206`).
+                if !syn && !probe && !deferred_ptb && !tlp {
                     self.congestion.on_retransmit(end);
                 }
                 //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.1
@@ -21300,11 +21300,6 @@ mod fast_path_differential_tests {
             );
             assert_eq!(fast.snd_nxt, slow.snd_nxt, "snd_nxt mismatch in {label}");
             assert_eq!(fast.last_sent, slow.last_sent, "last_sent mismatch in {label}");
-            assert_eq!(
-                fast.rack.has_short_transmission(fast.mss as u32),
-                slow.rack.has_short_transmission(slow.mss as u32),
-                "rack short transmission mismatch in {label}"
-            );
         }
 
         for (timestamps, ecn, reserve) in [
@@ -21643,16 +21638,6 @@ mod fast_path_differential_tests {
                 assert_eq!(imm.last_sent, res.last_sent);
                 assert_eq!(snapshot_timer_fields(&imm), snapshot_timer_fields(&res));
                 assert_eq!(imm.next_deadline(), res.next_deadline());
-                assert_eq!(
-                    imm.rack.has_short_transmission(imm.mss as u32),
-                    res.rack.has_short_transmission(res.mss as u32)
-                );
-                if step == 1 {
-                    assert!(
-                        imm.rack.has_short_transmission(imm.mss as u32),
-                        "short final segment must set RACK short transmission state"
-                    );
-                }
             }
 
             // 2) Device refusal after offer (`finish_offered_record`) -> later accept vs release/cancel

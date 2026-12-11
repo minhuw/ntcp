@@ -246,12 +246,6 @@ impl Model {
             context()
         );
         for m in [mss, mss + 1, 1, 536] {
-            assert_eq!(
-                r.has_short_transmission(m),
-                o.has_short_transmission(m),
-                "{}",
-                context()
-            );
             assert_eq!(r.lowest_lost(m), o.lowest_lost(m), "{}", context());
             assert_eq!(r.tail_segment(m), o.tail_segment(m), "{}", context());
         }
@@ -1878,11 +1872,6 @@ fn randomized_super_segment_groups_match_reference() {
                 rack.tail_segment(mss),
                 reference.tail_segment(mss),
                 "seed {seed} step {step} tail_segment"
-            );
-            assert_eq!(
-                rack.has_short_transmission(mss),
-                reference.has_short_transmission(mss),
-                "seed {seed} step {step} short"
             );
         }
         assert!(group_commits > 10, "seed {seed} too few groups");
