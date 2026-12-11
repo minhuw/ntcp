@@ -174,9 +174,6 @@ fn public_paired_handshake_errors_alias_poll_epoll_and_consumption() {
                 ] {
                     packet_test::clear_fast_open_client_cache().unwrap();
                     let warm = mode.ends_with("warm");
-                    eprintln!(
-                        "T5_ERROR_ABI_STAGE {{\"open\":\"{mode}\",\"hard\":{hard},\"blocking\":{blocking},\"consumed\":{consumed},\"stage\":\"warm\"}}"
-                    );
                     if warm {
                         let fd = socket();
                         assert_eq!(
@@ -226,9 +223,6 @@ fn public_paired_handshake_errors_alias_poll_epoll_and_consumption() {
                         Some(std::thread::spawn(move || {
                             let result = start(alias, mode, &address());
                             let error = errno();
-                            eprintln!(
-                                "T5_ERROR_ABI_RETURN {{\"open\":\"{mode}\",\"return\":{result},\"errno\":{error}}}"
-                            );
                             (result, error)
                         }))
                     } else {
@@ -241,7 +235,6 @@ fn public_paired_handshake_errors_alias_poll_epoll_and_consumption() {
                         }
                         None
                     };
-                    eprintln!("T5_ERROR_ABI_STAGE {{\"open\":\"{mode}\",\"stage\":\"syn\"}}");
                     let syn = capture();
                     assert_eq!(
                         segment(&syn).payload,
@@ -323,10 +316,6 @@ fn public_paired_handshake_errors_alias_poll_epoll_and_consumption() {
                     assert_eq!(info(alias), terminal);
                     assert_eq!(close(alias), 0);
                     assert_eq!(close(ep), 0);
-                    eprintln!(
-                        "T5_ERROR_ABI {{\"open\":\"{mode}\",\"hard_icmp\":{hard},\"blocking\":{blocking},\"consumed\":{consumed},\"fatal_errno\":{expected},\"terminal_prefix\":true,\"alias\":true,\"poll\":true,\"epoll_et\":{}}}",
-                        !blocking
-                    );
                 }
             }
         }

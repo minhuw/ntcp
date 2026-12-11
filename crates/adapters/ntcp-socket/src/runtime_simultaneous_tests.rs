@@ -202,10 +202,6 @@ fn native_simultaneous_staged_authority_all_starts_and_complete_streams() {
         }
         assert_eq!(got_a, more_b);
         assert_eq!(got_b, more_a);
-        println!(
-            "T4_NATIVE {{\"start\":\"{mode}\",\"linux\":{linux},\"early_a\":6,\"early_b\":{},\"complete_each\":6006}}",
-            if mode == "ordinary" { 0 } else { 6 }
-        );
     }
 }
 

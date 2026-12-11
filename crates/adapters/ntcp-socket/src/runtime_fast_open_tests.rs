@@ -228,10 +228,6 @@ fn native_upstream_early_rfc5681_and_complete_bidirectional_streams() {
                 .value,
             0
         );
-        eprintln!(
-            "T3_NATIVE_IW {{\"reno\":{reno},\"gso\":{},\"ordinary_cwnd\":14480,\"early_cwnd\":4344,\"early_bytes\":4344,\"lengths\":{lengths:?},\"ordinary_before_ack\":{ordinary_bytes},\"response_delivered\":20000,\"client_delivered\":12000}}",
-            !no_gso
-        );
     }
 }
 
@@ -307,9 +303,6 @@ fn native_rejected_syn_repair_uses_first_ack_and_negotiated_capacity() {
     tfo_deliver(&mut b, syn);
     tfo_deliver(&mut b, repairs[0].clone());
     assert_eq!(b.execute(server, Op::Read(1)).unwrap_err(), EAGAIN);
-    eprintln!(
-        "T3_NATIVE_FIRST_ACK {{\"syn_bytes\":400,\"accepted\":0,\"mss\":88,\"cwnd\":352,\"first_ack_bytes\":88,\"before_data_ack\":352,\"delivered_once\":400}}"
-    );
 }
 
 fn threshold_client(a: &mut Owner) -> u64 {

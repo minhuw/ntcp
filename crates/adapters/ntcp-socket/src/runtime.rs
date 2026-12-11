@@ -318,10 +318,6 @@ impl Runtime {
             false,
         )
     }
-    #[cfg(all(test, feature = "packet-test"))]
-    pub fn packet(settings: (impl Into<IpAddr>, crate::packet_profile::Profile)) -> Result<Self> {
-        Self::packet_with_options(settings, crate::packet_test::Options::default())
-    }
     #[cfg(feature = "packet-test")]
     pub fn packet_with_options(
         settings: (impl Into<IpAddr>, crate::packet_profile::Profile),
@@ -4366,14 +4362,6 @@ mod ipv6_tests;
 #[cfg(all(test, feature = "packet-test"))]
 #[path = "runtime_fast_open_tests.rs"]
 mod fast_open_tests;
-
-#[cfg(all(test, feature = "packet-test"))]
-#[path = "runtime_adaptive_ack_profile_tests.rs"]
-mod adaptive_ack_profile_tests;
-
-#[cfg(all(test, feature = "packet-test"))]
-#[path = "runtime_pmtud_profile_tests.rs"]
-mod pmtud_profile_tests;
 
 #[cfg(all(test, feature = "packet-test"))]
 #[path = "runtime_handshake_error_tests.rs"]

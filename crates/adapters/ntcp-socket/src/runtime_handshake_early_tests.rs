@@ -123,9 +123,6 @@ fn paired_completion_preserves_authorized_terminal_prefix_for_every_start() {
                 // A local RST, once emitted, keeps nothing of the connection.
                 assert!(!a.endpoint.connection_exists(id));
                 assert_eq!(a.execute(ca, Op::Transport(1)).unwrap().bytes, terminal);
-                eprintln!(
-                    "T5_ERROR_EARLY {{\"open\":\"{mode}\",\"cause\":\"{cause}\",\"consumed\":{consumed},\"fatal_errno\":{expected},\"completion_keeps_prefix\":6,\"drained_once\":true,\"snapshot_after_reclaim\":true}}"
-                );
             }
         }
     }

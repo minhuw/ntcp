@@ -819,7 +819,6 @@ fn managed_native_nonlocal_freebind_opens_keep_einval_and_unrouted_source_is_ene
             }
         };
         let errno = result.map(|_| 0).unwrap_or_else(|errno| errno);
-        println!("nonlocal FREEBIND open mode {mode}: errno {errno}");
         assert_eq!(errno, EINVAL);
         assert_eq!(a.host.as_ref().unwrap().binding_count(), 0);
         a.service_egress().unwrap();
@@ -838,7 +837,6 @@ fn managed_native_nonlocal_freebind_opens_keep_einval_and_unrouted_source_is_ene
     host.remove_route(route).unwrap();
     let id = new(&mut a, SOCK_NONBLOCK);
     let errno = a.execute(id, Op::Connect(remote)).unwrap_err();
-    println!("owned source without route: errno {errno}");
     assert_eq!(errno, ENETUNREACH);
     assert_eq!(a.host.as_ref().unwrap().binding_count(), 0);
     assert!(wire.lock().unwrap().sent.is_empty());

@@ -170,12 +170,6 @@ fn managed_scheduled_held_physical_and_shared_decreases_preserve_submitted_prefi
                         assert_eq!(header + payload - 14, ip_size(frame));
                     }
                 }
-                eprintln!(
-                    "NATIVE_BARRIER family={} gso={gso} shared={shared} physical={physical} prefix_ip={} new_budget={mtu} offered={} acknowledged=7000 receiver_once=true",
-                    if v6 { 6 } else { 4 },
-                    ip_size(&first),
-                    wire.offered.len()
-                );
             }
         }
     }
@@ -211,7 +205,6 @@ fn managed_scheduled_successive_decreases_with_refused_retries_then_increase() {
             a.service_egress().unwrap();
             assert_eq!(wa.lock().unwrap().sent.len(), 1);
             assert!(a.endpoint.is_output_reserved(cid));
-            let first = wa.lock().unwrap().sent[0].clone();
             {
                 let mut wire = wa.lock().unwrap();
                 wire.block_after = None;
@@ -224,7 +217,6 @@ fn managed_scheduled_successive_decreases_with_refused_retries_then_increase() {
             } else {
                 (1300, 1100, 1000)
             };
-            let mut retries = 0;
             for (limit, physical, reject) in
                 [(m1, false, false), (m2, false, true), (l3, true, false)]
             {
@@ -245,7 +237,6 @@ fn managed_scheduled_successive_decreases_with_refused_retries_then_increase() {
                         .iter()
                         .all(|p| ip_size(p) <= limit as usize)
                 );
-                retries += wire.offered.len() - mark;
                 drop(wire);
                 let info = a.endpoint.transport_info(cid).unwrap();
                 assert_eq!(
@@ -287,12 +278,6 @@ fn managed_scheduled_successive_decreases_with_refused_retries_then_increase() {
             assert_eq!(
                 (after.lost, after.retransmitted, after.recovery),
                 (0, 0, false)
-            );
-            eprintln!(
-                "NATIVE_RACE family={} gso={gso} shared={shared} prefix_ip={} budgets={m1}->{m2}->{l3}->{m2} refused_retries={retries} later_offered={} acknowledged=7000",
-                if v6 { 6 } else { 4 },
-                ip_size(&first),
-                wire.offered.len() - mark
             );
         }
     }
@@ -483,11 +468,6 @@ fn managed_scheduled_held_probe_is_refused_by_any_path_change() {
                 assert!(learned > limit);
                 assert!(ordinary > limit && ordinary <= learned);
             }
-            eprintln!(
-                "NATIVE_PROBE family={} stale={stale} unchanged={unchanged} selected_ip={} ordinary={ordinary} learned={learned:?} acknowledged=24000",
-                if v6 { 6 } else { 4 },
-                ip_size(&selected)
-            );
         }
     }
 }
@@ -1267,12 +1247,6 @@ fn managed_native_transaction_submits_the_accepted_physical_segments_without_evi
             }
             complete(&mut a, &mut b, &wa, &wb, cid, data.len());
             assert_eq!(b.execute(server, Op::Read(BYTES)).unwrap().bytes, data);
-            eprintln!(
-                "NATIVE_SUBMITTED family={} gso={gso} shared={shared} blocked_calls=3 accepted={} acknowledged={}",
-                if v6 { 6 } else { 4 },
-                sent.len(),
-                data.len()
-            );
         }
     }
 }
@@ -1372,13 +1346,6 @@ fn managed_native_reserved_owner_ptb_is_retained_by_host_dispatch_then_replayed(
             wire.offered[offered..]
                 .iter()
                 .all(|f| ip_size(f) <= mtu as usize)
-        );
-        eprintln!(
-            "NATIVE_RETAINED_PTB family={} quoted_ip={} router_mtu={mtu} retained=true replay_published={mtu} later_offered={} acknowledged={}",
-            if v6 { 6 } else { 4 },
-            ip_size(&first),
-            wire.offered.len() - offered,
-            data.len()
         );
     }
 }
@@ -1723,12 +1690,6 @@ fn managed_native_timestamp_fallback_and_msgsize_rejection_reuse_the_attempt_tic
     }
     complete(&mut a, &mut b, &wa, &wb, cid, data.len());
     assert_eq!(b.execute(server, Op::Read(BYTES)).unwrap().bytes, data);
-    eprintln!(
-        "NATIVE_FALLBACK_MSGSIZE rejected_ip={} sent_after_refresh={} acknowledged={}",
-        ip_size(&rejected[0]),
-        sent.len(),
-        data.len()
-    );
 }
 
 // IP_PMTUDISC_DONT through production egress: every ordinary IPv4 packet is

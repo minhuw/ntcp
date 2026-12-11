@@ -666,7 +666,6 @@ fn sndbuf_ack_timeline(profile: crate::packet_profile::Profile) {
                         } else if ack == 30001 {
                             paced_times.push(now);
                         }
-                        eprintln!("PACED output t={now} high={high}");
                     }
                 }
                 a.events();
@@ -694,10 +693,6 @@ fn sndbuf_ack_timeline(profile: crate::packet_profile::Profile) {
                 };
             }
             let before = a.endpoint.send_progress(cid).unwrap();
-            eprintln!(
-                "PACED before ACK{ack} high={high} progress={before:?} info={:?}",
-                a.endpoint.transport_info(cid).unwrap()
-            );
             if ack == 10001 {
                 assert_eq!(before.acknowledged, 0);
                 assert_eq!(a.endpoint.transport_info(cid).unwrap().cwnd, 10000);
@@ -705,11 +700,6 @@ fn sndbuf_ack_timeline(profile: crate::packet_profile::Profile) {
             header.acknowledgment = syn.sequence.wrapping_add(ack);
             let n = wire::encode(ip, header, &[], &[], &mut packet).unwrap();
             a.input(now, ip, 0, &packet[..n]).unwrap();
-            eprintln!(
-                "PACED after ACK{ack} progress={:?} info={:?}",
-                a.endpoint.send_progress(cid).unwrap(),
-                a.endpoint.transport_info(cid).unwrap()
-            );
             let after = a.endpoint.send_progress(cid).unwrap();
             let info = a.endpoint.transport_info(cid).unwrap();
             assert_eq!(info.send_capacity, 20000);
@@ -758,10 +748,6 @@ fn sndbuf_ack_timeline(profile: crate::packet_profile::Profile) {
         };
         if let Some(ack) = ack {
             let before = a.endpoint.send_progress(cid).unwrap();
-            eprintln!(
-                "TIMELINE before ACK{ack} t={now} high={high} progress={before:?} info={:?}",
-                a.endpoint.transport_info(cid).unwrap()
-            );
             header.acknowledgment = syn.sequence.wrapping_add(ack);
             let n = wire::encode(ip, header, &[], &[], &mut packet).unwrap();
             a.input(now, ip, 0, &packet[..n]).unwrap();
@@ -792,10 +778,6 @@ fn sndbuf_ack_timeline(profile: crate::packet_profile::Profile) {
                 let end = segment.header.sequence.wrapping_sub(syn.sequence)
                     + segment.payload.len() as u32;
                 high = high.max(end);
-                eprintln!(
-                    "TIMELINE output t={now} end={end} info={:?}",
-                    a.endpoint.transport_info(cid).unwrap()
-                );
             }
         }
         a.events();
@@ -805,7 +787,6 @@ fn sndbuf_ack_timeline(profile: crate::packet_profile::Profile) {
         if ack.is_some() {
             let info = a.endpoint.transport_info(cid).unwrap();
             let accepted = request.send.as_ref().unwrap().accepted;
-            eprintln!("TIMELINE after retry t={now} accepted={accepted} high={high} info={info:?}");
             assert_eq!(accepted, 30000);
             assert_eq!(info.busy_time_us, now - 100000);
             assert_eq!(info.send_used, 20000);

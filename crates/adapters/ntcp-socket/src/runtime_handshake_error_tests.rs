@@ -509,11 +509,6 @@ fn fatal_case(v6: bool, mode: Open, failure: Failure, blocking: bool, consume: b
         after_consume,
         after_complete,
     };
-    eprintln!(
-        "T5_ERROR_FATAL {{\"v6\":{v6},\"open\":\"{mode:?}\",\"cause\":\"{failure:?}\",\"blocking\":{blocking},\"consumed\":{consume},\"errno\":{completion},\"so_error\":{expected_so},\"ready\":{},\"terminal_bytes\":{},\"reclaimed\":true}}",
-        ready.value,
-        terminal.len()
-    );
     trace
 }
 
@@ -669,9 +664,6 @@ fn paired_handshake_soft_feedback_keeps_completion_and_stream_live() {
                             0
                         );
                         assert_eq!(a.execute(client, Op::Ready).unwrap().value & EPOLLERR, 0);
-                        eprintln!(
-                            "T5_ERROR_SOFT {{\"v6\":{v6},\"open\":\"{mode:?}\",\"kind\":{kind},\"code\":{code},\"blocking\":{blocking},\"consumed\":{consume},\"notification\":{error},\"completion\":0,\"stream\":true}}"
-                        );
                     }
                 }
             }

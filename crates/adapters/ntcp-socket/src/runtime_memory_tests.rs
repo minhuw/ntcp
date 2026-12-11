@@ -3,7 +3,6 @@ use super::*;
 use crate::packet_profile::Profile;
 use crate::packet_test::Options;
 use crate::runtime::fast_open_tests::{tfo_capture, tfo_deliver, tfo_no_output};
-use crate::runtime::pmtud_profile_tests::upstream_runtime_pmtud_profile_tests;
 use crate::runtime::tests::{ip_packet, new};
 
 pub(crate) fn owner(last: u8, profile: Profile, capacity: usize) -> Owner {
@@ -596,7 +595,10 @@ fn icmp_synrecv_baseline_soft_errors_preserve_handshake() {
         "soft-core",
         "hard-core-control",
     ] {
-        let mut a = owner(1, upstream_runtime_pmtud_profile_tests(""), 8);
+        let profile = crate::packet_profile::profile("upstream,local=192.0.2.1")
+            .unwrap()
+            .1;
+        let mut a = owner(1, profile, 8);
         let listener = new(&mut a, SOCK_NONBLOCK);
         let local: SocketAddr = "192.0.2.1:8080".parse().unwrap();
         let remote: SocketAddr = "192.0.2.2:50000".parse().unwrap();
@@ -782,23 +784,12 @@ fn icmp_synrecv_baseline_soft_errors_preserve_handshake() {
                 .unwrap()
                 .value as u64;
             assert_eq!(cid(&a, accepted), child);
-            let readable = a.endpoint.readable_bytes(child).unwrap();
+            assert_eq!(a.endpoint.readable_bytes(child).unwrap(), 10);
             a.service_egress().unwrap();
-            let mut responses = Vec::new();
             while let Ok(packet) = a.execute(0, Op::Capture(65535)) {
-                let header = segment(&packet.bytes).header;
-                assert_eq!(header.flags & ntcp::wire::RST, 0);
-                responses.push((header.flags, header.acknowledgment));
+                assert_eq!(segment(&packet.bytes).header.flags & ntcp::wire::RST, 0);
             }
-            eprintln!(
-                "ICMP_SYNRECV_CONTINUATION mode={mode} readable={readable} responses={responses:?}"
-            );
             assert_eq!(a.execute(accepted, Op::Read(10)).unwrap().bytes, [0x42; 10]);
         }
-        eprintln!(
-            "ICMP_SYNRECV mode={mode} code=1 decoded=true before=SynReceived after_error={} after_late_ack={} wrong_tuple_rejected=true wrong_sequence_rejected=true",
-            if hard { "Removed" } else { "SynReceived" },
-            if hard { "RST" } else { "Established" }
-        );
     }
 }

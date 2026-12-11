@@ -201,7 +201,6 @@ fn public_authority_packet_io_early_read_peek_fionread_poll_epoll() {
                 }
                 assert_eq!(libc::ioctl(alias, FIONREAD as _, &mut count), 0);
                 assert_eq!(count, 0);
-                println!("T4_ABI_EOF {{\"payload\":{expected},\"pending_connect\":true,\"poll_and_epoll_after_drain\":true}}");
                 close(ep);
                 continue;
             }
@@ -253,7 +252,6 @@ fn public_authority_packet_io_early_read_peek_fionread_poll_epoll() {
                 len = 4;
                 assert_eq!(getsockopt(alias, SOL_SOCKET, SO_ERROR, (&mut error as *mut i32).cast(), &mut len), 0);
                 assert_eq!(error, 0); // Connect consumed the refusal exactly once.
-                println!("T4_ABI_RESET {{\"finish_connect_errno\":{ECONNREFUSED},\"fionread_after_finish\":6,\"drained\":6,\"tcp_state\":7,\"so_error\":0}}");
                 close(ep);
                 continue;
             }
@@ -291,9 +289,6 @@ fn public_authority_packet_io_early_read_peek_fionread_poll_epoll() {
             }
             assert_eq!(libc::ioctl(alias, FIONREAD as _, &mut count), 0);
             assert_eq!(count, 0);
-            println!(
-                "T4_ABI {{\"deferred\":{deferred},\"early_read\":2,\"peek\":6,\"fionread\":6,\"poll_in_only\":true,\"epoll_in_only\":true,\"complete_each\":6}}"
-            );
             // Keep streams live until process exit so cleanup FINs cannot be
             // mistaken for the next exchange's SYN.
             close(ep);

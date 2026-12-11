@@ -60,9 +60,6 @@ fn startup_capacity_is_real_transactional_admission_not_a_handshake_timeout() {
                 segment(&tfo_capture(&mut a)).payload,
                 if mode.warm() { &b"hello"[..] } else { &[][..] }
             );
-            eprintln!(
-                "T5_ERROR_STARTUP {{\"v6\":{v6},\"open\":\"{mode:?}\",\"cause\":\"capacity\",\"errno\":{ENOBUFS},\"wire\":false,\"retry\":true}}"
-            );
         }
     }
 }
@@ -116,9 +113,6 @@ fn startup_port_exhaustion_is_transactional_and_never_falls_back() {
                         .unwrap()
                 );
             }
-            eprintln!(
-                "T5_ERROR_STARTUP {{\"v6\":{v6},\"open\":\"{mode:?}\",\"cause\":\"ports\",\"errno\":{EADDRNOTAVAIL},\"wire\":false,\"fallback\":false}}"
-            );
         }
     }
 }
@@ -196,10 +190,6 @@ fn startup_foreign_copy_and_address_rejections_preserve_attempt_ownership() {
                         .unwrap()
                 );
             }
-            eprintln!(
-                "T5_ERROR_STARTUP {{\"v6\":{v6},\"open\":\"{mode:?}\",\"cause\":\"address_copy\",\"address_errno\":{EINVAL},\"copy_applicable\":{},\"wire\":false}}",
-                !mode.connect()
-            );
         }
     }
 }
@@ -275,9 +265,6 @@ fn handshake_feedback_rejects_forged_checksums_tuples_and_unsubmitted_sequences(
                     .unwrap()
                     .value,
                 EHOSTUNREACH
-            );
-            eprintln!(
-                "T5_ERROR_PROVENANCE {{\"v6\":{v6},\"open\":\"{mode:?}\",\"unsubmitted_ignored\":true,\"forged_ignored\":true,\"checksum_rejected\":true,\"committed_accepted\":true}}"
             );
         }
     }
