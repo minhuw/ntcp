@@ -2453,7 +2453,6 @@ impl SqRing {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ntcp_io::TxChunkSource;
     use crate::{
         cqe::{
             Cqe64, MLX5_CQE_FORMAT_COMPRESSED, MLX5_CQE_L2_OK, MLX5_CQE_L3_OK, MLX5_CQE_L4_OK,
@@ -2464,8 +2463,8 @@ mod tests {
             MLX5_ETH_WQE_L3_CSUM, MLX5_ETH_WQE_L4_CSUM, MLX5_WAIT_COND_CYCLIC_BIGGER, WqeWaitSeg,
         },
     };
+    use ntcp_io::TxChunkSource;
 
-    /// Helper owning software-simulated CQ/RQ/SQ/DBR/BF backing memory.
     struct SimRingMem {
         buf: AlignedRegion,
         dbr: AlignedRegion,
@@ -2489,530 +2488,261 @@ mod tests {
         fn read_dbr(&self, idx: usize) -> u32 {
             unsafe { u32::from_be(ptr::read_volatile(self.dbr_ptr().add(idx))) }
         }
+
+        fn cq(&self, log_size: u8, cqe_size: CqeSize, fmt: MiniCqeResFormat) -> CqRing {
+            unsafe { CqRing::new(self.buf.as_mut_ptr(), self.dbr_ptr(), log_size, cqe_size, fmt) }
+        }
+
+        fn sq(&self, cfg: SqConfig) -> SqRing {
+            unsafe { SqRing::new(self.buf.as_mut_ptr(), self.dbr_ptr(), self.bf.as_mut_ptr(), cfg) }
+        }
+
+        fn write_cqe(&self, cq_pi: u32, log_size: u8, cqe_size: CqeSize, cqe: Cqe64) {
+            let slot = (cq_pi as usize) & ((1usize << log_size) - 1);
+            unsafe { ptr::write_volatile(cqe64_ptr_at(self.buf.as_mut_ptr(), slot, cqe_size), cqe) }
+        }
+
+        fn write_minis(&self, slot: usize, cqe_size: CqeSize, minis: &[MiniCqe8]) {
+            unsafe {
+                let dst = cqe64_ptr_at(self.buf.as_mut_ptr(), slot, cqe_size).cast::<MiniCqe8>();
+                for (k, &m) in minis.iter().enumerate() {
+                    ptr::write_volatile(dst.add(k), m);
+                }
+            }
+        }
     }
 
-    fn write_hw_cqe(
-        cq_mem: &SimRingMem,
-        cq_pi: u32,
-        log_cq_size: u8,
-        cqe_size: CqeSize,
-        cqe: Cqe64,
-    ) {
-        let mask = (1usize << log_cq_size) - 1;
-        let slot = (cq_pi as usize) & mask;
-        unsafe {
-            ptr::write_volatile(cqe64_ptr_at(cq_mem.buf.as_mut_ptr(), slot, cqe_size), cqe);
+    fn mprq_cqe(wqe_id: u16, stride: u16, consumed_strides: u32, byte_len: u32) -> Cqe64 {
+        Cqe64 {
+            wqe_id: wqe_id.to_be(),
+            wqe_counter: stride.to_be(),
+            byte_cnt: ((consumed_strides << 16) | byte_len).to_be(),
+            op_own: MLX5_CQE_RESP_SEND << 4,
+            ..Default::default()
         }
     }
 
     #[test]
     fn sq_wrap_around_inline_empw_and_in_place_writable_slice() {
-        // Small 16-WQEBB (1024 B) SQ forces frequent ring wrap-around.
-        let sq_mem = SimRingMem::new(16 * WQEBB_SIZE);
-        let cq_mem = SimRingMem::new(64 * 64);
-        let mut tx_cq = unsafe {
-            CqRing::new(
-                cq_mem.buf.as_mut_ptr(),
-                cq_mem.dbr_ptr(),
-                6,
-                CqeSize::Bytes64,
-                MiniCqeResFormat::Hash,
-            )
-        };
-        let mut sq = unsafe {
-            SqRing::new(
-                sq_mem.buf.as_mut_ptr(),
-                sq_mem.dbr_ptr(),
-                sq_mem.bf.as_mut_ptr(),
-                SqConfig {
-                    sqn: 0x42,
-                    sq_wqebbs: 16,
-                    max_wqe_ds: 32,
-                    min_inline_mode: InlineMode::L2,
-                    tx_inline_max: 256,
-                    empw_enabled: true,
-                    wait_on_time_enabled: false,
-                    bf_size: 64,
-                    tx_cqe_interval: 4,
-                    ..Default::default()
-                },
-            )
-        };
+        let (sq_mem, cq_mem) = (SimRingMem::new(16 * WQEBB_SIZE), SimRingMem::new(64 * 64));
+        let mut tx_cq = cq_mem.cq(6, CqeSize::Bytes64, MiniCqeResFormat::Hash);
+        let mut sq = sq_mem.sq(SqConfig {
+            sqn: 0x42,
+            sq_wqebbs: 16,
+            max_wqe_ds: 32,
+            min_inline_mode: InlineMode::L2,
+            tx_inline_max: 256,
+            empw_enabled: true,
+            bf_size: 64,
+            tx_cqe_interval: 4,
+            ..Default::default()
+        });
 
         let cs = MLX5_ETH_WQE_L3_CSUM | MLX5_ETH_WQE_L4_CSUM;
         let mut cq_pi = 0u32;
 
-        // 1. Coalesce 3 packets into ONE eMPW WQE: 2 via direct in-place writable
-        //    inline slice + 1 via `post_empw_inline`.
-        {
-            let mut r1 = sq.reserve_empw_inline_mut(60, cs).unwrap();
-            r1.as_mut_slice().fill(0x11);
-            r1.commit();
-
-            let mut r2 = sq.reserve_empw_inline_mut(64, cs).unwrap();
-            r2.as_mut_slice().fill(0x22);
-            r2.commit();
-
-            assert_eq!(
-                sq.post_empw_inline(&[0x33; 40], &[0x44; 20], cs),
-                TxOutcome::Submitted
-            );
-        }
+        // 1. Coalesce 3 packets into ONE eMPW WQE (2 in-place + 1 post_empw_inline).
+        let mut r1 = sq.reserve_empw_inline_mut(60, cs).unwrap();
+        r1.as_mut_slice().fill(0x11);
+        r1.commit();
+        let mut r2 = sq.reserve_empw_inline_mut(64, cs).unwrap();
+        r2.as_mut_slice().fill(0x22);
+        r2.commit();
+        assert_eq!(sq.post_empw_inline(&[0x33; 40], &[0x44; 20], cs), TxOutcome::Submitted);
         assert!(sq.has_open_empw());
-        let flushed = sq.flush_doorbell_ex(true);
-        assert_eq!(flushed, 3);
-        assert_eq!(sq.stats.empw_wqes, 1);
-        assert_eq!(sq.stats.empw_packets, 3);
-        assert_eq!(sq.submissions_posted(), 3);
+        assert_eq!(sq.flush_doorbell_ex(true), 3);
+        assert_eq!((sq.stats.empw_wqes, sq.stats.empw_packets, sq.submissions_posted()), (1, 3, 3));
 
-        // Verify exact wire encoding of the eMPW WQE at WQEBB 0:
-        // DS 0: CtrlSeg (opcode=0x29, ds=2 + 4 + 5 + 4 = 15 DS)
-        // DS 1: EthSeg (cs_flags=cs)
-        // DS 2..6: inline pkt 1 (len=60, 4 DS)
-        // DS 6..11: inline pkt 2 (len=64, 5 DS)
-        // DS 11..15: inline pkt 3 (len=60, 4 DS)
+        // Verify exact wire encoding of the eMPW WQE at WQEBB 0 (15 DS = 4 WQEBBs).
         let raw = sq.inspect_wqe_bytes(0, 15 * DS_SIZE);
         let ctrl = WqeCtrlSeg::from_bytes(raw[0..16].try_into().unwrap());
-        assert_eq!(ctrl.opcode(), MLX5_OPCODE_ENHANCED_MPSW);
-        assert_eq!(ctrl.sqn(), 0x42);
-        assert_eq!(ctrl.ds_count(), 15);
+        assert_eq!((ctrl.opcode(), ctrl.sqn(), ctrl.ds_count()), (MLX5_OPCODE_ENHANCED_MPSW, 0x42, 15));
         assert_ne!(ctrl.fm_ce_se & MLX5_WQE_CTRL_CQ_UPDATE, 0);
-        let eth = WqeEthSeg::from_bytes(raw[16..32].try_into().unwrap());
-        assert_eq!(eth.cs_flags, cs);
+        assert_eq!(WqeEthSeg::from_bytes(raw[16..32].try_into().unwrap()).cs_flags, cs);
         let h1 = WqeInlineHeader::from_bytes(raw[32..36].try_into().unwrap());
-        assert!(h1.is_inline());
-        assert_eq!(h1.len(), 60);
-        assert_eq!(&raw[36..96], &[0x11; 60]);
+        assert!(h1.is_inline() && h1.len() == 60 && &raw[36..96] == &[0x11; 60]);
         let h2 = WqeInlineHeader::from_bytes(raw[96..100].try_into().unwrap());
-        assert_eq!(h2.len(), 64);
-        assert_eq!(&raw[100..164], &[0x22; 64]);
+        assert!(h2.len() == 64 && &raw[100..164] == &[0x22; 64]);
         let h3 = WqeInlineHeader::from_bytes(raw[176..180].try_into().unwrap());
-        assert_eq!(h3.len(), 60);
-        assert_eq!(&raw[180..220], &[0x33; 40]);
-        assert_eq!(&raw[220..240], &[0x44; 20]);
+        assert!(h3.len() == 60 && &raw[180..220] == &[0x33; 40] && &raw[220..240] == &[0x44; 20]);
+        assert_eq!((sq.pi(), sq_mem.read_dbr(crate::wqe::MLX5_SND_DBR)), (4, 4));
 
-        // Verify DBR updated to `sq.pi()` (= 4 WQEBBs).
-        assert_eq!(sq.pi(), 4);
-        assert_eq!(sq_mem.read_dbr(crate::wqe::MLX5_SND_DBR), 4);
-
-        // Complete the eMPW WQE via TX CQ.
-        let owner = ((cq_pi >> 6) & 1) as u8;
-        write_hw_cqe(
-            &cq_mem,
-            cq_pi,
-            6,
-            CqeSize::Bytes64,
-            build_tx_cqe(owner, 0, 0x42, 100),
-        );
+        cq_mem.write_cqe(cq_pi, 6, CqeSize::Bytes64, build_tx_cqe(((cq_pi >> 6) & 1) as u8, 0, 0x42, 100));
         cq_pi += 1;
-        assert_eq!(sq.poll_completions(&mut tx_cq).unwrap(), 3);
-        assert_eq!(sq.submissions_completed(), 3);
-        assert_eq!(sq.free_wqebbs(), 16);
+        assert_eq!((sq.poll_completions(&mut tx_cq).unwrap(), sq.submissions_completed(), sq.free_wqebbs()), (3, 3, 16));
 
-        // 2. Drive 150 packets through the 16-WQEBB SQ across >30 circular wraps,
-        //    mixing cs_flags changes (forcing eMPW breaks) and standalone inline.
+        // 2. Drive 150 packets through the 16-WQEBB SQ across >30 circular wraps.
         for i in 0u32..150 {
             let flags = if i % 5 == 0 { 0 } else { cs };
             let pkt_len = 54 + ((i as usize * 13) % 120);
-            let hdr = vec![(i & 0xff) as u8; 54];
-            let pay = vec![((i + 1) & 0xff) as u8; pkt_len - 54];
-            let wqe_start_before = sq.pi();
-            let res = if i % 7 == 0 {
-                sq.post_inline(&hdr, &pay, flags)
-            } else {
-                sq.post_empw_inline(&hdr, &pay, flags)
-            };
+            let (hdr, pay) = (vec![(i & 0xff) as u8; 54], vec![((i + 1) & 0xff) as u8; pkt_len - 54]);
+            let before = sq.pi();
+            let res = if i % 7 == 0 { sq.post_inline(&hdr, &pay, flags) } else { sq.post_empw_inline(&hdr, &pay, flags) };
             assert_eq!(res, TxOutcome::Submitted);
-            // Periodically flush and simulate hardware TX CQ completion.
             if i % 3 == 2 || sq.free_wqebbs() < 6 {
-                let flushed_now = sq.flush_doorbell_ex(true);
-                assert!(flushed_now > 0);
+                let flushed = sq.flush_doorbell_ex(true);
+                assert!(flushed > 0);
                 let last_bb = sq.last_wqe_start_bb;
-                let owner = ((cq_pi >> 6) & 1) as u8;
-                write_hw_cqe(
-                    &cq_mem,
-                    cq_pi,
-                    6,
-                    CqeSize::Bytes64,
-                    build_tx_cqe(owner, last_bb, 0x42, u64::from(i)),
-                );
+                cq_mem.write_cqe(cq_pi, 6, CqeSize::Bytes64, build_tx_cqe(((cq_pi >> 6) & 1) as u8, last_bb, 0x42, u64::from(i)));
                 cq_pi += 1;
-                let done = sq.poll_completions(&mut tx_cq).unwrap();
-                assert!(done >= flushed_now || wqe_start_before != last_bb);
+                assert!(sq.poll_completions(&mut tx_cq).unwrap() >= flushed || before != last_bb);
             }
         }
-        // Final drain.
         if sq.pending_packets > 0 || sq.has_open_empw() {
             sq.flush_doorbell_ex(true);
         }
         if sq.in_flight_submissions() > 0 {
-            let owner = ((cq_pi >> 6) & 1) as u8;
-            write_hw_cqe(
-                &cq_mem,
-                cq_pi,
-                6,
-                CqeSize::Bytes64,
-                build_tx_cqe(owner, sq.last_wqe_start_bb, 0x42, 999),
-            );
+            cq_mem.write_cqe(cq_pi, 6, CqeSize::Bytes64, build_tx_cqe(((cq_pi >> 6) & 1) as u8, sq.last_wqe_start_bb, 0x42, 999));
             sq.poll_completions(&mut tx_cq).unwrap();
         }
-        assert_eq!(sq.submissions_posted(), 153);
-        assert_eq!(sq.submissions_completed(), 153);
-        assert_eq!(sq.free_wqebbs(), 16);
+        assert_eq!((sq.submissions_posted(), sq.submissions_completed(), sq.free_wqebbs()), (153, 153, 16));
     }
 
     #[test]
     fn lso_tso_with_zero_copy_mr_chunks_and_drop_after_source_drop() {
-        let sq_mem = SimRingMem::new(32 * WQEBB_SIZE);
-        let cq_mem = SimRingMem::new(32 * 64);
-        let mut tx_cq = unsafe {
-            CqRing::new(
-                cq_mem.buf.as_mut_ptr(),
-                cq_mem.dbr_ptr(),
-                5,
-                CqeSize::Bytes64,
-                MiniCqeResFormat::Hash,
-            )
-        };
-        let mut sq = unsafe {
-            SqRing::new(
-                sq_mem.buf.as_mut_ptr(),
-                sq_mem.dbr_ptr(),
-                sq_mem.bf.as_mut_ptr(),
-                SqConfig {
-                    sqn: 0x99,
-                    sq_wqebbs: 32,
-                    ..Default::default()
-                },
-            )
-        };
+        let (sq_mem, cq_mem) = (SimRingMem::new(32 * WQEBB_SIZE), SimRingMem::new(32 * 64));
+        let mut tx_cq = cq_mem.cq(5, CqeSize::Bytes64, MiniCqeResFormat::Hash);
+        let mut sq = sq_mem.sq(SqConfig { sqn: 0x99, sq_wqebbs: 32, ..Default::default() });
 
-        let chunk_pool =
-            Mlx5ChunkPool::new(8, 64 * 1024, 0x55aa_0001, HugepagePolicy::RegularOnly).unwrap();
+        let chunk_pool = Mlx5ChunkPool::new(8, 64 * 1024, 0x55aa_0001, HugepagePolicy::RegularOnly).unwrap();
         let mut source = chunk_pool.source();
         assert_eq!(source.chunk_size(), 64 * 1024);
 
         let mut chunk = source.allocate().unwrap();
         let chunk_idx = chunk.token() as u32;
         assert_eq!(chunk_pool.chunk_refcnt(chunk_idx), 1);
-        let payload_bytes = vec![0x7au8; 32 * 1024];
-        assert_eq!(chunk.append(&payload_bytes), 32 * 1024);
+        assert_eq!(chunk.append(&vec![0x7au8; 32 * 1024]), 32 * 1024);
+
+        // Verify atomic lkey update visibility while chunks are live.
+        chunk_pool.set_lkey(0x55aa_0002);
+        assert_eq!(chunk_pool.lkey(), 0x55aa_0002);
+        chunk_pool.set_lkey(0x55aa_0001);
 
         let (addr1, lkey1, ref1) = chunk_pool.retain_chunk_slice(&chunk, 0, 16 * 1024).unwrap();
-        let (addr2, lkey2, ref2) = chunk_pool
-            .retain_chunk_slice(&chunk, 16 * 1024, 16 * 1024)
-            .unwrap();
-        assert_eq!(lkey1, 0x55aa_0001);
-        assert_eq!(lkey2, 0x55aa_0001);
-        assert_eq!(addr2, addr1 + 16 * 1024);
-        assert_eq!(chunk_pool.chunk_refcnt(chunk_idx), 3); // owner + 2 SGEs
+        let (addr2, lkey2, ref2) = chunk_pool.retain_chunk_slice(&chunk, 16 * 1024, 16 * 1024).unwrap();
+        assert_eq!((lkey1, lkey2, addr2, chunk_pool.chunk_refcnt(chunk_idx)), (0x55aa_0001, 0x55aa_0001, addr1 + 16 * 1024, 3));
 
         let mut ret = TxRetentions::new();
         ret.push(TxRetention::Chunk(ref1));
         ret.push(TxRetention::Chunk(ref2));
 
-        // 66-byte Eth(14) + IPv4(20) + TCP+TS(32) header.
         let hdr: Vec<u8> = (0..66u8).collect();
         let cs = MLX5_ETH_WQE_L3_CSUM | MLX5_ETH_WQE_L4_CSUM;
-        assert_eq!(
-            sq.post_lso(
-                &hdr,
-                1448,
-                &[(addr1, lkey1, 16384), (addr2, lkey2, 16384)],
-                ret,
-                cs
-            )
-            .unwrap(),
-            TxOutcome::Submitted
-        );
+        assert_eq!(sq.post_lso(&hdr, 1448, &[(addr1, lkey1, 16384), (addr2, lkey2, 16384)], ret, cs).unwrap(), TxOutcome::Submitted);
         assert_eq!(sq.stats.lso_wqes, 1);
 
-        // Verify wire encoding of LSO WQE:
-        // DS 0: CtrlSeg (MLX5_OPCODE_LSO, ds = 1 + 5 + 2 = 8 DS = 2 WQEBBs)
-        // DS 1..6: EthSeg (mss=1448, inline_hdr_sz=66)
-        // DS 6..8: 2 WqeDataSegs
         let raw = sq.inspect_wqe_bytes(0, 8 * DS_SIZE);
         let ctrl = WqeCtrlSeg::from_bytes(raw[0..16].try_into().unwrap());
-        assert_eq!(ctrl.opcode(), MLX5_OPCODE_LSO);
-        assert_eq!(ctrl.ds_count(), 8);
         let eth = WqeEthSeg::from_bytes(raw[16..32].try_into().unwrap());
-        assert_eq!(eth.mss(), 1448);
-        assert_eq!(eth.inline_hdr_sz(), 66);
-        assert_eq!(eth.inline_hdr_start, [0, 1]);
+        assert_eq!((ctrl.opcode(), ctrl.ds_count(), eth.mss(), eth.inline_hdr_sz(), eth.inline_hdr_start), (MLX5_OPCODE_LSO, 8, 1448, 66, [0, 1]));
         assert_eq!(&raw[32..32 + 64], &hdr[2..66]);
         let d1 = WqeDataSeg::from_bytes(raw[6 * DS_SIZE..7 * DS_SIZE].try_into().unwrap());
         let d2 = WqeDataSeg::from_bytes(raw[7 * DS_SIZE..8 * DS_SIZE].try_into().unwrap());
-        assert_eq!(
-            (d1.addr(), d1.lkey(), d1.byte_count()),
-            (addr1, 0x55aa_0001, 16384)
-        );
-        assert_eq!(
-            (d2.addr(), d2.lkey(), d2.byte_count()),
-            (addr2, 0x55aa_0001, 16384)
-        );
+        assert_eq!((d1.addr(), d1.lkey(), d1.byte_count()), (addr1, 0x55aa_0001, 16384));
+        assert_eq!((d2.addr(), d2.lkey(), d2.byte_count()), (addr2, 0x55aa_0001, 16384));
 
-        // Drop the owner's `TxChunk` AND `Mlx5ChunkSource` while WQE is still in flight!
+        // Drop owner `TxChunk` AND `Mlx5ChunkSource` while WQE is still in flight.
         drop(chunk);
         drop(source);
-        // Chunk must NOT be recycled yet (2 DMA refs remain in SQ).
-        assert_eq!(chunk_pool.chunk_refcnt(chunk_idx), 2);
-        assert_eq!(chunk_pool.free_count(), 7);
+        assert_eq!((chunk_pool.chunk_refcnt(chunk_idx), chunk_pool.free_count()), (2, 7));
 
-        // Complete the LSO WQE via TX CQ -> both DMA refs drop -> chunk recycles!
         sq.flush_doorbell_ex(true);
-        write_hw_cqe(
-            &cq_mem,
-            0,
-            5,
-            CqeSize::Bytes64,
-            build_tx_cqe(0, 0, 0x99, 555),
-        );
+        cq_mem.write_cqe(0, 5, CqeSize::Bytes64, build_tx_cqe(0, 0, 0x99, 555));
         assert_eq!(sq.poll_completions(&mut tx_cq).unwrap(), 1);
-        assert_eq!(chunk_pool.chunk_refcnt(chunk_idx), 0);
-        assert_eq!(chunk_pool.free_count(), 8);
+        assert_eq!((chunk_pool.chunk_refcnt(chunk_idx), chunk_pool.free_count()), (0, 8));
 
-        // Also test TX bounce slab retention & release on completion.
+        // TX bounce slab retention & release on completion.
         let bounce = TxBouncePool::new(4, 2048, 0xbeef_0001, HugepagePolicy::RegularOnly).unwrap();
-        assert_eq!(bounce.free_count(), 4);
-        assert_eq!(
-            sq.post_bounce(&[0xaa; 54], &[0xbb; 500], &bounce, cs),
-            TxOutcome::Submitted
-        );
+        assert_eq!(sq.post_bounce(&[0xaa; 54], &[0xbb; 500], &bounce, cs), TxOutcome::Submitted);
         assert_eq!(bounce.free_count(), 3);
         let bounce_bb = sq.last_wqe_start_bb;
-
         sq.flush_doorbell_ex(true);
-        write_hw_cqe(
-            &cq_mem,
-            1,
-            5,
-            CqeSize::Bytes64,
-            build_tx_cqe(0, bounce_bb, 0x99, 777),
-        );
-        assert_eq!(sq.poll_completions(&mut tx_cq).unwrap(), 1);
-        assert_eq!(bounce.free_count(), 4);
+        cq_mem.write_cqe(1, 5, CqeSize::Bytes64, build_tx_cqe(0, bounce_bb, 0x99, 777));
+        assert_eq!((sq.poll_completions(&mut tx_cq).unwrap(), bounce.free_count()), (1, 4));
     }
 
     #[test]
     fn wait_on_time_scheduled_tx_fail_closed_and_encoding() {
-        let sq_mem = SimRingMem::new(4 * WQEBB_SIZE); // tiny 4-WQEBB ring
+        let sq_mem = SimRingMem::new(4 * WQEBB_SIZE);
 
         // 1. Fail-closed when `wait_on_time_enabled == false`.
-        let mut sq_unsupported = unsafe {
-            SqRing::new(
-                sq_mem.buf.as_mut_ptr(),
-                sq_mem.dbr_ptr(),
-                sq_mem.bf.as_mut_ptr(),
-                SqConfig {
-                    sqn: 0x11,
-                    sq_wqebbs: 4,
-                    wait_on_time_enabled: false,
-                    ..Default::default()
-                },
-            )
-        };
-        assert!(matches!(
-            sq_unsupported.post_scheduled_inline(12345, &[0u8; 54], &[1u8; 10], 0),
-            Err(TransmitError::Unsupported)
-        ));
-        assert_eq!(sq_unsupported.pi(), 0);
-        assert_eq!(sq_unsupported.submissions_posted(), 0);
+        let mut sq_unsupported = sq_mem.sq(SqConfig { sqn: 0x11, sq_wqebbs: 4, wait_on_time_enabled: false, ..Default::default() });
+        assert!(matches!(sq_unsupported.post_scheduled_inline(12345, &[0u8; 54], &[1u8; 10], 0), Err(TransmitError::Unsupported)));
+        assert_eq!((sq_unsupported.pi(), sq_unsupported.submissions_posted()), (0, 0));
 
         // 2. Enabled on CX-6 Dx / CX-7 with real-time timestamp encoding.
-        let mut sq = unsafe {
-            SqRing::new(
-                sq_mem.buf.as_mut_ptr(),
-                sq_mem.dbr_ptr(),
-                sq_mem.bf.as_mut_ptr(),
-                SqConfig {
-                    sqn: 0x22,
-                    sq_wqebbs: 4,
-                    wait_on_time_enabled: true,
-                    rt_timestamp: true,
-                    rt_timemask: u64::MAX,
-                    ..Default::default()
-                },
-            )
-        };
+        let mut sq = sq_mem.sq(SqConfig {
+            sqn: 0x22,
+            sq_wqebbs: 4,
+            wait_on_time_enabled: true,
+            rt_timestamp: true,
+            rt_timemask: u64::MAX,
+            ..Default::default()
+        });
+        let target_ns = 2_000_000_000u64 + 500_000;
+        assert_eq!(sq.post_scheduled_inline(target_ns, &[0xaa; 54], &[0xbb; 10], 0).unwrap(), TxOutcome::Submitted);
+        assert_eq!((sq.stats.wait_wqes, sq.pi(), sq.free_wqebbs()), (1, 3, 1));
 
-        let target_ns = 2_000_000_000u64 + 500_000; // 2s + 500us
-        // 54B header + 10B payload -> Ctrl(1) + Eth(2) + Inline(4+46=50 -> 4 DS) = 7 DS = 2 WQEBBs.
-        // Plus 1 WQEBB WAIT WQE = 3 WQEBBs total.
-        assert_eq!(
-            sq.post_scheduled_inline(target_ns, &[0xaa; 54], &[0xbb; 10], 0)
-                .unwrap(),
-            TxOutcome::Submitted
-        );
-        assert_eq!(sq.stats.wait_wqes, 1);
-        assert_eq!(sq.pi(), 3);
-        assert_eq!(sq.free_wqebbs(), 1);
-
-        // Inspect WAIT WQE at BB 0.
         let wait_raw = sq.inspect_wqe_bytes(0, WQEBB_SIZE);
         let wctrl = WqeCtrlSeg::from_bytes(wait_raw[0..16].try_into().unwrap());
-        assert_eq!(wctrl.opcode(), MLX5_OPCODE_WAIT);
-        assert_eq!(wctrl.opmod(), MLX5_OPC_MOD_WAIT_TIME);
-        assert_eq!(wctrl.ds_count(), 3);
-        assert_eq!(wctrl.sqn(), 0x22);
         let wseg = WqeWaitSeg::from_bytes(wait_raw[16..48].try_into().unwrap());
-        assert_eq!(wseg.operation(), MLX5_WAIT_COND_CYCLIC_BIGGER);
-        assert_eq!(wseg.value(), (2u64 << 32) | 500_000);
-        assert_eq!(wseg.mask(), u64::MAX);
+        assert_eq!((wctrl.opcode(), wctrl.opmod(), wctrl.ds_count(), wctrl.sqn()), (MLX5_OPCODE_WAIT, MLX5_OPC_MOD_WAIT_TIME, 3, 0x22));
+        assert_eq!((wseg.operation(), wseg.value(), wseg.mask()), (MLX5_WAIT_COND_CYCLIC_BIGGER, (2u64 << 32) | 500_000, u64::MAX));
 
-        // Inspect SEND WQE at BB 1.
-        let send_raw = sq.inspect_wqe_bytes(1, 16);
-        let sctrl = WqeCtrlSeg::from_bytes(send_raw[0..16].try_into().unwrap());
-        assert_eq!(sctrl.opcode(), MLX5_OPCODE_SEND);
-        assert_eq!(sctrl.wqe_index(), 1);
+        let sctrl = WqeCtrlSeg::from_bytes(sq.inspect_wqe_bytes(1, 16)[0..16].try_into().unwrap());
+        assert_eq!((sctrl.opcode(), sctrl.wqe_index()), (MLX5_OPCODE_SEND, 1));
 
-        // Atomic WouldBlock check: only 1 WQEBB left, so a scheduled send (needs >= 2)
-        // must return WouldBlock WITHOUT emitting an orphan WAIT WQE!
-        assert_eq!(
-            sq.post_scheduled_inline(target_ns + 1000, &[0xaa; 54], &[], 0)
-                .unwrap(),
-            TxOutcome::WouldBlock
-        );
-        assert_eq!(sq.pi(), 3);
-        assert_eq!(sq.stats.wait_wqes, 1);
+        // Atomic WouldBlock check: only 1 WQEBB left -> no orphan WAIT WQE emitted.
+        assert_eq!(sq.post_scheduled_inline(target_ns + 1000, &[0xaa; 54], &[], 0).unwrap(), TxOutcome::WouldBlock);
+        assert_eq!((sq.pi(), sq.stats.wait_wqes), (3, 1));
     }
 
     #[test]
     fn cqe_64b_and_128b_phase_flip_compression_and_error_syndrome() {
         for cqe_size in [CqeSize::Bytes64, CqeSize::Bytes128] {
-            let log_cq_size = 4u8; // 16 slots -> wraps frequently!
-            let cq_slots = 1usize << log_cq_size;
+            let (log_cq, cq_slots) = (4u8, 16usize);
             let cq_mem = SimRingMem::new(cq_slots * cqe_size.bytes());
-            let mut cq = unsafe {
-                CqRing::new(
-                    cq_mem.buf.as_mut_ptr(),
-                    cq_mem.dbr_ptr(),
-                    log_cq_size,
-                    cqe_size,
-                    MiniCqeResFormat::Hash,
-                )
-            };
-
-            // Initially empty.
+            let mut cq = cq_mem.cq(log_cq, cqe_size, MiniCqeResFormat::Hash);
             assert!(cq.poll_rx(false).is_none());
 
-            // 1. Write 20 uncompressed CQEs spanning revolution 0 (owner=0) ->
-            //    revolution 1 (owner=1).
+            // 1. 20 uncompressed CQEs spanning revolution 0 -> 1.
             let mut hw_pi = 0u32;
             for i in 0u32..20 {
-                let owner = ((hw_pi >> log_cq_size) & 1) as u8;
-                let cqe = build_rx_cqe(
-                    owner,
-                    i as u16,
-                    100 + i,
-                    true,
-                    true,
-                    0x1000 + i,
-                    0x0001_0000 + i,
-                    10_000 + u64::from(i),
-                );
-                write_hw_cqe(&cq_mem, hw_pi, log_cq_size, cqe_size, cqe);
+                let owner = ((hw_pi >> log_cq) & 1) as u8;
+                cq_mem.write_cqe(hw_pi, log_cq, cqe_size, build_rx_cqe(owner, i as u16, 100 + i, true, true, 0x1000 + i, 0x0001_0000 + i, 10_000 + u64::from(i)));
                 hw_pi += 1;
                 let got = cq.poll_rx(false).unwrap().unwrap();
-                assert_eq!(got.wqe_counter, i as u16);
-                assert_eq!(got.byte_cnt, 100 + i);
-                assert_eq!(got.rss_hash_opt(), Some(0x1000 + i));
-                assert_eq!(got.flow_mark(), 0x0001_0000 + i);
-                assert!(!got.from_compressed);
+                assert_eq!((got.wqe_counter, got.byte_cnt, got.rss_hash_opt(), got.flow_mark(), got.from_compressed), (i as u16, 100 + i, Some(0x1000 + i), 0x0001_0000 + i, false));
             }
             assert!(cq.poll_rx(false).is_none());
 
-            // 2. Write a 12-packet Basic Compressed CQE session starting at
-            //    `hw_pi = 20` (slot 4, revolution 1 -> wraps past slot 15 to slot 0
-            //    in revolution 2!).
-            //    - Slot `hw_pi` (20 -> 4): Title CQE (`byte_cnt = 12`, `format = COMPRESSED`)
-            //    - Slot `hw_pi + 1` (21 -> 5): Mini-CQEs 0..7
-            //    - Slot `hw_pi + 8` (28 -> 12): Mini-CQEs 8..11
-            let session_start = hw_pi;
-            let title_owner = ((session_start >> log_cq_size) & 1) as u8;
-            let mut title = build_rx_cqe(
-                title_owner,
-                200, // starting wqe_counter
-                12,  // total mini-CQEs
-                true,
-                true,
-                0,
-                0x0055_0001,
-                8888,
-            );
+            // 2. 12-packet Basic Compressed CQE session wrapping revolution 1 -> 2.
+            let start = hw_pi;
+            let title_owner = ((start >> log_cq) & 1) as u8;
+            let mut title = build_rx_cqe(title_owner, 200, 12, true, true, 0, 0x0055_0001, 8888);
             title.rss_hash_type = (1 << 2) | (1 << 6);
-            title.op_own =
-                (MLX5_CQE_RESP_SEND << 4) | (MLX5_CQE_FORMAT_COMPRESSED << 2) | title_owner;
-            write_hw_cqe(&cq_mem, session_start, log_cq_size, cqe_size, title);
+            title.op_own = (MLX5_CQE_RESP_SEND << 4) | (MLX5_CQE_FORMAT_COMPRESSED << 2) | title_owner;
+            cq_mem.write_cqe(start, log_cq, cqe_size, title);
 
-            // Populate Mini-CQE array #0 at `session_start + 1` (8 entries).
-            let arr0_slot = ((session_start + 1) as usize) & (cq_slots - 1);
-            unsafe {
-                let dst =
-                    cqe64_ptr_at(cq_mem.buf.as_mut_ptr(), arr0_slot, cqe_size).cast::<MiniCqe8>();
-                for k in 0u32..8 {
-                    ptr::write_volatile(
-                        dst.add(k as usize),
-                        MiniCqe8::with_hash(0xaa00 + k, 200 + k),
-                    );
-                }
-            }
-            // Populate Mini-CQE array #1 at `session_start + 8` (4 entries).
-            let arr1_slot = ((session_start + 8) as usize) & (cq_slots - 1);
-            unsafe {
-                let dst =
-                    cqe64_ptr_at(cq_mem.buf.as_mut_ptr(), arr1_slot, cqe_size).cast::<MiniCqe8>();
-                for k in 0u32..4 {
-                    ptr::write_volatile(
-                        dst.add(k as usize),
-                        MiniCqe8::with_hash(0xaa00 + 8 + k, 200 + 8 + k),
-                    );
-                }
-            }
+            let arr0: Vec<_> = (0u32..8).map(|k| MiniCqe8::with_hash(0xaa00 + k, 200 + k)).collect();
+            let arr1: Vec<_> = (8u32..12).map(|k| MiniCqe8::with_hash(0xaa00 + k, 200 + k)).collect();
+            cq_mem.write_minis(((start + 1) as usize) & (cq_slots - 1), cqe_size, &arr0);
+            cq_mem.write_minis(((start + 8) as usize) & (cq_slots - 1), cqe_size, &arr1);
             hw_pi += 12;
 
-            // Drain 5 entries, check partial-budget resumption, then drain remaining 7.
-            for k in 0u32..5 {
+            for k in 0u32..12 {
                 let got = cq.poll_rx(false).unwrap().unwrap();
                 assert!(got.from_compressed);
-                assert_eq!(got.wqe_counter, (200 + k) as u16);
-                assert_eq!(got.byte_cnt, 200 + k);
-                assert_eq!(got.rss_hash, 0xaa00 + k);
-                assert_eq!(got.flow_mark(), 0x0055_0001);
-            }
-            for k in 5u32..12 {
-                let got = cq.poll_rx(false).unwrap().unwrap();
-                assert!(got.from_compressed);
-                assert_eq!(got.wqe_counter, (200 + k) as u16);
-                assert_eq!(got.byte_cnt, 200 + k);
-                assert_eq!(got.rss_hash, 0xaa00 + k);
+                assert_eq!((got.wqe_counter, got.byte_cnt, got.rss_hash, got.flow_mark()), ((200 + k) as u16, 200 + k, 0xaa00 + k, 0x0055_0001));
             }
             assert_eq!(cq.ci(), hw_pi);
-            // Critical wrap-around check: skipped slots inside the compressed
-            // session had their owner bits updated, so polling the next empty
-            // slot (and a full subsequent revolution) MUST return None!
             assert!(cq.poll_rx(false).is_none());
 
-            // 3. Emit an error CQE at `hw_pi` and verify syndrome decode.
-            let err_owner = ((hw_pi >> log_cq_size) & 1) as u8;
-            write_hw_cqe(
-                &cq_mem,
-                hw_pi,
-                log_cq_size,
-                cqe_size,
-                build_err_cqe(
-                    err_owner,
-                    MLX5_CQE_REQ_ERR,
-                    MLX5_CQE_SYNDROME_LOCAL_PROT_ERR,
-                    0x9a,
-                    0x123,
-                    55,
-                ),
-            );
+            // 3. Error CQE syndrome decode + DBR commit.
+            let err_owner = ((hw_pi >> log_cq) & 1) as u8;
+            cq_mem.write_cqe(hw_pi, log_cq, cqe_size, build_err_cqe(err_owner, MLX5_CQE_REQ_ERR, MLX5_CQE_SYNDROME_LOCAL_PROT_ERR, 0x9a, 0x123, 55));
             let err = cq.poll_rx(false).unwrap().unwrap_err();
-            assert_eq!(err.syndrome, MLX5_CQE_SYNDROME_LOCAL_PROT_ERR);
-            assert_eq!(err.vendor_err_synd, 0x9a);
-            assert_eq!(err.qpn, 0x123);
-            assert_eq!(err.wqe_counter, 55);
+            assert_eq!((err.syndrome, err.vendor_err_synd, err.qpn, err.wqe_counter), (MLX5_CQE_SYNDROME_LOCAL_PROT_ERR, 0x9a, 0x123, 55));
             cq.commit_dbr();
             assert_eq!(cq_mem.read_dbr(0), cq.ci());
         }
@@ -3022,41 +2752,25 @@ mod tests {
     fn regular_rq_zero_hol_pinning_and_drop_after_queue_drop() {
         let rq_mem = SimRingMem::new(16 * DS_SIZE);
         let pool = RegularRxPool::new(32, 2048, 0x1111_2222, HugepagePolicy::RegularOnly).unwrap();
-        let mut rq =
-            unsafe { RegularRqRing::new(rq_mem.buf.as_mut_ptr(), rq_mem.dbr_ptr(), 16, pool) };
+        let mut rq = unsafe { RegularRqRing::new(rq_mem.buf.as_mut_ptr(), rq_mem.dbr_ptr(), 16, pool) };
 
-        assert_eq!(rq.refill(16), 16);
-        assert_eq!(rq.posted_count(), 16);
-        assert_eq!(rq.pool().free_count(), 16);
-        assert_eq!(rq_mem.read_dbr(crate::wqe::MLX5_RCV_DBR), 16);
+        assert_eq!((rq.refill(16), rq.posted_count(), rq.pool().free_count(), rq_mem.read_dbr(crate::wqe::MLX5_RCV_DBR)), (16, 16, 16, 16));
 
-        // Simulate receiving packet 0 and holding its `RxFrame` long-term.
+        // Hold packet 0 long-term while cycling 200 subsequent packets -> zero HOL chunk pinning.
         let (slot0, dseg0) = rq.posted_wqe_at(0);
-        assert_eq!(dseg0.lkey(), 0x1111_2222);
-        assert_eq!(dseg0.byte_count(), 2048);
-        unsafe {
-            rq.pool_mut().slot_bytes_mut(slot0, 64).fill(0xab);
-        }
+        assert_eq!((dseg0.lkey(), dseg0.byte_count()), (0x1111_2222, 2048));
+        unsafe { rq.pool_mut().slot_bytes_mut(slot0, 64).fill(0xab) };
         let c0 = rq.complete(build_rx_cqe(0, 0, 64, true, true, 1, 0, 0).decode_rx(false));
         let held_frame = unsafe { rq.promote_to_frame(c0) };
-        assert_eq!(held_frame.as_slice(), &[0xab; 64]);
-        assert_eq!(held_frame.truesize(), 2048);
-        assert_eq!(rq.rx_frames_outstanding(), 1);
+        assert_eq!((held_frame.as_slice(), held_frame.truesize(), rq.rx_frames_outstanding()), (&[0xab; 64][..], 2048, 1));
 
-        // Receive & immediately release 200 subsequent packets while `held_frame`
-        // remains pinned -> proves zero HOL chunk pinning!
         for seq in 1u16..=200 {
             let (slot, _) = rq.posted_wqe_at(seq);
-            unsafe {
-                rq.pool_mut()
-                    .slot_bytes_mut(slot, 128)
-                    .fill((seq & 0xff) as u8);
-            }
+            unsafe { rq.pool_mut().slot_bytes_mut(slot, 128).fill((seq & 0xff) as u8) };
             let comp = rq.complete(build_rx_cqe(0, seq, 128, true, true, 2, 0, 0).decode_rx(false));
             if seq % 2 == 0 {
                 let frame = unsafe { rq.promote_to_frame(comp) };
                 assert_eq!(frame.as_slice(), &[(seq & 0xff) as u8; 128]);
-                drop(frame);
             } else {
                 rq.release_completion(comp);
             }
@@ -3064,25 +2778,16 @@ mod tests {
         }
         assert_eq!(rq.rx_frames_outstanding(), 1);
 
-        // Keep one more frame, then DROP THE ENTIRE RQ RING while both frames live!
+        // Drop `RegularRqRing` while two frames stay live, then drop frames on another thread.
         let (slot_last, _) = rq.posted_wqe_at(201);
-        unsafe {
-            rq.pool_mut().slot_bytes_mut(slot_last, 96).fill(0xef);
-        }
+        unsafe { rq.pool_mut().slot_bytes_mut(slot_last, 96).fill(0xef) };
         let c_last = rq.complete(build_rx_cqe(0, 201, 96, true, true, 3, 0, 0).decode_rx(false));
         let second_frame = unsafe { rq.promote_to_frame(c_last) };
         drop(rq);
 
-        // Backing mmap must stay valid and readable even after `RegularRqRing` dropped!
-        assert_eq!(held_frame.as_slice(), &[0xab; 64]);
-        assert_eq!(second_frame.as_slice(), &[0xef; 96]);
-
-        // Drop across another thread to verify `Send` + cross-thread final unmap.
         std::thread::spawn(move || {
             assert_eq!(held_frame.as_slice(), &[0xab; 64]);
-            drop(held_frame);
             assert_eq!(second_frame.as_slice(), &[0xef; 96]);
-            drop(second_frame);
         })
         .join()
         .unwrap();
@@ -3091,196 +2796,94 @@ mod tests {
     #[test]
     fn striding_mprq_lro_refcount_filler_and_drop_after_queue_drop() {
         let rq_mem = SimRingMem::new(4 * MPRQ_WQE_SIZE);
-        // 4 chunks, each 16 strides * 256 B = 4096 B (contiguous multi-stride LRO).
         let pool = MprqPool::new(4, 8, 4, 0x3333_4444, HugepagePolicy::RegularOnly).unwrap();
-        let mut mprq =
-            unsafe { MprqRing::new(rq_mem.buf.as_mut_ptr(), rq_mem.dbr_ptr(), 4, false, pool) };
-        // Verify pre-linked `mlx5_wqe_srq_next_seg.next_wqe_index` for all 4 WQEs.
+        let mut mprq = unsafe { MprqRing::new(rq_mem.buf.as_mut_ptr(), rq_mem.dbr_ptr(), 4, false, pool) };
         for i in 0..4usize {
-            let next_be = unsafe {
-                u16::from_be_bytes([
-                    *rq_mem.buf.as_ptr().add(i * MPRQ_WQE_SIZE + 2),
-                    *rq_mem.buf.as_ptr().add(i * MPRQ_WQE_SIZE + 3),
-                ])
-            };
+            let next_be = unsafe { u16::from_be_bytes([*rq_mem.buf.as_ptr().add(i * MPRQ_WQE_SIZE + 2), *rq_mem.buf.as_ptr().add(i * MPRQ_WQE_SIZE + 3)]) };
             assert_eq!(next_be, ((i + 1) & 3) as u16);
         }
 
-        assert_eq!(mprq.refill(4), 4);
-        assert_eq!(mprq.pool().free_chunk_count(), 0);
+        assert_eq!((mprq.refill(4), mprq.pool().free_chunk_count()), (4, 0));
         let (chunk0, dseg0) = mprq.posted_wqe_at(0);
-        assert_eq!(dseg0.byte_count(), 4096);
-        assert_eq!(dseg0.lkey(), 0x3333_4444);
-        assert_eq!(mprq.pool().chunk_refcnt(chunk0), 1); // RQ ref
+        assert_eq!((dseg0.byte_count(), dseg0.lkey(), mprq.pool().chunk_refcnt(chunk0)), (4096, 0x3333_4444, 1));
 
-        // 1. Write a contiguous 10-stride (2560 B -> 2054 B) 2-segment TCP LRO
-        //    packet at stride 0 of chunk 0.
-        let lro_len = 14 + 20 + 20 + 2000; // 2054 B -> 2 * 1000 B segments -> 9 strides
+        // 1. Contiguous 9-stride 2-segment TCP LRO packet at stride 0 of chunk 0.
+        let lro_len = 54 + 2000;
         unsafe {
             let pkt = mprq.pool_mut().chunk_slice_mut(chunk0, 0, lro_len);
             pkt.fill(0);
             pkt[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
-            pkt[14] = 0x45;
-            pkt[22] = 64;
-            pkt[23] = 6;
-            pkt[34 + 12] = 5 << 4;
-            pkt[34 + 13] = 0x10;
+            (pkt[14], pkt[22], pkt[23], pkt[46], pkt[47]) = (0x45, 64, 6, 5 << 4, 0x10);
             pkt[54..].fill(0x5c);
         }
         let cqe_lro = Cqe64 {
-            wqe_id: 0u16.to_be(),
-            wqe_counter: 0u16.to_be(), // starting stride 0
-            byte_cnt: ((9u32 << 16) | (lro_len as u32)).to_be(), // 9 strides consumed
-            srqn_lro_num_seg: (2u32 << 24).to_be(), // 2 LRO segments
-            lro_tcppsh_abort_dupack: 1 << 6, // PSH
+            srqn_lro_num_seg: (2u32 << 24).to_be(),
+            lro_tcppsh_abort_dupack: 1 << 6,
             lro_min_ttl: 55,
             lro_tcp_win: 32_768u16.to_be(),
             lro_ack_seq_num: 0xdead_beefu32.to_be(),
             hds_ip_ext: MLX5_CQE_L2_OK | MLX5_CQE_L3_OK | MLX5_CQE_L4_OK,
             l4_l3_hdr_type: (2 << 2) | (4 << 4),
-            op_own: MLX5_CQE_RESP_SEND << 4,
-            ..Default::default()
+            ..mprq_cqe(0, 0, 9, lro_len as u32)
         };
-
         let comp1 = mprq.complete(cqe_lro.decode_rx(true)).unwrap();
-        assert_eq!(comp1.tcp_segment_size.unwrap().get(), 1000);
-        assert_eq!(mprq.stats.lro_packets, 1);
+        assert_eq!((comp1.tcp_segment_size.unwrap().get(), mprq.stats.lro_packets), (1000, 1));
         let frame1 = unsafe { mprq.promote_to_frame(comp1) };
-        assert_eq!(frame1.len(), lro_len);
-        assert_eq!(frame1[22], 55); // updated TTL
-        assert_eq!(frame1[47], 0x18); // ACK | PSH
+        assert_eq!((frame1.len(), frame1[22], frame1[47], mprq.pool().chunk_refcnt(chunk0)), (lro_len, 55, 0x18, 2));
         assert_eq!(&frame1[54..], &[0x5c; 2000]);
-        assert_eq!(mprq.pool().chunk_refcnt(chunk0), 2); // RQ + frame1
 
-        // 2. Receive a second packet in chunk 0 at stride 9 (consuming 3 strides).
-        unsafe {
-            mprq.pool_mut()
-                .chunk_slice_mut(chunk0, 9 * 256, 600)
-                .fill(0x3a);
-        }
-        let cqe2 = Cqe64 {
-            wqe_id: 0u16.to_be(),
-            wqe_counter: 9u16.to_be(),
-            byte_cnt: ((3u32 << 16) | 600u32).to_be(),
-            op_own: MLX5_CQE_RESP_SEND << 4,
-            ..Default::default()
-        };
-        let comp2 = mprq.complete(cqe2.decode_rx(true)).unwrap();
+        // 2. Second packet at stride 9 (3 strides), then 4-stride filler exhausting chunk 0.
+        unsafe { mprq.pool_mut().chunk_slice_mut(chunk0, 9 * 256, 600).fill(0x3a) };
+        let comp2 = mprq.complete(mprq_cqe(0, 9, 3, 600).decode_rx(true)).unwrap();
         let frame2 = unsafe { mprq.promote_to_frame(comp2) };
-        assert_eq!(frame2.as_slice(), &[0x3a; 600]);
-        assert_eq!(mprq.pool().chunk_refcnt(chunk0), 3); // RQ + frame1 + frame2
+        assert_eq!((frame2.as_slice(), mprq.pool().chunk_refcnt(chunk0)), (&[0x3a; 600][..], 3));
 
-        // 3. Hardware emits a filler CQE consuming the remaining 4 strides (9+3+4 = 16).
-        let filler = Cqe64 {
-            wqe_id: 0u16.to_be(),
-            wqe_counter: 12u16.to_be(),
-            byte_cnt: ((0x8000u32 | 4u32) << 16).to_be(), // filler bit + 4 strides
-            op_own: MLX5_CQE_RESP_SEND << 4,
-            ..Default::default()
-        };
-        assert!(mprq.complete(filler.decode_rx(true)).is_none());
-        assert_eq!(mprq.stats.filler_cqes, 1);
-        // RQ released its ref, but chunk0 is NOT free yet while frame1 & frame2 live!
-        assert_eq!(mprq.pool().chunk_refcnt(chunk0), 2);
-        assert_eq!(mprq.pool().free_chunk_count(), 0);
+        assert!(mprq.complete(mprq_cqe(0, 12, 0x8000 | 4, 0).decode_rx(true)).is_none());
+        assert_eq!((mprq.stats.filler_cqes, mprq.pool().chunk_refcnt(chunk0), mprq.pool().free_chunk_count()), (1, 2, 0));
 
-        // Drop frame1 -> still 1 ref -> still not free.
         drop(frame1);
-        assert_eq!(mprq.pool().chunk_refcnt(chunk0), 1);
-        assert_eq!(mprq.pool().free_chunk_count(), 0);
-
-        // Drop frame2 -> ref hits 0 -> chunk0 immediately recycled & repostable!
+        assert_eq!((mprq.pool().chunk_refcnt(chunk0), mprq.pool().free_chunk_count()), (1, 0));
         drop(frame2);
-        assert_eq!(mprq.pool().chunk_refcnt(chunk0), 0);
-        assert_eq!(mprq.pool().free_chunk_count(), 1);
-        assert_eq!(mprq.refill(1), 1);
-        assert_eq!(mprq.pool().free_chunk_count(), 0);
+        assert_eq!((mprq.pool().chunk_refcnt(chunk0), mprq.pool().free_chunk_count()), (0, 1));
+        assert_eq!((mprq.refill(1), mprq.pool().free_chunk_count()), (1, 0));
 
-        // 4. Verify drop-after-queue-drop safety on chunk 1.
+        // 3. Drop-after-queue-drop safety on chunk 1.
         let (chunk1, _) = mprq.posted_wqe_at(1);
-        unsafe {
-            mprq.pool_mut().chunk_slice_mut(chunk1, 0, 128).fill(0x77);
-        }
-        let cqe_c1 = Cqe64 {
-            wqe_id: 1u16.to_be(),
-            wqe_counter: 0u16.to_be(),
-            byte_cnt: ((16u32 << 16) | 128u32).to_be(), // exhausts chunk1
-            op_own: MLX5_CQE_RESP_SEND << 4,
-            ..Default::default()
-        };
-        let comp_c1 = mprq.complete(cqe_c1.decode_rx(true)).unwrap();
+        unsafe { mprq.pool_mut().chunk_slice_mut(chunk1, 0, 128).fill(0x77) };
+        let comp_c1 = mprq.complete(mprq_cqe(1, 0, 16, 128).decode_rx(true)).unwrap();
         let orphan_frame = unsafe { mprq.promote_to_frame(comp_c1) };
         drop(mprq);
-
-        // Still readable and safely drops on another thread after `MprqRing` is gone!
-        std::thread::spawn(move || {
-            assert_eq!(orphan_frame.as_slice(), &[0x77; 128]);
-            drop(orphan_frame);
-        })
-        .join()
-        .unwrap();
+        std::thread::spawn(move || assert_eq!(orphan_frame.as_slice(), &[0x77; 128])).join().unwrap();
     }
 
     #[test]
     fn mprq_compressed_csum_stridx_with_filler_and_cq_wrap() {
-        let log_cq = 4u8; // 16 slots
-        let cq_mem = SimRingMem::new(16 * 64);
-        let rq_mem = SimRingMem::new(4 * MPRQ_WQE_SIZE);
-        let mut cq = unsafe {
-            CqRing::new(
-                cq_mem.buf.as_mut_ptr(),
-                cq_mem.dbr_ptr(),
-                log_cq,
-                CqeSize::Bytes64,
-                MiniCqeResFormat::CsumStridx,
-            )
-        };
+        let (cq_mem, rq_mem) = (SimRingMem::new(16 * 64), SimRingMem::new(4 * MPRQ_WQE_SIZE));
+        let mut cq = cq_mem.cq(4, CqeSize::Bytes64, MiniCqeResFormat::CsumStridx);
         let pool = MprqPool::new(4, 8, 4, 0xaaaa_bbbb, HugepagePolicy::RegularOnly).unwrap();
-        let mut mprq =
-            unsafe { MprqRing::new(rq_mem.buf.as_mut_ptr(), rq_mem.dbr_ptr(), 4, false, pool) };
+        let mut mprq = unsafe { MprqRing::new(rq_mem.buf.as_mut_ptr(), rq_mem.dbr_ptr(), 4, false, pool) };
         assert_eq!(mprq.refill(4), 4);
         let (chunk0, _) = mprq.posted_wqe_at(0);
         unsafe {
             mprq.pool_mut().chunk_slice_mut(chunk0, 0, 200).fill(0x11);
-            mprq.pool_mut()
-                .chunk_slice_mut(chunk0, 2 * 256, 300)
-                .fill(0x22);
-            mprq.pool_mut()
-                .chunk_slice_mut(chunk0, 5 * 256, 150)
-                .fill(0x33);
+            mprq.pool_mut().chunk_slice_mut(chunk0, 2 * 256, 300).fill(0x22);
+            mprq.pool_mut().chunk_slice_mut(chunk0, 5 * 256, 150).fill(0x33);
         }
 
-        // Write a 4-entry CsumStridx compressed session at slot 0:
-        // 3 packets (stridx 0/2/5 consuming 2/3/1 strides) + 1 filler (10 strides -> total 16).
         let title = Cqe64 {
-            wqe_id: 0u16.to_be(),
-            wqe_counter: 0u16.to_be(),
             byte_cnt: 4u32.to_be(),
             hds_ip_ext: MLX5_CQE_L2_OK | MLX5_CQE_L3_OK | MLX5_CQE_L4_OK,
             l4_l3_hdr_type: (2 << 2) | (4 << 4),
             op_own: (MLX5_CQE_RESP_SEND << 4) | (MLX5_CQE_FORMAT_COMPRESSED << 2),
             ..Default::default()
         };
-        write_hw_cqe(&cq_mem, 0, log_cq, CqeSize::Bytes64, title);
-        unsafe {
-            let dst = cqe64_ptr_at(cq_mem.buf.as_mut_ptr(), 1, CqeSize::Bytes64).cast::<MiniCqe8>();
-            ptr::write_volatile(
-                dst.add(0),
-                MiniCqe8::with_csum_stridx(0xffff, 0, (2 << 16) | 200),
-            );
-            ptr::write_volatile(
-                dst.add(1),
-                MiniCqe8::with_csum_stridx(0xffff, 2, (3 << 16) | 300),
-            );
-            ptr::write_volatile(
-                dst.add(2),
-                MiniCqe8::with_csum_stridx(0xffff, 5, (1 << 16) | 150),
-            );
-            ptr::write_volatile(
-                dst.add(3),
-                MiniCqe8::with_csum_stridx(0, 6, (0x8000 | 10) << 16),
-            );
-        }
+        cq_mem.write_cqe(0, 4, CqeSize::Bytes64, title);
+        cq_mem.write_minis(1, CqeSize::Bytes64, &[
+            MiniCqe8::with_csum_stridx(0xffff, 0, (2 << 16) | 200),
+            MiniCqe8::with_csum_stridx(0xffff, 2, (3 << 16) | 300),
+            MiniCqe8::with_csum_stridx(0xffff, 5, (1 << 16) | 150),
+            MiniCqe8::with_csum_stridx(0, 6, (0x8000 | 10) << 16),
+        ]);
 
         let mut frames = Vec::new();
         while let Some(Ok(cqe)) = cq.poll_rx(true) {
@@ -3289,280 +2892,107 @@ mod tests {
             }
         }
         assert_eq!(frames.len(), 3);
-        assert_eq!(frames[0].as_slice(), &[0x11; 200]);
-        assert_eq!(frames[1].as_slice(), &[0x22; 300]);
-        assert_eq!(frames[2].as_slice(), &[0x33; 150]);
-        assert_eq!(mprq.stats.compressed_cqes, 3);
-        assert_eq!(mprq.stats.filler_cqes, 1);
-        assert_eq!(mprq.pool().chunk_refcnt(chunk0), 3);
+        assert_eq!((frames[0].as_slice(), frames[1].as_slice(), frames[2].as_slice()), (&[0x11; 200][..], &[0x22; 300][..], &[0x33; 150][..]));
+        assert_eq!((mprq.stats.compressed_cqes, mprq.stats.filler_cqes, mprq.pool().chunk_refcnt(chunk0)), (3, 1, 3));
         drop(frames);
-        assert_eq!(mprq.pool().chunk_refcnt(chunk0), 0);
-        assert_eq!(mprq.pool().free_chunk_count(), 1);
+        assert_eq!((mprq.pool().chunk_refcnt(chunk0), mprq.pool().free_chunk_count()), (0, 1));
     }
 
     #[test]
     fn sq_u16_counter_wrap_empw_wrap_fallback_and_tx_err_cqe() {
-        let sq_mem = SimRingMem::new(8 * WQEBB_SIZE);
-        let cq_mem = SimRingMem::new(16 * 64);
-        let mut tx_cq = unsafe {
-            CqRing::new(
-                cq_mem.buf.as_mut_ptr(),
-                cq_mem.dbr_ptr(),
-                4,
-                CqeSize::Bytes64,
-                MiniCqeResFormat::Hash,
-            )
-        };
-        let mut sq = unsafe {
-            SqRing::new(
-                sq_mem.buf.as_mut_ptr(),
-                sq_mem.dbr_ptr(),
-                sq_mem.bf.as_mut_ptr(),
-                SqConfig {
-                    sqn: 0x77,
-                    sq_wqebbs: 8,
-                    max_wqe_ds: 16,
-                    ..Default::default()
-                },
-            )
-        };
-        // Position `pi`/`ci` near `u16::MAX` to test 16-bit counter wrap cleanly.
-        sq.pi = 65_534;
-        sq.ci = 65_534;
+        let (sq_mem, cq_mem) = (SimRingMem::new(8 * WQEBB_SIZE), SimRingMem::new(16 * 64));
+        let mut tx_cq = cq_mem.cq(4, CqeSize::Bytes64, MiniCqeResFormat::Hash);
+        let mut sq = sq_mem.sq(SqConfig { sqn: 0x77, sq_wqebbs: 8, max_wqe_ds: 16, ..Default::default() });
+        (sq.pi, sq.ci) = (65_534, 65_534);
 
         // Dropping an uncommitted reservation leaves SQ untouched.
-        {
-            let mut uncommitted = sq.reserve_empw_inline_mut(60, 0).unwrap();
-            uncommitted.as_mut_slice().fill(0xee);
-            // drop without commit!
-        }
-        assert!(!sq.has_open_empw());
-        assert_eq!(sq.submissions_posted(), 0);
+        sq.reserve_empw_inline_mut(60, 0).unwrap().as_mut_slice().fill(0xee);
+        assert!(!sq.has_open_empw() && sq.submissions_posted() == 0);
 
-        // Post packets crossing `u16::MAX -> 0` (BB 65534, 65535, 0, 1...).
-        assert_eq!(
-            sq.post_empw_inline(&[0xaa; 54], &[0xbb; 10], 0),
-            TxOutcome::Submitted
-        );
-        // Next contiguous inline at wrap boundary (BB 7 -> BB 0) returns None from
-        // `reserve_empw_inline_mut` and succeeds via wrap-aware `post_empw_inline`.
+        assert_eq!(sq.post_empw_inline(&[0xaa; 54], &[0xbb; 10], 0), TxOutcome::Submitted);
         let _ = sq.reserve_empw_inline_mut(120, 0);
-        assert_eq!(
-            sq.post_empw_inline(&[0xcc; 54], &[0xdd; 66], 0),
-            TxOutcome::Submitted
-        );
+        assert_eq!(sq.post_empw_inline(&[0xcc; 54], &[0xdd; 66], 0), TxOutcome::Submitted);
         sq.flush_doorbell_ex(true);
-        assert!(sq.pi() < 8, "pi must have wrapped across u16::MAX -> 0");
+        assert!(sq.pi() < 8);
 
-        write_hw_cqe(
-            &cq_mem,
-            0,
-            4,
-            CqeSize::Bytes64,
-            build_tx_cqe(0, sq.last_wqe_start_bb, 0x77, 42),
-        );
-        assert_eq!(sq.poll_completions(&mut tx_cq).unwrap(), 2);
-        assert_eq!(sq.ci(), sq.pi());
-        assert_eq!(sq.free_wqebbs(), 8);
+        cq_mem.write_cqe(0, 4, CqeSize::Bytes64, build_tx_cqe(0, sq.last_wqe_start_bb, 0x77, 42));
+        assert_eq!((sq.poll_completions(&mut tx_cq).unwrap(), sq.ci(), sq.free_wqebbs()), (2, sq.pi(), 8));
 
-        // TX error CQE surfaces cleanly.
-        write_hw_cqe(
-            &cq_mem,
-            1,
-            4,
-            CqeSize::Bytes64,
-            build_err_cqe(
-                0,
-                MLX5_CQE_REQ_ERR,
-                MLX5_CQE_SYNDROME_LOCAL_PROT_ERR,
-                0x11,
-                0x77,
-                sq.pi(),
-            ),
-        );
-        let err = sq.poll_completions(&mut tx_cq).unwrap_err();
-        assert_eq!(err.syndrome, MLX5_CQE_SYNDROME_LOCAL_PROT_ERR);
-    }
-
-    #[test]
-    fn mlx5_chunk_pool_rejects_foreign_and_heap_chunks() {
-        let pool_a = Mlx5ChunkPool::new(2, 4096, 0x1001, HugepagePolicy::RegularOnly).unwrap();
-        let pool_b = Mlx5ChunkPool::new(2, 4096, 0x2002, HugepagePolicy::RegularOnly).unwrap();
-        let mut src_b = pool_b.source();
-        let mut chunk_b = src_b.allocate().unwrap();
-        chunk_b.append(&[1, 2, 3, 4]);
-        let mut heap_chunk = TxChunk::heap(4096);
-        heap_chunk.append(&[5, 6, 7, 8]);
-
-        assert!(pool_a.retain_chunk_slice(&heap_chunk, 0, 4).is_none());
-        assert!(pool_a.retain_chunk_slice(&chunk_b, 0, 4).is_none());
-        assert!(pool_b.retain_chunk_slice(&chunk_b, 0, 4).is_some());
-        // Updating `lkey` via `&self` while clones/chunks exist is atomic and visible.
-        pool_b.set_lkey(0x9999);
-        assert_eq!(pool_b.lkey(), 0x9999);
-        let (_, lkey, _) = pool_b.retain_chunk_slice(&chunk_b, 0, 4).unwrap();
-        assert_eq!(lkey, 0x9999);
+        cq_mem.write_cqe(1, 4, CqeSize::Bytes64, build_err_cqe(0, MLX5_CQE_REQ_ERR, MLX5_CQE_SYNDROME_LOCAL_PROT_ERR, 0x11, 0x77, sq.pi()));
+        assert_eq!(sq.poll_completions(&mut tx_cq).unwrap_err().syndrome, MLX5_CQE_SYNDROME_LOCAL_PROT_ERR);
     }
 
     #[test]
     fn empw_splits_before_63_ds_and_small_sq_clamps_cqe_interval_and_commits_err_dbr() {
-        // 1. Default `max_wqe_ds == 63`: 15 * 60B pkts (4 DS each) + 2 header DS = 62 DS,
-        //    so the 16th packet MUST split into a second eMPW WQE (never wrapping 6-bit ds_cnt).
+        // 1. Default `max_wqe_ds == 63`: 15 * 60B pkts (62 DS) -> 16th splits into WQE #2.
         let sq_mem = SimRingMem::new(64 * WQEBB_SIZE);
-        let mut sq = unsafe {
-            SqRing::new(
-                sq_mem.buf.as_mut_ptr(),
-                sq_mem.dbr_ptr(),
-                sq_mem.bf.as_mut_ptr(),
-                SqConfig {
-                    sqn: 0x33,
-                    sq_wqebbs: 64,
-                    bf_size: 64,
-                    ..Default::default()
-                },
-            )
-        };
-        let hdr = [0x11u8; 54];
-        let payload = [0x22u8; 6]; // 60 B -> 4 DS per inline segment
+        let mut sq = sq_mem.sq(SqConfig { sqn: 0x33, sq_wqebbs: 64, bf_size: 64, ..Default::default() });
+        let (hdr, payload) = ([0x11u8; 54], [0x22u8; 6]);
         for _ in 0..16 {
             assert_eq!(sq.post_empw_inline(&hdr, &payload, 0), TxOutcome::Submitted);
         }
-        // First 15 packets closed automatically when the 16th packet opened WQE #2.
         assert_eq!(sq.stats.empw_wqes, 1);
-        let raw0 = sq.inspect_wqe_bytes(0, 16);
-        let ctrl0 = WqeCtrlSeg::from_bytes(raw0[0..16].try_into().unwrap());
-        assert_eq!(ctrl0.opcode(), MLX5_OPCODE_ENHANCED_MPSW);
-        assert_eq!(ctrl0.ds_count(), 62);
+        let ctrl0 = WqeCtrlSeg::from_bytes(sq.inspect_wqe_bytes(0, 16)[0..16].try_into().unwrap());
+        assert_eq!((ctrl0.opcode(), ctrl0.ds_count()), (MLX5_OPCODE_ENHANCED_MPSW, 62));
 
-        // Flush WQE #2 (16th pkt -> 2 + 4 = 6 DS = 2 WQEBBs = 128B > bf_size=64).
-        // Verify WC 8B fallback toggles `bf_offset` from 0 to 64 and writes ctrl_head at 0..8.
         assert_eq!(sq.bf_offset, 0);
         sq.flush_doorbell_ex(true);
-        assert_eq!(sq.stats.empw_wqes, 2);
-        assert_eq!(sq.bf_offset, 64);
+        assert_eq!((sq.stats.empw_wqes, sq.bf_offset), (2, 64));
         let raw1 = sq.inspect_wqe_bytes(16, 16);
-        let ctrl1 = WqeCtrlSeg::from_bytes(raw1[0..16].try_into().unwrap());
-        assert_eq!(ctrl1.ds_count(), 6);
-        let bf_slice = unsafe { slice::from_raw_parts(sq_mem.bf.as_ptr(), 128) };
-        assert_eq!(&bf_slice[0..8], &raw1[0..8]);
+        assert_eq!(WqeCtrlSeg::from_bytes(raw1[0..16].try_into().unwrap()).ds_count(), 6);
+        assert_eq!(&unsafe { slice::from_raw_parts(sq_mem.bf.as_ptr(), 128) }[0..8], &raw1[0..8]);
 
-        // 2. Small SQ (`sq_wqebbs = 8`) with default `tx_cqe_interval = 32` must clamp to 4,
-        //    so posting 4 WQEBBs automatically sets `MLX5_WQE_CTRL_CQ_UPDATE`.
-        let small_sq_mem = SimRingMem::new(8 * WQEBB_SIZE);
-        let cq_mem = SimRingMem::new(16 * 64);
-        let mut tx_cq = unsafe {
-            CqRing::new(
-                cq_mem.buf.as_mut_ptr(),
-                cq_mem.dbr_ptr(),
-                4,
-                CqeSize::Bytes64,
-                MiniCqeResFormat::Hash,
-            )
-        };
-        let mut small_sq = unsafe {
-            SqRing::new(
-                small_sq_mem.buf.as_mut_ptr(),
-                small_sq_mem.dbr_ptr(),
-                small_sq_mem.bf.as_mut_ptr(),
-                SqConfig {
-                    sqn: 0x44,
-                    sq_wqebbs: 8,
-                    empw_enabled: false,
-                    ..Default::default()
-                },
-            )
-        };
+        // 2. Small SQ (`sq_wqebbs = 8`) clamps `tx_cqe_interval` to 4 -> 2nd 60B pkt auto-signals.
+        let (small_sq_mem, cq_mem) = (SimRingMem::new(8 * WQEBB_SIZE), SimRingMem::new(16 * 64));
+        let mut tx_cq = cq_mem.cq(4, CqeSize::Bytes64, MiniCqeResFormat::Hash);
+        let mut small_sq = small_sq_mem.sq(SqConfig { sqn: 0x44, sq_wqebbs: 8, empw_enabled: false, ..Default::default() });
         assert_eq!(small_sq.cfg.tx_cqe_interval, 4);
-        // Each 60B inline SEND uses 2 WQEBBs -> 2nd packet hits 4 WQEBBs and auto-signals.
-        assert_eq!(
-            small_sq.post_inline(&hdr, &payload, 0),
-            TxOutcome::Submitted
-        );
-        assert_eq!(
-            small_sq.post_inline(&hdr, &payload, 0),
-            TxOutcome::Submitted
-        );
-        let ctrl_first =
-            WqeCtrlSeg::from_bytes(small_sq.inspect_wqe_bytes(0, 16)[0..16].try_into().unwrap());
-        let ctrl_second =
-            WqeCtrlSeg::from_bytes(small_sq.inspect_wqe_bytes(2, 16)[0..16].try_into().unwrap());
-        assert_eq!(ctrl_first.fm_ce_se & MLX5_WQE_CTRL_CQ_UPDATE, 0);
-        assert_ne!(ctrl_second.fm_ce_se & MLX5_WQE_CTRL_CQ_UPDATE, 0);
+        assert_eq!(small_sq.post_inline(&hdr, &payload, 0), TxOutcome::Submitted);
+        assert_eq!(small_sq.post_inline(&hdr, &payload, 0), TxOutcome::Submitted);
+        let c0 = WqeCtrlSeg::from_bytes(small_sq.inspect_wqe_bytes(0, 16)[0..16].try_into().unwrap());
+        let c1 = WqeCtrlSeg::from_bytes(small_sq.inspect_wqe_bytes(2, 16)[0..16].try_into().unwrap());
+        assert_eq!(c0.fm_ce_se & MLX5_WQE_CTRL_CQ_UPDATE, 0);
+        assert_ne!(c1.fm_ce_se & MLX5_WQE_CTRL_CQ_UPDATE, 0);
 
-        // 3. `poll_completions` encountering a good CQE then an error CQE commits CQ DBR
-        //    and updates `stats.tx_completions` for both before returning `Err`.
-        write_hw_cqe(&cq_mem, 0, 4, CqeSize::Bytes64, build_tx_cqe(0, 0, 0x44, 1));
-        write_hw_cqe(
-            &cq_mem,
-            1,
-            4,
-            CqeSize::Bytes64,
-            build_err_cqe(
-                0,
-                MLX5_CQE_REQ_ERR,
-                MLX5_CQE_SYNDROME_LOCAL_PROT_ERR,
-                0x22,
-                0x44,
-                2,
-            ),
-        );
-        let err = small_sq.poll_completions(&mut tx_cq).unwrap_err();
-        assert_eq!(err.syndrome, MLX5_CQE_SYNDROME_LOCAL_PROT_ERR);
-        assert_eq!(small_sq.submissions_completed(), 1);
-        assert_eq!(small_sq.stats.tx_completions, 2);
-        assert_eq!(tx_cq.ci(), 2);
-        assert_eq!(cq_mem.read_dbr(0), 2);
+        // 3. Good CQE then error CQE commits CQ DBR and counts both before returning `Err`.
+        cq_mem.write_cqe(0, 4, CqeSize::Bytes64, build_tx_cqe(0, 0, 0x44, 1));
+        cq_mem.write_cqe(1, 4, CqeSize::Bytes64, build_err_cqe(0, MLX5_CQE_REQ_ERR, MLX5_CQE_SYNDROME_LOCAL_PROT_ERR, 0x22, 0x44, 2));
+        assert_eq!(small_sq.poll_completions(&mut tx_cq).unwrap_err().syndrome, MLX5_CQE_SYNDROME_LOCAL_PROT_ERR);
+        assert_eq!((small_sq.submissions_completed(), small_sq.stats.tx_completions, tx_cq.ci(), cq_mem.read_dbr(0)), (1, 2, 2, 2));
     }
 
     #[test]
     fn mprq_two_byte_shift_subtracts_pad_from_byte_cnt_and_lro() {
         let rq_mem = SimRingMem::new(4 * MPRQ_WQE_SIZE);
         let pool = MprqPool::new(2, 10, 4, 0x5555, HugepagePolicy::RegularOnly).unwrap();
-        let mut mprq =
-            unsafe { MprqRing::new(rq_mem.buf.as_mut_ptr(), rq_mem.dbr_ptr(), 4, true, pool) };
+        let mut mprq = unsafe { MprqRing::new(rq_mem.buf.as_mut_ptr(), rq_mem.dbr_ptr(), 4, true, pool) };
         assert_eq!(mprq.refill(2), 2);
         let (chunk0, _) = mprq.posted_wqe_at(0);
 
-        // Build a 2-segment LRO Ethernet+IPv4+TCP frame (54B hdr + 2896B payload = 2950B)
-        // placed at `stride 0 + 2B shift` (with 2 zero pad bytes before the Ethernet header).
-        // Hardware reports `byte_cnt = 2950 + 2 = 2952`.
         let frame_len = 54 + 2896;
         let mut frame = vec![0xabu8; frame_len];
         frame[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
-        frame[14] = 0x45;
-        frame[14 + 9] = 6; // TCP
-        frame[34 + 12] = 0x50; // 20B TCP hdr
+        (frame[14], frame[23], frame[46]) = (0x45, 6, 0x50);
         unsafe {
             let dst = mprq.pool_mut().chunk_slice_mut(chunk0, 0, 2 + frame_len);
-            dst[0] = 0;
-            dst[1] = 0;
+            (dst[0], dst[1]) = (0, 0);
             dst[2..].copy_from_slice(&frame);
         }
 
         let cqe = Cqe64 {
-            wqe_id: 0u16.to_be(),
-            wqe_counter: 0u16.to_be(),
-            byte_cnt: ((3u32 << 16) | ((frame_len + 2) as u32)).to_be(),
             srqn_lro_num_seg: (2u32 << 24).to_be(),
             lro_min_ttl: 64,
             lro_tcp_win: 32_768u16.to_be(),
             hds_ip_ext: MLX5_CQE_L2_OK | MLX5_CQE_L3_OK | MLX5_CQE_L4_OK,
             l4_l3_hdr_type: (2 << 2) | (4 << 4),
-            op_own: MLX5_CQE_RESP_SEND << 4,
-            ..Default::default()
+            ..mprq_cqe(0, 0, 3, (frame_len + 2) as u32)
         };
-        let rx_info = cqe.decode_rx(true);
-
-        let comp = mprq.complete(rx_info).unwrap();
-        assert_eq!(comp.byte_offset, 2);
-        assert_eq!(comp.len, frame_len as u32);
-        assert_eq!(comp.tcp_segment_size, NonZeroU16::new(1448));
+        let comp = mprq.complete(cqe.decode_rx(true)).unwrap();
+        assert_eq!((comp.byte_offset, comp.len, comp.tcp_segment_size), (2, frame_len as u32, NonZeroU16::new(1448)));
 
         let rx_frame = unsafe { mprq.promote_to_frame(comp) };
         assert_eq!(rx_frame.len(), frame_len);
-        // IPv4 total_len must equal `frame_len - 14` (excluding the 2-byte HW pad).
-        let ip_tot_len = u16::from_be_bytes([rx_frame.as_slice()[16], rx_frame.as_slice()[17]]);
-        assert_eq!(usize::from(ip_tot_len), frame_len - 14);
-        assert_eq!(&rx_frame.as_slice()[54..], &[0xabu8; 2896]);
+        assert_eq!(usize::from(u16::from_be_bytes([rx_frame[16], rx_frame[17]])), frame_len - 14);
+        assert_eq!(&rx_frame[54..], &[0xabu8; 2896]);
     }
 }

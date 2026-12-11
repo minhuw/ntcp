@@ -184,7 +184,7 @@ pub fn validate_regular_rx_buf_mtu(
 
 /// Select a firmware-supported hardware LRO timer period in microseconds from
 /// `HcaCapabilities::lro_timer_supported_periods`.
-pub fn select_lro_timeout_usecs(caps: &HcaCapabilities) -> u16 {
+fn select_lro_timeout_usecs(caps: &HcaCapabilities) -> u16 {
     let mut best: Option<u32> = None;
     for &period in &caps.lro_timer_supported_periods {
         if period == 0 || period > u32::from(u16::MAX) {

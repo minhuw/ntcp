@@ -1924,182 +1924,91 @@ mod tests {
     use super::*;
     use crate::{
         desc::{
-            FlexRxWriteback, RX_FLEX_STAT0_DD, RX_FLEX_STAT0_EOF, RX_FLEX_STAT0_L3L4P,
-            RX_FLEX_STAT0_RSS_VALID, RX_FLEX_STAT0_RXE, RX_FLEX_TS_LOW_VALID, TX_CTX_CMD_TSO,
-            TX_DESC_DTYPE_CTX, TX_DESC_DTYPE_DATA,
+            FlexRxWriteback, LegacyRxWriteback, RX_FLEX_STAT0_DD, RX_FLEX_STAT0_EOF,
+            RX_FLEX_STAT0_L3L4P, RX_FLEX_STAT0_RSS_VALID, RX_FLEX_STAT0_RXE, RX_FLEX_TS_LOW_VALID,
+            RX_LEGACY_FLTSTAT_RSS_HASH, RX_LEGACY_FLTSTAT_SHIFT, RX_LEGACY_PKT_LEN_SHIFT,
+            RX_LEGACY_STAT_DD, RX_LEGACY_STAT_EOF, RX_LEGACY_STAT_FLM, RX_LEGACY_STAT_L3L4P,
+            TX_CTX_CMD_TSO, TX_DESC_DTYPE_CTX, TX_DESC_DTYPE_DATA,
         },
         regs::MockBar,
     };
-    use ntcp_io::{ChunkSlice, TxChunkSource};
+    use ntcp_io::{ChunkSlice, Payload, PayloadSlice, TxChunkSource};
 
     fn make_ipv4_tcp_hdr(total_pkt_len: usize) -> Vec<u8> {
         let mut hdr = vec![0u8; 54];
-        hdr[12] = 0x08;
-        hdr[13] = 0x00;
-        hdr[14] = 0x45; // IPv4, IHL=5 (20 B)
-        let ip_len = (total_pkt_len - 14).min(u16::MAX as usize) as u16;
-        hdr[16..18].copy_from_slice(&ip_len.to_be_bytes());
-        hdr[23] = 6; // TCP
-        hdr[26..30].copy_from_slice(&[10, 0, 0, 1]);
-        hdr[30..34].copy_from_slice(&[10, 0, 0, 2]);
-        hdr[34 + 12] = 5 << 4; // TCP header 20 B
+        hdr[12..15].copy_from_slice(&[0x08, 0x00, 0x45]);
+        hdr[16..18].copy_from_slice(&((total_pkt_len - 14).min(u16::MAX as usize) as u16).to_be_bytes());
+        hdr[23] = 6;
+        hdr[26..34].copy_from_slice(&[10, 0, 0, 1, 10, 0, 0, 2]);
+        hdr[46] = 5 << 4;
         hdr
     }
 
-    fn test_rx_ring(
-        ring_size: u16,
-        num_slots: u32,
-        slot_size: u16,
-        profile: RxDescProfile,
-    ) -> (RxRing, Arc<RxBufPool>, MockBar) {
-        let alloc = IovaAllocator::new();
-        let pool = Arc::new(
-            RxBufPool::allocate_unmapped(num_slots, slot_size, HugepagePolicy::RegularOnly, &alloc)
-                .unwrap(),
-        );
-        let ring_dma = DmaRegion::allocate_ring_unmapped(
-            RxRing::required_ring_bytes(ring_size).unwrap(),
-            HugepagePolicy::RegularOnly,
-            &alloc,
-        )
-        .unwrap();
-        let ring = RxRing::new(ring_dma, ring_size, profile, Arc::clone(&pool)).unwrap();
-        (ring, pool, MockBar::new_active())
+    fn flex_wb(pkt_len: u16, status_error0: u16, flex_meta0: u32, flex_meta1: u32) -> RxDesc {
+        RxDesc::from_flex_wb(FlexRxWriteback {
+            rxdid: crate::RXDID_COMMS_OVS_1,
+            pkt_len,
+            status_error0,
+            flex_meta0,
+            flex_meta1,
+            ..Default::default()
+        })
     }
 
-    fn test_tx_ring(
-        ring_size: u16,
-        bounce_count: u32,
-        bounce_size: usize,
-        chunk_count: u32,
-        chunk_size: usize,
-    ) -> (TxRing, Arc<TxBouncePool>, Arc<IavfChunkPool>, MockBar) {
+    fn test_rx_ring(ring_size: u16, num_slots: u32, slot_size: u16, profile: RxDescProfile) -> (RxRing, Arc<RxBufPool>, MockBar) {
         let alloc = IovaAllocator::new();
-        let bounce = Arc::new(
-            TxBouncePool::allocate_unmapped(
-                bounce_count,
-                bounce_size,
-                HugepagePolicy::RegularOnly,
-                &alloc,
-            )
-            .unwrap(),
-        );
-        let chunks = Arc::new(
-            IavfChunkPool::allocate_unmapped(
-                chunk_count,
-                chunk_size,
-                HugepagePolicy::RegularOnly,
-                &alloc,
-            )
-            .unwrap(),
-        );
-        let ring_dma = DmaRegion::allocate_ring_unmapped(
-            TxRing::required_ring_bytes(ring_size).unwrap(),
-            HugepagePolicy::RegularOnly,
-            &alloc,
-        )
-        .unwrap();
-        let ring = TxRing::new(
-            ring_dma,
-            ring_size,
-            Arc::clone(&bounce),
-            Arc::clone(&chunks),
-        )
-        .unwrap();
-        (ring, bounce, chunks, MockBar::new_active())
+        let pool = Arc::new(RxBufPool::allocate_unmapped(num_slots, slot_size, HugepagePolicy::RegularOnly, &alloc).unwrap());
+        let dma = DmaRegion::allocate_ring_unmapped(RxRing::required_ring_bytes(ring_size).unwrap(), HugepagePolicy::RegularOnly, &alloc).unwrap();
+        (RxRing::new(dma, ring_size, profile, Arc::clone(&pool)).unwrap(), pool, MockBar::new_active())
+    }
+
+    fn test_tx_ring(ring_size: u16, bounce_n: u32, bounce_sz: usize, chunk_n: u32, chunk_sz: usize) -> (TxRing, Arc<TxBouncePool>, Arc<IavfChunkPool>, MockBar) {
+        let alloc = IovaAllocator::new();
+        let bounce = Arc::new(TxBouncePool::allocate_unmapped(bounce_n, bounce_sz, HugepagePolicy::RegularOnly, &alloc).unwrap());
+        let chunks = Arc::new(IavfChunkPool::allocate_unmapped(chunk_n, chunk_sz, HugepagePolicy::RegularOnly, &alloc).unwrap());
+        let dma = DmaRegion::allocate_ring_unmapped(TxRing::required_ring_bytes(ring_size).unwrap(), HugepagePolicy::RegularOnly, &alloc).unwrap();
+        (TxRing::new(dma, ring_size, Arc::clone(&bounce), Arc::clone(&chunks)).unwrap(), bounce, chunks, MockBar::new_active())
     }
 
     #[test]
     fn rx_ring_single_slot_2048b_and_9216b_zero_copy_cross_thread_drop() {
         for (slot_size, pkt_len) in [(2048u16, 1514u16), (9216u16, 9014u16)] {
-            let (mut ring, pool, bar) =
-                test_rx_ring(64, 128, slot_size, RxDescProfile::FlexCommsOvs1);
-            assert_eq!(pool.free_count(), 128);
-            assert_eq!(ring.max_posted(), 63);
+            let (mut ring, pool, bar) = test_rx_ring(64, 128, slot_size, RxDescProfile::FlexCommsOvs1);
+            assert_eq!((pool.free_count(), ring.max_posted()), (128, 63));
+            assert_eq!(ring.refill_and_ring_doorbell(&bar, 2), 63);
+            assert_eq!((ring.posted_count(), ring.next_to_use(), bar.read32(regs::qrx_tail(2)), pool.free_count()), (63, 63, 63, 65));
 
-            // Initial refill must leave 1 sentinel descriptor free (63 posted, tail = 63).
-            let posted = ring.refill_and_ring_doorbell(&bar, 2);
-            assert_eq!(posted, 63);
-            assert_eq!(ring.posted_count(), 63);
-            assert_eq!(ring.next_to_use(), 63);
-            assert_eq!(bar.read32(regs::qrx_tail(2)), 63);
-            assert_eq!(pool.free_count(), 128 - 63);
-
-            // Verify descriptor 0 posted valid IOVA and cleared hdr_addr / DD bit.
             let (slot0, d0) = ring.posted_desc_at(0);
-            assert_eq!(d0.read_pkt_addr(), pool.slot_iova(slot0));
-            assert_eq!(d0.read_hdr_addr(), 0);
-            assert!(!d0.is_dd());
+            assert_eq!((d0.read_pkt_addr(), d0.read_hdr_addr(), d0.is_dd()), (pool.slot_iova(slot0), 0, false));
 
-            // Simulate NIC DMA writing `pkt_len` bytes into slot0 and writing back desc 0.
-            let expected: Vec<u8> = (0..usize::from(pkt_len))
-                .map(|i| ((i * 31 + 7) & 0xFF) as u8)
-                .collect();
-            unsafe {
-                pool.slot_bytes_mut(slot0, expected.len())
-                    .copy_from_slice(&expected);
-            }
-            ring.write_simulated_wb(
-                0,
-                RxDesc::from_flex_wb(FlexRxWriteback {
-                    rxdid: crate::RXDID_COMMS_OVS_1,
-                    ptype: 26,
-                    pkt_len,
-                    status_error0: RX_FLEX_STAT0_DD
-                        | RX_FLEX_STAT0_EOF
-                        | RX_FLEX_STAT0_L3L4P
-                        | RX_FLEX_STAT0_RSS_VALID,
-                    flex_meta0: 0x123, // flow_mark
-                    ts_low: RX_FLEX_TS_LOW_VALID,
-                    flex_meta1: 0xDEAD_BEEF, // rss_hash
-                    ts_high: 0xCAFE_BABE,
-                    ..Default::default()
-                }),
-            );
+            let expected: Vec<u8> = (0..usize::from(pkt_len)).map(|i| ((i * 31 + 7) & 0xFF) as u8).collect();
+            unsafe { pool.slot_bytes_mut(slot0, expected.len()).copy_from_slice(&expected) };
+            ring.write_simulated_wb(0, RxDesc::from_flex_wb(FlexRxWriteback {
+                rxdid: crate::RXDID_COMMS_OVS_1,
+                ptype: 26,
+                pkt_len,
+                status_error0: RX_FLEX_STAT0_DD | RX_FLEX_STAT0_EOF | RX_FLEX_STAT0_L3L4P | RX_FLEX_STAT0_RSS_VALID,
+                flex_meta0: 0x123,
+                ts_low: RX_FLEX_TS_LOW_VALID,
+                flex_meta1: 0xDEAD_BEEF,
+                ts_high: 0xCAFE_BABE,
+                ..Default::default()
+            }));
 
             let comp = ring.poll_one().expect("expected completed packet");
-            let CompletedRx::Single {
-                slot_idx,
-                len,
-                meta,
-            } = &comp
-            else {
-                panic!("expected zero-copy Single completion");
-            };
-            assert_eq!(*slot_idx, slot0);
-            assert_eq!(*len, pkt_len);
-            assert_eq!(meta.rss_hash, Some(0xDEAD_BEEF));
-            assert_eq!(meta.flow_mark, 0x123);
-            assert_eq!(meta.ts_high, Some(0xCAFE_BABE));
-            assert!(meta.l3_ok);
-            assert_eq!(meta.l4_checksum, RxChecksum::Good);
+            let CompletedRx::Single { slot_idx, len, meta } = &comp else { panic!("expected Single") };
+            assert_eq!((*slot_idx, *len, meta.rss_hash, meta.flow_mark, meta.ts_high, meta.l3_ok, meta.l4_checksum), (slot0, pkt_len, Some(0xDEAD_BEEF), 0x123, Some(0xCAFE_BABE), true, RxChecksum::Good));
 
-            // Direct zero-copy pointer for `receive_rx_burst`.
             let direct_ptr = ring.slot_ptr(*slot_idx);
             assert_eq!(direct_ptr, pool.slot_ptr(slot0));
-
-            // Promote to zero-copy RxFrame (must point directly into DMA slab, zero copy!).
             let frame = unsafe { ring.promote_to_rx_frame(comp) };
-            assert_eq!(frame.as_ptr(), direct_ptr);
-            assert_eq!(frame.as_slice(), expected.as_slice());
-            assert_eq!(frame.truesize(), usize::from(slot_size));
-            assert_eq!(pool.outstanding_frames(), 1);
+            assert_eq!((frame.as_ptr(), frame.as_slice(), frame.truesize(), pool.outstanding_frames()), (direct_ptr, expected.as_slice(), usize::from(slot_size), 1));
 
-            // Drop RxRing BEFORE dropping RxFrame on another thread (drop-after-ring-drop safety!).
-            let free_after_ring_drop_target = 128 - 1;
+            // Drop RxRing before dropping RxFrame on another thread.
             drop(ring);
-            assert_eq!(pool.free_count(), free_after_ring_drop_target);
-
-            // Drop borrowed RxFrame on a worker thread -> slot returns lock-free!
-            std::thread::spawn(move || {
-                assert_eq!(frame.len(), usize::from(pkt_len));
-                drop(frame);
-            })
-            .join()
-            .unwrap();
-
-            assert_eq!(pool.outstanding_frames(), 0);
-            assert_eq!(pool.free_count(), 128);
+            assert_eq!(pool.free_count(), 127);
+            std::thread::spawn(move || assert_eq!(frame.len(), usize::from(pkt_len))).join().unwrap();
+            assert_eq!((pool.outstanding_frames(), pool.free_count()), (0, 128));
         }
     }
 
@@ -2107,7 +2016,6 @@ mod tests {
     fn rx_ring_multiseg_scatter_reassembly_and_error_chain_zero_slot_leaks() {
         let (mut ring, pool, bar) = test_rx_ring(64, 128, 2048, RxDescProfile::FlexCommsOvs1);
         assert_eq!(ring.refill_and_ring_doorbell(&bar, 0), 63);
-        assert_eq!(pool.free_count(), 128 - 63);
 
         // 1. 9000-byte jumbo frame scattered across 5 x 2048 B slots (4x2048 + 808).
         let full_pkt: Vec<u8> = (0..9000).map(|i| ((i * 13 + 3) & 0xFF) as u8).collect();
@@ -2115,91 +2023,33 @@ mod tests {
         let mut off = 0usize;
         for (i, &seg_len) in seg_lens.iter().enumerate() {
             let (slot_idx, _) = ring.posted_desc_at(i as u16);
-            unsafe {
-                pool.slot_bytes_mut(slot_idx, usize::from(seg_len))
-                    .copy_from_slice(&full_pkt[off..off + usize::from(seg_len)]);
-            }
+            unsafe { pool.slot_bytes_mut(slot_idx, usize::from(seg_len)).copy_from_slice(&full_pkt[off..off + usize::from(seg_len)]) };
             off += usize::from(seg_len);
-            let is_last = i + 1 == seg_lens.len();
-            let stat0 = RX_FLEX_STAT0_DD
-                | if is_last {
-                    RX_FLEX_STAT0_EOF | RX_FLEX_STAT0_L3L4P | RX_FLEX_STAT0_RSS_VALID
-                } else {
-                    0
-                };
-            ring.write_simulated_wb(
-                i as u16,
-                RxDesc::from_flex_wb(FlexRxWriteback {
-                    rxdid: crate::RXDID_COMMS_OVS_1,
-                    pkt_len: seg_len,
-                    status_error0: stat0,
-                    flex_meta0: if is_last { 0x55 } else { 0xFFFF_FFFF },
-                    flex_meta1: if is_last { 0xABCD_EF01 } else { 0 },
-                    ..Default::default()
-                }),
-            );
+            let last = i + 1 == seg_lens.len();
+            let stat0 = RX_FLEX_STAT0_DD | if last { RX_FLEX_STAT0_EOF | RX_FLEX_STAT0_L3L4P | RX_FLEX_STAT0_RSS_VALID } else { 0 };
+            ring.write_simulated_wb(i as u16, flex_wb(seg_len, stat0, if last { 0x55 } else { u32::MAX }, if last { 0xABCD_EF01 } else { 0 }));
         }
 
-        let comp = ring.poll_one().expect("expected reassembled 9000B frame");
-        let CompletedRx::Scattered { data, meta } = comp else {
-            panic!("expected Scattered completion");
-        };
+        let CompletedRx::Scattered { data, meta } = ring.poll_one().expect("reassembled 9000B") else { panic!("expected Scattered") };
         assert_eq!(data, full_pkt);
-        assert_eq!(meta.pkt_len, 9000);
-        assert!(meta.eof);
-        assert!(meta.l3_ok);
-        assert_eq!(meta.l4_checksum, RxChecksum::Good);
-        assert_eq!(meta.rss_hash, Some(0xABCD_EF01));
-        assert_eq!(meta.flow_mark, 0x55);
-        assert_eq!(ring.stats.multiseg_packets, 1);
-        assert_eq!(ring.stats.packets, 1);
-        assert_eq!(ring.stats.bytes, 9000);
-        // All 5 DMA slots were recycled immediately!
-        assert_eq!(pool.free_count(), 128 - 63 + 5);
+        assert_eq!((meta.pkt_len, meta.eof, meta.l3_ok, meta.l4_checksum, meta.rss_hash, meta.flow_mark), (9000, true, true, RxChecksum::Good, Some(0xABCD_EF01), 0x55));
+        assert_eq!((ring.stats.multiseg_packets, ring.stats.packets, ring.stats.bytes, pool.free_count()), (1, 1, 9000, 128 - 63 + 5));
 
-        // 2. Error chain (3 descriptors, middle segment has RXE) followed by a valid single packet.
+        // 2. Error chain (3 descriptors, middle has RXE) followed by a valid single packet.
         for (k, err) in [(5u16, false), (6u16, true), (7u16, false)] {
             let (slot_idx, _) = ring.posted_desc_at(k);
             unsafe { pool.slot_bytes_mut(slot_idx, 1024).fill(0xAA) };
-            let mut stat0 = RX_FLEX_STAT0_DD;
-            if k == 7 {
-                stat0 |= RX_FLEX_STAT0_EOF;
-            }
-            if err {
-                stat0 |= RX_FLEX_STAT0_RXE;
-            }
-            ring.write_simulated_wb(
-                k,
-                RxDesc::from_flex_wb(FlexRxWriteback {
-                    pkt_len: 1024,
-                    status_error0: stat0,
-                    ..Default::default()
-                }),
-            );
+            let stat0 = RX_FLEX_STAT0_DD | if k == 7 { RX_FLEX_STAT0_EOF } else { 0 } | if err { RX_FLEX_STAT0_RXE } else { 0 };
+            ring.write_simulated_wb(k, flex_wb(1024, stat0, 0, 0));
         }
-        // Valid packet at desc 8 immediately after broken chain.
         let (slot8, _) = ring.posted_desc_at(8);
         unsafe { pool.slot_bytes_mut(slot8, 64).fill(0x77) };
-        ring.write_simulated_wb(
-            8,
-            RxDesc::from_flex_wb(FlexRxWriteback {
-                pkt_len: 64,
-                status_error0: RX_FLEX_STAT0_DD | RX_FLEX_STAT0_EOF | RX_FLEX_STAT0_L3L4P,
-                flex_meta0: 0xFFFF_FFFF,
-                ..Default::default()
-            }),
-        );
+        ring.write_simulated_wb(8, flex_wb(64, RX_FLEX_STAT0_DD | RX_FLEX_STAT0_EOF | RX_FLEX_STAT0_L3L4P, u32::MAX, 0));
 
         let next = ring.poll_one().expect("valid packet after dropped chain");
-        let CompletedRx::Single { slot_idx, len, .. } = next else {
-            panic!("expected Single completion");
-        };
-        assert_eq!(slot_idx, slot8);
-        assert_eq!(len, 64);
-        assert_eq!(ring.stats.error_descs, 1);
+        let CompletedRx::Single { slot_idx, len, .. } = next else { panic!("expected Single") };
+        assert_eq!((slot_idx, len, ring.stats.error_descs), (slot8, 64, 1));
         ring.release_completion(next);
-
-        // Drop ring and verify ZERO leaked slots out of 128!
         drop(ring);
         assert_eq!(pool.free_count(), 128);
     }
@@ -2210,331 +2060,159 @@ mod tests {
         let mut src = chunks.source();
         assert_eq!(src.chunk_size(), 64 * 1024);
 
-        // Allocate a 64 KiB DMA chunk and fill 65_280 B (4 x 16_320 B exact split)
-        // plus verify a full 65_536 B slice splits cleanly into 5 descriptors.
         let mut chunk = src.allocate().unwrap();
         let chunk_id = chunk.token() as u32;
-        assert_eq!(chunks.free_count(), 15);
-        assert_eq!(chunks.chunk_refcnt(chunk_id), 1);
-
-        let payload_65280 = vec![0x5Au8; 4 * IAVF_TX_SPLIT_STRIDE]; // 65_280 B -> exactly 4 payload descs
-        assert_eq!(chunk.append(&payload_65280), 65_280);
-        assert_eq!(chunk.append(&[0xA5u8; 256]), 256); // total filled = 65_536 B (full 64 KiB)
+        assert_eq!((chunks.free_count(), chunks.chunk_refcnt(chunk_id)), (15, 1));
+        assert_eq!(chunk.append(&vec![0x5Au8; 4 * IAVF_TX_SPLIT_STRIDE]), 65_280);
+        assert_eq!(chunk.append(&[0xA5u8; 256]), 256);
         assert_eq!(chunk.len(), 65_536);
 
-        // Case A: 65_280 B chunk slice -> 1 TSO Context + 1 header desc + 4 payload descs = 6 ring descs!
-        let mut hdr_slot = bounce.acquire_in_place_slot().unwrap();
-        let total_a = 54 + 65_280;
-        let hdr_bytes = make_ipv4_tcp_hdr(total_a);
-        hdr_slot.as_mut_slice_len(54).copy_from_slice(&hdr_bytes);
-        let tso_a =
-            prepare_ipv4_tcp_tso_header(hdr_slot.as_mut_slice_len(54), total_a, 1448).unwrap();
-        let hdr_slot_idx = hdr_slot.into_slot_idx();
-        let part_a = [TxPart::Chunk(ChunkSlice::new(&chunk, 0..65_280).unwrap())];
+        let prep_hdr = |pay_len: usize| {
+            let mut slot = bounce.acquire_in_place_slot().unwrap();
+            slot.as_mut_slice_len(54).copy_from_slice(&make_ipv4_tcp_hdr(54 + pay_len));
+            let tso = prepare_ipv4_tcp_tso_header(slot.as_mut_slice_len(54), 54 + pay_len, 1448).unwrap();
+            (slot.into_slot_idx(), tso)
+        };
 
-        ring.submit_zero_copy_tso(hdr_slot_idx, 54, &part_a, tso_a)
-            .unwrap();
-        assert_eq!(ring.in_flight_descs(), 6); // 1 CTX + 1 HDR + 4 payload (<= 8 data segs)
-        assert_eq!(ring.submissions_posted(), 1);
-        assert_eq!(chunks.chunk_refcnt(chunk_id), 2); // TxChunk owner + 1 TxRing DMA ref
+        // Case A: 65_280 B -> 1 CTX + 1 HDR + 4 payload = 6 descs.
+        let (hdr_a, tso_a) = prep_hdr(65_280);
+        ring.submit_zero_copy_tso(hdr_a, 54, &[TxPart::Chunk(ChunkSlice::new(&chunk, 0..65_280).unwrap())], tso_a).unwrap();
+        assert_eq!((ring.in_flight_descs(), ring.submissions_posted(), chunks.chunk_refcnt(chunk_id)), (6, 1, 2));
 
-        // Verify descriptor 0 is TSO Context (DTYPE=0x1, TSO=1, TLEN=65280, MSS=1448).
-        let ctx_desc = ring.desc_at(0);
-        assert_eq!(ctx_desc.dtype(), TX_DESC_DTYPE_CTX);
-        assert_eq!(ctx_desc.ctx_cmd(), TX_CTX_CMD_TSO);
-        assert_eq!(ctx_desc.ctx_tlen(), 65_280);
-        assert_eq!(ctx_desc.ctx_mss(), 1448);
-
-        // Verify descriptor 1 is header bounce descriptor.
-        let hdr_desc = ring.desc_at(1);
-        assert_eq!(hdr_desc.dtype(), TX_DESC_DTYPE_DATA);
-        assert_eq!(hdr_desc.qw0(), bounce.slot_iova(hdr_slot_idx));
-        assert_eq!(hdr_desc.data_buf_size(), 54);
-        assert_eq!(hdr_desc.data_cmd(), 0);
-
-        // Verify descriptors 2..=5 are 4 x 16_320 B consecutive chunk IOVAs; desc 5 has EOP|ICRC|IIPT_IPV4_CSUM|L4T_TCP!
+        let ctx = ring.desc_at(0);
+        assert_eq!((ctx.dtype(), ctx.ctx_cmd(), ctx.ctx_tlen(), ctx.ctx_mss()), (TX_DESC_DTYPE_CTX, TX_CTX_CMD_TSO, 65_280, 1448));
+        let hdr_d = ring.desc_at(1);
+        assert_eq!((hdr_d.dtype(), hdr_d.qw0(), hdr_d.data_buf_size(), hdr_d.data_cmd()), (TX_DESC_DTYPE_DATA, bounce.slot_iova(hdr_a), 54, 0));
         for seg in 0..4u16 {
             let d = ring.desc_at(2 + seg);
-            assert_eq!(d.dtype(), TX_DESC_DTYPE_DATA);
-            assert_eq!(
-                d.qw0(),
-                chunks
-                    .iova_for_chunk(chunk_id, usize::from(seg) * IAVF_TX_SPLIT_STRIDE)
-                    .unwrap()
-            );
-            assert_eq!(d.data_buf_size(), IAVF_TX_SPLIT_STRIDE as u16);
+            assert_eq!((d.dtype(), d.qw0(), d.data_buf_size()), (TX_DESC_DTYPE_DATA, chunks.iova_for_chunk(chunk_id, usize::from(seg) * IAVF_TX_SPLIT_STRIDE).unwrap(), IAVF_TX_SPLIT_STRIDE as u16));
             if seg < 3 {
                 assert_eq!(d.data_cmd(), 0);
             } else {
-                assert_eq!(
-                    d.data_cmd(),
-                    TX_DESC_CMD_EOP
-                        | TX_DESC_CMD_ICRC
-                        | TX_DESC_CMD_IIPT_IPV4_CSUM
-                        | TX_DESC_CMD_L4T_TCP
-                );
-                assert_eq!(d.data_offset_fields(), (7, 5, 5)); // 14>>1, 20>>2, 20>>2
+                assert_eq!(d.data_cmd(), TX_DESC_CMD_EOP | TX_DESC_CMD_ICRC | TX_DESC_CMD_IIPT_IPV4_CSUM | TX_DESC_CMD_L4T_TCP);
+                assert_eq!(d.data_offset_fields(), (7, 5, 5));
             }
         }
-
-        // Flush doorbell: must patch RS bit onto desc 5 and write QTX_TAIL = 6!
-        assert_eq!(ring.ring_doorbell(&bar, 1), 1);
-        assert_eq!(bar.read32(regs::qtx_tail(1)), 6);
+        assert_eq!((ring.ring_doorbell(&bar, 1), bar.read32(regs::qtx_tail(1))), (1, 6));
         assert_ne!(ring.desc_at(5).data_cmd() & TX_DESC_CMD_RS, 0);
 
-        // Case B: full 65_536 B chunk slice -> 1 CTX + 1 HDR + 5 payload (4x16_320 + 256) = 7 ring descs!
-        let mut hdr_slot_b = bounce.acquire_in_place_slot().unwrap();
-        let total_b = 54 + 65_536;
-        let hdr_b_bytes = make_ipv4_tcp_hdr(total_b);
-        hdr_slot_b
-            .as_mut_slice_len(54)
-            .copy_from_slice(&hdr_b_bytes);
-        let tso_b =
-            prepare_ipv4_tcp_tso_header(hdr_slot_b.as_mut_slice_len(54), total_b, 1448).unwrap();
-        let hdr_slot_b_idx = hdr_slot_b.into_slot_idx();
-        let part_b = [TxPart::Chunk(ChunkSlice::new(&chunk, 0..65_536).unwrap())];
-        ring.submit_zero_copy_tso(hdr_slot_b_idx, 54, &part_b, tso_b)
-            .unwrap();
-        assert_eq!(ring.in_flight_descs(), 6 + 7);
-        assert_eq!(ring.desc_at(6 + 6).data_buf_size(), 256);
-        assert_eq!(ring.ring_doorbell(&bar, 1), 1);
-        assert_eq!(bar.read32(regs::qtx_tail(1)), 13);
-        assert_eq!(chunks.chunk_refcnt(chunk_id), 3);
+        // Case B: full 65_536 B -> 1 CTX + 1 HDR + 5 payload = 7 descs.
+        let (hdr_b, tso_b) = prep_hdr(65_536);
+        ring.submit_zero_copy_tso(hdr_b, 54, &[TxPart::Chunk(ChunkSlice::new(&chunk, 0..65_536).unwrap())], tso_b).unwrap();
+        assert_eq!((ring.in_flight_descs(), ring.desc_at(12).data_buf_size(), ring.ring_doorbell(&bar, 1), bar.read32(regs::qtx_tail(1)), chunks.chunk_refcnt(chunk_id)), (13, 256, 1, 13, 3));
 
-        // Drop the owner's TxChunk while DMA is still in flight: chunk must stay pinned!
+        // Drop owner TxChunk while in flight; reclaim pkt 1 then pkt 2 via RS sentinels.
         drop(chunk);
-        assert_eq!(chunks.chunk_refcnt(chunk_id), 2);
-        assert_eq!(chunks.free_count(), 15);
+        assert_eq!((chunks.chunk_refcnt(chunk_id), chunks.free_count(), ring.reclaim_completed(64)), (2, 15, 0));
 
-        // Before HW writes DTYPE=0xF, reclaim returns 0.
-        assert_eq!(ring.reclaim_completed(64), 0);
-        assert_eq!(ring.submissions_completed(), 0);
-
-        // HW marks first RS sentinel (desc 5) done -> reclaims packet 1 only.
         ring.mark_simulated_done(5);
-        assert_eq!(ring.reclaim_completed(64), 1);
-        assert_eq!(ring.submissions_completed(), 1);
-        assert_eq!(ring.in_flight_descs(), 7);
-        assert_eq!(chunks.chunk_refcnt(chunk_id), 1);
-        assert_eq!(bounce.free_count(), 63); // hdr_slot returned, hdr_slot_b still in flight
-
-        // HW marks second RS sentinel (desc 12) done -> reclaims packet 2 & recycles chunk!
+        assert_eq!((ring.reclaim_completed(64), ring.submissions_completed(), ring.in_flight_descs(), chunks.chunk_refcnt(chunk_id), bounce.free_count()), (1, 1, 7, 1, 63));
         ring.mark_simulated_done(12);
-        assert_eq!(ring.reclaim_completed(64), 1);
-        assert_eq!(ring.submissions_completed(), 2);
-        assert_eq!(ring.in_flight_descs(), 0);
-        assert_eq!(chunks.chunk_refcnt(chunk_id), 0);
-        assert_eq!(chunks.free_count(), 16);
-        assert_eq!(bounce.free_count(), 64);
+        assert_eq!((ring.reclaim_completed(64), ring.submissions_completed(), ring.in_flight_descs(), chunks.chunk_refcnt(chunk_id), chunks.free_count(), bounce.free_count()), (1, 2, 0, 0, 16, 64));
     }
 
     #[test]
     fn tx_ring_enforces_min_pkt_padding_max_8_segs_rs_batching_and_ring_full() {
         let (mut ring, bounce, chunks, bar) = test_tx_ring(64, 128, 2048, 16, 64 * 1024);
 
-        // 1. Short packet (< 17 B) must be zero-padded to IAVF_TX_MIN_PKT_LEN (17 B).
+        // 1. Short packet (< 17 B) zero-padded to IAVF_TX_MIN_PKT_LEN.
         let mut slot = bounce.acquire_in_place_slot().unwrap();
         let slot_idx = slot.slot_idx();
-        slot.as_mut_slice_len(64).fill(0xFF); // dirty bytes to verify zero-pad!
-        slot.as_mut_slice_len(10)
-            .copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
-        ring.submit_in_place_scalar(slot, 10, TxOffload::none())
-            .unwrap();
+        slot.as_mut_slice_len(64).fill(0xFF);
+        slot.as_mut_slice_len(10).copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        ring.submit_in_place_scalar(slot, 10, TxOffload::none()).unwrap();
         let d0 = ring.desc_at(0);
         assert_eq!(d0.data_buf_size(), IAVF_TX_MIN_PKT_LEN as u16);
-        assert_ne!(d0.data_cmd() & TX_DESC_CMD_EOP, 0);
-        assert_ne!(d0.data_cmd() & TX_DESC_CMD_ICRC, 0);
+        assert_eq!(d0.data_cmd() & (TX_DESC_CMD_EOP | TX_DESC_CMD_ICRC), TX_DESC_CMD_EOP | TX_DESC_CMD_ICRC);
         let padded = unsafe { bounce.slot_bytes(slot_idx, IAVF_TX_MIN_PKT_LEN) };
-        assert_eq!(&padded[..10], &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
-        assert_eq!(&padded[10..17], &[0u8; 7]);
+        assert_eq!((&padded[..10], &padded[10..17]), (&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10][..], &[0u8; 7][..]));
 
-        // 2. TooManySegments: 1 header + 8 chunk parts = 9 data descs (> 8 limit) rejected cleanly.
-        let mut src = chunks.source();
-        let mut chunk = src.allocate().unwrap();
+        // 2. TooManySegments: 1 header + 8 chunk parts = 9 data descs rejected cleanly.
+        let mut chunk = chunks.source().allocate().unwrap();
         chunk.append(&[0x42u8; 512]);
-        let eight_parts = [
-            TxPart::Chunk(ChunkSlice::new(&chunk, 0..64).unwrap()),
-            TxPart::Chunk(ChunkSlice::new(&chunk, 64..128).unwrap()),
-            TxPart::Chunk(ChunkSlice::new(&chunk, 128..192).unwrap()),
-            TxPart::Chunk(ChunkSlice::new(&chunk, 192..256).unwrap()),
-            TxPart::Chunk(ChunkSlice::new(&chunk, 256..320).unwrap()),
-            TxPart::Chunk(ChunkSlice::new(&chunk, 320..384).unwrap()),
-            TxPart::Chunk(ChunkSlice::new(&chunk, 384..448).unwrap()),
-            TxPart::Chunk(ChunkSlice::new(&chunk, 448..512).unwrap()),
-        ];
+        let eight_parts: Vec<_> = (0..8).map(|i| TxPart::Chunk(ChunkSlice::new(&chunk, i * 64..(i + 1) * 64).unwrap())).collect();
         let hdr_idx = bounce.copy_in(&[0u8; 54]).unwrap();
-        assert_eq!(
-            ring.submit_zero_copy_scalar(hdr_idx, 54, &eight_parts, TxOffload::none()),
-            Err(TxSubmitError::TooManySegments)
-        );
-        // Nothing submitted, chunk refcnt untouched, bounce slot still owned by caller!
+        assert_eq!(ring.submit_zero_copy_scalar(hdr_idx, 54, &eight_parts, TxOffload::none()), Err(TxSubmitError::TooManySegments));
         assert_eq!(chunks.chunk_refcnt(chunk.token() as u32), 1);
         bounce.release_slot(hdr_idx);
 
-        // 3. Fill ring to capacity (63 descs total; 1 already in flight -> 62 more)
-        //    verifying batched RS at desc 31 (rs_thresh = 32) and RingFull on 64th!
+        // 3. Fill ring to capacity (63 descs) verifying RS batching at desc 31 and RingFull on 64th.
         for _ in 0..62 {
-            ring.submit_in_place_with(64, |buf| {
-                buf.fill(0x11);
-                Ok(TxOffload::none())
-            })
-            .unwrap();
+            ring.submit_in_place_with(64, |buf| { buf.fill(0x11); Ok(TxOffload::none()) }).unwrap();
         }
-        assert_eq!(ring.in_flight_descs(), 63);
-        assert_eq!(ring.free_descs(), 0);
-        // Desc 31 had RS set automatically on threshold!
+        assert_eq!((ring.in_flight_descs(), ring.free_descs(), ring.desc_at(30).data_cmd() & TX_DESC_CMD_RS), (63, 0, 0));
         assert_ne!(ring.desc_at(31).data_cmd() & TX_DESC_CMD_RS, 0);
-        // Desc 30 did NOT have RS set.
-        assert_eq!(ring.desc_at(30).data_cmd() & TX_DESC_CMD_RS, 0);
 
-        // 64th submit must return RingFull WITHOUT invoking `write`!
         let mut invoked = false;
-        assert_eq!(
-            ring.submit_in_place_with(64, |_| {
-                invoked = true;
-                Ok(TxOffload::none())
-            }),
-            Err(TxSubmitError::RingFull)
-        );
-        assert!(!invoked);
-        assert_eq!(ring.stats.tx_nombuf, 1);
+        assert_eq!(ring.submit_in_place_with(64, |_| { invoked = true; Ok(TxOffload::none()) }), Err(TxSubmitError::RingFull));
+        assert!(!invoked && ring.stats.tx_nombuf == 1);
 
-        // Flush doorbell: patches RS onto trailing desc 62 and writes QTX_TAIL = 63.
-        assert_eq!(ring.ring_doorbell(&bar, 0), 63);
-        assert_eq!(bar.read32(regs::qtx_tail(0)), 63);
+        assert_eq!((ring.ring_doorbell(&bar, 0), bar.read32(regs::qtx_tail(0))), (63, 63));
         assert_ne!(ring.desc_at(62).data_cmd() & TX_DESC_CMD_RS, 0);
+        assert_eq!((ring.complete_all_simulated_rs(), ring.reclaim_completed(10), ring.submissions_completed()), (2, 10, 10));
+        assert_eq!((ring.reclaim_completed(64), ring.submissions_completed(), ring.in_flight_descs(), bounce.free_count()), (53, 63, 0, 128));
 
-        // Mark all RS sentinels done and test budgeted reclaim (e.g. budget = 10, then rest).
-        assert_eq!(ring.complete_all_simulated_rs(), 2);
-        assert_eq!(ring.reclaim_completed(10), 10);
-        assert_eq!(ring.submissions_completed(), 10);
-        assert_eq!(ring.reclaim_completed(64), 53);
-        assert_eq!(ring.submissions_completed(), 63);
-        assert_eq!(ring.in_flight_descs(), 0);
-        assert_eq!(bounce.free_count(), 128);
-
-        // Verify wrap-around submission & reclaim across ring boundary (idx 63 -> 0..).
+        // 4. Wrap-around submission & reclaim across ring boundary (idx 63 -> 0..).
         for _ in 0..8 {
-            ring.submit_copy_scalar(&[0x22u8; 128], TxOffload::none())
-                .unwrap();
+            ring.submit_copy_scalar(&[0x22u8; 128], TxOffload::none()).unwrap();
         }
-        assert_eq!(ring.next_to_use(), 7);
-        assert_eq!(ring.ring_doorbell(&bar, 0), 8);
-        assert_eq!(bar.read32(regs::qtx_tail(0)), 7);
-        assert_eq!(ring.complete_all_simulated_rs(), 1);
-        assert_eq!(ring.reclaim_completed(64), 8);
-        assert_eq!(ring.submissions_completed(), 71);
-        assert_eq!(ring.in_flight_descs(), 0);
-        assert_eq!(bounce.free_count(), 128);
+        assert_eq!((ring.next_to_use(), ring.ring_doorbell(&bar, 0), bar.read32(regs::qtx_tail(0))), (7, 8, 7));
+        assert_eq!((ring.complete_all_simulated_rs(), ring.reclaim_completed(64), ring.submissions_completed(), bounce.free_count()), (1, 8, 71, 128));
     }
 
     #[test]
     fn tx_bounce_pool_recommended_size_and_in_place_drop_releases_slot() {
-        assert_eq!(TxBouncePool::recommended_buf_size(1500), 2048);
-        assert_eq!(TxBouncePool::recommended_buf_size(9000), 9088);
-        assert_eq!(TxBouncePool::recommended_buf_size(9000) % 64, 0);
-
+        assert_eq!((TxBouncePool::recommended_buf_size(1500), TxBouncePool::recommended_buf_size(9000), TxBouncePool::recommended_buf_size(9000) % 64), (2048, 9088, 0));
         let alloc = IovaAllocator::new();
-        let pool =
-            TxBouncePool::allocate_unmapped(4, 2048, HugepagePolicy::RegularOnly, &alloc).unwrap();
-        assert_eq!(pool.free_count(), 4);
-        {
-            let mut slot = pool.acquire_in_place_slot().unwrap();
-            assert_eq!(pool.free_count(), 3);
-            slot.as_mut_slice_len(16).fill(0xAB);
-            // Drop without submitting -> automatically returned!
-        }
+        let pool = TxBouncePool::allocate_unmapped(4, 2048, HugepagePolicy::RegularOnly, &alloc).unwrap();
+        let mut slot = pool.acquire_in_place_slot().unwrap();
+        assert_eq!(pool.free_count(), 3);
+        slot.as_mut_slice_len(16).fill(0xAB);
+        drop(slot);
         assert_eq!(pool.free_count(), 4);
     }
 
     #[test]
     fn rx_ring_wraparound_batched_refill_oversize_scatter_and_legacy_profile() {
-        use crate::desc::{
-            LegacyRxWriteback, RX_LEGACY_FLTSTAT_RSS_HASH, RX_LEGACY_FLTSTAT_SHIFT,
-            RX_LEGACY_PKT_LEN_SHIFT, RX_LEGACY_STAT_DD, RX_LEGACY_STAT_EOF, RX_LEGACY_STAT_FLM,
-            RX_LEGACY_STAT_L3L4P,
-        };
-
         // 1. Wrap-around across 200 packets on a 64-desc Legacy32B ring with batched refill.
         let (mut ring, pool, bar) = test_rx_ring(64, 128, 2048, RxDescProfile::Legacy32B);
         assert_eq!(ring.refill_and_ring_doorbell(&bar, 0), 63);
-        let mut rx_idx = 0u16;
         for seq in 0..200u32 {
+            let rx_idx = (seq & 63) as u16;
             let (slot_idx, desc) = ring.posted_desc_at(rx_idx);
             assert_eq!(desc.read_hdr_addr(), 0);
             let len = 64 + (seq % 128) as u16;
-            unsafe {
-                pool.slot_bytes_mut(slot_idx, usize::from(len))
-                    .fill((seq & 0xFF) as u8);
-            }
-            let qw1 = RX_LEGACY_STAT_DD
-                | RX_LEGACY_STAT_EOF
-                | RX_LEGACY_STAT_L3L4P
-                | RX_LEGACY_STAT_FLM
-                | (RX_LEGACY_FLTSTAT_RSS_HASH << RX_LEGACY_FLTSTAT_SHIFT)
-                | (u64::from(len) << RX_LEGACY_PKT_LEN_SHIFT);
-            ring.write_simulated_wb(
-                rx_idx,
-                RxDesc::from_legacy_wb(LegacyRxWriteback {
-                    rss_hash: 0x1000 + seq,
-                    status_error_len: qw1,
-                    fd_id: seq + 1,
-                    ..Default::default()
-                }),
-            );
+            unsafe { pool.slot_bytes_mut(slot_idx, usize::from(len)).fill((seq & 0xFF) as u8) };
+            let qw1 = RX_LEGACY_STAT_DD | RX_LEGACY_STAT_EOF | RX_LEGACY_STAT_L3L4P | RX_LEGACY_STAT_FLM
+                | (RX_LEGACY_FLTSTAT_RSS_HASH << RX_LEGACY_FLTSTAT_SHIFT) | (u64::from(len) << RX_LEGACY_PKT_LEN_SHIFT);
+            ring.write_simulated_wb(rx_idx, RxDesc::from_legacy_wb(LegacyRxWriteback { rss_hash: 0x1000 + seq, status_error_len: qw1, fd_id: seq + 1, ..Default::default() }));
             let comp = ring.poll_one().expect("legacy packet");
-            assert_eq!(comp.len(), usize::from(len));
-            assert_eq!(comp.meta().rss_hash, Some(0x1000 + seq));
-            assert_eq!(comp.meta().flow_mark, seq + 1);
-            assert_eq!(comp.meta().l4_checksum, RxChecksum::Good);
+            assert_eq!((comp.len(), comp.meta().rss_hash, comp.meta().flow_mark, comp.meta().l4_checksum), (usize::from(len), Some(0x1000 + seq), seq + 1, RxChecksum::Good));
             ring.release_completion(comp);
             let _ = ring.maybe_refill_and_ring_doorbell(&bar, 0, DEFAULT_RX_REFILL_THRESH);
-            rx_idx = (rx_idx + 1) & 63;
         }
         assert_eq!(ring.stats.packets, 200);
         drop(ring);
         assert_eq!(pool.free_count(), 128);
 
-        // 2. Oversize scatter chain (> 65_535 B: 5 x 16_256 = 81_280 B) across split polls drops cleanly with 0 leaks.
-        let (mut ring, pool, bar) =
-            test_rx_ring(64, 128, MAX_RX_BUF_SIZE, RxDescProfile::FlexCommsOvs1);
+        // 2. Oversize scatter chain (> 65_535 B: 5 x 16_256 B) across split polls drops cleanly.
+        let (mut ring, pool, bar) = test_rx_ring(64, 128, MAX_RX_BUF_SIZE, RxDescProfile::FlexCommsOvs1);
         assert_eq!(ring.refill_and_ring_doorbell(&bar, 0), 63);
         for i in 0..3u16 {
-            ring.write_simulated_wb(
-                i,
-                RxDesc::from_flex_wb(FlexRxWriteback {
-                    pkt_len: MAX_RX_BUF_SIZE,
-                    status_error0: RX_FLEX_STAT0_DD, // EOF=0
-                    ..Default::default()
-                }),
-            );
+            ring.write_simulated_wb(i, flex_wb(MAX_RX_BUF_SIZE, RX_FLEX_STAT0_DD, 0, 0));
         }
-        // First poll consumes first 3 segments, recycles their slots, waits for remaining segments.
-        assert!(ring.poll_one().is_none());
-        assert_eq!(pool.free_count(), 128 - 63 + 3);
+        assert!(ring.poll_one().is_none() && pool.free_count() == 128 - 63 + 3);
         for i in 3..5u16 {
-            let eof = if i == 4 { RX_FLEX_STAT0_EOF } else { 0 };
-            ring.write_simulated_wb(
-                i,
-                RxDesc::from_flex_wb(FlexRxWriteback {
-                    pkt_len: MAX_RX_BUF_SIZE,
-                    status_error0: RX_FLEX_STAT0_DD | eof,
-                    ..Default::default()
-                }),
-            );
+            ring.write_simulated_wb(i, flex_wb(MAX_RX_BUF_SIZE, RX_FLEX_STAT0_DD | if i == 4 { RX_FLEX_STAT0_EOF } else { 0 }, 0, 0));
         }
         assert!(ring.poll_one().is_none());
-        assert_eq!(ring.stats.error_descs, 1);
-        assert_eq!(ring.stats.packets, 0);
-        assert_eq!(pool.free_count(), 128 - 63 + 5);
+        assert_eq!((ring.stats.error_descs, ring.stats.packets, pool.free_count()), (1, 0, 128 - 63 + 5));
         drop(ring);
         assert_eq!(pool.free_count(), 128);
     }
 
     #[test]
     fn tx_ring_zero_copy_scalar_copy_tso_drop_cleanup_and_cross_thread_chunk_release() {
-        use ntcp_io::{Payload, PayloadSlice};
-
         let (mut ring, bounce, chunks, bar) = test_tx_ring(64, 32, 2048, 8, 64 * 1024);
         let mut src = chunks.source();
         let mut chunk = src.allocate().unwrap();
@@ -2543,79 +2221,40 @@ mod tests {
 
         // 1. Zero-copy scalar with IPv4+TCP offload.
         let hdr_idx = bounce.copy_in(&make_ipv4_tcp_hdr(54 + 4096)).unwrap();
-        let offload = TxOffload::ipv4_tcp(14, 20, 20, true, true);
-        let parts = [TxPart::Chunk(ChunkSlice::new(&chunk, 0..4096).unwrap())];
-        ring.submit_zero_copy_scalar(hdr_idx, 54, &parts, offload)
-            .unwrap();
-        assert_eq!(ring.in_flight_descs(), 2);
-        assert_eq!(ring.desc_at(0).data_buf_size(), 54);
-        assert_eq!(ring.desc_at(1).data_buf_size(), 4096);
-        assert_eq!(
-            ring.desc_at(1).data_cmd(),
-            TX_DESC_CMD_EOP | TX_DESC_CMD_ICRC | TX_DESC_CMD_IIPT_IPV4_CSUM | TX_DESC_CMD_L4T_TCP
-        );
+        ring.submit_zero_copy_scalar(hdr_idx, 54, &[TxPart::Chunk(ChunkSlice::new(&chunk, 0..4096).unwrap())], TxOffload::ipv4_tcp(14, 20, 20, true, true)).unwrap();
+        assert_eq!((ring.in_flight_descs(), ring.desc_at(0).data_buf_size(), ring.desc_at(1).data_buf_size()), (2, 54, 4096));
+        assert_eq!(ring.desc_at(1).data_cmd(), TX_DESC_CMD_EOP | TX_DESC_CMD_ICRC | TX_DESC_CMD_IIPT_IPV4_CSUM | TX_DESC_CMD_L4T_TCP);
 
         // 2. Reject foreign heap TxChunk and TxPart::Shared cleanly.
         let mut heap_chunk = TxChunk::heap(256);
         heap_chunk.append(&[0x99; 64]);
         let shared = Payload::from_vec(vec![0x77; 64]);
         let tmp_hdr = bounce.copy_in(&[0u8; 54]).unwrap();
-        assert_eq!(
-            ring.submit_zero_copy_scalar(
-                tmp_hdr,
-                54,
-                &[TxPart::Chunk(ChunkSlice::new(&heap_chunk, 0..64).unwrap())],
-                TxOffload::none()
-            ),
-            Err(TxSubmitError::InvalidInput)
-        );
-        assert_eq!(
-            ring.submit_zero_copy_scalar(
-                tmp_hdr,
-                54,
-                &[TxPart::Shared(PayloadSlice::new(&shared, 0..64).unwrap())],
-                TxOffload::none()
-            ),
-            Err(TxSubmitError::InvalidInput)
-        );
+        assert_eq!(ring.submit_zero_copy_scalar(tmp_hdr, 54, &[TxPart::Chunk(ChunkSlice::new(&heap_chunk, 0..64).unwrap())], TxOffload::none()), Err(TxSubmitError::InvalidInput));
+        assert_eq!(ring.submit_zero_copy_scalar(tmp_hdr, 54, &[TxPart::Shared(PayloadSlice::new(&shared, 0..64).unwrap())], TxOffload::none()), Err(TxSubmitError::InvalidInput));
         bounce.release_slot(tmp_hdr);
 
-        // 3. Contiguous 64 KiB TSO aggregate via `submit_copy_tso`: 1 CTX + 5 Data descs.
+        // 3. Contiguous 64 KiB TSO aggregate via `submit_copy_tso` + invalid MSS rejection.
         let mut agg = make_ipv4_tcp_hdr(65_535);
         agg.resize(65_535, 0xCC);
         ring.submit_copy_tso(&agg, 1448).unwrap();
-        assert_eq!(ring.in_flight_descs(), 2 + 1 + 5);
-        assert_eq!(ring.stats.tso_packets, 1);
-        // Invalid MSS rejected before touching chunk pool.
+        assert_eq!((ring.in_flight_descs(), ring.stats.tso_packets), (8, 1));
         let free_before = chunks.free_count();
-        assert_eq!(
-            ring.submit_copy_tso(&agg, 100),
-            Err(TxSubmitError::InvalidInput)
-        );
+        assert_eq!(ring.submit_copy_tso(&agg, 100), Err(TxSubmitError::InvalidInput));
         assert_eq!(chunks.free_count(), free_before);
 
-        // 4. Owned chunk submission (`TxHold::Chunk`).
+        // 4. Owned chunk submission + drop TxRing while in flight + drop chunk after pool drop.
         let mut owned = src.allocate().unwrap();
         owned.append(&[0xABu8; 1024]);
-        ring.submit_owned_chunk_scalar(owned, 0, 1024, TxOffload::none())
-            .unwrap();
+        ring.submit_owned_chunk_scalar(owned, 0, 1024, TxOffload::none()).unwrap();
         assert_eq!(ring.ring_doorbell(&bar, 0), 3);
 
-        // 5. Drop TxRing while all 3 packets are still in flight -> all bounce & chunk refs released!
         drop(ring);
-        assert_eq!(bounce.free_count(), 32);
-        assert_eq!(chunks.chunk_refcnt(chunk_id), 1); // only `chunk` remains alive
-        assert_eq!(chunks.free_count(), 7);
+        assert_eq!((bounce.free_count(), chunks.chunk_refcnt(chunk_id), chunks.free_count()), (32, 1, 7));
 
-        // 6. Drop `chunks` pool handle BEFORE dropping `chunk` on another thread (drop-after-pool-drop safety!).
         let pool_check = Arc::clone(&chunks);
         drop(chunks);
-        std::thread::spawn(move || {
-            assert_eq!(chunk.len(), 4096);
-            drop(chunk);
-        })
-        .join()
-        .unwrap();
+        std::thread::spawn(move || assert_eq!(chunk.len(), 4096)).join().unwrap();
         assert_eq!(pool_check.free_count(), 8);
     }
 }

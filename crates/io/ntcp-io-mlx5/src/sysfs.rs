@@ -573,14 +573,7 @@ impl EthtoolStatsReader {
         read_u64_file(&self.sysfs_rx_missed_path).unwrap_or(0)
     }
 
-    /// Read port-level [`DeviceCounters`] matching `Port::device_counters()`
-    /// semantics (`rx_nombuf: 0`, `rx_missed` from hardware ethtool/sysfs,
-    /// `tx_nombuf: 0`), never touching worker threads.
-    pub fn device_counters(&self) -> DeviceCounters {
-        self.device_counters_with_rx_nombuf(0)
-    }
-
-    /// Same as [`Self::device_counters`], combining hardware `rx_missed` with
+    /// Read port-level [`DeviceCounters`], combining hardware `rx_missed` with
     /// caller-aggregated software `rx_nombuf` across queues.
     pub fn device_counters_with_rx_nombuf(&self, rx_nombuf: u64) -> DeviceCounters {
         DeviceCounters {
@@ -804,7 +797,7 @@ mod tests {
         );
         // Nonexistent interface falls back safely to 0
         let missing = EthtoolStatsReader::new_with_sysfs_root("nonexistent_if0", &root);
-        assert_eq!(missing.device_counters(), DeviceCounters::default());
+        assert_eq!(missing.device_counters_with_rx_nombuf(0), DeviceCounters::default());
 
         let _ = fs::remove_dir_all(&root);
     }

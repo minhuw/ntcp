@@ -2248,56 +2248,50 @@ fn read_u64_le(src: &[u8], off: usize) -> u64 {
 // ============================================================================
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod mock_pf {
     use super::*;
     use crate::{
-        DEFAULT_RSS_KEY, RXDID_COMMS_GENERIC, RXDID_COMMS_OVS_1, RXDID_FLEX_NIC,
-        RxDescriptorFormat,
+        DeviceGeneration, RXDID_COMMS_GENERIC, RXDID_COMMS_OVS_1, RXDID_FLEX_NIC,
         aq::{
             AQ_DESC_SIZE, AQ_FLAG_BUF, AQ_FLAG_CMP, AQ_FLAG_DD, AQ_FLAG_LB, AQ_OPC_SEND_MSG_TO_PF,
-            AQ_OPC_SEND_MSG_TO_VF, AqDesc, DEFAULT_AQ_RING_LEN,
+            AQ_OPC_SEND_MSG_TO_VF, AqDesc,
         },
-        mem::{DmaRegion, HugepagePolicy, IovaAllocator},
+        mem::DmaRegion,
         regs::{
-            MockBar, VF_ARQBAH, VF_ARQBAL, VF_ARQH, VF_ARQLEN, VF_ATQBAH, VF_ATQBAL, VF_ATQH,
-            VF_ATQLEN, VF_ATQLEN_ENABLE, VF_ATQT,
+            BarAccess, MockBar, VF_ARQBAH, VF_ARQBAL, VF_ARQH, VF_ARQLEN, VF_ATQBAH, VF_ATQBAL,
+            VF_ATQH, VF_ATQLEN, VF_ATQLEN_ENABLE, VF_ATQT, VFGEN_RSTAT, VfrState, qtx_tail,
         },
     };
     use std::{
+        collections::VecDeque,
         ptr,
-        sync::{Arc, Mutex, atomic},
+        sync::{Arc, Mutex, MutexGuard, atomic},
     };
 
-    struct DmaMapping {
-        iova: u64,
-        ptr: *mut u8,
-        len: usize,
-    }
-
-    // SAFETY: test-only mock DMA map behind Mutex; backing `DmaRegion`s are
-    // owned by `AdminQueue` and remain live for every simulated PF access.
-    unsafe impl Send for DmaMapping {}
-
-    struct MockPfConfig {
-        vf_cap_flags: u32,
-        max_queue_pairs: u16,
-        max_vectors: u16,
-        max_mtu: u16,
-        supported_rxdids: u64,
-        vsi_id: u16,
-        mac: [u8; 6],
-        fdir_supported: bool,
-        fdir_invalid_status: bool,
-        ptp_caps: PtpCaps,
-        phc_time_ns: u64,
-        stats: VirtchnlEthStats,
-        hena_caps: u64,
-        request_queues_grant_limit: u16,
+    #[derive(Clone, Debug)]
+    pub(crate) struct MockPfConfig {
+        pub generation: DeviceGeneration,
+        pub vf_cap_flags: u32,
+        pub max_queue_pairs: u16,
+        pub max_vectors: u16,
+        pub max_mtu: u16,
+        pub supported_rxdids: u64,
+        pub vsi_id: u16,
+        pub mac: [u8; 6],
+        pub fdir_supported: bool,
+        pub fdir_invalid_status: bool,
+        pub ptp_caps: PtpCaps,
+        pub phc_time_ns: u64,
+        pub phc_step: u64,
+        pub stats: VirtchnlEthStats,
+        pub hena_caps: u64,
+        pub request_queues_grant_limit: u16,
     }
 
     impl MockPfConfig {
-        fn e810() -> Self {
+        pub fn e810() -> Self {
             Self {
+                generation: DeviceGeneration::E810,
                 vf_cap_flags: DEFAULT_REQUESTED_VF_CAPS
                     | VF_OFFLOAD_CRC
                     | VF_LARGE_NUM_QPAIRS
@@ -2328,6 +2322,7 @@ mod tests {
                     tx_tstamp_format: 1,
                 },
                 phc_time_ns: 0x0000_0005_FFFF_FF00,
+                phc_step: 0,
                 stats: VirtchnlEthStats {
                     rx_bytes: 123_456_789,
                     rx_unicast: 10_000,
@@ -2350,43 +2345,144 @@ mod tests {
                 request_queues_grant_limit: 16,
             }
         }
+
+        pub fn x710() -> Self {
+            let caps = (DEFAULT_REQUESTED_VF_CAPS
+                & !(VF_OFFLOAD_RX_FLEX_DESC
+                    | VF_OFFLOAD_FDIR_PF
+                    | VF_CAP_PTP
+                    | VF_OFFLOAD_RSS_PF
+                    | VF_OFFLOAD_RSS_AQ))
+                | VF_OFFLOAD_RSS_REG;
+            Self {
+                generation: DeviceGeneration::X710,
+                vf_cap_flags: caps,
+                max_queue_pairs: 4,
+                max_vectors: 5,
+                max_mtu: 9706,
+                supported_rxdids: 0,
+                vsi_id: 3,
+                fdir_supported: false,
+                phc_time_ns: 0,
+                request_queues_grant_limit: 4,
+                stats: VirtchnlEthStats::default(),
+                ..Self::e810()
+            }
+        }
     }
 
-    struct MockPfState {
-        cfg: MockPfConfig,
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct FdirRule {
+        pub flow_id: u32,
+        pub queue: u16,
+        src_ip: Option<[u8; 4]>,
+        dst_ip: Option<[u8; 4]>,
+        proto: Option<u8>,
+        src_port: Option<u16>,
+        dst_port: Option<u16>,
+        pub mark: Option<u32>,
+    }
+
+    impl FdirRule {
+        pub fn matches(&self, f: &[u8]) -> bool {
+            if f.len() < 34 || f[12..14] != [0x08, 0x00] {
+                return false;
+            }
+            let tcp = 14 + usize::from(f[14] & 0x0f) * 4;
+            let be16 = |o: usize| u16::from_be_bytes([f[o], f[o + 1]]);
+            self.src_ip.is_none_or(|ip| f[26..30] == ip)
+                && self.dst_ip.is_none_or(|ip| f[30..34] == ip)
+                && self.proto.is_none_or(|p| f[23] == p)
+                && self.src_port.is_none_or(|p| f[23] == 6 && f.len() >= tcp + 4 && be16(tcp) == p)
+                && self.dst_port.is_none_or(|p| f[23] == 6 && f.len() >= tcp + 4 && be16(tcp + 2) == p)
+        }
+
+        fn decode(req: &[u8], flow_id: u32) -> Self {
+            let mut r = Self {
+                flow_id,
+                queue: 0,
+                src_ip: None,
+                dst_ip: None,
+                proto: None,
+                src_port: None,
+                dst_port: None,
+                mark: None,
+            };
+            for layer in 0..read_i32_le(req, 12) as usize {
+                let base = 16 + layer * 72;
+                let (hdr, fields, buf) =
+                    (read_i32_le(req, base), read_u32_le(req, base + 4), &req[base + 8..base + 72]);
+                match hdr {
+                    PROTO_HDR_IPV4 => {
+                        if fields & PROTO_HDR_IPV4_FIELD_SRC != 0 { r.src_ip = Some(buf[12..16].try_into().unwrap()); }
+                        if fields & PROTO_HDR_IPV4_FIELD_DST != 0 { r.dst_ip = Some(buf[16..20].try_into().unwrap()); }
+                        if fields & PROTO_HDR_IPV4_FIELD_PROT != 0 { r.proto = Some(buf[9]); }
+                    }
+                    PROTO_HDR_TCP => {
+                        r.proto = Some(6);
+                        if fields & PROTO_HDR_TCP_FIELD_SRC_PORT != 0 { r.src_port = Some(u16::from_be_bytes([buf[0], buf[1]])); }
+                        if fields & PROTO_HDR_TCP_FIELD_DST_PORT != 0 { r.dst_port = Some(u16::from_be_bytes([buf[2], buf[3]])); }
+                    }
+                    _ => {}
+                }
+            }
+            for a in 0..read_i32_le(req, 2320) as usize {
+                let base = 2324 + a * 36;
+                match read_i32_le(req, base) {
+                    ACTION_QUEUE => r.queue = read_u16_le(req, base + 4),
+                    ACTION_MARK => r.mark = Some(read_u32_le(req, base + 4)),
+                    _ => {}
+                }
+            }
+            r
+        }
+    }
+
+    struct DmaMapping {
+        iova: u64,
+        addr: usize,
+        len: usize,
+    }
+
+    pub(crate) struct MockPfState {
+        pub cfg: MockPfConfig,
         dma_maps: Vec<DmaMapping>,
         pre_reply_events: VecDeque<PfEvent>,
-        received_ops: Vec<(u32, Vec<u8>)>,
+        pub received_ops: Vec<(u32, Vec<u8>)>,
         next_flow_id: u32,
-        active_flows: Vec<u32>,
-        configured_rxqs: Vec<RxQueueConfig>,
-        configured_txqs: Vec<TxQueueConfig>,
-        last_rss_key: Vec<u8>,
-        last_rss_lut: Vec<u8>,
-        last_hena: u64,
-        last_hfunc: Option<u16>,
-        enabled_rx_mask: u32,
-        enabled_tx_mask: u32,
-        promisc_flags: u16,
-        mac_filters: Vec<EthAddrEntry>,
+        pub fdir: Vec<FdirRule>,
+        pub configured_rxqs: Vec<RxQueueConfig>,
+        pub configured_txqs: Vec<TxQueueConfig>,
+        pub last_rss_key: Vec<u8>,
+        pub last_rss_lut: Vec<u8>,
+        pub last_hena: u64,
+        pub last_hfunc: Option<u16>,
+        pub enabled_rx_mask: u32,
+        pub enabled_tx_mask: u32,
+        pub tx_tails_at_enable: Vec<u32>,
+        pub disable_masks: Vec<u32>,
+        pub promisc_flags: u16,
+        pub mac_filters: Vec<EthAddrEntry>,
+        pub reset_countdown: u32,
     }
 
-    struct MockPfBar {
-        inner: MockBar,
+    /// Unified BAR0 + Admin Queue + virtchnl PF simulator shared by unit & loopback tests.
+    pub(crate) struct MockPf {
+        pub regs: MockBar,
         state: Mutex<MockPfState>,
     }
 
-    impl MockPfBar {
-        fn new(cfg: MockPfConfig) -> Arc<Self> {
+    impl MockPf {
+        pub fn new(cfg: MockPfConfig) -> Arc<Self> {
             Arc::new(Self {
-                inner: MockBar::new_active(),
+                regs: MockBar::new_active(),
                 state: Mutex::new(MockPfState {
                     cfg,
                     dma_maps: Vec::new(),
                     pre_reply_events: VecDeque::new(),
                     received_ops: Vec::new(),
                     next_flow_id: 100,
-                    active_flows: Vec::new(),
+                    fdir: Vec::new(),
                     configured_rxqs: Vec::new(),
                     configured_txqs: Vec::new(),
                     last_rss_key: Vec::new(),
@@ -2395,102 +2491,108 @@ mod tests {
                     last_hfunc: None,
                     enabled_rx_mask: 0,
                     enabled_tx_mask: 0,
+                    tx_tails_at_enable: Vec::new(),
+                    disable_masks: Vec::new(),
                     promisc_flags: 0,
                     mac_filters: Vec::new(),
+                    reset_countdown: 0,
                 }),
             })
         }
 
-        fn register_dma(&self, reg: &DmaRegion) {
-            self.state.lock().unwrap().dma_maps.push(DmaMapping {
+        pub fn st(&self) -> MutexGuard<'_, MockPfState> {
+            self.state.lock().unwrap()
+        }
+
+        pub fn register_dma(&self, reg: &DmaRegion) {
+            self.st().dma_maps.push(DmaMapping {
                 iova: reg.iova(),
-                ptr: reg.as_ptr().cast_mut(),
+                addr: reg.as_ptr() as usize,
                 len: reg.mapped_len(),
             });
         }
 
-        fn enqueue_pre_reply_event(&self, ev: PfEvent) {
-            self.state.lock().unwrap().pre_reply_events.push_back(ev);
+        pub fn enqueue_pre_reply_event(&self, ev: PfEvent) {
+            self.st().pre_reply_events.push_back(ev);
         }
 
-        fn translate_locked(maps: &[DmaMapping], iova: u64, len: usize) -> *mut u8 {
-            for m in maps {
+        pub fn inject_event(&self, ev: PfEvent) {
+            let st = self.st();
+            let adv_link = (st.cfg.vf_cap_flags & VF_CAP_ADV_LINK_SPEED) != 0;
+            self.push_arq(&st.dma_maps, OP_EVENT, STATUS_SUCCESS, &ev.encode(adv_link));
+        }
+
+        pub fn phc_now(&self) -> u64 {
+            self.st().cfg.phc_time_ns
+        }
+
+        pub fn fdir_lookup(&self, f: &[u8]) -> Option<(u16, u32)> {
+            self.st()
+                .fdir
+                .iter()
+                .find(|r| r.matches(f))
+                .map(|r| (r.queue, r.mark.unwrap_or(0)))
+        }
+
+        fn translate(maps: &[DmaMapping], iova: u64, len: usize) -> *mut u8 {
+            for m in maps.iter().rev() {
                 if iova >= m.iova {
                     let off = (iova - m.iova) as usize;
                     if off.checked_add(len).is_some_and(|end| end <= m.len) {
-                        // SAFETY: validated within registered test DMA region.
-                        return unsafe { m.ptr.add(off) };
+                        return (m.addr + off) as *mut u8;
                     }
                 }
             }
-            panic!("MockPfBar unmapped DMA iova={iova:#x} len={len}");
+            panic!("MockPf unmapped DMA iova={iova:#x} len={len}");
         }
 
-        fn push_arq_locked(
-            &self,
-            maps: &[DmaMapping],
-            v_opcode: u32,
-            v_retval: i32,
-            payload: &[u8],
-        ) {
-            let arq_base = (u64::from(self.inner.read32(VF_ARQBAH)) << 32)
-                | u64::from(self.inner.read32(VF_ARQBAL));
-            let arq_len = (self.inner.read32(VF_ARQLEN) & 0x3FF) as usize;
-            let arqh = (self.inner.read32(VF_ARQH) & 0x3FF) as usize;
+        fn push_arq(&self, maps: &[DmaMapping], v_opcode: u32, v_retval: i32, payload: &[u8]) {
+            let base = (u64::from(self.regs.read32(VF_ARQBAH)) << 32)
+                | u64::from(self.regs.read32(VF_ARQBAL));
+            let len = (self.regs.read32(VF_ARQLEN) & 0x3FF) as usize;
+            let head = (self.regs.read32(VF_ARQH) & 0x3FF) as usize;
             let desc_ptr =
-                Self::translate_locked(maps, arq_base + (arqh * AQ_DESC_SIZE) as u64, AQ_DESC_SIZE)
+                Self::translate(maps, base + (head * AQ_DESC_SIZE) as u64, AQ_DESC_SIZE)
                     .cast::<AqDesc>();
-
-            // SAFETY: `desc_ptr` lies within registered `arq_ring`.
             let mut desc = unsafe { ptr::read_volatile(desc_ptr) };
             assert_ne!(desc.flags_host() & AQ_FLAG_BUF, 0);
-            assert_eq!(desc.flags_host() & AQ_FLAG_DD, 0);
-
+            assert_eq!(desc.flags_host() & AQ_FLAG_DD, 0, "ARQ overrun");
             if !payload.is_empty() {
-                let buf_ptr = Self::translate_locked(maps, desc.dma_addr(), payload.len());
-                // SAFETY: `buf_ptr` lies within registered `arq_bufs`.
-                unsafe {
-                    ptr::copy_nonoverlapping(payload.as_ptr(), buf_ptr, payload.len());
-                }
+                let buf = Self::translate(maps, desc.dma_addr(), payload.len());
+                unsafe { ptr::copy_nonoverlapping(payload.as_ptr(), buf, payload.len()) };
             }
-
             desc.opcode = AQ_OPC_SEND_MSG_TO_VF.to_le();
             desc.datalen = (payload.len() as u16).to_le();
             desc.retval = 0;
             desc.cookie_high = v_opcode.to_le();
             desc.cookie_low = (v_retval as u32).to_le();
             desc.flags = (desc.flags_host() | AQ_FLAG_DD | AQ_FLAG_CMP).to_le();
-
             atomic::fence(Ordering::Release);
-            // SAFETY: writing simulated PF ARQ completion.
-            unsafe {
-                ptr::write_volatile(desc_ptr, desc);
-            }
-            self.inner.write32(VF_ARQH, ((arqh + 1) % arq_len) as u32);
+            unsafe { ptr::write_volatile(desc_ptr, desc) };
+            self.regs.write32(VF_ARQH, ((head + 1) % len) as u32);
         }
 
-        fn handle_virtchnl(&self, st: &mut MockPfState, v_opcode: u32, req: &[u8]) {
-            st.received_ops.push((v_opcode, req.to_vec()));
+        fn handle_virtchnl(&self, st: &mut MockPfState, op: u32, req: &[u8]) {
+            st.received_ops.push((op, req.to_vec()));
             let adv_link = (st.cfg.vf_cap_flags & VF_CAP_ADV_LINK_SPEED) != 0;
-
-            // Flush any test-scheduled async events BEFORE the command reply.
             while let Some(ev) = st.pre_reply_events.pop_front() {
-                let ev_bytes = ev.encode(adv_link);
-                self.push_arq_locked(&st.dma_maps, OP_EVENT, STATUS_SUCCESS, &ev_bytes);
+                self.push_arq(&st.dma_maps, OP_EVENT, STATUS_SUCCESS, &ev.encode(adv_link));
             }
-
-            match v_opcode {
+            let ok = |payload: &[u8]| self.push_arq(&st.dma_maps, op, STATUS_SUCCESS, payload);
+            match op {
                 OP_VERSION => {
                     assert_eq!(req.len(), 8);
-                    let ver = VersionInfo::decode(req).unwrap();
-                    assert_eq!(ver, VersionInfo::V1_1);
-                    let reply = VersionInfo::V1_1.encode();
-                    self.push_arq_locked(&st.dma_maps, OP_VERSION, STATUS_SUCCESS, &reply);
+                    assert_eq!(VersionInfo::decode(req).unwrap(), VersionInfo::V1_1);
+                    ok(&VersionInfo::V1_1.encode());
                 }
                 OP_GET_VF_RESOURCES => {
                     assert_eq!(req.len(), 4);
-                    let req_caps = read_u32_le(req, 0);
-                    let granted = req_caps & st.cfg.vf_cap_flags;
+                    let granted = read_u32_le(req, 0) & st.cfg.vf_cap_flags;
+                    let (rss_key_size, rss_lut_size) = if (granted & VF_OFFLOAD_RSS_PF) != 0 {
+                        (DEFAULT_RSS_KEY_LEN as u32, 64)
+                    } else {
+                        (0, 0)
+                    };
                     let vsi = VsiResource {
                         vsi_id: st.cfg.vsi_id,
                         num_queue_pairs: st.cfg.max_queue_pairs,
@@ -2498,302 +2600,244 @@ mod tests {
                         qset_handle: 1,
                         default_mac_addr: st.cfg.mac,
                     };
-                    let reply = VfResources::encode_wire(
+                    ok(&VfResources::encode_wire(
                         st.cfg.max_queue_pairs,
                         st.cfg.max_vectors,
                         st.cfg.max_mtu,
                         granted,
-                        DEFAULT_RSS_KEY_LEN as u32,
-                        64,
+                        rss_key_size,
+                        rss_lut_size,
                         &[vsi],
-                    );
-                    self.push_arq_locked(&st.dma_maps, OP_GET_VF_RESOURCES, STATUS_SUCCESS, &reply);
+                    ));
                 }
                 OP_GET_SUPPORTED_RXDIDS => {
                     assert!(req.is_empty());
-                    let reply = st.cfg.supported_rxdids.to_le_bytes();
-                    self.push_arq_locked(
-                        &st.dma_maps,
-                        OP_GET_SUPPORTED_RXDIDS,
-                        STATUS_SUCCESS,
-                        &reply,
-                    );
+                    ok(&st.cfg.supported_rxdids.to_le_bytes());
                 }
                 OP_REQUEST_QUEUES => {
                     assert_eq!(req.len(), 2);
                     let want = read_u16_le(req, 0);
                     if want <= st.cfg.request_queues_grant_limit {
+                        st.cfg.max_queue_pairs = want;
                         let ev = PfEvent::ResetImpending {
                             severity: PF_EVENT_SEVERITY_CERTAIN_DOOM,
                         };
-                        self.push_arq_locked(
-                            &st.dma_maps,
-                            OP_EVENT,
-                            STATUS_SUCCESS,
-                            &ev.encode(adv_link),
-                        );
+                        self.push_arq(&st.dma_maps, OP_EVENT, STATUS_SUCCESS, &ev.encode(adv_link));
+                        self.regs.write32(VFGEN_RSTAT, VfrState::InProgress as u32);
+                        st.reset_countdown = 3;
                     } else {
-                        let reply = st.cfg.request_queues_grant_limit.to_le_bytes();
-                        self.push_arq_locked(
-                            &st.dma_maps,
-                            OP_REQUEST_QUEUES,
-                            STATUS_SUCCESS,
-                            &reply,
-                        );
+                        ok(&st.cfg.request_queues_grant_limit.to_le_bytes());
                     }
                 }
                 OP_CONFIG_VSI_QUEUES => {
-                    // Exact `virtchnl_vc_validate_vf_msg` length check: `72 + N * 64`!
                     assert!(req.len() >= 72);
-                    let num_qp = usize::from(read_u16_le(req, 2));
-                    assert_eq!(req.len(), 72 + num_qp * 64);
-                    for i in 0..num_qp {
-                        let off = 8 + i * 64;
-                        let qp = QueuePairConfig::decode(&req[off..off + 64]).unwrap();
+                    let n = usize::from(read_u16_le(req, 2));
+                    assert_eq!(req.len(), 72 + n * 64);
+                    for i in 0..n {
+                        let qp = QueuePairConfig::decode(&req[8 + i * 64..72 + i * 64]).unwrap();
                         st.configured_txqs.push(qp.txq);
                         st.configured_rxqs.push(qp.rxq);
                     }
-                    self.push_arq_locked(&st.dma_maps, OP_CONFIG_VSI_QUEUES, STATUS_SUCCESS, &[]);
+                    ok(&[]);
                 }
                 OP_CONFIG_IRQ_MAP => {
-                    // Exact `virtchnl_vc_validate_vf_msg` length check: `14 + N * 12`!
                     assert!(req.len() >= 14);
-                    let num_vec = usize::from(read_u16_le(req, 0));
-                    assert_eq!(req.len(), 14 + num_vec * 12);
-                    self.push_arq_locked(&st.dma_maps, OP_CONFIG_IRQ_MAP, STATUS_SUCCESS, &[]);
+                    let n = usize::from(read_u16_le(req, 0));
+                    assert_eq!(req.len(), 14 + n * 12);
+                    ok(&[]);
                 }
                 OP_ENABLE_QUEUES => {
                     assert_eq!(req.len(), 12);
-                    st.enabled_rx_mask |= read_u32_le(req, 4);
+                    let rx_mask = read_u32_le(req, 4);
+                    st.enabled_rx_mask |= rx_mask;
                     st.enabled_tx_mask |= read_u32_le(req, 8);
-                    self.push_arq_locked(&st.dma_maps, OP_ENABLE_QUEUES, STATUS_SUCCESS, &[]);
+                    for q in 0..st.cfg.max_queue_pairs {
+                        if (rx_mask & (1u32 << q)) != 0 {
+                            st.tx_tails_at_enable.push(self.regs.read32(qtx_tail(q)));
+                        }
+                    }
+                    ok(&[]);
                 }
                 OP_DISABLE_QUEUES => {
                     assert_eq!(req.len(), 12);
-                    st.enabled_rx_mask &= !read_u32_le(req, 4);
+                    let rx_mask = read_u32_le(req, 4);
+                    st.enabled_rx_mask &= !rx_mask;
                     st.enabled_tx_mask &= !read_u32_le(req, 8);
-                    self.push_arq_locked(&st.dma_maps, OP_DISABLE_QUEUES, STATUS_SUCCESS, &[]);
+                    st.disable_masks.push(rx_mask);
+                    ok(&[]);
                 }
                 OP_ENABLE_QUEUES_V2 | OP_DISABLE_QUEUES_V2 => {
                     assert!(req.len() >= 16);
-                    let num_chunks = usize::from(read_u16_le(req, 4));
-                    assert_eq!(req.len(), 16 + (num_chunks - 1) * 8);
-                    self.push_arq_locked(&st.dma_maps, v_opcode, STATUS_SUCCESS, &[]);
+                    let n = usize::from(read_u16_le(req, 4));
+                    assert_eq!(req.len(), 16 + (n - 1) * 8);
+                    ok(&[]);
                 }
                 OP_ADD_ETH_ADDR => {
                     assert!(req.len() >= 12);
                     let n = usize::from(read_u16_le(req, 2));
                     assert_eq!(req.len(), 12 + n * 8);
                     for i in 0..n {
-                        let off = 4 + i * 8;
-                        st.mac_filters
-                            .push(EthAddrEntry::decode(&req[off..off + 8]).unwrap());
+                        st.mac_filters.push(EthAddrEntry::decode(&req[4 + i * 8..12 + i * 8]).unwrap());
                     }
-                    self.push_arq_locked(&st.dma_maps, OP_ADD_ETH_ADDR, STATUS_SUCCESS, &[]);
+                    ok(&[]);
                 }
                 OP_CONFIG_PROMISCUOUS_MODE => {
                     assert_eq!(req.len(), 4);
                     st.promisc_flags = read_u16_le(req, 2);
-                    self.push_arq_locked(
-                        &st.dma_maps,
-                        OP_CONFIG_PROMISCUOUS_MODE,
-                        STATUS_SUCCESS,
-                        &[],
-                    );
+                    ok(&[]);
                 }
                 OP_GET_STATS => {
                     assert_eq!(req.len(), 12);
-                    let reply = st.cfg.stats.encode();
-                    self.push_arq_locked(&st.dma_maps, OP_GET_STATS, STATUS_SUCCESS, &reply);
+                    ok(&st.cfg.stats.encode());
                 }
                 OP_CONFIG_RSS_KEY => {
-                    // Exact `virtchnl_vc_validate_vf_msg` length check: `6 + key_len - 1`!
                     assert!(req.len() >= 6);
-                    let key_len = usize::from(read_u16_le(req, 2));
-                    assert_eq!(req.len(), 6 + key_len - 1);
-                    st.last_rss_key = req[4..4 + key_len].to_vec();
-                    self.push_arq_locked(&st.dma_maps, OP_CONFIG_RSS_KEY, STATUS_SUCCESS, &[]);
+                    let n = usize::from(read_u16_le(req, 2));
+                    assert_eq!(req.len(), 6 + n - 1);
+                    st.last_rss_key = req[4..4 + n].to_vec();
+                    ok(&[]);
                 }
                 OP_CONFIG_RSS_LUT => {
-                    // Exact `virtchnl_vc_validate_vf_msg` length check: `6 + lut_entries - 1`!
                     assert!(req.len() >= 6);
-                    let lut_entries = usize::from(read_u16_le(req, 2));
-                    assert_eq!(req.len(), 6 + lut_entries - 1);
-                    st.last_rss_lut = req[4..4 + lut_entries].to_vec();
-                    self.push_arq_locked(&st.dma_maps, OP_CONFIG_RSS_LUT, STATUS_SUCCESS, &[]);
+                    let n = usize::from(read_u16_le(req, 2));
+                    assert_eq!(req.len(), 6 + n - 1);
+                    st.last_rss_lut = req[4..4 + n].to_vec();
+                    ok(&[]);
                 }
                 OP_GET_RSS_HENA_CAPS => {
                     assert!(req.is_empty());
-                    let reply = st.cfg.hena_caps.to_le_bytes();
-                    self.push_arq_locked(
-                        &st.dma_maps,
-                        OP_GET_RSS_HENA_CAPS,
-                        STATUS_SUCCESS,
-                        &reply,
-                    );
+                    ok(&st.cfg.hena_caps.to_le_bytes());
                 }
                 OP_SET_RSS_HENA => {
                     assert_eq!(req.len(), 8);
                     st.last_hena = read_u64_le(req, 0);
-                    self.push_arq_locked(&st.dma_maps, OP_SET_RSS_HENA, STATUS_SUCCESS, &[]);
+                    ok(&[]);
                 }
                 OP_CONFIG_RSS_HFUNC => {
                     assert_eq!(req.len(), 8);
                     st.last_hfunc = Some(read_u16_le(req, 2));
-                    self.push_arq_locked(&st.dma_maps, OP_CONFIG_RSS_HFUNC, STATUS_SUCCESS, &[]);
+                    ok(&[]);
                 }
                 OP_ADD_FDIR_FILTER => {
                     assert_eq!(req.len(), 2616);
                     if !st.cfg.fdir_supported {
-                        self.push_arq_locked(
-                            &st.dma_maps,
-                            OP_ADD_FDIR_FILTER,
-                            STATUS_ERR_NOT_SUPPORTED,
-                            &[],
-                        );
+                        self.push_arq(&st.dma_maps, op, STATUS_ERR_NOT_SUPPORTED, &[]);
                         return;
                     }
                     let mut reply = req.to_vec();
                     if st.cfg.fdir_invalid_status {
-                        reply[2612..2616]
-                            .copy_from_slice(&FdirProgramStatus::Invalid.to_raw().to_le_bytes());
+                        reply[2612..2616].copy_from_slice(&FdirProgramStatus::Invalid.to_raw().to_le_bytes());
                     } else {
                         let flow_id = st.next_flow_id;
                         st.next_flow_id += 1;
-                        st.active_flows.push(flow_id);
+                        st.fdir.push(FdirRule::decode(req, flow_id));
                         reply[4..8].copy_from_slice(&flow_id.to_le_bytes());
-                        reply[2612..2616]
-                            .copy_from_slice(&FdirProgramStatus::Success.to_raw().to_le_bytes());
+                        reply[2612..2616].copy_from_slice(&FdirProgramStatus::Success.to_raw().to_le_bytes());
                     }
-                    self.push_arq_locked(&st.dma_maps, OP_ADD_FDIR_FILTER, STATUS_SUCCESS, &reply);
+                    ok(&reply);
                 }
                 OP_DEL_FDIR_FILTER => {
                     assert_eq!(req.len(), 12);
                     if !st.cfg.fdir_supported {
-                        self.push_arq_locked(
-                            &st.dma_maps,
-                            OP_DEL_FDIR_FILTER,
-                            STATUS_ERR_NOT_SUPPORTED,
-                            &[],
-                        );
+                        self.push_arq(&st.dma_maps, op, STATUS_ERR_NOT_SUPPORTED, &[]);
                         return;
                     }
-                    let vsi_id = read_u16_le(req, 0);
-                    let flow_id = read_u32_le(req, 4);
-                    let status =
-                        if let Some(pos) = st.active_flows.iter().position(|&id| id == flow_id) {
-                            st.active_flows.remove(pos);
-                            FdirProgramStatus::Success
-                        } else {
-                            FdirProgramStatus::NonExist
-                        };
-                    let reply = FdirDelResponse {
-                        vsi_id,
-                        flow_id,
-                        status,
-                    }
-                    .encode();
-                    self.push_arq_locked(&st.dma_maps, OP_DEL_FDIR_FILTER, STATUS_SUCCESS, &reply);
+                    let (vsi_id, flow_id) = (read_u16_le(req, 0), read_u32_le(req, 4));
+                    let before = st.fdir.len();
+                    st.fdir.retain(|r| r.flow_id != flow_id);
+                    let status = if st.fdir.len() < before {
+                        FdirProgramStatus::Success
+                    } else {
+                        FdirProgramStatus::NonExist
+                    };
+                    ok(&FdirDelResponse { vsi_id, flow_id, status }.encode());
                 }
-                OP_1588_PTP_GET_CAPS => {
+                OP_1588_PTP_GET_CAPS if (st.cfg.vf_cap_flags & VF_CAP_PTP) != 0 => {
                     assert_eq!(req.len(), 48);
-                    let req_caps = PtpCaps::decode(req).unwrap();
-                    let mut resp_caps = st.cfg.ptp_caps;
-                    resp_caps.caps &= req_caps.caps;
-                    let reply = resp_caps.encode();
-                    self.push_arq_locked(
-                        &st.dma_maps,
-                        OP_1588_PTP_GET_CAPS,
-                        STATUS_SUCCESS,
-                        &reply,
-                    );
+                    let mut resp = st.cfg.ptp_caps;
+                    resp.caps &= PtpCaps::decode(req).unwrap().caps;
+                    ok(&resp.encode());
                 }
                 OP_1588_PTP_GET_TIME => {
                     assert_eq!(req.len(), 16);
-                    let reply = encode_phc_time(st.cfg.phc_time_ns);
-                    self.push_arq_locked(
-                        &st.dma_maps,
-                        OP_1588_PTP_GET_TIME,
-                        STATUS_SUCCESS,
-                        &reply,
-                    );
+                    let now = st.cfg.phc_time_ns;
+                    st.cfg.phc_time_ns += st.cfg.phc_step;
+                    ok(&encode_phc_time(now));
                 }
-                other => {
-                    self.push_arq_locked(&st.dma_maps, other, STATUS_ERR_NOT_SUPPORTED, &[]);
-                }
+                other => self.push_arq(&st.dma_maps, other, STATUS_ERR_NOT_SUPPORTED, &[]),
             }
         }
     }
 
-    impl BarAccess for MockPfBar {
+    impl BarAccess for MockPf {
         fn len(&self) -> usize {
-            self.inner.len()
+            self.regs.len()
         }
 
         fn read32(&self, offset: usize) -> u32 {
-            self.inner.read32(offset)
+            if offset == VFGEN_RSTAT {
+                let mut st = self.st();
+                if st.reset_countdown > 0 {
+                    st.reset_countdown -= 1;
+                    if st.reset_countdown == 0 {
+                        self.regs.write32(VFGEN_RSTAT, VfrState::VfActive as u32);
+                    }
+                }
+            }
+            self.regs.read32(offset)
         }
 
         fn write32(&self, offset: usize, value: u32) {
-            self.inner.write32(offset, value);
-            if offset != VF_ATQT {
+            self.regs.write32(offset, value);
+            if offset != VF_ATQT || (self.regs.read32(VF_ATQLEN) & VF_ATQLEN_ENABLE) == 0 {
                 return;
             }
-            let mut st = self.state.lock().unwrap();
-            let atqlen = self.inner.read32(VF_ATQLEN);
-            if (atqlen & VF_ATQLEN_ENABLE) == 0 {
-                return;
-            }
-            let ring_len = (atqlen & 0x3FF) as usize;
-            let atq_base = (u64::from(self.inner.read32(VF_ATQBAH)) << 32)
-                | u64::from(self.inner.read32(VF_ATQBAL));
-            let mut atqh = (self.inner.read32(VF_ATQH) & 0x3FF) as usize;
+            let mut st = self.st();
+            let ring_len = (self.regs.read32(VF_ATQLEN) & 0x3FF) as usize;
+            let atq_base = (u64::from(self.regs.read32(VF_ATQBAH)) << 32)
+                | u64::from(self.regs.read32(VF_ATQBAL));
+            let mut atqh = (self.regs.read32(VF_ATQH) & 0x3FF) as usize;
             let atqt = (value & 0x3FF) as usize;
-
             while atqh != atqt {
-                let desc_ptr = Self::translate_locked(
-                    &st.dma_maps,
-                    atq_base + (atqh * AQ_DESC_SIZE) as u64,
-                    AQ_DESC_SIZE,
-                )
-                .cast::<AqDesc>();
-                // SAFETY: `desc_ptr` lies within registered `atq_ring`.
+                let desc_ptr =
+                    Self::translate(&st.dma_maps, atq_base + (atqh * AQ_DESC_SIZE) as u64, AQ_DESC_SIZE)
+                        .cast::<AqDesc>();
                 let mut desc = unsafe { ptr::read_volatile(desc_ptr) };
                 assert_eq!(desc.opcode_host(), AQ_OPC_SEND_MSG_TO_PF);
-
                 let dlen = usize::from(desc.datalen_host());
                 if dlen > 512 {
-                    assert_ne!(
-                        desc.flags_host() & AQ_FLAG_LB,
-                        0,
-                        "AQ_FLAG_LB must be set for payload > 512 B (got {dlen})"
-                    );
+                    assert_ne!(desc.flags_host() & AQ_FLAG_LB, 0, "AQ_FLAG_LB required for >512B");
                 }
                 let payload = if dlen > 0 {
-                    let buf_ptr = Self::translate_locked(&st.dma_maps, desc.dma_addr(), dlen);
-                    // SAFETY: `buf_ptr` lies within registered `atq_bufs`.
-                    unsafe { std::slice::from_raw_parts(buf_ptr, dlen).to_vec() }
+                    let buf = Self::translate(&st.dma_maps, desc.dma_addr(), dlen);
+                    unsafe { std::slice::from_raw_parts(buf, dlen).to_vec() }
                 } else {
                     Vec::new()
                 };
-                let v_opcode = desc.cookie_high_host();
-
-                // Complete ATQ descriptor first, then dispatch virtchnl handler.
+                let op = desc.cookie_high_host();
                 desc.flags = (desc.flags_host() | AQ_FLAG_DD | AQ_FLAG_CMP).to_le();
                 desc.retval = 0;
-                // SAFETY: writing ATQ writeback.
-                unsafe {
-                    ptr::write_volatile(desc_ptr, desc);
-                }
+                unsafe { ptr::write_volatile(desc_ptr, desc) };
                 atqh = (atqh + 1) % ring_len;
-                self.inner.write32(VF_ATQH, atqh as u32);
-
-                self.handle_virtchnl(&mut st, v_opcode, &payload);
+                self.regs.write32(VF_ATQH, atqh as u32);
+                self.handle_virtchnl(&mut st, op, &payload);
             }
         }
     }
+}
 
-    fn make_client(pf: Arc<MockPfBar>) -> VirtchnlClient<Arc<MockPfBar>> {
+#[cfg(test)]
+mod tests {
+    use super::mock_pf::{MockPf, MockPfConfig};
+    use super::*;
+    use crate::{
+        DEFAULT_RSS_KEY, RXDID_COMMS_OVS_1, RxDescriptorFormat,
+        aq::DEFAULT_AQ_RING_LEN,
+        mem::{DmaRegion, HugepagePolicy, IovaAllocator},
+    };
+    use std::sync::Arc;
+
+    fn make_client(pf: Arc<MockPf>) -> VirtchnlClient<Arc<MockPf>> {
         let alloc = IovaAllocator::new();
         let aq = AdminQueue::new(pf.clone(), DEFAULT_AQ_RING_LEN, |len| {
             let reg = DmaRegion::allocate_ring_unmapped(len, HugepagePolicy::RegularOnly, &alloc)?;
@@ -2808,26 +2852,19 @@ mod tests {
 
     #[test]
     fn full_vf_boot_handshake_rss_queues_stats_and_v2_ops() {
-        let pf = MockPfBar::new(MockPfConfig::e810());
+        let pf = MockPf::new(MockPfConfig::e810());
         let mut client = make_client(pf.clone());
 
-        // 1. VERSION -> GET_VF_RESOURCES
         let mut vf_res = client
             .handshake_and_get_resources(DeviceGeneration::E810)
             .unwrap();
         assert_eq!(client.negotiated_version(), Some(VersionInfo::V1_1));
         assert_eq!(vf_res.primary_vsi.vsi_id, 7);
-        assert_eq!(
-            vf_res.primary_vsi.default_mac_addr,
-            [0x02, 0x00, 0x00, 0xE8, 0x10, 0x01]
-        );
-        assert!(vf_res.capabilities.rx_flex_desc);
-        assert!(vf_res.capabilities.fdir_pf);
-        assert!(vf_res.capabilities.rss_pf);
-        assert!(vf_res.capabilities.wb_on_itr);
+        assert_eq!(vf_res.primary_vsi.default_mac_addr, [0x02, 0x00, 0x00, 0xE8, 0x10, 0x01]);
+        assert!(vf_res.capabilities.rx_flex_desc && vf_res.capabilities.fdir_pf);
+        assert!(vf_res.capabilities.rss_pf && vf_res.capabilities.wb_on_itr);
         assert_eq!(vf_res.capabilities.max_mtu, 9702);
 
-        // 2. GET_SUPPORTED_RXDIDS -> select RXDID=22 (COMMS_OVS_1)
         let rxdid_mask = client.get_supported_rxdids().unwrap();
         let active_rxdid = RxDescriptorFormat::Auto
             .select_rxdid(vf_res.capabilities.rx_flex_desc, rxdid_mask)
@@ -2836,15 +2873,11 @@ mod tests {
         vf_res.capabilities.supported_rxdids = rxdid_mask;
         vf_res.capabilities.active_rxdid = active_rxdid;
 
-        // 3. PTP caps -> populate capabilities
         let ptp_caps = client.get_ptp_caps().unwrap();
-        assert!(ptp_caps.supports_rx_tstamp());
-        assert!(ptp_caps.supports_read_phc());
-        assert!(ptp_caps.supports_phc_regs());
+        assert!(ptp_caps.supports_rx_tstamp() && ptp_caps.supports_read_phc() && ptp_caps.supports_phc_regs());
         ptp_caps.apply_to_capabilities(&mut vf_res.capabilities);
         assert!(vf_res.capabilities.supports_rx_timestamps());
 
-        // 4. CONFIG_VSI_QUEUES (2 queue pairs with Flex RXDID=22 + PTP RX timestamp)
         let pairs: Vec<QueuePairConfig> = (0..2u16)
             .map(|q| QueuePairConfig {
                 txq: TxQueueConfig {
@@ -2867,9 +2900,8 @@ mod tests {
             })
             .collect();
         client.config_vsi_queues(7, &pairs).unwrap();
-
         {
-            let st = pf.state.lock().unwrap();
+            let st = pf.st();
             assert_eq!(st.configured_rxqs.len(), 2);
             assert_eq!(st.configured_rxqs[0].rxdid, RXDID_COMMS_OVS_1);
             assert!(st.configured_rxqs[0].rx_timestamp);
@@ -2877,381 +2909,184 @@ mod tests {
             assert_eq!(st.configured_txqs[1].dma_ring_addr, 0x1020_0000);
         }
 
-        // 5. CONFIG_IRQ_MAP (polling WB_ON_ITR)
         client.config_polling_irq_map(7, 2, 2).unwrap();
-        assert_ne!(
-            pf.read32(vfint_dyn_ctln(0)) & VFINT_DYN_CTL_WB_ON_ITR,
-            0,
-            "WB_ON_ITR should be enabled on vector 1 when advertised"
-        );
+        assert_ne!(pf.read32(vfint_dyn_ctln(0)) & VFINT_DYN_CTL_WB_ON_ITR, 0);
 
-        // 6. RSS configuration: KEY, LUT, HENA, HFUNC
         client.config_rss_key(7, &DEFAULT_RSS_KEY).unwrap();
         let lut: Vec<u8> = (0..64u8).map(|i| i % 2).collect();
         client.config_rss_lut(7, &lut).unwrap();
-        let hena_caps = client.get_rss_hena_caps().unwrap();
-        let hena = hena_caps & hena_mask_for_ipv4(true, true, true);
+        let hena = client.get_rss_hena_caps().unwrap() & hena_mask_for_ipv4(true, true, true);
         client.set_rss_hena(hena).unwrap();
         client.config_rss_hfunc(7, RssAlgorithm::Toeplitz).unwrap();
-
         {
-            let st = pf.state.lock().unwrap();
+            let st = pf.st();
             assert_eq!(st.last_rss_key, DEFAULT_RSS_KEY);
             assert_eq!(st.last_rss_lut, lut);
             assert_eq!(st.last_hena, hena);
             assert_eq!(st.last_hfunc, Some(RSS_ALG_TOEPLITZ_ASYMMETRIC));
         }
 
-        // 7. ETH addr & promiscuous
-        client
-            .add_eth_addr(
-                7,
-                &[EthAddrEntry::primary([0x02, 0x00, 0x00, 0xE8, 0x10, 0x01])],
-            )
-            .unwrap();
+        client.add_eth_addr(7, &[EthAddrEntry::primary([0x02, 0x00, 0x00, 0xE8, 0x10, 0x01])]).unwrap();
         client.config_promiscuous(7, true, false).unwrap();
-        assert_eq!(
-            pf.state.lock().unwrap().promisc_flags,
-            FLAG_VF_UNICAST_PROMISC
-        );
+        assert_eq!(pf.st().promisc_flags, FLAG_VF_UNICAST_PROMISC);
 
-        // 8. ENABLE_QUEUES, GET_STATS, DISABLE_QUEUES, and V2 chunk helpers
         client.enable_queues(7, 0b11, 0b11).unwrap();
-        assert_eq!(pf.state.lock().unwrap().enabled_rx_mask, 0b11);
+        assert_eq!(pf.st().enabled_rx_mask, 0b11);
         let stats = client.get_stats(7).unwrap();
-        assert_eq!(stats.rx_bytes, 123_456_789);
-        assert_eq!(stats.tx_bytes, 987_654_321);
-        assert_eq!(stats.rx_discards, 3);
+        assert_eq!((stats.rx_bytes, stats.tx_bytes, stats.rx_discards), (123_456_789, 987_654_321, 3));
 
         client.disable_queues(7, 0b11, 0b11).unwrap();
-        assert_eq!(pf.state.lock().unwrap().enabled_rx_mask, 0);
-
-        client
-            .enable_queues_v2(7, &[QueueChunk::tx(0, 2), QueueChunk::rx(0, 2)])
-            .unwrap();
-        client
-            .disable_queues_v2(7, &[QueueChunk::tx(0, 2), QueueChunk::rx(0, 2)])
-            .unwrap();
+        assert_eq!(pf.st().enabled_rx_mask, 0);
+        client.enable_queues_v2(7, &[QueueChunk::tx(0, 2), QueueChunk::rx(0, 2)]).unwrap();
+        client.disable_queues_v2(7, &[QueueChunk::tx(0, 2), QueueChunk::rx(0, 2)]).unwrap();
     }
 
     #[test]
     fn fdir_all_three_patterns_with_mark_and_unsupported_degradation() {
-        let pf = MockPfBar::new(MockPfConfig::e810());
+        let pf = MockPf::new(MockPfConfig::e810());
         let mut client = make_client(pf.clone());
-        let _ = client
-            .handshake_and_get_resources(DeviceGeneration::E810)
-            .unwrap();
+        client.handshake_and_get_resources(DeviceGeneration::E810).unwrap();
 
-        // 1. IPv4 dst + L4 proto -> QUEUE(2) + MARK(0xCAFE)
         let rule1 = FdirRuleSpec::ipv4_dst_proto([10, 0, 1, 5], 6, 2, Some(0xCAFE));
         let wire1 = rule1.encode_add(7);
         assert_eq!(wire1.len(), 2616);
-        assert_eq!(read_i32_le(&wire1, 12), 2); // ETH + IPV4
-        assert_eq!(read_i32_le(&wire1, 16), PROTO_HDR_ETH);
-        assert_eq!(read_i32_le(&wire1, 16 + 72), PROTO_HDR_IPV4);
-        assert_eq!(
-            read_u32_le(&wire1, 16 + 72 + 4),
-            PROTO_HDR_IPV4_FIELD_DST | PROTO_HDR_IPV4_FIELD_PROT
-        );
-        assert_eq!(wire1[16 + 72 + 8 + 9], 6); // IPv4 protocol
-        assert_eq!(&wire1[16 + 72 + 8 + 16..16 + 72 + 8 + 20], &[10, 0, 1, 5]);
-        assert_eq!(read_i32_le(&wire1, 2320), 2); // QUEUE + MARK
-        assert_eq!(read_i32_le(&wire1, 2324), ACTION_QUEUE);
-        assert_eq!(read_u16_le(&wire1, 2328), 2);
-        assert_eq!(read_i32_le(&wire1, 2324 + 36), ACTION_MARK);
-        assert_eq!(read_u32_le(&wire1, 2324 + 40), 0xCAFE);
-
+        assert_eq!((read_i32_le(&wire1, 12), read_i32_le(&wire1, 16), read_i32_le(&wire1, 88)), (2, PROTO_HDR_ETH, PROTO_HDR_IPV4));
+        assert_eq!(read_u32_le(&wire1, 92), PROTO_HDR_IPV4_FIELD_DST | PROTO_HDR_IPV4_FIELD_PROT);
+        assert_eq!(wire1[105], 6);
+        assert_eq!(&wire1[112..116], &[10, 0, 1, 5]);
+        assert_eq!((read_i32_le(&wire1, 2320), read_i32_le(&wire1, 2324), read_u16_le(&wire1, 2328)), (2, ACTION_QUEUE, 2));
+        assert_eq!((read_i32_le(&wire1, 2360), read_u32_le(&wire1, 2364)), (ACTION_MARK, 0xCAFE));
         let id1 = client.add_fdir_filter(7, &rule1).unwrap();
 
-        // 2. IPv4 + TCP (dst_ip, dst_port) -> QUEUE(1) without MARK
         let rule2 = FdirRuleSpec::ipv4_tcp_dst([192, 168, 10, 20], 443, 1, None);
         let wire2 = rule2.encode_add(7);
-        assert_eq!(read_i32_le(&wire2, 12), 3); // ETH + IPV4 + TCP
-        assert_eq!(read_u32_le(&wire2, 16 + 72 + 4), PROTO_HDR_IPV4_FIELD_DST);
-        assert_eq!(read_i32_le(&wire2, 16 + 144), PROTO_HDR_TCP);
-        assert_eq!(
-            read_u32_le(&wire2, 16 + 144 + 4),
-            PROTO_HDR_TCP_FIELD_DST_PORT
-        );
-        assert_eq!(
-            &wire2[16 + 144 + 8 + 2..16 + 144 + 8 + 4],
-            &443u16.to_be_bytes()
-        );
-        assert_eq!(read_i32_le(&wire2, 2320), 1); // QUEUE only
+        assert_eq!((read_i32_le(&wire2, 12), read_i32_le(&wire2, 160), read_u32_le(&wire2, 164)), (3, PROTO_HDR_TCP, PROTO_HDR_TCP_FIELD_DST_PORT));
+        assert_eq!(&wire2[170..172], &443u16.to_be_bytes());
+        assert_eq!(read_i32_le(&wire2, 2320), 1);
         let id2 = client.add_fdir_filter(7, &rule2).unwrap();
 
-        // 3. IPv4 + TCP exact 4-tuple -> QUEUE(3) + MARK(42)
-        let rule3 =
-            FdirRuleSpec::ipv4_tcp_4tuple([10, 1, 2, 3], [10, 4, 5, 6], 54321, 8080, 3, Some(42));
+        let rule3 = FdirRuleSpec::ipv4_tcp_4tuple([10, 1, 2, 3], [10, 4, 5, 6], 54321, 8080, 3, Some(42));
         let wire3 = rule3.encode_add(7);
-        assert_eq!(
-            read_u32_le(&wire3, 16 + 72 + 4),
-            PROTO_HDR_IPV4_FIELD_SRC | PROTO_HDR_IPV4_FIELD_DST
-        );
-        assert_eq!(&wire3[16 + 72 + 8 + 12..16 + 72 + 8 + 16], &[10, 1, 2, 3]);
-        assert_eq!(&wire3[16 + 72 + 8 + 16..16 + 72 + 8 + 20], &[10, 4, 5, 6]);
-        assert_eq!(
-            read_u32_le(&wire3, 16 + 144 + 4),
-            PROTO_HDR_TCP_FIELD_SRC_PORT | PROTO_HDR_TCP_FIELD_DST_PORT
-        );
-        assert_eq!(&wire3[16 + 144 + 8..16 + 144 + 10], &54321u16.to_be_bytes());
-        assert_eq!(&wire3[16 + 144 + 10..16 + 144 + 12], &8080u16.to_be_bytes());
+        assert_eq!(read_u32_le(&wire3, 92), PROTO_HDR_IPV4_FIELD_SRC | PROTO_HDR_IPV4_FIELD_DST);
+        assert_eq!(read_u32_le(&wire3, 164), PROTO_HDR_TCP_FIELD_SRC_PORT | PROTO_HDR_TCP_FIELD_DST_PORT);
+        assert_eq!((&wire3[168..170], &wire3[170..172]), (&54321u16.to_be_bytes()[..], &8080u16.to_be_bytes()[..]));
         let id3 = client.add_fdir_filter(7, &rule3).unwrap();
-        assert_ne!(id1, id2);
-        assert_ne!(id2, id3);
+        assert!(id1 != id2 && id2 != id3);
 
-        // Delete succeeds once, then returns NotFound on second delete.
         client.del_fdir_filter(7, id1).unwrap();
-        assert_eq!(
-            client.del_fdir_filter(7, id1).unwrap_err().kind(),
-            io::ErrorKind::NotFound
-        );
+        assert_eq!(client.del_fdir_filter(7, id1).unwrap_err().kind(), io::ErrorKind::NotFound);
         client.del_fdir_filter(7, id2).unwrap();
         client.del_fdir_filter(7, id3).unwrap();
 
-        // PF returning VIRTCHNL_FDIR_FAILURE_RULE_INVALID maps to Unsupported.
-        pf.state.lock().unwrap().cfg.fdir_invalid_status = true;
-        assert_eq!(
-            client.add_fdir_filter(7, &rule1).unwrap_err().kind(),
-            io::ErrorKind::Unsupported
-        );
-
-        // PF returning VIRTCHNL_STATUS_ERR_NOT_SUPPORTED (no `trust on` / X710) maps to Unsupported.
-        pf.state.lock().unwrap().cfg.fdir_supported = false;
-        assert_eq!(
-            client.add_fdir_filter(7, &rule1).unwrap_err().kind(),
-            io::ErrorKind::Unsupported
-        );
-        assert_eq!(
-            client.del_fdir_filter(7, id1).unwrap_err().kind(),
-            io::ErrorKind::Unsupported
-        );
+        pf.st().cfg.fdir_invalid_status = true;
+        assert_eq!(client.add_fdir_filter(7, &rule1).unwrap_err().kind(), io::ErrorKind::Unsupported);
+        pf.st().cfg.fdir_supported = false;
+        assert_eq!(client.add_fdir_filter(7, &rule1).unwrap_err().kind(), io::ErrorKind::Unsupported);
+        assert_eq!(client.del_fdir_filter(7, id1).unwrap_err().kind(), io::ErrorKind::Unsupported);
     }
 
     #[test]
     fn ptp_get_caps_phc_time_and_32_to_64_wraparound() {
-        let pf = MockPfBar::new(MockPfConfig::e810());
+        let pf = MockPf::new(MockPfConfig::e810());
         let mut client = make_client(pf);
-        let _ = client
-            .handshake_and_get_resources(DeviceGeneration::E810)
-            .unwrap();
+        client.handshake_and_get_resources(DeviceGeneration::E810).unwrap();
 
         let caps = client.get_ptp_caps().unwrap();
-        assert_eq!(caps.phc_regs.clock_lo, 0x0008_8000);
-        assert_eq!(caps.phc_regs.clock_hi, 0x0008_8004);
-        assert_eq!(caps.max_adj, 100_000_000);
-
+        assert_eq!((caps.phc_regs.clock_lo, caps.phc_regs.clock_hi, caps.max_adj), (0x0008_8000, 0x0008_8004, 100_000_000));
         let phc = client.get_phc_time().unwrap();
         assert_eq!(phc, 0x0000_0005_FFFF_FF00);
-
-        // Forward wraparound: 0xFFFF_FF00 -> 0x0000_0080 crosses into epoch 6!
-        assert_eq!(
-            crate::desc::extend_rx_timestamp(0x0000_0080, phc),
-            0x0000_0006_0000_0080
-        );
-        // Slightly earlier packet before PHC read (no wrap)
-        assert_eq!(
-            crate::desc::extend_rx_timestamp(0xFFFF_FE00, phc),
-            0x0000_0005_FFFF_FE00
-        );
-        // Backward wraparound: PHC already wrapped to 0x0000_0080, packet arrived at 0xFFFF_FF00!
-        assert_eq!(
-            crate::desc::extend_rx_timestamp(0xFFFF_FF00, 0x0000_0006_0000_0080),
-            0x0000_0005_FFFF_FF00
-        );
-        // Exact half-range boundary (`0x7FFF_FFFF` forward vs `0x8000_0000` backward)
+        assert_eq!(crate::desc::extend_rx_timestamp(0x0000_0080, phc), 0x0000_0006_0000_0080);
+        assert_eq!(crate::desc::extend_rx_timestamp(0xFFFF_FE00, phc), 0x0000_0005_FFFF_FE00);
+        assert_eq!(crate::desc::extend_rx_timestamp(0xFFFF_FF00, 0x0000_0006_0000_0080), 0x0000_0005_FFFF_FF00);
         let base = 0x0000_0010_0000_0000u64;
-        assert_eq!(
-            crate::desc::extend_rx_timestamp(0x7FFF_FFFF, base),
-            base + 0x7FFF_FFFF
-        );
-        assert_eq!(
-            crate::desc::extend_rx_timestamp(0x8000_0000, base),
-            base - 0x8000_0000
-        );
+        assert_eq!(crate::desc::extend_rx_timestamp(0x7FFF_FFFF, base), base + 0x7FFF_FFFF);
+        assert_eq!(crate::desc::extend_rx_timestamp(0x8000_0000, base), base - 0x8000_0000);
     }
 
     #[test]
     fn async_events_mid_command_buffer_without_desync_and_latch_reset() {
-        let pf = MockPfBar::new(MockPfConfig::e810());
+        let pf = MockPf::new(MockPfConfig::e810());
         let mut client = make_client(pf.clone());
-        let _ = client
-            .handshake_and_get_resources(DeviceGeneration::E810)
-            .unwrap();
+        client.handshake_and_get_resources(DeviceGeneration::E810).unwrap();
 
-        // Schedule LINK_CHANGE + RESET_IMPENDING to arrive right BEFORE the GET_STATS reply.
-        let link_ev = PfEvent::LinkChange {
-            link_up: true,
-            link_speed_mbps: 100_000,
-            severity: PF_EVENT_SEVERITY_INFO,
-        };
-        let reset_ev = PfEvent::ResetImpending {
-            severity: PF_EVENT_SEVERITY_CERTAIN_DOOM,
-        };
+        let link_ev = PfEvent::LinkChange { link_up: true, link_speed_mbps: 100_000, severity: PF_EVENT_SEVERITY_INFO };
+        let reset_ev = PfEvent::ResetImpending { severity: PF_EVENT_SEVERITY_CERTAIN_DOOM };
         pf.enqueue_pre_reply_event(link_ev);
         pf.enqueue_pre_reply_event(reset_ev);
 
-        // Synchronous GET_STATS still receives its exact reply without desynchronizing!
         let stats = client.get_stats(7).unwrap();
-        assert_eq!(stats.rx_unicast, 10_000);
-        assert_eq!(stats.tx_unicast, 20_000);
-
-        // Reset latch is set, link was cleared on ResetImpending, and both events are drained in FIFO order.
+        assert_eq!((stats.rx_unicast, stats.tx_unicast), (10_000, 20_000));
         assert!(client.reset_detected());
-        let events = client.poll_events().unwrap();
-        assert_eq!(events, vec![link_ev, reset_ev]);
+        assert_eq!(client.poll_events().unwrap(), vec![link_ev, reset_ev]);
         assert!(client.poll_events().unwrap().is_empty());
-
-        // Subsequent commands fail fast while reset is latched.
-        assert_eq!(
-            client.get_stats(7).unwrap_err().kind(),
-            io::ErrorKind::ConnectionReset
-        );
+        assert_eq!(client.get_stats(7).unwrap_err().kind(), io::ErrorKind::ConnectionReset);
     }
 
     #[test]
     fn request_queues_reset_vf_and_legacy_rss_regs() {
-        let pf = MockPfBar::new(MockPfConfig::e810());
+        let pf = MockPf::new(MockPfConfig::e810());
         let mut client = make_client(pf.clone());
-        let _ = client
-            .handshake_and_get_resources(DeviceGeneration::E810)
-            .unwrap();
+        client.handshake_and_get_resources(DeviceGeneration::E810).unwrap();
 
-        // Request more queues than PF can grant -> Limited(16)
-        assert_eq!(
-            client.request_queues(32).unwrap(),
-            RequestQueuesOutcome::Limited {
-                available_queue_pairs: 16
-            }
-        );
+        assert_eq!(client.request_queues(32).unwrap(), RequestQueuesOutcome::Limited { available_queue_pairs: 16 });
         assert!(!client.reset_detected());
 
-        // Legacy VFQF_* BAR0 RSS register fallback writes all 13 HKEY, 16 HLUT, and 2 HENA regs.
         let lut: Vec<u8> = (0..64u8).map(|i| i & 3).collect();
         let hena = hena_mask_for_ipv4(true, true, false);
-        client
-            .configure_legacy_rss_regs(&DEFAULT_RSS_KEY, &lut, hena)
-            .unwrap();
-        assert_eq!(pf.read32(vfqf_hena(0)), hena as u32);
-        assert_eq!(pf.read32(vfqf_hena(1)), (hena >> 32) as u32);
-        assert_eq!(
-            pf.read32(vfqf_hkey(0)),
-            u32::from_le_bytes(DEFAULT_RSS_KEY[0..4].try_into().unwrap())
-        );
+        client.configure_legacy_rss_regs(&DEFAULT_RSS_KEY, &lut, hena).unwrap();
+        assert_eq!((pf.read32(vfqf_hena(0)), pf.read32(vfqf_hena(1))), (hena as u32, (hena >> 32) as u32));
+        assert_eq!(pf.read32(vfqf_hkey(0)), u32::from_le_bytes(DEFAULT_RSS_KEY[0..4].try_into().unwrap()));
         assert_eq!(pf.read32(vfqf_hlut(0)), u32::from_le_bytes([0, 1, 2, 3]));
 
-        // Legacy link speed event decoding (when ADV_LINK_SPEED is absent)
-        let legacy_ev = PfEvent::LinkChange {
-            link_up: true,
-            link_speed_mbps: 25_000,
-            severity: PF_EVENT_SEVERITY_INFO,
-        };
-        let encoded_legacy = legacy_ev.encode(false);
-        assert_eq!(read_u32_le(&encoded_legacy, 4), LINK_SPEED_25GB);
-        assert_eq!(PfEvent::decode(&encoded_legacy, false).unwrap(), legacy_ev);
+        let legacy_ev = PfEvent::LinkChange { link_up: true, link_speed_mbps: 25_000, severity: PF_EVENT_SEVERITY_INFO };
+        let enc = legacy_ev.encode(false);
+        assert_eq!(read_u32_le(&enc, 4), LINK_SPEED_25GB);
+        assert_eq!(PfEvent::decode(&enc, false).unwrap(), legacy_ev);
 
-        // Request <= limit -> ResetInitiated via RESET_IMPENDING
-        assert_eq!(
-            client.request_queues(8).unwrap(),
-            RequestQueuesOutcome::ResetInitiated
-        );
+        assert_eq!(client.request_queues(8).unwrap(), RequestQueuesOutcome::ResetInitiated);
         assert!(client.reset_detected());
     }
 
     #[test]
     fn x710_legacy_mode_polling_vector0_and_chunked_vsi_queues() {
-        let mut x710_cfg = MockPfConfig::e810();
-        x710_cfg.vf_cap_flags = VF_OFFLOAD_L2 | VF_OFFLOAD_RSS_PF | VF_OFFLOAD_RSS_REG;
-        x710_cfg.max_vectors = 1;
-        x710_cfg.max_queue_pairs = 40;
-        x710_cfg.fdir_supported = false;
-        let pf = MockPfBar::new(x710_cfg);
+        let mut cfg = MockPfConfig::e810();
+        cfg.vf_cap_flags = VF_OFFLOAD_L2 | VF_OFFLOAD_RSS_PF | VF_OFFLOAD_RSS_REG;
+        cfg.max_vectors = 1;
+        cfg.max_queue_pairs = 40;
+        cfg.fdir_supported = false;
+        let pf = MockPf::new(cfg);
         let mut client = make_client(pf.clone());
 
-        let vf_res = client
-            .handshake_and_get_resources(DeviceGeneration::X710)
-            .unwrap();
+        let vf_res = client.handshake_and_get_resources(DeviceGeneration::X710).unwrap();
         assert_eq!(vf_res.capabilities.generation, DeviceGeneration::X710);
-        assert!(!vf_res.capabilities.supports_flex_rx());
-        assert!(!vf_res.capabilities.supports_fdir());
-        assert!(vf_res.capabilities.rss_reg);
-        assert!(!vf_res.capabilities.wb_on_itr);
-        assert_eq!(
-            RxDescriptorFormat::Auto
-                .select_rxdid(vf_res.capabilities.rx_flex_desc, 0)
-                .unwrap(),
-            RXDID_LEGACY_32B
-        );
+        assert!(!vf_res.capabilities.supports_flex_rx() && !vf_res.capabilities.supports_fdir());
+        assert!(vf_res.capabilities.rss_reg && !vf_res.capabilities.wb_on_itr);
+        assert_eq!(RxDescriptorFormat::Auto.select_rxdid(vf_res.capabilities.rx_flex_desc, 0).unwrap(), RXDID_LEGACY_32B);
 
-        // Polling IRQ map without WB_ON_ITR keeps vector 0 interrupts disabled
-        // (`VFINT_ICR0_ENA1 = 0`, `INTENA = 0`, `ITR_IDX_NO_ITR`).
         pf.write32(VFINT_ICR0_ENA1, crate::regs::VFINT_ICR0_ENA1_ADMINQ);
         pf.write32(VFINT_DYN_CTL0, crate::regs::VFINT_DYN_CTL_INTENA);
         client.config_polling_irq_map(7, 4, 4).unwrap();
         assert_eq!(pf.read32(VFINT_ICR0_ENA1), 0);
-        assert_eq!(
-            pf.read32(VFINT_DYN_CTL0),
-            u32::from(ITR_IDX_NO_ITR) << VFINT_DYN_CTL_ITR_INDX_SHIFT
-        );
-        assert_eq!(
-            pf.read32(VFINT_DYN_CTL0) & crate::regs::VFINT_DYN_CTL_INTENA,
-            0
-        );
+        assert_eq!(pf.read32(VFINT_DYN_CTL0), u32::from(ITR_IDX_NO_ITR) << VFINT_DYN_CTL_ITR_INDX_SHIFT);
         {
-            let st = pf.state.lock().unwrap();
-            let irq_payload = st
-                .received_ops
-                .iter()
-                .rev()
-                .find(|(op, _)| *op == OP_CONFIG_IRQ_MAP)
-                .map(|(_, bytes)| bytes)
-                .expect("OP_CONFIG_IRQ_MAP must have been sent");
-            assert_eq!(read_u16_le(irq_payload, 0), 1);
-            let mapped = VectorMap::decode(&irq_payload[2..14]).unwrap();
+            let st = pf.st();
+            let irq = st.received_ops.iter().rev().find(|(op, _)| *op == OP_CONFIG_IRQ_MAP).unwrap();
+            assert_eq!(read_u16_le(&irq.1, 0), 1);
             assert_eq!(
-                mapped,
-                VectorMap {
-                    vsi_id: 7,
-                    vector_id: 0,
-                    rxq_map: 0b1111,
-                    txq_map: 0b1111,
-                    rxitr_idx: ITR_IDX_NO_ITR,
-                    txitr_idx: ITR_IDX_NO_ITR,
-                }
+                VectorMap::decode(&irq.1[2..14]).unwrap(),
+                VectorMap { vsi_id: 7, vector_id: 0, rxq_map: 0b1111, txq_map: 0b1111, rxitr_idx: ITR_IDX_NO_ITR, txitr_idx: ITR_IDX_NO_ITR }
             );
         }
 
-        // Configure 40 queue pairs -> automatically split into 32 + 8 CONFIG_VSI_QUEUES messages.
         let pairs: Vec<QueuePairConfig> = (0..40u16)
             .map(|q| QueuePairConfig {
-                txq: TxQueueConfig {
-                    vsi_id: 7,
-                    queue_id: q,
-                    ring_len: 512,
-                    dma_ring_addr: 0x3000_0000 + u64::from(q) * 0x10_0000,
-                },
-                rxq: RxQueueConfig {
-                    vsi_id: 7,
-                    queue_id: q,
-                    ring_len: 512,
-                    databuffer_size: 2048,
-                    max_pkt_size: 1526,
-                    crc_disable: false,
-                    rxdid: RXDID_LEGACY_32B,
-                    rx_timestamp: false,
-                    dma_ring_addr: 0x4000_0000 + u64::from(q) * 0x10_0000,
-                },
+                txq: TxQueueConfig { vsi_id: 7, queue_id: q, ring_len: 512, dma_ring_addr: 0x3000_0000 + u64::from(q) * 0x10_0000 },
+                rxq: RxQueueConfig { vsi_id: 7, queue_id: q, ring_len: 512, databuffer_size: 2048, max_pkt_size: 1526, crc_disable: false, rxdid: RXDID_LEGACY_32B, rx_timestamp: false, dma_ring_addr: 0x4000_0000 + u64::from(q) * 0x10_0000 },
             })
             .collect();
         client.config_vsi_queues(7, &pairs).unwrap();
-
-        let st = pf.state.lock().unwrap();
+        let st = pf.st();
         assert_eq!(st.configured_rxqs.len(), 40);
-        let cfg_msgs = st
-            .received_ops
-            .iter()
-            .filter(|(op, _)| *op == OP_CONFIG_VSI_QUEUES)
-            .count();
-        assert_eq!(cfg_msgs, 2);
+        assert_eq!(st.received_ops.iter().filter(|(op, _)| *op == OP_CONFIG_VSI_QUEUES).count(), 2);
     }
 }

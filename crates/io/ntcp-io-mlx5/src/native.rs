@@ -2171,113 +2171,101 @@ impl Mlx5 {
 mod tests {
     use super::*;
     use crate::{
-        cqe::{build_rx_cqe, build_tx_cqe, cqe64_ptr_at},
+        cqe::{
+            Cqe64, MLX5_CQE_L2_OK, MLX5_CQE_L3_OK, MLX5_CQE_L4_OK, MLX5_CQE_REQ_ERR,
+            MLX5_CQE_RESP_SEND, build_err_cqe, build_rx_cqe, build_tx_cqe, cqe64_ptr_at,
+        },
         mem::{AlignedRegion, HugepagePolicy},
-        prm::{CqeSize, MiniCqeResFormat},
-        ring::{RegularRxPool, SqConfig},
-        wqe::{DS_SIZE, WQEBB_SIZE},
+        prm::{CqeSize, InlineMode, MiniCqeResFormat},
+        ring::{MPRQ_WQE_SIZE, MprqPool, RegularRxPool, SqConfig},
+        wqe::{DS_SIZE, WQEBB_SIZE, WqeEthSeg},
     };
     use ntcp_io::{ClockDomain, TimestampUnit};
     use std::ptr;
 
     struct TestRings {
-        _rx_cq_buf: AlignedRegion,
-        _rx_cq_dbr: AlignedRegion,
-        _tx_cq_buf: AlignedRegion,
-        _tx_cq_dbr: AlignedRegion,
-        _rq_buf: AlignedRegion,
-        _rq_dbr: AlignedRegion,
-        _sq_buf: AlignedRegion,
-        _sq_dbr: AlignedRegion,
-        _bf_buf: AlignedRegion,
+        _bufs: Vec<AlignedRegion>,
         rx_cq_ptr: *mut u8,
         tx_cq_ptr: *mut u8,
+        sq_ptr: *const u8,
+        sq_mask: usize,
     }
 
-    fn make_test_mlx5(cfg: Mlx5Config, wait_on_time: bool) -> (Mlx5, TestRings) {
-        let rx_cq_buf = AlignedRegion::allocate_ring(64 * 64, HugepagePolicy::RegularOnly).unwrap();
-        let rx_cq_dbr = AlignedRegion::allocate_ring(4096, HugepagePolicy::RegularOnly).unwrap();
-        let tx_cq_buf = AlignedRegion::allocate_ring(64 * 64, HugepagePolicy::RegularOnly).unwrap();
-        let tx_cq_dbr = AlignedRegion::allocate_ring(4096, HugepagePolicy::RegularOnly).unwrap();
-        let rq_buf = AlignedRegion::allocate_ring(32 * DS_SIZE, HugepagePolicy::RegularOnly).unwrap();
-        let rq_dbr = AlignedRegion::allocate_ring(4096, HugepagePolicy::RegularOnly).unwrap();
-        let sq_buf =
-            AlignedRegion::allocate_ring(64 * WQEBB_SIZE, HugepagePolicy::RegularOnly).unwrap();
-        let sq_dbr = AlignedRegion::allocate_ring(4096, HugepagePolicy::RegularOnly).unwrap();
-        let bf_buf = AlignedRegion::allocate_ring(4096, HugepagePolicy::RegularOnly).unwrap();
+    impl TestRings {
+        fn write_rx_cqe(&self, slot: usize, cqe: Cqe64) {
+            unsafe {
+                ptr::write_volatile(cqe64_ptr_at(self.rx_cq_ptr, slot, CqeSize::Bytes64), cqe);
+            }
+        }
 
-        let rx_cq_ptr = rx_cq_buf.as_mut_ptr();
-        let tx_cq_ptr = tx_cq_buf.as_mut_ptr();
+        fn write_tx_cqe(&self, slot: usize, cqe: Cqe64) {
+            unsafe {
+                ptr::write_volatile(cqe64_ptr_at(self.tx_cq_ptr, slot, CqeSize::Bytes64), cqe);
+            }
+        }
 
-        let rx_cq = unsafe {
-            CqRing::new(
-                rx_cq_buf.as_mut_ptr(),
-                rx_cq_dbr.as_mut_ptr().cast(),
-                6,
-                CqeSize::Bytes64,
-                MiniCqeResFormat::Hash,
-            )
-        };
-        let tx_cq = unsafe {
-            CqRing::new(
-                tx_cq_buf.as_mut_ptr(),
-                tx_cq_dbr.as_mut_ptr().cast(),
-                6,
-                CqeSize::Bytes64,
-                MiniCqeResFormat::Hash,
-            )
-        };
-        let rx_pool = RegularRxPool::new(128, 2048, 0x1111, HugepagePolicy::RegularOnly).unwrap();
-        let mut rq = unsafe {
-            RegularRqRing::new(
-                rq_buf.as_mut_ptr(),
-                rq_dbr.as_mut_ptr().cast(),
-                32,
-                rx_pool,
-            )
-        };
-        rq.refill(32);
+        fn sq_eth_seg(&self, bb: u16) -> WqeEthSeg {
+            let mut eth = [0u8; 16];
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    self.sq_ptr.add((usize::from(bb) & self.sq_mask) * WQEBB_SIZE + 16),
+                    eth.as_mut_ptr(),
+                    16,
+                );
+            }
+            WqeEthSeg::from_bytes(&eth)
+        }
+    }
 
-        let sq = unsafe {
-            SqRing::new(
-                sq_buf.as_mut_ptr(),
-                sq_dbr.as_mut_ptr().cast(),
-                bf_buf.as_mut_ptr(),
-                SqConfig {
-                    sqn: 0x55,
-                    sq_wqebbs: 64,
-                    wait_on_time_enabled: wait_on_time,
-                    ..Default::default()
-                },
-            )
+    fn alloc_ring(bytes: usize) -> AlignedRegion {
+        AlignedRegion::allocate_ring(bytes.max(4096), HugepagePolicy::RegularOnly).unwrap()
+    }
+
+    fn make_test_mlx5(cfg: Mlx5Config, sq_cfg: SqConfig, use_mprq: bool) -> (Mlx5, TestRings) {
+        let rx_cq_buf = alloc_ring(64 * 64);
+        let rx_cq_dbr = alloc_ring(4096);
+        let tx_cq_buf = alloc_ring(64 * 64);
+        let tx_cq_dbr = alloc_ring(4096);
+        let rq_entries = if use_mprq { 8u16 } else { 32u16 };
+        let rq_buf = alloc_ring(usize::from(rq_entries) * if use_mprq { MPRQ_WQE_SIZE } else { DS_SIZE });
+        let rq_dbr = alloc_ring(4096);
+        let sq_buf = alloc_ring(usize::from(sq_cfg.sq_wqebbs) * WQEBB_SIZE);
+        let sq_dbr = alloc_ring(4096);
+        let bf_buf = alloc_ring(4096);
+
+        let (rx_cq_ptr, tx_cq_ptr, sq_ptr) = (rx_cq_buf.as_mut_ptr(), tx_cq_buf.as_mut_ptr(), sq_buf.as_ptr());
+        let sq_mask = usize::from(sq_cfg.sq_wqebbs - 1);
+        let rx_cq = unsafe { CqRing::new(rx_cq_ptr, rx_cq_dbr.as_mut_ptr().cast(), 6, CqeSize::Bytes64, MiniCqeResFormat::Hash) };
+        let tx_cq = unsafe { CqRing::new(tx_cq_ptr, tx_cq_dbr.as_mut_ptr().cast(), 6, CqeSize::Bytes64, MiniCqeResFormat::Hash) };
+
+        let rx = if use_mprq {
+            let pool = MprqPool::new(16, 8, 5, 0x1111, HugepagePolicy::RegularOnly).unwrap();
+            let mut mprq = unsafe { MprqRing::new(rq_buf.as_mut_ptr(), rq_dbr.as_mut_ptr().cast(), rq_entries, false, pool) };
+            assert_eq!(mprq.refill(usize::from(rq_entries)), usize::from(rq_entries));
+            RxQueueKind::Mprq(mprq)
+        } else {
+            let pool = RegularRxPool::new(128, 2048, 0x1111, HugepagePolicy::RegularOnly).unwrap();
+            let mut rq = unsafe { RegularRqRing::new(rq_buf.as_mut_ptr(), rq_dbr.as_mut_ptr().cast(), rq_entries, pool) };
+            rq.refill(usize::from(rq_entries));
+            RxQueueKind::Regular(rq)
         };
-        let tx_chunks =
-            Mlx5ChunkPool::new(8, 64 * 1024, 0x2222, HugepagePolicy::RegularOnly).unwrap();
+
+        let sq = unsafe { SqRing::new(sq_buf.as_mut_ptr(), sq_dbr.as_mut_ptr().cast(), bf_buf.as_mut_ptr(), sq_cfg) };
+        let tx_chunks = Mlx5ChunkPool::new(8, 64 * 1024, 0x2222, HugepagePolicy::RegularOnly).unwrap();
         let tx_bounce = TxBouncePool::new(16, 2048, 0x3333, HugepagePolicy::RegularOnly).unwrap();
-
-        let io = Mlx5::new(
-            rx_cq,
-            tx_cq,
-            RxQueueKind::Regular(rq),
-            sq,
-            tx_chunks,
-            tx_bounce,
-            cfg,
-        );
+        let io = Mlx5::new(rx_cq, tx_cq, rx, sq, tx_chunks, tx_bounce, cfg);
         let rings = TestRings {
-            _rx_cq_buf: rx_cq_buf,
-            _rx_cq_dbr: rx_cq_dbr,
-            _tx_cq_buf: tx_cq_buf,
-            _tx_cq_dbr: tx_cq_dbr,
-            _rq_buf: rq_buf,
-            _rq_dbr: rq_dbr,
-            _sq_buf: sq_buf,
-            _sq_dbr: sq_dbr,
-            _bf_buf: bf_buf,
+            _bufs: vec![rx_cq_buf, rx_cq_dbr, tx_cq_buf, tx_cq_dbr, rq_buf, rq_dbr, sq_buf, sq_dbr, bf_buf],
             rx_cq_ptr,
             tx_cq_ptr,
+            sq_ptr,
+            sq_mask,
         };
         (io, rings)
+    }
+
+    fn default_sq(sqn: u32, sq_wqebbs: u16) -> SqConfig {
+        SqConfig { sqn, sq_wqebbs, ..Default::default() }
     }
 
     #[test]
@@ -2285,39 +2273,23 @@ mod tests {
         fn assert_send<T: Send>() {}
         assert_send::<Mlx5>();
 
-        let (mut io, _rings) = make_test_mlx5(Mlx5Config::default(), false);
-        assert!(io.fast_path_in_place_tx_supported());
-        assert!(io.fast_path_burst_supported());
+        let (mut io, _rings) = make_test_mlx5(Mlx5Config::default(), default_sq(0x55, 64), false);
+        assert!(io.fast_path_in_place_tx_supported() && io.fast_path_burst_supported());
         assert_eq!(io.tx_completion(), TxCompletion::Counter);
 
-        // Oversized (> tx_inline_max = 256) declines with Unsupported WITHOUT calling write!
-        let err = io.transmit_fast_path_in_place_staged(
-            512,
-            FastPathTxFlags {
-                ipv4_checksum_offload: true,
-                tcp_checksum_offload: true,
-            },
-            |_| unreachable!("write must not run on Unsupported"),
-        );
+        let flags = FastPathTxFlags { ipv4_checksum_offload: true, tcp_checksum_offload: true };
+        // Oversized (> tx_inline_max = 256) declines with Unsupported WITHOUT calling write.
+        let err = io.transmit_fast_path_in_place_staged(512, flags, |_| unreachable!("write must not run on Unsupported"));
         assert!(matches!(err, Err(TransmitError::Unsupported)));
         assert_eq!(io.sq().submissions_posted(), 0);
 
-        // In-bounds frame writes directly into SQ eMPW WQEBB!
+        // In-bounds frame writes directly into SQ eMPW WQEBB.
         let mut called = false;
-        let out = io
-            .transmit_fast_path_in_place_staged(
-                64,
-                FastPathTxFlags {
-                    ipv4_checksum_offload: true,
-                    tcp_checksum_offload: true,
-                },
-                |dst| {
-                    called = true;
-                    assert_eq!(dst.len(), 64);
-                    dst.fill(0x5a);
-                },
-            )
-            .unwrap();
+        let out = io.transmit_fast_path_in_place_staged(64, flags, |dst| {
+            called = true;
+            assert_eq!(dst.len(), 64);
+            dst.fill(0x5a);
+        }).unwrap();
         assert_eq!(out, TxOutcome::Submitted);
         assert!(called);
         assert_eq!(io.tx_queue_stats().empw_packets, 1);
@@ -2338,88 +2310,41 @@ mod tests {
             ..Default::default()
         };
         // ConnectX-5 (`wait_on_time = false`): scheduled TX must fail closed.
-        let (mut io, rings) = make_test_mlx5(cfg, false);
+        let (mut io, rings) = make_test_mlx5(cfg, default_sq(0x55, 64), false);
         assert_eq!(io.tx_scheduling_capabilities(), None);
-        assert_eq!(
-            io.transmit_at(
-                &[0u8; 64],
-                TransmitTime { value: 1000, clock },
-                None
-            )
-            .unwrap_err()
-            .kind(),
-            io::ErrorKind::Unsupported
-        );
-        assert_eq!(
-            io.poll_tx_scheduling_error().unwrap_err().kind(),
-            io::ErrorKind::Unsupported
-        );
+        assert_eq!(io.transmit_at(&[0u8; 64], TransmitTime { value: 1000, clock }, None).unwrap_err().kind(), io::ErrorKind::Unsupported);
+        assert_eq!(io.poll_tx_scheduling_error().unwrap_err().kind(), io::ErrorKind::Unsupported);
 
         let ts_caps = io.timestamp_capabilities();
-        assert!(ts_caps.rx_hardware);
-        assert!(ts_caps.tx_hardware);
+        assert!(ts_caps.rx_hardware && ts_caps.tx_hardware);
         assert_eq!(ts_caps.tx_completion_capacity, TX_TIMESTAMP_CAPACITY);
 
         // Submit two TX timestamped packets; cancel the first before completion.
-        let req1 = TxTimestampRequest {
-            cookie: 11,
-            software: false,
-            hardware: true,
-        };
-        let req2 = TxTimestampRequest {
-            cookie: 22,
-            software: false,
-            hardware: true,
-        };
-        assert_eq!(
-            io.transmit_with_timestamp(&[0xaa; 64], req1).unwrap(),
-            TxOutcome::Submitted
-        );
+        let req = |cookie| TxTimestampRequest { cookie, software: false, hardware: true };
+        assert_eq!(io.transmit_with_timestamp(&[0xaa; 64], req(11)).unwrap(), TxOutcome::Submitted);
         let bb1 = io.sq().last_wqe_start_bb();
-        assert_eq!(
-            io.transmit_with_timestamp(&[0xbb; 64], req2).unwrap(),
-            TxOutcome::Submitted
-        );
+        assert_eq!(io.transmit_with_timestamp(&[0xbb; 64], req(22)).unwrap(), TxOutcome::Submitted);
         let bb2 = io.sq().last_wqe_start_bb();
         io.flush_transmit().unwrap();
 
         assert!(io.cancel_tx_timestamp(11).unwrap());
         assert!(!io.cancel_tx_timestamp(11).unwrap());
 
-        // Hardware completes both WQEs with distinct timestamps.
-        unsafe {
-            ptr::write_volatile(
-                cqe64_ptr_at(rings.tx_cq_ptr, 0, CqeSize::Bytes64),
-                build_tx_cqe(0, bb1, 0x55, 1111),
-            );
-            ptr::write_volatile(
-                cqe64_ptr_at(rings.tx_cq_ptr, 1, CqeSize::Bytes64),
-                build_tx_cqe(0, bb2, 0x55, 2222),
-            );
-        }
+        rings.write_tx_cqe(0, build_tx_cqe(0, bb1, 0x55, 1111));
+        rings.write_tx_cqe(1, build_tx_cqe(0, bb2, 0x55, 2222));
 
-        // First cookie was cancelled -> discarded; only cookie 22 surfaces!
         let done = io.poll_tx_timestamp().unwrap().unwrap();
-        assert_eq!(done.cookie, 22);
-        assert_eq!(done.timestamp.value, 2222);
-        assert_eq!(done.timestamp.point, TimestampPoint::DeviceTransmit);
-        assert_eq!(done.timestamp.clock, clock);
+        assert_eq!((done.cookie, done.timestamp.value, done.timestamp.point, done.timestamp.clock), (22, 2222, TimestampPoint::DeviceTransmit, clock));
         assert_eq!(io.poll_tx_timestamp().unwrap(), None);
         assert_eq!(io.tx_submissions_completed(), 2);
 
-        // With hardware RX timestamps enabled, fast-path burst mode is disabled
-        // (matching `ntcp-io-dpdk`), and RX timestamps surface through `receive_with_metadata`.
+        // With hardware RX timestamps enabled, fast-path burst is disabled and RX timestamps surface via `receive_with_metadata`.
         assert!(!io.fast_path_burst_supported());
         if let RxQueueKind::Regular(rq) = io.rx_mut() {
             let (slot, _) = rq.posted_wqe_at(0);
             unsafe { rq.pool_mut().slot_bytes_mut(slot, 64).fill(0xcc) };
         }
-        unsafe {
-            ptr::write_volatile(
-                cqe64_ptr_at(rings.rx_cq_ptr, 0, CqeSize::Bytes64),
-                build_rx_cqe(0, 0, 64, true, true, 0xdead_beef, 0x1234, 9999),
-            );
-        }
+        rings.write_rx_cqe(0, build_rx_cqe(0, 0, 64, true, true, 0xdead_beef, 0x1234, 9999));
         let mut slots = [RxBurstSlot::default(); 4];
         assert_eq!(io.receive_rx_burst(&mut slots).unwrap(), 0);
         let mut out = [0u8; 128];
@@ -2432,74 +2357,8 @@ mod tests {
 
     #[test]
     fn fast_path_burst_emits_null_sentinel_for_mprq_lro_and_populates_normal_slots() {
-        use crate::{
-            cqe::{Cqe64, MLX5_CQE_L2_OK, MLX5_CQE_L3_OK, MLX5_CQE_L4_OK, MLX5_CQE_RESP_SEND},
-            ring::{MPRQ_WQE_SIZE, MprqPool},
-        };
-
-        let rx_cq_buf = AlignedRegion::allocate_ring(64 * 64, HugepagePolicy::RegularOnly).unwrap();
-        let rx_cq_dbr = AlignedRegion::allocate_ring(4096, HugepagePolicy::RegularOnly).unwrap();
-        let tx_cq_buf = AlignedRegion::allocate_ring(64 * 64, HugepagePolicy::RegularOnly).unwrap();
-        let tx_cq_dbr = AlignedRegion::allocate_ring(4096, HugepagePolicy::RegularOnly).unwrap();
-        let rq_buf =
-            AlignedRegion::allocate_ring(8 * MPRQ_WQE_SIZE, HugepagePolicy::RegularOnly).unwrap();
-        let rq_dbr = AlignedRegion::allocate_ring(4096, HugepagePolicy::RegularOnly).unwrap();
-        let sq_buf =
-            AlignedRegion::allocate_ring(32 * WQEBB_SIZE, HugepagePolicy::RegularOnly).unwrap();
-        let sq_dbr = AlignedRegion::allocate_ring(4096, HugepagePolicy::RegularOnly).unwrap();
-        let bf_buf = AlignedRegion::allocate_ring(4096, HugepagePolicy::RegularOnly).unwrap();
-
-        let rx_cq = unsafe {
-            CqRing::new(
-                rx_cq_buf.as_mut_ptr(),
-                rx_cq_dbr.as_mut_ptr().cast(),
-                6,
-                CqeSize::Bytes64,
-                MiniCqeResFormat::Hash,
-            )
-        };
-        let tx_cq = unsafe {
-            CqRing::new(
-                tx_cq_buf.as_mut_ptr(),
-                tx_cq_dbr.as_mut_ptr().cast(),
-                6,
-                CqeSize::Bytes64,
-                MiniCqeResFormat::Hash,
-            )
-        };
-        let pool = MprqPool::new(16, 8, 5, 0x1111, HugepagePolicy::RegularOnly).unwrap();
-        let mut mprq =
-            unsafe { MprqRing::new(rq_buf.as_mut_ptr(), rq_dbr.as_mut_ptr().cast(), 8, false, pool) };
-        assert_eq!(mprq.refill(8), 8);
-        let sq = unsafe {
-            SqRing::new(
-                sq_buf.as_mut_ptr(),
-                sq_dbr.as_mut_ptr().cast(),
-                bf_buf.as_mut_ptr(),
-                SqConfig {
-                    sqn: 0x20,
-                    sq_wqebbs: 32,
-                    ..Default::default()
-                },
-            )
-        };
-        let tx_chunks =
-            Mlx5ChunkPool::new(4, 16 * 1024, 0x2222, HugepagePolicy::RegularOnly).unwrap();
-        let tx_bounce = TxBouncePool::new(8, 2048, 0x3333, HugepagePolicy::RegularOnly).unwrap();
-        let cfg = Mlx5Config {
-            rx_lro: true,
-            rx_timestamp_clock: None,
-            ..Default::default()
-        };
-        let mut io = Mlx5::new(
-            rx_cq,
-            tx_cq,
-            RxQueueKind::Mprq(mprq),
-            sq,
-            tx_chunks,
-            tx_bounce,
-            cfg,
-        );
+        let cfg = Mlx5Config { rx_lro: true, rx_timestamp_clock: None, ..Default::default() };
+        let (mut io, rings) = make_test_mlx5(cfg, default_sq(0x20, 32), true);
         assert!(io.fast_path_burst_supported());
 
         // Populate slot 0 (normal TCP frame) and slot 1 (2-segment HW LRO frame).
@@ -2508,66 +2367,46 @@ mod tests {
             _ => unreachable!(),
         };
         if let RxQueueKind::Mprq(rq) = io.rx_mut() {
-            let p0 = unsafe { rq.pool_mut().chunk_slice_mut(chunk0, 0, 64) };
-            p0.fill(0x55);
+            unsafe { rq.pool_mut().chunk_slice_mut(chunk0, 0, 64) }.fill(0x55);
             let p1 = unsafe { rq.pool_mut().chunk_slice_mut(chunk0, 256, 54 + 2000) };
             p1.fill(0x77);
             p1[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
-            p1[14] = 0x45;
-            p1[14 + 9] = 6;
-            p1[34 + 12] = 0x50;
+            (p1[14], p1[23], p1[46]) = (0x45, 6, 0x50);
         }
-        let normal_cqe = Cqe64 {
-            wqe_id: 0u16.to_be(),
-            wqe_counter: 0u16.to_be(),
-            byte_cnt: ((1u32 << 16) | 64u32).to_be(),
+        let base_cqe = Cqe64 {
             hds_ip_ext: MLX5_CQE_L2_OK | MLX5_CQE_L3_OK | MLX5_CQE_L4_OK,
             l4_l3_hdr_type: (2 << 2) | (4 << 4),
-            rss_hash_result: 0xdead_beefu32.to_be(),
             rss_hash_type: 0x44,
-            sop_drop_qpn: 0x1234u32.to_be(),
             op_own: MLX5_CQE_RESP_SEND << 4,
             ..Default::default()
         };
-        let lro_cqe = Cqe64 {
-            wqe_id: 0u16.to_be(),
+        rings.write_rx_cqe(0, Cqe64 {
+            byte_cnt: ((1u32 << 16) | 64).to_be(),
+            rss_hash_result: 0xdead_beefu32.to_be(),
+            sop_drop_qpn: 0x1234u32.to_be(),
+            ..base_cqe
+        });
+        rings.write_rx_cqe(1, Cqe64 {
             wqe_counter: 1u16.to_be(),
             byte_cnt: ((9u32 << 16) | (54 + 2000) as u32).to_be(),
             srqn_lro_num_seg: (2u32 << 24).to_be(),
             lro_min_ttl: 64,
             lro_tcp_win: 65535u16.to_be(),
             lro_ack_seq_num: 1000u32.to_be(),
-            hds_ip_ext: MLX5_CQE_L2_OK | MLX5_CQE_L3_OK | MLX5_CQE_L4_OK,
-            l4_l3_hdr_type: (2 << 2) | (4 << 4),
             rss_hash_result: 0x1111_2222u32.to_be(),
-            rss_hash_type: 0x44,
-            op_own: MLX5_CQE_RESP_SEND << 4,
-            ..Default::default()
-        };
-        unsafe {
-            ptr::write_volatile(cqe64_ptr_at(rx_cq_buf.as_mut_ptr(), 0, CqeSize::Bytes64), normal_cqe);
-            ptr::write_volatile(cqe64_ptr_at(rx_cq_buf.as_mut_ptr(), 1, CqeSize::Bytes64), lro_cqe);
-        }
+            ..base_cqe
+        });
 
         let mut slots = [RxBurstSlot::default(); 4];
         assert_eq!(io.receive_rx_burst(&mut slots).unwrap(), 2);
         // Slot 0: normal fast-path slot with valid pointer, rss_hash, fdir_mark, checksum flags.
-        assert!(!slots[0].data.is_null());
-        assert_eq!(slots[0].len, 64);
-        assert!(slots[0].l3_good && slots[0].l4_good);
-        assert_eq!(slots[0].rss_hash, 0xdead_beef);
-        assert_eq!(slots[0].fdir_mark, 0x1234);
+        assert!(!slots[0].data.is_null() && slots[0].l3_good && slots[0].l4_good);
+        assert_eq!((slots[0].len, slots[0].rss_hash, slots[0].fdir_mark), (64, 0xdead_beef, 0x1234));
 
-        // Slot 1: LRO sentinel -> null data, len 0, promotes with `tcp_segment_size` preserved!
-        assert!(slots[1].data.is_null());
-        assert_eq!(slots[1].len, 0);
-        assert!(!slots[1].l3_good && !slots[1].l4_good);
-        assert_eq!(slots[1].rss_hash, 0);
-        assert_eq!(slots[1].fdir_mark, 0);
-        let (lro_frame, lro_meta) = io
-            .promote_rx_slot_with_metadata(slots[1].slot_token)
-            .unwrap()
-            .unwrap();
+        // Slot 1: LRO sentinel -> null data, len 0, promotes with `tcp_segment_size` preserved.
+        assert!(slots[1].data.is_null() && !slots[1].l3_good && !slots[1].l4_good);
+        assert_eq!((slots[1].len, slots[1].rss_hash, slots[1].fdir_mark), (0, 0, 0));
+        let (lro_frame, lro_meta) = io.promote_rx_slot_with_metadata(slots[1].slot_token).unwrap().unwrap();
         assert_eq!(lro_frame.len(), 54 + 2000);
         assert_eq!(lro_meta.tcp_segment_size, std::num::NonZeroU16::new(1000));
         io.release_rx_burst(2);
@@ -2576,123 +2415,30 @@ mod tests {
     #[test]
     fn short_header_satisfies_min_inline_mode_and_tx_retry_propagates_err_cqe_without_overcounting()
     {
-        use crate::{
-            cqe::{MLX5_CQE_REQ_ERR, build_err_cqe},
-            prm::InlineMode,
-            wqe::WqeEthSeg,
+        let sq_cfg = SqConfig {
+            sqn: 0x30,
+            sq_wqebbs: 16,
+            min_inline_mode: InlineMode::Ip, // 38 B minimum
+            tx_inline_max: 64,
+            empw_enabled: true,
+            tx_cqe_interval: 1,
+            ..Default::default()
         };
+        let (mut io, rings) = make_test_mlx5(Mlx5Config::default(), sq_cfg, false);
 
-        // 1. Short 14-byte Eth header with `InlineMode::Ip` (min_inl = 38 B) on both
-        //    `transmit_packet` (chunk SGE) and `transmit_fast_path_copy_staged`.
-        let rx_cq_buf = AlignedRegion::allocate_ring(64 * 64, HugepagePolicy::RegularOnly).unwrap();
-        let rx_cq_dbr = AlignedRegion::allocate_ring(4096, HugepagePolicy::RegularOnly).unwrap();
-        let tx_cq_buf = AlignedRegion::allocate_ring(64 * 64, HugepagePolicy::RegularOnly).unwrap();
-        let tx_cq_dbr = AlignedRegion::allocate_ring(4096, HugepagePolicy::RegularOnly).unwrap();
-        let rq_buf = AlignedRegion::allocate_ring(16 * DS_SIZE, HugepagePolicy::RegularOnly).unwrap();
-        let rq_dbr = AlignedRegion::allocate_ring(4096, HugepagePolicy::RegularOnly).unwrap();
-        let sq_buf =
-            AlignedRegion::allocate_ring(16 * WQEBB_SIZE, HugepagePolicy::RegularOnly).unwrap();
-        let sq_dbr = AlignedRegion::allocate_ring(4096, HugepagePolicy::RegularOnly).unwrap();
-        let bf_buf = AlignedRegion::allocate_ring(4096, HugepagePolicy::RegularOnly).unwrap();
-
-        let rx_cq = unsafe {
-            CqRing::new(
-                rx_cq_buf.as_mut_ptr(),
-                rx_cq_dbr.as_mut_ptr().cast(),
-                6,
-                CqeSize::Bytes64,
-                MiniCqeResFormat::Hash,
-            )
-        };
-        let tx_cq = unsafe {
-            CqRing::new(
-                tx_cq_buf.as_mut_ptr(),
-                tx_cq_dbr.as_mut_ptr().cast(),
-                6,
-                CqeSize::Bytes64,
-                MiniCqeResFormat::Hash,
-            )
-        };
-        let rx_pool = RegularRxPool::new(32, 2048, 0x1111, HugepagePolicy::RegularOnly).unwrap();
-        let mut rq =
-            unsafe { RegularRqRing::new(rq_buf.as_mut_ptr(), rq_dbr.as_mut_ptr().cast(), 16, rx_pool) };
-        rq.refill(16);
-        let sq = unsafe {
-            SqRing::new(
-                sq_buf.as_mut_ptr(),
-                sq_dbr.as_mut_ptr().cast(),
-                bf_buf.as_mut_ptr(),
-                SqConfig {
-                    sqn: 0x30,
-                    sq_wqebbs: 16,
-                    min_inline_mode: InlineMode::Ip, // 38 B minimum!
-                    tx_inline_max: 64,
-                    empw_enabled: true,
-                    tx_cqe_interval: 1,
-                    ..Default::default()
-                },
-            )
-        };
-        let tx_chunks =
-            Mlx5ChunkPool::new(4, 16 * 1024, 0x2222, HugepagePolicy::RegularOnly).unwrap();
-        let tx_bounce = TxBouncePool::new(8, 2048, 0x3333, HugepagePolicy::RegularOnly).unwrap();
-        let mut io = Mlx5::new(
-            rx_cq,
-            tx_cq,
-            RxQueueKind::Regular(rq),
-            sq,
-            tx_chunks,
-            tx_bounce,
-            Mlx5Config::default(),
-        );
-
+        // 1. Short 14-byte Eth header with `InlineMode::Ip` (min_inl = 38 B) on both paths.
         let short_hdr = [0x11u8; 14];
         let payload = vec![0x22u8; 200];
         let mut chunk_src = io.tx_chunk_source();
         let mut chunk = chunk_src.allocate().unwrap();
         chunk.append(&payload);
-        let chunk_slice = ntcp_io::ChunkSlice::new(&chunk, 0..payload.len()).unwrap();
-        let parts = [TxPart::Chunk(chunk_slice)];
-        let pkt = TxPacket {
-            header: &short_hdr,
-            payload: &parts,
-        };
-        assert_eq!(
-            io.transmit_packet(&pkt, TransmitRequest::default())
-                .unwrap(),
-            TxOutcome::Submitted
-        );
-        let bb0 = io.sq().last_wqe_start_bb();
-        let mut eth_bytes = [0u8; 16];
-        unsafe {
-            ptr::copy_nonoverlapping(
-                sq_buf.as_ptr().add((usize::from(bb0) & 15) * WQEBB_SIZE + 16),
-                eth_bytes.as_mut_ptr(),
-                16,
-            );
-        }
-        assert!(
-            WqeEthSeg::from_bytes(&eth_bytes).inline_hdr_sz() >= 38,
-            "transmit_packet must gather >= min_inline_bytes (38 B) into EthSeg"
-        );
+        let parts = [TxPart::Chunk(ntcp_io::ChunkSlice::new(&chunk, 0..payload.len()).unwrap())];
+        assert_eq!(io.transmit_packet(&TxPacket { header: &short_hdr, payload: &parts }, TransmitRequest::default()).unwrap(), TxOutcome::Submitted);
+        assert!(rings.sq_eth_seg(io.sq().last_wqe_start_bb()).inline_hdr_sz() >= 38);
 
-        assert_eq!(
-            io.transmit_fast_path_copy_staged(&short_hdr, &payload, FastPathTxFlags::default())
-                .unwrap(),
-            TxOutcome::Submitted
-        );
+        assert_eq!(io.transmit_fast_path_copy_staged(&short_hdr, &payload, FastPathTxFlags::default()).unwrap(), TxOutcome::Submitted);
         let bb1 = io.sq().last_wqe_start_bb();
-        unsafe {
-            ptr::copy_nonoverlapping(
-                sq_buf.as_ptr().add((usize::from(bb1) & 15) * WQEBB_SIZE + 16),
-                eth_bytes.as_mut_ptr(),
-                16,
-            );
-        }
-        assert!(
-            WqeEthSeg::from_bytes(&eth_bytes).inline_hdr_sz() >= 38,
-            "transmit_fast_path_copy_staged must gather >= min_inline_bytes (38 B) into EthSeg"
-        );
+        assert!(rings.sq_eth_seg(bb1).inline_hdr_sz() >= 38);
 
         // 2. Fill the 16-WQEBB SQ ring until `WouldBlock`: failed retry counts +1 (not +2).
         let small = [0x33u8; 64];
@@ -2704,37 +2450,16 @@ mod tests {
                 TxOutcome::Rejected => panic!("unexpected Rejected"),
             }
         }
-        assert_eq!(
-            io.tx_nombuf(),
-            1,
-            "a single WouldBlock call must increment tx_nombuf exactly once"
-        );
+        assert_eq!(io.tx_nombuf(), 1);
 
-        // 3. Complete the SQ ring cleanly -> next transmit recovers via retry with ZERO tx_nombuf bump!
-        unsafe {
-            ptr::write_volatile(
-                cqe64_ptr_at(tx_cq_buf.as_mut_ptr(), 0, CqeSize::Bytes64),
-                build_tx_cqe(0, last_bb, 0x30, 5000),
-            );
-        }
+        // 3. Complete the SQ ring cleanly -> next transmit recovers via retry with ZERO tx_nombuf bump.
+        rings.write_tx_cqe(0, build_tx_cqe(0, last_bb, 0x30, 5000));
         assert_eq!(io.transmit(&small).unwrap(), TxOutcome::Submitted);
-        assert_eq!(
-            io.tx_nombuf(),
-            1,
-            "recovered retry after reclaim must not increment tx_nombuf"
-        );
+        assert_eq!(io.tx_nombuf(), 1);
 
-        // 4. Fill SQ again, inject a hardware TX ERR CQE, and verify retry propagates Err!
+        // 4. Fill SQ again, inject a hardware TX ERR CQE, and verify retry propagates Err.
         while io.transmit(&small).unwrap() == TxOutcome::Submitted {}
-        unsafe {
-            ptr::write_volatile(
-                cqe64_ptr_at(tx_cq_buf.as_mut_ptr(), 1, CqeSize::Bytes64),
-                build_err_cqe(0, MLX5_CQE_REQ_ERR, 0x05, 0x77, 0x30, 0),
-            );
-        }
-        let err = io
-            .transmit(&small)
-            .expect_err("hardware TX error CQE during WouldBlock retry must propagate");
-        assert_eq!(err.kind(), io::ErrorKind::Other);
+        rings.write_tx_cqe(1, build_err_cqe(0, MLX5_CQE_REQ_ERR, 0x05, 0x77, 0x30, 0));
+        assert_eq!(io.transmit(&small).unwrap_err().kind(), io::ErrorKind::Other);
     }
 }

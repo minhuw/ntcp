@@ -25,13 +25,18 @@
 pub(crate) mod cqe;
 #[cfg(any(feature = "native", test))]
 pub(crate) mod dr;
-pub mod ffi;
+#[cfg(any(feature = "native", test))]
+#[cfg_attr(not(feature = "native"), allow(dead_code))]
+pub(crate) mod ffi;
 #[cfg(any(feature = "native", test))]
 pub(crate) mod host;
 pub(crate) mod native;
-pub mod prm;
+#[cfg_attr(not(feature = "native"), allow(dead_code))]
+pub(crate) mod prm;
 pub(crate) mod ring;
-pub mod sysfs;
+#[cfg(any(feature = "native", test))]
+#[cfg_attr(not(feature = "native"), allow(dead_code))]
+pub(crate) mod sysfs;
 pub(crate) mod wqe;
 
 #[cfg(test)]
@@ -49,9 +54,6 @@ pub use prm::{HcaCapabilities, PrmError};
 
 #[cfg(feature = "native")]
 pub use host::{Flow, HostedQueue, Port, QueueHandle};
-#[cfg(feature = "native")]
-#[doc(hidden)]
-pub use host::select_lro_timeout_usecs;
 
 use std::io;
 
