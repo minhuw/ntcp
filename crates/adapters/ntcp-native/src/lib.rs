@@ -11,6 +11,8 @@ pub mod gro;
 mod fast_path_tests;
 #[cfg(test)]
 mod handle_tests;
+#[cfg(test)]
+pub(crate) mod test_support;
 mod inbox;
 mod fast_path;
 mod shared;
