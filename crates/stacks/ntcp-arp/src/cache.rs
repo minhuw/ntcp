@@ -1,9 +1,4 @@
-// A bounded ARP resolution cache with Linux-style neighbour reachability
-// states (the RFC 4861 section 7.3.2 machine Linux applies to ARP too). It
-// performs no I/O: the embedding feeds it parsed packets and caller time,
-// polls control messages to transmit and reports their outcomes. Every table
-// is allocated fallibly at construction and never grows. Entries are keyed by
-// link and IPv4 address, so one cache can serve several Ethernet ports.
+// A bounded ARP resolution cache with Linux-style neighbour reachability states (the RFC 4861 section 7.3.2 machine Linux applies to ARP too).
 use alloc::vec::Vec;
 use core::net::Ipv4Addr;
 use ntcp_ethernet::BROADCAST;
@@ -96,12 +91,7 @@ pub enum Resolution {
 pub struct Mapping {
     pub mac: [u8; 6],
     pub state: ArpState,
-    /// Until this time (exclusive) no timer changes the entry and resolving
-    /// it changes nothing but its use: the REACHABLE expiry or the DELAY or
-    /// PROBE deadline; the given time for STALE, whose next resolution
-    /// starts DELAY; never (`u64::MAX`) for a permanent entry. Received
-    /// packets, confirmations and configuration are not foreseen; those
-    /// that alter or remove a mapping change `ArpCache::mapping_epoch`.
+    /// Until this time (exclusive) no timer changes the entry and resolving it changes nothing but its use: the REACHABLE expiry or the DELAY or PROBE deadline; the given time for STALE, whose next resolution starts DELAY; never (`u64::MAX`) for a permanent entry.
     pub until: u64,
 }
 
@@ -204,11 +194,7 @@ struct Entry<L> {
     // REACHABLE expiry, DELAY end, or for INCOMPLETE and PROBE when the
     // next request is due (or, once all were sent, failure).
     deadline: u64,
-    // Earliest time at which an upper-layer confirmation for a REACHABLE
-    // entry re-arms ReachableTime and draws fresh jitter; confirmations
-    // before this point leave the entry untouched (throttling CSPRNG and
-    // table writes to at most once per ~ReachableTime/2 while keeping
-    // Stale/Delay/Probe transitions immediate).
+    // Earliest time at which an upper-layer confirmation for a REACHABLE entry re-arms ReachableTime and draws fresh jitter; confirmations before this point leave the entry untouched (throttling CSPRNG and table writes to at most once per ~ReachableTime/2 while keeping Stale/Delay/Probe transitions immediate).
     confirm_after: u64,
     // Requests possibly or definitely submitted in INCOMPLETE or PROBE.
     sent: u8,
@@ -388,13 +374,7 @@ impl<L: Copy + Eq, T: Copy + PartialEq> ArpCache<L, T> {
         self.next_id
     }
 
-    /// A counter that changes whenever a mapping `resolve` returned may
-    /// change or stop being returned: a learned MAC replacing another, an
-    /// entry failed, removed or reclaimed, a permanent entry configured, an
-    /// address becoming answered by this cache, a link removed. Timers that
-    /// only age an entry (REACHABLE to STALE, DELAY to PROBE) leave it
-    /// alone; `Mapping::until` bounds those. An embedding that keeps
-    /// mappings outside the cache uses them while the epoch is unchanged.
+    /// A counter that changes whenever a mapping `resolve` returned may change or stop being returned: a learned MAC replacing another, an entry failed, removed or reclaimed, a permanent entry configured, an address becoming answered by this cache, a link removed.
     pub fn mapping_epoch(&self) -> u64 {
         self.epoch
     }
@@ -403,14 +383,7 @@ impl<L: Copy + Eq, T: Copy + PartialEq> ArpCache<L, T> {
         self.generation = self.generation.wrapping_add(1);
     }
 
-    /// The neighbour-state generation: a counter that changes whenever an
-    /// entry that is REACHABLE or PERMANENT (Linux's NUD_CONNECTED) leaves
-    /// that state, changes its MAC or is removed, and whenever
-    /// `mapping_epoch` changes. A mapping `connected` returned stays what
-    /// `resolve` returns while it is unchanged, so an embedding may send to
-    /// it without resolving, as Linux's neigh_output sends to a connected
-    /// entry by neigh_hh_output without touching it. Such sends leave the
-    /// entry's use time alone, which only orders STALE entries for reuse.
+    /// The neighbour-state generation: a counter that changes whenever an entry that is REACHABLE or PERMANENT (Linux's NUD_CONNECTED) leaves that state, changes its MAC or is removed, and whenever `mapping_epoch` changes.
     pub fn neighbor_generation(&self) -> u64 {
         self.generation
     }
@@ -681,12 +654,7 @@ impl<L: Copy + Eq, T: Copy + PartialEq> ArpCache<L, T> {
         })
     }
 
-    // A slot for a new entry: a free one, else the STALE entry used longest
-    // ago with no held output. A STALE entry is idle (its next use starts
-    // DELAY), so reclaiming it costs at most a new resolution, while active
-    // entries (INCOMPLETE, REACHABLE, DELAY, PROBE), permanent ones and
-    // entries owing held output stay pinned; their exhaustion is
-    // backpressure.
+    // A slot for a new entry: a free one, else the STALE entry used longest ago with no held output.
     fn vacancy(&self) -> Option<usize> {
         if let Some(slot) = self.entries.iter().position(Option::is_none) {
             return Some(slot);
@@ -745,12 +713,7 @@ impl<L: Copy + Eq, T: Copy + PartialEq> ArpCache<L, T> {
         );
     }
 
-    // Reachability is confirmed on `link`: a fresh ReachableTime is drawn
-    // (Linux re-randomizes it periodically; every confirmation re-arm
-    // satisfies that), returning the REACHABLE deadline and the earliest time
-    // another upper-layer confirmation will re-arm it. The renewal threshold
-    // is at least `delay_first_probe` so callers that defer confirmations
-    // until `deadline - delay_first_probe` always trigger a refresh.
+    // Reachability is confirmed on `link`: a fresh ReachableTime is drawn (Linux re-randomizes it periodically; every confirmation re-arm satisfies that), returning the REACHABLE deadline and the earliest time another upper-layer confirmation will re-arm it.
     fn confirmation(
         &mut self,
         link: L,
@@ -773,15 +736,7 @@ impl<L: Copy + Eq, T: Copy + PartialEq> ArpCache<L, T> {
         Ok((deadline, confirm_after))
     }
 
-    /// An upper-layer reachability confirmation (Linux dst_confirm; RFC
-    /// 4861 section 7.3.1): forward progress through the neighbour by a
-    /// packet submitted at `carried_at`. It never resolves INCOMPLETE,
-    /// leaves permanent entries alone, and confirms nothing when the
-    /// mapping has changed since: the packet went to another MAC.
-    ///
-    /// When the entry is already REACHABLE and well within its current
-    /// ReachableTime (`now < confirm_after`), the confirmation succeeds
-    /// without re-drawing jitter or updating the deadline.
+    /// An upper-layer reachability confirmation (Linux dst_confirm; RFC 4861 section 7.3.1): forward progress through the neighbour by a packet submitted at `carried_at`.
     pub fn confirm(
         &mut self,
         link: L,
@@ -812,12 +767,7 @@ impl<L: Copy + Eq, T: Copy + PartialEq> ArpCache<L, T> {
 
     // Egress.
 
-    /// The disposition of output `tag` for `address` on `link`. A usable
-    /// mapping is returned (the first use of a STALE one starts DELAY);
-    /// otherwise the tag is held (once, however often it is retried), its
-    /// slot reserved before an INCOMPLETE entry is created, so exhaustion
-    /// of either is backpressure (`Error::Capacity`) that leaves nothing
-    /// behind.
+    /// The disposition of output `tag` for `address` on `link`.
     pub fn resolve(
         &mut self,
         link: L,
@@ -959,9 +909,6 @@ impl<L: Copy + Eq, T: Copy + PartialEq> ArpCache<L, T> {
     // Ingress.
 
     /// A parsed ARP packet received on `link` (RFC 826 "Packet Reception").
-    /// A reply answering this node's outstanding request draws a new
-    /// ReachableTime from `random`; when that fails, nothing changes and
-    /// the error is returned.
     pub fn receive(
         &mut self,
         link: L,
@@ -982,10 +929,7 @@ impl<L: Copy + Eq, T: Copy + PartialEq> ArpCache<L, T> {
         });
         let sender = arp.sender_ip;
         if sender.is_unspecified() {
-            // An RFC 5227 probe: its sender has no address to learn. A
-            // probe for a local address is answered (as Linux does), so
-            // the prober finds the address in use; published addresses
-            // are not defended.
+            // An RFC 5227 probe: its sender has no address to learn.
             if arp.operation == Operation::Request && target == Some(AddressKind::Local) {
                 self.answer(link, interface.mac, arp, now);
             }
@@ -1033,11 +977,7 @@ impl<L: Copy + Eq, T: Copy + PartialEq> ArpCache<L, T> {
         //# Notice that the <protocol type, sender protocol address, sender
         //# hardware address> triplet is merged into the table before the
         //# opcode is looked at.
-        //
-        // Permanent entries are configuration, never merged (Linux
-        // NUD_PERMANENT). A changed mapping is unconfirmed (STALE); an
-        // unchanged one keeps its state, unless the packet answers this
-        // node's request, which confirms it (REACHABLE).
+        // Permanent entries are configuration, never merged (Linux NUD_PERMANENT).
         if let Some(slot) = found {
             let mut e = self.entries[slot].unwrap();
             if e.state != ArpState::Permanent {
@@ -1066,12 +1006,7 @@ impl<L: Copy + Eq, T: Copy + PartialEq> ArpCache<L, T> {
         let Some(kind) = target else {
             return Ok(());
         };
-        // Only a request for an answered address adds its sender (STALE, as
-        // Linux neigh_event_ns), since this node will likely talk back. A
-        // reply or gratuitous announcement from an uncached sender adds
-        // nothing (Linux arp_accept=0): it could fill the table with
-        // mappings nobody asked for. Without a free or reclaimable entry
-        // nothing is learned; the mapping is resolved on first use.
+        // Only a request for an answered address adds its sender (STALE, as Linux neigh_event_ns), since this node will likely talk back.
         if arp.operation != Operation::Request {
             return Ok(());
         }
@@ -1148,11 +1083,7 @@ impl<L: Copy + Eq, T: Copy + PartialEq> ArpCache<L, T> {
 
     // Control output.
 
-    /// The next control message for `link` due at `now`: queued replies
-    /// first, then broadcast requests and unicast probes. Polling changes
-    /// nothing; `complete` applies the backend's outcome, so requests to one
-    /// destination stay spaced by RetransTimer however often this is
-    /// polled.
+    /// The next control message for `link` due at `now`: queued replies first, then broadcast requests and unicast probes.
     pub fn next_control(&self, link: L, now: u64) -> Option<(Control<L>, ControlToken)> {
         let interface = self.interface(link)?;
         for slot in self.queued.iter() {
@@ -1227,10 +1158,7 @@ impl<L: Copy + Eq, T: Copy + PartialEq> ArpCache<L, T> {
     //# ARP Request for the same IP address, at a high rate) MUST be
     //# included.  The recommended maximum rate is 1 per second per
     //# destination.
-    //
-    // Each possibly submitted request to a destination defers its next one
-    // by RetransTimer (1 s by default), and only `next_control` originates
-    // requests.
+    // Each possibly submitted request to a destination defers its next one by RetransTimer (1 s by default), and only `next_control` originates requests.
     pub fn complete(&mut self, token: ControlToken, outcome: ControlOutcome, now: u64) {
         match token.0 {
             Token::Reply { slot, id } => {
@@ -1266,11 +1194,7 @@ impl<L: Copy + Eq, T: Copy + PartialEq> ArpCache<L, T> {
 
     // Caller-time service.
 
-    /// Apply every timer due at `now`: REACHABLE to STALE after
-    /// ReachableTime, DELAY to PROBE after DELAY_FIRST_PROBE, and failure a
-    /// full RetransTimer after the final request or probe. On a link without
-    /// a local address, which can send no request, a due resolution or
-    /// validation fails at once instead.
+    /// Apply every timer due at `now`: REACHABLE to STALE after ReachableTime, DELAY to PROBE after DELAY_FIRST_PROBE, and failure a full RetransTimer after the final request or probe.
     //= https://www.rfc-editor.org/rfc/rfc1122#section-2.3.2.1
     //# An implementation of the Address Resolution Protocol (ARP)
     //# [LINK:2] MUST provide a mechanism to flush out-of-date cache

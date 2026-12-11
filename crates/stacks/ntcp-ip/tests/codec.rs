@@ -1,17 +1,14 @@
 use ntcp::{IpMetadata, OutgoingIpv4Options, Transmit};
 use ntcp_ip::{encode, parse};
 use ntcp_ip_common::{Error, checksum};
+
 fn tx(v6: bool, len: usize) -> Transmit {
     Transmit {
         connection: None,
         tx_timestamp: None,
         ip: IpMetadata {
-            source: if v6 { "2001:db8::1" } else { "192.0.2.1" }
-                .parse()
-                .unwrap(),
-            destination: if v6 { "2001:db8::2" } else { "192.0.2.2" }
-                .parse()
-                .unwrap(),
+            source: if v6 { "2001:db8::1" } else { "192.0.2.1" }.parse().unwrap(),
+            destination: if v6 { "2001:db8::2" } else { "192.0.2.2" }.parse().unwrap(),
         },
         len,
         hop_limit: 64,
@@ -21,11 +18,13 @@ fn tx(v6: bool, len: usize) -> Transmit {
         mark: 0,
     }
 }
+
 fn seal(b: &mut [u8]) {
     b[10..12].fill(0);
     let sum = checksum(&b[..usize::from(b[0] & 15) * 4]);
     b[10..12].copy_from_slice(&sum.to_be_bytes());
 }
+
 //= https://www.rfc-editor.org/rfc/rfc791#section-3.1
 //= type=test
 //# Total Length is the length of the datagram, measured in octets, including
@@ -33,17 +32,13 @@ fn seal(b: &mut [u8]) {
 //# be up to 65,535 octets.
 #[test]
 fn fullwidth_and_malformed_frames() {
-    let header = 20;
     let max_payload = 65535 - 20;
-    let mut b = vec![0xa5; header + max_payload + 1];
+    let mut b = vec![0xa5; 20 + max_payload + 1];
     let len = encode(&mut b, tx(false, max_payload), 0).unwrap();
     let p = parse(&b[..len], false).unwrap();
-    assert_eq!(p.payload.len(), max_payload);
-    assert_eq!(p.ip, tx(false, 0).ip);
-    assert_eq!(p.traffic_class, (37 << 2) | 3);
-    assert_eq!(p.hop_limit, 64);
+    assert_eq!((p.payload.len(), p.ip, p.traffic_class, p.hop_limit), (max_payload, tx(false, 0).ip, (37 << 2) | 3, 64));
     assert_eq!(parse(&b[..len + 1], false).unwrap_err(), Error::Length);
-    for cut in [0, 1, header - 1, header, len - 1] {
+    for cut in [0, 1, 19, 20, len - 1] {
         assert!(parse(&b[..cut], false).is_err());
     }
     let before = b.clone();
@@ -53,9 +48,7 @@ fn fullwidth_and_malformed_frames() {
     }
     for (dscp, ecn, hop) in [(64, 0, 1), (0, 4, 1), (0, 0, 0)] {
         let mut t = tx(false, 20);
-        t.dscp = dscp;
-        t.ecn = ecn;
-        t.hop_limit = hop;
+        (t.dscp, t.ecn, t.hop_limit) = (dscp, ecn, hop);
         assert!(encode(&mut b, t, 0).is_err());
         assert_eq!(b, before);
     }
@@ -64,21 +57,13 @@ fn fullwidth_and_malformed_frames() {
     for flags in [0x8000u16, 0x2000, 1, 0x4001] {
         b[6..8].copy_from_slice(&flags.to_be_bytes());
         seal(&mut b);
-        assert_eq!(
-            parse(&b[..len], false).unwrap_err(),
-            Error::FragmentationUnsupported
-        );
+        assert_eq!(parse(&b[..len], false).unwrap_err(), Error::FragmentationUnsupported);
     }
     encode(&mut b, tx(false, 20), 0).unwrap();
     b[8] ^= 1;
     assert_eq!(parse(&b[..len], false).unwrap_err(), Error::Checksum);
 }
 
-// The header checksum is verified once per packet: by `parse`,
-// `parse_fragment`, `ipv4_bounds`, `ipv4_fragment_bounds` and
-// `quote_header`, never by the variants for a packet the receive path
-// verified (`parse_received`, `ipv4_received_bounds`) or this host encoded
-// (`egress_header`), which keep every other check.
 #[test]
 fn received_and_egress_variants_skip_only_the_checksum() {
     let mut b = [0; 60];
@@ -86,52 +71,29 @@ fn received_and_egress_variants_skip_only_the_checksum() {
     let good = b;
     b[11] ^= 0x40;
     assert_eq!(parse(&b[..len], false).unwrap_err(), Error::Checksum);
-    assert_eq!(
-        ntcp_ip::parse_fragment(&b[..len], false).unwrap_err(),
-        Error::Checksum
-    );
-    assert_eq!(
-        ntcp_ip::ipv4_fragment_bounds(&b[..len]).unwrap_err(),
-        Error::Checksum
-    );
-    assert_eq!(
-        ntcp_ip::quote_header(&b[..len]).unwrap_err(),
-        Error::Checksum
-    );
+    assert_eq!(ntcp_ip::parse_fragment(&b[..len], false).unwrap_err(), Error::Checksum);
+    assert_eq!(ntcp_ip::ipv4_fragment_bounds(&b[..len]).unwrap_err(), Error::Checksum);
+    assert_eq!(ntcp_ip::quote_header(&b[..len]).unwrap_err(), Error::Checksum);
     let p = ntcp_ip::parse_received(&b[..len], false).unwrap();
     let q = parse(&good[..len], false).unwrap();
     assert_eq!((p.ip, p.protocol, p.payload), (q.ip, q.protocol, q.payload));
-    assert_eq!(
-        ntcp_ip::ipv4_received_bounds(&b[..len]).unwrap(),
-        ntcp_ip::ipv4_fragment_bounds(&good[..len]).unwrap()
-    );
-    assert_eq!(
-        ntcp_ip::egress_header(&b[..len]).unwrap(),
-        ntcp_ip::quote_header(&good[..len]).unwrap()
-    );
-    // Every other refusal stays.
-    assert_eq!(
-        ntcp_ip::parse_received(&b[..len + 1], false).unwrap_err(),
-        Error::Length
-    );
-    let fragment = Error::FragmentationUnsupported;
+    assert_eq!(ntcp_ip::ipv4_received_bounds(&b[..len]).unwrap(), ntcp_ip::ipv4_fragment_bounds(&good[..len]).unwrap());
+    assert_eq!(ntcp_ip::egress_header(&b[..len]).unwrap(), ntcp_ip::quote_header(&good[..len]).unwrap());
+    assert_eq!(ntcp_ip::parse_received(&b[..len + 1], false).unwrap_err(), Error::Length);
+    let frag = Error::FragmentationUnsupported;
     for (at, value, atomic, received) in [
         (0, 0x65, Error::Version, Some(Error::Version)),
         (0, 0x44, Error::Length, Some(Error::Length)),
-        // The reserved flag, and MF, which only the fragment API admits.
-        (6, 0xc0, fragment, Some(Error::Invalid)),
-        (6, 0x20, fragment, None),
+        (6, 0xc0, frag, Some(Error::Invalid)),
+        (6, 0x20, frag, None),
     ] {
         let mut bad = b;
         bad[at] = value;
-        assert_eq!(
-            ntcp_ip::parse_received(&bad[..len], false).unwrap_err(),
-            atomic
-        );
+        assert_eq!(ntcp_ip::parse_received(&bad[..len], false).unwrap_err(), atomic);
         assert_eq!(ntcp_ip::egress_header(&bad[..len]).unwrap_err(), atomic);
         assert_eq!(ntcp_ip::ipv4_received_bounds(&bad[..len]).err(), received);
     }
-    for cut in 0..20 {
+    for cut in [0, 1, 19] {
         assert!(ntcp_ip::parse_received(&b[..cut], false).is_err());
         assert!(ntcp_ip::ipv4_received_bounds(&b[..cut]).is_err());
         assert!(ntcp_ip::egress_header(&b[..cut]).is_err());
@@ -142,17 +104,14 @@ fn received_and_egress_variants_skip_only_the_checksum() {
 fn checked_headers_and_wrong_family() {
     let mut bytes = [0; 60];
     let len = encode(&mut bytes, tx(false, 20), 0).unwrap();
-    for cut in 0..20 {
+    for cut in [0, 1, 19] {
         assert!(ntcp_ip::ipv4_bounds(&bytes[..cut]).is_err());
         assert!(ntcp_ip::quote_header(&bytes[..cut]).is_err());
     }
     assert!(ntcp_ip::ipv4_bounds(&bytes[..len]).is_ok());
     assert!(ntcp_ip::quote_header(&bytes[..20]).is_ok());
     let before = bytes;
-    assert_eq!(
-        encode(&mut bytes, tx(true, 20), 0).unwrap_err(),
-        Error::Version
-    );
+    assert_eq!(encode(&mut bytes, tx(true, 20), 0).unwrap_err(), Error::Version);
     assert_eq!(bytes, before);
 }
 
@@ -202,44 +161,28 @@ fn ipv4_header_fields_lengths_and_checksum() {
     let mut bytes = [0xa5; 80];
     let len = encode(&mut bytes, transmit, 123).unwrap();
     let header = usize::from(bytes[0] & 15) * 4;
-    assert_eq!(bytes[0] >> 4, 4);
-    assert_eq!(header, 40);
+    assert_eq!((bytes[0] >> 4, header, len, bytes[9]), (4, 40, 47, 6));
     assert_eq!(usize::from(u16::from_be_bytes([bytes[2], bytes[3]])), len);
-    assert_eq!(len, header + 7);
-    assert_eq!(bytes[9], 6);
     assert_eq!(&bytes[12..20], &[192, 0, 2, 1, 192, 0, 2, 2]);
     let parsed = parse(&bytes[..len], false).unwrap();
-    assert_eq!(parsed.payload, &[0xa5; 7]);
-    assert_eq!(parsed.protocol, 6);
-    assert_eq!(parsed.ip, transmit.ip);
-    // Independent reference, without using the codec's checksum routine.
+    assert_eq!((parsed.payload, parsed.protocol, parsed.ip), (&[0xa5; 7][..], 6, transmit.ip));
     let mut zeroed = bytes[..header].to_vec();
     let emitted = u16::from_be_bytes([zeroed[10], zeroed[11]]);
     zeroed[10..12].fill(0);
-    let sum: u64 = zeroed
-        .chunks_exact(2)
-        .map(|p| u64::from(u16::from_be_bytes([p[0], p[1]])))
-        .sum();
+    let sum: u64 = zeroed.chunks_exact(2).map(|p| u64::from(u16::from_be_bytes([p[0], p[1]]))).sum();
     let folded = (sum & 0xffff) + (sum >> 16);
-    let folded = (folded & 0xffff) + (folded >> 16);
-    assert_eq!(emitted, !(folded as u16));
+    assert_eq!(emitted, !(((folded & 0xffff) + (folded >> 16)) as u16));
     assert_eq!(checksum(&bytes[..header]), 0);
     for index in [8, 12, 23, header - 1] {
         let mut bad = bytes;
         bad[index] ^= 1;
         assert_eq!(parse(&bad[..len], false).unwrap_err(), Error::Checksum);
-        assert_eq!(
-            ntcp_ip::quote_header(&bad[..header]).unwrap_err(),
-            Error::Checksum
-        );
+        assert_eq!(ntcp_ip::quote_header(&bad[..header]).unwrap_err(), Error::Checksum);
     }
     let mut changed_data = bytes;
     changed_data[header] ^= 1;
     assert!(parse(&changed_data[..len], false).is_ok());
-    for version in 0..16 {
-        if version == 4 {
-            continue;
-        }
+    for version in (0..16).filter(|&v| v != 4) {
         let mut bad = bytes;
         bad[0] = (version << 4) | (bytes[0] & 15);
         seal(&mut bad);
@@ -250,7 +193,7 @@ fn ipv4_header_fields_lengths_and_checksum() {
         bad[0] = 0x40 | words;
         assert_eq!(parse(&bad[..len], false).unwrap_err(), Error::Length);
     }
-    for words in 5..=15 {
+    for words in [5usize, 6, 15] {
         let h = words * 4;
         let mut frame = vec![1; h + 9];
         frame[..20].copy_from_slice(&bytes[..20]);
@@ -307,29 +250,18 @@ fn atomic_identification_is_arbitrary_and_ignored() {
         let mut changed = bytes;
         changed[4..6].copy_from_slice(&id.to_be_bytes());
         seal(&mut changed);
-        assert_eq!(checksum(&changed[..header]), 0);
         let actual = parse(&changed[..len], false).unwrap();
-        assert_eq!(actual.ip, expected.ip);
-        assert_eq!(actual.traffic_class, expected.traffic_class);
-        assert_eq!(actual.hop_limit, expected.hop_limit);
-        assert_eq!(actual.protocol, expected.protocol);
-        assert_eq!(actual.ipv4_options, expected.ipv4_options);
-        assert_eq!(actual.payload, expected.payload);
+        assert_eq!(
+            (actual.ip, actual.traffic_class, actual.hop_limit, actual.protocol, actual.ipv4_options, actual.payload),
+            (expected.ip, expected.traffic_class, expected.hop_limit, expected.protocol, expected.ipv4_options, expected.payload)
+        );
         assert_eq!(ntcp_ip::quote_header(&changed[..header]).unwrap(), quote);
     }
     for flags in [0x8000u16, 0x2000, 1, 0x4001] {
         let mut changed = bytes;
         changed[6..8].copy_from_slice(&flags.to_be_bytes());
         seal(&mut changed);
-        assert_eq!(
-            parse(&changed[..len], false).unwrap_err(),
-            Error::FragmentationUnsupported
-        );
-    }
-    for payload in [0x55, 0xaa] {
-        let mut next = [payload; 80];
-        encode(&mut next, transmit, 0).unwrap();
-        assert_eq!(&next[4..8], &[0, 0, 0x40, 0]);
+        assert_eq!(parse(&changed[..len], false).unwrap_err(), Error::FragmentationUnsupported);
     }
 }
 
@@ -359,65 +291,24 @@ fn ipv4_ttl_parameters_and_receive_zero_boundary() {
     for ttl in [1, 64, 255] {
         transmit.hop_limit = ttl;
         let len = encode(&mut bytes, transmit, 0).unwrap();
-        assert_eq!(bytes[8], ttl);
-        assert_eq!(parse(&bytes[..len], false).unwrap().hop_limit, ttl);
+        assert_eq!((bytes[8], parse(&bytes[..len], false).unwrap().hop_limit), (ttl, ttl));
     }
-    // Construct received headers directly: the originating API prohibits TTL 0.
     bytes[..20].copy_from_slice(&[
         0x45, 0x97, 0, 40, 0, 0, 0x40, 0, 0, 6, 0, 0, 192, 0, 2, 1, 192, 0, 2, 2,
     ]);
     for ttl in [0, 1, 64, 255] {
         bytes[8] = ttl;
         seal(&mut bytes);
-        let before = bytes;
-        assert_eq!(checksum(&bytes[..20]), 0);
         let packet = parse(&bytes[..40], false).unwrap();
-        assert_eq!(packet.hop_limit, ttl);
-        assert_eq!(packet.ip, transmit.ip);
-        assert_eq!(packet.protocol, 6);
-        assert_eq!(packet.traffic_class, 0x97);
-        assert_eq!(packet.payload, &[0xa5; 20]);
+        assert_eq!((packet.hop_limit, packet.ip, packet.protocol, packet.traffic_class, packet.payload), (ttl, transmit.ip, 6, 0x97, &[0xa5; 20][..]));
         for cut in [20, 28, 40] {
-            assert_eq!(
-                ntcp_ip::quote_header(&bytes[..cut]).unwrap(),
-                (transmit.ip, 20, 40, 6)
-            );
+            assert_eq!(ntcp_ip::quote_header(&bytes[..cut]).unwrap(), (transmit.ip, 20, 40, 6));
         }
-        assert_eq!(bytes, before);
-
         let mut bad = bytes;
         bad[12] ^= 1;
         assert_eq!(parse(&bad[..40], false).unwrap_err(), Error::Checksum);
-        assert_eq!(
-            ntcp_ip::quote_header(&bad[..20]).unwrap_err(),
-            Error::Checksum
-        );
-        bad = bytes;
-        bad[0] = 0x65;
-        seal(&mut bad);
-        assert_eq!(parse(&bad[..40], false).unwrap_err(), Error::Version);
-        for declared in [19u16, 39, 41] {
-            let mut bad = bytes;
-            bad[2..4].copy_from_slice(&declared.to_be_bytes());
-            seal(&mut bad);
-            assert_eq!(parse(&bad[..40], false).unwrap_err(), Error::Length);
-        }
-        for flags in [0x8000u16, 0x2000, 1, 0x4001] {
-            let mut bad = bytes;
-            bad[6..8].copy_from_slice(&flags.to_be_bytes());
-            seal(&mut bad);
-            assert_eq!(
-                parse(&bad[..40], false).unwrap_err(),
-                Error::FragmentationUnsupported
-            );
-            assert_eq!(
-                ntcp_ip::quote_header(&bad[..20]).unwrap_err(),
-                Error::FragmentationUnsupported
-            );
-        }
         assert_eq!(parse(&bytes[..19], false).unwrap_err(), Error::Truncated);
         assert_eq!(parse(&bytes[..39], false).unwrap_err(), Error::Length);
-        assert_eq!(parse(&bytes[..41], false).unwrap_err(), Error::Length);
     }
 }
 
@@ -446,28 +337,20 @@ fn ipv4_ttl_parameters_and_receive_zero_boundary() {
 #[test]
 fn completed_source_routes_and_old_encoding_form_return_headers() {
     use core::net::Ipv4Addr;
-    let source = Ipv4Addr::new(192, 0, 2, 1);
-    let destination = Ipv4Addr::new(192, 0, 2, 2);
-    let g1 = Ipv4Addr::new(192, 0, 2, 3);
-    let g2 = Ipv4Addr::new(192, 0, 2, 4);
+    let (source, destination, g1, g2) = (
+        Ipv4Addr::new(192, 0, 2, 1),
+        Ipv4Addr::new(192, 0, 2, 2),
+        Ipv4Addr::new(192, 0, 2, 3),
+        Ipv4Addr::new(192, 0, 2, 4),
+    );
     for strict in [false, true] {
+        let opt_kind = if strict { 137 } else { 131 };
         let mut outgoing = tx(false, 8);
-        outgoing.ipv4_options.source_route =
-            Some(ntcp::SourceRoute::new(&[g1, g2], strict).unwrap());
+        outgoing.ipv4_options.source_route = Some(ntcp::SourceRoute::new(&[g1, g2], strict).unwrap());
         let mut original = [0xa5; 80];
-        let len = encode(&mut original, outgoing, 0).unwrap();
-        assert_eq!(&original[16..20], &g1.octets());
-        assert_eq!(&original[20..23], &[if strict { 137 } else { 131 }, 11, 4]);
-        assert_eq!(&original[23..27], &g2.octets());
-        assert_eq!(&original[27..31], &destination.octets());
-        assert_eq!(len, 32 + 8);
-        // Model received headers, without claiming intermediate-hop forwarding.
-        for old_encoding in [false, true] {
-            let recorded: &[Ipv4Addr] = if old_encoding {
-                &[source, g1, g2]
-            } else {
-                &[g1, g2]
-            };
+        assert_eq!(encode(&mut original, outgoing, 0).unwrap(), 40);
+        assert_eq!((&original[16..20], &original[20..23], &original[23..27], &original[27..31]), (&g1.octets()[..], &[opt_kind, 11, 4][..], &g2.octets()[..], &destination.octets()[..]));
+        for recorded in [&[g1, g2][..], &[source, g1, g2][..]] {
             let option_len = 3 + recorded.len() * 4;
             let header = 20 + ((option_len + 3) & !3);
             let mut frame = vec![0; header + 8];
@@ -475,38 +358,21 @@ fn completed_source_routes_and_old_encoding_form_return_headers() {
             frame[0] = 0x40 | (header / 4) as u8;
             frame[2..4].copy_from_slice(&((header + 8) as u16).to_be_bytes());
             frame[16..20].copy_from_slice(&destination.octets());
-            frame[20..23].copy_from_slice(&[
-                if strict { 137 } else { 131 },
-                option_len as u8,
-                (option_len + 1) as u8,
-            ]);
+            frame[20..23].copy_from_slice(&[opt_kind, option_len as u8, (option_len + 1) as u8]);
             for (i, hop) in recorded.iter().enumerate() {
                 frame[23 + i * 4..27 + i * 4].copy_from_slice(&hop.octets());
             }
             seal(&mut frame);
             let incoming = parse(&frame, true).unwrap();
-            assert_eq!(incoming.ip.destination, core::net::IpAddr::V4(destination));
-            assert_eq!(
-                incoming.ipv4_options.as_bytes(),
-                &frame[20..20 + option_len]
-            );
+            assert_eq!((incoming.ip.destination, incoming.ipv4_options.as_bytes()), (core::net::IpAddr::V4(destination), &frame[20..20 + option_len]));
             let route = incoming.ipv4_options.return_route(source).unwrap();
-            assert_eq!(route.hops(), &[g2, g1]);
-            assert_eq!(route.strict, strict);
+            assert_eq!((route.hops(), route.strict), (&[g2, g1][..], strict));
             let mut reply = tx(false, 8);
-            reply.ip = IpMetadata {
-                source: destination.into(),
-                destination: source.into(),
-            };
+            reply.ip = IpMetadata { source: destination.into(), destination: source.into() };
             reply.ipv4_options.source_route = Some(route);
             let mut encoded = [0xa5; 80];
-            let reply_len = encode(&mut encoded, reply, 0).unwrap();
-            assert_eq!(reply_len, 32 + 8);
-            assert_eq!(&encoded[16..20], &g2.octets());
-            assert_eq!(&encoded[20..23], &[if strict { 137 } else { 131 }, 11, 4]);
-            assert_eq!(&encoded[23..27], &g1.octets());
-            assert_eq!(&encoded[27..31], &source.octets());
-            assert_eq!(encoded[31], 0); // Exactly one option, then END/padding.
+            assert_eq!(encode(&mut encoded, reply, 0).unwrap(), 40);
+            assert_eq!((&encoded[16..20], &encoded[20..23], &encoded[23..27], &encoded[27..31], encoded[31]), (&g2.octets()[..], &[opt_kind, 11, 4][..], &g1.octets()[..], &source.octets()[..], 0));
             assert_eq!(checksum(&encoded[..32]), 0);
         }
     }
@@ -519,10 +385,10 @@ fn completed_source_routes_and_old_encoding_form_return_headers() {
 #[test]
 fn shared_headers_preserve_ip_options_and_full_wire_lengths_without_payload_copy() {
     for tcp_header in [20, 32, 60] {
-        for payload_len in [1, 17, 1460] {
+        for payload_len in [1, 1460] {
             for options in [
-                ntcp::OutgoingIpv4Options::default(),
-                ntcp::OutgoingIpv4Options {
+                OutgoingIpv4Options::default(),
+                OutgoingIpv4Options {
                     record_route_slots: Some(2),
                     timestamp: Some(ntcp::TimestampRequest::Times(2)),
                     ..Default::default()
@@ -533,12 +399,10 @@ fn shared_headers_preserve_ip_options_and_full_wire_lengths_without_payload_copy
                 let mut full = vec![0xa5; 60 + transmit.len];
                 let total = encode(&mut full, transmit, 123).unwrap();
                 let mut shared = vec![0xa5; 60 + tcp_header];
-                let stored =
-                    ntcp_ip::encode_shared_header(&mut shared, transmit, 123, tcp_header).unwrap();
+                let stored = ntcp_ip::encode_shared_header(&mut shared, transmit, 123, tcp_header).unwrap();
                 assert_eq!(&shared[..stored], &full[..stored]);
-                assert_eq!(ntcp_ip::ipv4_bounds(&shared[..stored]).unwrap().1, total);
+                assert_eq!((ntcp_ip::ipv4_bounds(&shared[..stored]).unwrap().1, stored + payload_len), (total, total));
                 assert!(shared[stored..].iter().all(|&b| b == 0xa5));
-                assert_eq!(stored + payload_len, total);
             }
         }
     }

@@ -20,66 +20,32 @@ fn with_options(frame: &mut Vec<u8>, options: &[u8]) {
 //# options that they understand and silently ignore the others.
 #[test]
 fn checksummed_frames_carry_opaque_options_through_tcp_handshake_and_data() {
+    let local = "192.0.2.1:1234".parse().unwrap();
+    let remote = "192.0.2.2:8080".parse().unwrap();
+    let max40 = [158u8, 40, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255];
     for enabled in [false, true] {
-        for unknown in [
-            &[30, 2, 158, 3, 255, 1, 0, 255][..],
-            &[
-                158, 40, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0,
-                255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255,
-            ][..],
-        ] {
-            let config = EndpointConfig {
-                ipv4_options_enabled: enabled,
-                ..Default::default()
-            };
-            let mut client = Endpoint::new(config.clone(), [1; 32], 0, |_| true).unwrap();
-            let mut server = Endpoint::new(config, [2; 32], 0, |_| true).unwrap();
-            let local = "192.0.2.1:1234".parse().unwrap();
-            let remote = "192.0.2.2:8080".parse().unwrap();
+        for unknown in [&[7, 7, 4, 0, 0, 0, 0, 1, 68, 8, 5, 0, 0, 0, 0, 0, 30, 2, 158, 3, 255, 1, 0, 255][..], &max40[..]] {
+            let cfg = EndpointConfig { ipv4_options_enabled: enabled, ..Default::default() };
+            let mut client = Endpoint::new(cfg.clone(), [1; 32], 0, |_| true).unwrap();
+            let mut server = Endpoint::new(cfg, [2; 32], 0, |_| true).unwrap();
             let listener = server.listen(remote, 1).unwrap();
             let id = client.connect(0, local, remote).unwrap();
-            let mut raw = unknown.to_vec();
-            // Record Route and Timestamp are retained metadata in both profiles.
-            if raw.len() < 32 {
-                raw.splice(0..0, [7, 7, 4, 0, 0, 0, 0, 1, 68, 8, 5, 0, 0, 0, 0, 0]);
-            }
-            let expected = Ipv4Options::parse(&raw, false).unwrap();
+            let expected = Ipv4Options::parse(unknown, false).unwrap();
             let transfer = |from: &mut Endpoint, to: &mut Endpoint, opaque: bool| {
                 let mut frame = vec![0; 1500];
-                let tx = from
-                    .poll_transmit(0, &mut frame[20..], 32)
-                    .unwrap()
-                    .packet
-                    .unwrap();
+                let tx = from.poll_transmit(0, &mut frame[20..], 32).unwrap().packet.unwrap();
                 assert_eq!(tx.ipv4_options, OutgoingIpv4Options::default());
                 let len = encode(&mut frame, tx, 0).unwrap();
                 frame.truncate(len);
-                assert_eq!(
-                    frame[0], 0x45,
-                    "incoming metadata does not add outgoing bytes"
-                );
+                assert_eq!(frame[0], 0x45);
                 if opaque {
-                    with_options(&mut frame, &raw);
+                    with_options(&mut frame, unknown);
                 }
                 let packet = parse(&frame, false).unwrap();
                 assert!(ntcp::wire::parse(packet.ip, packet.payload).is_ok());
+                assert_eq!(packet.ipv4_options, if opaque { expected } else { Ipv4Options::default() });
                 assert_eq!(
-                    packet.ipv4_options,
-                    if opaque {
-                        expected
-                    } else {
-                        Ipv4Options::default()
-                    }
-                );
-                assert_eq!(
-                    to.input_with_ipv4_options(
-                        0,
-                        packet.ip,
-                        packet.traffic_class,
-                        packet.ipv4_options,
-                        packet.payload
-                    )
-                    .unwrap(),
+                    to.input_with_ipv4_options(0, packet.ip, packet.traffic_class, packet.ipv4_options, packet.payload).unwrap(),
                     ntcp::InputDisposition::Processed
                 );
             };
@@ -88,19 +54,12 @@ fn checksummed_frames_carry_opaque_options_through_tcp_handshake_and_data() {
             transfer(&mut client, &mut server, true);
             let accepted = server.accept(listener).unwrap();
             assert_eq!(client.state(id).unwrap(), State::Established);
-            assert_eq!(
-                server.received_ipv4_options(accepted).unwrap(),
-                Some(expected)
-            );
+            assert_eq!(server.received_ipv4_options(accepted).unwrap(), Some(expected));
             client.write(id, b"real TCP payload").unwrap();
             transfer(&mut client, &mut server, true);
-            assert_eq!(
-                server.received_ipv4_options(accepted).unwrap(),
-                Some(expected)
-            );
             let mut out = [0; 32];
             let n = server.read(accepted, &mut out).unwrap();
-            assert_eq!(&out[..n], b"real TCP payload");
+            assert_eq!((&out[..n], server.received_ipv4_options(accepted).unwrap()), (&b"real TCP payload"[..], Some(expected)));
         }
     }
 }
@@ -111,10 +70,7 @@ fn opaque_options_on_non_tcp_packets_and_malformed_frame_lengths() {
     let tx = ntcp::Transmit {
         connection: None,
         tx_timestamp: None,
-        ip: IpMetadata {
-            source: "192.0.2.1".parse().unwrap(),
-            destination: "192.0.2.2".parse().unwrap(),
-        },
+        ip: IpMetadata { source: "192.0.2.1".parse().unwrap(), destination: "192.0.2.2".parse().unwrap() },
         len: 20,
         hop_limit: 64,
         dscp: 0,
@@ -129,10 +85,7 @@ fn opaque_options_on_non_tcp_packets_and_malformed_frame_lengths() {
     let sum = checksum(&frame[..28]);
     frame[10..12].copy_from_slice(&sum.to_be_bytes());
     let packet = parse(&frame, false).unwrap();
-    assert_eq!(packet.protocol, 1);
-    assert_eq!(packet.ipv4_options.as_bytes(), &[30, 2, 158, 3, 0]);
-    assert_eq!(packet.payload, &[0; 20]);
-    // Validation still precedes handoff even for opaque kinds.
+    assert_eq!((packet.protocol, packet.ipv4_options.as_bytes(), packet.payload), (1, &[30, 2, 158, 3, 0][..], &[0; 20][..]));
     for len in [0, 1, 9, 255] {
         let mut bad = frame.clone();
         bad[21] = len;
