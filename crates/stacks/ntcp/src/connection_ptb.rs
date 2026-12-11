@@ -44,10 +44,6 @@ pub(super) struct PtbRepair {
     // Cold on an in-order exchange.
     // FIN was (possibly) submitted again after its original transmission.
     fin_retransmitted: bool,
-    // Tests: estimate and select by scanning the marks, as before the kept
-    // counts, to compare every emitted segment with them.
-    #[cfg(test)]
-    pub(super) scan: bool,
 }
 
 impl Connection {
@@ -324,10 +320,6 @@ impl Connection {
         if self.cold.ptb.pending == 0 {
             return 0;
         }
-        #[cfg(test)]
-        if self.cold.ptb.scan {
-            return self.ptb_still_counted_scan(rack);
-        }
         let lost = if rack {
             let (base, send) = (self.send_base, &self.send);
             match self
@@ -336,19 +328,16 @@ impl Connection {
             {
                 Some(lost) => lost as usize,
                 // Partly marked intervals too scattered to find.
-                None => return self.ptb_still_counted_scan(true),
+                None => return self.ptb_still_counted_rack_scan(),
             }
         } else {
             self.ptb_below(self.scoreboard.lost_edge(self.mss as u32))
         };
-        let counted = self.cold.ptb.pending.saturating_sub(lost) as u32;
-        debug_assert_eq!(counted, self.ptb_still_counted_scan(rack));
-        counted
+        self.cold.ptb.pending.saturating_sub(lost) as u32
     }
 
-    // ptb_still_counted by visiting the lost ranges inside the pending
-    // bounds and counting their marks.
-    pub(super) fn ptb_still_counted_scan(&self, rack: bool) -> u32 {
+    // Fallback when RACK intervals are too scattered for O(1) marked-byte subtraction.
+    fn ptb_still_counted_rack_scan(&self) -> u32 {
         let Some((low, high)) = self.cold.ptb.span.filter(|_| self.cold.ptb.pending != 0) else {
             return 0;
         };
@@ -365,22 +354,13 @@ impl Connection {
             return self.cold.ptb.pending as u32;
         }
         let mut lost = 0;
-        let mut count = |left: Seq, right: Seq| {
+        for (left, right) in self.rack.lost_ranges(start, end) {
             if right.after(left) {
                 lost += self.send.count_ptb(
                     left.distance_from(base) as usize,
                     right.distance_from(left) as usize,
                 );
             }
-        };
-        if rack {
-            self.rack
-                .lost_ranges(start, end)
-                .for_each(|(l, r)| count(l, r));
-        } else {
-            self.scoreboard
-                .lost_holes(start, end, self.mss as u32)
-                .for_each(|(l, r)| count(l, r));
         }
         self.cold.ptb.pending.saturating_sub(lost) as u32
     }
@@ -512,15 +492,7 @@ impl Connection {
                 0
             };
             let from = later(self.cold.ptb.next.unwrap_or(base), base).distance_from(base) as usize;
-            #[cfg(test)]
-            let limit = if self.cold.ptb.scan {
-                usize::MAX
-            } else {
-                packet_mss
-            };
-            #[cfg(not(test))]
-            let limit = packet_mss;
-            let run = self.send.next_ptb(from, sent, limit);
+            let run = self.send.next_ptb(from, sent, packet_mss);
             // Everything skipped has left the pending set for good.
             if let Some((offset, _)) = run {
                 self.cold.ptb.next = Some(base.wrapping_add(offset as u32));

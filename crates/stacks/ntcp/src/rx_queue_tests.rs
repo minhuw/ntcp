@@ -3,7 +3,6 @@
 // the read point. Assertions on the ring's storage became ones on the
 // queue's: an emptied queue holds nothing.
 use super::*;
-use crate::buffer::receive_differential::ReceiveQueue;
 use alloc::vec::Vec;
 use core::ops::{Deref, DerefMut};
 
@@ -62,7 +61,7 @@ impl Window {
     }
 
     fn byte_at(&self, seq: Seq) -> Option<u8> {
-        ReceiveQueue::byte_at(&self.queue, seq)
+        self.queue.byte_at(seq)
     }
 }
 
@@ -884,23 +883,39 @@ fn peek_preserves_credit_frontiers_metadata_and_wraparound() {
     assert_eq!(recv.read(&mut [0; 5]), 5);
     recv.insert(Seq(106), b"ghij", false);
     recv.insert(Seq(112), b"z", false); // Out-of-order byte is not readable.
-    let before = (
-        ReceiveQueue::snapshot(&recv.queue),
-        recv.storage(),
-        recv.rmem(),
-    );
+    let snapshot = |q: &RxQueue| {
+        (
+            (
+                q.next(),
+                q.readable(),
+                q.eof(),
+                q.has_data(),
+                q.out_of_order_end(),
+                q.has_sack_blocks(),
+                q.dsack_pending(),
+                q.has_pending_report(),
+                q.read_base,
+                q.occupied(),
+            ),
+            (
+                q.fin_sequence,
+                q.latest,
+                q.reported,
+                q.report_debt,
+                q.pending_first,
+                q.dsack,
+                q.pushed,
+                q.storage(),
+                q.rmem(),
+            ),
+        )
+    };
+    let before = snapshot(&recv.queue);
     let mut out = [0; 16];
     for _ in 0..2 {
         assert_eq!(recv.peek(&mut out), 5);
         assert_eq!(&out[..5], b"fghij");
-        assert_eq!(
-            (
-                ReceiveQueue::snapshot(&recv.queue),
-                recv.storage(),
-                recv.rmem()
-            ),
-            before
-        );
+        assert_eq!(snapshot(&recv.queue), before);
     }
     assert_eq!(recv.read(&mut out), 5);
     assert_eq!(&out[..5], b"fghij");

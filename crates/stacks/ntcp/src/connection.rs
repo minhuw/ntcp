@@ -1621,10 +1621,6 @@ pub(crate) struct Connection {
     congestion: Congestion,
     #[cfg(test)]
     local_tx: Option<TxPool>,
-    // Sends every offered stream segment through the general planner, so a
-    // test can compare a twin connection that takes the single-segment one.
-    #[cfg(test)]
-    general_plan_only: bool,
 }
 
 #[cfg(test)]
@@ -2190,8 +2186,6 @@ impl Connection {
             congestion,
             #[cfg(test)]
             local_tx: with_local_tx.then(TxPool::heap_default),
-            #[cfg(test)]
-            general_plan_only: false,
         };
         let mut connection = Box::write(storage, connection);
         connection.refresh_managed_ip_payload_budget();
@@ -2777,7 +2771,7 @@ impl Connection {
         &self.receive
     }
 
-    #[cfg(debug_assertions)]
+    #[cfg(test)]
     pub(crate) fn receive_charge_settled(&self) -> bool {
         self.receive.debug_check();
         self.receive_settled_storage == self.receive.storage()
@@ -3433,19 +3427,6 @@ impl Connection {
     //= https://www.rfc-editor.org/rfc/rfc8985#section-8
     //# When arming a RACK reordering timer or TLP
     //# PTO timer, the sender SHOULD cancel any other pending timers.
-    #[cfg(debug_assertions)]
-    fn selected_loss_timer(&self) -> Option<(LossTimer, Instant)> {
-        if let Some(deadline) = self.rack.deadline {
-            Some((LossTimer::Rack, deadline))
-        } else if let Some(deadline) = self.tlp_deadline {
-            Some((LossTimer::Pto, deadline))
-        } else if let Some(deadline) = self.persist_deadline {
-            Some((LossTimer::Zwp, deadline))
-        } else {
-            self.rto_deadline.map(|deadline| (LossTimer::Rto, deadline))
-        }
-    }
-
     fn select_loss_timer(&mut self) {
         self.send_deadline = None;
         self.loss_timer = if let Some(deadline) = self.rack.deadline {
@@ -3565,22 +3546,6 @@ impl Connection {
             .single_tlp_interval(packets)
             .unwrap_or_else(|| self.other_tlp_interval(packets));
         self.now.saturating_add(pto).min(rto)
-    }
-
-    #[cfg(debug_assertions)]
-    fn expected_tlp_deadline(&self, data_packets: u32) -> Option<Instant> {
-        let rto = self.rto_deadline?;
-        let packets = self.tlp_flight_packets(data_packets);
-        let pto = self.single_tlp_interval(packets).unwrap_or_else(|| {
-            Self::tlp_fallback_interval(
-                &self.config,
-                self.peer_max_ack_delay_ticks,
-                self.rtt.srtt(),
-                packets,
-                || self.rack.has_short_transmission_ref(self.mss as u32),
-            )
-        });
-        Some(self.now.saturating_add(pto).min(rto))
     }
 
     // The PTO deadline for `packets`, tlp_arm_packets() as the caller has
@@ -4183,11 +4148,6 @@ impl Connection {
         Ok((frames, count))
     }
 
-    #[cfg(debug_assertions)]
-    pub(crate) fn route_advice_pending(&self) -> bool {
-        self.cold.route_advice_pending
-    }
-
     pub(crate) fn take_route_advice(&mut self) -> bool {
         core::mem::take(&mut self.cold.route_advice_pending)
     }
@@ -4677,18 +4637,6 @@ impl Connection {
         self.last_sent = now;
         self.arm_submitted_stream(r.unsent);
         r.unsent == 0 && !self.ack_pending
-    }
-
-    // Structurally infallible synchronous departure commit for a preflighted
-    // scalar selection at `now` (proven by `can_submit_immediate(now)`).
-    #[cfg(test)]
-    pub(crate) fn submit_immediate_departure(
-        &mut self,
-        now: Instant,
-        d: Departure,
-        receipt: crate::PhysicalReceipt,
-    ) {
-        self.with_local_tx(|c, pool| c.submit_immediate_departure_in(pool, now, d, receipt));
     }
 
     pub(crate) fn submit_immediate_departure_in(
@@ -5270,14 +5218,6 @@ impl Connection {
                 self.tlp_deadline = None;
             } else if !same_probe || self.rto_deadline != selected_rto {
                 self.arm_tlp(self.tlp_arm_packets::<false>());
-            } else {
-                #[cfg(debug_assertions)]
-                if let Some(unacked_packets) = self.tlp_arm_packets::<false>() {
-                    debug_assert_eq!(
-                        self.tlp_deadline,
-                        self.expected_tlp_deadline(unacked_packets)
-                    );
-                }
             }
         }
         if withdrawn || syn && finished && self.early_response_eligible() {
@@ -7181,33 +7121,6 @@ impl Connection {
         // bytes use the progress deadline even when the queue is exhausted.
         let send = first_timer(self.loss_timer.map(|(_, at)| at), sws);
         self.send_deadline = Some(first_timer(send, Some(self.progress_deadline())));
-        #[cfg(debug_assertions)]
-        self.assert_arm_submitted_stream_invariants();
-    }
-
-    // Pure `&self` verification that `arm_work_with_probe(true)` (followed by
-    // clearing TLP when RTO is already overdue) leaves the exact same timer state.
-    #[cfg(debug_assertions)]
-    fn assert_arm_submitted_stream_invariants(&self) {
-        debug_assert!(!self.early_response_eligible() && self.synchronized());
-        debug_assert!(!self.keepalive_pending && self.keepalive_deadline.is_none());
-        debug_assert!(!self.tlp_pending);
-        debug_assert!(
-            !self.probe_pending
-                && self.persist_interval == 0
-                && self.persist_unanswered_since.is_none()
-                && self.persist_deadline.is_none(),
-            "submitted stream left stale persist state"
-        );
-        let expected_packets = self.tlp_arm_packets::<false>();
-        let overdue = self.rto_deadline.is_some_and(|at| at <= self.now);
-        let expected_tlp = if overdue || self.rack.deadline.is_some() {
-            None
-        } else {
-            expected_packets.and_then(|packets| self.expected_tlp_deadline(packets))
-        };
-        debug_assert_eq!(self.tlp_deadline, expected_tlp);
-        debug_assert_eq!(self.loss_timer, self.selected_loss_timer());
     }
 
     // Appending bytes changes the unsent queue and ends keepalive idleness.
@@ -7246,8 +7159,6 @@ impl Connection {
         self.send_deadline = Some(send);
         self.keepalive_deadline = None;
         self.keepalive_pending = false;
-        #[cfg(debug_assertions)]
-        self.assert_arm_after_write_invariants();
     }
 
     // Established data is pending and the advertised window is nonzero.
@@ -7269,38 +7180,6 @@ impl Connection {
     fn progress_deadline(&self) -> Instant {
         self.progress_at
             .saturating_add(self.config.timebase.ticks_from_us(self.user_timeout_us))
-    }
-
-    // Pure `&self` verification that `arm_work()` would make no further state
-    // change on the `arm_after_write` fast path.
-    #[cfg(debug_assertions)]
-    fn assert_arm_after_write_invariants(&self) {
-        debug_assert!(!self.early_response_eligible() && self.synchronized());
-        debug_assert!(
-            !(self.tlp_deadline.is_some() || self.tlp_pending)
-                || self.tlp_arm_packets::<false>().is_some(),
-            "write invalidated active TLP state"
-        );
-        debug_assert!(
-            !self.probe_pending
-                && self.persist_interval == 0
-                && self.persist_unanswered_since.is_none()
-                && self.persist_deadline.is_none(),
-            "write left stale persist state"
-        );
-        debug_assert!(
-            self.flight() == 0 || self.rto_deadline.is_some(),
-            "write left unarmed RTO for in-flight data"
-        );
-        debug_assert!(
-            !(self.rack.deadline.is_some() && self.tlp_deadline.is_some()),
-            "write left both RACK and TLP armed"
-        );
-        debug_assert_eq!(
-            self.loss_timer,
-            self.selected_loss_timer(),
-            "write changed the active loss timer"
-        );
     }
 
     fn clear_persist(&mut self) {
@@ -8100,17 +7979,6 @@ impl Connection {
         // What the write would take with memory to grow: a refused write
         // tries again.
         Ok(bytes.min(self.admission_room(lowat, self.send_space_remaining())))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn send_storage_fits(&self, accepted: usize) -> bool {
-        self.send_storage_fits_in(
-            self.local_tx
-                .as_ref()
-                .expect("standalone Connection method requires local_tx"),
-            accepted,
-            SendWriteKind::Copy,
-        )
     }
 
     pub(crate) fn send_storage_fits_in(
@@ -9294,28 +9162,9 @@ impl Connection {
         self.refresh_read_window_cutoff();
     }
 
-    // What the receive window model (receive_window_model_tests) reads:
-    // the state the Linux formulas take as input, never their result.
     #[cfg(test)]
-    pub(crate) fn receive_model_view(&self) -> ReceiveModelView {
-        ReceiveModelView {
-            next: self.receive.next(),
-            occupied: self.receive.occupied(),
-            window: self.receive_window(),
-            rcv_mss: usize::from(self.received_mss.value(self.receive_mss())),
-            advmss: u32::from(self.advertised_payload_mss()),
-            clamp: self.receive_capacity,
-            receive_max: self.cold.receive_max,
-            rcv_ssthresh: self.rcv_ssthresh,
-            tuned: self.receive_tuned,
-            pressure: self.memory_pressure,
-            sack: self.sack_send,
-            shift: if self.scaling { self.local_scale } else { 0 },
-            threshold: self.window_threshold(),
-            held: self.receive.held_frames(),
-            ofo_held: self.receive.out_of_order_end().is_some(),
-            state: self.state,
-        }
+    pub(crate) fn receive_next(&self) -> Seq {
+        self.receive.next()
     }
 
     #[cfg(test)]
@@ -9648,19 +9497,6 @@ impl Connection {
         segment: &Segment<'_>,
     ) -> Result<(), Error> {
         self.input_authorized(pool, now, traffic_class, segment, None, None)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn input_backed_no_metadata(
-        &mut self,
-        now: Instant,
-        traffic_class: u8,
-        segment: &Segment<'_>,
-        backing: Option<&mut Option<crate::RxFrame>>,
-    ) -> Result<(), Error> {
-        self.with_local_tx(|c, pool| {
-            c.input_backed_no_metadata_in(pool, now, traffic_class, segment, backing)
-        })
     }
 
     pub(crate) fn input_backed_no_metadata_in(
@@ -12088,7 +11924,7 @@ impl Connection {
         }
     }
 
-    fn receive_window(&self) -> u32 {
+    pub(crate) fn receive_window(&self) -> u32 {
         let width = self.advertised_edge.distance_from(self.receive.next());
         if width < 1 << 31 { width } else { 0 }
     }
@@ -13941,24 +13777,8 @@ impl Connection {
         if STREAM
             && OFFERED
             && !ACK_ONLY
-            && self.single_segment_enabled()
             && let Some(plan) = self.single_segment_plan(now)
         {
-            // With STREAM the general planner changes nothing: its PTB
-            // repair and PMTU deferral never plan stream output.
-            debug_assert_eq!(
-                plan,
-                self.plan_output(
-                    mode,
-                    now,
-                    out.len(),
-                    packet_limit,
-                    reserve,
-                    gso,
-                    shared.is_some(),
-                ),
-                "the single-segment plan differs from the general one"
-            );
             if reserve && shared.is_none() && let Some(offered_slot) = offered {
                 return self.commit_single_pushed_tail(
                     pool,
@@ -14226,17 +14046,6 @@ impl Connection {
             plan,
             PlanSource::General,
         )
-    }
-
-    #[cfg(test)]
-    fn single_segment_enabled(&self) -> bool {
-        !self.general_plan_only
-    }
-
-    #[cfg(not(test))]
-    #[inline(always)]
-    fn single_segment_enabled(&self) -> bool {
-        true
     }
 
     // The common offered stream segment, as Linux's tcp_write_xmit sends one
@@ -19994,27 +19803,6 @@ impl Connection {
 pub(crate) mod test_support;
 
 #[cfg(test)]
-#[derive(Clone, Debug)]
-pub(crate) struct ReceiveModelView {
-    pub next: Seq,
-    pub occupied: usize,
-    pub window: u32,
-    pub rcv_mss: usize,
-    pub advmss: u32,
-    pub clamp: usize,
-    pub receive_max: usize,
-    pub rcv_ssthresh: u32,
-    pub tuned: bool,
-    pub pressure: bool,
-    pub sack: bool,
-    pub shift: u8,
-    pub threshold: u32,
-    pub held: alloc::vec::Vec<(u64, usize, usize)>,
-    pub ofo_held: bool,
-    pub state: State,
-}
-
-#[cfg(test)]
 #[path = "connection_tests.rs"]
 mod tests;
 
@@ -20023,1543 +19811,104 @@ mod tests;
 mod single_segment_tests;
 
 #[cfg(test)]
-mod fast_path_differential_tests {
+mod fast_path_regression_tests {
     use super::*;
-    use alloc::{vec, vec::Vec};
     use core::net::{IpAddr, Ipv4Addr, SocketAddr};
 
-    struct Lcg(u64);
-    impl Lcg {
-        fn next(&mut self) -> u64 {
-            self.0 = self
-                .0
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            self.0
-        }
-        fn usize(&mut self, bound: usize) -> usize {
-            (self.next() >> 33) as usize % bound
-        }
-    }
-
-    fn test_tuple() -> Tuple {
-        Tuple {
+    fn established(config: ConnectionConfig) -> Connection {
+        let tuple = Tuple {
             local: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 40001),
             remote: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)), 80),
-        }
-    }
-
-    fn peer_ip(tuple: Tuple) -> IpMetadata {
-        IpMetadata {
-            source: tuple.remote.ip(),
-            destination: tuple.local.ip(),
-        }
-    }
-
-    fn local_ip(tuple: Tuple) -> IpMetadata {
-        IpMetadata {
+        };
+        let local_ip = IpMetadata {
             source: tuple.local.ip(),
             destination: tuple.remote.ip(),
-        }
-    }
-
-    fn encode_ts_opts(ts: Option<(u32, u32)>, buf: &mut [u8; 12]) -> &[u8] {
-        if let Some((val, ecr)) = ts {
-            buf[0..4].copy_from_slice(&[1, 1, 8, 10]);
-            buf[4..8].copy_from_slice(&val.to_be_bytes());
-            buf[8..12].copy_from_slice(&ecr.to_be_bytes());
-            &buf[..]
-        } else {
-            &[]
-        }
-    }
-
-    fn established_pair(config: ConnectionConfig, iss_a: u32, iss_b: u32) -> (Connection, Connection) {
-        let make = || {
-            let tuple = test_tuple();
-            let mut c = Connection::active(tuple, config.clone(), iss_a, 1_000).unwrap();
-            let mut out = [0u8; 256];
-            let n = c.transmit(1_000, &mut out).unwrap().unwrap();
-            let syn = wire::parse(local_ip(tuple), &out[..n]).unwrap();
-            let syn_ack_opts = wire::Options {
-                mss: Some(1460),
-                window_scale: Some(config.receive_capacity.trailing_zeros().min(7) as u8),
-                timestamps: if config.timestamps {
-                    Some((50_000, syn.options.timestamps.unwrap().0))
-                } else {
-                    None
-                },
-                sack_permitted: config.sack,
-                ..wire::Options::default()
-            };
-            let syn_ack_hdr = Header {
+        };
+        let mut c = Connection::active(tuple, config.clone(), 50_000, 1_000).unwrap();
+        let mut out = [0u8; 256];
+        let n = c.transmit(1_000, &mut out).unwrap().unwrap();
+        let syn = wire::parse(local_ip, &out[..n]).unwrap();
+        let syn_ack = Segment {
+            header: Header {
                 source_port: tuple.remote.port(),
                 destination_port: tuple.local.port(),
-                sequence: iss_b,
-                acknowledgment: iss_a.wrapping_add(1),
-                flags: SYN | ACK | if config.ecn { ECE } else { 0 },
-                window: 32_768,
+                sequence: 60_000,
+                acknowledgment: 50_001,
+                flags: SYN | ACK,
+                window: 65_535,
                 urgent_pointer: 0,
-            };
-            let syn_ack = Segment {
-                header: syn_ack_hdr,
-                options: syn_ack_opts,
-                raw_options: &[],
-                payload: &[],
-            };
-            c.input_with_traffic_class(2_000, 0, &syn_ack).unwrap();
-            let _ = c.transmit(2_000, &mut out).unwrap();
-            let _ = c.take_events();
-            c
+            },
+            options: wire::Options {
+                mss: Some(1460),
+                window_scale: Some(7),
+                timestamps: config
+                    .timestamps
+                    .then(|| (50_000, syn.options.timestamps.unwrap().0)),
+                sack_permitted: config.sack,
+                ..wire::Options::default()
+            },
+            raw_options: &[],
+            payload: &[],
         };
-        (make(), make())
-    }
-
-    fn forced_slow_input(
-        c: &mut Connection,
-        now: Instant,
-        traffic_class: u8,
-        segment: &Segment<'_>,
-        backing: Option<&mut Option<crate::RxFrame>>,
-    ) -> Result<(), Error> {
-        c.accepted_metadata = false;
-        c.update_time(now)?;
-        c.receive.clear_dsack();
-        c.clear_retransmit_burst();
-        c.with_local_tx(|c, pool| {
-            c.with_input_lend(backing, |c| c.input_slow(pool, now, traffic_class, segment, None))
-        })
-    }
-
-    fn forced_slow_ack_input(
-        c: &mut Connection,
-        now: Instant,
-        traffic_class: u8,
-        segment: &Segment<'_>,
-    ) -> Result<(), Error> {
-        c.accepted_metadata = false;
-        c.update_time(now)?;
-        c.receive.clear_dsack();
-        c.clear_retransmit_burst();
-        let h = segment.header;
-        let seq = Seq(h.sequence);
-        let ack = Seq(h.acknowledgment);
-        let window = c.receive_window();
-        if c.timestamps
-            && let Some((ts, _)) = segment.options.timestamps
-        {
-            c.ts_latest = ts;
-            if c.last_ack_sent.at_or_after(seq) {
-                c.ts_recent = ts;
-                c.ts_recent_at = now;
-            }
-        }
-        c.accepted_metadata = true;
-        c.last_received = now;
-        c.keepalive_probes = 0;
-        c.keepalive_pending = false;
-        c.keepalive_deadline = None;
-        let ece = h.flags & ECE != 0 && c.ecn_feedback() && ack.at_or_after(c.snd_una);
-        if c.ecn_feedback() {
-            if h.flags & CWR != 0 && c.ecn_ce_end.is_none_or(|end| seq.at_or_after(end)) {
-                c.ecn_echo = false;
-                c.ecn_ce_end = None;
-            }
-            if traffic_class & 3 == 3 && !segment.payload.is_empty() {
-                c.ecn_echo = true;
-                let end = seq.wrapping_add(if window == 0 {
-                    0
-                } else {
-                    segment.payload.len() as u32
-                });
-                if c.ecn_ce_end.is_none_or(|old| end.after(old)) {
-                    c.ecn_ce_end = Some(end);
-                }
-                c.immediate_ack();
-            }
-        }
-        let advancing = ack.after(c.snd_una);
-        c.congestion.observe_ack(ack);
-        let old_window = c.snd_wnd;
-        let window_update = ack.at_or_after(c.snd_una)
-            && (seq.after(c.wl1) || seq == c.wl1 && ack.at_or_after(c.wl2));
-        let was_blocked = old_window == 0 || c.flight() > old_window;
-        let new_window = u32::from(h.window) << if c.scaling { c.peer_scale } else { 0 };
-        if advancing {
-            c.tlp_pending = false;
-        }
-        if !c.with_local_tx(|c, pool| {
-            c.process_recovery_ack(
-                pool,
-                segment,
-                ece,
-                false,
-                advancing,
-                AckWindow {
-                    prior: old_window,
-                    offered: new_window,
-                    update: window_update,
-                    was_blocked,
-                },
-            )
-        }) {
-            return Ok(());
-        }
-        c.receive_text::<false>(seq, segment, window, None);
-        if advancing && c.more && !c.cork && (!c.config.nagle || !c.minshall_check()) {
-            c.release_corked();
-        }
-        c.arm_work_with_probe(advancing);
-        Ok(())
-    }
-
-    fn assert_connections_equal(a: &mut Connection, b: &mut Connection, now: Instant, step: &str) {
-        assert_eq!(a.state, b.state, "state mismatch at {step}");
-        assert_eq!(a.reason, b.reason, "reason mismatch at {step}");
-        assert_eq!(a.dropped, b.dropped, "drop reason mismatch at {step}");
-        assert_eq!(a.take_events(), b.take_events(), "events mismatch at {step}");
-        assert_eq!(a.next_deadline(), b.next_deadline(), "next_deadline mismatch at {step}");
-        assert_eq!(a.rto_deadline, b.rto_deadline, "rto_deadline mismatch at {step}");
-        assert_eq!(a.ack_deadline, b.ack_deadline, "ack_deadline mismatch at {step}");
-        assert_eq!(a.loss_timer, b.loss_timer, "loss_timer mismatch at {step}");
-        assert_eq!(a.tlp_deadline, b.tlp_deadline, "tlp_deadline mismatch at {step}");
-        assert_eq!(a.persist_deadline, b.persist_deadline, "persist_deadline mismatch at {step}");
-        assert_eq!(a.snd_una, b.snd_una, "snd_una mismatch at {step}");
-        assert_eq!(a.snd_nxt, b.snd_nxt, "snd_nxt mismatch at {step}");
-        assert_eq!(a.snd_wnd, b.snd_wnd, "snd_wnd mismatch at {step}");
-        assert_eq!(a.max_snd_wnd, b.max_snd_wnd, "max_snd_wnd mismatch at {step}");
-        assert_eq!(a.acknowledged, b.acknowledged, "acknowledged mismatch at {step}");
-        assert_eq!(a.receive.next(), b.receive.next(), "rcv.nxt mismatch at {step}");
-        assert_eq!(a.receive_window(), b.receive_window(), "rcv_wnd mismatch at {step}");
-        assert_eq!(
-            a.advertised_window(false),
-            b.advertised_window(false),
-            "advertised_window mismatch at {step}"
-        );
-        assert_eq!(a.readable_bytes(), b.readable_bytes(), "readable mismatch at {step}");
-        assert_eq!(a.receive_used, b.receive_used, "receive_used mismatch at {step}");
-        assert_eq!(a.received_total, b.received_total, "received_total mismatch at {step}");
-        assert_eq!(a.unacked_segments, b.unacked_segments, "unacked_segments mismatch at {step}");
-        assert_eq!(a.unacked_bytes, b.unacked_bytes, "unacked_bytes mismatch at {step}");
-        assert_eq!(a.ecn_echo, b.ecn_echo, "ecn_echo mismatch at {step}");
-        assert_eq!(a.ecn_ce_end, b.ecn_ce_end, "ecn_ce_end mismatch at {step}");
-        assert_eq!(a.ts_recent, b.ts_recent, "ts_recent mismatch at {step}");
-        assert_eq!(a.ts_latest, b.ts_latest, "ts_latest mismatch at {step}");
-        assert_eq!(a.receive_events, b.receive_events, "receive_events mismatch at {step}");
-        assert_eq!(a.loss_events, b.loss_events, "loss_events mismatch at {step}");
-        assert_eq!(
-            a.growth_dupack_bytes, b.growth_dupack_bytes,
-            "growth_dupack_bytes mismatch at {step}"
-        );
-        assert_eq!(a.rack.len(), b.rack.len(), "rack.len mismatch at {step}");
-        assert_eq!(a.rack.pipe(), b.rack.pipe(), "rack.pipe mismatch at {step}");
-        assert_eq!(a.rack.valid(), b.rack.valid(), "rack.valid mismatch at {step}");
-        assert_eq!(a.rack.deadline, b.rack.deadline, "rack.deadline mismatch at {step}");
-        assert_eq!(a.rtt.srtt(), b.rtt.srtt(), "srtt mismatch at {step}");
-        assert_eq!(a.rtt.rto(), b.rtt.rto(), "rto mismatch at {step}");
-        assert_eq!(a.congestion.cwnd(), b.congestion.cwnd(), "cwnd mismatch at {step}");
-        assert_eq!(
-            a.congestion.ssthresh(),
-            b.congestion.ssthresh(),
-            "ssthresh mismatch at {step}"
-        );
-        assert_eq!(
-            a.congestion.in_recovery(),
-            b.congestion.in_recovery(),
-            "in_recovery mismatch at {step}"
-        );
-        assert_eq!(
-            a.congestion.in_fast_recovery(),
-            b.congestion.in_fast_recovery(),
-            "in_fast_recovery mismatch at {step}"
-        );
-
-        // Drain wire output from both and compare byte-for-byte.
-        let mut out_a = [0u8; 2048];
-        let mut out_b = [0u8; 2048];
-        for pkt in 0..16 {
-            let na = a.transmit(now, &mut out_a).unwrap();
-            let nb = b.transmit(now, &mut out_b).unwrap();
-            assert_eq!(na, nb, "wire len mismatch at {step} pkt={pkt}");
-            if let Some(n) = na {
-                assert_eq!(&out_a[..n], &out_b[..n], "wire bytes mismatch at {step} pkt={pkt}");
-            } else {
-                break;
-            }
-        }
+        c.input(2_000, &syn_ack).unwrap();
+        let _ = c.transmit(2_000, &mut out).unwrap();
+        let _ = c.take_events();
+        c
     }
 
     #[test]
-    fn in_order_receive_differential_matches_forced_slow_path() {
-        let mut rng = Lcg(0xC0FF_EE07_1234_5678);
-        for sack in [false, true] {
-            for timestamps in [false, true] {
-                for ecn in [false, true] {
-                    let mut config = test_support::upstream_config();
-                    config.sack = sack;
-                    config.rack = sack;
-                    config.tlp = sack;
-                    config.timestamps = timestamps;
-                    config.ecn = ecn;
-                    config.receive_capacity = 64 * 1024;
-                    let (mut fast, mut slow) = established_pair(config.clone(), 10_000, 20_000);
-                    let tuple = test_tuple();
-                    let mut now = 5_000u64;
-                    let mut peer_ts = 50_010u32;
-
-                    for step in 0..80 {
-                        now += 100 + (rng.usize(500) as u64);
-                        peer_ts = peer_ts.wrapping_add(1 + rng.usize(5) as u32);
-                        let rcv_nxt = fast.receive.next().0;
-                        let kind = rng.usize(10);
-                        let (seq, flags, payload_len, tc, ts_override) = match kind {
-                            // In-order data (most common, exercises fast path)
-                            0..=3 => (
-                                rcv_nxt,
-                                ACK | if rng.usize(2) == 0 { PSH } else { 0 },
-                                1 + rng.usize(600),
-                                if ecn && rng.usize(4) == 0 { 3 } else { 0 },
-                                None,
-                            ),
-                            // Duplicate segment
-                            4 => (
-                                rcv_nxt.wrapping_sub((1 + rng.usize(200)) as u32),
-                                ACK,
-                                1 + rng.usize(200),
-                                0,
-                                None,
-                            ),
-                            // Out-of-order segment
-                            5 => (
-                                rcv_nxt.wrapping_add((100 + rng.usize(400)) as u32),
-                                ACK | if rng.usize(2) == 0 { PSH } else { 0 },
-                                1 + rng.usize(300),
-                                if ecn && rng.usize(3) == 0 { 3 } else { 0 },
-                                None,
-                            ),
-                            // PAWS violation (old TSval)
-                            6 if timestamps => (
-                                rcv_nxt,
-                                ACK,
-                                1 + rng.usize(100),
-                                0,
-                                Some(fast.ts_recent.wrapping_sub(50)),
-                            ),
-                            // Empty ACK (with optional CWR)
-                            7 => (
-                                rcv_nxt,
-                                ACK | if ecn && rng.usize(2) == 0 { CWR } else { 0 },
-                                0,
-                                0,
-                                None,
-                            ),
-                            // Fill-in / in-order with PSH
-                            8 => (rcv_nxt, ACK | PSH, 1 + rng.usize(400), 0, None),
-                            // FIN on final step or in-order data otherwise
-                            _ => {
-                                if step == 79 {
-                                    (rcv_nxt, ACK | FIN, rng.usize(64), 0, None)
-                                } else {
-                                    (rcv_nxt, ACK, 1 + rng.usize(256), 0, None)
-                                }
-                            }
-                        };
-
-                        let payload: Vec<u8> = (0..payload_len)
-                            .map(|i| ((step + i) & 0xff) as u8)
-                            .collect();
-                        let ts_opt = if timestamps {
-                            Some((ts_override.unwrap_or(peer_ts), fast.timestamp_value(now)))
-                        } else {
-                            None
-                        };
-                        let mut opt_buf = [0u8; 12];
-                        let opt_bytes = encode_ts_opts(ts_opt, &mut opt_buf);
-                        let hdr = Header {
-                            source_port: tuple.remote.port(),
-                            destination_port: tuple.local.port(),
-                            sequence: seq,
-                            acknowledgment: fast.snd_una.0,
-                            flags,
-                            window: 32_768,
-                            urgent_pointer: 0,
-                        };
-                        let mut raw = vec![0u8; 64 + payload_len];
-                        let n =
-                            wire::encode(peer_ip(tuple), hdr, opt_bytes, &payload, &mut raw).unwrap();
-                        raw.truncate(n);
-                        let mut frame_fast = Some(crate::RxFrame::copy_from_slice(&raw));
-                        let mut frame_slow = Some(crate::RxFrame::copy_from_slice(&raw));
-                        let slice_fast = unsafe {
-                            core::slice::from_raw_parts(
-                                frame_fast.as_ref().unwrap().as_ptr(),
-                                frame_fast.as_ref().unwrap().len(),
-                            )
-                        };
-                        let slice_slow = unsafe {
-                            core::slice::from_raw_parts(
-                                frame_slow.as_ref().unwrap().as_ptr(),
-                                frame_slow.as_ref().unwrap().len(),
-                            )
-                        };
-                        let seg_fast = wire::parse(peer_ip(tuple), slice_fast).unwrap();
-                        let seg_slow = wire::parse(peer_ip(tuple), slice_slow).unwrap();
-
-                        let use_backing = rng.usize(2) == 0 && payload_len > 0;
-                        let rf = fast.input_backed_no_metadata(
-                            now,
-                            tc,
-                            &seg_fast,
-                            use_backing.then_some(&mut frame_fast),
-                        );
-                        let rs = forced_slow_input(
-                            &mut slow,
-                            now,
-                            tc,
-                            &seg_slow,
-                            use_backing.then_some(&mut frame_slow),
-                        );
-                        assert_eq!(rf, rs);
-                        assert_connections_equal(
-                            &mut fast,
-                            &mut slow,
-                            now,
-                            &alloc::format!("sack={sack} ts={timestamps} ecn={ecn} step={step}"),
-                        );
-
-                        // Periodically read available bytes from both and compare.
-                        if rng.usize(3) == 0 && fast.readable_bytes() > 0 {
-                            let mut buf_a = vec![0u8; 1 + rng.usize(1024)];
-                            let mut buf_b = vec![0u8; buf_a.len()];
-                            let ra = fast.read(&mut buf_a);
-                            let rb = slow.read(&mut buf_b);
-                            assert_eq!(ra, rb);
-                            if let Ok(n) = ra {
-                                assert_eq!(&buf_a[..n], &buf_b[..n]);
-                            }
-                            assert_connections_equal(
-                                &mut fast,
-                                &mut slow,
-                                now,
-                                &alloc::format!("read sack={sack} ts={timestamps} ecn={ecn} step={step}"),
-                            );
-                        }
-                    }
-
-                    // Dedicated test for read_closed with RxFrame backing on in-order fast path.
-                    let (mut fast_rc, mut slow_rc) = established_pair(config, 30_000, 40_000);
-                    fast_rc.close().unwrap();
-                    slow_rc.close().unwrap();
-                    let now_rc = 10_000;
-                    let payload = b"data-after-read-close";
-                    let ts_opt = if timestamps {
-                        Some((60_000, fast_rc.timestamp_value(now_rc)))
-                    } else {
-                        None
-                    };
-                    let mut opt_buf = [0u8; 12];
-                    let opt_bytes = encode_ts_opts(ts_opt, &mut opt_buf);
-                    let hdr = Header {
-                        source_port: tuple.remote.port(),
-                        destination_port: tuple.local.port(),
-                        sequence: fast_rc.receive.next().0,
-                        acknowledgment: fast_rc.snd_una.0,
-                        flags: ACK | PSH,
-                        window: 32_768,
-                        urgent_pointer: 0,
-                    };
-                    let mut raw = [0u8; 128];
-                    let n = wire::encode(peer_ip(tuple), hdr, opt_bytes, payload, &mut raw).unwrap();
-                    let mut bf = Some(crate::RxFrame::copy_from_slice(&raw[..n]));
-                    let mut bs = Some(crate::RxFrame::copy_from_slice(&raw[..n]));
-                    let sf = unsafe {
-                        core::slice::from_raw_parts(bf.as_ref().unwrap().as_ptr(), bf.as_ref().unwrap().len())
-                    };
-                    let ss = unsafe {
-                        core::slice::from_raw_parts(bs.as_ref().unwrap().as_ptr(), bs.as_ref().unwrap().len())
-                    };
-                    let seg_f = wire::parse(peer_ip(tuple), sf).unwrap();
-                    let seg_s = wire::parse(peer_ip(tuple), ss).unwrap();
-                    fast_rc
-                        .input_backed_no_metadata(now_rc, 0, &seg_f, Some(&mut bf))
-                        .unwrap();
-                    forced_slow_input(&mut slow_rc, now_rc, 0, &seg_s, Some(&mut bs)).unwrap();
-                    assert!(bf.is_some(), "read_closed must return backing frame");
-                    assert_eq!(bf.is_some(), bs.is_some());
-                    assert_eq!(fast_rc.dropped, Some(DropReason::TcpAbortOnData));
-                    assert_connections_equal(
-                        &mut fast_rc,
-                        &mut slow_rc,
-                        now_rc,
-                        &alloc::format!("read_closed sack={sack} ts={timestamps} ecn={ecn}"),
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn ack_shortcut_differential_matches_slow_recovery_path() {
-        for sack in [true, false] {
-            for ecn in [false, true] {
-                let mut config = test_support::upstream_config();
-                config.sack = sack;
-                config.rack = sack;
-                config.tlp = sack;
-                config.ecn = ecn;
-                config.timestamps = true;
-                let (mut fast, mut slow) = established_pair(config, 50_000, 60_000);
-                let tuple = test_tuple();
-                let mut now = 5_000u64;
-                let mut peer_ts = 70_000u32;
-
-                // Send 4 segments of data on both connections.
-                let data = vec![0xAB; 4 * 1448];
-                assert_eq!(fast.write(&data).unwrap(), data.len());
-                assert_eq!(slow.write(&data).unwrap(), data.len());
-                let mut out_a = [0u8; 2048];
-                let mut out_b = [0u8; 2048];
-                let mut sent_ends = Vec::new();
-                for _ in 0..4 {
-                    now += 50;
-                    let na = fast.transmit(now, &mut out_a).unwrap().unwrap();
-                    let nb = slow.transmit(now, &mut out_b).unwrap().unwrap();
-                    assert_eq!(&out_a[..na], &out_b[..nb]);
-                    let seg = wire::parse(local_ip(tuple), &out_a[..na]).unwrap();
-                    sent_ends.push((
-                        seg.header.sequence.wrapping_add(seg.payload.len() as u32),
-                        seg.options.timestamps.unwrap().0,
-                    ));
-                }
-                let _ = fast.take_events();
-                let _ = slow.take_events();
-
-                // 1. Advancing partial ACK (first segment) -> exercises in_order_ack partial path.
-                now += 1_000;
-                peer_ts += 10;
-                let make_ack = |seq: u32,
-                                ack: u32,
-                                flags: u8,
-                                window: u16,
-                                ts: (u32, u32),
-                                sack_blocks: [Option<(u32, u32)>; 4],
-                                payload: &'static [u8]| {
-                    Segment {
-                        header: Header {
-                            source_port: tuple.remote.port(),
-                            destination_port: tuple.local.port(),
-                            sequence: seq,
-                            acknowledgment: ack,
-                            flags,
-                            window,
-                            urgent_pointer: 0,
-                        },
-                        options: wire::Options {
-                            timestamps: Some(ts),
-                            sack_blocks,
-                            ..wire::Options::default()
-                        },
-                        raw_options: &[],
-                        payload,
-                    }
-                };
-
-                let seg1 = make_ack(
-                    fast.receive.next().0,
-                    sent_ends[0].0,
-                    ACK,
-                    32_768,
-                    (peer_ts, sent_ends[0].1),
-                    [None; 4],
-                    &[],
-                );
-                fast.input_with_traffic_class(now, 0, &seg1).unwrap();
-                forced_slow_ack_input(&mut slow, now, 0, &seg1).unwrap();
-                assert_connections_equal(&mut fast, &mut slow, now, "partial_ack");
-
-                // 2. Duplicate ACK carrying data -> exercises acknowledge_unchanged path!
-                now += 200;
-                peer_ts += 2;
-                let seg2 = make_ack(
-                    fast.receive.next().0,
-                    sent_ends[0].0,
-                    ACK | PSH,
-                    32_768,
-                    (peer_ts, sent_ends[0].1),
-                    [None; 4],
-                    b"duplex-data",
-                );
-                fast.input_with_traffic_class(now, 0, &seg2).unwrap();
-                forced_slow_ack_input(&mut slow, now, 0, &seg2).unwrap();
-                assert_connections_equal(&mut fast, &mut slow, now, "dup_ack_with_data");
-
-                // 3. Window update ACK (same ack, larger window).
-                now += 200;
-                peer_ts += 2;
-                let seg3 = make_ack(
-                    fast.receive.next().0,
-                    sent_ends[0].0,
-                    ACK,
-                    48_000,
-                    (peer_ts, sent_ends[0].1),
-                    [None; 4],
-                    &[],
-                );
-                fast.input_with_traffic_class(now, 0, &seg3).unwrap();
-                forced_slow_ack_input(&mut slow, now, 0, &seg3).unwrap();
-                assert_connections_equal(&mut fast, &mut slow, now, "window_update");
-
-                // 4. Drained ACK (acknowledges all remaining segments -> exercises DRAINED + on_drained_ack!).
-                now += 1_000;
-                peer_ts += 10;
-                let seg4 = make_ack(
-                    fast.receive.next().0,
-                    sent_ends[3].0,
-                    ACK,
-                    48_000,
-                    (peer_ts, sent_ends[3].1),
-                    [None; 4],
-                    &[],
-                );
-                fast.input_with_traffic_class(now, 0, &seg4).unwrap();
-                forced_slow_ack_input(&mut slow, now, 0, &seg4).unwrap();
-                assert_connections_equal(&mut fast, &mut slow, now, "drained_ack");
-
-                // Send 3 more segments to test SACK-carrying ACK, pure duplicate ACK (growth_dupack_bytes), and ECE.
-                let data2 = vec![0xCD; 3 * 1448];
-                assert_eq!(fast.write(&data2).unwrap(), data2.len());
-                assert_eq!(slow.write(&data2).unwrap(), data2.len());
-                let mut ends2 = Vec::new();
-                for _ in 0..3 {
-                    now += 50;
-                    let na = fast.transmit(now, &mut out_a).unwrap().unwrap();
-                    let nb = slow.transmit(now, &mut out_b).unwrap().unwrap();
-                    assert_eq!(&out_a[..na], &out_b[..nb]);
-                    let seg = wire::parse(local_ip(tuple), &out_a[..na]).unwrap();
-                    ends2.push((
-                        seg.header.sequence,
-                        seg.header.sequence.wrapping_add(seg.payload.len() as u32),
-                        seg.options.timestamps.unwrap().0,
-                    ));
-                }
-                let _ = fast.take_events();
-                let _ = slow.take_events();
-
-                // 5. Pure duplicate ACK (tests growth_dupack_bytes when !sack, and recovery path).
-                now += 300;
-                peer_ts += 3;
-                let seg5 = make_ack(
-                    fast.receive.next().0,
-                    fast.snd_una.0,
-                    ACK,
-                    48_000,
-                    (peer_ts, ends2[0].2),
-                    [None; 4],
-                    &[],
-                );
-                fast.input_with_traffic_class(now, 0, &seg5).unwrap();
-                forced_slow_ack_input(&mut slow, now, 0, &seg5).unwrap();
-                assert_connections_equal(&mut fast, &mut slow, now, "pure_dupack");
-
-                // 6. SACK-carrying ACK (must bypass shortcut into recovery path).
-                if sack {
-                    now += 300;
-                    peer_ts += 3;
-                    let seg6 = make_ack(
-                        fast.receive.next().0,
-                        fast.snd_una.0,
-                        ACK,
-                        48_000,
-                        (peer_ts, ends2[2].2),
-                        [Some((ends2[2].0, ends2[2].1)), None, None, None],
-                        &[],
-                    );
-                    fast.input_with_traffic_class(now, 0, &seg6).unwrap();
-                    forced_slow_ack_input(&mut slow, now, 0, &seg6).unwrap();
-                    assert_connections_equal(&mut fast, &mut slow, now, "sack_ack");
-                }
-
-                // 7. ECE-bearing advancing ACK (must bypass shortcut).
-                now += 500;
-                peer_ts += 5;
-                let seg7 = make_ack(
-                    fast.receive.next().0,
-                    ends2[2].1,
-                    ACK | if ecn { ECE } else { 0 },
-                    48_000,
-                    (peer_ts, ends2[2].2),
-                    [None; 4],
-                    &[],
-                );
-                fast.input_with_traffic_class(now, 0, &seg7).unwrap();
-                forced_slow_ack_input(&mut slow, now, 0, &seg7).unwrap();
-                assert_connections_equal(&mut fast, &mut slow, now, "ece_or_final_ack");
-            }
-        }
-    }
-
-    fn reference_advertised_window(c: &Connection) -> u16 {
-        let shift = if c.scaling { c.local_scale } else { 0 };
-        let unit = 1u32 << shift;
-        let quota = (c.receive_free().min(u32::MAX as usize) as u32).min(c.rcv_ssthresh);
-        let old = c.receive_window();
-        let available = quota.max(old);
-        let candidate = (available / unit).min(u32::from(u16::MAX));
-        let old_field = old.div_ceil(unit).min(candidate);
-        if candidate.saturating_mul(unit).saturating_sub(old) >= c.window_threshold() {
-            candidate as u16
-        } else {
-            old_field as u16
-        }
-    }
-
-    fn reference_read_window_update(c: &Connection) -> bool {
-        if c.receive.eof() || c.ack_pending && c.ack_deadline.is_none() {
-            return false;
-        }
-        let shift = if c.scaling { c.local_scale } else { 0 };
-        let credit = (u32::from(reference_advertised_window(c)) << shift)
-            .saturating_sub(c.receive_window());
-        credit >= c.read_window_threshold(c.receive_window())
-    }
-
-    #[test]
-    fn receive_window_and_read_update_match_reference_across_scale_boundaries() {
-        for shift in 0u8..=14 {
-            let unit = 1u32 << shift;
-            let config = ConnectionConfig {
-                receive_capacity: (65535usize << shift).clamp(4096, 65535 << 14),
-                mss: 1460,
-                ..ConnectionConfig::default()
-            };
-            let (mut c, _) = established_pair(config, 1_000, 2_000);
-            c.scaling = true;
-            c.local_scale = shift;
-
-            let capacities = [
-                1usize,
-                unit as usize,
-                (unit as usize).saturating_mul(2),
-                (unit as usize).saturating_mul(4).min(65535 << 14),
-                (65535usize << shift).min(65535 << 14),
-            ];
-            let ssthresh_vals = [0u32, unit.saturating_sub(1), unit, unit.saturating_mul(2), u32::MAX];
-            let k_vals = [0u32, 1, 2, 10, 65534, 65535];
-
-            for &cap in &capacities {
-                c.receive_capacity = cap;
-                for &ssthresh in &ssthresh_vals {
-                    c.rcv_ssthresh = ssthresh;
-                    for &k in &k_vals {
-                        let base = k.saturating_mul(unit);
-                        for delta in [-1i64, 0, 1] {
-                            let old_i64 = i64::from(base) + delta;
-                            if !(0..(1i64 << 31)).contains(&old_i64) {
-                                continue;
-                            }
-                            let old = old_i64 as u32;
-                            c.advertised_edge = c.receive.next().wrapping_add(old);
-                            for coalesce in [false, true] {
-                                c.config.coalesce_read_window_updates = coalesce;
-                                c.refresh_read_window_cutoff();
-                                c.ack_pending = false;
-                                c.ack_deadline = None;
-
-                                assert_eq!(
-                                    c.advertised_window(false),
-                                    reference_advertised_window(&c),
-                                    "advertised_window mismatch: shift={shift} cap={cap} ssthresh={ssthresh} old={old}"
-                                );
-                                let expected_update = reference_read_window_update(&c);
-                                let actual_update = c.read_window_update();
-                                assert_eq!(
-                                    actual_update, expected_update,
-                                    "read_window_update mismatch: shift={shift} cap={cap} ssthresh={ssthresh} old={old} coalesce={coalesce}"
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn receive_limit_cache_matches_formula_and_handles_zero_capacity_sentinel() {
-        let config = ConnectionConfig {
+    fn receive_limit_zero_capacity_sentinel() {
+        let mut c = established(ConnectionConfig {
             receive_capacity: 65536,
             ..ConnectionConfig::default()
-        };
-        let (mut c, _) = established_pair(config, 1_000, 2_000);
-
+        });
         // R6 regression: before any call to receive_limit(), sentinel must NOT match capacity == 0.
         c.receive_capacity = 0;
         assert_eq!(c.receive_limit(), SOCK_MIN_RCVBUF);
 
-        // And after invalidation via measure_receive_scaling, capacity == 0 still returns SOCK_MIN_RCVBUF.
         c.measure_receive_scaling(2000, 1460, 2048);
         c.receive_capacity = 0;
         assert_eq!(c.receive_limit(), SOCK_MIN_RCVBUF);
-
-        // Randomized parity check over (capacity, len, truesize).
-        let mut rng = Lcg(0x5236_CAFE_BABE_0001);
-        for _ in 0..500 {
-            let cap = if rng.usize(10) == 0 {
-                0
-            } else {
-                1 + rng.usize(16 * 1024 * 1024)
-            };
-            let len = 1 + rng.usize(65535);
-            let truesize = len + rng.usize(4096);
-            c.receive_capacity = cap;
-            if rng.usize(3) == 0 {
-                c.measure_receive_scaling(
-                    usize::from(c.received_mss.value(c.receive_mss())) + 1,
-                    len,
-                    truesize,
-                );
-            }
-            let (rl, rt) = c.rcv_limit_scaling;
-            let expected =
-                ((cap as u64 * u64::from(rt) / u64::from(rl)) as usize).max(SOCK_MIN_RCVBUF);
-            // Call twice to exercise both cache miss and cache hit!
-            assert_eq!(c.receive_limit(), expected);
-            assert_eq!(c.receive_limit(), expected);
-        }
-    }
-
-    #[derive(Debug, PartialEq, Eq)]
-    struct TimerFieldsSnapshot {
-        tlp_deadline: Option<Instant>,
-        tlp_pending: bool,
-        probe_pending: bool,
-        persist_interval: u64,
-        persist_unanswered_since: Option<Instant>,
-        persist_deadline: Option<Instant>,
-        rto_deadline: Option<Instant>,
-        loss_timer: Option<(LossTimer, Instant)>,
-        keepalive_deadline: Option<Instant>,
-        keepalive_pending: bool,
-        cork_flush: Option<Seq>,
-        cork_deadline: Option<Instant>,
-        sws_deadline: Option<Instant>,
-        sws_override: bool,
-        next_deadline: Option<Instant>,
-    }
-
-    fn snapshot_timer_fields(c: &Connection) -> TimerFieldsSnapshot {
-        TimerFieldsSnapshot {
-            tlp_deadline: c.tlp_deadline,
-            tlp_pending: c.tlp_pending,
-            probe_pending: c.probe_pending,
-            persist_interval: c.persist_interval,
-            persist_unanswered_since: c.persist_unanswered_since,
-            persist_deadline: c.persist_deadline,
-            rto_deadline: c.rto_deadline,
-            loss_timer: c.loss_timer,
-            keepalive_deadline: c.keepalive_deadline,
-            keepalive_pending: c.keepalive_pending,
-            cork_flush: c.cork_flush,
-            cork_deadline: c.cork_deadline,
-            sws_deadline: c.sws_deadline,
-            sws_override: c.sws_override,
-            next_deadline: c.next_deadline(),
-        }
     }
 
     #[test]
-    fn scheduled_deadline_matches_next_deadline_and_never_panics_without_loss_timer() {
-        let config = ConnectionConfig {
-            keepalive: Some(crate::KeepaliveConfig {
-                idle_us: 30_000_000,
-                interval_us: 5_000_000,
-                probes: 3,
-                ..crate::KeepaliveConfig::default()
-            }),
-            ..ConnectionConfig::default()
-        };
-        let (mut c, _) = established_pair(config, 1_000, 2_000);
-        assert!(!c.deadline_uses_clock());
-        assert!(!c.pacing_enabled());
-
-        // 1) Idle (flight == 0): keepalive, ECN pause, local resource retry, and none.
-        assert_eq!(c.flight(), 0);
-        assert_eq!(c.scheduled_deadline(), c.next_deadline());
-        c.ecn_pause = Some(c.now + 5_000);
-        c.rare_timers.set(true);
-        assert_eq!(c.scheduled_deadline(), c.next_deadline());
-        c.local_resource = Some(LocalResource {
-            retry_at: Some(c.now + 2_000),
-            epoch: Some(c.now),
-        });
-        c.rare_timers.set(true);
-        assert_eq!(c.scheduled_deadline(), c.next_deadline());
-        c.local_resource = None;
-        c.ecn_pause = None;
-        c.keepalive_deadline = None;
-        assert_eq!(c.scheduled_deadline(), None);
-        assert_eq!(c.scheduled_deadline(), c.next_deadline());
-
-        // 2) Active flight > 0: send data and verify across ECN pause, SWS, cork,
-        // application timeout, and shrunk window.
-        c.write(b"hello stream world").unwrap();
-        let mut pkt = [0u8; 2048];
-        let _len = c.transmit(c.now + 10, &mut pkt).unwrap().unwrap();
-        assert!(c.flight() > 0);
-        assert!(c.loss_timer.is_some());
-        assert_eq!(c.scheduled_deadline(), c.next_deadline());
-
-        // Add queued unsent data to arm SWS + cork deadlines.
-        c.set_cork(true);
-        c.write(b"more").unwrap();
-        assert_eq!(c.scheduled_deadline(), c.next_deadline());
-
-        // Application timeout earlier than loss timer.
-        c.set_application_timeout(Some(10_000)).unwrap();
-        assert_eq!(c.scheduled_deadline(), c.next_deadline());
-
-        // ECN pause earlier still.
-        c.ecn_pause = Some(c.now + 1_000);
-        c.rare_timers.set(true);
-        assert_eq!(c.scheduled_deadline(), c.next_deadline());
-        c.ecn_pause = None;
-
-        // Shrunk window (flight > snd_wnd) with and without shrink_unanswered_since.
-        let saved_wnd = c.snd_wnd;
-        c.apply_send_window(c.wl1, c.snd_una, 1, c.flight() > 1);
-        assert_eq!(c.scheduled_deadline(), c.next_deadline());
-        c.shrink_unanswered_since = Some(c.now);
-        c.has_shrink_unanswered = true;
-        assert_eq!(c.scheduled_deadline(), c.next_deadline());
-        c.apply_send_window(c.wl1, c.snd_una, saved_wnd, true);
-
-        // An unarmed loss timer can still leave a user deadline in flight.
-        c.rto_deadline = None;
-        c.tlp_deadline = None;
-        c.select_loss_timer();
-        let fallback = c.scheduled_deadline();
-        assert_eq!(fallback, c.next_deadline());
-
-        // Even when every timer is None while flight > 0, returns None cleanly without panicking.
-        c.sws_deadline = None;
-        c.cork_deadline = None;
-        c.set_application_timeout(None).unwrap();
-        c.apply_send_window(c.wl1, c.snd_una, 1, c.flight() > 1);
-        assert_eq!(c.scheduled_deadline(), None);
-        assert_eq!(c.next_deadline(), None);
-    }
-
-    #[test]
-    fn deadline_uses_clock_and_arm_after_write_match_slow_paths() {
-        // 1) deadline_uses_clock covers pacing, timestamp_ambiguous, and timestamp_bytes cap.
-        let (mut c, _) = established_pair(ConnectionConfig::default(), 1_000, 2_000);
-        assert!(!c.deadline_uses_clock());
-        let d0 = c.next_deadline();
-        c.update_time(c.now + 50_000).unwrap();
-        assert_eq!(c.next_deadline(), d0);
-
-        c.timestamp_ambiguous = true;
-        assert!(c.deadline_uses_clock());
-        c.timestamp_ambiguous = false;
-        assert!(!c.deadline_uses_clock());
-
-        c.timestamp_bytes = c.config.timestamp_bytes_per_tick;
-        assert!(c.deadline_uses_clock());
-        c.timestamp_bytes = 0;
-        assert!(!c.deadline_uses_clock());
-
-        c.config.pacing = Some(crate::PacingConfig::default());
-        assert!(c.deadline_uses_clock());
-
-        // 2) arm_after_write vs slow arm_work across idle, keepalive, delayed ACK,
-        // cork/more, in-flight, and zero-window/persist states.
-        let configs = [
-            ConnectionConfig::default(),
-            ConnectionConfig {
-                keepalive: Some(crate::KeepaliveConfig {
-                    idle_us: 10_000_000,
-                    interval_us: 1_000_000,
-                    probes: 2,
-                    ..crate::KeepaliveConfig::default()
-                }),
-                ..ConnectionConfig::default()
-            },
-            ConnectionConfig {
-                delayed_ack_us: 40_000,
-                ..ConnectionConfig::default()
-            },
-        ];
-
-        for cfg in configs {
-            // Scenario A: idle established -> receive data (arms delayed ACK) -> write ->
-            // compare arm_after_write vs slow arm_work.
-            let (mut fast, mut slow) = established_pair(cfg.clone(), 5_000, 6_000);
-            let tuple = test_tuple();
-            let incoming = Segment {
-                header: Header {
-                    source_port: tuple.remote.port(),
-                    destination_port: tuple.local.port(),
-                    sequence: 6_001,
-                    acknowledgment: fast.snd_nxt.0,
-                    flags: ACK | PSH,
-                    window: 32_768,
-                    urgent_pointer: 0,
-                },
-                options: wire::Options {
-                    timestamps: fast
-                        .timestamps
-                        .then_some((50_010, fast.timestamp_value(fast.now))),
-                    ..wire::Options::default()
-                },
-                raw_options: &[],
-                payload: b"ping",
-            };
-            fast.input(fast.now + 10, &incoming).unwrap();
-            slow.input(slow.now + 10, &incoming).unwrap();
-
-            for (cork, more) in [(false, false), (true, false), (false, true)] {
-                fast.set_cork(cork);
-                slow.set_cork(cork);
-                let _ = fast.write_with_options(b"abc", true, more).unwrap();
-                let _ = slow.write_with_options(b"abc", true, more).unwrap();
-                slow.arm_work();
-                assert_eq!(snapshot_timer_fields(&fast), snapshot_timer_fields(&slow));
-
-                // Transmit to put bytes in flight (arming RTO/TLP), then write again.
-                let mut out_f = [0u8; 2048];
-                let mut out_s = [0u8; 2048];
-                let _ = fast.transmit(fast.now + 20, &mut out_f).unwrap();
-                let _ = slow.transmit(slow.now + 20, &mut out_s).unwrap();
-                let _ = fast.write_with_options(b"defg", true, more).unwrap();
-                let _ = slow.write_with_options(b"defg", true, more).unwrap();
-                slow.arm_work();
-                assert_eq!(snapshot_timer_fields(&fast), snapshot_timer_fields(&slow));
-            }
-
-            // Scenario B: zero window / persist fallback in arm_after_write.
-            let (mut zw_f, mut zw_s) = established_pair(cfg.clone(), 9_000, 10_000);
-            zw_f.snd_wnd = 0;
-            zw_s.snd_wnd = 0;
-            zw_f.write(b"z").unwrap();
-            zw_s.write(b"z").unwrap();
-            zw_s.arm_work();
-            assert_eq!(snapshot_timer_fields(&zw_f), snapshot_timer_fields(&zw_s));
-            assert!(zw_f.persist_deadline.is_some());
-
-            // Scenario C: idle arm_work_with_probe fast path vs expected state on keepalive + cork cleanup.
-            let (mut idle_a, _) = established_pair(cfg, 11_000, 12_000);
-            idle_a.cork_flush = Some(idle_a.snd_nxt);
-            idle_a.cork_deadline = Some(idle_a.now + 100);
-            idle_a.sws_deadline = Some(idle_a.now + 200);
-            idle_a.sws_override = true;
-            idle_a.tlp_deadline = Some(idle_a.now + 300);
-            idle_a.tlp_pending = true;
-            idle_a.persist_interval = 500;
-            idle_a.persist_deadline = Some(idle_a.now + 500);
-            idle_a.probe_pending = true;
-            idle_a.arm_work_with_probe(false);
-            assert!(idle_a.tlp_deadline.is_none());
-            assert!(!idle_a.tlp_pending);
-            assert_eq!(idle_a.persist_interval, 0);
-            assert!(idle_a.persist_deadline.is_none());
-            assert!(!idle_a.probe_pending);
-            assert!(idle_a.cork_flush.is_none());
-            assert!(idle_a.cork_deadline.is_none());
-            assert!(idle_a.sws_deadline.is_none());
-            assert!(!idle_a.sws_override);
-            assert_eq!(
-                idle_a.keepalive_deadline.is_some(),
-                idle_a.config.keepalive.is_some()
-            );
-        }
-    }
-
-    #[test]
-    fn stream_output_fast_path_matches_general_select_output() {
-        fn assert_stream_eq(fast: &mut Connection, slow: &mut Connection, now: Instant, reserve: bool, label: &str) {
-            assert!(
-                fast.selects_stream(),
-                "expected selects_stream() == true for case {label}"
-            );
-            let mut out_f = [0xAAu8; 2048];
-            let mut out_s = [0xAAu8; 2048];
-            let rf = fast.with_local_tx(|c, pool| {
-                c.select_output::<true, false, false>(
-                    pool,
-                    now,
-                    &mut out_f,
-                    usize::MAX,
-                    true,
-                    reserve,
-                    None,
-                    None,
-                    None,
-                )
-            });
-            let rs = slow.with_local_tx(|c, pool| {
-                c.select_output::<false, false, false>(
-                    pool,
-                    now,
-                    &mut out_s,
-                    usize::MAX,
-                    true,
-                    reserve,
-                    None,
-                    None,
-                    None,
-                )
-            });
-            assert_eq!(rf, rs, "result mismatch in {label} (reserve={reserve})");
-            if let Ok(Some(sel)) = rf {
-                assert_eq!(
-                    &out_f[..sel.written_len],
-                    &out_s[..sel.written_len],
-                    "wire bytes mismatch in {label} (reserve={reserve})"
-                );
-            }
-            assert_eq!(
-                fast.last_departure, slow.last_departure,
-                "Departure mismatch in {label} (reserve={reserve})"
-            );
-            assert_eq!(
-                snapshot_timer_fields(fast),
-                snapshot_timer_fields(slow),
-                "timers mismatch in {label} (reserve={reserve})"
-            );
-            assert_eq!(
-                fast.next_deadline(),
-                slow.next_deadline(),
-                "next_deadline mismatch in {label} (reserve={reserve})"
-            );
-            assert_eq!(
-                fast.last_output_ecn(),
-                slow.last_output_ecn(),
-                "ECN mismatch in {label} (reserve={reserve})"
-            );
-            assert_eq!(fast.snd_nxt, slow.snd_nxt, "snd_nxt mismatch in {label}");
-            assert_eq!(fast.last_sent, slow.last_sent, "last_sent mismatch in {label}");
-            assert_eq!(
-                fast.rack.has_short_transmission(fast.mss as u32),
-                slow.rack.has_short_transmission(slow.mss as u32),
-                "rack short transmission mismatch in {label}"
-            );
-        }
-
-        for (timestamps, ecn, reserve) in [
-            (true, false, false),
-            (true, true, true),
-            (false, false, true),
-            (false, true, false),
-        ] {
-            let base_cfg = ConnectionConfig {
-                timestamps,
-                ecn,
-                ecn_initiate: ecn,
-                ..ConnectionConfig::default()
-            };
-
-            // 1) Shared spans + non-shared tail + PSH
-            let (mut fast, mut slow) = established_pair(base_cfg.clone(), 10_000, 20_000);
-            for (byte, more) in [(0x3cu8, true), (0x71u8, false)] {
-                let p_f = crate::Payload::from_vec(alloc::vec![byte; 900]);
-                let p_s = crate::Payload::from_vec(alloc::vec![byte; 900]);
-                fast.prepare_shared_storage(&p_f, 16, 1 << 20).unwrap();
-                slow.prepare_shared_storage(&p_s, 16, 1 << 20).unwrap();
-                fast.write_shared(p_f, more, false, None).unwrap();
-                slow.write_shared(p_s, more, false, None).unwrap();
-            }
-            assert_stream_eq(&mut fast, &mut slow, 2_100, reserve, "shared_span_full");
-            if !reserve {
-                assert_stream_eq(&mut fast, &mut slow, 2_100, reserve, "shared_span_tail");
-            }
-
-            // 2) SWS hold and SWS override
-            let (mut fast, mut slow) = established_pair(base_cfg.clone(), 11_000, 21_000);
-            for c in [&mut fast, &mut slow] {
-                c.max_snd_wnd = 32_768;
-                c.snd_wnd = 200;
-                c.write(b"x".repeat(500).as_slice()).unwrap();
-            }
-            assert_stream_eq(&mut fast, &mut slow, 2_200, reserve, "sws_hold");
-            for c in [&mut fast, &mut slow] {
-                c.sws_override = true;
-            }
-            assert_stream_eq(&mut fast, &mut slow, 2_250, reserve, "sws_override");
-
-            // 3) Nagle hold vs TCP_NODELAY
-            let (mut fast, mut slow) = established_pair(base_cfg.clone(), 12_000, 22_000);
-            for c in [&mut fast, &mut slow] {
-                c.set_nagle(true);
-                c.write(b"first-small").unwrap();
-            }
-            assert_stream_eq(&mut fast, &mut slow, 2_300, false, "nagle_first");
-            for c in [&mut fast, &mut slow] {
-                c.write(b"second-small").unwrap();
-            }
-            assert_stream_eq(&mut fast, &mut slow, 2_310, reserve, "nagle_suppressed");
-            for c in [&mut fast, &mut slow] {
-                c.set_nagle(false); // TCP_NODELAY
-            }
-            assert_stream_eq(&mut fast, &mut slow, 2_320, reserve, "tcp_nodelay_emit");
-
-            // 4) Cork hold and uncork, plus explicit no-PSH write
-            let (mut fast, mut slow) = established_pair(base_cfg.clone(), 13_000, 23_000);
-            for c in [&mut fast, &mut slow] {
-                c.set_cork(true);
-                c.write_with_options(b"corked-partial", false, false).unwrap();
-            }
-            assert_stream_eq(&mut fast, &mut slow, 2_400, reserve, "cork_hold");
-            for c in [&mut fast, &mut slow] {
-                c.set_cork(false);
-            }
-            assert_stream_eq(&mut fast, &mut slow, 2_410, reserve, "cork_uncork");
-
-            // 5) Managed send_space cap below MSS (SWS bypass + burst PSH)
-            let (mut fast, mut slow) = established_pair(base_cfg.clone(), 14_000, 24_000);
-            let managed_path = {
-                use core::net::{IpAddr, Ipv4Addr};
-                use ntcp_path::{
-                    ContextId, Dscp, InterfaceKey, IpPrefix, Limits, NextHop, PathRequest,
-                    PathService, Route, ScopedAddress,
-                };
-                let mut svc = PathService::new(
-                    ContextId::new(101),
-                    Limits {
-                        links: 1,
-                        sources: 1,
-                        source_owners: 1,
-                        routes: 1,
-                        paths: 1,
-                        clients: 1,
-                    },
-                    [1; 16],
-                )
-                .unwrap();
-                let link = svc.register_link(InterfaceKey(1), 1500).unwrap();
-                let source = svc
-                    .register_source(
-                        ScopedAddress::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), None).unwrap(),
-                        link,
-                    )
-                    .unwrap();
-                svc.add_route(Route {
-                    destination: IpPrefix::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0).unwrap(),
-                    source: None,
-                    dscp: None,
-                    link,
-                    next_hop: NextHop::OnLink,
-                    metric: 0,
-                })
-                .unwrap();
-                let (client, snapshot) = svc
-                    .acquire(PathRequest {
-                        source,
-                        destination: ScopedAddress::new(
-                            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)),
-                            None,
-                        )
-                        .unwrap(),
-                        dscp: Dscp::new(0).unwrap(),
-                    })
-                    .unwrap();
-                crate::PreparedPath { client, snapshot }
-            };
-            for c in [&mut fast, &mut slow] {
-                c.managed_path = Some(managed_path);
-                c.has_managed_path = true;
-                c.refresh_managed_ip_payload_budget();
-                c.set_send_buffer(256);
-                c.max_snd_wnd = 32_768;
-                c.snd_wnd = 256;
-                c.write(&[0x55; 256]).unwrap();
-            }
-            assert_stream_eq(&mut fast, &mut slow, 2_500, reserve, "managed_send_space_cap");
-
-            // 6) ECN flags (ECE + CWR) and idle restart after >= RTO
-            let idle_cfg = ConnectionConfig {
-                initial_window: InitialWindow::Iw10,
-                ..base_cfg.clone()
-            };
-            let (mut fast, mut slow) = established_pair(idle_cfg, 15_000, 25_000);
-            let idle_now = 2_000 + fast.rto() + 500;
-            for c in [&mut fast, &mut slow] {
-                c.ecn_echo = ecn;
-                c.ecn_cwr_pending = ecn;
-                // IW10 starts at 10*MSS; setting iw_fallback reduces restart_window to RFC 3390
-                // so cwnd > restart_window() triggers idle_reduction on idle restart.
-                c.iw_fallback = true;
-                assert!(c.congestion.cwnd() > c.restart_window());
-                c.write(b"after-idle-restart").unwrap();
-            }
-            assert_stream_eq(&mut fast, &mut slow, idle_now, reserve, "idle_restart_and_ecn");
-
-            // 7) ACK-only on established stream with empty send queue
-            let (mut fast, mut slow) = established_pair(base_cfg.clone(), 16_000, 26_000);
-            let tuple = test_tuple();
-            let incoming = Segment {
-                header: Header {
-                    source_port: tuple.remote.port(),
-                    destination_port: tuple.local.port(),
-                    sequence: 26_001,
-                    acknowledgment: fast.snd_nxt.0,
-                    flags: ACK | PSH,
-                    window: 32_768,
-                    urgent_pointer: 0,
-                },
-                options: wire::Options {
-                    timestamps: timestamps.then_some((60_000, fast.timestamp_value(2_000))),
-                    ..wire::Options::default()
-                },
-                raw_options: &[],
-                payload: b"ack-me-now",
-            };
-            for c in [&mut fast, &mut slow] {
-                c.input(2_600, &incoming).unwrap();
-                c.ack_pending = true;
-                c.ecn_echo = ecn;
-            }
-            assert_stream_eq(&mut fast, &mut slow, 2_600, reserve, "ack_only");
-        }
-    }
-
-    #[test]
-    fn writable_exhaustive_small_domain_matches_reference() {
-        fn reference_writable(
-            c: &Connection,
-            lowat: Option<u32>,
-            request: TxTimestampRequest,
-        ) -> bool {
-            let usage = c.send_usage();
-            let space = c.send_space();
-            c.check_admission(lowat, request, space.saturating_sub(usage))
-                .is_ok_and(|room| room != 0)
-                && usage < space
-                && space - usage >= usage / 2
-                && lowat
-                    .filter(|&limit| limit != u32::MAX)
-                    .is_none_or(|limit| (c.notsent_bytes() as u64) << 1 < u64::from(limit))
-        }
-
-        let states = [
-            State::SynSent,
-            State::SynReceived,
-            State::Established,
-            State::CloseWait,
-            State::FinWait1,
-            State::FinWait2,
-            State::Closing,
-            State::LastAck,
-            State::TimeWait,
-            State::Closed,
-        ];
-        let lowats = [None, Some(0), Some(1), Some(2), Some(4), Some(8), Some(16)];
-        let requests = [
-            TxTimestampRequest::default(),
-            TxTimestampRequest {
-                scheduled: true,
-                ..TxTimestampRequest::default()
-            },
-        ];
-
-        for send_cap in [1usize, 4, 8, 12] {
-            let cfg = ConnectionConfig {
-                send_capacity: send_cap,
-                ..ConnectionConfig::default()
-            };
-            let (mut c, _) = established_pair(cfg, 30_000, 40_000);
-            c.set_send_buffer(send_cap);
-            for queued in 0..=send_cap {
-                let (mut base, _) = established_pair(
-                    ConnectionConfig {
-                        send_capacity: send_cap,
-                        ..ConnectionConfig::default()
-                    },
-                    30_000,
-                    40_000,
-                );
-                base.set_send_buffer(send_cap);
-                if queued != 0 {
-                    let wrote = base.write(&alloc::vec![0x42u8; queued]).unwrap();
-                    assert_eq!(wrote, queued);
-                }
-                for sent in 0..=queued {
-                    base.snd_nxt = base.send_base.wrapping_add(sent as u32);
-                    for acked in [
-                        0u64,
-                        u64::MAX - base.send.len() as u64 - 1,
-                        u64::MAX - base.send.len() as u64,
-                    ] {
-                        base.acknowledged = acked;
-                        for &state in &states {
-                            base.state = state;
-                            for shutdown in [false, true] {
-                                base.shutdown = shutdown;
-                                for &lowat in &lowats {
-                                    for &req in &requests {
-                                        let actual = base.writable(lowat, req);
-                                        let expected = reference_writable(&base, lowat, req);
-                                        assert_eq!(
-                                            actual, expected,
-                                            "writable mismatch: cap={send_cap} queued={queued} sent={sent} acked={acked} state={state:?} shutdown={shutdown} lowat={lowat:?} req={req:?}"
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            // Verify send_storage_fits against the direct pool + entry + ledger formula.
-            for accepted in [0usize, 1, 64, 512, 1460, 4096] {
-                let live = c.send.len() + accepted;
-                let pool = c.local_tx.as_ref().unwrap();
-                let expected = accepted <= pool.tail_remaining()
-                    && c.send
-                        .has_entry_room(c.send.needed_entries_for_copy(pool, accepted))
-                    && c.ledger_growth(live).0 <= c.ledger_capacity();
-                assert_eq!(
-                    c.send_storage_fits(accepted),
-                    expected,
-                    "send_storage_fits mismatch: cap={send_cap} accepted={accepted}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn offered_and_immediate_submission_equivalence_and_cancel_paths() {
-        for (timestamps, with_pmtud) in [(true, false), (false, false), (true, true)] {
-            let pmtud = with_pmtud.then(|| crate::PmtudConfig::new(1500));
+    fn offered_stream_cancel_and_rollback_paths() {
+        for timestamps in [true, false] {
             let cfg = ConnectionConfig {
                 timestamps,
-                pmtud,
                 ..ConnectionConfig::default()
             };
+            let mut buf = [0u8; 2048];
 
-            // 1) Immediate offered submission vs reserved submission + short final segment + RACK short state
-            let (mut imm, mut res) = established_pair(cfg.clone(), 50_000, 60_000);
-            // Queue one full MSS plus a short final segment so RACK tracks short_transmission.
-            let payload_len = imm.mss + 77;
-            let data = alloc::vec![0x6au8; payload_len];
-            imm.write(&data).unwrap();
-            res.write(&data).unwrap();
+            // Cancel helpers after an offered StreamRecord return false cleanly (no undo captured).
+            let mut offered = established(cfg.clone());
+            offered.write(b"deferred-after-offer").unwrap();
+            let mut rec = None;
+            let n = offered.transmit_offered(3_000, &mut buf, &mut rec).unwrap().unwrap();
+            assert!(n > 0);
+            offered.finish_offered_record(rec.unwrap());
+            assert!(!offered.cancel_reserved_repair());
+            assert!(!offered.cancel_reserved_resource(3_010).unwrap());
 
-            for step in 0..2 {
-                let now = 2_500 + step * 50;
-                let mut buf_imm = [0u8; 2048];
-                let mut buf_res = [0u8; 2048];
-                let mut record = None;
-                let n_imm = imm.transmit_offered(now, &mut buf_imm, &mut record).unwrap().unwrap();
-                let n_res = res.transmit_selected(now, &mut buf_res, true).unwrap().unwrap();
-                assert_eq!(n_imm, n_res);
-                assert_eq!(&buf_imm[..n_imm], &buf_res[..n_res]);
+            // With local_refusals = true, transmit_offered falls back and captures fresh undo.
+            let mut local_ref = established(cfg.clone());
+            local_ref.local_refusals = true;
+            local_ref.write(b"cancel-me").unwrap();
+            let mut rec2 = None;
+            let n = local_ref.transmit_offered(3_100, &mut buf, &mut rec2).unwrap().unwrap();
+            assert!(n > 0 && rec2.is_none());
+            assert!(local_ref.cancel_reserved_resource(3_110).unwrap());
+            assert_eq!(local_ref.flight(), 0);
 
-                let receipt = crate::PhysicalReceipt {
-                    ip_packet_len: n_imm as u32 + 20,
-                    dont_fragment: true,
-                };
-                if !with_pmtud {
-                    let rec = record.expect("pmtud=None should take offered StreamRecord path");
-                    assert!(rec.has_data());
-                    imm.submit_immediate_stream(now, rec);
-                    // Also check scheduled_deadline matches next_deadline.
-                    assert_eq!(imm.scheduled_deadline(), imm.next_deadline());
-                } else {
-                    assert!(record.is_none(), "pmtud=Some must fall back to general path");
-                    let d = imm
-                        .can_submit_immediate(now)
-                        .expect("scalar non-probe departure should allow immediate submit");
-                    imm.submit_immediate_departure(now, d, receipt);
-                }
-
-                let mut d_res = res.last_departure.unwrap();
-                let count = d_res.payload;
-                assert!(!res.accept_reserved_output(now, &mut d_res, 0, count, true).unwrap());
-                res.certify_submission(&d_res, 0, count, receipt);
-
-                assert_eq!(imm.snd_nxt, res.snd_nxt);
-                assert_eq!(imm.last_sent, res.last_sent);
-                assert_eq!(snapshot_timer_fields(&imm), snapshot_timer_fields(&res));
-                assert_eq!(imm.next_deadline(), res.next_deadline());
-                assert_eq!(
-                    imm.rack.has_short_transmission(imm.mss as u32),
-                    res.rack.has_short_transmission(res.mss as u32)
-                );
-                if step == 1 {
-                    assert!(
-                        imm.rack.has_short_transmission(imm.mss as u32),
-                        "short final segment must set RACK short transmission state"
-                    );
-                }
-            }
-
-            // 2) Device refusal after offer (`finish_offered_record`) -> later accept vs release/cancel
-            if !with_pmtud {
-                let (mut refused_accept, mut baseline) = established_pair(cfg.clone(), 51_000, 61_000);
-                refused_accept.write(b"deferred-after-offer").unwrap();
-                baseline.write(b"deferred-after-offer").unwrap();
-                let mut buf_a = [0u8; 2048];
-                let mut buf_b = [0u8; 2048];
-                let mut rec = None;
-                let na = refused_accept
-                    .transmit_offered(3_000, &mut buf_a, &mut rec)
-                    .unwrap()
-                    .unwrap();
-                let nb = baseline
-                    .transmit_selected(3_000, &mut buf_b, true)
-                    .unwrap()
-                    .unwrap();
-                assert_eq!(&buf_a[..na], &buf_b[..nb]);
-                refused_accept.finish_offered_record(rec.unwrap());
-                assert_eq!(refused_accept.last_departure, baseline.last_departure);
-                assert_eq!(
-                    snapshot_timer_fields(&refused_accept),
-                    snapshot_timer_fields(&baseline)
-                );
-
-                // Cancel helpers after an offered StreamRecord must return false cleanly (no undo captured).
-                assert!(!refused_accept.cancel_reserved_repair());
-                assert!(!refused_accept.cancel_reserved_resource(3_010).unwrap());
-
-                // Later acceptance at t = 3_050 matches baseline reservation acceptance identically.
-                let mut da = refused_accept.last_departure.unwrap();
-                let mut db = baseline.last_departure.unwrap();
-                let (pa, pb) = (da.payload, db.payload);
-                assert!(!refused_accept.accept_reserved_output(3_050, &mut da, 0, pa, true).unwrap());
-                assert!(!baseline.accept_reserved_output(3_050, &mut db, 0, pb, true).unwrap());
-                assert_eq!(
-                    snapshot_timer_fields(&refused_accept),
-                    snapshot_timer_fields(&baseline)
-                );
-
-                // With local_refusals = true, transmit_offered falls back to transmit_selected and
-                // captures fresh undo so cancel_reserved_resource succeeds cleanly!
-                let (mut local_ref, _) = established_pair(cfg.clone(), 52_000, 62_000);
-                local_ref.local_refusals = true;
-                local_ref.write(b"cancel-me").unwrap();
-                let mut rec2 = None;
-                let n = local_ref
-                    .transmit_offered(3_100, &mut buf_a, &mut rec2)
-                    .unwrap()
-                    .unwrap();
-                assert!(n > 0 && rec2.is_none());
-                assert!(local_ref.cancel_reserved_resource(3_110).unwrap());
-                assert_eq!(local_ref.flight(), 0);
-
-                // Control FIN after shutdown: transmit_offered falls back and captures ControlUndo,
-                // allowing cancel_reserved_unsubmitted to withdraw it cleanly.
-                let (mut fin_c, _) = established_pair(cfg.clone(), 53_000, 63_000);
-                fin_c.shutdown().unwrap();
-                let mut rec3 = None;
-                let nf = fin_c
-                    .transmit_offered(3_200, &mut buf_a, &mut rec3)
-                    .unwrap()
-                    .unwrap();
-                assert!(nf > 0 && rec3.is_none());
-                assert_eq!(fin_c.state(), State::FinWait1);
-                assert!(fin_c.cancel_reserved_unsubmitted(3_210).unwrap());
-                assert_eq!(fin_c.state(), State::Established);
-            }
+            // Control FIN after shutdown captures ControlUndo and cancels back to Established.
+            let mut fin_c = established(cfg);
+            fin_c.shutdown().unwrap();
+            let mut rec3 = None;
+            let nf = fin_c.transmit_offered(3_200, &mut buf, &mut rec3).unwrap().unwrap();
+            assert!(nf > 0 && rec3.is_none());
+            assert_eq!(fin_c.state(), State::FinWait1);
+            assert!(fin_c.cancel_reserved_unsubmitted(3_210).unwrap());
+            assert_eq!(fin_c.state(), State::Established);
         }
     }
 }

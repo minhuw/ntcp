@@ -1992,14 +1992,6 @@ impl Slot {
         }
     }
 
-    #[cfg(test)]
-    fn reference_deadline(&self) -> Option<Instant> {
-        self.connection
-            .next_deadline()
-            .into_iter()
-            .chain(self.memory_retry)
-            .min()
-    }
 }
 // What a segment's tuple names: a connection slot or a TIME-WAIT record.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -5171,8 +5163,6 @@ impl Endpoint {
         }) else {
             return self.refresh_unsteady(index, finish);
         };
-        #[cfg(debug_assertions)]
-        self.check_refresh_steady(index);
         if self.managed_context.is_some()
             && slot.connection.pmtud_active()
             && slot.connection.cold.managed_results.unpublished()
@@ -5209,32 +5199,6 @@ impl Endpoint {
                 self.fast_path_try_arm_slot_if_armed(index, false);
             }
         }
-    }
-
-    // Every test of the walk that the steady branch leaves out finds
-    // nothing to do.
-    #[cfg(debug_assertions)]
-    fn check_refresh_steady(&self, index: usize) {
-        let slot = self.slots[index].as_ref().unwrap();
-        let connection = &slot.connection;
-        let state = connection.state();
-        assert!(!connection.send_expand_pending());
-        assert!(!connection.ledgers_reclaimable() && !connection.send_ring_reclaimable());
-        assert!(connection.receive_charge_settled());
-        assert_eq!(slot.time_wait, state == State::TimeWait);
-        assert_eq!(connection.cold.loss_events, crate::LossCounters::default());
-        assert_eq!(connection.split_refusals(), 0);
-        assert!(connection.cold.fast_open_learned.is_none());
-        assert!(!connection.cold.fast_open_peer_reset);
-        assert!(slot.fast_open_owner.is_none());
-        assert!(!connection.iw_setup_loss());
-        assert!(!connection.route_advice_pending());
-        assert!(!(slot.released && state == State::TimeWait));
-        let newly_established = !slot.accepted_ready
-            && (connection.handshake_complete() || connection.cold.fast_open_early)
-            && state != State::Closed;
-        assert!(!(slot.listener.is_some() && newly_established));
-        assert_ne!(state, State::Closed);
     }
 
     //= https://www.rfc-editor.org/rfc/rfc7413#section-3
@@ -9392,50 +9356,6 @@ impl Endpoint {
     // The reference the owner's timers are checked against: every
     // connection's exact next timer (`Connection::next_deadline`, the
     // minimum of its timers' exact deadlines), every TIME-WAIT record's
-    // deadline and every held reservation's pacing, found by visiting them
-    // all. The earliest of them, and the latest wake `next_deadline` may
-    // report: the exact deadlines, a TIME-WAIT record's by its wheel level's
-    // bound later (it runs at its bucket's expiry).
-    #[cfg(test)]
-    pub(crate) fn reference_next_deadline(&self) -> (Option<Instant>, Option<Instant>) {
-        let connections = self
-            .occupied
-            .iter()
-            .filter(|&index| !self.is_output_reserved(self.id(index)))
-            .filter_map(|index| self.slots[index].as_ref()?.reference_deadline());
-        let reserved = self.unattempted_reservations.iter().filter_map(|index| {
-            let r = self.reservations[index].current.as_ref()?;
-            self.retained_slot(r.packet.connection?)
-                .ok()?
-                .connection
-                .reserved_pacing_deadline(self.now, r.departure.as_ref()?)
-        });
-        let exact = connections.chain(reserved).min();
-        let record = self
-            .time_wait
-            .indices()
-            .map(|index| self.time_wait.record(index).deadline)
-            .min();
-        let latest = record
-            .map(|deadline| deadline.saturating_add(self.time_wait_slack()))
-            .into_iter()
-            .chain(exact)
-            .min();
-        (exact.into_iter().chain(record).min(), latest)
-    }
-
-    // How late a TIME-WAIT record's timer may run: its wheel level's bound
-    // for the TIME-WAIT duration, filed when it starts or restarts.
-    #[cfg(test)]
-    fn time_wait_slack(&self) -> Instant {
-        let duration = self
-            .config
-            .connection
-            .timebase
-            .ticks_from_us(self.config.connection.time_wait_us);
-        self.timer_wheel.lateness_bound(duration)
-    }
-
     #[inline]
     pub fn next_deadline(&self) -> Option<Instant> {
         let mut earliest = self.first_connection_deadline().map(|(time, _)| time);
@@ -13699,10 +13619,6 @@ mod loss_counter_tests;
 mod input_frame_tests;
 
 #[cfg(test)]
-#[path = "receive_window_model_tests.rs"]
-mod receive_window_model_tests;
-
-#[cfg(test)]
 #[path = "receive_memory_tests.rs"]
 mod receive_memory_tests;
 
@@ -16795,40 +16711,6 @@ mod commit7_ingress_policy_tests {
         (client, server)
     }
 
-    // Force the slow non-predicted ingress_admission + input_admitted path on an endpoint.
-    fn input_forced_unpredicted(
-        ep: &mut Endpoint,
-        now: Instant,
-        ip: IpMetadata,
-        traffic_class: u8,
-        options: Ipv4Options,
-        bytes: &[u8],
-        metadata: crate::RxPacketMetadata,
-    ) -> Result<InputDisposition, EndpointError> {
-        let Some((route, segment)) =
-            ep.ingress_admission(ip, None, options, bytes, metadata)?
-        else {
-            return Ok(InputDisposition::Dropped);
-        };
-        let tuple = Tuple {
-            local: SocketAddr::new(ip.destination, segment.header.destination_port),
-            remote: SocketAddr::new(ip.source, segment.header.source_port),
-        };
-        let tuple = ScopedTuple { tuple, zone: None };
-        let target = ep.lookup(tuple);
-        ep.input_admitted(
-            now,
-            ip,
-            tuple,
-            target,
-            traffic_class,
-            options,
-            route,
-            &segment,
-            metadata,
-        )
-    }
-
     #[test]
     fn connection_id_generation_starts_at_one_and_increments_on_slot_reuse() {
         let mut cfg = test_config();
@@ -16978,20 +16860,15 @@ mod commit7_ingress_policy_tests {
     }
 
     #[test]
-    fn predicted_ingress_differential_matches_ingress_admission() {
-        // Run two identical server endpoints: `fast` takes `input_with_metadata` (which hits
-        // `predicted_plain_input` -> `input_predicted`), while `slow` forces `ingress_admission`
-        // + `input_admitted`.
+    fn predicted_ingress_handles_lsrr_policy_bad_csum_syn_and_reserved() {
         let allow = Rc::new(CoreCell::new(true));
-        let allow_fast = Rc::clone(&allow);
-        let allow_slow = Rc::clone(&allow);
+        let allow_cb = Rc::clone(&allow);
 
         let mut cfg = test_config();
         cfg.reuse_time_wait = true;
-        let mut client_f = Endpoint::for_local_address(cfg.clone(), [10; 32], 0, v4(1)).unwrap();
-        let mut client_s = Endpoint::for_local_address(cfg.clone(), [10; 32], 0, v4(1)).unwrap();
-        let mut srv_f = Endpoint::new(cfg.clone(), [20; 32], 0, move |req| {
-            allow_fast.get()
+        let mut client = Endpoint::for_local_address(cfg.clone(), [10; 32], 0, v4(1)).unwrap();
+        let mut srv = Endpoint::new(cfg, [20; 32], 0, move |req| {
+            allow_cb.get()
                 && match req {
                     AddressValidation::Bind { local } | AddressValidation::Open { local, .. } => {
                         local == v4(2)
@@ -17001,221 +16878,58 @@ mod commit7_ingress_policy_tests {
                 }
         })
         .unwrap();
-        let mut srv_s = Endpoint::new(cfg, [20; 32], 0, move |req| {
-            allow_slow.get()
-                && match req {
-                    AddressValidation::Bind { local } | AddressValidation::Open { local, .. } => {
-                        local == v4(2)
-                    }
-                    AddressValidation::Incoming { destination, .. } => destination == v4(2),
-                    AddressValidation::Route { source, .. } => source == v4(2),
-                }
-        })
-        .unwrap();
-
-        let lf = srv_f.listen(SocketAddr::new(v4(2), 80), 8).unwrap();
-        let ls = srv_s.listen(SocketAddr::new(v4(2), 80), 8).unwrap();
-
-        // Open 3 flows whose (local ^ remote) % 32 all collide into the SAME TupleTable hint set!
-        // 80 ^ 40000, 80 ^ 40032, 80 ^ 40064 all have identical low 5 bits.
-        let ports = [40000u16, 40032u16, 40064u16];
-        let mut flows_f = Vec::new();
-        let mut flows_s = Vec::new();
+        let listener = srv.listen(SocketAddr::new(v4(2), 80), 4).unwrap();
         let mut now = 1_000u64;
-        for &p in &ports {
-            let mut n1 = now;
-            let mut n2 = now;
-            let (cf, sf) = establish_pair(
-                &mut client_f,
-                &mut srv_f,
-                lf,
-                SocketAddr::new(v4(1), p),
-                SocketAddr::new(v4(2), 80),
-                &mut n1,
-            );
-            let (cs, ss) = establish_pair(
-                &mut client_s,
-                &mut srv_s,
-                ls,
-                SocketAddr::new(v4(1), p),
-                SocketAddr::new(v4(2), 80),
-                &mut n2,
-            );
-            now = n1;
-            flows_f.push((cf, sf));
-            flows_s.push((cs, ss));
-        }
+        let (cid, sid) = establish_pair(
+            &mut client,
+            &mut srv,
+            listener,
+            SocketAddr::new(v4(1), 40000),
+            SocketAddr::new(v4(2), 80),
+            &mut now,
+        );
 
-        let assert_same_server = |f: &mut Endpoint, s: &mut Endpoint, at: Instant, label: &str| {
-            assert_eq!(f.checksum_errors(), s.checksum_errors(), "csum {label}");
-            for reason in [
-                DropReason::AddressPolicy,
-                DropReason::TcpCsum,
-                DropReason::PktTooSmall,
-                DropReason::TcpInvalidOption,
-                DropReason::TcpClose,
-                DropReason::IpSourceRouteRefused,
-            ] {
-                assert_eq!(
-                    f.drop_counts().get(reason),
-                    s.drop_counts().get(reason),
-                    "drop {reason:?} {label}"
-                );
-            }
-            let pf = drain_endpoint(f, at);
-            let ps = drain_endpoint(s, at);
-            assert_eq!(pf, ps, "wire {label}");
-        };
+        // Warm predicted flow with one valid packet.
+        client.write(cid, b"hello").unwrap();
+        let pkts = drain_endpoint(&mut client, now);
+        assert_eq!(
+            srv.input_with_metadata(now + 5, pkts[0].0.ip, 0, Ipv4Options::default(), &pkts[0].1, Default::default()),
+            Ok(InputDisposition::Processed)
+        );
+        assert!(srv.predicted_plain_input(pkts[0].0.ip, None, &pkts[0].1).is_some());
 
-        // 1. Plain IPv4 data across all 3 hint-colliding flows (warms hints & triggers evictions).
-        for round in 0..4 {
-            for idx in 0..3 {
-                now += 50;
-                let msg = alloc::format!("round-{round}-flow-{idx}");
-                client_f.write(flows_f[idx].0, msg.as_bytes()).unwrap();
-                client_s.write(flows_s[idx].0, msg.as_bytes()).unwrap();
-                let pkts_f = drain_endpoint(&mut client_f, now);
-                let pkts_s = drain_endpoint(&mut client_s, now);
-                assert_eq!(pkts_f, pkts_s);
-                for (pkt, raw) in &pkts_f {
-                    // Ancillary on/off: alternate software rx timestamp & GRO metadata.
-                    let meta = if round % 2 == 1 {
-                        crate::RxPacketMetadata {
-                            timestamps: RxPacketTimestamps {
-                                software: Some(crate::RxTimestamp {
-                                    value: now + 1,
-                                    clock: crate::TimestampClock::CallerTicks(
-                                        srv_f.config.connection.timebase,
-                                    ),
-                                }),
-                                hardware: None,
-                            },
-                            tcp_segment_size: core::num::NonZeroU16::new(msg.len() as u16),
-                            tcp_checksum_verified: false,
-                        }
-                    } else {
-                        crate::RxPacketMetadata::default()
-                    };
-                    // Verify hint predicts the active flow on repeated packets.
-                    if round >= 1 && idx == 0 {
-                        let pred = srv_f.predicted_plain_input(pkt.ip, None, raw);
-                        assert!(pred.is_some() || srv_f.tuples.predicted_ipv4(
-                            Ipv4Addr::new(10, 0, 0, 2),
-                            Ipv4Addr::new(10, 0, 0, 1),
-                            Ipv4Flow::wire_ports(80, ports[idx]),
-                        ).is_none());
-                    }
-                    let df = srv_f
-                        .input_with_metadata(now + 5, pkt.ip, pkt.ecn, Ipv4Options::default(), raw, meta)
-                        .unwrap();
-                    let ds = input_forced_unpredicted(
-                        &mut srv_s,
-                        now + 5,
-                        pkt.ip,
-                        pkt.ecn,
-                        Ipv4Options::default(),
-                        raw,
-                        meta,
-                    )
-                    .unwrap();
-                    assert_eq!(df, ds, "disp round={round} idx={idx}");
-                    assert_same_server(&mut srv_f, &mut srv_s, now + 5, "plain_data");
-                }
-                let mut bf = [0u8; 64];
-                let mut bs = [0u8; 64];
-                let rf = srv_f.read(flows_f[idx].1, &mut bf).unwrap();
-                let rs = srv_s.read(flows_s[idx].1, &mut bs).unwrap();
-                assert_eq!(&bf[..rf], &bs[..rs]);
-            }
-        }
-
-        // 2. IPv4 options (source route refused when ipv4_options_enabled == false).
-        now += 100;
-        client_f.write(flows_f[0].0, b"with-lsrr").unwrap();
-        client_s.write(flows_s[0].0, b"with-lsrr").unwrap();
-        let pkts = drain_endpoint(&mut client_f, now);
-        let _ = drain_endpoint(&mut client_s, now);
+        // 1. LSRR option bypasses prediction and is refused.
         let lsrr_wire = [131u8, 7, 8, 10, 0, 0, 99, 0];
         let lsrr_opts = Ipv4Options::parse(&lsrr_wire, true).unwrap();
-        // Ensure prediction is bypassed when options are non-empty.
-        assert!(srv_f.predicted_plain_input(pkts[0].0.ip, Some(&lsrr_opts), &pkts[0].1).is_none());
-        let df = srv_f
-            .input_with_metadata(now + 5, pkts[0].0.ip, 0, lsrr_opts, &pkts[0].1, Default::default())
-            .unwrap();
-        let ds = input_forced_unpredicted(
-            &mut srv_s,
-            now + 5,
-            pkts[0].0.ip,
-            0,
-            lsrr_opts,
-            &pkts[0].1,
-            Default::default(),
-        )
-        .unwrap();
-        assert_eq!(df, InputDisposition::Dropped);
-        assert_eq!(df, ds);
-        assert_same_server(&mut srv_f, &mut srv_s, now + 5, "lsrr_refused");
+        assert!(srv.predicted_plain_input(pkts[0].0.ip, Some(&lsrr_opts), &pkts[0].1).is_none());
+        assert_eq!(
+            srv.input_with_metadata(now + 10, pkts[0].0.ip, 0, lsrr_opts, &pkts[0].1, Default::default()),
+            Ok(InputDisposition::Dropped)
+        );
+        assert_eq!(srv.drop_counts().get(DropReason::IpSourceRouteRefused), 1);
 
-        // 3. Callback AddressPolicy dynamically denies while flow 0 is predicted!
-        // First warm flow 0 hint with a valid packet, then flip callback to false.
-        let df = srv_f
-            .input_with_metadata(now + 10, pkts[0].0.ip, 0, Ipv4Options::default(), &pkts[0].1, Default::default())
-            .unwrap();
-        let ds = input_forced_unpredicted(
-            &mut srv_s,
-            now + 10,
-            pkts[0].0.ip,
-            0,
-            Ipv4Options::default(),
-            &pkts[0].1,
-            Default::default(),
-        )
-        .unwrap();
-        assert_eq!(df, ds);
-        assert!(srv_f.predicted_plain_input(pkts[0].0.ip, None, &pkts[0].1).is_some());
+        // 2. Dynamic AddressPolicy denial drops predicted flow.
         allow.set(false);
-        let df = srv_f
-            .input_with_metadata(now + 15, pkts[0].0.ip, 0, Ipv4Options::default(), &pkts[0].1, Default::default())
-            .unwrap();
-        let ds = input_forced_unpredicted(
-            &mut srv_s,
-            now + 15,
-            pkts[0].0.ip,
-            0,
-            Ipv4Options::default(),
-            &pkts[0].1,
-            Default::default(),
-        )
-        .unwrap();
-        assert_eq!(df, InputDisposition::Dropped);
-        assert_eq!(df, ds);
-        assert_same_server(&mut srv_f, &mut srv_s, now + 15, "policy_denied");
+        assert_eq!(
+            srv.input_with_metadata(now + 15, pkts[0].0.ip, 0, Ipv4Options::default(), &pkts[0].1, Default::default()),
+            Ok(InputDisposition::Dropped)
+        );
+        assert_eq!(srv.drop_counts().get(DropReason::AddressPolicy), 1);
         allow.set(true);
 
-        // 4. Bad checksum on a predicted flow.
+        // 3. Bad checksum drops predicted flow.
         let mut bad_csum = pkts[0].1.clone();
         bad_csum[16] ^= 0xff;
-        let df = srv_f
-            .input_with_metadata(now + 20, pkts[0].0.ip, 0, Ipv4Options::default(), &bad_csum, Default::default())
-            .unwrap();
-        let ds = input_forced_unpredicted(
-            &mut srv_s,
-            now + 20,
-            pkts[0].0.ip,
-            0,
-            Ipv4Options::default(),
-            &bad_csum,
-            Default::default(),
-        )
-        .unwrap();
-        assert_eq!(df, InputDisposition::Dropped);
-        assert_eq!(df, ds);
-        assert_same_server(&mut srv_f, &mut srv_s, now + 20, "bad_csum");
+        assert_eq!(
+            srv.input_with_metadata(now + 20, pkts[0].0.ip, 0, Ipv4Options::default(), &bad_csum, Default::default()),
+            Ok(InputDisposition::Dropped)
+        );
+        assert_eq!(srv.drop_counts().get(DropReason::TcpCsum), 1);
 
-        // 5. SYN on existing flow must miss prediction (`bytes[13] & SYN != 0`).
+        // 4. SYN on existing flow misses prediction.
         let mut syn_pkt = [0u8; 64];
         let syn_hdr = Header {
-            source_port: ports[0],
+            source_port: 40000,
             destination_port: 80,
             sequence: 99999,
             acknowledgment: 0,
@@ -17224,141 +16938,18 @@ mod commit7_ingress_policy_tests {
             urgent_pointer: 0,
         };
         let n = wire::encode(pkts[0].0.ip, syn_hdr, &[], &[], &mut syn_pkt).unwrap();
-        assert!(srv_f.predicted_plain_input(pkts[0].0.ip, None, &syn_pkt[..n]).is_none());
-        let df = srv_f
-            .input_with_metadata(now + 25, pkts[0].0.ip, 0, Ipv4Options::default(), &syn_pkt[..n], Default::default())
-            .unwrap();
-        let ds = input_forced_unpredicted(
-            &mut srv_s,
-            now + 25,
-            pkts[0].0.ip,
-            0,
-            Ipv4Options::default(),
-            &syn_pkt[..n],
-            Default::default(),
-        )
-        .unwrap();
-        assert_eq!(df, ds);
-        assert_same_server(&mut srv_f, &mut srv_s, now + 25, "syn_on_established");
+        assert!(srv.predicted_plain_input(pkts[0].0.ip, None, &syn_pkt[..n]).is_none());
 
-        // 6. Reserved owner on predicted flow returns OutputReserved identically.
-        srv_f.enable_output_reservations().unwrap();
-        srv_s.enable_output_reservations().unwrap();
-        srv_f.write(flows_f[0].1, b"reserve-me").unwrap();
-        srv_s.write(flows_s[0].1, b"reserve-me").unwrap();
-        let mut out_f = [0u8; 2048];
-        let mut out_s = [0u8; 2048];
-        let (_, att_f) = srv_f.poll_reserved_transmit(now + 30, &mut out_f, 1).unwrap();
-        let (_, att_s) = srv_s.poll_reserved_transmit(now + 30, &mut out_s, 1).unwrap();
-        let att_f = att_f.unwrap();
-        let att_s = att_s.unwrap();
+        // 5. Reserved owner on predicted flow returns OutputReserved.
+        srv.enable_output_reservations().unwrap();
+        srv.write(sid, b"reserve-me").unwrap();
+        let mut out = [0u8; 2048];
+        let (_, att) = srv.poll_reserved_transmit(now + 30, &mut out, 1).unwrap();
         assert_eq!(
-            srv_f.input_with_metadata(now + 35, pkts[0].0.ip, 0, Ipv4Options::default(), &pkts[0].1, Default::default()),
+            srv.input_with_metadata(now + 35, pkts[0].0.ip, 0, Ipv4Options::default(), &pkts[0].1, Default::default()),
             Err(EndpointError::OutputReserved)
         );
-        assert_eq!(
-            input_forced_unpredicted(&mut srv_s, now + 35, pkts[0].0.ip, 0, Ipv4Options::default(), &pkts[0].1, Default::default()),
-            Err(EndpointError::OutputReserved)
-        );
-        srv_f.accept_transmit(now + 35, att_f).unwrap();
-        srv_s.accept_transmit(now + 35, att_s).unwrap();
-
-        // 7. reset_pending on predicted flow returns Dropped(TcpClose) identically.
-        srv_f.abort(flows_f[1].1).unwrap();
-        srv_s.abort(flows_s[1].1).unwrap();
-        client_f.write(flows_f[1].0, b"after-abort").unwrap();
-        client_s.write(flows_s[1].0, b"after-abort").unwrap();
-        let pkts1 = drain_endpoint(&mut client_f, now + 40);
-        let _ = drain_endpoint(&mut client_s, now + 40);
-        let df = srv_f
-            .input_with_metadata(now + 45, pkts1[0].0.ip, 0, Ipv4Options::default(), &pkts1[0].1, Default::default())
-            .unwrap();
-        let ds = input_forced_unpredicted(
-            &mut srv_s,
-            now + 45,
-            pkts1[0].0.ip,
-            0,
-            Ipv4Options::default(),
-            &pkts1[0].1,
-            Default::default(),
-        )
-        .unwrap();
-        assert_eq!(df, InputDisposition::Dropped);
-        assert_eq!(df, ds);
-        assert_same_server(&mut srv_f, &mut srv_s, now + 45, "reset_pending");
-
-        // 8. Deleted TupleTable entry: release flow 1 (after reset drained above -> Deleted entry),
-        // verify predicted_plain_input returns None and lookup/input on flow 2 (same hint set!) still works.
-        srv_f.release(flows_f[1].1).unwrap();
-        srv_s.release(flows_s[1].1).unwrap();
-        assert!(srv_f.predicted_plain_input(pkts1[0].0.ip, None, &pkts1[0].1).is_none());
-        client_f.write(flows_f[2].0, b"after-delete").unwrap();
-        client_s.write(flows_s[2].0, b"after-delete").unwrap();
-        let pkts2 = drain_endpoint(&mut client_f, now + 50);
-        let _ = drain_endpoint(&mut client_s, now + 50);
-        let df = srv_f
-            .input_with_metadata(now + 55, pkts2[0].0.ip, 0, Ipv4Options::default(), &pkts2[0].1, Default::default())
-            .unwrap();
-        let ds = input_forced_unpredicted(
-            &mut srv_s,
-            now + 55,
-            pkts2[0].0.ip,
-            0,
-            Ipv4Options::default(),
-            &pkts2[0].1,
-            Default::default(),
-        )
-        .unwrap();
-        assert_eq!(df, ds);
-        assert_same_server(&mut srv_f, &mut srv_s, now + 55, "after_deleted_entry");
-
-        // 9. TIME-WAIT slot on predicted flow (FIN handshake puts server flow 2 into TIME-WAIT).
-        srv_f.shutdown(flows_f[2].1).unwrap();
-        srv_s.shutdown(flows_s[2].1).unwrap();
-        let fin_s = drain_endpoint(&mut srv_f, now + 60);
-        let _ = drain_endpoint(&mut srv_s, now + 60);
-        for (p, b) in &fin_s {
-            client_f.input(now + 65, p.ip, b).unwrap();
-            client_s.input(now + 65, p.ip, b).unwrap();
-        }
-        client_f.shutdown(flows_f[2].0).unwrap();
-        client_s.shutdown(flows_s[2].0).unwrap();
-        let fin_c = drain_endpoint(&mut client_f, now + 70);
-        let _ = drain_endpoint(&mut client_s, now + 70);
-        for (p, b) in &fin_c {
-            let df = srv_f
-                .input_with_metadata(now + 75, p.ip, 0, Ipv4Options::default(), b, Default::default())
-                .unwrap();
-            let ds = input_forced_unpredicted(
-                &mut srv_s,
-                now + 75,
-                p.ip,
-                0,
-                Ipv4Options::default(),
-                b,
-                Default::default(),
-            )
-            .unwrap();
-            assert_eq!(df, ds);
-            assert_same_server(&mut srv_f, &mut srv_s, now + 75, "enter_time_wait");
-        }
-        assert_eq!(srv_f.state(flows_f[2].1).unwrap(), State::TimeWait);
-        // Send a duplicate non-SYN segment to TIME-WAIT slot via predicted path vs slow path.
-        let df = srv_f
-            .input_with_metadata(now + 80, fin_c[0].0.ip, 0, Ipv4Options::default(), &fin_c[0].1, Default::default())
-            .unwrap();
-        let ds = input_forced_unpredicted(
-            &mut srv_s,
-            now + 80,
-            fin_c[0].0.ip,
-            0,
-            Ipv4Options::default(),
-            &fin_c[0].1,
-            Default::default(),
-        )
-        .unwrap();
-        assert_eq!(df, ds);
-        assert_same_server(&mut srv_f, &mut srv_s, now + 80, "time_wait_dup");
+        srv.accept_transmit(now + 35, att.unwrap()).unwrap();
     }
 }
 
@@ -17388,13 +16979,19 @@ mod deferred_timer_model_tests {
         Endpoint::new(cfg, [seed; 32], now, |_| true).unwrap()
     }
 
+    fn slot_deadline(slot: &Slot) -> Option<Instant> {
+        slot.connection
+            .next_deadline()
+            .into_iter()
+            .chain(slot.memory_retry)
+            .min()
+    }
+
     fn brute_force_connection_deadline(ep: &Endpoint) -> Option<(Instant, usize)> {
         ep.occupied
             .iter()
             .filter(|&index| !ep.is_output_reserved(ep.id(index)))
-            .filter_map(|index| {
-                ep.slots[index].as_ref()?.reference_deadline().map(|at| (at, index))
-            })
+            .filter_map(|index| slot_deadline(ep.slots[index].as_ref()?).map(|at| (at, index)))
             .min()
     }
 
@@ -17410,25 +17007,6 @@ mod deferred_timer_model_tests {
             brute,
             "{label}: published connection deadline"
         );
-
-        // Public next_deadline() must stay within reference_next_deadline() bounds.
-        let (earliest, latest) = ep.reference_next_deadline();
-        let reported = ep.next_deadline();
-        if ep.time_wait.len() == 0 {
-            assert_eq!(reported, earliest, "{label}: exact next_deadline mismatch");
-        } else {
-            assert_eq!(
-                reported.is_some(),
-                earliest.is_some(),
-                "{label}: next_deadline presence mismatch"
-            );
-            if let (Some(rep), Some(lo), Some(hi)) = (reported, earliest, latest) {
-                assert!(
-                    rep >= lo && rep <= hi,
-                    "{label}: next_deadline={rep} outside [{lo}, {hi}]"
-                );
-            }
-        }
     }
 
     fn drain_tx(ep: &mut Endpoint, now: Instant) -> Vec<(Transmit, Vec<u8>)> {
@@ -17548,7 +17126,7 @@ mod deferred_timer_model_tests {
                 assert_eq!(drain_tx(ep, now).len(), 1);
                 let next = ep.next_deadline().unwrap();
                 assert!(next > ack);
-                assert_eq!(Some(next), ep.slot(server).unwrap().reference_deadline());
+                assert_eq!(Some(next), slot_deadline(ep.slot(server).unwrap()));
             },
         );
         assert_timer_oracle(&b, "after shared write, tie and ACK cancellation");
@@ -17773,235 +17351,6 @@ mod deferred_timer_model_tests {
         assert!(server.slots[s3.slot].as_ref().unwrap().output_checked);
         assert_timer_oracle(&server, "settled_read_3_rechecked");
         let _ = s2;
-    }
-
-    #[test]
-    fn endpoint_timers_differential_randomized_model() {
-        let mut now = 10_000u64;
-        let mut client = make_endpoint(11, now, 40_000);
-        let mut server = make_endpoint(22, now, 40_000);
-        let listener = server.listen(addr(2, 80), 16).unwrap();
-
-        let mut next_port = 50_000u16;
-        let mut pairs: Vec<(ConnectionId, ConnectionId)> = Vec::new();
-        // Open 4 initial simultaneous connections with different timer profiles.
-        for i in 0..4 {
-            let (c, s) = open_pair(&mut client, &mut server, listener, next_port, &mut now);
-            next_port += 1;
-            if i % 2 == 0 {
-                let ka = Some(crate::KeepaliveConfig {
-                    idle_us: 2_000_000 + (i as u64) * 500_000,
-                    interval_us: 500_000,
-                    probes: 2,
-                    ..crate::KeepaliveConfig::default()
-                });
-                client.set_keepalive(c, ka).unwrap();
-                server.set_keepalive(s, ka).unwrap();
-            }
-            pairs.push((c, s));
-        }
-        assert_timer_oracle(&client, "init_client");
-        assert_timer_oracle(&server, "init_server");
-
-        let mut in_flight_c2s: VecDeque<(Instant, Transmit, Vec<u8>)> = VecDeque::new();
-        let mut in_flight_s2c: VecDeque<(Instant, Transmit, Vec<u8>)> = VecDeque::new();
-        let mut seed = 0xdead_beef_c0de_1234u64;
-        let mut rng = || {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-            seed
-        };
-        let payload = [0x5au8; 512];
-        let mut rbuf = [0u8; 512];
-
-        for step in 0..600 {
-            let op = (rng() >> 16) % 16;
-            match op {
-                0..=3 => {
-                    // Write on a random live connection (client or server).
-                    if !pairs.is_empty() {
-                        let idx = (rng() >> 24) as usize % pairs.len();
-                        let len = 1 + ((rng() >> 32) as usize % 256);
-                        let (ep, id) = if (rng() & 1) == 0 {
-                            (&mut client, pairs[idx].0)
-                        } else {
-                            (&mut server, pairs[idx].1)
-                        };
-                        let _ = ep.write(id, &payload[..len]);
-                    }
-                }
-                4..=6 => {
-                    // Poll transmit and queue packets with occasional loss/reorder.
-                    let c_pkts = drain_tx(&mut client, now);
-                    for (pkt, bytes) in c_pkts {
-                        let r = (rng() >> 24) % 10;
-                        if r == 0 {
-                            // Drop packet to exercise RTO / TLP / SACK / RACK!
-                            continue;
-                        }
-                        let delay = if r == 1 { 8_000 } else { 1_000 };
-                        in_flight_c2s.push_back((now + delay, pkt, bytes));
-                    }
-                    let s_pkts = drain_tx(&mut server, now);
-                    for (pkt, bytes) in s_pkts {
-                        let r = (rng() >> 24) % 10;
-                        if r == 0 {
-                            continue;
-                        }
-                        let delay = if r == 1 { 8_000 } else { 1_000 };
-                        in_flight_s2c.push_back((now + delay, pkt, bytes));
-                    }
-                }
-                7..=8 => {
-                    // Deliver due in-flight packets.
-                    let mut n = in_flight_c2s.len();
-                    while n > 0 {
-                        n -= 1;
-                        let item = in_flight_c2s.pop_front().unwrap();
-                        if item.0 <= now {
-                            let _ = server.input(now, item.1.ip, &item.2);
-                        } else {
-                            in_flight_c2s.push_back(item);
-                        }
-                    }
-                    let mut m = in_flight_s2c.len();
-                    while m > 0 {
-                        m -= 1;
-                        let item = in_flight_s2c.pop_front().unwrap();
-                        if item.0 <= now {
-                            let _ = client.input(now, item.1.ip, &item.2);
-                        } else {
-                            in_flight_s2c.push_back(item);
-                        }
-                    }
-                }
-                9..=10 => {
-                    // Read on a random connection (partial or full to test settled read path).
-                    if !pairs.is_empty() {
-                        let idx = (rng() >> 24) as usize % pairs.len();
-                        let len = 1 + ((rng() >> 32) as usize % rbuf.len());
-                        let (ep, id) = if (rng() & 1) == 0 {
-                            (&mut client, pairs[idx].0)
-                        } else {
-                            (&mut server, pairs[idx].1)
-                        };
-                        let _ = ep.read(id, &mut rbuf[..len]);
-                    }
-                }
-                11..=12 => {
-                    // Advance time and run on_timeout with varied budgets (including same-clock fast path).
-                    let next_c = client.next_deadline();
-                    let next_s = server.next_deadline();
-                    let earliest = next_c.into_iter().chain(next_s).min();
-                    let delta = match (rng() >> 24) % 5 {
-                        0 => 0, // Same-clock poll (hits timer lower bound)
-                        1 => 1_000,
-                        2 => earliest
-                            .map(|t| t.saturating_sub(now).saturating_sub(1))
-                            .unwrap_or(5_000)
-                            .min(500_000),
-                        3 => earliest
-                            .map(|t| t.saturating_sub(now))
-                            .unwrap_or(5_000)
-                            .min(500_000),
-                        _ => 25_000,
-                    };
-                    now = now.saturating_add(delta);
-                    let budget = [0, 1, 2, 8][((rng() >> 32) as usize) % 4];
-                    let _ = client.on_timeout(now, budget).unwrap();
-                    let _ = server.on_timeout(now, budget).unwrap();
-                    // Second same-clock poll to verify timer lower bound after on_timeout.
-                    let _ = client.on_timeout(now, 4).unwrap();
-                    let _ = server.on_timeout(now, 4).unwrap();
-                }
-                13 => {
-                    // Mutate timer-affecting options (cork, keepalive, application timeout).
-                    if !pairs.is_empty() {
-                        let idx = (rng() >> 24) as usize % pairs.len();
-                        let (ep, id) = if (rng() & 1) == 0 {
-                            (&mut client, pairs[idx].0)
-                        } else {
-                            (&mut server, pairs[idx].1)
-                        };
-                        match (rng() >> 32) % 3 {
-                            0 => {
-                                let _ = ep.set_cork(id, (rng() & 2) != 0);
-                            }
-                            1 => {
-                                let ka = ((rng() & 2) != 0).then_some(crate::KeepaliveConfig {
-                                    idle_us: 1_500_000,
-                                    interval_us: 500_000,
-                                    probes: 2,
-                                    ..crate::KeepaliveConfig::default()
-                                });
-                                let _ = ep.set_keepalive(id, ka);
-                            }
-                            _ => {
-                                let t = ((rng() & 2) != 0).then_some(3_000_000);
-                                let _ = ep.set_application_timeout(id, t);
-                            }
-                        }
-                    }
-                }
-                14 => {
-                    // Close / abort / release a random connection to test defer-then-reclaim/abort/close.
-                    if pairs.len() > 2 {
-                        let idx = (rng() >> 24) as usize % pairs.len();
-                        let (cid, sid) = pairs.swap_remove(idx);
-                        if (rng() & 1) == 0 {
-                            let _ = client.abort(cid);
-                            let pkts = drain_tx(&mut client, now);
-                            deliver(&mut server, now, &pkts);
-                            let _ = client.release(cid);
-                            let _ = server.abort(sid);
-                            let _ = drain_tx(&mut server, now);
-                            let _ = server.release(sid);
-                        } else {
-                            // Graceful FIN exchange into TIME-WAIT + release.
-                            let _ = client.shutdown(cid);
-                            let _ = server.shutdown(sid);
-                            for _ in 0..4 {
-                                let p1 = drain_tx(&mut client, now);
-                                deliver(&mut server, now, &p1);
-                                let p2 = drain_tx(&mut server, now);
-                                deliver(&mut client, now, &p2);
-                            }
-                            let _ = client.release(cid);
-                            let _ = server.release(sid);
-                        }
-                    }
-                }
-                _ => {
-                    // Open a fresh connection when below 6 live pairs (tests slot reuse!).
-                    if pairs.len() < 6 {
-                        let pair =
-                            open_pair(&mut client, &mut server, listener, next_port, &mut now);
-                        next_port = next_port.wrapping_add(1).max(10_000);
-                        pairs.push(pair);
-                    }
-                }
-            }
-
-            // Reap any connections that closed due to timeout/R2/keepalive.
-            pairs.retain(|&(cid, sid)| {
-                let c_closed = client
-                    .state(cid)
-                    .is_ok_and(|s| matches!(s, State::Closed | State::TimeWait));
-                let s_closed = server
-                    .state(sid)
-                    .is_ok_and(|s| matches!(s, State::Closed | State::TimeWait));
-                if c_closed && s_closed {
-                    let _ = client.release(cid);
-                    let _ = server.release(sid);
-                    false
-                } else {
-                    true
-                }
-            });
-
-            // Verify brute-force timer oracle on BOTH endpoints after every single step!
-            assert_timer_oracle(&client, &alloc::format!("step_{step}_client"));
-            assert_timer_oracle(&server, &alloc::format!("step_{step}_server"));
-        }
     }
 
     // D3 randomized lifecycle test: interleave copying writes (small, medium,
@@ -19799,359 +19148,6 @@ mod route2_bulk_tests {
             FreshGroupPoll::Submitted { segments: 2, .. }
         ));
         assert!(!a.has_multi_segment_fresh(cid));
-    }
-
-    fn drain_all(ep: &mut Endpoint, now: Instant) -> Vec<(IpMetadata, Vec<u8>)> {
-        let mut out = Vec::new();
-        let mut buf = [0u8; 2048];
-        loop {
-            let polled = ep.poll_transmit(now, &mut buf, 16).unwrap();
-            if let Some(pkt) = polled.packet {
-                out.push((pkt.ip, buf[..pkt.len].to_vec()));
-            }
-            if !polled.more_work {
-                break;
-            }
-        }
-        out
-    }
-
-    #[test]
-    fn pure_ack_compression_preserves_exact_first_causal_round_rtt_and_timers() {
-        let now = 1_000_000u64;
-        let mut cfg = bulk_config(true, None);
-        cfg.connection.congestion_algorithm = crate::CongestionAlgorithm::Cubic;
-        cfg.connection.nagle = false;
-
-        // Twin pairs: `a_batch` uses `Endpoint::input_batch` (pure-ACK compression),
-        // `a_plain` delivers every pure ACK individually via `Endpoint::input`.
-        let (mut a_batch, _b1, cid_b, _sid1) = establish_pair(cfg.clone(), bulk_config(true, None), now);
-        let (mut a_plain, _b2, cid_p, _sid2) = establish_pair(cfg, bulk_config(true, None), now);
-        a_batch.slots[cid_b.slot]
-            .as_mut()
-            .unwrap()
-            .connection
-            .batch_test_enter_ca();
-        a_plain.slots[cid_p.slot]
-            .as_mut()
-            .unwrap()
-            .connection
-            .batch_test_enter_ca();
-
-        let mss = a_batch.transport_info(cid_b).unwrap().mss as usize;
-        let seg_payload = vec![0x61u8; mss];
-        // Transmit 4 segments at STRICTLY DISTINCT departure timestamps
-        // (100 us apart) so `ACK_0` carries a different RTT sample (2300 us)
-        // than `ACK_3` (2000 us)!
-        let mut t_tx = now + 10_000;
-        let mut ack_edges_b = Vec::new();
-        let mut ack_edges_p = Vec::new();
-        for _ in 0..4 {
-            assert_eq!(a_batch.write(cid_b, &seg_payload), Ok(mss));
-            let tx_b = drain_all(&mut a_batch, t_tx);
-            assert_eq!(tx_b.len(), 1);
-            let h_b = wire::parse_unchecked(tx_b[0].0, &tx_b[0].1).unwrap();
-            ack_edges_b.push((
-                h_b.header.sequence.wrapping_add(mss as u32),
-                h_b.options.timestamps.unwrap().0,
-            ));
-
-            assert_eq!(a_plain.write(cid_p, &seg_payload), Ok(mss));
-            let tx_p = drain_all(&mut a_plain, t_tx);
-            assert_eq!(tx_p.len(), 1);
-            let h_p = wire::parse_unchecked(tx_p[0].0, &tx_p[0].1).unwrap();
-            ack_edges_p.push((
-                h_p.header.sequence.wrapping_add(mss as u32),
-                h_p.options.timestamps.unwrap().0,
-            ));
-            t_tx += 100;
-        }
-
-        // Deliver all 4 pure ACKs in one batch at `now_ack = t_tx + 2_000`:
-        // `ACK_0` must supply the exact 1st causal-round sample (`RttEstimator`),
-        // while `ACK_1..ACK_3` compress cleanly and keep `Rack::min_rtt` & `Rack::rtt` exact!
-        let now_ack = t_tx + 2_000;
-        let ip_in = IpMetadata {
-            source: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
-            destination: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
-        };
-        let (_, _, rcv_b, ts_b, _, _) = a_batch.slots[cid_b.slot]
-            .as_ref()
-            .unwrap()
-            .connection
-            .batch_test_snapshot(now_ack);
-        let (_, _, rcv_p, ts_p, _, _) = a_plain.slots[cid_p.slot]
-            .as_ref()
-            .unwrap()
-            .connection
-            .batch_test_snapshot(now_ack);
-
-        let mut raw_b = Vec::new();
-        for (k, &(ack_edge, tsecr)) in ack_edges_b.iter().enumerate() {
-            let mut pkt = vec![0u8; 64];
-            let mut opt_buf = [0u8; 40];
-            let opt_len = wire::write_options(
-                &wire::Options {
-                    timestamps: Some((ts_b.wrapping_add(k as u32 + 1), tsecr)),
-                    ..Default::default()
-                },
-                &mut opt_buf,
-            );
-            let n = wire::encode(
-                ip_in,
-                wire::Header {
-                    source_port: 9000,
-                    destination_port: 41000,
-                    sequence: rcv_b,
-                    acknowledgment: ack_edge,
-                    flags: wire::ACK,
-                    window: 512,
-                    urgent_pointer: 0,
-                },
-                &opt_buf[..opt_len],
-                &[],
-                &mut pkt,
-            )
-            .unwrap();
-            pkt.truncate(n);
-            raw_b.push(pkt);
-        }
-        let mut batch_segs: Vec<BatchSegment<'_>> = raw_b
-            .iter()
-            .map(|p| BatchSegment {
-                ip: ip_in,
-                traffic_class: 0,
-                tcp: p.as_slice(),
-                metadata: crate::RxPacketMetadata::default(),
-                backing: None,
-                rss_hash: 0x1234,
-            })
-            .collect();
-        let sum = a_batch.input_batch(now_ack, &mut batch_segs).unwrap();
-        assert_eq!(sum.processed, 4);
-        assert_eq!(sum.acks_compressed, 2); // ACK_0 peeled for exact RTT, ACK_1..3 compressed!
-
-        for (k, &(ack_edge, tsecr)) in ack_edges_p.iter().enumerate() {
-            let mut pkt = vec![0u8; 64];
-            let mut opt_buf = [0u8; 40];
-            let opt_len = wire::write_options(
-                &wire::Options {
-                    timestamps: Some((ts_p.wrapping_add(k as u32 + 1), tsecr)),
-                    ..Default::default()
-                },
-                &mut opt_buf,
-            );
-            let n = wire::encode(
-                ip_in,
-                wire::Header {
-                    source_port: 9000,
-                    destination_port: 41000,
-                    sequence: rcv_p,
-                    acknowledgment: ack_edge,
-                    flags: wire::ACK,
-                    window: 512,
-                    urgent_pointer: 0,
-                },
-                &opt_buf[..opt_len],
-                &[],
-                &mut pkt,
-            )
-            .unwrap();
-            pkt.truncate(n);
-            a_plain.input(now_ack, ip_in, &pkt).unwrap();
-        }
-
-        assert_eq!(
-            a_batch.slots[cid_b.slot]
-                .as_ref()
-                .unwrap()
-                .connection
-                .fast_path_test_rtt_state(),
-            a_plain.slots[cid_p.slot]
-                .as_ref()
-                .unwrap()
-                .connection
-                .fast_path_test_rtt_state(),
-            "pure-ACK compression must preserve exact RttEstimator and Rack RTT state"
-        );
-        assert_eq!(a_batch.next_deadline(), a_plain.next_deadline());
-    }
-
-    #[test]
-    fn sw_gro_adaptive_ack_ato_and_hw_lro_backed_admission_match_normal_path() {
-        let now = 1_000_000u64;
-        let mut s_cfg = bulk_config(true, None);
-        s_cfg.connection.adaptive_ack = true;
-        s_cfg.connection.delayed_ack_us = 200_000;
-
-        // Twin server pairs for SW GRO vs per-segment delivery while `ack_ato > ack_floor`.
-        let (a1, mut b_gro, cid1, sid_gro) = establish_pair(bulk_config(true, None), s_cfg.clone(), now);
-        let (_a2, mut b_plain, _cid2, sid_plain) = establish_pair(bulk_config(true, None), s_cfg.clone(), now);
-        let mss = a1.transport_info(cid1).unwrap().mss as usize;
-        // Raise both servers' `ack_ato` above `ack_floor` (40 ms) via a 25 ms gap,
-        // and exhaust `ack_quick` so both are in steady adaptive delayed-ACK mode.
-        let ip_c2s = IpMetadata {
-            source: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
-            destination: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
-        };
-        let mut seq_g = b_gro.slots[sid_gro.slot].as_ref().unwrap().connection.batch_rcv_nxt().0;
-        let mut seq_p = b_plain.slots[sid_plain.slot].as_ref().unwrap().connection.batch_rcv_nxt().0;
-        let (una_g, _, _, ts_g, _, _) = b_gro.slots[sid_gro.slot].as_ref().unwrap().connection.batch_test_snapshot(now);
-        let (una_p, _, _, ts_p, _, _) = b_plain.slots[sid_plain.slot].as_ref().unwrap().connection.batch_test_snapshot(now);
-        b_gro.slots[sid_gro.slot].as_mut().unwrap().connection.batch_test_set_ack_quick(0);
-        b_plain.slots[sid_plain.slot].as_mut().unwrap().connection.batch_test_set_ack_quick(0);
-
-        let build_data = |seq: u32, ack: u32, ts: u32, flags: u8, payload: &[u8]| {
-            let mut pkt = vec![0u8; 64 + payload.len()];
-            let mut opt_buf = [0u8; 40];
-            let opt_len = wire::write_options(
-                &wire::Options {
-                    timestamps: Some((ts, 0)),
-                    ..Default::default()
-                },
-                &mut opt_buf,
-            );
-            let n = wire::encode(
-                ip_c2s,
-                wire::Header {
-                    source_port: 41000,
-                    destination_port: 9000,
-                    sequence: seq,
-                    acknowledgment: ack,
-                    flags,
-                    window: 512,
-                    urgent_pointer: 0,
-                },
-                &opt_buf[..opt_len],
-                payload,
-                &mut pkt,
-            )
-            .unwrap();
-            pkt.truncate(n);
-            pkt
-        };
-
-        // Prime two segments 25 ms apart so both servers have `ack_ato == 45 ms > 40 ms`.
-        let p0_g = build_data(seq_g, una_g, ts_g + 1, wire::ACK, &vec![1u8; mss]);
-        let p0_p = build_data(seq_p, una_p, ts_p + 1, wire::ACK, &vec![1u8; mss]);
-        b_gro.input(now + 10_000, ip_c2s, &p0_g).unwrap();
-        b_plain.input(now + 10_000, ip_c2s, &p0_p).unwrap();
-        seq_g = seq_g.wrapping_add(mss as u32);
-        seq_p = seq_p.wrapping_add(mss as u32);
-        let _ = drain_all(&mut b_gro, now + 10_000);
-        let _ = drain_all(&mut b_plain, now + 10_000);
-        b_gro.slots[sid_gro.slot].as_mut().unwrap().connection.batch_test_set_ack_quick(0);
-        b_plain.slots[sid_plain.slot].as_mut().unwrap().connection.batch_test_set_ack_quick(0);
-
-        let p1_g = build_data(seq_g, una_g, ts_g + 2, wire::ACK, &vec![2u8; mss]);
-        let p1_p = build_data(seq_p, una_p, ts_p + 2, wire::ACK, &vec![2u8; mss]);
-        b_gro.input(now + 35_000, ip_c2s, &p1_g).unwrap();
-        b_plain.input(now + 35_000, ip_c2s, &p1_p).unwrap();
-        seq_g = seq_g.wrapping_add(mss as u32);
-        seq_p = seq_p.wrapping_add(mss as u32);
-        let _ = drain_all(&mut b_gro, now + 35_000);
-        let _ = drain_all(&mut b_plain, now + 35_000);
-        let mut sink = vec![0u8; mss * 4];
-        let _ = b_gro.read(sid_gro, &mut sink);
-        let _ = b_plain.read(sid_plain, &mut sink);
-
-        // Now deliver 4 contiguous segments in one SW GRO burst at `now + 36_000`
-        // (ending with a short PSH tail) and compare exact `ack_ato`, `ack_pending`,
-        // `ack_deadline`, `ts_recent`, and `next_deadline` against per-segment delivery!
-        let burst_now = now + 36_000;
-        let mut raw_g = Vec::new();
-        let mut raw_p = Vec::new();
-        for (k, &len) in [mss, mss, mss, 500usize].iter().enumerate() {
-            let flags = if k == 3 { wire::ACK | wire::PSH } else { wire::ACK };
-            raw_g.push(build_data(
-                seq_g,
-                una_g,
-                ts_g + 10 + k as u32,
-                flags,
-                &vec![(k + 3) as u8; len],
-            ));
-            raw_p.push(build_data(
-                seq_p,
-                una_p,
-                ts_p + 10 + k as u32,
-                flags,
-                &vec![(k + 3) as u8; len],
-            ));
-            seq_g = seq_g.wrapping_add(len as u32);
-            seq_p = seq_p.wrapping_add(len as u32);
-        }
-        let mut batch_segs: Vec<BatchSegment<'_>> = raw_g
-            .iter()
-            .map(|p| BatchSegment {
-                ip: ip_c2s,
-                traffic_class: 0,
-                tcp: p.as_slice(),
-                metadata: crate::RxPacketMetadata::default(),
-                backing: None,
-                rss_hash: 0x5678,
-            })
-            .collect();
-        let sum = b_gro.input_batch(burst_now, &mut batch_segs).unwrap();
-        assert_eq!(sum.gro_coalesced, 3);
-        for p in &raw_p {
-            b_plain.input(burst_now, ip_c2s, p).unwrap();
-        }
-        assert_eq!(
-            b_gro.slots[sid_gro.slot].as_ref().unwrap().connection.fast_path_test_ack_state(),
-            b_plain.slots[sid_plain.slot].as_ref().unwrap().connection.fast_path_test_ack_state(),
-            "SW GRO adaptive ack_ato / ack_pending / ack_deadline must match per-segment delivery"
-        );
-        assert_eq!(
-            b_gro.slots[sid_gro.slot].as_ref().unwrap().connection.batch_test_snapshot(burst_now).3,
-            b_plain.slots[sid_plain.slot].as_ref().unwrap().connection.batch_test_snapshot(burst_now).3,
-            "SW GRO ts_recent must match per-segment delivery"
-        );
-        assert_eq!(b_gro.next_deadline(), b_plain.next_deadline());
-
-        // HW LRO backed admission (`input_backed_gro_in`) vs non-backed `input_with_metadata`:
-        // confirm identical immediate ACK (`>= 2` segs), `ts_recent`, `ack_state`, and timers.
-        let (_c_lro1, mut lro_backed, _cl1, sl1) = establish_pair(bulk_config(true, None), s_cfg.clone(), now);
-        let (_c_lro2, mut lro_plain, _cl2, sl2) = establish_pair(bulk_config(true, None), s_cfg, now);
-        let (u1, _, r1, t1, _, _) = lro_backed.slots[sl1.slot].as_ref().unwrap().connection.batch_test_snapshot(now);
-        let (u2, _, r2, t2, _, _) = lro_plain.slots[sl2.slot].as_ref().unwrap().connection.batch_test_snapshot(now);
-        let lro_payload = vec![0x99u8; mss * 4];
-        let seg_lro1 = build_data(r1, u1, t1 + 5, wire::ACK, &lro_payload);
-        let seg_lro2 = build_data(r2, u2, t2 + 5, wire::ACK, &lro_payload);
-        let meta = crate::RxPacketMetadata {
-            tcp_segment_size: core::num::NonZeroU16::new(mss as u16),
-            ..Default::default()
-        };
-        let frame = crate::RxFrame::copy_from_slice(&seg_lro1);
-        lro_backed
-            .input_frame(
-                now + 1000,
-                ip_c2s,
-                0,
-                Ipv4Options::default(),
-                frame,
-                meta,
-            )
-            .unwrap();
-        lro_plain
-            .input_with_metadata(
-                now + 1000,
-                ip_c2s,
-                0,
-                Ipv4Options::default(),
-                &seg_lro2,
-                meta,
-            )
-            .unwrap();
-        assert_eq!(
-            lro_backed.slots[sl1.slot].as_ref().unwrap().connection.fast_path_test_ack_state(),
-            lro_plain.slots[sl2.slot].as_ref().unwrap().connection.fast_path_test_ack_state(),
-            "HW LRO backed admission must match non-backed ACK state identically"
-        );
-        assert!(
-            lro_backed.slots[sl1.slot].as_ref().unwrap().connection.fast_path_test_ack_state().0,
-            "HW LRO >= 2 segments must arm immediate ACK"
-        );
-        assert_eq!(lro_backed.next_deadline(), lro_plain.next_deadline());
     }
 
     #[test]

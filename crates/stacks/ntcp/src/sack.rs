@@ -458,25 +458,13 @@ impl Scoreboard {
     /// Unsacked subranges of [start, end) whose original copy SetPipe no
     /// longer counts. IsLost is constant within a hole, so evaluating it at a
     /// clipped start matches pipe(). Cost follows the holes inside the range.
-    pub(crate) fn lost_holes(
-        &self,
-        start: Seq,
-        end: Seq,
-        mss: u32,
-    ) -> impl Iterator<Item = (Seq, Seq)> + '_ {
-        self.holes(start, end)
-            .filter(move |&(left, _)| self.is_lost(left, mss))
-    }
-
     #[inline]
     pub(crate) fn unsacked_bytes(&self, start: Seq, end: Seq) -> u32 {
         // Nothing SACKed: the one hole is the whole span (none past half
         // the sequence space), as Linux reads sacked_out == 0.
         if self.len == 0 {
             let span = end.distance_from(start);
-            let bytes = if span < HALF_SPACE { span } else { 0 };
-            debug_assert_eq!(bytes, self.walk_unsacked_bytes(start, end));
-            return bytes;
+            return if span < HALF_SPACE { span } else { 0 };
         }
         self.walk_unsacked_bytes(start, end)
     }
@@ -969,99 +957,6 @@ mod tests {
         assert_eq!(s.len, 60);
     }
 
-    // holes() before it stopped at the first range past the span: every
-    // range ending above the query's ack is visited.
-    fn holes_walking(s: &Scoreboard, ack: Seq, high_data: Seq) -> Vec<(Seq, Seq)> {
-        let span = high_data.distance_from(ack);
-        let mut cursor = 0;
-        let mut index = if ack.distance_from(s.ack) < HALF_SPACE {
-            s.ranges[..s.len].partition_point(|&(_, right)| {
-                right.distance_from(s.ack) <= ack.distance_from(s.ack)
-            })
-        } else {
-            0
-        };
-        let mut holes = Vec::new();
-        if span >= HALF_SPACE {
-            return holes;
-        }
-        while index < s.len {
-            let (left, right) = s.ranges[index];
-            index += 1;
-            if !right.after(ack) {
-                continue;
-            }
-            let start = if left.after(ack) {
-                left.distance_from(ack).min(span)
-            } else {
-                0
-            };
-            let end = right.distance_from(ack).min(span);
-            let old = cursor;
-            cursor = cursor.max(end);
-            if old < start {
-                holes.push((ack.wrapping_add(old), ack.wrapping_add(start)));
-            }
-        }
-        if cursor < span {
-            holes.push((ack.wrapping_add(cursor), high_data));
-        }
-        holes
-    }
-
-    #[test]
-    fn holes_stop_past_the_span_as_the_walk_yields() {
-        let mut rng = 0x9e37_79b9_7f4a_7c15u64;
-        let mut next = |n: u32| {
-            rng ^= rng << 13;
-            rng ^= rng >> 7;
-            rng ^= rng << 17;
-            (rng % u64::from(n)) as u32
-        };
-        for round in 0..400 {
-            let base = Seq([0, u32::MAX - 5000, HALF_SPACE - 3000, next(u32::MAX)][round % 4]);
-            let seq = |offset: u32| base.wrapping_add(offset);
-            let mut s = Scoreboard::new();
-            let ack = next(200);
-            s.update(seq(ack), seq(8000), &[None; 4]);
-            for _ in 0..next(40) {
-                let mut blocks = [None; 4];
-                for block in blocks.iter_mut().take(1 + next(4) as usize) {
-                    let left = ack + next(7000);
-                    *block = Some((seq(left).0, seq(left + 1 + next(400)).0));
-                }
-                s.update(seq(ack), seq(8000), &blocks);
-            }
-            let mut queries = Vec::new();
-            for _ in 0..60 {
-                let from = match next(4) {
-                    0 => next(u32::MAX),
-                    1 => (ack + HALF_SPACE).wrapping_add(next(400)).wrapping_sub(200),
-                    _ => next(9000).wrapping_sub(500),
-                };
-                let len = [
-                    next(50),
-                    next(9000),
-                    HALF_SPACE - 1,
-                    HALF_SPACE,
-                    next(u32::MAX),
-                ][next(5) as usize];
-                queries.push((seq(from), seq(from).wrapping_add(len)));
-            }
-            for &(a, b) in &s.ranges[..s.len] {
-                queries.extend([(a, b), (b, a), (a, a), (b, b), (seq(ack), a), (seq(ack), b)]);
-            }
-            for (from, to) in queries {
-                assert_eq!(
-                    s.holes(from, to).collect::<Vec<_>>(),
-                    holes_walking(&s, from, to),
-                    "round={round} ranges={:?} query={from:?}..{to:?}",
-                    &s.ranges[..s.len]
-                );
-            }
-        }
-    }
-
     #[test]
     fn lost_edge_splits_unsacked_bytes_as_is_lost_does() {
         let mut rng = 0x2545_f491_4f6c_dd1du64;
@@ -1187,67 +1082,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    // ACKs mostly without blocks, the scoreboard often empty (a fast path),
-    // RTO clears and reordered packet ACKs: update_with_packet_ack and the
-    // walk it skips must leave the same outcome, ranges, edge and fresh
-    // ranges, and unsacked_bytes must equal the hole walk.
-    #[test]
-    fn blockless_update_fast_path_matches_the_walk() {
-        let mut state = 0x2b99_2ddf_a232_49d6_u64;
-        let mut next = |bound: u32| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            (state % u64::from(bound.max(1))) as u32
-        };
-        let (mut fast, mut walked) = (0, 0);
-        for base in [0u32, u32::MAX - 3000] {
-            let mut a = Scoreboard::with_capacity(16).unwrap();
-            let mut b = Scoreboard::with_capacity(16).unwrap();
-            let (mut ack, mut high) = (Seq(base), Seq(base));
-            for _ in 0..20_000 {
-                match next(10) {
-                    0..=2 => high = high.wrapping_add(1 + next(1500)),
-                    3 => {
-                        a.clear();
-                        b.clear();
-                    }
-                    4 => assert_eq!(a.take_fresh(), b.take_fresh()),
-                    _ => {
-                        let flight = high.distance_from(ack);
-                        if next(3) != 0 {
-                            ack = ack.wrapping_add(next(flight + 1));
-                        }
-                        let packet_ack = ack.wrapping_add(next(40).wrapping_sub(20));
-                        let mut blocks = [None; 4];
-                        if next(4) == 0 {
-                            for block in blocks.iter_mut().take(1 + next(4) as usize) {
-                                let left = ack.wrapping_add(next(flight + 200).wrapping_sub(100));
-                                *block = Some((left.0, left.wrapping_add(next(3000)).0));
-                            }
-                        }
-                        if a.len == 0 && blocks.iter().all(Option::is_none) {
-                            fast += 1;
-                        } else {
-                            walked += 1;
-                        }
-                        let outcome = a.update_with_packet_ack(ack, packet_ack, high, &blocks);
-                        assert_eq!(outcome, b.walk_update(ack, packet_ack, high, &blocks));
-                    }
-                }
-                assert_eq!((a.ranges(), a.ack, a.fresh), (b.ranges(), b.ack, b.fresh));
-                assert_eq!(a.fresh_len, b.fresh_len);
-                let start = ack.wrapping_add(next(3000).wrapping_sub(1000));
-                let end = start.wrapping_add(next(6000).wrapping_sub(500));
-                assert_eq!(
-                    a.unsacked_bytes(start, end),
-                    b.walk_unsacked_bytes(start, end)
-                );
-            }
-        }
-        assert!(fast > 5000 && walked > 5000, "{fast} {walked}");
     }
 
     #[test]

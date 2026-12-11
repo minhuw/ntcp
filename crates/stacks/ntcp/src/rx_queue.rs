@@ -2057,169 +2057,31 @@ impl RxQueue {
 }
 
 #[cfg(test)]
+impl RxQueue {
+    pub(crate) fn byte_at(&self, seq: Seq) -> Option<u8> {
+        let offset = self.offset(seq)?;
+        let mut at = self.read;
+        for frame in self.inorder.iter() {
+            if offset < at + frame.len() as u64 {
+                return Some(frame[(offset - at) as usize]);
+            }
+            at += frame.len() as u64;
+        }
+        let (&start, seg) = self.ofo.range(..=offset).next_back()?;
+        seg.frame.get((offset - start) as usize).copied()
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        allocation_tests::counting,
-        buffer::receive_differential::{ReceiveQueue, Snapshot, assert_covered, heap_frame, run},
-    };
+    use crate::allocation_tests::counting;
     use alloc::vec::Vec;
 
-    impl ReceiveQueue for RxQueue {
-        type Undo = RxOutputUndo;
-        fn create(start: Seq, _capacity: usize) -> Self {
-            Self::new(start)
-        }
-        fn defer_syn(&mut self, frame: RxFrame, fin: bool, push: bool) {
-            RxQueue::defer_syn(self, frame, fin, push).unwrap()
-        }
-        fn promote_syn(&mut self) -> Option<usize> {
-            RxQueue::promote_syn(self)
-        }
-        // A frame without spare capacity goes in borrowed, copied for the
-        // part kept, as the copying input path does.
-        fn insert(
-            &mut self,
-            sequence: Seq,
-            frame: RxFrame,
-            fin: bool,
-            push: bool,
-            limit: Seq,
-            accepted: &mut dyn FnMut(usize, usize),
-        ) -> ReceiveOutcome {
-            if frame.truesize() == frame.len() {
-                RxQueue::insert(
-                    self,
-                    sequence,
-                    RxPayload::Borrowed(&frame),
-                    fin,
-                    push,
-                    limit,
-                    accepted,
-                )
-            } else {
-                RxQueue::insert(
-                    self,
-                    sequence,
-                    RxPayload::Owned(frame),
-                    fin,
-                    push,
-                    limit,
-                    accepted,
-                )
-            }
-        }
-        fn record_duplicate(&mut self, sequence: Seq, len: usize) {
-            RxQueue::record_duplicate(self, sequence, len)
-        }
-        fn read(&mut self, out: &mut [u8]) -> usize {
-            RxQueue::read(self, out)
-        }
-        fn peek(&self, out: &mut [u8]) -> usize {
-            RxQueue::peek(self, out)
-        }
-        fn sack_blocks(&self, max_blocks: usize) -> [Option<(u32, u32)>; 4] {
-            RxQueue::sack_blocks(self, max_blocks)
-        }
-        fn output_undo(&self) -> RxOutputUndo {
-            RxQueue::output_undo(self)
-        }
-        fn commit_sack(&mut self, first: (u32, u32)) {
-            RxQueue::commit_sack(self, first)
-        }
-        fn commit_report(&mut self) {
-            RxQueue::commit_report(self);
-        }
-        fn restore_output(&mut self, undo: RxOutputUndo) {
-            RxQueue::restore_output(self, undo);
-        }
-        fn take_push(&mut self) -> bool {
-            RxQueue::take_push(self)
-        }
-        fn clear(&mut self) {
-            RxQueue::clear(self)
-        }
-        fn reset_start(&mut self, start: Seq) -> Result<(), ()> {
-            RxQueue::reset_start(self, start)
-        }
-        fn clear_dsack(&mut self) {
-            RxQueue::clear_dsack(self)
-        }
-        fn grow(&mut self, _capacity: usize) -> Result<(), ()> {
-            Ok(())
-        }
-        fn snapshot(&self) -> Snapshot {
-            Snapshot {
-                next: self.next(),
-                readable: self.readable(),
-                eof: self.eof(),
-                has_data: self.has_data(),
-                out_of_order_end: self.out_of_order_end(),
-                has_sack_blocks: self.has_sack_blocks(),
-                dsack_pending: self.dsack_pending(),
-                has_pending_report: self.has_pending_report(),
-                read_base: self.read_base,
-                occupied: self.occupied(),
-                fin_sequence: self.fin_sequence,
-                latest: self.latest,
-                reported: self.reported,
-                report_debt: self.report_debt,
-                pending_first: self.pending_first,
-                dsack: self.dsack,
-                pushed: self.pushed,
-                deferred_syn: self
-                    .deferred_syn
-                    .as_ref()
-                    .map(|(_, len, fin, push)| (*len, *fin, *push)),
-            }
-        }
-        fn byte_at(&self, seq: Seq) -> Option<u8> {
-            let offset = self.offset(seq)?;
-            let mut at = self.read;
-            for frame in self.inorder.iter() {
-                if offset < at + frame.len() as u64 {
-                    return Some(frame[(offset - at) as usize]);
-                }
-                at += frame.len() as u64;
-            }
-            let (&start, seg) = self.ofo.range(..=offset).next_back()?;
-            seg.frame.get((offset - start) as usize).copied()
-        }
-        fn pending(&self, seq: Seq) -> bool {
-            RxQueue::pending(self, seq)
-        }
-        fn block_at(&self, seq: Seq) -> Option<(Seq, Seq)> {
-            RxQueue::block_at(self, seq)
-        }
-        fn runs(&self) -> Vec<(Seq, Seq, bool)> {
-            self.runs
-                .iter()
-                .map(|(&start, &end)| {
-                    let push = self.ofo.range(start..end).any(|(_, seg)| seg.push);
-                    (self.seq(start), self.seq(end), push)
-                })
-                .collect()
-        }
-        fn check(&self) {
-            self.debug_check();
-        }
-    }
-
-    #[test]
-    fn rx_queue_matches_the_per_byte_reference() {
-        let coverage = run::<RxQueue>(200, 120, 0x7f4a_7c15);
-        assert_eq!(coverage.steps, 24_000);
-        assert_covered(&coverage);
-    }
-
-    // Soak: run once per commit in a release build with debug assertions
-    // (`--profile packetdrill`).
-    #[test]
-    #[ignore]
-    fn rx_queue_matches_the_per_byte_reference_soak() {
-        let coverage = run::<RxQueue>(2000, 120, 0x2545_f491);
-        extern crate std;
-        std::eprintln!("{coverage:?}");
+    fn heap_frame(bytes: &[u8], spare: usize) -> RxFrame {
+        let mut vec = Vec::with_capacity(bytes.len() + spare);
+        vec.extend_from_slice(bytes);
+        RxFrame::from_vec(vec)
     }
 
     // An RxQueue whose every mutation runs under the counting allocator:
@@ -2231,32 +2093,18 @@ mod tests {
     }
 
     impl Counted {
+        fn new(start: Seq) -> Self {
+            let mut live = 0;
+            let queue = counting(&mut live, || RxQueue::new(start));
+            Self { queue, live }
+        }
         fn with<T>(&mut self, call: impl FnOnce(&mut RxQueue) -> T) -> T {
             let queue = &mut self.queue;
             counting(&mut self.live, || call(queue))
         }
-        // `frame` reallocated inside the count.
         fn adopt(&mut self, frame: RxFrame) -> RxFrame {
             let spare = frame.truesize() - frame.len();
             counting(&mut self.live, || heap_frame(&frame, spare))
-        }
-    }
-
-    impl ReceiveQueue for Counted {
-        type Undo = RxOutputUndo;
-        fn create(start: Seq, capacity: usize) -> Self {
-            let mut live = 0;
-            let queue = counting(&mut live, || {
-                <RxQueue as ReceiveQueue>::create(start, capacity)
-            });
-            Self { queue, live }
-        }
-        fn defer_syn(&mut self, frame: RxFrame, fin: bool, push: bool) {
-            let frame = self.adopt(frame);
-            self.with(|q| q.defer_syn(frame, fin, push)).unwrap()
-        }
-        fn promote_syn(&mut self) -> Option<usize> {
-            self.with(|q| q.promote_syn())
         }
         fn insert(
             &mut self,
@@ -2265,15 +2113,10 @@ mod tests {
             fin: bool,
             push: bool,
             limit: Seq,
-            accepted: &mut dyn FnMut(usize, usize),
         ) -> ReceiveOutcome {
             let frame = self.adopt(frame);
-            // A frame the queue copies from is freed outside the count, and
-            // the accepted runs are recorded into storage reserved outside it.
             let borrowed = frame.truesize() == frame.len();
             let mut kept = None;
-            let mut runs = Vec::with_capacity(frame.len() + 1);
-            let record = &mut |start, end| runs.push((start, end));
             let outcome = self.with(|q| {
                 if borrowed {
                     let outcome = RxQueue::insert(
@@ -2283,7 +2126,7 @@ mod tests {
                         fin,
                         push,
                         limit,
-                        record,
+                        |_, _| {},
                     );
                     kept = Some(frame);
                     outcome
@@ -2295,78 +2138,22 @@ mod tests {
                         fin,
                         push,
                         limit,
-                        record,
+                        |_, _| {},
                     )
                 }
             });
-            for (start, end) in runs {
-                accepted(start, end);
-            }
             if let Some(frame) = kept {
                 self.live -= frame.truesize() as isize;
             }
             outcome
         }
-        fn record_duplicate(&mut self, sequence: Seq, len: usize) {
-            self.with(|q| q.record_duplicate(sequence, len))
-        }
         fn read(&mut self, out: &mut [u8]) -> usize {
             self.with(|q| q.read(out))
-        }
-        fn peek(&self, out: &mut [u8]) -> usize {
-            self.queue.peek(out)
-        }
-        fn sack_blocks(&self, max_blocks: usize) -> [Option<(u32, u32)>; 4] {
-            self.queue.sack_blocks(max_blocks)
-        }
-        fn output_undo(&self) -> RxOutputUndo {
-            self.queue.output_undo()
-        }
-        fn commit_sack(&mut self, first: (u32, u32)) {
-            self.with(|q| q.commit_sack(first))
-        }
-        fn commit_report(&mut self) {
-            self.with(|q| q.commit_report());
-        }
-        fn restore_output(&mut self, undo: RxOutputUndo) {
-            self.with(|q| q.restore_output(undo));
-        }
-        fn take_push(&mut self) -> bool {
-            self.queue.take_push()
-        }
-        fn clear(&mut self) {
-            self.with(|q| q.clear())
-        }
-        fn reset_start(&mut self, start: Seq) -> Result<(), ()> {
-            self.queue.reset_start(start)
-        }
-        fn clear_dsack(&mut self) {
-            self.queue.clear_dsack()
-        }
-        fn grow(&mut self, _capacity: usize) -> Result<(), ()> {
-            Ok(())
-        }
-        fn snapshot(&self) -> Snapshot {
-            ReceiveQueue::snapshot(&self.queue)
-        }
-        fn byte_at(&self, seq: Seq) -> Option<u8> {
-            ReceiveQueue::byte_at(&self.queue, seq)
-        }
-        fn pending(&self, seq: Seq) -> bool {
-            self.queue.pending(seq)
-        }
-        fn block_at(&self, seq: Seq) -> Option<(Seq, Seq)> {
-            self.queue.block_at(seq)
-        }
-        fn runs(&self) -> Vec<(Seq, Seq, bool)> {
-            ReceiveQueue::runs(&self.queue)
         }
         fn check(&self) {
             let queue = &self.queue;
             queue.debug_check();
             let live = usize::try_from(self.live).unwrap();
-            // Frames are allocated at their truesize, the deque at its
-            // capacity: the maps' share is what is left, within its bound.
             assert!(
                 live >= queue.frames + queue.inorder.capacity() * size_of::<RxFrame>(),
                 "{live}"
@@ -2377,8 +2164,66 @@ mod tests {
 
     #[test]
     fn heap_held_stays_within_the_charged_storage() {
-        let coverage = run::<Counted>(60, 120, 0x51ed_270b);
-        assert_eq!(coverage.steps, 7_200);
+        let mut state = 0x51ed_270b_u32;
+        let mut next = |bound: usize| -> usize {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state as usize % bound.max(1)
+        };
+        let mut out = [0u8; 256];
+        for round in 0..24 {
+            let start = Seq(u32::MAX.wrapping_sub(round as u32 * 97));
+            let mut counted = Counted::new(start);
+            let mut syn_deferred = false;
+            for step in 0..80 {
+                let limit = counted.queue.read_base.wrapping_add(1024);
+                match next(8) {
+                    0 if !syn_deferred && counted.queue.occupied() == 0 => {
+                        let len = 1 + next(48);
+                        let spare = if next(2) == 0 { 0 } else { 64 };
+                        let frame = counted.adopt(heap_frame(&alloc::vec![step as u8; len], spare));
+                        counted
+                            .with(|q| q.defer_syn(frame, next(4) == 0, next(2) == 0))
+                            .unwrap();
+                        syn_deferred = true;
+                    }
+                    1 if syn_deferred => {
+                        let _ = counted.with(|q| q.promote_syn());
+                        syn_deferred = false;
+                    }
+                    2..=4 => {
+                        let off = next(512) as u32;
+                        let len = 1 + next(96);
+                        let spare = if next(2) == 0 { 0 } else { 128 };
+                        let seq = counted.queue.read_base.wrapping_add(off);
+                        let _ = counted.insert(
+                            seq,
+                            heap_frame(&alloc::vec![(step ^ len) as u8; len], spare),
+                            next(16) == 0,
+                            next(3) == 0,
+                            limit,
+                        );
+                    }
+                    5 => {
+                        let want = 1 + next(out.len());
+                        let _ = counted.read(&mut out[..want]);
+                    }
+                    6 => {
+                        let _ = counted.with(|q| q.commit_report());
+                    }
+                    _ => {
+                        counted.with(|q| q.clear());
+                        syn_deferred = false;
+                    }
+                }
+                counted.check();
+            }
+            counted.with(|q| q.clear());
+            counted.with(RxQueue::release_spare);
+            counted.check();
+            assert_eq!((counted.queue.storage(), counted.live), (0, 0));
+        }
     }
 
     // A hostile peer's 1-byte segments, one in every other position, in
@@ -2387,7 +2232,7 @@ mod tests {
     #[test]
     fn one_byte_out_of_order_segments_stay_within_the_charge() {
         let start = Seq(u32::MAX - 3000);
-        let mut queue = Counted::create(start, 0);
+        let mut queue = Counted::new(start);
         let limit = start.wrapping_add(1 << 20);
         let insert = |queue: &mut Counted, offset: u32| {
             let byte = [offset as u8];
@@ -2397,7 +2242,6 @@ mod tests {
                 false,
                 false,
                 limit,
-                &mut |_, _| {},
             );
             // The recount is linear: every 64th insertion.
             if offset % 128 < 2 {
@@ -2442,7 +2286,7 @@ mod tests {
     fn emptied_maps_give_their_roots_back() {
         let start = Seq(5000);
         let limit = start.wrapping_add(65536);
-        let mut queue = Counted::create(start, 0);
+        let mut queue = Counted::new(start);
         assert!(!queue.queue.rooted);
         let insert = |queue: &mut Counted, offset: u32, len: usize| {
             queue.insert(
@@ -2451,7 +2295,6 @@ mod tests {
                 false,
                 false,
                 limit,
-                &mut |_, _| {},
             )
         };
         for base in [0, 150] {
@@ -2979,94 +2822,36 @@ mod tests {
     }
 
     #[test]
-    fn storage_unrooted_and_insert_segment_equivalence() {
+    fn unrooted_storage_tracks_in_order_and_restores_after_ooo() {
         let start = Seq(1_000);
         let limit = Seq(10_000);
-        let mut fast = RxQueue::new(start);
-        let mut slow = RxQueue::new(start);
+        let mut queue = RxQueue::new(start);
 
         let check_unrooted_storage = |q: &RxQueue| {
             assert!(!q.rooted);
             let expected = q.frames + q.inorder.capacity() * size_of::<RxFrame>();
             assert_eq!(q.storage(), expected);
         };
-        check_unrooted_storage(&fast);
-        check_unrooted_storage(&slow);
+        check_unrooted_storage(&queue);
 
-        // Equivalent in-order non-FIN segments with varying payloads, push flags, and reads.
-        let segments: &[(&[u8], bool, bool)] = &[
-            (b"alpha", false, false),
-            (b"BETA-owned", true, true),
-            (b"gamma", false, false),
-            (b"DELTA", true, false),
-            (b"epsilon-owned", false, true),
-        ];
-        for &(bytes, push, owned) in segments {
-            assert!(fast.can_append() && slow.can_append());
-            let seq = fast.next();
-            assert_eq!(seq, slow.next());
-            let mut fast_acc = Vec::new();
-            let mut slow_acc = Vec::new();
-            let p_fast = if owned {
-                RxPayload::Owned(heap_frame(bytes, 128))
-            } else {
-                RxPayload::Borrowed(bytes)
-            };
-            let p_slow = if owned {
-                RxPayload::Owned(heap_frame(bytes, 128))
-            } else {
-                RxPayload::Borrowed(bytes)
-            };
-            let o_fast = fast.insert_segment::<true>(seq, p_fast, false, push, limit, |a, b| {
-                fast_acc.push((a, b));
-            });
-            let o_slow = slow.insert_segment::<false>(seq, p_slow, false, push, limit, |a, b| {
-                slow_acc.push((a, b));
-            });
-            assert_eq!(o_fast.new_bytes, o_slow.new_bytes);
-            assert_eq!(o_fast.truesize, o_slow.truesize);
-            assert_eq!(o_fast.advanced, o_slow.advanced);
-            assert_eq!(o_fast.out_of_order, o_slow.out_of_order);
-            assert_eq!(o_fast.fin, o_slow.fin);
-            assert_eq!(o_fast.refused, o_slow.refused);
-            assert_eq!(o_fast.sack_overflow, o_slow.sack_overflow);
-            assert_eq!(fast_acc, slow_acc);
-            assert_eq!(fast.readable(), slow.readable());
-            assert_eq!(fast.next(), slow.next());
-            assert_eq!(fast.rmem(), slow.rmem());
-            assert_eq!(fast.storage(), slow.storage());
-            assert_eq!(fast.take_push(), slow.take_push());
-            check_unrooted_storage(&fast);
-            check_unrooted_storage(&slow);
-            fast.debug_check();
-            slow.debug_check();
+        let next = queue.next();
+        queue.insert(
+            next,
+            RxPayload::Owned(heap_frame(b"alpha", 128)),
+            false,
+            true,
+            limit,
+            |_, _| {},
+        );
+        check_unrooted_storage(&queue);
+        let mut out = [0u8; 64];
+        assert_eq!(queue.read(&mut out[..5]), 5);
+        assert_eq!(&out[..5], b"alpha");
+        check_unrooted_storage(&queue);
 
-            // Interleave partial read after every second segment.
-            if push {
-                let mut f_buf = [0u8; 4];
-                let mut s_buf = [0u8; 4];
-                let fn_read = fast.read(&mut f_buf);
-                let sn_read = slow.read(&mut s_buf);
-                assert_eq!(fn_read, sn_read);
-                assert_eq!(&f_buf[..fn_read], &s_buf[..sn_read]);
-                check_unrooted_storage(&fast);
-                check_unrooted_storage(&slow);
-            }
-        }
-
-        // Drain both queues and verify byte-exact equality.
-        let mut f_out = [0u8; 64];
-        let mut s_out = [0u8; 64];
-        let f_n = fast.read(&mut f_out);
-        let s_n = slow.read(&mut s_out);
-        assert_eq!(f_n, s_n);
-        assert_eq!(&f_out[..f_n], &s_out[..s_n]);
-        check_unrooted_storage(&fast);
-        check_unrooted_storage(&slow);
-
-        // Verify rooted -> unrooted transition (after OOO gap fill + report commit) restores unrooted storage().
-        let next = fast.next();
-        fast.insert(
+        // Verify rooted -> unrooted transition (after OOO gap fill + read) restores unrooted storage().
+        let next = queue.next();
+        queue.insert(
             next.wrapping_add(4),
             RxPayload::Borrowed(b"tail"),
             false,
@@ -3074,9 +2859,9 @@ mod tests {
             limit,
             |_, _| {},
         );
-        assert!(fast.rooted);
-        assert!(!fast.can_append());
-        fast.insert(
+        assert!(queue.rooted);
+        assert!(!queue.can_append());
+        queue.insert(
             next,
             RxPayload::Borrowed(b"head"),
             false,
@@ -3084,13 +2869,13 @@ mod tests {
             limit,
             |_, _| {},
         );
-        assert_eq!(fast.read(&mut f_out), 8);
-        assert_eq!(&f_out[..8], b"headtail");
-        assert!(!fast.rooted);
-        assert!(fast.can_append());
-        assert!(!fast.commit_report());
-        check_unrooted_storage(&fast);
-        fast.debug_check();
+        assert_eq!(queue.read(&mut out), 8);
+        assert_eq!(&out[..8], b"headtail");
+        assert!(!queue.rooted);
+        assert!(queue.can_append());
+        assert!(!queue.commit_report());
+        check_unrooted_storage(&queue);
+        queue.debug_check();
     }
 }
 

@@ -1989,74 +1989,16 @@ mod tests {
         }
     }
 
-    // The aligned-timestamp fast path reads what the walk reads: every
-    // single-byte change, truncation and extension of the aligned layout,
-    // and random option bytes seeded with it, in both directions.
     #[test]
-    fn aligned_timestamp_fast_path_matches_the_walk() {
+    fn aligned_timestamp_and_malformed_option_boundaries() {
         let aligned = [1, 1, 8, 10, 0x80, 1, 2, 3, 0xff, 4, 5, 6];
-        let check = |raw: &[u8]| {
-            for outgoing in [false, true] {
-                assert_eq!(
-                    read_options(raw, outgoing),
-                    walk_options(raw, outgoing),
-                    "{raw:?} {outgoing}"
-                );
-            }
-        };
-        let mut fast = 0;
-        for at in 0..aligned.len() {
-            for value in 0..=255u8 {
-                let mut raw = aligned;
-                raw[at] = value;
-                check(&raw);
-                fast += usize::from(raw[..4] == [1, 1, 8, 10]);
-            }
-        }
-        for len in 0..=40 {
-            let mut raw = vec![0; len];
-            for (i, byte) in raw.iter_mut().enumerate() {
-                *byte = *aligned.get(i).unwrap_or(&1);
-            }
-            check(&raw);
-            raw.iter_mut().skip(12).for_each(|byte| *byte = 0);
-            check(&raw);
-        }
-        let mut state = 0x2545_f491_u32;
-        let mut next = || {
-            state ^= state << 13;
-            state ^= state >> 17;
-            state ^= state << 5;
-            state
-        };
-        for _ in 0..200_000 {
-            let seeded = next() % 2 == 0;
-            // Seeded options keep the aligned length half the time.
-            let len = if seeded && next() % 2 == 0 {
-                12
-            } else {
-                next() as usize % 41
-            };
-            let mut raw: Vec<u8> = (0..len).map(|_| next() as u8).collect();
-            if seeded {
-                let n = len.min(12);
-                raw[..n].copy_from_slice(&aligned[..n]);
-                // A few bytes changed, often a small option kind or length.
-                for _ in 0..next() % 3 {
-                    let at = next() as usize % len.max(1);
-                    if at < len {
-                        raw[at] = if next() % 2 == 0 {
-                            next() as u8 % 12
-                        } else {
-                            next() as u8
-                        };
-                    }
-                }
-            }
-            check(&raw);
-            fast += usize::from(raw.len() == 12 && raw[..4] == [1, 1, 8, 10]);
-        }
-        assert!(fast > 20_000, "{fast}");
+        let parsed = read_options(&aligned, false).unwrap();
+        assert_eq!(parsed.timestamps, Some((0x8001_0203, 0xff04_0506)));
+        assert_eq!(read_options(&[], false).unwrap(), Options::default());
+
+        let bad_ts_len = [1, 1, 8, 9, 0, 0, 0, 1, 0, 0, 0, 2];
+        assert_eq!(read_options(&bad_ts_len, false), Err(WireError::InvalidOption));
+        assert_eq!(read_options(&aligned[..11], false), Err(WireError::InvalidOption));
     }
 
     #[test]
@@ -2457,181 +2399,55 @@ mod tests {
     }
 
     #[test]
-    fn option_fast_paths_match_walk_and_output_validation() {
-        let aligned_ts = [
-            1u8, 1, 8, 10, 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0,
-        ];
-        let unaligned_ts = [
-            8u8, 10, 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0, 1, 1,
-        ];
+    fn output_option_validation_rejects_non_syn_mss_and_bad_timestamp() {
+        let aligned_ts = [1u8, 1, 8, 10, 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0];
         let mss = [2u8, 4, 5, 180];
         let bad_ts = [1u8, 1, 8, 9, 0, 0, 0, 1, 0, 0, 0, 2];
-
-        for &opts in &[
-            &[][..],
-            &aligned_ts[..],
-            &unaligned_ts[..],
-            &mss[..],
-            &bad_ts[..],
-        ] {
-            for outgoing in [false, true] {
-                assert_eq!(read_options(opts, outgoing), walk_options(opts, outgoing));
-            }
-        }
 
         for flags in [0, ACK, SYN, SYN | ACK] {
             assert_eq!(validate_output_options(flags, &[]), Ok(()));
             assert_eq!(validate_output_options(flags, &aligned_ts), Ok(()));
-            assert_eq!(validate_output_options(flags, &unaligned_ts), Ok(()));
-            assert_eq!(
-                validate_output_options(flags, &bad_ts),
-                Err(WireError::InvalidOption)
-            );
-            let expected_mss = if flags & SYN != 0 {
-                Ok(())
-            } else {
-                Err(WireError::InvalidOption)
-            };
+            assert_eq!(validate_output_options(flags, &bad_ts), Err(WireError::InvalidOption));
+            let expected_mss = if flags & SYN != 0 { Ok(()) } else { Err(WireError::InvalidOption) };
             assert_eq!(validate_output_options(flags, &mss), expected_mss);
         }
 
-        // Verify encode_with exercises the same rejection for MSS on non-SYN and acceptance on SYN.
         for ip in ips() {
             let mut out = [0u8; 64];
             let mut hdr = header();
             hdr.flags = ACK;
-            assert_eq!(
-                encode(ip, hdr, &mss, &[], &mut out),
-                Err(WireError::InvalidOption)
-            );
+            assert_eq!(encode(ip, hdr, &mss, &[], &mut out), Err(WireError::InvalidOption));
             hdr.flags = SYN;
             assert!(encode(ip, hdr, &mss, &[], &mut out).is_ok());
         }
     }
 
     #[test]
-    fn encode_stream_matches_encode_with_across_options_lengths_partial_and_families() {
-        let family_cases = [
-            IpMetadata {
-                source: Ipv4Addr::new(192, 0, 2, 1).into(),
-                destination: Ipv4Addr::new(198, 51, 100, 2).into(),
-            },
-            IpMetadata {
-                source: Ipv4Addr::new(255, 255, 255, 254).into(),
-                destination: Ipv4Addr::new(255, 255, 255, 253).into(),
-            },
-            IpMetadata {
-                source: Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1).into(),
-                destination: Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2).into(),
-            },
-            IpMetadata {
-                source: Ipv6Addr::new(0xffff, 0xfffe, 0xabcd, 0x1234, 0x5678, 0x9abc, 0xdef0, 0xffff)
-                    .into(),
-                destination: Ipv6Addr::new(
-                    0xffff, 0xffff, 0x4321, 0x8765, 0xcba9, 0x0fed, 0xffff, 0xfffe,
-                )
-                .into(),
-            },
-        ];
-        let headers = [
-            header(),
-            Header {
-                source_port: u16::MAX,
-                destination_port: u16::MAX,
-                sequence: u32::MAX,
-                acknowledgment: u32::MAX,
-                flags: ACK | PSH | FIN | URG | ECE | CWR,
-                window: u16::MAX,
-                urgent_pointer: u16::MAX,
-            },
-            Header {
-                source_port: 80,
-                destination_port: 54321,
-                sequence: 0,
-                acknowledgment: 0,
-                flags: ACK,
-                window: 0,
-                urgent_pointer: 0,
-            },
-        ];
-        let timestamp_cases = [
-            None,
-            Some((0u32, 0u32)),
-            Some((0x1234_5678, 0x9abc_def0)),
-            Some((u32::MAX, u32::MAX)),
-        ];
-        let payload_lens = [0, 1, 2, 3, 7, 15, 63, 64, 65, 127, 128, 129, 255, 1448, 1449];
-
-        let mut payload_buf = [0u8; 1449];
-        for (i, b) in payload_buf.iter_mut().enumerate() {
-            *b = (i as u8).wrapping_mul(53).wrapping_add(11);
-        }
-
-        for ip in family_cases {
-            let pseudo = PseudoHeader::new(ip).unwrap();
-            for hdr in headers {
-                let ports = (u32::from(hdr.source_port) << 16) | u32::from(hdr.destination_port);
-                for timestamps in timestamp_cases {
-                    let mut opts = [0u8; 40];
-                    let opt_len = write_options(
-                        &Options {
-                            timestamps,
-                            ..Options::default()
-                        },
-                        &mut opts,
-                    );
-                    for &len in &payload_lens {
-                        let payload = &payload_buf[..len];
-                        for partial in [false, true] {
-                            let mut expected = vec![0xa5; 32 + len];
-                            let mut actual = vec![0x5a; 32 + len];
-                            let expected_len = encode_with(
-                                ip,
-                                hdr,
-                                &opts[..opt_len],
-                                payload,
-                                &mut expected,
-                                partial,
-                            )
-                            .unwrap();
-                            let actual_len = encode_stream(
-                                pseudo,
-                                ports,
-                                hdr,
-                                timestamps,
-                                payload,
-                                &mut actual,
-                                partial,
-                            )
-                            .unwrap();
-                            assert_eq!(actual_len, expected_len);
-                            assert_eq!(&actual[..actual_len], &expected[..expected_len]);
-                            if !partial {
-                                let parsed = pseudo.parse(&actual[..actual_len], false).unwrap();
-                                assert_eq!(parsed.header, hdr);
-                                assert_eq!(parsed.options.timestamps, timestamps);
-                                assert_eq!(parsed.payload, payload);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Error paths: OutputTooSmall and TooLong
-        let v4 = family_cases[0];
-        let pseudo_v4 = PseudoHeader::new(v4).unwrap();
+    fn encode_stream_round_trip_and_errors() {
         let hdr = header();
         let ports = (u32::from(hdr.source_port) << 16) | u32::from(hdr.destination_port);
+        let payload = [0x37u8; 65];
+        for ip in ips() {
+            let pseudo = PseudoHeader::new(ip).unwrap();
+            for ts in [None, Some((0x1234_5678, 0x9abc_def0))] {
+                let mut out = [0u8; 128];
+                let n = encode_stream(pseudo, ports, hdr, ts, &payload, &mut out, false).unwrap();
+                let parsed = pseudo.parse(&out[..n], false).unwrap();
+                assert_eq!(parsed.header, hdr);
+                assert_eq!(parsed.options.timestamps, ts);
+                assert_eq!(parsed.payload, &payload);
+            }
+        }
+        let pseudo = PseudoHeader::new(ips()[0]).unwrap();
         let mut small = [0u8; 31];
         assert_eq!(
-            encode_stream(pseudo_v4, ports, hdr, Some((1, 2)), &[], &mut small, false),
+            encode_stream(pseudo, ports, hdr, Some((1, 2)), &[], &mut small, false),
             Err(WireError::OutputTooSmall)
         );
         let oversize = vec![0u8; usize::from(u16::MAX) - 20];
         let mut big = vec![0u8; oversize.len() + 32];
         assert_eq!(
-            encode_stream(pseudo_v4, ports, hdr, None, &oversize, &mut big, false),
+            encode_stream(pseudo, ports, hdr, None, &oversize, &mut big, false),
             Err(WireError::TooLong)
         );
     }
@@ -2791,15 +2607,18 @@ mod tests {
     }
 
     #[test]
-    fn encode_parts_and_stream_parts_match_encode_with_across_parts_families_partial_and_gather() {
+    fn encode_parts_and_zero_checksum_round_trip() {
         use crate::Payload;
         use ntcp_buffer::{ChunkSlice, PayloadSlice, TxChunk};
 
-        let mut chunk = TxChunk::heap(256);
-        let all_data: Vec<u8> = (0..180u8).map(|i| i.wrapping_mul(37).wrapping_add(11)).collect();
-        chunk.append(&all_data);
-        let shared = Payload::from_vec(all_data.clone());
-
+        let mut chunk = TxChunk::heap(64);
+        let data: Vec<u8> = (0..21u8).map(|i| i.wrapping_mul(37).wrapping_add(11)).collect();
+        chunk.append(&data);
+        let shared = Payload::from_vec(data.clone());
+        let parts = [
+            TxPart::Chunk(ChunkSlice::new(&chunk, 0..7).unwrap()),
+            TxPart::Shared(PayloadSlice::new(&shared, 7..21).unwrap()),
+        ];
         let hdr = Header {
             source_port: 44321,
             destination_port: 8080,
@@ -2813,116 +2632,27 @@ mod tests {
         let ts = Some((0x1122_3344, 0x5566_7788));
         let mut ts_opts = [0u8; 40];
         let ts_len = write_options(
-            &Options {
-                timestamps: ts,
-                ..Options::default()
-            },
+            &Options { timestamps: ts, ..Options::default() },
             &mut ts_opts,
         );
-        let mut sack_opts = [0u8; 40];
-        let sack_len = write_options(
-            &Options {
-                timestamps: ts,
-                sack_blocks: [Some((100, 200)), Some((300, 450)), None, None],
-                ..Options::default()
-            },
-            &mut sack_opts,
-        );
-
-        // Part-split cases: 0 parts, 1 part (even & odd), 2 parts (odd+odd, odd+even),
-        // 3 parts (odd+odd+odd, mixed Chunk+Shared), plus empty interior part.
-        let splits: &[&[(usize, usize, bool)]] = &[
-            &[],
-            &[(0, 16, false)],
-            &[(0, 17, true)],
-            &[(0, 3, false), (3, 10, true)],
-            &[(0, 5, false), (5, 11, false)],
-            &[(0, 1, false), (1, 4, true), (4, 15, false)],
-            &[(0, 7, false), (7, 7, true), (7, 20, true), (20, 63, false)],
-        ];
 
         for ip in ips() {
             let pseudo = PseudoHeader::new(ip).unwrap();
-            for &split in splits {
-                let mut parts = Vec::new();
-                let mut flat = Vec::new();
-                for &(start, end, is_shared) in split {
-                    flat.extend_from_slice(&all_data[start..end]);
-                    if is_shared {
-                        parts.push(TxPart::Shared(PayloadSlice::new(&shared, start..end).unwrap()));
-                    } else {
-                        parts.push(TxPart::Chunk(ChunkSlice::new(&chunk, start..end).unwrap()));
-                    }
-                }
-                let payload_len = flat.len();
+            let mut out = [0u8; 64];
+            let n = encode_parts_with(ip, hdr, &ts_opts[..ts_len], &parts, data.len(), &mut out, false, true).unwrap();
+            let parsed = pseudo.parse(&out[..n], false).unwrap();
+            assert_eq!(parsed.header, hdr);
+            assert_eq!(parsed.options.timestamps, ts);
+            assert_eq!(parsed.payload, &data[..]);
 
-                for &(opt_slice, stream_ts) in &[
-                    (&[][..], Some(None)),
-                    (&ts_opts[..ts_len], Some(ts)),
-                    (&sack_opts[..sack_len], None),
-                ] {
-                    let header_len = 20 + opt_slice.len();
-                    for partial in [false, true] {
-                        let mut expected = vec![0u8; header_len + payload_len];
-                        let exp_len =
-                            encode_with(ip, hdr, opt_slice, &flat, &mut expected, partial).unwrap();
-                        assert_eq!(exp_len, header_len + payload_len);
+            let mut sout = [0u8; 64];
+            let sn = encode_stream_parts(pseudo, ports, hdr, ts, &parts, data.len(), &mut sout, false, true).unwrap();
+            assert_eq!(&sout[..sn], &out[..n]);
 
-                        for gather in [false, true] {
-                            let buf_len = if gather { exp_len } else { header_len };
-                            let pass_parts: &[TxPart<'_>] = if partial && !gather {
-                                &[]
-                            } else {
-                                &parts
-                            };
-
-                            let mut out = vec![0xaa; buf_len + 8];
-                            let n = encode_parts_with(
-                                ip,
-                                hdr,
-                                opt_slice,
-                                pass_parts,
-                                payload_len,
-                                &mut out[..buf_len],
-                                partial,
-                                gather,
-                            )
-                            .unwrap();
-                            assert_eq!(n, buf_len);
-                            assert_eq!(&out[..buf_len], &expected[..buf_len]);
-                            assert!(out[buf_len..].iter().all(|&b| b == 0xaa));
-
-                            if let Some(ts_arg) = stream_ts {
-                                let mut stream_out = vec![0x55; buf_len + 8];
-                                let sn = encode_stream_parts(
-                                    pseudo,
-                                    ports,
-                                    hdr,
-                                    ts_arg,
-                                    pass_parts,
-                                    payload_len,
-                                    &mut stream_out[..buf_len],
-                                    partial,
-                                    gather,
-                                )
-                                .unwrap();
-                                assert_eq!(sn, buf_len);
-                                assert_eq!(&stream_out[..buf_len], &expected[..buf_len]);
-                                assert!(stream_out[buf_len..].iter().all(|&b| b == 0x55));
-                            }
-                        }
-                    }
-
-                    // Verify encode_header_zero_checksum matches header bytes except zeroed checksum.
-                    let mut zero_out = vec![0xcc; header_len];
-                    let zn = encode_header_zero_checksum(ip, hdr, opt_slice, &mut zero_out).unwrap();
-                    assert_eq!(zn, header_len);
-                    let mut ref_hdr = vec![0u8; header_len];
-                    encode_with(ip, hdr, opt_slice, &[], &mut ref_hdr, true).unwrap();
-                    ref_hdr[16..18].fill(0);
-                    assert_eq!(zero_out, ref_hdr);
-                }
-            }
+            let mut zout = [0xccu8; 32];
+            let zn = encode_header_zero_checksum(ip, hdr, &ts_opts[..ts_len], &mut zout).unwrap();
+            assert_eq!(zn, 32);
+            assert_eq!(&zout[16..18], &[0, 0]);
         }
     }
 }

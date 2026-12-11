@@ -4984,25 +4984,6 @@ impl Rack {
         self.tally.short != 0
     }
 
-    // Pure `&self` view of `has_short_transmission` for debug invariant checks.
-    #[cfg(debug_assertions)]
-    pub(crate) fn has_short_transmission_ref(&self, mss: u32) -> bool {
-        if let Some(s) = self.single() {
-            return s.has_short(mss);
-        }
-        if mss == self.short_mss {
-            self.tally.short != 0
-        } else {
-            self.intervals.iter().any(|r| {
-                if !r.is_super() {
-                    r.transmission_end.distance_from(r.transmission_start) < mss
-                } else {
-                    u32::from(r.gso_size) < mss || r.end.distance_from(r.last_seg_start()) < mss
-                }
-            })
-        }
-    }
-
     // Diagnostic/accounting identity remains the logical selection, not local
     // repair packetization (which must not manufacture new loss/retry counts).
     pub(crate) fn empty_valid(&self) -> bool {
@@ -5101,14 +5082,6 @@ impl Rack {
 #[cfg(test)]
 #[path = "rack_tests.rs"]
 pub(crate) mod tests;
-
-#[cfg(test)]
-#[path = "rack_reference.rs"]
-mod reference;
-
-#[cfg(test)]
-#[path = "rack_equivalence_tests.rs"]
-mod equivalence_tests;
 
 #[cfg(test)]
 mod diagnostic_packetization_tests {

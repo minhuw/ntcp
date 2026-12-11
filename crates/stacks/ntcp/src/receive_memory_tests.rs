@@ -237,16 +237,17 @@ fn an_in_order_segment_is_forced_into_an_empty_queue_and_dropped_into_a_held_one
     let (mut a, mut b, client, server) = pair(65536, false);
     b.config.max_buffer_bytes = b.buffer_bytes();
     let sent = segments(&mut a, client, 2, 100);
-    let edge = b.slot(server).unwrap().connection.receive_model_view();
+    let conn = &b.slot(server).unwrap().connection;
+    let edge = (conn.receive_next(), conn.receive_window());
     b.input(0, sent[0].0, &sent[0].1).unwrap();
     assert_eq!(b.readable_bytes(server), Ok(100));
     let nomem = flight(&mut b, 0);
     assert_eq!(nomem.len(), 1);
     assert_eq!(window(&nomem[0].1), 0);
-    let view = b.slot(server).unwrap().connection.receive_model_view();
+    let conn = &b.slot(server).unwrap().connection;
     assert_eq!(
-        view.next.wrapping_add(view.window),
-        edge.next.wrapping_add(edge.window),
+        conn.receive_next().wrapping_add(conn.receive_window()),
+        edge.0.wrapping_add(edge.1),
         "the zero window moved no edge"
     );
     b.input(0, sent[1].0, &sent[1].1).unwrap();
@@ -288,8 +289,7 @@ fn small_segments_filling_a_fresh_window_are_all_taken() {
         .slot(server)
         .unwrap()
         .connection
-        .receive_model_view()
-        .window;
+        .receive_window();
     let (mut written, mut sent) = (0, 0);
     loop {
         let size = 100.min(promised as usize - written);
@@ -306,12 +306,12 @@ fn small_segments_filling_a_fresh_window_are_all_taken() {
             b.input(0, ip, &bytes).unwrap();
         }
         let acks = flight(&mut b, 0);
-        let view = b.slot(server).unwrap().connection.receive_model_view();
+        let rcv_window = b.slot(server).unwrap().connection.receive_window();
         for (ip, bytes) in acks {
             assert!(
-                window(&bytes) != 0 || view.window == 0,
+                window(&bytes) != 0 || rcv_window == 0,
                 "a zero window with {} bytes still promised",
-                view.window
+                rcv_window
             );
             a.input(0, ip, &bytes).unwrap();
         }
