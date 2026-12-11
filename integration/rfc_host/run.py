@@ -31,7 +31,7 @@ from linux_peer import fnv, pattern
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
 BINARY = ROOT / "workbench/network-target/debug/ntcp-rfc-host"
-TUN_ECHO = ROOT / "workbench/network-target/debug/examples/tun_echo"
+TUN_ECHO = ROOT / "workbench/network-target/debug/tun_echo"
 # Harness-only staged sender for the PTB attribution cases (same build).
 STAGED = ROOT / "workbench/network-target/debug/ptb_stage"
 # Harness-only datagram driver for the driven Host UDP cases (same build).
@@ -618,8 +618,8 @@ def main():
     features = subprocess.run(["cargo", "tree", "--locked", "-p", "ntcp-rfc-host", "-e", "features"],
                               cwd=ROOT, env=env, capture_output=True, text=True, timeout=30)
     assert features.returncode == 0 and "packet-test" not in features.stdout, features.stderr
-    # The ICMP cases run the unmodified tun_echo example: real TUN, one Host.
-    echo_build = ["cargo", "build", "--locked", "-p", "ntcp", "--example", "tun_echo",
+    # The ICMP cases run the rfc_host tun_echo binary: real TUN, one Host.
+    echo_build = ["cargo", "build", "--locked", "-p", "ntcp-rfc-host", "--bin", "tun_echo",
                   "--target-dir", str(BINARY.parents[1])]
     p = subprocess.run(echo_build, cwd=ROOT, env=env, timeout=600)
     assert p.returncode == 0, dict(command=echo_build, exit=p.returncode)
