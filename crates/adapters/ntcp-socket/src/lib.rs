@@ -2378,72 +2378,53 @@ pub unsafe extern "C" fn ntcp_managed_dup3(fd: i32, new: i32, flags: i32) -> i32
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::test_support::{run_child, sockaddr_v4};
+
+    fn new_in_memory(flags: i32) -> (i32, u64) {
+        let id = call(0, Op::New(flags)).unwrap().value as u64;
+        let (fd, t) = token(SOCK_CLOEXEC).unwrap();
+        install(fd, t, id).unwrap();
+        (fd, id)
+    }
+
+    fn raise_nofile(wanted: rlim_t) -> bool {
+        let mut limit: rlimit = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { getrlimit(RLIMIT_NOFILE, &mut limit) }, 0);
+        if limit.rlim_cur < wanted && limit.rlim_max > limit.rlim_cur {
+            limit.rlim_cur = wanted.min(limit.rlim_max);
+            assert_eq!(unsafe { setrlimit(RLIMIT_NOFILE, &limit) }, 0);
+        }
+        limit.rlim_cur >= wanted
+    }
+
     #[test]
     fn so_linger_abi_round_trip_lengths_and_faults() {
-        const CHILD: &str = "NTCP_TEST_LINGER_ABI_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            assert!(
-                std::process::Command::new(std::env::current_exe().unwrap())
-                    .args([
-                        "--exact",
-                        "tests::so_linger_abi_round_trip_lengths_and_faults",
-                        "--test-threads=1"
-                    ])
-                    .env(CHILD, "1")
-                    .child_passed()
-            );
+        if !run_child("tests::so_linger_abi_round_trip_lengths_and_faults", "NTCP_TEST_LINGER_ABI_CHILD") {
             return;
         }
         assert!(RUNTIME.set(Ok(Runtime::in_memory_test())).is_ok());
-        let id = call(0, Op::New(SOCK_NONBLOCK)).unwrap().value as u64;
-        let (fd, token) = token(SOCK_CLOEXEC).unwrap();
-        install(fd, token, id).unwrap();
-        let get = |requested: socklen_t| {
-            let mut bytes = [0xa5u8; 16];
-            let mut len = requested;
-            let result = unsafe {
-                ntcp_managed_getsockopt(
-                    fd,
-                    SOL_SOCKET,
-                    SO_LINGER,
-                    bytes.as_mut_ptr().cast(),
-                    &mut len,
-                )
-            };
-            (result, len, bytes)
+        let (fd, _) = new_in_memory(SOCK_NONBLOCK);
+        let get = |req: socklen_t| {
+            let (mut b, mut len) = ([0xa5u8; 16], req);
+            let r = unsafe { ntcp_managed_getsockopt(fd, SOL_SOCKET, SO_LINGER, b.as_mut_ptr().cast(), &mut len) };
+            (r, len, b)
         };
-        let set = |value: [i32; 2], len: socklen_t| unsafe {
-            ntcp_managed_setsockopt(fd, SOL_SOCKET, SO_LINGER, value.as_ptr().cast(), len)
+        let set = |v: [i32; 2], len: socklen_t| unsafe {
+            ntcp_managed_setsockopt(fd, SOL_SOCKET, SO_LINGER, v.as_ptr().cast(), len)
         };
-        let linger = |bytes: [u8; 16]| {
-            [
-                i32::from_ne_bytes(bytes[..4].try_into().unwrap()),
-                i32::from_ne_bytes(bytes[4..8].try_into().unwrap()),
-            ]
-        };
-        let (result, len, bytes) = get(8);
-        assert_eq!((result, len, linger(bytes)), (0, 8, [0, 0]));
+        let linger = |b: [u8; 16]| [i32::from_ne_bytes(b[..4].try_into().unwrap()), i32::from_ne_bytes(b[4..8].try_into().unwrap())];
+        let (r, l, b) = get(8);
+        assert_eq!((r, l, linger(b)), (0, 8, [0, 0]));
         assert_eq!(set([1, 5], 8), 0);
-        // Linux copies min(len, sizeof(struct linger)).
-        let (result, len, bytes) = get(16);
-        assert_eq!((result, len, linger(bytes)), (0, 8, [1, 5]));
-        assert_eq!(bytes[8..], [0xa5; 8]);
-        let (result, len, bytes) = get(4);
-        assert_eq!((result, len), (0, 4));
-        assert_eq!(bytes[..4], 1i32.to_ne_bytes());
-        assert_eq!(bytes[4..], [0xa5; 12]);
-        let (result, len, _) = get(u32::MAX);
-        assert_eq!((result, len, errno()), (-1, u32::MAX, EINVAL));
-        // A short struct is refused before it is read, and changes nothing.
-        assert_eq!(set([0, 9], 7), -1);
-        assert_eq!(errno(), EINVAL);
-        assert_eq!(
-            unsafe { ntcp_managed_setsockopt(fd, SOL_SOCKET, SO_LINGER, ptr::null(), 8) },
-            -1
-        );
-        assert_eq!(errno(), EFAULT);
+        let (r, l, b) = get(16);
+        assert_eq!((r, l, linger(b), &b[8..]), (0, 8, [1, 5], &[0xa5; 8][..]));
+        let (r, l, b) = get(4);
+        assert_eq!((r, l, &b[..4], &b[4..]), (0, 4, &1i32.to_ne_bytes()[..], &[0xa5; 12][..]));
+        assert_eq!((get(u32::MAX).0, get(u32::MAX).1, errno()), (-1, u32::MAX, EINVAL));
+        assert_eq!((set([0, 9], 7), errno()), (-1, EINVAL));
+        assert_eq!((unsafe { ntcp_managed_setsockopt(fd, SOL_SOCKET, SO_LINGER, ptr::null(), 8) }, errno()), (-1, EFAULT));
         assert_eq!(linger(get(8).2), [1, 5]);
-        // Clearing l_onoff keeps the time; a larger optlen is accepted.
         assert_eq!(set([0, 9], 12), 0);
         assert_eq!(linger(get(8).2), [0, 5]);
         assert_eq!(set([1, -1], 8), 0);
@@ -2456,544 +2437,226 @@ mod tests {
     #[cfg(feature = "linux")]
     #[test]
     fn tcp_info_prefix_abi_lengths_and_faults() {
-        const CHILD: &str = "NTCP_TEST_INFO_ABI_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            assert!(
-                std::process::Command::new(std::env::current_exe().unwrap())
-                    .args([
-                        "--exact",
-                        "tests::tcp_info_prefix_abi_lengths_and_faults",
-                        "--test-threads=1"
-                    ])
-                    .env(CHILD, "1")
-                    .child_passed()
-            );
+        if !run_child("tests::tcp_info_prefix_abi_lengths_and_faults", "NTCP_TEST_INFO_ABI_CHILD") {
             return;
         }
         assert!(RUNTIME.set(Ok(Runtime::in_memory_test())).is_ok());
-        let id = call(0, Op::New(SOCK_NONBLOCK)).unwrap().value as u64;
-        let (fd, token) = token(SOCK_CLOEXEC).unwrap();
-        install(fd, token, id).unwrap();
-        assert_eq!(
-            call(id, Op::Connect("10.73.0.3:2000".parse().unwrap())).unwrap_err(),
-            EINPROGRESS
-        );
+        let (fd, id) = new_in_memory(SOCK_NONBLOCK);
+        assert_eq!(call(id, Op::Connect("10.73.0.3:2000".parse().unwrap())).unwrap_err(), EINPROGRESS);
         let full = call(id, Op::Transport(1)).unwrap().bytes;
-        assert_eq!(full.len(), 280);
-        assert_eq!(full[0], 2); // SYN_SENT; no timer or external packets needed.
+        assert_eq!((full.len(), full[0]), (280, 2));
         let assert_prefix = |bytes: &[u8]| {
-            for (offset, &byte) in bytes.iter().enumerate() {
-                // last_data_recv advances with the in-memory runtime's wall clock.
-                if !(52..56).contains(&offset) {
-                    assert_eq!(byte, full[offset], "offset {offset}");
+            for (o, &b) in bytes.iter().enumerate() {
+                if !(52..56).contains(&o) {
+                    assert_eq!(b, full[o], "offset {o}");
                 }
             }
         };
         unsafe {
-            for requested in [0, 1, 6, 7, 9, 191, 192, 193, 195, 196, 280, 512] {
-                let mut bytes = [0xa5; 512];
-                let mut len: socklen_t = requested;
-                assert_eq!(
-                    ntcp_managed_getsockopt(
-                        fd,
-                        IPPROTO_TCP,
-                        TCP_INFO,
-                        bytes.as_mut_ptr().cast(),
-                        &mut len
-                    ),
-                    0
-                );
-                assert_eq!(len, requested.min(280));
-                assert_prefix(&bytes[..len as usize]);
-                assert!(bytes[len as usize..].iter().all(|&b| b == 0xa5));
+            for req in [0, 1, 6, 7, 9, 191, 192, 193, 195, 196, 280, 512] {
+                let (mut b, mut len) = ([0xa5; 512], req);
+                assert_eq!(ntcp_managed_getsockopt(fd, IPPROTO_TCP, TCP_INFO, b.as_mut_ptr().cast(), &mut len), 0);
+                assert_eq!(len, req.min(280));
+                assert_prefix(&b[..len as usize]);
+                assert!(b[len as usize..].iter().all(|&x| x == 0xa5));
             }
-            for requested in [1 << 31, u32::MAX] {
-                let mut bytes = [0xa5; 280];
-                let mut len = requested;
-                assert_eq!(
-                    ntcp_managed_getsockopt(
-                        fd,
-                        IPPROTO_TCP,
-                        TCP_INFO,
-                        bytes.as_mut_ptr().cast(),
-                        &mut len
-                    ),
-                    -1
-                );
-                assert_eq!(errno(), EINVAL);
-                assert_eq!(len, requested);
-                assert_eq!(bytes, [0xa5; 280]);
+            for req in [1 << 31, u32::MAX] {
+                let (mut b, mut len) = ([0xa5; 280], req);
+                assert_eq!(ntcp_managed_getsockopt(fd, IPPROTO_TCP, TCP_INFO, b.as_mut_ptr().cast(), &mut len), -1);
+                assert_eq!((errno(), len, b), (EINVAL, req, [0xa5; 280]));
             }
-            for requested in [0, 1, 192, 280] {
-                let mut len = requested;
-                assert_eq!(
-                    ntcp_managed_getsockopt(fd, IPPROTO_TCP, TCP_INFO, ptr::null_mut(), &mut len),
-                    -1
-                );
-                assert_eq!(errno(), EFAULT);
-                assert_eq!(len, requested);
-                assert_eq!(
-                    ntcp_managed_getsockopt(
-                        fd,
-                        IPPROTO_TCP,
-                        TCP_INFO,
-                        ptr::dangling_mut::<c_void>(),
-                        &mut len
-                    ),
-                    if requested == 0 { 0 } else { -1 }
-                );
-                if requested != 0 {
+            for req in [0, 1, 192, 280] {
+                let mut len = req;
+                assert_eq!(ntcp_managed_getsockopt(fd, IPPROTO_TCP, TCP_INFO, ptr::null_mut(), &mut len), -1);
+                assert_eq!((errno(), len), (EFAULT, req));
+                let r = ntcp_managed_getsockopt(fd, IPPROTO_TCP, TCP_INFO, ptr::dangling_mut::<c_void>(), &mut len);
+                assert_eq!((r, len), (if req == 0 { 0 } else { -1 }, req));
+                if req != 0 {
                     assert_eq!(errno(), EFAULT);
                 }
-                assert_eq!(len, requested);
             }
-            let mut bytes = [0xa5; 280];
+            let mut b = [0xa5; 280];
             for len in [ptr::null_mut(), ptr::dangling_mut::<socklen_t>()] {
-                assert_eq!(
-                    ntcp_managed_getsockopt(
-                        fd,
-                        IPPROTO_TCP,
-                        TCP_INFO,
-                        bytes.as_mut_ptr().cast(),
-                        len
-                    ),
-                    -1
-                );
-                assert_eq!(errno(), EFAULT);
-                assert_eq!(bytes, [0xa5; 280]);
+                assert_eq!(ntcp_managed_getsockopt(fd, IPPROTO_TCP, TCP_INFO, b.as_mut_ptr().cast(), len), -1);
+                assert_eq!((errno(), b), (EFAULT, [0xa5; 280]));
             }
-            // The value copies out before an unwritable optlen reports EFAULT.
-            let page = mmap(
-                ptr::null_mut(),
-                4096,
-                PROT_READ | PROT_WRITE,
-                MAP_PRIVATE | MAP_ANONYMOUS,
-                -1,
-                0,
-            );
+            let page = mmap(ptr::null_mut(), 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
             assert_ne!(page, MAP_FAILED);
             let len = page.cast::<socklen_t>();
             *len = 193;
             assert_eq!(mprotect(page, 4096, PROT_READ), 0);
-            assert_eq!(
-                ntcp_managed_getsockopt(fd, IPPROTO_TCP, TCP_INFO, bytes.as_mut_ptr().cast(), len),
-                -1
-            );
-            assert_eq!(errno(), EFAULT);
-            assert_eq!(*len, 193);
-            assert_prefix(&bytes[..193]);
-            assert_eq!(&bytes[193..], &[0xa5; 87]);
+            assert_eq!(ntcp_managed_getsockopt(fd, IPPROTO_TCP, TCP_INFO, b.as_mut_ptr().cast(), len), -1);
+            assert_eq!((errno(), *len), (EFAULT, 193));
+            assert_prefix(&b[..193]);
+            assert_eq!(&b[193..], &[0xa5; 87]);
             assert_eq!(munmap(page, 4096), 0);
             let mut len = 280;
-            assert_eq!(
-                ntcp_managed_getsockopt(
-                    fd,
-                    IPPROTO_TCP,
-                    TCP_CC_INFO,
-                    bytes.as_mut_ptr().cast(),
-                    &mut len
-                ),
-                0
-            );
-            assert_eq!(len, 0);
-            assert_eq!(close(fd), 0);
+            assert_eq!(ntcp_managed_getsockopt(fd, IPPROTO_TCP, TCP_CC_INFO, b.as_mut_ptr().cast(), &mut len), 0);
+            assert_eq!((len, close(fd)), (0, 0));
         }
     }
 
     #[test]
     fn socket_buffer_abi_native_differential_and_shared_aliases() {
-        const CHILD: &str = "NTCP_TEST_BUFFER_ABI_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            assert!(
-                std::process::Command::new(std::env::current_exe().unwrap())
-                    .args([
-                        "--exact",
-                        "tests::socket_buffer_abi_native_differential_and_shared_aliases",
-                        "--test-threads=1"
-                    ])
-                    .env(CHILD, "1")
-                    .child_passed()
-            );
+        if !run_child("tests::socket_buffer_abi_native_differential_and_shared_aliases", "NTCP_TEST_BUFFER_ABI_CHILD") {
             return;
         }
         assert!(RUNTIME.set(Ok(Runtime::in_memory_test())).is_ok());
-        let id = call(0, Op::New(SOCK_NONBLOCK)).unwrap().value as u64;
-        let (fd, token) = token(SOCK_CLOEXEC).unwrap();
-        install(fd, token, id).unwrap();
-        // The ordinary adapter keeps its errno contract and larger I/O bound.
+        let (fd, _) = new_in_memory(SOCK_NONBLOCK);
         #[cfg(not(feature = "packet-test"))]
         unsafe {
             let mut bytes = vec![0u8; 65536];
-            let mut v = iovec {
-                iov_base: bytes.as_mut_ptr().cast(),
-                iov_len: bytes.len(),
-            };
+            let mut v = iovec { iov_base: bytes.as_mut_ptr().cast(), iov_len: bytes.len() };
             let mut m: msghdr = std::mem::zeroed();
             m.msg_iov = &mut v;
             m.msg_iovlen = 1;
-            for flags in [MSG_WAITALL, MSG_DONTWAIT] {
-                let expected = if flags == MSG_WAITALL {
-                    EOPNOTSUPP
-                } else {
-                    ENOTCONN
-                };
-                assert_eq!(recv(fd, bytes.as_mut_ptr().cast(), bytes.len(), flags), -1);
-                assert_eq!(errno(), expected);
-                assert_eq!(
-                    recvfrom(
-                        fd,
-                        bytes.as_mut_ptr().cast(),
-                        bytes.len(),
-                        flags,
-                        ptr::null_mut(),
-                        ptr::null_mut()
-                    ),
-                    -1
-                );
-                assert_eq!(errno(), expected);
-                assert_eq!(recvmsg(fd, &mut m, flags), -1);
-                assert_eq!(errno(), expected);
+            for (flags, expected) in [(MSG_WAITALL, EOPNOTSUPP), (MSG_DONTWAIT, ENOTCONN)] {
+                assert_eq!((recv(fd, bytes.as_mut_ptr().cast(), bytes.len(), flags), errno()), (-1, expected));
+                assert_eq!((recvfrom(fd, bytes.as_mut_ptr().cast(), bytes.len(), flags, ptr::null_mut(), ptr::null_mut()), errno()), (-1, expected));
+                assert_eq!((recvmsg(fd, &mut m, flags), errno()), (-1, expected));
             }
         }
         let alias = unsafe { dup(fd) };
-        assert!(alias >= 0);
         let native = unsafe { syscall(SYS_socket, AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0) as i32 };
-        assert!(native >= 0);
+        assert!(alias >= 0 && native >= 0);
         for (name, minimum) in [(SO_SNDBUF, 4608), (SO_RCVBUF, 2304)] {
             for request in [0i32, 1, 1024, 65536, -1, i32::MAX] {
-                assert_eq!(
-                    unsafe {
-                        ntcp_managed_setsockopt(
-                            fd,
-                            SOL_SOCKET,
-                            name,
-                            (&request as *const i32).cast(),
-                            4,
-                        )
-                    },
-                    0
-                );
-                let mut value = 0i32;
-                let mut len = 8u32;
-                assert_eq!(
-                    unsafe {
-                        ntcp_managed_getsockopt(
-                            alias,
-                            SOL_SOCKET,
-                            name,
-                            (&mut value as *mut i32).cast(),
-                            &mut len,
-                        )
-                    },
-                    0
-                );
-                assert_eq!(len, 4);
-                // wmem_max and rmem_max, Linux master's 4 MiB.
-                assert_eq!(
-                    value,
-                    ((request as u32).min(4 << 20) * 2).max(minimum) as i32
-                );
+                assert_eq!(unsafe { ntcp_managed_setsockopt(fd, SOL_SOCKET, name, (&request as *const i32).cast(), 4) }, 0);
+                let (mut value, mut len) = (0i32, 8u32);
+                assert_eq!(unsafe { ntcp_managed_getsockopt(alias, SOL_SOCKET, name, (&mut value as *mut i32).cast(), &mut len) }, 0);
+                assert_eq!((len, value), (4, ((request as u32).min(4 << 20) * 2).max(minimum) as i32));
                 if (0..=65536).contains(&request) {
-                    let mut native_value = 0i32;
-                    let mut native_len = 4u32;
-                    assert_eq!(
-                        unsafe { syscall(SYS_setsockopt, native, SOL_SOCKET, name, &request, 4) },
-                        0
-                    );
-                    assert_eq!(
-                        unsafe {
-                            syscall(
-                                SYS_getsockopt,
-                                native,
-                                SOL_SOCKET,
-                                name,
-                                &mut native_value,
-                                &mut native_len,
-                            )
-                        },
-                        0
-                    );
-                    // Host sysctl clamps may be lower; compare only unclamped requests.
-                    if native_value == (request * 2).max(minimum as i32) {
-                        assert_eq!(value, native_value);
+                    let (mut nv, mut nl) = (0i32, 4u32);
+                    assert_eq!(unsafe { syscall(SYS_setsockopt, native, SOL_SOCKET, name, &request, 4) }, 0);
+                    assert_eq!(unsafe { syscall(SYS_getsockopt, native, SOL_SOCKET, name, &mut nv, &mut nl) }, 0);
+                    if nv == (request * 2).max(minimum as i32) {
+                        assert_eq!(value, nv);
                     }
                 }
-                for requested in 0..=3u32 {
-                    let mut short = [0xa5; 4];
-                    let mut len = requested;
-                    assert_eq!(
-                        unsafe {
-                            ntcp_managed_getsockopt(
-                                alias,
-                                SOL_SOCKET,
-                                name,
-                                short.as_mut_ptr().cast(),
-                                &mut len,
-                            )
-                        },
-                        0
-                    );
-                    assert_eq!(len, requested);
-                    assert_eq!(
-                        &short[..requested as usize],
-                        &value.to_ne_bytes()[..requested as usize]
-                    );
-                    assert!(short[requested as usize..].iter().all(|&byte| byte == 0xa5));
+                for req in 0..=3u32 {
+                    let (mut short, mut len) = ([0xa5; 4], req);
+                    assert_eq!(unsafe { ntcp_managed_getsockopt(alias, SOL_SOCKET, name, short.as_mut_ptr().cast(), &mut len) }, 0);
+                    assert_eq!((len, &short[..req as usize]), (req, &value.to_ne_bytes()[..req as usize]));
+                    assert!(short[req as usize..].iter().all(|&b| b == 0xa5));
                 }
             }
             for len in [0u32, 1, 3, u32::MAX, 1 << 31] {
-                assert_eq!(
-                    unsafe { ntcp_managed_setsockopt(fd, SOL_SOCKET, name, ptr::null(), len) },
-                    -1
-                );
-                assert_eq!(errno(), EINVAL);
+                assert_eq!((unsafe { ntcp_managed_setsockopt(fd, SOL_SOCKET, name, ptr::null(), len) }, errno()), (-1, EINVAL));
             }
-            assert_eq!(
-                unsafe { ntcp_managed_setsockopt(fd, SOL_SOCKET, name, ptr::null(), 4) },
-                -1
-            );
-            assert_eq!(errno(), EFAULT);
-            let mut len = 0u32;
-            assert_eq!(
-                unsafe { ntcp_managed_getsockopt(fd, SOL_SOCKET, name, ptr::null_mut(), &mut len) },
-                0
-            );
-            len = u32::MAX;
-            assert_eq!(
-                unsafe { ntcp_managed_getsockopt(fd, SOL_SOCKET, name, ptr::null_mut(), &mut len) },
-                -1
-            );
-            assert_eq!(errno(), EINVAL);
-            len = 4;
-            assert_eq!(
-                unsafe { ntcp_managed_getsockopt(fd, SOL_SOCKET, name, ptr::null_mut(), &mut len) },
-                -1
-            );
-            assert_eq!(errno(), EFAULT);
+            assert_eq!((unsafe { ntcp_managed_setsockopt(fd, SOL_SOCKET, name, ptr::null(), 4) }, errno()), (-1, EFAULT));
+            for (len_in, expected) in [(0u32, Ok(())), (u32::MAX, Err(EINVAL)), (4, Err(EFAULT))] {
+                let mut len = len_in;
+                let r = unsafe { ntcp_managed_getsockopt(fd, SOL_SOCKET, name, ptr::null_mut(), &mut len) };
+                match expected {
+                    Ok(()) => assert_eq!(r, 0),
+                    Err(e) => assert_eq!((r, errno()), (-1, e)),
+                }
+            }
         }
-        assert_eq!(unsafe { close(alias) }, 0);
-        assert_eq!(unsafe { close(fd) }, 0);
-        assert_eq!(unsafe { syscall(SYS_close, native) }, 0);
+        unsafe { assert_eq!((close(alias), close(fd), syscall(SYS_close, native)), (0, 0, 0)); }
     }
 
-    use super::*;
     static SIGNAL_PIPE: AtomicI32 = AtomicI32::new(-1);
     static SIGNAL_SOCKET: AtomicI32 = AtomicI32::new(-1);
     static SIGNAL_EPOLL: AtomicI32 = AtomicI32::new(-1);
     static SIGNAL_RESULT: AtomicI32 = AtomicI32::new(0);
-    // Distinct pass values: the close check cannot pass on signal_io's result.
     const SIGNAL_IO_PASSED: i32 = 1;
     const SIGNAL_CLOSE_PASSED: i32 = 2;
+
     extern "C" fn signal_io(_: i32) {
-        let byte = 1u8;
-        let native = unsafe {
-            write(
-                SIGNAL_PIPE.load(Ordering::Relaxed),
-                (&byte as *const u8).cast(),
-                1,
-            )
-        } == 1;
-        let native_alias = unsafe { dup(SIGNAL_PIPE.load(Ordering::Relaxed)) };
-        let native_close = native_alias >= 0 && unsafe { close(native_alias) } == 0;
-        let mut out = 0u8;
-        let recursive = unsafe {
-            read(
-                SIGNAL_SOCKET.load(Ordering::Relaxed),
-                (&mut out as *mut u8).cast(),
-                1,
-            )
-        } == -1
-            && errno() == EDEADLK;
-        let mut p = pollfd {
-            fd: SIGNAL_PIPE.load(Ordering::Relaxed),
-            events: POLLOUT,
-            revents: 0,
-        };
-        let zero = timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        let native_poll = unsafe { readiness::poll(&mut p, 1, 0) } == 1;
-        let native_ppoll = unsafe { readiness::ppoll(&mut p, 1, &zero, ptr::null()) } == 1;
+        let (pipe, sock, byte, mut out) = (SIGNAL_PIPE.load(Ordering::Relaxed), SIGNAL_SOCKET.load(Ordering::Relaxed), 1u8, 0u8);
+        let native = unsafe { write(pipe, (&byte as *const u8).cast(), 1) } == 1;
+        let alias = unsafe { dup(pipe) };
+        let native_close = alias >= 0 && unsafe { close(alias) } == 0;
+        let recursive = unsafe { read(sock, (&mut out as *mut u8).cast(), 1) } == -1 && errno() == EDEADLK;
+        let mut p = pollfd { fd: pipe, events: POLLOUT, revents: 0 };
+        let zero = timespec { tv_sec: 0, tv_nsec: 0 };
         let mut set: fd_set = unsafe { std::mem::zeroed() };
         unsafe { FD_SET(p.fd, &mut set) };
-        let mut timeout = timeval {
-            tv_sec: 0,
-            tv_usec: 0,
-        };
-        // The unrelated virtual fd is inside nfds but absent from the set.
-        let n = p.fd.max(SIGNAL_SOCKET.load(Ordering::Relaxed)) + 1;
-        let native_select = unsafe {
-            readiness::select(n, ptr::null_mut(), &mut set, ptr::null_mut(), &mut timeout)
-        } == 1;
-        let native_pselect = unsafe {
-            readiness::pselect(
-                n,
-                ptr::null_mut(),
-                &mut set,
-                ptr::null_mut(),
-                &zero,
-                ptr::null(),
-            )
-        } == 1;
-        p.fd = SIGNAL_SOCKET.load(Ordering::Relaxed);
-        let virtual_poll = unsafe { readiness::poll(&mut p, 1, 0) } == -1 && errno() == EDEADLK;
-        let passed = native
-            && native_close
-            && recursive
-            && native_poll
-            && native_ppoll
-            && native_select
-            && native_pselect
-            && virtual_poll;
-        SIGNAL_RESULT.store(
-            if passed { SIGNAL_IO_PASSED } else { -1 },
-            Ordering::Relaxed,
-        );
+        let mut tv = timeval { tv_sec: 0, tv_usec: 0 };
+        let n = p.fd.max(sock) + 1;
+        let ok = native && native_close && recursive
+            && unsafe { readiness::poll(&mut p, 1, 0) } == 1
+            && unsafe { readiness::ppoll(&mut p, 1, &zero, ptr::null()) } == 1
+            && unsafe { readiness::select(n, ptr::null_mut(), &mut set, ptr::null_mut(), &mut tv) } == 1
+            && unsafe { readiness::pselect(n, ptr::null_mut(), &mut set, ptr::null_mut(), &zero, ptr::null()) } == 1
+            && { p.fd = sock; (unsafe { readiness::poll(&mut p, 1, 0) }) == -1 && errno() == EDEADLK };
+        SIGNAL_RESULT.store(if ok { SIGNAL_IO_PASSED } else { -1 }, Ordering::Relaxed);
     }
+
     unsafe extern "C" fn signal_close(_: i32) {
-        let managed =
-            unsafe { close(SIGNAL_SOCKET.load(Ordering::Relaxed)) } == -1 && errno() == EDEADLK;
-        let mut byte = 0u8;
-        let managed_read = unsafe {
-            read(
-                SIGNAL_SOCKET.load(Ordering::Relaxed),
-                (&mut byte as *mut u8).cast(),
-                1,
-            )
-        } == -1
-            && errno() == EDEADLK;
-        let mut event = epoll_event { events: 0, u64: 0 };
-        let managed_epoll = unsafe {
-            readiness::epoll_wait(SIGNAL_EPOLL.load(Ordering::Relaxed), &mut event, 1, 0)
-        } == -1
-            && errno() == EDEADLK;
-        let alias = unsafe { dup(SIGNAL_PIPE.load(Ordering::Relaxed)) };
-        let native = alias >= 0 && unsafe { close(alias) } == 0;
-        SIGNAL_RESULT.store(
-            if managed && managed_read && managed_epoll && native {
-                SIGNAL_CLOSE_PASSED
-            } else {
-                -SIGNAL_CLOSE_PASSED
-            },
-            Ordering::Relaxed,
+        let (sock, pipe, epfd, mut byte) = (
+            SIGNAL_SOCKET.load(Ordering::Relaxed),
+            SIGNAL_PIPE.load(Ordering::Relaxed),
+            SIGNAL_EPOLL.load(Ordering::Relaxed),
+            0u8,
         );
+        let mut ev = epoll_event { events: 0, u64: 0 };
+        let alias = unsafe { dup(pipe) };
+        let ok = unsafe { close(sock) } == -1 && errno() == EDEADLK
+            && unsafe { read(sock, (&mut byte as *mut u8).cast(), 1) } == -1 && errno() == EDEADLK
+            && unsafe { readiness::epoll_wait(epfd, &mut ev, 1, 0) } == -1 && errno() == EDEADLK
+            && alias >= 0 && unsafe { close(alias) } == 0;
+        SIGNAL_RESULT.store(if ok { SIGNAL_CLOSE_PASSED } else { -SIGNAL_CLOSE_PASSED }, Ordering::Relaxed);
     }
+
     #[test]
     fn signal_native_pipe_bypasses_locked_tokens_and_virtual_recursion_fails_closed() {
         let mut pipes = [-1; 2];
-        assert_eq!(
-            unsafe { syscall(SYS_pipe2, pipes.as_mut_ptr(), O_CLOEXEC) },
-            0
-        );
+        assert_eq!(unsafe { syscall(SYS_pipe2, pipes.as_mut_ptr(), O_CLOEXEC) }, 0);
         let (fd, t) = token(SOCK_CLOEXEC).unwrap();
         install(fd, t, 993).unwrap();
         PID.store(unsafe { syscall(SYS_getpid) as i32 }, Ordering::Release);
         SIGNAL_PIPE.store(pipes[1], Ordering::Relaxed);
         SIGNAL_SOCKET.store(fd, Ordering::Relaxed);
-        let mut action: sigaction = unsafe { std::mem::zeroed() };
-        let mut old: sigaction = unsafe { std::mem::zeroed() };
+        let (mut action, mut old): (sigaction, sigaction) = unsafe { (std::mem::zeroed(), std::mem::zeroed()) };
         action.sa_sigaction = signal_io as *const () as usize;
         SIGNAL_RESULT.store(0, Ordering::Relaxed);
         assert_eq!(unsafe { libc::sigaction(SIGUSR1, &action, &mut old) }, 0);
-        // On every exit, failed assertions included: drop an unfired hook so
-        // it cannot leak to a later close on this thread, and restore the
-        // process-wide handler and alarm.
         struct Restore(sigaction);
         impl Drop for Restore {
             fn drop(&mut self) {
-                NATIVE_CLOSE_ENTERED.with(|hook| hook.borrow_mut().take());
-                unsafe {
-                    libc::alarm(0);
-                    libc::sigaction(SIGUSR1, &self.0, ptr::null_mut());
-                }
+                NATIVE_CLOSE_ENTERED.with(|h| h.borrow_mut().take());
+                unsafe { libc::alarm(0); libc::sigaction(SIGUSR1, &self.0, ptr::null_mut()); }
             }
         }
         let restore = Restore(old);
-        unsafe {
-            libc::alarm(5);
-        }
-        assert_eq!(
-            ffi(|| {
-                let _tokens = TOKENS.lock().unwrap();
-                raw(unsafe {
-                    syscall(
-                        SYS_tgkill,
-                        syscall(SYS_getpid),
-                        syscall(SYS_gettid),
-                        SIGUSR1,
-                    )
-                })
-            }),
-            0
-        );
+        unsafe { libc::alarm(5) };
+        assert_eq!(ffi(|| {
+            let _tokens = TOKENS.lock().unwrap();
+            raw(unsafe { syscall(SYS_tgkill, syscall(SYS_getpid), syscall(SYS_gettid), SIGUSR1) })
+        }), 0);
         assert_eq!(SIGNAL_RESULT.load(Ordering::Relaxed), SIGNAL_IO_PASSED);
         SIGNAL_RESULT.store(0, Ordering::Relaxed);
-        // Interrupt the exported C native close while its reader is held.
-        // All managed registry access fails closed at Rust DEPTH=1; nested
-        // native dup/close stays lockfree even while TOKENS is held.
         let epfd = unsafe { syscall(SYS_epoll_create1, EPOLL_CLOEXEC) as i32 };
-        assert!(epfd >= 0);
-        let mut event = epoll_event {
-            events: EPOLLIN as u32,
-            u64: 0,
-        };
-        assert_eq!(
-            unsafe { readiness::epoll_ctl(epfd, EPOLL_CTL_ADD, fd, &mut event) },
-            0
-        );
+        let mut event = epoll_event { events: EPOLLIN as u32, u64: 0 };
+        assert!(epfd >= 0 && unsafe { readiness::epoll_ctl(epfd, EPOLL_CTL_ADD, fd, &mut event) } == 0);
         SIGNAL_EPOLL.store(epfd, Ordering::Relaxed);
         action.sa_sigaction = signal_close as *const () as usize;
-        assert_eq!(
-            unsafe { libc::sigaction(SIGUSR1, &action, ptr::null_mut()) },
-            0
-        );
+        assert_eq!(unsafe { libc::sigaction(SIGUSR1, &action, ptr::null_mut()) }, 0);
         let native = unsafe { syscall(SYS_eventfd2, 0, EFD_CLOEXEC) as i32 };
         assert!(native >= 0);
         let entered = std::rc::Rc::new(Cell::new(false));
         let hook_entered = entered.clone();
-        NATIVE_CLOSE_ENTERED.with(|hook| {
-            *hook.borrow_mut() = Some(Box::new(move || {
-                hook_entered.set(true);
-                assert_eq!(
-                    unsafe {
-                        syscall(
-                            SYS_tgkill,
-                            syscall(SYS_getpid),
-                            syscall(SYS_gettid),
-                            SIGUSR1,
-                        )
-                    },
-                    0
-                );
-            }));
-        });
+        NATIVE_CLOSE_ENTERED.with(|h| *h.borrow_mut() = Some(Box::new(move || {
+            hook_entered.set(true);
+            assert_eq!(unsafe { syscall(SYS_tgkill, syscall(SYS_getpid), syscall(SYS_gettid), SIGUSR1) }, 0);
+        })));
         {
             let _tokens = TOKENS.lock().unwrap();
-            // Every managed writer holds TOKENS while FD_MUTATION is -1, so
-            // no thread is mid-change and the native reader is admitted.
             assert!(FD_MUTATION.load(Ordering::Acquire) >= 0);
             assert_eq!(unsafe { close(native) }, 0);
         }
         drop(restore);
-        assert!(entered.get(), "close did not enter its native fast path");
+        assert!(entered.get());
         assert_eq!(SIGNAL_RESULT.load(Ordering::Relaxed), SIGNAL_CLOSE_PASSED);
         let mut byte = 0u8;
-        assert_eq!(
-            unsafe { read(pipes[0], (&mut byte as *mut u8).cast(), 1) },
-            1
-        );
+        assert_eq!(unsafe { read(pipes[0], (&mut byte as *mut u8).cast(), 1) }, 1);
         readiness::close_epoll(epfd).unwrap();
         TOKENS.lock().unwrap().remove(&fd);
-        unsafe {
-            close(epfd);
-            syscall(SYS_close, fd);
-            close(pipes[0]);
-            close(pipes[1]);
-        }
+        unsafe { close(epfd); syscall(SYS_close, fd); close(pipes[0]); close(pipes[1]); }
     }
-    // Hooks are thread-local and test-only: stop exactly at the two reviewer
-    // windows rather than relying on scheduling or repeated stress loops.
+
     #[test]
     fn duplicate_reclassifies_native_source_after_replacement() {
         let (source, t) = token(SOCK_CLOEXEC).unwrap();
@@ -3002,150 +2665,88 @@ mod tests {
         install(target, t, 981).unwrap();
         let native = unsafe { syscall(SYS_eventfd2, 0, EFD_CLOEXEC) as i32 };
         assert!(native >= 0);
-        let entered = Arc::new(std::sync::Barrier::new(2));
-        let resume = Arc::new(std::sync::Barrier::new(2));
-        let worker = {
-            let entered = entered.clone();
-            let resume = resume.clone();
-            std::thread::spawn(move || {
-                DUP_BEFORE_LOCK.with(|hook| {
-                    *hook.borrow_mut() = Some(Box::new(move || {
-                        entered.wait();
-                        resume.wait();
-                    }))
-                });
-                duplicate_registered(native, Some(target), SYS_dup2 as i32, 0)
-            })
-        };
+        let (entered, resume) = (Arc::new(std::sync::Barrier::new(2)), Arc::new(std::sync::Barrier::new(2)));
+        let (e2, r2) = (entered.clone(), resume.clone());
+        let worker = std::thread::spawn(move || {
+            DUP_BEFORE_LOCK.with(|h| *h.borrow_mut() = Some(Box::new(move || { e2.wait(); r2.wait(); })));
+            duplicate_registered(native, Some(target), SYS_dup2 as i32, 0)
+        });
         entered.wait();
-        assert_eq!(
-            duplicate(source, Some(native), SYS_dup2 as i32, 0),
-            Ok(native as i64)
-        );
+        assert_eq!(duplicate(source, Some(native), SYS_dup2 as i32, 0), Ok(native as i64));
         resume.wait();
         assert_eq!(worker.join().unwrap(), Ok((target as i64, true)));
-        assert_eq!(owned(target), Ok(Some(980)));
-        assert_eq!(owned(native), Ok(Some(980)));
+        assert_eq!((owned(target), owned(native)), (Ok(Some(980)), Ok(Some(980))));
         let mut tokens = TOKENS.lock().unwrap();
         for fd in [source, native, target] {
             tokens.remove(&fd);
-            unsafe {
-                syscall(SYS_close, fd);
-            }
+            unsafe { syscall(SYS_close, fd); }
         }
     }
+
     #[test]
     fn managed_descriptors_are_not_capped_at_512() {
-        // Raising the soft limit cannot starve concurrent tests.
-        let mut limit: rlimit = unsafe { std::mem::zeroed() };
-        assert_eq!(unsafe { getrlimit(RLIMIT_NOFILE, &mut limit) }, 0);
-        if limit.rlim_cur < 4096 && limit.rlim_max > limit.rlim_cur {
-            limit.rlim_cur = limit.rlim_max.min(4096);
-            assert_eq!(unsafe { setrlimit(RLIMIT_NOFILE, &limit) }, 0);
-        }
-        assert!(limit.rlim_cur >= 2048, "RLIMIT_NOFILE {}", limit.rlim_cur);
+        assert!(raise_nofile(2048));
         let (source, t) = token(SOCK_CLOEXEC).unwrap();
         install(source, t, 996).unwrap();
-        // More aliases than the former 512-entry table held, one numbered
-        // above it by F_DUPFD and one placed there by dup2.
         let mut aliases: Vec<i32> = (0..600)
             .map(|_| duplicate(source, None, SYS_dup as i32, 0).unwrap() as i32)
             .collect();
         aliases.push(duplicate(source, None, F_DUPFD_CLOEXEC, 1500).unwrap() as i32);
         assert!(*aliases.last().unwrap() >= 1500);
-        let target = (1600..2048)
-            .find(|&fd| unsafe { syscall(SYS_fcntl, fd, F_GETFD) } < 0)
-            .unwrap();
+        let target = (1600..2048).find(|&fd| unsafe { syscall(SYS_fcntl, fd, F_GETFD) } < 0).unwrap();
         assert!(!inherited(&SOCKET_FDS, target));
-        assert_eq!(
-            duplicate(source, Some(target), SYS_dup2 as i32, 0),
-            Ok(target as i64)
-        );
+        assert_eq!(duplicate(source, Some(target), SYS_dup2 as i32, 0), Ok(target as i64));
         aliases.push(target);
         for &fd in &aliases {
-            assert!(inherited(&SOCKET_FDS, fd));
-            assert_eq!(owned(fd), Ok(Some(996)));
+            assert!(inherited(&SOCKET_FDS, fd) && owned(fd) == Ok(Some(996)));
         }
         let mut tokens = TOKENS.lock().unwrap();
         for fd in aliases.into_iter().chain([source]) {
             tokens.remove(&fd);
             assert!(!inherited(&SOCKET_FDS, fd));
-            unsafe {
-                syscall(SYS_close, fd);
-            }
+            unsafe { syscall(SYS_close, fd); }
         }
     }
+
     #[test]
     fn close_waits_for_managed_over_native_publication() {
-        for before_publication in [true, false] {
+        for before_pub in [true, false] {
             let (source, t) = token(SOCK_CLOEXEC).unwrap();
             install(source, t, 982).unwrap();
             let target = unsafe { syscall(SYS_eventfd2, 0, EFD_CLOEXEC) as i32 };
             assert!(target >= 0);
-            let replaced = Arc::new(std::sync::Barrier::new(2));
-            let resume = Arc::new(std::sync::Barrier::new(2));
-            let worker = {
-                let replaced = replaced.clone();
-                let resume = resume.clone();
-                std::thread::spawn(move || {
-                    let pause: Box<dyn FnOnce()> = Box::new(move || {
-                        replaced.wait();
-                        resume.wait();
-                    });
-                    if before_publication {
-                        DUP_AFTER_MUTATION.with(|hook| *hook.borrow_mut() = Some(pause));
-                    } else {
-                        DUP_AFTER_KERNEL.with(|hook| *hook.borrow_mut() = Some(pause));
-                    }
-                    duplicate(source, Some(target), SYS_dup2 as i32, 0)
-                })
-            };
+            let (replaced, resume) = (Arc::new(std::sync::Barrier::new(2)), Arc::new(std::sync::Barrier::new(2)));
+            let (rp2, rs2) = (replaced.clone(), resume.clone());
+            let worker = std::thread::spawn(move || {
+                let pause: Box<dyn FnOnce()> = Box::new(move || { rp2.wait(); rs2.wait(); });
+                if before_pub {
+                    DUP_AFTER_MUTATION.with(|h| *h.borrow_mut() = Some(pause));
+                } else {
+                    DUP_AFTER_KERNEL.with(|h| *h.borrow_mut() = Some(pause));
+                }
+                duplicate(source, Some(target), SYS_dup2 as i32, 0)
+            });
             replaced.wait();
-            // Exercise both the unclassified native target and the replaced
-            // target before alias publication, through exported close -> C.
-            assert_eq!(inherited(&SOCKET_FDS, target), !before_publication);
+            assert_eq!(inherited(&SOCKET_FDS, target), !before_pub);
             assert!(NativeMutation::enter().is_none());
-            let (entered, waiting) = std::sync::mpsc::channel();
+            let (tx, rx) = std::sync::mpsc::channel();
             let closer = std::thread::spawn(move || {
-                CLOSE_BEFORE_LOCK.with(|hook| {
-                    *hook.borrow_mut() = Some(Box::new(move || {
-                        entered.send(()).unwrap();
-                    }))
-                });
+                CLOSE_BEFORE_LOCK.with(|h| *h.borrow_mut() = Some(Box::new(move || tx.send(()).unwrap())));
                 unsafe { close(target) }
             });
-            waiting
-                .recv_timeout(std::time::Duration::from_secs(5))
-                .unwrap();
+            rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
             resume.wait();
-            assert_eq!(worker.join().unwrap(), Ok(target as i64));
-            assert_eq!(closer.join().unwrap(), 0);
-            // Other tests may immediately allocate this fd number. Assert the
-            // original OFD has no ghost alias, not that the number stays unused.
+            assert_eq!((worker.join().unwrap(), closer.join().unwrap()), (Ok(target as i64), 0));
             assert!(!TOKENS.lock().unwrap().of(982).any(|(fd, _)| fd != source));
             assert_eq!(owned(source), Ok(Some(982)));
             TOKENS.lock().unwrap().remove(&source);
-            unsafe {
-                syscall(SYS_close, source);
-            }
+            unsafe { syscall(SYS_close, source); }
         }
     }
+
     #[test]
     fn fork_child_native_mutations_bypass_vanished_writer() {
-        // Other tests deliberately leave stale aliases during raw fd reuse.
-        // Isolate the fork snapshot, as in the runtime startup-close test.
-        const CHILD: &str = "NTCP_TEST_FORK_MUTATION_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            assert!(
-                std::process::Command::new(std::env::current_exe().unwrap())
-                    .args([
-                        "--exact",
-                        "tests::fork_child_native_mutations_bypass_vanished_writer",
-                        "--test-threads=1",
-                    ])
-                    .env(CHILD, "1")
-                    .child_passed()
-            );
+        if !run_child("tests::fork_child_native_mutations_bypass_vanished_writer", "NTCP_TEST_FORK_MUTATION_CHILD") {
             return;
         }
         PID.store(unsafe { syscall(SYS_getpid) as i32 }, Ordering::Release);
@@ -3153,297 +2754,209 @@ mod tests {
         install(source, t, 984).unwrap();
         let target = unsafe { syscall(SYS_eventfd2, 0, EFD_CLOEXEC) as i32 };
         let epfd = unsafe { syscall(SYS_epoll_create1, EPOLL_CLOEXEC) as i32 };
-        assert!(target >= 0 && epfd >= 0);
-        let mut event = epoll_event {
-            events: EPOLLIN as u32,
-            u64: 0,
-        };
-        assert_eq!(
-            unsafe { readiness::epoll_ctl(epfd, EPOLL_CTL_ADD, source, &mut event) },
-            0
-        );
+        let mut event = epoll_event { events: EPOLLIN as u32, u64: 0 };
         let mut pipe = [-1; 2];
-        assert_eq!(
-            unsafe { syscall(SYS_pipe2, pipe.as_mut_ptr(), O_CLOEXEC) },
-            0
-        );
-        let entered = Arc::new(std::sync::Barrier::new(2));
-        let resume = Arc::new(std::sync::Barrier::new(2));
-        let worker = {
-            let entered = entered.clone();
-            let resume = resume.clone();
-            std::thread::spawn(move || {
-                DUP_AFTER_MUTATION.with(|hook| {
-                    *hook.borrow_mut() = Some(Box::new(move || {
-                        entered.wait();
-                        resume.wait();
-                    }));
-                });
-                duplicate(source, Some(target), SYS_dup2 as i32, 0)
-            })
-        };
+        assert!(target >= 0 && epfd >= 0);
+        assert_eq!(unsafe { readiness::epoll_ctl(epfd, EPOLL_CTL_ADD, source, &mut event) }, 0);
+        assert_eq!(unsafe { syscall(SYS_pipe2, pipe.as_mut_ptr(), O_CLOEXEC) }, 0);
+        let (entered, resume) = (Arc::new(std::sync::Barrier::new(2)), Arc::new(std::sync::Barrier::new(2)));
+        let (e2, r2) = (entered.clone(), resume.clone());
+        let worker = std::thread::spawn(move || {
+            DUP_AFTER_MUTATION.with(|h| *h.borrow_mut() = Some(Box::new(move || { e2.wait(); r2.wait(); })));
+            duplicate(source, Some(target), SYS_dup2 as i32, 0)
+        });
         entered.wait();
         assert_eq!(FD_MUTATION.load(Ordering::Acquire), -1);
         let pid = unsafe { syscall(SYS_fork) as i32 };
         assert!(pid >= 0);
         if pid == 0 {
-            // No inherited mutexes, allocation, or panic reporting in the child.
             unsafe { libc::alarm(5) };
             let alias = unsafe { dup(target) };
-            let fcntl_alias = ntcp_fcntl_dispatch(target, F_DUPFD_CLOEXEC, 0);
-            let native = alias >= 0
+            let fa = ntcp_fcntl_dispatch(target, F_DUPFD_CLOEXEC, 0);
+            let ok = alias >= 0
                 && unsafe { dup2(target, alias) } == alias
                 && unsafe { dup3(target, alias, O_CLOEXEC) } == alias
-                && fcntl_alias >= 0
-                && unsafe { close(fcntl_alias) } == 0;
-            // The native input pin is constructed before the inherited output
-            // fails. Its destructor must not acquire the vanished writer's locks.
-            let mixed_transfer = unsafe {
-                file_transfer::ntcp_managed_splice(
-                    pipe[0],
-                    ptr::null_mut(),
-                    source,
-                    ptr::null_mut(),
-                    1,
-                    0,
-                )
-            } == -1
-                && errno() == EOWNERDEAD;
-            let managed = unsafe { dup(source) } == -1 && errno() == EOWNERDEAD;
-            let managed_target = unsafe { dup2(alias, source) } == -1 && errno() == EOWNERDEAD;
-            let epoll_target = unsafe { dup2(alias, epfd) } == -1 && errno() == EOWNERDEAD;
-            let native_close = unsafe { close(alias) } == 0 && unsafe { close(target) } == 0;
-            let managed_close = unsafe { close(source) } == -1 && errno() == EOWNERDEAD;
-            let epoll_close = unsafe { close(epfd) } == -1 && errno() == EOWNERDEAD;
-            let managed_read =
-                unsafe { read(source, ptr::null_mut(), 0) } == -1 && errno() == EOWNERDEAD;
-            let epoll_wait = unsafe { readiness::epoll_wait(epfd, &mut event, 1, 0) } == -1
-                && errno() == EOWNERDEAD;
-            let gate_untouched =
-                FD_MUTATION.load(Ordering::Acquire) == -1 && NATIVE_MUTATION.with(Cell::get) == 0;
-            unsafe {
-                libc::_exit(
-                    if native
-                        && mixed_transfer
-                        && gate_untouched
-                        && managed
-                        && managed_target
-                        && epoll_target
-                        && native_close
-                        && managed_close
-                        && epoll_close
-                        && managed_read
-                        && epoll_wait
-                    {
-                        0
-                    } else {
-                        1
-                    },
-                );
-            }
+                && fa >= 0 && unsafe { close(fa) } == 0
+                && unsafe { file_transfer::ntcp_managed_splice(pipe[0], ptr::null_mut(), source, ptr::null_mut(), 1, 0) } == -1 && errno() == EOWNERDEAD
+                && unsafe { dup(source) } == -1 && errno() == EOWNERDEAD
+                && unsafe { dup2(alias, source) } == -1 && errno() == EOWNERDEAD
+                && unsafe { dup2(alias, epfd) } == -1 && errno() == EOWNERDEAD
+                && unsafe { close(alias) } == 0 && unsafe { close(target) } == 0
+                && unsafe { close(source) } == -1 && errno() == EOWNERDEAD
+                && unsafe { close(epfd) } == -1 && errno() == EOWNERDEAD
+                && unsafe { read(source, ptr::null_mut(), 0) } == -1 && errno() == EOWNERDEAD
+                && unsafe { readiness::epoll_wait(epfd, &mut event, 1, 0) } == -1 && errno() == EOWNERDEAD
+                && FD_MUTATION.load(Ordering::Acquire) == -1 && NATIVE_MUTATION.with(Cell::get) == 0;
+            unsafe { libc::_exit(if ok { 0 } else { 1 }) };
         }
         let mut status = 0;
-        assert_eq!(
-            unsafe { syscall(SYS_wait4, pid, &mut status, 0, ptr::null_mut::<rusage>()) },
-            pid as i64
-        );
-        // Release the parent writer even if the child's regression check failed.
+        assert_eq!(unsafe { syscall(SYS_wait4, pid, &mut status, 0, ptr::null_mut::<rusage>()) }, pid as i64);
         resume.wait();
         assert_eq!(worker.join().unwrap(), Ok(target as i64));
         readiness::close_epoll(epfd).unwrap();
         let mut tokens = TOKENS.lock().unwrap();
         for fd in [source, target, epfd, pipe[0], pipe[1]] {
             tokens.remove(&fd);
-            unsafe { syscall(SYS_close, fd) };
+            unsafe { syscall(SYS_close, fd); }
         }
         assert_eq!(status, 0, "fork child failed or timed out: {status}");
     }
+
     #[test]
-    fn managed_mutation_cannot_wait_on_interrupted_native_reader() {
+    fn native_reader_dup_timeout_peek_token_addr_and_fork_checks() {
+        // Managed close rejects before acquiring already-held TOKENS while native reader active.
         let (fd, t) = token(SOCK_CLOEXEC).unwrap();
         install(fd, t, 983).unwrap();
-        // Exclude concurrent test writers before admitting this reader; the
-        // managed close must reject before trying this already-held lock.
         let mut tokens = TOKENS.lock().unwrap();
         let native = NativeMutation::enter().unwrap();
-        assert_eq!(unsafe { close(fd) }, -1);
-        assert_eq!(errno(), EDEADLK);
+        assert_eq!((unsafe { close(fd) }, errno()), (-1, EDEADLK));
         drop(native);
         tokens.remove(&fd);
-        unsafe {
-            syscall(SYS_close, fd);
-        }
-    }
-    #[test]
-    fn native_duplicate_bypasses_locked_tokens() {
-        let fd = unsafe { syscall(SYS_eventfd2, 0, EFD_CLOEXEC) as i32 };
-        let _tokens = TOKENS.lock().unwrap();
-        let (alias, registered) = duplicate_registered(fd, None, SYS_dup as i32, 0).unwrap();
+        unsafe { syscall(SYS_close, fd); }
+        // Native dup bypasses locked TOKENS.
+        let efd = unsafe { syscall(SYS_eventfd2, 0, EFD_CLOEXEC) as i32 };
+        let (alias, registered) = duplicate_registered(efd, None, SYS_dup as i32, 0).unwrap();
         assert!(!registered);
-        let alias = alias as i32;
-        assert_eq!(unsafe { close(alias) }, 0);
-        assert_eq!(unsafe { close(fd) }, 0);
-    }
-    #[test]
-    fn timeout_validation_and_absolute_budget() {
+        drop(tokens);
+        unsafe { assert_eq!((close(alias as i32), close(efd)), (0, 0)); }
+        // Timeout validation and deadline budget.
         assert_eq!(timeout_micros([0, 1]), Ok(1));
         assert_eq!(timeout_micros([-1, 0]), Ok(0));
         assert_eq!(timeout_micros([1, -1]), Err(EDOM));
         assert_eq!(timeout_micros([1, 1_000_000]), Err(EDOM));
         assert_eq!(timeout_micros([i64::MAX, 0]), Err(EINVAL));
-        let mut deadline = Deadline {
-            start: std::time::Instant::now(),
-            budget: Some(std::time::Duration::from_micros(u64::MAX)),
-        };
-        assert_eq!(deadline.poll_ms(), Ok(10));
-        deadline.budget = Some(std::time::Duration::from_millis(30));
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        assert_eq!(deadline.poll_ms(), Err(EAGAIN));
-        assert_eq!(deadline.poll_ms(), Err(EAGAIN));
+        let mut dl = Deadline { start: std::time::Instant::now(), budget: Some(std::time::Duration::from_micros(u64::MAX)) };
+        assert_eq!(dl.poll_ms(), Ok(10));
+        dl.budget = Some(std::time::Duration::from_millis(20));
+        std::thread::sleep(std::time::Duration::from_millis(35));
+        assert_eq!((dl.poll_ms(), dl.poll_ms()), (Err(EAGAIN), Err(EAGAIN)));
+        // Token identity rejects closed and reused descriptor.
+        let (tfd, tok) = token(SOCK_CLOEXEC | SOCK_NONBLOCK).unwrap();
+        assert!(tok.matches(tfd) && (unsafe { syscall(SYS_fcntl, tfd, F_GETFD) } & FD_CLOEXEC as i64) != 0);
+        unsafe { syscall(SYS_close, tfd); }
+        assert!(!tok.matches(tfd));
+        let other = unsafe { syscall(SYS_eventfd2, 0, EFD_CLOEXEC) as i32 };
+        assert!(other >= 0 && !tok.matches(other));
+        unsafe { syscall(SYS_close, other); }
+        // Address roundtrip & short output buffer.
+        let addr: SocketAddr = "10.73.0.2:16379".parse().unwrap();
+        let (mut out, mut n) = ([0u8; 16], 16);
+        unsafe { output_addr(addr, out.as_mut_ptr().cast(), &mut n).unwrap(); }
+        assert_eq!((n, unsafe { address(out.as_ptr().cast(), n).unwrap() }), (16, addr));
+        n = 2;
+        out.fill(0x55);
+        unsafe { output_addr(addr, out.as_mut_ptr().cast(), &mut n).unwrap(); }
+        assert!(n == 16 && out[2..].iter().all(|&b| b == 0x55));
+        assert_eq!(unsafe { address(ptr::null(), 16).unwrap_err() }, EFAULT);
     }
 
     #[test]
-    fn staged_peek_fault_rollback_and_shared_input() {
+    fn staged_peek_rollback_shared_input_and_nonblocking_contention() {
         let (fd, t) = token(SOCK_CLOEXEC).unwrap();
         let input = t.input.clone();
         *input.bytes.lock().unwrap() = b"abcdef".to_vec();
         input.ready.store(6, Ordering::Release);
         install(fd, t, 995).unwrap();
-        let (alias, mut t) = token(SOCK_CLOEXEC).unwrap();
-        t.input = input.clone();
-        install(alias, t, 995).unwrap();
+        let (alias, mut t2) = token(SOCK_CLOEXEC).unwrap();
+        t2.input = input.clone();
+        install(alias, t2, 995).unwrap();
         let mut out = [0u8; 8];
-        for descriptor in [fd, alias] {
-            assert_eq!(
-                unsafe {
-                    recv(
-                        descriptor,
-                        out.as_mut_ptr().cast(),
-                        6,
-                        MSG_PEEK | MSG_DONTWAIT,
-                    )
-                },
-                6
-            );
+        for d in [fd, alias] {
+            assert_eq!(unsafe { recv(d, out.as_mut_ptr().cast(), 6, MSG_PEEK | MSG_DONTWAIT) }, 6);
             assert_eq!(&out[..6], b"abcdef");
         }
-        assert_eq!(
-            read_into(fd, 995, 3, MSG_DONTWAIT, |_| Err(EFAULT)),
-            Err(EFAULT)
-        );
+        assert_eq!(read_into(fd, 995, 3, MSG_DONTWAIT, |_| Err(EFAULT)), Err(EFAULT));
         assert_eq!(input.ready.load(Ordering::Acquire), 6);
-        assert_eq!(
-            unsafe { recv(alias, out.as_mut_ptr().cast(), 3, MSG_DONTWAIT) },
-            3
-        );
+        assert_eq!(unsafe { recv(alias, out.as_mut_ptr().cast(), 3, MSG_DONTWAIT) }, 3);
         assert_eq!(&out[..3], b"abc");
-        assert_eq!(
-            unsafe { recv(fd, out.as_mut_ptr().cast(), 3, MSG_PEEK | MSG_DONTWAIT) },
-            3
-        );
+        assert_eq!(unsafe { recv(fd, out.as_mut_ptr().cast(), 3, MSG_PEEK | MSG_DONTWAIT) }, 3);
         assert_eq!(&out[..3], b"def");
-        assert_eq!(
-            unsafe { recv(fd, out.as_mut_ptr().cast(), 3, MSG_DONTWAIT) },
-            3
-        );
+        assert_eq!(unsafe { recv(fd, out.as_mut_ptr().cast(), 3, MSG_DONTWAIT) }, 3);
         assert_eq!(input.ready.load(Ordering::Acquire), 0);
-        for descriptor in [fd, alias] {
-            TOKENS.lock().unwrap().remove(&descriptor);
-            unsafe {
-                syscall(SYS_close, descriptor);
-            }
+        // Nonblocking read does not block on another reader holding input.bytes.
+        let guard = input.bytes.lock().unwrap();
+        assert_eq!((unsafe { recv(fd, out.as_mut_ptr().cast(), 1, MSG_DONTWAIT) }, errno()), (-1, EAGAIN));
+        drop(guard);
+        for d in [fd, alias] {
+            TOKENS.lock().unwrap().remove(&d);
+            unsafe { syscall(SYS_close, d); }
         }
     }
 
-    #[test]
-    fn nonblocking_read_does_not_wait_for_another_reader() {
-        let (fd, t) = token(SOCK_CLOEXEC).unwrap();
-        let input = t.input.clone();
-        install(fd, t, 994).unwrap();
-        let reader = input.bytes.lock().unwrap();
-        let mut byte = 0u8;
-        assert_eq!(
-            unsafe { recv(fd, (&mut byte as *mut u8).cast(), 1, MSG_DONTWAIT) },
-            -1
-        );
-        assert_eq!(errno(), EAGAIN);
-        drop(reader);
-        TOKENS.lock().unwrap().remove(&fd);
-        unsafe {
-            syscall(SYS_close, fd);
-        }
-    }
-    #[test]
-    fn token_identity_rejects_closed_and_reused_descriptor() {
-        let (fd, t) = token(SOCK_CLOEXEC | SOCK_NONBLOCK).unwrap();
-        assert!(t.matches(fd));
-        assert_ne!(
-            unsafe { syscall(SYS_fcntl, fd, F_GETFD) } & FD_CLOEXEC as i64,
-            0
-        );
-        unsafe {
-            syscall(SYS_close, fd);
-        }
-        assert!(!t.matches(fd));
-        let other = unsafe { syscall(SYS_eventfd2, 0, EFD_CLOEXEC) as i32 };
-        assert!(other >= 0);
-        assert!(!t.matches(other));
-        unsafe {
-            syscall(SYS_close, other);
-        }
-    }
-    #[test]
-    fn address_roundtrip_and_short_output_buffer() {
-        let addr: SocketAddr = "10.73.0.2:16379".parse().unwrap();
-        let mut out: [u8; 16] = [0; 16];
-        let mut n = 16;
-        unsafe {
-            output_addr(addr, out.as_mut_ptr().cast(), &mut n).unwrap();
-        }
-        assert_eq!(n, 16);
-        assert_eq!(unsafe { address(out.as_ptr().cast(), n).unwrap() }, addr);
-        n = 2;
-        out.fill(0x55);
-        unsafe {
-            output_addr(addr, out.as_mut_ptr().cast(), &mut n).unwrap();
-        }
-        assert_eq!(n, 16);
-        assert!(out[2..].iter().all(|&b| b == 0x55));
-        assert_eq!(unsafe { address(ptr::null(), 16).unwrap_err() }, EFAULT);
-    }
     #[test]
     fn fork_inherited_socket_fails_closed_without_blocking_native_files() {
         let (fd, t) = token(SOCK_CLOEXEC).unwrap();
         install(fd, t, 991).unwrap();
         PID.store(unsafe { syscall(SYS_getpid) as i32 }, Ordering::Release);
         let mut pipes = [-1; 2];
-        assert_eq!(
-            unsafe { syscall(SYS_pipe2, pipes.as_mut_ptr(), O_CLOEXEC) },
-            0
-        );
+        assert_eq!(unsafe { syscall(SYS_pipe2, pipes.as_mut_ptr(), O_CLOEXEC) }, 0);
         let pid = unsafe { syscall(SYS_fork) };
         assert!(pid >= 0);
         if pid == 0 {
             let mut byte = 0u8;
-            let failed = unsafe { read(fd, (&mut byte as *mut u8).cast(), 1) } == -1
-                && errno() == EOWNERDEAD;
-            let native = unsafe { write(pipes[1], (&byte as *const u8).cast(), 1) } == 1;
-            unsafe {
-                syscall(SYS_exit_group, if failed && native { 0 } else { 1 });
-            }
+            let ok = unsafe { read(fd, (&mut byte as *mut u8).cast(), 1) } == -1 && errno() == EOWNERDEAD
+                && unsafe { write(pipes[1], (&byte as *const u8).cast(), 1) } == 1;
+            unsafe { syscall(SYS_exit_group, if ok { 0 } else { 1 }); }
             unreachable!();
         }
         let mut status = 0;
-        assert_eq!(
-            unsafe { syscall(SYS_wait4, pid, &mut status, 0, ptr::null_mut::<rusage>()) },
-            pid
-        );
+        assert_eq!(unsafe { syscall(SYS_wait4, pid, &mut status, 0, ptr::null_mut::<rusage>()) }, pid);
         assert_eq!(status, 0);
         TOKENS.lock().unwrap().remove(&fd);
-        unsafe {
-            syscall(SYS_close, fd);
-            syscall(SYS_close, pipes[0]);
-            syscall(SYS_close, pipes[1]);
+        unsafe { syscall(SYS_close, fd); syscall(SYS_close, pipes[0]); syscall(SYS_close, pipes[1]); }
+    }
+
+    #[test]
+    fn sockets_and_epolls_beyond_512_through_the_abi() {
+        if !run_child("tests::sockets_and_epolls_beyond_512_through_the_abi", "NTCP_TEST_CAP_ABI_CHILD") {
+            return;
+        }
+        assert!(raise_nofile(8192), "RLIMIT_NOFILE below 8192");
+        PACKET_SOCKET.with(|p| p.set(true));
+        assert!(RUNTIME.set(Ok(Runtime::in_memory_test())).is_ok());
+        const SOCKETS: usize = 1500;
+        const EPOLLS: usize = 600;
+        let fds: Vec<i32> = (0..SOCKETS)
+            .map(|i| {
+                let fd = unsafe { ntcp_managed_socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0) };
+                assert!(fd >= 0, "socket {i}: errno {}", errno());
+                fd
+            })
+            .collect();
+        let epoll = || {
+            let epfd = unsafe { syscall(SYS_epoll_create1, EPOLL_CLOEXEC) as i32 };
+            assert!(epfd >= 0);
+            epfd
+        };
+        let register = |epfd: i32, fd: i32| {
+            let mut ev = epoll_event { events: (EPOLLIN | EPOLLOUT) as u32, u64: fd as u64 };
+            assert_eq!(unsafe { readiness::ntcp_managed_epoll_ctl(epfd, EPOLL_CTL_ADD, fd, &mut ev) }, 0);
+        };
+        let all = epoll();
+        for &fd in &fds {
+            register(all, fd);
+        }
+        let small: Vec<i32> = (0..EPOLLS).map(|i| { let e = epoll(); register(e, fds[i % SOCKETS]); e }).collect();
+        let wait = |epfd: i32| {
+            let mut out = [epoll_event { events: 0, u64: 0 }; 16];
+            let n = unsafe { readiness::ntcp_managed_epoll_wait(epfd, out.as_mut_ptr(), 16, 0) };
+            assert!(n >= 0);
+            out[..n as usize].iter().map(|e| (e.events, e.u64)).collect::<Vec<_>>()
+        };
+        assert!(wait(all).is_empty());
+        let changed = fds[SOCKETS - 1 - EPOLLS / 2];
+        let peer = sockaddr_v4(std::net::Ipv4Addr::new(10, 73, 0, 9), 80);
+        assert_eq!((unsafe { ntcp_managed_connect(changed, (&peer as *const sockaddr_in).cast(), std::mem::size_of::<sockaddr_in>() as socklen_t) }, errno()), (-1, EINPROGRESS));
+        assert_eq!(unsafe { ntcp_managed_shutdown(changed, SHUT_RDWR) }, 0);
+        for _ in 0..2 {
+            let ev = wait(all);
+            assert!(ev.len() == 1 && ev[0].1 == changed as u64 && ev[0].0 & EPOLLHUP as u32 != 0);
+        }
+        for (i, &epfd) in small.iter().enumerate() {
+            assert_eq!(wait(epfd).len(), usize::from(fds[i % SOCKETS] == changed));
+        }
+        for fd in fds.into_iter().chain(small).chain([all]) {
+            assert_eq!(unsafe { ntcp_managed_close(fd) }, 0);
         }
     }
 }
@@ -3551,143 +3064,11 @@ boundary_entry!(dup, "ntcp_c_dup", (fd: i32) -> i32);
 boundary_entry!(dup2, "ntcp_c_dup2", (fd: i32, new: i32) -> i32);
 boundary_entry!(dup3, "ntcp_c_dup3", (fd: i32, new: i32, flags: i32) -> i32);
 
-#[cfg(all(test, feature = "packet-test"))]
-mod inq_tests;
+#[cfg(test)]
+pub(crate) mod test_support;
 
-#[cfg(all(test, feature = "packet-test"))]
-mod stream_read_tests;
+#[cfg(test)]
+mod abi_tests;
 
 #[cfg(all(test, any(feature = "linux", feature = "packet-test")))]
 mod fast_open_abi_tests;
-
-#[cfg(test)]
-mod cookie_policy_tests;
-
-#[cfg(all(test, not(feature = "linux")))]
-mod linux_option_abi_tests;
-
-#[cfg(all(test, feature = "linux"))]
-mod send_state_abi_tests;
-
-#[cfg(all(test, feature = "linux"))]
-mod syncnt_abi_tests;
-
-#[cfg(test)]
-mod cap_tests {
-    use super::*;
-    // Raises the soft descriptor limit for this (child) process: each
-    // managed socket and each epoll holds two descriptors.
-    fn descriptors(wanted: rlim_t) -> bool {
-        let mut limit: rlimit = unsafe { std::mem::zeroed() };
-        assert_eq!(unsafe { getrlimit(RLIMIT_NOFILE, &mut limit) }, 0);
-        if limit.rlim_cur < wanted {
-            limit.rlim_cur = wanted.min(limit.rlim_max);
-            assert_eq!(unsafe { setrlimit(RLIMIT_NOFILE, &limit) }, 0);
-        }
-        limit.rlim_cur >= wanted
-    }
-    #[test]
-    fn sockets_and_epolls_beyond_512_through_the_abi() {
-        const CHILD: &str = "NTCP_TEST_CAP_ABI_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            assert!(
-                std::process::Command::new(std::env::current_exe().unwrap())
-                    .args([
-                        "--exact",
-                        "cap_tests::sockets_and_epolls_beyond_512_through_the_abi",
-                        "--test-threads=1"
-                    ])
-                    .env(CHILD, "1")
-                    .child_passed()
-            );
-            return;
-        }
-        assert!(descriptors(8192), "RLIMIT_NOFILE below 8192");
-        PACKET_SOCKET.with(|p| p.set(true));
-        assert!(RUNTIME.set(Ok(Runtime::in_memory_test())).is_ok());
-        const SOCKETS: usize = 1500;
-        const EPOLLS: usize = 600;
-        let fds: Vec<i32> = (0..SOCKETS)
-            .map(|i| {
-                let fd = unsafe { ntcp_managed_socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0) };
-                assert!(fd >= 0, "socket {i}: errno {}", errno());
-                fd
-            })
-            .collect();
-        let epoll = || {
-            let epfd = unsafe { syscall(SYS_epoll_create1, EPOLL_CLOEXEC) as i32 };
-            assert!(epfd >= 0);
-            epfd
-        };
-        let register = |epfd: i32, fd: i32| {
-            let mut event = epoll_event {
-                events: (EPOLLIN | EPOLLOUT) as u32,
-                u64: fd as u64,
-            };
-            let result =
-                unsafe { readiness::ntcp_managed_epoll_ctl(epfd, EPOLL_CTL_ADD, fd, &mut event) };
-            assert_eq!(result, 0, "epoll_ctl: errno {}", errno());
-        };
-        // One instance watching every socket, and more instances watching
-        // managed sockets than the former 512.
-        let all = epoll();
-        for &fd in &fds {
-            register(all, fd);
-        }
-        let small: Vec<i32> = (0..EPOLLS)
-            .map(|i| {
-                let epfd = epoll();
-                register(epfd, fds[i % SOCKETS]);
-                epfd
-            })
-            .collect();
-        let wait = |epfd: i32| {
-            let mut out = [epoll_event { events: 0, u64: 0 }; 16];
-            let n = unsafe { readiness::ntcp_managed_epoll_wait(epfd, out.as_mut_ptr(), 16, 0) };
-            assert!(n >= 0, "epoll_wait: errno {}", errno());
-            out[..n as usize]
-                .iter()
-                .map(|e| (e.events, e.u64))
-                .collect::<Vec<_>>()
-        };
-        assert!(wait(all).is_empty());
-        // One socket among them changes: only it is reported, by every
-        // instance watching it, and again while it stays ready (level).
-        let index = SOCKETS - 1 - EPOLLS / 2;
-        let changed = fds[index];
-        let peer = sockaddr_in {
-            sin_family: AF_INET as sa_family_t,
-            sin_port: 80u16.to_be(),
-            sin_addr: in_addr {
-                s_addr: u32::from_ne_bytes([10, 73, 0, 9]),
-            },
-            sin_zero: [0; 8],
-        };
-        let connected = unsafe {
-            ntcp_managed_connect(
-                changed,
-                (&peer as *const sockaddr_in).cast(),
-                std::mem::size_of::<sockaddr_in>() as socklen_t,
-            )
-        };
-        assert_eq!((connected, errno()), (-1, EINPROGRESS));
-        assert_eq!(unsafe { ntcp_managed_shutdown(changed, SHUT_RDWR) }, 0);
-        for _ in 0..2 {
-            let events = wait(all);
-            assert_eq!(events.len(), 1, "{events:?}");
-            assert_eq!(events[0].1, changed as u64);
-            assert_ne!(events[0].0 & EPOLLHUP as u32, 0);
-        }
-        for (i, &epfd) in small.iter().enumerate() {
-            let events = wait(epfd);
-            assert_eq!(
-                events.len(),
-                usize::from(fds[i % SOCKETS] == changed),
-                "epoll {i}"
-            );
-        }
-        for fd in fds.into_iter().chain(small).chain([all]) {
-            assert_eq!(unsafe { ntcp_managed_close(fd) }, 0);
-        }
-    }
-}
