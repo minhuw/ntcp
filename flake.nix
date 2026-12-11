@@ -35,31 +35,65 @@
       # Both linkages are installed whatever default_library is: every library and PMD as .a
       # (whole-archived by ntcp-io-dpdk's static feature) and as .so, with the PMDs in the
       # plugin directory that a dynamically linked EAL loads at init. Static only links the
-      # bundled tools such as dpdk-testpmd with every PMD. Nehalem (SSE4.2) runs on any
-      # x86-64 host or VM CPU model in use, including the Cascade Lake VMs, whose exposed
-      # CPU flags depend on the hypervisor; mlx5's x86 vector datapath is SSE code anyway.
-      dpdk-mlx5 =
+      # bundled tools such as dpdk-testpmd with every PMD.
+      # nixpkgs' meson hook defaults to --buildtype=plain (no -O3); set mesonBuildType = "release"
+      # to match DPDK's own default and Stackbench's stacks/ntcp/default.nix.
+      # Disable Nix cc-wrapper's default hardening flags (_FORTIFY_SOURCE, -fstack-protector-strong,
+      # -fstack-clash-protection, -fzero-call-used-regs, etc.) so DPDK compiles without hardening
+      # overhead in its C datapath.
+      mkDpdkMlx5 =
+        machine:
         (pkgs.dpdk.override {
           shared = false;
-          machine = "nehalem";
+          inherit machine;
         }).overrideAttrs
-          (old: {
-            # net/sfc needs libatomic for 128-bit atomics. GCC 16 links it implicitly, so
-            # sfc's link check passed without it and libdpdk.pc never named it; rustc links
-            # with -nodefaultlibs and then failed to link the static archives. Check without
-            # the implicit library, and list libatomic in pkgconfig_extra_libs, as
-            # drivers/meson.build requires for libraries found by find_library.
-            postPatch = old.postPatch + ''
-              substituteInPlace drivers/net/sfc/meson.build \
-                --replace-fail \
-                  "if not cc.links(atomic_check_code)" \
-                  "if not cc.links(atomic_check_code, args: cc.get_supported_link_arguments('-fno-link-libatomic'))" \
-                --replace-fail \
-                  "    ext_deps += libatomic_dep" \
-                  "    ext_deps += libatomic_dep
-                    pkgconfig_extra_libs += '-latomic'"
-            '';
-          });
+          (
+            old:
+            {
+              mesonBuildType = "release";
+              hardeningDisable = [ "all" ];
+
+              # Matches Stackbench's mlx5-stats-fail-loud.patch: fails mlx5_dev_start with -ENOTSUP if
+              # priv->q_counters == NULL, returns -rte_errno instead of cached imissed in mlx5_stats_get
+              # and rx_out_of_buffer xstat, and leaves mlx5_stats_reset untouched (diff cumulative, never reset).
+              patches = (old.patches or [ ]) ++ [ ./nix/patches/dpdk-mlx5-stats-fail-loud.patch ];
+
+              # net/sfc needs libatomic for 128-bit atomics. GCC 16 links it implicitly, so
+              # sfc's link check passed without it and libdpdk.pc never named it; rustc links
+              # with -nodefaultlibs and then failed to link the static archives. Check without
+              # the implicit library, and list libatomic in pkgconfig_extra_libs, as
+              # drivers/meson.build requires for libraries found by find_library.
+              postPatch = old.postPatch + ''
+                substituteInPlace drivers/net/sfc/meson.build \
+                  --replace-fail \
+                    "if not cc.links(atomic_check_code)" \
+                    "if not cc.links(atomic_check_code, args: cc.get_supported_link_arguments('-fno-link-libatomic'))" \
+                  --replace-fail \
+                    "    ext_deps += libatomic_dep" \
+                    "    ext_deps += libatomic_dep
+                      pkgconfig_extra_libs += '-latomic'"
+              '';
+            }
+            // pkgs.lib.optionalAttrs (machine == "native") {
+              # nixpkgs' cc-wrapper strips -march=native unless NIX_ENFORCE_NO_NATIVE=0, both
+              # when building DPDK and when consumers (devShell, xylem) compile against
+              # libdpdk.pc's Cflags. Propagate via setupHook so consumers keep -march=native.
+              env = (old.env or { }) // {
+                NIX_ENFORCE_NO_NATIVE = "0";
+              };
+              setupHook = pkgs.writeText "dpdk-mlx5-native-setup-hook" ''
+                export NIX_ENFORCE_NO_NATIVE=0
+              '';
+            }
+          );
+
+      # Bare-metal / measurement DPDK (consumed by measurement closures such as xylem's
+      # release client and devShells.default): native host ISA (-march=native) at -O3.
+      dpdk-mlx5 = mkDpdkMlx5 "native";
+
+      # Portable Nehalem (SSE4.2) DPDK kept solely for Guava VM test builds whose hypervisor
+      # CPU model may hide newer host ISA extensions; no measurement closure depends on it.
+      dpdk-mlx5-nehalem = mkDpdkMlx5 "nehalem";
 
       # Libraries that libdpdk.pc names only for static linking (Requires.private and
       # Libs.private, with their own private requirements), so pkg-config --static resolves.
@@ -177,6 +211,7 @@
       packages.${system} = {
         inherit
           dpdk-mlx5
+          dpdk-mlx5-nehalem
           packetdrill-runner
           duvet
           rfc-texts
@@ -212,6 +247,10 @@
       # host features.
       devShells.${system} = {
         default = pkgs.mkShell {
+          # Disable Nix cc-wrapper's default hardening flags so C code compiled inside the
+          # devShell (e.g. ntcp-io-dpdk's shim.c) builds without _FORTIFY_SOURCE,
+          # -fstack-protector, -fstack-clash-protection, or -fzero-call-used-regs.
+          hardeningDisable = [ "all" ];
           NTCP_BPF_CLANG = "${pkgs.llvmPackages.clang-unwrapped}/bin/clang";
           NTCP_BPF_CFLAGS = "-isystem ${pkgs.linuxHeaders}/include";
           # integration/packetdrill/run.py's default source and runner.
