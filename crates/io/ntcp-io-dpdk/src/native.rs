@@ -1,11 +1,12 @@
 use ntcp_io::{
-    BorrowedFrame, ClockDescriptor, ClockDomain, DeviceCounters, HeapChunkSource, PacketIo,
-    PacketLayer, PacketTimestamp, PacketTimestamps, PayloadSlice, RX_BURST_MAX, ReceivedPacket,
-    FastPathTxFlags, RxBurstSlot, RxChecksum, RxFrame, RxFrameCount, RxFrameVtable,
+    BorrowedFrame, ClockDescriptor, ClockDomain, DeviceCounters, FastPathTxFlags, HeapChunkSource,
+    PacketIo, PacketLayer, PacketTimestamp, PacketTimestamps, PayloadSlice, RX_BURST_MAX,
+    ReceivedPacket, RxBurstSlot, RxChecksum, RxFrame, RxFrameCount, RxFrameVtable,
     TcpSegmentationCapabilities, TcpSegmentationError, TcpSegmentationRequest,
     TimestampCapabilities, TimestampPoint, TimestampSource, TimestampUnit, TransmitError,
     TransmitRequest, TransmitTime, TxChunk, TxChunkSource, TxOutcome, TxPacket, TxPart,
-    TxSchedulingCapabilities, TxTimestampRequest,
+    TxSchedulingCapabilities, TxTimestampRequest, frames_same_tcp_flow, ipv4_frame_l3,
+    tcp_frame_l3,
 };
 use std::{
     collections::HashMap,
@@ -648,35 +649,6 @@ pub(crate) unsafe fn fast_free_check(port: u16, queue: u16) -> io::Result<()> {
         return Err(io::Error::from_raw_os_error(-result));
     }
     Ok(())
-}
-
-fn ipv4_frame_l3(header: &[u8], total_len: usize) -> Option<u16> {
-    let ip = header.get(14..)?;
-    if u16::from_be_bytes([header[12], header[13]]) != 0x0800 || (*ip.first()? >> 4) != 4 {
-        return None;
-    }
-    let l3 = u16::from(ip[0] & 15) * 4;
-    (l3 >= 20 && ip.len() >= usize::from(l3) && total_len >= 14 + usize::from(l3)).then_some(l3)
-}
-
-// The network header length of an Ethernet frame of one TCP segment that
-// the device can checksum: IPv4 with any header length, or IPv6 whose
-// base header names TCP. Validates against `header` and `total_len` without
-// copying payload bytes.
-fn tcp_frame_l3(header: &[u8], total_len: usize) -> Option<u16> {
-    let ip = header.get(14..)?;
-    let l3 = match (
-        u16::from_be_bytes([header[12], header[13]]),
-        ip.first()? >> 4,
-    ) {
-        (0x0800, 4) if *ip.get(9)? == 6 => u16::from(ip[0] & 15) * 4,
-        (0x86dd, 6) if *ip.get(6)? == 6 => 40,
-        _ => return None,
-    };
-    (l3 >= 20
-        && ip.len() >= usize::from(l3) + 20
-        && total_len >= 14 + usize::from(l3) + 20)
-        .then_some(l3)
 }
 
 fn map_transmit_shim_error(error: i32) -> TransmitError {
@@ -1564,40 +1536,15 @@ fn rx_views_pair_same_tcp_flow(a: RxView, b: RxView) -> bool {
     if a.rss_valid != 0 && b.rss_valid != 0 && a.rss_hash != b.rss_hash {
         return false;
     }
-    let la = usize::from(a.length);
-    let lb = usize::from(b.length);
-    if la < 54 || lb < 54 {
-        return false;
-    }
     // SAFETY: `ntcp_dpdk_receive_burst` validated direct, single-segment mbufs
     // of `length` initialized bytes at `data`.
     let (fa, fb) = unsafe {
         (
-            std::slice::from_raw_parts(a.data.cast::<u8>(), la),
-            std::slice::from_raw_parts(b.data.cast::<u8>(), lb),
+            std::slice::from_raw_parts(a.data.cast::<u8>(), usize::from(a.length)),
+            std::slice::from_raw_parts(b.data.cast::<u8>(), usize::from(b.length)),
         )
     };
-    let eth = [fa[12], fa[13]];
-    if eth != [fb[12], fb[13]] {
-        return false;
-    }
-    if eth == [0x08, 0x00] {
-        fa[14] == 0x45
-            && fb[14] == 0x45
-            && fa[23] == 6
-            && fb[23] == 6
-            && fa[34..38] == fb[34..38]
-            && fa[26..34] == fb[26..34]
-    } else if eth == [0x86, 0xdd] {
-        la >= 74
-            && lb >= 74
-            && fa[20] == 6
-            && fb[20] == 6
-            && fa[54..58] == fb[54..58]
-            && fa[22..54] == fb[22..54]
-    } else {
-        false
-    }
+    frames_same_tcp_flow(fa, fb, true)
 }
 
 // Keep the default Unsupported TX timestamp methods: SEND_ON_TIMESTAMP is

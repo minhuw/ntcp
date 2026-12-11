@@ -23,7 +23,6 @@ use crate::{
         DeviceCaps, DevxContext, DevxObject, DevxUar, DevxUmem, MemoryRegion, MrAccessFlags,
         ProtectionDomain, UarPreference,
     },
-    mem::{AlignedRegion, HugepagePolicy, PAGE_SIZE_4K, align_up},
     native::{Mlx5, Mlx5Config, RxQueueKind},
     prm::{
         self, CMD_OUT_MIN_LEN, CapMode, CapType, CqeCompLayout, CqeSize, CreateCqParams,
@@ -42,12 +41,8 @@ use crate::{
 };
 #[cfg(feature = "native")]
 use ntcp_io::{
-    BorrowedFrame, ClockDescriptor, ClockDomain, DeviceCounters, FastPathTxFlags, OwnedPacket,
-    PacketIo, PacketLayer, Payload, ReceivedPacket, RxBurstSlot, RxChecksum, RxFrame,
-    TcpSegmentationCapabilities, TcpSegmentationError, TcpSegmentationRequest,
-    TimestampCapabilities, TimestampUnit, TransmitError, TransmitRequest, TransmitTime,
-    TxChunkSource, TxCompletion, TxOutcome, TxPacket, TxSchedulingCapabilities, TxSchedulingError,
-    TxTimestampCompletion, TxTimestampRequest, ZeroCopyCapabilities,
+    ClockDescriptor, ClockDomain, DeviceCounters, PacketIo, TimestampUnit,
+    mem::{AlignedRegion, HugepagePolicy, PAGE_SIZE_4K, align_up},
 };
 #[cfg(feature = "native")]
 use std::{
@@ -1188,7 +1183,7 @@ impl Port {
             .clone();
         Ok(Some(Rss {
             key: rss.key.to_vec(),
-            algorithm: RssAlgorithm::from_prm(RxHashFn::Toeplitz, false),
+            algorithm: RssAlgorithm::Toeplitz,
             ipv4_tcp: true,
             ipv4: false,
             ipv4_fragments: false,
@@ -1739,248 +1734,40 @@ impl Drop for HostedQueue {
     }
 }
 
-#[cfg(feature = "native")]
-impl PacketIo for HostedQueue {
-    #[inline]
-    fn layer(&self) -> PacketLayer {
-        self.io.layer()
-    }
-    fn zero_copy_capabilities(&self) -> Option<ZeroCopyCapabilities> {
-        self.io.zero_copy_capabilities()
-    }
-    fn reclaim_transmit(&mut self, budget: usize) -> io::Result<usize> {
-        self.io.reclaim_transmit(budget)
-    }
-    fn flush_transmit(&mut self) -> io::Result<usize> {
-        self.io.flush_transmit()
-    }
-    fn zero_copy_payload_supported(&self, payload: &Payload) -> bool {
-        self.io.zero_copy_payload_supported(payload)
-    }
-    fn transmit_zero_copy(&mut self, packet: &OwnedPacket) -> io::Result<TxOutcome> {
-        self.io.transmit_zero_copy(packet)
-    }
-    fn local_ip_mtu(&self) -> io::Result<Option<u32>> {
-        self.io.local_ip_mtu()
-    }
-    fn max_packet_len(&self) -> Option<usize> {
-        self.io.max_packet_len()
-    }
-    fn packet_mark_supported(&self) -> bool {
-        self.io.packet_mark_supported()
-    }
-    fn set_packet_mark(&mut self, mark: u32) -> io::Result<()> {
-        self.io.set_packet_mark(mark)
-    }
-    #[cfg(feature = "rx-poll-window")]
-    fn take_rx_poll_window(&self) -> Option<ntcp_io::RxPollWindow> {
-        self.io.take_rx_poll_window()
-    }
-    fn device_counters(&self) -> DeviceCounters {
-        HostedQueue::device_counters(self)
-    }
-    #[inline]
-    fn tx_completion(&self) -> TxCompletion {
-        self.io.tx_completion()
-    }
-    #[inline]
-    fn tx_submissions_completed(&self) -> u64 {
-        self.io.tx_submissions_completed()
-    }
-    fn receive(&mut self, out: &mut [u8]) -> io::Result<Option<usize>> {
-        self.io.receive(out)
-    }
-    fn transmit(&mut self, packet: &[u8]) -> io::Result<TxOutcome> {
-        self.io.transmit(packet)
-    }
-    fn tcp_segmentation_capabilities(&self) -> Option<TcpSegmentationCapabilities> {
-        self.io.tcp_segmentation_capabilities()
-    }
-    fn tcp_checksum_offload(&self) -> bool {
-        self.io.tcp_checksum_offload()
-    }
-    fn transmit_tcp_checksum_offload(&mut self, packet: &[u8]) -> io::Result<TxOutcome> {
-        self.io.transmit_tcp_checksum_offload(packet)
-    }
-    fn transmit_segmented(
-        &mut self,
-        packet: &[u8],
-        request: TcpSegmentationRequest,
-    ) -> Result<TxOutcome, TcpSegmentationError> {
-        self.io.transmit_segmented(packet, request)
-    }
-    fn tx_scheduling_capabilities(&self) -> Option<TxSchedulingCapabilities> {
-        self.io.tx_scheduling_capabilities()
-    }
-    fn transmit_at(
-        &mut self,
-        packet: &[u8],
-        when: TransmitTime,
-        timestamp: Option<TxTimestampRequest>,
-    ) -> io::Result<TxOutcome> {
-        self.io.transmit_at(packet, when, timestamp)
-    }
-    fn poll_tx_scheduling_error(&mut self) -> io::Result<Option<TxSchedulingError>> {
-        self.io.poll_tx_scheduling_error()
-    }
-    fn timestamp_capabilities(&self) -> TimestampCapabilities {
-        self.io.timestamp_capabilities()
-    }
-    fn receive_with_metadata(&mut self, out: &mut [u8]) -> io::Result<Option<ReceivedPacket>> {
-        self.io.receive_with_metadata(out)
-    }
-    fn transmit_with_timestamp(
-        &mut self,
-        packet: &[u8],
-        request: TxTimestampRequest,
-    ) -> io::Result<TxOutcome> {
-        self.io.transmit_with_timestamp(packet, request)
-    }
-    fn cancel_tx_timestamp(&mut self, cookie: u64) -> io::Result<bool> {
-        self.io.cancel_tx_timestamp(cookie)
-    }
-    fn poll_tx_timestamp(&mut self) -> io::Result<Option<TxTimestampCompletion>> {
-        self.io.poll_tx_timestamp()
-    }
-    fn receive_frame(
-        &mut self,
-        scratch: &mut [u8],
-        frame: &mut Option<RxFrame>,
-    ) -> io::Result<Option<ReceivedPacket>> {
-        self.io.receive_frame(scratch, frame)
-    }
-    fn receive_frame_into(
-        &mut self,
-        scratch: &mut [u8],
-        frame: &mut Option<RxFrame>,
-        metadata: &mut ReceivedPacket,
-    ) -> io::Result<bool> {
-        self.io.receive_frame_into(scratch, frame, metadata)
-    }
-    fn consume_unannotated_frame(
-        &mut self,
-        consume: impl FnOnce(&[u8], RxChecksum) -> bool,
-    ) -> BorrowedFrame {
-        self.io.consume_unannotated_frame(consume)
-    }
-    fn consume_unannotated_frame_with_rss(
-        &mut self,
-        consume: impl FnOnce(&[u8], RxChecksum, Option<u32>) -> bool,
-    ) -> BorrowedFrame {
-        self.io.consume_unannotated_frame_with_rss(consume)
-    }
-    #[inline]
-    fn last_rx_rss_hash(&self) -> Option<u32> {
-        self.io.last_rx_rss_hash()
-    }
-    #[inline]
-    fn rx_rss_toeplitz_key(&self) -> Option<&[u8]> {
-        self.io.rx_rss_toeplitz_key()
-    }
-    #[inline]
-    fn rx_lro_enabled(&self) -> bool {
-        self.io.rx_lro_enabled()
-    }
-    #[inline]
-    fn rx_frame_budget(&self) -> Option<usize> {
-        self.io.rx_frame_budget()
-    }
-    #[inline]
-    fn rx_frames_outstanding(&self) -> Option<usize> {
-        self.io.rx_frames_outstanding()
-    }
-    fn transmit_packet(
-        &mut self,
-        packet: &TxPacket<'_>,
-        request: TransmitRequest,
-    ) -> Result<TxOutcome, TransmitError> {
-        self.io.transmit_packet(packet, request)
-    }
-    fn tx_chunk_source(&self) -> Box<dyn TxChunkSource> {
-        self.io.tx_chunk_source()
-    }
-    #[inline]
-    fn fast_path_burst_supported(&self) -> bool {
-        self.io.fast_path_burst_supported()
-    }
-    #[inline]
-    fn receive_rx_burst(&mut self, out: &mut [RxBurstSlot]) -> io::Result<usize> {
-        self.io.receive_rx_burst(out)
-    }
-    #[inline]
-    fn release_rx_burst(&mut self, count: usize) {
-        self.io.release_rx_burst(count)
-    }
-    #[inline]
-    fn promote_rx_slot(&mut self, slot_token: u32) -> io::Result<Option<RxFrame>> {
-        self.io.promote_rx_slot(slot_token)
-    }
-    fn promote_rx_slot_with_metadata(
-        &mut self,
-        slot_token: u32,
-    ) -> io::Result<Option<(RxFrame, ReceivedPacket)>> {
-        self.io.promote_rx_slot_with_metadata(slot_token)
-    }
-    #[inline]
-    fn transmit_fast_path_copy_staged(
-        &mut self,
-        header: &[u8],
-        payload: &[u8],
-        flags: FastPathTxFlags,
-    ) -> Result<TxOutcome, TransmitError> {
-        self.io
-            .transmit_fast_path_copy_staged(header, payload, flags)
-    }
-    #[inline]
-    fn fast_path_in_place_tx_supported(&self) -> bool {
-        self.io.fast_path_in_place_tx_supported()
-    }
-    #[inline]
-    fn transmit_fast_path_in_place_staged(
-        &mut self,
-        len: usize,
-        flags: FastPathTxFlags,
-        write: impl FnOnce(&mut [u8]),
-    ) -> Result<TxOutcome, TransmitError> {
-        self.io
-            .transmit_fast_path_in_place_staged(len, flags, write)
-    }
-    #[inline]
-    fn flush_fast_path_staged(&mut self) -> io::Result<usize> {
-        self.io.flush_fast_path_staged()
-    }
-    fn install_fast_path_flow_mark(
-        &mut self,
-        local_ip: Ipv4Addr,
-        remote_ip: Ipv4Addr,
-        local_port: u16,
-        remote_port: u16,
-        mark: u32,
-    ) -> Option<u64> {
-        let dest_tir = &self.port.rx_queues[usize::from(self.queue)].direct_tir;
-        let handle = self.port.steering.install_fast_path_flow_mark(
-            local_ip,
-            remote_ip,
-            local_port,
-            remote_port,
-            mark,
-            dest_tir,
-        )?;
-        self.flow_mark_handles.insert(handle);
-        Some(handle)
-    }
-    fn remove_fast_path_flow_mark(&mut self, handle: u64) {
-        if self.flow_mark_handles.remove(&handle) {
-            let _ = self.port.steering.remove_fast_path_flow_mark(handle);
+ntcp_io::delegate_packet_io! {
+    #[cfg(feature = "native")]
+    impl PacketIo for HostedQueue => io;
+    device_counters: {
+        fn device_counters(&self) -> DeviceCounters {
+            HostedQueue::device_counters(self)
         }
     }
-    #[inline]
-    fn rx_next_batch_hint(&mut self, max: usize) -> Option<usize> {
-        self.io.rx_next_batch_hint(max)
-    }
-    #[inline]
-    fn rx_frame_truesize(&self) -> Option<u32> {
-        self.io.rx_frame_truesize()
+    flow_marks: {
+        fn install_fast_path_flow_mark(
+            &mut self,
+            local_ip: Ipv4Addr,
+            remote_ip: Ipv4Addr,
+            local_port: u16,
+            remote_port: u16,
+            mark: u32,
+        ) -> Option<u64> {
+            let dest_tir = &self.port.rx_queues[usize::from(self.queue)].direct_tir;
+            let handle = self.port.steering.install_fast_path_flow_mark(
+                local_ip,
+                remote_ip,
+                local_port,
+                remote_port,
+                mark,
+                dest_tir,
+            )?;
+            self.flow_mark_handles.insert(handle);
+            Some(handle)
+        }
+        fn remove_fast_path_flow_mark(&mut self, handle: u64) {
+            if self.flow_mark_handles.remove(&handle) {
+                let _ = self.port.steering.remove_fast_path_flow_mark(handle);
+            }
+        }
     }
 }
 

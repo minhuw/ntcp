@@ -1,19 +1,18 @@
-//! Elastic hugepage and page-aligned DMA memory region allocator for `mlx5`.
+//! Elastic hugepage and page-aligned `mmap`-backed DMA memory regions.
 //!
-//! ConnectX DevX queues (`CQ`, `RQ`, `SQ`, doorbell records) and packet slabs
-//! require page-aligned virtual memory registered as DevX UMEMs or Verbs MRs.
-//! [`AlignedRegion`] implements the elastic hugepage policy:
+//! Hardware queues (`CQ`, `RQ`, `SQ`, Admin Queue, doorbell records) and
+//! packet slabs require page-aligned virtual memory suitable for DevX UMEM /
+//! Verbs MR or VFIO IOMMU registration. [`AlignedRegion`] implements:
 //!
 //! 1. [`HugepagePolicy::Elastic`] (default): attempts 2 MiB `MAP_HUGETLB`
 //!    first; if hugepages are not reserved on the host, transparently falls
 //!    back to anonymous 4 KiB `mmap` with best-effort `MADV_HUGEPAGE` (THP).
 //! 2. [`HugepagePolicy::RequireHugepages`]: strict fail-closed 2 MiB
 //!    `MAP_HUGETLB` allocation (no fallback).
-//! 3. [`HugepagePolicy::RegularOnly`]: 4 KiB anonymous `mmap` directly (useful
-//!    for tiny control rings / doorbell records and deterministic unit tests).
+//! 3. [`HugepagePolicy::RegularOnly`]: 4 KiB anonymous `mmap` directly.
 
 use std::{
-    io,
+    fmt, io,
     ptr::{self, NonNull},
     slice,
 };
@@ -62,8 +61,21 @@ pub const fn align_up(len: usize, align: usize) -> Option<usize> {
     }
 }
 
+/// Round `len` (`u64`) up to a multiple of power-of-two `align`.
+#[inline]
+pub const fn align_up_u64(len: u64, align: u64) -> Option<u64> {
+    if align == 0 || !align.is_power_of_two() {
+        return None;
+    }
+    let mask = align - 1;
+    match len.checked_add(mask) {
+        Some(v) => Some(v & !mask),
+        None => None,
+    }
+}
+
 /// Page-aligned, zero-initialized `mmap`-backed memory region suitable for
-/// ConnectX DevX UMEMs, Verbs MRs, hardware queues, and packet slabs.
+/// DMA registrations, hardware descriptor rings, and packet slabs.
 pub struct AlignedRegion {
     ptr: NonNull<u8>,
     usable_len: usize,
@@ -78,14 +90,19 @@ pub struct AlignedRegion {
 unsafe impl Send for AlignedRegion {}
 unsafe impl Sync for AlignedRegion {}
 
+impl fmt::Debug for AlignedRegion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AlignedRegion")
+            .field("addr", &format_args!("{:#x}", self.addr()))
+            .field("usable_len", &self.usable_len)
+            .field("mapped_len", &self.mapped_len)
+            .field("backing", &self.backing)
+            .finish()
+    }
+}
+
 impl AlignedRegion {
     /// Allocate at least `min_len` zero-initialized bytes according to `policy`.
-    ///
-    /// - Under [`HugepagePolicy::Elastic`], tries 2 MiB `MAP_HUGETLB` first,
-    ///   then falls back transparently to anonymous `mmap` + `MADV_HUGEPAGE`.
-    /// - Under [`HugepagePolicy::RequireHugepages`], returns an error if 2 MiB
-    ///   `MAP_HUGETLB` is unavailable.
-    /// - Under [`HugepagePolicy::RegularOnly`], maps 4 KiB anonymous pages.
     pub fn allocate(min_len: usize, policy: HugepagePolicy) -> io::Result<Self> {
         if min_len == 0 {
             return Err(io::Error::new(
@@ -104,9 +121,10 @@ impl AlignedRegion {
         }
     }
 
-    /// Allocate a small page-aligned region (typically a 4 KiB doorbell record
-    /// page or small control ring) without burning a full 2 MiB hugepage unless
-    /// `policy` is [`HugepagePolicy::RequireHugepages`].
+    /// Allocate a small page-aligned region (typically a control/descriptor
+    /// ring or doorbell page) without burning a full 2 MiB hugepage unless
+    /// `policy` is [`HugepagePolicy::RequireHugepages`] or
+    /// `min_len >= HUGEPAGE_SIZE_2M`.
     pub fn allocate_ring(min_len: usize, policy: HugepagePolicy) -> io::Result<Self> {
         if min_len == 0 {
             return Err(io::Error::new(
@@ -127,7 +145,6 @@ impl AlignedRegion {
     fn mmap_huge_2m(min_len: usize) -> io::Result<Self> {
         let mapped_len = align_up(min_len, HUGEPAGE_SIZE_2M)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "hugepage size overflow"))?;
-        // MAP_HUGE_2MB = 21 << MAP_HUGE_SHIFT (26) on Linux.
         let flags =
             libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_HUGETLB | libc::MAP_HUGE_2MB;
         // SAFETY: anonymous private mapping with validated nonzero aligned length.
@@ -195,8 +212,23 @@ impl AlignedRegion {
         })
     }
 
-    /// Best-effort `mlock` to pin pages in RAM (useful before DMA registration
-    /// when `RLIMIT_MEMLOCK` permits).
+    /// Fault every 4 KiB page in the mapping into resident RAM by writing zero
+    /// to the first byte of each page.
+    pub fn touch_pages(&mut self) {
+        let step = PAGE_SIZE_4K;
+        let len = self.mapped_len;
+        let base = self.ptr.as_ptr();
+        let mut off = 0;
+        while off < len {
+            // SAFETY: `off < self.mapped_len` and `&mut self` grants exclusive access.
+            unsafe {
+                ptr::write_volatile(base.add(off), 0);
+            }
+            off += step;
+        }
+    }
+
+    /// Pin pages in RAM with `mlock`.
     pub fn try_mlock(&self) -> io::Result<()> {
         // SAFETY: `ptr..ptr + mapped_len` is a live mmap owned by `self`.
         let rc = unsafe { libc::mlock(self.ptr.as_ptr().cast(), self.mapped_len) };
@@ -225,7 +257,7 @@ impl AlignedRegion {
         self.ptr
     }
 
-    /// Base virtual address as a `u64` for ConnectX MR/UMEM WQE `addr` fields.
+    /// Base virtual address as a `u64`.
     #[inline]
     pub fn addr(&self) -> u64 {
         self.ptr.as_ptr() as usize as u64
@@ -243,8 +275,7 @@ impl AlignedRegion {
         self.usable_len == 0
     }
 
-    /// Actual page-rounded `mmap` length in bytes (passed to `mlx5dv_devx_umem_reg`
-    /// / `ibv_reg_mr` and `munmap`).
+    /// Actual page-rounded `mmap` length in bytes.
     #[inline]
     pub fn mapped_len(&self) -> usize {
         self.mapped_len
@@ -300,6 +331,11 @@ mod tests {
         assert_eq!(align_up(1, HUGEPAGE_SIZE_2M), Some(HUGEPAGE_SIZE_2M));
         assert_eq!(align_up(usize::MAX, 4096), None);
         assert_eq!(align_up(16, 3), None);
+        assert_eq!(
+            align_up_u64(1, HUGEPAGE_SIZE_2M as u64),
+            Some(HUGEPAGE_SIZE_2M as u64)
+        );
+        assert_eq!(align_up_u64(u64::MAX, 4096), None);
     }
 
     #[test]
@@ -315,6 +351,7 @@ mod tests {
             assert_eq!(region.mapped_len(), 64 * 1024);
         }
         assert!(region.as_slice().iter().all(|&b| b == 0));
+        region.touch_pages();
         region.as_mut_slice()[0] = 0x5a;
         region.as_mut_slice()[64 * 1024 - 1] = 0xa5;
         assert_eq!(region.as_slice()[0], 0x5a);
@@ -337,15 +374,13 @@ mod tests {
     fn zero_length_allocation_rejected() {
         assert_eq!(
             AlignedRegion::allocate(0, HugepagePolicy::Elastic)
-                .err()
-                .unwrap()
+                .unwrap_err()
                 .kind(),
             io::ErrorKind::InvalidInput
         );
         assert_eq!(
             AlignedRegion::allocate_ring(0, HugepagePolicy::RegularOnly)
-                .err()
-                .unwrap()
+                .unwrap_err()
                 .kind(),
             io::ErrorKind::InvalidInput
         );
@@ -360,8 +395,6 @@ mod tests {
                 assert_eq!(region.addr() as usize % HUGEPAGE_SIZE_2M, 0);
             }
             Err(err) => {
-                // On hosts without reserved 2 MiB hugepages, RequireHugepages
-                // must fail closed rather than silently falling back.
                 assert!(
                     matches!(
                         err.raw_os_error(),

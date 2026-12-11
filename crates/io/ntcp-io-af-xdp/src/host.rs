@@ -42,7 +42,6 @@ use crate::{
     AfXdp, Config, Rss, RssFields,
     ethtool::{self, Placement},
 };
-use ntcp_io::{DeviceCounters, PacketIo, PacketLayer, ReceivedPacket, RxFrame, TxOutcome};
 use std::{
     ffi::{CString, c_char, c_int, c_void},
     io,
@@ -707,42 +706,7 @@ impl Drop for HostedQueue {
     }
 }
 
-impl PacketIo for HostedQueue {
-    fn layer(&self) -> PacketLayer {
-        self.io.layer()
-    }
-    fn local_ip_mtu(&self) -> io::Result<Option<u32>> {
-        self.io.local_ip_mtu()
-    }
-    fn max_packet_len(&self) -> Option<usize> {
-        self.io.max_packet_len()
-    }
-    fn receive(&mut self, out: &mut [u8]) -> io::Result<Option<usize>> {
-        self.io.receive(out)
-    }
-    fn receive_with_metadata(&mut self, out: &mut [u8]) -> io::Result<Option<ReceivedPacket>> {
-        self.io.receive_with_metadata(out)
-    }
-    fn receive_frame(
-        &mut self,
-        scratch: &mut [u8],
-        frame: &mut Option<RxFrame>,
-    ) -> io::Result<Option<ReceivedPacket>> {
-        self.io.receive_frame(scratch, frame)
-    }
-    fn rx_frame_budget(&self) -> Option<usize> {
-        self.io.rx_frame_budget()
-    }
-    fn rx_frames_outstanding(&self) -> Option<usize> {
-        self.io.rx_frames_outstanding()
-    }
-    fn device_counters(&self) -> DeviceCounters {
-        self.io.device_counters()
-    }
-    fn transmit(&mut self, packet: &[u8]) -> io::Result<TxOutcome> {
-        self.io.transmit(packet)
-    }
-}
+ntcp_io::delegate_packet_io!(impl PacketIo for HostedQueue => io);
 
 #[cfg(test)]
 mod tests {

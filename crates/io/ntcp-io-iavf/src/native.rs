@@ -20,8 +20,11 @@ use ntcp_io::{
     PacketTimestamp, PacketTimestamps, RX_BURST_MAX, ReceivedPacket, RxBurstSlot, RxChecksum,
     RxFrame, TcpSegmentationCapabilities, TcpSegmentationError, TcpSegmentationRequest,
     TimestampCapabilities, TimestampPoint, TimestampSource, TransmitError, TransmitRequest,
-    TxChunkSource, TxCompletion, TxOutcome, TxPacket, TxPart,
+    TxChunkSource, TxCompletion, TxOutcome, TxPacket, TxPart, frames_same_tcp_flow,
+    transmit_error_to_io, transmit_error_to_seg, validate_tso_header,
 };
+#[cfg(feature = "rx-poll-window")]
+use ntcp_io::monotonic_ns;
 use std::{
     io,
     ptr::{self, NonNull},
@@ -99,22 +102,6 @@ impl Default for IavfConfig {
 struct RxTimestamping {
     clock: ClockDescriptor,
     phc_ns: Arc<AtomicU64>,
-}
-
-#[cfg(feature = "rx-poll-window")]
-#[inline]
-fn monotonic_ns() -> u64 {
-    let mut ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: `ts` is a valid writable `timespec`.
-    unsafe {
-        libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts);
-    }
-    (ts.tv_sec as u64)
-        .wrapping_mul(1_000_000_000)
-        .wrapping_add(ts.tv_nsec as u64)
 }
 
 /// Outcome of one TX submission attempt sequence.
@@ -504,24 +491,14 @@ impl<B: BarAccess> Iavf<B> {
         {
             return false;
         }
-        let (la, lb) = (usize::from(*la), usize::from(*lb));
-        if la < 54 || lb < 54 {
-            return false;
-        }
         // SAFETY: both slots are owned by `self.rx_prefetch` with DMA-completed bytes.
         let (fa, fb) = unsafe {
             (
-                std::slice::from_raw_parts(self.rx.slot_ptr(*sa), la),
-                std::slice::from_raw_parts(self.rx.slot_ptr(*sb), lb),
+                std::slice::from_raw_parts(self.rx.slot_ptr(*sa), usize::from(*la)),
+                std::slice::from_raw_parts(self.rx.slot_ptr(*sb), usize::from(*lb)),
             )
         };
-        fa[12..14] == [0x08, 0x00]
-            && fb[12..14] == [0x08, 0x00]
-            && fa[14] == 0x45
-            && fb[14] == 0x45
-            && fa[23] == 6
-            && fb[23] == 6
-            && fa[26..38] == fb[26..38]
+        frames_same_tcp_flow(fa, fb, false)
     }
 
     // ------------------------------------------------------------------
@@ -750,7 +727,7 @@ impl<B: BarAccess> Iavf<B> {
         let caps = self
             .tcp_segmentation_capabilities()
             .ok_or(TcpSegmentationError::Unsupported)?;
-        let (l3, l4) = validate_tso_header(header, total_len, segment_payload_len, caps)?;
+        let (l3, l4) = validate_tso_header(header, total_len, segment_payload_len, caps, false)?;
         let mss =
             u16::try_from(segment_payload_len).map_err(|_| TcpSegmentationError::InvalidInput)?;
         if !(IAVF_TX_MIN_MSS..=IAVF_TX_MAX_MSS).contains(&mss) {
@@ -1388,108 +1365,5 @@ impl<B: BarAccess> PacketIo for Iavf<B> {
     fn flush_fast_path_staged(&mut self) -> io::Result<usize> {
         let _ = self.ring_tx_doorbell();
         Ok(0)
-    }
-}
-
-// ---------------------------------------------------------------------------
-// TSO validation (matching the `ntcp-io-dpdk` / `ntcp-io-mlx5` contract)
-// ---------------------------------------------------------------------------
-
-const TCP_FIN: u8 = 0x01;
-const TCP_PSH: u8 = 0x08;
-const TCP_ACK: u8 = 0x10;
-
-/// Validate an IPv4 TCP aggregate for hardware TSO and return `(l3, l4)`
-/// header lengths. The aggregate carries zeroed IPv4 and TCP checksums.
-pub(crate) fn validate_tso_header(
-    p: &[u8],
-    total_len: usize,
-    mss: usize,
-    caps: TcpSegmentationCapabilities,
-) -> Result<(u16, u16), TcpSegmentationError> {
-    if total_len > caps.max_aggregate_len
-        || total_len < 54
-        || p.len() < 54
-        || p.len() > total_len
-        || mss == 0
-        || mss > usize::from(u16::MAX)
-    {
-        return Err(TcpSegmentationError::InvalidInput);
-    }
-    let word = |i: usize| u16::from_be_bytes([p[i], p[i + 1]]);
-    // IAVF TSO here is IPv4 only (Data descriptor IIPT_IPV4_CSUM).
-    if word(12) != 0x0800 {
-        return Err(TcpSegmentationError::Unsupported);
-    }
-    if p[14] != 0x45 || p[23] != 6 || (word(20) & !0x4000) != 0 || (p[15] & 3) != 0 {
-        return Err(TcpSegmentationError::Unsupported);
-    }
-    if usize::from(word(16)) != total_len - 14 || word(24) != 0 {
-        return Err(TcpSegmentationError::InvalidInput);
-    }
-    let l3 = 20usize;
-    let tcp = 14 + l3;
-    let l4 = usize::from(p[tcp + 12] >> 4) * 4;
-    if l4 < 20 || tcp + l4 > p.len() || tcp + l4 >= total_len || word(tcp + 16) != 0 {
-        return Err(TcpSegmentationError::InvalidInput);
-    }
-    let flags = p[tcp + 13];
-    let allowed = TCP_ACK | if caps.allow_psh { TCP_PSH | TCP_FIN } else { 0 };
-    if (p[tcp + 12] & 0x0f) != 0
-        || (flags & TCP_ACK) == 0
-        || (flags & !allowed) != 0
-        || word(tcp + 18) != 0
-    {
-        return Err(TcpSegmentationError::Unsupported);
-    }
-    validate_tso_tcp_options(&p[tcp + 20..tcp + l4])?;
-    let headers = tcp + l4;
-    let payload = total_len - headers;
-    let count = payload.div_ceil(mss);
-    let wire = count.checked_sub(1).and_then(|full| {
-        full.checked_mul((headers + mss).max(60))
-            .and_then(|bytes| bytes.checked_add((headers + payload - full * mss).max(60)))
-    });
-    if payload == 0
-        || count > caps.max_segments
-        || wire.is_none_or(|w| w > caps.max_wire_bytes)
-        || l3 + l4 + mss.min(payload) > caps.local_ip_mtu as usize
-    {
-        return Err(TcpSegmentationError::InvalidInput);
-    }
-    Ok((l3 as u16, l4 as u16))
-}
-
-fn validate_tso_tcp_options(mut o: &[u8]) -> Result<(), TcpSegmentationError> {
-    while let [kind, rest @ ..] = o {
-        o = match (kind, rest) {
-            (0, _) => return Ok(()),
-            (1, _) => rest,
-            // TCP-MD5 (19) and TCP-AO (29) authenticate per-segment payloads.
-            (19 | 29, _) => return Err(TcpSegmentationError::Unsupported),
-            (_, [len, ..]) if (2..=o.len()).contains(&usize::from(*len)) => &o[usize::from(*len)..],
-            _ => return Err(TcpSegmentationError::InvalidInput),
-        };
-    }
-    Ok(())
-}
-
-fn transmit_error_to_io(err: TransmitError) -> io::Error {
-    match err {
-        TransmitError::Unsupported => {
-            io::Error::new(io::ErrorKind::Unsupported, "iavf transmit unsupported")
-        }
-        TransmitError::InvalidInput => {
-            io::Error::new(io::ErrorKind::InvalidInput, "iavf invalid transmit input")
-        }
-        TransmitError::Other(e) => e,
-    }
-}
-
-fn transmit_error_to_seg(err: TransmitError) -> TcpSegmentationError {
-    match err {
-        TransmitError::Unsupported => TcpSegmentationError::Unsupported,
-        TransmitError::InvalidInput => TcpSegmentationError::InvalidInput,
-        TransmitError::Other(e) => TcpSegmentationError::Other(e),
     }
 }

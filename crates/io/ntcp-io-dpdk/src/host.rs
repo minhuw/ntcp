@@ -10,14 +10,8 @@ use crate::native::{
     Dpdk, RX_BURST_LEN, driver_name, fast_free_check, pool_geometry, rx_checksum_check,
     rx_ipv4_checksum_check, rx_lro_check, tso_check, tx_checksum_check, tx_ipv4_checksum_check,
 };
-use ntcp_io::{
-    BorrowedFrame, ClockDescriptor, ClockDomain, DeviceCounters, OwnedPacket, PacketIo,
-    PacketLayer, Payload, ReceivedPacket, FastPathTxFlags, RxBurstSlot, RxChecksum, RxFrame,
-    TcpSegmentationCapabilities, TcpSegmentationError, TcpSegmentationRequest,
-    TimestampCapabilities, TimestampUnit, TransmitError, TransmitRequest, TransmitTime,
-    TxChunkSource, TxOutcome, TxPacket, TxSchedulingCapabilities, TxSchedulingError,
-    TxTimestampCompletion, TxTimestampRequest, ZeroCopyCapabilities,
-};
+use ntcp_io::{ClockDescriptor, ClockDomain, DeviceCounters, TimestampUnit};
+pub use ntcp_io::{Rss, RssAlgorithm};
 use std::{
     cell::Cell,
     ffi::{CStr, CString, c_char, c_void},
@@ -1145,7 +1139,7 @@ impl Port {
             reta.truncate(usize::from(reta_len));
             Ok(Rss {
                 key,
-                algorithm: RssAlgorithm::from_dpdk(algorithm),
+                algorithm: rss_algorithm_from_dpdk(algorithm),
                 ipv4_tcp: hash & RSS_IPV4_TCP != 0,
                 ipv4: hash & RSS_IPV4 != 0,
                 ipv4_fragments: hash & RSS_FRAG_IPV4 != 0,
@@ -1263,60 +1257,15 @@ fn mac_address(port: u16) -> io::Result<[u8; 6]> {
     Ok(mac)
 }
 
-/// RSS state of a port, as `Port::rss` reads it from the device.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Rss {
-    /// Hash key.
-    pub key: Vec<u8>,
-    /// Hash function, as the PMD reports it. A copy of the device's hash
-    /// (key and table) predicts its queues only for Toeplitz: Default means
-    /// the PMD did not say, and holds Toeplitz only by the PMD's
-    /// documentation (mlx5's).
-    pub algorithm: RssAlgorithm,
-    /// RTE_ETH_RSS_NONFRAG_IPV4_TCP: unfragmented IPv4 TCP hashes over
-    /// source and destination addresses and ports.
-    pub ipv4_tcp: bool,
-    /// RTE_ETH_RSS_IPV4: other IPv4 hashes over source and destination
-    /// addresses.
-    pub ipv4: bool,
-    /// RTE_ETH_RSS_FRAG_IPV4: IPv4 fragments hash over source and destination
-    /// addresses.
-    pub ipv4_fragments: bool,
-    /// Redirection table: the RX queue of each entry, indexed by the hash's
-    /// low-order bits. Its length is the device's: on mlx5 the queue count
-    /// when that is a power of two, else the device's largest table.
-    pub reta: Vec<u16>,
-}
-
-/// RSS hash function (enum rte_eth_hash_function).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RssAlgorithm {
-    /// RTE_ETH_HASH_FUNCTION_DEFAULT: the PMD's choice, unreported. ethdev
-    /// presets this before asking the PMD, and a PMD that does not report
-    /// its function leaves it: mlx5 does, and hashes with Toeplitz.
-    Default,
-    Toeplitz,
-    SimpleXor,
-    /// Toeplitz over the exclusive or of source and destination.
-    SymmetricToeplitz,
-    /// Toeplitz over source and destination sorted, addresses and ports
-    /// each.
-    SymmetricToeplitzSort,
-    /// A function this crate does not name, by its DPDK value.
-    Other(u32),
-}
-
-impl RssAlgorithm {
-    fn from_dpdk(value: u32) -> Self {
-        // The shim asserts these values.
-        match value {
-            0 => Self::Default,
-            1 => Self::Toeplitz,
-            2 => Self::SimpleXor,
-            3 => Self::SymmetricToeplitz,
-            4 => Self::SymmetricToeplitzSort,
-            other => Self::Other(other),
-        }
+fn rss_algorithm_from_dpdk(value: u32) -> RssAlgorithm {
+    // The shim asserts these values.
+    match value {
+        0 => RssAlgorithm::Default,
+        1 => RssAlgorithm::Toeplitz,
+        2 => RssAlgorithm::SimpleXor,
+        3 => RssAlgorithm::SymmetricToeplitz,
+        4 => RssAlgorithm::SymmetricToeplitzSort,
+        other => RssAlgorithm::Other(other),
     }
 }
 
@@ -1648,238 +1597,38 @@ impl Drop for HostedQueue {
     }
 }
 
-impl PacketIo for HostedQueue {
-    fn layer(&self) -> PacketLayer {
-        self.io.layer()
+ntcp_io::delegate_packet_io! {
+    impl PacketIo for HostedQueue => io;
+    device_counters: {
+        fn device_counters(&self) -> DeviceCounters {
+            HostedQueue::device_counters(self)
+        }
     }
-    fn zero_copy_capabilities(&self) -> Option<ZeroCopyCapabilities> {
-        self.io.zero_copy_capabilities()
-    }
-    fn reclaim_transmit(&mut self, budget: usize) -> io::Result<usize> {
-        self.io.reclaim_transmit(budget)
-    }
-    fn flush_transmit(&mut self) -> io::Result<usize> {
-        self.io.flush_transmit()
-    }
-    fn zero_copy_payload_supported(&self, payload: &Payload) -> bool {
-        self.io.zero_copy_payload_supported(payload)
-    }
-    fn transmit_zero_copy(&mut self, packet: &OwnedPacket) -> io::Result<TxOutcome> {
-        self.io.transmit_zero_copy(packet)
-    }
-    fn local_ip_mtu(&self) -> io::Result<Option<u32>> {
-        self.io.local_ip_mtu()
-    }
-    fn max_packet_len(&self) -> Option<usize> {
-        self.io.max_packet_len()
-    }
-    fn packet_mark_supported(&self) -> bool {
-        self.io.packet_mark_supported()
-    }
-    fn set_packet_mark(&mut self, mark: u32) -> io::Result<()> {
-        self.io.set_packet_mark(mark)
-    }
-    #[cfg(feature = "rx-poll-window")]
-    fn take_rx_poll_window(&self) -> Option<ntcp_io::RxPollWindow> {
-        self.io.take_rx_poll_window()
-    }
-
-    fn device_counters(&self) -> DeviceCounters {
-        HostedQueue::device_counters(self)
-    }
-    fn tx_completion(&self) -> ntcp_io::TxCompletion {
-        self.io.tx_completion()
-    }
-    fn receive(&mut self, out: &mut [u8]) -> io::Result<Option<usize>> {
-        self.io.receive(out)
-    }
-    fn transmit(&mut self, packet: &[u8]) -> io::Result<TxOutcome> {
-        self.io.transmit(packet)
-    }
-    fn tcp_segmentation_capabilities(&self) -> Option<TcpSegmentationCapabilities> {
-        self.io.tcp_segmentation_capabilities()
-    }
-    fn tcp_checksum_offload(&self) -> bool {
-        self.io.tcp_checksum_offload()
-    }
-    fn transmit_tcp_checksum_offload(&mut self, packet: &[u8]) -> io::Result<TxOutcome> {
-        self.io.transmit_tcp_checksum_offload(packet)
-    }
-    fn transmit_segmented(
-        &mut self,
-        packet: &[u8],
-        request: TcpSegmentationRequest,
-    ) -> Result<TxOutcome, TcpSegmentationError> {
-        self.io.transmit_segmented(packet, request)
-    }
-    fn tx_scheduling_capabilities(&self) -> Option<TxSchedulingCapabilities> {
-        self.io.tx_scheduling_capabilities()
-    }
-    fn transmit_at(
-        &mut self,
-        packet: &[u8],
-        when: TransmitTime,
-        timestamp: Option<TxTimestampRequest>,
-    ) -> io::Result<TxOutcome> {
-        self.io.transmit_at(packet, when, timestamp)
-    }
-    fn poll_tx_scheduling_error(&mut self) -> io::Result<Option<TxSchedulingError>> {
-        self.io.poll_tx_scheduling_error()
-    }
-    fn timestamp_capabilities(&self) -> TimestampCapabilities {
-        self.io.timestamp_capabilities()
-    }
-    fn receive_with_metadata(&mut self, out: &mut [u8]) -> io::Result<Option<ReceivedPacket>> {
-        self.io.receive_with_metadata(out)
-    }
-    fn receive_frame(
-        &mut self,
-        scratch: &mut [u8],
-        frame: &mut Option<RxFrame>,
-    ) -> io::Result<Option<ReceivedPacket>> {
-        self.io.receive_frame(scratch, frame)
-    }
-    fn receive_frame_into(
-        &mut self,
-        scratch: &mut [u8],
-        frame: &mut Option<RxFrame>,
-        metadata: &mut ReceivedPacket,
-    ) -> io::Result<bool> {
-        self.io.receive_frame_into(scratch, frame, metadata)
-    }
-    fn consume_unannotated_frame(
-        &mut self,
-        consume: impl FnOnce(&[u8], RxChecksum) -> bool,
-    ) -> BorrowedFrame {
-        self.io.consume_unannotated_frame(consume)
-    }
-    fn consume_unannotated_frame_with_rss(
-        &mut self,
-        consume: impl FnOnce(&[u8], RxChecksum, Option<u32>) -> bool,
-    ) -> BorrowedFrame {
-        self.io.consume_unannotated_frame_with_rss(consume)
-    }
-    #[inline]
-    fn last_rx_rss_hash(&self) -> Option<u32> {
-        self.io.last_rx_rss_hash()
-    }
-    #[inline]
-    fn rx_rss_toeplitz_key(&self) -> Option<&[u8]> {
-        self.io.rx_rss_toeplitz_key()
-    }
-    #[inline]
-    fn rx_lro_enabled(&self) -> bool {
-        self.io.rx_lro_enabled()
-    }
-    fn rx_frame_budget(&self) -> Option<usize> {
-        self.io.rx_frame_budget()
-    }
-    fn rx_frames_outstanding(&self) -> Option<usize> {
-        self.io.rx_frames_outstanding()
-    }
-    fn transmit_with_timestamp(
-        &mut self,
-        packet: &[u8],
-        request: TxTimestampRequest,
-    ) -> io::Result<TxOutcome> {
-        self.io.transmit_with_timestamp(packet, request)
-    }
-    fn cancel_tx_timestamp(&mut self, cookie: u64) -> io::Result<bool> {
-        self.io.cancel_tx_timestamp(cookie)
-    }
-    fn poll_tx_timestamp(&mut self) -> io::Result<Option<TxTimestampCompletion>> {
-        self.io.poll_tx_timestamp()
-    }
-    fn transmit_packet(
-        &mut self,
-        packet: &TxPacket<'_>,
-        request: TransmitRequest,
-    ) -> Result<TxOutcome, TransmitError> {
-        self.io.transmit_packet(packet, request)
-    }
-    fn tx_chunk_source(&self) -> Box<dyn TxChunkSource> {
-        self.io.tx_chunk_source()
-    }
-    #[inline]
-    fn fast_path_burst_supported(&self) -> bool {
-        self.io.fast_path_burst_supported()
-    }
-    #[inline]
-    fn rx_next_batch_hint(&mut self, max: usize) -> Option<usize> {
-        self.io.rx_next_batch_hint(max)
-    }
-    #[inline]
-    fn rx_frame_truesize(&self) -> Option<u32> {
-        self.io.rx_frame_truesize()
-    }
-    #[inline]
-    fn receive_rx_burst(&mut self, out: &mut [RxBurstSlot]) -> io::Result<usize> {
-        self.io.receive_rx_burst(out)
-    }
-    #[inline]
-    fn release_rx_burst(&mut self, count: usize) {
-        self.io.release_rx_burst(count)
-    }
-    #[inline]
-    fn promote_rx_slot(&mut self, slot_token: u32) -> io::Result<Option<RxFrame>> {
-        self.io.promote_rx_slot(slot_token)
-    }
-    fn promote_rx_slot_with_metadata(
-        &mut self,
-        slot_token: u32,
-    ) -> io::Result<Option<(RxFrame, ReceivedPacket)>> {
-        self.io.promote_rx_slot_with_metadata(slot_token)
-    }
-    #[inline]
-    fn transmit_fast_path_copy_staged(
-        &mut self,
-        header: &[u8],
-        payload: &[u8],
-        flags: FastPathTxFlags,
-    ) -> Result<TxOutcome, TransmitError> {
-        self.io.transmit_fast_path_copy_staged(header, payload, flags)
-    }
-    #[inline]
-    fn fast_path_in_place_tx_supported(&self) -> bool {
-        self.io.fast_path_in_place_tx_supported()
-    }
-    #[inline]
-    fn transmit_fast_path_in_place_staged(
-        &mut self,
-        len: usize,
-        flags: FastPathTxFlags,
-        write: impl FnOnce(&mut [u8]),
-    ) -> Result<TxOutcome, TransmitError> {
-        self.io
-            .transmit_fast_path_in_place_staged(len, flags, write)
-    }
-    #[inline]
-    fn flush_fast_path_staged(&mut self) -> io::Result<usize> {
-        self.io.flush_fast_path_staged()
-    }
-    fn install_fast_path_flow_mark(
-        &mut self,
-        local_ip: Ipv4Addr,
-        remote_ip: Ipv4Addr,
-        local_port: u16,
-        remote_port: u16,
-        mark: u32,
-    ) -> Option<u64> {
-        let _serial = self
-            .port
-            .flow_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        self.io
-            .install_fast_path_flow_mark(local_ip, remote_ip, local_port, remote_port, mark)
-    }
-    fn remove_fast_path_flow_mark(&mut self, handle: u64) {
-        let _serial = self
-            .port
-            .flow_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        self.io.remove_fast_path_flow_mark(handle);
+    flow_marks: {
+        fn install_fast_path_flow_mark(
+            &mut self,
+            local_ip: Ipv4Addr,
+            remote_ip: Ipv4Addr,
+            local_port: u16,
+            remote_port: u16,
+            mark: u32,
+        ) -> Option<u64> {
+            let _serial = self
+                .port
+                .flow_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            self.io
+                .install_fast_path_flow_mark(local_ip, remote_ip, local_port, remote_port, mark)
+        }
+        fn remove_fast_path_flow_mark(&mut self, handle: u64) {
+            let _serial = self
+                .port
+                .flow_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            self.io.remove_fast_path_flow_mark(handle);
+        }
     }
 }
 

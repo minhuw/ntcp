@@ -1,11 +1,23 @@
 mod calibration;
+mod helpers;
+#[cfg(target_os = "linux")]
+pub mod mem;
+mod ring;
 pub use calibration::{
     CalibrationError, ClockCalibration, ClockFit, MAX_CALIBRATION_WINDOW, bracketed_reading,
 };
+pub use helpers::{
+    Rss, RssAlgorithm, frames_same_tcp_flow, ipv4_frame_l3, normalize_pci_addr, parse_mac_address,
+    tcp_frame_l3, transmit_error_to_io, transmit_error_to_seg, validate_tso_header,
+    validate_tso_tcp_options,
+};
+#[cfg(target_os = "linux")]
+pub use linux::monotonic_ns;
 pub use ntcp_buffer::{
     ChunkSlice, HeapChunkSource, Payload, PayloadSlice, RxFrame, RxFrameCount, RxFrameVtable,
     StablePayloadStorage, TxChunk, TxChunkSource, TxChunkVtable, TxPacket, TxPart,
 };
+pub use ring::FreeIndexRing;
 use std::io;
 
 /// Header bytes owned by the sender, followed by immutable shared payload ranges.
@@ -966,6 +978,314 @@ pub trait PacketIo {
     fn rx_frame_truesize(&self) -> Option<u32> {
         None
     }
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __delegate_packet_io_core {
+    ($field:ident) => {
+        #[inline]
+        fn layer(&self) -> $crate::PacketLayer {
+            self.$field.layer()
+        }
+        fn zero_copy_capabilities(&self) -> ::core::option::Option<$crate::ZeroCopyCapabilities> {
+            self.$field.zero_copy_capabilities()
+        }
+        fn reclaim_transmit(&mut self, budget: usize) -> ::std::io::Result<usize> {
+            self.$field.reclaim_transmit(budget)
+        }
+        fn flush_transmit(&mut self) -> ::std::io::Result<usize> {
+            self.$field.flush_transmit()
+        }
+        fn zero_copy_payload_supported(&self, payload: &$crate::Payload) -> bool {
+            self.$field.zero_copy_payload_supported(payload)
+        }
+        fn transmit_zero_copy(
+            &mut self,
+            packet: &$crate::OwnedPacket,
+        ) -> ::std::io::Result<$crate::TxOutcome> {
+            self.$field.transmit_zero_copy(packet)
+        }
+        fn local_ip_mtu(&self) -> ::std::io::Result<::core::option::Option<u32>> {
+            self.$field.local_ip_mtu()
+        }
+        fn max_packet_len(&self) -> ::core::option::Option<usize> {
+            self.$field.max_packet_len()
+        }
+        fn packet_mark_supported(&self) -> bool {
+            self.$field.packet_mark_supported()
+        }
+        fn set_packet_mark(&mut self, mark: u32) -> ::std::io::Result<()> {
+            self.$field.set_packet_mark(mark)
+        }
+        fn take_rx_poll_window(&self) -> ::core::option::Option<$crate::RxPollWindow> {
+            self.$field.take_rx_poll_window()
+        }
+        #[inline]
+        fn tx_completion(&self) -> $crate::TxCompletion {
+            self.$field.tx_completion()
+        }
+        #[inline]
+        fn tx_submissions_completed(&self) -> u64 {
+            self.$field.tx_submissions_completed()
+        }
+        fn receive(&mut self, out: &mut [u8]) -> ::std::io::Result<::core::option::Option<usize>> {
+            self.$field.receive(out)
+        }
+        fn transmit(&mut self, packet: &[u8]) -> ::std::io::Result<$crate::TxOutcome> {
+            self.$field.transmit(packet)
+        }
+        fn tcp_segmentation_capabilities(
+            &self,
+        ) -> ::core::option::Option<$crate::TcpSegmentationCapabilities> {
+            self.$field.tcp_segmentation_capabilities()
+        }
+        fn tcp_checksum_offload(&self) -> bool {
+            self.$field.tcp_checksum_offload()
+        }
+        fn transmit_tcp_checksum_offload(
+            &mut self,
+            packet: &[u8],
+        ) -> ::std::io::Result<$crate::TxOutcome> {
+            self.$field.transmit_tcp_checksum_offload(packet)
+        }
+        fn transmit_segmented(
+            &mut self,
+            packet: &[u8],
+            request: $crate::TcpSegmentationRequest,
+        ) -> ::core::result::Result<$crate::TxOutcome, $crate::TcpSegmentationError> {
+            self.$field.transmit_segmented(packet, request)
+        }
+        fn tx_scheduling_capabilities(
+            &self,
+        ) -> ::core::option::Option<$crate::TxSchedulingCapabilities> {
+            self.$field.tx_scheduling_capabilities()
+        }
+        fn transmit_at(
+            &mut self,
+            packet: &[u8],
+            when: $crate::TransmitTime,
+            timestamp: ::core::option::Option<$crate::TxTimestampRequest>,
+        ) -> ::std::io::Result<$crate::TxOutcome> {
+            self.$field.transmit_at(packet, when, timestamp)
+        }
+        fn poll_tx_scheduling_error(
+            &mut self,
+        ) -> ::std::io::Result<::core::option::Option<$crate::TxSchedulingError>> {
+            self.$field.poll_tx_scheduling_error()
+        }
+        fn timestamp_capabilities(&self) -> $crate::TimestampCapabilities {
+            self.$field.timestamp_capabilities()
+        }
+        fn receive_with_metadata(
+            &mut self,
+            out: &mut [u8],
+        ) -> ::std::io::Result<::core::option::Option<$crate::ReceivedPacket>> {
+            self.$field.receive_with_metadata(out)
+        }
+        fn transmit_with_timestamp(
+            &mut self,
+            packet: &[u8],
+            request: $crate::TxTimestampRequest,
+        ) -> ::std::io::Result<$crate::TxOutcome> {
+            self.$field.transmit_with_timestamp(packet, request)
+        }
+        fn cancel_tx_timestamp(&mut self, cookie: u64) -> ::std::io::Result<bool> {
+            self.$field.cancel_tx_timestamp(cookie)
+        }
+        fn poll_tx_timestamp(
+            &mut self,
+        ) -> ::std::io::Result<::core::option::Option<$crate::TxTimestampCompletion>> {
+            self.$field.poll_tx_timestamp()
+        }
+        fn receive_frame(
+            &mut self,
+            scratch: &mut [u8],
+            frame: &mut ::core::option::Option<$crate::RxFrame>,
+        ) -> ::std::io::Result<::core::option::Option<$crate::ReceivedPacket>> {
+            self.$field.receive_frame(scratch, frame)
+        }
+        fn receive_frame_into(
+            &mut self,
+            scratch: &mut [u8],
+            frame: &mut ::core::option::Option<$crate::RxFrame>,
+            metadata: &mut $crate::ReceivedPacket,
+        ) -> ::std::io::Result<bool> {
+            self.$field.receive_frame_into(scratch, frame, metadata)
+        }
+        fn consume_unannotated_frame(
+            &mut self,
+            consume: impl ::core::ops::FnOnce(&[u8], $crate::RxChecksum) -> bool,
+        ) -> $crate::BorrowedFrame {
+            self.$field.consume_unannotated_frame(consume)
+        }
+        fn consume_unannotated_frame_with_rss(
+            &mut self,
+            consume: impl ::core::ops::FnOnce(
+                &[u8],
+                $crate::RxChecksum,
+                ::core::option::Option<u32>,
+            ) -> bool,
+        ) -> $crate::BorrowedFrame {
+            self.$field.consume_unannotated_frame_with_rss(consume)
+        }
+        #[inline]
+        fn last_rx_rss_hash(&self) -> ::core::option::Option<u32> {
+            self.$field.last_rx_rss_hash()
+        }
+        #[inline]
+        fn rx_rss_toeplitz_key(&self) -> ::core::option::Option<&[u8]> {
+            self.$field.rx_rss_toeplitz_key()
+        }
+        #[inline]
+        fn rx_lro_enabled(&self) -> bool {
+            self.$field.rx_lro_enabled()
+        }
+        #[inline]
+        fn rx_frame_budget(&self) -> ::core::option::Option<usize> {
+            self.$field.rx_frame_budget()
+        }
+        #[inline]
+        fn rx_frames_outstanding(&self) -> ::core::option::Option<usize> {
+            self.$field.rx_frames_outstanding()
+        }
+        fn transmit_packet(
+            &mut self,
+            packet: &$crate::TxPacket<'_>,
+            request: $crate::TransmitRequest,
+        ) -> ::core::result::Result<$crate::TxOutcome, $crate::TransmitError> {
+            self.$field.transmit_packet(packet, request)
+        }
+        fn tx_chunk_source(&self) -> ::std::boxed::Box<dyn $crate::TxChunkSource> {
+            self.$field.tx_chunk_source()
+        }
+        #[inline]
+        fn fast_path_burst_supported(&self) -> bool {
+            self.$field.fast_path_burst_supported()
+        }
+        #[inline]
+        fn receive_rx_burst(
+            &mut self,
+            out: &mut [$crate::RxBurstSlot],
+        ) -> ::std::io::Result<usize> {
+            self.$field.receive_rx_burst(out)
+        }
+        #[inline]
+        fn release_rx_burst(&mut self, count: usize) {
+            self.$field.release_rx_burst(count)
+        }
+        #[inline]
+        fn promote_rx_slot(
+            &mut self,
+            slot_token: u32,
+        ) -> ::std::io::Result<::core::option::Option<$crate::RxFrame>> {
+            self.$field.promote_rx_slot(slot_token)
+        }
+        fn promote_rx_slot_with_metadata(
+            &mut self,
+            slot_token: u32,
+        ) -> ::std::io::Result<::core::option::Option<($crate::RxFrame, $crate::ReceivedPacket)>>
+        {
+            self.$field.promote_rx_slot_with_metadata(slot_token)
+        }
+        #[inline]
+        fn transmit_fast_path_copy_staged(
+            &mut self,
+            header: &[u8],
+            payload: &[u8],
+            flags: $crate::FastPathTxFlags,
+        ) -> ::core::result::Result<$crate::TxOutcome, $crate::TransmitError> {
+            self.$field
+                .transmit_fast_path_copy_staged(header, payload, flags)
+        }
+        #[inline]
+        fn fast_path_in_place_tx_supported(&self) -> bool {
+            self.$field.fast_path_in_place_tx_supported()
+        }
+        #[inline]
+        fn transmit_fast_path_in_place_staged(
+            &mut self,
+            len: usize,
+            flags: $crate::FastPathTxFlags,
+            write: impl ::core::ops::FnOnce(&mut [u8]),
+        ) -> ::core::result::Result<$crate::TxOutcome, $crate::TransmitError> {
+            self.$field
+                .transmit_fast_path_in_place_staged(len, flags, write)
+        }
+        #[inline]
+        fn flush_fast_path_staged(&mut self) -> ::std::io::Result<usize> {
+            self.$field.flush_fast_path_staged()
+        }
+        #[inline]
+        fn rx_next_batch_hint(&mut self, max: usize) -> ::core::option::Option<usize> {
+            self.$field.rx_next_batch_hint(max)
+        }
+        #[inline]
+        fn rx_frame_truesize(&self) -> ::core::option::Option<u32> {
+            self.$field.rx_frame_truesize()
+        }
+    };
+}
+
+/// Implement [`PacketIo`] for a wrapper struct by delegating to `self.$field`,
+/// with optional overrides for `device_counters` and `install_fast_path_flow_mark`
+/// / `remove_fast_path_flow_mark`.
+#[macro_export]
+macro_rules! delegate_packet_io {
+    (
+        $(#[$meta:meta])*
+        impl $(<$($gen:ident $(: $bound:path)?),* $(,)?>)? PacketIo for $ty:ty => $field:ident
+    ) => {
+        $(#[$meta])*
+        impl $(<$($gen $(: $bound)?),*>)? $crate::PacketIo for $ty {
+            $crate::__delegate_packet_io_core!($field);
+            fn device_counters(&self) -> $crate::DeviceCounters {
+                self.$field.device_counters()
+            }
+            fn install_fast_path_flow_mark(
+                &mut self,
+                local_ip: ::std::net::Ipv4Addr,
+                remote_ip: ::std::net::Ipv4Addr,
+                local_port: u16,
+                remote_port: u16,
+                mark: u32,
+            ) -> ::core::option::Option<u64> {
+                self.$field.install_fast_path_flow_mark(
+                    local_ip, remote_ip, local_port, remote_port, mark,
+                )
+            }
+            fn remove_fast_path_flow_mark(&mut self, handle: u64) {
+                self.$field.remove_fast_path_flow_mark(handle);
+            }
+        }
+    };
+    (
+        $(#[$meta:meta])*
+        impl $(<$($gen:ident $(: $bound:path)?),* $(,)?>)? PacketIo for $ty:ty => $field:ident;
+        flow_marks: { $($flow_items:tt)* }
+    ) => {
+        $(#[$meta])*
+        impl $(<$($gen $(: $bound)?),*>)? $crate::PacketIo for $ty {
+            $crate::__delegate_packet_io_core!($field);
+            fn device_counters(&self) -> $crate::DeviceCounters {
+                self.$field.device_counters()
+            }
+            $($flow_items)*
+        }
+    };
+    (
+        $(#[$meta:meta])*
+        impl $(<$($gen:ident $(: $bound:path)?),* $(,)?>)? PacketIo for $ty:ty => $field:ident;
+        device_counters: { $($dc_items:tt)* }
+        flow_marks: { $($flow_items:tt)* }
+    ) => {
+        $(#[$meta])*
+        impl $(<$($gen $(: $bound)?),*>)? $crate::PacketIo for $ty {
+            $crate::__delegate_packet_io_core!($field);
+            $($dc_items)*
+            $($flow_items)*
+        }
+    };
 }
 
 #[cfg(test)]

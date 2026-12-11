@@ -41,7 +41,8 @@ pub use mem::{
     IovaAllocator, PAGE_SIZE_4K, PageBacking,
 };
 pub use ntcp_io::{
-    CalibrationError, ClockCalibration, ClockFit, MAX_CALIBRATION_WINDOW, bracketed_reading,
+    CalibrationError, ClockCalibration, ClockFit, MAX_CALIBRATION_WINDOW, Rss, RssAlgorithm,
+    bracketed_reading,
 };
 pub use regs::{BarAccess, MmioBar, MockBar, VfrState};
 pub use sysfs::{DeviceGeneration, IommuGroup, ResolvedVfDevice, resolve_vf_device};
@@ -509,33 +510,6 @@ impl IavfCapabilities {
     pub const fn supports_flex_rx(&self) -> bool {
         self.rx_flex_desc
     }
-}
-
-/// RSS state of a port, matching `ntcp-io-mlx5` and `ntcp-io-dpdk`.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Rss {
-    /// 52-byte Toeplitz hash key.
-    pub key: Vec<u8>,
-    /// Active hardware hash function.
-    pub algorithm: RssAlgorithm,
-    /// Unfragmented IPv4 TCP hashes over 4-tuple (src/dst IP + src/dst port).
-    pub ipv4_tcp: bool,
-    /// Other IPv4 hashes over src/dst IP.
-    pub ipv4: bool,
-    /// IPv4 fragments hash over src/dst IP.
-    pub ipv4_fragments: bool,
-    /// Redirection table mapping low hash bits to RX queue indices.
-    pub reta: Vec<u16>,
-}
-
-/// RSS hash function, matching `ntcp-io-mlx5` and `ntcp-io-dpdk`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RssAlgorithm {
-    Default,
-    Toeplitz,
-    SimpleXor,
-    SymmetricToeplitz,
-    Other(u32),
 }
 
 /// Cumulative counters for one TX queue.

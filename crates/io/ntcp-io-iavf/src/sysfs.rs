@@ -122,46 +122,7 @@ pub struct ResolvedVfDevice {
     pub numa_node: i32,
 }
 
-/// Normalize a PCI BDF string (`"0000:af:01.0"`, `"0000:AF:01.0"`, or short
-/// `"af:01.0"`) into canonical lowercase `"dddd:bb:dd.f"` form.
-///
-/// Returns `None` if `spec` is not a syntactically valid PCI BDF address.
-pub fn normalize_pci_addr(spec: &str) -> Option<String> {
-    let bytes = spec.as_bytes();
-    let is_hex = |b: u8| b.is_ascii_hexdigit();
-    let is_func = |b: u8| matches!(b, b'0'..=b'7');
-
-    match bytes.len() {
-        // Short form: "bb:dd.f" (7 chars)
-        7 if is_hex(bytes[0])
-            && is_hex(bytes[1])
-            && bytes[2] == b':'
-            && is_hex(bytes[3])
-            && is_hex(bytes[4])
-            && bytes[5] == b'.'
-            && is_func(bytes[6]) =>
-        {
-            Some(format!("0000:{}", spec.to_ascii_lowercase()))
-        }
-        // Full form: "dddd:bb:dd.f" (12 chars)
-        12 if is_hex(bytes[0])
-            && is_hex(bytes[1])
-            && is_hex(bytes[2])
-            && is_hex(bytes[3])
-            && bytes[4] == b':'
-            && is_hex(bytes[5])
-            && is_hex(bytes[6])
-            && bytes[7] == b':'
-            && is_hex(bytes[8])
-            && is_hex(bytes[9])
-            && bytes[10] == b'.'
-            && is_func(bytes[11]) =>
-        {
-            Some(spec.to_ascii_lowercase())
-        }
-        _ => None,
-    }
-}
+pub use ntcp_io::normalize_pci_addr;
 
 /// Parse a sysfs hexadecimal `u16` attribute such as `"0x8086\n"` or `"0x1889\n"`.
 pub fn parse_hex_u16(text: &str) -> io::Result<u16> {

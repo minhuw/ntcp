@@ -1,13 +1,5 @@
-use ntcp_io::{TcpSegmentationCapabilities, TcpSegmentationError as Error};
+use ntcp_io::{TcpSegmentationCapabilities, TcpSegmentationError as Error, validate_tso_header};
 
-// TSO repeats l2_len + l3_len + l4_len header bytes, TCP options included, in
-// every segment, as Linux hardware TSO does. The generic API does not say how
-// a device spreads PSH, FIN or CWR over the segments (Linux keeps PSH/FIN on
-// the last, CWR on the first), so the PMD-independent subset admits only ACK.
-// PSH and FIN together are admitted where caps.allow_psh says the driver
-// keeps them on the last segment (psh_on_last_segment). CWR never is: no
-// driver here is known to clear it after the first segment, so allow_cwr is
-// never reported. Returns (l3_len, l4_len).
 pub(crate) fn validate(
     p: &[u8],
     mss: usize,
@@ -24,74 +16,8 @@ pub(crate) fn validate_header(
     mss: usize,
     caps: TcpSegmentationCapabilities,
 ) -> Result<(u16, u16), Error> {
-    if total_len > caps.max_aggregate_len
-        || total_len < 54
-        || p.len() < 54
-        || p.len() > total_len
-        || mss == 0
-        || mss > u16::MAX as usize
-    {
-        return Err(Error::InvalidInput);
-    }
-    let word = |i| u16::from_be_bytes([p[i], p[i + 1]]);
-    let l3 = match word(12) {
-        0x0800 => {
-            if p[14] != 0x45 || p[23] != 6 || word(20) & !0x4000 != 0 || p[15] & 3 != 0 {
-                return Err(Error::Unsupported);
-            }
-            if usize::from(word(16)) != total_len - 14 || word(24) != 0 {
-                return Err(Error::InvalidInput);
-            }
-            20
-        }
-        0x86dd => {
-            if total_len < 74 || p.len() < 74 {
-                return Err(Error::InvalidInput);
-            }
-            if p[14] >> 4 != 6 || p[20] != 6 || p[15] & 0x30 != 0 {
-                return Err(Error::Unsupported);
-            }
-            if usize::from(word(18)) != total_len - 54 {
-                return Err(Error::InvalidInput);
-            }
-            40
-        }
-        _ => return Err(Error::Unsupported),
-    };
-    let tcp = 14 + l3;
-    let l4 = usize::from(p[tcp + 12] >> 4) * 4;
-    if l4 < 20 || tcp + l4 > p.len() || tcp + l4 >= total_len || word(tcp + 16) != 0 {
-        return Err(Error::InvalidInput);
-    }
-    let flags = p[tcp + 13];
-    let allowed = ACK | if caps.allow_psh { PSH | FIN } else { 0 };
-    if p[tcp + 12] & 0x0f != 0 || flags & ACK == 0 || flags & !allowed != 0 || word(tcp + 18) != 0 {
-        return Err(Error::Unsupported);
-    }
-    options(&p[tcp + 20..tcp + l4])?;
-    let headers = tcp + l4;
-    let payload = total_len - headers;
-    let count = payload.div_ceil(mss);
-    // Ethernet pads frames shorter than 60 bytes (excluding FCS). Account for
-    // that too: especially small MSS must not evade the wire-work bound.
-    let wire = count.checked_sub(1).and_then(|full| {
-        full.checked_mul((headers + mss).max(60))
-            .and_then(|bytes| bytes.checked_add((headers + payload - full * mss).max(60)))
-    });
-    if payload == 0
-        || count > caps.max_segments
-        || wire.is_none_or(|w| w > caps.max_wire_bytes)
-        || l3 + l4 + mss.min(payload) > caps.local_ip_mtu as usize
-    {
-        return Err(Error::InvalidInput);
-    }
-    // Sequence space is modulo 2^32; the bounded payload cannot cover it twice.
-    Ok((l3 as u16, l4 as u16))
+    validate_tso_header(p, total_len, mss, caps, true)
 }
-
-const FIN: u8 = 0x01;
-const PSH: u8 = 0x08;
-const ACK: u8 = 0x10;
 
 // Whether the ethdev driver (rte_eth_dev_info driver_name) keeps PSH and FIN
 // on the last segment of a TSO mbuf only, as Linux tcp_gso_segment does: the
@@ -101,22 +27,6 @@ const ACK: u8 = 0x10;
 // Dpdk::tcp_segmentation_capabilities.
 pub(crate) fn psh_on_last_segment(driver: &str) -> bool {
     matches!(driver, "mlx5_pci" | "mlx5_auxiliary")
-}
-
-// Copied options must stay valid in every segment: timestamps and SACK do (one
-// TSval per burst, as Linux sends), but a TCP-MD5 (19) or TCP-AO (29) MAC covers
-// one segment's payload, so Linux disables GSO for such sockets.
-fn options(mut o: &[u8]) -> Result<(), Error> {
-    while let [kind, rest @ ..] = o {
-        o = match (kind, rest) {
-            (0, _) => return Ok(()),
-            (1, _) => rest,
-            (19 | 29, _) => return Err(Error::Unsupported),
-            (_, [len, ..]) if (2..=o.len()).contains(&usize::from(*len)) => &o[usize::from(*len)..],
-            _ => return Err(Error::InvalidInput),
-        };
-    }
-    Ok(())
 }
 
 #[cfg(test)]

@@ -23,7 +23,6 @@ use crate::{
         CqeDecompressor, ErrCqeInfo, MLX5_CQE_INIT_OP_OWN, RxCqeInfo, TxCqeInfo,
         apply_lro_header_fixup, cqe64_ptr_at,
     },
-    mem::{AlignedRegion, HugepagePolicy},
     prm::{CqeSize, InlineMode, MiniCqeResFormat},
     wqe::{
         DS_SIZE, MAX_WQE_DS, MLX5_OPC_MOD_WAIT_TIME, MLX5_OPCODE_ENHANCED_MPSW, MLX5_OPCODE_LSO,
@@ -34,133 +33,17 @@ use crate::{
     },
 };
 use ntcp_io::{
-    Payload, RX_BURST_MAX, RxFrame, RxFrameVtable, TcpSegmentationError, TransmitError, TxChunk,
-    TxChunkSource, TxChunkVtable, TxOutcome,
+    FreeIndexRing, Payload, RX_BURST_MAX, RxFrame, RxFrameVtable, TcpSegmentationError,
+    TransmitError, TxChunk, TxChunkSource, TxChunkVtable, TxOutcome,
+    mem::{AlignedRegion, HugepagePolicy},
 };
 use std::{
-    cell::UnsafeCell,
     io,
     num::NonZeroU16,
     ptr::{self, NonNull},
     slice,
     sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering, fence},
 };
-
-// ---------------------------------------------------------------------------
-// Lock-Free Bounded Vyukov MPMC Index Ring
-// ---------------------------------------------------------------------------
-
-struct IndexSlot {
-    seq: AtomicUsize,
-    val: UnsafeCell<u32>,
-}
-
-/// Lock-free bounded Vyukov MPMC ring storing `u32` buffer/chunk indices.
-pub(crate) struct FreeIndexRing {
-    mask: usize,
-    head: AtomicUsize,
-    tail: AtomicUsize,
-    slots: Box<[IndexSlot]>,
-}
-
-// SAFETY: slot payloads are synchronized by Vyukov per-slot Acquire/Release
-// sequence transitions.
-unsafe impl Send for FreeIndexRing {}
-unsafe impl Sync for FreeIndexRing {}
-
-impl FreeIndexRing {
-    pub(crate) fn new(min_capacity: usize) -> Self {
-        let cap = min_capacity.max(2).next_power_of_two();
-        let slots: Box<[IndexSlot]> = (0..cap)
-            .map(|i| IndexSlot {
-                seq: AtomicUsize::new(i),
-                val: UnsafeCell::new(0),
-            })
-            .collect();
-        Self {
-            mask: cap - 1,
-            head: AtomicUsize::new(0),
-            tail: AtomicUsize::new(0),
-            slots,
-        }
-    }
-
-    /// Pre-populate indices `0..count`.
-    pub(crate) fn populate_range(&self, count: u32) {
-        for idx in 0..count {
-            let ok = self.try_push(idx);
-            debug_assert!(ok, "FreeIndexRing capacity too small for initial populate");
-        }
-    }
-
-    #[inline]
-    pub(crate) fn try_push(&self, value: u32) -> bool {
-        let mut pos = self.tail.load(Ordering::Relaxed);
-        loop {
-            let slot = &self.slots[pos & self.mask];
-            let seq = slot.seq.load(Ordering::Acquire);
-            let diff = seq.wrapping_sub(pos) as isize;
-            if diff == 0 {
-                match self.tail.compare_exchange_weak(
-                    pos,
-                    pos.wrapping_add(1),
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(_) => {
-                        // SAFETY: we exclusively claimed this slot (`seq == pos`).
-                        unsafe { *slot.val.get() = value };
-                        slot.seq.store(pos.wrapping_add(1), Ordering::Release);
-                        return true;
-                    }
-                    Err(next) => pos = next,
-                }
-            } else if diff < 0 {
-                return false;
-            } else {
-                pos = self.tail.load(Ordering::Relaxed);
-            }
-        }
-    }
-
-    #[inline]
-    pub(crate) fn try_pop(&self) -> Option<u32> {
-        let mut pos = self.head.load(Ordering::Relaxed);
-        loop {
-            let slot = &self.slots[pos & self.mask];
-            let seq = slot.seq.load(Ordering::Acquire);
-            let diff = seq.wrapping_sub(pos.wrapping_add(1)) as isize;
-            if diff == 0 {
-                match self.head.compare_exchange_weak(
-                    pos,
-                    pos.wrapping_add(1),
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(_) => {
-                        // SAFETY: we exclusively claimed this slot (`seq == pos + 1`).
-                        let value = unsafe { *slot.val.get() };
-                        slot.seq
-                            .store(pos.wrapping_add(self.mask + 1), Ordering::Release);
-                        return Some(value);
-                    }
-                    Err(next) => pos = next,
-                }
-            } else if diff < 0 {
-                return None;
-            } else {
-                pos = self.head.load(Ordering::Relaxed);
-            }
-        }
-    }
-
-    #[inline]
-    pub(crate) fn approx_len(&self) -> usize {
-        let tail = self.tail.load(Ordering::Acquire);
-        let head = self.head.load(Ordering::Acquire);
-        tail.wrapping_sub(head).min(self.mask + 1)
-    }
-}
 
 // ---------------------------------------------------------------------------
 // 1. Completion Queue Ring (`CqRing`)

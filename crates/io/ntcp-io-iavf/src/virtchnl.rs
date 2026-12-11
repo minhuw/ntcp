@@ -1300,6 +1300,10 @@ pub fn rss_algorithm_to_wire(alg: RssAlgorithm) -> io::Result<u16> {
         RssAlgorithm::SimpleXor => Ok(RSS_ALG_XOR_ASYMMETRIC),
         RssAlgorithm::SymmetricToeplitz => Ok(RSS_ALG_TOEPLITZ_SYMMETRIC),
         RssAlgorithm::Other(3) => Ok(RSS_ALG_XOR_SYMMETRIC),
+        RssAlgorithm::SymmetricToeplitzSort => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "unsupported IAVF virtchnl RSS algorithm SymmetricToeplitzSort",
+        )),
         RssAlgorithm::Other(code) => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("unsupported IAVF virtchnl RSS algorithm code {code}"),

@@ -22,7 +22,11 @@ use ntcp_io::{
     TimestampCapabilities, TimestampPoint, TimestampSource, TransmitError, TransmitRequest,
     TransmitTime, TxChunkSource, TxCompletion, TxOutcome, TxPacket, TxPart,
     TxSchedulingCapabilities, TxSchedulingError, TxTimestampCompletion, TxTimestampRequest,
+    frames_same_tcp_flow, ipv4_frame_l3, tcp_frame_l3, transmit_error_to_io, transmit_error_to_seg,
+    validate_tso_header,
 };
+#[cfg(feature = "rx-poll-window")]
+use ntcp_io::monotonic_ns;
 use std::{
     collections::VecDeque,
     io,
@@ -239,22 +243,6 @@ struct PendingTxTimestamp {
     wqe_bb: u16,
     cookie: u64,
     cancelled: bool,
-}
-
-#[cfg(feature = "rx-poll-window")]
-#[inline]
-fn monotonic_ns() -> u64 {
-    let mut ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: `ts` is a valid writable `timespec`.
-    unsafe {
-        libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts);
-    }
-    (ts.tv_sec as u64)
-        .wrapping_mul(1_000_000_000)
-        .wrapping_add(ts.tv_nsec as u64)
 }
 
 fn err_cqe_to_io_error(dir: &str, err: ErrCqeInfo) -> io::Error {
@@ -1737,7 +1725,8 @@ impl PacketIo for Mlx5 {
         let caps = self
             .tcp_segmentation_capabilities()
             .ok_or(TcpSegmentationError::Unsupported)?;
-        let (l3, l4) = validate_tso_header(packet, packet.len(), request.segment_payload_len, caps)?;
+        let (l3, l4) =
+            validate_tso_header(packet, packet.len(), request.segment_payload_len, caps, true)?;
         let hdr_len = 14 + usize::from(l3) + usize::from(l4);
         let payload = &packet[hdr_len..];
         let lso_hdr = &packet[..hdr_len];
@@ -1798,7 +1787,13 @@ impl PacketIo for Mlx5 {
                 return Err(TransmitError::InvalidInput);
             }
             let (l3, l4) =
-                validate_tso_header(packet.header, total_len, seg.segment_payload_len, caps)?;
+                validate_tso_header(
+                    packet.header,
+                    total_len,
+                    seg.segment_payload_len,
+                    caps,
+                    true,
+                )?;
             let hdr_len = 14 + usize::from(l3) + usize::from(l4);
             let lso_hdr = &packet.header[..hdr_len];
             let extra_hdr = &packet.header[hdr_len..];
@@ -2196,175 +2191,9 @@ impl Mlx5 {
         {
             return false;
         }
-        let la = a.len() as usize;
-        let lb = b.len() as usize;
-        if la < 54 || lb < 54 {
-            return false;
-        }
         // SAFETY: both `a` and `b` live in `self.rx_prefetch` and hold DMA-completed bytes.
         let (fa, fb) = unsafe { (self.completion_bytes(a), self.completion_bytes(b)) };
-        let eth = [fa[12], fa[13]];
-        if eth != [fb[12], fb[13]] {
-            return false;
-        }
-        if eth == [0x08, 0x00] {
-            fa[14] == 0x45
-                && fb[14] == 0x45
-                && fa[23] == 6
-                && fb[23] == 6
-                && fa[34..38] == fb[34..38]
-                && fa[26..34] == fb[26..34]
-        } else if eth == [0x86, 0xdd] {
-            la >= 74
-                && lb >= 74
-                && fa[20] == 6
-                && fb[20] == 6
-                && fa[54..58] == fb[54..58]
-                && fa[22..54] == fb[22..54]
-        } else {
-            false
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Header & TSO Validation Helpers (matching `ntcp-io-dpdk` contract)
-// ---------------------------------------------------------------------------
-
-fn ipv4_frame_l3(header: &[u8], total_len: usize) -> Option<u16> {
-    let ip = header.get(14..)?;
-    if u16::from_be_bytes([header[12], header[13]]) != 0x0800 || (*ip.first()? >> 4) != 4 {
-        return None;
-    }
-    let l3 = u16::from(ip[0] & 0x0f) * 4;
-    (l3 >= 20 && ip.len() >= usize::from(l3) && total_len >= 14 + usize::from(l3)).then_some(l3)
-}
-
-fn tcp_frame_l3(header: &[u8], total_len: usize) -> Option<u16> {
-    let ip = header.get(14..)?;
-    let l3 = match (
-        u16::from_be_bytes([header[12], header[13]]),
-        ip.first()? >> 4,
-    ) {
-        (0x0800, 4) if *ip.get(9)? == 6 => u16::from(ip[0] & 0x0f) * 4,
-        (0x86dd, 6) if *ip.get(6)? == 6 => 40,
-        _ => return None,
-    };
-    (l3 >= 20
-        && ip.len() >= usize::from(l3) + 20
-        && total_len >= 14 + usize::from(l3) + 20)
-        .then_some(l3)
-}
-
-const TCP_FIN: u8 = 0x01;
-const TCP_PSH: u8 = 0x08;
-const TCP_ACK: u8 = 0x10;
-
-pub(crate) fn validate_tso_header(
-    p: &[u8],
-    total_len: usize,
-    mss: usize,
-    caps: TcpSegmentationCapabilities,
-) -> Result<(u16, u16), TcpSegmentationError> {
-    if total_len > caps.max_aggregate_len
-        || total_len < 54
-        || p.len() < 54
-        || p.len() > total_len
-        || mss == 0
-        || mss > usize::from(u16::MAX)
-    {
-        return Err(TcpSegmentationError::InvalidInput);
-    }
-    let word = |i: usize| u16::from_be_bytes([p[i], p[i + 1]]);
-    let l3 = match word(12) {
-        0x0800 => {
-            if p[14] != 0x45 || p[23] != 6 || (word(20) & !0x4000) != 0 || (p[15] & 3) != 0 {
-                return Err(TcpSegmentationError::Unsupported);
-            }
-            if usize::from(word(16)) != total_len - 14 || word(24) != 0 {
-                return Err(TcpSegmentationError::InvalidInput);
-            }
-            20usize
-        }
-        0x86dd => {
-            if total_len < 74 || p.len() < 74 {
-                return Err(TcpSegmentationError::InvalidInput);
-            }
-            if (p[14] >> 4) != 6 || p[20] != 6 || (p[15] & 0x30) != 0 {
-                return Err(TcpSegmentationError::Unsupported);
-            }
-            if usize::from(word(18)) != total_len - 54 {
-                return Err(TcpSegmentationError::InvalidInput);
-            }
-            40usize
-        }
-        _ => return Err(TcpSegmentationError::Unsupported),
-    };
-    let tcp = 14 + l3;
-    let l4 = usize::from(p[tcp + 12] >> 4) * 4;
-    if l4 < 20 || tcp + l4 > p.len() || tcp + l4 >= total_len || word(tcp + 16) != 0 {
-        return Err(TcpSegmentationError::InvalidInput);
-    }
-    let flags = p[tcp + 13];
-    let allowed = TCP_ACK | if caps.allow_psh { TCP_PSH | TCP_FIN } else { 0 };
-    if (p[tcp + 12] & 0x0f) != 0
-        || (flags & TCP_ACK) == 0
-        || (flags & !allowed) != 0
-        || word(tcp + 18) != 0
-    {
-        return Err(TcpSegmentationError::Unsupported);
-    }
-    validate_tso_tcp_options(&p[tcp + 20..tcp + l4])?;
-    let headers = tcp + l4;
-    let payload = total_len - headers;
-    let count = payload.div_ceil(mss);
-    let wire = count.checked_sub(1).and_then(|full| {
-        full.checked_mul((headers + mss).max(60))
-            .and_then(|bytes| bytes.checked_add((headers + payload - full * mss).max(60)))
-    });
-    if payload == 0
-        || count > caps.max_segments
-        || wire.is_none_or(|w| w > caps.max_wire_bytes)
-        || l3 + l4 + mss.min(payload) > caps.local_ip_mtu as usize
-    {
-        return Err(TcpSegmentationError::InvalidInput);
-    }
-    Ok((l3 as u16, l4 as u16))
-}
-
-fn validate_tso_tcp_options(mut o: &[u8]) -> Result<(), TcpSegmentationError> {
-    while let [kind, rest @ ..] = o {
-        o = match (kind, rest) {
-            (0, _) => return Ok(()),
-            (1, _) => rest,
-            // TCP-MD5 (19) and TCP-AO (29) authenticate per-segment payloads.
-            (19 | 29, _) => return Err(TcpSegmentationError::Unsupported),
-            (_, [len, ..]) if (2..=o.len()).contains(&usize::from(*len)) => {
-                &o[usize::from(*len)..]
-            }
-            _ => return Err(TcpSegmentationError::InvalidInput),
-        };
-    }
-    Ok(())
-}
-
-fn transmit_error_to_io(err: TransmitError) -> io::Error {
-    match err {
-        TransmitError::Unsupported => {
-            io::Error::new(io::ErrorKind::Unsupported, "mlx5 transmit unsupported")
-        }
-        TransmitError::InvalidInput => {
-            io::Error::new(io::ErrorKind::InvalidInput, "mlx5 invalid transmit input")
-        }
-        TransmitError::Other(e) => e,
-    }
-}
-
-fn transmit_error_to_seg(err: TransmitError) -> TcpSegmentationError {
-    match err {
-        TransmitError::Unsupported => TcpSegmentationError::Unsupported,
-        TransmitError::InvalidInput => TcpSegmentationError::InvalidInput,
-        TransmitError::Other(e) => TcpSegmentationError::Other(e),
+        frames_same_tcp_flow(fa, fb, true)
     }
 }
 

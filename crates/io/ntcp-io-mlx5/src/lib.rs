@@ -26,17 +26,19 @@ pub mod cqe;
 pub mod dr;
 pub mod ffi;
 pub mod host;
-pub mod mem;
 pub mod native;
 pub mod prm;
 pub mod ring;
 pub mod sysfs;
 pub mod wqe;
 
-pub use mem::{AlignedRegion, HUGEPAGE_SIZE_2M, HugepagePolicy, PAGE_SIZE_4K, PageBacking};
 pub use native::{Mlx5, Mlx5Config, RX_BURST_LEN, RxQueueKind, TX_TIMESTAMP_CAPACITY};
+pub use ntcp_io::mem::{
+    self, AlignedRegion, HUGEPAGE_SIZE_2M, HugepagePolicy, PAGE_SIZE_4K, PageBacking,
+};
 pub use ntcp_io::{
-    CalibrationError, ClockCalibration, ClockFit, MAX_CALIBRATION_WINDOW, bracketed_reading,
+    CalibrationError, ClockCalibration, ClockFit, MAX_CALIBRATION_WINDOW, Rss, RssAlgorithm,
+    bracketed_reading,
 };
 pub use prm::{HcaCapabilities, PrmError};
 
@@ -280,45 +282,6 @@ impl PortConfig {
             ));
         }
         Ok(())
-    }
-}
-
-/// RSS state of a port, matching `ntcp-io-dpdk`'s `Rss` contract.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Rss {
-    /// 40-byte Toeplitz hash key.
-    pub key: Vec<u8>,
-    /// Active hardware hash function.
-    pub algorithm: RssAlgorithm,
-    /// Unfragmented IPv4 TCP hashes over 4-tuple (src/dst IP + src/dst port).
-    pub ipv4_tcp: bool,
-    /// Other IPv4 hashes over src/dst IP.
-    pub ipv4: bool,
-    /// IPv4 fragments hash over src/dst IP.
-    pub ipv4_fragments: bool,
-    /// Redirection table mapping low hash bits to RX queue indices.
-    pub reta: Vec<u16>,
-}
-
-/// RSS hash function, matching `ntcp-io-dpdk`'s `RssAlgorithm`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RssAlgorithm {
-    Default,
-    Toeplitz,
-    SimpleXor,
-    SymmetricToeplitz,
-    Other(u32),
-}
-
-impl RssAlgorithm {
-    /// Convert a PRM `rx_hash_fn` + `rx_hash_symmetric` pair to [`RssAlgorithm`].
-    pub fn from_prm(rx_hash_fn: prm::RxHashFn, symmetric: bool) -> Self {
-        match (rx_hash_fn, symmetric) {
-            (prm::RxHashFn::Toeplitz, true) => Self::SymmetricToeplitz,
-            (prm::RxHashFn::Toeplitz, false) => Self::Toeplitz,
-            (prm::RxHashFn::InvertedXor8, _) => Self::SimpleXor,
-            (prm::RxHashFn::None, _) => Self::Default,
-        }
     }
 }
 
