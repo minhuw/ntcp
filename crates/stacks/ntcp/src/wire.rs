@@ -170,6 +170,9 @@ impl PseudoHeader {
         Ok((!verified).then(|| u64::from(self.sum) + len as u64))
     }
 
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.1
+    //# The checksum also covers a pseudo-header (Figure 2) conceptually prefixed to the TCP
+    //# header. The pseudo-header is 96 bits for IPv4 and 320 bits for IPv6.
     fn sum(self, len: u32) -> u32 {
         let sum = self.sum + (len & 0xffff) + (len >> 16);
         let sum = (sum & 0xffff) + (sum >> 16);
@@ -214,13 +217,6 @@ fn add_words(sum: u32, bytes: &[u8]) -> u32 {
 pub fn checksum(ip: IpMetadata, segment: &[u8]) -> Result<u16, WireError> {
     let sum = PseudoHeader::new(ip)?.checked_sum(segment.len())?;
     Ok(!(add_words(sum, segment) as u16))
-}
-
-//= https://www.rfc-editor.org/rfc/rfc9293#section-3.1
-//# The checksum also covers a pseudo-header (Figure 2) conceptually prefixed to the TCP
-//# header. The pseudo-header is 96 bits for IPv4 and 320 bits for IPv6.
-fn pseudo_header_sum(ip: IpMetadata, len: u32) -> Result<u32, WireError> {
-    Ok(PseudoHeader::new(ip)?.sum(len))
 }
 
 //= https://www.rfc-editor.org/rfc/rfc9293#section-3.2
@@ -610,6 +606,38 @@ pub(crate) fn encode_with(
     out: &mut [u8],
     partial: bool,
 ) -> Result<usize, WireError> {
+    encode_slice_with(ip, header, options, payload, payload.len(), out, partial, true)
+}
+
+#[cfg(test)]
+pub(crate) fn encode_stream(
+    pseudo_header: PseudoHeader,
+    ports: u32,
+    header: Header,
+    timestamps: Option<(u32, u32)>,
+    payload: &[u8],
+    out: &mut [u8],
+    partial: bool,
+) -> Result<usize, WireError> {
+    encode_stream_slice(
+        pseudo_header,
+        ports,
+        header,
+        timestamps,
+        payload,
+        payload.len(),
+        out,
+        partial,
+        true,
+    )
+}
+
+#[inline(always)]
+fn validate_and_prepare(
+    ip: IpMetadata,
+    header: Header,
+    options: &[u8],
+) -> Result<(PseudoHeader, u32, usize), WireError> {
     // An empty option list and the aligned Timestamp layout are valid on
     // every segment. Other layouts need the full option and SYN checks.
     if !options.is_empty() && !aligned_timestamp(options) {
@@ -621,61 +649,32 @@ pub(crate) fn encode_with(
     let pseudo = PseudoHeader::new(ip)?;
     let option_len = options.len().div_ceil(4) * 4;
     let ports = (u32::from(header.source_port) << 16) | u32::from(header.destination_port);
-    encode_segment(pseudo, ports, header, option_len, payload, out, partial, |area| {
-        let (encoded, padding) = area.split_at_mut(options.len());
-        encoded.copy_from_slice(options);
-        padding.fill(0);
-        None
-    })
+    Ok((pseudo, ports, option_len))
 }
 
-/// Encode established stream output with the already negotiated options.
-/// The aligned timestamp can be written directly into the TCP header.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn encode_stream(
-    pseudo_header: PseudoHeader,
-    ports: u32,
-    header: Header,
-    timestamps: Option<(u32, u32)>,
-    payload: &[u8],
-    out: &mut [u8],
-    partial: bool,
-) -> Result<usize, WireError> {
-    let option_len = if timestamps.is_some() { 12 } else { 0 };
-    encode_segment(pseudo_header, ports, header, option_len, payload, out, partial, |area| {
-        if let Some((value, echo)) = timestamps {
-            area[..4].copy_from_slice(&[1, 1, 8, 10]);
-            area[4..8].copy_from_slice(&value.to_be_bytes());
-            area[8..12].copy_from_slice(&echo.to_be_bytes());
-            Some(0x0101 + 0x080a + u64::from(value) + u64::from(echo))
-        } else {
-            Some(0)
-        }
-    })
+#[inline(always)]
+fn write_raw_options(options: &[u8], area: &mut [u8]) -> Option<u64> {
+    let (encoded, padding) = area.split_at_mut(options.len());
+    encoded.copy_from_slice(options);
+    padding.fill(0);
+    None
 }
 
-#[inline]
-#[allow(clippy::too_many_arguments)]
-fn encode_segment(
-    pseudo_header: PseudoHeader,
-    ports: u32,
-    header: Header,
-    option_len: usize,
-    payload: &[u8],
-    out: &mut [u8],
-    partial: bool,
-    write_options: impl FnOnce(&mut [u8]) -> Option<u64>,
-) -> Result<usize, WireError> {
-    let header_len = 20 + option_len;
-    let len = header_len
-        .checked_add(payload.len())
-        .ok_or(WireError::TooLong)?;
-    if len > pseudo_header.limit as usize {
-        return Err(WireError::TooLong);
+#[inline(always)]
+fn write_timestamp_option(timestamps: Option<(u32, u32)>, area: &mut [u8]) -> Option<u64> {
+    if let Some((value, echo)) = timestamps {
+        let option = &mut area[..12];
+        option[..4].copy_from_slice(&[1, 1, 8, 10]);
+        option[4..8].copy_from_slice(&value.to_be_bytes());
+        option[8..].copy_from_slice(&echo.to_be_bytes());
+        Some(0x0101 + 0x080a + u64::from(value) + u64::from(echo))
+    } else {
+        Some(0)
     }
-    if out.len() < len {
-        return Err(WireError::OutputTooSmall);
-    }
+}
+
+#[inline(always)]
+fn write_tcp_header(out: &mut [u8], ports: u32, header: Header, header_len: usize) {
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.1
     //# The content of the header beyond the End of Option List Option MUST
     //# be header padding of zeros (MUST-69).
@@ -689,311 +688,11 @@ fn encode_segment(
     out[13] = header.flags;
     out[14..16].copy_from_slice(&header.window.to_be_bytes());
     out[18..20].copy_from_slice(&header.urgent_pointer.to_be_bytes());
-    let option_sum = write_options(&mut out[20..header_len]);
-    out[header_len..len].copy_from_slice(payload);
-    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.1
-    //= reason=encode generates the checksum; parse rejects a nonzero checksum before exposing a segment.
-    //# The sender MUST generate it
-    //# (MUST-2) and the receiver MUST check it (MUST-3).
-    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.1
-    //# While computing the checksum, the checksum field itself is replaced with zeros.
-    let sum = if partial {
-        pseudo_header.sum(len as u32) as u16
-    } else if let Some(options) = option_sum {
-        // The TCP header is an even number of words. Sum the known
-        // header fields before folding with the immutable payload,
-        // without rereading the stores that constructed the header.
-        // Each 32-bit header field already represents the sum of its
-        // two 16-bit words modulo 65535, including the paired ports
-        // and the IPv6 pseudo-header's full length.
-        let fixed = pseudo_header.sum
-            + u32::from(u16::from_be_bytes([out[12], header.flags]))
-            + u32::from(header.window)
-            + u32::from(header.urgent_pointer);
-        let wide = u64::from(fixed)
-            + u64::from(ports)
-            + len as u64
-            + options
-            + u64::from(header.sequence)
-            + u64::from(header.acknowledgment);
-        ntcp_ip_common::checksum_with_sum(payload, wide)
-    } else {
-        out[16..18].fill(0);
-        !(add_words(pseudo_header.sum(len as u32), &out[..len]) as u16)
-    };
-    out[16..18].copy_from_slice(&sum.to_be_bytes());
-    Ok(len)
 }
 
-// The checksum field of a `len`-octet segment whose device completes the
-// checksum: the folded pseudo-header sum, which the device's one's
-// complement sum over the segment, this field included, completes.
-fn partial_checksum(ip: IpMetadata, len: usize) -> Result<u16, WireError> {
-    Ok(PseudoHeader::new(ip)?.checked_sum(len)? as u16)
-}
-
-/// Encode a TCP header while checksumming immutable payload slices in place.
-/// Returns header length only; no payload bytes are copied into `out`.
-pub fn encode_shared(
-    ip: IpMetadata,
-    header: Header,
-    options: &[u8],
-    payload: &[crate::Payload],
-    out: &mut [u8],
-) -> Result<usize, WireError> {
-    encode_shared_with(ip, header, options, payload, out, false)
-}
-
-/// `encode_shared`, `partial` as for `encode_with`.
-pub(crate) fn encode_shared_with(
-    ip: IpMetadata,
-    header: Header,
-    options: &[u8],
-    payload: &[crate::Payload],
-    out: &mut [u8],
-    partial: bool,
-) -> Result<usize, WireError> {
-    let payload_len = payload.iter().try_fold(0usize, |n, p| {
-        n.checked_add(p.len()).ok_or(WireError::TooLong)
-    })?;
-    let header_len = 20 + options.len().div_ceil(4) * 4;
-    let total = header_len
-        .checked_add(payload_len)
-        .ok_or(WireError::TooLong)?;
-    let len = checked_length(ip, total)?;
-    // The header alone, its checksum field set below.
-    let n = encode_with(ip, header, options, &[], out, true)?;
-    if partial {
-        out[16..18].copy_from_slice(&partial_checksum(ip, total)?.to_be_bytes());
-        return Ok(n);
-    }
-    out[16..18].fill(0);
-    let mut sum = pseudo_header_sum(ip, len)?;
-    // A word may straddle two slices: an odd slice's last octet waits for
-    // the next slice's first.
+fn sum_slices<'a>(mut sum: u32, slices: impl IntoIterator<Item = &'a [u8]>) -> u32 {
     let mut odd = None;
-    for mut bytes in core::iter::once(&out[..n]).chain(payload.iter().map(|p| p.as_slice())) {
-        if let Some(high) = odd
-            && let Some((&low, rest)) = bytes.split_first()
-        {
-            sum = add_words(sum, &[high, low]);
-            bytes = rest;
-            odd = None;
-        }
-        let even = bytes.len() & !1;
-        sum = add_words(sum, &bytes[..even]);
-        if let Some(&last) = bytes.get(even) {
-            odd = Some(last);
-        }
-    }
-    if let Some(high) = odd {
-        sum = add_words(sum, &[high]);
-    }
-    out[16..18].copy_from_slice(&(!(sum as u16)).to_be_bytes());
-    Ok(n)
-}
-
-/// Encode a TCP header (and optionally gather `payload` parts into `out`).
-///
-/// When `gather` is true, `out` must hold `header_len + payload_len` bytes and
-/// `payload` is copied after the header; returns `header_len + payload_len`.
-/// When `gather` is false, `out` need only hold `header_len` bytes; returns
-/// `header_len`. When `partial && !gather`, `payload` is not read at all (and
-/// may be empty).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn encode_parts_with(
-    ip: IpMetadata,
-    header: Header,
-    options: &[u8],
-    payload: &[TxPart<'_>],
-    payload_len: usize,
-    out: &mut [u8],
-    partial: bool,
-    gather: bool,
-) -> Result<usize, WireError> {
-    if !options.is_empty() && !aligned_timestamp(options) {
-        validate_output_options(header.flags, options)?;
-    }
-    let pseudo = PseudoHeader::new(ip)?;
-    let option_len = options.len().div_ceil(4) * 4;
-    let ports = (u32::from(header.source_port) << 16) | u32::from(header.destination_port);
-    encode_segment_parts(
-        pseudo,
-        ports,
-        header,
-        option_len,
-        payload,
-        payload_len,
-        out,
-        partial,
-        gather,
-        |area| {
-            let (encoded, padding) = area.split_at_mut(options.len());
-            encoded.copy_from_slice(options);
-            padding.fill(0);
-            None
-        },
-    )
-}
-
-/// Single-slice fast-path counterpart of `encode_parts_with`.
-#[inline]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn encode_slice_with(
-    ip: IpMetadata,
-    header: Header,
-    options: &[u8],
-    payload: &[u8],
-    payload_len: usize,
-    out: &mut [u8],
-    partial: bool,
-    gather: bool,
-) -> Result<usize, WireError> {
-    if !options.is_empty() && !aligned_timestamp(options) {
-        validate_output_options(header.flags, options)?;
-    }
-    let pseudo = PseudoHeader::new(ip)?;
-    let option_len = options.len().div_ceil(4) * 4;
-    let ports = (u32::from(header.source_port) << 16) | u32::from(header.destination_port);
-    encode_segment_slice(
-        pseudo,
-        ports,
-        header,
-        option_len,
-        payload,
-        payload_len,
-        out,
-        partial,
-        gather,
-        |area| {
-            let (encoded, padding) = area.split_at_mut(options.len());
-            encoded.copy_from_slice(options);
-            padding.fill(0);
-            None
-        },
-    )
-}
-
-/// Stream fast-path counterpart of `encode_slice_with` for established
-/// segments carrying no options or an aligned Timestamps option.
-// Keep the negotiated option and the caller's header fields available while
-// emitting the header, including when only the device checksum seed is needed.
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn encode_stream_slice(
-    pseudo_header: PseudoHeader,
-    ports: u32,
-    header: Header,
-    timestamps: Option<(u32, u32)>,
-    payload: &[u8],
-    payload_len: usize,
-    out: &mut [u8],
-    partial: bool,
-    gather: bool,
-) -> Result<usize, WireError> {
-    let option_len = if timestamps.is_some() { 12 } else { 0 };
-    encode_segment_slice(
-        pseudo_header,
-        ports,
-        header,
-        option_len,
-        payload,
-        payload_len,
-        out,
-        partial,
-        gather,
-        |area| {
-            if let Some((value, echo)) = timestamps {
-                // Check the whole option once before its three fixed-offset stores.
-                let option = &mut area[..12];
-                option[..4].copy_from_slice(&[1, 1, 8, 10]);
-                option[4..8].copy_from_slice(&value.to_be_bytes());
-                option[8..].copy_from_slice(&echo.to_be_bytes());
-                Some(0x0101 + 0x080a + u64::from(value) + u64::from(echo))
-            } else {
-                Some(0)
-            }
-        },
-    )
-}
-
-/// Stream fast-path counterpart of `encode_parts_with` for established
-/// segments carrying no options or an aligned Timestamps option.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn encode_stream_parts(
-    pseudo_header: PseudoHeader,
-    ports: u32,
-    header: Header,
-    timestamps: Option<(u32, u32)>,
-    payload: &[TxPart<'_>],
-    payload_len: usize,
-    out: &mut [u8],
-    partial: bool,
-    gather: bool,
-) -> Result<usize, WireError> {
-    let option_len = if timestamps.is_some() { 12 } else { 0 };
-    encode_segment_parts(
-        pseudo_header,
-        ports,
-        header,
-        option_len,
-        payload,
-        payload_len,
-        out,
-        partial,
-        gather,
-        |area| {
-            if let Some((value, echo)) = timestamps {
-                area[..4].copy_from_slice(&[1, 1, 8, 10]);
-                area[4..8].copy_from_slice(&value.to_be_bytes());
-                area[8..12].copy_from_slice(&echo.to_be_bytes());
-                Some(0x0101 + 0x080a + u64::from(value) + u64::from(echo))
-            } else {
-                Some(0)
-            }
-        },
-    )
-}
-
-/// Encode a TCP header and options with the checksum field zeroed, skipping
-/// checksum computation (used for TSO template headers). Returns header length.
-pub fn encode_header_zero_checksum(
-    ip: IpMetadata,
-    header: Header,
-    options: &[u8],
-    out: &mut [u8],
-) -> Result<usize, WireError> {
-    if !options.is_empty() && !aligned_timestamp(options) {
-        validate_output_options(header.flags, options)?;
-    }
-    let pseudo = PseudoHeader::new(ip)?;
-    let option_len = options.len().div_ceil(4) * 4;
-    let header_len = 20 + option_len;
-    if header_len > pseudo.limit as usize {
-        return Err(WireError::TooLong);
-    }
-    if out.len() < header_len {
-        return Err(WireError::OutputTooSmall);
-    }
-    let ports = (u32::from(header.source_port) << 16) | u32::from(header.destination_port);
-    out[..4].copy_from_slice(&ports.to_be_bytes());
-    out[4..8].copy_from_slice(&header.sequence.to_be_bytes());
-    out[8..12].copy_from_slice(&header.acknowledgment.to_be_bytes());
-    out[12] = ((header_len / 4) as u8) << 4;
-    out[13] = header.flags;
-    out[14..16].copy_from_slice(&header.window.to_be_bytes());
-    out[16..18].fill(0);
-    out[18..20].copy_from_slice(&header.urgent_pointer.to_be_bytes());
-    let (encoded, padding) = out[20..header_len].split_at_mut(options.len());
-    encoded.copy_from_slice(options);
-    padding.fill(0);
-    Ok(header_len)
-}
-
-fn sum_tx_parts(mut sum: u32, payload: &[TxPart<'_>]) -> u32 {
-    let mut odd = None;
-    for part in payload {
-        let mut bytes = part.bytes();
+    for mut bytes in slices {
         if let Some(high) = odd
             && let Some((&low, rest)) = bytes.split_first()
         {
@@ -1023,14 +722,81 @@ fn fold_wide(wide: u64) -> u32 {
     (folded & 0xffff) + (folded >> 16)
 }
 
-#[inline]
+trait SegmentPayload {
+    fn debug_len(&self) -> usize;
+    fn checksum_with_wide(&self, wide: u64) -> u16;
+    fn checksum_with_header(&self, header_sum: u32) -> u16;
+    fn copy_into(&self, dst: &mut [u8]);
+}
+
+impl SegmentPayload for &[u8] {
+    #[inline(always)]
+    fn debug_len(&self) -> usize {
+        self.len()
+    }
+    #[inline(always)]
+    fn checksum_with_wide(&self, wide: u64) -> u16 {
+        if self.is_empty() {
+            !(fold_wide(wide) as u16)
+        } else {
+            ntcp_ip_common::checksum_with_sum(self, wide)
+        }
+    }
+    #[inline(always)]
+    fn checksum_with_header(&self, header_sum: u32) -> u16 {
+        if self.is_empty() {
+            !(header_sum as u16)
+        } else {
+            ntcp_ip_common::checksum_with_sum(self, u64::from(header_sum))
+        }
+    }
+    #[inline(always)]
+    fn copy_into(&self, dst: &mut [u8]) {
+        dst.copy_from_slice(self);
+    }
+}
+
+impl SegmentPayload for &[TxPart<'_>] {
+    #[inline(always)]
+    fn debug_len(&self) -> usize {
+        self.iter().map(TxPart::len).sum()
+    }
+    #[inline(always)]
+    fn checksum_with_wide(&self, wide: u64) -> u16 {
+        match *self {
+            [] => !(fold_wide(wide) as u16),
+            [only] => ntcp_ip_common::checksum_with_sum(only.bytes(), wide),
+            many => !(sum_slices(fold_wide(wide), many.iter().map(TxPart::bytes)) as u16),
+        }
+    }
+    #[inline(always)]
+    fn checksum_with_header(&self, header_sum: u32) -> u16 {
+        match *self {
+            [] => !(header_sum as u16),
+            [only] => ntcp_ip_common::checksum_with_sum(only.bytes(), u64::from(header_sum)),
+            many => !(sum_slices(header_sum, many.iter().map(TxPart::bytes)) as u16),
+        }
+    }
+    #[inline(always)]
+    fn copy_into(&self, dst: &mut [u8]) {
+        let mut at = 0;
+        for part in *self {
+            let bytes = part.bytes();
+            dst[at..at + bytes.len()].copy_from_slice(bytes);
+            at += bytes.len();
+        }
+        debug_assert_eq!(at, dst.len());
+    }
+}
+
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn encode_segment_parts(
+fn encode_segment_inner<P: SegmentPayload>(
     pseudo_header: PseudoHeader,
     ports: u32,
     header: Header,
     option_len: usize,
-    payload: &[TxPart<'_>],
+    payload: P,
     payload_len: usize,
     out: &mut [u8],
     partial: bool,
@@ -1049,18 +815,17 @@ fn encode_segment_parts(
         return Err(WireError::OutputTooSmall);
     }
     debug_assert!(
-        (partial && !gather)
-            || payload.iter().map(TxPart::len).sum::<usize>() == payload_len,
-        "TxPart payload length mismatch"
+        (partial && !gather) || payload.debug_len() == payload_len,
+        "payload length mismatch"
     );
-    out[..4].copy_from_slice(&ports.to_be_bytes());
-    out[4..8].copy_from_slice(&header.sequence.to_be_bytes());
-    out[8..12].copy_from_slice(&header.acknowledgment.to_be_bytes());
-    out[12] = ((header_len / 4) as u8) << 4;
-    out[13] = header.flags;
-    out[14..16].copy_from_slice(&header.window.to_be_bytes());
-    out[18..20].copy_from_slice(&header.urgent_pointer.to_be_bytes());
+    write_tcp_header(out, ports, header, header_len);
     let option_sum = write_options(&mut out[20..header_len]);
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.1
+    //= reason=encode generates the checksum; parse rejects a nonzero checksum before exposing a segment.
+    //# The sender MUST generate it
+    //# (MUST-2) and the receiver MUST check it (MUST-3).
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.1
+    //# While computing the checksum, the checksum field itself is replaced with zeros.
     let sum = if partial {
         pseudo_header.sum(total as u32) as u16
     } else if let Some(options) = option_sum {
@@ -1074,106 +839,203 @@ fn encode_segment_parts(
             + options
             + u64::from(header.sequence)
             + u64::from(header.acknowledgment);
-        match payload {
-            [] => !(fold_wide(wide) as u16),
-            [only] => ntcp_ip_common::checksum_with_sum(only.bytes(), wide),
-            many => !(sum_tx_parts(fold_wide(wide), many) as u16),
-        }
+        payload.checksum_with_wide(wide)
     } else {
         out[16..18].fill(0);
         let header_sum = add_words(pseudo_header.sum(total as u32), &out[..header_len]);
-        match payload {
-            [] => !(header_sum as u16),
-            [only] => ntcp_ip_common::checksum_with_sum(only.bytes(), u64::from(header_sum)),
-            many => !(sum_tx_parts(header_sum, many) as u16),
-        }
+        payload.checksum_with_header(header_sum)
     };
     out[16..18].copy_from_slice(&sum.to_be_bytes());
     if gather {
-        let mut at = header_len;
-        for part in payload {
-            let bytes = part.bytes();
-            out[at..at + bytes.len()].copy_from_slice(bytes);
-            at += bytes.len();
-        }
-        debug_assert_eq!(at, total);
+        payload.copy_into(&mut out[header_len..total]);
         Ok(total)
     } else {
         Ok(header_len)
     }
 }
 
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn encode_segment_slice(
-    pseudo_header: PseudoHeader,
-    ports: u32,
+/// Encode a TCP header while checksumming immutable payload slices in place.
+/// Returns header length only; no payload bytes are copied into `out`.
+pub fn encode_shared(
+    ip: IpMetadata,
     header: Header,
-    option_len: usize,
+    options: &[u8],
+    payload: &[crate::Payload],
+    out: &mut [u8],
+) -> Result<usize, WireError> {
+    encode_shared_with(ip, header, options, payload, out, false)
+}
+
+/// `encode_shared`, `partial` as for `encode_with`.
+pub(crate) fn encode_shared_with(
+    ip: IpMetadata,
+    header: Header,
+    options: &[u8],
+    payload: &[crate::Payload],
+    out: &mut [u8],
+    partial: bool,
+) -> Result<usize, WireError> {
+    let payload_len = payload.iter().try_fold(0usize, |n, p| {
+        n.checked_add(p.len()).ok_or(WireError::TooLong)
+    })?;
+    let (pseudo, ports, option_len) = validate_and_prepare(ip, header, options)?;
+    let header_len = 20 + option_len;
+    let total = header_len
+        .checked_add(payload_len)
+        .ok_or(WireError::TooLong)?;
+    if total > pseudo.limit as usize {
+        return Err(WireError::TooLong);
+    }
+    if out.len() < header_len {
+        return Err(WireError::OutputTooSmall);
+    }
+    write_tcp_header(out, ports, header, header_len);
+    write_raw_options(options, &mut out[20..header_len]);
+    let sum = if partial {
+        pseudo.sum(total as u32) as u16
+    } else {
+        out[16..18].fill(0);
+        let header_sum = add_words(pseudo.sum(total as u32), &out[..header_len]);
+        !(sum_slices(header_sum, payload.iter().map(crate::Payload::as_slice)) as u16)
+    };
+    out[16..18].copy_from_slice(&sum.to_be_bytes());
+    Ok(header_len)
+}
+
+/// Encode a TCP header (and optionally gather `payload` parts into `out`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_parts_with(
+    ip: IpMetadata,
+    header: Header,
+    options: &[u8],
+    payload: &[TxPart<'_>],
+    payload_len: usize,
+    out: &mut [u8],
+    partial: bool,
+    gather: bool,
+) -> Result<usize, WireError> {
+    let (pseudo, ports, option_len) = validate_and_prepare(ip, header, options)?;
+    encode_segment_inner(
+        pseudo,
+        ports,
+        header,
+        option_len,
+        payload,
+        payload_len,
+        out,
+        partial,
+        gather,
+        |area| write_raw_options(options, area),
+    )
+}
+
+/// Single-slice fast-path counterpart of `encode_parts_with`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_slice_with(
+    ip: IpMetadata,
+    header: Header,
+    options: &[u8],
     payload: &[u8],
     payload_len: usize,
     out: &mut [u8],
     partial: bool,
     gather: bool,
-    write_options: impl FnOnce(&mut [u8]) -> Option<u64>,
 ) -> Result<usize, WireError> {
+    let (pseudo, ports, option_len) = validate_and_prepare(ip, header, options)?;
+    encode_segment_inner(
+        pseudo,
+        ports,
+        header,
+        option_len,
+        payload,
+        payload_len,
+        out,
+        partial,
+        gather,
+        |area| write_raw_options(options, area),
+    )
+}
+
+/// Stream fast-path counterpart of `encode_slice_with` for established
+/// segments carrying no options or an aligned Timestamps option.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_stream_slice(
+    pseudo_header: PseudoHeader,
+    ports: u32,
+    header: Header,
+    timestamps: Option<(u32, u32)>,
+    payload: &[u8],
+    payload_len: usize,
+    out: &mut [u8],
+    partial: bool,
+    gather: bool,
+) -> Result<usize, WireError> {
+    let option_len = if timestamps.is_some() { 12 } else { 0 };
+    encode_segment_inner(
+        pseudo_header,
+        ports,
+        header,
+        option_len,
+        payload,
+        payload_len,
+        out,
+        partial,
+        gather,
+        |area| write_timestamp_option(timestamps, area),
+    )
+}
+
+/// Stream fast-path counterpart of `encode_parts_with` for established
+/// segments carrying no options or an aligned Timestamps option.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_stream_parts(
+    pseudo_header: PseudoHeader,
+    ports: u32,
+    header: Header,
+    timestamps: Option<(u32, u32)>,
+    payload: &[TxPart<'_>],
+    payload_len: usize,
+    out: &mut [u8],
+    partial: bool,
+    gather: bool,
+) -> Result<usize, WireError> {
+    let option_len = if timestamps.is_some() { 12 } else { 0 };
+    encode_segment_inner(
+        pseudo_header,
+        ports,
+        header,
+        option_len,
+        payload,
+        payload_len,
+        out,
+        partial,
+        gather,
+        |area| write_timestamp_option(timestamps, area),
+    )
+}
+
+/// Encode a TCP header and options with the checksum field zeroed, skipping
+/// checksum computation (used for TSO template headers). Returns header length.
+pub fn encode_header_zero_checksum(
+    ip: IpMetadata,
+    header: Header,
+    options: &[u8],
+    out: &mut [u8],
+) -> Result<usize, WireError> {
+    let (pseudo, ports, option_len) = validate_and_prepare(ip, header, options)?;
     let header_len = 20 + option_len;
-    let total = header_len
-        .checked_add(payload_len)
-        .ok_or(WireError::TooLong)?;
-    if total > pseudo_header.limit as usize {
+    if header_len > pseudo.limit as usize {
         return Err(WireError::TooLong);
     }
-    let required = if gather { total } else { header_len };
-    if out.len() < required {
+    if out.len() < header_len {
         return Err(WireError::OutputTooSmall);
     }
-    debug_assert!(
-        (partial && !gather) || payload.len() == payload_len,
-        "slice payload length mismatch"
-    );
-    out[..4].copy_from_slice(&ports.to_be_bytes());
-    out[4..8].copy_from_slice(&header.sequence.to_be_bytes());
-    out[8..12].copy_from_slice(&header.acknowledgment.to_be_bytes());
-    out[12] = ((header_len / 4) as u8) << 4;
-    out[13] = header.flags;
-    out[14..16].copy_from_slice(&header.window.to_be_bytes());
-    out[18..20].copy_from_slice(&header.urgent_pointer.to_be_bytes());
-    let option_sum = write_options(&mut out[20..header_len]);
-    let sum = if partial {
-        pseudo_header.sum(total as u32) as u16
-    } else if let Some(options) = option_sum {
-        let fixed = pseudo_header.sum
-            + u32::from(u16::from_be_bytes([out[12], header.flags]))
-            + u32::from(header.window)
-            + u32::from(header.urgent_pointer);
-        let wide = u64::from(fixed)
-            + u64::from(ports)
-            + total as u64
-            + options
-            + u64::from(header.sequence)
-            + u64::from(header.acknowledgment);
-        if payload.is_empty() {
-            !(fold_wide(wide) as u16)
-        } else {
-            ntcp_ip_common::checksum_with_sum(payload, wide)
-        }
-    } else {
-        out[16..18].fill(0);
-        let header_sum = add_words(pseudo_header.sum(total as u32), &out[..header_len]);
-        if payload.is_empty() {
-            !(header_sum as u16)
-        } else {
-            ntcp_ip_common::checksum_with_sum(payload, u64::from(header_sum))
-        }
-    };
-    out[16..18].copy_from_slice(&sum.to_be_bytes());
-    if gather {
-        out[header_len..total].copy_from_slice(payload);
-        Ok(total)
-    } else {
-        Ok(header_len)
-    }
+    write_tcp_header(out, ports, header, header_len);
+    out[16..18].fill(0);
+    write_raw_options(options, &mut out[20..header_len]);
+    Ok(header_len)
 }
 
 #[cfg(test)]
@@ -1256,7 +1118,7 @@ mod tests {
                 encode(ip, header(), &options, &data, &mut full).unwrap();
                 let mut partial = vec![0; 32 + len];
                 encode_with(ip, header(), &options, &data, &mut partial, true).unwrap();
-                let pseudo = pseudo_header_sum(ip, partial.len() as u32).unwrap() as u16;
+                let pseudo = PseudoHeader::new(ip).unwrap().sum(partial.len() as u32) as u16;
                 assert_eq!(partial[16..18], pseudo.to_be_bytes());
                 assert_eq!(parse(ip, &partial).err(), Some(WireError::InvalidChecksum));
                 let mut shared = vec![0; 32];

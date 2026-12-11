@@ -15,8 +15,6 @@ pub use ntcp_buffer::{Payload, RxFrame, TxChunkSource, TxPacket, TxPart};
 mod allocation_tests;
 mod buffer;
 mod buffer_sizes;
-// Unwired until the connection receives into it (stage 1 C3).
-#[cfg_attr(not(test), allow(dead_code))]
 mod rx_queue;
 pub use buffer_sizes::{BufferSizes, Buffers};
 mod connection;
@@ -89,8 +87,8 @@ pub use fast_path::{
     FAST_PATH_PEER_SCALE_MASK, FAST_PATH_PEER_SCALE_SHIFT, FAST_PATH_STATE_MASK, FAST_PATH_STATE_SHIFT,
     FastPathCoreConnState, FastPathDemuxKey, FastPathExitReason, FastPathExtractedFlight, FastPathFlightSlice,
     FastPathGraduateRejectReason, FastPathMultiTxPrepared, FastPathPipeAckPrepared, FastPathPipeRxOutcome,
-    FastPathPipeTxOutcome, FastPathPipeTxPrepared, FastPathRxFallbackReason, FastPathRxOutcome, FastPathSlowSync,
-    FastPathTxFallbackReason, FastPathTxLimits, FastPathTxOutcome,
+    FastPathPipeTxOutcome, FastPathPipeTxPrepared, FastPathRxFallbackReason, FastPathSlowSync,
+    FastPathTxFallbackReason, FastPathTxLimits,
 };
 mod sack;
 mod schedule;

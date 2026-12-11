@@ -13,7 +13,6 @@ use crate::{
         ConnectionConfig, Instant, PAWS_RECENT_EXPIRY_US, PEER_TS_RECENT_IDLE_US, ScopedTuple,
     },
     seq::Seq,
-    wheel::{TimerLink, TimerLinks, Wheel},
     wire::{ACK, FIN, Header, RST, SYN, Segment, URG},
 };
 
@@ -371,8 +370,8 @@ struct Entry {
     hash: u64,
     // The next record in its bucket's chain.
     next: u32,
-    // Its place in the owner's timer wheel.
-    timer: TimerLink,
+    // Its place in the sorted TIME-WAIT expiry FIFO.
+    timer: Links,
     output: Links,
     queued: bool,
 }
@@ -434,6 +433,48 @@ fn output(entry: &mut Entry) -> &mut Links {
     &mut entry.output
 }
 
+fn timer_links(entry: &mut Entry) -> &mut Links {
+    &mut entry.timer
+}
+
+// Link `index` into the sorted TIME-WAIT expiry list: O(1) tail append in the
+// common monotonic 2*MSL case, with backward walk only when a long-held
+// TIME-WAIT connection is released later with an earlier deadline.
+fn link_timer(entries: &mut [Stored], ends: &mut Ends, index: u32, deadline: Instant) {
+    let Some(last) = ends.last else {
+        link(entries, ends, index, timer_links);
+        return;
+    };
+    if entries[last as usize].as_ref().unwrap()[0].record.deadline <= deadline {
+        link(entries, ends, index, timer_links);
+        return;
+    }
+    let mut after = last;
+    loop {
+        let prev = entries[after as usize].as_ref().unwrap()[0].timer.previous;
+        if prev == NONE {
+            // Insert before `after` at head.
+            *timer_links(at(entries, index)) = Links {
+                previous: NONE,
+                next: after,
+            };
+            timer_links(at(entries, after)).previous = index;
+            ends.first = Some(index);
+            return;
+        }
+        if entries[prev as usize].as_ref().unwrap()[0].record.deadline <= deadline {
+            *timer_links(at(entries, index)) = Links {
+                previous: prev,
+                next: after,
+            };
+            timer_links(at(entries, prev)).next = index;
+            timer_links(at(entries, after)).previous = index;
+            return;
+        }
+        after = prev;
+    }
+}
+
 /// The TIME-WAIT records, at most `limit` (Linux's tcp_max_tw_buckets),
 /// each allocated when it is stored, as Linux allocates an
 /// inet_timewait_sock. They are found through chains from buckets of the
@@ -460,15 +501,10 @@ pub(crate) struct TimeWaitTable {
     // bucket: a port stays bound while one of its tuples is in TIME-WAIT.
     // Pages of PORT_PAGE ports, empty until a record uses one of them.
     ports: Vec<Box<[u32]>>,
+    timers: Ends,
     output: Ends,
     len: usize,
     limit: usize,
-}
-
-impl TimerLinks for TimeWaitTable {
-    fn timer(&mut self, id: u32) -> &mut TimerLink {
-        &mut at(&mut self.entries, id).timer
-    }
 }
 
 const MIN_BUCKETS: usize = 16;
@@ -487,6 +523,7 @@ impl TimeWaitTable {
             previous: Vec::new(),
             moving: 0,
             ports: Vec::new(),
+            timers: Ends::default(),
             output: Ends::default(),
             len: 0,
             limit,
@@ -632,10 +669,9 @@ impl TimeWaitTable {
         &mut self.ports[port / PORT_PAGE][port % PORT_PAGE]
     }
 
-    /// Store `record` mapped under `hash`, its timer filed in `wheel` for
-    /// its deadline. False at the bound, when storage cannot grow, or when
-    /// its chain is full.
-    pub(crate) fn insert(&mut self, hash: u64, record: Record, wheel: &mut Wheel) -> bool {
+    /// Store `record` mapped under `hash`, linked into the sorted expiry FIFO.
+    /// False at the bound, when storage cannot grow, or when its chain is full.
+    pub(crate) fn insert(&mut self, hash: u64, record: Record) -> bool {
         let port = record.tuple.tuple.local.port();
         if self.len >= self.limit || !self.grow() || !self.page(port) {
             return false;
@@ -657,11 +693,12 @@ impl TimeWaitTable {
         {
             return false;
         }
+        let deadline = record.deadline;
         let Some(stored) = allocate(Entry {
             record,
             hash,
             next: self.buckets[bucket],
-            timer: TimerLink::UNLINKED,
+            timer: UNLINKED,
             output: UNLINKED,
             queued: false,
         }) else {
@@ -673,16 +710,16 @@ impl TimeWaitTable {
         });
         self.entries[index as usize] = Some(stored);
         self.buckets[bucket] = index;
-        wheel.arm(self, index, record.deadline);
+        link_timer(&mut self.entries, &mut self.timers, index, deadline);
         *self.port(port) += 1;
         self.len += 1;
         true
     }
 
-    pub(crate) fn remove(&mut self, index: u32, wheel: &mut Wheel) -> Record {
+    pub(crate) fn remove(&mut self, index: u32) -> Record {
         self.unmap(index);
         self.dequeue(index);
-        wheel.cancel(self, index);
+        unlink(&mut self.entries, &mut self.timers, index, timer_links);
         let [entry] = *self.entries[index as usize].take().unwrap();
         *self.port(entry.record.tuple.tuple.local.port()) -= 1;
         self.free.push(index);
@@ -705,13 +742,12 @@ impl TimeWaitTable {
         &mut at(&mut self.entries, index).record
     }
 
-    // After `record_mut` changed the timer or owed output. A restarted
-    // timer only moves later, so its filing stays (the wheel's lazy re-arm):
-    // when its bucket expires, `refile` files it for the new deadline.
-    pub(crate) fn update(&mut self, index: u32, restarted: bool, wheel: &mut Wheel) {
+    // After `record_mut` changed the timer or owed output.
+    pub(crate) fn update(&mut self, index: u32, restarted: bool) {
         if restarted {
             let deadline = self.record(index).deadline;
-            wheel.arm(self, index, deadline);
+            unlink(&mut self.entries, &mut self.timers, index, timer_links);
+            link_timer(&mut self.entries, &mut self.timers, index, deadline);
         }
         let entry = at(&mut self.entries, index);
         if entry.record.owes_output() && !entry.queued {
@@ -729,12 +765,16 @@ impl TimeWaitTable {
         }
     }
 
-    // The timer of the record at `index` ran before its deadline, which a
-    // restart moved later: file it again for that deadline.
-    pub(crate) fn refile(&mut self, index: u32, wheel: &mut Wheel) {
-        let deadline = self.record(index).deadline;
-        wheel.cancel(self, index);
-        wheel.arm(self, index, deadline);
+    #[inline]
+    pub(crate) fn next_expiry(&self) -> Option<Instant> {
+        self.timers.first.map(|index| self.entry(index).record.deadline)
+    }
+
+    #[inline]
+    pub(crate) fn due(&self, now: Instant) -> Option<(u32, Instant)> {
+        let index = self.timers.first?;
+        let deadline = self.entry(index).record.deadline;
+        (deadline <= now).then_some((index, deadline))
     }
 
     pub(crate) fn first_output(&self) -> Option<u32> {
@@ -812,19 +852,28 @@ mod tests {
         x ^ (x >> 31)
     }
 
-    fn wheel() -> Wheel {
-        Wheel::new(crate::TimerWheel::Internet.geometry(1_000_000).unwrap()).unwrap()
-    }
-
-    // Every stored record is found, in one chain, and the counts agree;
-    // every record's timer is filed, never before its deadline.
-    fn check(table: &mut TimeWaitTable, wheel: &Wheel, model: &BTreeMap<u32, (u64, u32)>) {
+    // Every stored record is found, in one chain, sorted in the timer FIFO, and the counts agree.
+    fn check(table: &mut TimeWaitTable, model: &BTreeMap<u32, (u64, u32)>) {
         assert_eq!(table.len(), model.len());
-        wheel.check(table, model.values().map(|&(_, index)| index));
-        for &(_, index) in model.values() {
-            let filed = wheel.filed(&table.entry(index).timer).unwrap();
-            assert!(filed >= table.record(index).deadline);
+        let mut prev = NONE;
+        let mut prev_deadline = 0;
+        let mut cur = table.timers.first;
+        let mut timed = 0;
+        while let Some(index) = cur {
+            let entry = table.entry(index);
+            assert_eq!(entry.timer.previous, prev);
+            assert!(entry.record.deadline >= prev_deadline);
+            prev_deadline = entry.record.deadline;
+            prev = index;
+            timed += 1;
+            cur = (entry.timer.next != NONE).then_some(entry.timer.next);
         }
+        assert_eq!(timed, model.len());
+        assert_eq!(table.timers.last, (prev != NONE).then_some(prev));
+        assert_eq!(
+            table.next_expiry(),
+            model.values().map(|&(_, i)| table.record(i).deadline).min()
+        );
         assert_eq!(table.indices().count(), model.len());
         for (&peer, &(hash, index)) in model {
             let tuple = table.record(index).tuple;
@@ -876,7 +925,6 @@ mod tests {
     #[test]
     fn records_are_found_while_the_buckets_double() {
         for limit in [1, 5, 16, 100, 3000] {
-            let mut wheel = wheel();
             let mut table = TimeWaitTable::new(limit);
             let mut model = BTreeMap::new();
             let mut colliding = 0;
@@ -886,23 +934,21 @@ mod tests {
                 let peer = (roll % (limit as u64 * 2)) as u32;
                 if let Some((hash, index)) = model.remove(&peer) {
                     colliding -= usize::from(hash & 0xf_ffff == 5);
-                    let removed = table.remove(index, &mut wheel);
+                    let removed = table.remove(index);
                     assert_eq!(
                         removed.tuple,
                         record(peer, removed.tuple.tuple.local.port(), 0).tuple
                     );
                 } else {
-                    // Some hashes share their low bits, as a chain of
-                    // every size has them all.
                     let hash = if roll & 3 == 0 && colliding < 32 {
                         colliding += 1;
                         (roll >> 40) << 20 | 5
                     } else {
                         mix(u64::from(peer)) | 0x8_0000
                     };
-                    let record = record(peer, 1000 + (peer % 8) as u16, roll >> 48);
+                    let record = record(peer, 1000 + (peer % 8) as u16, step + (roll & 31));
                     assert_eq!(
-                        table.insert(hash, record, &mut wheel),
+                        table.insert(hash, record),
                         model.len() < limit,
                         "limit {limit} step {step}"
                     );
@@ -916,10 +962,10 @@ mod tests {
                 peak = peak.max(model.len());
                 assert!(table.buckets.len() <= (2 * peak).max(MIN_BUCKETS));
                 if limit <= 100 || step % 101 == 0 {
-                    check(&mut table, &wheel, &model);
+                    check(&mut table, &model);
                 }
             }
-            check(&mut table, &wheel, &model);
+            check(&mut table, &model);
         }
     }
 
@@ -927,49 +973,45 @@ mod tests {
     // still stored.
     #[test]
     fn a_full_chain_refuses_a_record() {
-        let mut wheel = wheel();
         let mut table = TimeWaitTable::new(1000);
         let mut model = BTreeMap::new();
         for peer in 0..CHAIN as u32 {
-            assert!(table.insert(9, record(peer, 1000, 1), &mut wheel));
+            assert!(table.insert(9, record(peer, 1000, 1)));
             model.insert(
                 peer,
                 (9, table.find(9, record(peer, 1000, 1).tuple).unwrap()),
             );
         }
-        assert!(!table.insert(9, record(500, 1000, 1), &mut wheel));
-        assert!(table.insert(10, record(501, 1001, 1), &mut wheel));
+        assert!(!table.insert(9, record(500, 1000, 1)));
+        assert!(table.insert(10, record(501, 1001, 1)));
         model.insert(
             501,
             (10, table.find(10, record(501, 1001, 1).tuple).unwrap()),
         );
-        check(&mut table, &wheel, &model);
+        check(&mut table, &model);
         let (_, index) = model.remove(&3).unwrap();
-        table.remove(index, &mut wheel);
-        assert!(table.insert(9, record(500, 1000, 1), &mut wheel));
+        table.remove(index);
+        assert!(table.insert(9, record(500, 1000, 1)));
         model.insert(500, (9, table.find(9, record(500, 1000, 1).tuple).unwrap()));
-        check(&mut table, &wheel, &model);
+        check(&mut table, &model);
     }
 
     // A record whose storage cannot be allocated is not stored, and the
     // table stays as it was.
     #[test]
     fn a_failed_allocation_stores_nothing() {
-        let mut wheel = wheel();
         let mut table = TimeWaitTable::new(1000);
         let mut model = BTreeMap::new();
         for peer in 0..200u32 {
             let hash = mix(u64::from(peer));
             let record = record(peer, 1000 + (peer % 8) as u16, u64::from(peer));
             let mut failure = 0;
-            while !crate::allocation_tests::fail_after(failure, || {
-                table.insert(hash, record, &mut wheel)
-            }) {
-                check(&mut table, &wheel, &model);
+            while !crate::allocation_tests::fail_after(failure, || table.insert(hash, record)) {
+                check(&mut table, &model);
                 failure += 1;
             }
             model.insert(peer, (hash, table.find(hash, record.tuple).unwrap()));
-            check(&mut table, &wheel, &model);
+            check(&mut table, &model);
         }
     }
 }

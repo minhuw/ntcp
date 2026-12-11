@@ -2187,8 +2187,6 @@ pub struct Endpoint {
     timer_turn: TimerTurn,
     // The owner's timer wheel geometry: how far ahead a timer may be set.
     timer_wheel: crate::TimerWheelGeometry,
-    // The owner's timer wheel: TIME-WAIT records' timers.
-    wheel: crate::wheel::Wheel,
     reclaimed: u64,
     // The last `max_connections` reclaimed connections, the one counted
     // `n` (from 0) at `n % max_connections`: `reclaimed_since`.
@@ -2543,12 +2541,6 @@ impl Endpoint {
             },
             timer_turn: TimerTurn::Outside,
             timer_wheel: config.timer_wheel_geometry()?,
-            wheel: {
-                let mut wheel = crate::wheel::Wheel::new(config.timer_wheel_geometry()?)
-                    .map_err(|_| Error::NoMemory)?;
-                wheel.forward(now);
-                wheel
-            },
             reclaimed: 0,
             reclaims,
             listen_overflows: 0,
@@ -5055,14 +5047,13 @@ impl Endpoint {
 
     // The one place TIME-WAIT records are stored.
     fn insert_time_wait(&mut self, hash: u64, record: crate::time_wait::Record) -> bool {
-        self.wheel.forward(self.now);
-        self.time_wait.insert(hash, record, &mut self.wheel)
+        self.time_wait.insert(hash, record)
     }
 
     // The one place TIME-WAIT records end: expiry, an acceptable RST, a
     // reopening SYN, or an ambiguous timestamp clock.
     fn remove_time_wait(&mut self, index: u32) {
-        self.time_wait.remove(index, &mut self.wheel);
+        self.time_wait.remove(index);
     }
 
     /// Released connections closed without TIME-WAIT because
@@ -6731,8 +6722,7 @@ impl Endpoint {
                 crate::time_wait::Input::Reset => self.remove_time_wait(index),
                 input => {
                     let restarted = self.time_wait.record(index).deadline != deadline;
-                    self.wheel.forward(now);
-                    self.time_wait.update(index, restarted, &mut self.wheel);
+                    self.time_wait.update(index, restarted);
                     if let crate::time_wait::Input::Dropped(reason) = input {
                         self.drop_segment(reason, tuple, segment);
                     }
@@ -9360,7 +9350,7 @@ impl Endpoint {
     pub fn next_deadline(&self) -> Option<Instant> {
         let mut earliest = self.first_connection_deadline().map(|(time, _)| time);
         if self.time_wait.len() != 0
-            && let Some(tw) = self.wheel.next_expiry()
+            && let Some(tw) = self.time_wait.next_expiry()
         {
             earliest = Some(earliest.map_or(tw, |best| best.min(tw)));
         }
@@ -9551,7 +9541,7 @@ impl Endpoint {
             && now < self.deadlines.earliest_possible()
             && self.time_wait.len() == 0
         {
-            debug_assert!(self.wheel.next_expiry().is_none());
+            debug_assert!(self.time_wait.next_expiry().is_none());
             return Ok(false);
         }
         self.on_timeout_at_clock(now, budget)
@@ -9560,15 +9550,8 @@ impl Endpoint {
     #[inline(never)]
     fn on_timeout_at_clock(&mut self, now: Instant, budget: usize) -> Result<bool, EndpointError> {
         self.publish_timer_turn();
-        if self.deadlines.due_by(now).is_none() {
-            if self.time_wait.len() == 0 {
-                debug_assert!(self.wheel.next_expiry().is_none());
-                return Ok(false);
-            }
-            if self.wheel.idle(now) {
-                self.wheel.finish(now);
-                return Ok(false);
-            }
+        if self.deadlines.due_by(now).is_none() && self.time_wait.due(now).is_none() {
+            return Ok(false);
         }
         self.on_timeout_pass(now, budget)
     }
@@ -9580,17 +9563,9 @@ impl Endpoint {
         let mut drained = false;
         for _ in 0..budget {
             let connection = self.deadlines.due_by(now);
-            // A TIME-WAIT record's timer runs at its wheel bucket's expiry,
-            // never before its deadline: a record whose deadline a restart
-            // moved later is filed again instead.
-            if self.time_wait.len() != 0
-                && let Some((index, expiry)) = self.wheel.due(now)
+            if let Some((index, expiry)) = self.time_wait.due(now)
                 && connection.is_none_or(|(first, _)| expiry < first)
             {
-                if self.time_wait.record(index).deadline > now {
-                    self.time_wait.refile(index, &mut self.wheel);
-                    continue;
-                }
                 //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.8
                 //# If the time-wait timeout expires on a connection, delete the TCB,
                 //# enter the CLOSED state, and return.
@@ -9686,13 +9661,9 @@ impl Endpoint {
         // against it.
         if drained {
             self.deadlines.forward(now);
-            if self.time_wait.len() != 0 {
-                self.wheel.finish(now);
-            }
         }
         self.publish_timer_turn();
-        Ok(self.deadlines.due_by(now).is_some()
-            || self.wheel.next_expiry().is_some_and(|at| at <= now))
+        Ok(self.deadlines.due_by(now).is_some() || self.time_wait.due(now).is_some())
     }
 
     /// Allocate reusable payload-reference descriptors before packet service.
@@ -11854,7 +11825,7 @@ impl Endpoint {
                 let record = self.time_wait.record_mut(index);
                 record.ack_pending = false;
                 record.challenge_pending = false;
-                self.time_wait.update(index, false, &mut self.wheel);
+                self.time_wait.update(index, false);
                 self.oversized_control += 1;
                 self.drop_reply(DropReason::PktTooBig, ip, header);
                 return Ok(None);
@@ -11866,7 +11837,7 @@ impl Endpoint {
         self.time_wait
             .record_mut(index)
             .sent(now, &self.config.connection);
-        self.time_wait.update(index, false, &mut self.wheel);
+        self.time_wait.update(index, false);
         self.control_turn = false;
         Ok(Some((
             PollTransmit {

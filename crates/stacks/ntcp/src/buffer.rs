@@ -1239,7 +1239,7 @@ impl SendBuffer {
 
     // Borrow a scalar payload directly when the selected bytes all come
     // from one chunk entry and no shared payloads are queued.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn contiguous<'a>(
         &'a self,
         arena: &'a ChunkArena,
@@ -1250,7 +1250,7 @@ impl SendBuffer {
     }
 
     // The caller has already clipped these bytes to the record boundary.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn selected_slice<'a>(
         &'a self,
         arena: &'a ChunkArena,
@@ -1274,7 +1274,7 @@ impl SendBuffer {
         self.selection_len(offset, self.record_len(offset, limit))
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn copy(&self, arena: &ChunkArena, offset: usize, out: &mut [u8]) -> usize {
         let count = self.plan_len(offset, out.len());
         if count == 0 {

@@ -17588,27 +17588,17 @@ impl Connection {
     // Tier A/B 1-CL RPC fast-path eligibility and cold-state synchronization
     // -------------------------------------------------------------------------
 
-    /// Fast O(1) hot-only TCP eligibility pre-check for RPC fast-path
-    /// graduation (`Endpoint::fast_path_candidate_quick`). Runs in a handful of
-    /// instructions before route/neighbor/egress preparation so ineligible or
-    /// mid-flight cold connections pay zero egress-lookup cost.
     #[inline]
-    pub(crate) fn fast_path_eligible_quick(&self, max_payload_per_flight: u16) -> bool {
+    fn fast_path_common_eligible(&self) -> bool {
         if self.state != State::Established
             || !self.handshake_complete
             || self.shutdown
             || self.read_closed
             || self.ip_header_len != 20
-            || max_payload_per_flight == 0
             || !matches!(
                 (self.ip.source, self.ip.destination),
                 (core::net::IpAddr::V4(_), core::net::IpAddr::V4(_))
             )
-        {
-            return false;
-        }
-        if self.send.len() != 0
-            || self.snd_una != self.snd_nxt
             || self.send_base != self.snd_una
             || self.receive.has_data()
             || self.receive.has_held_frames()
@@ -17616,12 +17606,9 @@ impl Connection {
             || self.receive.has_sack_blocks()
             || self.receive.dsack_pending()
             || self.receive.has_pending_report()
-            || self.rack.len() != 0
-            || !self.rack.valid()
             || !self.scoreboard.is_empty()
             || !self.stream_output_only()
             || self.congestion.in_recovery()
-            || self.congestion.hystart_in_round_or_css()
             || self.congestion.ecn_prr_end().is_some()
             || self.ecn_send()
             || self.ecn_feedback()
@@ -17649,14 +17636,33 @@ impl Connection {
         {
             return false;
         }
+        !(self.slow_path
+            && (self.cold.fin_sequence.is_some()
+                || self.cold.tlp_flight.is_some()
+                || self.cold.tlp_end.is_some()
+                || self.cold.ecn_backoff.is_some()
+                || self.cold.zone.is_some()
+                || self.cold.rcv_up.is_some()))
+    }
+
+    #[inline]
+    fn fast_path_eff_mss(&self) -> u16 {
         let opt_len: usize = if self.timestamps { 12 } else { 0 };
         let configured_limit = self
             .configured_path_payload_limit()
             .saturating_sub(20 + opt_len);
-        let eff_mss = self
-            .mss
+        self.mss
             .min(configured_limit)
-            .min(usize::from(u16::MAX)) as u16;
+            .min(usize::from(u16::MAX)) as u16
+    }
+
+    #[inline]
+    fn fast_path_window_eligible(
+        &self,
+        eff_mss: u16,
+        min_cwnd: u32,
+        max_payload_per_flight: u16,
+    ) -> bool {
         let peer_shift = if self.scaling { self.peer_scale } else { 0 };
         let max_fast_window =
             crate::fast_path::fast_path_max_window(eff_mss, max_payload_per_flight);
@@ -17665,26 +17671,32 @@ impl Connection {
             .cwnd()
             .min(self.snd_wnd)
             .min(self.send.capacity().min(u32::MAX as usize) as u32);
-        if eff_mss == 0
-            || self.snd_wnd < u32::from(eff_mss)
-            || (self.snd_wnd >> peer_shift) > u32::from(u16::MAX)
-            || self.congestion.cwnd() < u32::from(eff_mss)
-            || self.send.capacity() < usize::from(eff_mss)
-            || eff_send_window > max_fast_window
+        eff_mss != 0
+            && max_payload_per_flight != 0
+            && self.snd_wnd >= u32::from(eff_mss)
+            && (self.snd_wnd >> peer_shift) <= u32::from(u16::MAX)
+            && self.congestion.cwnd() >= min_cwnd
+            && self.send.capacity() >= usize::from(eff_mss)
+            && eff_send_window <= max_fast_window
+    }
+
+    /// Fast O(1) hot-only TCP eligibility pre-check for RPC fast-path
+    /// graduation (`Endpoint::fast_path_candidate_quick`). Runs in a handful of
+    /// instructions before route/neighbor/egress preparation so ineligible or
+    /// mid-flight cold connections pay zero egress-lookup cost.
+    #[inline]
+    pub(crate) fn fast_path_eligible_quick(&self, max_payload_per_flight: u16) -> bool {
+        if !self.fast_path_common_eligible()
+            || self.send.len() != 0
+            || self.snd_una != self.snd_nxt
+            || self.rack.len() != 0
+            || !self.rack.valid()
+            || self.congestion.hystart_in_round_or_css()
         {
             return false;
         }
-        if self.slow_path
-            && (self.cold.fin_sequence.is_some()
-                || self.cold.tlp_flight.is_some()
-                || self.cold.tlp_end.is_some()
-                || self.cold.ecn_backoff.is_some()
-                || self.cold.zone.is_some()
-                || self.cold.rcv_up.is_some())
-        {
-            return false;
-        }
-        true
+        let eff_mss = self.fast_path_eff_mss();
+        self.fast_path_window_eligible(eff_mss, u32::from(eff_mss), max_payload_per_flight)
     }
 
     /// Fast O(1)-first TCP eligibility pre-check allowing `0..=max_flights`
@@ -17703,71 +17715,18 @@ impl Connection {
         max_payload_per_flight: u16,
         max_payload_bytes: u32,
     ) -> bool {
-        if self.state != State::Established
-            || !self.handshake_complete
-            || self.shutdown
-            || self.read_closed
-            || self.ip_header_len != 20
-            || !matches!(
-                (self.ip.source, self.ip.destination),
-                (core::net::IpAddr::V4(_), core::net::IpAddr::V4(_))
-            )
-        {
+        if !self.fast_path_common_eligible() {
             return false;
         }
         let flight_bytes = self.snd_nxt.distance_from(self.snd_una);
         if flight_bytes > max_payload_bytes
             || self.send.len() != flight_bytes as usize
-            || self.send_base != self.snd_una
             || self.send.has_shared()
             || self.send.has_ptb_marks()
             || self.send.record_ends_after(0)
-            || self.receive.has_data()
-            || self.receive.has_held_frames()
-            || self.receive.eof()
-            || self.receive.has_sack_blocks()
-            || self.receive.dsack_pending()
-            || self.receive.has_pending_report()
-            || !self.scoreboard.is_empty()
-            || !self.stream_output_only()
             || self.persist_deadline.is_some()
-            || self.congestion.in_recovery()
-            || self.congestion.ecn_prr_end().is_some()
             || self.ecn_pause.is_some()
-            || self.ecn_send()
-            || self.ecn_feedback()
-            || self.ecn_echo
-            || self.ecn_cwr_pending
-            || self.consecutive_timeouts != 0
-            || self.snd_up.is_some()
-            || self.advertised_snd_up.is_some()
-            || self.pmtud_blocks_fast_path()
-            || self.keepalive_active()
-            || self.cork
-            || self.more
-            || self.tx_timestamps_active()
-            || self.has_rx_timestamps
-            || self.timestamp_ambiguous
-            || self.ack_nomem
-            || self.send_backpressured
-            || self.send_memory_waiting
-            || self.local_resource_active()
-            || self.memory_pressure
-            || self.unacked_segments > 1
-            || (self.ack_pending
-                && (self.config.delayed_ack_us == 0
-                    || self.last_ack_sent == self.receive.next()))
             || self.config.rto_min_us > u64::from(u16::MAX) * 16
-        {
-            return false;
-        }
-        if self.slow_path
-            && (self.cold.fin_sequence.is_some()
-                || self.cold.tlp_flight.is_some()
-                || self.cold.tlp_end.is_some()
-                || self.cold.ecn_backoff.is_some()
-                || self.cold.zone.is_some()
-                || self.cold.rcv_up.is_some())
         {
             return false;
         }
@@ -17794,35 +17753,14 @@ impl Connection {
                 return false;
             }
         }
-        let opt_len: usize = if self.timestamps { 12 } else { 0 };
-        let configured_limit = self
-            .configured_path_payload_limit()
-            .saturating_sub(20 + opt_len);
-        let eff_mss = self
-            .mss
-            .min(configured_limit)
-            .min(usize::from(u16::MAX)) as u16;
+        let eff_mss = self.fast_path_eff_mss();
         let needs_cc_active = flight_bytes != 0 || self.congestion.hystart_in_round_or_css();
         let min_cwnd = if !needs_cc_active && self.congestion.is_cubic() {
             u32::from(eff_mss).saturating_add(1)
         } else {
             u32::from(eff_mss)
         };
-        let peer_shift = if self.scaling { self.peer_scale } else { 0 };
-        let max_fast_window =
-            crate::fast_path::fast_path_max_window(eff_mss, max_payload_per_flight);
-        let eff_send_window = self
-            .congestion
-            .cwnd()
-            .min(self.snd_wnd)
-            .min(self.send.capacity().min(u32::MAX as usize) as u32);
-        if eff_mss == 0
-            || max_payload_per_flight == 0
-            || self.snd_wnd < u32::from(eff_mss)
-            || (self.snd_wnd >> peer_shift) > u32::from(u16::MAX)
-            || self.congestion.cwnd() < min_cwnd
-            || self.send.capacity() < usize::from(eff_mss)
-            || eff_send_window > max_fast_window
+        if !self.fast_path_window_eligible(eff_mss, min_cwnd, max_payload_per_flight)
             || (self.timestamps
                 && self.config.timestamp_bytes_per_tick < u32::from(eff_mss).saturating_mul(2))
         {
@@ -18726,42 +18664,6 @@ impl Connection {
         }
     }
 
-    /// Evaluate `Connection::adaptive_receive` against `(prev_rx, now, rto_ticks)`
-    /// for a fast-path RX gap exceeding `ack_floor / 4`. Returns
-    /// `(needs_immediate_ack, ato_at_floor)`; when `needs_immediate_ack` is true
-    /// (`gap > rto`), leaves cold state untouched so `SlowPath` processes it once.
-    pub(crate) fn fast_path_adaptive_receive_at(
-        &mut self,
-        prev_rx: Instant,
-        at: Instant,
-        rto_ticks: u64,
-    ) -> (bool, bool) {
-        if !self.ack_engine_initialized || self.ack_quick != 0 {
-            return (true, false);
-        }
-        let min = u64::from(self.ack_floor);
-        let last = self
-            .ack_receive
-            .map(|(t, _)| t.max(prev_rx))
-            .unwrap_or(prev_rx);
-        let gap = at.saturating_sub(last);
-        if gap > rto_ticks {
-            return (true, false);
-        }
-        if gap <= min / 2 {
-            if self.ack_ato != min {
-                self.ack_ato = (self.ack_ato / 2 + min / 2).clamp(min, u64::from(self.ack_max));
-            }
-        } else if gap < self.ack_ato {
-            self.ack_ato = (self.ack_ato / 2)
-                .saturating_add(gap)
-                .clamp(min, u64::from(self.ack_max));
-        }
-        self.ack_receive = Some((at, true));
-        self.ack_engine_initialized = true;
-        (false, self.ack_ato == min)
-    }
-
     /// Evaluate `Connection::adaptive_receive` in-place for the pipelined RPC
     /// fast path, including `gap > rto_ticks` (sets `ack_quick` & clears
     /// `ack_interactive` directly without demoting `FAST_PATH_OK`). Returns
@@ -19501,62 +19403,6 @@ impl Connection {
         Ok((count, self.settle_receive_charge()))
     }
 
-    /// Rewind `receive` and `received_read` by `frame.len()` and append an
-    /// already-trimmed unread fast-path RX `RxFrame` zero-copy into
-    /// `Connection::receive` so cold `select_receive_window`, `read`, DRS, and
-    /// receive-memory accounting match ordinary ingress identically.
-    ///
-    /// Atomic on refusal: leaves `*frame`, `receive`, and `received_read`
-    /// unchanged when rejected.
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn fast_path_inject_unread_rx(
-        &mut self,
-        frame: &mut Option<crate::RxFrame>,
-    ) -> Result<Option<(usize, usize)>, ()> {
-        let Some(f) = frame.as_ref() else {
-            return Err(());
-        };
-        let len = f.len();
-        if len == 0
-            || len > u32::MAX as usize
-            || self.state == State::Closed
-            || self.read_closed
-            || self.receive_used != 0
-            || self.received_read < len as u64
-            || !self.receive.can_append()
-            || self.receive.has_data()
-            || self.receive.has_held_frames()
-            || self.receive.eof()
-            || self.cold.deferred_syn.is_some()
-        {
-            return Err(());
-        }
-        let orig_rcv_nxt = self.receive.next();
-        let start = Seq(orig_rcv_nxt.0.wrapping_sub(len as u32));
-        self.receive.reset_start(start)?;
-        let Some(outcome) = self.receive.append_owned_frame(frame, false) else {
-            let _ = self.receive.reset_start(orig_rcv_nxt);
-            return Err(());
-        };
-        if outcome.refused {
-            let _ = self.receive.reset_start(orig_rcv_nxt);
-            return Err(());
-        }
-        debug_assert_eq!(self.receive.next(), orig_rcv_nxt);
-        debug_assert_eq!(outcome.new_bytes, len);
-        self.receive_used = outcome.new_bytes;
-        self.received_read -= outcome.new_bytes as u64;
-        if self.cold.rcvq_seq > self.received_read {
-            self.cold.rcvq_seq = self.received_read;
-        }
-        self.measure_receive_scaling(outcome.new_bytes, outcome.new_bytes, outcome.truesize);
-        let offer = self.receive_mss();
-        self.received_mss.observe(outcome.new_bytes, true, offer);
-        self.events.set(Signal::Readable, true);
-        Ok(self.settle_receive_charge())
-    }
-
     /// Re-anchor an armed TLP deadline to `sent_at` capped by `rto`, matching
     /// ordinary single-flight departure timing.
     fn fast_path_anchor_tlp_to(&mut self, sent_at: Instant, rto: Instant) {
@@ -19666,11 +19512,6 @@ impl Connection {
             self.rack.min_rtt(),
             self.karn_pending,
         )
-    }
-
-    #[cfg(test)]
-    pub(crate) fn fast_path_test_set_karn_pending(&mut self, value: bool) {
-        self.karn_pending = value;
     }
 
     #[cfg(test)]

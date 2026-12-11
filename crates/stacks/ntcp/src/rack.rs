@@ -878,7 +878,6 @@ impl Rack {
     // Max segments a fresh GSO group may carry given `fresh_room()`: bounded by
     // `fresh_room()` so every super-segment pre-reserves enough capacity to split
     // to 1 entry per wire segment on partial loss/SACK/retransmit.
-    #[allow(dead_code)] // Additive Phase 2 hook for Connection GSO sizing
     pub(crate) fn fresh_group_segments(&self, gso_size: u32, max_segments: usize) -> usize {
         if !self.valid() {
             return max_segments;
@@ -3089,7 +3088,6 @@ impl Rack {
     // `originals`. Delegates to `record_submitted_original` when
     // `gso_size == 0 || bytes <= gso_size`. Returns `true` on the contiguous
     // whole-original fast path.
-    #[allow(dead_code)] // Additive Phase 2 hook for Connection::submit_immediate_group_in
     pub(crate) fn record_submitted_group(
         &mut self,
         start: Seq,

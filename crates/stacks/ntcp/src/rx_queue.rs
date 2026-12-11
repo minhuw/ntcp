@@ -42,6 +42,7 @@ pub(crate) struct ReceiveOutcome {
 // takes as it is.
 pub(crate) enum RxPayload<'a> {
     Borrowed(&'a [u8]),
+    #[cfg(test)]
     Owned(RxFrame),
 }
 
@@ -49,6 +50,7 @@ impl RxPayload<'_> {
     fn bytes(&self) -> &[u8] {
         match self {
             Self::Borrowed(bytes) => bytes,
+            #[cfg(test)]
             Self::Owned(frame) => frame,
         }
     }
@@ -60,6 +62,7 @@ impl RxPayload<'_> {
     // The frame holding bytes `from..to` of the payload: a borrowed
     // payload is copied into a heap frame of that length, whose allocation
     // may be refused.
+    #[cfg(test)]
     fn into_frame(self, from: usize, to: usize) -> Result<RxFrame, ()> {
         match self {
             Self::Borrowed(bytes) => heap_copy(&bytes[from..to]),
@@ -338,6 +341,7 @@ impl RxQueue {
     ) -> Result<RxFrame, ()> {
         match payload {
             RxPayload::Borrowed(bytes) => self.frame_of(&bytes[from..to]),
+            #[cfg(test)]
             owned => owned.into_frame(from, to),
         }
     }
@@ -1196,37 +1200,6 @@ impl RxQueue {
         }
     }
 
-    // Zero-copy append of an already-trimmed unread `RxFrame` (used by
-    // `Endpoint::fast_path_inject_unread_rx` when promoting unread fast-path RX into
-    // the cold receive queue). Leaves `*backing` intact on empty or allocation
-    // refusal so callers can fall back without losing data.
-    pub(crate) fn append_owned_frame(
-        &mut self,
-        backing: &mut Option<RxFrame>,
-        push: bool,
-    ) -> Option<ReceiveOutcome> {
-        debug_assert!(self.can_append() && !self.eof && matches!(self.lend, Lend::None));
-        let frame = backing.as_ref()?;
-        if frame.is_empty() {
-            return None;
-        }
-        let inline = self.inorder.is_empty() && !frame.is_heap();
-        if !inline && self.inorder.try_reserve(1).is_err() {
-            return Some(ReceiveOutcome {
-                refused: true,
-                ..Default::default()
-            });
-        }
-        let frame = backing.take().unwrap();
-        if inline {
-            let outcome = self.account_append(&frame, push);
-            self.inorder.first = Some(frame);
-            Some(outcome)
-        } else {
-            Some(self.append_frame(frame, push))
-        }
-    }
-
     // Zero-copy batch append of already-trimmed unread `RxFrame`s (used by
     // `Endpoint::fast_path_inject_unread_rx_batch` when promoting queued pipelined
     // fast-path RX frames into the cold receive queue). Validates every slot
@@ -1749,58 +1722,44 @@ impl RxQueue {
             else {
                 continue;
             };
-            let mut sources = Collapsed::new();
-            if sources
-                .try_reserve_exact(self.ofo.range(from..end).count())
-                .is_err()
-            {
+            let Some((freed, _)) = self.collapse_ofo_range(from, end) else {
                 break;
-            }
-            while let Some(entry) = self.ofo.range(from..end).next().map(|(&k, _)| k) {
-                let seg = self.ofo.remove(&entry).unwrap();
-                self.frames -= seg.frame.truesize();
-                self.entries -= 1;
-                sources.push((entry, seg.frame, seg.push));
-            }
-            let (frames, freed) = match collapse_frames(sources) {
-                Ok(done) => done,
-                Err(sources) => (sources, 0),
             };
             collapsed += freed;
-            for (start, frame, push) in frames {
-                self.hold(&frame);
-                self.rooted = true;
-                self.ofo.insert(start, OfoSeg { frame, push });
-            }
         }
         collapsed
     }
 
-    // Linux's tcp_collapse of sk_receive_queue from the read point: the
-    // in-order frames from the first bloated one on are copied into
-    // page-sized heap frames. The frames copied whole.
-    pub(crate) fn collapse_inorder(&mut self, win: impl Fn(usize) -> usize) -> u32 {
-        self.assert_lend_untaken();
-        let Some(first) = self
-            .inorder
-            .iter()
-            .position(|frame| Self::bloated(frame, &win))
-        else {
-            return 0;
-        };
-        // The deque's room for every frame the copy can produce, and the
-        // list of sources, are taken first: a refusal collapses nothing.
+    fn collapse_ofo_range(&mut self, from: u64, end: u64) -> Option<(u32, usize)> {
+        let mut sources = Collapsed::new();
+        sources
+            .try_reserve_exact(self.ofo.range(from..end).count())
+            .ok()?;
+        while let Some(entry) = self.ofo.range(from..end).next().map(|(&k, _)| k) {
+            let seg = self.ofo.remove(&entry).unwrap();
+            self.frames -= seg.frame.truesize();
+            self.entries -= 1;
+            sources.push((entry, seg.frame, seg.push));
+        }
+        let dev_before = sources.iter().filter(|(_, f, _)| !f.is_heap()).count();
+        let (frames, freed) = collapse_frames(sources).unwrap_or_else(|kept| (kept, 0));
+        let dev_freed = dev_before - frames.iter().filter(|(_, f, _)| !f.is_heap()).count();
+        for (start, frame, push) in frames {
+            self.hold(&frame);
+            self.rooted = true;
+            self.ofo.insert(start, OfoSeg { frame, push });
+        }
+        Some((freed, dev_freed))
+    }
+
+    fn collapse_inorder_from(&mut self, first: usize) -> Option<(u32, usize)> {
         let bytes: usize = self.inorder.iter().skip(first).map(|f| f.len()).sum();
         let count = self.inorder.len() - first;
         let mut sources = Collapsed::new();
-        if sources.try_reserve_exact(count).is_err()
-            || self
-                .inorder
-                .try_reserve(bytes.div_ceil(COLLAPSE_CHUNK) + count)
-                .is_err()
-        {
-            return 0;
-        }
+        sources.try_reserve_exact(count).ok()?;
+        self.inorder
+            .try_reserve(bytes.div_ceil(COLLAPSE_CHUNK) + count)
+            .ok()?;
         let mut at = self.read
             + self
                 .inorder
@@ -1815,93 +1774,59 @@ impl RxQueue {
             sources.push((at, frame, false));
             at += len;
         }
-        let (frames, freed) = match collapse_frames(sources) {
-            Ok(done) => done,
-            Err(sources) => (sources, 0),
-        };
+        let dev_before = sources.iter().filter(|(_, f, _)| !f.is_heap()).count();
+        let (frames, freed) = collapse_frames(sources).unwrap_or_else(|kept| (kept, 0));
+        let dev_freed = dev_before - frames.iter().filter(|(_, f, _)| !f.is_heap()).count();
         for (_, frame, _) in frames {
             self.hold(&frame);
             self.inorder.push_back(frame);
         }
-        freed
+        Some((freed, dev_freed))
+    }
+
+    // Linux's tcp_collapse of sk_receive_queue from the read point: the
+    // in-order frames from the first bloated one on are copied into
+    // page-sized heap frames. The frames copied whole.
+    pub(crate) fn collapse_inorder(&mut self, win: impl Fn(usize) -> usize) -> u32 {
+        self.assert_lend_untaken();
+        let Some(first) = self
+            .inorder
+            .iter()
+            .position(|frame| Self::bloated(frame, &win))
+        else {
+            return 0;
+        };
+        self.collapse_inorder_from(first).map_or(0, |(freed, _)| freed)
     }
 
     // Every backend frame held (a device's, not a heap frame: RxFrame::
     // is_heap) copied into page-sized heap frames, in order and out of
     // order, from the first one on in each run, so that the device's pool
-    // has it back: the holder collapse of a backend whose frames are held
-    // by reference (ntcp-native's frame budget, n0bw 1b C7). Bytes, runs,
-    // anchors and SACK state are unchanged. The device frames given back;
-    // an allocation refusal stops the copy (fewer given back).
+    // has it back.
     pub(crate) fn collapse_device(&mut self) -> u32 {
         self.assert_lend_untaken();
-        let devices = |frames: &Collapsed| frames.iter().filter(|(_, f, _)| !f.is_heap()).count();
         let mut freed = 0;
         let first = self.inorder.iter().position(|frame| !frame.is_heap());
-        if let Some(first) = first {
-            let bytes: usize = self.inorder.iter().skip(first).map(|f| f.len()).sum();
-            let count = self.inorder.len() - first;
-            let mut sources = Collapsed::new();
-            if sources.try_reserve_exact(count).is_ok()
-                && self
-                    .inorder
-                    .try_reserve(bytes.div_ceil(COLLAPSE_CHUNK) + count)
-                    .is_ok()
-            {
-                let mut at = self.read
-                    + self
-                        .inorder
-                        .iter()
-                        .take(first)
-                        .map(|f| f.len() as u64)
-                        .sum::<u64>();
-                for frame in self.inorder.drain(first..) {
-                    self.frames -= frame.truesize();
-                    self.entries -= 1;
-                    let len = frame.len() as u64;
-                    sources.push((at, frame, false));
-                    at += len;
-                }
-                let before = devices(&sources);
-                let frames = collapse_frames(sources).map_or_else(|kept| kept, |(done, _)| done);
-                freed += before - devices(&frames);
-                for (_, frame, _) in frames {
-                    self.hold(&frame);
-                    self.inorder.push_back(frame);
-                }
-            }
+        if let Some(first) = first
+            && let Some((_, dev_freed)) = self.collapse_inorder_from(first)
+        {
+            freed += dev_freed;
         }
         let mut at = 0;
         while let Some((&start, &end)) = self.runs.range(at..).next() {
             at = end;
-            let Some((&from, _)) = self
+            let from = self
                 .ofo
                 .range(start..end)
                 .find(|(_, seg)| !seg.frame.is_heap())
-            else {
+                .map(|(&from, _)| from);
+            let Some(from) = from else {
                 continue;
             };
-            let mut sources = Collapsed::new();
-            if sources
-                .try_reserve_exact(self.ofo.range(from..end).count())
-                .is_err()
-            {
+            let Some((_, dev_freed)) = self.collapse_ofo_range(from, end) else {
                 break;
-            }
-            while let Some(entry) = self.ofo.range(from..end).next().map(|(&k, _)| k) {
-                let seg = self.ofo.remove(&entry).unwrap();
-                self.frames -= seg.frame.truesize();
-                self.entries -= 1;
-                sources.push((entry, seg.frame, seg.push));
-            }
-            let before = devices(&sources);
-            let frames = collapse_frames(sources).map_or_else(|kept| kept, |(done, _)| done);
-            freed += before - devices(&frames);
-            for (start, frame, push) in frames {
-                self.hold(&frame);
-                self.rooted = true;
-                self.ofo.insert(start, OfoSeg { frame, push });
-            }
+            };
+            freed += dev_freed;
         }
         freed as u32
     }
@@ -1998,10 +1923,13 @@ impl RxQueue {
             || self.ofo.values().any(|seg| within(&seg.frame))
             || matches!(&self.deferred_syn, Some((Some(frame), ..)) if within(frame))
     }
+}
 
+#[cfg(test)]
+impl RxQueue {
     // A full recount of every running total and structural invariant:
     // entries apart and in order, runs the maximal unions of the entries
-    // beyond a gap, anchors on held bytes. Linear: debug builds only.
+    // beyond a gap, anchors on held bytes.
     pub(crate) fn debug_check(&self) {
         let (mut frames, mut entries) = (0, 0);
         let mut readable = 0;

@@ -83,8 +83,8 @@ impl<'a, const N: usize> TxPartsBuf<'a, N> {
         }
     }
 
+    #[cfg(test)]
     #[inline]
-    #[allow(dead_code)]
     pub(crate) fn len(&self) -> usize {
         if !self.overflow.is_empty() {
             self.overflow.len()
@@ -93,14 +93,14 @@ impl<'a, const N: usize> TxPartsBuf<'a, N> {
         }
     }
 
+    #[cfg(test)]
     #[inline]
-    #[allow(dead_code)]
     pub(crate) fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
+    #[cfg(test)]
     #[inline]
-    #[allow(dead_code)]
     pub(crate) fn clear(&mut self) {
         self.len = 0;
         self.overflow.clear();
@@ -224,8 +224,7 @@ impl TxPool {
         self.arena.live()
     }
 
-    #[inline]
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn chunk_bytes(&self) -> usize {
         self.chunk_bytes
     }
