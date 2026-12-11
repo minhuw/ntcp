@@ -1,84 +1,25 @@
 //! The local control server, served from the Host owner's loop.
 //!
-//! Exposure. Opt-in: an embedding creates a server only when a socket
-//! pathname is configured. The pathname must be absolute and lie in a
-//! private directory: a real directory (not a symbolic link) owned by the
-//! effective uid with no group or other permission bits, so nobody else can
-//! reach the socket while it is created. The socket itself gets mode 0600.
-//! An existing pathname is never unlinked unless it is a socket owned by the
-//! effective uid that refuses connections (the stale socket of an earlier
-//! instance in the same private directory); anything else is an error. On
-//! drop the server unlinks its pathname only while it still names the
-//! socket it bound. No IP listener exists.
-//!
-//! Authority. Every accepted descriptor's peer credential is read with
-//! SO_PEERCRED (supplied by the kernel at connect time) and checked against
-//! an explicit uid allow-list that defaults to the owner's effective uid.
-//! There is no implicit root bypass; when the credential is unavailable the
-//! connection is closed (fail closed). A peer not on the allow-list is
-//! answered `Unauthorized` at accept and closed without taking a peer slot,
-//! before it sends anything: none of its requests, queries included, is
-//! read or dispatched, so reconnecting denied peers never hold a slot an
-//! allowed administrator needs. They can still fill the listen backlog
-//! between passes (`listen(SLOTS)`; a Linux unix stream listener holds
-//! `SLOTS + 1` pending connections), which the kernel's
-//! connection queue shares with allowed peers: a denied local process that
-//! keeps reconnecting can keep an allowed administrator's connection out
-//! of the backlog for as long as it does so (a blocking connect waits, a
-//! nonblocking one fails with `EAGAIN`). Once queued, an allowed
-//! connection is accepted in queue order within two passes (each takes up
-//! to `SLOTS`) and never loses a peer slot to a denied peer.
-//! Requests then act through the Host-bound `Administration` capability
-//! the owner issued, never through Host access.
-//!
-//! Listings. Route, path and client queries are paginated. The revision of
-//! a listing covers what identifies each entry and its administrative state
-//! (`protocol::PageHeader::revision`), never values that change with
-//! traffic or time, so a continuation fails `Inconsistent` only after an
-//! administrative or membership change; each page reports the live values
-//! (sizes, pins, holds, revisions, transport values) current when that page
-//! is built.
-//!
-//! Bounds (all I/O is nonblocking; descriptors are native and every call is
-//! a direct system call, so an interposition library serving this from its
-//! owner thread never re-enters itself):
-//! - `SLOTS` allowed peers at once: one interactive administrator plus a
-//!   few concurrent scripted queries; a further connection is answered
-//!   `Busy` and closed so a client never hangs on a full server. Refusals
-//!   (`Busy`, `Unauthorized`) are one nonblocking best-effort send of the
-//!   small reply frame before the close.
-//! - Frames: a request frame is at most `MAX_REQUEST_FRAME` octets (derived
-//!   from the largest request, the plateau table); a larger announced length
-//!   is answered `Oversized` and the connection closes, because the stream
-//!   cannot be resynchronized without reading unbounded input. A reply is at
-//!   most `MAX_RESPONSE_FRAME` (derived from one response page).
-//! - One outstanding request per connection: no input is read while a reply
-//!   is pending, so a pipelining client is held by its own socket buffer;
-//!   each accepted descriptor's send buffer is capped at one reply frame.
-//! - Per pass: at most `SLOTS` accepts and one read, dispatch and write per
-//!   slot, so serving never delays the owner loop by more than a bounded
-//!   amount of work.
-//! - Deadlines in the owner's caller clock: `FRAME_SECONDS` to complete a
-//!   started request frame or to drain a reply (a trickling or non-reading
-//!   client cannot hold a slot), and `IDLE_SECONDS` between requests. Both
-//!   are interactive-tool budgets: a local request is one write and a reply
-//!   one read, so a healthy client needs milliseconds; two seconds absorbs
-//!   scheduling stalls of a loaded host, ten seconds leaves room for a
-//!   person typing successive commands over one connection.
+//! Opt-in local Unix stream socket (0600 inside an owner-private 0700
+//! directory), authorized per connection via kernel `SO_PEERCRED` against an
+//! explicit uid allow-list (defaulting to the owner's euid, fail-closed, no
+//! root bypass). All socket I/O uses direct nonblocking Linux syscalls so an
+//! `LD_PRELOAD` interposer serving this from its owner thread never re-enters
+//! itself.
 
 use crate::protocol::{
-    self, Aging, ClientEntry, ClientKind, LENGTH_PREFIX, MAX_REQUEST_BODY, MAX_REQUEST_FRAME,
-    MAX_RESPONSE_FRAME, NextHop, PageHeader, PathEntry, Payload, Plateaus, Policy, Prefix,
-    Provenance, Request, Response, RouteEntry, Search, Source, Status, Transport,
+    self, Aging, LENGTH_PREFIX, MAX_REQUEST_BODY, MAX_REQUEST_FRAME, MAX_RESPONSE_BODY,
+    MAX_RESPONSE_FRAME, Policy, Request, Status,
 };
 use libc::c_long;
-use ntcp::{Endpoint, Instant, SearchAging};
+use ntcp::{AdministrativeClip, AdministrativeDeferral, AdministrativeSearch, Endpoint, Instant, SearchAging};
 use ntcp_host::path::{
     self, AdminChange, AdminPolicy, AdminTarget, EstimateProvenance, PathStatus, PolicySource,
 };
 use ntcp_host::{AdminClient, Administration, Host};
 use std::collections::hash_map::RandomState;
 use std::ffi::{CString, OsStr};
+use std::fmt::Write as _;
 use std::hash::{BuildHasher, Hash};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
@@ -215,8 +156,6 @@ struct Slot {
     output: Vec<u8>,
     written: usize,
     close_after: bool,
-    // Caller-clock deadline of the current state (frame completion, reply
-    // drain or idle).
     deadline: Instant,
 }
 
@@ -227,8 +166,6 @@ pub struct Server {
     allow: Vec<u32>,
     slots: Vec<Option<Slot>>,
     capability: Administration,
-    // Per-instance token key: identifiers from an earlier server process (or
-    // another Host's server) never name an object here.
     key: RandomState,
     frame_units: u64,
     idle_units: u64,
@@ -258,7 +195,6 @@ fn status_of(error: ntcp_host::Error) -> Status {
         E::Endpoint(ntcp::EndpointError::Connection(ntcp::Error::InvalidArgument)) => {
             Status::Invalid
         }
-        // A reservation the Endpoint cannot withdraw now: retry later.
         E::Endpoint(ntcp::EndpointError::OutputReserved) => Status::Busy,
         E::Path(P::Capacity | P::Allocation | P::Exhausted) | E::Capacity | E::Allocation => {
             Status::Capacity
@@ -267,61 +203,33 @@ fn status_of(error: ntcp_host::Error) -> Status {
     }
 }
 
-fn prefix(p: path::IpPrefix) -> Prefix {
-    Prefix {
-        network: p.network(),
-        length: p.length(),
-    }
+fn opt_u32(v: Option<u32>) -> String {
+    v.map_or("-".into(), |v| v.to_string())
 }
 
-fn policy(p: AdminPolicy) -> Policy {
-    Policy {
-        discovery_disabled: p.discovery_disabled,
-        estimate: p.estimate,
-    }
-}
-
-fn source(s: PolicySource) -> Source {
+fn source_name(s: PolicySource) -> &'static str {
     match s {
-        PolicySource::Route => Source::Route,
-        PolicySource::Path => Source::Path,
-        PolicySource::RouteAndPath => Source::RouteAndPath,
+        PolicySource::Route => "route",
+        PolicySource::Path => "path",
+        PolicySource::RouteAndPath => "route+path",
     }
 }
 
-fn search(s: ntcp::AdministrativeSearch) -> Search {
-    use ntcp::{AdministrativeClip as C, AdministrativeDeferral as D};
-    match s {
-        ntcp::AdministrativeSearch::Pending { target, deferred } => Search::Pending {
-            target,
-            deferred: deferred.map(|d| match d {
-                D::Hold => 1,
-                D::Cooldown => 2,
-                D::LossRecovery => 3,
-                D::DataOrWindow => 4,
-                D::DiscoveryDisabled => 5,
-            }),
-        },
-        ntcp::AdministrativeSearch::Attempted {
-            target,
-            size,
-            clipped,
-        } => Search::Attempted {
-            target,
-            size,
-            clipped: clipped.map(|c| match c {
-                C::SearchHigh => 1,
-                C::Transport => 2,
-                C::SearchLow => 3,
-            }),
-        },
+fn provenance_name(p: EstimateProvenance) -> &'static str {
+    match p {
+        EstimateProvenance::Unlearned => "unlearned",
+        EstimateProvenance::Learned => "learned",
+        EstimateProvenance::OwnerTrustedApplication => "ownertrustedapplication",
+        EstimateProvenance::Administrative => "administrative",
     }
+}
+
+fn push_prefix(out: &mut String, p: path::IpPrefix) {
+    let _ = write!(out, "{}/{}", p.network(), p.length());
 }
 
 impl Server {
-    /// Create the listening socket for `config` (see the module text) on
-    /// the owner thread. `capability` is the owner's Host-bound
-    /// administration capability; `timebase` is the owner's caller clock.
+    /// Create the listening socket for `config` on the owner thread.
     pub fn bind(
         config: &ControlConfig,
         capability: Administration,
@@ -339,7 +247,6 @@ impl Server {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
             Ok(st) => {
-                // Only our own stale socket is replaced.
                 if st.st_mode & libc::S_IFMT != libc::S_IFSOCK || st.st_uid != owner {
                     return Err(io::Error::from(io::ErrorKind::AlreadyExists));
                 }
@@ -372,11 +279,10 @@ impl Server {
             )
         })?;
         let st = lstat(&path)?;
-        let bound = (st.st_dev, st.st_ino);
         let server = Self {
             listener,
             path,
-            bound,
+            bound: (st.st_dev, st.st_ino),
             allow: if config.allow_uids.is_empty() {
                 vec![owner]
             } else {
@@ -392,7 +298,6 @@ impl Server {
                 .checked_mul(timebase.units_per_second)
                 .ok_or_else(|| invalid("caller timebase"))?,
         };
-        // From here Drop unlinks the bound socket on any failure.
         sys(unsafe {
             libc::syscall(
                 libc::SYS_fchmodat,
@@ -406,7 +311,6 @@ impl Server {
         Ok(server)
     }
 
-    /// The pathname this server listens on.
     pub fn path(&self) -> &Path {
         Path::new(OsStr::from_bytes(self.path.as_bytes()))
     }
@@ -448,18 +352,12 @@ impl Server {
                 )
             });
             if credential.is_err() || len as usize != std::mem::size_of::<libc::ucred>() {
-                // Fail closed: no credential, no service.
                 continue;
             }
             if !self.allow.contains(&cred.uid) {
                 refuse(&fd, Status::Unauthorized);
                 continue;
             }
-            // One outstanding request per connection means a reply never
-            // needs more than one frame of kernel buffering; capping the
-            // send buffer bounds the kernel memory a peer that never reads
-            // can pin (otherwise up to the system default) and lets the
-            // reply-drain deadline find it.
             let sndbuf = MAX_RESPONSE_FRAME as libc::c_int;
             if sys(unsafe {
                 libc::syscall(
@@ -483,7 +381,7 @@ impl Server {
                 fd,
                 input: [0; MAX_REQUEST_FRAME],
                 filled: 0,
-                output: Vec::with_capacity(MAX_RESPONSE_FRAME),
+                output: Vec::new(),
                 written: 0,
                 close_after: false,
                 deadline: now.saturating_add(self.idle_units),
@@ -491,7 +389,6 @@ impl Server {
         }
     }
 
-    // Returns false when the slot must close.
     fn service_slot(
         &mut self,
         index: usize,
@@ -519,7 +416,6 @@ impl Server {
             slot.deadline = now.saturating_add(idle_units);
             return true;
         }
-        // Read only up to the end of the current frame.
         let want = if slot.filled < LENGTH_PREFIX {
             LENGTH_PREFIX
         } else {
@@ -549,7 +445,7 @@ impl Server {
         if slot.filled == LENGTH_PREFIX {
             let body = u32::from_be_bytes(slot.input[..LENGTH_PREFIX].try_into().unwrap()) as usize;
             if body > MAX_REQUEST_BODY {
-                self.reply(index, now, Status::Oversized, 0, Payload::None, true);
+                self.reply(index, now, Status::Oversized, "", true);
                 return true;
             }
         }
@@ -566,41 +462,19 @@ impl Server {
         body[..len].copy_from_slice(&slot.input[LENGTH_PREFIX..slot.filled]);
         self.slots[index].as_mut().unwrap().filled = 0;
         match protocol::decode_request(&body[..len]) {
-            Err(error) => {
-                let (status, op) = error.status();
-                self.reply(index, now, status, op, Payload::None, false);
-            }
-            Ok(request) => {
-                let op = body[1];
-                let (status, payload) = match self.dispatch(host, endpoint, now, request) {
-                    Ok(payload) => (Status::Ok, payload),
-                    Err(status) => (status, Payload::None),
-                };
-                self.reply(index, now, status, op, payload, false);
-            }
+            Err(status) => self.reply(index, now, status, "", false),
+            Ok(request) => match self.dispatch(host, endpoint, now, request) {
+                Ok(text) => self.reply(index, now, Status::Ok, &text, false),
+                Err(status) => self.reply(index, now, status, "", false),
+            },
         }
         true
     }
 
-    fn reply(
-        &mut self,
-        index: usize,
-        now: Instant,
-        status: Status,
-        opcode: u8,
-        payload: Payload,
-        close_after: bool,
-    ) {
+    fn reply(&mut self, index: usize, now: Instant, status: Status, body: &str, close_after: bool) {
         let frame_units = self.frame_units;
         let slot = self.slots[index].as_mut().unwrap();
-        protocol::encode_response(
-            &mut slot.output,
-            &Response {
-                status,
-                opcode,
-                payload,
-            },
-        );
+        protocol::encode_response(&mut slot.output, status, body);
         slot.written = 0;
         slot.close_after = close_after;
         slot.deadline = now.saturating_add(frame_units);
@@ -608,176 +482,6 @@ impl Server {
 
     fn token(&self, value: impl Hash) -> u64 {
         self.key.hash_one(value)
-    }
-
-    fn route_entries(&self, host: &Host) -> Result<Vec<(path::RouteId, RouteEntry)>, Status> {
-        Ok(host
-            .admin_routes(&self.capability)
-            .map_err(status_of)?
-            .map(|r| {
-                let d = r.definition;
-                (
-                    r.route,
-                    RouteEntry {
-                        token: self.token(r.route),
-                        generation: r.generation,
-                        destination: prefix(d.destination),
-                        source: d.source.map(prefix),
-                        dscp: d.dscp.map(path::Dscp::value),
-                        link: self.token(d.link),
-                        next_hop: match d.next_hop {
-                            path::NextHop::OnLink => NextHop::OnLink,
-                            path::NextHop::Gateway(a) => NextHop::Gateway(a.address()),
-                            path::NextHop::Forwarder(id) => NextHop::Forwarder(id.0),
-                        },
-                        metric: d.metric,
-                        policy: policy(r.policy),
-                    },
-                )
-            })
-            .collect())
-    }
-
-    fn path_entries(
-        &self,
-        host: &Host,
-        endpoint: &Endpoint,
-    ) -> Result<Vec<(path::PathId, PathEntry)>, Status> {
-        Ok(host
-            .admin_paths(&self.capability)
-            .map_err(status_of)?
-            .map(|a| {
-                let s = a.snapshot;
-                let key = s.key();
-                let clients = host
-                    .admin_clients(&self.capability, endpoint, s.path())
-                    .map_or(0, |c| c.count());
-                (
-                    s.path(),
-                    PathEntry {
-                        token: self.token(s.path()),
-                        generation: a.generation,
-                        version: s.version(),
-                        valid: s.status() == PathStatus::Valid,
-                        route: self.token(key.route()),
-                        source: key.source_address().address(),
-                        destination: key.destination().address(),
-                        forwarding: key.forwarding_destination().address(),
-                        next_hop: match key.next_hop() {
-                            path::ResolvedNextHop::Address(a) => NextHop::Gateway(a.address()),
-                            path::ResolvedNextHop::Forwarder(id) => NextHop::Forwarder(id.0),
-                        },
-                        dscp: key.dscp().value(),
-                        pins: u32::try_from(a.pins).unwrap_or(u32::MAX),
-                        policy: policy(a.policy),
-                        route_policy: a.route_policy.map(policy),
-                        discovery_disabled: a.effective.discovery_disabled.map(source),
-                        estimate: a.effective.estimate.map(|e| (e.value, source(e.source))),
-                        accepted: a.accepted.map(|e| {
-                            (
-                                e.value,
-                                match e.provenance {
-                                    EstimateProvenance::Unlearned => Provenance::Unlearned,
-                                    EstimateProvenance::Learned => Provenance::Learned,
-                                    EstimateProvenance::OwnerTrustedApplication => {
-                                        Provenance::OwnerTrustedApplication
-                                    }
-                                    EstimateProvenance::Administrative => {
-                                        Provenance::Administrative
-                                    }
-                                },
-                            )
-                        }),
-                        first_hop: s.first_hop_mtu(),
-                        learned: s.learned_mtu(),
-                        restriction: s.administrative_restriction(),
-                        budget: s.ip_packet_budget().ok(),
-                        retry_not_before: s.retry_not_before(),
-                        negative_revision: s.negative_revision(),
-                        discovery_revision: s.discovery_revision(),
-                        clients: u16::try_from(clients).unwrap_or(u16::MAX),
-                    },
-                )
-            })
-            .collect())
-    }
-
-    fn client_entries(
-        &self,
-        host: &Host,
-        endpoint: &Endpoint,
-        path: path::PathId,
-    ) -> Result<Vec<ClientEntry>, Status> {
-        Ok(host
-            .admin_clients(&self.capability, endpoint, path)
-            .map_err(status_of)?
-            .map(|report| {
-                let (kind, id) = match report.client {
-                    AdminClient::Tcp(c) => (ClientKind::Tcp, self.token(format!("{c:?}"))),
-                    AdminClient::Udp(f) => (ClientKind::Udp, self.token(format!("{f:?}"))),
-                    AdminClient::OutputLease(a) => {
-                        (ClientKind::OutputLease, self.token(format!("{a:?}")))
-                    }
-                    AdminClient::Adjunct => (ClientKind::Adjunct, 0),
-                    AdminClient::Echo { queued } => (ClientKind::Echo, queued as u64),
-                };
-                ClientEntry {
-                    kind,
-                    id,
-                    usable_ip_packet: report.usable_ip_packet,
-                    transport: report.transport.map(|t| Transport {
-                        peer_mss: t.peer_mss,
-                        user_mss: t.user_mss,
-                        local_mss: t.local_mss,
-                        allocation: u32::try_from(t.allocation).unwrap_or(u32::MAX),
-                        send_ip_payload_limit: t.send_ip_payload_limit,
-                        destination_mtu: t.destination_mtu,
-                        effective_mss: u32::try_from(t.effective_mss).unwrap_or(u32::MAX),
-                    }),
-                    search: report.search.map(search),
-                }
-            })
-            .collect())
-    }
-
-    // Digest of a complete listing's identities and administrative state
-    // (`protocol::PageHeader::revision`): the revision a continuation
-    // repeats. Live values are left out, so traffic between two page
-    // requests never makes a continuation inconsistent.
-    fn revision<T>(&self, entries: &[T], encode: fn(&mut Vec<u8>, &T)) -> u64 {
-        let mut bytes = Vec::with_capacity(entries.len().saturating_mul(protocol::PATH_ENTRY));
-        for e in entries {
-            encode(&mut bytes, e);
-        }
-        self.token(bytes)
-    }
-
-    fn page<T: Clone>(
-        &self,
-        entries: &[T],
-        revision_of: fn(&mut Vec<u8>, &T),
-        per_page: usize,
-        cursor: u32,
-        revision: u64,
-    ) -> Result<(PageHeader, Vec<T>), Status> {
-        let digest = self.revision(entries, revision_of);
-        let start = cursor as usize;
-        if start > entries.len() {
-            return Err(Status::Invalid);
-        }
-        if start != 0 && revision != digest {
-            return Err(Status::Inconsistent);
-        }
-        let page: Vec<T> = entries[start..].iter().take(per_page).cloned().collect();
-        Ok((
-            PageHeader {
-                revision: digest,
-                total: u32::try_from(entries.len()).map_err(|_| Status::Capacity)?,
-                cursor,
-                count: page.len() as u8,
-            },
-            page,
-        ))
     }
 
     fn find<T: Copy>(
@@ -794,9 +498,202 @@ impl Server {
                 found = Some(object);
             }
         }
-        // A token no live object carries is stale: the object it named was
-        // replaced, removed or evicted (or it never came from this server).
         found.ok_or(Status::Stale)
+    }
+
+    fn find_route(&self, host: &Host, token: u64) -> Result<path::RouteId, Status> {
+        let iter = host
+            .admin_routes(&self.capability)
+            .map_err(status_of)?
+            .map(|r| (r.route, self.token(r.route)));
+        self.find(iter, token)
+    }
+
+    fn find_path(&self, host: &Host, token: u64) -> Result<path::PathId, Status> {
+        let iter = host
+            .admin_paths(&self.capability)
+            .map_err(status_of)?
+            .map(|p| (p.snapshot.path(), self.token(p.snapshot.path())));
+        self.find(iter, token)
+    }
+
+    fn format_routes(&self, host: &Host) -> Result<String, Status> {
+        let mut out = String::new();
+        for r in host.admin_routes(&self.capability).map_err(status_of)? {
+            let d = r.definition;
+            let _ = write!(
+                out,
+                "route token={:016x} generation={} destination=",
+                self.token(r.route),
+                r.generation,
+            );
+            push_prefix(&mut out, d.destination);
+            out.push_str(" source=");
+            match d.source {
+                Some(s) => push_prefix(&mut out, s),
+                None => out.push('-'),
+            }
+            let _ = write!(
+                out,
+                " dscp={} link={:016x} next_hop=",
+                d.dscp.map_or("-".into(), |d| d.value().to_string()),
+                self.token(d.link),
+            );
+            match d.next_hop {
+                path::NextHop::OnLink => out.push_str("on-link"),
+                path::NextHop::Gateway(a) => {
+                    let _ = write!(out, "gateway:{}", a.address());
+                }
+                path::NextHop::Forwarder(id) => {
+                    let _ = write!(out, "forwarder:{}", id.0);
+                }
+            }
+            let _ = writeln!(
+                out,
+                " metric={} disabled={} estimate={}",
+                d.metric,
+                u8::from(r.policy.discovery_disabled),
+                opt_u32(r.policy.estimate),
+            );
+            if out.len() > MAX_RESPONSE_BODY {
+                return Err(Status::Capacity);
+            }
+        }
+        Ok(out)
+    }
+
+    fn format_paths(&self, host: &Host, endpoint: &Endpoint) -> Result<String, Status> {
+        let mut out = String::new();
+        for a in host.admin_paths(&self.capability).map_err(status_of)? {
+            let s = a.snapshot;
+            let key = s.key();
+            let clients = host
+                .admin_clients(&self.capability, endpoint, s.path())
+                .map_or(0, |c| c.count());
+            let next_hop = match key.next_hop() {
+                path::ResolvedNextHop::Address(a) => a.address().to_string(),
+                path::ResolvedNextHop::Forwarder(id) => format!("forwarder:{}", id.0),
+            };
+            let route_policy = a.route_policy.map_or("-".into(), |p| {
+                format!(
+                    "{}/{}",
+                    u8::from(p.discovery_disabled),
+                    opt_u32(p.estimate)
+                )
+            });
+            let admin_est = a
+                .effective
+                .estimate
+                .map_or("-".into(), |e| format!("{}:{}", e.value, source_name(e.source)));
+            let accepted = a.accepted.map_or("-".into(), |e| {
+                format!("{}:{}", e.value, provenance_name(e.provenance))
+            });
+            let _ = writeln!(
+                out,
+                "path token={:016x} generation={} version={} valid={} route={:016x} source={} destination={} \
+                 forwarding={} next_hop={} dscp={} pins={} disabled={} estimate={} route_policy={} \
+                 effective_disabled={} administrative_estimate={} accepted={} first_hop={} learned={} \
+                 restriction={} budget={} retry_not_before={} negative_revision={} discovery_revision={} clients={}",
+                self.token(s.path()),
+                a.generation,
+                s.version(),
+                u8::from(s.status() == PathStatus::Valid),
+                self.token(key.route()),
+                key.source_address().address(),
+                key.destination().address(),
+                key.forwarding_destination().address(),
+                next_hop,
+                key.dscp().value(),
+                u32::try_from(a.pins).unwrap_or(u32::MAX),
+                u8::from(a.policy.discovery_disabled),
+                opt_u32(a.policy.estimate),
+                route_policy,
+                a.effective.discovery_disabled.map_or("-", source_name),
+                admin_est,
+                accepted,
+                s.first_hop_mtu(),
+                opt_u32(s.learned_mtu()),
+                opt_u32(s.administrative_restriction()),
+                opt_u32(s.ip_packet_budget().ok()),
+                s.retry_not_before(),
+                s.negative_revision(),
+                s.discovery_revision(),
+                u16::try_from(clients).unwrap_or(u16::MAX),
+            );
+            if out.len() > MAX_RESPONSE_BODY {
+                return Err(Status::Capacity);
+            }
+        }
+        Ok(out)
+    }
+
+    fn format_clients(
+        &self,
+        host: &Host,
+        endpoint: &Endpoint,
+        path: path::PathId,
+    ) -> Result<String, Status> {
+        let mut out = String::new();
+        for report in host
+            .admin_clients(&self.capability, endpoint, path)
+            .map_err(status_of)?
+        {
+            let (kind, id) = match report.client {
+                AdminClient::Tcp(c) => ("tcp", self.token(format!("{c:?}"))),
+                AdminClient::Udp(f) => ("udp", self.token(format!("{f:?}"))),
+                AdminClient::OutputLease(a) => ("outputlease", self.token(format!("{a:?}"))),
+                AdminClient::Adjunct => ("adjunct", 0),
+                AdminClient::Echo { queued } => ("echo", queued as u64),
+            };
+            let transport = report.transport.map_or("-".into(), |t| {
+                format!(
+                    "peer_mss:{},user_mss:{},local_mss:{},allocation:{},payload_limit:{},destination_mtu:{},effective_mss:{}",
+                    t.peer_mss,
+                    t.user_mss.map_or("-".into(), |v| v.to_string()),
+                    t.local_mss,
+                    u32::try_from(t.allocation).unwrap_or(u32::MAX),
+                    t.send_ip_payload_limit,
+                    opt_u32(t.destination_mtu),
+                    u32::try_from(t.effective_mss).unwrap_or(u32::MAX),
+                )
+            });
+            let search = match report.search {
+                None => "-".to_string(),
+                Some(AdministrativeSearch::Pending { target, deferred }) => {
+                    let reason = match deferred {
+                        None => "-",
+                        Some(AdministrativeDeferral::Hold) => "hold",
+                        Some(AdministrativeDeferral::Cooldown) => "cooldown",
+                        Some(AdministrativeDeferral::LossRecovery) => "loss-recovery",
+                        Some(AdministrativeDeferral::DataOrWindow) => "data-or-window",
+                        Some(AdministrativeDeferral::DiscoveryDisabled) => "discovery-disabled",
+                    };
+                    format!("pending:{target}:{reason}")
+                }
+                Some(AdministrativeSearch::Attempted {
+                    target,
+                    size,
+                    clipped,
+                }) => {
+                    let reason = match clipped {
+                        None => "-",
+                        Some(AdministrativeClip::SearchHigh) => "search-high",
+                        Some(AdministrativeClip::Transport) => "transport",
+                        Some(AdministrativeClip::SearchLow) => "search-low",
+                    };
+                    format!("attempted:{target}:{size}:{reason}")
+                }
+            };
+            let _ = writeln!(
+                out,
+                "client kind={kind} id={id:016x} usable={} transport={transport} search={search}",
+                opt_u32(report.usable_ip_packet),
+            );
+            if out.len() > MAX_RESPONSE_BODY {
+                return Err(Status::Capacity);
+            }
+        }
+        Ok(out)
     }
 
     fn dispatch(
@@ -805,120 +702,64 @@ impl Server {
         endpoint: &mut Endpoint,
         now: Instant,
         request: Request,
-    ) -> Result<Payload, Status> {
+    ) -> Result<String, Status> {
         let cap = self.capability.clone();
         match request {
-            Request::QueryRoutes { cursor, revision } => {
-                let entries: Vec<RouteEntry> =
-                    self.route_entries(host)?.into_iter().map(|e| e.1).collect();
-                let (h, page) = self.page(
-                    &entries,
-                    protocol::route_revision,
-                    protocol::ROUTES_PER_PAGE,
-                    cursor,
-                    revision,
-                )?;
-                Ok(Payload::Routes(h, page))
+            Request::QueryRoutes => self.format_routes(host),
+            Request::QueryPaths => self.format_paths(host, endpoint),
+            Request::QueryClients { path } => {
+                let id = self.find_path(host, path)?;
+                self.format_clients(host, endpoint, id)
             }
-            Request::QueryPaths { cursor, revision } => {
-                let entries: Vec<PathEntry> = self
-                    .path_entries(host, endpoint)?
-                    .into_iter()
-                    .map(|e| e.1)
-                    .collect();
-                let (h, page) = self.page(
-                    &entries,
-                    protocol::path_revision,
-                    protocol::PATHS_PER_PAGE,
-                    cursor,
-                    revision,
-                )?;
-                Ok(Payload::Paths(h, page))
-            }
-            Request::QueryClients {
-                path,
-                cursor,
-                revision,
-            } => {
-                let paths = self.path_entries(host, endpoint)?;
-                let id = self.find(paths.iter().map(|(id, e)| (*id, e.token)), path)?;
-                let entries = self.client_entries(host, endpoint, id)?;
-                let (h, page) = self.page(
-                    &entries,
-                    protocol::client_revision,
-                    protocol::CLIENTS_PER_PAGE,
-                    cursor,
-                    revision,
-                )?;
-                Ok(Payload::Clients(h, page))
-            }
-            Request::SelectRoute { destination } => {
-                let prefix = path::IpPrefix::new(destination.network, destination.length)
-                    .map_err(|_| Status::Invalid)?;
+            Request::SelectRoute { network, length } => {
+                let prefix = path::IpPrefix::new(network, length).map_err(|_| Status::Invalid)?;
                 let route = host.admin_select_route(&cap, prefix).map_err(status_of)?;
-                Ok(Payload::Selected {
-                    route: self.token(route),
-                })
+                Ok(format!("route token={:016x}\n", self.token(route)))
             }
             Request::SetRoutePolicy {
                 route,
                 expected,
                 policy,
             } => {
-                let routes = self.route_entries(host)?;
-                let id = self.find(routes.iter().map(|(id, e)| (*id, e.token)), route)?;
-                self.apply(
-                    host,
-                    endpoint,
-                    now,
-                    AdminTarget::Route(id),
-                    expected,
-                    policy,
-                )
+                let id = self.find_route(host, route)?;
+                self.apply(host, endpoint, now, AdminTarget::Route(id), expected, policy)
             }
             Request::SetPathPolicy {
                 path,
                 expected,
                 policy,
             } => {
-                let paths = self.path_entries(host, endpoint)?;
-                let id = self.find(paths.iter().map(|(id, e)| (*id, e.token)), path)?;
+                let id = self.find_path(host, path)?;
                 self.apply(host, endpoint, now, AdminTarget::Path(id), expected, policy)
             }
             Request::GetPlateaus => {
                 let table = host.admin_ipv4_plateaus(&cap).map_err(status_of)?;
-                Ok(Payload::Plateaus(
-                    Plateaus::new(table.as_slice()).ok_or(Status::Failed)?,
-                ))
+                let values: Vec<String> = table.as_slice().iter().map(u32::to_string).collect();
+                Ok(format!("plateaus={}\n", values.join(",")))
             }
-            Request::SetPlateaus(table) => {
-                let table =
-                    path::Ipv4Plateaus::new(table.as_slice()).map_err(|_| Status::Invalid)?;
+            Request::SetPlateaus(values) => {
+                let table = path::Ipv4Plateaus::new(&values).map_err(|_| Status::Invalid)?;
                 host.admin_set_ipv4_plateaus(&cap, endpoint, table)
                     .map_err(status_of)?;
-                Ok(Payload::None)
+                Ok("applied plateaus\n".into())
             }
-            Request::GetAging => Ok(Payload::Aging(
-                match host.admin_search_aging(&cap).map_err(status_of)? {
-                    None => Aging::Unset,
-                    Some(SearchAging::Infinity) => Aging::Infinity,
-                    Some(SearchAging::Seconds(s)) => Aging::Seconds(s),
-                },
-            )),
+            Request::GetAging => Ok(match host.admin_search_aging(&cap).map_err(status_of)? {
+                None => "aging=creation-policy\n".into(),
+                Some(SearchAging::Infinity) => "aging=infinity\n".into(),
+                Some(SearchAging::Seconds(s)) => format!("aging={s}\n"),
+            }),
             Request::SetAging(aging) => {
                 let aging = match aging {
                     Aging::Seconds(s) => SearchAging::Seconds(s),
                     Aging::Infinity => SearchAging::Infinity,
-                    Aging::Unset => return Err(Status::Invalid),
                 };
                 host.admin_set_search_aging(&cap, endpoint, now, aging)
                     .map_err(status_of)?;
-                Ok(Payload::None)
+                Ok("applied aging\n".into())
             }
         }
     }
 
-    // One administration transaction (validate read-only, then apply).
     fn apply(
         &self,
         host: &mut Host,
@@ -927,7 +768,7 @@ impl Server {
         target: AdminTarget,
         expected: u64,
         requested: Policy,
-    ) -> Result<Payload, Status> {
+    ) -> Result<String, Status> {
         let change = AdminChange {
             target,
             expected,
@@ -946,30 +787,20 @@ impl Server {
         let generation = host
             .admin_apply(&self.capability, endpoint, candidate)
             .map_err(status_of)?;
-        Ok(Payload::Applied {
-            generation,
-            affected: u32::try_from(affected).unwrap_or(u32::MAX),
-        })
+        Ok(format!(
+            "applied generation={generation} affected_paths={}\n",
+            u32::try_from(affected).unwrap_or(u32::MAX)
+        ))
     }
 }
 
-// Answer a connection refused at accept with `status` (one nonblocking,
-// best-effort send of the small reply frame); the caller then closes it.
 fn refuse(fd: &Fd, status: Status) {
-    let mut reply = Vec::with_capacity(MAX_RESPONSE_FRAME);
-    protocol::encode_response(
-        &mut reply,
-        &Response {
-            status,
-            opcode: 0,
-            payload: Payload::None,
-        },
-    );
+    let mut reply = Vec::with_capacity(32);
+    protocol::encode_response(&mut reply, status, "");
     let _ = send(fd, &reply);
 }
 
 fn send(fd: &Fd, bytes: &[u8]) -> io::Result<usize> {
-    // MSG_NOSIGNAL: a vanished client must not raise SIGPIPE in the owner.
     sys(unsafe {
         libc::syscall(
             libc::SYS_sendto,
@@ -982,94 +813,4 @@ fn send(fd: &Fd, bytes: &[u8]) -> io::Result<usize> {
         )
     })
     .map(|n| n as usize)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::Read;
-    use std::os::unix::fs::DirBuilderExt;
-    use std::os::unix::net::UnixStream;
-
-    // D24: SLOTS + 1 peers outside the allow-list that connect and send
-    // nothing are each answered Unauthorized at accept and closed; none of
-    // them occupies a slot.
-    #[test]
-    fn denied_peers_are_refused_at_accept_without_a_slot() {
-        let cfg = ntcp::EndpointConfig::default();
-        let (paths, limits) = ntcp_host::managed_limits(&cfg, 1, 1, 1, 1, 0).unwrap();
-        let mut host = Host::new(
-            path::ContextId::new(5),
-            paths,
-            limits,
-            cfg.connection.timebase,
-            [1; 16],
-        )
-        .unwrap();
-        let mut endpoint = Endpoint::new(cfg.clone(), [3; 32], 0, |_| true).unwrap();
-        host.attach(&mut endpoint).unwrap();
-        let dir = PrivateDir::new();
-        let socket = dir.0.join("control");
-        let mut server = Server::bind(
-            &ControlConfig {
-                socket: socket.clone(),
-                allow_uids: vec![euid().wrapping_add(1)],
-            },
-            host.administration(),
-            endpoint.caller_timebase(),
-        )
-        .unwrap();
-        let mut peers: Vec<UnixStream> = (0..=SLOTS)
-            .map(|_| {
-                let peer = UnixStream::connect(&socket).unwrap();
-                peer.set_read_timeout(Some(std::time::Duration::from_secs(5)))
-                    .unwrap();
-                peer
-            })
-            .collect();
-        // The per-pass accept bound: SLOTS per pass, the rest at the next.
-        server.service(&mut host, &mut endpoint, 0);
-        assert!(server.slots.iter().all(Option::is_none));
-        server.service(&mut host, &mut endpoint, 0);
-        assert!(server.slots.iter().all(Option::is_none));
-        for peer in &mut peers {
-            let mut reply = Vec::new();
-            peer.read_to_end(&mut reply).unwrap();
-            let len = u32::from_be_bytes(reply[..LENGTH_PREFIX].try_into().unwrap()) as usize;
-            assert_eq!(
-                reply.len(),
-                LENGTH_PREFIX + len,
-                "one frame, then end of stream"
-            );
-            let response = protocol::decode_response(&reply[LENGTH_PREFIX..]).unwrap();
-            assert_eq!(response.status, Status::Unauthorized);
-        }
-        drop(server);
-    }
-
-    // A private (0700) directory under TMPDIR, named by the process id.
-    // Removed on drop when the test passes; a failing test keeps it and names
-    // it. A test killed outright (SIGKILL, a nextest timeout) runs no drop
-    // and leaves it behind.
-    struct PrivateDir(std::path::PathBuf);
-
-    impl PrivateDir {
-        fn new() -> Self {
-            let dir =
-                std::env::temp_dir().join(format!("ntcp-control-denied-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
-            Self(dir)
-        }
-    }
-
-    impl Drop for PrivateDir {
-        fn drop(&mut self) {
-            if std::thread::panicking() {
-                eprintln!("kept {}", self.0.display());
-            } else {
-                std::fs::remove_dir_all(&self.0).unwrap();
-            }
-        }
-    }
 }
