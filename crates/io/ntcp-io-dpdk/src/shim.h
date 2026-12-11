@@ -252,4 +252,8 @@ int ntcp_dpdk_rss_query(uint16_t port, uint8_t *key, uint16_t key_capacity,
                         uint16_t *reta_len, uint8_t *hash, uint32_t *algorithm);
 int ntcp_dpdk_rss_reta_update(uint16_t port, const uint16_t *reta, uint16_t length);
 
+// Static string capturing the C compiler's actual predefined macros when
+// shim.c was compiled (cold-only build metadata; never called on hot paths).
+const char *ntcp_dpdk_shim_build_info(void);
+
 #endif

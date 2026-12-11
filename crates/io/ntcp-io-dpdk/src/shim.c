@@ -1919,3 +1919,96 @@ int ntcp_dpdk_rss_reta_update(uint16_t port, const uint16_t *reta, uint16_t leng
     free(table);
     return result;
 }
+
+#define NTCP_SHIM_STR1(x) #x
+#define NTCP_SHIM_STR(x) NTCP_SHIM_STR1(x)
+
+#ifdef __OPTIMIZE__
+#define NTCP_SHIM_OPT NTCP_SHIM_STR(__OPTIMIZE__)
+#else
+#define NTCP_SHIM_OPT "0"
+#endif
+
+#ifdef __OPTIMIZE_SIZE__
+#define NTCP_SHIM_OPT_SIZE NTCP_SHIM_STR(__OPTIMIZE_SIZE__)
+#else
+#define NTCP_SHIM_OPT_SIZE "0"
+#endif
+
+#ifdef __NO_INLINE__
+#define NTCP_SHIM_NO_INLINE NTCP_SHIM_STR(__NO_INLINE__)
+#else
+#define NTCP_SHIM_NO_INLINE "0"
+#endif
+
+#ifdef __SSE4_2__
+#define NTCP_SHIM_SSE4_2 NTCP_SHIM_STR(__SSE4_2__)
+#else
+#define NTCP_SHIM_SSE4_2 "0"
+#endif
+
+#ifdef __AVX2__
+#define NTCP_SHIM_AVX2 NTCP_SHIM_STR(__AVX2__)
+#else
+#define NTCP_SHIM_AVX2 "0"
+#endif
+
+#ifdef __AVX512F__
+#define NTCP_SHIM_AVX512F NTCP_SHIM_STR(__AVX512F__)
+#else
+#define NTCP_SHIM_AVX512F "0"
+#endif
+
+#ifdef __AVX512BW__
+#define NTCP_SHIM_AVX512BW NTCP_SHIM_STR(__AVX512BW__)
+#else
+#define NTCP_SHIM_AVX512BW "0"
+#endif
+
+#ifdef __AVX512VL__
+#define NTCP_SHIM_AVX512VL NTCP_SHIM_STR(__AVX512VL__)
+#else
+#define NTCP_SHIM_AVX512VL "0"
+#endif
+
+#ifdef __BMI2__
+#define NTCP_SHIM_BMI2 NTCP_SHIM_STR(__BMI2__)
+#else
+#define NTCP_SHIM_BMI2 "0"
+#endif
+
+#if defined(__clang__)
+#define NTCP_SHIM_CC "clang"
+#define NTCP_SHIM_CC_VER \
+    NTCP_SHIM_STR(__clang_major__) "." NTCP_SHIM_STR(__clang_minor__) "." \
+    NTCP_SHIM_STR(__clang_patchlevel__)
+#elif defined(__GNUC__)
+#define NTCP_SHIM_CC "gcc"
+#ifdef __GNUC_PATCHLEVEL__
+#define NTCP_SHIM_CC_VER \
+    NTCP_SHIM_STR(__GNUC__) "." NTCP_SHIM_STR(__GNUC_MINOR__) "." \
+    NTCP_SHIM_STR(__GNUC_PATCHLEVEL__)
+#else
+#define NTCP_SHIM_CC_VER NTCP_SHIM_STR(__GNUC__) "." NTCP_SHIM_STR(__GNUC_MINOR__) ".0"
+#endif
+#else
+#define NTCP_SHIM_CC "unknown"
+#define NTCP_SHIM_CC_VER "unknown"
+#endif
+
+static const char ntcp_dpdk_shim_build_info_str[] =
+    "optimized=" NTCP_SHIM_OPT
+    " opt_size=" NTCP_SHIM_OPT_SIZE
+    " no_inline=" NTCP_SHIM_NO_INLINE
+    " sse4_2=" NTCP_SHIM_SSE4_2
+    " avx2=" NTCP_SHIM_AVX2
+    " avx512f=" NTCP_SHIM_AVX512F
+    " avx512bw=" NTCP_SHIM_AVX512BW
+    " avx512vl=" NTCP_SHIM_AVX512VL
+    " bmi2=" NTCP_SHIM_BMI2
+    " cc=" NTCP_SHIM_CC
+    " cc_ver=" NTCP_SHIM_CC_VER;
+
+const char *ntcp_dpdk_shim_build_info(void) {
+    return ntcp_dpdk_shim_build_info_str;
+}

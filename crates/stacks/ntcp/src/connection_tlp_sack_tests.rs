@@ -649,6 +649,7 @@ fn negotiated_but_silent_sack_stays_open_no_ssthresh_compounding_and_non_sack_ne
                 "final segment of each 65_632 B IO must be 472 B short tail"
             );
             let drop_t = now;
+            let rto_us = a.rto();
             // Drop segment #0 on episodes 0..3 (matching dc_run's head-of-period
             // drop so PTO is armed at drop_t and full flight hits RTO), and
             // drop segment #20 mid-window on episode 3 (allowing +1 RTT for
@@ -663,6 +664,7 @@ fn negotiated_but_silent_sack_stays_open_no_ssthresh_compounding_and_non_sack_ne
             }
             let mut checked_dupacks = false;
             let mut rto_at = None;
+            let mut done_at = None;
             let mut post_rto_ssthresh = None;
 
             for _ in 0..50_000 {
@@ -728,6 +730,7 @@ fn negotiated_but_silent_sack_stays_open_no_ssthresh_compounding_and_non_sack_ne
                     wire_q.push((now + owd, true, seg));
                 }
                 if a.snd_una == end_target {
+                    done_at = Some(now);
                     break;
                 }
             }
@@ -743,6 +746,8 @@ fn negotiated_but_silent_sack_stays_open_no_ssthresh_compounding_and_non_sack_ne
                 "exactly 1 TLP probe per loss episode"
             );
             let stall_us = rto_at.expect("RTO must repair hole") - drop_t;
+            let recovery_us = done_at.expect("episode must reach end_target") - drop_t;
+            assert_eq!(rto_us, 200_000, "owd={owd} ep={episode}: expected 200 ms RTO floor");
             let bound = if drop_idx == 0 {
                 max_stall_us
             } else {
@@ -755,8 +760,19 @@ fn negotiated_but_silent_sack_stays_open_no_ssthresh_compounding_and_non_sack_ne
                 "owd={owd} ep={episode} drop={drop_idx}: stall {stall_us} us exceeded {bound} us"
             );
             assert!(
-                stall_us < 350_000,
-                "stall {stall_us} us must never reach 2*RTO"
+                stall_us < 2 * rto_us,
+                "owd={owd} ep={episode} drop={drop_idx}: stall {stall_us} us must stay < 2*RTO ({} us)",
+                2 * rto_us
+            );
+            assert!(
+                recovery_us <= bound + 2 * owd,
+                "owd={owd} ep={episode} drop={drop_idx}: full recovery {recovery_us} us exceeded {} us",
+                bound + 2 * owd
+            );
+            assert!(
+                recovery_us < 2 * rto_us,
+                "owd={owd} ep={episode} drop={drop_idx}: full recovery {recovery_us} us must stay < 2*RTO ({} us)",
+                2 * rto_us
             );
             let expected_ep_ssthresh = if drop_idx == 0 {
                 expected_ssthresh
@@ -804,11 +820,16 @@ fn negotiated_but_silent_sack_stays_open_no_ssthresh_compounding_and_non_sack_ne
             }
             assert_eq!(a.flight(), BURST_BYTES as u32);
             let drop_t = now;
+            let rto_us = a.rto();
+            let probes_before = a.cold.loss_events.loss_probes;
+            let timeouts_before = a.cold.loss_events.timeouts;
             let mut wire_q: Vec<(Instant, bool, Vec<u8>)> = burst
                 .into_iter()
                 .skip(1)
                 .map(|seg| (now + OWD, true, seg))
                 .collect();
+            let mut rto_at = None;
+            let mut done_at = None;
             let mut post_rto = None;
             for _ in 0..50_000 {
                 let next = [wire_q.iter().map(|e| e.0).min(), a.next_deadline()]
@@ -840,6 +861,7 @@ fn negotiated_but_silent_sack_stays_open_no_ssthresh_compounding_and_non_sack_ne
                     let t_before = a.cold.loss_events.timeouts;
                     a.timeout(now).unwrap();
                     if a.cold.loss_events.timeouts > t_before && post_rto.is_none() {
+                        rto_at = Some(now);
                         post_rto = Some(a.congestion.ssthresh());
                     }
                 }
@@ -847,10 +869,34 @@ fn negotiated_but_silent_sack_stays_open_no_ssthresh_compounding_and_non_sack_ne
                     wire_q.push((now + OWD, true, seg));
                 }
                 if a.snd_una == end_target {
+                    done_at = Some(now);
                     break;
                 }
             }
             assert_eq!(a.snd_una, end_target);
+            assert_eq!(a.cold.loss_events.timeouts, timeouts_before + 1);
+            assert_eq!(a.cold.loss_events.loss_probes, probes_before + 1);
+            let stall_us = rto_at.expect("8-IO episode must repair via RTO") - drop_t;
+            let recovery_us = done_at.expect("8-IO episode must reach end_target") - drop_t;
+            assert_eq!(rto_us, 200_000, "ep={ep}: expected 200 ms RTO floor");
+            assert!(
+                stall_us <= 203_300,
+                "ep={ep}: 8-IO stall {stall_us} us exceeded 203_300 us"
+            );
+            assert!(
+                stall_us < 2 * rto_us,
+                "ep={ep}: 8-IO stall {stall_us} us must stay < 2*RTO ({} us)",
+                2 * rto_us
+            );
+            assert!(
+                recovery_us <= 203_300,
+                "ep={ep}: 8-IO full recovery {recovery_us} us exceeded 203_300 us"
+            );
+            assert!(
+                recovery_us < 2 * rto_us,
+                "ep={ep}: 8-IO recovery {recovery_us} us must stay < 2*RTO ({} us)",
+                2 * rto_us
+            );
             assert_eq!(
                 post_rto,
                 Some(EXPECTED_SSTHRESH),

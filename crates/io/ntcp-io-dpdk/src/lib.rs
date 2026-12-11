@@ -38,3 +38,110 @@ mod native;
 pub use native::{
     DEFAULT_TX_COPYBREAK, Dpdk, DpdkBuffer, MAX_PACKET_LEN, RxTimestampStatus, TxQueueStats,
 };
+
+/// Compiled-in C compiler predefined macros captured when `src/shim.c` was
+/// compiled, or `None` when this crate was built without the `native` feature
+/// (in which case `shim.c` is neither compiled nor linked).
+///
+/// Cold-only startup diagnostic with zero hot-path cost: under `native`, the C
+/// shim returns a pointer to a compile-time `static const char[]` in `.rodata`
+/// populated directly from the C compiler's actual predefined macros (not
+/// requested build flags).
+///
+/// Format: single-line, ASCII, space-separated `key=value` tokens with no
+/// whitespace inside any key or value, in fixed order:
+/// `optimized=<__OPTIMIZE__|0> opt_size=<__OPTIMIZE_SIZE__|0> no_inline=<__NO_INLINE__|0> sse4_2=<__SSE4_2__|0> avx2=<__AVX2__|0> avx512f=<__AVX512F__|0> avx512bw=<__AVX512BW__|0> avx512vl=<__AVX512VL__|0> bmi2=<__BMI2__|0> cc=<gcc|clang|unknown> cc_ver=<major.minor.patch|unknown>`
+///
+/// Note: GCC/Clang define `__OPTIMIZE__` as `1` for any optimization level
+/// (`-O1`, `-O2`, `-O3`) and leave it undefined at `-O0` (reported as `0`),
+/// so `optimized=1` reports that optimization was enabled across `-O1/-O2/-O3`
+/// without implying `-O1`, while the ISA tokens (`sse4_2`, `avx2`, `avx512f`,
+/// `avx512bw`, `avx512vl`, `bmi2`) prove compiled-in target features.
+pub fn shim_build_info() -> Option<&'static str> {
+    #[cfg(feature = "native")]
+    {
+        Some(native::shim_build_info())
+    }
+    #[cfg(not(feature = "native"))]
+    {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shim_build_info;
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn shim_build_info_reports_compiled_macros() {
+        let info = shim_build_info().expect("native build must expose shim_build_info");
+        assert_eq!(
+            info.as_ptr(),
+            shim_build_info().unwrap().as_ptr(),
+            "shim_build_info must return the same static .rodata pointer"
+        );
+        eprintln!("ntcp_io_dpdk::shim_build_info() = {info}");
+        assert!(!info.is_empty());
+        assert!(info.is_ascii());
+        assert!(!info.contains('\n'));
+
+        let expected_keys = [
+            "optimized",
+            "opt_size",
+            "no_inline",
+            "sse4_2",
+            "avx2",
+            "avx512f",
+            "avx512bw",
+            "avx512vl",
+            "bmi2",
+            "cc",
+            "cc_ver",
+        ];
+        let pairs: Vec<(&str, &str)> = info
+            .split(' ')
+            .map(|token| {
+                token
+                    .split_once('=')
+                    .unwrap_or_else(|| panic!("malformed shim_build_info token: {token:?}"))
+            })
+            .collect();
+        let keys: Vec<&str> = pairs.iter().map(|&(k, _)| k).collect();
+        assert_eq!(keys, expected_keys, "unexpected key order in {info:?}");
+
+        for &(key, val) in &pairs[..9] {
+            assert!(
+                !val.is_empty() && val.parse::<u32>().is_ok(),
+                "macro flag {key} must be an unsigned integer, got {val:?} in {info:?}"
+            );
+        }
+        let cc = pairs[9].1;
+        let cc_ver = pairs[10].1;
+        assert!(
+            matches!(cc, "gcc" | "clang" | "unknown"),
+            "unexpected cc={cc:?} in {info:?}"
+        );
+        assert!(!cc_ver.is_empty(), "cc_ver must be non-empty in {info:?}");
+        if matches!(cc, "gcc" | "clang") {
+            let parts: Vec<&str> = cc_ver.split('.').collect();
+            assert_eq!(
+                parts.len(),
+                3,
+                "cc_ver must be major.minor.patch, got {cc_ver:?}"
+            );
+            for part in parts {
+                assert!(
+                    part.parse::<u32>().is_ok(),
+                    "non-numeric version component {part:?} in {cc_ver:?}"
+                );
+            }
+        }
+    }
+
+    #[cfg(not(feature = "native"))]
+    #[test]
+    fn shim_build_info_is_none_without_native() {
+        assert_eq!(shim_build_info(), None);
+    }
+}

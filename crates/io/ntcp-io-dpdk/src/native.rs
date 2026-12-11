@@ -283,6 +283,7 @@ impl<T: Copy, const N: usize> SmallBuf<T, N> {
 }
 
 unsafe extern "C" {
+    fn ntcp_dpdk_shim_build_info() -> *const c_char;
     fn ntcp_dpdk_tso_check(port: u16, queue: u16, pool: *mut c_void, config: *mut TsoConfig)
     -> i32;
     fn ntcp_dpdk_tso_transmit(
@@ -2450,6 +2451,17 @@ impl PacketIo for Dpdk {
             }
         }
     }
+}
+
+pub(crate) fn shim_build_info() -> &'static str {
+    // SAFETY: `ntcp_dpdk_shim_build_info` returns a non-null pointer to a
+    // NUL-terminated static string literal compiled into `shim.c` (.rodata).
+    let ptr = unsafe { ntcp_dpdk_shim_build_info() };
+    assert!(!ptr.is_null(), "ntcp_dpdk_shim_build_info returned null");
+    // SAFETY: pointer is valid for `'static` and NUL-terminated.
+    unsafe { CStr::from_ptr(ptr) }
+        .to_str()
+        .expect("ntcp_dpdk_shim_build_info must be valid UTF-8")
 }
 
 #[cfg(all(test, feature = "test-pmd"))]
