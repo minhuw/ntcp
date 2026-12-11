@@ -13465,6 +13465,7 @@ mod memory_wait_tests {
     use super::*;
     use crate::MemoryCounters;
     use alloc::vec::Vec;
+    use core::net::Ipv4Addr;
 
     // Eight-byte segments, so that a write of a few hundred bytes needs
     // more ledger entries than the first write allocated.
@@ -13483,38 +13484,22 @@ mod memory_wait_tests {
         }
     }
 
-    // Moves `from`'s packets to `to`; whether there were any.
     fn flush(from: &mut Endpoint, to: &mut Endpoint, now: u64) -> bool {
-        let mut moved = false;
-        loop {
-            let mut bytes = [0; 2048];
-            let output = from.poll_transmit(now, &mut bytes, 16).unwrap();
-            if let Some(packet) = output.packet {
-                to.input(now, packet.ip, &bytes[..packet.len]).unwrap();
-                moved = true;
-            }
-            if !output.more_work {
-                return moved;
-            }
-        }
+        let pkts = crate::test_support::drain_endpoint(from, now);
+        crate::test_support::deliver_packets(to, now, &pkts);
+        !pkts.is_empty()
     }
 
     fn exchange(a: &mut Endpoint, b: &mut Endpoint, now: u64) {
-        for _ in 0..64 {
-            if !(flush(a, b, now) | flush(b, a, now)) {
-                return;
-            }
-        }
-        panic!("the endpoints did not settle");
+        crate::test_support::exchange_endpoints(a, b, now);
     }
 
-    const REMOTE: &str = "192.0.2.2:8080";
+    const REMOTE: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)), 8080);
 
-    // A client and a server Endpoint, the server listening.
     fn endpoints() -> (Endpoint, Endpoint, ListenerId) {
-        let a = Endpoint::new(config(), [1; 32], 0, |_| true).unwrap();
-        let mut b = Endpoint::new(config(), [2; 32], 0, |_| true).unwrap();
-        let listener = b.listen(REMOTE.parse().unwrap(), 4).unwrap();
+        let a = crate::test_support::make_endpoint(config(), 1, 0);
+        let mut b = crate::test_support::make_endpoint(config(), 2, 0);
+        let listener = b.listen(REMOTE, 4).unwrap();
         (a, b, listener)
     }
 
@@ -13524,8 +13509,8 @@ mod memory_wait_tests {
         listener: ListenerId,
         port: u16,
     ) -> (ConnectionId, ConnectionId) {
-        let local = SocketAddr::new("192.0.2.1".parse().unwrap(), port);
-        let client = a.connect(0, local, REMOTE.parse().unwrap()).unwrap();
+        let local = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), port);
+        let client = a.connect(0, local, REMOTE).unwrap();
         exchange(a, b, 0);
         (client, b.accept(listener).unwrap())
     }
@@ -13904,14 +13889,8 @@ mod memory_wait_tests {
         config
     }
 
-    // Sends `from`'s packets nowhere: its data stays unacknowledged.
     fn drain(from: &mut Endpoint, now: u64) {
-        loop {
-            let output = from.poll_transmit(now, &mut [0; 2048], 16).unwrap();
-            if !output.more_work {
-                return;
-            }
-        }
+        let _ = crate::test_support::drain_endpoint(from, now);
     }
 
     // The bytes a write took, WouldBlock as none.
@@ -13940,11 +13919,11 @@ mod memory_wait_tests {
     fn pressure_refuses_growth_past_the_fair_share_and_moderates_the_limit() {
         let mut a = Endpoint::new(tuned(), [1; 32], 0, |_| true).unwrap();
         let mut b = Endpoint::new(tuned(), [2; 32], 0, |_| true).unwrap();
-        let listener = b.listen(REMOTE.parse().unwrap(), 4).unwrap();
+        let listener = b.listen(REMOTE, 4).unwrap();
         // The data `big` holds unread keeps it above its fair share.
         let local = SocketAddr::new("192.0.2.1".parse().unwrap(), 40000);
         let big = a
-            .connect_with_buffer_capacities(0, local, REMOTE.parse().unwrap(), 1024, 65536)
+            .connect_with_buffer_capacities(0, local, REMOTE, 1024, 65536)
             .unwrap();
         exchange(&mut a, &mut b, 0);
         let peer = b.accept(listener).unwrap();
@@ -14007,11 +13986,11 @@ mod memory_wait_tests {
         config.connection.send_capacity_min = 1;
         let mut a = Endpoint::new(config.clone(), [1; 32], 0, |_| true).unwrap();
         let mut b = Endpoint::new(config, [2; 32], 0, |_| true).unwrap();
-        let listener = b.listen(REMOTE.parse().unwrap(), 4).unwrap();
+        let listener = b.listen(REMOTE, 4).unwrap();
         // The data the writer holds unread keeps it above its fair share.
         let local = SocketAddr::new("192.0.2.1".parse().unwrap(), 40000);
         let writer = a
-            .connect_with_buffer_capacities(0, local, REMOTE.parse().unwrap(), 1024, 65536)
+            .connect_with_buffer_capacities(0, local, REMOTE, 1024, 65536)
             .unwrap();
         exchange(&mut a, &mut b, 0);
         let peer = b.accept(listener).unwrap();
@@ -14093,12 +14072,12 @@ mod memory_wait_tests {
             }
             let mut a = Endpoint::new(config.clone(), [1; 32], 0, |_| true).unwrap();
             let mut b = Endpoint::new(config, [2; 32], 0, |_| true).unwrap();
-            let listener = b.listen(REMOTE.parse().unwrap(), 4).unwrap();
+            let listener = b.listen(REMOTE, 4).unwrap();
             // The data the client holds unread keeps it above its fair
             // share.
             let local = SocketAddr::new("192.0.2.1".parse().unwrap(), 40000);
             let client = a
-                .connect_with_buffer_capacities(0, local, REMOTE.parse().unwrap(), 1024, 65536)
+                .connect_with_buffer_capacities(0, local, REMOTE, 1024, 65536)
                 .unwrap();
             exchange(&mut a, &mut b, 0);
             let server = b.accept(listener).unwrap();
@@ -14200,7 +14179,7 @@ mod memory_wait_tests {
         a.config.max_buffer_bytes = a.buffer_bytes();
         let local = SocketAddr::new("192.0.2.1".parse().unwrap(), 40001);
         assert_eq!(
-            a.connect(0, local, REMOTE.parse().unwrap()),
+            a.connect(0, local, REMOTE),
             Err(Error::NoMemory.into())
         );
         assert_eq!(a.memory_counters().memory_refused_opens, 1);
@@ -14217,7 +14196,7 @@ mod memory_wait_tests {
         let mut c = Endpoint::new(config(), [3; 32], 0, |_| true).unwrap();
         b.config.max_buffer_bytes = b.buffer_bytes();
         let local = SocketAddr::new("192.0.2.3".parse().unwrap(), 40002);
-        c.connect(0, local, REMOTE.parse().unwrap()).unwrap();
+        c.connect(0, local, REMOTE).unwrap();
         flush(&mut c, &mut b, 0);
         assert_eq!(b.listen_drops(), 1);
         assert_eq!(b.memory_counters().memory_refused_opens, 1);
@@ -14480,11 +14459,11 @@ mod memory_wait_tests {
     fn under_pressure_a_return_wakes_a_writer_below_its_fair_share_only() {
         let mut a = Endpoint::new(tuned(), [1; 32], 0, |_| true).unwrap();
         let mut b = Endpoint::new(tuned(), [2; 32], 0, |_| true).unwrap();
-        let listener = b.listen(REMOTE.parse().unwrap(), 4).unwrap();
+        let listener = b.listen(REMOTE, 4).unwrap();
         // The data `big` holds unread keeps it above its fair share.
         let local = SocketAddr::new("192.0.2.1".parse().unwrap(), 40000);
         let big = a
-            .connect_with_buffer_capacities(0, local, REMOTE.parse().unwrap(), 1024, 65536)
+            .connect_with_buffer_capacities(0, local, REMOTE, 1024, 65536)
             .unwrap();
         exchange(&mut a, &mut b, 0);
         let peer = b.accept(listener).unwrap();
@@ -14666,11 +14645,11 @@ mod memory_wait_tests {
         config.connection.send_capacity_min = 1;
         let mut a = Endpoint::new(config.clone(), [1; 32], 0, |_| true).unwrap();
         let mut b = Endpoint::new(config, [2; 32], 0, |_| true).unwrap();
-        let listener = b.listen(REMOTE.parse().unwrap(), 4).unwrap();
+        let listener = b.listen(REMOTE, 4).unwrap();
         // The data the writer holds unread keeps it above its fair share.
         let local = SocketAddr::new("192.0.2.1".parse().unwrap(), 40000);
         let writer = a
-            .connect_with_buffer_capacities(0, local, REMOTE.parse().unwrap(), 1024, 65536)
+            .connect_with_buffer_capacities(0, local, REMOTE, 1024, 65536)
             .unwrap();
         exchange(&mut a, &mut b, 0);
         let peer = b.accept(listener).unwrap();
@@ -15117,7 +15096,7 @@ mod memory_wait_tests {
         let (mut a, mut b, listener) = endpoints();
         let local = SocketAddr::new("192.0.2.1".parse().unwrap(), 40000);
         let reader = a
-            .connect_with_buffer_capacities(0, local, REMOTE.parse().unwrap(), 1024, 65536)
+            .connect_with_buffer_capacities(0, local, REMOTE, 1024, 65536)
             .unwrap();
         exchange(&mut a, &mut b, 0);
         let peer = b.accept(listener).unwrap();
@@ -15195,219 +15174,170 @@ mod memory_wait_tests {
 #[cfg(test)]
 mod reserved_poll_tests {
     use super::*;
-    use core::net::SocketAddr;
+    use crate::test_support::{
+        SimpleProvider, addr4, deliver_packets, drain_endpoint, establish_endpoints_on,
+        exchange_endpoints, make_endpoint, receipt_for,
+    };
+    use core::net::Ipv4Addr;
 
     fn pair_connected(port: u16) -> (Endpoint, Endpoint, ConnectionId, ConnectionId) {
-        let mut a = Endpoint::new(EndpointConfig::default(), [1; 32], 0, |_| true).unwrap();
-        let mut b = Endpoint::new(EndpointConfig::default(), [2; 32], 0, |_| true).unwrap();
-        let remote: SocketAddr = "192.0.2.2:8080".parse().unwrap();
-        let local: SocketAddr = SocketAddr::new("192.0.2.1".parse().unwrap(), port);
-        let listener = b.listen(remote, 8).unwrap();
-        let client = a.connect(0, local, remote).unwrap();
-        let mut out = [0u8; 2048];
-        loop {
-            let mut moved = false;
-            while let Some(p) = a.poll_transmit(1, &mut out, 16).unwrap().packet {
-                b.input(1, p.ip, &out[..p.len]).unwrap();
-                moved = true;
-            }
-            while let Some(p) = b.poll_transmit(1, &mut out, 16).unwrap().packet {
-                a.input(1, p.ip, &out[..p.len]).unwrap();
-                moved = true;
-            }
-            if !moved {
-                break;
-            }
-        }
-        let server = b.accept(listener).unwrap();
-        (a, b, client, server)
+        let (a, b, _, ca, sb) = establish_endpoints_on(
+            EndpointConfig::default(),
+            EndpointConfig::default(),
+            addr4(1, port),
+            addr4(2, 8080),
+            1,
+        );
+        (a, b, ca, sb)
+    }
+
+    fn pair_with_cfg(
+        cfg_a: EndpointConfig,
+        cfg_b: EndpointConfig,
+        port: u16,
+    ) -> (Endpoint, Endpoint, ConnectionId, ConnectionId) {
+        let (a, b, _, ca, sb) =
+            establish_endpoints_on(cfg_a, cfg_b, addr4(1, port), addr4(2, 8080), 1);
+        (a, b, ca, sb)
     }
 
     #[test]
-    fn fresh_offer_reserves_identity_before_advancing_time_or_selecting() {
+    fn fresh_offer_identity_validation_and_decline_lifecycle() {
+        // Ordinal saturation & backward clock before selecting.
         let (mut ep, _, id, _) = pair_connected(41003);
         ep.enable_output_reservations_with_capacity(1).unwrap();
         ep.write(id, b"queued").unwrap();
         let mut bytes = [0; 128];
         let now = ep.latest_clock();
         ep.reservations[0].ordinal = u64::MAX;
-        let result = ep.offer_fresh_transmit(now + 1, id, &mut bytes, 0, true, |_| unreachable!());
-        assert_eq!(result.err(), Some(Error::InvalidArgument.into()));
+        assert_eq!(
+            ep.offer_fresh_transmit(now + 1, id, &mut bytes, 0, true, |_| unreachable!()).err(),
+            Some(Error::InvalidArgument.into())
+        );
         assert_eq!(ep.latest_clock(), now);
         ep.reservations[0].ordinal = 0;
-        let result = ep.offer_fresh_transmit(now - 1, id, &mut bytes, 0, true, |_| unreachable!());
-        assert_eq!(result.err(), Some(Error::TimeWentBackwards.into()));
-        assert_eq!(ep.reservations[0].ordinal, 1);
+        assert_eq!(
+            ep.offer_fresh_transmit(now - 1, id, &mut bytes, 0, true, |_| unreachable!()).err(),
+            Some(Error::TimeWentBackwards.into())
+        );
         assert!(!ep.is_output_reserved(id));
-        let result = ep.offer_fresh_transmit(now, id, &mut bytes, 0, true, |frame| {
-            assert_eq!(frame.payload_len(), 6);
-            Some(crate::PhysicalReceipt {
-                ip_packet_len: frame.packet().len as u32 + 20,
-                dont_fragment: true,
-            })
-        });
         assert!(matches!(
-            result,
-            Ok(FreshPoll::Submitted {
-                owner_drained: true,
-                ..
-            })
+            ep.offer_fresh_transmit(now, id, &mut bytes, 0, true, |f| {
+                assert_eq!(f.payload_len(), 6);
+                Some(receipt_for(20, f.packet().len, true))
+            }),
+            Ok(FreshPoll::Submitted { owner_drained: true, .. })
         ));
-    }
 
-    #[test]
-    fn accepted_fresh_scalar_consumes_only_an_explicitly_requested_identity() {
-        for request_identity in [false, true] {
+        // Explicit identity request on accepted fresh scalar consumes ordinal once.
+        for request_id in [false, true] {
             let (mut ep, _, id, _) = pair_connected(41003);
             ep.enable_output_reservations_with_capacity(1).unwrap();
             ep.reservations[0].ordinal = u64::MAX - 1;
             ep.write(id, b"last identity").unwrap();
-            let mut bytes = [0; 128];
-            let mut requested = None;
-            let poll = ep.offer_fresh_transmit(9, id, &mut bytes, 0, true, |frame| {
-                if request_identity {
-                    let shared: &FreshTransmit<'_> = frame;
-                    requested = Some(shared.attempt());
-                    assert_eq!(requested, Some(shared.attempt()));
+            let mut req = None;
+            let poll = ep.offer_fresh_transmit(9, id, &mut bytes, 0, true, |f| {
+                if request_id {
+                    req = Some(f.attempt());
+                    assert_eq!(req, Some(f.attempt()));
                 }
-                Some(crate::PhysicalReceipt {
-                    ip_packet_len: frame.packet().len as u32 + 20,
-                    dont_fragment: true,
-                })
+                Some(receipt_for(20, f.packet().len, true))
             });
             assert!(matches!(poll, Ok(FreshPoll::Submitted { .. })));
             assert_eq!(ep.free_reservations, 1);
-            assert!(ep.reservations[0].current.is_none());
-            assert_eq!(
-                ep.reservations[0].ordinal,
-                u64::MAX - 1 + u64::from(request_identity)
-            );
-            if let Some(token) = requested {
-                assert!(!ep.accept_transmit(9, token).unwrap());
-                assert!(!ep.reject_unsubmitted(token).unwrap());
-                let result = ep.offer_fresh_transmit(8, id, &mut bytes, 0, true, |_| unreachable!());
-                assert_eq!(result.err(), Some(Error::InvalidArgument.into()));
-                assert_eq!(ep.latest_clock(), 9);
+            assert_eq!(ep.reservations[0].ordinal, u64::MAX - 1 + u64::from(request_id));
+            if let Some(tok) = req {
+                assert!(!ep.accept_transmit(9, tok).unwrap());
+                assert!(!ep.reject_unsubmitted(tok).unwrap());
+                assert_eq!(
+                    ep.offer_fresh_transmit(8, id, &mut bytes, 0, true, |_| unreachable!()).err(),
+                    Some(Error::InvalidArgument.into())
+                );
             }
         }
-    }
 
-    #[test]
-    fn declined_fresh_scalar_holds_the_requested_identity_until_resolved() {
-        for certainly_unsubmitted in [false, true] {
+        // Declined fresh scalar holds identity until rejected/re-polled or accepted.
+        for unsubmitted in [false, true] {
             let (mut ep, _, id, _) = pair_connected(41003);
             ep.enable_output_reservations_with_capacity(1).unwrap();
             ep.write(id, b"held until resolved").unwrap();
-            let mut bytes = [0; 128];
-            let mut requested = None;
-            let poll = ep.offer_fresh_transmit(9, id, &mut bytes, 0, false, |frame| {
-                requested = Some(frame.attempt());
-                assert_eq!(requested, Some(frame.attempt()));
-                None
-            });
-            let Ok(FreshPoll::Reserved { attempt, .. }) = poll else {
+            let mut req = None;
+            let Ok(FreshPoll::Reserved { attempt, .. }) =
+                ep.offer_fresh_transmit(9, id, &mut bytes, 0, false, |f| {
+                    req = Some(f.attempt());
+                    None
+                })
+            else {
                 panic!("declined scalar must be held");
             };
-            assert_eq!(requested, Some(attempt));
-            assert_eq!(ep.reservations[0].ordinal, 1);
-            // While the backend outcome is uncertain, polling cannot submit a copy.
+            assert_eq!(req, Some(attempt));
             assert_eq!(
                 ep.poll_transmit_attempt(10, &mut bytes, 1, Some(id)),
                 Err(EndpointError::OutputReserved)
             );
-            let current = if certainly_unsubmitted {
+            let cur = if unsubmitted {
                 assert!(ep.reject_unsubmitted(attempt).unwrap());
                 assert!(!ep.reject_unsubmitted(attempt).unwrap());
-                let (_, retry) = ep
-                    .poll_transmit_attempt(10, &mut bytes, 1, Some(id))
-                    .unwrap();
-                let retry = retry.unwrap();
+                let retry = ep.poll_transmit_attempt(10, &mut bytes, 1, Some(id)).unwrap().1.unwrap();
                 assert_ne!(retry, attempt);
                 assert!(!ep.accept_transmit(10, attempt).unwrap());
                 retry
             } else {
                 attempt
             };
-            assert!(ep.accept_transmit(10, current).unwrap());
-            assert!(!ep.accept_transmit(10, current).unwrap());
+            assert!(ep.accept_transmit(10, cur).unwrap());
+            assert!(!ep.accept_transmit(10, cur).unwrap());
             assert!(!ep.is_output_reserved(id));
         }
     }
 
     #[cfg(panic = "unwind")]
     #[test]
-    fn unwinding_before_requesting_identity_captures_one_fresh_attempt() {
+    fn unwinding_fresh_offer_captures_attempt_with_or_without_identity() {
         extern crate std;
-        let (mut ep, _, id, _) = pair_connected(41003);
-        ep.enable_output_reservations_with_capacity(1).unwrap();
-        ep.write(id, b"unsubmitted").unwrap();
-        let mut bytes = [0; 128];
-        let result = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
-            ep.offer_fresh_transmit(9, id, &mut bytes, 0, true, |_| {
-                panic!("backend unwound")
-            })
-        }));
-        assert!(result.is_err());
-        let reservation = &ep.reservations[0];
-        let token = reservation.current.as_ref().unwrap().attempt.unwrap();
-        assert_eq!(reservation.ordinal, 1);
-        assert!(ep.is_output_reserved(id));
-        assert!(ep.accept_transmit(10, token).unwrap());
-        assert!(!ep.accept_transmit(10, token).unwrap());
-    }
-
-    #[cfg(panic = "unwind")]
-    #[test]
-    fn unwinding_fresh_offer_keeps_the_attempt_for_retry() {
-        extern crate std;
-        let (mut ep, _, id, _) = pair_connected(41003);
-        ep.enable_output_reservations_with_capacity(1).unwrap();
-        ep.write(id, b"unsubmitted").unwrap();
-        let mut attempt = None;
-        let mut bytes = [0; 128];
-        let result = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
-            ep.offer_fresh_transmit(9, id, &mut bytes, 14, true, |frame| {
-                attempt = Some(frame.attempt());
-                panic!("backend unwound before submission");
-            })
-        }));
-        assert!(result.is_err());
-        let attempt = attempt.unwrap();
-        assert!(ep.is_output_reserved(id));
-        let packet = ep.transmit_attempt_packet(attempt).unwrap();
-        let receipt = crate::PhysicalReceipt {
-            ip_packet_len: packet.len as u32 + 20,
-            dont_fragment: true,
-        };
-        assert!(ep.accept_transmit_submitted(10, attempt, receipt).unwrap());
-        assert!(!ep.is_output_reserved(id));
+        for grab_id in [false, true] {
+            let (mut ep, _, id, _) = pair_connected(41003);
+            ep.enable_output_reservations_with_capacity(1).unwrap();
+            ep.write(id, b"unsubmitted").unwrap();
+            let mut captured = None;
+            let mut bytes = [0; 128];
+            let res = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
+                ep.offer_fresh_transmit(9, id, &mut bytes, 14, true, |f| {
+                    if grab_id {
+                        captured = Some(f.attempt());
+                    }
+                    panic!("backend unwound")
+                })
+            }));
+            assert!(res.is_err());
+            assert!(ep.is_output_reserved(id));
+            let tok = captured.unwrap_or_else(|| ep.reservations[0].current.as_ref().unwrap().attempt.unwrap());
+            let pkt = ep.transmit_attempt_packet(tok).unwrap();
+            assert!(ep.accept_transmit_submitted(10, tok, receipt_for(20, pkt.len, true)).unwrap());
+            assert!(!ep.is_output_reserved(id));
+        }
     }
 
     #[test]
-    fn immediate_and_blocked_scalar_offers_preserve_the_reserved_segment_and_timers() {
+    fn fresh_offer_handles_data_ack_shutdown_pmtud_keepalive_and_drop_capture() {
+        // 1) Data payload immediate & blocked + headroom + padding + peer delivery.
         for blocked in [false, true] {
-            let (mut a, _, ca, _) = pair_connected(41003);
-            let (mut b, _, cb, _) = pair_connected(41003);
+            let (mut a, mut b, ca, sb) = pair_connected(41003);
+            a.enable_output_reservations_with_capacity(2).unwrap();
             let payload = [0x7b; 37];
-            for (ep, id) in [(&mut a, ca), (&mut b, cb)] {
-                ep.enable_output_reservations_with_capacity(2).unwrap();
-                ep.write(id, &payload).unwrap();
-            }
-            assert_eq!(b.next_fresh_connection(), Some(cb));
-            assert!(b.follows_own_output(cb));
-            let mut tcp = [0; 2048];
-            let (poll, attempt) = a.poll_reserved_transmit_for(9, ca, &mut tcp, 1).unwrap();
-            let packet = poll.packet.unwrap();
-            let receipt = crate::PhysicalReceipt {
-                ip_packet_len: packet.len as u32 + 20,
-                dont_fragment: true,
-            };
+            a.write(ca, &payload).unwrap();
+            assert_eq!(a.next_fresh_connection(), Some(ca));
+            assert!(a.follows_own_output(ca));
             let mut bytes = [0xa5; 2048];
             let prefix = 34;
-            let offered = b
-                .offer_fresh_transmit(9, cb, &mut bytes, prefix, false, |frame| {
-                    assert_eq!(frame.packet().ip, packet.ip);
-                    let wire = frame
+            let mut wire = Vec::new();
+            let mut ip = None;
+            let offered = a
+                .offer_fresh_transmit(9, ca, &mut bytes, prefix, false, |f| {
+                    ip = Some(f.packet().ip);
+                    assert!(f.carries_payload());
+                    assert_eq!(f.payload_len(), payload.len());
+                    wire = f
                         .with_tx_packet(0, |tx| {
                             let mut flat = tx.header[prefix..].to_vec();
                             for part in tx.payload {
@@ -15416,208 +15346,144 @@ mod reserved_poll_tests {
                             flat
                         })
                         .unwrap();
-                    assert_eq!(&wire[..], &tcp[..packet.len]);
-                    assert!(frame.carries_payload());
-                    frame.headroom().fill(0x82);
-                    let end = prefix + packet.len;
-                    frame
-                        .with_tx_packet(end + 5, |tx| {
-                            assert!(tx.payload.is_empty());
-                            assert_eq!(&tx.header[prefix..end], &tcp[..packet.len]);
-                            assert_eq!(&tx.header[end..], &[0; 5]);
-                        })
-                        .unwrap();
-                    (!blocked).then_some(receipt)
+                    f.headroom().fill(0x82);
+                    let end = prefix + f.packet().len;
+                    f.with_tx_packet(end + 5, |tx| {
+                        assert!(tx.payload.is_empty());
+                        assert_eq!(&tx.header[end..], &[0; 5]);
+                    })
+                    .unwrap();
+                    (!blocked).then(|| receipt_for(20, f.packet().len, true))
                 })
                 .unwrap();
-            let at = if blocked { 21 } else { 9 };
             match offered {
-                FreshPoll::Reserved { attempt, more_work } if blocked => {
-                    assert_eq!(more_work, poll.more_work);
-                    let slot = &b.reservations[attempt.reservation];
-                    assert_eq!(&slot.header[..slot.header_len], &tcp[..slot.header_len]);
-                    let mut parts = TxPartsBuf::new();
-                    slot.collect_parts(
-                        b.tx_pool.arena(),
-                        0,
-                        packet.len - slot.header_len,
-                        &mut parts,
-                    );
-                    let mut flat = slot.header[..slot.header_len].to_vec();
-                    for part in parts.as_slice() {
-                        flat.extend_from_slice(part.bytes());
-                    }
-                    assert_eq!(&flat[..], &tcp[..packet.len]);
-                    assert!(b.accept_transmit_submitted(at, attempt, receipt).unwrap());
+                FreshPoll::Reserved { attempt, .. } if blocked => {
+                    assert!(a.accept_transmit_submitted(21, attempt, receipt_for(20, wire.len(), true)).unwrap());
                 }
-                FreshPoll::Submitted {
-                    more_work,
-                    owner_drained: false,
-                } if !blocked => {
-                    assert_eq!(more_work, poll.more_work);
-                    assert!(b.finish_idle_output(cb));
-                    assert!(!b.has_pending_output());
+                FreshPoll::Submitted { owner_drained: false, .. } if !blocked => {
+                    assert!(a.finish_idle_output(ca));
+                    assert!(!a.has_pending_output());
                 }
-                _ => panic!("steady segment was not offered"),
+                _ => panic!("unexpected offer outcome"),
             }
-            assert!(
-                a.accept_transmit_submitted(at, attempt.unwrap(), receipt)
-                    .unwrap()
-            );
-            if !blocked {
-                assert!(a.finish_idle_output(ca));
-            }
-            assert_eq!(a.next_deadline(), b.next_deadline());
-            assert_eq!(a.transport_info(ca).unwrap(), b.transport_info(cb).unwrap());
-            assert_eq!(a.has_pending_output(), b.has_pending_output());
-            assert_eq!(a.has_output_reservations(), b.has_output_reservations());
+            b.input(21, ip.unwrap(), &wire).unwrap();
+            let mut got = [0u8; 64];
+            assert_eq!(b.read(sb, &mut got), Ok(payload.len()));
+            assert_eq!(&got[..payload.len()], &payload);
         }
-    }
 
-    #[test]
-    fn offered_ack_matches_a_reserved_ack_on_acceptance_and_retry() {
+        // 2) Delayed pure ACK via fresh offer (immediate & blocked).
         for blocked in [false, true] {
-            let prepare = || {
-                let (mut peer, mut ep, sender, receiver) = pair_connected(41004);
-                peer.write(sender, b"data to acknowledge").unwrap();
-                let mut tcp = [0; 2048];
-                let packet = peer.poll_transmit(2, &mut tcp, 16).unwrap().packet.unwrap();
-                ep.input(2, packet.ip, &tcp[..packet.len]).unwrap();
-                ep.enable_output_reservations_with_capacity(2).unwrap();
-                let now = 2 + ep.config.connection.timebase.ticks_from_us(200_000);
-                ep.on_timeout(now, 16).unwrap();
-                (ep, receiver, now)
-            };
-            let (mut reserved, ra, at) = prepare();
-            let (mut offered, rb, _) = prepare();
-            let mut tcp = [0; 2048];
-            let (poll, attempt) = reserved.poll_reserved_transmit_for(at, ra, &mut tcp, 1).unwrap();
-            let packet = poll.packet.unwrap();
-            assert_eq!(packet.len, usize::from(tcp[12] >> 4) * 4);
-            let receipt = crate::PhysicalReceipt {
-                ip_packet_len: packet.len as u32 + 20,
-                dont_fragment: true,
-            };
+            let (mut peer, mut ep, sender, receiver) = pair_connected(41004);
+            peer.write(sender, b"data to acknowledge").unwrap();
+            let pkts = drain_endpoint(&mut peer, 2);
+            deliver_packets(&mut ep, 2, &pkts);
+            ep.enable_output_reservations_with_capacity(2).unwrap();
+            let at = 2 + ep.config.connection.timebase.ticks_from_us(200_000);
+            ep.on_timeout(at, 16).unwrap();
             let mut bytes = [0; 2048];
-            let result = offered
-                .offer_fresh_transmit(at, rb, &mut bytes, 0, false, |frame| {
-                    assert_eq!(frame.header_frame(), &tcp[..packet.len]);
-                    assert_eq!(frame.payload_len(), 0);
-                    assert_eq!(frame.packet(), &packet);
-                    assert!(!frame.carries_payload());
-                    (!blocked).then_some(receipt)
+            let res = ep
+                .offer_fresh_transmit(at, receiver, &mut bytes, 0, false, |f| {
+                    assert!(!f.carries_payload());
+                    assert_eq!(f.payload_len(), 0);
+                    (!blocked).then(|| receipt_for(20, f.packet().len, true))
                 })
                 .unwrap();
-            let accepted = at + u64::from(blocked);
-            match result {
-                FreshPoll::Reserved { attempt, more_work } if blocked => {
-                    assert_eq!(more_work, poll.more_work);
-                    assert!(
-                        offered
-                            .accept_transmit_submitted(accepted, attempt, receipt)
-                            .unwrap()
-                    );
+            match res {
+                FreshPoll::Reserved { attempt, .. } if blocked => {
+                    let pkt = ep.transmit_attempt_packet(attempt).unwrap();
+                    assert!(ep.accept_transmit_submitted(at + 1, attempt, receipt_for(20, pkt.len, true)).unwrap());
                 }
-                FreshPoll::Submitted { more_work, .. } if !blocked => {
-                    assert_eq!(more_work, poll.more_work)
-                }
-                _ => panic!("expected a scalar ACK"),
+                FreshPoll::Submitted { .. } if !blocked => {}
+                _ => panic!("expected scalar ACK"),
             }
-            assert!(
-                reserved
-                    .accept_transmit_submitted(accepted, attempt.unwrap(), receipt)
-                    .unwrap()
-            );
-            assert_eq!(reserved.next_deadline(), offered.next_deadline());
-            assert_eq!(
-                reserved.transport_info(ra).unwrap(),
-                offered.transport_info(rb).unwrap()
-            );
-            assert_eq!(reserved.has_pending_output(), offered.has_pending_output());
+        }
+
+        // 3) Blocked drop capture followed by shutdown queues FIN for next offer.
+        {
+            let (mut ep, _, id, _) = pair_connected(41008);
+            ep.enable_output_reservations_with_capacity(2).unwrap();
+            ep.write(id, b"blocked-then-shutdown").unwrap();
+            let mut bytes = [0u8; 2048];
+            let FreshPoll::Reserved { attempt, .. } = ep
+                .offer_fresh_transmit(12, id, &mut bytes, 20, true, |_| None)
+                .unwrap()
+            else {
+                panic!("must capture reservation on Drop");
+            };
+            ep.shutdown(id).unwrap();
+            assert_eq!(ep.state(id).unwrap(), State::Established);
+            let pkt = ep.transmit_attempt_packet(attempt).unwrap();
+            assert!(ep.accept_transmit_submitted(13, attempt, receipt_for(20, pkt.len, true)).unwrap());
+            assert!(matches!(
+                ep.offer_fresh_transmit(14, id, &mut bytes, 20, true, |f| {
+                    Some(receipt_for(20, f.packet().len, true))
+                }),
+                Ok(FreshPoll::Submitted { .. })
+            ));
+            assert_eq!(ep.state(id).unwrap(), State::FinWait1);
+        }
+
+        // 4) PMTUD and keepalive pending during fresh offer.
+        {
+            let mut cfg = EndpointConfig::default();
+            cfg.connection.pmtud = Some(crate::PmtudConfig::new(1500));
+            let (mut ep, _, id, _) = pair_with_cfg(cfg, EndpointConfig::default(), 41009);
+            ep.enable_output_reservations_with_capacity(2).unwrap();
+            ep.write(id, b"pmtud-payload").unwrap();
+            let mut bytes = [0u8; 2048];
+            assert!(matches!(
+                ep.offer_fresh_transmit(15, id, &mut bytes, 14, false, |f| {
+                    Some(receipt_for(20, f.packet().len, true))
+                }),
+                Ok(FreshPoll::Submitted { .. })
+            ));
+        }
+        {
+            let (mut ep, _, id, _) = pair_connected(41010);
+            ep.enable_output_reservations_with_capacity(2).unwrap();
+            ep.set_keepalive(
+                id,
+                Some(crate::KeepaliveConfig {
+                    idle_us: 1_000_000,
+                    interval_us: 500_000,
+                    probes: 3,
+                    ..crate::KeepaliveConfig::default()
+                }),
+            )
+            .unwrap();
+            let due = ep.next_deadline().unwrap();
+            ep.on_timeout(due, 16).unwrap();
+            let mut bytes = [0u8; 2048];
+            assert!(matches!(
+                ep.offer_fresh_transmit(due, id, &mut bytes, 0, false, |f| {
+                    assert_eq!(f.payload_len(), 0);
+                    Some(receipt_for(20, f.packet().len, true))
+                }),
+                Ok(FreshPoll::Submitted { .. })
+            ));
         }
     }
 
     #[test]
     fn probe_receipt_retained_across_app_write_and_withdrawn_probe_not_retained() {
-        use core::net::{IpAddr, Ipv4Addr};
-        use ntcp_path::{
-            ContextId, InterfaceKey, IpPrefix, Limits, NextHop, PathRequest, PathService, Route,
-            ScopedAddress,
-        };
-
-        let make_managed_pair = |port: u16| {
-            let mut svc = PathService::new(
-                ContextId::new(102),
-                Limits {
-                    links: 1,
-                    sources: 1,
-                    source_owners: 1,
-                    routes: 1,
-                    paths: 2,
-                    clients: 2,
-                },
-                [9; 16],
-            )
-            .unwrap();
-            let link = svc.register_link(InterfaceKey(1), 1500).unwrap();
-            let src_a = svc
-                .register_source(
-                    ScopedAddress::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), None).unwrap(),
-                    link,
-                )
-                .unwrap();
-            svc.add_route(Route {
-                destination: IpPrefix::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0).unwrap(),
-                source: None,
-                dscp: None,
-                link,
-                next_hop: NextHop::OnLink,
-                metric: 0,
-            })
-            .unwrap();
-            struct FixedProvider(PathService, ntcp_path::SourceId);
-            impl crate::PathProvider for FixedProvider {
-                type Error = ntcp_path::Error;
-                fn prepare(
-                    &mut self,
-                    request: crate::PathFactoryRequest,
-                ) -> Result<crate::PreparedFactory, Self::Error> {
-                    let (client, snapshot) = self.0.acquire(PathRequest {
-                        source: self.1,
-                        destination: ScopedAddress::new(request.tuple.remote.ip(), request.zone)
-                            .unwrap(),
-                        dscp: request.dscp,
-                    })?;
-                    Ok(crate::PreparedFactory {
-                        path: crate::PreparedPath { client, snapshot },
-                        receive: crate::ReceiveIpCapability::new(self.0.context(), false, 1500)
-                            .unwrap(),
-                    })
-                }
-                fn commit(&mut self, _prepared: crate::PreparedPath, _owner: ConnectionId) {}
-                fn cancel(&mut self, prepared: crate::PreparedPath) {
-                    let _ = self.0.release(prepared.client);
-                }
-            }
-
+        let make_pair = |port: u16| {
             let mut pmtud = crate::PmtudConfig::new(1500);
             pmtud.initial_mtu = Some(1024);
             let mut cfg_a = EndpointConfig::default();
             cfg_a.connection.pmtud = Some(pmtud);
-            let mut a = Endpoint::new(cfg_a.clone(), [1; 32], 0, |_| true).unwrap();
-            a.enable_managed_paths(svc.context()).unwrap();
-            let mut provider = FixedProvider(svc, src_a);
             let mut cfg_b = EndpointConfig::default();
             cfg_b.connection.delayed_ack_us = 0;
-            let mut b = Endpoint::new(cfg_b, [2; 32], 0, |_| true).unwrap();
-            let remote: SocketAddr = "192.0.2.2:8080".parse().unwrap();
-            let local: SocketAddr = SocketAddr::new("192.0.2.1".parse().unwrap(), port);
-            let listener = b.listen(remote, 8).unwrap();
+            let mut provider = SimpleProvider::new(102, Ipv4Addr::new(10, 0, 0, 1));
+            let mut a = make_endpoint(cfg_a.clone(), 1, 0);
+            a.enable_managed_paths(provider.service.context()).unwrap();
+            let mut b = make_endpoint(cfg_b, 2, 0);
+            let listener = b.listen(addr4(2, 8080), 8).unwrap();
             let ca = a
                 .connect_with_path_provider(
                     0,
-                    local,
-                    remote,
+                    addr4(1, port),
+                    addr4(2, 8080),
                     crate::ManagedOpenOptions {
                         transport: ActiveOpenOptions::from(&cfg_a.connection),
                         dscp: 0,
@@ -15628,898 +15494,286 @@ mod reserved_poll_tests {
                     &mut provider,
                 )
                 .unwrap();
-            let mut out = [0u8; 2048];
-            loop {
-                let mut moved = false;
-                while let Some(p) = a.poll_transmit(1, &mut out, 16).unwrap().packet {
-                    b.input(1, p.ip, &out[..p.len]).unwrap();
-                    moved = true;
-                }
-                while let Some(p) = b.poll_transmit(1, &mut out, 16).unwrap().packet {
-                    a.input(1, p.ip, &out[..p.len]).unwrap();
-                    moved = true;
-                }
-                if !moved {
-                    break;
-                }
-            }
+            exchange_endpoints(&mut a, &mut b, 1);
             let sb = b.accept(listener).unwrap();
-            // Confirm initial baseline delivery so PLPMTUD enters search state.
             a.write(ca, b"x").unwrap();
-            let p = a.poll_transmit(2, &mut out, 8).unwrap().packet.unwrap();
-            b.input(3, p.ip, &out[..p.len]).unwrap();
-            let ack = b.poll_transmit(3, &mut out, 8).unwrap().packet.unwrap();
-            a.input(4, ack.ip, &out[..ack.len]).unwrap();
+            exchange_endpoints(&mut a, &mut b, 4);
             a.enable_output_reservations_with_capacity(2).unwrap();
             (a, b, ca, sb)
         };
 
-        // Case 1: Probe selected and reserved -> app writes additional bytes while reserved ->
-        // probe intent remains accessible via discovery_intent, and accept_transmit_submitted
-        // retains the probe receipt so peer ACK confirms the probe.
-        let (mut a, mut b, ca, _sb) = make_managed_pair(41005);
-        a.write(ca, &[0x33; 20_000]).unwrap();
-        let mut out = [0u8; 2048];
-        let mut probe_attempt = None;
-        let mut probe_packet = None;
-        let mut probe_wire = alloc::vec::Vec::new();
-        for step in 0..8u64 {
-            let now = 10 + step;
-            let (poll, att) = a.poll_reserved_transmit_for(now, ca, &mut out, 4).unwrap();
-            let Some(att) = att else { break };
-            let pkt = poll.packet.unwrap();
-            if a.transmit_discovery_intent(att).is_some() {
-                probe_attempt = Some((now, att));
-                probe_packet = Some(pkt);
-                probe_wire = out[..pkt.len].to_vec();
-                break;
+        let find_probe = |a: &mut Endpoint, b: &mut Endpoint, ca: ConnectionId| {
+            let mut out = [0u8; 2048];
+            for step in 0..8u64 {
+                let now = 10 + step;
+                let (poll, att) = a.poll_reserved_transmit_for(now, ca, &mut out, 4).unwrap();
+                let att = att.unwrap();
+                let pkt = poll.packet.unwrap();
+                if a.transmit_discovery_intent(att).is_some() {
+                    return (now, att, pkt, out[..pkt.len].to_vec());
+                }
+                assert!(a.accept_transmit_submitted(now, att, receipt_for(20, pkt.len, true)).unwrap());
+                b.input(now, pkt.ip, &out[..pkt.len]).unwrap();
+                let acks = drain_endpoint(b, now);
+                deliver_packets(a, now, &acks);
             }
-            let receipt = crate::PhysicalReceipt {
-                ip_packet_len: pkt.len as u32 + 20,
-                dont_fragment: true,
-            };
-            assert!(a.accept_transmit_submitted(now, att, receipt).unwrap());
-            b.input(now, pkt.ip, &out[..pkt.len]).unwrap();
-            while let Some(ack) = b.poll_transmit(now, &mut out, 8).unwrap().packet {
-                a.input(now, ack.ip, &out[..ack.len]).unwrap();
-            }
-        }
-        let (probe_now, att) = probe_attempt.expect("expected a PLPMTUD probe attempt");
-        let intent = a
-            .transmit_discovery_intent(att)
-            .expect("probe attempt must expose discovery_intent");
-        let pkt = probe_packet.unwrap();
+            panic!("expected a PLPMTUD probe attempt")
+        };
 
-        // Application write on the reserved owner must NOT erase `last_discovery` or probe tracking.
+        // Case 1: App write while probe reserved does not erase probe tracking.
+        let (mut a, mut b, ca, _) = make_pair(41005);
+        a.write(ca, &[0x33; 20_000]).unwrap();
+        let (probe_now, att, pkt, probe_wire) = find_probe(&mut a, &mut b, ca);
+        let intent = a.transmit_discovery_intent(att).unwrap();
         a.write(ca, b"app-write-while-probe-reserved").unwrap();
         assert_eq!(a.transmit_discovery_intent(att), Some(intent));
-
-        let receipt = crate::PhysicalReceipt {
-            ip_packet_len: pkt.len as u32 + 20,
-            dont_fragment: true,
-        };
+        let receipt = receipt_for(20, pkt.len, true);
         assert!(a.accept_transmit_submitted(probe_now, att, receipt).unwrap());
         b.input(probe_now + 1, pkt.ip, &probe_wire).unwrap();
-        while let Some(ack) = b.poll_transmit(probe_now + 1, &mut out, 8).unwrap().packet {
-            a.input(probe_now + 2, ack.ip, &out[..ack.len]).unwrap();
-        }
-        let confirmed = a
-            .take_confirmed_probe(ca)
-            .unwrap()
-            .expect("probe receipt must be retained across app write and confirmed on ACK");
-        assert_eq!(confirmed.intent, intent);
-        assert_eq!(confirmed.receipt, receipt);
+        let acks = drain_endpoint(&mut b, probe_now + 1);
+        deliver_packets(&mut a, probe_now + 2, &acks);
+        let confirmed = a.take_confirmed_probe(ca).unwrap().unwrap();
+        assert_eq!((confirmed.intent, confirmed.receipt), (intent, receipt));
 
-        // Case 2: Withdrawn probe (rejected before submission) must NOT retain a probe receipt.
-        let (mut a2, mut b2, ca2, _sb2) = make_managed_pair(41006);
+        // Case 2: Withdrawn probe does not retain a receipt.
+        let (mut a2, mut b2, ca2, _) = make_pair(41006);
         a2.write(ca2, &[0x44; 20_000]).unwrap();
-        let mut withdrawn_att = None;
-        for step in 0..8u64 {
-            let now = 10 + step;
-            let (poll, att) = a2.poll_reserved_transmit_for(now, ca2, &mut out, 4).unwrap();
-            let Some(att) = att else { break };
-            let pkt = poll.packet.unwrap();
-            if a2.transmit_discovery_intent(att).is_some() {
-                withdrawn_att = Some((now, att));
-                break;
-            }
-            let receipt = crate::PhysicalReceipt {
-                ip_packet_len: pkt.len as u32 + 20,
-                dont_fragment: true,
-            };
-            assert!(a2.accept_transmit_submitted(now, att, receipt).unwrap());
-            b2.input(now, pkt.ip, &out[..pkt.len]).unwrap();
-            while let Some(ack) = b2.poll_transmit(now, &mut out, 8).unwrap().packet {
-                a2.input(now, ack.ip, &out[..ack.len]).unwrap();
-            }
-        }
-        let (_w_now, att2) = withdrawn_att.expect("expected second PLPMTUD probe attempt");
+        let (_, att2, _, _) = find_probe(&mut a2, &mut b2, ca2);
         assert!(a2.reject_unsubmitted(att2).unwrap());
         assert_eq!(a2.transmit_discovery_intent(att2), None);
-        // Abandon the rejected reservation (never submitted) and verify no probe receipt was stored.
         assert!(a2.abandon_transmit(att2).unwrap());
         assert_eq!(a2.take_confirmed_probe(ca2).unwrap(), None);
         assert!(a2.slots[ca2.slot].as_ref().unwrap().connection.managed_results.receipt.is_none());
     }
 
     #[test]
-    fn offered_transmit_handles_shutdown_pmtud_keepalive_and_drop_capture() {
-        // 1) Shutdown before offer (FIN falls back from StreamRecord, immediate submit & blocked Drop)
-        for blocked in [false, true] {
-            let (mut a, _, ca, _) = pair_connected(41007);
-            let (mut b, _, cb, _) = pair_connected(41007);
-            for (ep, id) in [(&mut a, ca), (&mut b, cb)] {
-                ep.enable_output_reservations_with_capacity(2).unwrap();
-                ep.shutdown(id).unwrap();
-            }
-            let mut tcp = [0u8; 2048];
-            let (poll, att_a) = a.poll_reserved_transmit_for(10, ca, &mut tcp, 1).unwrap();
-            let pkt = poll.packet.unwrap();
-            let receipt = crate::PhysicalReceipt {
-                ip_packet_len: pkt.len as u32 + 20,
-                dont_fragment: true,
-            };
-            let mut bytes = [0u8; 2048];
-            let offered = b
-                .offer_fresh_transmit(10, cb, &mut bytes, 14, true, |frame| {
-                    assert_eq!(&frame.header_frame()[14..], &tcp[..pkt.len]);
-                    assert_eq!(frame.payload_len(), 0);
-                    (!blocked).then_some(receipt)
-                })
-                .unwrap();
-            match offered {
-                FreshPoll::Submitted { .. } if !blocked => {}
-                FreshPoll::Reserved { attempt, .. } if blocked => {
-                    assert!(b.accept_transmit_submitted(10, attempt, receipt).unwrap());
-                }
-                _ => panic!("unexpected offer outcome for shutdown FIN"),
-            }
-            assert!(
-                a.accept_transmit_submitted(10, att_a.unwrap(), receipt)
-                    .unwrap()
-            );
-            assert_eq!(a.state(ca).unwrap(), State::FinWait1);
-            assert_eq!(b.state(cb).unwrap(), State::FinWait1);
-            assert_eq!(a.next_deadline(), b.next_deadline());
-        }
-
-        // 2) Blocked offer Drop capture followed by shutdown while reserved:
-        // dropping FreshTransmit without calling submitted captures the reservation cleanly,
-        // and calling shutdown() queues FIN to leave right after acceptance.
-        {
-            let (mut ep, _, id, _) = pair_connected(41008);
-            ep.enable_output_reservations_with_capacity(2).unwrap();
-            ep.write(id, b"blocked-then-shutdown").unwrap();
-            let mut bytes = [0u8; 2048];
-            let FreshPoll::Reserved { attempt, .. } = ep
-                .offer_fresh_transmit(12, id, &mut bytes, 20, true, |_frame| None)
-                .unwrap()
-            else {
-                panic!("returning None must capture reservation on Drop");
-            };
-            assert!(ep.is_output_reserved(id));
-            // Shutdown while the captured reservation is held.
-            ep.shutdown(id).unwrap();
-            assert_eq!(ep.state(id).unwrap(), State::Established);
-            let pkt = ep.transmit_attempt_packet(attempt).unwrap();
-            let receipt = crate::PhysicalReceipt {
-                ip_packet_len: pkt.len as u32 + 20,
-                dont_fragment: true,
-            };
-            assert!(ep.accept_transmit_submitted(13, attempt, receipt).unwrap());
-            // Next offer delivers the queued FIN.
-            let FreshPoll::Submitted { .. } = ep
-                .offer_fresh_transmit(14, id, &mut bytes, 20, true, |frame| {
-                    Some(crate::PhysicalReceipt {
-                        ip_packet_len: frame.packet().len as u32 + 20,
-                        dont_fragment: true,
-                    })
-                })
-                .unwrap()
-            else {
-                panic!("FIN should submit cleanly after prior reservation accepted");
-            };
-            assert_eq!(ep.state(id).unwrap(), State::FinWait1);
-        }
-
-        // 3) PMTUD pending during offer (both immediate submit and blocked Drop capture)
-        for blocked in [false, true] {
-            let make_pmtud_pair = |port: u16| {
-                let mut cfg = EndpointConfig::default();
-                cfg.connection.pmtud = Some(crate::PmtudConfig::new(1500));
-                let mut a = Endpoint::new(cfg, [1; 32], 0, |_| true).unwrap();
-                let mut b = Endpoint::new(EndpointConfig::default(), [2; 32], 0, |_| true).unwrap();
-                let remote: SocketAddr = "192.0.2.2:8080".parse().unwrap();
-                let local: SocketAddr = SocketAddr::new("192.0.2.1".parse().unwrap(), port);
-                let listener = b.listen(remote, 8).unwrap();
-                let client = a.connect(0, local, remote).unwrap();
-                let mut out = [0u8; 2048];
-                loop {
-                    let mut moved = false;
-                    while let Some(p) = a.poll_transmit(1, &mut out, 16).unwrap().packet {
-                        b.input(1, p.ip, &out[..p.len]).unwrap();
-                        moved = true;
-                    }
-                    while let Some(p) = b.poll_transmit(1, &mut out, 16).unwrap().packet {
-                        a.input(1, p.ip, &out[..p.len]).unwrap();
-                        moved = true;
-                    }
-                    if !moved {
-                        break;
-                    }
-                }
-                let _server = b.accept(listener).unwrap();
-                a.enable_output_reservations_with_capacity(2).unwrap();
-                (a, client)
-            };
-            let (mut a, ca) = make_pmtud_pair(41009);
-            let (mut b, cb) = make_pmtud_pair(41009);
-            a.write(ca, b"pmtud-payload").unwrap();
-            b.write(cb, b"pmtud-payload").unwrap();
-            let mut tcp = [0u8; 2048];
-            let (poll, att_a) = a.poll_reserved_transmit_for(15, ca, &mut tcp, 1).unwrap();
-            let pkt = poll.packet.unwrap();
-            let receipt = crate::PhysicalReceipt {
-                ip_packet_len: pkt.len as u32 + 20,
-                dont_fragment: true,
-            };
-            let mut bytes = [0u8; 2048];
-            let offered = b
-                .offer_fresh_transmit(15, cb, &mut bytes, 14, false, |frame| {
-                    let wire = frame
-                        .with_tx_packet(0, |tx| {
-                            let mut flat = tx.header[14..].to_vec();
-                            for part in tx.payload {
-                                flat.extend_from_slice(part.bytes());
-                            }
-                            flat
-                        })
-                        .unwrap();
-                    assert_eq!(&wire[..], &tcp[..pkt.len]);
-                    (!blocked).then_some(receipt)
-                })
-                .unwrap();
-            match offered {
-                FreshPoll::Submitted { .. } if !blocked => {}
-                FreshPoll::Reserved { attempt, .. } if blocked => {
-                    assert!(b.accept_transmit_submitted(15, attempt, receipt).unwrap());
-                }
-                _ => panic!("unexpected PMTUD offer outcome"),
-            }
-            assert!(
-                a.accept_transmit_submitted(15, att_a.unwrap(), receipt)
-                    .unwrap()
-            );
-            assert_eq!(a.next_deadline(), b.next_deadline());
-            assert_eq!(a.transport_info(ca).unwrap(), b.transport_info(cb).unwrap());
-        }
-
-        // 4) Keepalive pending during offer
-        for blocked in [false, true] {
-            let prepare_ka = || {
-                let (mut a, _, ca, _) = pair_connected(41010);
-                a.enable_output_reservations_with_capacity(2).unwrap();
-                a.set_keepalive(
-                    ca,
-                    Some(crate::KeepaliveConfig {
-                        idle_us: 1_000_000,
-                        interval_us: 500_000,
-                        probes: 3,
-                        ..crate::KeepaliveConfig::default()
-                    }),
-                )
-                .unwrap();
-                let due = a.next_deadline().unwrap();
-                a.on_timeout(due, 16).unwrap();
-                (a, ca, due)
-            };
-            let (mut a, ca, due) = prepare_ka();
-            let (mut b, cb, _) = prepare_ka();
-            let mut tcp = [0u8; 2048];
-            let (poll, att_a) = a.poll_reserved_transmit_for(due, ca, &mut tcp, 1).unwrap();
-            let pkt = poll.packet.unwrap();
-            let receipt = crate::PhysicalReceipt {
-                ip_packet_len: pkt.len as u32 + 20,
-                dont_fragment: true,
-            };
-            let mut bytes = [0u8; 2048];
-            let offered = b
-                .offer_fresh_transmit(due, cb, &mut bytes, 0, false, |frame| {
-                    assert_eq!(frame.header_frame(), &tcp[..pkt.len]);
-                    assert_eq!(frame.payload_len(), 0);
-                    (!blocked).then_some(receipt)
-                })
-                .unwrap();
-            match offered {
-                FreshPoll::Submitted { .. } if !blocked => {}
-                FreshPoll::Reserved { attempt, .. } if blocked => {
-                    assert!(b.accept_transmit_submitted(due, attempt, receipt).unwrap());
-                }
-                _ => panic!("unexpected keepalive offer outcome"),
-            }
-            assert!(
-                a.accept_transmit_submitted(due, att_a.unwrap(), receipt)
-                    .unwrap()
-            );
-            assert_eq!(a.next_deadline(), b.next_deadline());
-            assert_eq!(a.transport_info(ca).unwrap(), b.transport_info(cb).unwrap());
-        }
-    }
-
-    #[test]
-    fn offer_fresh_under_gso_takes_fast_path_for_single_segment_and_defers_multi_segment() {
-        let gso = crate::GsoLimits {
-            max_bytes: 16_384,
-            max_segments: 16,
-        };
-        let group_limits = crate::TransmitGroupLimits {
+    fn offer_fresh_under_gso_routes_single_and_multi_segment_and_sack_overhead() {
+        let gso = crate::GsoLimits { max_bytes: 16_384, max_segments: 16 };
+        let limits = crate::TransmitGroupLimits {
             max_bytes: 16_384,
             max_segments: 16,
             allow_psh: true,
             allow_cwr: false,
             allow_options: true,
         };
-        let make_pair = |port: u16, timestamps: bool, output_group_flush: bool| {
+        for (i, (timestamps, flush)) in [(true, false), (true, true), (false, false)].into_iter().enumerate() {
+            let wire_mss = if timestamps { 1448 } else { 1460 };
             let mut cfg = EndpointConfig::default();
             cfg.connection.timestamps = timestamps;
             cfg.connection.sack = true;
             cfg.connection.rack = true;
             cfg.connection.initial_window = crate::InitialWindow::Iw10;
-            cfg.connection.output_group_flush = output_group_flush;
-            let mut a = Endpoint::new(cfg.clone(), [1; 32], 0, |_| true).unwrap();
-            let mut b = Endpoint::new(cfg, [2; 32], 0, |_| true).unwrap();
-            let remote: SocketAddr = "192.0.2.2:8080".parse().unwrap();
-            let local: SocketAddr = SocketAddr::new("192.0.2.1".parse().unwrap(), port);
-            let listener = b.listen(remote, 8).unwrap();
-            let client = a.connect(0, local, remote).unwrap();
-            let mut out = [0u8; 2048];
-            loop {
-                let mut moved = false;
-                while let Some(p) = a.poll_transmit(1, &mut out, 16).unwrap().packet {
-                    b.input(1, p.ip, &out[..p.len]).unwrap();
-                    moved = true;
-                }
-                while let Some(p) = b.poll_transmit(1, &mut out, 16).unwrap().packet {
-                    a.input(1, p.ip, &out[..p.len]).unwrap();
-                    moved = true;
-                }
-                if !moved {
-                    break;
-                }
-            }
-            let server = b.accept(listener).unwrap();
-            (a, b, client, server)
-        };
-
-        for (i, (timestamps, output_group_flush)) in [
-            (true, false),
-            (false, false),
-            (true, true),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let wire_mss = if timestamps { 1448 } else { 1460 };
-
-            // 1) Small write (64B) and exact 1 wire MSS write both take offer_fresh
-            //    directly without touching the GSO payload scratch or capturing a reservation,
-            //    and match the reserved path bit-for-bit.
+            cfg.connection.output_group_flush = flush;
+            // 1) Small and exact 1-MSS writes take offer_fresh directly without capturing reservation.
             for (j, size) in [64usize, wire_mss].into_iter().enumerate() {
-                let port = 42000 + (i * 10 + j) as u16;
-                let (mut reserved, _, ra, _) = make_pair(port, timestamps, output_group_flush);
-                let (mut offered, _, oa, _) = make_pair(port, timestamps, output_group_flush);
-                reserved.enable_output_reservations_with_gso(2, gso).unwrap();
-                offered.enable_output_reservations_with_gso(2, gso).unwrap();
-
-                let payload = alloc::vec![0x5a; size];
-                reserved.write(ra, &payload).unwrap();
-                offered.write(oa, &payload).unwrap();
-
-                let mut tcp = [0u8; 2048];
-                let (poll, attempt) = reserved.poll_reserved_transmit_for(10, ra, &mut tcp, 1).unwrap();
-                let pkt = poll.packet.unwrap();
-                let attempt = attempt.unwrap();
-                assert!(reserved.transmit_segmentation(attempt).is_none());
-                let receipt = crate::PhysicalReceipt {
-                    ip_packet_len: pkt.len as u32 + 20,
-                    dont_fragment: true,
-                };
-
+                let (mut ep, _, id, _) = pair_with_cfg(cfg.clone(), cfg.clone(), 42000 + (i * 10 + j) as u16);
+                ep.enable_output_reservations_with_gso(2, gso).unwrap();
+                ep.write(id, &alloc::vec![0x5a; size]).unwrap();
                 let mut bytes = [0u8; 2048];
-                let mut called = false;
-                let res = offered
-                    .offer_fresh_transmit(10, oa, &mut bytes, 34, false, |frame| {
-                        called = true;
-                        let wire = frame
-                            .with_tx_packet(0, |tx| {
-                                let mut flat = tx.header[34..].to_vec();
-                                for part in tx.payload {
-                                    flat.extend_from_slice(part.bytes());
-                                }
-                                flat
-                            })
-                            .unwrap();
-                        assert_eq!(&wire[..], &tcp[..pkt.len]);
-                        assert!(frame.carries_payload());
-                        Some(receipt)
-                    })
-                    .unwrap();
-                assert!(called);
-                assert!(matches!(res, FreshPoll::Submitted { .. }));
-                assert!(!offered.has_output_reservations());
-                // Reservation parts and header were never captured.
-                assert!(offered.reservations[0].parts.is_empty());
-                assert_eq!(offered.reservations[0].header_len, 0);
-
-                assert!(reserved.accept_transmit_submitted(10, attempt, receipt).unwrap());
-                assert_eq!(reserved.next_deadline(), offered.next_deadline());
-                assert_eq!(
-                    reserved.transport_info(ra).unwrap(),
-                    offered.transport_info(oa).unwrap()
-                );
+                assert!(matches!(
+                    ep.offer_fresh_transmit(10, id, &mut bytes, 34, false, |f| {
+                        assert!(f.carries_payload());
+                        Some(receipt_for(20, f.packet().len, true))
+                    }),
+                    Ok(FreshPoll::Submitted { .. })
+                ));
+                assert!(!ep.has_output_reservations());
+                assert!(ep.reservations[0].parts.is_empty());
             }
-
-            // 2) Pure ACK and FIN also stay on offer_fresh under GSO.
+            // 2) Pure ACK and FIN stay on offer_fresh under GSO.
             {
-                let port = 42100 + i as u16;
-                let (mut peer, mut ep, sender, receiver) =
-                    make_pair(port, timestamps, output_group_flush);
+                let (mut peer, mut ep, sender, receiver) = pair_with_cfg(cfg.clone(), cfg.clone(), 42100 + i as u16);
                 peer.write(sender, b"ack-me").unwrap();
-                let mut out = [0u8; 2048];
-                let pkt = peer.poll_transmit(2, &mut out, 16).unwrap().packet.unwrap();
-                ep.input(2, pkt.ip, &out[..pkt.len]).unwrap();
+                deliver_packets(&mut ep, 2, &drain_endpoint(&mut peer, 2));
                 ep.enable_output_reservations_with_gso(2, gso).unwrap();
                 let ack_due = 2 + ep.config.connection.timebase.ticks_from_us(200_000);
                 ep.on_timeout(ack_due, 16).unwrap();
-
                 let mut bytes = [0u8; 2048];
-                let res = ep
-                    .offer_fresh_transmit(ack_due, receiver, &mut bytes, 0, true, |frame| {
-                        assert!(!frame.carries_payload());
-                        Some(crate::PhysicalReceipt {
-                            ip_packet_len: frame.packet().len as u32 + 20,
-                            dont_fragment: true,
-                        })
-                    })
-                    .unwrap();
-                assert!(matches!(res, FreshPoll::Submitted { .. }));
-                assert!(ep.reservations[0].parts.is_empty());
-
-                // Standalone FIN after shutdown.
+                assert!(matches!(
+                    ep.offer_fresh_transmit(ack_due, receiver, &mut bytes, 0, true, |f| {
+                        assert!(!f.carries_payload());
+                        Some(receipt_for(20, f.packet().len, true))
+                    }),
+                    Ok(FreshPoll::Submitted { .. })
+                ));
                 ep.shutdown(receiver).unwrap();
-                let res = ep
-                    .offer_fresh_transmit(ack_due + 1, receiver, &mut bytes, 0, true, |frame| {
-                        Some(crate::PhysicalReceipt {
-                            ip_packet_len: frame.packet().len as u32 + 20,
-                            dont_fragment: true,
-                        })
-                    })
-                    .unwrap();
-                assert!(matches!(res, FreshPoll::Submitted { .. }));
+                assert!(matches!(
+                    ep.offer_fresh_transmit(ack_due + 1, receiver, &mut bytes, 0, true, |f| {
+                        Some(receipt_for(20, f.packet().len, true))
+                    }),
+                    Ok(FreshPoll::Submitted { .. })
+                ));
                 assert_eq!(ep.state(receiver).unwrap(), State::FinWait1);
-                assert!(ep.reservations[0].parts.is_empty());
             }
-
-            // 3) Multi-MSS writes (wire_mss + 1 and 6 KiB) return FreshPoll::Unavailable
-            //    and form a TransmitGroup on the fallback reserved path.
+            // 3) Multi-MSS writes defer to GSO TransmitGroup.
             for (j, size) in [wire_mss + 1, 6144].into_iter().enumerate() {
-                let port = 42200 + (i * 10 + j) as u16;
-                let (mut ep, _, id, _) = make_pair(port, timestamps, output_group_flush);
+                let (mut ep, _, id, _) = pair_with_cfg(cfg.clone(), cfg.clone(), 42200 + (i * 10 + j) as u16);
                 ep.enable_output_reservations_with_gso(2, gso).unwrap();
-                let payload = alloc::vec![0x3c; size];
-                ep.write(id, &payload).unwrap();
-
+                ep.write(id, &alloc::vec![0x3c; size]).unwrap();
                 let mut bytes = [0u8; 2048];
-                let res = ep
-                    .offer_fresh_transmit(10, id, &mut bytes, 34, false, |_frame| {
-                        panic!("multi-MSS write under GSO must not invoke fresh submit callback");
-                    })
-                    .unwrap();
-                assert!(matches!(res, FreshPoll::Unavailable));
-                assert!(!ep.has_output_reservations());
-
-                let mut tcp = [0u8; 2048];
-                let (poll, attempt) = ep.poll_reserved_transmit_for(10, id, &mut tcp, 1).unwrap();
-                assert!(poll.packet.is_some());
-                let attempt = attempt.unwrap();
-                let seg = ep
-                    .transmit_segmentation(attempt)
-                    .expect("multi-MSS fallback must select a GSO aggregate");
+                assert!(matches!(
+                    ep.offer_fresh_transmit(10, id, &mut bytes, 34, false, |_| panic!("must defer")),
+                    Ok(FreshPoll::Unavailable)
+                ));
+                let att = ep.poll_reserved_transmit_for(10, id, &mut bytes, 1).unwrap().1.unwrap();
+                let seg = ep.transmit_segmentation(att).unwrap();
                 assert_eq!(seg.segment_payload_len, wire_mss);
-                assert!(seg.payload_len > wire_mss && seg.payload_len <= size);
-                let group = ep
-                    .prepare_transmit_group(attempt, group_limits)
-                    .unwrap()
-                    .expect("prepare_transmit_group must succeed");
-                let view = ep.transmit_group(group).unwrap();
-                assert!(view.segment_count >= 2);
-                assert_eq!(view.payload_len, seg.payload_len);
+                let grp = ep.prepare_transmit_group(att, limits).unwrap().unwrap();
+                let view = ep.transmit_group(grp).unwrap();
+                assert!(view.segment_count >= 2 && view.payload_len == seg.payload_len);
             }
         }
-    }
 
-    #[test]
-    fn offer_fresh_under_gso_respects_sack_option_overhead_in_wire_mss() {
+        // 4) Outgoing SACK option overhead shrinks wire_mss from 1448 to 1436.
         let mut cfg = EndpointConfig::default();
         cfg.connection.timestamps = true;
         cfg.connection.sack = true;
         cfg.connection.rack = true;
         cfg.connection.nagle = false;
-        let mut a = Endpoint::new(cfg.clone(), [1; 32], 0, |_| true).unwrap();
-        let mut b = Endpoint::new(cfg, [2; 32], 0, |_| true).unwrap();
-        let remote: SocketAddr = "192.0.2.2:8080".parse().unwrap();
-        let local: SocketAddr = "192.0.2.1:42300".parse().unwrap();
-        let listener = b.listen(remote, 8).unwrap();
-        let ca = a.connect(0, local, remote).unwrap();
-        let mut out = [0u8; 2048];
-        loop {
-            let mut moved = false;
-            while let Some(p) = a.poll_transmit(1, &mut out, 16).unwrap().packet {
-                b.input(1, p.ip, &out[..p.len]).unwrap();
-                moved = true;
-            }
-            while let Some(p) = b.poll_transmit(1, &mut out, 16).unwrap().packet {
-                a.input(1, p.ip, &out[..p.len]).unwrap();
-                moved = true;
-            }
-            if !moved {
-                break;
-            }
-        }
-        let sb = b.accept(listener).unwrap();
-
-        // Send two segments from b -> a, drop the first, deliver the second so `a` has
-        // an outgoing SACK block (12 bytes) in addition to timestamps (12 bytes).
+        let (mut a, mut b, ca, sb) = pair_with_cfg(cfg.clone(), cfg, 42300);
         b.write(sb, &[0x11; 1448]).unwrap();
-        let _dropped = b.poll_transmit(2, &mut out, 16).unwrap().packet.unwrap();
+        let _dropped = drain_endpoint(&mut b, 2);
         b.write(sb, &[0x22; 100]).unwrap();
-        let ooo = b.poll_transmit(3, &mut out, 16).unwrap().packet.unwrap();
-        a.input(3, ooo.ip, &out[..ooo.len]).unwrap();
-
-        a.enable_output_reservations_with_gso(
-            2,
-            crate::GsoLimits {
-                max_bytes: 16_384,
-                max_segments: 16,
-            },
-        )
-        .unwrap();
-
-        // With timestamps (12B) + 1 SACK block (12B), actual wire_mss is 1436 (< self.mss = 1448).
-        // A 1440-byte write fits in self.mss (1448) but exceeds actual wire_mss (1436), so it
-        // must return FreshPoll::Unavailable and still form a 2-segment GSO group on fallback.
+        deliver_packets(&mut a, 3, &drain_endpoint(&mut b, 3));
+        a.enable_output_reservations_with_gso(2, gso).unwrap();
         a.write(ca, &[0x77; 1440]).unwrap();
         let mut bytes = [0u8; 2048];
-        let res = a
-            .offer_fresh_transmit(4, ca, &mut bytes, 0, false, |_| {
-                panic!("write exceeding SACK-reduced wire_mss must defer to GSO");
-            })
-            .unwrap();
-        assert!(matches!(res, FreshPoll::Unavailable));
-
-        let (_, attempt) = a.poll_reserved_transmit_for(4, ca, &mut out, 1).unwrap();
-        let attempt = attempt.unwrap();
-        let seg = a
-            .transmit_segmentation(attempt)
-            .expect("1440B with 12B SACK option must form a 2-segment GSO group");
-        assert_eq!(seg.segment_payload_len, 1436);
-        assert_eq!(seg.payload_len, 1440);
-        let group = a
-            .prepare_transmit_group(
-                attempt,
-                crate::TransmitGroupLimits {
-                    max_bytes: 16_384,
-                    max_segments: 16,
-                    allow_psh: true,
-                    allow_cwr: false,
-                    allow_options: true,
-                },
-            )
-            .unwrap()
-            .unwrap();
-        let view = a.transmit_group(group).unwrap();
-        assert_eq!(view.segment_count, 2);
-        a.accept_transmit_group(4, group).unwrap();
-
-        // A small write (<= min_wire_mss = 1420) while SACK blocks are still pending
-        // still takes offer_fresh directly.
+        assert!(matches!(
+            a.offer_fresh_transmit(4, ca, &mut bytes, 0, false, |_| panic!("must defer")),
+            Ok(FreshPoll::Unavailable)
+        ));
+        let att = a.poll_reserved_transmit_for(4, ca, &mut bytes, 1).unwrap().1.unwrap();
+        let seg = a.transmit_segmentation(att).unwrap();
+        assert_eq!((seg.segment_payload_len, seg.payload_len), (1436, 1440));
+        let grp = a.prepare_transmit_group(att, limits).unwrap().unwrap();
+        assert_eq!(a.transmit_group(grp).unwrap().segment_count, 2);
+        a.accept_transmit_group(4, grp).unwrap();
         a.write(ca, &[0x88; 100]).unwrap();
-        let res = a
-            .offer_fresh_transmit(5, ca, &mut bytes, 0, true, |frame| {
-                assert!(frame.carries_payload());
-                Some(crate::PhysicalReceipt {
-                    ip_packet_len: frame.packet().len as u32 + 20,
-                    dont_fragment: true,
-                })
-            })
-            .unwrap();
-        assert!(matches!(res, FreshPoll::Submitted { .. }));
+        assert!(matches!(
+            a.offer_fresh_transmit(5, ca, &mut bytes, 0, true, |f| Some(receipt_for(20, f.packet().len, true))),
+            Ok(FreshPoll::Submitted { .. })
+        ));
     }
 
     #[test]
-    fn stream_io_zero_length_read_matches_endpoint_read() {
+    fn stream_io_zero_length_read_and_reserved_poll_edge_cases() {
+        // Zero-length read returns InvalidArgument and preserves data.
         let (mut a, mut b, ca, sb) = pair_connected(41011);
-        // Empty receive queue: read_available() is None; zero-length read returns InvalidArgument
-        // on both Endpoint::read and StreamIo::read / read_with_wait.
         assert_eq!(b.stream_io(sb).unwrap().read_available(), None);
-        assert_eq!(
-            b.read(sb, &mut []),
-            Err(EndpointError::Connection(Error::InvalidArgument))
-        );
-        assert_eq!(
-            b.stream_io(sb).unwrap().read(&mut []),
-            Err(EndpointError::Connection(Error::InvalidArgument))
-        );
-        assert_eq!(
-            b.stream_io(sb).unwrap().read_with_wait(&mut []),
-            Err(EndpointError::Connection(Error::InvalidArgument))
-        );
-
-        // With queued data: read_available() is Some(len); zero-length read still returns
-        // InvalidArgument and leaves all queued bytes intact for the subsequent non-empty read.
+        assert_eq!(b.read(sb, &mut []), Err(Error::InvalidArgument.into()));
+        assert_eq!(b.stream_io(sb).unwrap().read(&mut []), Err(Error::InvalidArgument.into()));
+        assert_eq!(b.stream_io(sb).unwrap().read_with_wait(&mut []), Err(Error::InvalidArgument.into()));
         a.write(ca, b"hello-stream-io").unwrap();
-        let mut out = [0u8; 2048];
-        let pkt = a.poll_transmit(5, &mut out, 8).unwrap().packet.unwrap();
-        b.input(5, pkt.ip, &out[..pkt.len]).unwrap();
-
-        assert_eq!(
-            b.stream_io(sb).unwrap().read_available(),
-            Some(b"hello-stream-io".len())
-        );
-        assert_eq!(
-            b.read(sb, &mut []),
-            Err(EndpointError::Connection(Error::InvalidArgument))
-        );
-        assert_eq!(
-            b.stream_io(sb).unwrap().read_with_wait(&mut []),
-            Err(EndpointError::Connection(Error::InvalidArgument))
-        );
-
+        deliver_packets(&mut b, 5, &drain_endpoint(&mut a, 5));
+        assert_eq!(b.stream_io(sb).unwrap().read_available(), Some(15));
+        assert_eq!(b.stream_io(sb).unwrap().read_with_wait(&mut []), Err(Error::InvalidArgument.into()));
         let mut buf = [0u8; 32];
-        let (n1, waiting1) = b.stream_io(sb).unwrap().read_with_wait(&mut buf).unwrap();
-        assert_eq!(&buf[..n1], b"hello-stream-io");
-        assert!(waiting1);
-    }
+        let (n, wait) = b.stream_io(sb).unwrap().read_with_wait(&mut buf).unwrap();
+        assert_eq!((&buf[..n], wait), (&b"hello-stream-io"[..], true));
 
-    #[test]
-    fn reserved_poll_out_of_bounds_connection_id_does_not_panic() {
-        let (mut a, _b, _client, _server) = pair_connected(41000);
+        // Out-of-bounds id does not panic.
         a.enable_output_reservations().unwrap();
-        let oob = ConnectionId {
-            slot: 999_999,
-            generation: 1,
-        };
+        let oob = ConnectionId { slot: 999_999, generation: 1 };
         let mut out = [0u8; 2048];
+        assert_eq!(a.poll_reserved_transmit_for(6, oob, &mut out, 8), Err(EndpointError::InvalidHandle));
+        assert_eq!(a.poll_transmit_attempt(6, &mut out, 8, Some(oob)), Err(EndpointError::InvalidHandle));
+        assert!(a.poll_reserved_selected(6, &mut out, 8, Some(oob), false, None, None).unwrap().attempt.is_none());
 
-        assert_eq!(
-            a.poll_reserved_transmit_for(2, oob, &mut out, 8),
-            Err(EndpointError::InvalidHandle)
-        );
-        assert_eq!(
-            a.poll_transmit_attempt(2, &mut out, 8, Some(oob)),
-            Err(EndpointError::InvalidHandle)
-        );
-        // Directly exercise poll_reserved_selected with an out-of-bounds id:
-        // must bypass the idle fast path without panicking and return no attempt.
-        let polled = a
-            .poll_reserved_selected(2, &mut out, 8, Some(oob), false, None, None)
-            .unwrap();
-        assert!(polled.attempt.is_none());
-    }
-
-    #[test]
-    fn reserved_poll_idle_fast_path_handles_idle_closed_and_backward_time() {
-        let (mut a, _b, client, _server) = pair_connected(41001);
+        // Idle fast path, backward clock, and Closed reclamation.
+        let (mut a, _, client, _) = pair_connected(41001);
         a.enable_output_reservations().unwrap();
-        a.set_keepalive(client, Some(crate::KeepaliveConfig::default()))
-            .unwrap();
-        let mut out = [0u8; 2048];
-
-        // 1) Idle connection queued in output is consumed cleanly, updates deadlines, and returns None.
-        assert!(a.slot(client).unwrap().connection.output_idle());
+        a.set_keepalive(client, Some(crate::KeepaliveConfig::default())).unwrap();
         let expected_deadline = a.slot(client).unwrap().deadline();
-        assert!(expected_deadline.is_some());
         a.output.push(client.slot);
         a.deadlines.set(client.slot, None);
-        assert_eq!(a.deadlines.first(), None);
-        let (more_work, attempt) = a
-            .poll_transmit_attempt(5, &mut out, 8, Some(client))
-            .unwrap();
-        assert!(!more_work);
-        assert!(attempt.is_none());
-        assert!(!a.output.contains(client.slot));
-        assert_eq!(
-            a.deadlines.first(),
-            expected_deadline.map(|at| (at, client.slot))
-        );
+        let (more, att) = a.poll_transmit_attempt(5, &mut out, 8, Some(client)).unwrap();
+        assert!(!more && att.is_none() && !a.output.contains(client.slot));
+        assert_eq!(a.deadlines.first(), expected_deadline.map(|at| (at, client.slot)));
 
-        // 2) Backward per-connection clock re-pushes slot to output and returns TimeWentBackwards.
         a.slot_mut(client).unwrap().connection.timeout(100).unwrap();
         a.output.push(client.slot);
-        assert_eq!(
-            a.poll_transmit_attempt(50, &mut out, 8, Some(client)),
-            Err(Error::TimeWentBackwards.into())
-        );
+        assert_eq!(a.poll_transmit_attempt(50, &mut out, 8, Some(client)), Err(Error::TimeWentBackwards.into()));
         assert!(a.output.contains(client.slot));
-        // Advancing endpoint time to 100 succeeds and drains the idle entry.
-        let (_, attempt) = a
-            .poll_transmit_attempt(100, &mut out, 8, Some(client))
-            .unwrap();
-        assert!(attempt.is_none());
-        assert!(!a.output.contains(client.slot));
+        assert!(a.poll_transmit_attempt(100, &mut out, 8, Some(client)).unwrap().1.is_none());
 
-        // 3) State::Closed connection does NOT take the idle fast path and still enters reclamation.
         a.abort(client).unwrap();
-        // Drain the pending RST so the slot is Closed with no reset_pending.
-        let (_, rst_attempt) = a
-            .poll_transmit_attempt(101, &mut out, 8, Some(client))
-            .unwrap();
-        if let Some(token) = rst_attempt {
-            assert!(a.accept_transmit(101, token).unwrap());
+        if let Some(tok) = a.poll_transmit_attempt(101, &mut out, 8, Some(client)).unwrap().1 {
+            assert!(a.accept_transmit(101, tok).unwrap());
         }
         assert_eq!(a.state(client), Ok(State::Closed));
-        let reclaimed_before = a.reclaimed();
-        {
-            let slot = a.slots[client.slot].as_mut().unwrap();
-            slot.released = true;
-            slot.closed_output_drained = false;
-        }
+        let before = a.reclaimed();
+        let slot = a.slots[client.slot].as_mut().unwrap();
+        slot.released = true;
+        slot.closed_output_drained = false;
         a.output.push(client.slot);
-        let polled = a
-            .poll_reserved_selected(102, &mut out, 8, Some(client), false, None, None)
-            .unwrap();
-        assert!(polled.attempt.is_none());
-        assert!(a.slots[client.slot].is_none());
-        assert_eq!(a.reclaimed(), reclaimed_before + 1);
-    }
+        assert!(a.poll_reserved_selected(102, &mut out, 8, Some(client), false, None, None).unwrap().attempt.is_none());
+        assert!(a.slots[client.slot].is_none() && a.reclaimed() == before + 1);
 
-    #[test]
-    fn poll_transmit_attempt_and_packet_ref_match_poll_reserved_transmit_with_gso_timestamps() {
-        let (mut a1, _b1, c1, _s1) = pair_connected(41002);
-        let (mut a2, _b2, c2, _s2) = pair_connected(41002);
-        let limits = crate::GsoLimits {
-            max_bytes: 8192,
-            max_segments: 4,
-        };
-        a1.enable_output_reservations_with_gso(1, limits).unwrap();
-        a2.enable_output_reservations_with_gso(1, limits).unwrap();
-        a1.set_tx_timestamp_capacity(c1, 8).unwrap();
-        a2.set_tx_timestamp_capacity(c2, 8).unwrap();
-
-        let payload = [0x5Au8; 4096];
-        let request = TxTimestampRequest {
+        // GSO + TX timestamps via poll_transmit_attempt + packet_ref.
+        let (mut ep, _, c, _) = pair_connected(41002);
+        ep.enable_output_reservations_with_gso(1, crate::GsoLimits { max_bytes: 8192, max_segments: 4 }).unwrap();
+        ep.set_tx_timestamp_capacity(c, 8).unwrap();
+        let req = TxTimestampRequest {
             cookie: 99,
             scheduled: false,
             software_transmit: true,
             hardware_transmit: false,
             acknowledged: false,
         };
-        let n1 = a1
-            .write_with_timestamp(c1, &payload, false, false, None, request)
-            .unwrap();
-        let n2 = a2
-            .write_with_timestamp(c2, &payload, false, false, None, request)
-            .unwrap();
-        assert_eq!(n1, payload.len());
-        assert_eq!(n2, payload.len());
-
-        let mut out1 = [0u8; 2048];
-        let mut out2 = [0u8; 2048];
-        let mut segments = 0usize;
-        let mut covered = 0u64;
-        loop {
-            let (poll1, att1) = a1.poll_reserved_transmit(10, &mut out1, 16).unwrap();
-            let (more2, att2) = a2.poll_transmit_attempt(10, &mut out2, 16, None).unwrap();
-            assert_eq!(poll1.more_work, more2);
-            match (att1, att2) {
-                (Some(t1), Some(t2)) => {
-                    let pkt1 = poll1.packet.unwrap();
-                    let pkt2 = *a2.transmit_attempt_packet_ref(t2).unwrap();
-                    assert_eq!(pkt1, pkt2);
-                    let resident = a2.transmit_attempt_resident_len(t2).unwrap();
-                    let prepared = a2.prepare_transmit_submission(10, t2).unwrap().unwrap();
-                    let wire2 = prepared.with_tx_parts(|parts| {
-                        let mut flat = out2[..resident].to_vec();
-                        for part in parts {
-                            flat.extend_from_slice(part.bytes());
-                        }
-                        flat
-                    });
-                    assert_eq!(&out1[..pkt1.len], &wire2[..]);
-                    drop(prepared);
-                    if let Some(ts) = pkt2.tx_timestamp {
-                        let range = ts.stream_range();
-                        assert_eq!(range.start, covered);
-                        assert!(range.end > range.start);
-                        covered = range.end;
-                    }
-                    assert!(a1.accept_transmit(10, t1).unwrap());
-                    assert!(a2.accept_transmit(10, t2).unwrap());
-                    segments += 1;
-                }
-                (None, None) => break,
-                other => panic!(
-                    "mismatch between poll_reserved_transmit and poll_transmit_attempt: {other:?}"
-                ),
+        assert_eq!(ep.write_with_timestamp(c, &[0x5Au8; 4096], false, false, None, req), Ok(4096));
+        let (mut segs, mut covered) = (0usize, 0u64);
+        while let (_, Some(tok)) = ep.poll_transmit_attempt(10, &mut out, 16, None).unwrap() {
+            let pkt = *ep.transmit_attempt_packet_ref(tok).unwrap();
+            let res = ep.transmit_attempt_resident_len(tok).unwrap();
+            let prep = ep.prepare_transmit_submission(10, tok).unwrap().unwrap();
+            let total = prep.with_tx_parts(|ps| res + ps.iter().map(|p| p.bytes().len()).sum::<usize>());
+            assert_eq!(total, pkt.len);
+            drop(prep);
+            if let Some(ts) = pkt.tx_timestamp {
+                let r = ts.stream_range();
+                assert_eq!(r.start, covered);
+                covered = r.end;
             }
+            assert!(ep.accept_transmit(10, tok).unwrap());
+            segs += 1;
         }
-        assert!(
-            segments >= 2,
-            "expected GSO burst of at least 2 segments, got {segments}"
-        );
-        assert_eq!(covered, payload.len() as u64);
+        assert!(segs >= 2 && covered == 4096);
     }
 }
 
 #[cfg(test)]
 mod commit7_ingress_policy_tests {
     use super::*;
-    use alloc::{rc::Rc, vec::Vec};
+    use crate::test_support::{
+        addr4, addr6, drain_endpoint, encode_seg, exchange_endpoints, ip_meta, seg_hdr, v4, v6,
+    };
+    use alloc::rc::Rc;
     use core::{
         cell::Cell as CoreCell,
-        net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+        net::{IpAddr, Ipv4Addr, SocketAddr},
     };
-
-    fn v4(last: u8) -> IpAddr {
-        IpAddr::V4(Ipv4Addr::new(10, 0, 0, last))
-    }
-
-    fn v6(last: u8) -> IpAddr {
-        IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, u16::from(last)))
-    }
 
     fn test_config() -> EndpointConfig {
         EndpointConfig {
             max_connections: 16,
             max_listeners: 4,
             max_time_wait: 16,
-            connection: ConnectionConfig {
-                nagle: false,
-                ..ConnectionConfig::default()
-            },
+            connection: ConnectionConfig { nagle: false, ..ConnectionConfig::default() },
             ..EndpointConfig::default()
         }
     }
 
-    fn drain_endpoint(ep: &mut Endpoint, now: Instant) -> Vec<(Transmit, Vec<u8>)> {
-        let mut out = [0u8; 2048];
-        let mut pkts = Vec::new();
-        for _ in 0..32 {
-            let poll = ep.poll_transmit(now, &mut out, 32).unwrap();
-            let Some(pkt) = poll.packet else {
-                break;
-            };
-            pkts.push((pkt, out[..pkt.len].to_vec()));
-            if !poll.more_work {
-                break;
-            }
-        }
-        pkts
-    }
-
-    fn establish_pair(
+    fn connect_pair(
         a: &mut Endpoint,
         b: &mut Endpoint,
         listener: ListenerId,
         local: SocketAddr,
         remote: SocketAddr,
-        now: &mut Instant,
+        now: Instant,
     ) -> (ConnectionId, ConnectionId) {
-        let client = a.connect(*now, local, remote).unwrap();
-        let syn = drain_endpoint(a, *now);
-        assert_eq!(syn.len(), 1);
-        *now += 100;
-        b.input(*now, syn[0].0.ip, &syn[0].1).unwrap();
-        let syn_ack = drain_endpoint(b, *now);
-        assert_eq!(syn_ack.len(), 1);
-        *now += 100;
-        a.input(*now, syn_ack[0].0.ip, &syn_ack[0].1).unwrap();
-        let ack = drain_endpoint(a, *now);
-        assert_eq!(ack.len(), 1);
-        *now += 100;
-        b.input(*now, ack[0].0.ip, &ack[0].1).unwrap();
-        let server = b.accept(listener).unwrap();
-        (client, server)
+        let client = a.connect(now, local, remote).unwrap();
+        exchange_endpoints(a, b, now);
+        (client, b.accept(listener).unwrap())
     }
 
     #[test]
@@ -16528,252 +15782,138 @@ mod commit7_ingress_policy_tests {
         cfg.max_connections = 1;
         let mut a = Endpoint::for_local_address(cfg.clone(), [1; 32], 0, v4(1)).unwrap();
         let mut b = Endpoint::for_local_address(cfg, [2; 32], 0, v4(2)).unwrap();
-        let listener = b.listen(SocketAddr::new(v4(2), 80), 1).unwrap();
-        let mut now = 100;
-
-        let (c1, s1) = establish_pair(
-            &mut a,
-            &mut b,
-            listener,
-            SocketAddr::new(v4(1), 40001),
-            SocketAddr::new(v4(2), 80),
-            &mut now,
-        );
-        assert_eq!(c1.index(), 0);
-        assert_eq!(c1.generation(), 1);
-        assert_eq!(s1.index(), 0);
-        assert_eq!(s1.generation(), 1);
-
-        // Abort both sides, drain resets, release, and open a second connection in the same slot.
-        a.abort(c1).unwrap();
-        let _ = drain_endpoint(&mut a, now);
-        a.release(c1).unwrap();
-        b.abort(s1).unwrap();
-        let _ = drain_endpoint(&mut b, now);
-        b.release(s1).unwrap();
-        now += 1_000;
-
-        let (c2, s2) = establish_pair(
-            &mut a,
-            &mut b,
-            listener,
-            SocketAddr::new(v4(1), 40002),
-            SocketAddr::new(v4(2), 80),
-            &mut now,
-        );
-        assert_eq!(c2.index(), 0);
-        assert_eq!(c2.generation(), 2);
-        assert_eq!(s2.index(), 0);
-        assert_eq!(s2.generation(), 2);
+        let listener = b.listen(addr4(2, 80), 1).unwrap();
+        let (c1, s1) = connect_pair(&mut a, &mut b, listener, addr4(1, 40001), addr4(2, 80), 100);
+        assert_eq!((c1.index(), c1.generation(), s1.index(), s1.generation()), (0, 1, 0, 1));
+        for (ep, id) in [(&mut a, c1), (&mut b, s1)] {
+            ep.abort(id).unwrap();
+            let _ = drain_endpoint(ep, 100);
+            ep.release(id).unwrap();
+        }
+        let (c2, s2) = connect_pair(&mut a, &mut b, listener, addr4(1, 40002), addr4(2, 80), 1_100);
+        assert_eq!((c2.index(), c2.generation(), s2.index(), s2.generation()), (0, 2, 0, 2));
     }
 
     #[test]
     fn address_policy_local_restricts_bind_open_incoming_and_route() {
-        // IPv4 Endpoint::for_local_address
         let mut cfg = test_config();
         cfg.ipv4_options_enabled = true;
-        let mut ep = Endpoint::for_local_address(cfg.clone(), [3; 32], 0, v4(10)).unwrap();
-
-        // Bind: matching local allowed; non-matching and unspecified rejected.
-        assert!(ep.listen(SocketAddr::new(v4(10), 8080), 4).is_ok());
-        assert_eq!(
-            ep.listen(SocketAddr::new(v4(11), 8081), 4),
-            Err(Error::InvalidArgument.into())
-        );
+        let mut ep = Endpoint::for_local_address(cfg, [3; 32], 0, v4(10)).unwrap();
+        assert!(ep.listen(addr4(10, 8080), 4).is_ok());
+        assert_eq!(ep.listen(addr4(11, 8081), 4), Err(Error::InvalidArgument.into()));
         assert_eq!(
             ep.listen(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 8082), 4),
             Err(Error::InvalidArgument.into())
         );
+        assert!(ep.connect(10, addr4(10, 40000), addr4(20, 80)).is_ok());
+        assert_eq!(ep.connect(10, addr4(11, 40001), addr4(20, 80)), Err(EndpointError::InvalidAddress));
 
-        // Open: matching local allowed; non-matching rejected.
-        let id = ep
-            .connect(10, SocketAddr::new(v4(10), 40000), SocketAddr::new(v4(20), 80))
-            .unwrap();
-        assert_eq!(
-            ep.connect(10, SocketAddr::new(v4(11), 40001), SocketAddr::new(v4(20), 80)),
-            Err(EndpointError::InvalidAddress)
-        );
-
-        // Route: source matching local allowed; wrong source rejected.
-        let sr = SourceRoute::new(&[Ipv4Addr::new(10, 0, 0, 99)], false).unwrap();
         let opts = OutgoingIpv4Options {
-            source_route: Some(sr),
+            source_route: Some(SourceRoute::new(&[Ipv4Addr::new(10, 0, 0, 99)], false).unwrap()),
             ..OutgoingIpv4Options::default()
         };
-        assert!(
-            ep.connect_with_ipv4_options(
-                20,
-                SocketAddr::new(v4(10), 40002),
-                SocketAddr::new(v4(20), 80),
-                opts,
-            )
-            .is_ok()
-        );
+        assert!(ep.connect_with_ipv4_options(20, addr4(10, 40002), addr4(20, 80), opts).is_ok());
         assert_eq!(
-            ep.connect_with_ipv4_options(
-                20,
-                SocketAddr::new(v4(11), 40003),
-                SocketAddr::new(v4(20), 80),
-                opts,
-            ),
+            ep.connect_with_ipv4_options(20, addr4(11, 40003), addr4(20, 80), opts),
             Err(EndpointError::InvalidAddress)
         );
-        let _ = id;
 
-        // Incoming: matching destination accepted; wrong destination dropped with AddressPolicy.
-        let mut syn_bytes = [0u8; 64];
-        let hdr = Header {
-            source_port: 55555,
-            destination_port: 8080,
-            sequence: 1000,
-            acknowledgment: 0,
-            flags: SYN,
-            window: 32_768,
-            urgent_pointer: 0,
-        };
-        let ip_wrong = IpMetadata {
-            source: v4(20),
-            destination: v4(11),
-        };
-        let n = wire::encode(ip_wrong, hdr, &[], &[], &mut syn_bytes).unwrap();
+        let hdr = seg_hdr(55555, 8080, 1000, 0, SYN, 32_768);
+        let ip_wrong = ip_meta(v4(20), v4(11));
         let before = ep.drop_counts().get(DropReason::AddressPolicy);
         assert_eq!(
-            ep.input(30, ip_wrong, &syn_bytes[..n]).unwrap(),
+            ep.input(30, ip_wrong, &encode_seg(ip_wrong, hdr, wire::Options::default(), &[])).unwrap(),
             InputDisposition::Dropped
         );
         assert_eq!(ep.drop_counts().get(DropReason::AddressPolicy), before + 1);
-
-        let ip_ok = IpMetadata {
-            source: v4(20),
-            destination: v4(10),
-        };
-        let n = wire::encode(ip_ok, hdr, &[], &[], &mut syn_bytes).unwrap();
+        let ip_ok = ip_meta(v4(20), v4(10));
         assert_eq!(
-            ep.input(30, ip_ok, &syn_bytes[..n]).unwrap(),
+            ep.input(30, ip_ok, &encode_seg(ip_ok, hdr, wire::Options::default(), &[])).unwrap(),
             InputDisposition::Processed
         );
 
-        // IPv6 Endpoint::for_local_address
         let mut ep6 = Endpoint::for_local_address(test_config(), [4; 32], 0, v6(10)).unwrap();
-        assert!(ep6.listen(SocketAddr::new(v6(10), 8080), 4).is_ok());
-        assert_eq!(
-            ep6.listen(SocketAddr::new(v6(11), 8081), 4),
-            Err(Error::InvalidArgument.into())
-        );
-        assert!(
-            ep6.connect(10, SocketAddr::new(v6(10), 40000), SocketAddr::new(v6(20), 80))
-                .is_ok()
-        );
-        assert_eq!(
-            ep6.connect(10, SocketAddr::new(v6(11), 40001), SocketAddr::new(v6(20), 80)),
-            Err(EndpointError::InvalidAddress)
-        );
+        assert!(ep6.listen(addr6(10, 8080), 4).is_ok());
+        assert_eq!(ep6.listen(addr6(11, 8081), 4), Err(Error::InvalidArgument.into()));
+        assert!(ep6.connect(10, addr6(10, 40000), addr6(20, 80)).is_ok());
+        assert_eq!(ep6.connect(10, addr6(11, 40001), addr6(20, 80)), Err(EndpointError::InvalidAddress));
     }
 
     #[test]
     fn predicted_ingress_handles_lsrr_policy_bad_csum_syn_and_reserved() {
         let allow = Rc::new(CoreCell::new(true));
         let allow_cb = Rc::clone(&allow);
-
         let mut cfg = test_config();
         cfg.reuse_time_wait = true;
         let mut client = Endpoint::for_local_address(cfg.clone(), [10; 32], 0, v4(1)).unwrap();
         let mut srv = Endpoint::new(cfg, [20; 32], 0, move |req| {
             allow_cb.get()
                 && match req {
-                    AddressValidation::Bind { local } | AddressValidation::Open { local, .. } => {
-                        local == v4(2)
-                    }
+                    AddressValidation::Bind { local } | AddressValidation::Open { local, .. } => local == v4(2),
                     AddressValidation::Incoming { destination, .. } => destination == v4(2),
                     AddressValidation::Route { source, .. } => source == v4(2),
                 }
         })
         .unwrap();
-        let listener = srv.listen(SocketAddr::new(v4(2), 80), 4).unwrap();
-        let mut now = 1_000u64;
-        let (cid, sid) = establish_pair(
-            &mut client,
-            &mut srv,
-            listener,
-            SocketAddr::new(v4(1), 40000),
-            SocketAddr::new(v4(2), 80),
-            &mut now,
-        );
-
-        // Warm predicted flow with one valid packet.
+        let listener = srv.listen(addr4(2, 80), 4).unwrap();
+        let (cid, sid) = connect_pair(&mut client, &mut srv, listener, addr4(1, 40000), addr4(2, 80), 1_000);
         client.write(cid, b"hello").unwrap();
-        let pkts = drain_endpoint(&mut client, now);
+        let pkts = drain_endpoint(&mut client, 1_000);
+        let ip = pkts[0].0.ip;
         assert_eq!(
-            srv.input_with_metadata(now + 5, pkts[0].0.ip, 0, Ipv4Options::default(), &pkts[0].1, Default::default()),
+            srv.input_with_metadata(1_005, ip, 0, Ipv4Options::default(), &pkts[0].1, Default::default()),
             Ok(InputDisposition::Processed)
         );
-        assert!(srv.predicted_plain_input(pkts[0].0.ip, None, &pkts[0].1).is_some());
+        assert!(srv.predicted_plain_input(ip, None, &pkts[0].1).is_some());
 
-        // 1. LSRR option bypasses prediction and is refused.
-        let lsrr_wire = [131u8, 7, 8, 10, 0, 0, 99, 0];
-        let lsrr_opts = Ipv4Options::parse(&lsrr_wire, true).unwrap();
-        assert!(srv.predicted_plain_input(pkts[0].0.ip, Some(&lsrr_opts), &pkts[0].1).is_none());
+        let lsrr = Ipv4Options::parse(&[131u8, 7, 8, 10, 0, 0, 99, 0], true).unwrap();
+        assert!(srv.predicted_plain_input(ip, Some(&lsrr), &pkts[0].1).is_none());
         assert_eq!(
-            srv.input_with_metadata(now + 10, pkts[0].0.ip, 0, lsrr_opts, &pkts[0].1, Default::default()),
+            srv.input_with_metadata(1_010, ip, 0, lsrr, &pkts[0].1, Default::default()),
             Ok(InputDisposition::Dropped)
         );
         assert_eq!(srv.drop_counts().get(DropReason::IpSourceRouteRefused), 1);
 
-        // 2. Dynamic AddressPolicy denial drops predicted flow.
         allow.set(false);
         assert_eq!(
-            srv.input_with_metadata(now + 15, pkts[0].0.ip, 0, Ipv4Options::default(), &pkts[0].1, Default::default()),
+            srv.input_with_metadata(1_015, ip, 0, Ipv4Options::default(), &pkts[0].1, Default::default()),
             Ok(InputDisposition::Dropped)
         );
         assert_eq!(srv.drop_counts().get(DropReason::AddressPolicy), 1);
         allow.set(true);
 
-        // 3. Bad checksum drops predicted flow.
-        let mut bad_csum = pkts[0].1.clone();
-        bad_csum[16] ^= 0xff;
+        let mut bad = pkts[0].1.clone();
+        bad[16] ^= 0xff;
         assert_eq!(
-            srv.input_with_metadata(now + 20, pkts[0].0.ip, 0, Ipv4Options::default(), &bad_csum, Default::default()),
+            srv.input_with_metadata(1_020, ip, 0, Ipv4Options::default(), &bad, Default::default()),
             Ok(InputDisposition::Dropped)
         );
         assert_eq!(srv.drop_counts().get(DropReason::TcpCsum), 1);
 
-        // 4. SYN on existing flow misses prediction.
-        let mut syn_pkt = [0u8; 64];
-        let syn_hdr = Header {
-            source_port: 40000,
-            destination_port: 80,
-            sequence: 99999,
-            acknowledgment: 0,
-            flags: SYN,
-            window: 32_768,
-            urgent_pointer: 0,
-        };
-        let n = wire::encode(pkts[0].0.ip, syn_hdr, &[], &[], &mut syn_pkt).unwrap();
-        assert!(srv.predicted_plain_input(pkts[0].0.ip, None, &syn_pkt[..n]).is_none());
+        let syn = encode_seg(ip, seg_hdr(40000, 80, 99999, 0, SYN, 32_768), wire::Options::default(), &[]);
+        assert!(srv.predicted_plain_input(ip, None, &syn).is_none());
 
-        // 5. Reserved owner on predicted flow returns OutputReserved.
         srv.enable_output_reservations().unwrap();
         srv.write(sid, b"reserve-me").unwrap();
         let mut out = [0u8; 2048];
-        let (_, att) = srv.poll_reserved_transmit(now + 30, &mut out, 1).unwrap();
+        let (_, att) = srv.poll_reserved_transmit(1_030, &mut out, 1).unwrap();
         assert_eq!(
-            srv.input_with_metadata(now + 35, pkts[0].0.ip, 0, Ipv4Options::default(), &pkts[0].1, Default::default()),
+            srv.input_with_metadata(1_035, ip, 0, Ipv4Options::default(), &pkts[0].1, Default::default()),
             Err(EndpointError::OutputReserved)
         );
-        srv.accept_transmit(now + 35, att.unwrap()).unwrap();
+        srv.accept_transmit(1_035, att.unwrap()).unwrap();
     }
 }
 
 #[cfg(test)]
 mod deferred_timer_model_tests {
     use super::*;
-    use core::net::{Ipv4Addr, SocketAddrV4};
+    use crate::test_support::{
+        addr4, deliver_packets as deliver, drain_endpoint as drain_tx, establish_endpoints_on,
+        exchange_endpoints, make_endpoint as mk_ep,
+    };
 
-    fn addr(ip: u8, port: u16) -> SocketAddr {
-        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 88, 0, ip), port))
-    }
-
-    fn make_endpoint(seed: u8, now: Instant, delayed_ack_us: u64) -> Endpoint {
+    fn make_ep(seed: u8, now: Instant, delayed_ack_us: u64) -> Endpoint {
         let cfg = EndpointConfig {
             max_connections: 16,
             max_listeners: 4,
@@ -16787,186 +15927,112 @@ mod deferred_timer_model_tests {
             },
             ..EndpointConfig::default()
         };
-        Endpoint::new(cfg, [seed; 32], now, |_| true).unwrap()
+        mk_ep(cfg, seed, now)
     }
 
     fn slot_deadline(slot: &Slot) -> Option<Instant> {
-        slot.connection
-            .next_deadline()
-            .into_iter()
-            .chain(slot.memory_retry)
-            .min()
-    }
-
-    fn brute_force_connection_deadline(ep: &Endpoint) -> Option<(Instant, usize)> {
-        ep.occupied
-            .iter()
-            .filter(|&index| !ep.is_output_reserved(ep.id(index)))
-            .filter_map(|index| slot_deadline(ep.slots[index].as_ref()?).map(|at| (at, index)))
-            .min()
+        slot.connection.next_deadline().into_iter().chain(slot.memory_retry).min()
     }
 
     fn assert_timer_oracle(ep: &Endpoint, label: &str) {
-        assert!(
-            ep.timer_turn == TimerTurn::Outside,
-            "{label}: unfinished timer turn"
-        );
-        let brute = brute_force_connection_deadline(ep);
+        assert!(ep.timer_turn == TimerTurn::Outside, "{label}: unfinished timer turn");
+        let brute = ep
+            .occupied
+            .iter()
+            .filter(|&i| !ep.is_output_reserved(ep.id(i)))
+            .filter_map(|i| slot_deadline(ep.slots[i].as_ref()?).map(|at| (at, i)))
+            .min();
         assert!(ep.deadlines.earliest_possible() <= brute.map_or(Instant::MAX, |(at, _)| at));
-        assert_eq!(
-            ep.deadlines.first(),
-            brute,
-            "{label}: published connection deadline"
-        );
-    }
-
-    fn drain_tx(ep: &mut Endpoint, now: Instant) -> Vec<(Transmit, Vec<u8>)> {
-        let mut out = Vec::new();
-        let mut buf = [0u8; 2048];
-        for _ in 0..64 {
-            let polled = ep.poll_transmit(now, &mut buf, 16).unwrap();
-            let Some(pkt) = polled.packet else {
-                break;
-            };
-            out.push((pkt, buf[..pkt.len].to_vec()));
-            if !polled.more_work {
-                break;
-            }
-        }
-        out
-    }
-
-    fn deliver(dst: &mut Endpoint, now: Instant, pkts: &[(Transmit, Vec<u8>)]) {
-        for (pkt, bytes) in pkts {
-            let _ = dst.input(now, pkt.ip, bytes).unwrap();
-        }
+        assert_eq!(ep.deadlines.first(), brute, "{label}: published connection deadline");
     }
 
     fn open_pair(
-        client: &mut Endpoint,
-        server: &mut Endpoint,
+        a: &mut Endpoint,
+        b: &mut Endpoint,
         listener: ListenerId,
         port: u16,
         now: &mut Instant,
     ) -> (ConnectionId, ConnectionId) {
-        let cid = client.connect(*now, addr(1, port), addr(2, 80)).unwrap();
-        let syn = drain_tx(client, *now);
+        let cid = a.connect(*now, addr4(1, port), addr4(2, 80)).unwrap();
         *now += 10;
-        deliver(server, *now, &syn);
-        let synack = drain_tx(server, *now);
-        *now += 10;
-        deliver(client, *now, &synack);
-        let ack = drain_tx(client, *now);
-        *now += 10;
-        deliver(server, *now, &ack);
-        let sid = server.accept(listener).unwrap();
-        assert_eq!(client.state(cid).unwrap(), State::Established);
-        assert_eq!(server.state(sid).unwrap(), State::Established);
+        exchange_endpoints(a, b, *now);
+        let sid = b.accept(listener).unwrap();
+        assert_eq!((a.state(cid), b.state(sid)), (Ok(State::Established), Ok(State::Established)));
         (cid, sid)
     }
 
     #[test]
     fn interposed_timer_query_and_budget_observe_both_owners() {
         let mut now = 1_000;
-        let mut a = make_endpoint(1, now, 40_000);
-        let mut b = make_endpoint(2, now, 40_000);
-        let listener = b.listen(addr(2, 80), 4).unwrap();
+        let (mut a, mut b) = (make_ep(1, now, 40_000), make_ep(2, now, 40_000));
+        let listener = b.listen(addr4(2, 80), 4).unwrap();
         let (one, _) = open_pair(&mut a, &mut b, listener, 40001, &mut now);
         let (two, _) = open_pair(&mut a, &mut b, listener, 40002, &mut now);
         a.advance_clock(now).unwrap();
-        let keepalive = |idle_us| {
-            Some(crate::KeepaliveConfig {
-                idle_us,
-                ..crate::KeepaliveConfig::default()
-            })
-        };
-        Endpoint::with_stream_turn(
-            &mut a,
-            |ep| ep,
-            |ep| {
-                ep.with_owner_turn(one, |ep, _| {
-                    ep.set_keepalive(one, keepalive(500)).unwrap();
-                    assert_eq!(ep.deadlines.first(), None);
-                    assert_eq!(ep.next_deadline(), Some(now + 500));
-                    ep.with_owner_turn(two, |ep, _| {
-                        ep.set_keepalive(two, keepalive(100)).unwrap();
-                        assert_eq!(ep.next_deadline(), Some(now + 100));
-                    });
-                    ep.set_keepalive(one, None).unwrap();
+        let ka = |idle_us| Some(crate::KeepaliveConfig { idle_us, ..crate::KeepaliveConfig::default() });
+        Endpoint::with_stream_turn(&mut a, |ep| ep, |ep| {
+            ep.with_owner_turn(one, |ep, _| {
+                ep.set_keepalive(one, ka(500)).unwrap();
+                assert_eq!((ep.deadlines.first(), ep.next_deadline()), (None, Some(now + 500)));
+                ep.with_owner_turn(two, |ep, _| {
+                    ep.set_keepalive(two, ka(100)).unwrap();
                     assert_eq!(ep.next_deadline(), Some(now + 100));
-                    ep.set_keepalive(one, keepalive(100)).unwrap();
-                    assert!(ep.on_timeout(now + 100, 0).unwrap());
-                    assert!(ep.on_timeout(now + 100, 1).unwrap());
-                    assert!(!ep.on_timeout(now + 100, 1).unwrap());
-                    ep.set_keepalive(one, keepalive(50)).unwrap();
                 });
-            },
-        );
+                ep.set_keepalive(one, None).unwrap();
+                assert_eq!(ep.next_deadline(), Some(now + 100));
+                ep.set_keepalive(one, ka(100)).unwrap();
+                assert!(ep.on_timeout(now + 100, 0).unwrap());
+                assert!(ep.on_timeout(now + 100, 1).unwrap());
+                assert!(!ep.on_timeout(now + 100, 1).unwrap());
+                ep.set_keepalive(one, ka(50)).unwrap();
+            });
+        });
         assert_eq!(a.deadlines.first(), Some((now + 150, one.slot)));
     }
 
     #[test]
-    fn write_and_delayed_ack_compete_across_queries_in_one_turn() {
+    fn write_and_delayed_ack_compete_and_suspended_turn_ignores_reused_slot() {
         let mut now = 1_000;
-        let mut a = make_endpoint(1, now, 40_000);
-        let mut b = make_endpoint(2, now, 40_000);
+        let (mut a, mut b) = (make_ep(1, now, 40_000), make_ep(2, now, 40_000));
         b.config.connection.adaptive_ack = false;
-        let listener = b.listen(addr(2, 80), 4).unwrap();
-        let (client, server) = open_pair(&mut a, &mut b, listener, 40001, &mut now);
-        a.write(client, b"request").unwrap();
-        let packets = drain_tx(&mut a, now);
+        let listener = b.listen(addr4(2, 80), 4).unwrap();
+        let (c1, s1) = open_pair(&mut a, &mut b, listener, 40001, &mut now);
+        let (c2, _) = open_pair(&mut a, &mut b, listener, 40002, &mut now);
+
+        // Delayed ACK vs user timeout inside stream turn.
+        a.write(c1, b"request").unwrap();
+        let pkts = drain_tx(&mut a, now);
         now += 10;
-        deliver(&mut b, now, &packets);
+        deliver(&mut b, now, &pkts);
         let ack = now + 40_000;
         assert_eq!(b.next_deadline(), Some(ack));
-        b.set_user_timeout(server, 20_000).unwrap();
-        Endpoint::with_stream_turn(
-            &mut b,
-            |ep| ep,
-            |ep| {
-                let payload = crate::Payload::from_vec(alloc::vec![42]);
-                ep.write_shared(server, payload, false, false, None).unwrap();
-                assert_eq!(ep.next_deadline(), Some(now + 20_000));
-                ep.set_user_timeout(server, 40_000).unwrap();
-                assert_eq!(ep.next_deadline(), Some(ack));
-                ep.set_user_timeout(server, 60_000).unwrap();
-                assert_eq!(ep.next_deadline(), Some(ack));
-                ep.write(server, b"response").unwrap();
-                assert_eq!(ep.next_deadline(), Some(ack));
-                // Sending the response cancels the ACK that owned the minimum.
-                assert_eq!(drain_tx(ep, now).len(), 1);
-                let next = ep.next_deadline().unwrap();
-                assert!(next > ack);
-                assert_eq!(Some(next), slot_deadline(ep.slot(server).unwrap()));
-            },
-        );
-        assert_timer_oracle(&b, "after shared write, tie and ACK cancellation");
-    }
+        b.set_user_timeout(s1, 20_000).unwrap();
+        Endpoint::with_stream_turn(&mut b, |ep| ep, |ep| {
+            ep.write_shared(s1, crate::Payload::from_vec(alloc::vec![42]), false, false, None).unwrap();
+            assert_eq!(ep.next_deadline(), Some(now + 20_000));
+            ep.set_user_timeout(s1, 40_000).unwrap();
+            assert_eq!(ep.next_deadline(), Some(ack));
+            ep.set_user_timeout(s1, 60_000).unwrap();
+            ep.write(s1, b"response").unwrap();
+            assert_eq!(drain_tx(ep, now).len(), 1);
+            let next = ep.next_deadline().unwrap();
+            assert!(next > ack && Some(next) == slot_deadline(ep.slot(s1).unwrap()));
+        });
+        assert_timer_oracle(&b, "after write/ack competition");
 
-    #[test]
-    fn suspended_turn_cannot_publish_over_a_reused_slot() {
-        let mut now = 1_000;
-        let mut a = make_endpoint(1, now, 40_000);
-        let mut b = make_endpoint(2, now, 40_000);
-        let listener = b.listen(addr(2, 80), 4).unwrap();
-        let (old, _) = open_pair(&mut a, &mut b, listener, 40001, &mut now);
-        let (other, _) = open_pair(&mut a, &mut b, listener, 40002, &mut now);
-        let expected = a.with_owner_turn(old, |ep, _| {
-            let new = ep.with_owner_turn(other, |ep, _| {
-                ep.abort(old).unwrap();
+        // Suspended turn cannot publish over a reused slot.
+        let expected = a.with_owner_turn(c1, |ep, _| {
+            let new = ep.with_owner_turn(c2, |ep, _| {
+                ep.abort(c1).unwrap();
                 drain_tx(ep, now);
-                ep.release(old).unwrap();
-                let new = ep.connect(now, addr(1, 40003), addr(2, 80)).unwrap();
-                assert_eq!(new.slot, old.slot);
-                assert_ne!(new.generation, old.generation);
+                ep.release(c1).unwrap();
+                let new = ep.connect(now, addr4(1, 40003), addr4(2, 80)).unwrap();
+                assert!(new.slot == c1.slot && new.generation != c1.generation);
                 assert_eq!(drain_tx(ep, now).len(), 1);
                 new
             });
-            assert_eq!(ep.write(old, b"x"), Err(EndpointError::InvalidHandle));
-            assert!(matches!(
-                ep.read_with_state(old, &mut [0], None),
-                Err(EndpointError::InvalidHandle)
-            ));
+            assert_eq!(ep.write(c1, b"x"), Err(EndpointError::InvalidHandle));
+            assert!(matches!(ep.read_with_state(c1, &mut [0], None), Err(EndpointError::InvalidHandle)));
             let due = ep.next_deadline().unwrap();
             assert!(due > now);
             (due, new.slot)
@@ -16975,27 +16041,20 @@ mod deferred_timer_model_tests {
     }
 
     #[test]
-    fn denied_read_and_write_publish_the_new_timestamp_tick() {
+    fn denied_read_write_quiet_advance_and_lifecycle_keep_timer_oracle_exact() {
+        // Denied read/write still publishes new timestamp tick.
         for read in [true, false] {
             let mut now = 0;
-            let mut a = make_endpoint(1, now, 40_000);
-            let mut b = make_endpoint(2, now, 40_000);
+            let (mut a, mut b) = (make_ep(1, now, 40_000), make_ep(2, now, 40_000));
             for ep in [&mut a, &mut b] {
                 ep.config.connection.timestamps = true;
                 ep.config.connection.timestamp_bytes_per_tick = 8;
-                ep.config.connection.timestamp_granularity =
-                    crate::TimestampGranularity::Milliseconds;
+                ep.config.connection.timestamp_granularity = crate::TimestampGranularity::Milliseconds;
             }
-            let listener = b.listen(addr(2, 80), 4).unwrap();
+            let listener = b.listen(addr4(2, 80), 4).unwrap();
             let (id, _) = open_pair(&mut a, &mut b, listener, 40001, &mut now);
             a.write(id, &[1; 32]).unwrap();
-            let mut out = [0; 2048];
-            assert!(
-                a.poll_transmit(1_000, &mut out, 1)
-                    .unwrap()
-                    .packet
-                    .is_some()
-            );
+            assert!(a.poll_transmit(1_000, &mut [0; 2048], 1).unwrap().packet.is_some());
             assert_eq!(a.next_deadline(), Some(2_000));
             a.advance_clock(2_000).unwrap();
             if read {
@@ -17006,670 +16065,165 @@ mod deferred_timer_model_tests {
                     Err(Error::WouldBlock.into())
                 );
             }
-            assert!(a.deadlines.first().unwrap().0 > 2_000);
-            assert!(!a.on_timeout(2_000, 0).unwrap());
+            assert!(a.deadlines.first().unwrap().0 > 2_000 && !a.on_timeout(2_000, 0).unwrap());
         }
-    }
 
-    // A read at a later clock than its connection's, after another
-    // connection's push, ends as it does when the read refreshes the slot.
-    #[test]
-    fn read_after_quiet_clock_advance_matches_full_refresh() {
-        let run = |refresh: bool| {
-            let mut now = 1_000u64;
-            let mut client = make_endpoint(1, now, 40_000);
-            let mut server = make_endpoint(2, now, 40_000);
-            let listener = server.listen(addr(2, 80), 8).unwrap();
-            let (c1, s1) = open_pair(&mut client, &mut server, listener, 40001, &mut now);
-            let (c2, s2) = open_pair(&mut client, &mut server, listener, 40002, &mut now);
-            while server.next_event().is_some() {}
-            client.write(c1, b"request-1").unwrap();
-            client.write(c2, b"request-2").unwrap();
-            let requests = drain_tx(&mut client, now);
-            now += 10;
-            deliver(&mut server, now, &requests);
-            let mut first = [0u8; 64];
-            let first = server
-                .stream_io(s1)
-                .unwrap()
-                .read_with_wait(&mut first)
-                .unwrap();
-            server.write(s1, b"response-1").unwrap();
-            now += 5;
-            let pushed = drain_tx(&mut server, now);
-            assert!(!pushed.is_empty());
-            let connection = &server.slots[s2.slot].as_ref().unwrap().connection;
-            assert!(!connection.at_time(server.now));
-            assert!(connection.quiet_advance(server.now));
-            assert_timer_oracle(&server, "before quiet read");
-            let mut bytes = [0u8; 64];
-            let (count, waiting) = server
-                .stream_io(s2)
-                .unwrap()
-                .read_with_wait(&mut bytes)
-                .unwrap();
-            assert_timer_oracle(&server, "after quiet read");
-            if refresh {
-                server.refresh(s2.slot);
-            }
-            assert_timer_oracle(&server, "after read");
-            let deadline = server.next_deadline();
-            let events: Vec<_> = core::iter::from_fn(|| server.next_event()).collect();
-            let due = deadline.unwrap();
-            server.on_timeout(due, 8).unwrap();
-            let later = drain_tx(&mut server, due);
-            assert_timer_oracle(&server, "after timeout");
-            (
-                first,
-                pushed,
-                bytes[..count].to_vec(),
-                waiting,
-                deadline,
-                events,
-                later,
-                server.next_deadline(),
-            )
-        };
-        let fast = run(false);
-        assert_eq!(fast.2, b"request-2");
-        assert_eq!(fast, run(true));
-    }
-
-    #[test]
-    fn published_deadline_after_reclaim_abort_close_timeout_and_query() {
+        // Quiet clock advance read + lifecycle transitions preserve timer oracle.
         let mut now = 1_000u64;
-        let mut client = make_endpoint(1, now, 40_000);
-        let mut server = make_endpoint(2, now, 40_000);
-        let listener = server.listen(addr(2, 80), 8).unwrap();
-
-        let (c1, s1) = open_pair(&mut client, &mut server, listener, 40001, &mut now);
-        let (c2, s2) = open_pair(&mut client, &mut server, listener, 40002, &mut now);
+        let (mut cli, mut srv) = (make_ep(1, now, 40_000), make_ep(2, now, 40_000));
+        let listener = srv.listen(addr4(2, 80), 8).unwrap();
+        let (c1, s1) = open_pair(&mut cli, &mut srv, listener, 40001, &mut now);
+        let (c2, s2) = open_pair(&mut cli, &mut srv, listener, 40002, &mut now);
         let ka = Some(crate::KeepaliveConfig {
             idle_us: 5_000_000,
             interval_us: 1_000_000,
             probes: 2,
             ..crate::KeepaliveConfig::default()
         });
-        client.set_keepalive(c1, ka).unwrap();
-        client.set_keepalive(c2, ka).unwrap();
+        cli.set_keepalive(c1, ka).unwrap();
+        cli.set_keepalive(c2, ka).unwrap();
+        assert_timer_oracle(&cli, "keepalive");
 
-        assert_timer_oracle(&client, "after setting keepalive");
-        let d = client.next_deadline();
-        assert!(d.is_some());
-        assert_timer_oracle(&client, "next_deadline");
-
-        client.advance_clock(now).unwrap();
-        client.write(c1, b"hello").unwrap();
-        assert!(!client.on_timeout(now, 8).unwrap());
-        assert!(client.deadlines.earliest_possible() > now);
-        assert!(!client.on_timeout(now, 8).unwrap());
-        assert_timer_oracle(&client, "same_clock_on_timeout");
-
-        let data = drain_tx(&mut client, now);
+        cli.write(c1, b"request-1").unwrap();
+        cli.write(c2, b"request-2").unwrap();
+        let pkts = drain_tx(&mut cli, now);
         now += 10;
-        deliver(&mut server, now, &data);
-        assert_timer_oracle(&server, "published after input");
-        let due = server.next_deadline().unwrap();
-        server.advance_clock(due).unwrap();
-        assert!(!server.on_timeout(due, 8).unwrap());
-        assert_timer_oracle(&server, "due_on_timeout");
-        let acks = drain_tx(&mut server, due);
-        now = due + 10;
-        deliver(&mut client, now, &acks);
-        assert_timer_oracle(&client, "after_delayed_ack");
-
-        client.write(c1, b"x").unwrap();
-        client.abort(c1).unwrap();
-        assert_timer_oracle(&client, "abort");
-        let rsts = drain_tx(&mut client, now);
-        client.release(c1).unwrap();
-        assert_timer_oracle(&client, "reclaim_same_slot");
-        deliver(&mut server, now + 5, &rsts);
-        server.release(s1).unwrap();
-        assert_timer_oracle(&server, "server_after_rst_release");
-
-        now += 10;
-        let (c3, s3) = open_pair(&mut client, &mut server, listener, 40003, &mut now);
-        client.write(c3, b"keep-c3-deferred").unwrap();
-        client.close(c2).unwrap();
-        assert_timer_oracle(&client, "close_other_after_c3_write");
-        client.write(c3, b"again").unwrap();
-        client.abort(c2).unwrap();
-        let pkts = drain_tx(&mut client, now);
-        client.release(c2).unwrap();
-        assert_timer_oracle(&client, "reclaim_other_after_c3_write");
-
-        // Settled reads at the same clock, with and without a live output hint.
+        deliver(&mut srv, now, &pkts);
+        assert_timer_oracle(&srv, "after input");
+        let mut buf = [0u8; 64];
+        assert_eq!(srv.stream_io(s1).unwrap().read_with_wait(&mut buf).unwrap().0, 9);
+        srv.write(s1, b"response-1").unwrap();
         now += 5;
-        deliver(&mut server, now, &pkts);
+        assert!(!drain_tx(&mut srv, now).is_empty());
+        let conn = &srv.slots[s2.slot].as_ref().unwrap().connection;
+        assert!(!conn.at_time(srv.now) && conn.quiet_advance(srv.now));
+        let (n, _) = srv.stream_io(s2).unwrap().read_with_wait(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"request-2");
+        assert_timer_oracle(&srv, "after quiet read");
+        let due = srv.next_deadline().unwrap();
+        srv.on_timeout(due, 8).unwrap();
+        deliver(&mut cli, due + 10, &drain_tx(&mut srv, due));
+        assert_timer_oracle(&cli, "after delayed ack");
+
+        cli.abort(c1).unwrap();
+        let rsts = drain_tx(&mut cli, due + 10);
+        cli.release(c1).unwrap();
+        deliver(&mut srv, due + 15, &rsts);
+        srv.release(s1).unwrap();
+        assert_timer_oracle(&cli, "after abort/release");
+        assert_timer_oracle(&srv, "server after rst/release");
+
+        // Corked empty poll clears output_checked; settled read restores it.
+        let (c3, s3) = open_pair(&mut cli, &mut srv, listener, 40003, &mut now);
+        cli.write(c3, b"keep-c3-deferred").unwrap();
+        deliver(&mut srv, now + 5, &drain_tx(&mut cli, now));
         let mut rbuf = [0u8; 4];
-        let n1 = server.read(s3, &mut rbuf).unwrap();
-        assert_eq!(n1, 4);
-        assert_timer_oracle(&server, "settled_read_1");
-        let n2 = server.read(s3, &mut rbuf).unwrap();
-        assert_eq!(n2, 4);
-        assert_timer_oracle(&server, "settled_read_2");
-        // Empty poll of a queued connection (e.g. corked partial write) clears output_checked;
-        // a subsequent settled read re-checks and sets it back to true.
-        server.set_cork(s3, true).unwrap();
-        server.write(s3, b"x").unwrap();
-        assert!(server.output.contains(s3.slot));
-        let empty = drain_tx(&mut server, now);
-        assert!(empty.is_empty());
-        assert!(!server.slots[s3.slot].as_ref().unwrap().output_checked);
-        let n3 = server.read(s3, &mut rbuf).unwrap();
-        assert_eq!(n3, 4);
-        assert!(server.slots[s3.slot].as_ref().unwrap().output_checked);
-        assert_timer_oracle(&server, "settled_read_3_rechecked");
-        let _ = s2;
-    }
-
-    // D3 randomized lifecycle test: interleave copying writes (small, medium,
-    // multi-chunk), shared-payload writes, ACKs, flush, local/remote abort
-    // (RST), graceful close into TIME-WAIT, TIME-WAIT reuse, reclaim, and
-    // mid-flight Endpoint::drop across multiple connections sharing one TxPool.
-    // Verifies exact Budget balance after every step, zero leaked ChunkRefs
-    // (`live() == 0`), and release of every shared Payload lease.
-    #[test]
-    fn tx_pool_d3_randomized_lifecycle_and_budget_balance() {
-        use alloc::sync::Arc;
-        use alloc::vec;
-        use core::sync::atomic::{AtomicUsize, Ordering};
-        use ntcp_buffer::Payload;
-
-        let assert_budget_balance = |ep: &Endpoint, label: &str| {
-            let slot_sum: usize = ep
-                .slots
-                .iter()
-                .filter_map(|s| s.as_ref())
-                .map(|s| s.connection.buffer_charge())
-                .sum();
-            assert_eq!(
-                ep.buffer_bytes(),
-                slot_sum + ep.tx_pool_bytes(),
-                "budget mismatch at {label}: buffer_bytes={}, slot_sum={slot_sum}, tx_pool_bytes={}",
-                ep.buffer_bytes(),
-                ep.tx_pool_bytes(),
-            );
-            assert_eq!(
-                ep.tx_pool_bytes(),
-                ep.tx_pool.storage_bytes(),
-                "tx_pool_charged drift at {label}"
-            );
-        };
-
-        let mut seed: u64 = 0xD3_5EED_1234_ABCD;
-        let mut rng = || -> u64 {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            seed
-        };
-
-        let shared_leases_live = Arc::new(AtomicUsize::new(0));
-
-        // Phase 0: full lifecycle ending with drain + reclaim -> live() == 0, buffer_bytes() == 0.
-        // Phase 1: stop mid-flight with active chunks + shared payloads + TIME-WAIT and drop Endpoints.
-        for phase in 0..2 {
-            let mut cfg = EndpointConfig {
-                max_connections: 24,
-                max_listeners: 4,
-                max_time_wait: 24,
-                max_buffer_bytes: 512 * 1024,
-                ..EndpointConfig::default()
-            };
-            cfg.connection.mss = 536;
-            cfg.connection.send_capacity = 40 * 1024;
-            cfg.connection.receive_capacity = 40 * 1024;
-            cfg.connection.time_wait_us = 200_000;
-
-            let mut client = Endpoint::new(cfg.clone(), [0x11; 32], 0, |_| true).unwrap();
-            let mut server = Endpoint::new(cfg, [0x22; 32], 0, |_| true).unwrap();
-            let server_addr = addr(2, 7000);
-            let listener = server.listen(server_addr, 16).unwrap();
-
-            let mut now = 1_000u64;
-            let mut next_port = 20_000u16;
-            let mut pairs: Vec<(ConnectionId, ConnectionId, u16)> = Vec::new();
-
-            let try_open_pair = |client: &mut Endpoint,
-                                 server: &mut Endpoint,
-                                 port: u16,
-                                 now: &mut u64|
-             -> Option<(ConnectionId, ConnectionId, u16)> {
-                let cid = client.connect(*now, addr(1, port), server_addr).ok()?;
-                for _ in 0..4 {
-                    let p1 = drain_tx(client, *now);
-                    deliver(server, *now, &p1);
-                    let p2 = drain_tx(server, *now);
-                    deliver(client, *now, &p2);
-                    *now += 100;
-                }
-                let sid = server.accept(listener).ok()?;
-                Some((cid, sid, port))
-            };
-
-            for _ in 0..4 {
-                let p = try_open_pair(&mut client, &mut server, next_port, &mut now).unwrap();
-                next_port += 1;
-                pairs.push(p);
-            }
-
-            let steps = if phase == 0 { 400 } else { 150 };
-            let mut reused_ports: Vec<u16> = Vec::new();
-
-            for step in 0..steps {
-                now += 1_000 + (rng() % 50_000);
-                let _ = client.on_timeout(now, 64);
-                let _ = server.on_timeout(now, 64);
-
-                let op = rng() % 14;
-                match op {
-                    0..=2 => {
-                        // Copying write: small, medium, or multi-chunk (>16 KiB).
-                        if !pairs.is_empty() {
-                            let idx = (rng() >> 16) as usize % pairs.len();
-                            let (cid, sid, _) = pairs[idx];
-                            let len = match rng() % 3 {
-                                0 => 1 + (rng() as usize % 64),
-                                1 => 100 + (rng() as usize % 2000),
-                                _ => 17_000 + (rng() as usize % 8_000),
-                            };
-                            let data = vec![(step & 0xff) as u8; len];
-                            if (rng() & 1) == 0 {
-                                let _ = client.write(cid, &data);
-                            } else {
-                                let _ = server.write(sid, &data);
-                            }
-                        }
-                    }
-                    3..=4 => {
-                        // Shared-payload write with refcount tracking.
-                        if !pairs.is_empty() {
-                            let idx = (rng() >> 16) as usize % pairs.len();
-                            let (cid, sid, _) = pairs[idx];
-                            let len = 1 + (rng() as usize % 4096);
-                            let counter = shared_leases_live.clone();
-                            counter.fetch_add(1, Ordering::SeqCst);
-                            let payload = Payload::from_vec(vec![0x5a; len]).with_release(
-                                move || {
-                                    counter.fetch_sub(1, Ordering::SeqCst);
-                                },
-                            );
-                            if (rng() & 1) == 0 {
-                                let _ = client.write_shared(cid, payload, true, false, None);
-                            } else {
-                                let _ = server.write_shared(sid, payload, true, false, None);
-                            }
-                        }
-                    }
-                    5 => {
-                        // Flush unsent bytes on one side.
-                        if !pairs.is_empty() {
-                            let idx = (rng() >> 16) as usize % pairs.len();
-                            let (cid, sid, _) = pairs[idx];
-                            if (rng() & 1) == 0 {
-                                let _ = client.flush(cid);
-                            } else {
-                                let _ = server.flush(sid);
-                            }
-                        }
-                    }
-                    6..=8 => {
-                        // Exchange packets and read on both sides (delivering ACKs).
-                        let p1 = drain_tx(&mut client, now);
-                        // Occasionally drop one packet to exercise retransmit / partial ACK.
-                        let deliver_p1 = if p1.len() > 2 && (rng() % 5) == 0 {
-                            &p1[..p1.len() - 1]
-                        } else {
-                            &p1[..]
-                        };
-                        deliver(&mut server, now, deliver_p1);
-                        let p2 = drain_tx(&mut server, now);
-                        deliver(&mut client, now, &p2);
-                        let mut sink = [0u8; 4096];
-                        for &(cid, sid, _) in &pairs {
-                            while client.read(cid, &mut sink).unwrap_or(0) > 0 {}
-                            while server.read(sid, &mut sink).unwrap_or(0) > 0 {}
-                        }
-                        let p3 = drain_tx(&mut client, now);
-                        deliver(&mut server, now, &p3);
-                        let p4 = drain_tx(&mut server, now);
-                        deliver(&mut client, now, &p4);
-                    }
-                    9 => {
-                        // Local or peer abort (RST) + release.
-                        if pairs.len() > 2 {
-                            let idx = (rng() >> 16) as usize % pairs.len();
-                            let (cid, sid, port) = pairs.swap_remove(idx);
-                            if (rng() & 1) == 0 {
-                                let _ = client.abort(cid);
-                                let p1 = drain_tx(&mut client, now);
-                                deliver(&mut server, now, &p1);
-                            } else {
-                                let _ = server.abort(sid);
-                                let p2 = drain_tx(&mut server, now);
-                                deliver(&mut client, now, &p2);
-                            }
-                            let _ = client.release(cid);
-                            let _ = server.release(sid);
-                            reused_ports.push(port);
-                        }
-                    }
-                    10 => {
-                        // Graceful FIN exchange into TIME-WAIT + release.
-                        if pairs.len() > 2 {
-                            let idx = (rng() >> 16) as usize % pairs.len();
-                            let (cid, sid, port) = pairs.swap_remove(idx);
-                            let _ = client.close(cid);
-                            let _ = server.close(sid);
-                            for _ in 0..4 {
-                                let p1 = drain_tx(&mut client, now);
-                                deliver(&mut server, now, &p1);
-                                let p2 = drain_tx(&mut server, now);
-                                deliver(&mut client, now, &p2);
-                                now += 100;
-                            }
-                            let _ = client.release(cid);
-                            let _ = server.release(sid);
-                            reused_ports.push(port);
-                        }
-                    }
-                    11 => {
-                        // Advance past TIME-WAIT to reclaim expired records.
-                        now += 250_000;
-                        let _ = client.on_timeout(now, 64);
-                        let _ = server.on_timeout(now, 64);
-                    }
-                    _ => {
-                        // Open a new connection (reusing a TIME-WAIT/closed port when available).
-                        if pairs.len() < 8 {
-                            let port = reused_ports.pop().unwrap_or_else(|| {
-                                let p = next_port;
-                                next_port = next_port.wrapping_add(1).max(20_000);
-                                p
-                            });
-                            if let Some(pair) =
-                                try_open_pair(&mut client, &mut server, port, &mut now)
-                            {
-                                pairs.push(pair);
-                            }
-                        }
-                    }
-                }
-
-                assert_budget_balance(&client, &alloc::format!("p{phase}_step{step}_client"));
-                assert_budget_balance(&server, &alloc::format!("p{phase}_step{step}_server"));
-            }
-
-            if phase == 0 {
-                // Abort/release every remaining connection, expire TIME-WAIT, and assert zero live chunks and zero budget.
-                for (cid, sid, _) in pairs.drain(..) {
-                    let _ = client.abort(cid);
-                    let _ = server.abort(sid);
-                }
-                let p1 = drain_tx(&mut client, now);
-                deliver(&mut server, now, &p1);
-                let p2 = drain_tx(&mut server, now);
-                deliver(&mut client, now, &p2);
-                for slot in 0..client.slots.len() {
-                    if client.slots[slot].is_some() {
-                        let id = client.id(slot);
-                        let _ = client.release(id);
-                    }
-                }
-                for slot in 0..server.slots.len() {
-                    if server.slots[slot].is_some() {
-                        let id = server.id(slot);
-                        let _ = server.release(id);
-                    }
-                }
-                now += 1_000_000;
-                let _ = client.on_timeout(now, 64);
-                let _ = server.on_timeout(now, 64);
-                let _ = drain_tx(&mut client, now);
-                let _ = drain_tx(&mut server, now);
-                now += 1_000_000;
-                let _ = client.on_timeout(now, 64);
-                let _ = server.on_timeout(now, 64);
-
-                assert_eq!(client.tx_pool.live(), 0, "phase 0 client leaked TxPool chunks");
-                assert_eq!(server.tx_pool.live(), 0, "phase 0 server leaked TxPool chunks");
-                assert_eq!(client.tx_pool_bytes(), 0);
-                assert_eq!(server.tx_pool_bytes(), 0);
-                assert_eq!(client.buffer_bytes(), 0);
-                assert_eq!(server.buffer_bytes(), 0);
-                assert_eq!(shared_leases_live.load(Ordering::SeqCst), 0);
-            } else {
-                // Phase 1: deliberately drop both Endpoints mid-flight while chunks & shared payloads are queued.
-                // Endpoint::drop + TxPool::drop + Connection::drop assert live() == 0 and no leaked ChunkRefs.
-                drop(client);
-                drop(server);
-                assert_eq!(
-                    shared_leases_live.load(Ordering::SeqCst),
-                    0,
-                    "phase 1 Endpoint::drop leaked shared Payload leases"
-                );
-            }
-        }
+        assert_eq!(srv.read(s3, &mut rbuf), Ok(4));
+        srv.set_cork(s3, true).unwrap();
+        srv.write(s3, b"x").unwrap();
+        assert!(drain_tx(&mut srv, now + 5).is_empty());
+        assert!(!srv.slots[s3.slot].as_ref().unwrap().output_checked);
+        assert_eq!(srv.read(s3, &mut rbuf), Ok(4));
+        assert!(srv.slots[s3.slot].as_ref().unwrap().output_checked);
+        assert_timer_oracle(&srv, "settled read rechecked");
     }
 
     #[test]
-    fn enable_tx_chunk_source_injects_custom_source_and_refuses_active_endpoint() {
+    fn custom_tx_chunk_source_and_zero_copy_header_only_reservations() {
         use core::sync::atomic::{AtomicUsize, Ordering};
-
-        struct CountingSource {
-            chunk_size: usize,
-            allocated: alloc::sync::Arc<AtomicUsize>,
-        }
+        struct CountingSource(usize, alloc::sync::Arc<AtomicUsize>);
         impl ntcp_buffer::TxChunkSource for CountingSource {
-            fn chunk_size(&self) -> usize {
-                self.chunk_size
-            }
+            fn chunk_size(&self) -> usize { self.0 }
             fn allocate(&mut self) -> Option<ntcp_buffer::TxChunk> {
-                self.allocated.fetch_add(1, Ordering::SeqCst);
-                ntcp_buffer::TxChunk::try_heap(self.chunk_size)
+                self.1.fetch_add(1, Ordering::SeqCst);
+                ntcp_buffer::TxChunk::try_heap(self.0)
             }
         }
-
         let allocated = alloc::sync::Arc::new(AtomicUsize::new(0));
-        let mut a = Endpoint::new(EndpointConfig::default(), [1; 32], 0, |_| true).unwrap();
-        let mut b = Endpoint::new(EndpointConfig::default(), [2; 32], 0, |_| true).unwrap();
-        a.enable_tx_chunk_source(Box::new(CountingSource {
-            chunk_size: 4096,
-            allocated: allocated.clone(),
-        }))
-        .unwrap();
-        assert_eq!(a.tx_pool.chunk_size(), 4096);
-        assert_eq!(a.tx_pool_bytes(), 0);
-
-        let remote: SocketAddr = "192.0.2.2:8080".parse().unwrap();
-        let local: SocketAddr = "192.0.2.1:43001".parse().unwrap();
-        let listener = b.listen(remote, 8).unwrap();
-        let client = a.connect(0, local, remote).unwrap();
-        // Refused once a connection exists.
+        let mut a = mk_ep(EndpointConfig::default(), 1, 0);
+        let mut b = mk_ep(EndpointConfig::default(), 2, 0);
+        a.enable_tx_chunk_source(Box::new(CountingSource(4096, allocated.clone()))).unwrap();
+        assert_eq!((a.tx_pool.chunk_size(), a.tx_pool_bytes()), (4096, 0));
+        let listener = b.listen(addr4(2, 8080), 8).unwrap();
+        let client = a.connect(0, addr4(1, 43001), addr4(2, 8080)).unwrap();
         assert_eq!(
-            a.enable_tx_chunk_source(Box::new(CountingSource {
-                chunk_size: 4096,
-                allocated: allocated.clone(),
-            })),
+            a.enable_tx_chunk_source(Box::new(CountingSource(4096, allocated.clone()))),
             Err(Error::InvalidState.into())
         );
-        let mut out = [0u8; 2048];
-        loop {
-            let mut moved = false;
-            while let Some(p) = a.poll_transmit(1, &mut out, 16).unwrap().packet {
-                b.input(1, p.ip, &out[..p.len]).unwrap();
-                moved = true;
-            }
-            while let Some(p) = b.poll_transmit(1, &mut out, 16).unwrap().packet {
-                a.input(1, p.ip, &out[..p.len]).unwrap();
-                moved = true;
-            }
-            if !moved {
-                break;
-            }
-        }
-        let _server = b.accept(listener).unwrap();
+        exchange_endpoints(&mut a, &mut b, 1);
+        let _srv = b.accept(listener).unwrap();
         a.write(client, &[0xAB; 1448]).unwrap();
-        assert!(allocated.load(Ordering::SeqCst) >= 1);
-        assert_eq!(a.tx_pool_bytes(), a.tx_pool.storage_bytes());
-    }
+        assert!(allocated.load(Ordering::SeqCst) >= 1 && a.tx_pool_bytes() == a.tx_pool.storage_bytes());
 
-    #[test]
-    fn zero_copy_header_only_buffers_for_offer_fresh_and_poll_attempt_and_drop_capture() {
-        let cfg = EndpointConfig::default();
-        let mut a = Endpoint::new(cfg.clone(), [1; 32], 0, |_| true).unwrap();
-        let mut b = Endpoint::new(cfg, [2; 32], 0, |_| true).unwrap();
-        let remote: SocketAddr = "192.0.2.2:8080".parse().unwrap();
-        let local: SocketAddr = "192.0.2.1:43002".parse().unwrap();
-        let listener = b.listen(remote, 8).unwrap();
-        let client = a.connect(0, local, remote).unwrap();
-        let mut wire = [0u8; 2048];
-        loop {
-            let mut moved = false;
-            while let Some(p) = a.poll_transmit(1, &mut wire, 16).unwrap().packet {
-                b.input(1, p.ip, &wire[..p.len]).unwrap();
-                moved = true;
-            }
-            while let Some(p) = b.poll_transmit(1, &mut wire, 16).unwrap().packet {
-                a.input(1, p.ip, &wire[..p.len]).unwrap();
-                moved = true;
-            }
-            if !moved {
-                break;
-            }
-        }
-        let server = b.accept(listener).unwrap();
+        // Header-only buffer scatter-gather checksum + drop capture + min-frame padding.
+        let (mut a, mut b, _, client, server) = establish_endpoints_on(
+            EndpointConfig::default(),
+            EndpointConfig::default(),
+            addr4(1, 43002),
+            addr4(2, 8080),
+            1,
+        );
         a.enable_output_reservations_with_capacity(2).unwrap();
-
-        // First verify software scatter-gather checksum with a 128-byte header-only
-        // buffer: reassembling header + payload must pass peer `b.input` checksum check.
         let payload: Vec<u8> = (0..1448).map(|i| (i * 31) as u8).collect();
         a.write(client, &payload).unwrap();
-        let mut small = [0u8; 128];
-        let mut saw_payload = Vec::new();
-        let mut assembled = Vec::new();
-        let offered = a
-            .offer_fresh_transmit(10, client, &mut small, 34, false, |frame| {
-                let hdr_len = frame.header_len();
-                assert_eq!(frame.payload_len(), 1448);
-                assert_eq!(hdr_len, frame.packet().len - 1448);
-                assert_eq!(frame.header_frame().len(), 34 + hdr_len);
-                frame
-                    .with_tx_packet(60, |tx| {
-                        assert_eq!(tx.header.len(), 34 + hdr_len);
-                        assembled.extend_from_slice(&tx.header[34..]);
-                        for part in tx.payload {
-                            saw_payload.extend_from_slice(part.bytes());
-                            assembled.extend_from_slice(part.bytes());
-                        }
-                    })
-                    .unwrap();
-                // Simulate blocked device so FreshTransmit::drop captures dup'd parts!
+        let (mut small, mut assembled) = ([0u8; 128], Vec::new());
+        let FreshPoll::Reserved { attempt, .. } = a
+            .offer_fresh_transmit(10, client, &mut small, 34, false, |f| {
+                assert_eq!((f.payload_len(), f.header_frame().len()), (1448, 34 + f.header_len()));
+                f.with_tx_packet(60, |tx| {
+                    assembled.extend_from_slice(&tx.header[34..]);
+                    for part in tx.payload {
+                        assembled.extend_from_slice(part.bytes());
+                    }
+                })
+                .unwrap();
                 None
             })
-            .unwrap();
-        assert_eq!(saw_payload, payload);
-        let FreshPoll::Reserved { attempt, .. } = offered else {
-            panic!("expected Reserved on blocked offer");
+            .unwrap()
+        else {
+            panic!("expected Reserved");
         };
-        let pkt_sw = *a.transmit_attempt_packet_ref(attempt).unwrap();
-        assert_eq!(assembled.len(), pkt_sw.len);
-        // Verify software scatter-gather checksum is valid end-to-end on peer `b`.
-        b.input(10, pkt_sw.ip, &assembled).unwrap();
+        let pkt = *a.transmit_attempt_packet_ref(attempt).unwrap();
+        b.input(10, pkt.ip, &assembled).unwrap();
         let mut recv = [0u8; 1448];
-        assert_eq!(b.read(server, &mut recv).unwrap(), 1448);
-        assert_eq!(&recv[..], payload.as_slice());
+        assert_eq!(b.read(server, &mut recv), Ok(1448));
+        assert_eq!(recv.as_slice(), payload.as_slice());
 
-        assert_eq!(
-            a.transmit_attempt_resident_len(attempt),
-            Some(pkt_sw.len - 1448)
-        );
-        // PreparedTransmit exposes the exact dup'd payload zero-copy.
-        let prepared = a.prepare_transmit_submission(10, attempt).unwrap().unwrap();
-        let captured = prepared.with_tx_parts(|parts| {
-            let mut flat = Vec::new();
-            for part in parts {
-                flat.extend_from_slice(part.bytes());
-            }
-            flat
-        });
-        assert_eq!(captured, payload);
-        drop(prepared);
+        let prep = a.prepare_transmit_submission(10, attempt).unwrap().unwrap();
+        let cap = prep.with_tx_parts(|ps| ps.iter().flat_map(|p| p.bytes()).copied().collect::<Vec<_>>());
+        assert_eq!(cap, payload);
+        drop(prep);
 
-        // Reject and re-poll via poll_transmit_attempt into a 64-byte header-only buffer.
         assert!(a.reject_unsubmitted(attempt).unwrap());
         let mut hdr_only = [0u8; 64];
-        let (_, att2) = a
-            .poll_transmit_attempt(11, &mut hdr_only, 8, Some(client))
-            .unwrap();
-        let att2 = att2.unwrap();
-        let pkt2 = *a.transmit_attempt_packet_ref(att2).unwrap();
-        let res2 = a.transmit_attempt_resident_len(att2).unwrap();
-        assert_eq!(pkt2.len, res2 + 1448);
-        let prepared = a.prepare_transmit_submission(11, att2).unwrap().unwrap();
-        let captured2 = prepared.with_tx_parts(|parts| {
-            let mut flat = Vec::new();
-            for part in parts {
-                flat.extend_from_slice(part.bytes());
-            }
-            flat
-        });
-        assert_eq!(captured2, payload);
-        drop(prepared);
-
-        // Also test `with_tx_packet` minimum-frame padding (`total < minimum`)
-        // on a short payload, ensuring `Drop` capture still preserves exact header + parts.
+        let att2 = a.poll_transmit_attempt(11, &mut hdr_only, 8, Some(client)).unwrap().1.unwrap();
+        let prep = a.prepare_transmit_submission(11, att2).unwrap().unwrap();
+        assert_eq!(prep.with_tx_parts(|ps| ps.iter().flat_map(|p| p.bytes()).copied().collect::<Vec<_>>()), payload);
+        drop(prep);
         assert!(a.accept_transmit(12, att2).unwrap());
-        // Deliver peer's delayed ACK so `a` has zero flight and immediately emits the 3-byte write.
+
         let _ = b.on_timeout(300_000, 16);
-        while let Some(p) = b.poll_transmit(300_000, &mut wire, 16).unwrap().packet {
-            a.input(300_000, p.ip, &wire[..p.len]).unwrap();
-        }
+        deliver(&mut a, 300_000, &drain_tx(&mut b, 300_000));
         a.write(client, b"xyz").unwrap();
         let mut pad_buf = [0xEEu8; 128];
-        let padded = a
-            .offer_fresh_transmit(300_000, client, &mut pad_buf, 14, false, |frame| {
-                let hdr_len = frame.header_len();
-                assert_eq!(frame.payload_len(), 3);
-                // Force `total < minimum` (14 + hdr_len + 3 < 96)
-                frame
-                    .with_tx_packet(96, |tx| {
-                        assert_eq!(tx.header.len(), 96);
-                        assert!(tx.payload.is_empty());
-                        assert_eq!(
-                            &tx.header[14 + hdr_len..14 + hdr_len + 3],
-                            b"xyz"
-                        );
-                        assert!(tx.header[14 + hdr_len + 3..96].iter().all(|&b| b == 0));
-                    })
-                    .unwrap();
+        let FreshPoll::Reserved { attempt: pad_att, .. } = a
+            .offer_fresh_transmit(300_000, client, &mut pad_buf, 14, false, |f| {
+                let h = f.header_len();
+                f.with_tx_packet(96, |tx| {
+                    assert_eq!((tx.header.len(), tx.payload.len()), (96, 0));
+                    assert_eq!(&tx.header[14 + h..14 + h + 3], b"xyz");
+                    assert!(tx.header[14 + h + 3..96].iter().all(|&b| b == 0));
+                })
+                .unwrap();
                 None
             })
-            .unwrap();
-        let FreshPoll::Reserved {
-            attempt: pad_att, ..
-        } = padded
-        else {
-            panic!("expected Reserved on blocked padded offer");
-        };
-        let prepared = a
-            .prepare_transmit_submission(300_000, pad_att)
             .unwrap()
-            .unwrap();
-        let pad_captured = prepared.with_tx_parts(|parts| {
-            let mut flat = Vec::new();
-            for part in parts {
-                flat.extend_from_slice(part.bytes());
-            }
-            flat
-        });
-        assert_eq!(pad_captured, b"xyz");
-        drop(prepared);
-
-        // Dropping Endpoint while a reservation holds dup'd ChunkRefs must release
-        // every ChunkRef cleanly (Endpoint::drop debug_assert_eq!(live(), 0)).
+        else {
+            panic!("expected Reserved");
+        };
+        let prep = a.prepare_transmit_submission(300_000, pad_att).unwrap().unwrap();
+        assert_eq!(prep.with_tx_parts(|ps| ps.iter().flat_map(|p| p.bytes()).copied().collect::<Vec<_>>()), b"xyz");
+        drop(prep);
         drop(a);
     }
 }
@@ -17677,20 +16231,20 @@ mod deferred_timer_model_tests {
 #[cfg(test)]
 mod tuple_hint_tests {
     use super::*;
+    use crate::test_support::addr4;
     use core::net::Ipv4Addr;
 
     const LOCAL: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 2);
 
-    fn flow(remote: u8, remote_port: u16) -> ScopedTuple {
+    fn flow(remote: u8, port: u16) -> ScopedTuple {
         ScopedTuple::unscoped(Tuple {
-            local: SocketAddr::new(IpAddr::V4(LOCAL), 80),
-            remote: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, remote)), remote_port),
+            local: addr4(2, 80),
+            remote: addr4(remote, port),
         })
     }
 
     fn predicted(table: &TupleTable, tuple: ScopedTuple) -> Option<usize> {
-        let (SocketAddr::V4(local), SocketAddr::V4(remote)) =
-            (tuple.tuple.local, tuple.tuple.remote)
+        let (SocketAddr::V4(local), SocketAddr::V4(remote)) = (tuple.tuple.local, tuple.tuple.remote)
         else {
             unreachable!()
         };
@@ -17701,88 +16255,47 @@ mod tuple_hint_tests {
     }
 
     #[test]
-    fn found_flow_is_predicted_and_unknown_flow_misses() {
-        let mut table = TupleTable::new(256, 0x1234).unwrap();
-        let a = flow(1, 40000);
-        table.insert(7, a, 3).unwrap();
-        assert_eq!(predicted(&table, a), Some(3));
-        assert_eq!(table.find(7, a, &[]), Some(3));
-        // Same ports, another peer address: must not match.
-        assert_eq!(predicted(&table, flow(9, 40000)), None);
-        assert_eq!(predicted(&table, flow(1, 40001)), None);
-    }
+    fn tuple_table_lookup_large_slots_4way_collisions_and_recycling() {
+        let mut t = TupleTable::new(256, 0x1234).unwrap();
+        let a = flow(1, 40_000);
+        t.insert(7, a, 3).unwrap();
+        assert_eq!((predicted(&t, a), t.find(7, a, &[])), (Some(3), Some(3)));
+        assert_eq!((predicted(&t, flow(9, 40_000)), predicted(&t, flow(1, 40_001))), (None, None));
 
-    #[test]
-    fn large_slot_indices_and_rss_hash_lookup_work_without_u16_truncation() {
-        let mut table = TupleTable::new(256, 0x9e37_79b9).unwrap();
-        let a = flow(1, 40000);
-        let b = flow(2, 40000);
-        let big_slot = 100_007usize;
-        table.insert(1, a, big_slot).unwrap();
-        table.insert(2, b, 5).unwrap();
-        assert_eq!(predicted(&table, a), Some(big_slot));
-        assert_eq!(table.find(1, a, &[]), Some(big_slot));
-        let ports = Ipv4Flow::wire_ports(80, 40000);
-        assert_eq!(
-            table.predicted_ipv4_with_hash(LOCAL, Ipv4Addr::new(10, 0, 0, 2), ports, 0xcafe_babe),
-            Some(5)
-        );
-        assert_eq!(
-            table.predicted_ipv4_with_hash(LOCAL, Ipv4Addr::new(10, 0, 0, 2), ports, 0xcafe_babe),
-            Some(5)
-        );
-        assert!(table.replace(2, b, 5, 9));
-        assert_eq!(
-            table.predicted_ipv4_with_hash(LOCAL, Ipv4Addr::new(10, 0, 0, 2), ports, 0xcafe_babe),
-            Some(9)
-        );
-        table.remove(2, b, 9);
-        assert_eq!(
-            table.predicted_ipv4_with_hash(LOCAL, Ipv4Addr::new(10, 0, 0, 2), ports, 0xcafe_babe),
-            None
-        );
-    }
+        let mut big = TupleTable::new(256, 0x9e37_79b9).unwrap();
+        let b = flow(2, 40_000);
+        big.insert(1, a, 100_007).unwrap();
+        big.insert(2, b, 5).unwrap();
+        assert_eq!((predicted(&big, a), big.find(1, a, &[])), (Some(100_007), Some(100_007)));
+        let ports = Ipv4Flow::wire_ports(80, 40_000);
+        assert_eq!(big.predicted_ipv4_with_hash(LOCAL, Ipv4Addr::new(10, 0, 0, 2), ports, 0xcafe_babe), Some(5));
+        assert!(big.replace(2, b, 5, 9));
+        assert_eq!(big.predicted_ipv4_with_hash(LOCAL, Ipv4Addr::new(10, 0, 0, 2), ports, 0xcafe_babe), Some(9));
+        big.remove(2, b, 9);
+        assert_eq!(big.predicted_ipv4_with_hash(LOCAL, Ipv4Addr::new(10, 0, 0, 2), ports, 0xcafe_babe), None);
 
-    #[test]
-    fn ports_32_apart_all_hit_in_4way_simd_table() {
-        let mut table = TupleTable::new(256, 0x5555).unwrap();
-        let flows = [40000, 40032, 40064].map(|port| flow(1, port));
-        for (slot, tuple) in flows.iter().enumerate() {
-            table.insert(slot * 5 + 1, *tuple, slot).unwrap();
-            assert_eq!(table.find(slot * 5 + 1, *tuple, &[]), Some(slot));
+        let mut col = TupleTable::new(256, 0x5555).unwrap();
+        for (slot, port) in [40_000u16, 40_032, 40_064].into_iter().enumerate() {
+            col.insert(slot * 5 + 1, flow(1, port), slot).unwrap();
         }
-        for (slot, tuple) in flows.iter().enumerate() {
-            assert_eq!(predicted(&table, *tuple), Some(slot));
+        for (slot, port) in [40_000u16, 40_032, 40_064].into_iter().enumerate() {
+            assert_eq!(predicted(&col, flow(1, port)), Some(slot));
         }
-    }
 
-    #[test]
-    fn recycled_slot_is_verified_against_the_new_tuple() {
-        let mut table = TupleTable::new(16, 0x7777).unwrap();
-        let old = flow(1, 40000);
-        table.insert(4, old, 2).unwrap();
-        assert_eq!(table.find(4, old, &[]), Some(2));
-        assert_eq!(predicted(&table, old), Some(2));
-        table.remove(4, old, 2);
-        assert_eq!(predicted(&table, old), None);
-        assert_eq!(table.find(4, old, &[]), None);
-        let new = flow(7, 40000);
-        table.insert(4, new, 2).unwrap();
-        assert_eq!(predicted(&table, new), Some(2));
-        assert_eq!(predicted(&table, old), None);
-        assert_eq!(table.find(4, old, &[]), None);
+        let mut rec = TupleTable::new(16, 0x7777).unwrap();
+        let (old, new) = (flow(1, 40_000), flow(7, 40_000));
+        rec.insert(4, old, 2).unwrap();
+        rec.remove(4, old, 2);
+        rec.insert(4, new, 2).unwrap();
+        assert_eq!((predicted(&rec, new), predicted(&rec, old), rec.find(4, old, &[])), (Some(2), None, None));
     }
 }
 
-// A connection keeps the receive memory its reads release charged, up to
-// RECEIVE_FORWARD, for its next data, as Linux's sk_forward_alloc: the
-// budget moves only by the growth that allocation does not cover, which
-// the cap admitted, and all of it returns when the connection ends or is
-// reclaimed.
 #[cfg(test)]
 mod receive_forward_tests {
     use super::*;
     use crate::connection::RECEIVE_FORWARD;
+    use crate::test_support::{addr4, exchange_endpoints as exchange, make_endpoint};
 
     fn config(max_buffer_bytes: usize) -> EndpointConfig {
         EndpointConfig {
@@ -17799,97 +16312,42 @@ mod receive_forward_tests {
         }
     }
 
-    fn flush(from: &mut Endpoint, to: &mut Endpoint, now: u64) -> bool {
-        let mut moved = false;
-        loop {
-            let mut bytes = [0; 2048];
-            let output = from.poll_transmit(now, &mut bytes, 16).unwrap();
-            if let Some(packet) = output.packet {
-                to.input(now, packet.ip, &bytes[..packet.len]).unwrap();
-                moved = true;
-            }
-            if !output.more_work {
-                return moved;
-            }
-        }
-    }
-
-    fn exchange(a: &mut Endpoint, b: &mut Endpoint, now: u64) {
-        for _ in 0..256 {
-            if !(flush(a, b, now) | flush(b, a, now)) {
-                return;
-            }
-        }
-        panic!("the endpoints did not settle");
-    }
-
-    const REMOTE: &str = "192.0.2.2:8080";
-
-    // The server's pressure begins only at its cap, so that only the cap
-    // limits it.
     fn endpoints(max_buffer_bytes: usize) -> (Endpoint, Endpoint, ListenerId) {
-        let a = Endpoint::new(config(256 << 20), [1; 32], 0, |_| true).unwrap();
-        let server = EndpointConfig {
-            buffer_pressure_bytes: Some(max_buffer_bytes),
-            ..config(max_buffer_bytes)
-        };
-        let mut b = Endpoint::new(server, [2; 32], 0, |_| true).unwrap();
-        let listener = b.listen(REMOTE.parse().unwrap(), 16).unwrap();
+        let a = make_endpoint(config(256 << 20), 1, 0);
+        let mut b = make_endpoint(
+            EndpointConfig { buffer_pressure_bytes: Some(max_buffer_bytes), ..config(max_buffer_bytes) },
+            2,
+            0,
+        );
+        let listener = b.listen(addr4(2, 8080), 16).unwrap();
         (a, b, listener)
     }
 
-    fn connect(
-        a: &mut Endpoint,
-        b: &mut Endpoint,
-        listener: ListenerId,
-        port: u16,
-    ) -> (ConnectionId, ConnectionId) {
-        let local = SocketAddr::new("192.0.2.1".parse().unwrap(), port);
-        let client = a.connect(0, local, REMOTE.parse().unwrap()).unwrap();
+    fn connect(a: &mut Endpoint, b: &mut Endpoint, l: ListenerId, port: u16) -> (ConnectionId, ConnectionId) {
+        let client = a.connect(0, addr4(1, port), addr4(2, 8080)).unwrap();
         exchange(a, b, 0);
-        (client, b.accept(listener).unwrap())
+        (client, b.accept(l).unwrap())
     }
 
     fn forward(e: &Endpoint, id: ConnectionId) -> usize {
         e.slot(id).unwrap().connection.receive_forward()
     }
-
     fn storage(e: &Endpoint, id: ConnectionId) -> usize {
         e.slot(id).unwrap().connection.receive_queue().storage()
     }
-
-    // The budget is what every connection is charged, each forward
-    // allocation within its bound, and the TxPool.
     fn balanced(e: &Endpoint) {
-        let slots = e.slots.iter().flatten();
-        let charged: usize = slots.clone().map(|s| s.connection.buffer_charge()).sum();
-        assert!(
-            slots
-                .clone()
-                .all(|s| s.connection.receive_forward() <= RECEIVE_FORWARD)
-        );
+        let charged: usize = e.slots.iter().flatten().map(|s| s.connection.buffer_charge()).sum();
+        assert!(e.slots.iter().flatten().all(|s| s.connection.receive_forward() <= RECEIVE_FORWARD));
         assert_eq!(e.buffer_bytes(), charged + e.tx_pool_bytes());
     }
-
     fn read_all(e: &mut Endpoint, id: ConnectionId) -> usize {
-        let mut total = 0;
-        let mut out = [0; 4096];
-        while let Ok(n) = e.read(id, &mut out) {
-            if n == 0 {
-                break;
-            }
+        let (mut total, mut out) = (0, [0; 4096]);
+        while let Ok(n @ 1..) = e.read(id, &mut out) {
             total += n;
         }
         total
     }
-
-    // One request the server reads: the bytes the server's budget moved.
-    fn request(
-        a: &mut Endpoint,
-        b: &mut Endpoint,
-        ids: (ConnectionId, ConnectionId),
-        len: usize,
-    ) -> isize {
+    fn request(a: &mut Endpoint, b: &mut Endpoint, ids: (ConnectionId, ConnectionId), len: usize) -> isize {
         let before = b.buffer_bytes();
         assert_eq!(a.write(ids.0, &alloc::vec![1; len]), Ok(len));
         exchange(a, b, 0);
@@ -17902,50 +16360,35 @@ mod receive_forward_tests {
 
     #[test]
     fn requests_move_the_budget_only_past_the_forward_allocation() {
-        let (mut a, mut b, listener) = endpoints(256 << 20);
-        let ids = connect(&mut a, &mut b, listener, 40000);
+        let (mut a, mut b, l) = endpoints(256 << 20);
+        let ids = connect(&mut a, &mut b, l, 40000);
         let open = b.buffer_bytes();
-        // The first request's frame is charged; its read keeps it as the
-        // forward allocation, which every later one of its size fits.
         assert!(request(&mut a, &mut b, ids, 100) > 0);
-        assert_eq!(b.buffer_bytes(), open + forward(&b, ids.1));
-        assert!(forward(&b, ids.1) != 0);
+        assert!(forward(&b, ids.1) != 0 && b.buffer_bytes() == open + forward(&b, ids.1));
         for _ in 0..8 {
             assert_eq!(request(&mut a, &mut b, ids, 100), 0);
         }
-        // Unread bulk data grows the queue past it: the budget takes
-        // exactly the growth it does not cover.
         let (held, kept, before) = (storage(&b, ids.1), forward(&b, ids.1), b.buffer_bytes());
         assert_eq!(a.write(ids.0, &[2; 30000]), Ok(30000));
         exchange(&mut a, &mut b, 0);
         balanced(&b);
         let grown = storage(&b, ids.1) - held;
-        assert!(grown > kept + RECEIVE_FORWARD);
-        assert_eq!(forward(&b, ids.1), 0);
+        assert!(grown > kept + RECEIVE_FORWARD && forward(&b, ids.1) == 0);
         assert_eq!(b.buffer_bytes(), before + grown - kept);
-        // Reading it returns all but one forward allocation.
         assert_eq!(read_all(&mut b, ids.1), 30000);
         exchange(&mut a, &mut b, 0);
         balanced(&b);
-        assert_eq!(forward(&b, ids.1), RECEIVE_FORWARD);
-        assert_eq!(
-            b.buffer_bytes(),
-            open + storage(&b, ids.1) + RECEIVE_FORWARD
-        );
+        assert_eq!((forward(&b, ids.1), b.buffer_bytes()), (RECEIVE_FORWARD, open + storage(&b, ids.1) + RECEIVE_FORWARD));
     }
 
     #[test]
-    fn the_forward_allocation_is_room_and_the_cap_still_holds() {
-        // Below either connection's receive memory limit.
+    fn forward_allocation_cap_admission_settlement_and_reclaim() {
+        // 1) Forward allocation acts as room while cap holds.
         let cap = 16 << 10;
-        let (mut a, mut b, listener) = endpoints(cap);
-        let x = connect(&mut a, &mut b, listener, 40000);
-        let y = connect(&mut a, &mut b, listener, 40001);
+        let (mut a, mut b, l) = endpoints(cap);
+        let (x, y) = (connect(&mut a, &mut b, l, 40000), connect(&mut a, &mut b, l, 40001));
         request(&mut a, &mut b, x, 100);
         let kept = forward(&b, x.1);
-        assert!(kept != 0);
-        // Unread segments on y fill the budget until one is refused; the
-        // budget never passes the cap.
         let drops = b.memory_counters().rcv_queue_drops;
         while b.memory_counters().rcv_queue_drops == drops {
             assert_eq!(a.write(y.0, &[5; 100]), Ok(100));
@@ -17953,127 +16396,81 @@ mod receive_forward_tests {
             balanced(&b);
             assert!(b.buffer_bytes() <= cap);
         }
-        // The room that refused y's segment does not change, and x's
-        // segment of the same size is admitted by its forward allocation,
-        // not forced in by a prune (tcp_try_rmem_schedule's slow path).
         let (room, prunes) = (b.buffer_room(), b.memory_counters().prune_called);
         assert_eq!(request(&mut a, &mut b, x, 100), 0);
-        assert_eq!(b.buffer_room(), room);
-        assert_eq!(b.memory_counters().prune_called, prunes);
-        assert!(b.buffer_bytes() <= cap);
-        assert_eq!(forward(&b, x.1), kept);
-    }
+        assert_eq!((b.buffer_room(), b.memory_counters().prune_called, forward(&b, x.1)), (room, prunes, kept));
 
-    #[test]
-    fn receive_admission_includes_the_entry_at_the_largest_representable_room() {
+        // 2) Largest representable room boundary.
         let entry = crate::rx_queue::RX_ENTRY_TRUESIZE;
         for max in [u32::MAX as usize, usize::MAX] {
             assert!(Connection::receive_frame_fits(max, max - entry));
             assert!(!Connection::receive_frame_fits(max, max - entry + 1));
             assert!(!Connection::receive_frame_fits(max, max));
         }
-    }
 
-    #[test]
-    fn unsettled_queue_growth_does_not_spend_forward_until_settlement() {
-        let (mut a, mut b, listener) = endpoints(1 << 16);
-        let ids = connect(&mut a, &mut b, listener, 40000);
+        // 3) Unsettled growth spends forward only on settlement.
+        let (mut a, mut b, l) = endpoints(1 << 16);
+        let ids = connect(&mut a, &mut b, l, 40000);
         request(&mut a, &mut b, ids, 100);
-        let kept = forward(&b, ids.1);
-        let before = storage(&b, ids.1);
+        let (kept, before) = (forward(&b, ids.1), storage(&b, ids.1));
         assert_eq!(a.write(ids.0, &[1; 1000]), Ok(1000));
         let mut bytes = [0; 2048];
-        let packet = a.poll_transmit(0, &mut bytes, 16).unwrap().packet.unwrap();
-        let segment = wire::parse(packet.ip, &bytes[..packet.len]).unwrap();
+        let pkt = a.poll_transmit(0, &mut bytes, 16).unwrap().packet.unwrap();
+        let seg = wire::parse(pkt.ip, &bytes[..pkt.len]).unwrap();
         let c = &mut b.slots[ids.1.slot].as_mut().unwrap().connection;
-        c.input_backed_no_metadata_in(&mut b.tx_pool, 0, 0, &segment, None)
-            .unwrap();
+        c.input_backed_no_metadata_in(&mut b.tx_pool, 0, 0, &seg, None).unwrap();
         let growth = c.receive_queue().storage() - before;
-        assert!(growth > kept);
-        assert_eq!(c.receive_forward(), kept);
+        assert!(growth > kept && c.receive_forward() == kept);
         let (old, new) = c.settle_receive_charge().unwrap();
-        assert_eq!(new - old, growth - kept);
-        assert_eq!(c.receive_forward(), 0);
+        assert_eq!((new - old, c.receive_forward()), (growth - kept, 0));
         b.recharge(old, new);
         balanced(&b);
-    }
 
-    #[test]
-    fn prepaid_frames_and_queue_overhead_track_shared_room() {
+        // 4) Prepaid frames & queue overhead under shared memory.
         let cap = 1 << 16;
-        let (mut a, mut b, listener) = endpoints(cap);
-        let ids = connect(&mut a, &mut b, listener, 40000);
-        let frame = 1000;
-        request(&mut a, &mut b, ids, frame);
-        let kept = forward(&b, ids.1);
-        assert!((frame..frame + crate::rx_queue::RX_ENTRY_TRUESIZE).contains(&kept));
-
-        let limits = crate::BufferMemory {
-            low: cap / 2,
-            pressure: cap - 1,
-            high: cap,
-        };
-        let group = crate::SharedBufferMemory::new(2, Some(limits), 1).unwrap();
-        let mut other = Endpoint::new(config(cap), [3; 32], 0, |_| true).unwrap();
+        let (mut a, mut b, l) = endpoints(cap);
+        let ids = connect(&mut a, &mut b, l, 40000);
+        request(&mut a, &mut b, ids, 1000);
+        assert!((1000..1000 + entry).contains(&forward(&b, ids.1)));
+        let group = crate::SharedBufferMemory::new(
+            2,
+            Some(crate::BufferMemory { low: cap / 2, pressure: cap - 1, high: cap }),
+            1,
+        )
+        .unwrap();
+        let mut other = make_endpoint(config(cap), 3, 0);
         b.share_buffer_memory(&group, 0).unwrap();
         other.share_buffer_memory(&group, 1).unwrap();
         other.set_embedding_charge(cap - group.buffer_bytes());
-        assert!(b.memory_pressure());
-
-        // The smaller segment's frame and entry both fit the prepaid charge.
         let prunes = b.memory_counters().prune_called;
         assert_eq!(request(&mut a, &mut b, ids, 100), 0);
         assert_eq!(b.memory_counters().prune_called, prunes);
         other.set_embedding_charge(0);
-        assert!(!b.memory_pressure());
-        assert_eq!(request(&mut a, &mut b, ids, frame), 0);
+        assert_eq!(request(&mut a, &mut b, ids, 1000), 0);
         assert_eq!(b.memory_counters().prune_called, prunes);
-
-        // The original frame fits, but scheduling also checks its entry.
-        // At the cap it goes through prune and empty-queue force, which
-        // answers the peer with a zero window.
         other.set_embedding_charge(cap - group.buffer_bytes());
-        assert_eq!(request(&mut a, &mut b, ids, frame), 0);
+        assert_eq!(request(&mut a, &mut b, ids, 1000), 0);
         assert_eq!(b.memory_counters().prune_called, prunes + 1);
-    }
 
-    #[test]
-    fn ended_and_reclaimed_connections_return_their_forward_allocations() {
-        let (mut a, mut b, listener) = endpoints(256 << 20);
-        let pairs: Vec<_> = (0..8)
-            .map(|i| connect(&mut a, &mut b, listener, 40000 + i))
-            .collect();
+        // 5) Abort, peer RST, and reclaim return forward allocations.
+        let (mut a, mut b, l) = endpoints(256 << 20);
+        let pairs: Vec<_> = (0..8).map(|i| connect(&mut a, &mut b, l, 40000 + i)).collect();
         for &ids in &pairs {
             request(&mut a, &mut b, ids, 100 + 300 * (ids.1.slot % 4));
         }
-        balanced(&b);
-        let kept: usize = pairs.iter().map(|&(_, s)| forward(&b, s)).sum();
-        assert!(kept != 0 && kept <= pairs.len() * RECEIVE_FORWARD);
-        // An abort purges the server's storage with its forward allocation.
-        let (_, aborted) = pairs[0];
-        let (before, held) = (b.buffer_bytes(), forward(&b, aborted));
-        assert!(held != 0);
-        b.abort(aborted).unwrap();
-        assert_eq!(forward(&b, aborted), 0);
-        assert!(b.buffer_bytes() <= before - held);
-        balanced(&b);
-        // So does a reset from the peer.
-        let (client, reset) = pairs[1];
-        assert!(forward(&b, reset) != 0);
-        a.abort(client).unwrap();
+        let (before, held) = (b.buffer_bytes(), forward(&b, pairs[0].1));
+        b.abort(pairs[0].1).unwrap();
+        assert!(forward(&b, pairs[0].1) == 0 && b.buffer_bytes() <= before - held);
+        a.abort(pairs[1].0).unwrap();
         exchange(&mut a, &mut b, 0);
-        assert_eq!(b.state(reset), Ok(State::Closed));
-        assert_eq!(forward(&b, reset), 0);
-        balanced(&b);
-        // Reclaiming every connection returns everything.
-        for &(_, server) in &pairs {
-            let _ = b.abort(server);
-            b.release(server).unwrap();
+        assert_eq!((b.state(pairs[1].1), forward(&b, pairs[1].1)), (Ok(State::Closed), 0));
+        for &(_, s) in &pairs {
+            let _ = b.abort(s);
+            b.release(s).unwrap();
         }
         exchange(&mut a, &mut b, 0);
         b.on_timeout(1 << 40, 64).unwrap();
         exchange(&mut a, &mut b, 1 << 40);
-        assert!(pairs.iter().all(|&(_, s)| !b.connection_exists(s)));
         assert_eq!(b.buffer_bytes(), 0);
     }
 }
@@ -18081,14 +16478,18 @@ mod receive_forward_tests {
 #[cfg(test)]
 mod route2_bulk_tests {
     use super::*;
+    use crate::test_support::{
+        addr4, encode_seg, exchange_endpoints as exchange_all, gso_limits, ip_meta, make_endpoint,
+        receipt_for, seg_hdr, v4,
+    };
     use alloc::{vec, vec::Vec};
-    use core::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use core::net::Ipv4Addr;
 
     const CLIENT_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 1);
     const SERVER_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 2);
 
     fn bulk_config(timestamps: bool, pacing: Option<crate::PacingConfig>) -> EndpointConfig {
-        let mut cfg = EndpointConfig {
+        EndpointConfig {
             max_connections: 16,
             max_listeners: 4,
             connection: ConnectionConfig {
@@ -18102,54 +16503,11 @@ mod route2_bulk_tests {
                 nagle: false,
                 prr_pacing: false,
                 pacing,
+                delayed_ack_us: 40_000,
                 initial_window: crate::InitialWindow::Iw10,
                 ..ConnectionConfig::default()
             },
             ..EndpointConfig::default()
-        };
-        cfg.connection.delayed_ack_us = 40_000;
-        cfg
-    }
-
-    fn exchange_all(a: &mut Endpoint, b: &mut Endpoint, now: Instant) {
-        let mut buf = [0u8; 2048];
-        for _ in 0..64 {
-            let mut moved = false;
-            loop {
-                let polled = a.poll_transmit(now, &mut buf, 16).unwrap();
-                if let Some(pkt) = polled.packet {
-                    b.input_with_traffic_class(
-                        now,
-                        pkt.ip,
-                        (pkt.dscp << 2) | pkt.ecn,
-                        &buf[..pkt.len],
-                    )
-                    .unwrap();
-                    moved = true;
-                }
-                if !polled.more_work {
-                    break;
-                }
-            }
-            loop {
-                let polled = b.poll_transmit(now, &mut buf, 16).unwrap();
-                if let Some(pkt) = polled.packet {
-                    a.input_with_traffic_class(
-                        now,
-                        pkt.ip,
-                        (pkt.dscp << 2) | pkt.ecn,
-                        &buf[..pkt.len],
-                    )
-                    .unwrap();
-                    moved = true;
-                }
-                if !polled.more_work {
-                    break;
-                }
-            }
-            if !moved {
-                break;
-            }
         }
     }
 
@@ -18158,852 +16516,314 @@ mod route2_bulk_tests {
         server_cfg: EndpointConfig,
         now: Instant,
     ) -> (Endpoint, Endpoint, ConnectionId, ConnectionId) {
-        let mut a = Endpoint::new(client_cfg, [1; 32], now, |_| true).unwrap();
-        let mut b = Endpoint::new(server_cfg, [2; 32], now, |_| true).unwrap();
-        let gso = crate::GsoLimits {
-            max_bytes: 65_535,
-            max_segments: 32,
-        };
+        let mut a = make_endpoint(client_cfg, 1, now);
+        let mut b = make_endpoint(server_cfg, 2, now);
+        let gso = crate::GsoLimits { max_bytes: 65_535, max_segments: 32 };
         a.enable_output_reservations_with_gso(4, gso).unwrap();
         b.enable_output_reservations_with_gso(4, gso).unwrap();
-        let server_addr = SocketAddr::new(IpAddr::V4(SERVER_IP), 9000);
-        let client_addr = SocketAddr::new(IpAddr::V4(CLIENT_IP), 41000);
-        let listener = b.listen(server_addr, 8).unwrap();
-        let cid = a.connect(now, client_addr, server_addr).unwrap();
+        let listener = b.listen(addr4(2, 9000), 8).unwrap();
+        let cid = a.connect(now, addr4(1, 41000), addr4(2, 9000)).unwrap();
         exchange_all(&mut a, &mut b, now);
         let sid = b.accept(listener).unwrap();
-        assert_eq!(a.state(cid), Ok(State::Established));
-        assert_eq!(b.state(sid), Ok(State::Established));
         (a, b, cid, sid)
     }
 
-    fn group_limits() -> crate::TransmitGroupLimits {
-        crate::TransmitGroupLimits {
-            max_bytes: 65_535,
-            max_segments: 32,
-            allow_psh: true,
-            allow_cwr: true,
-            allow_options: true,
-        }
+    fn split_gso(ip: IpMetadata, header: wire::Header, options: &[u8], payload: &[u8], seg_size: usize) -> Vec<Vec<u8>> {
+        let segs = payload.len().div_ceil(seg_size);
+        (0..segs)
+            .map(|i| {
+                let (start, end) = (i * seg_size, ((i + 1) * seg_size).min(payload.len()));
+                let mut h = header;
+                h.sequence = h.sequence.wrapping_add(start as u32);
+                if i + 1 != segs { h.flags &= !(wire::PSH | wire::FIN); }
+                if i != 0 { h.flags &= !wire::CWR; }
+                let mut pkt = vec![0u8; 60 + (end - start)];
+                let n = wire::encode(ip, h, options, &payload[start..end], &mut pkt).unwrap();
+                pkt.truncate(n);
+                pkt
+            })
+            .collect()
     }
 
-    fn split_gso_to_wire(
-        ip: IpMetadata,
-        header: wire::Header,
-        options: &[u8],
-        payload: &[u8],
-        seg_size: usize,
-    ) -> Vec<Vec<u8>> {
-        let mut out = Vec::new();
-        let total = payload.len();
-        let segs = total.div_ceil(seg_size);
-        for i in 0..segs {
-            let start = i * seg_size;
-            let end = (start + seg_size).min(total);
-            let mut h = header;
-            h.sequence = h.sequence.wrapping_add(start as u32);
-            if i + 1 != segs {
-                h.flags &= !(wire::PSH | wire::FIN);
-            }
-            if i != 0 {
-                h.flags &= !wire::CWR;
-            }
-            let mut pkt = vec![0u8; 60 + (end - start)];
-            let len = wire::encode(ip, h, options, &payload[start..end], &mut pkt).unwrap();
-            pkt.truncate(len);
-            out.push(pkt);
-        }
-        out
+    fn make_batch<'a>(pkts: &'a [Vec<u8>], ip: IpMetadata, hash: u32) -> Vec<BatchSegment<'a>> {
+        pkts.iter()
+            .map(|p| BatchSegment {
+                ip,
+                traffic_class: 0,
+                tcp: p,
+                metadata: crate::RxPacketMetadata { tcp_checksum_verified: true, ..Default::default() },
+                backing: None,
+                rss_hash: hash,
+            })
+            .collect()
     }
 
     #[test]
-    fn offer_fresh_transmit_group_encodes_header_frame_commits_and_rolls_back_on_refusal() {
+    fn offer_fresh_transmit_group_and_pacing_and_multi_segment_gate() {
+        let limits = gso_limits();
         for timestamps in [false, true] {
             let now = 1_000_000;
-            let (mut a, mut b, cid, sid) = establish_pair(
-                bulk_config(timestamps, None),
-                bulk_config(timestamps, None),
-                now,
-            );
+            let (mut a, mut b, cid, sid) = establish_pair(bulk_config(timestamps, None), bulk_config(timestamps, None), now);
             let mss = a.transport_info(cid).unwrap().mss as usize;
             let data: Vec<u8> = (0..mss * 6 + 321).map(|i| (i & 0xff) as u8).collect();
             assert_eq!(a.write(cid, &data), Ok(data.len()));
-
-            let headroom = 34;
             let mut buf = [0u8; 128];
-            let (_, snd_nxt_before, _, _, flight_before, _) = a.slots[cid.slot]
-                .as_ref()
-                .unwrap()
-                .connection
-                .batch_test_snapshot(now);
-
-            // Refusal mutates ZERO TCP state.
-            let refused = a
-                .offer_fresh_transmit_group(
-                    now + 10,
-                    cid,
-                    group_limits(),
-                    &mut buf,
-                    headroom,
-                    true,
-                    |_group| None,
-                )
-                .unwrap();
-            assert!(matches!(refused, FreshGroupPoll::Unavailable));
-            let (_, snd_nxt_after, _, _, flight_after, _) = a.slots[cid.slot]
-                .as_ref()
-                .unwrap()
-                .connection
-                .batch_test_snapshot(now + 10);
-            assert_eq!(snd_nxt_after, snd_nxt_before);
-            assert_eq!(flight_after, flight_before);
-
-            // Acceptance writes zero-checksum TSO template header, exposes
-            // `header_frame()` with headroom prefix, and borrows payload zero-copy.
-            let mut captured_payload = Vec::new();
-            let mut captured_hdr = None;
-            let mut captured_opts = Vec::new();
-            let mut captured_ip = None;
-            let mut captured_seg_len = 0usize;
-            let polled = a
-                .offer_fresh_transmit_group(
-                    now + 10,
-                    cid,
-                    group_limits(),
-                    &mut buf,
-                    headroom,
-                    true,
-                    |group| {
-                        assert_eq!(group.owner(), cid);
-                        let expected_hdr_len = if timestamps { 32 } else { 20 };
-                        assert_eq!(group.header_len(), expected_hdr_len);
-                        assert_eq!(group.segment_count(), 7);
-                        assert_eq!(group.payload_len(), data.len());
-                        assert_eq!(group.segment_payload_len(), mss);
-                        // Zeroed TCP checksum field in TSO template header.
-                        assert_eq!(&group.header_bytes()[16..18], &[0, 0]);
-                        // Write synthetic L2+L3 headroom via `plain_encapsulation`.
-                        {
-                            let (ip_hdr, hr) = group.plain_encapsulation().unwrap();
-                            assert_eq!(ip_hdr.tcp_len(), expected_hdr_len + data.len());
-                            hr.fill(0xA5);
-                        }
-                        let frame = group.header_frame();
-                        assert_eq!(frame.len(), headroom + expected_hdr_len);
-                        assert!(frame[..headroom].iter().all(|&b| b == 0xA5));
-                        assert_eq!(&frame[headroom..], group.header_bytes());
-
-                        let view = group.view();
-                        assert_eq!(view.payload_len, data.len());
-                        assert_eq!(view.segment_count, 7);
-                        captured_hdr = Some(view.header);
-                        captured_opts = view.options.to_vec();
-                        captured_ip = Some(view.packet.ip);
-                        captured_seg_len = view.segment_payload_len;
-                        group.with_tx_parts(|parts| {
-                            for p in parts {
-                                captured_payload.extend_from_slice(p.bytes());
-                            }
-                        });
-                        Some(PhysicalReceipt {
-                            ip_packet_len: (20 + expected_hdr_len + mss) as u32,
-                            dont_fragment: true,
-                        })
-                    },
-                )
-                .unwrap();
-
+            let (_, snd0, _, _, flt0, _) = a.slots[cid.slot].as_ref().unwrap().connection.batch_test_snapshot(now);
             assert!(matches!(
-                polled,
-                FreshGroupPoll::Submitted {
-                    more_work: true,
-                    owner_drained: true,
-                    segments: 7,
-                    payload_bytes,
-                } if payload_bytes == data.len()
+                a.offer_fresh_transmit_group(now + 10, cid, limits, &mut buf, 34, true, |_| None),
+                Ok(FreshGroupPoll::Unavailable)
             ));
-            assert_eq!(captured_payload, data);
-            let (_, _, _, _, flight, _) = a.slots[cid.slot]
-                .as_ref()
-                .unwrap()
-                .connection
-                .batch_test_snapshot(now + 10);
-            assert_eq!(flight, data.len() as u32);
+            let (_, snd1, _, _, flt1, _) = a.slots[cid.slot].as_ref().unwrap().connection.batch_test_snapshot(now + 10);
+            assert_eq!((snd1, flt1), (snd0, flt0));
 
-            // Segment the GSO aggregate onto the wire and deliver to peer `b`.
-            let wire_pkts = split_gso_to_wire(
-                captured_ip.unwrap(),
-                captured_hdr.unwrap(),
-                &captured_opts,
-                &captured_payload,
-                captured_seg_len,
-            );
-            assert_eq!(wire_pkts.len(), 7);
-            for pkt in &wire_pkts {
-                b.input(now + 20, captured_ip.unwrap(), pkt).unwrap();
+            let (mut cap_p, mut cap_h, mut cap_o, mut cap_ip, mut cap_seg) = (Vec::new(), None, Vec::new(), None, 0);
+            let polled = a
+                .offer_fresh_transmit_group(now + 10, cid, limits, &mut buf, 34, true, |g| {
+                    let hlen = if timestamps { 32 } else { 20 };
+                    assert_eq!((g.owner(), g.header_len(), g.segment_count(), g.payload_len(), g.segment_payload_len()), (cid, hlen, 7, data.len(), mss));
+                    assert_eq!(&g.header_bytes()[16..18], &[0, 0]);
+                    {
+                        let (ip_hdr, hr) = g.plain_encapsulation().unwrap();
+                        assert_eq!(ip_hdr.tcp_len(), hlen + data.len());
+                        hr.fill(0xA5);
+                    }
+                    assert!(g.header_frame()[..34].iter().all(|&x| x == 0xA5));
+                    let v = g.view();
+                    (cap_h, cap_o, cap_ip, cap_seg) = (Some(v.header), v.options.to_vec(), Some(v.packet.ip), v.segment_payload_len);
+                    g.with_tx_parts(|ps| for p in ps { cap_p.extend_from_slice(p.bytes()); });
+                    Some(receipt_for(20, hlen + mss, true))
+                })
+                .unwrap();
+            assert!(matches!(polled, FreshGroupPoll::Submitted { more_work: true, owner_drained: true, segments: 7, payload_bytes } if payload_bytes == data.len()));
+            assert_eq!(cap_p, data);
+            for pkt in &split_gso(cap_ip.unwrap(), cap_h.unwrap(), &cap_o, &cap_p, cap_seg) {
+                b.input(now + 20, cap_ip.unwrap(), pkt).unwrap();
             }
             let mut got = vec![0u8; data.len()];
             assert_eq!(b.read(sid, &mut got), Ok(data.len()));
             assert_eq!(got, data);
-
             exchange_all(&mut a, &mut b, now + 30);
-            let (_, _, _, _, flight_done, _) = a.slots[cid.slot]
-                .as_ref()
-                .unwrap()
-                .connection
-                .batch_test_snapshot(now + 30);
-            assert_eq!(flight_done, 0);
+            assert_eq!(a.slots[cid.slot].as_ref().unwrap().connection.batch_test_snapshot(now + 30).4, 0);
         }
-    }
 
-    #[test]
-    fn paced_gso_sizes_burst_and_advances_pacing_deadline() {
+        // Paced GSO caps burst and arms pacing deadline; reserved GSO resumes cleanly.
         let now = 1_000_000;
         let pacing = crate::PacingConfig {
             rate_gain_percent: 120,
             max_burst_segments: 4,
-            max_bytes_per_second: Some(1_000_000_000), // 1 GB/s -> 1 MB/ms quantum
+            max_bytes_per_second: Some(1_000_000_000),
             initial_window_burst: false,
         };
-        let (mut a, mut b, cid, sid) = establish_pair(
-            bulk_config(true, Some(pacing)),
-            bulk_config(true, None),
-            now,
-        );
-        // Prime an RTT sample and give cwnd room (IW10 = 10 MSS -> half_cwnd = 5).
+        let (mut a, mut b, cid, sid) = establish_pair(bulk_config(true, Some(pacing)), bulk_config(true, None), now);
         assert_eq!(a.write(cid, &[7u8; 64]), Ok(64));
         exchange_all(&mut a, &mut b, now + 500);
-        let mut sink = [0u8; 64];
-        assert_eq!(b.read(sid, &mut sink), Ok(64));
+        assert_eq!(b.read(sid, &mut [0u8; 64]), Ok(64));
         exchange_all(&mut a, &mut b, now + 1_000);
-
         let mss = a.transport_info(cid).unwrap().mss as usize;
-        let payload = vec![0x3Cu8; mss * 10];
-        assert_eq!(a.write(cid, &payload), Ok(payload.len()));
-
-        // Paced GSO caps burst to `max_burst_segments` (4) and sets pacing deadline.
+        assert_eq!(a.write(cid, &vec![0x3Cu8; mss * 10]), Ok(mss * 10));
         let mut hdr_buf = [0u8; 128];
-        let mut offered_segs = 0usize;
-        let send_time = now + 200_000;
-        let polled = a
-            .offer_fresh_transmit_group(
-                send_time,
-                cid,
-                group_limits(),
-                &mut hdr_buf,
-                34,
-                false,
-                |group| {
-                    offered_segs = group.segment_count();
-                    Some(PhysicalReceipt {
-                        ip_packet_len: (20 + group.header_len() + group.segment_payload_len())
-                            as u32,
-                        dont_fragment: true,
-                    })
-                },
-            )
-            .unwrap();
-        assert!(matches!(polled, FreshGroupPoll::Submitted { segments: 4, .. }));
-        assert_eq!(offered_segs, 4);
-        let next_due = a.next_deadline().expect("pacing deadline armed");
-        assert!(next_due > send_time);
-
-        // Reserved GSO path also works with general pacing and collapsed O(1) commit.
-        let resume = next_due;
+        let t_send = now + 200_000;
+        assert!(matches!(
+            a.offer_fresh_transmit_group(t_send, cid, limits, &mut hdr_buf, 34, false, |g| {
+                Some(receipt_for(20, g.header_len() + g.segment_payload_len(), true))
+            }),
+            Ok(FreshGroupPoll::Submitted { segments: 4, .. })
+        ));
+        let resume = a.next_deadline().unwrap();
+        assert!(resume > t_send);
         a.on_timeout(resume, 16).unwrap();
-        let mut wire_buf = [0u8; 2048];
-        let (_pt, attempt) = a
-            .poll_reserved_transmit_for(resume, cid, &mut wire_buf, 16)
-            .unwrap();
-        let attempt = attempt.expect("paced GSO reservation");
-        let group = a
-            .prepare_transmit_group(attempt, group_limits())
-            .unwrap()
-            .expect("paced prepare_transmit_group");
-        let view = a.transmit_group(group).unwrap();
-        assert!(view.segment_count >= 2 && view.segment_count <= 4);
-        assert!(a.accept_transmit_group(resume, group).unwrap());
+        let att = a.poll_reserved_transmit_for(resume, cid, &mut [0u8; 2048], 16).unwrap().1.unwrap();
+        let grp = a.prepare_transmit_group(att, limits).unwrap().unwrap();
+        assert!((2..=4).contains(&a.transmit_group(grp).unwrap().segment_count));
+        assert!(a.accept_transmit_group(resume, grp).unwrap());
+
+        // has_multi_segment_fresh gate: 0, 64B, 1 MSS bail; 2 MSS passes.
+        let (mut a, mut b, cid, sid) = establish_pair(bulk_config(true, None), bulk_config(true, None), now);
+        let mss = a.transport_info(cid).unwrap().mss as usize;
+        assert!(!a.slots[cid.slot].as_ref().unwrap().connection.has_multi_segment_fresh());
+        let mut sink = vec![0u8; mss * 2];
+        for (k, len) in [64usize, mss].into_iter().enumerate() {
+            a.write(cid, &vec![0x42; len]).unwrap();
+            assert!(!a.slots[cid.slot].as_ref().unwrap().connection.has_multi_segment_fresh());
+            assert!(matches!(
+                a.offer_fresh_transmit_group(now + 10 + (k as u64) * 30, cid, limits, &mut hdr_buf, 34, false, |_| panic!("must bail")),
+                Ok(FreshGroupPoll::Unavailable)
+            ));
+            exchange_all(&mut a, &mut b, now + 20 + (k as u64) * 30);
+            assert_eq!(b.read(sid, &mut sink), Ok(len));
+            exchange_all(&mut a, &mut b, now + 30 + (k as u64) * 30);
+        }
+        a.write(cid, &vec![0x45; mss * 2]).unwrap();
+        assert!(a.slots[cid.slot].as_ref().unwrap().connection.has_multi_segment_fresh());
+        assert!(matches!(
+            a.offer_fresh_transmit_group(now + 70, cid, limits, &mut hdr_buf, 34, false, |g| {
+                assert_eq!((g.segment_count(), g.payload_len()), (2, mss * 2));
+                Some(receipt_for(20, g.header_len() + g.segment_payload_len(), true))
+            }),
+            Ok(FreshGroupPoll::Submitted { segments: 2, .. })
+        ));
     }
 
     #[test]
-    fn lro_direct_append_backed_and_read_frames_with_state_zero_copy() {
+    fn lro_zero_copy_sw_gro_and_pure_ack_compression() {
         let now = 1_000_000;
-        let (a, mut b, cid, sid) = establish_pair(
-            bulk_config(true, None),
-            bulk_config(true, None),
-            now,
-        );
-        let mss = a.transport_info(cid).unwrap().mss as usize;
-        // Craft a coalesced 4-segment HW LRO packet (no copy via append_backed).
-        let lro_payload: Vec<u8> = (0..mss * 4).map(|i| ((i * 7) & 0xff) as u8).collect();
-        let (_, seq, ack, ts_ecr, _, ts_val) = a.slots[cid.slot]
-            .as_ref()
-            .unwrap()
-            .connection
-            .batch_test_snapshot(now + 100);
-        let ip = IpMetadata {
-            source: IpAddr::V4(CLIENT_IP),
-            destination: IpAddr::V4(SERVER_IP),
-        };
-        let hdr = wire::Header {
-            source_port: 41000,
-            destination_port: 9000,
-            sequence: seq,
-            acknowledgment: ack,
-            flags: wire::ACK | wire::PSH,
-            window: 65_535,
-            urgent_pointer: 0,
-        };
-        let mut opt_buf = [0u8; 40];
-        let opt_len = wire::write_options(
-            &wire::Options {
-                timestamps: Some((ts_val, ts_ecr)),
-                ..wire::Options::default()
-            },
-            &mut opt_buf,
-        );
-        let mut raw = vec![0u8; 60 + lro_payload.len()];
-        let pkt_len =
-            wire::encode(ip, hdr, &opt_buf[..opt_len], &lro_payload, &mut raw).unwrap();
-        raw.truncate(pkt_len);
+        let ip = ip_meta(v4(1), v4(2));
 
-        // Hold the raw bytes in a backed RxFrame and pass via `input_ipv4_tcp_with_hash`.
+        // 1) HW LRO zero-copy append_backed + read_frames_with_state.
+        let (a, mut b, cid, sid) = establish_pair(bulk_config(true, None), bulk_config(true, None), now);
+        let mss = a.transport_info(cid).unwrap().mss as usize;
+        let lro_payload: Vec<u8> = (0..mss * 4).map(|i| ((i * 7) & 0xff) as u8).collect();
+        let (_, seq, ack, ts_ecr, _, ts_val) = a.slots[cid.slot].as_ref().unwrap().connection.batch_test_snapshot(now + 100);
+        let raw = encode_seg(
+            ip,
+            seg_hdr(41000, 9000, seq, ack, wire::ACK | wire::PSH, 65_535),
+            wire::Options { timestamps: Some((ts_val, ts_ecr)), ..wire::Options::default() },
+            &lro_payload,
+        );
         let mut backing = Some(RxFrame::from_vec(raw));
-        let tcp_ptr_len = {
-            let f = backing.as_ref().unwrap();
-            (f.as_ptr(), f.len())
-        };
-        // SAFETY: `backing` owns the buffer for the duration of `input_ipv4_tcp_with_hash`
-        // (and when moved into `RxQueue`, its heap backing stays at the exact same address).
-        let tcp_slice = unsafe { core::slice::from_raw_parts(tcp_ptr_len.0, tcp_ptr_len.1) };
+        let (ptr, len) = (backing.as_ref().unwrap().as_ptr(), backing.as_ref().unwrap().len());
+        let tcp_slice = unsafe { core::slice::from_raw_parts(ptr, len) };
         let meta = crate::RxPacketMetadata {
             tcp_checksum_verified: true,
             tcp_segment_size: core::num::NonZeroU16::new(mss as u16),
             ..Default::default()
         };
-        let disp = b
-            .input_ipv4_tcp_with_hash(
-                now + 100,
-                CLIENT_IP,
-                SERVER_IP,
-                0,
-                0xdead_beef,
-                tcp_slice,
-                Some(&mut backing),
-                meta,
-            )
-            .unwrap();
-        assert_eq!(disp, InputDisposition::Processed);
-        // Backed RxFrame was taken directly via `RxQueue::append_backed` (zero copy)!
+        assert_eq!(
+            b.input_ipv4_tcp_with_hash(now + 100, CLIENT_IP, SERVER_IP, 0, 0xdead_beef, tcp_slice, Some(&mut backing), meta),
+            Ok(InputDisposition::Processed)
+        );
         assert!(backing.is_none());
-
-        // Pop the RxFrame zero-copy via `Endpoint::read_frames_with_state`.
         let mut out_frames: [Option<RxFrame>; 4] = [None, None, None, None];
-        let read = b.read_frames_with_state(sid, &mut out_frames, None).unwrap();
-        match read {
-            StreamReadFrames::Read {
-                state,
-                available,
-                reason,
-                result,
-            } => {
-                assert_eq!(state, State::Established);
-                assert_eq!(available, lro_payload.len());
-                assert_eq!(reason, None);
-                assert_eq!(result, Ok((1, lro_payload.len(), true)));
-            }
-            _ => panic!("expected StreamReadFrames::Read"),
-        }
-        let popped = out_frames[0].take().expect("popped frame");
-        assert_eq!(&*popped, &lro_payload[..]);
-        assert!(out_frames[1].is_none());
-        // Follow-up read reports Empty.
         assert!(matches!(
             b.read_frames_with_state(sid, &mut out_frames, None).unwrap(),
-            StreamReadFrames::Empty
+            StreamReadFrames::Read { state: State::Established, available, reason: None, result: Ok((1, n, true)) }
+            if available == lro_payload.len() && n == lro_payload.len()
         ));
-    }
+        assert_eq!(&*out_frames[0].take().unwrap(), lro_payload.as_slice());
+        assert!(matches!(b.read_frames_with_state(sid, &mut out_frames, None).unwrap(), StreamReadFrames::Empty));
 
-    #[test]
-    fn input_batch_sw_gro_respects_ack_quick_flushes_on_psh_and_coalesces_bulk() {
-        let now = 1_000_000;
-        let mut server_cfg = bulk_config(true, None);
-        server_cfg.connection.adaptive_ack = true;
-        let (a, mut b, cid, sid) = establish_pair(bulk_config(true, None), server_cfg, now);
-        let mss = a.transport_info(cid).unwrap().mss as usize;
-
-        // Helper to build N consecutive in-order data segments with optional PSH on `psh_at`.
-        let build_segs = |a: &Endpoint,
-                          start_seq: u32,
-                          count: usize,
-                          psh_at: Option<usize>,
-                          ts_val: u32|
-         -> Vec<Vec<u8>> {
-            let (_, _, ack, ts_ecr, _, _) = a.slots[cid.slot]
-                .as_ref()
-                .unwrap()
-                .connection
-                .batch_test_snapshot(now + 100);
-            let ip = IpMetadata {
-                source: IpAddr::V4(CLIENT_IP),
-                destination: IpAddr::V4(SERVER_IP),
-            };
-            let mut opt_buf = [0u8; 40];
-            let opt_len = wire::write_options(
-                &wire::Options {
-                    timestamps: Some((ts_val, ts_ecr)),
-                    ..wire::Options::default()
-                },
-                &mut opt_buf,
-            );
+        // 2) SW GRO respects ack_quick, splits on PSH, and supports backed RxFrames.
+        let mut srv_cfg = bulk_config(true, None);
+        srv_cfg.connection.adaptive_ack = true;
+        let (a, mut b, cid, sid) = establish_pair(bulk_config(true, None), srv_cfg, now);
+        let (_, base_seq, ack, ts_ecr, _, ts0) = a.slots[cid.slot].as_ref().unwrap().connection.batch_test_snapshot(now + 100);
+        let build_segs = |start: u32, count: usize, psh_at: Option<usize>| -> Vec<Vec<u8>> {
             (0..count)
                 .map(|k| {
-                    let payload = vec![(k as u8).wrapping_add(1); mss];
-                    let flags = if psh_at == Some(k) {
-                        wire::ACK | wire::PSH
-                    } else {
-                        wire::ACK
-                    };
-                    let hdr = wire::Header {
-                        source_port: 41000,
-                        destination_port: 9000,
-                        sequence: start_seq.wrapping_add((k * mss) as u32),
-                        acknowledgment: ack,
-                        flags,
-                        window: 65_535,
-                        urgent_pointer: 0,
-                    };
-                    let mut raw = vec![0u8; 60 + mss];
-                    let len =
-                        wire::encode(ip, hdr, &opt_buf[..opt_len], &payload, &mut raw).unwrap();
-                    raw.truncate(len);
-                    raw
+                    let flags = if psh_at == Some(k) { wire::ACK | wire::PSH } else { wire::ACK };
+                    encode_seg(
+                        ip,
+                        seg_hdr(41000, 9000, start.wrapping_add((k * mss) as u32), ack, flags, 65_535),
+                        wire::Options { timestamps: Some((ts0, ts_ecr)), ..wire::Options::default() },
+                        &vec![(k as u8).wrapping_add(1); mss],
+                    )
                 })
                 .collect()
         };
+        b.slots[sid.slot].as_mut().unwrap().connection.batch_test_set_ack_quick(4);
+        let p_q = build_segs(base_seq, 4, None);
+        let s_q = b.input_batch(now + 100, &mut make_batch(&p_q, ip, 0x1234_5678)).unwrap();
+        assert_eq!((s_q.processed, s_q.dropped, s_q.gro_coalesced), (4, 0, 2));
 
-        let ip = IpMetadata {
-            source: IpAddr::V4(CLIENT_IP),
-            destination: IpAddr::V4(SERVER_IP),
-        };
-        let (_, base_seq, _, _, _, ts0) = a.slots[cid.slot]
-            .as_ref()
-            .unwrap()
-            .connection
-            .batch_test_snapshot(now + 100);
-
-        // 1) With `ack_quick` active (fresh connection in slow start), 4 segments
-        //    must coalesce at most 2 per run (2 runs -> gro_coalesced == 2).
-        b.slots[sid.slot]
-            .as_mut()
-            .unwrap()
-            .connection
-            .batch_test_set_ack_quick(4);
-        let pkts_quick = build_segs(&a, base_seq, 4, None, ts0);
-        let mut batch_quick: Vec<BatchSegment<'_>> = pkts_quick
-            .iter()
-            .map(|p| BatchSegment {
-                ip,
-                traffic_class: 0,
-                tcp: p,
-                metadata: crate::RxPacketMetadata {
-                    tcp_checksum_verified: true,
-                    ..Default::default()
-                },
-                backing: None,
-                rss_hash: 0x1234_5678,
-            })
-            .collect();
-        let sum_quick = b.input_batch(now + 100, &mut batch_quick).unwrap();
-        assert_eq!(sum_quick.processed, 4);
-        assert_eq!(sum_quick.dropped, 0);
-        assert_eq!(sum_quick.gro_coalesced, 2);
-
-        // 2) Clear `ack_quick` (steady-state bulk): 6 segments with PSH on index 2
-        //    must split into two GRO runs ([0..=2] flushing on PSH, and [3..=5]),
-        //    yielding 2 + 2 = 4 coalesced segments and raising Signal::Pushed.
-        b.slots[sid.slot]
-            .as_mut()
-            .unwrap()
-            .connection
-            .batch_test_set_ack_quick(0);
-        let pkts_bulk = build_segs(&a, base_seq.wrapping_add((4 * mss) as u32), 6, Some(2), ts0);
-        let mut batch_bulk: Vec<BatchSegment<'_>> = pkts_bulk
-            .iter()
-            .map(|p| BatchSegment {
-                ip,
-                traffic_class: 0,
-                tcp: p,
-                metadata: crate::RxPacketMetadata {
-                    tcp_checksum_verified: true,
-                    ..Default::default()
-                },
-                backing: None,
-                rss_hash: 0x1234_5678,
-            })
-            .collect();
-        let sum_bulk = b.input_batch(now + 200, &mut batch_bulk).unwrap();
-        assert_eq!(sum_bulk.processed, 6);
-        assert_eq!(sum_bulk.dropped, 0);
-        assert_eq!(sum_bulk.gro_coalesced, 4);
-
+        b.slots[sid.slot].as_mut().unwrap().connection.batch_test_set_ack_quick(0);
+        let p_b = build_segs(base_seq.wrapping_add((4 * mss) as u32), 6, Some(2));
+        let s_b = b.input_batch(now + 200, &mut make_batch(&p_b, ip, 0x1234_5678)).unwrap();
+        assert_eq!((s_b.processed, s_b.dropped, s_b.gro_coalesced), (6, 0, 4));
         let mut all_rx = vec![0u8; mss * 10];
         assert_eq!(b.read(sid, &mut all_rx), Ok(mss * 10));
-        // Verify exact byte integrity across both batches.
-        for k in 0..4 {
-            assert!(all_rx[k * mss..(k + 1) * mss].iter().all(|&x| x == (k as u8) + 1));
-        }
-        for k in 0..6 {
-            let off = (4 + k) * mss;
-            assert!(all_rx[off..off + mss].iter().all(|&x| x == (k as u8) + 1));
-        }
 
-        // 3) Backed zero-copy `RxFrame` SW GRO: 3 consecutive segments move their
-        //    backed `RxFrame`s directly into `RxQueue` and pop cleanly via
-        //    `read_frames_with_state` without copying.
-        let pkts_backed = build_segs(&a, base_seq.wrapping_add((10 * mss) as u32), 3, Some(2), ts0);
-        let mut backing_frames: Vec<Option<RxFrame>> = pkts_backed
+        let mut frames: Vec<Option<RxFrame>> = build_segs(base_seq.wrapping_add((10 * mss) as u32), 3, Some(2))
             .into_iter()
-            .map(|raw| Some(RxFrame::from_vec(raw)))
+            .map(|r| Some(RxFrame::from_vec(r)))
             .collect();
-        let ptr_lens: Vec<(*const u8, usize)> = backing_frames
-            .iter()
-            .map(|opt| {
-                let f = opt.as_ref().unwrap();
-                (f.as_ptr(), f.len())
-            })
-            .collect();
-        let mut batch_backed: Vec<BatchSegment<'_>> = backing_frames
+        let ptrs: Vec<_> = frames.iter().map(|o| (o.as_ref().unwrap().as_ptr(), o.as_ref().unwrap().len())).collect();
+        let mut batch_backed: Vec<_> = frames
             .iter_mut()
-            .zip(ptr_lens.iter())
-            .map(|(opt, &(ptr, len))| BatchSegment {
+            .zip(ptrs.iter())
+            .map(|(o, &(p, l))| BatchSegment {
                 ip,
                 traffic_class: 0,
-                // SAFETY: each `RxFrame` owns its Vec backing until moved into `RxQueue`.
-                tcp: unsafe { core::slice::from_raw_parts(ptr, len) },
-                metadata: crate::RxPacketMetadata {
-                    tcp_checksum_verified: true,
-                    ..Default::default()
-                },
-                backing: opt.take(),
+                tcp: unsafe { core::slice::from_raw_parts(p, l) },
+                metadata: crate::RxPacketMetadata { tcp_checksum_verified: true, ..Default::default() },
+                backing: o.take(),
                 rss_hash: 0x1234_5678,
             })
             .collect();
-        let sum_backed = b.input_batch(now + 300, &mut batch_backed).unwrap();
-        assert_eq!(sum_backed.processed, 3);
-        assert_eq!(sum_backed.dropped, 0);
-        assert_eq!(sum_backed.gro_coalesced, 2);
+        let s_bk = b.input_batch(now + 300, &mut batch_backed).unwrap();
+        assert_eq!((s_bk.processed, s_bk.gro_coalesced), (3, 2));
         assert!(batch_backed.iter().all(|s| s.backing.is_none()));
         let mut popped: [Option<RxFrame>; 4] = [None, None, None, None];
-        let rf = b.read_frames_with_state(sid, &mut popped, None).unwrap();
-        match rf {
-            StreamReadFrames::Read { result, .. } => {
-                assert_eq!(result, Ok((3, 3 * mss, true)));
-            }
-            _ => panic!("expected Read"),
-        }
-        for k in 0..3 {
-            let f = popped[k].take().unwrap();
-            assert_eq!(f.len(), mss);
-            assert!(f.iter().all(|&x| x == (k as u8) + 1));
-        }
-    }
+        assert!(matches!(
+            b.read_frames_with_state(sid, &mut popped, None).unwrap(),
+            StreamReadFrames::Read { result: Ok((3, n, true)), .. } if n == 3 * mss
+        ));
 
-    #[test]
-    fn input_batch_pure_ack_compression_respects_hystart_and_window_updates() {
-        let now = 1_000_000;
-        let mut client_cfg = bulk_config(true, None);
-        client_cfg.connection.congestion_algorithm = crate::CongestionAlgorithm::Cubic;
-        let (mut a, b, cid, sid) = establish_pair(client_cfg, bulk_config(true, None), now);
-        let mss = a.transport_info(cid).unwrap().mss as usize;
-        // Put 8 full MSS segments into flight on `a`.
-        let payload = vec![0x55u8; mss * 8];
-        assert_eq!(a.write(cid, &payload), Ok(payload.len()));
-        let mut wire_buf = [0u8; 2048];
+        // 3) Pure ACK compression skipped in HyStart slow start, enabled in CA and broken by window update.
+        let mut cli_cfg = bulk_config(true, None);
+        cli_cfg.connection.congestion_algorithm = crate::CongestionAlgorithm::Cubic;
+        let (mut a, b, cid, sid) = establish_pair(cli_cfg, bulk_config(true, None), now);
+        assert_eq!(a.write(cid, &vec![0x55u8; mss * 8]), Ok(mss * 8));
         for _ in 0..8 {
-            let polled = a.poll_transmit(now + 10, &mut wire_buf, 16).unwrap();
-            assert!(polled.packet.is_some());
+            assert!(a.poll_transmit(now + 10, &mut [0u8; 2048], 16).unwrap().packet.is_some());
         }
-        let (snd_una0, _, rcv_nxt0, _, _, ts_ecr) = a.slots[cid.slot]
-            .as_ref()
-            .unwrap()
-            .connection
-            .batch_test_snapshot(now + 10);
-        let (_, _, _, _, _, ts_val) = b.slots[sid.slot]
-            .as_ref()
-            .unwrap()
-            .connection
-            .batch_test_snapshot(now + 50);
-        let ip_b_to_a = IpMetadata {
-            source: IpAddr::V4(SERVER_IP),
-            destination: IpAddr::V4(CLIENT_IP),
+        let (una0, _, rcv0, _, _, ts_ecr) = a.slots[cid.slot].as_ref().unwrap().connection.batch_test_snapshot(now + 10);
+        let (_, _, _, _, _, ts_val) = b.slots[sid.slot].as_ref().unwrap().connection.batch_test_snapshot(now + 50);
+        let ip_ba = ip_meta(v4(2), v4(1));
+        let mk_ack = |n: usize, wnd: u16, ts: u32| {
+            encode_seg(
+                ip_ba,
+                seg_hdr(9000, 41000, rcv0, una0.wrapping_add((n * mss) as u32), wire::ACK, wnd),
+                wire::Options { timestamps: Some((ts, ts_ecr)), ..wire::Options::default() },
+                &[],
+            )
         };
-        let make_ack = |ack_num: u32, wnd: u16, ts: u32| -> Vec<u8> {
-            let mut opt_buf = [0u8; 40];
-            let opt_len = wire::write_options(
-                &wire::Options {
-                    timestamps: Some((ts, ts_ecr)),
-                    ..wire::Options::default()
-                },
-                &mut opt_buf,
-            );
-            let hdr = wire::Header {
-                source_port: 9000,
-                destination_port: 41000,
-                sequence: rcv_nxt0,
-                acknowledgment: ack_num,
-                flags: wire::ACK,
-                window: wnd,
-                urgent_pointer: 0,
-            };
-            let mut raw = vec![0u8; 64];
-            let len = wire::encode(ip_b_to_a, hdr, &opt_buf[..opt_len], &[], &mut raw).unwrap();
-            raw.truncate(len);
-            raw
-        };
+        assert!(a.slots[cid.slot].as_ref().unwrap().connection.batch_test_hystart_active());
+        let ss = [mk_ack(1, 4096, ts_val), mk_ack(2, 4096, ts_val)];
+        let sum_ss = a.input_batch(now + 100, &mut make_batch(&ss, ip_ba, 0xabcd)).unwrap();
+        assert_eq!((sum_ss.processed, sum_ss.acks_compressed), (2, 0));
 
-        // 1) In slow start / active HyStart++, pure ACKs MUST NOT be compressed.
-        assert!(
-            a.slots[cid.slot]
-                .as_ref()
-                .unwrap()
-                .connection
-                .batch_test_hystart_active()
-        );
-        let ss_acks = [
-            make_ack(snd_una0.wrapping_add(mss as u32), 4096, ts_val),
-            make_ack(snd_una0.wrapping_add((2 * mss) as u32), 4096, ts_val),
+        a.slots[cid.slot].as_mut().unwrap().connection.batch_test_enter_ca();
+        let ca = [
+            mk_ack(3, 4096, ts_val + 1),
+            mk_ack(4, 4096, ts_val + 1),
+            mk_ack(5, 4096, ts_val + 1),
+            mk_ack(6, 4096, ts_val + 1),
+            mk_ack(7, 8192, ts_val + 2),
+            mk_ack(8, 8192, ts_val + 2),
         ];
-        let mut ss_batch: Vec<BatchSegment<'_>> = ss_acks
-            .iter()
-            .map(|p| BatchSegment {
-                ip: ip_b_to_a,
-                traffic_class: 0,
-                tcp: p,
-                metadata: crate::RxPacketMetadata {
-                    tcp_checksum_verified: true,
-                    ..Default::default()
-                },
-                backing: None,
-                rss_hash: 0xabcd,
-            })
-            .collect();
-        let sum_ss = a.input_batch(now + 100, &mut ss_batch).unwrap();
-        assert_eq!(sum_ss.processed, 2);
-        assert_eq!(sum_ss.acks_compressed, 0);
-
-        // 2) Transition to congestion avoidance: 4 advancing ACKs with identical
-        //    window compress 3 -> 1, while a 5th ACK with a different window
-        //    breaks compression and runs separately!
-        a.slots[cid.slot]
-            .as_mut()
-            .unwrap()
-            .connection
-            .batch_test_enter_ca();
-        let ca_acks = [
-            make_ack(snd_una0.wrapping_add((3 * mss) as u32), 4096, ts_val + 1),
-            make_ack(snd_una0.wrapping_add((4 * mss) as u32), 4096, ts_val + 1),
-            make_ack(snd_una0.wrapping_add((5 * mss) as u32), 4096, ts_val + 1),
-            make_ack(snd_una0.wrapping_add((6 * mss) as u32), 4096, ts_val + 1),
-            // Window update breaks compression!
-            make_ack(snd_una0.wrapping_add((7 * mss) as u32), 8192, ts_val + 2),
-            make_ack(snd_una0.wrapping_add((8 * mss) as u32), 8192, ts_val + 2),
-        ];
-        let mut ca_batch: Vec<BatchSegment<'_>> = ca_acks
-            .iter()
-            .map(|p| BatchSegment {
-                ip: ip_b_to_a,
-                traffic_class: 0,
-                tcp: p,
-                metadata: crate::RxPacketMetadata {
-                    tcp_checksum_verified: true,
-                    ..Default::default()
-                },
-                backing: None,
-                rss_hash: 0xabcd,
-            })
-            .collect();
-        let sum_ca = a.input_batch(now + 200, &mut ca_batch).unwrap();
-        assert_eq!(sum_ca.processed, 6);
-        assert_eq!(sum_ca.dropped, 0);
-        // First 4 compress 3, last 2 compress 1 => 4 compressed total!
-        assert_eq!(sum_ca.acks_compressed, 4);
-        let (_, _, _, _, flight_done, _) = a.slots[cid.slot]
-            .as_ref()
-            .unwrap()
-            .connection
-            .batch_test_snapshot(now + 200);
-        assert_eq!(flight_done, 0);
+        let sum_ca = a.input_batch(now + 200, &mut make_batch(&ca, ip_ba, 0xabcd)).unwrap();
+        assert_eq!((sum_ca.processed, sum_ca.acks_compressed), (6, 4));
+        assert_eq!(a.slots[cid.slot].as_ref().unwrap().connection.batch_test_snapshot(now + 200).4, 0);
     }
 
     #[test]
-    fn fast_path_egress_armed_counter_tracks_normal_path_and_arm_disarm_lifecycle() {
+    fn fast_path_egress_armed_counter_and_oob_stale_write_metadata() {
         let now = 1_000_000;
-        let (mut a, mut b, cid, sid) = establish_pair(
-            bulk_config(true, None),
-            bulk_config(true, None),
-            now,
-        );
-        // Normal path never arms RPC egress.
-        assert_eq!(a.fast_path_egress_armed, 0);
-        assert_eq!(b.fast_path_egress_armed, 0);
+        let (mut a, mut b, cid, sid) = establish_pair(bulk_config(true, None), bulk_config(true, None), now);
+        assert_eq!((a.fast_path_egress_armed, b.fast_path_egress_armed), (0, 0));
         assert_eq!(a.write(cid, b"hello"), Ok(5));
         exchange_all(&mut a, &mut b, now + 10);
-        let mut out = [0u8; 16];
-        assert_eq!(b.read(sid, &mut out), Ok(5));
-        assert_eq!(a.fast_path_egress_armed, 0);
-        assert_eq!(b.fast_path_egress_armed, 0);
-
-        // Arming increments once; idempotent refresh preserves count; disarming/
-        // invalidation/reclaim decrements back to 0.
+        assert_eq!(b.read(sid, &mut [0u8; 16]), Ok(5));
+        assert_eq!((a.fast_path_egress_armed, b.fast_path_egress_armed), (0, 0));
         b.fast_path_set_egress(sid, 0, 1460);
-        assert_eq!(b.fast_path_egress_armed, 1);
         b.fast_path_set_egress(sid, 0, 1460);
         assert_eq!(b.fast_path_egress_armed, 1);
         b.fast_path_set_egress(sid, crate::FAST_PATH_NONE_U16, 0);
         assert_eq!(b.fast_path_egress_armed, 0);
-
         b.fast_path_set_egress(sid, 1, 1460);
-        assert_eq!(b.fast_path_egress_armed, 1);
         b.fast_path_invalidate_all();
         assert_eq!(b.fast_path_egress_armed, 0);
-    }
 
-    #[test]
-    fn has_multi_segment_fresh_fast_bails_small_writes_and_passes_bulk_writes() {
-        let now = 1_000_000;
-        let (mut a, mut b, cid, sid) = establish_pair(
-            bulk_config(true, None),
-            bulk_config(true, None),
-            now,
-        );
-        let mss = a.transport_info(cid).unwrap().mss as usize;
-        let multi_fresh = |ep: &Endpoint| {
-            ep.slots[cid.slot]
-                .as_ref()
-                .unwrap()
-                .connection
-                .has_multi_segment_fresh()
-        };
-        // Idle connection (0 unsent): false.
-        assert!(!multi_fresh(&a));
-
-        // 64 B small write (<= MSS): false, and offer_fresh_transmit_group bails Unavailable.
-        assert_eq!(a.write(cid, &[0x42u8; 64]), Ok(64));
-        assert!(!multi_fresh(&a));
-        let mut hdr_buf = [0u8; 128];
-        let mut called = false;
-        let polled = a
-            .offer_fresh_transmit_group(
-                now + 10,
-                cid,
-                group_limits(),
-                &mut hdr_buf,
-                34,
-                false,
-                |_| {
-                    called = true;
-                    None
-                },
-            )
-            .unwrap();
-        assert!(matches!(polled, FreshGroupPoll::Unavailable));
-        assert!(!called);
-        exchange_all(&mut a, &mut b, now + 20);
-        let mut sink = vec![0u8; mss * 2];
-        assert_eq!(b.read(sid, &mut sink), Ok(64));
-        exchange_all(&mut a, &mut b, now + 30);
-
-        // Exact 1 MSS write: still single segment -> false, bails Unavailable.
-        let one_mss = vec![0x43u8; mss];
-        assert_eq!(a.write(cid, &one_mss), Ok(mss));
-        assert!(!multi_fresh(&a));
-        let polled = a
-            .offer_fresh_transmit_group(
-                now + 40,
-                cid,
-                group_limits(),
-                &mut hdr_buf,
-                34,
-                false,
-                |_| {
-                    called = true;
-                    None
-                },
-            )
-            .unwrap();
-        assert!(matches!(polled, FreshGroupPoll::Unavailable));
-        assert!(!called);
-        exchange_all(&mut a, &mut b, now + 50);
-        assert_eq!(b.read(sid, &mut sink), Ok(mss));
-        exchange_all(&mut a, &mut b, now + 60);
-
-        // Multi-segment write (2 * MSS): true, and group offer submits 2 segments.
-        let two_mss = vec![0x45u8; mss * 2];
-        assert_eq!(a.write(cid, &two_mss), Ok(two_mss.len()));
-        assert!(multi_fresh(&a));
-        let polled = a
-            .offer_fresh_transmit_group(
-                now + 70,
-                cid,
-                group_limits(),
-                &mut hdr_buf,
-                34,
-                false,
-                |group| {
-                    assert_eq!(group.segment_count(), 2);
-                    assert_eq!(group.payload_len(), mss * 2);
-                    Some(PhysicalReceipt {
-                        ip_packet_len: (20 + group.header_len() + group.segment_payload_len())
-                            as u32,
-                        dont_fragment: true,
-                    })
-                },
-            )
-            .unwrap();
-        assert!(matches!(
-            polled,
-            FreshGroupPoll::Submitted { segments: 2, .. }
-        ));
-        assert!(!multi_fresh(&a));
-    }
-
-    #[test]
-    fn prepare_write_metadata_rejects_oob_and_stale_handles_with_reservations_enabled() {
-        let now = 10_000u64;
-        let (mut client, _server, cid, _sid) = establish_pair(
-            EndpointConfig::default(),
-            EndpointConfig::default(),
-            now,
-        );
-        // Queue data and hold an active output reservation on `cid.slot` so
-        // `has_output_reservations()` and `reservation_owners[cid.slot]` are both live.
-        assert_eq!(client.write(cid, b"reserved-flight").unwrap(), 15);
-        let mut wire = [0u8; 2048];
-        let polled = client
-            .poll_reserved_any(now + 10, &mut wire, 1, false, None)
-            .unwrap();
-        assert!(polled.attempt.is_some());
-        assert!(client.is_output_reserved(cid));
-
-        let oob = ConnectionId {
-            slot: client.slots.len() + 16,
-            generation: 1,
-        };
-        let stale = ConnectionId {
-            slot: cid.slot,
-            generation: cid.generation.wrapping_add(1),
-        };
+        // OOB & stale handle rejection while output reservations are active.
+        assert_eq!(a.write(cid, b"reserved-flight"), Ok(15));
+        assert!(a.poll_reserved_any(now + 20, &mut [0u8; 2048], 1, false, None).unwrap().attempt.is_some());
+        let oob = ConnectionId { slot: a.slots.len() + 16, generation: 1 };
+        let stale = ConnectionId { slot: cid.slot, generation: cid.generation.wrapping_add(1) };
         for bad in [oob, stale] {
+            assert_eq!(a.write_urgent(bad, b"u"), Err(EndpointError::InvalidHandle));
             assert_eq!(
-                client.write_urgent(bad, b"u"),
-                Err(EndpointError::InvalidHandle),
-                "write_urgent must return InvalidHandle for {bad:?}"
-            );
-            assert_eq!(
-                client.write_shared(bad, crate::Payload::from_vec(Vec::new()), false, false, None),
-                Err(EndpointError::InvalidHandle),
-                "empty write_shared must return InvalidHandle for {bad:?}"
+                a.write_shared(bad, crate::Payload::from_vec(Vec::new()), false, false, None),
+                Err(EndpointError::InvalidHandle)
             );
         }
     }

@@ -13,6 +13,8 @@ pub use ntcp_buffer::{Payload, RxFrame, TxChunkSource, TxPacket, TxPart};
 
 #[cfg(test)]
 mod allocation_tests;
+#[cfg(test)]
+pub(crate) mod test_support;
 mod buffer;
 mod buffer_sizes;
 mod rx_queue;
