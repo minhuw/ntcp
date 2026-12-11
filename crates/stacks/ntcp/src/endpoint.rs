@@ -9696,6 +9696,7 @@ impl Endpoint {
                 let meta = &self.fast_path_cold_meta[index];
                 let suppress = (hot.hot_flags & crate::FAST_PATH_FLAG_ACK_PENDING) == 0
                     || hot.has_flight()
+                    || meta.rx_wrap_hi != 0
                     || hot.rcv_nxt != meta.enter_rcv_nxt;
                 if suppress {
                     if let Some(slot) = self.slots[index].as_mut() {

@@ -954,7 +954,7 @@ pub(crate) struct FastPathSlotMeta {
     pub(crate) unacked_rx_segs: u16,
     pub(crate) unacked_rx_bytes: u32,
     pub(crate) last_ack_sent: u32,
-    pub(crate) cc_synced_snd_una: u32,
+    pub(crate) cc_synced_tx_delta: u64,
     pub(crate) rtt_sample_after: Instant,
     pub(crate) rcv_wnd_deficit_u32: u32,
     /// Latest advancing cumulative ACK instant while flights remain (RFC 6298
@@ -1025,7 +1025,7 @@ impl Default for FastPathSlotMeta {
             unacked_rx_segs: 0,
             unacked_rx_bytes: 0,
             last_ack_sent: 0,
-            cc_synced_snd_una: 0,
+            cc_synced_tx_delta: 0,
             rtt_sample_after: 0,
             rcv_wnd_deficit_u32: 0,
             last_ack_progress_instant: 0,
@@ -1106,6 +1106,13 @@ impl FastPathSlotMeta {
     #[inline]
     pub(crate) fn rx_bytes_delta(&self, rcv_nxt: u32) -> u64 {
         (self.rx_wrap_hi + u64::from(rcv_nxt)).saturating_sub(u64::from(self.enter_rcv_nxt))
+    }
+
+    #[inline]
+    pub(crate) fn rx_bytes_delta_checked(&self, rcv_nxt: u32) -> Option<u64> {
+        self.rx_wrap_hi
+            .checked_add(u64::from(rcv_nxt))?
+            .checked_sub(u64::from(self.enter_rcv_nxt))
     }
 
     #[inline]
@@ -1449,6 +1456,10 @@ impl Endpoint {
         if had_flight && self.fast_path_has_pmtud {
             let meta = &mut self.fast_path_cold_meta[idx];
             meta.max_acked_ip_len = meta.max_acked_ip_len.max(meta.last_single_flight_ip_len);
+        }
+        if had_flight && self.fast_path_has_pacing {
+            core::hint::cold_path();
+            self.fast_path_cold_meta[idx].initial_pacing_open = false;
         }
 
         // Cold rare-event updates: 4 GiB wrap-hi guards, >=65.535 ms RTT/idle
@@ -3510,7 +3521,7 @@ impl Endpoint {
         meta.unacked_rx_segs = cand.unacked_rx_segs;
         meta.unacked_rx_bytes = cand.unacked_rx_bytes;
         meta.last_ack_sent = cand.last_ack_sent;
-        meta.cc_synced_snd_una = hot.snd_una;
+        meta.cc_synced_tx_delta = 0;
         meta.rtt_sample_after = cand.rtt_sample_after;
         meta.rcv_wnd_deficit_u32 = cand.rcv_wnd_deficit_u32;
         meta.last_ack_progress_instant = init_ack_progress;
@@ -4532,8 +4543,9 @@ impl Endpoint {
         } else {
             None
         };
-        let prev_synced = meta.cc_synced_snd_una;
-        let last_rtt_ticks = if hot.snd_una != prev_synced {
+        let cur_tx_delta = meta.tx_acked_delta(hot.snd_una);
+        let unsynced_tx = cur_tx_delta.saturating_sub(meta.cc_synced_tx_delta);
+        let last_rtt_ticks = if unsynced_tx != 0 {
             let rtt_us = if (hot.hot_flags & FAST_PATH_FLAG_LAST_RTT_IN_META) != 0 {
                 meta.last_rtt_us
             } else if hot.last_rx_delta_us != u16::MAX {
@@ -4559,14 +4571,19 @@ impl Endpoint {
                 self.hot_fast_path[idx].min_rtt_us = FAST_PATH_MIN_RTT_COLD;
             }
             meta.cwnd = s.connection.fast_path_flush_single_flight_cc(
-                crate::seq::Seq(prev_synced),
                 crate::seq::Seq(hot.snd_una),
+                unsynced_tx,
+                hot.mss,
                 srtt_var,
                 rtt_sample_after,
                 last_rtt_ticks,
                 ack_instant,
             );
-            meta.cc_synced_snd_una = hot.snd_una;
+            meta.cc_synced_tx_delta = cur_tx_delta;
+            // All prior flights `< hot.snd_una` are acknowledged; reset
+            // Minshall `snd_sml` before checking whether flight1 is sub-MSS
+            // so a 4 GiB-old `snd_sml` can never alias into `[snd_una, snd_nxt]`.
+            meta.snd_sml = hot.snd_una;
             let flight1_bytes = flight1_end.wrapping_sub(hot.snd_una);
             if flight1_bytes != 0 {
                 if flight1_bytes < u32::from(hot.mss) {
@@ -4801,6 +4818,9 @@ impl Endpoint {
         let mut updated_flags = hot.hot_flags;
         hot.snd_una = ack;
         let tx_wrapped = ack < old_snd_una;
+        if rem_flights == 0 || ack_seq.at_or_after(crate::seq::Seq(meta.snd_sml)) {
+            meta.snd_sml = ack;
+        }
         if rem_flights == 0 {
             updated_flags &= !FAST_PATH_FLAG_HAS_FLIGHT;
         } else {
@@ -4887,7 +4907,11 @@ impl Endpoint {
             );
             meta.cwnd = new_cwnd;
             meta.ssthresh = new_ssthresh;
-            meta.cc_synced_snd_una = ack;
+            // `fast_path_record_wrap_hi` runs after this helper returns, so
+            // include `tx_wrapped` before subtracting `enter_snd_una`.
+            let post_wrap_hi = meta.tx_wrap_hi + if tx_wrapped { 1u64 << 32 } else { 0 };
+            meta.cc_synced_tx_delta =
+                (post_wrap_hi + u64::from(ack)).saturating_sub(u64::from(meta.enter_snd_una));
             if rem_flights == 0
                 && !multi_rx
                 && meta.pacing.is_none()
@@ -5475,7 +5499,8 @@ impl Endpoint {
         };
         let meta = &mut self.fast_path_cold_meta[index];
         let timebase = self.config.connection.timebase;
-        let rx_bytes_delta = meta.rx_bytes_delta(hot.rcv_nxt);
+        let enter_rcv_nxt = meta.enter_rcv_nxt;
+        let rx_bytes_delta = meta.rx_bytes_delta_checked(hot.rcv_nxt);
         let tx_acked_delta = meta.tx_acked_delta(hot.snd_una);
         let last_tx_instant = meta.instant_from_us32(hot.last_tx_us, timebase);
         let last_tx_updated = hot.last_tx_us != meta.enter_last_tx_us;
@@ -5516,15 +5541,15 @@ impl Endpoint {
         } else {
             u32::from(hot.rcv_wnd_deficit)
         };
-        let cc_already_synced = meta.pipe_mode && hot.snd_una == meta.cc_synced_snd_una;
+        let unsynced_tx_delta = tx_acked_delta.saturating_sub(meta.cc_synced_tx_delta);
+        let cc_already_synced = meta.pipe_mode && unsynced_tx_delta == 0;
         let exact_rtt_sample_after = cc_already_synced.then_some(meta.rtt_sample_after);
         let (unacked_rx_segs, unacked_rx_bytes, exact_last_ack_sent) =
             if meta.pipe_mode && (pipe_slot_multi_rx(&hot) || meta.unacked_rx_segs != 0) {
-                (
-                    meta.unacked_rx_segs,
-                    meta.unacked_rx_bytes,
-                    (meta.last_ack_sent != hot.rcv_nxt).then_some(meta.last_ack_sent),
-                )
+                let last_ack_dist = hot.rcv_nxt.wrapping_sub(meta.last_ack_sent);
+                let exact_last_ack = (last_ack_dist != 0 && last_ack_dist < (1u32 << 30))
+                    .then_some(meta.last_ack_sent);
+                (meta.unacked_rx_segs, meta.unacked_rx_bytes, exact_last_ack)
             } else {
                 (0, 0, None)
             };
@@ -5542,8 +5567,10 @@ impl Endpoint {
         };
         let synced_ok = s.connection.fast_path_sync_from_hot(
             &hot,
+            enter_rcv_nxt,
             rx_bytes_delta,
             tx_acked_delta,
+            unsynced_tx_delta,
             last_tx_instant,
             last_tx_updated,
             last_rx_instant,
@@ -5601,6 +5628,7 @@ impl Endpoint {
         meta.enter_last_tx_us = hot.last_tx_us;
         meta.rx_wrap_hi = 0;
         meta.tx_wrap_hi = 0;
+        meta.cc_synced_tx_delta = 0;
         meta.rcv_wnd_deficit_u32 = 0;
         meta.unacked_rx_segs = 0;
         meta.unacked_rx_bytes = 0;
@@ -5791,7 +5819,7 @@ impl Endpoint {
         meta.unacked_rx_segs = cand.unacked_rx_segs;
         meta.unacked_rx_bytes = cand.unacked_rx_bytes;
         meta.last_ack_sent = cand.last_ack_sent;
-        meta.cc_synced_snd_una = hot.snd_una;
+        meta.cc_synced_tx_delta = 0;
         meta.rtt_sample_after = cand.rtt_sample_after;
         meta.rcv_wnd_deficit_u32 = cand.rcv_wnd_deficit_u32;
         meta.last_ack_progress_instant = 0;
@@ -5862,6 +5890,9 @@ impl Endpoint {
             return;
         }
         let final_snd_nxt = hot.snd_nxt;
+        let tx_sent_delta = self.fast_path_cold_meta[index]
+            .tx_acked_delta(hot.snd_una)
+            .saturating_add(u64::from(hot.flight_bytes()));
         if hot.fast_ok() || sync_pending {
             let _ = self.fast_path_sync_to_cold_slot_inner(index, FastPathExitReason::ConnectionClosed);
         }
@@ -5869,7 +5900,7 @@ impl Endpoint {
             && let Some(s) = self.slots.get_mut(index).and_then(Option::as_mut)
         {
             s.connection
-                .fast_path_advance_snd_nxt_for_abort(crate::seq::Seq(final_snd_nxt));
+                .fast_path_advance_snd_nxt_for_abort(crate::seq::Seq(final_snd_nxt), tx_sent_delta);
         }
         self.hot_fast_path[index].hot_flags &= !FAST_PATH_FLAG_HAS_FLIGHT;
         self.hot_fast_path[index].tx_slot = FAST_PATH_NONE_U16;
@@ -6417,6 +6448,11 @@ mod tests {
         // Position both hot & cold frontiers right before the 4 GiB wrap boundary.
         let near_wrap = 0xFFFF_FFF0u32;
         {
+            server.slots[idx]
+                .as_mut()
+                .unwrap()
+                .connection
+                .fast_path_test_reset_receive_start(Seq(near_wrap));
             let hot = &mut server.hot_fast_path[idx];
             hot.rcv_nxt = near_wrap;
             hot.snd_una = near_wrap;
@@ -15697,6 +15733,490 @@ mod tests {
                 );
                 assert_eq!(srv.fast_path_slot_hot(slot).unwrap().rcv_nxt, hot0.rcv_nxt);
             }
+        }
+    }
+
+    #[test]
+    fn fast_path_sync_succeeds_after_2gib_and_4gib_continuous_rx_and_tx_wrap() {
+        let build_client_sack = |seq: u32,
+                                 ack: u32,
+                                 wnd: u16,
+                                 ts: Option<(u32, u32)>,
+                                 sack_blocks: [Option<(u32, u32)>; 4]|
+         -> Vec<u8> {
+            let header = Header {
+                source_port: CLIENT_PORT,
+                destination_port: SERVER_PORT,
+                sequence: seq,
+                acknowledgment: ack,
+                flags: ACK,
+                window: wnd,
+                urgent_pointer: 0,
+            };
+            let mut opts_buf = [0u8; 40];
+            let opt_len = wire::write_options(
+                &Options {
+                    timestamps: ts,
+                    sack_blocks,
+                    ..Options::default()
+                },
+                &mut opts_buf,
+            );
+            let mut out = vec![0u8; 20 + opt_len];
+            let n = wire::encode(
+                client_to_server_ip(),
+                header,
+                &opts_buf[..opt_len],
+                &[],
+                &mut out,
+            )
+            .unwrap();
+            out.truncate(n);
+            out
+        };
+
+        // Helper: advance hot fast-path RX/TX sequence numbers and 64-bit
+        // wrap counters by exact byte deltas (modeling continuous fast-path
+        // progress across 2^31 and 2^32 boundaries while cold Connection
+        // state remains anchored at graduation).
+        let advance_fast_state = |ep: &mut Endpoint, idx: usize, rx_delta: u64, tx_delta: u64| {
+            let enter_rcv = ep.fast_path_cold_meta[idx].enter_rcv_nxt;
+            let enter_snd = ep.fast_path_cold_meta[idx].enter_snd_una;
+            let rx_abs = u64::from(enter_rcv) + rx_delta;
+            let tx_abs = u64::from(enter_snd) + tx_delta;
+            ep.hot_fast_path[idx].rcv_nxt = rx_abs as u32;
+            ep.hot_fast_path[idx].snd_una = tx_abs as u32;
+            ep.hot_fast_path[idx].snd_nxt = tx_abs as u32;
+            ep.fast_path_cold_meta[idx].rx_wrap_hi = rx_abs & !u64::from(u32::MAX);
+            ep.fast_path_cold_meta[idx].tx_wrap_hi = tx_abs & !u64::from(u32::MAX);
+            assert_eq!(
+                ep.fast_path_cold_meta[idx].rx_bytes_delta(ep.hot_fast_path[idx].rcv_nxt),
+                rx_delta
+            );
+            assert_eq!(
+                ep.fast_path_cold_meta[idx].tx_acked_delta(ep.hot_fast_path[idx].snd_una),
+                tx_delta
+            );
+        };
+
+        // --- Cases A & B: Continuous 2.5 GiB (in [2^31, 2^32)) and 4.5 GiB
+        //     (across 2^32 wrap) fast-path RX and TX sync cleanly, preserve
+        //     exact 64-bit byte totals & sequence anchors, and support clean
+        //     subsequent cold RX, cold TX, and SACK/RACK loss recovery. ---
+        let cases: &[(&str, u64, u64)] = &[
+            ("2.5GiB_rx_2.5GiB_tx", 0xA000_0000, 0xA000_0000),
+            ("4.5GiB_rx_3.5GiB_tx", 0x1_2000_0000, 0xE000_0000),
+            ("4.5GiB_rx_4.5GiB_tx", 0x1_2000_0000, 0x1_2000_0000),
+        ];
+
+        for &(label, rx_delta, tx_delta) in cases {
+            let (_client, mut server, _cid, sid, mut now) = establish_pair(true, false);
+            let idx = sid.index();
+            let slot = idx as u32;
+
+            // Perform one initial cold TX+ACK before graduation so cold
+            // `Rack::fack`, `Rack::latest`, and `advertised_edge` are all
+            // populated at pre-graduation sequence numbers.
+            assert_eq!(server.write(sid, &[0x41u8; 1024]).unwrap(), 1024);
+            now += 100;
+            let pre_pkts = drain_tx(&mut server, now);
+            assert_eq!(pre_pkts.len(), 1);
+            let pre_hdr = wire::parse_unchecked(pre_pkts[0].0, &pre_pkts[0].1).unwrap();
+            let pre_end = pre_hdr.header.sequence.wrapping_add(1024);
+            now += 50;
+            let pre_ack = build_client_segment(
+                pre_hdr.header.acknowledgment,
+                pre_end,
+                ACK,
+                pre_hdr.header.window,
+                Some((
+                    pre_hdr.options.timestamps.unwrap().1.wrapping_add(1),
+                    pre_hdr.options.timestamps.unwrap().0,
+                )),
+                &[],
+            );
+            server
+                .input(now, client_to_server_ip(), &pre_ack)
+                .unwrap();
+
+            // Graduate onto `FAST_PATH_OK`.
+            server.fast_path_set_egress(sid, 1, 1480);
+            let hot0 = *server.fast_path_slot_hot(slot).unwrap();
+            assert!(hot0.fast_ok(), "{label}: failed to graduate");
+            let enter_rcv = hot0.rcv_nxt;
+            let enter_snd = hot0.snd_una;
+            let ((read0, total0), (_, _, _, _, _, _, edge0, ack0)) = {
+                let conn = &server.slots[idx].as_ref().unwrap().connection;
+                (
+                    conn.fast_path_test_received_counts(),
+                    conn.fast_path_test_seq_state(),
+                )
+            };
+            assert_eq!(server.fast_path_cold_meta[idx].enter_rcv_nxt, enter_rcv);
+            assert_eq!(server.fast_path_cold_meta[idx].enter_snd_una, enter_snd);
+
+            // Simulate continuous fast-path RX + TX across >= 2 GiB / >= 4 GiB.
+            advance_fast_state(&mut server, idx, rx_delta, tx_delta);
+            let expected_rcv = enter_rcv.wrapping_add(rx_delta as u32);
+            let expected_snd = enter_snd.wrapping_add(tx_delta as u32);
+            let local_shift = (hot0.hot_flags >> FAST_PATH_LOCAL_SCALE_SHIFT) & 0xF;
+            let remaining_wnd =
+                (u32::from(hot0.rcv_wnd_wire) << local_shift).saturating_sub(u32::from(hot0.rcv_wnd_deficit));
+            let expected_adv_edge = Seq(expected_rcv).wrapping_add(remaining_wnd);
+
+            now += 500;
+            let _ = server.clock(now);
+            let synced = server
+                .fast_path_sync_to_cold_slot_with_reason(idx, FastPathExitReason::RxFallback);
+            assert!(synced.is_some(), "{label}: sync unexpectedly failed");
+            assert_eq!(
+                server.drop_counts()[crate::DropReason::FastPathRxRewind],
+                0,
+                "{label}: false FastPathRxRewind abort"
+            );
+            assert_eq!(
+                server.state(sid).unwrap(),
+                State::Established,
+                "{label}: connection must remain Established"
+            );
+
+            let (
+                (read1, total1),
+                (send_base, snd_una, snd_nxt, snd_sml, wl1, wl2, adv_edge, ack1),
+                rcv_next,
+            ) = {
+                let conn = &server.slots[idx].as_ref().unwrap().connection;
+                (
+                    conn.fast_path_test_received_counts(),
+                    conn.fast_path_test_seq_state(),
+                    conn.fast_path_test_receive_next(),
+                )
+            };
+            assert_eq!(rcv_next, Seq(expected_rcv), "{label}: receive.next mismatch");
+            assert_eq!(read1, read0 + rx_delta, "{label}: received_read mismatch");
+            assert_eq!(total1, total0 + rx_delta, "{label}: received_total mismatch");
+            assert_eq!(ack1, ack0 + tx_delta, "{label}: acknowledged mismatch");
+            assert_eq!(send_base, Seq(expected_snd), "{label}: send_base mismatch");
+            assert_eq!(snd_una, Seq(expected_snd), "{label}: snd_una mismatch");
+            assert_eq!(snd_nxt, Seq(expected_snd), "{label}: snd_nxt mismatch");
+            assert_eq!(snd_sml, Seq(expected_snd), "{label}: snd_sml mismatch");
+            assert_eq!(wl1, Seq(expected_rcv), "{label}: wl1 mismatch");
+            assert_eq!(wl2, Seq(expected_snd), "{label}: wl2 mismatch");
+            assert_eq!(
+                adv_edge, expected_adv_edge,
+                "{label}: advertised_edge stayed stale at {edge0:?}"
+            );
+            assert!(
+                adv_edge.after(Seq(expected_rcv)),
+                "{label}: advertised_edge must be strictly ahead of rcv_nxt"
+            );
+
+            // Subsequent cold RX at `expected_rcv` succeeds and delivers exact bytes.
+            now += 100;
+            let cold_rx = build_client_segment(
+                expected_rcv,
+                expected_snd,
+                ACK | PSH,
+                hot0.peer_wnd_wire,
+                Some((hot0.ts_recent.wrapping_add(10), 0)),
+                b"post-wrap-rx",
+            );
+            server
+                .input(now, client_to_server_ip(), &cold_rx)
+                .unwrap();
+            assert_eq!(server.readable_bytes(sid).unwrap(), 12, "{label}: cold RX unreadable");
+            let mut rx_buf = [0u8; 32];
+            let n = server.read(sid, &mut rx_buf).unwrap();
+            assert_eq!(&rx_buf[..n], b"post-wrap-rx", "{label}: cold RX payload mismatch");
+            let cur_rcv = expected_rcv.wrapping_add(12);
+
+            // Subsequent cold TX (6 MSS segments) + in-order ACK of segment 0 +
+            // SACK/RACK loss recovery on dropped segment 1!
+            let mss = usize::from(hot0.mss);
+            let tx_payload = vec![0x55u8; mss * 6];
+            assert_eq!(server.write(sid, &tx_payload).unwrap(), tx_payload.len());
+            let collect_data_segs = |pkts: &[(IpMetadata, Vec<u8>)]| -> Vec<(u32, u32, u32)> {
+                pkts.iter()
+                    .filter_map(|(ip, seg)| {
+                        let parsed = wire::parse_unchecked(*ip, seg).ok()?;
+                        (!parsed.payload.is_empty()).then_some((
+                            parsed.header.sequence,
+                            parsed.header.sequence.wrapping_add(parsed.payload.len() as u32),
+                            parsed.options.timestamps.unwrap().0,
+                        ))
+                    })
+                    .collect()
+            };
+            now += 100;
+            let mut data_segs = collect_data_segs(&drain_tx(&mut server, now));
+            assert!(
+                data_segs.len() >= 3,
+                "{label}: expected >= 3 initial cold TX segments, got {}",
+                data_segs.len()
+            );
+            assert_eq!(data_segs[0].0, expected_snd);
+
+            // ACK segment 0 in-order: `Rack::fack` must NOT falsely trigger
+            // reordering (which happens if `fack` stayed stale by 2.5 GiB!).
+            now += 100;
+            let ack0_pkt = build_client_segment(
+                cur_rcv,
+                data_segs[0].1,
+                ACK,
+                hot0.peer_wnd_wire,
+                Some((hot0.ts_recent.wrapping_add(20), data_segs[0].2)),
+                &[],
+            );
+            server
+                .input(now, client_to_server_ip(), &ack0_pkt)
+                .unwrap();
+            {
+                let conn = &server.slots[idx].as_ref().unwrap().connection;
+                assert!(
+                    !conn.fast_path_test_rack_reordering_seen(),
+                    "{label}: stale Rack::fack caused false reordering on post-wrap in-order ACK"
+                );
+                assert_eq!(
+                    conn.fast_path_test_seq_state().1,
+                    Seq(data_segs[0].1),
+                    "{label}: post-wrap cold ACK did not advance snd_una"
+                );
+            }
+            // Drain the additional segments released by cwnd growth so
+            // segments 1..=4 are all in flight.
+            now += 20;
+            data_segs.extend(collect_data_segs(&drain_tx(&mut server, now)));
+            assert!(
+                data_segs.len() >= 5,
+                "{label}: expected >= 5 cold TX segments after ACK 0, got {}",
+                data_segs.len()
+            );
+
+            // Simulate drop of segment 1: peer SACKs segments 2, 3, 4 -> verify
+            // cold loss recovery retransmits segment 1 cleanly!
+            let lost_seq = data_segs[1].0;
+            for (k, &(_, s_end, ts_echo)) in data_segs[2..5].iter().enumerate() {
+                now += 50;
+                let sack_pkt = build_client_sack(
+                    cur_rcv,
+                    lost_seq,
+                    hot0.peer_wnd_wire,
+                    Some((hot0.ts_recent.wrapping_add(30 + k as u32), ts_echo)),
+                    [Some((data_segs[2].0, s_end)), None, None, None],
+                );
+                server
+                    .input(now, client_to_server_ip(), &sack_pkt)
+                    .unwrap();
+            }
+            now += 50;
+            let retx_pkts = drain_tx(&mut server, now);
+            assert!(
+                retx_pkts.iter().any(|(ip, seg)| {
+                    wire::parse_unchecked(*ip, seg)
+                        .is_ok_and(|p| !p.payload.is_empty() && p.header.sequence == lost_seq)
+                }),
+                "{label}: cold SACK/RACK recovery failed to retransmit dropped segment after wrap"
+            );
+        }
+
+        // --- Case B2: Non-SACK NewReno with 0 prior cold ACKs (`initial_recover`
+        //     still armed at graduation) -> 2.5 GiB fast TX -> exit to cold ->
+        //     3 dupACKs MUST trigger NewReno fast retransmit immediately (proves
+        //     `initial_recover` was retired across >= 2 GiB wrap!). ---
+        {
+            let mut c_cfg = fast_path_endpoint_config(true, false);
+            c_cfg.connection.sack = false;
+            c_cfg.connection.rack = false;
+            c_cfg.connection.tlp = false;
+            c_cfg.connection.initial_window = crate::InitialWindow::Iw10;
+            let mut s_cfg = fast_path_endpoint_config(true, false);
+            s_cfg.connection.sack = false;
+            s_cfg.connection.rack = false;
+            s_cfg.connection.tlp = false;
+            s_cfg.connection.initial_window = crate::InitialWindow::Iw10;
+            let (_client, mut server, _cid, sid, mut now) = establish_pair_with_cfg(c_cfg, s_cfg);
+            let idx = sid.index();
+            let slot = idx as u32;
+
+            server.fast_path_set_egress(sid, 1, 1480);
+            let hot0 = *server.fast_path_slot_hot(slot).unwrap();
+            assert!(hot0.fast_ok());
+
+            advance_fast_state(&mut server, idx, 0xA000_0000, 0xA000_0000);
+            let expected_rcv = hot0.rcv_nxt.wrapping_add(0xA000_0000);
+            let expected_snd = hot0.snd_una.wrapping_add(0xA000_0000);
+            now += 500;
+            let _ = server.clock(now);
+            assert!(
+                server
+                    .fast_path_sync_to_cold_slot_with_reason(idx, FastPathExitReason::RxFallback)
+                    .is_some()
+            );
+            assert_eq!(server.drop_counts()[crate::DropReason::FastPathRxRewind], 0);
+
+            let mss = usize::from(hot0.mss);
+            let payload = vec![0x66u8; mss * 4];
+            assert_eq!(server.write(sid, &payload).unwrap(), payload.len());
+            now += 100;
+            let segs = drain_tx(&mut server, now);
+            assert!(segs.len() >= 4);
+            let first_ts = wire::parse_unchecked(segs[0].0, &segs[0].1)
+                .unwrap()
+                .options
+                .timestamps
+                .unwrap()
+                .0;
+
+            for dup in 0..3u32 {
+                now += 50;
+                let dup_ack = build_client_segment(
+                    expected_rcv,
+                    expected_snd,
+                    ACK,
+                    hot0.peer_wnd_wire,
+                    Some((hot0.ts_recent.wrapping_add(40 + dup), first_ts)),
+                    &[],
+                );
+                server
+                    .input(now, client_to_server_ip(), &dup_ack)
+                    .unwrap();
+            }
+            now += 50;
+            let retx = drain_tx(&mut server, now);
+            assert!(
+                retx.iter().any(|(ip, seg)| {
+                    wire::parse_unchecked(*ip, seg)
+                        .is_ok_and(|p| !p.payload.is_empty() && p.header.sequence == expected_snd)
+                }),
+                "NewReno fast retransmit blocked by stale initial_recover after 2.5 GiB TX wrap"
+            );
+        }
+
+        // --- Case C: Real rewind STILL caught fail-closed across behind,
+        //     2.5 GiB, AND 4.5 GiB wraps (including 2.5 GiB TX abort RST seq!).
+        //     Specifically tests 4.5 GiB where old `hot_rcv_nxt.at_or_after(cold_next)`
+        //     wrapped back to `true` and silently missed the rewind! ---
+        let rewind_cases: &[(&str, i64, u64)] = &[
+            ("behind_16B", -16, 0),
+            ("ahead_2.5GiB_rx_and_tx", 0xA000_0000, 0xA000_0000),
+            ("ahead_4.5GiB_rx_and_tx", 0x1_2000_0000, 0x1_2000_0000),
+        ];
+        for &(label, rx_delta_signed, tx_delta) in rewind_cases {
+            let (_client, mut server, _cid, sid, mut now) = establish_pair(true, false);
+            let idx = sid.index();
+            let slot = idx as u32;
+
+            // Graduate to capture `hot0`, then exit to cold so we can advance
+            // cold `self.receive` by 100 B and read it empty.
+            server.fast_path_set_egress(sid, 1, 1480);
+            let hot0 = *server.fast_path_slot_hot(slot).unwrap();
+            assert!(hot0.fast_ok());
+            assert!(server.fast_path_sync_to_cold_slot(idx).is_some());
+
+            // Deliver 100 B on cold path and read it so cold `receive` is EMPTY
+            // again with `receive.next() == enter_rcv_nxt + 100`.
+            now += 100;
+            let cold_seg = build_client_segment(
+                hot0.rcv_nxt,
+                hot0.snd_nxt,
+                ACK | PSH,
+                hot0.peer_wnd_wire,
+                Some((hot0.ts_recent.wrapping_add(1), 0)),
+                &[0x99u8; 100],
+            );
+            server
+                .input(now, client_to_server_ip(), &cold_seg)
+                .unwrap();
+            let mut tmp = [0u8; 128];
+            assert_eq!(server.read(sid, &mut tmp).unwrap(), 100);
+            assert_eq!(server.readable_bytes(sid).unwrap(), 0);
+
+            let (rcv_before, (read_before, total_before)) = {
+                let conn = &server.slots[idx].as_ref().unwrap().connection;
+                (
+                    conn.fast_path_test_receive_next(),
+                    conn.fast_path_test_received_counts(),
+                )
+            };
+            assert_eq!(rcv_before, Seq(hot0.rcv_nxt.wrapping_add(100)));
+
+            // Re-arm corrupt fast state whose `enter_rcv_nxt` is still stale
+            // `hot0.rcv_nxt` (100 B behind cold `receive.next()`), while
+            // `hot.rcv_nxt` is behind (-16 B), +2.5 GiB, or +4.5 GiB ahead!
+            let mut corrupt_hot = hot0;
+            corrupt_hot.hot_flags |= FAST_PATH_OK;
+            server.hot_fast_path[idx] = corrupt_hot;
+            server.fast_path_cold_meta[idx].enter_rcv_nxt = hot0.rcv_nxt;
+            server.fast_path_cold_meta[idx].enter_snd_una = hot0.snd_una;
+            if rx_delta_signed < 0 {
+                server.hot_fast_path[idx].rcv_nxt =
+                    hot0.rcv_nxt.wrapping_sub((-rx_delta_signed) as u32);
+                server.fast_path_cold_meta[idx].rx_wrap_hi = 0;
+                server.fast_path_cold_meta[idx].tx_wrap_hi = 0;
+            } else {
+                advance_fast_state(&mut server, idx, rx_delta_signed as u64, tx_delta);
+            }
+            let expected_rst_seq = server.hot_fast_path[idx].snd_nxt;
+            server.record_fast_path_graduation(idx);
+
+            let synced = server
+                .fast_path_sync_to_cold_slot_with_reason(idx, FastPathExitReason::RxFallback);
+            assert!(synced.is_none(), "{label}: rewind must fail closed");
+            assert_eq!(
+                server.drop_counts()[crate::DropReason::FastPathRxRewind],
+                1,
+                "{label}: expected exactly 1 FastPathRxRewind drop"
+            );
+            assert_eq!(server.state(sid).unwrap(), State::Closed, "{label}");
+            let conn = &server.slots[idx].as_ref().unwrap().connection;
+            assert_eq!(conn.close_reason(), Some(crate::CloseReason::Aborted), "{label}");
+            assert_eq!(conn.fast_path_test_receive_next(), rcv_before, "{label}");
+            assert_eq!(
+                conn.fast_path_test_received_counts(),
+                (read_before, total_before),
+                "{label}: received counters mutated on fail-closed abort"
+            );
+            let tx = drain_tx(&mut server, now + 10);
+            assert!(
+                tx.iter().any(|(ip, seg)| {
+                    wire::parse_unchecked(*ip, seg).is_ok_and(|p| {
+                        (p.header.flags & wire::RST) != 0 && p.header.sequence == expected_rst_seq
+                    })
+                }),
+                "{label}: abort RST missing or carried stale snd_nxt instead of {expected_rst_seq:#x}"
+            );
+        }
+
+        // --- Case D: Exact 4.0 GiB wrap edge cases (`cc_already_synced`,
+        //     `meta.snd_sml`, and `endpoint.rs` cold delayed-ACK suppression). ---
+        {
+            let (_client, mut server, _cid, sid, mut now) = establish_pair(true, false);
+            let idx = sid.index();
+            let slot = idx as u32;
+
+            server.fast_path_set_egress(sid, 1, 1480);
+            let hot0 = *server.fast_path_slot_hot(slot).unwrap();
+            assert!(hot0.fast_ok());
+
+            // Simulate prior `pipe_mode = true` synced at `cc_synced_tx_delta = 0`,
+            // followed by an exact 4.0 GiB (`1 << 32`) wrap so
+            // `hot.snd_una == enter_snd_una` and `hot.rcv_nxt == enter_rcv_nxt`,
+            // with `rx_wrap_hi == 1 << 32` and `tx_wrap_hi == 1 << 32`.
+            server.fast_path_cold_meta[idx].pipe_mode = true;
+            server.fast_path_cold_meta[idx].cc_synced_tx_delta = 0;
+            advance_fast_state(&mut server, idx, 1u64 << 32, 1u64 << 32);
+            assert_eq!(server.hot_fast_path[idx].rcv_nxt, hot0.rcv_nxt);
+            assert_eq!(server.hot_fast_path[idx].snd_una, hot0.snd_una);
+
+            now += 500;
+            let _ = server.clock(now);
+            let synced = server
+                .fast_path_sync_to_cold_slot_with_reason(idx, FastPathExitReason::RxFallback);
+            assert!(synced.is_some());
+            assert_eq!(server.drop_counts()[crate::DropReason::FastPathRxRewind], 0);
+            let conn = &server.slots[idx].as_ref().unwrap().connection;
+            assert_eq!(conn.fast_path_test_received_counts(), (1u64 << 32, 1u64 << 32));
+            assert_eq!(conn.fast_path_test_seq_state().7, 1u64 << 32);
         }
     }
 }

@@ -18762,8 +18762,9 @@ impl Connection {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn fast_path_flush_single_flight_cc(
         &mut self,
-        old_snd_una: Seq,
         new_snd_una: Seq,
+        unsynced_tx_delta: u64,
+        eff_mss: u16,
         srtt_var_ticks: Option<(u64, u64)>,
         rtt_sample_after: Option<Instant>,
         last_flight_rtt_ticks: Option<u64>,
@@ -18777,8 +18778,11 @@ impl Connection {
             self.tlp_fresh_rtt = true;
             self.karn_pending = false;
         }
-        if old_snd_una != new_snd_una {
-            self.congestion.observe_ack_advance(old_snd_una, new_snd_una);
+        if unsynced_tx_delta > 0 {
+            self.rack.observe_fast_ack(new_snd_una, unsynced_tx_delta);
+            let step = unsynced_tx_delta.min(u64::from(eff_mss.max(1))) as u32;
+            self.congestion
+                .observe_fast_ack_advance(new_snd_una, unsynced_tx_delta, step);
             if let Some(rtt_ticks) = last_flight_rtt_ticks {
                 self.congestion.fast_path_sync_hystart_single_round(
                     ack_instant,
@@ -18787,11 +18791,15 @@ impl Connection {
                     rtt_ticks,
                 );
             }
-            if self.iw_open
-                && let Some(ep) = &mut self.cold.iw_epoch
-            {
-                ep.open = false;
-                self.iw_open = false;
+            let tx_crossed = unsynced_tx_delta >= (1u64 << 30);
+            if let Some(ep) = &mut self.cold.iw_epoch {
+                if tx_crossed || !ep.end.after(new_snd_una) {
+                    self.cold.iw_epoch = None;
+                    self.iw_open = false;
+                } else if self.iw_open {
+                    ep.open = false;
+                    self.iw_open = false;
+                }
             }
         }
         self.congestion.cwnd()
@@ -19125,8 +19133,10 @@ impl Connection {
     pub(crate) fn fast_path_sync_from_hot(
         &mut self,
         hot: &crate::HotFastPathConn,
-        rx_bytes_delta: u64,
+        enter_rcv_nxt: u32,
+        rx_bytes_delta: Option<u64>,
         tx_acked_delta: u64,
+        unsynced_tx_delta: u64,
         last_tx_instant: Instant,
         last_tx_updated: bool,
         last_rx_instant: Instant,
@@ -19151,14 +19161,24 @@ impl Connection {
             FAST_PATH_FLAG_ZERO_RTT_BLOCKED, FAST_PATH_MIN_RTT_COLD,
         };
 
-        // Fail closed before mutating any cold receive/send state if the cold
-        // receive frontier is non-empty or already past `hot.rcv_nxt`: never
-        // rewind `receive.next()` or silently discard a refused `reset_start`.
+        // Fail closed before mutating any cold receive/send state if:
+        // 1. 64-bit fast-path RX position underflowed behind `enter_rcv_nxt`,
+        // 2. cold `self.receive.next()` diverged from the graduation anchor
+        //    `Seq(enter_rcv_nxt)` (catches any illegal cold RX advance/read
+        //    across arbitrary >= 2 GiB / >= 4 GiB fast-path wraps without
+        //    modular sign-flip false positives or 4 GiB false negatives), OR
+        // 3. cold `self.receive` is non-empty / refused `reset_start`.
         let hot_rcv_nxt = Seq(hot.rcv_nxt);
-        if !hot_rcv_nxt.at_or_after(self.receive.next())
+        let tx_sent_delta = tx_acked_delta.saturating_add(u64::from(hot.flight_bytes()));
+        let Some(rx_bytes_delta) = rx_bytes_delta else {
+            self.fast_path_advance_snd_nxt_for_abort(Seq(hot.snd_nxt), tx_sent_delta);
+            self.abort();
+            return false;
+        };
+        if self.receive.next() != Seq(enter_rcv_nxt)
             || self.receive.reset_start(hot_rcv_nxt).is_err()
         {
-            self.fast_path_advance_snd_nxt_for_abort(Seq(hot.snd_nxt));
+            self.fast_path_advance_snd_nxt_for_abort(Seq(hot.snd_nxt), tx_sent_delta);
             self.abort();
             return false;
         }
@@ -19175,6 +19195,7 @@ impl Connection {
         self.send_base = Seq(hot.snd_una);
         self.snd_una = Seq(hot.snd_una);
         self.snd_sml = Seq(hot.snd_una);
+        self.scoreboard.acknowledge_empty(Seq(hot.snd_una));
         if !hot.has_flight() {
             self.snd_nxt = Seq(hot.snd_nxt);
         } else {
@@ -19218,15 +19239,19 @@ impl Connection {
 
         self.acknowledged = self.acknowledged.saturating_add(tx_acked_delta);
         if tx_acked_delta > 0 {
+            let hot_snd_una = Seq(hot.snd_una);
+            let tx_crossed = tx_acked_delta >= (1u64 << 30);
+            self.rack.observe_fast_ack(hot_snd_una, tx_acked_delta);
             if !cc_already_synced {
-                let step = tx_acked_delta.min(u64::from(hot.mss.max(1))) as u32;
+                let cc_delta = unsynced_tx_delta.max(1);
+                let step = cc_delta.min(u64::from(hot.mss.max(1))) as u32;
                 self.congestion
-                    .observe_ack_advance(Seq(hot.snd_una.wrapping_sub(step)), Seq(hot.snd_una));
+                    .observe_fast_ack_advance(hot_snd_una, cc_delta, step);
                 if let Some(rtt_ticks) = last_flight_rtt_ticks {
                     self.congestion.fast_path_sync_hystart_single_round(
                         last_rtt_ack_instant.max(active_now),
                         self.rtt.srtt(),
-                        Seq(hot.snd_una),
+                        hot_snd_una,
                         rtt_ticks,
                     );
                 }
@@ -19234,11 +19259,47 @@ impl Connection {
             self.initial_pacing_open = false;
             self.send_backpressured = false;
             self.consecutive_timeouts = 0;
-            if self.iw_open
-                && let Some(ep) = &mut self.cold.iw_epoch
+            if let Some(ep) = &mut self.cold.iw_epoch {
+                if tx_crossed || !ep.end.after(hot_snd_una) {
+                    self.cold.iw_epoch = None;
+                    self.iw_open = false;
+                } else if self.iw_open {
+                    ep.open = false;
+                    self.iw_open = false;
+                }
+            }
+            if self
+                .limited_end
+                .is_some_and(|end| tx_crossed || !end.after(hot_snd_una))
             {
-                ep.open = false;
-                self.iw_open = false;
+                self.reset_limited_transmit();
+            }
+            if self
+                .sack_guard
+                .is_some_and(|end| tx_crossed || hot_snd_una.at_or_after(end))
+            {
+                self.sack_guard = None;
+                self.sack_post_rto = None;
+            }
+            if self
+                .cold
+                .sack_fallback
+                .is_some_and(|end| tx_crossed || hot_snd_una.at_or_after(end))
+            {
+                self.cold.sack_fallback = None;
+            }
+            if self
+                .cork_flush
+                .is_some_and(|end| tx_crossed || !end.after(Seq(hot.snd_nxt)))
+            {
+                self.cork_flush = None;
+            }
+            if self.has_retransmit_burst || self.cold.retransmit_burst.is_some() {
+                self.cold.retransmit_burst = None;
+                self.has_retransmit_burst = false;
+            }
+            if self.ptb_active {
+                self.ptb_retire_fast_ack(hot_snd_una, tx_crossed);
             }
             self.progress_at = self.progress_at.max(active_now);
             self.application_progress_at = self.application_progress_at.max(active_now);
@@ -19246,15 +19307,34 @@ impl Connection {
 
         // Cold receive queue frontier was already advanced to `hot.rcv_nxt`
         // above; update cumulative RX byte totals and restore exact
-        // `advertised_edge` (accounting for SWS deficit).
+        // `advertised_edge` (accounting for SWS deficit). RFC 7323 caps
+        // `local_scale <= 14` so max advertised window is `65535 << 14 < 2^30`;
+        // once `rx_bytes_delta >= 2^30`, `adv_edge` is unconditionally ahead of
+        // any pre-graduation `advertised_edge` without modular sign inversion.
         self.received_read = self.received_read.saturating_add(rx_bytes_delta);
         self.received_total = self.received_total.saturating_add(rx_bytes_delta);
         let local_shift = if self.scaling { self.local_scale } else { 0 };
         let remaining_wnd =
             (u32::from(hot.rcv_wnd_wire) << local_shift).saturating_sub(rcv_wnd_deficit);
         let adv_edge = Seq(hot.rcv_nxt).wrapping_add(remaining_wnd);
-        if adv_edge.after(self.advertised_edge) {
+        if rx_bytes_delta >= (1u64 << 30) || adv_edge.after(self.advertised_edge) {
             self.advertised_edge = adv_edge;
+        }
+        if rx_bytes_delta > 0
+            && self.rcv_rtt_time.is_some()
+            && self.rcv_rtt_seq.distance_from(hot_rcv_nxt) >= (1u32 << 30)
+        {
+            self.rcv_rtt_time = None;
+        }
+        if self.has_syn_data
+            && (self.cold.syn_data_acked
+                || (hot.hot_flags & FAST_PATH_FLAG_ACK_PENDING) == 0
+                || last_tx_updated)
+        {
+            self.cold.syn_data_acked = true;
+            self.cold.syn_data_fully_acked = true;
+            self.cold.received_syn_data_start = None;
+            self.has_syn_data = false;
         }
 
         // RFC 9293 §3.10.7.4: keep WL1 = RCV.NXT, WL2 = SND.UNA and sync the
@@ -19346,6 +19426,7 @@ impl Connection {
         if let Some(p) = &mut self.cold.pmtud {
             p.observe_fast_progress(
                 Seq(hot.snd_una),
+                tx_acked_delta,
                 u32::from(max_sent_ip_len),
                 u32::from(max_acked_ip_len),
                 active_now,
@@ -19615,11 +19696,15 @@ impl Connection {
 
     /// Advance cold `snd_nxt` up to `final_snd_nxt` immediately before `abort()`
     /// so an active or OOM-blocked fast-path abort emits its RST with the live
-    /// sequence number (RFC 9293 §3.5.2).
+    /// sequence number (RFC 9293 §3.5.2), even after `>= 2 GiB` fast-path TX.
     #[cold]
     #[inline(never)]
-    pub(crate) fn fast_path_advance_snd_nxt_for_abort(&mut self, final_snd_nxt: Seq) {
-        if final_snd_nxt.after(self.snd_nxt) {
+    pub(crate) fn fast_path_advance_snd_nxt_for_abort(
+        &mut self,
+        final_snd_nxt: Seq,
+        tx_sent_delta: u64,
+    ) {
+        if tx_sent_delta >= (1u64 << 30) || final_snd_nxt.after(self.snd_nxt) {
             self.snd_nxt = final_snd_nxt;
         }
     }
@@ -19954,6 +20039,13 @@ impl Connection {
     }
 
     #[cfg(test)]
+    pub(crate) fn fast_path_test_reset_receive_start(&mut self, start: Seq) {
+        self.receive
+            .reset_start(start)
+            .expect("test receive queue must be empty");
+    }
+
+    #[cfg(test)]
     pub(crate) fn fast_path_test_received_counts(&self) -> (u64, u64) {
         (self.received_read, self.received_total)
     }
@@ -19981,6 +20073,25 @@ impl Connection {
     #[cfg(test)]
     pub(crate) fn fast_path_test_snd_sml(&self) -> Seq {
         self.snd_sml
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fast_path_test_seq_state(&self) -> (Seq, Seq, Seq, Seq, Seq, Seq, Seq, u64) {
+        (
+            self.send_base,
+            self.snd_una,
+            self.snd_nxt,
+            self.snd_sml,
+            self.wl1,
+            self.wl2,
+            self.advertised_edge,
+            self.acknowledged,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fast_path_test_rack_reordering_seen(&self) -> bool {
+        self.rack.reordering_seen_for_test()
     }
 
     #[cfg(all(test, debug_assertions))]

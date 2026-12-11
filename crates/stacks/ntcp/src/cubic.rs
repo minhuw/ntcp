@@ -237,6 +237,16 @@ impl Cubic {
         }
     }
 
+    pub(crate) fn retire_limited_fast(&mut self, ack: Seq, crossed_half_space: bool) {
+        if self
+            .limited_end
+            .is_some_and(|end| crossed_half_space || ack.at_or_after(end))
+        {
+            self.limited_end = None;
+            self.set_flag(FLAG_ACTIVE, false);
+        }
+    }
+
     // Preserve the actual cumulative interval when discounting earlier delivery.
     // The committed full-flight boundary can lie inside that interval.
     pub(crate) fn growth_prefix(&self, start: Seq, bytes: u32) -> u32 {

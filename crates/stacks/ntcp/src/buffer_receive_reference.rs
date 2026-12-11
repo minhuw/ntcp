@@ -239,6 +239,9 @@ impl ReferenceReceiveBuffer {
         }
         self.read_base = start;
         self.dsack = None;
+        self.latest = None;
+        self.reported = [None; 4];
+        self.pending_first = None;
         Ok(())
     }
 

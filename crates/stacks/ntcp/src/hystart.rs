@@ -148,6 +148,15 @@ impl HyStart {
         }
     }
 
+    pub(crate) fn retire_unpaced_fast(&mut self, ack: Seq, crossed_half_space: bool) {
+        if self
+            .unpaced_end
+            .is_some_and(|end| crossed_half_space || ack.at_or_after(end))
+        {
+            self.unpaced_end = None;
+        }
+    }
+
     // ACK == SND.NXT. A flight delivered by the first ACK in its round supplies
     // at most one sample. It cannot enter CSS, and the next round starts empty.
     pub(crate) fn finish_single_ack_round(&mut self, ack: Seq, rtt: Option<u64>) -> bool {

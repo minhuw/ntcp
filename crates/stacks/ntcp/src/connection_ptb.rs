@@ -675,6 +675,27 @@ impl Connection {
         }
     }
 
+    pub(super) fn ptb_retire_fast_ack(&mut self, ack: Seq, crossed_half_space: bool) {
+        if self
+            .cold
+            .ptb
+            .rto_flight_end
+            .is_some_and(|end| crossed_half_space || ack.at_or_after(end))
+        {
+            self.cold.ptb.rto_flight_end = None;
+        }
+        if self.cold.ptb.pending == 0
+            && self.cold.ptb.copies == 0
+            && self.cold.ptb.span.is_none()
+            && !self.cold.ptb.fin_pending
+            && self.cold.ptb.rto_flight_end.is_none()
+            && !self.cold.ptb.restart
+            && self.cold.send_ptb_charged == 0
+        {
+            self.ptb_active = false;
+        }
+    }
+
     /// Before a SACK update: per incoming block, the hull of the bytes inside
     /// the PTB bounds that it covers and the scoreboard does not yet. Only
     /// these can become newly SACKed, so a repeated block yields nothing and

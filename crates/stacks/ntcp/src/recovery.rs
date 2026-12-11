@@ -1373,6 +1373,56 @@ impl Congestion {
         }
     }
 
+    /// Wrap-safe counterpart of `observe_ack_advance` for cumulative fast-path
+    /// TX progress (`tx_acked_delta > 0`), which may exceed `2^31` or `2^32`
+    /// bytes between cold transitions. Retires all pre-graduation sequence-
+    /// anchored epochs without modular sign inversion and updates `ack_history`
+    /// with a bounded step `<= mss`.
+    pub(crate) fn observe_fast_ack_advance(
+        &mut self,
+        ack: Seq,
+        tx_acked_delta: u64,
+        step: u32,
+    ) {
+        if tx_acked_delta == 0 {
+            return;
+        }
+        let crossed = tx_acked_delta >= (1u64 << 30);
+        if step != 0 {
+            self.ack_history = Some((Seq(ack.0.wrapping_sub(step)), ack));
+        }
+        if self
+            .initial_recover
+            .is_some_and(|end| crossed || ack.after(end))
+        {
+            self.initial_recover = None;
+        }
+        if self.recover.is_some_and(|end| crossed || ack.after(end)) {
+            self.recover = None;
+        }
+        if self
+            .tlp_reduction_end
+            .is_some_and(|end| crossed || ack.after(end))
+        {
+            self.tlp_reduction_end = None;
+        }
+        if self.ecn_end.is_some_and(|end| crossed || ack.after(end)) {
+            self.ecn_end = None;
+        }
+        if self
+            .retransmitted_end
+            .is_some_and(|end| crossed || ack.at_or_after(end))
+        {
+            self.retransmitted_end = None;
+        }
+        if let Some(cubic) = &mut self.cubic {
+            cubic.retire_limited_fast(ack, crossed);
+        }
+        if let Some(hystart) = &mut self.hystart {
+            hystart.retire_unpaced_fast(ack, crossed);
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn ack_history(&self) -> Option<(Seq, Seq)> {
         self.ack_history

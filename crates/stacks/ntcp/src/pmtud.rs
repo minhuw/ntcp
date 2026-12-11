@@ -1753,6 +1753,7 @@ impl DiscoveryState {
     pub(crate) fn observe_fast_progress(
         &mut self,
         ack: Seq,
+        tx_acked_delta: u64,
         max_sent_ip_len: u32,
         max_acked_ip_len: u32,
         now: Instant,
@@ -1761,10 +1762,14 @@ impl DiscoveryState {
             self.max_sent = self.max_sent.max(max_sent_ip_len);
         }
         let mut effective_acked = max_acked_ip_len;
-        // Retire any pre-fast `sent` records now cumulatively acknowledged by `ack`.
+        // Retire any pre-fast `sent` records now cumulatively acknowledged by
+        // `ack`. Any pre-fast entry ended within < 1 GiB of graduation
+        // `snd_una`, so `tx_acked_delta >= 1 GiB` unconditionally retires it
+        // without modular sign flip.
+        let crossed = tx_acked_delta >= (1u64 << 30);
         for entry in &mut self.sent {
             if let Some(packet) = entry
-                && ack.at_or_after(packet.end)
+                && (crossed || ack.at_or_after(packet.end))
             {
                 if !packet.ambiguous && packet.proven && packet.policy == self.policy {
                     effective_acked = effective_acked.max(packet.size);

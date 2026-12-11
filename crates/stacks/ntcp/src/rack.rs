@@ -1664,6 +1664,31 @@ impl Rack {
         self.verify();
     }
 
+    /// Advance RACK's cumulative/reordering sequence anchors (`fack`,
+    /// `dsack_round`, and `latest` sequence end) after fast-path cumulative ACK
+    /// progress (`tx_acked_delta > 0`), preventing `>= 2 GiB` modular wrap
+    /// inversions on subsequent cold deliveries and loss detection.
+    pub(crate) fn observe_fast_ack(&mut self, ack: Seq, tx_acked_delta: u64) {
+        if tx_acked_delta == 0 {
+            return;
+        }
+        self.fack = Some(ack);
+        if self
+            .dsack_round
+            .is_some_and(|end| tx_acked_delta >= (1u64 << 30) || !end.after(ack))
+        {
+            self.dsack_round = None;
+        }
+        if let Some((_, end)) = &mut self.latest {
+            *end = ack;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reordering_seen_for_test(&self) -> bool {
+        self.reordering_seen
+    }
+
     pub(crate) fn abandon(&mut self, boundary: Seq) {
         self.intervals.clear();
         self.super_extra = 0;
