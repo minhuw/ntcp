@@ -140,7 +140,7 @@ fn check_index(owner: &Owner) {
         .sockets
         .values()
         .filter_map(|s| s.local.map(|l| l.port()))
-        .chain(owner.connection_options.iter().map(|p| p.4.port()))
+        .chain(owner.connection_options.values().map(|p| p.3.port()))
         .collect();
     ports.extend([owner.ephemeral_ports.start(), owner.ephemeral_ports.end()].map(|p| *p));
     for port in ports {
@@ -150,9 +150,9 @@ fn check_index(owner: &Owner) {
                 users[s.binding as usize] += 1;
             }
         }
-        for p in &owner.connection_options {
-            if p.4.port() == port {
-                users[2 + p.5 as usize] += 1;
+        for p in owner.connection_options.values() {
+            if p.3.port() == port {
+                users[2 + p.4 as usize] += 1;
             }
         }
         assert_eq!(owner.port_index.users(port), users, "port {port}");

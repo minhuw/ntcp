@@ -64,6 +64,7 @@ impl Linger {
 // Linux v6.12 net/core/scm.c put_cmsg. The supported 64-bit ABIs use a
 // size_t followed by two ints, size_t alignment, and SOL_TCP/TCP_CM_INQ=6/36.
 // Padding is reported but not written, just as in Linux.
+#[cfg(test)]
 pub(crate) fn inq_control(capacity: usize, has_control: bool, inq: i32) -> (Vec<u8>, usize, bool) {
     cmsg_control(capacity, has_control, 6, 36, &inq.to_ne_bytes())
 }

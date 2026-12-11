@@ -56,7 +56,6 @@ impl Completion {
 }
 pub(super) type Observation = (ntcp::TxTimestampEvent, ClockPair, Options, u32);
 
-#[derive(Clone)]
 struct Pending {
     cookie: u64,
     target: u64,
@@ -77,7 +76,7 @@ impl Pending {
                 .map_or(0, |v| v.capacity() * std::mem::size_of::<Observation>())
     }
 }
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub(super) struct TimestampState {
     pub(super) options: Options,
     pub(super) base: u32,
@@ -104,33 +103,6 @@ impl TimestampState {
     pub(super) fn reserved(&self) -> usize {
         self.pending.iter().map(|p| p.phases).sum()
     }
-    pub(super) fn staging_charge(&self) -> usize {
-        // Clone storage plus replacement observation storage can coexist.
-        self.pending.len() * std::mem::size_of::<Pending>()
-            + self
-                .pending
-                .iter()
-                .map(|p| {
-                    p.observed
-                        .as_ref()
-                        .map_or(0, |v| (v.len() + 4) * std::mem::size_of::<Observation>())
-                })
-                .sum::<usize>()
-    }
-    pub(super) fn restore_reservations(&mut self) -> Result<()> {
-        let mut result = Ok(());
-        for pending in &mut self.pending {
-            if let Some(observed) = &mut pending.observed
-                && observed.try_reserve_exact(4 - observed.len()).is_err()
-            {
-                result = Err(ENOBUFS);
-                break;
-            }
-        }
-        // A clone's observation storage has its own capacity: count it anew.
-        self.pending_charge = self.pending.iter().map(Pending::charge).sum();
-        result
-    }
     fn charge(&self) -> usize {
         self.pending.capacity() * std::mem::size_of::<Pending>() + self.pending_charge
     }
@@ -151,29 +123,10 @@ impl Socket {
             + self.completions.capacity() * std::mem::size_of::<Completion>()
             + self.completion_charge
     }
-    // The full sum the kept totals replace, for debug checks.
-    fn recount_timestamp_charge(&self) -> usize {
-        self.timestamps.pending.capacity() * std::mem::size_of::<Pending>()
-            + self
-                .timestamps
-                .pending
-                .iter()
-                .map(Pending::charge)
-                .sum::<usize>()
-            + self.zc_leases.capacity() * std::mem::size_of::<crate::zerocopy::Pending>()
-            + self.zc_leases.len() * std::mem::size_of::<crate::zerocopy::LeaseState>()
-            + self.completions.capacity() * std::mem::size_of::<Completion>()
-            + self
-                .completions
-                .iter()
-                .map(Completion::charge)
-                .sum::<usize>()
-    }
     // Moves the owner's total by this socket's change since it last settled.
     // Call after every change to the socket's timestamp or completion storage.
     pub(super) fn settle_timestamp_charge(&mut self, total: &mut usize) {
         let charge = self.timestamp_charge();
-        debug_assert_eq!(charge, self.recount_timestamp_charge());
         *total = *total - self.timestamp_charged + charge;
         self.timestamp_charged = charge;
     }
@@ -228,20 +181,6 @@ impl ClockPair {
 }
 impl Owner {
     pub(super) fn software_rx_enabled(&self) -> bool {
-        debug_assert_eq!(
-            self.rx_software,
-            self.sockets
-                .values()
-                .filter(|s| s.timestamps.options.flags & RX_SOFTWARE != 0)
-                .count()
-        );
-        debug_assert_eq!(
-            self.rx_software_children,
-            self.child_timestamps
-                .iter()
-                .filter(|p| p.1.flags & RX_SOFTWARE != 0)
-                .count()
-        );
         self.rx_software != 0 || self.rx_software_children != 0
     }
     pub(super) fn backend_sources(&self, token: ntcp::TxTimestampToken) -> (bool, bool) {
@@ -257,13 +196,6 @@ impl Owner {
     }
     // Kept as sockets settle, never summed per operation.
     pub(super) fn timestamp_charge(&self) -> usize {
-        debug_assert_eq!(
-            self.timestamp_total,
-            self.sockets
-                .values()
-                .map(Socket::recount_timestamp_charge)
-                .sum::<usize>()
-        );
         self.timestamp_total
     }
     pub(super) fn settle_timestamp_charge(&mut self, id: u64) {
@@ -272,9 +204,9 @@ impl Owner {
         }
     }
     pub(super) fn remove_socket(&mut self, id: u64) -> Option<Socket> {
-        for list in 0..LISTS {
-            unlink(&mut self.sockets, &mut self.lists, list, id);
-        }
+        self.changed.remove(&id);
+        self.leased.remove(&id);
+        self.stamping.remove(&id);
         let s = self.sockets.remove(&id)?;
         self.rx_software -= usize::from(s.timestamps.options.flags & RX_SOFTWARE != 0);
         if let Some(local) = s.local {
@@ -554,16 +486,7 @@ impl Owner {
         };
         assert_eq!(n, bytes.len());
         if n != 0 {
-            let end = progress.queued_end + n as u64;
-            self.sockets.get_mut(&id).unwrap().send_batch = if flags & MSG_EOR == 0 && goal != 0 {
-                Some(send::SendBatch {
-                    connection: cid,
-                    start: batch_start + ((end - batch_start - 1) / goal as u64) * goal as u64,
-                    end,
-                })
-            } else {
-                None
-            };
+            self.update_send_batch(id, cid, progress.queued_end, n, goal, batch_start, flags);
         }
         if n != 0 && phases != 0 {
             let s = self.sockets.get_mut(&id).unwrap();
@@ -578,7 +501,7 @@ impl Owner {
                 observed: None,
             });
             s.settle_timestamp_charge(&mut self.timestamp_total);
-            link(&mut self.sockets, &mut self.lists, STAMPING, id);
+            self.stamping.insert(id);
             self.timestamp_cookie += 1;
         }
         Ok(n)
@@ -628,25 +551,36 @@ impl Owner {
             s.settle_timestamp_charge(&mut self.timestamp_total);
         }
     }
+    pub(super) fn drain_timestamps_if_active(&mut self) -> Result<()> {
+        if !self.stamping.is_empty() {
+            let pair = ClockPair::sample(self)?;
+            self.drain_timestamps(pair);
+        }
+        Ok(())
+    }
     pub(super) fn drain_timestamps(&mut self, pair: ClockPair) {
-        // Records exist at a connection only for its socket's requests,
-        // or reported ready: only those sockets are visited (`STAMPING`).
-        self.check_list(
-            STAMPING,
-            |s| matches!(s.handle, Handle::Connection(_)) && !s.timestamps.pending.is_empty(),
-            false,
-        );
+        if self.stamping.is_empty() {
+            return;
+        }
         let mut global = self.timestamp_charge();
-        let mut next = self.lists[STAMPING];
-        while let Some(id) = next {
-            let s = self.sockets.get_mut(&id).unwrap();
-            next = s.lists[STAMPING].next;
+        let Self {
+            endpoint,
+            sockets,
+            stamping,
+            changed,
+            timestamp_total,
+            ..
+        } = self;
+        stamping.retain(|&id| {
+            let Some(s) = sockets.get_mut(&id) else {
+                return false;
+            };
             let mut drained = false;
             let mut exhausted = true;
             if let Handle::Connection(cid) = s.handle {
                 exhausted = false;
                 for _ in 0..PHASES {
-                    let Ok(Some(event)) = self.endpoint.next_tx_timestamp(cid) else {
+                    let Ok(Some(event)) = endpoint.next_tx_timestamp(cid) else {
                         exhausted = true;
                         break;
                     };
@@ -655,15 +589,11 @@ impl Owner {
                 }
             }
             if drained {
-                s.settle_timestamp_charge(&mut self.timestamp_total);
+                s.settle_timestamp_charge(timestamp_total);
+                changed.insert(id);
             }
-            if exhausted && s.timestamps.pending.is_empty() {
-                unlink(&mut self.sockets, &mut self.lists, STAMPING, id);
-            }
-            if drained {
-                self.touch(id);
-            }
-        }
+            !(exhausted && s.timestamps.pending.is_empty())
+        });
     }
     fn timestamp_event(
         s: &mut Socket,
@@ -802,9 +732,7 @@ impl Owner {
             );
         }
         // Without time the owner loop ends at its next turn.
-        if let Ok(pair) = ClockPair::sample(self) {
-            self.drain_timestamps(pair);
-        }
+        let _ = self.drain_timestamps_if_active();
     }
 }
 

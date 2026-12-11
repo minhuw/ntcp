@@ -81,6 +81,28 @@ impl Owner {
             effective_notsent_lowat(s.notsent_lowat, self.socket_policy.notsent_lowat) != u32::MAX
         })
     }
+
+    pub(super) fn update_send_batch(
+        &mut self,
+        id: u64,
+        cid: ConnectionId,
+        queued_end: u64,
+        n: usize,
+        goal: usize,
+        batch_start: u64,
+        flags: i32,
+    ) {
+        let end = queued_end + n as u64;
+        self.sockets.get_mut(&id).unwrap().send_batch = if flags & MSG_EOR == 0 && goal != 0 {
+            Some(SendBatch {
+                connection: cid,
+                start: batch_start + ((end - batch_start - 1) / goal as u64) * goal as u64,
+                end,
+            })
+        } else {
+            None
+        };
+    }
 }
 
 pub(super) struct LogicalSend {
@@ -202,13 +224,22 @@ impl LogicalSend {
     }
 }
 impl Owner {
-    // Visits only the sockets with leases outstanding (`LEASED`).
+    // Visits only the sockets with leases outstanding (`leased`).
     pub(super) fn collect_zero_copy(&mut self) {
-        self.check_list(LEASED, |s| !s.zc_leases.is_empty(), true);
-        let mut next = self.lists[LEASED];
-        while let Some(id) = next {
-            let socket = self.sockets.get_mut(&id).unwrap();
-            next = socket.lists[LEASED].next;
+        if self.leased.is_empty() {
+            return;
+        }
+        let Self {
+            sockets,
+            leased,
+            changed,
+            timestamp_total,
+            ..
+        } = self;
+        leased.retain(|&id| {
+            let Some(socket) = sockets.get_mut(&id) else {
+                return false;
+            };
             let mut index = 0;
             let mut collected = false;
             while index < socket.zc_leases.len() {
@@ -233,15 +264,11 @@ impl Owner {
                 collected = true;
             }
             if collected {
-                socket.settle_timestamp_charge(&mut self.timestamp_total);
+                socket.settle_timestamp_charge(timestamp_total);
+                changed.insert(id);
             }
-            if socket.zc_leases.is_empty() {
-                unlink(&mut self.sockets, &mut self.lists, LEASED, id);
-            }
-            if collected {
-                self.touch(id);
-            }
-        }
+            !socket.zc_leases.is_empty()
+        });
     }
     // One bounded copy/admission per service turn. No foreign data survives a
     // turn except bytes already owned by TCP; the cursor advances only on write.
@@ -437,17 +464,7 @@ impl Owner {
                 )
                 .map_err(engine)?;
             if n != 0 {
-                let end = progress.queued_end + n as u64;
-                self.sockets.get_mut(&id).unwrap().send_batch = if flags & MSG_EOR == 0 && goal != 0
-                {
-                    Some(SendBatch {
-                        connection: cid,
-                        start: batch_start + ((end - batch_start - 1) / goal as u64) * goal as u64,
-                        end,
-                    })
-                } else {
-                    None
-                };
+                self.update_send_batch(id, cid, progress.queued_end, n, goal, batch_start, flags);
             }
             n
         } else {
@@ -546,7 +563,7 @@ impl Owner {
             s.settle_timestamp_charge(&mut self.timestamp_total);
         }
         if leased {
-            link(&mut self.sockets, &mut self.lists, LEASED, id);
+            self.leased.insert(id);
         }
         self.touch(id);
         self.collect_zero_copy();

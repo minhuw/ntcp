@@ -100,38 +100,21 @@ impl Owner {
             let Ok(now) = self.clock() else {
                 return;
             };
-            let ingress = self.ports[port].ingress;
-            let changed = if let Some(ingress) = ingress
-                && let Some(host) = &self.host
-            {
+            let changed = if let Some(ingress) = self.ports[port].ingress {
+                let host = self.host.as_mut().expect("host attached");
                 let changed = host
                     .paths()
                     .link(ingress.link())
                     .is_ok_and(|link| link.mtu != mtu);
-                if changed {
-                    let host = self.host.as_mut().unwrap();
-                    if host.set_link_mtu(ingress.link(), mtu).is_ok() {
-                        // Canonical physical state first; budget-only application
-                        // also visits reserved/released generations. A failed
-                        // rebind remains dirty and is retried during service.
-                        let _ = host.service_changes(&mut self.endpoint, now);
-                        true
-                    } else {
-                        false
-                    }
+                if changed && host.set_link_mtu(ingress.link(), mtu).is_ok() {
+                    // Canonical physical state first; budget-only application
+                    // also visits reserved/released generations. A failed
+                    // rebind remains dirty and is retried during service.
+                    let _ = host.service_changes(&mut self.endpoint, now);
+                    true
                 } else {
                     false
                 }
-            } else if port == 0 {
-                // Explicit raw Endpoint embedding used by low-level fixtures.
-                self.defaults
-                    .connection
-                    .pmtud
-                    .is_some_and(|p| p.first_hop_mtu != mtu)
-                    && self
-                        .endpoint
-                        .set_endpoint_first_hop_mtu(now, mtu)
-                        .is_ok()
             } else {
                 false
             };

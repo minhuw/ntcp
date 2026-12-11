@@ -798,7 +798,7 @@ fn passive_timeouts_snapshot_at_syn_and_cleanup_on_listener_close() {
         .unwrap();
     b.input(b.now(), syn.ip, syn.dscp << 2 | syn.ecn, &bytes[..syn.len])
         .unwrap();
-    let cid = b.child_timeouts[0].0;
+    let cid = *b.child_timeouts.keys().next().unwrap();
     assert_eq!(b.endpoint.state(cid).unwrap(), State::SynReceived);
     b.execute(listen, Op::SetTimeout(false, 345678)).unwrap();
     b.execute(listen, Op::SetTimeout(true, 456789)).unwrap();
@@ -1186,7 +1186,7 @@ fn socket_buffer_semantics_inherit_at_syn_and_resize_readiness() {
     );
     assert_eq!(
         a.execute(client, Op::Write(vec![42; 8192])).unwrap().value,
-        8192
+        5 * 1460
     );
     assert_eq!(a.execute(client, Op::Ready).unwrap().value & EPOLLOUT, 0);
     a.execute(client, Op::Set(SOL_SOCKET, SO_SNDBUF, 0))
@@ -1207,7 +1207,7 @@ fn socket_buffer_semantics_inherit_at_syn_and_resize_readiness() {
     assert_ne!(b.execute(server, Op::Ready).unwrap().value & EPOLLIN, 0);
     assert_eq!(
         b.execute(server, Op::Read(8192)).unwrap().bytes,
-        vec![42; 8192]
+        vec![42; 5 * 1460]
     );
     assert_eq!(
         b.execute(server, Op::Get(SOL_SOCKET, SO_RCVBUF))
@@ -1216,12 +1216,22 @@ fn socket_buffer_semantics_inherit_at_syn_and_resize_readiness() {
         2304
     );
     a.endpoint
-        .connect_with_buffer_capacities(
+        .connect_with_path_provider(
             a.now(),
             "10.73.0.2:25000".parse().unwrap(),
             "10.73.0.3:25000".parse().unwrap(),
-            2 * WMEM_MAX as usize,
-            BYTES,
+            ntcp::ManagedOpenOptions {
+                transport: ntcp::ActiveOpenOptions {
+                    send_capacity: 2 * WMEM_MAX as usize,
+                    receive_capacity: BYTES,
+                    ..ntcp::ActiveOpenOptions::from(&a.defaults.connection)
+                },
+                dscp: 0,
+                ipv4_options: Default::default(),
+                registration: None,
+                receive_authority: None,
+            },
+            a.host.as_mut().unwrap(),
         )
         .unwrap();
     // A larger send limit allocates nothing, as Linux's SO_SNDBUF never
@@ -1384,11 +1394,12 @@ fn socket_buffer_sizes_report_the_live_size() {
 #[test]
 fn send_buffer_backpressure_and_short_write() {
     let (mut a, mut b, client, _server, _listen) = pair();
+    const SPACE: usize = 44 * 1460;
     let first = a
-        .execute(client, Op::Write(vec![42; BYTES - 10]))
+        .execute(client, Op::Write(vec![42; SPACE - 10]))
         .unwrap()
         .value;
-    assert_eq!(first as usize, BYTES - 10);
+    assert_eq!(first as usize, SPACE - 10);
     assert_eq!(
         a.execute(client, Op::Write(vec![42; 100])).unwrap().value,
         10
@@ -1433,7 +1444,7 @@ fn passes_visit_only_listed_sockets_among_many_idle() {
     let mut a = owner(2);
     let ids: Vec<u64> = (0..2000).map(|_| new(&mut a, SOCK_NONBLOCK)).collect();
     a.events();
-    assert!(a.lists.iter().all(Option::is_none));
+    assert!(a.changed.is_empty() && a.leased.is_empty() && a.stamping.is_empty());
     let since = a.changes;
     assert_eq!(a.ready_changes(since, Vec::new()), Some(Vec::new()));
     let target = ids[1234];
@@ -1448,6 +1459,6 @@ fn passes_visit_only_listed_sockets_among_many_idle() {
     assert_eq!(changed.len(), 1);
     assert_eq!(changed[0].0, target);
     assert_ne!(changed[0].1 & EPOLLHUP, 0);
-    assert!(a.lists[LEASED].is_none());
-    assert!(a.lists[STAMPING].is_none());
+    assert!(a.leased.is_empty());
+    assert!(a.stamping.is_empty());
 }

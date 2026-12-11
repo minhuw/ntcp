@@ -1077,14 +1077,7 @@ fn fast_open_early_child_snapshots_zerocopy_and_completes_both_handshake_sides()
             .value,
         1
     );
-    assert_eq!(
-        b.connection_options
-            .iter()
-            .find(|p| p.0 == connection)
-            .unwrap()
-            .3,
-        Some(true)
-    );
+    assert_eq!(b.connection_options.get(&connection).unwrap().2, Some(true));
     assert_eq!(b.execute(server, Op::Read(7)).unwrap().bytes, b"request");
     assert_eq!(
         b.execute(
@@ -1165,7 +1158,7 @@ fn fast_open_listener_keeps_ordinary_zerocopy_snapshot_at_final_ack() {
             EINPROGRESS
         );
         tfo_deliver(&mut b, tfo_capture(&mut a));
-        assert!(b.connection_options.iter().all(|p| p.3.is_none()));
+        assert!(b.connection_options.values().all(|p| p.2.is_none()));
         b.execute(listener, Op::Set(SOL_SOCKET, SO_ZEROCOPY, 1 - initial))
             .unwrap();
         exchange(&mut a, &mut b);

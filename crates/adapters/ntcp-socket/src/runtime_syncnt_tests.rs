@@ -168,7 +168,7 @@ fn syncnt_listener_snapshot_survives_pending_updates_and_accept() {
                 .unwrap();
             b.input(b.now(), syn.ip, syn.dscp << 2 | syn.ecn, &bytes[..syn.len])
                 .unwrap();
-            let cid = b.child_timeouts[0].0;
+            let cid = *b.child_timeouts.keys().next().unwrap();
             assert_eq!(b.endpoint.state(cid).unwrap(), State::SynReceived);
             b.execute(listener, Op::Set(IPPROTO_TCP, TCP_SYNCNT, 3))
                 .unwrap();

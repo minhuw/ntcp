@@ -68,7 +68,7 @@ fn pacing_production_config_transfers_idles_and_half_closes_without_prr() {
     let (mut a, mut b, client, server, listener) = paced_pair();
     a.execute(client, Op::Set(IPPROTO_TCP, TCP_NODELAY, 1))
         .unwrap();
-    let data: Vec<u8> = (0..BYTES).map(|n| n as u8).collect();
+    let data: Vec<u8> = (0..44 * 1460).map(|n| n as u8).collect();
     for round in 0..2 {
         if round == 1 {
             let now = a.now() + 10_000_000;

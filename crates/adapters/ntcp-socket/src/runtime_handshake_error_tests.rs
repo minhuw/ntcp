@@ -120,7 +120,7 @@ fn setup_bounded(v6: bool, warm: bool, capacity: usize) -> (Owner, Owner, u64, S
         );
     }
     a.connection_options
-        .retain(|p| a.endpoint.connection_exists(p.0));
+        .retain(|&cid, _| a.endpoint.connection_exists(cid));
     let [a, b] = owners;
     (a, b, listener, remote)
 }
@@ -485,7 +485,7 @@ fn fatal_case(v6: bool, mode: Open, failure: Failure, blocking: bool, consume: b
         EINPROGRESS
     );
     assert_ne!(cid(&a, client), failed);
-    assert!(a.connection_options.iter().all(|p| p.0 != failed));
+    assert!(!a.connection_options.contains_key(&failed));
     assert_eq!(a.execute(client, Op::Transport(1)).unwrap().bytes[0], 2);
     if matches!(
         failure,

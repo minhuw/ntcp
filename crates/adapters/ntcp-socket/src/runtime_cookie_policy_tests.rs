@@ -187,6 +187,7 @@ fn native_pair(v6: bool, reserved: bool) -> (Owner, Owner, u64, SocketAddr) {
     )
     .unwrap();
     cfg.connection.mss = 940;
+    cfg.connection.advertised_mss = Some(940);
     let mut b = Owner::with_config(
         remote,
         (remote, if v6 { 128 } else { 32 }),
@@ -330,7 +331,7 @@ fn native_cold_admission_is_independent_of_family_and_learns_real_mss() {
                         let ip = crate::ip::parse(&frame).unwrap();
                         let syn = wire::parse(ip.ip, ip.payload).unwrap();
                         assert_eq!(syn.payload.len(), expected as usize);
-                        assert_eq!(syn.options.mss, Some(1460));
+                        assert_eq!(syn.options.mss, Some(if v6 { 1440 } else { 1460 }));
                         assert_eq!(
                             syn.options.fast_open,
                             if mode == 0 {
@@ -642,7 +643,7 @@ fn syn(owner: &mut Owner, port: u16, remote_port: u16) {
         &mut bytes,
     )
     .unwrap();
-    owner.endpoint.input(owner.now(), ip, &bytes[..n]).unwrap();
+    owner.input(owner.now(), ip, 0, &bytes[..n]).unwrap();
 }
 #[cfg(feature = "tfo-linux-cookie")]
 fn response(owner: &mut Owner) -> Option<FastOpenCookie> {
@@ -791,7 +792,7 @@ fn native_exchange(
         .unwrap()
         .header
         .sequence;
-    owner.endpoint.input(now, tx.ip, &bytes[..tx.len]).unwrap();
+    owner.input(now, tx.ip, 0, &bytes[..tx.len]).unwrap();
     let tx = owner
         .endpoint
         .poll_transmit(now, &mut bytes, 64)
@@ -818,7 +819,7 @@ fn native_exchange(
         .unwrap()
         .packet
         .unwrap();
-    owner.endpoint.input(now, tx.ip, &bytes[..tx.len]).unwrap();
+    owner.input(now, tx.ip, 0, &bytes[..tx.len]).unwrap();
     let child = child.unwrap_or_else(|| owner.endpoint.accept(listener).unwrap());
     if admitted == 0 {
         client.write(client_id, b"hello").unwrap();
@@ -827,7 +828,7 @@ fn native_exchange(
             .unwrap()
             .packet
             .unwrap();
-        owner.endpoint.input(now, tx.ip, &bytes[..tx.len]).unwrap();
+        owner.input(now, tx.ip, 0, &bytes[..tx.len]).unwrap();
     }
     let mut data = [0; 5];
     assert_eq!(owner.endpoint.read(child, &mut data), Ok(5));
@@ -1154,7 +1155,13 @@ fn native_authority_rejects_prelisten_and_live_cycles_across_socket_generations(
                 let mut owner =
                     Owner::with_config(local, (local, prefix), [42; 32], None, config.tcp).unwrap();
                 owner.test_now = Some(0);
-                let mut id = listener(&mut owner, 8080);
+                let mut id = owner.execute(0, Op::New(SOCK_NONBLOCK)).unwrap().value as u64;
+                owner
+                    .execute(id, Op::Set(SOL_SOCKET, SO_REUSEADDR, 1))
+                    .unwrap();
+                owner
+                    .execute(id, Op::Bind(SocketAddr::new(owner.local, 8080)))
+                    .unwrap();
                 set_short(&mut owner, id, 7).unwrap();
                 assert_eq!(owner.endpoint.fast_open_key_registry_usage().0, 2);
                 owner
@@ -1194,7 +1201,13 @@ fn native_authority_rejects_prelisten_and_live_cycles_across_socket_generations(
                     .endpoint
                     .poll_transmit(201, &mut [0; 2048], 64)
                     .unwrap();
-                id = listener(&mut owner, 8080);
+                id = owner.execute(0, Op::New(SOCK_NONBLOCK)).unwrap().value as u64;
+                owner
+                    .execute(id, Op::Set(SOL_SOCKET, SO_REUSEADDR, 1))
+                    .unwrap();
+                owner
+                    .execute(id, Op::Bind(SocketAddr::new(owner.local, 8080)))
+                    .unwrap();
                 set_short(&mut owner, id, 7).unwrap();
                 owner
                     .execute(id, Op::Set(IPPROTO_TCP, TCP_FASTOPEN, 16))

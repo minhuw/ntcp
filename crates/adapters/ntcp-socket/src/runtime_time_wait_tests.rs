@@ -202,8 +202,8 @@ fn time_wait_data_syn_metadata(reset_candidate: bool) {
     assert_eq!(b.connection_options.len(), b.options_limit());
     assert_eq!(
         b.connection_options
-            .iter()
-            .filter(|p| b.endpoint.connection_exists(p.0))
+            .keys()
+            .filter(|&&cid| b.endpoint.connection_exists(cid))
             .count(),
         b.options_limit() - 1
     );
@@ -229,10 +229,10 @@ fn time_wait_data_syn_metadata(reset_candidate: bool) {
     // The SYN ended the old socket's TIME-WAIT, as in Linux.
     assert_eq!(b.endpoint.state(old), Ok(State::Closed));
     assert_eq!(b.connection_options.len(), CONNECTIONS);
-    let snapshot = b.connection_options.iter().find(|p| p.0 == child).unwrap();
-    assert_eq!((snapshot.1, snapshot.4), (44, tuple.local));
-    let snapshot = b.child_timeouts.iter().find(|p| p.0 == child).unwrap();
-    assert_eq!(snapshot.2, 123_000);
+    let snapshot = b.connection_options.get(&child).unwrap();
+    assert_eq!((snapshot.0, snapshot.3), (44, tuple.local));
+    let snapshot = b.child_timeouts.get(&child).unwrap();
+    assert_eq!(snapshot.1, 123_000);
     assert_eq!(b.endpoint.rx_timestamp_status(child).unwrap().capacity, 3);
     let synack = output(&mut b, 6_000);
     assert_eq!(synack.acknowledgment, 103);
@@ -259,44 +259,11 @@ fn time_wait_data_syn_metadata(reset_candidate: bool) {
         assert_eq!(b.child_timeouts, admitted_snapshots.1);
         assert_eq!(b.child_timestamps, admitted_snapshots.2);
         assert_eq!(
-            b.connection_options.iter().find(|p| p.0 == old),
-            old_snapshots.0.iter().find(|p| p.0 == old)
+            b.connection_options.get(&old),
+            old_snapshots.0.get(&old)
         );
-        assert_eq!(
-            b.child_timeouts
-                .iter()
-                .filter(|p| p.0 == old)
-                .collect::<Vec<_>>(),
-            old_snapshots
-                .1
-                .iter()
-                .filter(|p| p.0 == old)
-                .collect::<Vec<_>>()
-        );
-        assert_eq!(
-            b.child_timestamps
-                .iter()
-                .filter(|p| p.0 == old)
-                .collect::<Vec<_>>(),
-            old_snapshots
-                .2
-                .iter()
-                .filter(|p| p.0 == old)
-                .collect::<Vec<_>>()
-        );
-        for (index, record) in b.connection_options.iter().enumerate() {
-            assert!(
-                !b.connection_options[..index]
-                    .iter()
-                    .any(|p| p.0 == record.0)
-            );
-        }
-        for (index, record) in b.child_timeouts.iter().enumerate() {
-            assert!(!b.child_timeouts[..index].iter().any(|p| p.0 == record.0));
-        }
-        for (index, record) in b.child_timestamps.iter().enumerate() {
-            assert!(!b.child_timestamps[..index].iter().any(|p| p.0 == record.0));
-        }
+        assert_eq!(b.child_timeouts.get(&old), old_snapshots.1.get(&old));
+        assert_eq!(b.child_timestamps.get(&old), old_snapshots.2.get(&old));
         assert!(b.connection_options.len() <= b.options_limit());
         assert!(b.child_timeouts.len() <= b.options_limit());
         assert!(b.child_timestamps.len() <= b.options_limit());

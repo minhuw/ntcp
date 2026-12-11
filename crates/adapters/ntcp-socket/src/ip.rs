@@ -66,14 +66,16 @@ pub(crate) fn network_or_broadcast(ip: IpAddr, prefix: u8) -> bool {
         _ => false,
     }
 }
+#[cfg(any(test, feature = "packet-test"))]
 #[derive(Debug)]
 pub(crate) struct Packet<'a> {
     pub ip: ntcp::IpMetadata,
+    #[cfg(test)]
     pub traffic_class: u8,
     pub protocol: u8,
-    pub ipv4_options: ntcp::Ipv4Options,
     pub payload: &'a [u8],
 }
+#[cfg(test)]
 pub(crate) fn parse(bytes: &[u8]) -> Result<Packet<'_>, ntcp_ip_common::Error> {
     match bytes.first().ok_or(ntcp_ip_common::Error::Truncated)? >> 4 {
         4 => {
@@ -82,18 +84,11 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Packet<'_>, ntcp_ip_common::Error> {
                 ip: p.ip,
                 traffic_class: p.traffic_class,
                 protocol: p.protocol,
-                // Every option except NOP and EOL reaches TCP as received.
-                // This stateless parser serves host-less fixtures and does
-                // no destination processing; source routes are rejected by
-                // the codec above.
-                ipv4_options: p.ipv4_options,
                 payload: p.payload,
             })
         }
         6 => {
             let p = ntcp_ip6::parse(bytes)?;
-            // Like the IPv4 branch, no destination processing happens here,
-            // so only the base layout is accepted.
             if !p.base_layout() {
                 return Err(ntcp_ip_common::Error::ExtensionsUnsupported);
             }
@@ -101,7 +96,6 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Packet<'_>, ntcp_ip_common::Error> {
                 ip: p.ip,
                 traffic_class: p.traffic_class,
                 protocol: p.protocol,
-                ipv4_options: ntcp::Ipv4Options::default(),
                 payload: p.payload,
             })
         }
@@ -121,29 +115,5 @@ pub(crate) fn encode(
         (true, true) => ntcp_ip::encode(bytes, tx, timestamp),
         (true, false) => ntcp_ip::encode_shared_header(bytes, tx, timestamp, present),
         (false, _) => ntcp_ip6::encode_tcp_routed(bytes, tx, segments, present),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    // The codec walks extension chains, but this parser does no destination
-    // processing: only the base layout passes.
-    #[test]
-    fn hostless_parser_refuses_extension_bearing_ipv6() {
-        let mut base = vec![0; 60];
-        base[..8].copy_from_slice(&[0x60, 0, 0, 0, 0, 20, 6, 64]);
-        base[23] = 1;
-        base[39] = 2;
-        assert_eq!(super::parse(&base).unwrap().payload.len(), 20);
-        let mut extended = base[..40].to_vec();
-        extended.extend_from_slice(&[6, 0, 1, 4, 0, 0, 0, 0]);
-        extended.extend_from_slice(&base[40..]);
-        extended[5] = 28;
-        extended[6] = 60;
-        assert!(ntcp_ip6::parse(&extended).is_ok());
-        assert_eq!(
-            super::parse(&extended).unwrap_err(),
-            ntcp_ip_common::Error::ExtensionsUnsupported
-        );
     }
 }

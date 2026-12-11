@@ -213,7 +213,7 @@ impl Owner {
     fn gc_ip_options(&mut self) {
         self.inner
             .connection_options
-            .retain(|p| self.inner.endpoint.connection_exists(p.0));
+            .retain(|&cid, _| self.inner.endpoint.connection_exists(cid));
     }
     fn retry(&mut self, r: &mut Request) -> bool {
         match self.execute(r) {
@@ -1539,9 +1539,8 @@ fn ip_options_pending_connect_updates_and_engine_owned_ecn() {
     assert_eq!(
         owner
             .connection_options
-            .iter()
-            .find(|p| p.0 == id)
-            .map(|p| (p.1, p.2))
+            .get(&id)
+            .map(|p| (p.0, p.1))
             .unwrap(),
         previous
     );
@@ -2943,7 +2942,7 @@ fn saturated_options_preserve_time_wait_ack_and_listener_reset() {
         0
     );
     assert_eq!(owner.connection_options.len(), LIMIT);
-    assert!(owner.connection_options.iter().all(|p| p.0 != id));
+    assert!(!owner.connection_options.contains_key(&id));
     let retained_bytes = owner.inner.endpoint.buffer_bytes();
     incoming.source_port = 51000;
     incoming.acknowledgment = 1234;

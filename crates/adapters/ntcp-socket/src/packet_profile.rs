@@ -28,7 +28,6 @@ pub struct UpstreamOptions {
     pub application_protected_tfo_client: bool,
     pub no_timestamps: bool,
     pub ecn: bool,
-    pub adaptive_ack: bool,
     pub lowat4000: bool,
     pub linux_cookie: bool,
     pub cookie_key: Option<CookieKey>,
@@ -38,14 +37,8 @@ pub struct UpstreamOptions {
     pub link_mtu: Option<u32>,
     pub budget128m: bool,
     pub budget224m: bool,
-    pub prealloc3: bool,
-    pub prealloc4: bool,
     pub immediate_ack: bool,
     pub peer_ack_delay200ms: bool,
-    // Records an explicit, idempotent request; upstream already enables this by default.
-    pub abort_with_ack: bool,
-    // Records an explicit, idempotent request; upstream already enables this by default.
-    pub coalesce_read_window: bool,
     pub reno: bool,
     pub paced: bool,
     pub no_gso: bool,
@@ -78,7 +71,6 @@ impl Profile {
                 for (enabled, token) in [
                     (options.no_timestamps, "no-timestamps"),
                     (options.ecn, "ecn"),
-                    (options.adaptive_ack, "adaptive-ack"),
                     (options.lowat4000, "lowat4000"),
                     (options.linux_cookie, "linux-cookie"),
                     (options.tfo_listen, "tfo-listen"),
@@ -94,12 +86,8 @@ impl Profile {
                     (options.pmtud1500, "pmtud1500"),
                     (options.budget128m, "budget128m"),
                     (options.budget224m, "budget224m"),
-                    (options.prealloc3, "prealloc3"),
-                    (options.prealloc4, "prealloc4"),
                     (options.immediate_ack, "immediate-ack"),
                     (options.peer_ack_delay200ms, "peer-ack-delay200ms"),
-                    (options.abort_with_ack, "abort-with-ack"),
-                    (options.coalesce_read_window, "coalesce-read-window"),
                     (options.reno, "reno"),
                     (options.paced, "paced"),
                     (options.no_gso, "no-gso"),
@@ -126,6 +114,9 @@ pub fn profile(flags: &str) -> Result<(IpAddr, Profile)> {
     let mut local = None;
     let mut selected = None;
     let mut options = UpstreamOptions::default();
+    // Legacy no-op tokens still passed by packetdrill runners; accepted for CLI compatibility.
+    let (mut adaptive_ack, mut prealloc3, mut prealloc4, mut abort_with_ack, mut coalesce_read_window) =
+        (false, false, false, false, false);
     let mut has_options = false;
     for flag in flags.split(',') {
         if let Some(ip) = flag.strip_prefix("local=") {
@@ -184,7 +175,7 @@ pub fn profile(flags: &str) -> Result<(IpAddr, Profile)> {
             let option = match flag {
                 "no-timestamps" => &mut options.no_timestamps,
                 "ecn" => &mut options.ecn,
-                "adaptive-ack" => &mut options.adaptive_ack,
+                "adaptive-ack" => &mut adaptive_ack,
                 "lowat4000" => &mut options.lowat4000,
                 "linux-cookie" => &mut options.linux_cookie,
                 "tfo-listen" => &mut options.tfo_listen,
@@ -194,12 +185,12 @@ pub fn profile(flags: &str) -> Result<(IpAddr, Profile)> {
                 "pmtud1500" => &mut options.pmtud1500,
                 "budget128m" => &mut options.budget128m,
                 "budget224m" => &mut options.budget224m,
-                "prealloc3" => &mut options.prealloc3,
-                "prealloc4" => &mut options.prealloc4,
+                "prealloc3" => &mut prealloc3,
+                "prealloc4" => &mut prealloc4,
                 "immediate-ack" => &mut options.immediate_ack,
                 "peer-ack-delay200ms" => &mut options.peer_ack_delay200ms,
-                "abort-with-ack" => &mut options.abort_with_ack,
-                "coalesce-read-window" => &mut options.coalesce_read_window,
+                "abort-with-ack" => &mut abort_with_ack,
+                "coalesce-read-window" => &mut coalesce_read_window,
                 "reno" => &mut options.reno,
                 "paced" => &mut options.paced,
                 "no-gso" => &mut options.no_gso,
@@ -217,8 +208,8 @@ pub fn profile(flags: &str) -> Result<(IpAddr, Profile)> {
         selected.ok_or_else(|| unsupported("so_flags requires exactly one profile"))?;
     if matches!(selected, Profile::Upstream(_)) {
         if options.budget128m && options.budget224m
-            || options.adaptive_ack && options.immediate_ack
-            || options.prealloc3 && options.prealloc4
+            || adaptive_ack && options.immediate_ack
+            || prealloc3 && prealloc4
             || options.pmtud1500 && options.link_mtu.is_some()
             || options.cookie_key.is_some() && !options.linux_cookie
         {
@@ -270,15 +261,7 @@ pub(crate) fn config(profile: Profile) -> EndpointConfig {
             32
         } * 1024
             * 1024;
-        // Validated against the budget, but reserves nothing since n0bw
-        // stage 1 (the receive rings it pooled went).
-        config.preallocate_connections = if o.prealloc4 {
-            4
-        } else if o.prealloc3 {
-            3
-        } else {
-            1
-        };
+        config.preallocate_connections = 1;
         c.receive_capacity = if o.receive64k { 65535 } else { 8 * 1024 * 1024 };
         c.initial_window = ntcp::InitialWindow::Iw10;
         c.congestion_algorithm = if o.reno {
@@ -349,15 +332,50 @@ pub(crate) fn gso(profile: Profile) -> Option<ntcp::GsoLimits> {
         None
     }
 }
+fn parse_ip(bytes: &[u8]) -> Result<crate::ip::Packet<'_>> {
+    match bytes.first().ok_or(EINVAL)? >> 4 {
+        4 => {
+            if bytes.len() < 20 {
+                return Err(EINVAL);
+            }
+            if bytes[0] & 15 != 5 {
+                return Err(unsupported("IPv4 options"));
+            }
+            if u16::from_be_bytes([bytes[6], bytes[7]]) & 0xbfff != 0 {
+                return Err(unsupported("IPv4 fragmentation/reserved flag"));
+            }
+            let p = ntcp_ip::parse(bytes, false).map_err(|_| EINVAL)?;
+            Ok(crate::ip::Packet {
+                ip: p.ip,
+                #[cfg(test)]
+                traffic_class: p.traffic_class,
+                protocol: p.protocol,
+                payload: p.payload,
+            })
+        }
+        6 => {
+            let p = ntcp_ip6::parse(bytes).map_err(|_| EINVAL)?;
+            if !p.base_layout() {
+                return Err(EINVAL);
+            }
+            Ok(crate::ip::Packet {
+                ip: p.ip,
+                #[cfg(test)]
+                traffic_class: p.traffic_class,
+                protocol: p.protocol,
+                payload: p.payload,
+            })
+        }
+        _ => Err(EINVAL),
+    }
+}
 // Injection admits only the ICMP feedback understood by production input_ip.
 // Keep parse_frame TCP-only: its callers consume the payload as TCP.
 pub(crate) fn validate_injection(bytes: &[u8]) -> Result<()> {
-    if bytes.first().is_some_and(|b| b >> 4 == 4) {
-        parse_ipv4(bytes)?;
-    }
-    let p = crate::ip::parse(bytes).map_err(|_| EINVAL)?;
+    let p = parse_ip(bytes)?;
     if p.protocol == 6 {
-        return parse_frame(bytes).map(|_| ());
+        ntcp::wire::parse(p.ip, p.payload).map_err(|_| EINVAL)?;
+        return Ok(());
     }
     if p.protocol != if p.ip.source.is_ipv4() { 1 } else { 58 } {
         return Err(unsupported("packet: unsupported IP protocol"));
@@ -371,33 +389,12 @@ pub(crate) fn validate_injection(bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 pub(crate) fn parse_frame(bytes: &[u8]) -> Result<crate::ip::Packet<'_>> {
-    if bytes.first().is_some_and(|b| b >> 4 == 4) {
-        parse_ipv4(bytes)?;
-    }
-    let p = crate::ip::parse(bytes).map_err(|_| EINVAL)?;
-    if p.ip.source.is_ipv4() {
-        parse_ipv4(bytes)?;
-    }
+    let p = parse_ip(bytes)?;
     if p.protocol != 6 {
         return Err(unsupported("packet: only TCP"));
     }
     ntcp::wire::parse(p.ip, p.payload).map_err(|_| EINVAL)?;
     Ok(p)
-}
-fn parse_ipv4(bytes: &[u8]) -> Result<ntcp_ip::Packet<'_>> {
-    if bytes.len() < 20 {
-        return Err(EINVAL);
-    }
-    if bytes[0] >> 4 != 4 {
-        return Err(unsupported("packet: only IPv4"));
-    }
-    if bytes[0] & 15 != 5 {
-        return Err(unsupported("IPv4 options"));
-    }
-    if u16::from_be_bytes([bytes[6], bytes[7]]) & 0xbfff != 0 {
-        return Err(unsupported("IPv4 fragmentation/reserved flag"));
-    }
-    ntcp_ip::parse(bytes, false).map_err(|_| EINVAL)
 }
 
 pub(crate) fn notsent_lowat(profile: Profile) -> u32 {
@@ -454,8 +451,7 @@ mod setup_profile_tests {
             ("ecn", 1),
             ("immediate-ack", 2),
             ("budget128m", 3),
-            ("prealloc3", 4),
-            ("early-response", 5),
+            ("early-response", 4),
         ] {
             let p = selected(&format!(",{token}"));
             assert_eq!(
@@ -473,8 +469,7 @@ mod setup_profile_tests {
                     changed.connection.adaptive_ack = c.adaptive_ack;
                 }
                 3 => changed.max_buffer_bytes = base.max_buffer_bytes,
-                4 => changed.preallocate_connections = 1,
-                5 => changed.connection.fast_open_early_response = false,
+                4 => changed.connection.fast_open_early_response = false,
                 _ => unreachable!(),
             }
             assert_eq!(format!("{changed:?}"), format!("{base:?}"), "{token}");
@@ -554,10 +549,7 @@ mod setup_profile_tests {
                     );
                     actual.max_buffer_bytes = baseline.max_buffer_bytes;
                 }
-                "prealloc3" => {
-                    assert_eq!(actual.preallocate_connections, 3);
-                    actual.preallocate_connections = 1;
-                }
+                "prealloc3" => assert_eq!(actual.preallocate_connections, 1),
                 "immediate-ack" => {
                     assert_eq!(c.delayed_ack_us, 0);
                     assert!(!c.adaptive_ack);
@@ -757,7 +749,7 @@ mod setup_profile_tests {
     #[test]
     fn fast_open_budget_admits_connections_by_their_open_charge() {
         let config = config(selected(",budget224m,prealloc3"));
-        assert_eq!(config.preallocate_connections, 3);
+        assert_eq!(config.preallocate_connections, 1);
         let budget = config.max_buffer_bytes;
         let slots = config.max_connections;
         let mut endpoint = ntcp::Endpoint::new(config, [42; 32], 0, |_| true).unwrap();
@@ -829,7 +821,7 @@ mod setup_profile_tests {
     #[test]
     fn fast_open_preallocated_constructor_failure_preserves_charge() {
         let mut config = config(selected(",budget224m,prealloc3"));
-        assert_eq!(config.preallocate_connections, 3);
+        config.preallocate_connections = 3;
         let attempts = config.preallocate_connections + 1;
         config.connection.mss = 0;
         let mut endpoint = ntcp::Endpoint::new(config, [42; 32], 0, |_| true).unwrap();
@@ -860,7 +852,7 @@ mod early_response_pool_tests {
         let (_, selected) =
             profile("upstream,local=192.0.2.1,budget224m,prealloc4,early-response").unwrap();
         let config = config(selected);
-        assert_eq!(config.preallocate_connections, 4);
+        assert_eq!(config.preallocate_connections, 1);
         assert_eq!(config.max_buffer_bytes, 224 * 1024 * 1024);
         assert!(config.connection.fast_open_early_response);
         assert_eq!(

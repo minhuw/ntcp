@@ -143,72 +143,62 @@ impl Owner {
         // A link-local local or peer address leaves only on its zone's link.
         let scoped = ntcp::ScopedTuple::new(ntcp::Tuple { local, remote }, zone.map(|z| z.link))
             .ok_or(EINVAL)?;
-        let options = self.sockets[&id].clone();
-        if let Some(authority) = options.receive_authority {
+        let (receive_authority, send_capacity, receive_capacity, user_mss, wire_tos, wire_discover, zerocopy, cookie, policy, deferred_local, deferred_peer) = {
+            let s = &self.sockets[&id];
+            (
+                s.receive_authority,
+                s.send_capacity,
+                s.receive_capacity,
+                s.user_mss,
+                s.wire_tos(self.local),
+                s.wire_discover(self.local),
+                s.zerocopy,
+                s.server_cookie_for(remote),
+                s.client_policy_for(remote, self.socket_policy.fast_open_client_policy),
+                s.local,
+                s.deferred_peer,
+            )
+        };
+        if let Some(authority) = receive_authority {
             self.endpoint
                 .validate_fast_open_receive_authority(authority, local.ip())
                 .map_err(engine)?;
         }
         let open = ntcp::ActiveOpenOptions {
-            send_capacity: options.send_capacity,
-            receive_capacity: options.receive_capacity,
-            user_mss: options.user_mss,
+            send_capacity,
+            receive_capacity,
+            user_mss,
         };
         self.collect_paths()?;
         let now = self.clock()?;
         let managed = ntcp::ManagedOpenOptions {
             transport: open,
-            dscp: options.wire_tos(self.local) >> 2,
+            dscp: wire_tos >> 2,
             ipv4_options: ntcp::OutgoingIpv4Options::default(),
             registration: None,
-            receive_authority: options.receive_authority,
+            receive_authority,
         };
-        let cookie = options.server_cookie_for(remote);
-        let policy = options.client_policy_for(remote, self.socket_policy.fast_open_client_policy);
+        let host = self.host.as_mut().expect("host attached");
         let (cid, accepted) = if let Some(initial) = initial {
             self.endpoint.enable_fast_open().map_err(engine)?;
-            if let Some(host) = &mut self.host {
-                self.endpoint
-                    .connect_fast_open_scoped_with_path_provider(
-                        now, scoped, initial, managed, cookie, policy, host,
-                    )
-                    .map_err(managed_error)?
-            } else {
-                self.endpoint
-                    .connect_fast_open_with_receive_authority(
-                        now,
-                        local,
-                        remote,
-                        initial,
-                        open,
-                        cookie,
-                        policy,
-                        options.receive_authority,
-                    )
-                    .map_err(engine)?
-            }
+            self.endpoint
+                .connect_fast_open_scoped_with_path_provider(
+                    now, scoped, initial, managed, cookie, policy, host,
+                )
+                .map_err(managed_error)?
         } else {
-            let cid = if let Some(host) = &mut self.host {
-                self.endpoint
-                    .connect_scoped_with_path_provider(now, scoped, managed, host)
-                    .map_err(managed_error)?
-            } else {
-                self.endpoint
-                    .connect_with_receive_authority(
-                        now,
-                        local,
-                        remote,
-                        open,
-                        options.receive_authority,
-                    )
-                    .map_err(engine)?
-            };
+            let cid = self
+                .endpoint
+                .connect_scoped_with_path_provider(now, scoped, managed, host)
+                .map_err(managed_error)?;
             (cid, 0)
         };
-        if let Err(e) = self
-            .lock_buffers(cid, &options)
-            .and_then(|()| self.apply_options(cid, &options))
-        {
+        let apply = {
+            let s = &self.sockets[&id];
+            lock_buffers(&mut self.endpoint, cid, s)
+                .and_then(|()| apply_options(&mut self.endpoint, self.local, cid, s))
+        };
+        if let Err(e) = apply {
             // Serialized factory: no input or output can have observed this
             // active generation. Cancel it without leaving a retained slot.
             self.endpoint.cancel_unsubmitted_open(cid).map_err(engine)?;
@@ -218,15 +208,11 @@ impl Owner {
         // Publish the new attempt only after all pre-output options succeeded.
         self.sockets.get_mut(&id).unwrap().terminal_transport = None;
         self.sockets.get_mut(&id).unwrap().soft_error = 0;
-        self.push_connection_options((
+        self.push_connection_options(
             cid,
-            options.wire_tos(self.local),
-            options.wire_discover(self.local),
-            Some(options.zerocopy),
-            local,
-            binding,
-        ));
-        if let (Some(deferred), Some(peer)) = (options.local, options.deferred_peer) {
+            (wire_tos, wire_discover, Some(zerocopy), local, binding),
+        );
+        if let (Some(deferred), Some(peer)) = (deferred_local, deferred_peer) {
             self.port_index.defer((deferred, peer), false);
         }
         self.set_local(id, local, binding);

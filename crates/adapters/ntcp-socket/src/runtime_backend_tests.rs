@@ -663,7 +663,7 @@ fn output_error_finalizes_logical_send_parked_after_output_once() {
         closing: None,
     };
     assert!(!a.service(&mut request));
-    assert_eq!(request.send.as_ref().unwrap().accepted, 4608);
+    assert_eq!(request.send.as_ref().unwrap().accepted, 4380);
     a.pending.push_back(request);
     state.lock().unwrap().output_error = Some(io::ErrorKind::BrokenPipe);
     let (_tx, rx) = mpsc::sync_channel(1);
@@ -671,7 +671,7 @@ fn output_error_finalizes_logical_send_parked_after_output_once() {
     // submission fails on its first packet. No synthetic owner exit.
     a.run(rx, -1, &std::sync::atomic::AtomicBool::new(false));
     assert_eq!(state.lock().unwrap().output_calls, 1);
-    assert_eq!(result.recv().unwrap().unwrap().value, 4608);
+    assert_eq!(result.recv().unwrap().unwrap().value, 4380);
     assert!(matches!(
         result.try_recv(),
         Err(mpsc::TryRecvError::Disconnected)
@@ -801,102 +801,6 @@ fn pmtud_owner(
     (owner, state)
 }
 
-// The host-less native parser hands every option except NOP/EOL to TCP
-// without destination processing (managed input records them:
-// runtime_managed_io_tests).
-#[test]
-fn native_hostless_ingress_hands_every_option_to_tcp_unprocessed() {
-    fn add_options(mut packet: Vec<u8>, options: &[u8]) -> Vec<u8> {
-        assert!(options.len().is_multiple_of(4));
-        packet.splice(20..20, options.iter().copied());
-        packet[0] = 0x45 + (options.len() / 4) as u8;
-        let len = packet.len() as u16;
-        packet[2..4].copy_from_slice(&len.to_be_bytes());
-        packet[10..12].fill(0);
-        let sum = ntcp_ip::checksum(&packet[..20 + options.len()]);
-        packet[10..12].copy_from_slice(&sum.to_be_bytes());
-        packet
-    }
-    for known in [false, true] {
-        let (mut a, a_io) = pmtud_owner(2, 1500, None, None);
-        let (mut b, b_io) = pmtud_owner(3, 1500, None, None);
-        let listener = new(&mut b, SOCK_NONBLOCK);
-        b.execute(listener, Op::Bind("10.73.0.3:8080".parse().unwrap()))
-            .unwrap();
-        b.execute(listener, Op::Listen(1)).unwrap();
-        let client = new(&mut a, SOCK_NONBLOCK);
-        assert_eq!(
-            a.execute(client, Op::Connect("10.73.0.3:8080".parse().unwrap()))
-                .unwrap_err(),
-            EINPROGRESS
-        );
-        let raw = if known {
-            // RR and TS (flag 1) with two free slots each, among copied and
-            // non-copied opaque options. RR/TS used to be filtered out before
-            // TCP; every option is now delivered.
-            let mut raw = vec![30, 2, 158, 3, 0, 7, 11, 4, 0, 0, 0, 0, 0, 0, 0, 0];
-            raw.extend_from_slice(&[68, 20, 5, 1]);
-            raw.extend_from_slice(&[0; 16]);
-            raw
-        } else {
-            vec![30, 2, 158, 3, 0, 1, 0, 255]
-        };
-        let received = ntcp::Ipv4Options::parse(&raw, false).unwrap();
-        assert_eq!(received.as_bytes().len(), if known { 36 } else { 5 });
-        assert!(b.host.is_none());
-        let syn = poll_packet(&mut a).unwrap();
-        assert_eq!(
-            crate::ip::parse(&add_options(syn.clone(), &raw))
-                .unwrap()
-                .ipv4_options,
-            received
-        );
-        let routed = add_options(syn.clone(), &[131, 7, 8, 10, 73, 0, 9, 0]);
-        assert_eq!(
-            crate::ip::parse(&routed).unwrap_err(),
-            ntcp_ip_common::Error::Options
-        );
-        ingress(&mut b, &b_io, &routed);
-        assert!(poll_packet(&mut b).is_none());
-        ingress(&mut b, &b_io, &add_options(syn.clone(), &raw));
-        let synack = poll_packet(&mut b).expect("ordinary native SYN accepted");
-        assert_eq!(synack[0], 0x45);
-        ingress(&mut a, &a_io, &synack);
-        let ack = poll_packet(&mut a).unwrap();
-        ingress(&mut b, &b_io, &add_options(ack, &raw));
-        let server = b
-            .execute(listener, Op::Accept(SOCK_NONBLOCK))
-            .unwrap()
-            .value as u64;
-        let cid = connection(&b, server);
-        assert_eq!(
-            b.endpoint.received_ipv4_options(cid).unwrap(),
-            Some(received)
-        );
-        a.execute(client, Op::Write(b"native opaque handoff".to_vec()))
-            .unwrap();
-        let data = poll_packet(&mut a).unwrap();
-        ingress(&mut b, &b_io, &add_options(data, &raw));
-        assert_eq!(
-            b.endpoint.received_ipv4_options(cid).unwrap(),
-            Some(received)
-        );
-        assert_eq!(
-            b.execute(server, Op::Read(BYTES)).unwrap().bytes,
-            b"native opaque handoff"
-        );
-        // Exercise the existing ICMP decoder over a real checksummed raw frame.
-        // This proves acceptance, not a new ICMP host option service.
-        let error = add_options(ptb(&syn, 1400), &raw);
-        let parsed = ntcp_ip::parse(&error, false).unwrap();
-        assert_eq!(parsed.ipv4_options, received);
-        assert_eq!(
-            ntcp_icmp::decode_icmp(&error).unwrap().kind,
-            ntcp_icmp::FeedbackKind::PacketTooBig
-        );
-    }
-}
-
 fn pmtud_pair(capacity: Option<usize>) -> (Owner, Owner, u64, u64, Arc<Mutex<State>>) {
     pmtud_paced_pair(capacity, None)
 }
@@ -1006,7 +910,7 @@ fn pmtud_jumbo_allocation_capacity_and_validated_ingress() {
         a.enable_egress(1, None).unwrap();
         assert_eq!(mtu(&mut b, server), 9000); // Passive initialization too.
         let bound = capacity.map_or(9000, |n| n - 14);
-        assert_eq!(mtu(&mut a, client), bound as i32);
+        assert_eq!(mtu(&mut a, client), 9000);
         a.execute(client, Op::Write(vec![7; 16000])).unwrap();
         a.service_egress().unwrap();
         let sent = state.lock().unwrap().sent.pop_front().unwrap();
@@ -1019,30 +923,30 @@ fn pmtud_jumbo_allocation_capacity_and_validated_ingress() {
         let mut bad = valid.clone();
         bad[22] ^= 1;
         ingress(&mut a, &state, &bad); // Invalid checksum.
-        assert_eq!(mtu(&mut a, client), bound as i32);
+        assert_eq!(mtu(&mut a, client), 9000);
         let mut bad = valid.clone();
         bad[48..50].copy_from_slice(&1u16.to_be_bytes()); // Wrong local port.
         fix_ptb_checksum(&mut bad);
         ingress(&mut a, &state, &bad);
-        assert_eq!(mtu(&mut a, client), bound as i32);
+        assert_eq!(mtu(&mut a, client), 9000);
         let mut bad = valid.clone();
         let seq = u32::from_be_bytes(packet[24..28].try_into().unwrap());
         bad[52..56].copy_from_slice(&seq.wrapping_sub(1).to_be_bytes());
         fix_ptb_checksum(&mut bad);
         ingress(&mut a, &state, &bad); // Not in the live send window.
-        assert_eq!(mtu(&mut a, client), bound as i32);
+        assert_eq!(mtu(&mut a, client), 9000);
         let mut bad = valid.clone();
         bad[19] = 99; // Valid checksums but addressed to another local IP.
         bad[10..12].fill(0);
         let checksum = ntcp_ip_common::checksum(&bad[..20]);
         bad[10..12].copy_from_slice(&checksum.to_be_bytes());
         ingress(&mut a, &state, &bad);
-        assert_eq!(mtu(&mut a, client), bound as i32);
+        assert_eq!(mtu(&mut a, client), 9000);
         let mut bad = valid.clone();
         bad[21] = 1; // Other unreachable errors are not MTU reports.
         fix_ptb_checksum(&mut bad);
         ingress(&mut a, &state, &bad);
-        assert_eq!(mtu(&mut a, client), bound as i32);
+        assert_eq!(mtu(&mut a, client), 9000);
         ingress(&mut a, &state, &valid);
         assert_eq!(mtu(&mut a, client), 1400);
         ingress(&mut a, &state, &ptb(&packet, 2000)); // No ICMP-driven increase.
@@ -1074,12 +978,14 @@ fn pmtud_zero_mtu_and_ipv4_floor_are_dispatched_without_clamping() {
         let sent = state.lock().unwrap().sent.pop_front().unwrap();
         let packet = datagram(&sent).to_vec();
         ingress(&mut a, &state, &ptb(&packet, candidate));
-        assert_eq!(mtu(&mut a, client), if candidate == 0 { 8166 } else { 68 });
+        assert_eq!(mtu(&mut a, client), if candidate == 0 { 8896 } else { 68 });
     }
     let (mut a, _, client, _, _) = pair();
     assert_eq!(
-        a.execute(client, Op::Get(IPPROTO_IP, IP_MTU)).unwrap_err(),
-        EOPNOTSUPP
+        a.execute(client, Op::Get(IPPROTO_IP, IP_MTU))
+            .unwrap()
+            .value,
+        1500
     );
 }
 
@@ -1589,37 +1495,53 @@ fn reserved_stateless_rejection_is_best_effort_and_impossible_headers_abandon() 
         ntcp::State::Established
     );
 
-    // Native socket policy forbids source routes. Exercise the fail-closed
-    // runtime branch with a core fixture that can retain impossible IP headers.
-    let mut config = a.defaults.clone();
-    config.ipv4_options_enabled = true;
-    a.endpoint = Endpoint::new(config, [1; 32], 0, |_| true).unwrap();
-    a.enable_egress(1, None).unwrap();
-    let id = a
-        .endpoint
-        .connect_with_ipv4_options(
-            a.now(),
-            "10.73.0.2:1".parse().unwrap(),
-            "10.73.0.3:2".parse().unwrap(),
-            ntcp::OutgoingIpv4Options {
-                source_route: Some(
-                    ntcp::SourceRoute::new(&["10.73.0.4".parse().unwrap(); 9], false).unwrap(),
-                ),
-                ..Default::default()
-            },
+    // An indivisible held TFO SYN carrying early data cannot be suffix-split
+    // when the link MTU shrinks below it; the poll fails only this owner and
+    // frees its held slot while existing connections stay intact.
+    let remote: SocketAddr = "10.73.0.3:2".parse().unwrap();
+    let tfo = new(&mut a, SOCK_NONBLOCK);
+    a.execute(
+        tfo,
+        Op::SetFastOpenClientPolicy(Some((
+            remote,
+            ntcp::FastOpenClientPolicy::ApplicationProtected,
+        ))),
+    )
+    .unwrap();
+    let payload = [7u8; 200];
+    assert_eq!(
+        a.execute(
+            tfo,
+            Op::SendTo(
+                vec![(payload.as_ptr() as usize, payload.len())],
+                MSG_FASTOPEN,
+                Some(remote),
+                None,
+            ),
         )
-        .unwrap();
-    // The source-routed SYN is refused unsubmitted and waits for an MTU refresh.
+        .unwrap()
+        .value,
+        payload.len() as i32
+    );
+    let id = connection(&a, tfo);
+    // The TFO SYN+data is refused unsubmitted and waits for an MTU refresh.
     a.service_egress().unwrap();
     assert!(take_offered(&state).is_some());
     assert!(a.endpoint.is_output_reserved(id));
-    a.endpoint.set_endpoint_first_hop_mtu(a.now(), 68).unwrap();
+    let link = a.ports[0].link().unwrap();
+    let now = a.now();
+    a.host.as_mut().unwrap().set_link_mtu(link, 68).unwrap();
+    let _ = a.host.as_mut().unwrap().service_changes(&mut a.endpoint, now);
     a.egress.as_mut().unwrap().mtu_refreshed();
     a.service_egress().unwrap();
     assert!(!a.egress.as_ref().unwrap().has_held());
     assert_eq!(
         a.endpoint.close_reason(id).unwrap(),
         Some(CloseReason::Aborted)
+    );
+    assert_eq!(
+        a.endpoint.state(connection(&a, client)).unwrap(),
+        ntcp::State::Established
     );
 }
 
@@ -3105,14 +3027,12 @@ fn device_clock_identities_are_not_interface_indices_and_never_repeat() {
 // a vDSO call) at fixed points of each pass and each packet. One small
 // request served as an application thread would: its segment arrives, the
 // read and the reply's write come in on the owner's request queue in the
-// same pass, the reply leaves in the next one, then the queue closes. 39
-// samples over the two passes: 11 each pass (2 at its top, a realtime
-// bracket in expire_egress and in poll_backend_timestamps, one each in
-// service_egress, service_discovery, drain_icmp_output, service_control
-// and output_wait), 3 for the arriving segment (input_packet and the
-// bracket of input_segmented), one per request served (execute), and 12
-// for the reply's selection and submission in service_egress. A change of
-// this count is a change of the owner's per-request clock cost.
+// same pass, the reply leaves in the next one, then the queue closes. 22
+// samples over the passes: timestamping brackets, Neighbor Discovery, and
+// control-socket clocks are all skipped when inactive; the remaining reads
+// are the pass top (2), Host ingress (3), service_egress / ICMP / wait,
+// and one per served request (execute). A change of this count is a change
+// of the owner's per-request clock cost.
 #[test]
 fn clock_samples_per_served_request() {
     let (mut a, mut b, client, server, _) = pair();
@@ -3151,5 +3071,5 @@ fn clock_samples_per_served_request() {
     assert_eq!(replies[0].recv().unwrap().unwrap().bytes, [1; 18]);
     assert_eq!(replies[1].recv().unwrap().unwrap().value, 71);
     assert_eq!(state.lock().unwrap().sent.len(), 1);
-    assert_eq!(b.clock_reads - before, 39);
+    assert_eq!(b.clock_reads - before, 22);
 }

@@ -93,6 +93,14 @@ fn logical_large_iov_tiny_buffer_progress_single_timestamp_and_zerocopy() {
     }
     assert!(finished);
     assert_eq!(rx.recv().unwrap().unwrap().value, bytes.len() as i32);
+    // The final sub-MSS write carried MSG_MORE with nothing in flight; advance
+    // the sender's cork timer so those trailing bytes depart.
+    a.advance_clock(210_000);
+    a.endpoint.on_timeout(a.now(), BUDGET).unwrap();
+    advance(&mut a, &mut b);
+    while let Ok(reply) = b.execute(server, Op::Read(BYTES)) {
+        received.extend(reply.bytes);
+    }
     assert_eq!(received, bytes);
     advance(&mut a, &mut b);
     let records = timestamp_records(&a, client);
@@ -147,7 +155,7 @@ fn logical_partial_timeout_retains_observed_last_byte_and_original_deadline() {
     request.deadline = Some(deadline);
     assert!(!a.service(&mut request));
     let n = request.send.as_ref().unwrap().accepted;
-    assert_eq!(n, 4608);
+    assert_eq!(n, 4380);
     advance(&mut a, &mut b); // The tentative target has now been scheduled/sent/ACKed.
     assert!(a.sockets[&client].completions.is_empty());
     assert_eq!(request.deadline, Some(deadline));
@@ -184,13 +192,14 @@ fn logical_fault_prefix_capacity_lowat_and_nonblocking_short_return() {
         )
         .unwrap()
         .value;
-    assert_eq!(n, BYTES as i32);
+    const SPACE: usize = 44 * 1460;
+    assert_eq!(n, SPACE as i32);
     assert_eq!(
         a.execute(client, Op::Send(vec![(1, 1)], 0)).unwrap_err(),
         EAGAIN
     );
     advance(&mut a, &mut b);
-    assert_eq!(read_exactly(&mut a, &mut b, server, BYTES).len(), BYTES);
+    assert_eq!(read_exactly(&mut a, &mut b, server, SPACE).len(), SPACE);
     advance(&mut a, &mut b);
     assert_eq!(
         a.execute(
@@ -221,7 +230,7 @@ fn logical_later_epipe_and_close_return_prefix_without_replay() {
             a.execute(client, Op::Shutdown(SHUT_WR)).unwrap();
             assert!(a.service(&mut request));
         }
-        assert_eq!(rx.recv().unwrap().unwrap().value, BYTES as i32);
+        assert_eq!(rx.recv().unwrap().unwrap().value, (44 * 1460) as i32);
     }
 }
 #[test]
@@ -282,10 +291,11 @@ fn logical_large_per_send_override_and_shared_nonblock_change() {
     let (mut request, rx) = logical_request(
         &mut a,
         client,
-        Op::SendTimestamp(
+        Op::SendTo(
             vec![(bytes.as_ptr() as usize, bytes.len())],
             0,
-            ts::TX_SCHED | ts::TX_SOFTWARE,
+            None,
+            Some(ts::TX_SCHED | ts::TX_SOFTWARE),
         ),
     );
     assert!(!a.service(&mut request));
@@ -318,7 +328,7 @@ fn logical_owner_stop_returns_accepted_prefix() {
     a.enable_egress(1, None).unwrap();
     let (_tx, rx) = mpsc::sync_channel(1);
     a.run(rx, -1, &std::sync::atomic::AtomicBool::new(true));
-    assert_eq!(result.recv().unwrap().unwrap().value, BYTES as i32);
+    assert_eq!(result.recv().unwrap().unwrap().value, (44 * 1460) as i32);
 }
 
 #[test]
@@ -362,21 +372,22 @@ fn logical_later_copy_fault_preserves_only_prior_admitted_chunk_and_metadata() {
             };
             let (mut request, reply) =
                 logical_request(&mut a, client, Op::Send(sources, MSG_ZEROCOPY | MSG_EOR));
+            const SPACE: usize = 44 * 1460;
             assert!(!a.service(&mut request));
-            assert_eq!(request.send.as_ref().unwrap().accepted, BYTES);
+            assert_eq!(request.send.as_ref().unwrap().accepted, SPACE);
             let cookie = a.timestamp_cookie;
             advance(&mut a, &mut b);
-            assert_eq!(read_exactly(&mut a, &mut b, server, BYTES), vec![35; BYTES]);
+            assert_eq!(read_exactly(&mut a, &mut b, server, SPACE), vec![35; SPACE]);
             advance(&mut a, &mut b);
             assert!(a.sockets[&client].completions.is_empty());
             assert!(a.service(&mut request));
-            assert_eq!(reply.recv().unwrap().unwrap().value, BYTES as i32);
+            assert_eq!(reply.recv().unwrap().unwrap().value, SPACE as i32);
             assert_eq!(a.timestamp_cookie, cookie);
             advance(&mut a, &mut b);
             assert_eq!(b.execute(server, Op::Read(BYTES)).unwrap_err(), EAGAIN);
             let records = timestamp_records(&a, client);
             assert_eq!(records.len(), 3);
-            assert!(records.iter().all(|r| r.1 == BYTES as u32 - 1));
+            assert!(records.iter().all(|r| r.1 == SPACE as u32 - 1));
             assert_eq!(
                 a.sockets[&client]
                     .completions
@@ -420,39 +431,30 @@ fn logical_option_change_preserves_deferred_completion_reservations() {
     let progress = a.endpoint.send_progress(cid).unwrap();
     let charge = a.timestamp_charge();
     let capacity = a.sockets[&client].completions.capacity();
-    // Queue and pending clones allocate first. Fail restoration of empty
-    // observations, then the joint queue, leaving the original untouched.
-    for after in [2, 3] {
-        assert_eq!(
-            timestamp_allocator::fail_after(after, || a
-                .execute(client, Op::Set(IPPROTO_TCP, TCP_INQ, 1)))
-            .unwrap_err(),
-            ENOBUFS
-        );
-        assert!(!a.sockets[&client].inq);
-        assert_eq!(a.sockets[&client].completions.len(), 1);
-        assert_eq!(a.sockets[&client].completions[0].range(), Some((10, 10)));
-        assert_eq!(a.timestamp_charge(), charge);
-        assert_eq!(a.sockets[&client].completions.capacity(), capacity);
-        assert_eq!(a.sockets[&client].timestamps.reserved(), 3);
-        assert_eq!(a.sockets[&client].zc_reserved, 1);
-        assert_eq!(a.endpoint.send_progress(cid).unwrap(), progress);
-    }
-    a.execute(client, Op::Set(IPPROTO_TCP, TCP_INQ, 1)).unwrap();
+    // In-place option updates perform zero allocations and keep every
+    // deferred completion reservation and pending observation intact.
+    timestamp_allocator::failing(|| a.execute(client, Op::Set(IPPROTO_TCP, TCP_INQ, 1))).unwrap();
+    assert!(a.sockets[&client].inq);
+    assert_eq!(a.sockets[&client].completions.len(), 1);
+    assert_eq!(a.sockets[&client].completions[0].range(), Some((10, 10)));
+    assert_eq!(a.timestamp_charge(), charge);
+    assert_eq!(a.sockets[&client].completions.capacity(), capacity);
+    assert_eq!(a.sockets[&client].timestamps.reserved(), 3);
+    assert_eq!(a.sockets[&client].zc_reserved, 1);
+    assert_eq!(a.endpoint.send_progress(cid).unwrap(), progress);
     assert!(a.sockets[&client].completions.capacity() >= 5);
     // Timestamp options mutate in place and must preserve the same reservations.
     timestamp_set(&mut a, client, flags);
     let capacity = a.sockets[&client].completions.capacity();
     assert_eq!(a.timestamp_charge(), charge);
     advance(&mut a, &mut b);
-    // Also restore a partially filled observation vector, whose clone has len
-    // capacity rather than the four slots reserved before acceptance.
+    // Option updates while observations are buffered also allocate nothing.
     let charge = a.timestamp_charge();
-    a.execute(client, Op::Set(IPPROTO_TCP, TCP_INQ, 0)).unwrap();
+    timestamp_allocator::failing(|| a.execute(client, Op::Set(IPPROTO_TCP, TCP_INQ, 0))).unwrap();
     assert_eq!(a.timestamp_charge(), charge);
     let mut send = request.send.take().unwrap();
     let result = timestamp_allocator::failing(|| a.finish_send(client, &mut send, Err(EAGAIN)));
-    assert_eq!(result.unwrap().value, 4608);
+    assert_eq!(result.unwrap().value, 4380);
     assert_eq!(timestamp_records(&a, client).len(), 3);
     drop(reply);
     assert_eq!(a.sockets[&client].completions.capacity(), capacity);
@@ -484,14 +486,14 @@ fn logical_zero_progress_backpressure_counts_byte_capacity_not_lowat() {
         a.execute(client, Op::Set(IPPROTO_TCP, TCP_NODELAY, 1))
             .unwrap();
         if lowat {
-            a.execute(client, Op::Set(IPPROTO_TCP, TCP_NOTSENT_LOWAT, 4608))
+            a.execute(client, Op::Set(IPPROTO_TCP, TCP_NOTSENT_LOWAT, 4380))
                 .unwrap();
             // LOWAT blocks first, but subsequently filling exactly must not
             // retroactively turn that LOWAT-only rejection into NOSPACE.
             a.execute(client, Op::Set(SOL_SOCKET, SO_SNDBUF, 4608))
                 .unwrap();
         }
-        let bytes = vec![1; 4608];
+        let bytes = vec![1; 4380];
         assert_eq!(
             a.execute(
                 client,
@@ -499,7 +501,7 @@ fn logical_zero_progress_backpressure_counts_byte_capacity_not_lowat() {
             )
             .unwrap()
             .value,
-            4608
+            4380
         );
         assert_eq!(
             a.execute(client, Op::Send(vec![(1, 1)], MSG_MORE | MSG_EOR))
@@ -526,7 +528,7 @@ fn logical_zero_progress_backpressure_counts_byte_capacity_not_lowat() {
                 )
                 .unwrap()
                 .value,
-                4608
+                4380
             );
         }
         let mut packet = [0; 1480];

@@ -133,7 +133,7 @@ fn timestamp_runtime_partial_failed_zero_per_send_and_budget() {
     let data = [9u8; 3];
     a.execute(
         client,
-        Op::SendTimestamp(vec![(data.as_ptr() as usize, 3)], 0, ts::TX_SCHED),
+        Op::SendTo(vec![(data.as_ptr() as usize, 3)], 0, None, Some(ts::TX_SCHED)),
     )
     .unwrap();
     pump(&mut a, &mut b);
@@ -145,7 +145,7 @@ fn timestamp_runtime_partial_failed_zero_per_send_and_budget() {
         Some((1, n + 2))
     );
     assert_eq!(
-        a.execute(client, Op::SendTimestamp(vec![], 0, ts::SOFTWARE))
+        a.execute(client, Op::SendTo(vec![], 0, None, Some(ts::SOFTWARE)))
             .unwrap_err(),
         EINVAL
     );

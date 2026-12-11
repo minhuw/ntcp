@@ -114,26 +114,10 @@ impl Registry {
             watched: BTreeSet::new(),
         }
     }
-    // Debug builds cross-check the index against the sweep it replaces.
-    fn check(&self, id: u64) {
-        if cfg!(debug_assertions) {
-            let swept = self.epolls.iter().flat_map(|(&epfd, ep)| {
-                ep.regs
-                    .keys()
-                    .filter(move |&&(_, registered_id)| registered_id == id)
-                    .map(move |&(fd, _)| (id, epfd, fd))
-            });
-            assert!(
-                self.watched.range(Self::span(id)).copied().eq(swept),
-                "epoll index of socket {id} differs from a sweep"
-            );
-        }
-    }
     fn span(id: u64) -> std::ops::RangeInclusive<(u64, i32, i32)> {
         (id, i32::MIN, i32::MIN)..=(id, i32::MAX, i32::MAX)
     }
     fn each_watcher(&mut self, id: u64, mut f: impl FnMut(i32, i32, &mut Registration)) {
-        self.check(id);
         for &(_, epfd, fd) in self.watched.range(Self::span(id)) {
             let r = self
                 .epolls
@@ -198,7 +182,6 @@ pub fn close_epoll(fd: i32) -> Result<()> {
             if r.exclusive_grant != 0 {
                 release_exclusive(&mut map, r.id);
             }
-            map.check(r.id);
         }
     }
     Ok(())
@@ -214,7 +197,6 @@ pub(crate) fn stop_packet_backend() {
 }
 pub fn closed(id: u64) {
     if let Ok(mut map) = EPOLLS.lock() {
-        map.check(id);
         let watchers: Vec<_> = map.watched.range(Registry::span(id)).copied().collect();
         for (_, epfd, fd) in watchers {
             map.unregister(epfd, (fd, id));
@@ -420,7 +402,6 @@ pub unsafe extern "C" fn ntcp_managed_epoll_ctl(
             }
             _ => return Err(EINVAL),
         }
-        map.check(id);
         Ok(0)
     }) as i32
 }

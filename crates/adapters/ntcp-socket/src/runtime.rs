@@ -160,7 +160,6 @@ pub enum Op {
         flags: i32,
     },
     UrgentRemaining,
-    SendTimestamp(Vec<(usize, usize)>, i32, u32),
     RxTimestamp(usize),
     ErrorQueueTo(usize),
     Transport(i32),
@@ -514,7 +513,6 @@ enum Handle {
     Listener(ListenerId),
     Connection(ConnectionId),
 }
-#[derive(Clone)]
 struct Socket {
     domain: i32,
     v6only: bool,
@@ -597,8 +595,6 @@ struct Socket {
     completion_charge: usize,
     // This socket's share of Owner::timestamp_total at its last settle.
     timestamp_charged: usize,
-    // Its links in the socket lists (`Owner::lists`).
-    lists: [Links; LISTS],
 }
 impl Socket {
     fn server_cookie_for(&self, remote: SocketAddr) -> Option<FastOpenCookie> {
@@ -686,7 +682,6 @@ impl Socket {
             timestamps: TimestampState::default(),
             completion_charge: 0,
             timestamp_charged: 0,
-            lists: [Links::default(); LISTS],
         }
     }
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.8
@@ -731,149 +726,10 @@ fn reclaimed_since(
         .then(|| endpoint.reclaimed_since(since))
         .flatten()
 }
-// Metadata the owner keeps per connection beside the endpoint, each entry
-// starting with its connection: in arrival order, found through an index
-// by connection, and removed by moving the last entry into its place
-// (`Vec::swap_remove`), as Linux reaches a socket's state from the socket.
-#[derive(Clone, Debug)]
-struct ByConnection<T> {
-    entries: Vec<T>,
-    index: HashMap<ConnectionId, usize>,
-}
-trait Keyed {
-    fn key(&self) -> ConnectionId;
-}
-impl Keyed for ConnectionOptions {
-    fn key(&self) -> ConnectionId {
-        self.0
-    }
-}
-impl Keyed for ChildOptionsSnapshot {
-    fn key(&self) -> ConnectionId {
-        self.0
-    }
-}
-impl Keyed for (ConnectionId, crate::timestamping::Options) {
-    fn key(&self) -> ConnectionId {
-        self.0
-    }
-}
-impl<T> Default for ByConnection<T> {
-    fn default() -> Self {
-        Self {
-            entries: Vec::new(),
-            index: HashMap::new(),
-        }
-    }
-}
-impl<T: Keyed> ByConnection<T> {
-    fn push(&mut self, entry: T) {
-        let previous = self.index.insert(entry.key(), self.entries.len());
-        debug_assert!(previous.is_none(), "one entry per connection");
-        self.entries.push(entry);
-    }
-    fn contains(&self, key: ConnectionId) -> bool {
-        self.index.contains_key(&key)
-    }
-    fn get(&self, key: ConnectionId) -> Option<&T> {
-        self.index.get(&key).map(|&at| &self.entries[at])
-    }
-    fn get_mut(&mut self, key: ConnectionId) -> Option<&mut T> {
-        self.index.get(&key).map(|&at| &mut self.entries[at])
-    }
-    fn remove(&mut self, key: ConnectionId) -> Option<T> {
-        let at = self.index.remove(&key)?;
-        let entry = self.entries.swap_remove(at);
-        if let Some(moved) = self.entries.get(at) {
-            self.index.insert(moved.key(), at);
-        }
-        Some(entry)
-    }
-    // Keeps the entries `keep` holds for, in their order: a pass over all.
-    fn retain(&mut self, keep: impl FnMut(&T) -> bool) {
-        self.entries.retain(keep);
-        self.index.clear();
-        for (at, entry) in self.entries.iter().enumerate() {
-            self.index.insert(entry.key(), at);
-        }
-    }
-}
-impl<T> std::ops::Deref for ByConnection<T> {
-    type Target = [T];
-    fn deref(&self) -> &[T] {
-        &self.entries
-    }
-}
-impl<'a, T> IntoIterator for &'a ByConnection<T> {
-    type Item = &'a T;
-    type IntoIter = std::slice::Iter<'a, T>;
-    fn into_iter(self) -> Self::IntoIter {
-        self.entries.iter()
-    }
-}
-impl<T: PartialEq> PartialEq for ByConnection<T> {
-    fn eq(&self, other: &Self) -> bool {
-        self.entries == other.entries
-    }
-}
-// The lists of sockets that passes visit instead of every socket, linked
-// through the sockets as Linux links a socket into a wait queue: joining
-// one never allocates, and a socket leaves one in constant time.
-const LISTS: usize = 3;
 // Readiness changes kept for epoll instances to read (`Owner::change_log`):
 // one that has not looked for more than this many rescans its
 // registrations instead.
 const CHANGE_LOG: usize = 4096;
-// Readiness may have changed since the last refresh (`Owner::events`).
-const CHANGED: usize = 0;
-// Zero-copy leases outstanding (`Socket::zc_leases`).
-const LEASED: usize = 1;
-// TX timestamp records at the socket's connection: those its writes
-// requested (`TimestampState::pending`), or any the connection reported
-// ready (`ConnectionEvents::tx_timestamps`).
-const STAMPING: usize = 2;
-#[derive(Clone, Copy, Default)]
-struct Links {
-    member: bool,
-    prev: Option<u64>,
-    next: Option<u64>,
-}
-type Heads = [Option<u64>; LISTS];
-// Links socket `id` at the head of `list`, once.
-fn link(sockets: &mut BTreeMap<u64, Socket>, heads: &mut Heads, list: usize, id: u64) {
-    let Some(s) = sockets.get_mut(&id) else {
-        return;
-    };
-    if s.lists[list].member {
-        return;
-    }
-    let next = heads[list].replace(id);
-    s.lists[list] = Links {
-        member: true,
-        prev: None,
-        next,
-    };
-    if let Some(next) = next {
-        sockets.get_mut(&next).unwrap().lists[list].prev = Some(id);
-    }
-}
-// Unlinks socket `id` from `list`, if it is on it.
-fn unlink(sockets: &mut BTreeMap<u64, Socket>, heads: &mut Heads, list: usize, id: u64) {
-    let Some(s) = sockets.get_mut(&id) else {
-        return;
-    };
-    let Links { member, prev, next } = std::mem::take(&mut s.lists[list]);
-    if !member {
-        return;
-    }
-    match prev {
-        Some(prev) => sockets.get_mut(&prev).unwrap().lists[list].next = next,
-        None => heads[list] = next,
-    }
-    if let Some(next) = next {
-        sockets.get_mut(&next).unwrap().lists[list].prev = prev;
-    }
-}
 fn user_timeout_us(milliseconds: i32) -> Result<Option<u64>> {
     let ms = u64::try_from(milliseconds).map_err(|_| EINVAL)?;
     Ok((ms != 0).then_some(ms * 1000))
@@ -893,16 +749,8 @@ pub(crate) fn unsupported_option(reason: &str) -> i32 {
 }
 // A connection's IP options and local address, kept until it is
 // reclaimed (`Owner::connection_options`).
-type ConnectionOptions = (
-    ConnectionId,
-    u8,
-    i32,
-    Option<bool>,
-    SocketAddr,
-    ports::Binding,
-);
+type ConnectionOptions = (u8, i32, Option<bool>, SocketAddr, ports::Binding);
 type ChildOptionsSnapshot = (
-    ConnectionId,
     u64,
     u64,
     u64,
@@ -924,7 +772,7 @@ struct Owner {
     #[cfg(test)]
     fast_open_entropy: Option<VecDeque<Result<[u8; 32]>>>,
     endpoint: Endpoint,
-    // Absent only during construction or in explicitly backend-less core fixtures.
+    // Absent only briefly during construction before `attach_backend_host`.
     host: Option<ntcp_host::Host>,
     // The opt-in local path control server (`control.socket`), served on
     // this owner thread with native descriptors and direct system calls.
@@ -956,15 +804,12 @@ struct Owner {
     // `alloc`, `set_handle` and `remove_socket`; one entry per handle.
     connection_holders: HashMap<ConnectionId, u64>,
     listener_holders: HashMap<ListenerId, u64>,
-    // The sockets whose readiness may have changed since their last
-    // refresh, refreshed by the next event pass, as Linux's sk_data_ready
-    // and sk_write_space wake only the socket an event concerns: those an
-    // event or an operation concerned, those with a completion queued,
-    // those whose connection may transmit (`Endpoint::ready_connections`
-    // at the last pass, which moves the unsent count) and those held by
-    // output (whose release has no event). The first of the socket lists
-    // (`CHANGED`), whose heads these are.
-    lists: Heads,
+    // Sockets whose readiness may have changed since the last refresh, sockets
+    // with zero-copy leases outstanding, and sockets with TX timestamps active.
+    changed: HashSet<u64>,
+    changed_drain: Vec<u64>,
+    leased: HashSet<u64>,
+    stamping: HashSet<u64>,
     // The sockets whose published readiness (bits or generations) changed,
     // the last CHANGE_LOG of them, numbered by `changes`: what an epoll
     // instance reads since its last look, as Linux's ep_poll_callback adds
@@ -1024,16 +869,16 @@ struct Owner {
     // Unaccepted children's options, taken by accept and forgotten when
     // their connection is reclaimed (`prune_child_timeouts`, from the
     // reclaim count `children_reclaimed`).
-    child_timestamps: ByConnection<(ConnectionId, crate::timestamping::Options)>,
+    child_timestamps: HashMap<ConnectionId, crate::timestamping::Options>,
     // Of `child_timestamps`, those enabling software receive timestamps.
     rx_software_children: usize,
     pending: VecDeque<Request>,
-    child_timeouts: ByConnection<ChildOptionsSnapshot>,
+    child_timeouts: HashMap<ConnectionId, ChildOptionsSnapshot>,
     children_reclaimed: u64,
     // Local tuple survives descriptor close and Endpoint::release until GC
     // (`collect_connection_options`, from the reclaim count
     // `options_reclaimed`), and holds its port in `port_index`.
-    connection_options: ByConnection<ConnectionOptions>,
+    connection_options: HashMap<ConnectionId, ConnectionOptions>,
     options_reclaimed: u64,
     backend_mark_nonzero: bool,
     #[cfg(feature = "packet-test")]
@@ -1141,6 +986,49 @@ fn port_context(interface: &str, address: IpAddr, prefix: Option<u8>) -> Result<
     }
     Ok(pair)
 }
+fn lock_buffers(endpoint: &mut Endpoint, cid: ConnectionId, s: &Socket) -> Result<()> {
+    if s.send_locked {
+        endpoint
+            .set_send_buffer(cid, s.send_capacity)
+            .map_err(engine)?;
+    }
+    if s.receive_locked {
+        endpoint
+            .set_receive_buffer(cid, s.receive_capacity)
+            .map_err(engine)?;
+    }
+    Ok(())
+}
+
+fn apply_options(endpoint: &mut Endpoint, local: IpAddr, cid: ConnectionId, s: &Socket) -> Result<()> {
+    endpoint
+        .set_keepalive(cid, s.keepalive_config())
+        .map_err(engine)?;
+    endpoint
+        .set_application_timeout(cid, user_timeout_us(s.user_timeout_ms)?)
+        .map_err(engine)?;
+    endpoint
+        .set_handshake_retransmission_limit(cid, s.syn_retries)
+        .map_err(engine)?;
+    endpoint.set_user_mss(cid, s.user_mss).map_err(engine)?;
+    endpoint
+        .set_dscp(cid, s.wire_tos(local) >> 2)
+        .map_err(engine)?;
+    endpoint.set_mark(cid, s.mark).map_err(engine)?;
+    endpoint.set_reuse_address(cid, s.reuse).map_err(engine)?;
+    endpoint.set_nagle(cid, !s.nodelay).map_err(engine)?;
+    endpoint.set_cork(cid, s.cork).map_err(engine)?;
+    if s.timestamps.options.flags != 0 {
+        endpoint
+            .set_rx_timestamp_capacity(cid, timestamps::PHASES)
+            .map_err(engine)?;
+        endpoint
+            .set_tx_timestamp_capacity(cid, timestamps::PHASES)
+            .map_err(engine)?;
+    }
+    Ok(())
+}
+
 // Startup secrets and ephemeral selection use the same fail-closed OS source.
 fn random_secret() -> Result<[u8; 32]> {
     let mut secret = [0u8; 32];
@@ -1338,8 +1226,11 @@ impl Owner {
         result
     }
 
-    // A one-port owner of `local` (fixtures and the packet-test port).
-    #[cfg(any(test, feature = "packet-test"))]
+    pub(super) fn host(&self) -> &ntcp_host::Host {
+        self.host.as_ref().expect("host attached")
+    }
+    // A one-port test owner of `local`, attached to a real Host.
+    #[cfg(test)]
     fn with_config(
         local: impl Into<IpAddr>,
         subnet: (impl Into<IpAddr>, u8),
@@ -1354,7 +1245,9 @@ impl Owner {
             (subnet.0.into(), subnet.1),
             tun,
         ));
-        Self::with_ports(ports, secret, config)
+        let mut owner = Self::with_ports(ports, secret, config)?;
+        owner.attach_backend_host(1)?;
+        Ok(owner)
     }
     // An owner of `ports`, the `io.*` port first.
     fn with_ports(
@@ -1434,7 +1327,10 @@ impl Owner {
             sockets: BTreeMap::new(),
             connection_holders: HashMap::new(),
             listener_holders: HashMap::new(),
-            lists: [None; LISTS],
+            changed: HashSet::new(),
+            changed_drain: Vec::new(),
+            leased: HashSet::new(),
+            stamping: HashSet::new(),
             change_log: Vec::new(),
             changes: 0,
             rx_software: 0,
@@ -1464,12 +1360,12 @@ impl Owner {
             reservation_timeout_us: 1_000_000,
             timestamp_cookie: 1,
             timestamp_total: 0,
-            child_timestamps: ByConnection::default(),
+            child_timestamps: HashMap::new(),
             rx_software_children: 0,
             pending: VecDeque::new(),
-            child_timeouts: ByConnection::default(),
+            child_timeouts: HashMap::new(),
             children_reclaimed: 0,
-            connection_options: ByConnection::default(),
+            connection_options: HashMap::new(),
             options_reclaimed: 0,
             backend_mark_nonzero: false,
             #[cfg(feature = "packet-test")]
@@ -1489,11 +1385,13 @@ impl Owner {
         options.validate()?;
         // Deterministic key and synthetic address policy are explicit test-only
         // settings, never a production entropy source or TUN routing policy.
-        let mut owner = Self::with_config(
-            local,
-            (local, if local.is_ipv4() { 32 } else { 128 }),
+        let mut owner = Self::with_ports(
+            vec![backend::Port::new(
+                local,
+                (local, if local.is_ipv4() { 32 } else { 128 }),
+                None,
+            )],
             [42; 32],
-            None,
             SocketConfig::new("test", local).tcp,
         )?;
         // A new endpoint's reclaim log starts again.
@@ -1594,9 +1492,7 @@ impl Owner {
         else {
             return true;
         };
-        self.host.as_ref().is_some_and(|host| {
-            host.neighbor_address_state(link, address) == Some(ntcp_host::AddressState::Assigned)
-        })
+        self.host().neighbor_address_state(link, address) == Some(ntcp_host::AddressState::Assigned)
     }
     // Whether `ip` is the address of one of this owner's ports.
     fn owns(&self, ip: IpAddr) -> bool {
@@ -1881,13 +1777,10 @@ impl Owner {
         } else {
             (&request.op, false)
         };
-        if matches!(op, Op::Send(..) | Op::SendTimestamp(..) | Op::SendTo(..)) {
+        if matches!(op, Op::Send(..) | Op::SendTo(..)) {
             if request.send.is_none() {
                 let (sources, flags, stamp, destination) = match op {
                     Op::Send(sources, flags) => (sources.clone(), *flags, None, None),
-                    Op::SendTimestamp(sources, flags, stamp) => {
-                        (sources.clone(), *flags, Some(*stamp), None)
-                    }
                     Op::SendTo(sources, flags, destination, stamp) => {
                         (sources.clone(), *flags, *stamp, *destination)
                     }
@@ -2085,7 +1978,7 @@ impl Owner {
         let Some(config) = config else {
             return Ok(());
         };
-        let host = self.host.as_mut().ok_or(EINVAL)?;
+        let host = self.host.as_mut().expect("host attached");
         let server = ntcp_path_control::Server::bind(
             config,
             host.administration(),
@@ -2097,18 +1990,23 @@ impl Owner {
     }
     // One bounded control pass at the owner clock.
     fn service_control(&mut self) {
+        if self.control.is_none() {
+            return;
+        }
         let Ok(now) = self.clock() else {
             return;
         };
-        if let (Some(server), Some(host)) = (&mut self.control, &mut self.host) {
-            server.service(host, &mut self.endpoint, now);
-        }
+        let (Some(server), Some(host)) = (&mut self.control, &mut self.host) else {
+            return;
+        };
+        server.service(host, &mut self.endpoint, now);
     }
     fn collect_paths(&mut self) -> Result<()> {
-        if let Some(host) = &mut self.host {
-            host.collect(&self.endpoint).map_err(host_error)?;
-        }
-        Ok(())
+        self.host
+            .as_mut()
+            .expect("host attached")
+            .collect(&self.endpoint)
+            .map_err(host_error)
     }
     // Forgets the options of children whose connection the endpoint has
     // reclaimed since the last call: those its reclaim log names, as Linux
@@ -2124,29 +2022,22 @@ impl Owner {
         match reclaimed_since(endpoint, since) {
             Some(reclaimed) => {
                 for cid in reclaimed {
-                    timeouts.remove(cid);
-                    if let Some((_, options)) = stamps.remove(cid) {
+                    timeouts.remove(&cid);
+                    if let Some(options) = stamps.remove(&cid) {
                         *rx -= usize::from(options.flags & crate::timestamping::RX_SOFTWARE != 0);
                     }
                 }
             }
             None => {
-                timeouts.retain(|p| endpoint.connection_exists(p.0));
-                stamps.retain(|p| endpoint.connection_exists(p.0));
+                timeouts.retain(|&cid, _| endpoint.connection_exists(cid));
+                stamps.retain(|&cid, _| endpoint.connection_exists(cid));
                 *rx = stamps
-                    .iter()
-                    .filter(|p| p.1.flags & crate::timestamping::RX_SOFTWARE != 0)
+                    .values()
+                    .filter(|options| options.flags & crate::timestamping::RX_SOFTWARE != 0)
                     .count();
             }
         }
         self.children_reclaimed = self.endpoint.reclaimed();
-        debug_assert!(
-            self.child_timeouts
-                .iter()
-                .map(|p| p.0)
-                .chain(self.child_timestamps.iter().map(|p| p.0))
-                .all(|cid| self.endpoint.connection_exists(cid))
-        );
     }
     #[cfg(test)]
     fn input(
@@ -2174,7 +2065,7 @@ impl Owner {
         bytes: &[u8],
         stamps: ntcp::RxPacketTimestamps,
     ) -> std::result::Result<ntcp::InputDisposition, ntcp_host::Error> {
-        let arrival = self.ports[0].link();
+        let arrival = self.ports[0].link().expect("host attached");
         self.input_segmented(
             now,
             arrival,
@@ -2187,33 +2078,28 @@ impl Owner {
         )
     }
     // The connection `tuple` arriving on `arrival` belongs to: a link-local
-    // address belongs to the arrival link. Host-less fixtures, which have
-    // no link, look the tuple up unscoped.
+    // address belongs to the arrival link.
     pub(super) fn arrival_connection(
         &self,
         tuple: ntcp::Tuple,
-        arrival: Option<ntcp_host::path::LinkId>,
+        arrival: ntcp_host::path::LinkId,
     ) -> Option<ConnectionId> {
-        match Self::arrival_zone(tuple, arrival) {
-            Some(zone) => self
-                .endpoint
-                .scoped_connection_id(ntcp::ScopedTuple::new(tuple, zone)?),
-            None => self.endpoint.connection_id(tuple),
-        }
+        self.endpoint
+            .scoped_connection_id(ntcp::ScopedTuple::new(tuple, Self::arrival_zone(tuple, arrival))?)
     }
-    // The zone of `tuple` on `arrival`; None for a Host-less fixture.
+    // The zone of `tuple` on `arrival`.
     fn arrival_zone(
         tuple: ntcp::Tuple,
-        arrival: Option<ntcp_host::path::LinkId>,
-    ) -> Option<Option<ntcp_host::path::LinkId>> {
-        let scoped =
-            crate::ip::link_local(tuple.local.ip()) || crate::ip::link_local(tuple.remote.ip());
-        arrival.map(|link| scoped.then_some(link))
+        arrival: ntcp_host::path::LinkId,
+    ) -> Option<ntcp_host::path::LinkId> {
+        (crate::ip::link_local(tuple.local.ip()) || crate::ip::link_local(tuple.remote.ip()))
+            .then_some(arrival)
     }
+    #[allow(clippy::too_many_arguments)]
     fn input_segmented(
         &mut self,
         now: u64,
-        arrival: Option<ntcp_host::path::LinkId>,
+        arrival: ntcp_host::path::LinkId,
         ip: ntcp::IpMetadata,
         traffic_class: u8,
         options: ntcp::Ipv4Options,
@@ -2221,9 +2107,10 @@ impl Owner {
         stamps: ntcp::RxPacketTimestamps,
         segment_size: Option<core::num::NonZeroU16>,
     ) -> std::result::Result<ntcp::InputDisposition, ntcp_host::Error> {
-        if let Some(host) = &mut self.host {
-            host.collect(&self.endpoint)?;
-        }
+        self.host
+            .as_mut()
+            .expect("host attached")
+            .collect(&self.endpoint)?;
         // Endpoint validates the packet; the ports are only used to observe
         // generation-aware tuple ownership before and after passive admission.
         let tuple = bytes.get(..4).map(|ports| ntcp::Tuple {
@@ -2232,9 +2119,9 @@ impl Owner {
         });
         let before = tuple.and_then(|tuple| self.arrival_connection(tuple, arrival));
         let before_state = before.and_then(|cid| self.endpoint.state(cid).ok());
-        let listener = tuple.and_then(|tuple| match Self::arrival_zone(tuple, arrival) {
-            Some(zone) => self.endpoint.matching_scoped_listener(tuple.local, zone),
-            None => self.endpoint.matching_listener(tuple.local),
+        let listener = tuple.and_then(|tuple| {
+            self.endpoint
+                .matching_scoped_listener(tuple.local, Self::arrival_zone(tuple, arrival))
         });
         let listener_options = listener.and_then(|listener| {
             self.listener_socket(listener)
@@ -2268,68 +2155,73 @@ impl Owner {
         }
 
         // Without time the segment stays unprocessed; the owner loop ends.
-        let pair = ClockPair::sample(self)
-            .map_err(|_| EndpointError::Connection(Error::AmbiguousTimeJump))?;
+        let pair = if self.stamping.is_empty() {
+            None
+        } else {
+            Some(
+                ClockPair::sample(self)
+                    .map_err(|_| EndpointError::Connection(Error::AmbiguousTimeJump))?,
+            )
+        };
         // AF_PACKET's DATA_VALID is not trusted: the checksum is verified.
         let metadata = ntcp::RxPacketMetadata {
             timestamps: stamps,
             tcp_segment_size: segment_size,
             tcp_checksum_verified: false,
         };
-        let result = if let Some(host) = &mut self.host {
-            let arrival = arrival.ok_or(ntcp_host::Error::InvalidContext)?;
-            self.endpoint
-                .input_with_path_provider(
-                    now,
-                    arrival,
-                    ip,
-                    traffic_class,
-                    options,
-                    bytes,
-                    metadata,
-                    listener_options.map_or(self.defaults.dscp, |p| p.0 >> 2),
-                    host,
-                )
-                .map_err(ntcp_host::Error::from)
-        } else {
-            self.endpoint
-                .input_with_metadata(now, ip, traffic_class, options, bytes, metadata)
-                .map_err(ntcp_host::Error::from)
-        };
-        self.drain_timestamps(pair);
+        let host = self.host.as_mut().expect("host attached");
+        let result = self
+            .endpoint
+            .input_with_path_provider(
+                now,
+                arrival,
+                ip,
+                traffic_class,
+                options,
+                bytes,
+                metadata,
+                listener_options.map_or(self.defaults.dscp, |p| p.0 >> 2),
+                host,
+            )
+            .map_err(ntcp_host::Error::from);
+        if let Some(pair) = pair {
+            self.drain_timestamps(pair);
+        }
         self.prune_child_timeouts();
         // A failed TIME-WAIT candidate can restore an existing tuple owner.
         // Its generation-aware metadata already exists and must not be
         // duplicated or replaced with the listener's current policy.
         let new_child = tuple
             .and_then(|tuple| self.arrival_connection(tuple, arrival))
-            .filter(|cid| Some(*cid) != before && !self.connection_options.contains(*cid));
+            .filter(|cid| Some(*cid) != before && !self.connection_options.contains_key(cid));
         if let Some(cid) = new_child
             && let Some(listener) = listener.and_then(|listener| self.listener_socket(listener))
         {
             let s = &self.sockets[&listener];
             // Runtime bind policy admits only one listener per port. Input can
             // only create passive children; active opens go through Connect.
-            self.child_timestamps.push((cid, s.timestamps.options));
+            self.child_timestamps.insert(cid, s.timestamps.options);
             self.rx_software_children +=
                 usize::from(s.timestamps.options.flags & crate::timestamping::RX_SOFTWARE != 0);
-            self.child_timeouts.push((
+            self.child_timeouts.insert(
                 cid,
-                listener,
-                s.receive_timeout_us,
-                s.send_timeout_us,
                 (
-                    s.nodelay,
-                    s.cork,
-                    s.inq,
-                    s.notsent_lowat,
-                    s.freebind,
-                    s.other_ip_policy(self.local).0,
-                    s.other_ip_policy(self.local).1,
-                    // Linux sk_clone_lock copies SOCK_LINGER and sk_lingertime.
-                    s.linger,
+                    listener,
+                    s.receive_timeout_us,
+                    s.send_timeout_us,
+                    (
+                        s.nodelay,
+                        s.cork,
+                        s.inq,
+                        s.notsent_lowat,
+                        s.freebind,
+                        s.other_ip_policy(self.local).0,
+                        s.other_ip_policy(self.local).1,
+                        // Linux sk_clone_lock copies SOCK_LINGER and sk_lingertime.
+                        s.linger,
+                    ),
                 ),
-            ));
+            );
         }
         if let Some(tuple) = tuple
             && let Some(cid) = self.endpoint.connection_id(tuple)
@@ -2339,8 +2231,7 @@ impl Owner {
                     self.endpoint.state(cid),
                     Ok(State::Established | State::CloseWait)
                 )
-                && let Some((_, listener, _, _, _)) = self.child_timeouts.get(cid)
-                && let listener = *listener
+                && let Some(&(listener, _, _, _)) = self.child_timeouts.get(&cid)
                 && let Some(s) = self.sockets.get_mut(&listener)
                 && s.acceptable
             {
@@ -2357,14 +2248,10 @@ impl Owner {
                 self.endpoint.set_dscp(cid, tos >> 2)?;
                 self.endpoint.set_mark(cid, mark)?;
                 self.endpoint.set_reuse_address(cid, reuse)?;
-                self.push_connection_options((
+                self.push_connection_options(
                     cid,
-                    tos,
-                    discover,
-                    None,
-                    tuple.local,
-                    ports::Binding::Bound,
-                ));
+                    (tos, discover, None, tuple.local, ports::Binding::Bound),
+                );
             }
             // Snapshot at accept eligibility, before the adapter publishes the
             // child. Only authenticated TFO data is readable in SynReceived;
@@ -2372,10 +2259,10 @@ impl Owner {
             let state = self.endpoint.state(cid);
             if (matches!(state, Ok(State::Established | State::CloseWait))
                 || state == Ok(State::SynReceived) && self.endpoint.readable_bytes(cid)? != 0)
-                && let Some(p) = self.connection_options.get_mut(cid)
-                && p.3.is_none()
+                && let Some(p) = self.connection_options.get_mut(&cid)
+                && p.2.is_none()
             {
-                p.3 = listener_options.map(|p| p.2);
+                p.2 = listener_options.map(|p| p.2);
             }
         }
         result
@@ -2401,7 +2288,7 @@ impl Owner {
             if let Some(id) = holder {
                 self.touch(id);
                 if matches!(&event, Event::Connection(_, e) if e.tx_timestamps) {
-                    link(&mut self.sockets, &mut self.lists, STAMPING, id);
+                    self.stamping.insert(id);
                 }
             }
             if let Some(s) = holder.and_then(|id| self.sockets.get_mut(&id)) {
@@ -2446,34 +2333,18 @@ impl Owner {
         }
         // Output selected since the last pass may hold a connection.
         self.queue_transmitting();
-        // Detach the list: a socket queued while it is refreshed (one held
-        // by output) joins the next pass's.
-        let mut next = self.lists[CHANGED].take();
-        while let Some(id) = next {
-            let links = &mut self.sockets.get_mut(&id).expect("listed socket").lists[CHANGED];
-            next = links.next;
-            *links = Links::default();
+        // Drain into the reusable scratch buffer so `self.changed` keeps its
+        // allocated capacity and sockets queued during refresh join the next pass.
+        let mut drain = std::mem::take(&mut self.changed_drain);
+        drain.clear();
+        drain.extend(self.changed.drain());
+        for &id in &drain {
             let _ = self.refresh_readiness(id);
         }
+        self.changed_drain = drain;
         // Their unsent counts move as they transmit before the next pass:
         // look at them again then.
         self.queue_transmitting();
-        // Debug builds cross-check against the refresh of every socket
-        // that this replaces: nothing else changed any socket's readiness.
-        if cfg!(debug_assertions) {
-            for (&id, s) in &self.sockets {
-                if let Ok(bits) = self.readiness_bits(id) {
-                    assert_eq!(
-                        bits, s.readiness,
-                        "readiness of socket {id} changed with nothing to refresh it"
-                    );
-                    assert_eq!(
-                        s.published, s.readiness_generations,
-                        "readiness generations of socket {id} moved unpublished"
-                    );
-                }
-            }
-        }
     }
     // Releases the detached connections now CLOSED or in TIME-WAIT with no
     // output held; one still short of either waits for its terminal event.
@@ -2495,101 +2366,43 @@ impl Owner {
     // Queues the sockets of connections with output to send or held by
     // egress: at most the connections egress is serving.
     fn queue_transmitting(&mut self) {
-        let (holders, sockets, lists) =
-            (&self.connection_holders, &mut self.sockets, &mut self.lists);
         let held = self.egress.iter().flat_map(|e| e.held_owners());
         for cid in self.endpoint.ready_connections().chain(held) {
-            if let Some(&id) = holders.get(&cid) {
-                link(sockets, lists, CHANGED, id);
+            if let Some(&id) = self.connection_holders.get(&cid) {
+                self.changed.insert(id);
             }
         }
     }
     // Queues socket `id` for the next event pass's readiness refresh.
     fn touch(&mut self, id: u64) {
-        link(&mut self.sockets, &mut self.lists, CHANGED, id);
-    }
-    // Debug builds check `list`'s links and that every socket `listed`
-    // holds for is on it (`exact`: and no other).
-    fn check_list(&self, list: usize, listed: impl Fn(&Socket) -> bool, exact: bool) {
-        if !cfg!(debug_assertions) {
-            return;
+        if self.sockets.contains_key(&id) {
+            self.changed.insert(id);
         }
-        let (mut count, mut prev, mut at) = (0, None, self.lists[list]);
-        while let Some(id) = at {
-            let links = &self.sockets[&id].lists[list];
-            assert!(links.member && links.prev == prev, "list {list} at {id}");
-            (count, prev, at) = (count + 1, Some(id), links.next);
-        }
-        for (id, s) in &self.sockets {
-            let (want, member) = (listed(s), s.lists[list].member);
-            assert!(
-                if exact {
-                    want == member
-                } else {
-                    !want || member
-                },
-                "socket {id}: list {list} membership {member}"
-            );
-        }
-        let members = self.sockets.values().filter(|s| s.lists[list].member);
-        assert_eq!(count, members.count(), "list {list} length");
     }
     // Every socket, after a change of policy all of them read.
     fn touch_all(&mut self) {
-        let mut next = self.sockets.keys().next().copied();
-        while let Some(id) = next {
-            self.touch(id);
-            next = self.socket_after(id);
-        }
-    }
-    // The socket after `id` in id order: a pass that changes each socket
-    // in turn, without a list of them.
-    fn socket_after(&self, id: u64) -> Option<u64> {
-        use std::ops::Bound::{Excluded, Unbounded};
-        self.sockets
-            .range((Excluded(id), Unbounded))
-            .next()
-            .map(|(&id, _)| id)
+        self.changed.extend(self.sockets.keys().copied());
     }
     // The socket holding connection `cid`.
     fn connection_socket(&self, cid: ConnectionId) -> Option<u64> {
-        let id = self.connection_holders.get(&cid).copied().filter(|id| {
+        self.connection_holders.get(&cid).copied().filter(|id| {
             self.sockets
                 .get(id)
                 .is_some_and(|s| matches!(s.handle, Handle::Connection(c) if c == cid))
-        });
-        // Debug builds cross-check the index against the pass it replaces.
-        debug_assert_eq!(
-            id,
-            self.sockets
-                .iter()
-                .find(|(_, s)| matches!(s.handle, Handle::Connection(c) if c == cid))
-                .map(|(&id, _)| id)
-        );
-        id
+        })
     }
     // The socket holding listener `listener`.
     fn listener_socket(&self, listener: ListenerId) -> Option<u64> {
-        let id = self.listener_holders.get(&listener).copied().filter(|id| {
+        self.listener_holders.get(&listener).copied().filter(|id| {
             self.sockets
                 .get(id)
                 .is_some_and(|s| matches!(s.handle, Handle::Listener(l) if l == listener))
-        });
-        debug_assert_eq!(
-            id,
-            self.sockets
-                .iter()
-                .find(|(_, s)| matches!(s.handle, Handle::Listener(l) if l == listener))
-                .map(|(&id, _)| id)
-        );
-        id
+        })
     }
     // Enters (`held`) or leaves socket `id`'s `handle` in the holders.
     fn hold(&mut self, id: u64, handle: Handle, held: bool) {
         match handle {
             Handle::Connection(cid) if held => {
-                debug_assert!(self.sockets.iter().all(|(&other, s)| other == id
-                    || !matches!(s.handle, Handle::Connection(c) if c == cid)));
                 self.connection_holders.insert(cid, id);
             }
             Handle::Connection(cid) => {
@@ -2598,8 +2411,6 @@ impl Owner {
                 }
             }
             Handle::Listener(listener) if held => {
-                debug_assert!(self.sockets.iter().all(|(&other, s)| other == id
-                    || !matches!(s.handle, Handle::Listener(l) if l == listener)));
                 self.listener_holders.insert(listener, id);
             }
             Handle::Listener(listener) => {
@@ -2631,6 +2442,10 @@ impl Owner {
         self.rx_software +=
             usize::from(s.timestamps.options.flags & crate::timestamping::RX_SOFTWARE != 0);
         self.sockets.insert(id, s);
+        // Reserve capacity ahead of time so no-allocation timestamp drains
+        // never grow `changed`.
+        let extra = self.sockets.len().saturating_sub(self.changed.len());
+        self.changed.reserve(extra);
         self.touch(id);
         self.settle_timestamp_charge(id);
         Ok(id as i32)
@@ -2725,24 +2540,15 @@ impl Owner {
             .range((port, 0)..=(port, u64::MAX))
             .map(|&(_, id)| (id, &self.sockets[&id]))
     }
-    fn push_connection_options(
-        &mut self,
-        options: (
-            ConnectionId,
-            u8,
-            i32,
-            Option<bool>,
-            SocketAddr,
-            ports::Binding,
-        ),
-    ) {
+    fn push_connection_options(&mut self, cid: ConnectionId, options: ConnectionOptions) {
         self.port_index
-            .connection(options.4.port(), options.5, true);
+            .connection(options.3.port(), options.4, true);
         self.port_connections
-            .entry(options.4.port())
+            .entry(options.3.port())
             .or_default()
-            .insert(options.0);
-        self.connection_options.push(options);
+            .insert(cid);
+        let prev = self.connection_options.insert(cid, options);
+        debug_assert!(prev.is_none(), "one entry per connection");
     }
     // Forgets the options of connections the endpoint has reclaimed since
     // the last call (those its reclaim log names), and the ports they held.
@@ -2754,37 +2560,32 @@ impl Owner {
             &mut self.connection_options,
             &mut self.port_connections,
         );
-        let mut forget = |p: &ConnectionOptions| {
-            index.connection(p.4.port(), p.5, false);
-            if let Some(users) = ports.get_mut(&p.4.port()) {
-                users.remove(&p.0);
+        let mut forget = |cid: ConnectionId, p: &ConnectionOptions| {
+            index.connection(p.3.port(), p.4, false);
+            if let Some(users) = ports.get_mut(&p.3.port()) {
+                users.remove(&cid);
                 if users.is_empty() {
-                    ports.remove(&p.4.port());
+                    ports.remove(&p.3.port());
                 }
             }
         };
         match reclaimed_since(endpoint, since) {
             Some(reclaimed) => {
                 for cid in reclaimed {
-                    if let Some(p) = options.remove(cid) {
-                        forget(&p);
+                    if let Some(p) = options.remove(&cid) {
+                        forget(cid, &p);
                     }
                 }
             }
-            None => options.retain(|p| {
-                let exists = endpoint.connection_exists(p.0);
+            None => options.retain(|&cid, p| {
+                let exists = endpoint.connection_exists(cid);
                 if !exists {
-                    forget(p);
+                    forget(cid, p);
                 }
                 exists
             }),
         }
         self.options_reclaimed = self.endpoint.reclaimed();
-        debug_assert!(
-            self.connection_options
-                .iter()
-                .all(|p| self.endpoint.connection_exists(p.0))
-        );
     }
     // Whether a TIME-WAIT record, or a connection whose descriptor is
     // closed and which is not CLOSED (Linux unhashes a closed socket from
@@ -2810,27 +2611,27 @@ impl Owner {
                     .any(|bound| address_policy::binding_overlap(bound, local))
         };
         let held = |cid: ConnectionId| self.connection_socket(cid).is_some();
-        let conflicts = |p: &ConnectionOptions| {
-            p.4.port() == wire.port()
-                && !held(p.0)
+        let conflicts = |(cid, p): (ConnectionId, &ConnectionOptions)| {
+            p.3.port() == wire.port()
+                && !held(cid)
                 && self
                     .endpoint
-                    .retained_state(p.0)
+                    .retained_state(cid)
                     .is_ok_and(|state| state != State::Closed)
-                && !(reuse && self.endpoint.reuse_address(p.0) == Ok(true))
+                && !(reuse && self.endpoint.reuse_address(cid) == Ok(true))
                 && self
                     .endpoint
-                    .retained_scoped_tuple(p.0)
+                    .retained_scoped_tuple(cid)
                     .is_ok_and(|tuple| overlaps(tuple.tuple().local, tuple.zone()))
         };
         // The port's connections only: none elsewhere can overlap.
-        let on_port = self.port_connections.get(&wire.port());
-        let connection = on_port
+        let connection = self
+            .port_connections
+            .get(&wire.port())
             .into_iter()
             .flatten()
-            .filter_map(|&cid| self.connection_options.get(cid))
+            .filter_map(|&cid| Some((cid, self.connection_options.get(&cid)?)))
             .any(conflicts);
-        debug_assert_eq!(connection, self.connection_options.iter().any(conflicts));
         self.endpoint
             .time_wait_binds(wire.port())
             .any(|(tuple, tw_reuse)| {
@@ -2838,52 +2639,15 @@ impl Owner {
             })
             || connection
     }
-    // An active open's sizes SO_SNDBUF/SO_RCVBUF set before connect(), locked
-    // before its SYN leaves (a locked receive size sets the window scale).
-    fn lock_buffers(&mut self, cid: ConnectionId, s: &Socket) -> Result<()> {
-        if s.send_locked {
-            self.endpoint
-                .set_send_buffer(cid, s.send_capacity)
-                .map_err(engine)?;
-        }
-        if s.receive_locked {
-            self.endpoint
-                .set_receive_buffer(cid, s.receive_capacity)
-                .map_err(engine)?;
-        }
-        Ok(())
-    }
-
-    fn apply_options(&mut self, cid: ConnectionId, s: &Socket) -> Result<()> {
-        // Validate the fallible option before changing the infallible one.
-        self.endpoint
-            .set_keepalive(cid, s.keepalive_config())
-            .map_err(engine)?;
-        self.endpoint
-            .set_application_timeout(cid, user_timeout_us(s.user_timeout_ms)?)
-            .map_err(engine)?;
-        self.endpoint
-            .set_handshake_retransmission_limit(cid, s.syn_retries)
-            .map_err(engine)?;
-        self.endpoint
-            .set_user_mss(cid, s.user_mss)
-            .map_err(engine)?;
-        self.endpoint
-            .set_dscp(cid, s.wire_tos(self.local) >> 2)
-            .map_err(engine)?;
-        self.endpoint.set_mark(cid, s.mark).map_err(engine)?;
-        self.endpoint
-            .set_reuse_address(cid, s.reuse)
-            .map_err(engine)?;
-        self.endpoint.set_nagle(cid, !s.nodelay).map_err(engine)?;
-        self.endpoint.set_cork(cid, s.cork).map_err(engine)?;
-        if s.timestamps.options.flags != 0 {
-            self.endpoint
-                .set_rx_timestamp_capacity(cid, timestamps::PHASES)
-                .map_err(engine)?;
-            self.endpoint
-                .set_tx_timestamp_capacity(cid, timestamps::PHASES)
-                .map_err(engine)?;
+    fn check_handle(&self, handle: Handle) -> Result<()> {
+        match handle {
+            Handle::Connection(cid) => {
+                self.endpoint.state(cid).map_err(engine)?;
+            }
+            Handle::Listener(l) => {
+                self.endpoint.listener_queue_info(l).map_err(engine)?;
+            }
+            Handle::Fresh => (),
         }
         Ok(())
     }
@@ -3384,10 +3148,6 @@ impl Owner {
                         && s.conflicts_binding(addr, local, new_v6only, zone)
                 };
                 let socket = self.sockets_on(local.port()).any(conflicts);
-                debug_assert_eq!(
-                    socket,
-                    self.sockets.iter().map(|(&id, s)| (id, s)).any(conflicts)
-                );
                 if socket || self.closed_binding_conflict(addr, local, new_v6only, zone, reuse) {
                     return Err(EADDRINUSE);
                 }
@@ -3434,99 +3194,80 @@ impl Owner {
                     .endpoint
                     .listen_scoped(local, zone, backlog as usize)
                     .map_err(engine)?;
-                if let Err(e) = self.endpoint.set_listener_user_mss(listener, user_mss) {
-                    let _ = self.endpoint.close_listener(listener);
-                    return Err(engine(e));
-                }
-                // Children take the sizes SO_SNDBUF/SO_RCVBUF set, locked.
-                let locked = (if locks.0 {
+                let setup = (|| -> Result<()> {
                     self.endpoint
-                        .set_listener_send_buffer(listener, capacities.0)
-                } else {
-                    Ok(())
-                })
-                .and_then(|()| {
+                        .set_listener_user_mss(listener, user_mss)
+                        .map_err(engine)?;
+                    // Children take the sizes SO_SNDBUF/SO_RCVBUF set, locked.
+                    if locks.0 {
+                        self.endpoint
+                            .set_listener_send_buffer(listener, capacities.0)
+                            .map_err(engine)?;
+                    }
                     if locks.1 {
                         self.endpoint
                             .set_listener_receive_buffer(listener, capacities.1)
-                    } else {
-                        Ok(())
+                            .map_err(engine)?;
                     }
-                });
-                if let Err(e) = locked {
-                    let _ = self.endpoint.close_listener(listener);
-                    return Err(engine(e));
-                }
-                if let Err(e) = self
-                    .endpoint
-                    .set_listener_application_timeout(listener, application_timeout)
-                {
-                    let _ = self.endpoint.close_listener(listener);
-                    return Err(engine(e));
-                }
-                if let Err(e) = self
-                    .endpoint
-                    .set_listener_handshake_retransmission_limit(listener, syn_retries)
-                {
-                    let _ = self.endpoint.close_listener(listener);
-                    return Err(engine(e));
-                }
-                if self.sockets[&id].timestamps.options.flags != 0
-                    && let Err(e) = self
-                        .endpoint
-                        .set_listener_rx_timestamp_capacity(listener, timestamps::PHASES)
-                {
-                    let _ = self.endpoint.close_listener(listener);
-                    return Err(engine(e));
-                }
-                if let Err(e) = self
-                    .endpoint
-                    .set_listener_fast_open(listener, fast_open_limit as usize)
-                {
-                    let _ = self.endpoint.close_listener(listener);
-                    return Err(engine(e));
-                }
-                #[cfg(feature = "tfo-linux-cookie")]
-                let now = self.clock().inspect_err(|_| {
-                    let _ = self.endpoint.close_listener(listener);
-                })?;
-                #[cfg(feature = "tfo-linux-cookie")]
-                let installed =
-                    if let (Some(FastOpenCookiePolicy::LinuxSipHash24(key)), Some(lease)) =
-                        (cookie_policy.clone(), cookie_lease)
+                    self.endpoint
+                        .set_listener_application_timeout(listener, application_timeout)
+                        .map_err(engine)?;
+                    self.endpoint
+                        .set_listener_handshake_retransmission_limit(listener, syn_retries)
+                        .map_err(engine)?;
+                    if self.sockets[&id].timestamps.options.flags != 0 {
+                        self.endpoint
+                            .set_listener_rx_timestamp_capacity(listener, timestamps::PHASES)
+                            .map_err(engine)?;
+                    }
+                    self.endpoint
+                        .set_listener_fast_open(listener, fast_open_limit as usize)
+                        .map_err(engine)?;
+                    #[cfg(feature = "tfo-linux-cookie")]
                     {
-                        self.endpoint.install_listener_fast_open_key(
-                            now,
-                            listener,
-                            ntcp::FastOpenServerKey::LinuxSipHash24(key),
-                            lease,
-                            false,
-                        )
-                    } else {
+                        let now = self.clock()?;
+                        if let (Some(FastOpenCookiePolicy::LinuxSipHash24(key)), Some(lease)) =
+                            (cookie_policy.clone(), cookie_lease)
+                        {
+                            self.endpoint
+                                .install_listener_fast_open_key(
+                                    now,
+                                    listener,
+                                    ntcp::FastOpenServerKey::LinuxSipHash24(key),
+                                    lease,
+                                    false,
+                                )
+                                .map_err(engine)?;
+                        } else {
+                            self.endpoint
+                                .set_listener_fast_open_cookie_policy(listener, cookie_policy)
+                                .map_err(engine)?;
+                        }
+                    }
+                    #[cfg(not(feature = "tfo-linux-cookie"))]
+                    {
+                        let _ = cookie_lease;
                         self.endpoint
                             .set_listener_fast_open_cookie_policy(listener, cookie_policy)
-                    };
-                #[cfg(not(feature = "tfo-linux-cookie"))]
-                let installed = {
-                    let _ = cookie_lease;
-                    self.endpoint
-                        .set_listener_fast_open_cookie_policy(listener, cookie_policy)
-                };
-                if let Err(e) = installed {
+                            .map_err(engine)?;
+                    }
+                    #[cfg(feature = "packet-test")]
+                    if self.packets.as_ref().is_some_and(|p| {
+                        matches!(p.profile,
+                            crate::packet_profile::Profile::Upstream(o) if o.application_protected_tfo)
+                    }) {
+                        self.endpoint
+                            .set_listener_fast_open_early_data_policy(
+                                listener,
+                                ntcp::FastOpenEarlyDataPolicy::ApplicationProtected,
+                            )
+                            .map_err(engine)?;
+                    }
+                    Ok(())
+                })();
+                if let Err(e) = setup {
                     let _ = self.endpoint.close_listener(listener);
-                    return Err(engine(e));
-                }
-                #[cfg(feature = "packet-test")]
-                if self.packets.as_ref().is_some_and(|p| {
-                    matches!(p.profile,
-                    crate::packet_profile::Profile::Upstream(o) if o.application_protected_tfo)
-                }) {
-                    self.endpoint
-                        .set_listener_fast_open_early_data_policy(
-                            listener,
-                            ntcp::FastOpenEarlyDataPolicy::ApplicationProtected,
-                        )
-                        .map_err(engine)?;
+                    return Err(e);
                 }
                 self.set_local(id, local, ports::Binding::Bound);
                 let s = self.sockets.get_mut(&id).unwrap();
@@ -3570,80 +3311,70 @@ impl Owner {
                     return Err(EAGAIN);
                 }
                 let cid = accepted.map_err(engine)?;
-                (child.send_capacity, child.receive_capacity) =
-                    self.endpoint.buffer_capacities(cid).map_err(engine)?;
-                if let Some((
-                    _,
-                    _,
-                    receive,
-                    send,
-                    (nodelay, cork, inq, lowat, freebind, other_tos, other_discover, linger),
-                )) = self.child_timeouts.remove(cid)
-                {
-                    child.receive_timeout_us = receive;
-                    child.send_timeout_us = send;
-                    child.nodelay = nodelay;
-                    child.cork = cork;
-                    child.inq = inq;
-                    child.notsent_lowat = lowat;
-                    child.freebind = freebind;
-                    child.linger = linger;
-                    child.set_other_ip_policy(self.local, other_tos, other_discover);
-                }
-                let tuple = match self.endpoint.tuple(cid).map_err(engine) {
-                    Ok(tuple) => tuple,
+                let setup = (|| -> Result<(i32, SocketAddr)> {
+                    (child.send_capacity, child.receive_capacity) =
+                        self.endpoint.buffer_capacities(cid).map_err(engine)?;
+                    if let Some((
+                        _,
+                        receive,
+                        send,
+                        (nodelay, cork, inq, lowat, freebind, other_tos, other_discover, linger),
+                    )) = self.child_timeouts.remove(&cid)
+                    {
+                        child.receive_timeout_us = receive;
+                        child.send_timeout_us = send;
+                        child.nodelay = nodelay;
+                        child.cork = cork;
+                        child.inq = inq;
+                        child.notsent_lowat = lowat;
+                        child.freebind = freebind;
+                        child.linger = linger;
+                        child.set_other_ip_policy(self.local, other_tos, other_discover);
+                    }
+                    let tuple = self.endpoint.tuple(cid).map_err(engine)?;
+                    child.user_mss = self.endpoint.user_mss(cid).map_err(engine)?;
+                    child.syn_retries = self
+                        .endpoint
+                        .handshake_retransmission_limit(cid)
+                        .map_err(engine)?;
+                    child.user_timeout_ms = self
+                        .endpoint
+                        .application_timeout(cid)
+                        .map_err(engine)?
+                        .map_or(0, |us| (us / 1000) as i32);
+                    child.mark = self.endpoint.mark(cid).map_err(engine)?;
+                    if let Some(p) = self.connection_options.get(&cid) {
+                        child.set_wire_ip_policy(self.local, p.0, p.1);
+                        child.zerocopy = p.2.unwrap_or(false);
+                    }
+                    if let Some(options) = self.child_timestamps.remove(&cid) {
+                        self.rx_software_children -=
+                            usize::from(options.flags & crate::timestamping::RX_SOFTWARE != 0);
+                        child.timestamps.options = options;
+                    }
+                    child.zone = self.connection_zone(cid)?;
+                    let peer = address_policy::scoped(child.api_address(tuple.remote), child.zone);
+                    child.handle = Handle::Connection(cid);
+                    child.local = Some(tuple.local);
+                    child.connected = true;
+                    child.peer_fin = matches!(
+                        self.endpoint.state(cid),
+                        Ok(State::CloseWait | State::Closing | State::LastAck | State::TimeWait)
+                    );
+                    apply_options(&mut self.endpoint, self.local, cid, &child)?;
+                    let child_id = self.alloc(child)?;
+                    Ok((child_id, peer))
+                })();
+                match setup {
+                    Ok((child_id, peer)) => {
+                        out.value = child_id;
+                        out.addr = Some(peer);
+                    }
                     Err(e) => {
                         self.rollback_connection(cid);
                         return Err(e);
                     }
-                };
-                child.user_mss = self.endpoint.user_mss(cid).map_err(engine)?;
-                child.syn_retries = self
-                    .endpoint
-                    .handshake_retransmission_limit(cid)
-                    .map_err(engine)?;
-                child.user_timeout_ms = self
-                    .endpoint
-                    .application_timeout(cid)
-                    .map_err(engine)?
-                    .map_or(0, |us| (us / 1000) as i32);
-                child.mark = self.endpoint.mark(cid).map_err(engine)?;
-                if let Some(p) = self.connection_options.get(cid) {
-                    child.set_wire_ip_policy(self.local, p.1, p.2);
-                    child.zerocopy = p.3.unwrap_or(false);
                 }
-                if let Some((_, options)) = self.child_timestamps.remove(cid) {
-                    self.rx_software_children -=
-                        usize::from(options.flags & crate::timestamping::RX_SOFTWARE != 0);
-                    child.timestamps.options = options;
-                }
-                child.zone = match self.connection_zone(cid) {
-                    Ok(zone) => zone,
-                    Err(e) => {
-                        self.rollback_connection(cid);
-                        return Err(e);
-                    }
-                };
-                let peer = address_policy::scoped(child.api_address(tuple.remote), child.zone);
-                child.handle = Handle::Connection(cid);
-                child.local = Some(tuple.local);
-                child.connected = true;
-                child.peer_fin = matches!(
-                    self.endpoint.state(cid),
-                    Ok(State::CloseWait | State::Closing | State::LastAck | State::TimeWait)
-                );
-                if let Err(e) = self.apply_options(cid, &child) {
-                    self.rollback_connection(cid);
-                    return Err(e);
-                }
-                out.value = match self.alloc(child) {
-                    Ok(id) => id,
-                    Err(e) => {
-                        self.rollback_connection(cid);
-                        return Err(e);
-                    }
-                };
-                out.addr = Some(peer);
                 // Core emits Acceptable for each child that joins; stay readable until accept returns EAGAIN.
             }
             Op::Connect(addr) => {
@@ -3817,10 +3548,9 @@ impl Owner {
                 };
                 out.timeout_us = self.endpoint.urgent_remaining(cid).map_err(engine)?;
             }
-            Op::Send(_, _) | Op::SendTimestamp(..) | Op::SendTo(..) => {
+            Op::Send(_, _) | Op::SendTo(..) => {
                 let (sources, flags, override_flags, destination) = match op {
                     Op::Send(sources, flags) => (sources, flags, None, None),
-                    Op::SendTimestamp(sources, flags, stamp) => (sources, flags, Some(stamp), None),
                     Op::SendTo(sources, flags, destination, stamp) => {
                         (sources, flags, stamp, destination)
                     }
@@ -3955,7 +3685,7 @@ impl Owner {
                     }
                 }
                 self.child_timeouts
-                    .retain(|(_, listener, _, _, _)| *listener != id);
+                    .retain(|_, &mut (listener, _, _, _)| listener != id);
                 self.pending.retain(|request| {
                     if request.id == id {
                         let result = request.send.as_ref().filter(|s| s.accepted != 0).map_or(
@@ -4076,8 +3806,8 @@ impl Owner {
             }
             Op::Set(IPPROTO_IPV6, _, _) if s.domain != AF_INET6 => return Err(ENOPROTOOPT),
             Op::Set(level, name, value) => {
-                // RFC3542 section6.5: -1 clears the sticky IPv6 class to0;
-                // validate before cloning options or touching live TCP policy.
+                // RFC3542 section6.5: -1 clears the sticky IPv6 class to 0;
+                // validate before touching live TCP policy.
                 //= https://www.rfc-editor.org/rfc/rfc3542#section-6.5
                 //# To specify the outgoing traffic class value, just specify
                 //# the control information as ancillary data for sendmsg() or
@@ -4098,47 +3828,40 @@ impl Owner {
                 } else {
                     value
                 };
-                // Reject an unauthorized request before option cloning or any
-                // completion/staging capacity is required for a transaction.
-                if level == IPPROTO_TCP && name == TCP_FASTOPEN_CONNECT {
-                    if !(0..=1).contains(&value) {
-                        return Err(EINVAL);
-                    }
-                    if !self.socket_policy.fast_open_client_enabled {
-                        return Err(EOPNOTSUPP);
-                    }
-                }
-                // Account for the transient option snapshot as well as retained
-                // queue capacity; cloning Arc packet references copies no payload.
-                if self.timestamp_charge()
-                    + s.timestamps.staging_charge()
-                    + (s.completions.len() + s.timestamps.reserved() + s.zc_reserved)
-                        * 2
-                        * std::mem::size_of::<Completion>()
-                    > timestamps::RUNTIME_BYTES
-                {
-                    return Err(ENOBUFS);
-                }
-                let mut candidate = s.clone();
-                candidate.timestamps.restore_reservations()?;
-                // Clone preserves pending observations but not spare queue slots.
-                // Active logical sends already own those slots too.
-                if s.zc_leases.capacity() != 0 {
-                    candidate
-                        .zc_leases
-                        .try_reserve_exact(
-                            candidate
-                                .zc_reserved
-                                .saturating_sub(candidate.zc_leases.len()),
-                        )
-                        .map_err(|_| ENOBUFS)?;
-                }
-                candidate
-                    .completions
-                    .try_reserve_exact(candidate.timestamps.reserved() + candidate.zc_reserved)
-                    .map_err(|_| ENOBUFS)?;
-                let s = &mut candidate;
+                let handle = s.handle;
+                let deferred = s.deferred_peer.is_some();
                 match (level, name) {
+                    (SOL_SOCKET, SO_SNDBUF | SO_RCVBUF) => {
+                        let size = socket_buffer_size(name, value);
+                        let send = name == SO_SNDBUF;
+                        match handle {
+                            Handle::Connection(cid) if send => self
+                                .endpoint
+                                .set_send_buffer(cid, size)
+                                .map_err(engine)?,
+                            Handle::Connection(cid) => self
+                                .endpoint
+                                .set_receive_buffer(cid, size)
+                                .map_err(engine)?,
+                            Handle::Listener(l) if send => self
+                                .endpoint
+                                .set_listener_send_buffer(l, size)
+                                .map_err(engine)?,
+                            Handle::Listener(l) => self
+                                .endpoint
+                                .set_listener_receive_buffer(l, size)
+                                .map_err(engine)?,
+                            Handle::Fresh => (),
+                        }
+                        let s = self.sockets.get_mut(&id).unwrap();
+                        if send {
+                            s.send_capacity = size;
+                            s.send_locked = true;
+                        } else {
+                            s.receive_capacity = size;
+                            s.receive_locked = true;
+                        }
+                    }
                     (SOL_SOCKET, SO_MARK) => {
                         if value != 0 && !self.packet_mark_supported() {
                             return Err(EOPNOTSUPP);
@@ -4146,31 +3869,124 @@ impl Owner {
                         // Validate backend privileges and support before committing the option.
                         self.set_backend_mark(value as u32)
                             .map_err(|e| e.raw_os_error().unwrap_or(EOPNOTSUPP))?;
-                        s.mark = value as u32;
+                        match handle {
+                            Handle::Connection(cid) => {
+                                self.endpoint.set_mark(cid, value as u32).map_err(engine)?;
+                            }
+                            Handle::Listener(l) => {
+                                self.endpoint.listener_queue_info(l).map_err(engine)?;
+                            }
+                            Handle::Fresh => (),
+                        }
+                        self.sockets.get_mut(&id).unwrap().mark = value as u32;
                     }
-                    (SOL_SOCKET, SO_REUSEADDR) => s.reuse = value != 0,
-                    (SOL_SOCKET, SO_KEEPALIVE) => s.keepalive = value != 0,
-                    (SOL_SOCKET, SO_SNDBUF) => {
-                        s.send_capacity = socket_buffer_size(name, value);
-                        s.send_locked = true;
+                    (SOL_SOCKET, SO_REUSEADDR) => {
+                        match handle {
+                            Handle::Connection(cid) => self
+                                .endpoint
+                                .set_reuse_address(cid, value != 0)
+                                .map_err(engine)?,
+                            Handle::Listener(l) => {
+                                self.endpoint.listener_queue_info(l).map_err(engine)?;
+                            }
+                            Handle::Fresh => (),
+                        }
+                        self.sockets.get_mut(&id).unwrap().reuse = value != 0;
                     }
-                    (SOL_SOCKET, SO_RCVBUF) => {
-                        s.receive_capacity = socket_buffer_size(name, value);
-                        s.receive_locked = true;
+                    (SOL_SOCKET, SO_KEEPALIVE)
+                    | (IPPROTO_TCP, TCP_KEEPIDLE | TCP_KEEPINTVL | TCP_KEEPCNT) => {
+                        let (mut keepalive, mut idle, mut interval, mut probes) =
+                            (s.keepalive, s.idle, s.interval, s.probes);
+                        match (level, name) {
+                            (SOL_SOCKET, SO_KEEPALIVE) => keepalive = value != 0,
+                            (IPPROTO_TCP, TCP_KEEPIDLE) if (1..=32767).contains(&value) => {
+                                idle = value
+                            }
+                            (IPPROTO_TCP, TCP_KEEPINTVL) if (1..=32767).contains(&value) => {
+                                interval = value
+                            }
+                            (IPPROTO_TCP, TCP_KEEPCNT) if (2..=127).contains(&value) => {
+                                probes = value
+                            }
+                            _ => return Err(EINVAL),
+                        }
+                        let cfg = keepalive.then_some(ntcp::KeepaliveConfig {
+                            idle_us: idle as u64 * 1_000_000,
+                            interval_us: interval as u64 * 1_000_000,
+                            probes: probes as u32,
+                            send_garbage: false,
+                        });
+                        match handle {
+                            Handle::Connection(cid) => {
+                                self.endpoint.set_keepalive(cid, cfg).map_err(engine)?;
+                            }
+                            Handle::Listener(l) => {
+                                self.endpoint.listener_queue_info(l).map_err(engine)?;
+                            }
+                            Handle::Fresh => (),
+                        }
+                        let s = self.sockets.get_mut(&id).unwrap();
+                        (s.keepalive, s.idle, s.interval, s.probes) =
+                            (keepalive, idle, interval, probes);
                     }
                     (SOL_SOCKET, SO_ZEROCOPY) => {
                         if !(0..=1).contains(&value) {
                             return Err(EINVAL);
                         }
-                        s.zerocopy = value != 0;
+                        self.check_handle(handle)?;
+                        self.sockets.get_mut(&id).unwrap().zerocopy = value != 0;
                     }
                     (IPPROTO_IP, IP_FREEBIND) | (IPPROTO_IPV6, IPV6_FREEBIND) => {
-                        s.freebind = value != 0
+                        self.check_handle(handle)?;
+                        self.sockets.get_mut(&id).unwrap().freebind = value != 0;
                     }
-                    (IPPROTO_IP, IP_TOS) => s.tos = value as u8 & !3,
-                    // Keep the accepted sticky byte for getsockopt and child
-                    // snapshots; only DSCP is passed to TCP's outgoing policy.
-                    (IPPROTO_IPV6, IPV6_TCLASS) => s.ipv6_tclass = value as u8,
+                    //= https://www.rfc-editor.org/rfc/rfc3542#section-6.5
+                    //# There are cases where the kernel needs to control the
+                    //# traffic class value and conflicts with the user-specified
+                    //# value on the outgoing traffic. An example is an
+                    //# implementation of ECN in the kernel, setting 2 bits of the
+                    //# traffic class value. In such cases, the kernel should
+                    //# override the user-specified value.
+                    //= https://www.rfc-editor.org/rfc/rfc3542#section-4.1
+                    //# When the application uses setsockopt to specify the
+                    //# above options it is expected that TCP will start using
+                    //# the new information when sending segments. However,
+                    //# TCP may or may not use the new information when
+                    //# retransmitting segments that were originally sent
+                    //# when the old sticky options were in effect.
+                    (IPPROTO_IP, IP_TOS) | (IPPROTO_IPV6, IPV6_TCLASS) => {
+                        // Keep the accepted sticky byte for getsockopt and child
+                        // snapshots; only DSCP is passed to TCP's outgoing policy.
+                        let wire_tos = match (self.local.is_ipv4(), level) {
+                            (true, IPPROTO_IP) => value as u8 & !3,
+                            (true, _) => s.tos,
+                            (false, IPPROTO_IPV6) => value as u8,
+                            (false, _) => s.ipv6_tclass,
+                        };
+                        match handle {
+                            Handle::Connection(cid) => {
+                                self.endpoint.state(cid).map_err(engine)?;
+                                self.host
+                                    .as_mut()
+                                    .expect("host attached")
+                                    .rebind_dscp(&mut self.endpoint, cid, wire_tos >> 2)
+                                    .map_err(host_error)?;
+                                if let Some(p) = self.connection_options.get_mut(&cid) {
+                                    p.0 = wire_tos;
+                                }
+                            }
+                            Handle::Listener(l) => {
+                                self.endpoint.listener_queue_info(l).map_err(engine)?;
+                            }
+                            Handle::Fresh => (),
+                        }
+                        let s = self.sockets.get_mut(&id).unwrap();
+                        if level == IPPROTO_IP {
+                            s.tos = value as u8 & !3;
+                        } else {
+                            s.ipv6_tclass = value as u8;
+                        }
+                    }
                     (IPPROTO_IP, IP_MTU_DISCOVER) | (IPPROTO_IPV6, IPV6_MTU_DISCOVER) => {
                         match value {
                             IP_PMTUDISC_DONT | IP_PMTUDISC_WANT | IP_PMTUDISC_DO => (),
@@ -4181,10 +3997,18 @@ impl Owner {
                             }
                             _ => return Err(EINVAL),
                         }
+                        self.check_handle(handle)?;
+                        let s = self.sockets.get_mut(&id).unwrap();
                         if level == IPPROTO_IP {
                             s.discover = value;
                         } else {
                             s.ipv6_discover = value;
+                        }
+                        let wire_discover = s.wire_discover(self.local);
+                        if let Handle::Connection(cid) = handle
+                            && let Some(p) = self.connection_options.get_mut(&cid)
+                        {
+                            p.1 = wire_discover;
                         }
                     }
                     (IPPROTO_TCP, TCP_MAXSEG) => {
@@ -4192,51 +4016,126 @@ impl Owner {
                         if value != 0 && !(88..=32767).contains(&value) {
                             return Err(EINVAL);
                         }
-                        s.user_mss = (value != 0).then_some(value as u16);
+                        let mss = (value != 0).then_some(value as u16);
+                        match handle {
+                            Handle::Connection(cid) => {
+                                self.endpoint.set_user_mss(cid, mss).map_err(engine)?;
+                            }
+                            Handle::Listener(l) => {
+                                self.endpoint
+                                    .set_listener_user_mss(l, mss)
+                                    .map_err(engine)?;
+                            }
+                            Handle::Fresh => (),
+                        }
+                        self.sockets.get_mut(&id).unwrap().user_mss = mss;
                     }
                     (IPPROTO_TCP, TCP_SYNCNT) => {
                         if !(1..=127).contains(&value) {
                             return Err(EINVAL);
                         }
-                        s.syn_retries = NonZeroU8::new(value as u8);
+                        let retries = NonZeroU8::new(value as u8);
+                        match handle {
+                            Handle::Connection(cid) => self
+                                .endpoint
+                                .set_handshake_retransmission_limit(cid, retries)
+                                .map_err(engine)?,
+                            Handle::Listener(l) => self
+                                .endpoint
+                                .set_listener_handshake_retransmission_limit(l, retries)
+                                .map_err(engine)?,
+                            Handle::Fresh => (),
+                        }
+                        self.sockets.get_mut(&id).unwrap().syn_retries = retries;
                     }
                     (IPPROTO_TCP, TCP_USER_TIMEOUT) => {
-                        user_timeout_us(value)?;
-                        s.user_timeout_ms = value;
+                        let timeout = user_timeout_us(value)?;
+                        match handle {
+                            Handle::Connection(cid) => self
+                                .endpoint
+                                .set_application_timeout(cid, timeout)
+                                .map_err(engine)?,
+                            Handle::Listener(l) => self
+                                .endpoint
+                                .set_listener_application_timeout(l, timeout)
+                                .map_err(engine)?,
+                            Handle::Fresh => (),
+                        }
+                        self.sockets.get_mut(&id).unwrap().user_timeout_ms = value;
                     }
                     (IPPROTO_TCP, TCP_FASTOPEN) => {
                         if value < 0
-                            || !matches!(s.handle, Handle::Fresh | Handle::Listener(_))
-                            || s.deferred_peer.is_some()
+                            || !matches!(handle, Handle::Fresh | Handle::Listener(_))
+                            || deferred
                         {
                             return Err(EINVAL);
                         }
                         // Linux clamps the queue bound; our endpoint's admission limit is fixed.
-                        s.fast_open_limit = value.min(self.defaults.max_connections as i32);
+                        let limit = value.min(self.defaults.max_connections as i32);
+                        if limit != 0 {
+                            self.endpoint.enable_fast_open().map_err(engine)?;
+                        }
+                        if let Handle::Listener(l) = handle {
+                            self.endpoint
+                                .set_listener_fast_open(l, limit as usize)
+                                .map_err(engine)?;
+                        }
+                        self.sockets.get_mut(&id).unwrap().fast_open_limit = limit;
                     }
                     (IPPROTO_TCP, TCP_FASTOPEN_CONNECT) => {
-                        if !matches!(s.handle, Handle::Fresh) || s.deferred_peer.is_some() {
+                        if !(0..=1).contains(&value) {
                             return Err(EINVAL);
                         }
-                        s.fast_open_connect = value != 0;
+                        if !self.socket_policy.fast_open_client_enabled {
+                            return Err(EOPNOTSUPP);
+                        }
+                        if !matches!(handle, Handle::Fresh) || deferred {
+                            return Err(EINVAL);
+                        }
+                        self.sockets.get_mut(&id).unwrap().fast_open_connect = value != 0;
                     }
-                    (IPPROTO_TCP, TCP_NODELAY) => s.nodelay = value != 0,
-                    (IPPROTO_TCP, TCP_CORK) => s.cork = value != 0,
+                    (IPPROTO_TCP, TCP_NODELAY) => {
+                        // NODELAY is an explicit flush, including when already set.
+                        match handle {
+                            Handle::Connection(cid) => {
+                                self.endpoint.set_nagle(cid, value == 0).map_err(engine)?;
+                            }
+                            Handle::Listener(l) => {
+                                self.endpoint.listener_queue_info(l).map_err(engine)?;
+                            }
+                            Handle::Fresh => (),
+                        }
+                        self.sockets.get_mut(&id).unwrap().nodelay = value != 0;
+                    }
+                    (IPPROTO_TCP, TCP_CORK) => {
+                        match handle {
+                            Handle::Connection(cid) => {
+                                self.endpoint.set_cork(cid, value != 0).map_err(engine)?;
+                            }
+                            Handle::Listener(l) => {
+                                self.endpoint.listener_queue_info(l).map_err(engine)?;
+                            }
+                            Handle::Fresh => (),
+                        }
+                        self.sockets.get_mut(&id).unwrap().cork = value != 0;
+                    }
                     // Linux copies an int into an unsigned u32, including negative inputs.
-                    (IPPROTO_TCP, TCP_NOTSENT_LOWAT) => s.notsent_lowat = value as u32,
+                    (IPPROTO_TCP, TCP_NOTSENT_LOWAT) => {
+                        self.check_handle(handle)?;
+                        self.sockets.get_mut(&id).unwrap().notsent_lowat = value as u32;
+                        // Linux tcp_setsockopt calls sk_write_space even for a repeated
+                        // LOWAT value. Notify each ET registration, not just 0->OUT.
+                        if self.refresh_readiness(id)? & EPOLLOUT != 0 {
+                            let s = self.sockets.get_mut(&id).unwrap();
+                            s.readiness_generations[1] = s.readiness_generations[1].wrapping_add(1);
+                        }
+                    }
                     (IPPROTO_TCP, TCP_INQ) => {
                         if !(0..=1).contains(&value) {
                             return Err(EINVAL);
                         }
-                        s.inq = value != 0;
-                    }
-                    (IPPROTO_TCP, TCP_KEEPIDLE) if value > 0 && value <= 32767 => s.idle = value,
-                    (IPPROTO_TCP, TCP_KEEPINTVL) if value > 0 && value <= 32767 => {
-                        s.interval = value
-                    }
-                    (IPPROTO_TCP, TCP_KEEPCNT) if (2..=127).contains(&value) => s.probes = value,
-                    (IPPROTO_TCP, TCP_KEEPIDLE | TCP_KEEPINTVL | TCP_KEEPCNT) => {
-                        return Err(EINVAL);
+                        self.check_handle(handle)?;
+                        self.sockets.get_mut(&id).unwrap().inq = value != 0;
                     }
                     _ => {
                         #[cfg(feature = "packet-test")]
@@ -4245,139 +4144,6 @@ impl Owner {
                         }
                         return Err(ENOPROTOOPT);
                     }
-                }
-                if matches!((level, name), (SOL_SOCKET, SO_SNDBUF | SO_RCVBUF)) {
-                    // Each option sets and locks its own direction, as
-                    // sock_setsockopt does.
-                    let send = name == SO_SNDBUF;
-                    match s.handle {
-                        Handle::Connection(cid) if send => self
-                            .endpoint
-                            .set_send_buffer(cid, s.send_capacity)
-                            .map_err(engine)?,
-                        Handle::Connection(cid) => self
-                            .endpoint
-                            .set_receive_buffer(cid, s.receive_capacity)
-                            .map_err(engine)?,
-                        Handle::Listener(listener) if send => self
-                            .endpoint
-                            .set_listener_send_buffer(listener, s.send_capacity)
-                            .map_err(engine)?,
-                        Handle::Listener(listener) => self
-                            .endpoint
-                            .set_listener_receive_buffer(listener, s.receive_capacity)
-                            .map_err(engine)?,
-                        Handle::Fresh => (),
-                    }
-                } else if let Handle::Connection(cid) = s.handle {
-                    // Preserve transactional invalid-handle rejection even for
-                    // adapter-only options; querying state does not flush data.
-                    self.endpoint.state(cid).map_err(engine)?;
-                    // NODELAY is an explicit flush, including when already set. Do
-                    // not reapply it for unrelated option changes on a corked stream.
-                    match (level, name) {
-                        (IPPROTO_TCP, TCP_MAXSEG) => {
-                            self.endpoint
-                                .set_user_mss(cid, s.user_mss)
-                                .map_err(engine)?;
-                        }
-                        (IPPROTO_TCP, TCP_NODELAY) => {
-                            self.endpoint.set_nagle(cid, !s.nodelay).map_err(engine)?
-                        }
-                        (IPPROTO_TCP, TCP_CORK) => {
-                            self.endpoint.set_cork(cid, s.cork).map_err(engine)?
-                        }
-                        (SOL_SOCKET, SO_KEEPALIVE)
-                        | (IPPROTO_TCP, TCP_KEEPIDLE | TCP_KEEPINTVL | TCP_KEEPCNT) => self
-                            .endpoint
-                            .set_keepalive(cid, s.keepalive_config())
-                            .map_err(engine)?,
-                        (IPPROTO_TCP, TCP_SYNCNT) => self
-                            .endpoint
-                            .set_handshake_retransmission_limit(cid, s.syn_retries)
-                            .map_err(engine)?,
-                        (IPPROTO_TCP, TCP_USER_TIMEOUT) => self
-                            .endpoint
-                            .set_application_timeout(cid, user_timeout_us(s.user_timeout_ms)?)
-                            .map_err(engine)?,
-                        (SOL_SOCKET, SO_MARK) => {
-                            self.endpoint.set_mark(cid, s.mark).map_err(engine)?
-                        }
-                        (SOL_SOCKET, SO_REUSEADDR) => self
-                            .endpoint
-                            .set_reuse_address(cid, s.reuse)
-                            .map_err(engine)?,
-                        //= https://www.rfc-editor.org/rfc/rfc3542#section-6.5
-                        //# There are cases where the kernel needs to control the
-                        //# traffic class value and conflicts with the user-specified
-                        //# value on the outgoing traffic. An example is an
-                        //# implementation of ECN in the kernel, setting 2 bits of the
-                        //# traffic class value. In such cases, the kernel should
-                        //# override the user-specified value.
-                        //= https://www.rfc-editor.org/rfc/rfc3542#section-4.1
-                        //# When the application uses setsockopt to specify the
-                        //# above options it is expected that TCP will start using
-                        //# the new information when sending segments. However,
-                        //# TCP may or may not use the new information when
-                        //# retransmitting segments that were originally sent
-                        //# when the old sticky options were in effect.
-                        (IPPROTO_IP, IP_TOS) | (IPPROTO_IPV6, IPV6_TCLASS) => {
-                            let dscp = s.wire_tos(self.local) >> 2;
-                            if let Some(host) = &mut self.host {
-                                host.rebind_dscp(&mut self.endpoint, cid, dscp)
-                                    .map_err(host_error)?;
-                            } else {
-                                self.endpoint.set_dscp(cid, dscp).map_err(engine)?;
-                            }
-                        }
-                        _ => (),
-                    }
-                }
-                if let Handle::Connection(cid) = s.handle
-                    && let Some(p) = self.connection_options.get_mut(cid)
-                {
-                    p.1 = s.wire_tos(self.local);
-                    p.2 = s.wire_discover(self.local);
-                }
-                if let Handle::Listener(listener) = s.handle {
-                    self.endpoint
-                        .set_listener_user_mss(listener, s.user_mss)
-                        .map_err(engine)?;
-                    self.endpoint
-                        .set_listener_application_timeout(
-                            listener,
-                            user_timeout_us(s.user_timeout_ms)?,
-                        )
-                        .map_err(engine)?;
-                }
-                if (level, name) == (IPPROTO_TCP, TCP_SYNCNT)
-                    && let Handle::Listener(listener) = s.handle
-                {
-                    self.endpoint
-                        .set_listener_handshake_retransmission_limit(listener, s.syn_retries)
-                        .map_err(engine)?;
-                }
-                if (level, name) == (IPPROTO_TCP, TCP_FASTOPEN) {
-                    if s.fast_open_limit != 0 {
-                        self.endpoint.enable_fast_open().map_err(engine)?;
-                    }
-                    if let Handle::Listener(listener) = s.handle {
-                        self.endpoint
-                            .set_listener_fast_open(listener, s.fast_open_limit as usize)
-                            .map_err(engine)?;
-                    }
-                }
-                // The list links are the live socket's, not the copy's.
-                candidate.lists = self.sockets[&id].lists;
-                self.sockets.insert(id, candidate);
-                self.settle_timestamp_charge(id);
-                // Linux tcp_setsockopt calls sk_write_space even for a repeated
-                // LOWAT value. Notify each ET registration, not just 0->OUT.
-                if (level, name) == (IPPROTO_TCP, TCP_NOTSENT_LOWAT)
-                    && self.refresh_readiness(id)? & EPOLLOUT != 0
-                {
-                    let s = self.sockets.get_mut(&id).unwrap();
-                    s.readiness_generations[1] = s.readiness_generations[1].wrapping_add(1);
                 }
             }
             Op::Get(SOL_SOCKET, name @ (37 | 65)) => {
@@ -4471,26 +4237,14 @@ impl Owner {
                         let Handle::Connection(cid) = s.handle else {
                             return Err(ENOTCONN);
                         };
-                        match &self.host {
-                            // A connection whose path authority is already
-                            // released has no route, like Linux's reset dst.
-                            Some(host) => {
-                                host.path_mtu_estimate(&self.endpoint, cid)
-                                    .map_err(|error| match error {
-                                        ntcp_host::Error::InvalidContext => ENOTCONN,
-                                        error => host_error(error),
-                                    })? as i32
-                            }
-                            // A backend-less core fixture has no shared path:
-                            // the connection's own estimate is its only one.
-                            None => {
-                                self.endpoint
-                                    .path_mtu_info(cid)
-                                    .map_err(engine)?
-                                    .ok_or(EOPNOTSUPP)?
-                                    .current_mtu as i32
-                            }
-                        }
+                        // A connection whose path authority is already
+                        // released has no route, like Linux's reset dst.
+                        self.host()
+                            .path_mtu_estimate(&self.endpoint, cid)
+                            .map_err(|error| match error {
+                                ntcp_host::Error::InvalidContext => ENOTCONN,
+                                error => host_error(error),
+                            })? as i32
                     }
                     (SOL_SOCKET, SO_ZEROCOPY) => s.zerocopy as i32,
                     (IPPROTO_TCP, TCP_KEEPIDLE) => s.idle,

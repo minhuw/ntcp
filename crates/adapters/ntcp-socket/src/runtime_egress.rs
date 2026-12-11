@@ -168,10 +168,10 @@ impl Egress {
     }
     // Every caller has certified that the attempt was not submitted (or was
     // finalized): an unconsumed evidence reservation is cancelled with it.
-    fn clear(&mut self, index: usize, host: &mut Option<ntcp_host::Host>) -> Result<()> {
+    fn clear(&mut self, index: usize, host: &mut ntcp_host::Host) -> Result<()> {
         let slot = &mut self.tx[index];
         let mut entry = slot.entry.take().ok_or(EIO)?;
-        if let (Some(host), Some(ticket)) = (host, entry.ticket.take()) {
+        if let Some(ticket) = entry.ticket.take() {
             host.cancel_submission(ticket);
         }
         if let Some(packet) = entry.packet {
@@ -317,7 +317,7 @@ impl Owner {
             }
             Handle::Listener(_) => {
                 matches!(op, Op::Close)
-                    && self.child_timeouts.iter().any(|&(cid, listener, ..)| {
+                    && self.child_timeouts.iter().any(|(&cid, &(listener, ..))| {
                         listener == id
                             && (self.endpoint.is_output_reserved(cid)
                                 || self.egress.as_ref().is_some_and(|e| e.retained_rx(cid)))
@@ -345,7 +345,7 @@ impl Owner {
                         {
                             return Err(EIO);
                         }
-                        egress.clear(index, &mut self.host)?;
+                        egress.clear(index, self.host.as_mut().expect("host attached"))?;
                     } else if entry.deadline.is_some_and(|at| at <= now) {
                         if !self
                             .endpoint
@@ -354,12 +354,11 @@ impl Owner {
                         {
                             return Err(EIO);
                         }
-                        egress.clear(index, &mut self.host)?;
+                        egress.clear(index, self.host.as_mut().expect("host attached"))?;
                     }
                 }
             }
-            let pair = ClockPair::sample(self)?;
-            self.drain_timestamps(pair);
+            self.drain_timestamps_if_active()?;
             self.cancel_unused_backend_timestamps();
             Ok(())
         })();
@@ -385,10 +384,9 @@ impl Owner {
         attempt: Option<ntcp::TransmitAttempt>,
     ) -> bool {
         self.local.is_ipv4()
-            && self.host.is_some()
             && owner
-                .and_then(|cid| self.connection_options.get(cid))
-                .is_some_and(|p| p.2 == IP_PMTUDISC_DONT)
+                .and_then(|cid| self.connection_options.get(&cid))
+                .is_some_and(|p| p.1 == IP_PMTUDISC_DONT)
             && attempt.is_none_or(|a| self.endpoint.transmit_discovery_intent(a).is_none())
     }
     // Whether the packet leaves without DF: the connection asked for it
@@ -403,11 +401,7 @@ impl Owner {
         context: Option<ntcp_host::EgressContext>,
     ) -> bool {
         self.dont_identified(owner, Some(attempt))
-            || self
-                .host
-                .as_ref()
-                .zip(context)
-                .is_some_and(|(host, context)| host.clears_dont_fragment(context))
+            || context.is_some_and(|context| self.host().clears_dont_fragment(context))
     }
     // Clear DF on one encoded IPv4 header and give it a leased
     // Identification. Backpressure (the RFC 6864 ceiling of 65536
@@ -418,11 +412,11 @@ impl Owner {
         now: u64,
         ip: &mut [u8],
     ) -> std::result::Result<(), ntcp_host::IdentifierBackpressure> {
-        let host = self
-            .host
+        self.host
             .as_mut()
-            .ok_or(ntcp_host::IdentifierBackpressure::Unavailable)?;
-        host.lease_df_clear(now, ip).map(|_| ())
+            .expect("host attached")
+            .lease_df_clear(now, ip)
+            .map(|_| ())
     }
     // No TCP pacer here: core selected polling returns only currently eligible
     // packets. The scheduler's EDT is selection time, or a backend retry time.
@@ -445,11 +439,16 @@ impl Owner {
         if owner.is_some_and(|id| !self.endpoint.is_output_reserved(id) && egress.retained_rx(id)) {
             return Ok(());
         }
-        if let (Some(host), Some(owner)) = (&mut self.host, owner) {
+        if let Some(owner) = owner {
             // Refresh before selecting a new packet or a reserved suffix. A
             // failed rebind keeps the newest notification and only parks this
             // lane; unrelated owners still get admission and scheduler turns.
-            if let Err(error) = host.refresh(&mut self.endpoint, owner) {
+            if let Err(error) = self
+                .host
+                .as_mut()
+                .expect("host attached")
+                .refresh(&mut self.endpoint, owner)
+            {
                 if let Some(index) = existing {
                     egress.tx[index].entry.as_mut().unwrap().blocked = Some(error);
                 }
@@ -462,7 +461,7 @@ impl Owner {
         // its bound path (the base header, and an SR route's Segment
         // Routing Header); a stateless reply's path is known only once its
         // authority is, and its segment is moved there below.
-        let bound = owner.and_then(|id| Some(self.host.as_ref()?.binding(id).ok()?.snapshot));
+        let bound = owner.and_then(|id| Some(self.host().binding(id).ok()?.snapshot));
         let header = bound.map_or(crate::ip::header_len(self.local), |s| {
             s.ip_header_len() as usize
         });
@@ -494,19 +493,12 @@ impl Owner {
             ),
             // A stateless reply is sized for the path the Host selects for
             // it now, not when it was queued.
-            None => match &mut self.host {
-                Some(host) => self.endpoint.poll_reserved_stateless_transmit_with_path_provider(
-                    now,
-                    &mut bytes[offset + header..],
-                    BUDGET,
-                    host,
-                ),
-                None => self.endpoint.poll_reserved_stateless_transmit(
-                    now,
-                    &mut bytes[offset + header..],
-                    BUDGET,
-                ),
-            },
+            None => self.endpoint.poll_reserved_stateless_transmit_with_path_provider(
+                now,
+                &mut bytes[offset + header..],
+                BUDGET,
+                self.host.as_mut().expect("host attached"),
+            ),
         };
         let (output, attempt) = match output {
             Ok(output) => output,
@@ -523,7 +515,7 @@ impl Owner {
             // owner, whose entry, if any, is freed.
             Err(EndpointError::ReservationMtuTooSmall) => {
                 if existing.is_some() {
-                    return egress.clear(index, &mut self.host);
+                    return egress.clear(index, self.host.as_mut().expect("host attached"));
                 }
                 return Ok(());
             }
@@ -533,12 +525,14 @@ impl Owner {
             return Ok(());
         };
         let attempt = attempt.ok_or(EIO)?;
-        let (context, blocked) = match &mut self.host {
-            Some(host) => match host.egress_context(&mut self.endpoint, attempt) {
-                Ok(context) => (Some(context), None),
-                Err(error) => (None, Some(error)),
-            },
-            None => (None, None), // Explicit low-level Endpoint fixtures.
+        let (context, blocked) = match self
+            .host
+            .as_mut()
+            .expect("host attached")
+            .egress_context(&mut self.endpoint, attempt)
+        {
+            Ok(context) => (Some(context), None),
+            Err(error) => (None, Some(error)),
         };
         let shared_len: usize = slot.shared.payload.iter().map(ntcp_io::Payload::len).sum();
         // Native TCP refuses outgoing IPv4 options (its configuration rejects
@@ -548,15 +542,10 @@ impl Owner {
         // these bytes.
         let timestamp = ntcp::Ipv4Timestamp::nonstandard((now / 1000) as u32).wire_value();
         let present = tx.len - shared_len;
-        let key = match (&self.host, context) {
-            (Some(host), Some(context)) => host.egress_snapshot(&context).ok().map(|s| s.key()),
-            _ => None,
-        }
-        .or(bound.map(|s| s.key()));
-        let plan = match (&self.host, key) {
-            (Some(host), Some(key)) => host.header_plan(key).ok(),
-            _ => None,
-        };
+        let key = context
+            .and_then(|context| self.host().egress_snapshot(&context).ok().map(|s| s.key()))
+            .or(bound.map(|s| s.key()));
+        let plan = key.and_then(|key| self.host().header_plan(key).ok());
         let (segments, placed) = plan.map_or((&[][..], header), |p| (p.segments, p.len));
         if tx.ip.source.is_ipv6() && placed != header {
             bytes.resize(bytes.len().max(offset + placed + present), 0);
@@ -571,9 +560,8 @@ impl Owner {
         }
         bytes.truncate(offset + ip_len);
         if ethernet {
-            // The frame header is the leaving port's (the only port of a
-            // Host-less fixture), written again at submission for the path
-            // current then.
+            // The frame header is the leaving port's, written again at
+            // submission for the path current then.
             let port = context.and_then(|c| self.port_of(c.link)).unwrap_or(0);
             self.ports[port].frame_header(bytes, None);
             if shared_len == 0 {
@@ -595,8 +583,7 @@ impl Owner {
             slot.shared.header.extend_from_slice(bytes);
         }
         let wire_bytes = (bytes.len() + shared_len).max(if ethernet { 60 } else { 0 });
-        let pair = ClockPair::sample(self)?;
-        self.drain_timestamps(pair);
+        self.drain_timestamps_if_active()?;
         if existing.is_none() {
             let flow = egress.scheduler.open_flow(index as u64).map_err(|_| EIO)?;
             egress.tx[index].entry = Some(Entry {
@@ -643,13 +630,15 @@ impl Owner {
         let mut egress = self.egress.take().unwrap();
         let result = (|| {
             let now = self.clock()?;
-            if let Some(host) = &mut self.host {
-                // Publish connection results and apply every dirty
-                // subscriber's budget even when it has no output. A failed
-                // client stays dirty for the next pass; submission below
-                // revalidates each physical packet regardless.
-                let _ = host.service_changes(&mut self.endpoint, now);
-            }
+            // Publish connection results and apply every dirty
+            // subscriber's budget even when it has no output. A failed
+            // client stays dirty for the next pass; submission below
+            // revalidates each physical packet regardless.
+            let _ = self
+                .host
+                .as_mut()
+                .expect("host attached")
+                .service_changes(&mut self.endpoint, now);
             // Echo Replies and errors the Host queued from input or expiry.
             self.drain_icmp_output()?;
             self.release_unresolved(&mut egress, now)?;
@@ -706,10 +695,13 @@ impl Owner {
                 let entry = slot.entry.as_mut().ok_or(EIO)?;
                 let offset = self.link_offset();
                 let shared_len: usize = slot.shared.payload.iter().map(ntcp_io::Payload::len).sum();
-                if entry.context.is_none()
-                    && let Some(host) = &mut self.host
-                {
-                    entry.context = host.egress_context(&mut self.endpoint, entry.attempt).ok();
+                if entry.context.is_none() {
+                    entry.context = self
+                        .host
+                        .as_mut()
+                        .expect("host attached")
+                        .egress_context(&mut self.endpoint, entry.attempt)
+                        .ok();
                 }
                 if self.df_cleared(entry.owner, entry.attempt, entry.context) {
                     let header = &mut slot.bytes[offset..offset + entry.ip_len];
@@ -793,118 +785,110 @@ impl Owner {
                     #[cfg(feature = "packet-test")]
                     packets: &mut self.packets,
                 };
+                // The Owner is serialized through the Host transaction:
+                // the frame checked against its context at every retry
+                // (refused once the context's path changed), evidence
+                // reservation and acceptance preflight, then the one synchronous
+                // physical call (including timestamp fallback), then its
+                // finalization. Every software-GSO segment is its own
+                // attempt with its own ticket.
                 // Ok: the backend was called and this is its own result.
                 // Err: certainly no backend call happened.
-                let (called, accepted) = match &mut self.host {
-                    // Explicit low-level Endpoint fixtures: no Host authority.
-                    None => (
-                        Ok(link.transmit(0, &slot.bytes, &slot.shared, entry.timestamp, sources)),
-                        false,
-                    ),
-                    // The Owner is serialized through the Host transaction:
-                    // the frame checked against its context at every retry
-                    // (refused once the context's path changed), evidence
-                    // reservation and acceptance preflight, then the one synchronous
-                    // physical call (including timestamp fallback), then its
-                    // finalization. Every software-GSO segment is its own
-                    // attempt with its own ticket.
-                    Some(host) => {
-                        let prepared = match entry.context {
-                            Some(context) => Ok(context),
-                            None => host.egress_context(&mut self.endpoint, entry.attempt),
+                let host = self.host.as_mut().expect("host attached");
+                let prepared = match entry.context {
+                    Some(context) => Ok(context),
+                    None => host.egress_context(&mut self.endpoint, entry.attempt),
+                }
+                .and_then(|context| {
+                    let port = link.attached(context.link, context.next_hop)?;
+                    let owner = entry
+                        .owner
+                        .map_or(ntcp_host::Owner::Stateless, ntcp_host::Owner::Tcp);
+                    let Some(destination) = link.destination(port, host, context, owner, now)?
+                    else {
+                        return Ok(None);
+                    };
+                    let ticket = match entry.ticket.take() {
+                        Some(ticket) => ticket,
+                        None => host.submission_ticket(&mut self.endpoint, context)?,
+                    };
+                    Ok(Some((context, port, ticket, destination)))
+                });
+                let (called, accepted) = match prepared {
+                    Err(error) => (Err(error), false),
+                    Ok(None) => {
+                        // Held while its next hop is resolved: not a
+                        // transmission and no backend call, so no
+                        // reservation deadline either (resolution
+                        // ends in success or Address Unreachable,
+                        // `release_unresolved`). Polled again at the
+                        // owner's cadence.
+                        entry.blocked = None;
+                        entry.not_before = now.saturating_add(1000);
+                        egress
+                            .scheduler
+                            .resolve(
+                                token,
+                                Outcome::Retry {
+                                    not_before: entry.not_before,
+                                },
+                            )
+                            .map_err(|_| EIO)?;
+                        continue;
+                    }
+                    Ok(Some((context, port, ticket, destination))) => {
+                        // This port's frame header, to the next hop
+                        // just resolved, also on the zero-copy
+                        // header copy.
+                        link.ports[port].frame_header(&mut slot.bytes, destination);
+                        if shared_len != 0 {
+                            link.ports[port].frame_header(&mut slot.shared.header, destination);
                         }
-                        .and_then(|context| {
-                            let port = link.attached(context.link, context.next_hop)?;
-                            let owner = entry.owner.map_or(ntcp_host::Owner::Stateless, ntcp_host::Owner::Tcp);
-                            let Some(destination) =
-                                link.destination(port, host, context, owner, now)?
-                            else {
-                                return Ok(None);
-                            };
-                            let ticket = match entry.ticket.take() {
-                                Some(ticket) => ticket,
-                                None => host.submission_ticket(&mut self.endpoint, context)?,
-                            };
-                            Ok(Some((context, port, ticket, destination)))
-                        });
-                        match prepared {
-                            Err(error) => (Err(error), false),
-                            Ok(None) => {
-                                // Held while its next hop is resolved: not a
-                                // transmission and no backend call, so no
-                                // reservation deadline either (resolution
-                                // ends in success or Address Unreachable,
-                                // `release_unresolved`). Polled again at the
-                                // owner's cadence.
-                                entry.blocked = None;
-                                entry.not_before = now.saturating_add(1000);
-                                egress
-                                    .scheduler
-                                    .resolve(
-                                        token,
-                                        Outcome::Retry {
-                                            not_before: entry.not_before,
-                                        },
-                                    )
-                                    .map_err(|_| EIO)?;
-                                continue;
-                            }
-                            Ok(Some((context, port, ticket, destination))) => {
-                                // This port's frame header, to the next hop
-                                // just resolved, also on the zero-copy
-                                // header copy.
-                                link.ports[port].frame_header(&mut slot.bytes, destination);
-                                if shared_len != 0 {
-                                    link.ports[port]
-                                        .frame_header(&mut slot.shared.header, destination);
-                                }
-                                let mut physical = None;
-                                let submission = host.submit(
-                                    &mut self.endpoint,
-                                    now,
-                                    ticket,
-                                    context,
-                                    &slot.bytes[offset..offset + entry.ip_len],
-                                    shared_len,
-                                    |_| {
-                                        let result = link.transmit(
-                                            port,
-                                            &slot.bytes,
-                                            &slot.shared,
-                                            entry.timestamp,
-                                            sources,
-                                        );
-                                        let outcome = backend_outcome(&result);
-                                        physical = Some(result);
-                                        outcome
-                                    },
+                        let mut physical = None;
+                        let submission = host.submit(
+                            &mut self.endpoint,
+                            now,
+                            ticket,
+                            context,
+                            &slot.bytes[offset..offset + entry.ip_len],
+                            shared_len,
+                            |_| {
+                                let result = link.transmit(
+                                    port,
+                                    &slot.bytes,
+                                    &slot.shared,
+                                    entry.timestamp,
+                                    sources,
                                 );
-                                if physical.is_some() {
-                                    entry.context = Some(context);
-                                    entry.blocked = None;
-                                }
-                                match submission {
-                                    Err(refused) => {
-                                        entry.ticket = Some(refused.ticket);
-                                        (Err(refused.error), false)
-                                    }
-                                    Ok(
-                                        ntcp_host::Submission::Blocked(ticket)
-                                        | ntcp_host::Submission::Rejected(ticket),
-                                    ) => {
-                                        entry.ticket = Some(ticket);
-                                        (physical.ok_or(ntcp_host::Error::Unsupported), false)
-                                    }
-                                    Ok(ntcp_host::Submission::Submitted) => {
-                                        (physical.ok_or(ntcp_host::Error::Obsolete), true)
-                                    }
-                                    Ok(ntcp_host::Submission::PossiblySubmitted) => {
-                                        (physical.ok_or(ntcp_host::Error::Obsolete), false)
-                                    }
-                                    // backend_outcome never certifies NotSubmitted.
-                                    Ok(ntcp_host::Submission::Cancelled) => return Err(EIO),
-                                }
+                                let outcome = backend_outcome(&result);
+                                physical = Some(result);
+                                outcome
+                            },
+                        );
+                        if physical.is_some() {
+                            entry.context = Some(context);
+                            entry.blocked = None;
+                        }
+                        match submission {
+                            Err(refused) => {
+                                entry.ticket = Some(refused.ticket);
+                                (Err(refused.error), false)
                             }
+                            Ok(
+                                ntcp_host::Submission::Blocked(ticket)
+                                | ntcp_host::Submission::Rejected(ticket),
+                            ) => {
+                                entry.ticket = Some(ticket);
+                                (physical.ok_or(ntcp_host::Error::Unsupported), false)
+                            }
+                            Ok(ntcp_host::Submission::Submitted) => {
+                                (physical.ok_or(ntcp_host::Error::Obsolete), true)
+                            }
+                            Ok(ntcp_host::Submission::PossiblySubmitted) => {
+                                (physical.ok_or(ntcp_host::Error::Obsolete), false)
+                            }
+                            // backend_outcome never certifies NotSubmitted.
+                            Ok(ntcp_host::Submission::Cancelled) => return Err(EIO),
                         }
                     }
                 };
@@ -932,7 +916,7 @@ impl Owner {
                         entry.packet = None;
                         entry.context = None;
                         if entry.owner.is_none() {
-                            egress.clear(index, &mut self.host)?;
+                            egress.clear(index, self.host.as_mut().expect("host attached"))?;
                         }
                         continue;
                     }
@@ -968,7 +952,9 @@ impl Owner {
                                 return Err(EIO);
                             }
                         }
-                        if self.ports.iter().any(|p| p.tun.is_some()) || self.packet_backend() {
+                        if entry.timestamp.is_some()
+                            && (self.ports.iter().any(|p| p.tun.is_some()) || self.packet_backend())
+                        {
                             self.software_transmitted(entry.timestamp, timestamps::realtime());
                         }
                         egress
@@ -980,7 +966,7 @@ impl Owner {
                             .owner
                             .is_none_or(|id| !self.endpoint.is_output_reserved(id))
                         {
-                            egress.clear(index, &mut self.host)?;
+                            egress.clear(index, self.host.as_mut().expect("host attached"))?;
                         }
                     }
                     Ok(TxOutcome::Rejected)
@@ -996,7 +982,7 @@ impl Owner {
                             .resolve(token, Outcome::Dropped)
                             .map_err(|_| EIO)?;
                         entry.packet = None;
-                        egress.clear(index, &mut self.host)?;
+                        egress.clear(index, self.host.as_mut().expect("host attached"))?;
                         // Yield to RX before retrying this still-lost repair.
                         // output_wait retains the owner's bounded 1ms cadence.
                         break;
@@ -1037,7 +1023,7 @@ impl Owner {
                         entry.waiting_mtu = true;
                         self.request_mtu_refresh();
                         if entry.owner.is_none() {
-                            egress.clear(index, &mut self.host)?;
+                            egress.clear(index, self.host.as_mut().expect("host attached"))?;
                         }
                     }
                     Err(error) => {
@@ -1052,23 +1038,23 @@ impl Owner {
                         return Err(error.raw_os_error().unwrap_or(EIO));
                     }
                 }
-                let pair = ClockPair::sample(self)?;
-                self.drain_timestamps(pair);
+                self.drain_timestamps_if_active()?;
                 self.cancel_unused_backend_timestamps();
             }
-            if let Some(host) = &mut self.host {
-                host.collect(&self.endpoint).map_err(host_error)?;
-            }
+            self.host
+                .as_mut()
+                .expect("host attached")
+                .collect(&self.endpoint)
+                .map_err(host_error)?;
             Ok(())
         })();
         self.egress = Some(egress);
         result
     }
     // The connection a TCP segment addressed to this owner belongs to.
-    // `arrival` is the link it arrived on; None for a Host-less fixture.
     fn tcp_owner(
         &self,
-        arrival: Option<ntcp_host::path::LinkId>,
+        arrival: ntcp_host::path::LinkId,
         ip: ntcp::IpMetadata,
         protocol: u8,
         payload: &[u8],
@@ -1089,35 +1075,13 @@ impl Owner {
     // than a fresh parse. TCP only: the Host dispatcher decides ICMP
     // ownership after correlation.
     fn processed_owner(&self, datagram: ntcp_host::Processed) -> Option<ConnectionId> {
-        let packet = self.host.as_ref()?.decode_datagram(datagram).ok()?;
+        let packet = self.host().decode_datagram(datagram).ok()?;
         self.tcp_owner(
-            Some(datagram.context().link()),
+            datagram.context().link(),
             packet.ip,
             packet.protocol,
             packet.payload,
         )
-    }
-    // Explicit host-less Endpoint fixtures: the frame itself, with the
-    // legacy ICMP mapping.
-    fn ingress_owner(&self, bytes: &[u8]) -> Option<ConnectionId> {
-        let packet = crate::ip::parse(bytes).ok()?;
-        if !self.owns(packet.ip.destination) {
-            return None;
-        }
-        if packet.protocol == 6 {
-            return self.tcp_owner(None, packet.ip, packet.protocol, packet.payload);
-        }
-        let feedback = ntcp_icmp::decode_icmp(bytes).ok()?;
-        // Even nonterminal errors must wait for the exact reserved owner;
-        // Source Quench needs no connection state and is discarded directly.
-        if feedback.kind == ntcp_icmp::FeedbackKind::SourceQuench {
-            return None;
-        }
-        let q = feedback.quoted;
-        self.endpoint.connection_id(ntcp::Tuple {
-            local: SocketAddr::new(q.ip.source, q.source_port),
-            remote: SocketAddr::new(q.ip.destination, q.destination_port),
-        })
     }
     #[allow(clippy::too_many_arguments)]
     pub(super) fn dispatch_cold_host_rx(
@@ -1198,9 +1162,11 @@ impl Owner {
                     // The token carries the validated report for this exact
                     // generation; the Host discards it as stale otherwise.
                     let now = self.clock().map_err(std::io::Error::from_raw_os_error)?;
-                    if let Some(host) = &mut self.host
-                        && let Ok(ntcp_host::IcmpDispatch::Deferred(again)) =
-                            host.replay_icmp(&mut self.endpoint, deferred, now)
+                    if let Ok(ntcp_host::IcmpDispatch::Deferred(again)) = self
+                        .host
+                        .as_mut()
+                        .expect("host attached")
+                        .replay_icmp(&mut self.endpoint, deferred, now)
                     {
                         slot.icmp = Some(again);
                         slot.owner = Some(again.owner());
@@ -1216,8 +1182,6 @@ impl Owner {
                     {
                         self.input_datagram(datagram, slot.stamps, slot.segment_size);
                     }
-                } else if self.ingress_owner(&slot.bytes) == Some(owner) {
-                    self.input_ip_metadata(&slot.bytes, slot.stamps, slot.segment_size);
                 }
                 slot.owner = None;
                 slot.envelope = None;
@@ -1240,25 +1204,6 @@ impl Owner {
                         backend::BackendReceive::Skipped => continue,
                         backend::BackendReceive::Empty => break,
                     };
-                if self.host.is_none() {
-                    // Explicit host-less Endpoint fixtures: the frame itself.
-                    if let Some(owner) = self.ingress_owner(bytes)
-                        && self.endpoint.is_output_reserved(owner)
-                    {
-                        let slot = &mut egress.rx[index];
-                        if bytes.len() > egress.rx_capacity {
-                            return Err(std::io::Error::from(std::io::ErrorKind::InvalidData));
-                        }
-                        slot.bytes.extend_from_slice(bytes);
-                        slot.owner = Some(owner);
-                        slot.stamps = stamps;
-                        slot.segment_size = segment_size;
-                        egress.received.push_back(index);
-                    } else {
-                        self.input_ip_metadata(bytes, stamps, segment_size);
-                    }
-                    continue;
-                }
                 self.dispatch_cold_host_rx(
                     &mut egress,
                     index,
@@ -1293,7 +1238,7 @@ impl Owner {
     // connection (`Endpoint::discard_unsubmitted`).
     fn release_unresolved(&mut self, egress: &mut Egress, now: u64) -> Result<()> {
         for _ in 0..BUDGET {
-            let Some(wake) = self.host.as_mut().and_then(|h| h.neighbor_wake()) else {
+            let Some(wake) = self.host.as_mut().expect("host attached").neighbor_wake() else {
                 return Ok(());
             };
             let ntcp_host::NeighborWake::Unreachable { advice, attempt, .. } = wake else {
@@ -1317,7 +1262,7 @@ impl Owner {
             {
                 return Err(EIO);
             }
-            egress.clear(index, &mut self.host)?;
+            egress.clear(index, self.host.as_mut().expect("host attached"))?;
         }
         Ok(())
     }
@@ -1328,21 +1273,22 @@ impl Owner {
     /// blocked or refusing backend ends that port's pass, keeping the
     /// message due, and leaves the other ports' passes alone.
     pub(super) fn service_discovery(&mut self) {
+        let Some(deadline) = self.host().next_neighbor_deadline() else {
+            return;
+        };
         let Ok(now) = self.clock() else {
             return;
         };
+        if deadline > now {
+            return;
+        }
         let Self {
             host,
             ports,
             icmp_wire,
             ..
         } = self;
-        let Some(host) = host.as_mut() else {
-            return;
-        };
-        if host.next_neighbor_deadline().is_none_or(|at| at > now) {
-            return;
-        }
+        let host = host.as_mut().expect("host attached");
         let _ = host.service_neighbors(now);
         for port in ports.iter_mut() {
             let Some(link) = port.link() else {
@@ -1388,11 +1334,7 @@ impl Owner {
     pub(super) fn drain_icmp_output(&mut self) -> Result<()> {
         let now = self.clock()?;
         // Queued messages, or a due Echo adjunct probe.
-        if self
-            .host
-            .as_ref()
-            .is_none_or(|host| host.icmp_output_pending() == 0 && !host.adjunct_due(now))
-        {
+        if self.host().icmp_output_pending() == 0 && !self.host().adjunct_due(now) {
             return Ok(());
         }
         self.set_backend_mark(0)
@@ -1406,7 +1348,7 @@ impl Owner {
             icmp_wire,
             ..
         } = self;
-        let host = host.as_mut().ok_or(EIO)?;
+        let host = host.as_mut().expect("host attached");
         let link = Link {
             ports,
             #[cfg(feature = "packet-test")]
@@ -1636,12 +1578,25 @@ mod tests {
             egress.rx.iter().map(|s| s.bytes.capacity()).sum::<usize>(),
             2 * 65535
         );
+        let open = ntcp::ManagedOpenOptions {
+            transport: ntcp::ActiveOpenOptions {
+                send_capacity: owner.defaults.connection.send_capacity,
+                receive_capacity: owner.defaults.connection.receive_capacity,
+                user_mss: owner.defaults.connection.user_mss,
+            },
+            dscp: 0,
+            ipv4_options: ntcp::OutgoingIpv4Options::default(),
+            registration: None,
+            receive_authority: None,
+        };
         let one = owner
             .endpoint
-            .connect(
+            .connect_with_path_provider(
                 owner.now(),
                 "10.73.0.2:1".parse().unwrap(),
                 "10.73.0.3:2".parse().unwrap(),
+                open.clone(),
+                owner.host.as_mut().unwrap(),
             )
             .unwrap();
         owner.select_egress(&mut egress, Some(one)).unwrap();
@@ -1660,13 +1615,15 @@ mod tests {
         assert!(owner.endpoint.accept_transmit(owner.now(), old).unwrap());
         egress.scheduler.resolve(token, Outcome::Accepted).unwrap();
         egress.tx[0].entry.as_mut().unwrap().packet = None;
-        egress.clear(0, &mut owner.host).unwrap();
+        egress.clear(0, owner.host.as_mut().unwrap()).unwrap();
         let two = owner
             .endpoint
-            .connect(
+            .connect_with_path_provider(
                 owner.now(),
                 "10.73.0.2:3".parse().unwrap(),
                 "10.73.0.3:2".parse().unwrap(),
+                open,
+                owner.host.as_mut().unwrap(),
             )
             .unwrap();
         owner.select_egress(&mut egress, Some(two)).unwrap();

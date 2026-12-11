@@ -46,7 +46,7 @@ fn global_lowat_admission_override_reset_and_independent_owners() {
             0 => Op::Write(bytes.clone()),
             1 => Op::WriteFlags(bytes.clone(), MSG_MORE),
             2 => Op::Send(sources, MSG_MORE),
-            _ => Op::SendTimestamp(sources, MSG_MORE, 0),
+            _ => Op::SendTo(sources, MSG_MORE, None, Some(0)),
         };
         assert_eq!(a.execute(client, op).unwrap().value as usize, goal);
         assert_eq!(a.execute(client, Op::Write(vec![1])).unwrap_err(), EAGAIN);

@@ -330,15 +330,9 @@ impl SocketConfig {
         if self.io.egress_capacity == 0
             || self.io.egress_capacity.checked_mul(65535 + 14).is_none()
             || self.io.output_reservation_timeout_ms == 0
-            || !valid_port(
+            || !valid_port_config(
                 self.io.backend,
                 &self.io.interface,
-                self.io.address,
-                self.io.prefix,
-                self.io.next_hop_mac,
-            )
-            || !valid_resolution(
-                self.io.backend,
                 self.io.address,
                 self.io.prefix,
                 self.io.next_hop_mac,
@@ -427,12 +421,14 @@ impl SocketConfig {
         for (i, port) in self.ports.iter().enumerate() {
             let earlier = &self.ports[..i];
             if !valid_name(&port.name)
-                || !valid_port(
+                || !valid_port_config(
                     self.io.backend,
                     &port.interface,
                     port.address,
                     port.prefix,
                     port.next_hop_mac,
+                    &port.gateways,
+                    &port.neighbors,
                 )
                 || port.address.is_ipv4() != self.io.address.is_ipv4()
                 || port.interface == self.io.interface
@@ -444,16 +440,6 @@ impl SocketConfig {
                             && crate::ip::global_unicast(port.address))
                 })
             {
-                return Err(invalid());
-            }
-            if !valid_resolution(
-                self.io.backend,
-                port.address,
-                port.prefix,
-                port.next_hop_mac,
-                &port.gateways,
-                &port.neighbors,
-            ) {
                 return Err(invalid());
             }
         }
@@ -535,23 +521,8 @@ impl SocketConfig {
                     }
                 };
                 let port = &mut ports[index].1;
-                match field {
-                    "interface" => port.interface = Some(value.into()),
-                    "address" => port.address = Some(value.parse().map_err(|_| invalid())?),
-                    "prefix" => port.prefix = Some(number(value)?),
-                    "next_hop_mac" => port.next_hop_mac = Some(mac(value)?),
-                    _ => {
-                        if let Some(address) = field.strip_prefix("neighbor.") {
-                            port.neighbors
-                                .push((address.parse().map_err(|_| invalid())?, mac(value)?));
-                            continue;
-                        }
-                        let prefix = field.strip_prefix("gateway.").ok_or_else(invalid)?;
-                        port.gateways.push((
-                            prefix.parse().map_err(|_| invalid())?,
-                            value.parse().map_err(|_| invalid())?,
-                        ));
-                    }
+                if !parse_port_field(field, value, port)? {
+                    return Err(invalid());
                 }
                 continue;
             }
@@ -581,11 +552,7 @@ impl SocketConfig {
             }
             match key {
                 "socket.fast_open_client_enabled" => {
-                    config.socket.fast_open_client_enabled = match value {
-                        "true" => true,
-                        "false" => false,
-                        _ => return Err(invalid()),
-                    };
+                    config.socket.fast_open_client_enabled = parse_bool(value)?;
                 }
                 "socket.fast_open_client_policy" => {
                     config.socket.fast_open_client_policy = match value {
@@ -596,11 +563,7 @@ impl SocketConfig {
                 }
                 "socket.fast_open_cookie" => cookie_mode = value,
                 "socket.fast_open_managed_keys" => {
-                    config.fast_open_managed_keys = Some(match value {
-                        "true" => true,
-                        "false" => false,
-                        _ => return Err(invalid()),
-                    })
+                    config.fast_open_managed_keys = Some(parse_bool(value)?);
                 }
                 "socket.fast_open_cookie_lifetime_us" => {
                     config.fast_open_cookie_lifetime =
@@ -630,36 +593,34 @@ impl SocketConfig {
                         _ => return Err(invalid()),
                     }
                 }
-                "io.interface" => config.io.interface = value.into(),
-                "io.address" => config.io.address = value.parse().map_err(|_| invalid())?,
-                "io.prefix" => config.io.prefix = Some(number(value)?),
                 "io.egress_capacity" => config.io.egress_capacity = number(value)?,
                 "io.receive_aggregation" => {
-                    config.io.receive_aggregation = match value {
-                        "true" => true,
-                        "false" => false,
-                        _ => return Err(invalid()),
-                    }
+                    config.io.receive_aggregation = parse_bool(value)?;
                 }
                 "io.gso_max_bytes" => gso_bytes = Some(number(value)?),
                 "io.gso_max_segments" => gso_segments = Some(number(value)?),
                 "io.output_reservation_timeout_ms" => {
                     config.io.output_reservation_timeout_ms = number(value)?;
                 }
-                "io.next_hop_mac" => config.io.next_hop_mac = Some(mac(value)?),
-                _ if key.starts_with("io.neighbor.") => {
-                    let address = &key["io.neighbor.".len()..];
-                    config
-                        .io
-                        .neighbors
-                        .push((address.parse().map_err(|_| invalid())?, mac(value)?));
-                }
-                _ if key.starts_with("io.gateway.") => {
-                    let prefix = &key["io.gateway.".len()..];
-                    config.io.gateways.push((
-                        prefix.parse().map_err(|_| invalid())?,
-                        value.parse().map_err(|_| invalid())?,
-                    ));
+                _ if key.starts_with("io.") => {
+                    let mut fields = PortFields {
+                        interface: Some(std::mem::take(&mut config.io.interface)),
+                        address: Some(config.io.address),
+                        prefix: config.io.prefix,
+                        next_hop_mac: config.io.next_hop_mac,
+                        gateways: std::mem::take(&mut config.io.gateways),
+                        neighbors: std::mem::take(&mut config.io.neighbors),
+                    };
+                    let handled = parse_port_field(&key["io.".len()..], value, &mut fields)?;
+                    config.io.interface = fields.interface.unwrap_or_default();
+                    config.io.address = fields.address.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+                    config.io.prefix = fields.prefix;
+                    config.io.next_hop_mac = fields.next_hop_mac;
+                    config.io.gateways = fields.gateways;
+                    config.io.neighbors = fields.neighbors;
+                    if !handled {
+                        return Err(invalid());
+                    }
                 }
                 // The endpoint's connections and listeners, which bound
                 // the runtime's (`lib.rs`, Limits).
@@ -699,13 +660,7 @@ impl SocketConfig {
                 // or custom:<tick ns>,<slots>,<levels>.
                 "tcp.timer_wheel" => config.tcp.timer_wheel = timer_wheel(value)?,
                 "tcp.advertised_mss" => config.tcp.connection.advertised_mss = Some(number(value)?),
-                "tcp.pacing" => {
-                    pacing_enabled = match value {
-                        "true" => true,
-                        "false" => false,
-                        _ => return Err(invalid()),
-                    }
-                }
+                "tcp.pacing" => pacing_enabled = parse_bool(value)?,
                 "tcp.pacing_gain_percent" => {
                     pacing.rate_gain_percent = number(value)?;
                     tuned = true;
@@ -715,11 +670,7 @@ impl SocketConfig {
                     tuned = true;
                 }
                 "tcp.pacing_initial_window_burst" => {
-                    pacing.initial_window_burst = match value {
-                        "true" => true,
-                        "false" => false,
-                        _ => return Err(invalid()),
-                    };
+                    pacing.initial_window_burst = parse_bool(value)?;
                     tuned = true;
                 }
                 "tcp.pacing_burst_segments" => {
@@ -869,17 +820,49 @@ fn valid_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-// The interface, address, prefix and fixed next hop of one port, as the
-// `io.*` keys have always been validated. An AF_PACKET port without a fixed
-// next hop resolves its next hops (`valid_resolution`).
-fn valid_port(
+fn parse_bool(value: &str) -> io::Result<bool> {
+    match value {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err(invalid()),
+    }
+}
+
+fn parse_port_field(field: &str, value: &str, port: &mut PortFields) -> io::Result<bool> {
+    match field {
+        "interface" => port.interface = Some(value.into()),
+        "address" => port.address = Some(value.parse().map_err(|_| invalid())?),
+        "prefix" => port.prefix = Some(number(value)?),
+        "next_hop_mac" => port.next_hop_mac = Some(mac(value)?),
+        _ => {
+            if let Some(address) = field.strip_prefix("neighbor.") {
+                port.neighbors
+                    .push((address.parse().map_err(|_| invalid())?, mac(value)?));
+            } else if let Some(prefix) = field.strip_prefix("gateway.") {
+                port.gateways.push((
+                    prefix.parse().map_err(|_| invalid())?,
+                    value.parse().map_err(|_| invalid())?,
+                ));
+            } else {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+// Validate one port (`io.*` or `port.<name>`): interface, address, prefix,
+// fixed next hop, and any next-hop resolution tables (gateways / static neighbors).
+fn valid_port_config(
     backend: Backend,
     interface: &str,
-    address: IpAddr,
+    own: IpAddr,
     prefix: Option<u8>,
     next_hop_mac: Option<[u8; 6]>,
+    gateways: &[(ntcp_host::path::IpPrefix, IpAddr)],
+    neighbors: &[(IpAddr, [u8; 6])],
 ) -> bool {
-    !interface.is_empty()
+    let basic = !interface.is_empty()
         && interface.len() < libc::IFNAMSIZ
         && !interface.bytes().any(|b| {
             b == 0
@@ -891,35 +874,18 @@ fn valid_port(
                 || b == b'\\'
         })
         && !matches!(interface, "." | "..")
-        && crate::ip::unicast(address)
-        && prefix.is_none_or(|p| crate::ip::network(address, p).is_some())
+        && crate::ip::unicast(own)
+        && prefix.is_none_or(|p| crate::ip::network(own, p).is_some())
         && match (backend, next_hop_mac) {
             (Backend::Tun, None) => true,
             (Backend::AfPacket, Some(mac)) => mac != [0; 6] && mac[0] & 1 == 0,
             (Backend::AfPacket, None) => true,
             _ => false,
-        }
-}
-
-// The next-hop resolution of one port (`io.*` or `port.<name>`) owning
-// `own` on `prefix`: its gateway routes and static neighbors.
-fn valid_resolution(
-    backend: Backend,
-    own: IpAddr,
-    prefix: Option<u8>,
-    next_hop_mac: Option<[u8; 6]>,
-    gateways: &[(ntcp_host::path::IpPrefix, IpAddr)],
-    neighbors: &[(IpAddr, [u8; 6])],
-) -> bool {
-    // A TUN device and a port with a fixed next-hop MAC forward
-    // everything through that one next hop and resolve no IP next
-    // hop: a gateway route on them could never carry traffic, so it
-    // is refused here rather than turning its prefix into a black
-    // hole. Static neighbors serve only an IPv4 port that resolves
-    // its next hops (an IPv6 one uses Neighbor Discovery).
+        };
+    if !basic {
+        return false;
+    }
     let resolves = backend == Backend::AfPacket && next_hop_mac.is_none();
-    // A resolving port owns its address on its configured subnet, which
-    // is its on-link route; the kernel's addresses never stand in for it.
     if (resolves && prefix.is_none())
         || (!gateways.is_empty() && !resolves)
         || (!neighbors.is_empty() && !(resolves && own.is_ipv4()))

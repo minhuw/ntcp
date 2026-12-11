@@ -510,25 +510,48 @@ impl Owner {
         let mut links = Vec::new();
         links.try_reserve_exact(self.ports.len()).map_err(|_| ENOMEM)?;
         for i in 0..self.ports.len() {
-            let io = self.port_io(i).ok_or(EOPNOTSUPP)?;
-            let mtu = io
-                .local_ip_mtu()
-                .map_err(|e| e.raw_os_error().unwrap_or(EIO))?
-                .ok_or(EOPNOTSUPP)?;
-            if mtu < if self.local.is_ipv4() { 68 } else { 1280 } {
-                return Err(EINVAL);
-            }
-            let overhead = if io.layer() == ntcp_io::PacketLayer::Ethernet {
-                14
+            let min_mtu = if self.local.is_ipv4() { 68 } else { 1280 };
+            let (mtu, overhead, max_ip_packet) = if let Some(io) = self.port_io(i) {
+                let mtu = io
+                    .local_ip_mtu()
+                    .map_err(|e| e.raw_os_error().unwrap_or(EIO))?
+                    .ok_or(EOPNOTSUPP)?;
+                if mtu < min_mtu {
+                    return Err(EINVAL);
+                }
+                let overhead = if io.layer() == ntcp_io::PacketLayer::Ethernet {
+                    14
+                } else {
+                    0
+                };
+                let max_ip_packet = io
+                    .max_packet_len()
+                    .unwrap_or(65535 + overhead)
+                    .checked_sub(overhead)
+                    .ok_or(EINVAL)?
+                    .min(65535);
+                (mtu, overhead, max_ip_packet)
             } else {
-                0
+                #[cfg(test)]
+                {
+                    let mtu = self.defaults.connection.pmtud.map_or_else(
+                        || {
+                            (u32::from(self.defaults.connection.send_ip_payload_limit)
+                                + crate::ip::header_len(self.local) as u32)
+                                .clamp(min_mtu, 65535)
+                        },
+                        |p| p.first_hop_mtu,
+                    );
+                    if mtu < min_mtu {
+                        return Err(EINVAL);
+                    }
+                    (mtu, 14, 65535)
+                }
+                #[cfg(not(test))]
+                {
+                    return Err(EOPNOTSUPP);
+                }
             };
-            let max_ip_packet = io
-                .max_packet_len()
-                .unwrap_or(65535 + overhead)
-                .checked_sub(overhead)
-                .ok_or(EINVAL)?
-                .min(65535);
             links.push((mtu, overhead, max_ip_packet));
         }
         // The Host-wide receive storage serves the largest port.
@@ -713,36 +736,6 @@ impl Owner {
                     None => host.add_route(route),
                 }
                 .map_err(host_error)?;
-            }
-            if self.ports.len() == 1 && self.local.is_ipv4() {
-                let port = &self.ports[i];
-                match (&port.resolution, &port.ethernet) {
-                    (Resolution::Fixed, Some(backend)) => {
-                        if backend.local != [0; 6]
-                            && let Some(peer_mac) = backend.next_hop
-                            && peer_mac != [0; 6]
-                        {
-                            let _ = host.set_link_ethernet_macs(
-                                ingress.link(),
-                                backend.local,
-                                Some(peer_mac),
-                            );
-                        }
-                    }
-                    (Resolution::Static(_), Some(backend)) => {
-                        if backend.local != [0; 6] {
-                            let _ = host.set_link_ethernet_macs(
-                                ingress.link(),
-                                backend.local,
-                                None,
-                            );
-                        }
-                    }
-                    (Resolution::Fixed, None) => {
-                        let _ = host.set_link_ip_layer(ingress.link());
-                    }
-                    _ => {}
-                }
             }
         }
         host.attach(&mut self.endpoint).map_err(host_error)?;
@@ -1174,6 +1167,15 @@ impl Owner {
     /// A report about a reserved owner returns unapplied; the caller retains
     /// the returned token and replays it with `Host::replay_icmp` for that
     /// exact owner generation.
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.2.2
+    //= reason=Validated native IPv4 ICMP is correlated using its quoted outbound tuple and live sequence at Endpoint; soft errors stay nonterminal, PTB keeps its exact-sent PMTU validation.
+    //# TCP implementations MUST act on an ICMP error message passed up from
+    //# the IP layer, directing it to the connection that created the error
+    //# (MUST-54).
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.2.2
+    //= reason=SourceQuench is discarded before time, connection, error-report or PMTU processing; packet admission only validates its framing.
+    //# TCP implementations MUST silently discard any received ICMP Source
+    //# Quench messages (MUST-55).
     pub(super) fn input_icmp(
         &mut self,
         datagram: ntcp_host::Processed,
@@ -1184,7 +1186,8 @@ impl Owner {
         let now = self.clock().ok()?;
         match self
             .host
-            .as_mut()?
+            .as_mut()
+            .expect("host attached")
             .input_icmp_datagram(&mut self.endpoint, now, datagram)
         {
             Ok(ntcp_host::IcmpDispatch::Deferred(deferred)) => Some(deferred),
@@ -1196,11 +1199,7 @@ impl Owner {
     // mappings (there is no ARP), so applying it would leave the
     // destination unreachable. It is discarded before the Host acts on it.
     fn unmapped_redirect(&self, datagram: ntcp_host::Processed) -> bool {
-        let Some(packet) = self
-            .host
-            .as_ref()
-            .and_then(|host| host.decode_datagram(datagram).ok())
-        else {
+        let Ok(packet) = self.host().decode_datagram(datagram) else {
             return false;
         };
         let (IpAddr::V4(_), Some(5), Some(gateway)) = (
@@ -1221,6 +1220,7 @@ impl Owner {
         })
     }
     /// One received IP packet addressed to the `io.*` port's link by unicast.
+    #[cfg(test)]
     pub(super) fn input_ip_metadata(
         &mut self,
         bytes: &[u8],
@@ -1229,9 +1229,8 @@ impl Owner {
     ) {
         self.input_link(0, bytes, stamps, segment_size, false);
     }
-    /// Physical input on `port`. With a Host it passes framing, local
-    /// authority and reassembly first; only a complete datagram is
-    /// dispatched.
+    /// Physical input on `port`: passes framing, local authority and
+    /// reassembly first; only a complete datagram is dispatched.
     pub(super) fn input_link(
         &mut self,
         port: usize,
@@ -1240,21 +1239,13 @@ impl Owner {
         segment_size: Option<core::num::NonZeroU16>,
         link_multicast: bool,
     ) {
-        if self.host.is_some() {
-            let mut completed = std::mem::take(&mut self.completed);
-            if let Some(datagram) =
-                self.receive_datagram(port, bytes, link_multicast, &mut completed)
-                && let Some(datagram) = self.process_datagram(datagram)
-            {
-                self.input_datagram(datagram, stamps, segment_size);
-            }
-            self.completed = completed;
-            return;
+        let mut completed = std::mem::take(&mut self.completed);
+        if let Some(datagram) = self.receive_datagram(port, bytes, link_multicast, &mut completed)
+            && let Some(datagram) = self.process_datagram(datagram)
+        {
+            self.input_datagram(datagram, stamps, segment_size);
         }
-        let Ok(packet) = crate::ip::parse(bytes) else {
-            return;
-        };
-        self.input_packet(None, packet, bytes, stamps, segment_size);
+        self.completed = completed;
     }
     /// The Host pipeline for one physical packet on `port`: a complete
     /// datagram (in `out` when reassembled) carrying that port's link, or
@@ -1271,7 +1262,8 @@ impl Owner {
         let ingress = self.ports.get(port)?.ingress?;
         match self
             .host
-            .as_mut()?
+            .as_mut()
+            .expect("host attached")
             .receive(ingress, now, bytes, link_multicast, out)
         {
             Ok(ntcp_host::Received::Datagram(datagram)) => Some(datagram),
@@ -1287,12 +1279,17 @@ impl Owner {
         datagram: ntcp_host::Datagram<'a>,
     ) -> Option<ntcp_host::Processed<'a>> {
         let now = self.clock().ok()?;
-        let host = self.host.as_ref()?;
+        let Self {
+            host, ipv4_clock, ..
+        } = self;
         let mut recording = Recording {
-            clock: &mut self.ipv4_clock,
+            clock: ipv4_clock,
             now,
         };
-        host.process(datagram, Some(&mut recording)).ok()
+        host.as_ref()
+            .expect("host attached")
+            .process(datagram, Some(&mut recording))
+            .ok()
     }
     /// Dispatch one processed datagram exactly like an unfragmented packet;
     /// its processed options are handed on as they are.
@@ -1302,11 +1299,8 @@ impl Owner {
         stamps: ntcp::RxPacketTimestamps,
         segment_size: Option<core::num::NonZeroU16>,
     ) {
-        let Some(host) = &self.host else {
-            return;
-        };
         let ingress = datagram.context();
-        let Ok(packet) = host.decode_datagram(datagram) else {
+        let Ok(packet) = self.host().decode_datagram(datagram) else {
             return;
         };
         if packet.protocol
@@ -1322,90 +1316,27 @@ impl Owner {
             return;
         }
         if segment_size.is_some()
-            && !host
+            && !self
+                .host()
                 .receive_capabilities(ingress)
                 .is_ok_and(|caps| caps.gro)
         {
             return;
         }
-        let packet = crate::ip::Packet {
-            ip: packet.ip,
-            traffic_class: packet.traffic_class,
-            protocol: packet.protocol,
-            ipv4_options: packet.options,
-            payload: packet.payload,
-        };
-        self.input_packet(
-            Some(ingress.link()),
-            packet,
-            datagram.bytes(),
-            stamps,
-            segment_size,
-        );
-    }
-    // `arrival` is the link a Host admitted the packet on; None for a
-    // Host-less fixture.
-    fn input_packet(
-        &mut self,
-        arrival: Option<ntcp_host::path::LinkId>,
-        p: crate::ip::Packet,
-        bytes: &[u8],
-        stamps: ntcp::RxPacketTimestamps,
-        segment_size: Option<core::num::NonZeroU16>,
-    ) {
-        if !self.owns(p.ip.destination) {
-            return;
-        }
-        if p.protocol == 6 {
+        if packet.protocol == 6 && self.owns(packet.ip.destination) {
             let Ok(now) = self.clock() else {
                 return;
             };
             let _ = self.input_segmented(
                 now,
-                arrival,
-                p.ip,
-                p.traffic_class,
-                p.ipv4_options,
-                p.payload,
+                ingress.link(),
+                packet.ip,
+                packet.traffic_class,
+                packet.options,
+                packet.payload,
                 stamps,
                 segment_size,
             );
-        } else if let Ok(feedback) = ntcp_icmp::decode_icmp(bytes) {
-            //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.2.2
-            //= reason=Validated native IPv4 ICMP is correlated using its quoted outbound tuple and live sequence at Endpoint; soft errors stay nonterminal, PTB keeps its exact-sent PMTU validation.
-            //# TCP implementations MUST act on an ICMP error message passed up from
-            //# the IP layer, directing it to the connection that created the error
-            //# (MUST-54).
-            //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.2.2
-            //= reason=SourceQuench is discarded before time, connection, error-report or PMTU processing; packet admission only validates its framing.
-            //# TCP implementations MUST silently discard any received ICMP Source
-            //# Quench messages (MUST-55).
-            if feedback.kind == ntcp_icmp::FeedbackKind::SourceQuench {
-                return;
-            }
-            let Ok(now) = self.clock() else {
-                return;
-            };
-            let q = feedback.quoted;
-            let tuple = ntcp::Tuple {
-                local: SocketAddr::new(q.ip.source, q.source_port),
-                remote: SocketAddr::new(q.ip.destination, q.destination_port),
-            };
-            if feedback.kind == ntcp_icmp::FeedbackKind::PacketTooBig {
-                let _ = self.endpoint.pmtu_feedback(
-                    now,
-                    tuple,
-                    q.sequence,
-                    q.ip_packet_len,
-                    q.ip_header_len,
-                    feedback.candidate_mtu.unwrap_or(0),
-                );
-            } else if let Some(error) = feedback
-                .ipv4_network_error()
-                .or_else(|| feedback.ipv6_network_error())
-            {
-                let _ = self.endpoint.network_error(now, tuple, q.sequence, error);
-            }
         }
     }
 
@@ -1457,8 +1388,8 @@ impl Owner {
                 }
             }
         }
-        let pair = ClockPair::sample(self).map_err(std::io::Error::from_raw_os_error)?;
-        self.drain_timestamps(pair);
+        self.drain_timestamps_if_active()
+            .map_err(std::io::Error::from_raw_os_error)?;
         self.cancel_unused_backend_timestamps();
         Ok(())
     }

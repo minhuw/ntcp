@@ -52,7 +52,13 @@ fn held_child(siblings: usize, flags: i32) -> (Owner, u64, ConnectionId, Arc<Mut
         pump(&mut a, &mut b);
         clients.push(client);
     }
-    let cid = b.child_timeouts[0].0;
+    let cid = b
+        .endpoint
+        .connection_id(ntcp::Tuple {
+            local: "10.73.0.3:16379".parse().unwrap(),
+            remote: a.sockets[&clients[0]].local.unwrap(),
+        })
+        .unwrap();
     assert_eq!(b.endpoint.state(cid), Ok(State::Established));
     assert_ne!(b.execute(listener, Op::Ready).unwrap().value & EPOLLIN, 0);
     let backend = Arc::new(Mutex::new(AckBackend {
@@ -130,7 +136,7 @@ fn held_ack_blocking_accept_returns_without_waiting_for_the_ack() {
 #[test]
 fn held_ack_accept_takes_children_in_order() {
     let (mut b, listener, held, _) = held_child(1, SOCK_NONBLOCK);
-    let sibling = b.child_timeouts[1].0;
+    let sibling = *b.child_timeouts.keys().find(|&&cid| cid != held).unwrap();
     assert!(!b.endpoint.is_output_reserved(sibling));
     for expected in [held, sibling] {
         let (mut request, response) = accept_request(listener);

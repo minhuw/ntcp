@@ -74,7 +74,7 @@ fn transfer_reserves_bytes_and_timestamp_metadata_before_pipe_consumption() {
     };
     assert_eq!(
         a.endpoint.send_progress(cid).unwrap().queued_end,
-        BYTES as u64 + records + 3
+        (44 * 1460) as u64 + records + 3
     );
     assert_eq!(
         a.sockets[&client].timestamps.reserved(),

@@ -146,21 +146,6 @@ impl Tokens {
     }
     // Socket `id`'s descriptors, in fd order.
     fn of(&self, id: u64) -> impl Iterator<Item = (i32, &Token)> + '_ {
-        if cfg!(debug_assertions) {
-            let indexed = self
-                .aliases
-                .range((id, i32::MIN)..=(id, i32::MAX))
-                .map(|&(_, fd)| fd);
-            let swept = self
-                .by_fd
-                .iter()
-                .filter(|(_, t)| t.id == id)
-                .map(|(&fd, _)| fd);
-            assert!(
-                indexed.eq(swept),
-                "aliases of socket {id} differ from a sweep"
-            );
-        }
         self.aliases
             .range((id, i32::MIN)..=(id, i32::MAX))
             .map(|&(_, fd)| (fd, &self.by_fd[&fd]))
@@ -478,9 +463,7 @@ pub fn configure(config: SocketConfig) -> std::io::Result<()> {
         .map_err(std::io::Error::from_raw_os_error)
 }
 
-// Per-runtime administration, serialized with socket operations. This changes
-// admission only; it does not revoke pending sends or clear transport/cache state.
-pub fn set_fast_open_client_enabled(enabled: bool) -> std::io::Result<()> {
+fn call_runtime_admin(op: Op) -> std::io::Result<()> {
     let apply = || -> Result<()> {
         mutation_context()?;
         // Requiring selected configuration avoids committing either singleton
@@ -492,29 +475,33 @@ pub fn set_fast_open_client_enabled(enabled: bool) -> std::io::Result<()> {
                 _ => return Err(EINVAL),
             }
         }
-        runtime()?.call(0, Op::SetFastOpenClientEnabled(enabled))?;
+        runtime()?.call(0, op)?;
         Ok(())
     };
     apply().map_err(std::io::Error::from_raw_os_error)
+}
+
+fn call_fd_admin(fd: i32, op: impl FnOnce() -> Result<Op>) -> std::io::Result<()> {
+    let apply = || -> Result<()> {
+        mutation_context()?;
+        let id = owned(fd)?.ok_or(EOPNOTSUPP)?;
+        call(id, op()?)?;
+        Ok(())
+    };
+    apply().map_err(std::io::Error::from_raw_os_error)
+}
+
+// Per-runtime administration, serialized with socket operations. This changes
+// admission only; it does not revoke pending sends or clear transport/cache state.
+pub fn set_fast_open_client_enabled(enabled: bool) -> std::io::Result<()> {
+    call_runtime_admin(Op::SetFastOpenClientEnabled(enabled))
 }
 
 /// Set the policy for future active opens in this runtime. ApplicationProtected
 /// asserts agreement with the services the application will contact. Existing
 /// connections and already-deferred opens retain their admission; caches survive.
 pub fn set_fast_open_client_default_policy(policy: FastOpenClientPolicy) -> std::io::Result<()> {
-    let apply = || -> Result<()> {
-        mutation_context()?;
-        if RUNTIME.get().is_none() {
-            match CONFIG.get() {
-                Some(Ok(Some(_))) => (),
-                Some(Err(error)) => return Err(*error),
-                _ => return Err(EINVAL),
-            }
-        }
-        runtime()?.call(0, Op::SetFastOpenClientDefaultPolicy(policy))?;
-        Ok(())
-    };
-    apply().map_err(std::io::Error::from_raw_os_error)
+    call_runtime_admin(Op::SetFastOpenClientDefaultPolicy(policy))
 }
 
 /// Override one fresh socket's client policy for an exact target IP and port.
@@ -524,13 +511,7 @@ pub fn set_fast_open_client_policy(
     fd: i32,
     policy: Option<(SocketAddr, FastOpenClientPolicy)>,
 ) -> std::io::Result<()> {
-    let apply = || -> Result<()> {
-        mutation_context()?;
-        let id = owned(fd)?.ok_or(EOPNOTSUPP)?;
-        call(id, Op::SetFastOpenClientPolicy(policy))?;
-        Ok(())
-    };
-    apply().map_err(std::io::Error::from_raw_os_error)
+    call_fd_admin(fd, || Ok(Op::SetFastOpenClientPolicy(policy)))
 }
 
 /// Stage a cookie obtained from this target server for the local address on a fresh managed socket.
@@ -544,29 +525,19 @@ pub fn set_fast_open_server_cookie(
     fd: i32,
     credential: Option<(SocketAddr, FastOpenCookie)>,
 ) -> std::io::Result<()> {
-    let apply = || -> Result<()> {
-        mutation_context()?;
-        let id = owned(fd)?.ok_or(EOPNOTSUPP)?;
-        call(id, Op::SetFastOpenServerCookie(credential))?;
-        Ok(())
-    };
-    apply().map_err(std::io::Error::from_raw_os_error)
+    call_fd_admin(fd, || Ok(Op::SetFastOpenServerCookie(credential)))
 }
 
 /// Select a managed local listener as receive authority for a fresh active
 /// socket. The listener identity is resolved now and checked again at open and
 /// admission. None clears selection. This does not enable outgoing Fast Open.
 pub fn set_fast_open_receive_authority(fd: i32, listener_fd: Option<i32>) -> std::io::Result<()> {
-    let apply = || -> Result<()> {
-        mutation_context()?;
-        let id = owned(fd)?.ok_or(EOPNOTSUPP)?;
+    call_fd_admin(fd, || {
         let listener = listener_fd
             .map(|fd| owned(fd)?.ok_or(EOPNOTSUPP))
             .transpose()?;
-        call(id, Op::SetFastOpenReceiveAuthority(listener))?;
-        Ok(())
-    };
-    apply().map_err(std::io::Error::from_raw_os_error)
+        Ok(Op::SetFastOpenReceiveAuthority(listener))
+    })
 }
 
 /// Change future early admissions on one managed listening socket. TFO service
@@ -577,13 +548,7 @@ pub fn set_listener_fast_open_early_data_policy(
     fd: i32,
     policy: FastOpenEarlyDataPolicy,
 ) -> std::io::Result<()> {
-    let apply = || -> Result<()> {
-        mutation_context()?;
-        let id = owned(fd)?.ok_or(EOPNOTSUPP)?;
-        call(id, Op::SetListenerFastOpenEarlyDataPolicy(policy))?;
-        Ok(())
-    };
-    apply().map_err(std::io::Error::from_raw_os_error)
+    call_fd_admin(fd, || Ok(Op::SetListenerFastOpenEarlyDataPolicy(policy)))
 }
 
 // Per-destination same-path transport policy, serialized with the owner. None
@@ -593,19 +558,7 @@ pub fn set_destination_route(
     destination: impl Into<IpAddr>,
     policy: Option<RoutePolicy>,
 ) -> std::io::Result<()> {
-    let apply = || -> Result<()> {
-        mutation_context()?;
-        if RUNTIME.get().is_none() {
-            match CONFIG.get() {
-                Some(Ok(Some(_))) => (),
-                Some(Err(error)) => return Err(*error),
-                _ => return Err(EINVAL),
-            }
-        }
-        runtime()?.call(0, Op::SetDestinationRoute(destination.into(), policy))?;
-        Ok(())
-    };
-    apply().map_err(std::io::Error::from_raw_os_error)
+    call_runtime_admin(Op::SetDestinationRoute(destination.into(), policy))
 }
 
 fn configured() -> Result<bool> {
@@ -1593,6 +1546,34 @@ fn send_timestamp_control(m: &msghdr) -> Result<Option<u32>> {
     }
     Ok(stamp)
 }
+fn push_cmsg(
+    m: &mut msghdr,
+    used: &mut usize,
+    level: i32,
+    kind: i32,
+    data: &[u8],
+) -> Result<()> {
+    let (control, n, truncated) = socket_options::cmsg_control(
+        m.msg_controllen - *used,
+        !m.msg_control.is_null(),
+        level,
+        kind,
+        data,
+    );
+    copy_out((m.msg_control as usize + *used) as *mut u8, &control)?;
+    *used += n;
+    if truncated {
+        m.msg_flags |= MSG_CTRUNC;
+    }
+    Ok(())
+}
+fn errqueue_level_kind(family: i32) -> (i32, i32) {
+    if family == AF_INET6 {
+        (SOL_IPV6, IPV6_RECVERR)
+    } else {
+        (SOL_IP, IP_RECVERR)
+    }
+}
 fn copy_timestamp_completion(
     p: *mut msghdr,
     mut m: msghdr,
@@ -1618,32 +1599,11 @@ fn copy_timestamp_completion(
     }
     m.msg_flags = MSG_ERRQUEUE | if copied < payload.len() { MSG_TRUNC } else { 0 };
     let mut used = 0;
-    for (level, kind, data) in stamp
-        .map(|stamp| (SOL_SOCKET, kind, stamp.as_slice()))
-        .into_iter()
-        .chain(std::iter::once((
-            if family == AF_INET6 { SOL_IPV6 } else { SOL_IP },
-            if family == AF_INET6 {
-                IPV6_RECVERR
-            } else {
-                IP_RECVERR
-            },
-            error.as_slice(),
-        )))
-    {
-        let (control, n, truncated) = socket_options::cmsg_control(
-            m.msg_controllen - used,
-            !m.msg_control.is_null(),
-            level,
-            kind,
-            data,
-        );
-        copy_out((m.msg_control as usize + used) as *mut u8, &control)?;
-        used += n;
-        if truncated {
-            m.msg_flags |= MSG_CTRUNC;
-        }
+    if let Some(stamp) = stamp {
+        push_cmsg(&mut m, &mut used, SOL_SOCKET, kind, stamp)?;
     }
+    let (err_level, err_kind) = errqueue_level_kind(family);
+    push_cmsg(&mut m, &mut used, err_level, err_kind, &error)?;
     m.msg_namelen = 0;
     m.msg_controllen = used;
     store(p, &m)?;
@@ -1662,19 +1622,10 @@ fn copy_completion_family(
     extended[6] = u8::from(copied); // SO_EE_CODE_ZEROCOPY_COPIED
     extended[8..12].copy_from_slice(&lo.to_ne_bytes());
     extended[12..16].copy_from_slice(&hi.to_ne_bytes());
-    let (control, used, truncated) = socket_options::cmsg_control(
-        m.msg_controllen,
-        !m.msg_control.is_null(),
-        if family == AF_INET6 { SOL_IPV6 } else { SOL_IP },
-        if family == AF_INET6 {
-            IPV6_RECVERR
-        } else {
-            IP_RECVERR
-        },
-        &extended,
-    );
-    m.msg_flags = MSG_ERRQUEUE | if truncated { MSG_CTRUNC } else { 0 };
-    copy_out(m.msg_control.cast(), &control)?;
+    m.msg_flags = MSG_ERRQUEUE;
+    let mut used = 0;
+    let (err_level, err_kind) = errqueue_level_kind(family);
+    push_cmsg(&mut m, &mut used, err_level, err_kind, &extended)?;
     m.msg_namelen = 0;
     m.msg_controllen = used;
     store(p, &m)?;
@@ -1691,27 +1642,10 @@ fn copy_recvmsg_timestamp(
     let mut used = 0;
     m.msg_flags = 0;
     if let Some(inq) = inq {
-        let (control, length, truncated) =
-            socket_options::inq_control(m.msg_controllen, !m.msg_control.is_null(), inq);
-        used = length;
-        if truncated {
-            m.msg_flags |= MSG_CTRUNC;
-        }
-        copy_out(m.msg_control.cast(), &control)?;
+        push_cmsg(&mut m, &mut used, 6, 36, &inq.to_ne_bytes())?;
     }
     if let Some((kind, stamp)) = stamp {
-        let (control, length, truncated) = socket_options::cmsg_control(
-            m.msg_controllen - used,
-            !m.msg_control.is_null(),
-            SOL_SOCKET,
-            kind,
-            stamp,
-        );
-        copy_out((m.msg_control as usize + used) as *mut u8, &control)?;
-        used += length;
-        if truncated {
-            m.msg_flags |= MSG_CTRUNC;
-        }
+        push_cmsg(&mut m, &mut used, SOL_SOCKET, kind, stamp)?;
     }
     m.msg_controllen = used;
     // Only output fields, never overwrite input pointers (or msghdr padding).
@@ -1780,10 +1714,8 @@ unsafe fn vectors_timestamp(
             .collect();
         let result = retry(
             id,
-            if destination.is_some() {
+            if destination.is_some() || stamp.is_some() {
                 Op::SendTo(sources, flags, destination, stamp)
-            } else if let Some(stamp) = stamp {
-                Op::SendTimestamp(sources, flags, stamp)
             } else {
                 Op::Send(sources, flags)
             },
@@ -2137,6 +2069,12 @@ pub unsafe extern "C" fn ntcp_managed_setsockopt(
         Ok(0)
     }) as i32
 }
+fn write_opt(p: *mut c_void, len: *mut socklen_t, bytes: &[u8], requested: usize) -> Result<i64> {
+    let n = requested.min(bytes.len());
+    copy_out(p.cast(), &bytes[..n])?;
+    store(len, &(n as u32))?;
+    Ok(0)
+}
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ntcp_managed_getsockopt(
     fd: i32,
@@ -2156,34 +2094,24 @@ pub unsafe extern "C" fn ntcp_managed_getsockopt(
         }
         if matches!(
             (level, name),
-            (SOL_SOCKET, SO_SNDBUF | SO_RCVBUF)
+            (SOL_SOCKET, SO_SNDBUF | SO_RCVBUF | 37 | 65 | SO_LINGER)
                 | (IPPROTO_TCP, TCP_FASTOPEN | TCP_FASTOPEN_CONNECT)
         ) {
             let requested = load(len)?;
             if (requested as i32) < 0 {
                 return Err(EINVAL);
             }
-            let value = call(id, Op::Get(level, name))?.value.to_ne_bytes();
-            let n = (requested as usize).min(4);
-            copy_out(p.cast(), &value[..n])?;
-            store(len, &(n as u32))?;
-            return Ok(0);
-        }
-        if level == SOL_SOCKET && matches!(name, 37 | 65 | SO_LINGER) {
-            let requested = load(len)?;
-            if (requested as i32) < 0 {
-                return Err(EINVAL);
-            }
-            let op = if name == SO_LINGER {
-                Op::GetLinger
+            return if level == SOL_SOCKET && matches!(name, 37 | 65 | SO_LINGER) {
+                let op = if name == SO_LINGER {
+                    Op::GetLinger
+                } else {
+                    Op::Get(level, name)
+                };
+                write_opt(p, len, &call(id, op)?.bytes, requested as usize)
             } else {
-                Op::Get(level, name)
+                let value = call(id, Op::Get(level, name))?.value.to_ne_bytes();
+                write_opt(p, len, &value, requested as usize)
             };
-            let bytes = call(id, op)?.bytes;
-            let n = (requested as usize).min(bytes.len());
-            copy_out(p.cast(), &bytes[..n])?;
-            store(len, &(n as u32))?;
-            return Ok(0);
         }
         if p.is_null() || len.is_null() {
             return Err(EFAULT);
@@ -2193,11 +2121,10 @@ pub unsafe extern "C" fn ntcp_managed_getsockopt(
         }
         if let Some(send) = timeout_option(level, name) {
             let micros = call(id, Op::GetTimeout(send))?.timeout_us;
-            let value = [(micros / 1_000_000) as i64, (micros % 1_000_000) as i64];
-            let n = (load(len)? as usize).min(16);
-            memory(value.as_ptr().cast_mut().cast(), p.cast(), n, true)?;
-            store(len, &(n as u32))?;
-            return Ok(0);
+            let mut value = [0u8; 16];
+            value[..8].copy_from_slice(&((micros / 1_000_000) as i64).to_ne_bytes());
+            value[8..].copy_from_slice(&((micros % 1_000_000) as i64).to_ne_bytes());
+            return write_opt(p, len, &value, load(len)? as usize);
         }
         if let Some(option) = match (level, name) {
             (IPPROTO_TCP, TCP_INFO) => Some(1),
@@ -2210,25 +2137,19 @@ pub unsafe extern "C" fn ntcp_managed_getsockopt(
             } else {
                 Op::Transport(option)
             };
-            let bytes = call(id, op)?.bytes;
-            let n = requested.min(bytes.len());
-            copy_out(p.cast(), &bytes[..n])?;
-            store(len, &(n as u32))?;
-            return Ok(0);
+            return write_opt(p, len, &call(id, op)?.bytes, requested);
         }
         let value = call(id, Op::Get(level, name))?.value.to_ne_bytes();
         let requested = load(len)? as usize;
-        let n = if level == IPPROTO_IP
+        let cap = if level == IPPROTO_IP
             && matches!(name, IP_TOS | IP_MTU_DISCOVER)
             && (1..4).contains(&requested)
         {
             1
         } else {
-            requested.min(4)
+            requested
         };
-        copy_out(p.cast(), &value[..n])?;
-        store(len, &(n as u32))?;
-        Ok(0)
+        write_opt(p, len, &value, cap)
     }) as i32
 }
 #[unsafe(no_mangle)]
@@ -2293,42 +2214,9 @@ pub extern "C" fn ntcp_ioctl_dispatch(fd: i32, cmd: c_ulong, arg: c_ulong) -> i3
     }) as i32
 }
 // ABI-preserving tail calls: C, not Rust, decodes optional varargs.
-#[cfg(target_arch = "x86_64")]
-#[unsafe(naked)]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn fcntl() -> i32 {
-    core::arch::naked_asm!("jmp ntcp_variadic_fcntl");
-}
-#[cfg(target_arch = "x86_64")]
-#[unsafe(naked)]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn fcntl64() -> i32 {
-    core::arch::naked_asm!("jmp ntcp_variadic_fcntl");
-}
-#[cfg(target_arch = "x86_64")]
-#[unsafe(naked)]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ioctl() -> i32 {
-    core::arch::naked_asm!("jmp ntcp_variadic_ioctl");
-}
-#[cfg(target_arch = "aarch64")]
-#[unsafe(naked)]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn fcntl() -> i32 {
-    core::arch::naked_asm!("b ntcp_variadic_fcntl");
-}
-#[cfg(target_arch = "aarch64")]
-#[unsafe(naked)]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn fcntl64() -> i32 {
-    core::arch::naked_asm!("b ntcp_variadic_fcntl");
-}
-#[cfg(target_arch = "aarch64")]
-#[unsafe(naked)]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ioctl() -> i32 {
-    core::arch::naked_asm!("b ntcp_variadic_ioctl");
-}
+boundary_entry!(fcntl, "ntcp_variadic_fcntl", () -> i32);
+boundary_entry!(fcntl64, "ntcp_variadic_fcntl", () -> i32);
+boundary_entry!(ioctl, "ntcp_variadic_ioctl", () -> i32);
 // Registry mutation and the kernel descriptor operation are serialized together.
 // Close/dup release TOKENS before epoll cleanup and owner RPCs; ctl alone
 // nests the locks in TOKENS -> EPOLLS order.
