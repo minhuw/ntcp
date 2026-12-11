@@ -149,6 +149,7 @@ struct TxOffload {
     mss: u16,
     ipv4_csum: u8,
     tcp_csum: u8,
+    pad_min_eth: u8,
 }
 
 impl Default for TxOffload {
@@ -162,6 +163,7 @@ impl Default for TxOffload {
             mss: 0,
             ipv4_csum: 0,
             tcp_csum: 0,
+            pad_min_eth: 0,
         }
     }
 }
@@ -286,20 +288,9 @@ impl<T: Copy, const N: usize> SmallBuf<T, N> {
 unsafe extern "C" {
     fn ntcp_dpdk_tso_check(port: u16, queue: u16, pool: *mut c_void, config: *mut TsoConfig)
     -> i32;
-    fn ntcp_dpdk_tso_transmit(
-        port: u16,
-        queue: u16,
-        stage: *mut TxStage,
-        pool: *mut c_void,
-        packet: *const u8,
-        len: usize,
-        l3: u16,
-        mss: u16,
-        config: *const TsoConfig,
-    ) -> i32;
     fn ntcp_dpdk_get_mtu(port: u16, mtu: *mut u16) -> i32;
     fn ntcp_dpdk_port_driver(port: u16, name: *mut c_char, capacity: usize) -> i32;
-    fn ntcp_dpdk_tx_scheduling_check(port: u16, queue: u16) -> i32;
+    fn ntcp_dpdk_offload_check(port: u16, queue: u16, kind: u32) -> i32;
     fn ntcp_dpdk_tx_timestamp_lookup(offset: *mut i32, flag: *mut u64) -> i32;
     fn ntcp_dpdk_valid_port(port: u16) -> i32;
     fn ntcp_dpdk_rx_timestamp_lookup(offset: *mut i32, flag: *mut u64) -> i32;
@@ -340,13 +331,6 @@ unsafe extern "C" {
         slots: *mut RxBurstSlot,
     ) -> u16;
     fn ntcp_dpdk_release_fast_path_burst(packets: *mut *mut c_void, count: u16);
-    fn ntcp_dpdk_promote_fast_path_slot(
-        packet: *mut c_void,
-        pool: *const c_void,
-        l4_checksum: i32,
-        rx_lro: i32,
-        out: *mut RxMeta,
-    ) -> i32;
     fn ntcp_dpdk_transmit_fast_path_copy_staged(
         port: u16,
         queue: u16,
@@ -360,7 +344,6 @@ unsafe extern "C" {
         tcp_csum: u8,
         fast_free_tx: u8,
     ) -> i32;
-    fn ntcp_dpdk_flush_fast_path_staged(port: u16, queue: u16, stage: *mut TxStage) -> u16;
     fn ntcp_dpdk_flow_fast_path_mark(
         port: u16,
         src_ip_be: u32,
@@ -373,12 +356,6 @@ unsafe extern "C" {
     fn ntcp_dpdk_flow_destroy(port: u16, flow: *mut c_void) -> i32;
     fn ntcp_dpdk_packet_free(packet: *mut c_void);
     fn ntcp_dpdk_frame_free(packet: *mut c_void);
-    fn ntcp_dpdk_rx_checksum_check(port: u16, queue: u16) -> i32;
-    fn ntcp_dpdk_rx_ipv4_checksum_check(port: u16, queue: u16) -> i32;
-    fn ntcp_dpdk_rx_lro_check(port: u16, queue: u16) -> i32;
-    fn ntcp_dpdk_tx_checksum_check(port: u16, queue: u16) -> i32;
-    fn ntcp_dpdk_tx_ipv4_checksum_check(port: u16, queue: u16) -> i32;
-    fn ntcp_dpdk_fast_free_check(port: u16, queue: u16) -> i32;
     fn ntcp_dpdk_receive_meta(
         packet: *mut c_void,
         pool: *const c_void,
@@ -440,18 +417,6 @@ unsafe extern "C" {
     ) -> i32;
     fn ntcp_dpdk_tx_flush(port: u16, queue: u16, stage: *mut TxStage) -> u16;
     fn ntcp_dpdk_tx_stage_free(stage: *mut TxStage);
-    fn ntcp_dpdk_transmit(
-        port: u16,
-        queue: u16,
-        stage: *mut TxStage,
-        pool: *mut c_void,
-        packet: *const u8,
-        len: usize,
-        timestamp_offset: i32,
-        timestamp_flag: u64,
-        timestamp: u64,
-        l3: u16,
-    ) -> i32;
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -593,58 +558,24 @@ pub(crate) unsafe fn tso_check(port: u16, queue: u16, pool: *mut c_void) -> io::
     Ok(config)
 }
 
-// enable_rx_checksum's check of RX queue `queue`, also for the host that
-// configured the port (Port::start). The caller guarantees that EAL is
-// initialized and that the port and its configured queue are live.
-pub(crate) unsafe fn rx_checksum_check(port: u16, queue: u16) -> io::Result<()> {
-    // SAFETY: as the caller guarantees.
-    let result = unsafe { ntcp_dpdk_rx_checksum_check(port, queue) };
-    if result < 0 {
-        return Err(io::Error::from_raw_os_error(-result));
-    }
-    Ok(())
+#[repr(u32)]
+#[derive(Clone, Copy)]
+pub(crate) enum OffloadKind {
+    RxTcpChecksum = 0,
+    RxIpv4Checksum = 1,
+    RxTcpLro = 2,
+    TxTcpChecksum = 3,
+    TxIpv4Checksum = 4,
+    TxFastFree = 5,
+    TxSendOnTimestamp = 6,
 }
 
-// enable_tx_checksum's check of TX queue `queue`, as rx_checksum_check.
-pub(crate) unsafe fn tx_checksum_check(port: u16, queue: u16) -> io::Result<()> {
+// Read-only check that an RX or TX offload is enabled on `port`/`queue`,
+// shared by `Dpdk::enable_*` and `Port::start`. The caller guarantees that
+// EAL is initialized and the port and its configured queue are live.
+pub(crate) unsafe fn offload_check(port: u16, queue: u16, kind: OffloadKind) -> io::Result<()> {
     // SAFETY: as the caller guarantees.
-    let result = unsafe { ntcp_dpdk_tx_checksum_check(port, queue) };
-    if result < 0 {
-        return Err(io::Error::from_raw_os_error(-result));
-    }
-    Ok(())
-}
-
-pub(crate) unsafe fn rx_ipv4_checksum_check(port: u16, queue: u16) -> io::Result<()> {
-    // SAFETY: as the caller guarantees.
-    let result = unsafe { ntcp_dpdk_rx_ipv4_checksum_check(port, queue) };
-    if result < 0 {
-        return Err(io::Error::from_raw_os_error(-result));
-    }
-    Ok(())
-}
-
-pub(crate) unsafe fn rx_lro_check(port: u16, queue: u16) -> io::Result<()> {
-    // SAFETY: as the caller guarantees.
-    let result = unsafe { ntcp_dpdk_rx_lro_check(port, queue) };
-    if result < 0 {
-        return Err(io::Error::from_raw_os_error(-result));
-    }
-    Ok(())
-}
-
-pub(crate) unsafe fn tx_ipv4_checksum_check(port: u16, queue: u16) -> io::Result<()> {
-    // SAFETY: as the caller guarantees.
-    let result = unsafe { ntcp_dpdk_tx_ipv4_checksum_check(port, queue) };
-    if result < 0 {
-        return Err(io::Error::from_raw_os_error(-result));
-    }
-    Ok(())
-}
-
-pub(crate) unsafe fn fast_free_check(port: u16, queue: u16) -> io::Result<()> {
-    // SAFETY: as the caller guarantees.
-    let result = unsafe { ntcp_dpdk_fast_free_check(port, queue) };
+    let result = unsafe { ntcp_dpdk_offload_check(port, queue, kind as u32) };
     if result < 0 {
         return Err(io::Error::from_raw_os_error(-result));
     }
@@ -910,8 +841,7 @@ impl Dpdk {
 
     // Transfer `take` prefetched mbufs from `rx_packets[rx_next..]` into the
     // active `fast_path_rx_packets` burst, reusing `self.rx_views` directly in pure
-    // Rust when available (eliminating redundant C FFI `ntcp_dpdk_fill_fast_path_slots`
-    // and `ntcp_dpdk_promote_fast_path_slot` calls).
+    // Rust when available (eliminating redundant C FFI calls).
     #[inline]
     fn take_prefetched_fast_path_burst(&mut self, take: usize, out: &mut [RxBurstSlot]) -> usize {
         let start = self.rx_next;
@@ -1092,10 +1022,7 @@ impl Dpdk {
             ));
         }
         // SAFETY: the borrowed port/queue remain live and unchanged.
-        let result = unsafe { ntcp_dpdk_tx_scheduling_check(self.port, self.tx_queue) };
-        if result < 0 {
-            return Err(io::Error::from_raw_os_error(-result));
-        }
+        unsafe { offload_check(self.port, self.tx_queue, OffloadKind::TxSendOnTimestamp) }?;
         let (mut offset, mut flag) = (-1, 0);
         // SAFETY: EAL/registry remain live; outputs are writable.
         let result = unsafe { ntcp_dpdk_tx_timestamp_lookup(&mut offset, &mut flag) };
@@ -1116,7 +1043,7 @@ impl Dpdk {
     /// nothing is configured. Without it every packet reports Unknown.
     pub fn enable_rx_checksum(&mut self) -> io::Result<()> {
         // SAFETY: the borrowed port/queue remain live and unchanged.
-        unsafe { rx_checksum_check(self.port, self.rx_queue) }?;
+        unsafe { offload_check(self.port, self.rx_queue, OffloadKind::RxTcpChecksum) }?;
         self.mark_rx_checksum_enabled();
         Ok(())
     }
@@ -1126,7 +1053,7 @@ impl Dpdk {
     /// this queue. Read-only; nothing is configured.
     pub fn enable_tx_checksum(&mut self) -> io::Result<()> {
         // SAFETY: the borrowed port/queue remain live and unchanged.
-        unsafe { tx_checksum_check(self.port, self.tx_queue) }?;
+        unsafe { offload_check(self.port, self.tx_queue, OffloadKind::TxTcpChecksum) }?;
         self.tx_checksum = true;
         Ok(())
     }
@@ -1136,7 +1063,7 @@ impl Dpdk {
     /// `RTE_ETH_RX_OFFLOAD_IPV4_CKSUM`. Read-only; nothing is configured.
     pub fn enable_rx_ipv4_checksum(&mut self) -> io::Result<()> {
         // SAFETY: the borrowed port/queue remain live and unchanged.
-        unsafe { rx_ipv4_checksum_check(self.port, self.rx_queue) }?;
+        unsafe { offload_check(self.port, self.rx_queue, OffloadKind::RxIpv4Checksum) }?;
         self.rx_ipv4_checksum = true;
         Ok(())
     }
@@ -1146,7 +1073,7 @@ impl Dpdk {
     /// when the host enabled `RTE_ETH_TX_OFFLOAD_IPV4_CKSUM`.
     pub fn enable_tx_ipv4_checksum(&mut self) -> io::Result<()> {
         // SAFETY: the borrowed port/queue remain live and unchanged.
-        unsafe { tx_ipv4_checksum_check(self.port, self.tx_queue) }?;
+        unsafe { offload_check(self.port, self.tx_queue, OffloadKind::TxIpv4Checksum) }?;
         self.tx_ipv4_checksum = true;
         Ok(())
     }
@@ -1156,7 +1083,7 @@ impl Dpdk {
     /// when the host enabled `RTE_ETH_RX_OFFLOAD_TCP_LRO` on the port or queue.
     pub fn enable_rx_lro(&mut self) -> io::Result<()> {
         // SAFETY: the borrowed port/queue remain live and unchanged.
-        unsafe { rx_lro_check(self.port, self.rx_queue) }?;
+        unsafe { offload_check(self.port, self.rx_queue, OffloadKind::RxTcpLro) }?;
         self.rx_lro = true;
         self.invalidate_rx_views();
         Ok(())
@@ -1176,7 +1103,7 @@ impl Dpdk {
     /// enabled `RTE_ETH_TX_OFFLOAD_MBUF_FAST_FREE` on the port or TX queue.
     pub fn enable_fast_free_tx(&mut self) -> io::Result<()> {
         // SAFETY: the borrowed port/queue remain live and unchanged.
-        unsafe { fast_free_check(self.port, self.tx_queue) }?;
+        unsafe { offload_check(self.port, self.tx_queue, OffloadKind::TxFastFree) }?;
         self.fast_free_tx = true;
         Ok(())
     }
@@ -1201,11 +1128,6 @@ impl Dpdk {
         }
     }
 
-    /// Whether scalar/RPC TX IPv4 header checksum offload is enabled on this queue.
-    pub fn tx_ipv4_checksum_offload(&self) -> bool {
-        self.tx_ipv4_checksum
-    }
-
     // Read-only control-plane opt-in. The borrowed MTU/config/pool geometry must
     // remain unchanged, as required by from_borrowed. No per-packet query.
     pub fn enable_tcp_segmentation(&mut self) -> io::Result<()> {
@@ -1228,20 +1150,28 @@ impl Dpdk {
         l3: u16,
     ) -> io::Result<TxOutcome> {
         let config = when.and(self.tx_scheduling);
+        let offload = TxOffload {
+            timestamp_offset: config.map_or(-1, |c| c.offset),
+            timestamp_flag: config.map_or(0, |c| c.flag),
+            timestamp: when.map_or(0, |w| w.value),
+            l3,
+            tcp_csum: u8::from(l3 != 0),
+            ..TxOffload::default()
+        };
         // SAFETY: shim copies the readable slice; cached metadata was validated
         // against the registry. Only allocated mbufs transfer to the PMD.
         match unsafe {
-            ntcp_dpdk_transmit(
+            ntcp_dpdk_packet_transmit_copy(
                 self.port,
                 self.tx_queue,
                 &mut self.tx_stage,
                 self.pool.as_ptr(),
                 packet.as_ptr(),
                 packet.len(),
-                config.map_or(-1, |c| c.offset),
-                config.map_or(0, |c| c.flag),
-                when.map_or(0, |w| w.value),
-                l3,
+                ptr::null(),
+                0,
+                &offload,
+                0,
             )
         } {
             0 => Ok(TxOutcome::WouldBlock),
@@ -1624,19 +1554,26 @@ impl PacketIo for Dpdk {
         if config.room < 14 + l3 + l4 {
             return Err(TcpSegmentationError::Unsupported);
         }
+        let offload = TxOffload {
+            l3,
+            l4,
+            mss: request.segment_payload_len as u16,
+            ..TxOffload::default()
+        };
         // SAFETY: validated lengths/header subset, live exclusive borrowed queue;
         // shim copies bytes and transfers exactly one complete mbuf chain or none.
         match unsafe {
-            ntcp_dpdk_tso_transmit(
+            ntcp_dpdk_packet_transmit_copy(
                 self.port,
                 self.tx_queue,
                 &mut self.tx_stage,
                 self.pool.as_ptr(),
                 packet.as_ptr(),
                 packet.len(),
-                l3,
-                request.segment_payload_len as u16,
-                &config,
+                ptr::null(),
+                0,
+                &offload,
+                config.max_descriptors,
             )
         } {
             0 => Ok(TxOutcome::WouldBlock),
@@ -1998,7 +1935,10 @@ impl PacketIo for Dpdk {
             return Err(TransmitError::Unsupported);
         }
 
-        let mut offload = TxOffload::default();
+        let mut offload = TxOffload {
+            pad_min_eth: 1,
+            ..TxOffload::default()
+        };
         let mut max_descriptors = 0u16;
 
         if let Some(seg) = segmentation {
@@ -2243,9 +2183,11 @@ impl PacketIo for Dpdk {
         let mut received = RxMeta::default();
         // SAFETY: `packet` is an owned mbuf dequeued on this queue; `self.pool` is live.
         let status = unsafe {
-            ntcp_dpdk_promote_fast_path_slot(
+            ntcp_dpdk_receive_meta(
                 packet,
                 self.pool.as_ptr(),
+                -1,
+                0,
                 i32::from(self.rx_checksum),
                 i32::from(self.rx_lro),
                 &mut received,
@@ -2343,10 +2285,7 @@ impl PacketIo for Dpdk {
 
     #[inline]
     fn flush_fast_path_staged(&mut self) -> io::Result<usize> {
-        // SAFETY: live exclusively borrowed queue; staged mbufs are owned by this adapter.
-        Ok(usize::from(unsafe {
-            ntcp_dpdk_flush_fast_path_staged(self.port, self.tx_queue, &mut self.tx_stage)
-        }))
+        self.flush_transmit()
     }
 
     fn install_fast_path_flow_mark(

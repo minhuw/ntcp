@@ -7,8 +7,7 @@
 //! (see `eal_args`).
 
 use crate::native::{
-    Dpdk, RX_BURST_LEN, driver_name, fast_free_check, pool_geometry, rx_checksum_check,
-    rx_ipv4_checksum_check, rx_lro_check, tso_check, tx_checksum_check, tx_ipv4_checksum_check,
+    Dpdk, OffloadKind, RX_BURST_LEN, driver_name, offload_check, pool_geometry, tso_check,
 };
 use ntcp_io::{ClockDescriptor, ClockDomain, DeviceCounters, TimestampUnit};
 pub use ntcp_io::{Rss, RssAlgorithm};
@@ -848,27 +847,27 @@ impl Port {
         // Dpdk::enable_tx_checksum).
         inner.rx_checksum &= (0..config.queues).all(|queue| {
             // SAFETY: started port with this queue configured.
-            unsafe { rx_checksum_check(port, queue) }.is_ok()
+            unsafe { offload_check(port, queue, OffloadKind::RxTcpChecksum) }.is_ok()
         });
         inner.tx_checksum &= (0..config.queues).all(|queue| {
             // SAFETY: started port with this queue configured.
-            unsafe { tx_checksum_check(port, queue) }.is_ok()
+            unsafe { offload_check(port, queue, OffloadKind::TxTcpChecksum) }.is_ok()
         });
         inner.rx_ipv4_checksum &= (0..config.queues).all(|queue| {
             // SAFETY: started port with this queue configured.
-            unsafe { rx_ipv4_checksum_check(port, queue) }.is_ok()
+            unsafe { offload_check(port, queue, OffloadKind::RxIpv4Checksum) }.is_ok()
         });
         inner.tx_ipv4_checksum &= (0..config.queues).all(|queue| {
             // SAFETY: started port with this queue configured.
-            unsafe { tx_ipv4_checksum_check(port, queue) }.is_ok()
+            unsafe { offload_check(port, queue, OffloadKind::TxIpv4Checksum) }.is_ok()
         });
         inner.fast_free_tx &= (0..config.queues).all(|queue| {
             // SAFETY: started port with this queue configured.
-            unsafe { fast_free_check(port, queue) }.is_ok()
+            unsafe { offload_check(port, queue, OffloadKind::TxFastFree) }.is_ok()
         });
         inner.tcp_lro &= (0..config.queues).all(|queue| {
             // SAFETY: started port with this queue configured.
-            unsafe { rx_lro_check(port, queue) }.is_ok()
+            unsafe { offload_check(port, queue, OffloadKind::RxTcpLro) }.is_ok()
         });
         let port_obj = Port {
             inner: Arc::new(inner),

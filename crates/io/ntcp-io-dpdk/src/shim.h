@@ -35,10 +35,19 @@ void ntcp_dpdk_tx_stage_free(struct ntcp_tx_stage *stage);
 int ntcp_dpdk_get_mtu(uint16_t port, uint16_t *mtu);
 int ntcp_dpdk_valid_port(uint16_t port);
 int ntcp_dpdk_tx_timestamp_lookup(int *offset, uint64_t *flag);
-int ntcp_dpdk_tx_scheduling_check(uint16_t port, uint16_t queue);
 int ntcp_dpdk_rx_timestamp_lookup(int *offset, uint64_t *flag);
 int ntcp_dpdk_rx_timestamp_status(uint16_t port, uint16_t queue,
                                    int *supported, int *enabled);
+enum {
+    NTCP_OFFLOAD_RX_TCP_CKSUM = 0,
+    NTCP_OFFLOAD_RX_IPV4_CKSUM = 1,
+    NTCP_OFFLOAD_RX_TCP_LRO = 2,
+    NTCP_OFFLOAD_TX_TCP_CKSUM = 3,
+    NTCP_OFFLOAD_TX_IPV4_CKSUM = 4,
+    NTCP_OFFLOAD_TX_FAST_FREE = 5,
+    NTCP_OFFLOAD_TX_SEND_ON_TIMESTAMP = 6,
+};
+int ntcp_dpdk_offload_check(uint16_t port, uint16_t queue, uint32_t kind);
 struct rte_mbuf;
 struct ntcp_rx_view {
     void *data;
@@ -80,11 +89,6 @@ uint16_t ntcp_dpdk_receive_fast_path_burst(uint16_t port, uint16_t queue,
 void ntcp_dpdk_release_fast_path_burst(struct rte_mbuf **packets, uint16_t count);
 void ntcp_dpdk_packet_free(void *packet);
 void ntcp_dpdk_frame_free(void *packet);
-int ntcp_dpdk_rx_checksum_check(uint16_t port, uint16_t queue);
-int ntcp_dpdk_rx_ipv4_checksum_check(uint16_t port, uint16_t queue);
-int ntcp_dpdk_rx_lro_check(uint16_t port, uint16_t queue);
-int ntcp_dpdk_tx_ipv4_checksum_check(uint16_t port, uint16_t queue);
-int ntcp_dpdk_fast_free_check(uint16_t port, uint16_t queue);
 int ntcp_dpdk_receive(void *packet, uint8_t *out,
                       size_t capacity, size_t *length, int timestamp_offset,
                       uint64_t timestamp_flag, uint64_t *timestamp, int *timestamp_valid,
@@ -102,35 +106,18 @@ struct ntcp_rx_meta {
 int ntcp_dpdk_receive_meta(void *packet, const void *pool, int timestamp_offset,
                            uint64_t timestamp_flag, int l4_checksum, int rx_lro,
                            struct ntcp_rx_meta *out);
-int ntcp_dpdk_promote_fast_path_slot(void *packet, const void *pool, int l4_checksum, int rx_lro,
-                               struct ntcp_rx_meta *out);
 int ntcp_dpdk_transmit_fast_path_copy_staged(uint16_t port, uint16_t queue,
                                        struct ntcp_tx_stage *stage, void *pool,
                                        const uint8_t *header, size_t header_length,
                                        const uint8_t *payload, size_t payload_length,
                                        uint8_t ipv4_csum, uint8_t tcp_csum,
                                        uint8_t fast_free_tx);
-uint16_t ntcp_dpdk_flush_fast_path_staged(uint16_t port, uint16_t queue,
-                                    struct ntcp_tx_stage *stage);
 void ntcp_dpdk_pool_geometry(const void *pool, uint32_t *element, uint32_t *cache,
                              uint32_t *size);
 uint16_t ntcp_dpdk_pool_room(const void *pool);
-int ntcp_dpdk_tx_checksum_check(uint16_t port, uint16_t queue);
-int ntcp_dpdk_transmit(uint16_t port, uint16_t queue, struct ntcp_tx_stage *stage, void *pool,
-                       const uint8_t *packet, size_t length, int timestamp_offset,
-                       uint64_t timestamp_flag, uint64_t timestamp, uint16_t l3);
 struct ntcp_tso_config { uint16_t mtu, room, max_descriptors; };
 int ntcp_dpdk_tso_check(uint16_t port, uint16_t queue, void *pool, struct ntcp_tso_config *config);
-int ntcp_dpdk_tso_transmit(uint16_t port, uint16_t queue, struct ntcp_tx_stage *stage, void *pool,
-    const uint8_t *packet, size_t length, uint16_t l3, uint16_t mss,
-    const struct ntcp_tso_config *config);
 
-struct ntcp_shared_segment {
-    const void *address;
-    uint64_t iova;
-    uint16_t length;
-    void *lease;
-};
 typedef void (*ntcp_release_fn)(void *);
 void *ntcp_dpdk_payload_alloc(size_t length, uint64_t *iova);
 void ntcp_dpdk_payload_free(void *address);
@@ -141,12 +128,6 @@ void *ntcp_dpdk_tx_out_new(void);
 void ntcp_dpdk_tx_out_leave(void *out);
 int ntcp_dpdk_shared_check(uint16_t port, uint16_t queue, void *pool, int later_burst,
                            uint16_t *limit, int *stage);
-// Takes every lease, including on rejection or allocation failure.
-int ntcp_dpdk_shared_transmit(uint16_t port, uint16_t queue, struct ntcp_tx_stage *stage,
-    void *pool,
-    const uint8_t *header, uint16_t header_length,
-    const struct ntcp_shared_segment *segments, uint16_t count,
-    ntcp_release_fn release, void *out);
 
 typedef void (*ntcp_chunk_free_fn)(void *chunk, void *recycler);
 void *ntcp_dpdk_chunk_alloc(size_t capacity, void *recycler,
@@ -165,6 +146,7 @@ struct ntcp_tx_offload {
     uint16_t mss;
     uint8_t ipv4_csum;
     uint8_t tcp_csum;
+    uint8_t pad_min_eth;
 };
 
 enum {

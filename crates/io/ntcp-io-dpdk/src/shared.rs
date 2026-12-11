@@ -2,13 +2,6 @@ use super::*;
 use crate::host::dpdk_error;
 use ntcp_io::{OwnedPacket, Payload, StablePayloadStorage, ZeroCopyCapabilities};
 
-#[repr(C)]
-struct SharedSegment {
-    address: *const u8,
-    iova: u64,
-    length: u16,
-    lease: *mut c_void,
-}
 unsafe extern "C" {
     fn ntcp_dpdk_reclaim(port: u16, queue: u16, budget: u32) -> i32;
     fn ntcp_dpdk_reclaim_later_burst(port: u16, queue: u16) -> i32;
@@ -21,18 +14,6 @@ unsafe extern "C" {
         later_burst: i32,
         limit: *mut u16,
         stage: *mut i32,
-    ) -> i32;
-    fn ntcp_dpdk_shared_transmit(
-        port: u16,
-        queue: u16,
-        stage: *mut TxStage,
-        pool: *mut c_void,
-        header: *const u8,
-        header_length: u16,
-        segments: *const SharedSegment,
-        count: u16,
-        release: unsafe extern "C" fn(*mut c_void),
-        out: *mut c_void,
     ) -> i32;
 }
 
@@ -277,38 +258,42 @@ impl Dpdk {
             return Err(io::ErrorKind::Unsupported.into());
         }
         // Allocate descriptors before transferring any lease to C.
-        let mut segments = Vec::new();
-        segments
+        let mut parts = Vec::new();
+        parts
             .try_reserve_exact(packet.payload.len())
             .map_err(|_| io::ErrorKind::OutOfMemory)?;
         for payload in &packet.payload {
             let storage = payload.storage::<DpdkBuffer>().unwrap();
-            segments.push(SharedSegment {
-                address: payload.as_slice().as_ptr(),
-                iova: storage.iova + payload.offset() as u64,
+            parts.push(ExtPart {
+                kind: EXT_SHARED,
                 length: payload
                     .len()
                     .try_into()
                     .map_err(|_| io::ErrorKind::InvalidInput)?,
-                lease: std::ptr::null_mut(),
+                offset: 0,
+                handle: std::ptr::null_mut(),
+                address: payload.as_slice().as_ptr().cast(),
+                iova: storage.iova + payload.offset() as u64,
             });
         }
-        for (segment, payload) in segments.iter_mut().zip(&packet.payload) {
-            segment.lease = Box::into_raw(Box::new(payload.clone())).cast();
+        for (part, payload) in parts.iter_mut().zip(&packet.payload) {
+            part.handle = Box::into_raw(Box::new(payload.clone())).cast();
         }
+        let offload = TxOffload::default();
         // SAFETY: descriptors reference immutable registered allocations; C takes
         // every lease, on all paths. Header is copied, payload bytes are not.
         let result = unsafe {
-            ntcp_dpdk_shared_transmit(
+            ntcp_dpdk_packet_transmit_ext(
                 self.port,
                 self.tx_queue,
                 &mut self.tx_stage,
                 self.pool.as_ptr(),
                 packet.header.as_ptr(),
                 packet.header.len() as u16,
-                segments.as_ptr(),
-                segments.len() as u16,
+                parts.as_ptr(),
+                parts.len() as u16,
                 release,
+                &offload,
                 self.tx_out.as_ptr().cast(),
             )
         };
