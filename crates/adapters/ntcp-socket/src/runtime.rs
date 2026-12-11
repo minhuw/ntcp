@@ -3,8 +3,6 @@
 mod backend;
 #[path = "runtime_egress.rs"]
 mod egress;
-#[path = "runtime_fast.rs"]
-mod fast;
 #[path = "runtime_fast_open.rs"]
 mod fast_open;
 #[path = "runtime_output.rs"]
@@ -1037,7 +1035,6 @@ struct Owner {
     // `options_reclaimed`), and holds its port in `port_index`.
     connection_options: ByConnection<ConnectionOptions>,
     options_reclaimed: u64,
-    fast: fast::SocketFastState,
     backend_mark_nonzero: bool,
     #[cfg(feature = "packet-test")]
     packets: Option<PacketBackend>,
@@ -1201,12 +1198,6 @@ impl Owner {
         let managed = config.fast_open_keys_managed().map_err(|_| EINVAL)?;
         if self.socket_policy.notsent_lowat != config.socket.notsent_lowat {
             self.touch_all();
-        }
-        if self.fast.is_initialized()
-            && self.socket_policy.notsent_lowat != config.socket.notsent_lowat
-            && config.socket.notsent_lowat != u32::MAX
-        {
-            let _ = self.sync_all_fast_to_cold(now);
         }
         self.socket_policy = config.socket;
         self.endpoint
@@ -1421,7 +1412,6 @@ impl Owner {
                 .enable_tx_chunk_source(eth.io.tx_chunk_source())
                 .map_err(engine)?;
         }
-        let max_connections = defaults.max_connections;
         let ephemeral = endpoint.ephemeral_ports().map_err(engine)?;
         Ok(Self {
             fast_open_keys: None,
@@ -1481,7 +1471,6 @@ impl Owner {
             children_reclaimed: 0,
             connection_options: ByConnection::default(),
             options_reclaimed: 0,
-            fast: fast::SocketFastState::new(max_connections),
             backend_mark_nonzero: false,
             #[cfg(feature = "packet-test")]
             packets: None,
@@ -1552,7 +1541,6 @@ impl Owner {
             owner.endpoint.enable_fast_open().map_err(engine)?;
         }
         owner.defaults = crate::packet_profile::config(profile);
-        owner.fast = fast::SocketFastState::new(owner.defaults.max_connections);
         owner.socket_policy.notsent_lowat = crate::packet_profile::notsent_lowat(profile);
         if matches!(profile, crate::packet_profile::Profile::Upstream(o) if o.application_protected_tfo_client)
         {
@@ -1573,7 +1561,6 @@ impl Owner {
         self.endpoint = Endpoint::new(config.clone(), [42; 32], 0, |_| true).map_err(engine)?;
         (self.options_reclaimed, self.children_reclaimed) = (0, 0);
         self.defaults = config;
-        self.fast = fast::SocketFastState::new(self.defaults.max_connections);
         let previous = self
             .host
             .take()
@@ -1850,8 +1837,6 @@ impl Owner {
         if let Some((cid, linger)) = request.closing {
             if self.endpoint.is_output_reserved(cid)
                 || self.endpoint.ready_connections().any(|id| id == cid)
-                || self.fast.is_handoff_pending(cid.index() as u32)
-                || self.fast.is_deferred_close(cid)
             {
                 return false;
             }
@@ -1983,7 +1968,6 @@ impl Owner {
         let mut input = vec![0; 65535 + self.link_offset()];
         // Keep in-flight batches owned through every output/backend exit.
         let mut after_output = Vec::with_capacity(BUDGET);
-        self.fast.in_run_loop = true;
         'run: while !stop.load(Ordering::Acquire) {
             self.poll_mtu_refresh();
             let Ok(now) = self.clock() else {
@@ -1996,7 +1980,7 @@ impl Owner {
                 break;
             };
             let _ = self.rotate_fast_open_keys(now);
-            if self.on_timeout(now, BUDGET).is_err() {
+            if self.endpoint.on_timeout(now, BUDGET).is_err() {
                 break;
             }
             if self.receive_batch(&mut input).is_err() || self.poll_backend_timestamps().is_err() {
@@ -2013,9 +1997,6 @@ impl Owner {
             self.collect_zero_copy();
             self.service_before_output(&mut after_output);
             self.service_discovery();
-            if self.flush_fast_tx().is_err() {
-                break 'run;
-            }
             if self.service_egress().is_err() {
                 break 'run;
             }
@@ -2037,16 +2018,13 @@ impl Owner {
             self.service_control();
             // The pass's output that backends staged goes to their devices
             // before the owner waits (`PacketIo::flush_transmit`).
-            let mut staged_remaining = false;
             for port in &mut self.ports {
-                if let Some(b) = port.ethernet.as_mut() {
-                    match b.io.flush_transmit() {
-                        Ok(rem) => staged_remaining |= rem != 0,
-                        Err(_) => break 'run,
-                    }
+                if let Some(b) = port.ethernet.as_mut()
+                    && b.io.flush_transmit().is_err()
+                {
+                    break 'run;
                 }
             }
-            self.fast.tx_staged_since_flush = staged_remaining;
             // Bounded owner work and a 1ms ceiling also cover shared wakefd consumers.
             let wait = self.output_wait();
             // Keep admission open while teardown has room; packet capture must
@@ -2085,7 +2063,6 @@ impl Owner {
             }
             signal(wake);
         }
-        self.fast.in_run_loop = false;
         self.pending
             .extend(after_output.into_iter().map(|(request, _)| request));
         let error = if stop.load(Ordering::Acquire) {
@@ -2125,14 +2102,6 @@ impl Owner {
         };
         if let (Some(server), Some(host)) = (&mut self.control, &mut self.host) {
             server.service(host, &mut self.endpoint, now);
-        }
-        if self
-            .host
-            .as_ref()
-            .is_some_and(|h| h.fast_path_egress_table().is_none())
-            && self.fast.has_live_state()
-        {
-            let _ = self.sync_all_fast_to_cold(now);
         }
     }
     fn collect_paths(&mut self) -> Result<()> {
@@ -2262,12 +2231,6 @@ impl Owner {
             remote: SocketAddr::new(ip.source, u16::from_be_bytes([ports[0], ports[1]])),
         });
         let before = tuple.and_then(|tuple| self.arrival_connection(tuple, arrival));
-        if let Some(cid) = before
-            && self.fast.has_slot_state(&self.endpoint, cid.index() as u32)
-            && !self.sync_fast_conn_to_cold(cid, now)
-        {
-            return Ok(ntcp::InputDisposition::Dropped);
-        }
         let before_state = before.and_then(|cid| self.endpoint.state(cid).ok());
         let listener = tuple.and_then(|tuple| match Self::arrival_zone(tuple, arrival) {
             Some(zone) => self.endpoint.matching_scoped_listener(tuple.local, zone),
@@ -2414,12 +2377,6 @@ impl Owner {
             {
                 p.3 = listener_options.map(|p| p.2);
             }
-            if state == Ok(State::Established)
-                && self.fast_path_supported()
-                && let Some(sock_id) = self.connection_socket(cid)
-            {
-                let _ = self.maybe_graduate_socket(sock_id, cid);
-            }
         }
         result
     }
@@ -2497,7 +2454,6 @@ impl Owner {
             next = links.next;
             *links = Links::default();
             let _ = self.refresh_readiness(id);
-            self.maybe_graduate_socket_by_id(id);
         }
         // Their unsent counts move as they transmit before the next pass:
         // look at them again then.
@@ -2522,18 +2478,10 @@ impl Owner {
     // Releases the detached connections now CLOSED or in TIME-WAIT with no
     // output held; one still short of either waits for its terminal event.
     fn release_detached(&mut self) {
-        let (endpoint, waiting, fast) = (
-            &mut self.endpoint,
-            &mut self.detached_waiting,
-            &mut self.fast,
-        );
+        let (endpoint, waiting) = (&mut self.endpoint, &mut self.detached_waiting);
         self.detached.retain(|&id| {
-            if fast.is_handoff_pending(id.index() as u32) || fast.is_deferred_close(id) {
-                return true;
-            }
             let terminal = matches!(endpoint.state(id), Ok(State::Closed | State::TimeWait));
             if terminal && !endpoint.is_output_reserved(id) {
-                fast.clear_slot(id.index() as u32);
                 let _ = endpoint.release(id);
                 false
             } else if terminal || endpoint.state(id).is_err() {
@@ -2940,7 +2888,6 @@ impl Owner {
         Ok(())
     }
     fn rollback_connection(&mut self, cid: ConnectionId) {
-        self.abort_fast_conn(cid);
         // release retains storage until any reset output has drained.
         let _ = self.endpoint.abort(cid);
         let _ = self.endpoint.release(cid);
@@ -2968,27 +2915,12 @@ impl Owner {
         Ok(cid)
     }
     #[cfg(test)]
-    fn write_at(&mut self, id: u64, bytes: Vec<u8>, flags: i32, now: Option<u64>) -> Result<i32> {
-        self.write_timestamp_at(id, bytes, flags, None, now)
-    }
-    #[cfg(test)]
     fn write_timestamp(
         &mut self,
         id: u64,
         bytes: Vec<u8>,
         flags: i32,
         override_flags: Option<u32>,
-    ) -> Result<i32> {
-        self.write_timestamp_at(id, bytes, flags, override_flags, None)
-    }
-    #[cfg(test)]
-    fn write_timestamp_at(
-        &mut self,
-        id: u64,
-        bytes: Vec<u8>,
-        flags: i32,
-        override_flags: Option<u32>,
-        now_opt: Option<u64>,
     ) -> Result<i32> {
         if let Some(flags) = override_flags {
             self.sockets
@@ -3001,36 +2933,6 @@ impl Owner {
         let cid = self.send_state(id)?;
         if bytes.is_empty() {
             return Ok(0);
-        }
-        if override_flags.is_none()
-            && flags & (MSG_MORE | MSG_EOR | MSG_OOB | MSG_ZEROCOPY | MSG_FASTOPEN) == 0
-            && self.fast_path_supported()
-            && self.sockets.get(&id).is_some_and(|s| {
-                s.timestamps.options.flags == 0 && (!s.zerocopy || flags & MSG_ZEROCOPY == 0)
-            })
-        {
-            let now = match now_opt {
-                Some(t) => t,
-                None => self.clock()?,
-            };
-            if let Some(res) =
-                self.try_fast_write_slice(id, cid, &bytes, now, false, bytes.len())
-            {
-                let n = res?;
-                if let Some(s) = self.sockets.get_mut(&id) {
-                    s.send_batch = None;
-                }
-                return Ok(n as i32);
-            }
-        }
-        if self.fast.has_slot_state(&self.endpoint, cid.index() as u32) {
-            let now = match now_opt {
-                Some(t) => t,
-                None => self.clock()?,
-            };
-            if !self.sync_fast_conn_to_cold(cid, now) {
-                return Err(EAGAIN);
-            }
         }
         let completion = self.reserve_completion(id, true, flags, override_flags)?;
         let n = self.timestamp_write(id, cid, &bytes, flags, override_flags)?;
@@ -3088,10 +2990,7 @@ impl Owner {
                 let readable = if state == State::Closed {
                     self.endpoint.terminal_readable_bytes(cid).map_err(engine)?
                 } else {
-                    self.endpoint
-                        .readable_bytes(cid)
-                        .map_err(engine)?
-                        .saturating_add(self.fast_readable_bytes(cid))
+                    self.endpoint.readable_bytes(cid).map_err(engine)?
                 };
                 if readable != 0 || eof || s.read_shutdown {
                     bits |= EPOLLIN;
@@ -3105,13 +3004,16 @@ impl Owner {
                     || ((matches!(state, State::Established | State::CloseWait)
                         || state == State::SynReceived && s.connected)
                         // tcp_poll's __sk_stream_is_writeable(sk, 1).
-                        && self.fast_aware_stream_writable(
-                            cid,
-                            effective_notsent_lowat(
-                                s.notsent_lowat,
-                                self.socket_policy.notsent_lowat,
-                            ),
-                        )?)
+                        && self
+                            .endpoint
+                            .stream_writable(
+                                cid,
+                                Some(effective_notsent_lowat(
+                                    s.notsent_lowat,
+                                    self.socket_policy.notsent_lowat,
+                                )),
+                            )
+                            .map_err(engine)?)
                 {
                     bits |= EPOLLOUT;
                 }
@@ -3194,9 +3096,6 @@ impl Owner {
                 return Err(EINVAL);
             }
             let now = self.clock()?;
-            if !self.sync_all_fast_to_cold(now) {
-                return Err(EAGAIN);
-            }
             self.endpoint
                 .set_destination_route(now, destination, policy)
                 .map_err(|error| {
@@ -3221,26 +3120,21 @@ impl Owner {
             return Err(EAGAIN);
         }
         let now = self.clock()?;
-        self.fast.last_now = self.fast.last_now.max(now);
         self.endpoint.advance_clock(now).map_err(engine)?;
         self.collect_paths()?;
-        let result = self.dispatch_at(id, op, Some(now));
+        let result = self.dispatch(id, op);
         let _ = self.refresh_readiness(id);
         result
     }
     // Operation `op` on socket `id`. Its effects may move the socket's
     // readiness, and what it queued (output leaving, say) may move it
     // again before the next pass: the socket is refreshed then.
-    #[cfg(test)]
     fn dispatch(&mut self, id: u64, op: Op) -> Result<Reply> {
-        self.dispatch_at(id, op, None)
-    }
-    fn dispatch_at(&mut self, id: u64, op: Op, now_opt: Option<u64>) -> Result<Reply> {
-        let result = self.dispatch_op(id, op, now_opt);
+        let result = self.dispatch_op(id, op);
         self.touch(id);
         result
     }
-    fn dispatch_op(&mut self, id: u64, op: Op, now_opt: Option<u64>) -> Result<Reply> {
+    fn dispatch_op(&mut self, id: u64, op: Op) -> Result<Reply> {
         self.prune_child_timeouts();
         let mut out = Reply::default();
         if matches!(op, Op::SetDestinationRoute(..)) {
@@ -3750,7 +3644,6 @@ impl Owner {
                     }
                 };
                 out.addr = Some(peer);
-                self.maybe_graduate_socket(out.value as u64, cid);
                 // Core emits Acceptable for each child that joins; stay readable until accept returns EAGAIN.
             }
             Op::Connect(addr) => {
@@ -3827,18 +3720,10 @@ impl Owner {
                 // Deliver buffered data before the terminal error/EOF.
                 let terminal = self.endpoint.state(cid).map_err(engine)? == State::Closed;
                 let completed_failure = terminal && !s.connected && !s.connect_pending;
-                let fast_available = if terminal {
-                    0
-                } else {
-                    self.fast_readable_bytes(cid)
-                };
                 let available = if terminal {
                     self.endpoint.terminal_readable_bytes(cid).map_err(engine)?
                 } else {
-                    self.endpoint
-                        .readable_bytes(cid)
-                        .map_err(engine)?
-                        .saturating_add(fast_available)
+                    self.endpoint.readable_bytes(cid).map_err(engine)?
                 };
                 if available == 0 && s.error != 0 {
                     let s = self.sockets.get_mut(&id).unwrap();
@@ -3848,17 +3733,6 @@ impl Owner {
                 }
                 if terminal && !s.connected && available == 0 {
                     return Err(ENOTCONN);
-                }
-                if fast_available != 0 {
-                    let is_peek = matches!(op, Op::Peek(_));
-                    let read_to = match op {
-                        Op::ReadTo(_, flags, destinations, copies) => {
-                            Some((flags, destinations, copies))
-                        }
-                        _ => None,
-                    };
-                    self.fast_read_op(cid, capacity, is_peek, read_to, now_opt, &mut out)?;
-                    return Ok(out);
                 }
                 // Size to what the read can copy, as tcp_recvmsg copies at most
                 // what is queued. Core reads take initialized slices; one byte
@@ -3922,11 +3796,11 @@ impl Owner {
             }
             #[cfg(test)]
             Op::Write(bytes) => {
-                out.value = self.write_at(id, bytes, 0, now_opt)?;
+                out.value = self.write_timestamp(id, bytes, 0, None)?;
             }
             #[cfg(test)]
             Op::WriteFlags(bytes, flags) => {
-                out.value = self.write_at(id, bytes, flags, now_opt)?;
+                out.value = self.write_timestamp(id, bytes, flags, None)?;
             }
             Op::Transfer {
                 source,
@@ -3958,14 +3832,6 @@ impl Owner {
                 let Handle::Connection(cid) = s.handle else {
                     return Err(ENOTCONN);
                 };
-                let fast_avail = self.fast_readable_bytes(cid);
-                if fast_avail != 0 {
-                    if count > fast_avail {
-                        return Err(EINVAL);
-                    }
-                    // Fast-path connections never enable RX timestamping.
-                    return Ok(out);
-                }
                 let flags = s.timestamps.options.flags;
                 if let Some(stamp) = self
                     .endpoint
@@ -4047,22 +3913,11 @@ impl Owner {
                     usize::MAX
                 };
                 out.bytes = match s.handle {
-                    Handle::Connection(cid) => {
-                        if self.fast.has_slot_state(&self.endpoint, cid.index() as u32) {
-                            let now = match now_opt {
-                                Some(t) => t,
-                                None => self.clock()?,
-                            };
-                            if !self.sync_fast_conn_to_cold(cid, now) {
-                                return Err(EAGAIN);
-                            }
-                        }
-                        crate::transport::transport_option_prefix(
-                            self.endpoint.transport_info(cid).map_err(engine)?,
-                            option,
-                            requested,
-                        )?
-                    }
+                    Handle::Connection(cid) => crate::transport::transport_option_prefix(
+                        self.endpoint.transport_info(cid).map_err(engine)?,
+                        option,
+                        requested,
+                    )?,
                     Handle::Fresh => match s.terminal_transport {
                         Some(info) => {
                             crate::transport::transport_option_prefix(info?, option, requested)?
@@ -4082,43 +3937,18 @@ impl Owner {
                     Handle::Listener(l) => self.endpoint.close_listener(l).map_err(engine)?,
                     Handle::Connection(cid) => {
                         let linger_aborts = s.linger.aborts();
-                        if linger_aborts {
-                            self.abort_fast_conn(cid);
-                            // Linux tcp_close: a socket already reset or in
-                            // TIME-WAIT sends nothing, whatever SO_LINGER says.
-                            if !matches!(
-                                self.endpoint.state(cid),
-                                Ok(State::Closed | State::TimeWait)
-                            ) {
+                        let _ = self.endpoint.set_fast_open_write_pending(cid, false);
+                        let _ = self.endpoint.cancel_tx_timestamps(cid);
+                        while matches!(self.endpoint.next_tx_timestamp(cid), Ok(Some(_))) {}
+                        let _ = self.endpoint.set_tx_timestamp_capacity(cid, 0);
+                        if !matches!(
+                            self.endpoint.state(cid),
+                            Ok(State::Closed | State::TimeWait)
+                        ) {
+                            if linger_aborts {
                                 let _ = self.endpoint.abort(cid);
-                            }
-                            let _ = self.endpoint.set_fast_open_write_pending(cid, false);
-                            let _ = self.endpoint.cancel_tx_timestamps(cid);
-                            while matches!(self.endpoint.next_tx_timestamp(cid), Ok(Some(_))) {}
-                            let _ = self.endpoint.set_tx_timestamp_capacity(cid, 0);
-                        } else {
-                            let synced = if self.fast.has_slot_state(&self.endpoint, cid.index() as u32) {
-                                let now = match now_opt {
-                                    Some(t) => t,
-                                    None => self.clock()?,
-                                };
-                                self.sync_fast_conn_to_cold(cid, now)
                             } else {
-                                true
-                            };
-                            if synced {
-                                let _ = self.endpoint.set_fast_open_write_pending(cid, false);
-                                let _ = self.endpoint.cancel_tx_timestamps(cid);
-                                while matches!(self.endpoint.next_tx_timestamp(cid), Ok(Some(_))) {}
-                                let _ = self.endpoint.set_tx_timestamp_capacity(cid, 0);
-                                if !matches!(
-                                    self.endpoint.state(cid),
-                                    Ok(State::Closed | State::TimeWait)
-                                ) {
-                                    let _ = self.endpoint.close(cid);
-                                }
-                            } else {
-                                self.record_deferred_close(cid);
+                                let _ = self.endpoint.close(cid);
                             }
                         }
                         self.detached.push(cid);
@@ -4166,15 +3996,6 @@ impl Owner {
                     return Err(EINVAL);
                 }
                 let write_shutdown = s.write_shutdown;
-                if self.fast.has_slot_state(&self.endpoint, cid.index() as u32) {
-                    let now = match now_opt {
-                        Some(t) => t,
-                        None => self.clock()?,
-                    };
-                    if !self.sync_fast_conn_to_cold(cid, now) {
-                        return Err(EAGAIN);
-                    }
-                }
                 if how != SHUT_RD && !write_shutdown {
                     self.endpoint.shutdown(cid).map_err(engine)?;
                 }
@@ -4240,17 +4061,6 @@ impl Owner {
                     .collect();
             }
             Op::Set(SOL_SOCKET, name @ (37 | 65), value) => {
-                if let Handle::Connection(cid) = s.handle
-                    && self.fast.has_slot_state(&self.endpoint, cid.index() as u32)
-                {
-                    let now = match now_opt {
-                        Some(t) => t,
-                        None => self.clock()?,
-                    };
-                    if !self.sync_fast_conn_to_cold(cid, now) {
-                        return Err(EAGAIN);
-                    }
-                }
                 self.timestamp_options(id, name, value as u32)?;
             }
             Op::Set(IPPROTO_IPV6, IPV6_V6ONLY, value) if s.domain == AF_INET6 => {
@@ -4434,17 +4244,6 @@ impl Owner {
                             return Err(unsupported_option("socket option"));
                         }
                         return Err(ENOPROTOOPT);
-                    }
-                }
-                if let Handle::Connection(cid) = s.handle
-                    && self.fast.has_slot_state(&self.endpoint, cid.index() as u32)
-                {
-                    let now = match now_opt {
-                        Some(t) => t,
-                        None => self.clock()?,
-                    };
-                    if !self.sync_fast_conn_to_cold(cid, now) {
-                        return Err(EAGAIN);
                     }
                 }
                 if matches!((level, name), (SOL_SOCKET, SO_SNDBUF | SO_RCVBUF)) {
@@ -4635,13 +4434,7 @@ impl Owner {
                     (IPPROTO_TCP, TCP_FASTOPEN_CONNECT) => s.fast_open_connect as i32,
                     (IPPROTO_TCP, TCP_MAXSEG) => match s.handle {
                         Handle::Connection(cid) => {
-                            if let Some(hot) = self.endpoint.fast_path_slot_hot(cid.index() as u32)
-                                && hot.fast_ok()
-                            {
-                                i32::from(hot.mss)
-                            } else {
-                                self.endpoint.transport_info(cid).map_err(engine)?.mss as i32
-                            }
+                            self.endpoint.transport_info(cid).map_err(engine)?.mss as i32
                         }
                         _ => s.user_mss.map_or(
                             i32::from(
@@ -4743,7 +4536,6 @@ impl Owner {
                             self.endpoint
                                 .readable_bytes(cid)
                                 .map_err(engine)?
-                                .saturating_add(self.fast_readable_bytes(cid))
                                 .min(i32::MAX as usize) as i32
                         }
                     }
@@ -4765,10 +4557,7 @@ impl Owner {
                     let available = if state == State::Closed {
                         self.endpoint.terminal_readable_bytes(cid).map_err(engine)?
                     } else {
-                        self.endpoint
-                            .readable_bytes(cid)
-                            .map_err(engine)?
-                            .saturating_add(self.fast_readable_bytes(cid))
+                        self.endpoint.readable_bytes(cid).map_err(engine)?
                     };
                     out.value = available
                         .saturating_sub(consumed)

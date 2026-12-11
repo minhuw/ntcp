@@ -314,15 +314,13 @@ impl Owner {
             Handle::Connection(cid) => {
                 self.endpoint.is_output_reserved(cid)
                     || self.egress.as_ref().is_some_and(|e| e.retained_rx(cid))
-                    || self.fast.is_handoff_pending(cid.index() as u32)
             }
             Handle::Listener(_) => {
                 matches!(op, Op::Close)
                     && self.child_timeouts.iter().any(|&(cid, listener, ..)| {
                         listener == id
                             && (self.endpoint.is_output_reserved(cid)
-                                || self.egress.as_ref().is_some_and(|e| e.retained_rx(cid))
-                                || self.fast.is_handoff_pending(cid.index() as u32))
+                                || self.egress.as_ref().is_some_and(|e| e.retained_rx(cid)))
                     })
             }
             _ => false,
@@ -642,10 +640,6 @@ impl Owner {
         Ok(())
     }
     pub(super) fn service_egress(&mut self) -> Result<()> {
-        if self.fast.has_unsent_tx() {
-            let now = self.clock()?;
-            self.drain_fast_unsent_egress(now, BUDGET);
-        }
         let mut egress = self.egress.take().unwrap();
         let result = (|| {
             let now = self.clock()?;
@@ -1154,8 +1148,7 @@ impl Owner {
             let packet = datagram.packet();
             let owner = self.processed_owner(datagram);
             let retained = if let Some(owner) = owner
-                && (self.endpoint.is_output_reserved(owner)
-                    || self.fast.is_handoff_pending(owner.index() as u32))
+                && self.endpoint.is_output_reserved(owner)
             {
                 Some((owner, None))
             } else if packet.protocol == if packet.ip.source.is_ipv4() { 1 } else { 58 } {
@@ -1164,16 +1157,6 @@ impl Owner {
                 // about a reserved owner comes back unapplied, bound
                 // to that owner generation.
                 self.input_icmp(datagram).map(|d| (d.owner(), Some(d)))
-            } else if let Some(owner) = owner
-                && self.fast.has_slot_state(&self.endpoint, owner.index() as u32)
-            {
-                let now = self.clock().map_err(std::io::Error::from_raw_os_error)?;
-                if !self.sync_fast_conn_to_cold(owner, now) {
-                    Some((owner, None))
-                } else {
-                    self.input_datagram(datagram, stamps, segment_size);
-                    None
-                }
             } else {
                 self.input_datagram(datagram, stamps, segment_size);
                 None
@@ -1207,20 +1190,10 @@ impl Owner {
                 let index = egress.received.pop_front().unwrap();
                 let slot = &mut egress.rx[index];
                 let owner = slot.owner.unwrap();
-                if self.endpoint.is_output_reserved(owner)
-                    || self.fast.is_handoff_pending(owner.index() as u32)
-                {
+                if self.endpoint.is_output_reserved(owner) {
                     egress.received.push_back(index);
                     continue;
                 }
-                if self.fast.has_slot_state(&self.endpoint, owner.index() as u32) {
-                    let now = self.clock().map_err(std::io::Error::from_raw_os_error)?;
-                    if !self.sync_fast_conn_to_cold(owner, now) {
-                        egress.received.push_back(index);
-                        continue;
-                    }
-                }
-                let slot = &mut egress.rx[index];
                 if let Some(deferred) = slot.icmp.take() {
                     // The token carries the validated report for this exact
                     // generation; the Host discards it as stale otherwise.
@@ -1249,9 +1222,6 @@ impl Owner {
                 slot.owner = None;
                 slot.envelope = None;
                 slot.bytes.clear();
-            }
-            if self.can_use_fast_eth_burst() {
-                return self.receive_fast_eth_burst(&mut egress);
             }
             for _ in 0..BUDGET {
                 let Some(index) = egress.rx.iter().position(|slot| slot.owner.is_none()) else {
@@ -1287,9 +1257,6 @@ impl Owner {
                     } else {
                         self.input_ip_metadata(bytes, stamps, segment_size);
                     }
-                    continue;
-                }
-                if self.try_fast_rx_scalar_ip(port, bytes, segment_size, link_multicast)? {
                     continue;
                 }
                 self.dispatch_cold_host_rx(

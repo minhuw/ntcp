@@ -109,7 +109,6 @@ impl Owner {
                     .link(ingress.link())
                     .is_ok_and(|link| link.mtu != mtu);
                 if changed {
-                    let _ = self.sync_all_fast_to_cold(now);
                     let host = self.host.as_mut().unwrap();
                     if host.set_link_mtu(ingress.link(), mtu).is_ok() {
                         // Canonical physical state first; budget-only application
@@ -153,10 +152,7 @@ impl Owner {
         let Ok(now) = self.clock() else {
             return std::time::Duration::ZERO;
         };
-        if self.fast_has_runnable_unsent(now) {
-            return std::time::Duration::ZERO;
-        }
-        let deadline = self.next_deadline(now);
+        let deadline = self.endpoint.next_deadline();
         let egress = self.egress.as_ref().unwrap();
         egress.wait(now, deadline)
     }

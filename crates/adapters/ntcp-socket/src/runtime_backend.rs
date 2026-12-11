@@ -1182,26 +1182,14 @@ impl Owner {
             return None;
         }
         let now = self.clock().ok()?;
-        if !self.sync_fast_for_icmp_bytes(datagram.bytes(), Some(datagram.envelope()), now) {
-            return None;
-        }
-        let deferred = match self
+        match self
             .host
             .as_mut()?
             .input_icmp_datagram(&mut self.endpoint, now, datagram)
         {
             Ok(ntcp_host::IcmpDispatch::Deferred(deferred)) => Some(deferred),
             _ => None,
-        };
-        if self
-            .host
-            .as_ref()
-            .is_some_and(|h| h.fast_path_egress_table().is_none())
-            && self.fast.has_live_state()
-        {
-            let _ = self.sync_all_fast_to_cold(now);
         }
-        deferred
     }
     // An IPv4 Redirect naming a new gateway the arrival port has no static
     // neighbor for: IPv4 next hops resolve only through the operator's
@@ -1398,9 +1386,6 @@ impl Owner {
             let Ok(now) = self.clock() else {
                 return;
             };
-            if !self.sync_fast_for_icmp_bytes(bytes, None, now) {
-                return;
-            }
             let q = feedback.quoted;
             let tuple = ntcp::Tuple {
                 local: SocketAddr::new(q.ip.source, q.source_port),

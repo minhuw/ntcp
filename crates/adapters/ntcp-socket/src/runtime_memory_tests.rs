@@ -230,8 +230,8 @@ fn deterministic_pacing_never_submits_before_core_deadline() {
     let now = a.now() + 200000;
     a.test_now = Some(now);
     b.test_now = Some(now);
-    a.on_timeout(now, BUDGET).unwrap();
-    b.on_timeout(now, BUDGET).unwrap();
+    a.endpoint.on_timeout(now, BUDGET).unwrap();
+    b.endpoint.on_timeout(now, BUDGET).unwrap();
     exchange(&mut a, &mut b);
     assert_eq!(
         b.execute(servers[0], Op::Read(1460)).unwrap().bytes.len(),
@@ -241,14 +241,14 @@ fn deterministic_pacing_never_submits_before_core_deadline() {
     a.service_egress().unwrap();
     let first = a.packets.as_ref().unwrap().output.len();
     assert!(first > 0 && first <= 2);
-    let deadline = a.next_deadline(a.now()).unwrap();
+    let deadline = a.endpoint.next_deadline().unwrap();
     assert!(deadline > a.now());
     a.test_now = Some(deadline - 1);
-    a.on_timeout(a.now(), BUDGET).unwrap();
+    a.endpoint.on_timeout(a.now(), BUDGET).unwrap();
     a.service_egress().unwrap();
     assert_eq!(a.packets.as_ref().unwrap().output.len(), first);
     a.test_now = Some(deadline);
-    a.on_timeout(a.now(), BUDGET).unwrap();
+    a.endpoint.on_timeout(a.now(), BUDGET).unwrap();
     a.service_egress().unwrap();
     assert!(a.packets.as_ref().unwrap().output.len() > first);
 }
