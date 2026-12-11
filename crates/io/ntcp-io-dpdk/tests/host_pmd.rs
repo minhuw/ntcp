@@ -948,8 +948,8 @@ fn hosted_network_e2e(eal: &'static Eal) {
 
     assert_eq!(got_s, c_to_s);
     assert_eq!(got_c, s_to_c);
-    assert_eq!(a.counters().unwrap().tcp_checksum_errors, 0);
-    assert_eq!(b.counters().unwrap().tcp_checksum_errors, 0);
+    assert_eq!(a.stack_counters().tcp_checksum_errors, 0);
+    assert_eq!(b.stack_counters().tcp_checksum_errors, 0);
     // Bulk payloads above copybreak were copied too.
     assert_eq!(
         (q0.borrow().tx_external(), q1.borrow().tx_external()),

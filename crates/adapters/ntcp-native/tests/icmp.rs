@@ -259,8 +259,8 @@ fn an_echo_request_draws_exactly_one_reply() {
     assert_eq!(icmp4(&sent[0]), reply_to(false, &request));
     assert!(s.drive().is_empty());
     assert_eq!(s.network.icmp_counters().echo_replies, 1);
-    assert_eq!(s.network.counters().unwrap().transmitted, 1);
-    assert_eq!(s.network.counters().unwrap().discarded, 0);
+    assert_eq!(s.network.stack_counters().transmitted, 1);
+    assert_eq!(s.network.stack_counters().discarded, 0);
 
     let mut s = Station::new(IpAddr::V6(v6(LOCAL6)), |_| {});
     let request = echo(true, 0x4321, 9, &data);
@@ -277,7 +277,7 @@ fn counters_after_one_icmp_reply_and_a_backend_error() {
         .connect((Ipv4Addr::from(REMOTE), 80).into())
         .unwrap();
     assert_eq!(s.drive().len(), 1);
-    let before = s.network.counters().unwrap();
+    let before = s.network.stack_counters();
     assert_eq!((before.transmitted, before.out_segments), (1, 1));
 
     let requests = (0..2).map(|n| ipv4_from(REMOTE, 1, &echo(false, 1, n, b"ping")));
@@ -289,7 +289,7 @@ fn counters_after_one_icmp_reply_and_a_backend_error() {
     ));
     assert_eq!(s.outgoing.borrow().len(), 1);
     assert!(s.network.is_stopped());
-    let after = s.network.counters().unwrap();
+    let after = s.network.stack_counters();
     assert_eq!(after.transmitted, before.transmitted + 1);
     assert_eq!(after.out_segments, before.out_segments);
 }
@@ -477,11 +477,11 @@ fn messages_left_for_want_of_budget_are_more_work() {
 #[test]
 fn a_full_queue_drops_and_backpressure_waits() {
     let mut s = Station::new(IpAddr::V4(LOCAL.into()), |c| c.icmp_output_messages = 2);
-    let idle = s.network.counters().unwrap().buffer_bytes;
+    let idle = s.network.stack_counters().buffer_bytes;
     s.blocked.set(true);
     let requests = (0..5).map(|n| ipv4_from(REMOTE, 1, &echo(false, 1, n, &[n as u8; 200])));
     assert!(s.exchange(requests.collect()).is_empty());
-    let counters = s.network.counters().unwrap();
+    let counters = s.network.stack_counters();
     assert_eq!(counters.drops[DropReason::IcmpOutputDropped], 3);
     assert!(counters.backend_backpressure >= 1);
     assert_eq!(s.network.icmp_counters().dropped, 3);
@@ -498,7 +498,7 @@ fn a_full_queue_drops_and_backpressure_waits() {
         let message = icmp4(packet);
         assert_eq!(&message[6..8], &(n as u16).to_be_bytes());
     }
-    assert_eq!(s.network.counters().unwrap().buffer_bytes, idle);
+    assert_eq!(s.network.stack_counters().buffer_bytes, idle);
 }
 
 // With output off the Network originates nothing, and its budget holds no
@@ -512,7 +512,7 @@ fn icmp_output_can_be_turned_off() {
         s.exchange(vec![request, udp_from(REMOTE, 9, b"x")])
             .is_empty()
     );
-    let counters = s.network.counters().unwrap();
+    let counters = s.network.stack_counters();
     assert_eq!(counters.drops[DropReason::IcmpOutputDropped], 1);
     assert_eq!(counters.drops[DropReason::NoSocket], 1);
     let mut on = NetworkConfig::new(IpAddr::V4(LOCAL.into()), 1500);

@@ -649,4 +649,18 @@ mod tests {
         }
         assert!(hit_would_block, "queue never filled");
     }
+
+    #[test]
+    fn device_counters_returns_unsupported() {
+        let (a, _b) = pair();
+        let tun = Tun {
+            fd: a,
+            name: String::new(),
+            ifindex: 0,
+        };
+        assert_eq!(
+            tun.device_counters().unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+    }
 }

@@ -346,7 +346,7 @@ fn enabled_reassembly_carries_a_fragmented_stream_in_both_families() {
         assert_eq!(counters.completed as usize, lan.fragmented, "ipv6 {ipv6}");
         assert_eq!(counters.duplicates, 0);
         assert_eq!(counters.discarded, Default::default());
-        assert_eq!(lan.a.network.counters().unwrap().discarded, 0);
+        assert_eq!(lan.a.network.stack_counters().discarded, 0);
     }
 }
 
@@ -544,10 +544,10 @@ fn a_reassembled_segment_longer_than_the_mtu_is_retained_under_backpressure() {
     );
     let data = segment((b, a), 40000, numbers, ACK, 1500);
     offer(&mut station, &mut now, &[data], 1280);
-    assert_eq!(station.network.counters().unwrap().retained_input, 1);
+    assert_eq!(station.network.stack_counters().retained_input, 1);
     station.network.backend().blocked.set(false);
     offer(&mut station, &mut now, &[], 1280);
-    assert_eq!(station.network.counters().unwrap().retained_input, 0);
+    assert_eq!(station.network.stack_counters().retained_input, 0);
     let mut out = [0; 2048];
     let Ok(ReadOutcome::Data { len, .. }) = station.network.try_read(server, &mut out) else {
         panic!("no data from the retained segment");

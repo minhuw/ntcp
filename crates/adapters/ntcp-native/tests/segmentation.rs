@@ -412,7 +412,7 @@ fn aggregates_carry_full_segments_the_backend_cuts_into_the_stream() {
                 largest = largest.max(len / mss);
             }
             assert!(largest > 10, "{largest}");
-            let counters = pair.a.counters().unwrap();
+            let counters = pair.a.stack_counters();
             assert_eq!(counters.segmented as usize, aggregates.len());
             assert_eq!(counters.segmentation_refused, 0);
             assert_eq!(
@@ -440,7 +440,7 @@ fn segments_lost_from_aggregates_are_retransmitted() {
         let lost = pair.wire.lose.borrow().len();
         assert!(pair.wire.cut.get() > 250);
         assert!(pair.wire.retransmitted() >= lost);
-        let counters = pair.a.counters().unwrap();
+        let counters = pair.a.stack_counters();
         assert!(counters.segmented > 20);
         assert_eq!(
             counters.out_segments + counters.retransmitted_segments,
@@ -459,7 +459,7 @@ fn refused_aggregates_fall_back_to_one_segment_at_a_time() {
         pair.wire.mode.set(mode);
         let data = data(200_000);
         assert_eq!(pair.transfer(&data), data);
-        let counters = pair.a.counters().unwrap();
+        let counters = pair.a.stack_counters();
         assert_eq!(counters.segmented, 0);
         assert!(counters.segmentation_refused > 0);
         assert_eq!(
@@ -492,7 +492,7 @@ fn a_blocked_aggregate_is_retried_unchanged() {
     assert!(blocked.len() >= 5);
     assert!(blocked.iter().all(|a| a.frame == blocked[0].frame));
     assert_eq!(pair.wire.frames.get(), frames);
-    let counters = pair.a.counters().unwrap();
+    let counters = pair.a.stack_counters();
     assert_eq!(counters.out_segments, frames as u64);
     assert!(counters.backend_backpressure >= 5);
     pair.wire.mode.set(Mode::Segment);
@@ -501,7 +501,7 @@ fn a_blocked_aggregate_is_retried_unchanged() {
     let first = aggregates.iter().find(|a| a.submitted).unwrap();
     assert_eq!(first.frame, blocked[0].frame);
     assert_eq!(
-        pair.a.counters().unwrap().out_segments,
+        pair.a.stack_counters().out_segments,
         pair.wire.frames.get() as u64
     );
     let mut received = vec![0; accepted];
@@ -555,7 +555,7 @@ fn ecn_capable_segments_are_sent_one_at_a_time() {
     let data = data(100_000);
     assert_eq!(pair.transfer(&data), data);
     assert!(pair.wire.aggregates.borrow().is_empty());
-    assert_eq!(pair.a.counters().unwrap().segmentation_refused, 0);
+    assert_eq!(pair.a.stack_counters().segmentation_refused, 0);
 }
 
 // Without segmentation the backend is never offered an aggregate; with it,
@@ -688,7 +688,7 @@ fn timestamped_writes_leave_in_aggregates() {
     }
     assert_eq!(received, data.len());
     assert!(targets.len() >= 10, "{}", targets.len());
-    assert!(pair.a.counters().unwrap().segmented >= 10, "{:?}", pair.a.counters().unwrap());
+    assert!(pair.a.stack_counters().segmented >= 10, "{:?}", pair.a.stack_counters());
     assert_eq!(events.len(), 2 * targets.len());
     for (cookie, &target) in targets.iter().enumerate() {
         for stage in [TxTimestampStage::Scheduled, TxTimestampStage::Acknowledged] {

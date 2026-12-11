@@ -587,7 +587,7 @@ impl Lan {
             .iter()
             .flatten()
             .fold((0, 0, 0), |(a, b, c), m| {
-                let counters = m.network.counters().unwrap();
+                let counters = m.network.stack_counters();
                 assert_eq!(
                     counters.drops[DropReason::CpuBacklog],
                     counters.handoffs_dropped
@@ -767,7 +767,7 @@ fn passive_opens_on_a_single_queue_are_handed_to_their_owners() {
                     .as_ref()
                     .unwrap()
                     .network
-                    .counters().unwrap()
+                    .stack_counters()
                     .handed_off,
                 0
             );
@@ -987,7 +987,7 @@ fn an_icmp_error_delivered_to_another_member_reaches_the_flows_owner() {
         assert_eq!((handed_off, dropped), (errors, 0), "{n} members");
         assert_eq!(received, errors);
         for k in 0..n {
-            let counters = lan.network(k).counters().unwrap();
+            let counters = lan.network(k).stack_counters();
             assert!(counters.handoffs_received > 0, "member {k} of {n}");
         }
     }
@@ -1023,7 +1023,7 @@ fn fragments_spread_over_queues_are_reassembled_and_reach_the_flows_owner() {
             let mut owners = 0;
             for (k, server) in servers.iter().enumerate() {
                 let reassembly = lan.network(k).reassembly_counters();
-                let counters = lan.network(k).counters().unwrap();
+                let counters = lan.network(k).stack_counters();
                 if k == reassembler {
                     assert!(reassembly.completed > 0, "{n} members, {dispatch:?}");
                     continue;
@@ -1297,7 +1297,7 @@ fn members_on_separate_threads_take_handoffs_from_another_thread() {
                     // member has left, no member serves the address.
                     let local = network.connection_info(client).unwrap().local;
                     let owner = flows.owner(v4(local), SocketAddrV4::new(PEER, LISTEN));
-                    Some((echoed, network.counters().unwrap(), owner))
+                    Some((echoed, network.stack_counters(), owner))
                 })
             })
             .collect();
@@ -1581,7 +1581,7 @@ fn an_icmp_error_about_a_tagged_port_delivered_elsewhere_reaches_its_member() {
             assert_eq!(tagged.count(), 1, "port {port}");
         }
         for k in 0..n {
-            let counters = lan.network(k).counters().unwrap();
+            let counters = lan.network(k).stack_counters();
             assert!(counters.handoffs_received > 0, "member {k} of {n}");
         }
     }
@@ -1798,7 +1798,7 @@ fn segments_with_ipv4_options_reach_the_flows_owner_which_takes_them() {
             assert!(lan.router.optioned >= 3 * 16, "{}", lan.router.optioned);
             for (k, server) in servers.iter().enumerate().skip(1) {
                 assert!(!server.connections.is_empty(), "member {k} of {n}");
-                assert!(lan.network(k).counters().unwrap().handoffs_received > 0);
+                assert!(lan.network(k).stack_counters().handoffs_received > 0);
             }
             assert_eq!(lan.handoffs().2, 0);
         }
@@ -1840,7 +1840,7 @@ fn a_source_routed_syn_is_refused_by_the_flows_owner_as_by_a_lone_network() {
     };
     let mut control = lone();
     let refused = syns(&mut control, 20_000);
-    assert_eq!(control.network(0).counters().unwrap().discarded, refused);
+    assert_eq!(control.network(0).stack_counters().discarded, refused);
     for n in [2, 4] {
         let mut lan = hash_lan(n, Dispatch::Queue0, INBOX);
         let owner = n - 1;
@@ -1848,7 +1848,7 @@ fn a_source_routed_syn_is_refused_by_the_flows_owner_as_by_a_lone_network() {
         let from = peer_port_of(lan.flows.as_ref().unwrap(), local, owner);
         let refused = syns(&mut lan, from);
         for k in 0..n {
-            let counters = lan.network(k).counters().unwrap();
+            let counters = lan.network(k).stack_counters();
             let expected = match k {
                 0 => (refused, 0, 0),
                 k if k == owner => (0, refused, refused),
@@ -1919,9 +1919,9 @@ fn an_icmp_error_about_a_members_own_syn_reaches_it_as_a_lone_networks_would() {
             assert_eq!((info.state, info.reason), (state, reason), "{what}");
             assert_eq!(drops, expected, "{what}");
             let errors = drops.len() as u64;
-            let counters = lan.network(0).counters().unwrap();
+            let counters = lan.network(0).stack_counters();
             assert_eq!(counters.handed_off, errors, "{what}");
-            let counters = lan.network(k).counters().unwrap();
+            let counters = lan.network(k).stack_counters();
             assert_eq!(counters.handoffs_received, errors, "{what}");
         }
     }
@@ -1981,8 +1981,8 @@ fn a_segment_of_no_connection_is_reset_by_the_flows_owner_alone() {
         let owner = n - 1;
         let from = peer_port_of(lan.flows.as_ref().unwrap(), local, owner);
         stray(&mut lan, from, owner);
-        assert_eq!(lan.network(0).counters().unwrap().handed_off, 2);
-        assert_eq!(lan.network(owner).counters().unwrap().handoffs_received, 2);
+        assert_eq!(lan.network(0).stack_counters().handed_off, 2);
+        assert_eq!(lan.network(owner).stack_counters().handoffs_received, 2);
         assert_eq!(lan.handoffs(), (2, 2, 0));
     }
 }
@@ -2018,7 +2018,7 @@ fn tagged_flows_survive_fragments_and_icmp_errors_all_on_other_queues() {
             } else {
                 assert_eq!(reassembly.completed, 0, "member {k} of {n}");
             }
-            assert!(lan.network(k).counters().unwrap().handoffs_received > 0);
+            assert!(lan.network(k).stack_counters().handoffs_received > 0);
         }
     }
 }
@@ -2135,7 +2135,7 @@ fn blocked_members_are_woken_by_another_members_handoffs() {
                         });
                         woken += usize::from(wait(&wake, timeout));
                     }
-                    (echoed, network.counters().unwrap(), woken)
+                    (echoed, network.stack_counters(), woken)
                 })
             })
             .collect();
@@ -2374,7 +2374,7 @@ fn syns_for_members_that_do_not_listen_yet_go_to_members_that_do() {
             // Each odd member handed its four SYNs to even ones, which hold
             // their flows.
             for k in (1..n).step_by(2) {
-                assert_eq!(lan.network(k).counters().unwrap().redirected, 4, "{n} {dispatch:?}");
+                assert_eq!(lan.network(k).stack_counters().redirected, 4, "{n} {dispatch:?}");
                 assert_eq!(flows.redirected(k), 4);
             }
             assert_eq!(flows.redirected(0), 0);
@@ -2462,7 +2462,7 @@ fn syns_for_a_member_that_stops_listening_go_to_members_still_listening() {
             .collect();
         echo_all(&mut lan, &mut servers_then, &mut again, 5 * SECOND);
         lan.assert_no_resets();
-        assert_eq!(lan.network(1).counters().unwrap().redirected, 4, "{n}");
+        assert_eq!(lan.network(1).stack_counters().redirected, 4, "{n}");
         assert_eq!(flows.redirected(1), 4);
         for &port in &owned[4..8] {
             let held = holder(&lan, &servers_then, port).unwrap();
@@ -2480,7 +2480,7 @@ fn syns_for_a_member_that_stops_listening_go_to_members_still_listening() {
         for &port in &owned[8..] {
             assert_eq!(holder(&lan, &servers_then, port), Some(1));
         }
-        assert_eq!(lan.network(1).counters().unwrap().redirected, 4);
+        assert_eq!(lan.network(1).stack_counters().redirected, 4);
     }
 }
 
@@ -2880,7 +2880,7 @@ fn time_wait_case(redirected: bool, reuse: bool, dispatch: Dispatch) {
     assert_eq!(flows.owner(local, remote), Some(1), "{what}");
     assert_eq!(lan.resets, vec![0; n], "{what}");
     for k in 0..n {
-        let drops = &lan.network(k).counters().unwrap().drops;
+        let drops = &lan.network(k).stack_counters().drops;
         assert_eq!(drops[DropReason::TcpFlags], 0, "{what}: member {k}");
         assert_eq!(drops[DropReason::NoSocket], 0, "{what}: member {k}");
     }
@@ -2956,7 +2956,7 @@ fn held_time_wait_flows_count_toward_the_bound_until_they_expire() {
         drain(lan.network(0));
         false
     });
-    assert_eq!(lan.network(1).counters().unwrap().redirects_dropped, 1);
+    assert_eq!(lan.network(1).stack_counters().redirects_dropped, 1);
     echo_all(&mut lan, &mut servers, &mut second, time_wait + 5 * SECOND);
     assert!(lan.now > time_wait_began + time_wait / 2);
     assert_eq!(holder(&lan, &servers, owned[1]), Some(0));
@@ -3078,7 +3078,7 @@ fn reopen_case(redirected: bool) {
     });
     assert!(done, "the reopened connection is accepted");
     assert_eq!(lan.resets, vec![0; n]);
-    assert_eq!(lan.network(1).counters().unwrap().drops[DropReason::TcpFlags], 0);
+    assert_eq!(lan.network(1).stack_counters().drops[DropReason::TcpFlags], 0);
     assert_eq!(flows.owner(local, remote), Some(h));
 }
 
@@ -3122,7 +3122,7 @@ fn syns_beyond_the_held_flows_bound_are_dropped_and_taken_when_sent_again() {
         false
     });
     assert_eq!(flows.redirected(1), 2);
-    let counters = lan.network(1).counters().unwrap();
+    let counters = lan.network(1).stack_counters();
     assert_eq!((counters.redirected, counters.redirects_dropped), (2, 2));
     assert_eq!(counters.discarded, 2);
     assert_eq!(counters.drops[DropReason::RedirectTableFull], 2);
@@ -3180,7 +3180,7 @@ fn single_slot_flows_matches_no_flows_for_syn_fragments_and_icmp() {
         assert_eq!(lan.handoffs(), (0, 0, 0));
         (
             server.connections.len(),
-            lan.network(0).counters().unwrap(),
+            lan.network(0).stack_counters(),
             lan.network(0).reassembly_counters(),
         )
     };

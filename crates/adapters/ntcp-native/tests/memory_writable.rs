@@ -108,9 +108,9 @@ fn a_writer_refused_memory_is_writable_again_once_the_peer_reads() {
     while received.len() < data.len() {
         while sent < data.len() {
             let offered = &data[sent..data.len().min(sent + 65536)];
-            let throttled = server.counters().unwrap().memory_throttled_writes;
+            let throttled = server.stack_counters().memory_throttled_writes;
             let result = server.try_write(accepted, offered, WriteOptions::default());
-            refused += usize::from(server.counters().unwrap().memory_throttled_writes > throttled);
+            refused += usize::from(server.stack_counters().memory_throttled_writes > throttled);
             match result {
                 Ok(receipt) => {
                     sent += receipt.accepted;
@@ -141,7 +141,7 @@ fn a_writer_refused_memory_is_writable_again_once_the_peer_reads() {
                     waits < 10_000,
                     "never writable again: sent {sent}, received {}, {:?}",
                     received.len(),
-                    server.counters().unwrap()
+                    server.stack_counters()
                 );
                 drive(&mut client, BUDGET);
             }
@@ -212,8 +212,8 @@ fn a_writable_connection_refused_memory_is_woken_by_a_return_and_writes() {
             drive(&mut server, FLUSH);
         }
         assert!(sent > 0);
-        assert_eq!(server.counters().unwrap().memory_throttled_writes, 0);
-        let charge = server.counters().unwrap().buffer_bytes;
+        assert_eq!(server.stack_counters().memory_throttled_writes, 0);
+        let charge = server.stack_counters().buffer_bytes;
         if cap.is_none() {
             return charge;
         }
@@ -223,12 +223,12 @@ fn a_writable_connection_refused_memory_is_woken_by_a_return_and_writes() {
             .unwrap()
             .accepted;
         assert!(taken > 0 && taken < data.len(), "{taken}");
-        assert_eq!(server.counters().unwrap().memory_throttled_writes, 1);
+        assert_eq!(server.stack_counters().memory_throttled_writes, 1);
         let error = server
             .try_write(waiter, &data[taken..], WriteOptions::default())
             .unwrap_err();
         assert!(error.is_would_block(), "{error:?}");
-        assert_eq!(server.counters().unwrap().memory_throttled_writes, 2);
+        assert_eq!(server.stack_counters().memory_throttled_writes, 2);
         // Writable by Linux's rule, but no Writable while memory is short.
         assert!(server.readiness(waiter).unwrap().writable);
         assert!(!drive(&mut server, BUDGET).contains(&Event::Writable(waiter)));
@@ -250,7 +250,7 @@ fn a_writable_connection_refused_memory_is_woken_by_a_return_and_writes() {
         assert!(
             woken,
             "no Writable after the return: {:?}",
-            server.counters().unwrap()
+            server.stack_counters()
         );
         let receipt = server
             .try_write(waiter, &data[taken..], WriteOptions::default())
@@ -319,8 +319,8 @@ fn a_refused_writer_gets_no_writable_until_a_return_fits_its_growth() {
             drive(&mut client, 20_000);
             drive(&mut server, 20_000);
         }
-        assert_eq!(server.counters().unwrap().memory_throttled_writes, 0);
-        let charge = server.counters().unwrap().buffer_bytes;
+        assert_eq!(server.stack_counters().memory_throttled_writes, 0);
+        let charge = server.stack_counters().buffer_bytes;
         if cap.is_none() {
             return charge;
         }
@@ -328,7 +328,7 @@ fn a_refused_writer_gets_no_writable_until_a_return_fits_its_growth() {
             .try_write(waiter, &request, WriteOptions::default())
             .unwrap_err();
         assert!(error.is_would_block(), "{error:?}");
-        assert_eq!(server.counters().unwrap().memory_throttled_writes, 1);
+        assert_eq!(server.stack_counters().memory_throttled_writes, 1);
         // Writable by Linux's rule, but no Writable over 10 s of retries.
         assert!(server.readiness(waiter).unwrap().writable);
         for _ in 0..1000 {
@@ -336,12 +336,12 @@ fn a_refused_writer_gets_no_writable_until_a_return_fits_its_growth() {
             assert!(
                 !events.contains(&Event::Writable(waiter)),
                 "{:?}",
-                server.counters().unwrap()
+                server.stack_counters()
             );
             drive(&mut client, 0);
         }
-        assert_eq!(server.counters().unwrap().memory_throttled_writes, 1);
-        assert_eq!(server.counters().unwrap().buffer_bytes, charge);
+        assert_eq!(server.stack_counters().memory_throttled_writes, 1);
+        assert_eq!(server.stack_counters().buffer_bytes, charge);
         // The server reads `holder`'s data: its return wakes the waiter.
         let mut buffer = vec![0u8; 65536];
         let mut received = 0;
@@ -358,12 +358,12 @@ fn a_refused_writer_gets_no_writable_until_a_return_fits_its_growth() {
                 .count();
             drive(&mut client, 20_000);
         }
-        assert_eq!(woken, 1, "{:?}", server.counters().unwrap());
+        assert_eq!(woken, 1, "{:?}", server.stack_counters());
         let receipt = server
             .try_write(waiter, &request[..1000], WriteOptions::default())
             .unwrap();
         assert_eq!(receipt.accepted, 1000);
-        assert_eq!(server.counters().unwrap().memory_throttled_writes, 1);
+        assert_eq!(server.stack_counters().memory_throttled_writes, 1);
         charge
     };
     let charge = run(None);

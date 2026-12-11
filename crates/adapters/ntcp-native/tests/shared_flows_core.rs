@@ -387,7 +387,7 @@ fn members_of_one_address_take_every_flow_handed_from_one_unsteered_queue() {
         assert_eq!(flows.owner(local, remote), Some(pair.member));
     }
     assert_eq!(lan.resets, 0);
-    let counters: Vec<_> = lan.members.iter().map(|m| m.network.counters().unwrap()).collect();
+    let counters: Vec<_> = lan.members.iter().map(|m| m.network.stack_counters()).collect();
     assert!(counters[0].handed_off > 0);
     assert_eq!(counters[0].handoffs_received, 0);
     for (k, c) in counters.iter().enumerate() {
@@ -446,8 +446,8 @@ fn members_by_address_take_the_flows_of_their_address_from_one_queue() {
     );
     assert_eq!(lan.resets, 0);
     let (first, second) = (
-        lan.members[0].network.counters().unwrap(),
-        lan.members[1].network.counters().unwrap(),
+        lan.members[0].network.stack_counters(),
+        lan.members[1].network.stack_counters(),
     );
     assert!(first.handed_off > 0);
     assert_eq!(second.handoffs_received, first.handed_off);
@@ -624,12 +624,12 @@ fn segment(port: u16) -> Vec<u8> {
 // One drive of `station` with `receive` packets of budget: the packets it
 // took from its queue and from its inbox.
 fn receive(station: &mut Station, now: u64, receive: usize) -> (usize, usize) {
-    let before = station.network.counters().unwrap().handoffs_received;
+    let before = station.network.stack_counters().handoffs_received;
     let report = station
         .network
         .drive(now, WorkBudget::new(receive, 8, 8, 8))
         .unwrap();
-    let handed = station.network.counters().unwrap().handoffs_received - before;
+    let handed = station.network.stack_counters().handoffs_received - before;
     (report.received, handed as usize)
 }
 
@@ -658,7 +658,7 @@ fn the_inbox_and_the_queue_share_a_drives_receive_budget() {
     // its own queue.
     queue(&stations[0], 24);
     receive(&mut stations[0], STEP, 64);
-    assert_eq!(stations[0].network.counters().unwrap().handed_off, 24);
+    assert_eq!(stations[0].network.stack_counters().handed_off, 24);
     queue(&stations[1], 24);
     let second = &mut stations[1];
     // No receive budget, nothing from either.
@@ -672,7 +672,7 @@ fn the_inbox_and_the_queue_share_a_drives_receive_budget() {
     // One left in the inbox.
     queue(second, 20);
     assert_eq!(receive(second, STEP, 8), (7, 1));
-    assert_eq!(second.network.counters().unwrap().handoffs_dropped, 0);
+    assert_eq!(second.network.stack_counters().handoffs_dropped, 0);
 }
 
 // Two members of one address, each with a buffer budget of one connection
@@ -767,7 +767,7 @@ fn members_share_one_buffer_budget_and_wake_each_others_writers() {
     let charged = |lan: &Lan| -> usize {
         lan.members
             .iter()
-            .map(|m| m.network.counters().unwrap().buffer_bytes)
+            .map(|m| m.network.stack_counters().buffer_bytes)
             .sum()
     };
     assert_eq!(memory.buffer_bytes(), charged(&lan));
@@ -776,13 +776,13 @@ fn members_share_one_buffer_budget_and_wake_each_others_writers() {
         .map(|_| config(SHARED, PORT_MAC).buffer_budget(1, &port()).unwrap() + (1 << 30))
         .sum();
     assert_eq!(memory.buffer_memory().high, caps);
-    let before = lan.members[0].network.counters().unwrap().buffer_bytes;
+    let before = lan.members[0].network.stack_counters().buffer_bytes;
     let receipt = lan.members[0]
         .network
         .try_write(ids[0], &data, WriteOptions::default())
         .unwrap();
     assert_eq!(receipt.accepted, data.len());
-    let write = lan.members[0].network.counters().unwrap().buffer_bytes - before;
+    let write = lan.members[0].network.stack_counters().buffer_bytes - before;
     drop((lan, flows));
 
     // Room for one such write in the group, and a half.
@@ -828,14 +828,14 @@ fn members_share_one_buffer_budget_and_wake_each_others_writers() {
     assert!(taken < data.len());
     let mut refused = 1;
     assert_eq!(
-        lan.members[1].network.counters().unwrap().memory_throttled_writes,
+        lan.members[1].network.stack_counters().memory_throttled_writes,
         refused
     );
     assert!(memory.waiting(1));
     assert!(
         lan.members
             .iter()
-            .all(|m| m.network.counters().unwrap().memory_pressure)
+            .all(|m| m.network.stack_counters().memory_pressure)
     );
     assert_eq!(memory.buffer_bytes(), charged(&lan));
     // A wait has no price on what would feed it (c153): the writer's retry
@@ -854,7 +854,7 @@ fn members_share_one_buffer_budget_and_wake_each_others_writers() {
             assert!(*taken < data.len());
             refused += 1;
             assert_eq!(
-                lan.members[1].network.counters().unwrap().memory_throttled_writes,
+                lan.members[1].network.stack_counters().memory_throttled_writes,
                 refused
             );
         }
@@ -864,10 +864,10 @@ fn members_share_one_buffer_budget_and_wake_each_others_writers() {
     signalled(&wake);
     // Member 0's connection goes: its storage returns to the group.
     lan.members[0].network.abort(ids[0]).unwrap();
-    let held = lan.members[0].network.counters().unwrap().buffer_bytes;
+    let held = lan.members[0].network.stack_counters().buffer_bytes;
     let mut woken = false;
     // Its send storage goes (it holds no received data).
-    while lan.members[0].network.counters().unwrap().buffer_bytes > held - write / 2 {
+    while lan.members[0].network.stack_counters().buffer_bytes > held - write / 2 {
         assert!(lan.now < 200 * SECOND, "member 0 returned its storage");
         lan.now += SECOND;
         lan.step();
@@ -878,7 +878,7 @@ fn members_share_one_buffer_budget_and_wake_each_others_writers() {
             retry(&mut lan, &mut taken);
         }
     }
-    let refused = lan.members[1].network.counters().unwrap().memory_throttled_writes;
+    let refused = lan.members[1].network.stack_counters().memory_throttled_writes;
     assert!(woken, "member 1's descriptor was written");
     assert!(!memory.waiting(1));
     // Member 1's drives report its writer's event pending until drained.
@@ -892,7 +892,7 @@ fn members_share_one_buffer_budget_and_wake_each_others_writers() {
         .unwrap();
     assert_eq!(receipt.accepted, data.len() - taken);
     assert_eq!(
-        lan.members[1].network.counters().unwrap().memory_throttled_writes,
+        lan.members[1].network.stack_counters().memory_throttled_writes,
         refused
     );
     assert_eq!(memory.buffer_bytes(), charged(&lan));
@@ -974,7 +974,7 @@ fn a_member_that_goes_returns_its_memory_and_wakes_the_others() {
     assert_eq!(memory.connections(), 1);
     assert_eq!(
         memory.buffer_bytes(),
-        lan.members[0].network.counters().unwrap().buffer_bytes
+        lan.members[0].network.stack_counters().buffer_bytes
     );
     assert!(memory.waiting(1));
     // Member 1's next drive wakes its writer, which takes the rest.
@@ -985,7 +985,7 @@ fn a_member_that_goes_returns_its_memory_and_wakes_the_others() {
         .try_write(ids[1], &data[taken..], WriteOptions::default())
         .unwrap();
     assert_eq!(receipt.accepted, data.len() - taken);
-    assert_eq!(lan.members[0].network.counters().unwrap().memory_throttled_writes, 1);
+    assert_eq!(lan.members[0].network.stack_counters().memory_throttled_writes, 1);
 }
 
 // A writer waiting for memory whose own next write finds the room another
@@ -1169,12 +1169,12 @@ fn memory_an_open_returns_outside_drive_wakes_another_members_writer() {
     let to = SocketAddr::new(PEER.into(), PEER_SERVICE);
     let refused = lan.members[0].network.connect(to);
     assert!(matches!(refused, Err(Error::NoMemory)), "{refused:?}");
-    assert_eq!(lan.members[0].network.counters().unwrap().memory_refused_opens, 1);
+    assert_eq!(lan.members[0].network.stack_counters().memory_refused_opens, 1);
     assert!(signalled(&wake), "member 1's descriptor was written");
     assert_eq!(memory.buffer_bytes(), {
         lan.members
             .iter()
-            .map(|m| m.network.counters().unwrap().buffer_bytes)
+            .map(|m| m.network.stack_counters().buffer_bytes)
             .sum::<usize>()
     });
 }
@@ -1246,7 +1246,7 @@ fn handoffs_move_frames_the_receiving_member_holds_for_another() {
         .collect();
     let mut lan = lan(members);
     let pairs = exchange(&mut lan, &[SHARED]);
-    let counters: Vec<_> = lan.members.iter().map(|m| m.network.counters().unwrap()).collect();
+    let counters: Vec<_> = lan.members.iter().map(|m| m.network.stack_counters()).collect();
     assert!(counters[0].handed_off > 0 && counters[1].handoffs_received > 0);
     assert_eq!(
         (counters[0].rx_frames_held, counters[0].rx_frames_copied),
@@ -1267,7 +1267,7 @@ fn handoffs_move_frames_the_receiving_member_holds_for_another() {
     for _ in 0..50 {
         lan.step();
     }
-    let held = lan.members[0].network.counters().unwrap().rx_frames_held;
+    let held = lan.members[0].network.stack_counters().rx_frames_held;
     assert!(held >= data.len().div_ceil(1460), "{held}");
     let mut read = Vec::new();
     let mut out = [0; 4096];
@@ -1277,6 +1277,6 @@ fn handoffs_move_frames_the_receiving_member_holds_for_another() {
         read.extend_from_slice(&out[..len]);
     }
     assert_eq!(read, data);
-    assert_eq!(lan.members[0].network.counters().unwrap().rx_frames_held, 0);
-    assert_eq!(lan.members[0].network.counters().unwrap().rx_frames_copied, 0);
+    assert_eq!(lan.members[0].network.stack_counters().rx_frames_held, 0);
+    assert_eq!(lan.members[0].network.stack_counters().rx_frames_copied, 0);
 }

@@ -1440,7 +1440,7 @@ fn e2e_tso_zero_copy_chunk_bulk_transfer() {
     assert!(received == payload, "TSO payload must match byte for byte");
 
     assert!(
-        client.counters().unwrap().segmented > 0,
+        client.stack_counters().segmented > 0,
         "ntcp must hand TSO aggregates to the NIC"
     );
     assert!(cs.stats.tso_aggregates > 0 && cs.stats.tso_segments > cs.stats.tso_aggregates);

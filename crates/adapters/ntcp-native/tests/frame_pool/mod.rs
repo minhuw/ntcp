@@ -189,9 +189,14 @@ impl<W: PacketIo> PacketIo for FramePool<W> {
         Some(self.outstanding())
     }
     fn device_counters(&self) -> io::Result<DeviceCounters> {
+        let base = match self.inner.device_counters() {
+            Ok(counters) => counters,
+            Err(err) if err.kind() == io::ErrorKind::Unsupported => DeviceCounters::default(),
+            Err(err) => return Err(err),
+        };
         Ok(DeviceCounters {
             rx_missed: self.pool.missed(),
-            ..self.inner.device_counters()?
+            ..base
         })
     }
     fn transmit(&mut self, packet: &[u8]) -> io::Result<TxOutcome> {

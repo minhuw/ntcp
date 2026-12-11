@@ -94,7 +94,7 @@ fn aborts_free_send_storage_while_tx_is_blocked_and_reset_later() {
     };
     drive(&mut server);
     // What the server charges with no connection.
-    let idle = server.counters().unwrap().buffer_bytes;
+    let idle = server.stack_counters().buffer_bytes;
     for _ in 0..CONNECTIONS {
         client.connect(SocketAddr::new(server_ip, 7000)).unwrap();
     }
@@ -107,7 +107,7 @@ fn aborts_free_send_storage_while_tx_is_blocked_and_reset_later() {
         }
     }
     drive(&mut server);
-    let opened = server.counters().unwrap().buffer_bytes;
+    let opened = server.stack_counters().buffer_bytes;
     // Each connection sends its initial window, which the client never
     // receives (unacknowledged), and queues the rest (unsent).
     let data = vec![7u8; WRITE];
@@ -125,7 +125,7 @@ fn aborts_free_send_storage_while_tx_is_blocked_and_reset_later() {
     // held for room, and no reset can leave.
     blocked.set(true);
     drive(&mut server);
-    let held = server.counters().unwrap().buffer_bytes;
+    let held = server.stack_counters().buffer_bytes;
     assert!(
         held - opened >= queued,
         "queued {queued} bytes, charge {opened} -> {held}"
@@ -136,7 +136,7 @@ fn aborts_free_send_storage_while_tx_is_blocked_and_reset_later() {
     for _ in 0..4 {
         drive(&mut server);
     }
-    let aborted = server.counters().unwrap().buffer_bytes;
+    let aborted = server.stack_counters().buffer_bytes;
     // Every queue went at its abort: less than any one connection queued
     // remains above the idle charge (the owner's shared transmit storage).
     assert!(
@@ -155,5 +155,5 @@ fn aborts_free_send_storage_while_tx_is_blocked_and_reset_later() {
         .count();
     assert_eq!(resets, CONNECTIONS);
     // Every slot is reclaimed once its reset is out.
-    assert_eq!(server.counters().unwrap().buffer_bytes, idle);
+    assert_eq!(server.stack_counters().buffer_bytes, idle);
 }

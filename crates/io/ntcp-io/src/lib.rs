@@ -531,12 +531,16 @@ pub trait PacketIo {
         }
     }
 
-    // Read on demand, never on the packet path: a backend may ask its device
-    // (DPDK rte_eth_stats_get, which mlx5 serves with a system call).
-    // Returns an error when querying the device fails rather than fabricating
-    // zeros; backends with no device counters return `Ok(DeviceCounters::default())`.
+    /// Read on demand, never on the packet path: a backend may ask its device
+    /// (DPDK `rte_eth_stats_get`, which mlx5 serves with a system call).
+    /// Returns an error when querying the device fails rather than fabricating
+    /// zeros. Backends without device counters inherit
+    /// `Err(io::ErrorKind::Unsupported)` rather than silently returning zeros.
     fn device_counters(&self) -> io::Result<DeviceCounters> {
-        Ok(DeviceCounters::default())
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "device counters unsupported by backend",
+        ))
     }
 
     /// Finish this queue's RX poll interval and begin the next. Ordinary
@@ -989,7 +993,10 @@ mod tests {
             }
         }
         let mut io = Plain;
-        assert_eq!(io.device_counters().unwrap(), DeviceCounters::default());
+        assert_eq!(
+            io.device_counters().unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
         assert_eq!(io.last_rx_rss_hash(), None);
         assert_eq!(io.rx_rss_toeplitz_key(), None);
         assert!(!io.rx_lro_enabled());

@@ -91,11 +91,11 @@ impl Station {
         &mut self,
         frames: Vec<std::result::Result<Vec<u8>, io::ErrorKind>>,
     ) -> Vec<DropReason> {
-        let before = self.network.counters().unwrap();
+        let before = self.network.stack_counters();
         self.incoming.borrow_mut().extend(frames);
         self.now += 100;
         let report = self.network.drive(self.now, BUDGET).unwrap();
-        let after = self.network.counters().unwrap();
+        let after = self.network.stack_counters();
         assert_eq!(after.discarded, after.drops.total());
         assert_eq!(report.discarded as u64, after.discarded - before.discarded);
         DropReason::ALL
@@ -208,7 +208,7 @@ fn the_backend_and_the_ip_layer() {
         s.ip(ipv4(17, &[])[..12].to_vec()),
         [DropReason::PktTooSmall]
     );
-    assert_eq!(s.network.counters().unwrap().ip_header_errors, 2);
+    assert_eq!(s.network.stack_counters().ip_header_errors, 2);
     let elsewhere = ipv4_with(REMOTE, [192, 0, 2, 99], 17, 0x4000, &udp(9, b"x"));
     assert_eq!(s.ip(elsewhere), [DropReason::IpInaddrerrors]);
     assert_eq!(s.ip(ipv4(99, b"payload")), [DropReason::IpNoproto]);
@@ -225,7 +225,7 @@ fn udp_and_tcp_without_a_socket() {
     let mut bad = syn(9);
     bad[16] ^= 1;
     assert_eq!(s.ip(ipv4(6, &bad)), [DropReason::TcpCsum]);
-    assert_eq!(s.network.counters().unwrap().tcp_checksum_errors, 1);
+    assert_eq!(s.network.stack_counters().tcp_checksum_errors, 1);
 }
 
 #[test]
@@ -344,7 +344,7 @@ fn neighbor_discovery_and_mld_this_host_does_not_process() {
                 "{layer:?} type {kind}"
             );
         }
-        assert_eq!(s.network.counters().unwrap().drops[DropReason::IcmpInvalid], 0);
+        assert_eq!(s.network.stack_counters().drops[DropReason::IcmpInvalid], 0);
     }
 }
 
@@ -424,14 +424,14 @@ fn the_feed_is_off_by_default_bounded_and_drained_oldest_first() {
             destination: (Ipv4Addr::from(LOCAL), 9).into(),
         }
     );
-    assert_eq!(s.network.counters().unwrap().drop_events_lost, 2);
+    assert_eq!(s.network.stack_counters().drop_events_lost, 2);
     // Disabled again: counted, not reported.
     s.network.set_drop_feed(0).unwrap();
     s.ip(ipv4(6, &syn(9)));
     events.clear();
     s.network.drain_drop_events(|e| events.push(e));
     assert!(events.is_empty());
-    assert_eq!(s.network.counters().unwrap().drops[DropReason::NoSocket], 6);
+    assert_eq!(s.network.stack_counters().drops[DropReason::NoSocket], 6);
 }
 
 // Buffers the device ran short of (`PacketIo::device_counters`) are the
@@ -606,4 +606,39 @@ fn device_counters_error_propagates_while_stack_counters_succeeds() {
     assert_eq!(calls.get(), 2);
     assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
     assert_eq!(err.to_string(), "device counter read failed");
+}
+
+#[test]
+fn default_device_counters_returns_unsupported_while_stack_counters_succeeds() {
+    struct PlainDevice;
+    impl PacketIo for PlainDevice {
+        fn layer(&self) -> PacketLayer {
+            PacketLayer::Ip
+        }
+        fn receive(&mut self, _: &mut [u8]) -> io::Result<Option<usize>> {
+            Ok(None)
+        }
+        fn transmit(&mut self, _: &[u8]) -> io::Result<TxOutcome> {
+            Ok(TxOutcome::Submitted)
+        }
+    }
+
+    let config = NetworkConfig::new(IpAddr::V4(Ipv4Addr::from(LOCAL)), 1500);
+    let mut network = Network::new(config, PlainDevice, [8; 32], 0).unwrap();
+    network.drive(100, BUDGET).unwrap();
+
+    // Infallible stack_counters succeeds even when the backend has no device counters.
+    let stack = network.stack_counters();
+    assert_eq!((stack.rx_nombuf, stack.rx_missed, stack.tx_nombuf), (0, 0, 0));
+
+    // A backend that does not override PacketIo::device_counters inherits
+    // Err(Unsupported) from both Network::device_counters() and Network::counters().
+    assert_eq!(
+        network.device_counters().unwrap_err().kind(),
+        io::ErrorKind::Unsupported
+    );
+    assert_eq!(
+        network.counters().unwrap_err().kind(),
+        io::ErrorKind::Unsupported
+    );
 }

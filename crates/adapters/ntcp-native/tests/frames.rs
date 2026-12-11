@@ -187,7 +187,7 @@ impl Net {
         out
     }
     fn held(&self) -> usize {
-        self.server.counters().unwrap().rx_frames_held
+        self.server.stack_counters().rx_frames_held
     }
 }
 fn data(len: usize) -> Vec<u8> {
@@ -234,12 +234,21 @@ fn frames_by_reference_are_the_copying_wire() {
             }
         }
         assert!(received.ends_with(&bulk));
-        let counters = net.server.counters().unwrap();
         if pool.is_some() {
+            let counters = net.server.counters().unwrap();
             assert_eq!(counters.rx_frames_held, 0, "every frame back");
             assert_eq!(counters.rx_frames_copied, 0);
+            assert_eq!(counters.rx_missed, 0);
+        } else {
+            assert_eq!(
+                net.server.device_counters().unwrap_err().kind(),
+                io::ErrorKind::Unsupported
+            );
+            assert_eq!(
+                net.server.counters().unwrap_err().kind(),
+                io::ErrorKind::Unsupported
+            );
         }
-        assert_eq!(counters.rx_missed, 0);
         let sent = (net.server_sent.take(), net.client_sent.take());
         (sent, received)
     };
@@ -344,14 +353,14 @@ fn retained_input_keeps_its_frame() {
         .try_write(client, b"request", WriteOptions::default())
         .unwrap();
     net.step();
-    let counters = net.server.counters().unwrap();
+    let counters = net.server.stack_counters();
     assert_eq!(counters.retained_input, 1);
     assert_eq!((counters.rx_frames_held, counters.rx_frames_copied), (1, 0));
     net.blocked.set(false);
     net.step();
     net.step();
     assert_eq!(net.read(server), b"request");
-    assert_eq!(net.server.counters().unwrap().retained_input, 0);
+    assert_eq!(net.server.stack_counters().retained_input, 0);
     assert_eq!(net.held(), 0);
 }
 
@@ -405,7 +414,7 @@ fn holders_past_three_quarters_are_collapsed_and_arrivals_held_again() {
         net.step();
         assert!(net.held() <= budget * 3 / 4, "{}", net.held());
     }
-    let before = net.server.counters().unwrap();
+    let before = net.server.stack_counters();
     assert!(before.rx_frames_collapsed > 0, "the stall reached ¾ F");
     // The active connection's requests while the reader stays stopped.
     for round in 0..64 {
@@ -422,7 +431,7 @@ fn holders_past_three_quarters_are_collapsed_and_arrivals_held_again() {
             }
         }
         if got != request {
-            let c = net.server.counters().unwrap();
+            let c = net.server.stack_counters();
             let reasons: Vec<_> = DropReason::ALL
                 .iter()
                 .filter(|&&r| c.drops[r] != 0)
@@ -438,7 +447,7 @@ fn holders_past_three_quarters_are_collapsed_and_arrivals_held_again() {
             );
         }
     }
-    let after = net.server.counters().unwrap();
+    let after = net.server.stack_counters();
     let copied = after.rx_frames_copied - before.rx_frames_copied;
     eprintln!(
         "stall: held {} copied {} collapsed {}; active rounds copied {copied}",

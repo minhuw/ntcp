@@ -229,16 +229,16 @@ fn time_wait_lasts_60_s() {
     // TIME-WAIT begins at the drive that first counts it.
     let began = loop {
         let at = step(&mut now, &mut client, &mut server);
-        if client.counters().unwrap().time_wait_connections == 1 {
+        if client.stack_counters().time_wait_connections == 1 {
             break at;
         }
         assert!(at < 1_000 * MS, "TIME-WAIT never began");
     };
     let end = began + 60_000 * MS;
     client.drive(end - 1, BUDGET).unwrap();
-    assert_eq!(client.counters().unwrap().time_wait_connections, 1);
+    assert_eq!(client.stack_counters().time_wait_connections, 1);
     client.drive(end, BUDGET).unwrap();
-    assert_eq!(client.counters().unwrap().time_wait_connections, 0);
+    assert_eq!(client.stack_counters().time_wait_connections, 0);
 }
 
 #[test]
@@ -338,8 +338,8 @@ fn a_fresh_syn_reopens_a_tuple_in_time_wait_and_a_stale_one_does_not() {
     }
     assert!(client.connection_info(id).is_err());
     assert!(server.connection_info(accepted).is_err());
-    assert_eq!(server.counters().unwrap().time_wait_connections, 1);
-    assert_eq!(client.counters().unwrap().time_wait_connections, 0);
+    assert_eq!(server.stack_counters().time_wait_connections, 1);
+    assert_eq!(client.stack_counters().time_wait_connections, 0);
     // The old incarnation's SYN: its sequence number is below the FIN the
     // TIME-WAIT acknowledged. Only the server takes it in, and its answer
     // stays off the wire: a client's RST to that ACK would end the
@@ -356,7 +356,7 @@ fn a_fresh_syn_reopens_a_tuple_in_time_wait_and_a_stale_one_does_not() {
     assert_eq!(tcp(&answers[0])[13], 0x10);
     assert_eq!(tcp_payload(&answers[0]), 0);
     assert!(!server.acceptable(listener).unwrap());
-    assert_eq!(server.counters().unwrap().time_wait_connections, 1);
+    assert_eq!(server.stack_counters().time_wait_connections, 1);
     let syns = client_wire.sent.borrow().len();
     let id = client.connect_from(peer, Some(CLIENT_PORT)).unwrap();
     let accepted = loop {
@@ -375,7 +375,7 @@ fn a_fresh_syn_reopens_a_tuple_in_time_wait_and_a_stale_one_does_not() {
     assert_eq!(client_syns.len(), 1);
     assert!(has_option(&client_syns[0], 8));
     // The new connection took the tuple and ended the TIME-WAIT.
-    assert_eq!(server.counters().unwrap().time_wait_connections, 0);
+    assert_eq!(server.stack_counters().time_wait_connections, 0);
     let receipt = client
         .try_write(id, &[9; 10], WriteOptions::default())
         .unwrap();
@@ -434,7 +434,7 @@ fn a_syn_after_a_reset_on_close_reaches_the_listener() {
         .count();
     assert_eq!(resets, 1);
     assert!(client.connection_info(id).is_err());
-    assert_eq!(server.counters().unwrap().time_wait_connections, 0);
+    assert_eq!(server.stack_counters().time_wait_connections, 0);
     let syns = client_wire.sent.borrow().len();
     let id = client.connect_from(peer, Some(CLIENT_PORT)).unwrap();
     let accepted = loop {
@@ -495,7 +495,7 @@ fn the_buffers_start_at_64_kib_with_window_scale_10_and_grow() {
         assert_eq!(option(packet, 3), Some(&[10][..]));
         assert_eq!(window_field(packet), 65535);
     }
-    let opened = server.counters().unwrap().buffer_bytes;
+    let opened = server.stack_counters().buffer_bytes;
     let mut out = vec![0; 1 << 16];
     let (mut read, mut written, mut deepest, mut held) = (0, 0, 0, 0);
     let data = [5; 1 << 14];
@@ -510,7 +510,7 @@ fn the_buffers_start_at_64_kib_with_window_scale_10_and_grow() {
         }
         deepest = deepest.max(written - read);
         step(&mut now, &mut client, &mut server);
-        held = held.max(server.counters().unwrap().buffer_bytes);
+        held = held.max(server.stack_counters().buffer_bytes);
         while let Ok(ReadOutcome::Data { len, .. }) = server.try_read(accepted, &mut out) {
             read += len;
         }
@@ -565,8 +565,8 @@ fn an_exchange_leaves_the_send_storage_near_idle() {
     }
     let charges = |client: &Network<Wire>, server: &Network<Wire>| {
         (
-            client.counters().unwrap().buffer_bytes,
-            server.counters().unwrap().buffer_bytes,
+            client.stack_counters().buffer_bytes,
+            server.stack_counters().buffer_bytes,
         )
     };
     let idle = charges(&client, &server);
@@ -616,9 +616,9 @@ fn an_exchange_leaves_the_send_storage_near_idle() {
         );
     }
     exchange(&mut now, &mut client, &mut server, 60_000);
-    assert!(server.counters().unwrap().buffer_bytes <= small.1);
+    assert!(server.stack_counters().buffer_bytes <= small.1);
     exchange(&mut now, &mut client, &mut server, 600);
-    assert_eq!(server.counters().unwrap().buffer_bytes, small.1);
+    assert_eq!(server.stack_counters().buffer_bytes, small.1);
 }
 
 struct JumboWire {

@@ -1621,7 +1621,8 @@ impl<P: PacketIo> Network<P> {
     /// The backend's device counters (`PacketIo::device_counters`), a
     /// control-plane call on a DPDK port or AF_XDP socket: call it on demand,
     /// not per packet or from every worker thread concurrently. Propagates any
-    /// backend error rather than fabricating zeros.
+    /// backend error (including `io::ErrorKind::Unsupported` on backends
+    /// without device counters) rather than fabricating zeros.
     pub fn device_counters(&self) -> io::Result<ntcp_io::DeviceCounters> {
         self.io.device_counters()
     }
@@ -1629,7 +1630,8 @@ impl<P: PacketIo> Network<P> {
     /// (`PacketIo::device_counters`), a control-plane call on a DPDK port
     /// or AF_XDP socket: call it on demand, not per packet or from every
     /// worker thread concurrently (use `stack_counters` on data threads).
-    /// Propagates any backend error rather than fabricating zeros.
+    /// Propagates any backend error (including `io::ErrorKind::Unsupported` on
+    /// backends without device counters) rather than fabricating zeros.
     pub fn counters(&self) -> io::Result<Counters> {
         let device = self.device_counters()?;
         Ok(Counters {
