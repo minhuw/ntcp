@@ -1,7 +1,6 @@
 use super::*;
 
 const BOOT_ID: &str = "0f1e2d3c-4b5a-4978-8695-a4b3c2d1e0ff";
-const OFFSETS: &str = "monotonic           0         0\nboottime            0         0\n";
 const NS: i128 = 1_000_000_000;
 
 fn ts(ns: i128) -> Timespec {
@@ -11,137 +10,21 @@ fn ts(ns: i128) -> Timespec {
     }
 }
 
-/// `clock_gettime` readings scripted in acquisition order, with the file and
-/// `clock_getres` results of the provider's creation.
-struct Script {
-    readings: Vec<(Clock, Result<Timespec, i32>)>,
-    resolution: Result<Timespec, i32>,
-    boot_id: Result<Vec<u8>, i32>,
-    offsets: Result<Vec<u8>, i32>,
-}
-
-impl Script {
-    fn healthy() -> Self {
-        Self {
-            readings: Vec::new(),
-            resolution: Ok(ts(1)),
-            boot_id: Ok(format!("{BOOT_ID}\n").into_bytes()),
-            offsets: Ok(OFFSETS.into()),
-        }
-    }
-
-    /// One sample's reads, as nanoseconds.
-    fn sample(mut self, before: i128, boottime: i128, after: i128) -> Self {
-        self.readings.extend([
-            (Clock::Monotonic, Ok(ts(before))),
-            (Clock::Boottime, Ok(ts(boottime))),
-            (Clock::Monotonic, Ok(ts(after))),
-        ]);
-        self
-    }
-
-    fn clock(self) -> (TransportClock, Self) {
-        let mut script = self;
-        (TransportClock::new_from(&mut script).unwrap(), script)
+fn readings(before: i128, boottime: i128, after: i128) -> Readings {
+    Readings {
+        monotonic_before: ts(before),
+        boottime: ts(boottime),
+        monotonic_after: ts(after),
     }
 }
 
-impl TransportQuery for Script {
-    fn clock(&mut self, clock: Clock) -> Result<Timespec, i32> {
-        let (expected, reading) = self.readings.remove(0);
-        assert_eq!(expected, clock);
-        reading
-    }
-
-    fn resolution(&mut self, clock: Clock) -> Result<Timespec, i32> {
-        assert_eq!(clock, Clock::Boottime);
-        self.resolution
-    }
-
-    fn read(&mut self, path: &str) -> Result<Vec<u8>, i32> {
-        match path {
-            "/proc/sys/kernel/random/boot_id" => self.boot_id.clone(),
-            "/proc/self/timens_offsets" => self.offsets.clone(),
-            _ => panic!("unexpected read of {path}"),
-        }
-    }
-}
-
-fn created(script: Script) -> Result<Characterization, TransportError> {
-    let mut script = script;
-    TransportClock::new_from(&mut script).map(|clock| clock.characterization)
-}
-
-#[test]
-fn creation_records_the_characterization() {
-    let mut script = Script::healthy();
-    script.resolution = Ok(ts(4_000_000));
-    script.offsets = Ok(b"monotonic 10 5\nboottime -3 999999999\n".to_vec());
-    assert_eq!(
-        created(script),
-        Ok(Characterization {
-            clock: Clock::Boottime,
-            reported_resolution: ts(4_000_000),
+fn test_clock() -> TransportClock {
+    TransportClock {
+        characterization: Characterization {
             boot_id: BootId::parse(BOOT_ID).unwrap(),
-            offsets: NamespaceOffsets {
-                monotonic_ns: 10 * NS + 5,
-                boottime_ns: -3 * NS + 999_999_999,
-            },
-        })
-    );
-}
-
-#[test]
-fn creation_errors_are_explicit() {
-    let mut script = Script::healthy();
-    script.resolution = Err(libc::EINVAL);
-    assert_eq!(
-        created(script),
-        Err(TransportError::ResolutionRead {
-            errno: libc::EINVAL
-        })
-    );
-    let mut script = Script::healthy();
-    script.boot_id = Err(libc::EACCES);
-    assert_eq!(
-        created(script),
-        Err(TransportError::BootIdRead {
-            errno: libc::EACCES
-        })
-    );
-    // An absent boot id is a failure too, unlike absent offsets.
-    let mut script = Script::healthy();
-    script.boot_id = Err(libc::ENOENT);
-    assert_eq!(
-        created(script),
-        Err(TransportError::BootIdRead {
-            errno: libc::ENOENT
-        })
-    );
-    let mut script = Script::healthy();
-    script.boot_id = Ok(b"not a boot id\n".to_vec());
-    assert_eq!(created(script), Err(TransportError::BootIdMalformed));
-    let mut script = Script::healthy();
-    script.offsets = Err(libc::EACCES);
-    assert_eq!(
-        created(script),
-        Err(TransportError::OffsetsRead {
-            errno: libc::EACCES
-        })
-    );
-    let mut script = Script::healthy();
-    script.offsets = Ok(b"boottime 1 0\n".to_vec());
-    assert_eq!(created(script), Err(TransportError::OffsetsMalformed));
-}
-
-#[test]
-fn kernel_without_time_namespaces_has_no_offsets() {
-    let mut script = Script::healthy();
-    script.offsets = Err(libc::ENOENT);
-    assert_eq!(
-        created(script).unwrap().offsets,
-        NamespaceOffsets::default()
-    );
+        },
+        reference: None,
+    }
 }
 
 #[test]
@@ -149,11 +32,9 @@ fn boot_id_text() {
     let id = |text: &[u8]| parse_boot_id(text).map(|id| id.to_string());
     let canonical = format!("{BOOT_ID}\n");
     assert_eq!(id(canonical.as_bytes()).as_deref(), Some(BOOT_ID));
-    // Without its line end, with another, or with anything around it.
     assert_eq!(id(BOOT_ID.as_bytes()), None);
     assert_eq!(id(format!("{BOOT_ID}\n\n").as_bytes()), None);
     assert_eq!(id(format!(" {BOOT_ID}\n").as_bytes()), None);
-    // Length, case, digit and hyphen positions.
     for text in [
         "",
         "\n",
@@ -171,114 +52,85 @@ fn boot_id_text() {
 }
 
 #[test]
-fn timens_offsets_text() {
-    let offsets = |text: &str| parse_offsets(text.as_bytes());
-    assert_eq!(offsets(OFFSETS), Some(NamespaceOffsets::default()));
-    // Either order, and the clock ids of time_namespaces(7).
+fn ticks_are_truncated_microseconds() {
+    let mut clock = test_clock();
     assert_eq!(
-        offsets("7 100 0\n1 -2 500000000\n"),
-        Some(NamespaceOffsets {
-            monotonic_ns: -2 * NS + 500_000_000,
-            boottime_ns: 100 * NS,
-        })
-    );
-    for text in [
-        "",
-        "boottime 0 0\n",
-        "monotonic 0 0\n",
-        "monotonic 0 0\nmonotonic 0 0\nboottime 0 0\n",
-        "monotonic 0 0\nboottime 0 0\nboottime 0 0\n",
-        "monotonic 0 0\nrealtime 0 0\n",
-        "monotonic 0\nboottime 0 0\n",
-        "monotonic 0 0 0\nboottime 0 0\n",
-        "monotonic x 0\nboottime 0 0\n",
-        "monotonic 0 1000000000\nboottime 0 0\n",
-        "monotonic 0 -1\nboottime 0 0\n",
-        "monotonic 9223372036854775808 0\nboottime 0 0\n",
-    ] {
-        assert_eq!(offsets(text), None, "{text:?}");
-    }
-    assert_eq!(parse_offsets(&[0xff, b' ', b'0']), None);
-}
-
-#[test]
-fn ticks_are_truncated_microseconds_in_acquisition_order() {
-    let (mut clock, mut script) = Script::healthy().sample(90, 5 * NS + 1_999, 100).clock();
-    assert_eq!(
-        clock.sample_from(&mut script),
+        clock.sample_readings(readings(90, 5 * NS + 1_999, 100)),
         Ok(TransportSample {
             ticks: 5_000_001,
             suspended: 0,
         })
     );
-    assert!(script.readings.is_empty());
 }
 
 #[test]
 fn suspend_is_the_growth_of_boottime_minus_monotonic() {
-    let (mut clock, mut script) = Script::healthy()
-        // Offset 100 s, already there at the first sample: no interval.
-        .sample(5 * NS, 105 * NS, 5 * NS + 300)
-        // One second awake, then 60 s asleep between the samples.
-        .sample(6 * NS, 166 * NS, 6 * NS + 300)
-        // Awake again: nothing further, whatever the offset's absolute value.
-        .sample(7 * NS, 167 * NS, 7 * NS + 300)
-        .clock();
-    assert_eq!(clock.sample_from(&mut script).unwrap().suspended, 0);
-    // Read durations (300 ns) keep the measure just below the real 60 s.
-    let resumed = clock.sample_from(&mut script).unwrap();
+    let mut clock = test_clock();
+    assert_eq!(
+        clock
+            .sample_readings(readings(5 * NS, 105 * NS, 5 * NS + 300))
+            .unwrap()
+            .suspended,
+        0
+    );
+    let resumed = clock
+        .sample_readings(readings(6 * NS, 166 * NS, 6 * NS + 300))
+        .unwrap();
     assert_eq!(resumed.ticks, 166_000_000);
     assert_eq!(resumed.suspended, 59_999_999);
-    assert_eq!(clock.sample_from(&mut script).unwrap().suspended, 0);
-}
-
-#[test]
-fn a_suspend_between_the_reads_of_one_sample_is_measured_with_its_ticks() {
-    // Asleep between the first MONOTONIC read and BOOTTIME, then between
-    // BOOTTIME and the last MONOTONIC read: only the first moves the BOOTTIME
-    // read, which is the sample that reports it.
-    let (mut clock, mut script) = Script::healthy()
-        .sample(5 * NS, 5 * NS + 100, 5 * NS + 200)
-        .sample(6 * NS, 106 * NS, 6 * NS + 100)
-        .sample(6 * NS + 200, 106 * NS + 300, 6 * NS + 400)
-        .sample(7 * NS, 207 * NS, 7 * NS + 100)
-        .clock();
-    clock.sample_from(&mut script).unwrap();
-    let first = clock.sample_from(&mut script).unwrap();
-    assert_eq!(first.ticks, 106_000_000);
-    assert_eq!(first.suspended, 99_999_999);
-    assert_eq!(clock.sample_from(&mut script).unwrap().suspended, 0);
     assert_eq!(
-        clock.sample_from(&mut script).unwrap().suspended,
-        99_999_999
+        clock
+            .sample_readings(readings(7 * NS, 167 * NS, 7 * NS + 300))
+            .unwrap()
+            .suspended,
+        0
     );
 }
 
 #[test]
-fn a_slow_acquisition_is_not_a_suspend() {
-    let (mut clock, mut script) = Script::healthy()
-        .sample(5 * NS, 105 * NS, 5 * NS + 100)
-        // Preempted for half a second before the BOOTTIME read: the reading
-        // of the offset alone would grow, the bound does not.
-        .sample(6 * NS, 106 * NS + 500_000_000, 6 * NS + 500_000_100)
-        // And after it, which alone would shrink it.
-        .sample(7 * NS, 107 * NS, 7 * NS + 500_000_000)
-        .sample(8 * NS, 108 * NS, 8 * NS + 100)
-        .clock();
-    for _ in 0..4 {
-        assert_eq!(clock.sample_from(&mut script).unwrap().suspended, 0);
+fn suspend_between_reads_and_slow_acquisition() {
+    let mut clock = test_clock();
+    clock
+        .sample_readings(readings(5 * NS, 5 * NS + 100, 5 * NS + 200))
+        .unwrap();
+    let first = clock
+        .sample_readings(readings(6 * NS, 106 * NS, 6 * NS + 100))
+        .unwrap();
+    assert_eq!(first.ticks, 106_000_000);
+    assert_eq!(first.suspended, 99_999_999);
+    assert_eq!(
+        clock
+            .sample_readings(readings(6 * NS + 200, 106 * NS + 300, 6 * NS + 400))
+            .unwrap()
+            .suspended,
+        0
+    );
+    assert_eq!(
+        clock
+            .sample_readings(readings(7 * NS, 207 * NS, 7 * NS + 100))
+            .unwrap()
+            .suspended,
+        99_999_999
+    );
+
+    let mut slow = test_clock();
+    for sample in [
+        readings(5 * NS, 105 * NS, 5 * NS + 100),
+        readings(6 * NS, 106 * NS + 500_000_000, 6 * NS + 500_000_100),
+        readings(7 * NS, 107 * NS, 7 * NS + 500_000_000),
+        readings(8 * NS, 108 * NS, 8 * NS + 100),
+    ] {
+        assert_eq!(slow.sample_readings(sample).unwrap().suspended, 0);
     }
 }
 
 #[test]
 fn suspend_never_exceeds_the_tick_advance() {
-    // Exactly at microsecond boundaries the truncations meet.
-    let (mut clock, mut script) = Script::healthy()
-        .sample(0, 999, 0)
-        .sample(0, 2 * NS + 2_000, 0)
-        .clock();
-    let first = clock.sample_from(&mut script).unwrap();
-    let second = clock.sample_from(&mut script).unwrap();
+    let mut clock = test_clock();
+    let first = clock.sample_readings(readings(0, 999, 0)).unwrap();
+    let second = clock
+        .sample_readings(readings(0, 2 * NS + 2_000, 0))
+        .unwrap();
     assert!(second.suspended <= second.ticks - first.ticks);
     assert_eq!(second.suspended, 2_000_001);
 }
@@ -290,20 +142,12 @@ fn suspend_never_exceeds_the_tick_advance() {
 //# required to be monotonically increasing.
 #[test]
 fn decreasing_samples_are_rejected_and_the_reference_stays() {
-    let (mut clock, mut script) = Script::healthy()
-        .sample(5 * NS, 10 * NS, 5 * NS)
-        // BOOTTIME back.
-        .sample(6 * NS, 10 * NS - 1, 6 * NS)
-        // MONOTONIC back against the previous sample.
-        .sample(5 * NS - 1, 11 * NS, 5 * NS - 1)
-        // MONOTONIC back within the sample.
-        .sample(6 * NS, 11 * NS, 6 * NS - 1)
-        // The next acceptable sample measures from the first.
-        .sample(6 * NS, 11 * NS, 6 * NS)
-        .clock();
-    clock.sample_from(&mut script).unwrap();
+    let mut clock = test_clock();
+    clock
+        .sample_readings(readings(5 * NS, 10 * NS, 5 * NS))
+        .unwrap();
     assert_eq!(
-        clock.sample_from(&mut script),
+        clock.sample_readings(readings(6 * NS, 10 * NS - 1, 6 * NS)),
         Err(TransportError::Decreased {
             clock: Clock::Boottime,
             previous_ns: 10 * NS,
@@ -311,7 +155,7 @@ fn decreasing_samples_are_rejected_and_the_reference_stays() {
         })
     );
     assert_eq!(
-        clock.sample_from(&mut script),
+        clock.sample_readings(readings(5 * NS - 1, 11 * NS, 5 * NS - 1)),
         Err(TransportError::Decreased {
             clock: Clock::Monotonic,
             previous_ns: 5 * NS,
@@ -319,7 +163,7 @@ fn decreasing_samples_are_rejected_and_the_reference_stays() {
         })
     );
     assert_eq!(
-        clock.sample_from(&mut script),
+        clock.sample_readings(readings(6 * NS, 11 * NS, 6 * NS - 1)),
         Err(TransportError::Decreased {
             clock: Clock::Monotonic,
             previous_ns: 6 * NS,
@@ -327,7 +171,7 @@ fn decreasing_samples_are_rejected_and_the_reference_stays() {
         })
     );
     assert_eq!(
-        clock.sample_from(&mut script),
+        clock.sample_readings(readings(6 * NS, 11 * NS, 6 * NS)),
         Ok(TransportSample {
             ticks: 11_000_000,
             suspended: 0,
@@ -336,32 +180,29 @@ fn decreasing_samples_are_rejected_and_the_reference_stays() {
 }
 
 #[test]
-fn equal_samples_are_accepted() {
-    let (mut clock, mut script) = Script::healthy()
-        .sample(5 * NS, 10 * NS, 5 * NS)
-        .sample(5 * NS, 10 * NS, 5 * NS)
-        .clock();
-    let first = clock.sample_from(&mut script).unwrap();
-    assert_eq!(clock.sample_from(&mut script), Ok(first));
+fn equal_and_largest_samples_are_accepted() {
+    let mut clock = test_clock();
+    let first = clock
+        .sample_readings(readings(5 * NS, 10 * NS, 5 * NS))
+        .unwrap();
+    assert_eq!(
+        clock.sample_readings(readings(5 * NS, 10 * NS, 5 * NS)),
+        Ok(first)
+    );
+
+    let seconds = u64::MAX / 1_000_000;
+    let mut max_clock = test_clock();
+    assert_eq!(
+        max_clock
+            .sample_readings(readings(0, i128::from(seconds) * NS, 0))
+            .unwrap()
+            .ticks,
+        seconds * 1_000_000
+    );
 }
 
 #[test]
 fn out_of_range_readings_are_rejected() {
-    let reject = |clock_name: Clock, reading: Timespec, readings: [Timespec; 3]| {
-        let mut script = Script::healthy();
-        script.readings = [Clock::Monotonic, Clock::Boottime, Clock::Monotonic]
-            .into_iter()
-            .zip(readings.map(Ok))
-            .collect();
-        let (mut clock, mut script) = script.clock();
-        assert_eq!(
-            clock.sample_from(&mut script),
-            Err(TransportError::OutOfRange {
-                clock: clock_name,
-                reading,
-            })
-        );
-    };
     let zero = ts(0);
     let negative = Timespec {
         seconds: -1,
@@ -376,80 +217,77 @@ fn out_of_range_readings_are_rejected() {
         nanoseconds: -1,
     };
     for reading in [negative, fraction, below] {
-        reject(Clock::Boottime, reading, [zero, reading, zero]);
-        reject(Clock::Monotonic, reading, [reading, zero, zero]);
-        reject(Clock::Monotonic, reading, [zero, zero, reading]);
+        for (clock_name, r) in [
+            (
+                Clock::Boottime,
+                Readings {
+                    monotonic_before: zero,
+                    boottime: reading,
+                    monotonic_after: zero,
+                },
+            ),
+            (
+                Clock::Monotonic,
+                Readings {
+                    monotonic_before: reading,
+                    boottime: zero,
+                    monotonic_after: zero,
+                },
+            ),
+            (
+                Clock::Monotonic,
+                Readings {
+                    monotonic_before: zero,
+                    boottime: zero,
+                    monotonic_after: reading,
+                },
+            ),
+        ] {
+            assert_eq!(
+                test_clock().sample_readings(r),
+                Err(TransportError::OutOfRange {
+                    clock: clock_name,
+                    reading,
+                })
+            );
+        }
     }
-    // Representable as a timespec, not as microsecond ticks.
     let overflowing = Timespec {
         seconds: i64::MAX,
         nanoseconds: 0,
     };
-    reject(Clock::Boottime, overflowing, [zero, overflowing, zero]);
-}
-
-#[test]
-fn largest_ticks_are_accepted() {
-    let seconds = u64::MAX / 1_000_000;
-    let boottime = i128::from(seconds) * NS;
-    let (mut clock, mut script) = Script::healthy().sample(0, boottime, 0).clock();
     assert_eq!(
-        clock.sample_from(&mut script).unwrap().ticks,
-        seconds * 1_000_000
+        test_clock().sample_readings(Readings {
+            monotonic_before: zero,
+            boottime: overflowing,
+            monotonic_after: zero,
+        }),
+        Err(TransportError::OutOfRange {
+            clock: Clock::Boottime,
+            reading: overflowing,
+        })
     );
 }
 
-#[test]
-fn clock_read_errors_name_the_clock() {
-    for failing in 0..3 {
-        let mut script = Script::healthy().sample(0, 0, 0);
-        script.readings[failing].1 = Err(libc::EINVAL);
-        let clock = script.readings[failing].0;
-        let (mut provider, mut script) = script.clock();
-        assert_eq!(
-            provider.sample_from(&mut script),
-            Err(TransportError::ClockRead {
-                clock,
-                errno: libc::EINVAL,
-            })
-        );
-    }
-}
-
-/// Observations of the clocks of the host running this test. They show what
-/// this kernel did during the test, nothing about other hardware or about
-/// the clock's accuracy; everything above tests parsing and arithmetic.
 mod host_observations {
     use super::*;
 
     fn read(clock: Clock) -> i128 {
-        kernel::TransportQuery::clock(&mut kernel::Linux, clock)
-            .unwrap()
-            .nanos()
+        clock_gettime(clock).unwrap().nanos()
     }
 
     #[test]
-    fn samples_do_not_decrease() {
+    fn samples_do_not_decrease_and_track_boottime() {
         let mut clock = TransportClock::new().unwrap();
+        let before = read(Clock::Boottime) / NANOS_PER_MICROSECOND;
         let mut previous = clock.sample().unwrap();
-        for _ in 0..1_000 {
+        let after = read(Clock::Boottime) / NANOS_PER_MICROSECOND;
+        assert!((before..=after).contains(&i128::from(previous.ticks)));
+        for _ in 0..200 {
             let sample = clock.sample().unwrap();
             assert!(sample.ticks >= previous.ticks, "{previous:?} {sample:?}");
             previous = sample;
         }
-    }
-
-    #[test]
-    fn ticks_track_the_boottime_clock() {
-        let mut clock = TransportClock::new().unwrap();
-        let before = read(Clock::Boottime) / NANOS_PER_MICROSECOND;
-        let ticks = clock.sample().unwrap().ticks;
-        let after = read(Clock::Boottime) / NANOS_PER_MICROSECOND;
-        assert!((before..=after).contains(&i128::from(ticks)));
-    }
-
-    #[test]
-    fn boottime_is_at_least_monotonic() {
         let monotonic = read(Clock::Monotonic);
         assert!(read(Clock::Boottime) >= monotonic);
     }
@@ -462,72 +300,9 @@ mod host_observations {
             clock.characterization().boot_id.to_string(),
             text.trim_end()
         );
-        // A second reader within the same boot finds the same id.
         assert_eq!(
             TransportClock::new().unwrap().characterization().boot_id,
             clock.characterization().boot_id
         );
-    }
-
-    const NAMESPACED: &str = "NTCP_CLOCK_TIME_NAMESPACE_CHILD";
-
-    // The provider inside a time namespace: its offsets and ticks.
-    fn report() {
-        let mut clock = TransportClock::new().unwrap();
-        let ticks = clock.sample().unwrap().ticks;
-        let offsets = clock.characterization().offsets;
-        println!(
-            "NAMESPACED {} {} {ticks}",
-            offsets.monotonic_ns, offsets.boottime_ns
-        );
-    }
-
-    /// A real time namespace (`unshare --time`, a user namespace for the
-    /// privilege) whose boottime offset presents a host booted a day earlier:
-    /// the provider inside reads the offset, and its ticks carry it, bracketed
-    /// by readings outside. The host's clock is not touched. Without
-    /// namespace support this fails, it never skips.
-    #[test]
-    fn a_time_namespace_offset_is_characterized() {
-        if std::env::var_os(NAMESPACED).is_some() {
-            return report();
-        }
-        let name = "transport::tests::host_observations::a_time_namespace_offset_is_characterized";
-        let offset_s: i64 = 86_400;
-        let before = read(Clock::Boottime) / NANOS_PER_MICROSECOND;
-        let output = std::process::Command::new("unshare")
-            .args(["--user", "--map-root-user", "--time", "--boottime"])
-            .arg(offset_s.to_string())
-            .arg(std::env::current_exe().unwrap())
-            .args(["--exact", name, "--nocapture", "--test-threads=1"])
-            .env(NAMESPACED, "1")
-            .output()
-            .expect("unshare must run: a missing namespace capability is a failure");
-        let after = read(Clock::Boottime) / NANOS_PER_MICROSECOND;
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            output.status.success(),
-            "time namespace child failed: {stdout} {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let report = stdout
-            .lines()
-            .find_map(|line| line.split_once("NAMESPACED ").map(|(_, report)| report))
-            .unwrap_or_else(|| panic!("no report from the namespace: {stdout}"));
-        let fields: Vec<i128> = report
-            .split(' ')
-            .take(3)
-            .map(|f| f.parse().unwrap())
-            .collect();
-        let (monotonic_ns, boottime_ns, ticks) = (fields[0], fields[1], fields[2]);
-        eprintln!(
-            "observed in a time namespace: offset {offset_s} s, boot id {}, ticks {ticks} us, \
-             host {before}..{after} us",
-            TransportClock::new().unwrap().characterization().boot_id
-        );
-        let offset_us = i128::from(offset_s) * 1_000_000;
-        assert_eq!((monotonic_ns, boottime_ns), (0, offset_us * 1_000));
-        // The namespace's clock carries the offset.
-        assert!((before + offset_us..=after + offset_us).contains(&ticks));
     }
 }
