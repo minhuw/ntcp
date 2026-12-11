@@ -16,6 +16,12 @@ fn route(link: LinkId, network: &str, length: u8, metric: u32) -> Route {
         metric,
     }
 }
+fn route_admin(service: &PathService, id: RouteId) -> RouteAdministration {
+    service
+        .route_administrations()
+        .find(|r| r.route == id)
+        .unwrap()
+}
 struct Fixture {
     service: PathService,
     link: LinkId,
@@ -190,7 +196,7 @@ fn route_policy_compare_and_set_and_stored_only() {
         f.service.set_link_mtu(f.link, 1400).unwrap();
         assert_eq!(f.service.commit_admin(plan), Err(Error::StaleGeneration));
         assert_eq!(
-            f.service.route_administration(f.route).unwrap().policy,
+            route_admin(&f.service, f.route).policy,
             disable(Some(1500))
         );
         // Clearing is the empty policy.
@@ -361,7 +367,7 @@ fn route_policy_survives_idle_eviction_without_promotion() {
         assert_eq!(report.snapshot.learned_mtu(), None);
         assert_eq!(report.snapshot.retry_not_before(), 0);
         assert_eq!(report.accepted.unwrap().provenance, EstimateProvenance::Unlearned);
-        assert_eq!(f.service.route_administration(f.route).unwrap().generation, 1);
+        assert_eq!(route_admin(&f.service, f.route).generation, 1);
     }
 }
 
@@ -485,61 +491,14 @@ fn replacement_transfers_policy_only_explicitly() {
             .service
             .replace_route(f.route, route(f.link, default, 0, 3))
             .unwrap();
-        let admin = f.service.route_administration(replaced).unwrap();
+        let admin = route_admin(&f.service, replaced);
         assert_eq!(admin.policy, policy);
         assert_eq!(admin.generation, 1);
-        // Mapped bulk replacement carries it only along the mapping.
-        let narrow = if ipv6 { "2001:db8:1::" } else { "198.51.100.0" };
-        let routes = [route(f.link, narrow, if ipv6 { 48 } else { 24 }, 0), route(f.link, default, 0, 0)];
-        f.service
-            .replace_routes_mapped(&routes, &[(replaced, 1)])
-            .unwrap();
-        let listed: Vec<_> = f.service.route_administrations().collect();
-        assert_eq!(listed.len(), 2);
-        assert_eq!(listed[0].policy, AdminPolicy::default());
-        assert_eq!(listed[1].policy, policy);
-        assert_eq!(listed[1].definition, routes[1]);
-        // Invalid mappings change nothing.
-        let revision = f.service.revision();
-        for carry in [
-            [(listed[1].route, 2)],
-            [(replaced, 0)],
-        ] {
-            assert!(f.service.replace_routes_mapped(&routes, &carry).is_err());
-        }
-        assert_eq!(
-            f.service.replace_routes_mapped(
-                &routes,
-                &[(listed[1].route, 0), (listed[1].route, 1)]
-            ),
-            Err(Error::InvalidArgument)
-        );
-        assert_eq!(f.service.revision(), revision);
-        assert_eq!(f.service.route_administrations().nth(1).unwrap().policy, policy);
-        // Unmapped bulk replacement drops it.
-        f.service.replace_routes(&routes).unwrap();
-        assert!(f
-            .service
-            .route_administrations()
-            .all(|r| r.policy == AdminPolicy::default() && r.generation == 0));
         // Removal followed by an unrelated addition inherits nothing.
-        let id = f.service.route_administrations().nth(1).unwrap().route;
-        let generation = apply(
-            &mut f.service,
-            AdminChange {
-                target: AdminTarget::Route(id),
-                expected: 0,
-                policy,
-            },
-        )
-        .unwrap();
-        assert!(generation > 1);
-        f.service.remove_route(id).unwrap();
+        f.service.remove_route(replaced).unwrap();
         let added = f.service.add_route(route(f.link, default, 0, 9)).unwrap();
-        assert_eq!(
-            f.service.route_administration(added).unwrap().policy,
-            AdminPolicy::default()
-        );
+        assert_eq!(route_admin(&f.service, added).policy, AdminPolicy::default());
+        assert_eq!(route_admin(&f.service, added).generation, 0);
     }
 }
 
@@ -592,7 +551,7 @@ fn family_changing_single_replacement_carries_nothing() {
             .service
             .replace_route(f.route, route(f.link, if ipv6 { "0.0.0.0" } else { "::" }, 0, 0))
             .unwrap();
-        let admin = f.service.route_administration(replaced).unwrap();
+        let admin = route_admin(&f.service, replaced);
         assert_eq!((admin.policy, admin.generation), (AdminPolicy::default(), 0));
         let (_, path) = f.service.acquire(request).unwrap();
         assert_eq!(path.key().route(), replaced);
@@ -613,40 +572,9 @@ fn family_changing_single_replacement_carries_nothing() {
     }
 }
 
-// An explicit mapping onto a route of the other family is invalid input,
-// rejected before routes, generations, revision or policies change.
-#[test]
-fn family_changing_mapped_carry_is_rejected_with_nothing_changed() {
-    for ipv6 in [false, true] {
-        let (mut f, policy, _) = administered_with_other_family(ipv6, if ipv6 { 1300 } else { 576 });
-        let routes = [route(f.link, if ipv6 { "0.0.0.0" } else { "::" }, 0, 0)];
-        let revision = f.service.revision();
-        let admin_revision = f.service.admin_revision();
-        let before: Vec<_> = f.service.route_administrations().collect();
-        assert_eq!(
-            f.service.replace_routes_mapped(&routes, &[(f.route, 0)]),
-            Err(Error::InvalidArgument)
-        );
-        assert_eq!(f.service.revision(), revision);
-        assert_eq!(f.service.admin_revision(), admin_revision);
-        assert_eq!(f.service.route_administrations().collect::<Vec<_>>(), before);
-        assert_eq!(f.service.route_administration(f.route).unwrap().policy, policy);
-        let (_, path) = f.service.acquire(f.request).unwrap();
-        assert_eq!(path.key().route(), f.route);
-        assert_eq!(path.pmtu_estimate(), Ok(if ipv6 { 1300 } else { 576 }));
-        assert_eq!(path.retry_not_before(), 700);
-        // Unmapped, the same replacement succeeds and drops the record.
-        f.service.replace_routes(&routes).unwrap();
-        assert!(f
-            .service
-            .route_administrations()
-            .all(|r| r.policy == AdminPolicy::default() && r.generation == 0));
-    }
-}
-
-// A same-family replacement onto a smaller link keeps the record, single
-// and mapped: the carried value caps nothing above the new first hop, so a
-// path through the replacement has budget min(first hop, value).
+// A same-family replacement onto a smaller link keeps the record: the carried
+// value caps nothing above the new first hop, so a path through the
+// replacement has budget min(first hop, value).
 #[test]
 fn same_family_replacement_onto_a_smaller_link_keeps_the_policy() {
     for ipv6 in [false, true] {
@@ -677,21 +605,12 @@ fn same_family_replacement_onto_a_smaller_link_keeps_the_policy() {
                 .service
                 .replace_route(f.route, route(small, default, 0, 0))
                 .unwrap();
-            assert_eq!(f.service.route_administration(replaced).unwrap().policy, policy);
-            let (client, path) = f.service.acquire(f.request).unwrap();
+            assert_eq!(route_admin(&f.service, replaced).policy, policy);
+            let (_, path) = f.service.acquire(f.request).unwrap();
             assert_eq!(path.first_hop_mtu(), 1400);
             assert_eq!(path.administrative_estimate(), Some(value));
             assert_eq!(path.ip_packet_budget(), Ok(1400.min(value)));
             assert_eq!(path.retry_not_before(), 700);
-            f.service.release(client).unwrap();
-            f.service
-                .replace_routes_mapped(&[route(small, default, 0, 1)], &[(replaced, 0)])
-                .unwrap();
-            let mapped = f.service.route_administrations().next().unwrap();
-            assert_eq!(mapped.policy, policy);
-            let (_, path) = f.service.acquire(f.request).unwrap();
-            assert_eq!(path.key().route(), mapped.route);
-            assert_eq!(path.ip_packet_budget(), Ok(1400.min(value)));
         }
     }
 }
@@ -776,7 +695,7 @@ fn downward_route_restriction_reaches_every_current_path_of_the_route_only() {
 // (a restriction advances the path's negative revision).
 fn set_estimate(f: &mut Fixture, estimate: Option<u32>, now: u64) -> bool {
     let target = AdminTarget::Route(f.route);
-    let expected = f.service.route_administration(f.route).unwrap().generation;
+    let expected = route_admin(&f.service, f.route).generation;
     let negative = |f: &Fixture| {
         f.service
             .path_administrations()
@@ -978,8 +897,10 @@ fn downward_then_eviction_keeps_the_restriction_until_cleared() {
         assert_eq!(cleared.ip_packet_budget(), Ok(1500));
         assert_eq!(cleared.retry_not_before(), 700);
         f.service.release(client).unwrap();
-        f.service
-            .replace_routes(&[route(f.link, default, 0, 0)])
+        f.service.remove_route(f.route).unwrap();
+        f.route = f
+            .service
+            .add_route(route(f.link, default, 0, 0))
             .unwrap();
         let (_, dropped) = f.service.acquire(f.request).unwrap();
         assert_eq!(dropped.administrative_restriction(), None);
@@ -1138,7 +1059,7 @@ fn disabled_ipv4_route_sending_limit_follows_the_next_hop_and_owner_value() {
             assert_eq!(before.ip_packet_budget(), Ok(1500));
             assert!(!before.clears_dont_fragment());
             let set = |f: &mut Fixture, policy: AdminPolicy| {
-                let expected = f.service.route_administration(route).unwrap().generation;
+                let expected = route_admin(&f.service, route).generation;
                 apply(
                     &mut f.service,
                     AdminChange {

@@ -158,8 +158,12 @@ fn positive_confirmation_acceptance_and_rejection_matrix() {
         assert_eq!(raised.retry_not_before(), 600);
         assert!(raised.version() > learned.version());
         assert_eq!(
-            f.service.dirty_clients().collect::<Vec<_>>(),
-            vec![f.shared[0], f.shared[1]]
+            (
+                f.service.is_dirty(f.shared[0]),
+                f.service.is_dirty(f.shared[1]),
+                f.service.is_dirty(f.isolated),
+            ),
+            (Ok(true), Ok(true), Ok(false))
         );
         assert_eq!(f.service.snapshot(f.isolated), Ok(before.1[2].0));
         f.clean_all();
@@ -215,8 +219,12 @@ fn fresh_unchanged_report_blocks_growth_selected_before_it() {
         assert_eq!(held.retry_not_before(), 1700);
         assert!(held.version() > before.version());
         assert_eq!(
-            f.service.dirty_clients().collect::<Vec<_>>(),
-            vec![f.shared[0], f.shared[1]]
+            (
+                f.service.is_dirty(f.shared[0]),
+                f.service.is_dirty(f.shared[1]),
+                f.service.is_dirty(f.isolated),
+            ),
+            (Ok(true), Ok(true), Ok(false))
         );
         f.clean_all();
         // Delivery of the earlier selection proves nothing, even after the

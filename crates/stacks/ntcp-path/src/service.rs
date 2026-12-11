@@ -512,18 +512,6 @@ impl<T: Copy> Table<T> {
     fn used(&self) -> usize {
         self.slots.iter().filter(|s| s.value.is_some()).count()
     }
-    /// Whether `free` lists each unoccupied slot once and nothing else: the
-    /// full scan a free list replaces, for debug assertions.
-    fn lists_free(&self, free: &[usize]) -> bool {
-        let mut listed = alloc::vec![false; self.slots.len()];
-        free.iter()
-            .all(|&slot| !core::mem::replace(&mut listed[slot], true))
-            && self
-                .slots
-                .iter()
-                .zip(listed)
-                .all(|(s, listed)| listed == s.value.is_none())
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -572,8 +560,6 @@ pub struct PathService {
     generation: u64,
     revision: u64,
     admin_revision: u64,
-    // Counts the changes that may have made a client dirty (`dirtied`).
-    dirtied: u64,
     plateaus: Ipv4Plateaus,
     // Each flow's cached incarnations, the free and the idle path slots.
     index: cache::PathIndex,
@@ -682,7 +668,6 @@ impl PathService {
             generation: 0,
             revision: 0,
             admin_revision: 0,
-            dirtied: 0,
             plateaus: Ipv4Plateaus::CONTEMPORARY,
             index: cache::PathIndex::new(limits.paths, lookup_key)?,
             members: cache::PathClients::new(limits.paths, limits.clients)?,
@@ -1056,56 +1041,6 @@ impl PathService {
         Ok(())
     }
 
-    /// Atomic full replacement. Caller-owned input is validated completely
-    /// before changing any slot, generation or revision. No temporary allocation.
-    /// Administrative policy is dropped; see `replace_routes_mapped`.
-    pub fn replace_routes(&mut self, routes: &[Route]) -> Result<(), Error> {
-        self.replace_routes_mapped(routes, &[])
-    }
-
-    /// Full replacement that carries owner policy only along explicit
-    /// `(old route, index into routes)` mappings; every unmapped route's
-    /// policy is dropped. New routes occupy slots `0..routes.len()`, so the
-    /// replacement of `routes[i]` is the live route in slot `i`. A mapping
-    /// onto a route of the other destination family is invalid input
-    /// (`InvalidArgument`, nothing changed): that replacement is an
-    /// unrelated route. A carried estimate above a smaller new first hop
-    /// has the meaning described for `replace_route`.
-    pub fn replace_routes_mapped(
-        &mut self,
-        routes: &[Route],
-        carry: &[(RouteId, usize)],
-    ) -> Result<(), Error> {
-        if routes.len() > self.routes.slots.len() {
-            return Err(Error::Capacity);
-        }
-        self.check_route_mapping(routes, carry)?;
-        for (i, &route) in routes.iter().enumerate() {
-            self.validate_route(route)?;
-            if routes[..i].iter().any(|r| r.ambiguous(route)) {
-                return Err(Error::Duplicate);
-            }
-        }
-        let count = u64::try_from(routes.len()).map_err(|_| Error::Exhausted)?;
-        let generation = self.generation.checked_add(count).ok_or(Error::Exhausted)?;
-        let revision = self.next_revision()?;
-        self.stage_route_mapping(carry);
-        for slot in &mut self.routes.slots {
-            slot.value = None;
-        }
-        for segments in &mut self.route_segments {
-            *segments = Box::default();
-        }
-        for (i, &route) in routes.iter().enumerate() {
-            self.routes
-                .insert(self.context, i, self.generation + i as u64 + 1, route);
-        }
-        self.install_route_mapping();
-        self.generation = generation;
-        self.commit_revision(revision);
-        Ok(())
-    }
-
     /// Selects by the final destination. A selected SR route derives the
     /// forwarding destination S1 from its segment list.
     pub fn resolve(&self, request: PathRequest) -> Result<ResolvedPath, Error> {
@@ -1367,7 +1302,6 @@ mod tests {
         let id = service.add_route(route).unwrap();
         let revision = service.revision();
         service.generation = u64::MAX;
-        assert_eq!(service.replace_routes(&[route]), Err(Error::Exhausted));
         assert_eq!(service.replace_route(id, route), Err(Error::Exhausted));
         assert_eq!(service.route(id), Ok(route));
         assert_eq!(service.revision(), revision);

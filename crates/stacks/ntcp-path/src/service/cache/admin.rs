@@ -228,8 +228,6 @@ pub(in crate::service) struct RouteAdmin {
     // evidence is the incarnation's own, never route-wide; clearing the
     // route's estimate drops it (the owner withdrew the value).
     pub(super) restriction: Option<u32>,
-    // Preallocated staging for mapped bulk replacement (no allocation).
-    staged: Option<(AdminPolicy, u64, u64, Option<u32>)>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -247,7 +245,10 @@ impl PathService {
         .then_some(record)
     }
 
-    pub fn route_administration(&self, route: RouteId) -> Result<RouteAdministration, Error> {
+    pub(in crate::service) fn route_administration(
+        &self,
+        route: RouteId,
+    ) -> Result<RouteAdministration, Error> {
         let definition = self.route(route)?;
         let record = self.route_admin(route).unwrap_or_default();
         Ok(RouteAdministration {
@@ -499,7 +500,6 @@ impl PathService {
                     generation: plan.generation,
                     hold: old.hold.max(plan.restriction.unwrap_or(0)),
                     restriction: retained,
-                    staged: None,
                 };
             }
             AdminTarget::Path(path) => {
@@ -598,66 +598,12 @@ impl PathService {
         };
     }
 
-    // Validate a bulk mapping read-only: old routes live and distinct,
-    // new indices in range and distinct, and each new route of the old
-    // route's destination family (a cross-family carry is invalid input:
-    // that replacement is an unrelated route). Allocation-free.
-    pub(in crate::service) fn check_route_mapping(
-        &self,
-        routes: &[Route],
-        carry: &[(RouteId, usize)],
-    ) -> Result<(), Error> {
-        for (i, &(old, new)) in carry.iter().enumerate() {
-            let previous = self.route(old)?;
-            if routes.get(new).is_none_or(|route| {
-                route.destination.network.is_ipv4() != previous.destination.network.is_ipv4()
-            })
-                || carry[..i]
-                    .iter()
-                    .any(|&(o, n)| o.0.slot == old.0.slot || n == new)
-            {
-                return Err(Error::InvalidArgument);
-            }
-        }
-        Ok(())
-    }
-
-    // Stage mapped policies before the route table is rewritten, then
-    // install them on the new generations; every unmapped record is dropped.
-    pub(in crate::service) fn stage_route_mapping(&mut self, carry: &[(RouteId, usize)]) {
-        for &(old, new) in carry {
-            let record = self.route_admin(old).unwrap_or_default();
-            self.route_admin[new].staged = Some((
-                record.policy,
-                record.generation,
-                record.hold,
-                record.restriction,
-            ));
-        }
-    }
-
     // Record that a path was installed through `route` under the restriction
     // `imposed` (preallocated record, infallible).
     pub(in crate::service) fn retain_route_restriction(&mut self, route: RouteId, imposed: u32) {
         if let Some(mut record) = self.route_admin(route) {
             record.restriction = lower(record.restriction, Some(imposed));
             self.route_admin[route.0.slot] = record;
-        }
-    }
-    pub(in crate::service) fn install_route_mapping(&mut self) {
-        for (slot, record) in self.route_admin.iter_mut().enumerate() {
-            let staged = record.staged.take();
-            *record = match (staged, self.routes.slots[slot].value) {
-                (Some((policy, generation, hold, restriction)), Some(_)) => RouteAdmin {
-                    route_generation: self.routes.slots[slot].generation.get(),
-                    policy,
-                    generation,
-                    hold,
-                    restriction,
-                    staged: None,
-                },
-                _ => RouteAdmin::default(),
-            };
         }
     }
 }

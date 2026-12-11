@@ -91,16 +91,14 @@ fn source_route_first_hop_and_final_peer_both_qualify_the_same_canonical_path() 
     };
     assert_eq!(service.resolve(request), Err(Error::NoRoute));
     let hop = address("192.0.2.254");
-    let (a, first) = service.acquire_via(request, hop).unwrap();
-    let (b, second) = service
-        .acquire_via(
-            PathRequest {
-                destination: address("203.0.113.8"),
-                ..request
-            },
-            hop,
-        )
-        .unwrap();
+    let resolved = service.resolve_via(request, hop).unwrap();
+    let (a, first) = service.acquire_resolved(request, hop, resolved).unwrap();
+    let req_b = PathRequest {
+        destination: address("203.0.113.8"),
+        ..request
+    };
+    let resolved_b = service.resolve_via(req_b, hop).unwrap();
+    let (b, second) = service.acquire_resolved(req_b, hop, resolved_b).unwrap();
     assert_ne!(first.path(), second.path());
     assert_eq!(first.key().destination(), request.destination);
     assert_eq!(first.key().forwarding_destination(), hop);
@@ -116,6 +114,6 @@ fn source_route_first_hop_and_final_peer_both_qualify_the_same_canonical_path() 
     );
     service.remove_route(route).unwrap();
     assert!(service.validate_selection(first.key()).is_err());
-    assert!(service.rebind_via(a, request, hop).is_err());
+    assert!(service.rebind_resolved(a, request, hop, resolved).is_err());
     assert!(service.is_dirty(a).unwrap());
 }

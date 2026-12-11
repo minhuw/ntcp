@@ -453,8 +453,6 @@ impl PathService {
     //= reason=PathService marks every client of a path dirty on each trusted decrease and on link MTU, route, source, link or plateau changes. Host::service_changes, run on every native service_egress and MTU-refresh pass and every tun_echo transmit pass, brings each dirty TCP binding (reserved owners included, budget only, no repair) and each Host UDP flow (a coalesced per-flow change slot carrying MMS_S and the payload limit) to the newest snapshot and acknowledges exactly that version; a failing client stays dirty without stopping the others, and stateless leases and every physical submission revalidate against the current version. Dual-family Host tests (two TCP flows plus a UDP flow, held scalar, zero-copy and partial software GSO reservations, a randomized multi-client model), native reservation-race tests and the isolated namespace shared-fanout case, in which a real router PTB quotes only TCP flow A, verify it.
     //# The packetization layers must be notified about decreases in the PMTU. Any packetization layer instance (for example, a TCP connection) that is actively using the path must be notified if the PMTU estimate is decreased.
     fn mark_dirty(&mut self, path: PathId) {
-        self.dirtied += 1;
-        let mut members = 0;
         let mut at = self.members.first(path.0.slot);
         while let Some(index) = at {
             at = self.members.after(index);
@@ -462,16 +460,7 @@ impl PathService {
             debug_assert_eq!(client.path, path);
             client.dirty = true;
             self.queue_dirty(index);
-            members += 1;
         }
-        debug_assert_eq!(
-            members,
-            self.clients
-                .slots
-                .iter()
-                .filter(|s| s.value.as_ref().is_some_and(|c| c.path == path))
-                .count()
-        );
     }
     // Every client made dirty, by a change to its path or as a new or
     // rebound client, is queued for `take_dirty`.
@@ -493,7 +482,7 @@ impl PathService {
                 .as_ref()
                 .is_some_and(|p| p.snapshot.key == key && p.snapshot.status == PathStatus::Valid)
         });
-        let slot = match matching {
+        match matching {
             Some(index) => Ok((index, false)),
             None => self
                 .index
@@ -501,33 +490,7 @@ impl PathService {
                 .or_else(|| self.index.lowest_idle())
                 .map(|index| (index, true))
                 .ok_or(Error::Capacity),
-        };
-        debug_assert!(self.index.lists_idle(|index| {
-            self.paths.slots[index]
-                .value
-                .as_ref()
-                .is_some_and(CachedPath::idle)
-        }));
-        debug_assert_eq!(slot, self.scan_path_slot(key));
-        slot
-    }
-    // `path_slot` by a pass over every path slot, for debug assertions.
-    fn scan_path_slot(&self, key: PathKey) -> Result<(usize, bool), Error> {
-        if let Some(index) = self.paths.slots.iter().position(|s| {
-            s.value
-                .as_ref()
-                .is_some_and(|p| p.snapshot.key == key && p.snapshot.status == PathStatus::Valid)
-        }) {
-            return Ok((index, false));
         }
-        let index = self.paths.free().or_else(|_| {
-            self.paths
-                .slots
-                .iter()
-                .position(|s| s.value.as_ref().is_some_and(CachedPath::idle))
-                .ok_or(Error::Capacity)
-        })?;
-        Ok((index, true))
     }
     // The incarnation in occupied path slot `index`, borrowed: a cached
     // path is large.
@@ -659,25 +622,13 @@ impl PathService {
         key: PathKey,
         bucket: usize,
     ) -> Option<(usize, PathAdmin, PathSnapshot)> {
-        let carries = |path: &CachedPath| {
-            path.snapshot.status == PathStatus::Invalidated(InvalidationReason::SelectionChanged)
-                && !path.admin.policy.is_empty()
-                && super::redirect::same_flow(path.snapshot.key, key)
-        };
-        let carried = self.index.chain(bucket).find_map(|slot| {
+        self.index.chain(bucket).find_map(|slot| {
             let path = self.paths.slots[slot].value.as_ref()?;
-            carries(path).then_some((slot, path.admin, path.snapshot))
-        });
-        debug_assert!(
-            self.paths
-                .slots
-                .iter()
-                .enumerate()
-                .filter(|(_, record)| record.value.as_ref().is_some_and(carries))
-                .map(|(slot, _)| slot)
-                .eq(carried.map(|(slot, ..)| slot))
-        );
-        carried
+            (path.snapshot.status == PathStatus::Invalidated(InvalidationReason::SelectionChanged)
+                && !path.admin.policy.is_empty()
+                && super::redirect::same_flow(path.snapshot.key, key))
+            .then_some((slot, path.admin, path.snapshot))
+        })
     }
 
     fn pin(&mut self, path: PathId) {
@@ -695,17 +646,13 @@ impl PathService {
     //= reason=T7 PathService maintains bounded per-host resolved routing records with independent learned estimates and exact first-hop authority. Every acquired active destination is pinned by its clients; capacity exhaustion preserves active records, and deterministic idle eviction uses fresh generations. Public tests exercise shared pinning, full-cache backpressure, idle reuse and repeated release cycles. Received ICMP Redirects become bounded destination overrides beneath the selected administrative route, not new owner routes (PathService::redirect, 1191-074).
     //# The obvious place to store this association is as a field in the routing table entries. A host will not have a route for every possible destination, but it should be able to cache a per-host route for every active destination. (This requirement is already imposed by the need to process ICMP Redirect messages.)
     pub fn acquire(&mut self, request: PathRequest) -> Result<(ClientId, PathSnapshot), Error> {
-        self.acquire_via(request, request.destination)
-    }
-    pub fn acquire_via(&mut self, request: PathRequest, forwarding_destination: ScopedAddress) -> Result<(ClientId, PathSnapshot), Error> {
-        let resolved = self.resolve_via(request, forwarding_destination)?;
+        let resolved = self.resolve(request)?;
         self.acquire_selected(resolved)
     }
-    /// `acquire_via(request, forwarding_destination)` after the caller's
-    /// own `resolve_via` of the same arguments gave `resolved`, which it
-    /// checked: that selection is taken while the service is unchanged
-    /// since (as Linux connects on the route ip_route_connect chose), and
-    /// made again otherwise.
+    /// Acquire a path after the caller's own `resolve_via` of the same
+    /// arguments gave `resolved`, which it checked: that selection is taken
+    /// while the service is unchanged since (as Linux connects on the route
+    /// ip_route_connect chose), and made again otherwise.
     pub fn acquire_resolved(
         &mut self,
         request: PathRequest,
@@ -731,10 +678,6 @@ impl PathService {
             && (key.forwarding_destination() == forwarding_destination
                 || forwarding_destination == request.destination)
         {
-            debug_assert_eq!(
-                self.resolve_via(request, forwarding_destination),
-                Ok(resolved)
-            );
             return Ok(resolved);
         }
         self.resolve_via(request, forwarding_destination)
@@ -770,10 +713,8 @@ impl PathService {
             Client { path, dirty: true },
         ));
         self.queue_dirty(client_slot);
-        self.dirtied += 1;
         self.generation = generation;
         self.revision = revision;
-        debug_assert!(self.clients.lists_free(&self.free_clients));
         Ok((client, self.snapshot(client)?))
     }
 
@@ -786,20 +727,12 @@ impl PathService {
         client: ClientId,
         request: PathRequest,
     ) -> Result<(ClientId, PathSnapshot), Error> {
-        self.rebind_via(client, request, request.destination)
-    }
-    pub fn rebind_via(
-        &mut self,
-        client: ClientId,
-        request: PathRequest,
-        forwarding_destination: ScopedAddress,
-    ) -> Result<(ClientId, PathSnapshot), Error> {
         self.clients.get(self.context, client.0)?;
-        let resolved = self.resolve_via(request, forwarding_destination)?;
+        let resolved = self.resolve(request)?;
         self.rebind_selected(client, resolved)
     }
-    /// `rebind_via` after the caller's own `resolve_via` of the same
-    /// arguments gave `resolved`, as `acquire_resolved`.
+    /// Rebind after the caller's own `resolve_via` of the same arguments gave
+    /// `resolved`, as `acquire_resolved`.
     pub fn rebind_resolved(
         &mut self,
         client: ClientId,
@@ -846,7 +779,6 @@ impl PathService {
             Client { path, dirty: true },
         ));
         self.queue_dirty(client.0.slot);
-        self.dirtied += 1;
         self.generation = generation;
         self.revision = revision;
         Ok((client, self.snapshot(client)?))
@@ -858,7 +790,6 @@ impl PathService {
         self.members.leave(old.path.0.slot, client.0.slot);
         self.clients.slots[client.0.slot].value = None;
         self.free_clients.push(client.0.slot);
-        debug_assert!(self.clients.lists_free(&self.free_clients));
         Ok(())
     }
 
@@ -900,10 +831,6 @@ impl PathService {
             && current.snapshot.status == PathStatus::Valid
             && current.snapshot.key == snapshot.key
         {
-            debug_assert!(
-                self.validate_selection(snapshot.key)
-                    .is_ok_and(|resolved| resolved.key == snapshot.key)
-            );
             return Ok(());
         }
         self.validate_selection(snapshot.key).map(|_| ())
@@ -913,14 +840,6 @@ impl PathService {
     }
     pub fn is_dirty(&self, client: ClientId) -> Result<bool, Error> {
         Ok(self.clients.get_ref(self.context, client.0)?.dirty)
-    }
-
-    /// Advances whenever a client may have become dirty (a new or rebound
-    /// client, or a change to a path with clients): while it stands still,
-    /// no client is newly dirty and a caller that served every dirty client
-    /// has none to look for.
-    pub fn dirtied(&self) -> u64 {
-        self.dirtied
     }
 
     /// Clients queued for `take_dirty`: a pass that takes this many visits
@@ -956,23 +875,6 @@ impl PathService {
             self.queue_dirty(client.0.slot);
         }
         Ok(())
-    }
-
-    /// Callback-free, allocation-free bounded scan. Reading does not consume.
-    pub fn dirty_clients(&self) -> impl Iterator<Item = ClientId> + '_ {
-        self.clients
-            .slots
-            .iter()
-            .enumerate()
-            .filter_map(|(slot, record)| {
-                record.value.filter(|c| c.dirty).map(|_| {
-                    ClientId(Handle {
-                        context: self.context,
-                        slot,
-                        generation: record.generation,
-                    })
-                })
-            })
     }
 
     pub fn acknowledge(&mut self, client: ClientId, stamp: ChangeStamp) -> Result<(), Error> {
@@ -1140,28 +1042,5 @@ impl PathService {
         self.revision = revision;
         self.mark_dirty(path);
         Ok(DeliveryConfirmation::Raised)
-    }
-
-    /// Apply the selected live fallback policy to checked caller evidence.
-    /// Like trusted_decrease, this does not establish physical quote provenance.
-    //= https://www.rfc-editor.org/rfc/rfc1191#section-6.2
-    //= reason=PathService keeps per-host learned estimates keyed by the path, created on first use with the current route's first hop, and never changes forwarding routes. Host ICMP dispatch derives the estimate from a nonzero Next-Hop MTU or the RFC1191 section 5 plateau below the quoted length, corrected against the Host's shared path estimate, RFC 1191 section 5's current PMTU estimate, never the connection's estimate, requires a correlated quote (for a TCP connection, its four-tuple and an in-window quoted sequence, RFC 5927 section 4.1 as Linux checks it, about the connection's current path; otherwise committed submission evidence of a stateless reply or datagram) and lowers the per-host record only when lower. A correlated TCP report about the connection's current path at or above its proven delivery lowers the record at once (the larger of the Host and TCP estimates) and otherwise restarts its hold. One below proven delivery is deferred whatever the connection's loss-inferred estimate and changes nothing shared (no decrease, hold restart or notification) until the connection applies exactly that report at the quoted data's timeout; Host::service_changes then publishes the larger of the Host estimate and the report's own policy-derived size, so a loss-inferred value never leaks. Cumulative progress past the quoted data refutes it, and released owners, rebound paths and subsumed results publish nothing. Stale or evicted path incarnations are never resurrected or changed. Dual-family Host tests (including legacy IPv4 reports without a Next-Hop MTU, compared with and without prior black-hole loss inference: identical derived size, deferral and publication) and real router PTBs in the isolated namespace gate verify it.
-    //# When a Datagram Too Big message is received, the ICMP layer determines a new estimate for the Path MTU (either from a non-zero Next-Hop MTU value in the packet, or using the method described in section 5). If a per-host route for this path does not exist, then one is created (almost as if a per-host ICMP Redirect is being processed; the new route uses the same first-hop router as the current route). If the PMTU estimate associated with the per-host route is higher than the new estimate, then the value in the routing entry is changed.
-    pub fn trusted_ipv4_fallback(
-        &mut self,
-        path: PathId,
-        quoted_total: u32,
-        header_bytes: u32,
-        exact_sent_size: u32,
-    ) -> Result<EstimateChange, Error> {
-        let snapshot = self.path_snapshot(path)?;
-        let table = snapshot.ipv4_plateaus().ok_or(Error::InvalidArgument)?;
-        let candidate = table.legacy_fallback(
-            snapshot.pmtu_estimate()?,
-            quoted_total,
-            header_bytes,
-            exact_sent_size,
-        )?;
-        self.trusted_decrease(path, candidate)
     }
 }

@@ -113,7 +113,7 @@ fn independent_clients_share_network_decreases_and_coalesce_without_consuming_re
         assert_eq!(read_n.learned_mtu(), Some(1492));
         assert_eq!(read_n.mms_s(), Ok(if ipv6 { 1452 } else { 1472 }));
         assert_eq!(service.snapshot(b), Ok(read_n));
-        assert_eq!(service.dirty_clients().collect::<Vec<_>>(), vec![a, b]);
+        assert_eq!((service.is_dirty(a), service.is_dirty(b)), (Ok(true), Ok(true)));
         // Read N, accept another older-version submission's network decrease,
         // then ack N. Neither consumer can erase N+1 with its old read.
         assert_eq!(
@@ -124,7 +124,7 @@ fn independent_clients_share_network_decreases_and_coalesce_without_consuming_re
         assert!(service.is_dirty(a).unwrap());
         let newest = clean(&mut service, a);
         assert_eq!(newest.learned_mtu(), Some(1460));
-        assert_eq!(service.dirty_clients().collect::<Vec<_>>(), vec![b]);
+        assert_eq!((service.is_dirty(a), service.is_dirty(b)), (Ok(false), Ok(true)));
         service.acknowledge(b, read_n.stamp()).unwrap();
         assert!(service.is_dirty(b).unwrap());
         clean(&mut service, b);
@@ -149,7 +149,7 @@ fn independent_clients_share_network_decreases_and_coalesce_without_consuming_re
             (service.revision(), service.usage(), service.snapshot(a)),
             state
         );
-        assert_eq!(service.dirty_clients().count(), 0);
+        assert_eq!((service.is_dirty(a), service.is_dirty(b)), (Ok(false), Ok(false)));
         assert_eq!(service.link(link).unwrap().mtu, 9001);
         assert_eq!(service.route(parent), Ok(parent_before));
         // Per-host learning never changes network/default forwarding entries.
@@ -217,8 +217,8 @@ fn cached_estimates_are_isolated_by_source_dscp_destination_and_ecn_is_excluded(
 //# PMTU estimates may disappear from the routing table if the per-host routes are removed; this can happen in response to an ICMP Redirect message, or because certain routing-table daemons delete old routes after several minutes. Also, on a multi-homed host a topology change may result in the use of a different source interface. When this happens, if the packetization layer is not notified then it may continue to use a cached PMTU value that is now too small. One solution is to notify the packetization layer of a possible PMTU change whenever a Redirect message causes a route change, and whenever a route is simply deleted from the routing table.
 fn every_route_mutation_reconsiders_pinned_paths_including_live_shadowed_routes() {
     // add more-specific; add cheaper; replace alternative to cheaper; replace
-    // chosen route; remove chosen route; replace whole table (even same text).
-    for operation in 0..6 {
+    // chosen route; remove chosen route.
+    for operation in 0..5 {
         let (mut service, link, parent, req) = setup(4, 4, false, 9001);
         let b = service.register_link(InterfaceKey(2), 1500).unwrap();
         let alternate = service.add_route(route(b, "0.0.0.0", 0, 200)).unwrap();
@@ -260,11 +260,6 @@ fn every_route_mutation_reconsiders_pinned_paths_including_live_shadowed_routes(
             }
             4 => {
                 service.remove_route(parent).unwrap();
-            }
-            5 => {
-                service
-                    .replace_routes(&[route(b, "0.0.0.0", 0, 100)])
-                    .unwrap();
             }
             _ => unreachable!(),
         }
@@ -331,13 +326,13 @@ fn invalidation_is_sticky_even_when_the_original_default_becomes_best_again() {
 fn source_ownership_and_link_deletion_only_revoke_lost_authority() {
     for ipv6 in [false, true] {
         for remove_link in [false, true] {
-            let (mut service, a, _, req) = setup(6, 6, ipv6, 1500);
+            let (mut service, a, parent, req) = setup(6, 6, ipv6, 1500);
             let b = service.register_link(InterfaceKey(2), 9001).unwrap();
             let address = service.source_address(req.source).unwrap();
             assert_eq!(service.register_source(address, b), Ok(req.source));
             // Route egress b is independent from ownership a/b for global IPs.
             service
-                .replace_routes(&[route(b, if ipv6 { "::" } else { "0.0.0.0" }, 0, 0)])
+                .replace_route(parent, route(b, if ipv6 { "::" } else { "0.0.0.0" }, 0, 0))
                 .unwrap();
             let unrelated_source = service.register_source(super_address(ipv6), b).unwrap();
             let (client, initial) = service.acquire(req).unwrap();
@@ -490,7 +485,6 @@ fn initial_nondecreasing_feedback_preserves_unlearned_state_and_administrative_g
                         assert_eq!(service.snapshot(client), Ok(before));
                         assert_eq!(service.is_dirty(client), Ok(false));
                     }
-                    assert_eq!(service.dirty_clients().count(), 0);
                 }
                 // Feedback that never lowered the estimate must not cap growth.
                 service.set_link_mtu(link, 100_001).unwrap();
@@ -499,7 +493,7 @@ fn initial_nondecreasing_feedback_preserves_unlearned_state_and_administrative_g
                 assert_eq!(grown.learned_mtu(), None);
                 assert_eq!(grown.ip_packet_budget(), Ok(wire_ceiling));
                 assert_eq!(service.snapshot(b), Ok(grown));
-                assert_eq!(service.dirty_clients().collect::<Vec<_>>(), vec![a, b]);
+                assert_eq!((service.is_dirty(a), service.is_dirty(b)), (Ok(true), Ok(true)));
                 // The newly exposed budget can subsequently be lowered.
                 assert_eq!(
                     service.trusted_decrease(initial.path(), 9001),
@@ -546,7 +540,7 @@ fn older_submission_feedback_during_link_reduction_retains_the_lower_network_cei
             assert_eq!(learned.ip_packet_budget(), Ok(1280));
             assert!(learned.version() > masked.version());
             assert_eq!(service.snapshot(b), Ok(learned));
-            assert_eq!(service.dirty_clients().collect::<Vec<_>>(), vec![a, b]);
+            assert_eq!((service.is_dirty(a), service.is_dirty(b)), (Ok(true), Ok(true)));
             for client in [a, b] {
                 service.acknowledge(client, masked.stamp()).unwrap();
                 assert!(service.is_dirty(client).unwrap());
@@ -561,7 +555,7 @@ fn older_submission_feedback_during_link_reduction_retains_the_lower_network_cei
             }
             assert_eq!(service.revision(), revision);
             assert_eq!(service.snapshot(a), Ok(learned));
-            assert_eq!(service.dirty_clients().count(), 0);
+            assert_eq!((service.is_dirty(a), service.is_dirty(b)), (Ok(false), Ok(false)));
 
             service.set_link_mtu(link, 1500).unwrap();
             let grown = service.snapshot(a).unwrap();
@@ -573,7 +567,7 @@ fn older_submission_feedback_during_link_reduction_retains_the_lower_network_cei
             assert_eq!(grown.ip_packet_budget(), Ok(1300));
             assert!(grown.version() > learned.version());
             assert_eq!(service.snapshot(b), Ok(grown));
-            assert_eq!(service.dirty_clients().collect::<Vec<_>>(), vec![a, b]);
+            assert_eq!((service.is_dirty(a), service.is_dirty(b)), (Ok(true), Ok(true)));
             assert_eq!(service.usage(), usage);
             assert_eq!(service.path_pins(submitted.path()), Ok(2));
             assert_eq!(service.route(parent), Ok(parent_before));
@@ -996,18 +990,23 @@ fn live_policy_replacement_notifies_ipv4_only_and_preserves_all_learned_estimate
         let revision = service.revision();
         service.set_ipv4_plateaus(table).unwrap();
         assert_eq!(service.revision(), revision);
-        assert_eq!(service.dirty_clients().count(), 0);
+        for client in [a, b, other] {
+            assert!(!service.is_dirty(client).unwrap());
+        }
     }
+    let snap = service.path_snapshot(initial.path()).unwrap();
+    let candidate = snap
+        .ipv4_plateaus()
+        .unwrap()
+        .legacy_fallback(snap.pmtu_estimate().unwrap(), 1500, 20, 1500)
+        .unwrap();
     assert_eq!(
-        service.trusted_ipv4_fallback(initial.path(), 1500, 20, 1500),
+        service.trusted_decrease(initial.path(), candidate),
         Ok(EstimateChange::Decreased)
     );
     assert_eq!(service.snapshot(a).unwrap().learned_mtu(), Some(1460));
     assert_eq!(service.snapshot(a), service.snapshot(b));
-    assert_eq!(
-        service.trusted_ipv4_fallback(v6_before.path(), 1500, 20, 1500),
-        Err(Error::InvalidArgument)
-    );
+    assert_eq!(service.path_snapshot(v6_before.path()).unwrap().ipv4_plateaus(), None);
 }
 
 #[test]
@@ -1027,7 +1026,6 @@ fn failed_authority_transactions_preserve_notifications_versions_and_pins() {
     );
     let unrelated = service.register_link(InterfaceKey(2), 1500).unwrap();
     for result in [
-        service.replace_routes(&[definition, definition]),
         service.replace_route(id, invalid_route).map(|_| ()),
         service.remove_source_owner(req.source, unrelated),
     ] {
@@ -1042,10 +1040,6 @@ fn failed_authority_transactions_preserve_notifications_versions_and_pins() {
         service.revision(),
         service.usage(),
         service.snapshot(client),
-    );
-    assert_eq!(
-        service.replace_routes(&[definition, invalid_route]),
-        Err(Error::InvalidArgument)
     );
     assert_eq!(service.set_link_mtu(link, 67), Err(Error::InvalidArgument));
     assert_eq!(

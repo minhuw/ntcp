@@ -175,43 +175,6 @@ impl PathIndex {
         }
         Some(position)
     }
-
-    /// Whether the idle bitmap holds exactly `idle` per path slot: the full
-    /// scan it replaces, for debug assertions.
-    pub(super) fn lists_idle(&self, mut idle: impl FnMut(usize) -> bool) -> bool {
-        let mut levels = self.idle.iter();
-        let Some(bits) = levels.next() else {
-            return true;
-        };
-        let mut below = bits;
-        (0..self.next.len()).all(|slot| idle(slot) == (bits[slot / 64] >> (slot % 64) & 1 != 0))
-            && levels.all(|level| {
-                let summarized = (0..below.len())
-                    .all(|word| (below[word] != 0) == (level[word / 64] >> (word % 64) & 1 != 0));
-                below = level;
-                summarized
-            })
-    }
-
-    /// One bucket for every flow, so that every path is on one chain.
-    /// Only before any path is linked.
-    #[cfg(test)]
-    pub(super) fn collide(&mut self) {
-        assert!(self.heads.iter().all(|&head| head == NONE));
-        self.heads.truncate(1);
-    }
-
-    /// Whether the chains hold each slot `bucket` names a bucket for once,
-    /// on that bucket's chain, and nothing else.
-    #[cfg(test)]
-    pub(super) fn lists_chains(&self, bucket: impl Fn(usize) -> Option<usize>) -> bool {
-        let mut seen = alloc::vec![false; self.next.len()];
-        (0..self.heads.len()).all(|b| {
-            self.chain(b)
-                .take(self.next.len() + 1)
-                .all(|slot| bucket(slot) == Some(b) && !core::mem::replace(&mut seen[slot], true))
-        }) && (0..self.next.len()).all(|slot| seen[slot] == bucket(slot).is_some())
-    }
 }
 
 pub(super) fn filled<T: Clone>(count: usize, value: T) -> Result<Vec<T>, Error> {

@@ -76,16 +76,6 @@ fn every_full_authority_table_failure_preserves_bound_state_and_notification() {
             Err(Error::Capacity)
         );
         assert_eq!(
-            service.replace_routes(&[
-                definition,
-                Route {
-                    metric: 0,
-                    ..definition
-                }
-            ]),
-            Err(Error::Capacity)
-        );
-        assert_eq!(
             (
                 service.revision(),
                 service.usage(),
@@ -125,7 +115,7 @@ fn invalidation_while_a_client_holds_an_old_read_cannot_be_lost_by_either_ack() 
         assert_eq!(service.snapshot(client), Ok(invalidated));
     }
     service.acknowledge(a, invalidated.stamp()).unwrap();
-    assert_eq!(service.dirty_clients().collect::<Vec<_>>(), vec![b]);
+    assert_eq!((service.is_dirty(a), service.is_dirty(b)), (Ok(false), Ok(true)));
     assert_eq!(
         service.snapshot(a).unwrap().mms_s(),
         Err(Error::Invalidated)
@@ -214,8 +204,14 @@ fn live_fallback_descends_to_floor_under_each_runtime_table_without_touching_fir
             let mut steps = 0;
             while current > 68 {
                 let expected = table.next_lower((current - header).min(current));
+                let snap = service.path_snapshot(initial.path()).unwrap();
+                let candidate = snap
+                    .ipv4_plateaus()
+                    .unwrap()
+                    .legacy_fallback(snap.pmtu_estimate().unwrap(), current, header, current)
+                    .unwrap();
                 assert_eq!(
-                    service.trusted_ipv4_fallback(initial.path(), current, header, current),
+                    service.trusted_decrease(initial.path(), candidate),
                     Ok(EstimateChange::Decreased)
                 );
                 let now = service.snapshot(client).unwrap();
@@ -231,8 +227,13 @@ fn live_fallback_descends_to_floor_under_each_runtime_table_without_touching_fir
             }
             let last = service.snapshot(client).unwrap();
             service.acknowledge(client, last.stamp()).unwrap();
+            let candidate = last
+                .ipv4_plateaus()
+                .unwrap()
+                .legacy_fallback(last.pmtu_estimate().unwrap(), 68, header, 68)
+                .unwrap();
             assert_eq!(
-                service.trusted_ipv4_fallback(initial.path(), 68, header, 68),
+                service.trusted_decrease(initial.path(), candidate),
                 Ok(EstimateChange::Unchanged)
             );
             assert_eq!(service.snapshot(client), Ok(last));

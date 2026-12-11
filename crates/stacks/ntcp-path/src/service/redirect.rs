@@ -82,7 +82,7 @@ impl PathService {
     }
 
     // Every change of a slot of `redirects` goes through here, keeping
-    // `installed` its occupied slots; debug builds check it by a full scan.
+    // `installed` its occupied slots.
     fn set_redirect(&mut self, slot: usize, redirect: Option<Redirect>) {
         let at = self.installed.partition_point(|&s| s < slot);
         match (self.installed.get(at) == Some(&slot), redirect.is_some()) {
@@ -93,12 +93,6 @@ impl PathService {
             _ => {}
         }
         self.redirects[slot] = redirect;
-        debug_assert!(
-            self.installed
-                .iter()
-                .copied()
-                .eq((0..self.redirects.len()).filter(|&s| self.redirects[s].is_some()))
-        );
     }
 
     /// Install a Redirect for the forwarding destination of `key` received

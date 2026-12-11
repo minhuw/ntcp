@@ -588,10 +588,6 @@ fn capacity_failures_are_transactional_and_slots_are_reusable() {
         service.add_route(Route { metric: 0, ..route }),
         Err(Error::Capacity)
     );
-    assert_eq!(
-        service.replace_routes(&[route, Route { metric: 0, ..route }]),
-        Err(Error::Capacity)
-    );
     assert_eq!(service.usage(), usage);
     assert_eq!(service.revision(), revision);
     assert_eq!(service.validate_selection(key).unwrap().key(), key);
@@ -716,46 +712,6 @@ fn source_and_owner_limits_are_independent_without_partial_claims() {
     }
 }
 
-#[test]
-fn batch_route_replacement_preflights_all_definitions_and_retires_old_ids() {
-    let mut service = service(16);
-    let link = service.register_link(InterfaceKey(1), 1500).unwrap();
-    let source = service.register_source(address("192.0.2.1"), link).unwrap();
-    let original = route(link, "0.0.0.0", 0);
-    let old = service.add_route(original).unwrap();
-    let key = service
-        .resolve(request(source, "198.51.100.1"))
-        .unwrap()
-        .key();
-    let revision = service.revision();
-    assert_eq!(
-        service.replace_routes(&[original, original]),
-        Err(Error::Duplicate)
-    );
-    assert_eq!(
-        service.replace_routes(&[original, route(link, "::", 0)]),
-        Ok(())
-    );
-    assert_eq!(service.route(old), Err(Error::StaleHandle));
-    assert_eq!(service.validate_selection(key), Err(Error::StaleHandle));
-    assert!(service.revision() > revision);
-    let current = service.resolve(key.request()).unwrap().key();
-    let revision = service.revision();
-    let invalid = Route {
-        next_hop: NextHop::Gateway(address("2001:db8::99")),
-        ..original
-    };
-    assert_eq!(
-        service.replace_routes(&[original, invalid]),
-        Err(Error::InvalidArgument)
-    );
-    assert_eq!(service.revision(), revision);
-    assert_eq!(service.validate_selection(current).unwrap().key(), current);
-    service.replace_routes(&[]).unwrap();
-    assert_eq!(service.usage().routes, 0);
-    assert_eq!(service.resolve(key.request()), Err(Error::NoRoute));
-}
-
 // A caller's own selection is acquired or rebound as made while nothing
 // selection reads changed since, and made again after any change: a
 // shadowing route, a Redirect-free route removal, a new source, a link.
@@ -790,14 +746,13 @@ fn resolved_selections_are_taken_only_while_unchanged() {
         .unwrap();
     let (third, snapshot) = service.acquire_resolved(req, via, elsewhere).unwrap();
     assert_eq!(snapshot.key().destination(), req.destination);
-    // No route now: the stale selection is refused, as `acquire_via` refuses.
+    // Stale source/link now: the stale selection is refused.
     let stale = service.resolve_via(req, via).unwrap();
     service.remove_link(a).unwrap();
     assert_eq!(
         service.acquire_resolved(req, via, stale).map(|_| ()),
-        service.acquire_via(req, via).map(|_| ())
+        Err(Error::StaleHandle)
     );
-    assert!(service.acquire_resolved(req, via, stale).is_err());
     for client in [client, other, third] {
         let _ = service.release(client);
     }
