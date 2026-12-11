@@ -1248,7 +1248,6 @@ fn tso_enabled_network_uses_offer_fresh_for_single_segment_and_tso_for_multi_seg
         let client_aggregates = client_io.aggregates.clone();
 
         let server_io = MockIo::new(PacketLayer::Ethernet, &to_server, &to_client);
-        let server_blocked = server_io.blocked.clone();
 
         let client = Network::new(
             make_cfg(v4_addr(1), CLIENT_MAC, SERVER_MAC),
@@ -1272,7 +1271,6 @@ fn tso_enabled_network_uses_offer_fresh_for_single_segment_and_tso_for_multi_seg
                 server,
                 listener,
                 client_blocked,
-                server_blocked,
                 to_server,
                 peer_addr: SocketAddr::new(v4_addr(2), PORT),
                 now: 0,

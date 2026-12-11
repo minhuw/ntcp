@@ -2667,12 +2667,87 @@ impl<P: PacketIo> Network<P> {
     /// intermediate user-buffer copy on fast-RX / held-frame paths. Stream
     /// cursor, `READABLE` readiness, `Eof`, `EmptyBuffer`, `WouldBlock`,
     /// `ConnectionClosed`, and `InvalidHandle` semantics match [`Self::try_read`].
-    #[inline(never)]
-    fn try_read_frames_fast_path(
+    pub fn try_read_frames(
         &mut self,
         id: ConnId,
         out: &mut [Option<ntcp_io::RxFrame>],
-    ) -> Option<Result<ReadFramesOutcome>> {
+    ) -> Result<ReadFramesOutcome> {
+        let empty = out.is_empty();
+        let (frames, bytes, end, _) = self.read_target(id, FrameReadTarget(out))?;
+        Ok(if frames != 0 {
+            ReadFramesOutcome::Data {
+                frames,
+                bytes,
+                range: TxStreamRange {
+                    start: end - bytes as u64,
+                    end,
+                },
+            }
+        } else if empty {
+            ReadFramesOutcome::EmptyBuffer
+        } else {
+            ReadFramesOutcome::Eof
+        })
+    }
+
+    #[inline(always)]
+    fn read_into<R>(
+        &mut self,
+        id: ConnId,
+        out: &mut [u8],
+        report: impl FnOnce(usize, u64, Option<RxReadTimestamps>) -> R,
+    ) -> Result<R> {
+        let (_, len, end, timestamps) = self.read_target(id, ByteReadTarget(out))?;
+        Ok(report(len, end, timestamps))
+    }
+
+    #[inline(always)]
+    fn read_target<T: NativeReadTarget>(
+        &mut self,
+        id: ConnId,
+        target: T,
+    ) -> Result<(usize, usize, u64, Option<RxReadTimestamps>)> {
+        if self.empty_reader == Some(id) && !target.is_empty() {
+            // The last read held this live stream at the current clock.
+            // Input (fast or ordinary), output, closure and recycling all
+            // invalidate the hint, so the connection has nothing to read.
+            let c = self.connections[id.slot].value.as_mut().unwrap();
+            debug_assert!(!self.stopped && !c.close_requested && !c.abort_requested && !c.released);
+            debug_assert!(
+                self.endpoint
+                    .fast_path_slot_hot(c.core.index() as u32)
+                    .is_some_and(|h| h.fast_ok())
+                    || self
+                        .endpoint
+                        .stream_io(c.core)
+                        .is_ok_and(|s| s.read_available().is_none())
+            );
+            c.pending_events &= !READABLE;
+            c.read_waiting = true;
+            return Err(Error::WouldBlock(BlockReason::Receive));
+        }
+        if self.fast_path.is_some() {
+            self.read_target_fast_enabled(id, target)
+        } else {
+            self.read_target_impl::<false, T>(id, target)
+        }
+    }
+
+    #[inline(never)]
+    fn read_target_fast_enabled<T: NativeReadTarget>(
+        &mut self,
+        id: ConnId,
+        target: T,
+    ) -> Result<(usize, usize, u64, Option<RxReadTimestamps>)> {
+        self.read_target_impl::<true, T>(id, target)
+    }
+
+    #[inline(never)]
+    fn read_target_fast_path<T: NativeReadTarget>(
+        &mut self,
+        id: ConnId,
+        target: &mut T,
+    ) -> Option<Result<(usize, usize, u64, Option<RxReadTimestamps>)>> {
         if let Err(err) = self.running() {
             return Some(Err(err));
         }
@@ -2683,29 +2758,16 @@ impl<P: PacketIo> Network<P> {
         if c.close_requested || c.abort_requested || c.released {
             return Some(Err(Error::InvalidHandle));
         }
-        if out.is_empty() {
+        if target.is_empty() {
             self.flush_fast_read_cursor(id.slot);
-            return Some(Ok(ReadFramesOutcome::EmptyBuffer));
+            let cursor = self.connections[id.slot].value.as_ref().unwrap().read_cursor;
+            return Some(Ok((0, 0, cursor, None)));
         }
-        let frame = match self.take_fast_path_rx_frame(id) {
-            Ok(Some(frame)) => frame,
-            Ok(None) => return None,
+        let (mut frames, mut total) = match target.drain_fast(self, id) {
+            Ok((0, 0)) => return None,
+            Ok(pair) => pair,
             Err(err) => return Some(Err(err)),
         };
-        let mut frames = 1usize;
-        let mut total = frame.len();
-        out[0] = Some(frame);
-        while frames < out.len() {
-            match self.take_fast_path_rx_frame(id) {
-                Ok(Some(next_frame)) => {
-                    total += next_frame.len();
-                    out[frames] = Some(next_frame);
-                    frames += 1;
-                }
-                Ok(None) => break,
-                Err(err) => return Some(Err(err)),
-            }
-        }
         self.flush_fast_read_cursor(id.slot);
         let more_fast = self.has_fast_path_rx_slot(id.slot);
         let core = self.connections[id.slot].value.as_ref().unwrap().core;
@@ -2715,41 +2777,37 @@ impl<P: PacketIo> Network<P> {
             .fast_path_slot_hot(core_slot)
             .is_some_and(|h| h.fast_ok())
         {
+            // `FAST_PATH_OK` guarantees cold receive is empty and the
+            // connection is Established with no FIN/RST. Return without
+            // touching cold `Connection` (which would clear `FAST_PATH_OK`).
             let c = self.connections[id.slot].value.as_mut().unwrap();
-            let end = c.read_cursor;
+            let cursor = c.read_cursor;
             c.read_waiting = true;
             c.pending_events =
                 (c.pending_events & !READABLE) | (u8::from(more_fast) * READABLE);
             if c.pending_events != 0 || c.write_waiting.is_some() {
                 self.ready.push(id.slot);
             }
-            return Some(Ok(ReadFramesOutcome::Data {
-                frames,
-                bytes: total,
-                range: TxStreamRange {
-                    start: end - total as u64,
-                    end,
-                },
-            }));
+            return Some(Ok((frames, total, cursor, None)));
         }
         let mut sync_still_pending = false;
         if self.endpoint.fast_path_slot_sync_pending(core_slot) {
             let _ = self.sync_fast_path_conn_to_cold_for_read(core);
             sync_still_pending = self.endpoint.fast_path_slot_sync_pending(core_slot);
         }
+        let mut metadata = None;
         let mut core_available = 0usize;
         let mut core_state = self.connections[id.slot].value.as_ref().unwrap().state;
         let mut core_reason = self.connections[id.slot].value.as_ref().unwrap().reason;
         let mut core_read = false;
-        if !more_fast && !sync_still_pending && frames < out.len() {
-            if let Ok(StreamReadFrames::Read {
+        if !more_fast && !sync_still_pending && target.has_room(frames, total) {
+            let timestamps = (self.config.rx_timestamp_ranges != 0).then_some(&mut metadata);
+            if let Ok(ColdReadResult::Read {
                 state,
                 available,
                 reason,
                 result: Ok((extra_frames, extra_bytes, waiting)),
-            }) = self
-                .endpoint
-                .read_frames_with_state(core, &mut out[frames..], None)
+            }) = target.read_cold(&mut self.endpoint, core, frames, total, timestamps)
             {
                 core_read = true;
                 core_state = state;
@@ -2775,284 +2833,6 @@ impl<P: PacketIo> Network<P> {
                 .is_ok_and(|s| s.readable_bytes() != 0 || read_closed(s.state()))
         };
         let c = self.connections[id.slot].value.as_mut().unwrap();
-        let end = c.read_cursor;
-        if core_read && (core_state != c.state || core_reason != c.reason) {
-            c.refresh_after_read(Seen {
-                state: core_state,
-                reason: core_reason,
-                unread: more_fast || core_available != 0,
-            });
-        } else {
-            c.read_waiting = true;
-            let readable = more_fast || more_core;
-            c.pending_events =
-                (c.pending_events & !READABLE) | (u8::from(readable) * READABLE);
-        }
-        if c.pending_events != 0 || c.write_waiting.is_some() {
-            self.ready.push(id.slot);
-        }
-        Some(Ok(ReadFramesOutcome::Data {
-            frames,
-            bytes: total,
-            range: TxStreamRange {
-                start: end - total as u64,
-                end,
-            },
-        }))
-    }
-
-    pub fn try_read_frames(
-        &mut self,
-        id: ConnId,
-        out: &mut [Option<ntcp_io::RxFrame>],
-    ) -> Result<ReadFramesOutcome> {
-        if self.has_any_fast_path_rx()
-            && let Some(res) = self.try_read_frames_fast_path(id, out)
-        {
-            return res;
-        }
-        if self.empty_reader == Some(id) && !out.is_empty() {
-            let c = self.connections[id.slot].value.as_mut().unwrap();
-            debug_assert!(
-                !self.stopped && !c.close_requested && !c.abort_requested && !c.released
-            );
-            c.pending_events &= !READABLE;
-            c.read_waiting = true;
-            return Err(Error::WouldBlock(BlockReason::Receive));
-        }
-        self.running()?;
-        let c = id.connection_mut(self.instance, &mut self.connections)?;
-        if c.close_requested || c.abort_requested || c.released {
-            return Err(Error::InvalidHandle);
-        }
-        if out.is_empty() {
-            if self.fast_path_burst_active() {
-                self.flush_fast_read_cursor(id.slot);
-            }
-            return Ok(ReadFramesOutcome::EmptyBuffer);
-        }
-        let core = c.core;
-        if self.has_active_fast_path_flows() {
-            let core_slot = core.index() as u32;
-            if self
-                .endpoint
-                .fast_path_slot_hot(core_slot)
-                .is_some_and(|h| h.fast_ok())
-            {
-                // `FAST_PATH_OK` guarantees cold `Connection::receive` is empty and
-                // Established with no FIN/RST. Never gate cold reads on fast-TX
-                // state (`pending_tx`/`conn_tx_fifo`/`has_flight`) once `!fast_ok()`.
-                let c = self.connections[id.slot].value.as_mut().unwrap();
-                c.read_waiting = true;
-                c.pending_events &= !READABLE;
-                return Err(Error::WouldBlock(BlockReason::Receive));
-            }
-            if self.endpoint.fast_path_slot_sync_pending(core_slot) {
-                core::hint::cold_path();
-                let _ = self.sync_fast_path_conn_to_cold_for_read(core);
-                if self.endpoint.fast_path_slot_sync_pending(core_slot) {
-                    let c = self.connections[id.slot].value.as_mut().unwrap();
-                    c.read_waiting = true;
-                    c.pending_events &= !READABLE;
-                    return Err(Error::WouldBlock(BlockReason::Receive));
-                }
-            }
-        }
-        if self.fast_path_burst_active() {
-            self.flush_fast_read_cursor(id.slot);
-        }
-        let error = 'read: {
-            let read = self.endpoint.read_frames_with_state(core, out, None);
-            let (state, available, reason, transfer) = match read {
-                Ok(StreamReadFrames::Connecting) => {
-                    return Err(Error::WouldBlock(BlockReason::Connecting));
-                }
-                Ok(StreamReadFrames::Empty) => {
-                    let c = self.connections[id.slot].value.as_mut().unwrap();
-                    c.read_waiting = true;
-                    c.pending_events &= !READABLE;
-                    self.empty_reader = Some(id);
-                    return Err(Error::WouldBlock(BlockReason::Receive));
-                }
-                Ok(StreamReadFrames::Read {
-                    state,
-                    available,
-                    reason,
-                    result,
-                }) => (state, available, reason, result),
-                Err(e) => break 'read e,
-            };
-            let terminal = state == State::Closed;
-            let (frames, total, err) = match transfer {
-                Ok((frames, bytes, waiting)) => {
-                    if waiting {
-                        self.empty_reader = Some(id);
-                    }
-                    if let Some(c) = self.connections[id.slot].value.as_mut() {
-                        c.read_cursor += bytes as u64;
-                    }
-                    let closed = bytes == 0 && terminal && reason != Some(CloseReason::Normal);
-                    (frames, bytes, closed.then_some(Error::ConnectionClosed(reason)))
-                }
-                Err(EndpointError::Connection(ntcp::Error::WouldBlock)) => {
-                    (0, 0, Some(Error::WouldBlock(BlockReason::Receive)))
-                }
-                Err(EndpointError::Connection(ntcp::Error::InvalidState))
-                    if terminal && available == 0 && reason == Some(CloseReason::Normal) =>
-                {
-                    (0, 0, None)
-                }
-                Err(e) => break 'read e,
-            };
-            let c = self.connections[id.slot].value.as_mut().unwrap();
-            let unread = total < available;
-            if state == c.state && reason == c.reason {
-                c.read_waiting = true;
-                let readable = unread || read_closed(state);
-                c.pending_events = (c.pending_events & !READABLE) | (u8::from(readable) * READABLE);
-            } else {
-                c.refresh_after_read(Seen { state, reason, unread });
-            }
-            if c.pending_events != 0 || c.write_waiting.is_some() {
-                self.ready.push(id.slot);
-            }
-            let end = c.read_cursor;
-            if self.fast_path.is_some()
-                && err.is_none()
-                && total > 0
-                && state == State::Established
-                && !unread
-            {
-                self.note_read_fast_path_graduation(core, false);
-            }
-            if self.fast_path_drive_mode == FAST_PATH_DRIVE_QUIESCED
-                && self.endpoint.fast_path_active_count() != 0
-            {
-                core::hint::cold_path();
-                self.set_fast_path_active(true);
-            }
-            return match err {
-                Some(error) => Err(error),
-                None if frames != 0 => Ok(ReadFramesOutcome::Data {
-                    frames,
-                    bytes: total,
-                    range: TxStreamRange {
-                        start: end - total as u64,
-                        end,
-                    },
-                }),
-                None => Ok(ReadFramesOutcome::Eof),
-            };
-        };
-        let c = self.connections[id.slot].value.as_mut().unwrap();
-        c.pending_events &= !READABLE;
-        c.read_waiting = true;
-        let stream = self.endpoint.stream_state(c.core).ok();
-        if let Some(stream) = stream {
-            c.refresh(Seen::of(stream), false);
-        }
-        let c = self.connections[id.slot].value.as_mut().unwrap();
-        let has_pending = c.pending_events != 0;
-        let has_writer = c.write_waiting.is_some();
-        if has_pending || (has_writer && self.slot_write_waiting_ready_with_stream(id.slot, false, stream)) {
-            self.ready.push(id.slot);
-        }
-        Err(error.into())
-    }
-
-    #[inline(never)]
-    fn read_into_fast_path(
-        &mut self,
-        id: ConnId,
-        out: &mut [u8],
-    ) -> Option<Result<(usize, u64, Option<RxReadTimestamps>)>> {
-        if let Err(err) = self.running() {
-            return Some(Err(err));
-        }
-        let c = match id.connection_mut(self.instance, &mut self.connections) {
-            Ok(c) => c,
-            Err(err) => return Some(Err(err)),
-        };
-        if c.close_requested || c.abort_requested || c.released {
-            return Some(Err(Error::InvalidHandle));
-        }
-        if out.is_empty() {
-            self.flush_fast_read_cursor(id.slot);
-            let cursor = self.connections[id.slot].value.as_ref().unwrap().read_cursor;
-            return Some(Ok((0, cursor, None)));
-        }
-        let prefix = self.read_fast_path_rx_prefix(id, out);
-        if prefix == 0 {
-            return None;
-        }
-        self.flush_fast_read_cursor(id.slot);
-        let more_fast = self.has_fast_path_rx_slot(id.slot);
-        let core = self.connections[id.slot].value.as_ref().unwrap().core;
-        let core_slot = core.index() as u32;
-        if self
-            .endpoint
-            .fast_path_slot_hot(core_slot)
-            .is_some_and(|h| h.fast_ok())
-        {
-            // `FAST_PATH_OK` guarantees cold receive is empty and the
-            // connection is Established with no FIN/RST. Return without
-            // touching cold `Connection` (which would clear `FAST_PATH_OK`).
-            let c = self.connections[id.slot].value.as_mut().unwrap();
-            let cursor = c.read_cursor;
-            c.read_waiting = true;
-            c.pending_events =
-                (c.pending_events & !READABLE) | (u8::from(more_fast) * READABLE);
-            if c.pending_events != 0 || c.write_waiting.is_some() {
-                self.ready.push(id.slot);
-            }
-            return Some(Ok((prefix, cursor, None)));
-        }
-        let mut sync_still_pending = false;
-        if self.endpoint.fast_path_slot_sync_pending(core_slot) {
-            let _ = self.sync_fast_path_conn_to_cold_for_read(core);
-            sync_still_pending = self.endpoint.fast_path_slot_sync_pending(core_slot);
-        }
-        let mut total = prefix;
-        let mut metadata = None;
-        let mut core_available = 0usize;
-        let mut core_state = self.connections[id.slot].value.as_ref().unwrap().state;
-        let mut core_reason = self.connections[id.slot].value.as_ref().unwrap().reason;
-        let mut core_read = false;
-        if !more_fast && !sync_still_pending && total < out.len() {
-            let timestamps = (self.config.rx_timestamp_ranges != 0).then_some(&mut metadata);
-            if let Ok(StreamRead::Read {
-                state,
-                available,
-                reason,
-                result: Ok((extra, waiting)),
-            }) = self
-                .endpoint
-                .read_with_state(core, &mut out[total..], timestamps)
-            {
-                core_read = true;
-                core_state = state;
-                core_reason = reason;
-                core_available = available.saturating_sub(extra);
-                total += extra;
-                if let Some(c) = self.connections[id.slot].value.as_mut() {
-                    c.read_cursor += extra as u64;
-                }
-                if waiting {
-                    self.empty_reader = Some(id);
-                }
-            }
-        }
-        let more_core = if sync_still_pending {
-            false
-        } else if core_read {
-            core_available != 0 || read_closed(core_state)
-        } else {
-            let core = self.connections[id.slot].value.as_ref().unwrap().core;
-            self.endpoint
-                .stream_state(core)
-                .is_ok_and(|s| s.readable_bytes() != 0 || read_closed(s.state()))
-        };
-        let c = self.connections[id.slot].value.as_mut().unwrap();
         let cursor = c.read_cursor;
         if core_read && (core_state != c.state || core_reason != c.reason) {
             c.refresh_after_read(Seen {
@@ -3069,65 +2849,20 @@ impl<P: PacketIo> Network<P> {
         if c.pending_events != 0 || c.write_waiting.is_some() {
             self.ready.push(id.slot);
         }
-        Some(Ok((total, cursor, metadata)))
+        Some(Ok((frames, total, cursor, metadata)))
     }
 
     #[inline(always)]
-    fn read_into<R>(
+    fn read_target_impl<const FAST_PATH: bool, T: NativeReadTarget>(
         &mut self,
         id: ConnId,
-        out: &mut [u8],
-        report: impl FnOnce(usize, u64, Option<RxReadTimestamps>) -> R,
-    ) -> Result<R> {
-        if self.empty_reader == Some(id) && !out.is_empty() {
-            // The last read held this live stream at the current clock.
-            // Input (fast or ordinary), output, closure and recycling all
-            // invalidate the hint, so the connection has nothing to read.
-            let c = self.connections[id.slot].value.as_mut().unwrap();
-            debug_assert!(!self.stopped && !c.close_requested && !c.abort_requested && !c.released);
-            debug_assert!(
-                self.endpoint
-                    .fast_path_slot_hot(c.core.index() as u32)
-                    .is_some_and(|h| h.fast_ok())
-                    || self
-                        .endpoint
-                        .stream_io(c.core)
-                        .is_ok_and(|s| s.read_available().is_none())
-            );
-            c.pending_events &= !READABLE;
-            c.read_waiting = true;
-            return Err(Error::WouldBlock(BlockReason::Receive));
-        }
-        if self.fast_path.is_some() {
-            self.read_into_fast_enabled(id, out, report)
-        } else {
-            self.read_into_impl::<false, R>(id, out, report)
-        }
-    }
-
-    #[inline(never)]
-    fn read_into_fast_enabled<R>(
-        &mut self,
-        id: ConnId,
-        out: &mut [u8],
-        report: impl FnOnce(usize, u64, Option<RxReadTimestamps>) -> R,
-    ) -> Result<R> {
-        self.read_into_impl::<true, R>(id, out, report)
-    }
-
-    #[inline(always)]
-    fn read_into_impl<const FAST_PATH: bool, R>(
-        &mut self,
-        id: ConnId,
-        out: &mut [u8],
-        report: impl FnOnce(usize, u64, Option<RxReadTimestamps>) -> R,
-    ) -> Result<R> {
+        mut target: T,
+    ) -> Result<(usize, usize, u64, Option<RxReadTimestamps>)> {
         if FAST_PATH
             && self.has_any_fast_path_rx()
-            && let Some(res) = self.read_into_fast_path(id, out)
+            && let Some(res) = self.read_target_fast_path(id, &mut target)
         {
-            let (len, cursor, metadata) = res?;
-            return Ok(report(len, cursor, metadata));
+            return res;
         }
         self.running()?;
         let has_fast_flows = FAST_PATH && self.has_active_fast_path_flows();
@@ -3138,7 +2873,7 @@ impl<P: PacketIo> Network<P> {
         let c = if has_fast_flows {
             let core = c.core;
             let core_slot = core.index() as u32;
-            if !out.is_empty()
+            if !target.is_empty()
                 && self
                     .endpoint
                     .fast_path_slot_hot(core_slot)
@@ -3152,31 +2887,36 @@ impl<P: PacketIo> Network<P> {
                 return Err(Error::WouldBlock(BlockReason::Receive));
             }
             core::hint::cold_path();
-            if !self.prepare_cold_read_with_fast_flows(id.slot, core, !out.is_empty()) {
+            if !self.prepare_cold_read_with_fast_flows(id.slot, core, !target.is_empty()) {
                 return Err(Error::WouldBlock(BlockReason::Receive));
             }
             self.connections[id.slot].value.as_mut().unwrap()
         } else {
             c
         };
-        if out.is_empty() {
-            return Ok(report(0, c.read_cursor, None));
+        if target.is_empty() {
+            let cursor = c.read_cursor;
+            if FAST_PATH && self.fast_path_burst_active() {
+                self.flush_fast_read_cursor(id.slot);
+                return Ok((0, 0, self.connections[id.slot].value.as_ref().unwrap().read_cursor, None));
+            }
+            return Ok((0, 0, cursor, None));
         }
         let mut metadata = None;
         let timestamps = (self.config.rx_timestamp_ranges != 0).then_some(&mut metadata);
         let error = 'read: {
-            let read = self.endpoint.read_with_state(c.core, out, timestamps);
+            let read = target.read_cold(&mut self.endpoint, c.core, 0, 0, timestamps);
             let (state, available, reason, transfer) = match read {
-                Ok(StreamRead::Connecting) => {
+                Ok(ColdReadResult::Connecting) => {
                     return Err(Error::WouldBlock(BlockReason::Connecting));
                 }
-                Ok(StreamRead::Empty) => {
+                Ok(ColdReadResult::Empty) => {
                     c.read_waiting = true;
                     c.pending_events &= !READABLE;
                     self.empty_reader = Some(id);
                     return Err(Error::WouldBlock(BlockReason::Receive));
                 }
-                Ok(StreamRead::Read {
+                Ok(ColdReadResult::Read {
                     state,
                     available,
                     reason,
@@ -3191,22 +2931,22 @@ impl<P: PacketIo> Network<P> {
                 Err(e) => break 'read e,
             };
             let terminal = state == State::Closed;
-            let (len, error) = match transfer {
-                Ok((len, waiting)) => {
+            let (frames, len, error) = match transfer {
+                Ok((frames, len, waiting)) => {
                     if waiting {
                         self.empty_reader = Some(id);
                     }
                     c.read_cursor += len as u64;
                     let closed = len == 0 && terminal && reason != Some(CloseReason::Normal);
-                    (len, closed.then_some(Error::ConnectionClosed(reason)))
+                    (frames, len, closed.then_some(Error::ConnectionClosed(reason)))
                 }
                 Err(EndpointError::Connection(ntcp::Error::WouldBlock)) => {
-                    (0, Some(Error::WouldBlock(BlockReason::Receive)))
+                    (0, 0, Some(Error::WouldBlock(BlockReason::Receive)))
                 }
                 Err(EndpointError::Connection(ntcp::Error::InvalidState))
                     if terminal && available == 0 && reason == Some(CloseReason::Normal) =>
                 {
-                    (0, None)
+                    (0, 0, None)
                 }
                 Err(e) => break 'read e,
             };
@@ -3225,11 +2965,7 @@ impl<P: PacketIo> Network<P> {
             }
             let cursor = c.read_cursor;
             let core = c.core;
-            if FAST_PATH
-                && error.is_none()
-                && len > 0
-                && state == State::Established
-            {
+            if FAST_PATH && error.is_none() && len > 0 && state == State::Established {
                 core::hint::cold_path();
                 self.note_read_fast_path_graduation(core, unread);
             }
@@ -3242,7 +2978,7 @@ impl<P: PacketIo> Network<P> {
             }
             return match error {
                 Some(error) => Err(error),
-                None => Ok(report(len, cursor, metadata)),
+                None => Ok((frames, len, cursor, metadata)),
             };
         };
         // A timestamp or transfer error may leave the endpoint changed.
@@ -3506,30 +3242,27 @@ impl<P: PacketIo> Network<P> {
         Ok(())
     }
     pub fn close(&mut self, id: ConnId) -> Result<()> {
-        self.running()?;
-        let c = self.conn_mut(id)?;
-        let core = c.core;
-        c.close_requested = true;
-        c.pending_events &= !READABLE;
-        c.read_waiting = false;
-        c.write_waiting = None;
-        self.clear_empty_reader(id);
         // Defer synchronous hardware rte_flow_destroy until slot reclamation so
         // graceful close bursts emit FIN+ACK immediately without FW stalls.
-        self.clear_fast_path_conn_state(id.slot, core, false);
-        self.touch(id.slot);
-        Ok(())
+        self.request_teardown(id, false)
     }
     pub fn abort(&mut self, id: ConnId) -> Result<()> {
+        self.request_teardown(id, true)
+    }
+    fn request_teardown(&mut self, id: ConnId, abort: bool) -> Result<()> {
         self.running()?;
         let c = self.conn_mut(id)?;
         let core = c.core;
-        c.abort_requested = true;
+        if abort {
+            c.abort_requested = true;
+        } else {
+            c.close_requested = true;
+        }
         c.pending_events &= !READABLE;
         c.read_waiting = false;
         c.write_waiting = None;
         self.clear_empty_reader(id);
-        self.clear_fast_path_conn_state(id.slot, core, true);
+        self.clear_fast_path_conn_state(id.slot, core, abort);
         self.touch(id.slot);
         Ok(())
     }
@@ -3645,48 +3378,12 @@ impl<P: PacketIo> Network<P> {
             }
         }
     }
-    #[cold]
-    #[inline(never)]
-    fn slot_write_waiting_ready(&self, slot: usize) -> bool {
-        let entry = &self.connections[slot];
-        let Some(c) = entry.value.as_ref() else {
-            return false;
-        };
-        let Some(request) = c.write_waiting else {
-            return false;
-        };
-        let phases = usize::from(request.scheduled) + usize::from(request.acknowledged);
-        if self.stopped
-            || (phases != 0
-                && phases > self.config.tx_timestamp_phases.saturating_sub(c.trace_count))
-        {
-            return false;
-        }
-        if self.has_active_fast_path_flows()
-            && phases == 0
-            && let Some(fp) = self.fast_path.as_deref()
-            && let Some(w) = fast_path::fast_path_writable_override_parts(
-                fp,
-                &self.endpoint,
-                slot,
-                entry.generation,
-                c.core,
-            )
-        {
-            return w;
-        }
-        self.endpoint
-            .stream_state(c.core)
-            .is_ok_and(|s| s.writable_with_storage(None, request))
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn slot_write_waiting_ready_with_stream(
+    #[inline(always)]
+    fn slot_write_waiting_ready_core(
         &self,
         slot: usize,
         stopped: bool,
-        stream: Option<ntcp::StreamState<'_>>,
+        check_stream: impl FnOnce(ntcp::ConnectionId, TxTimestampRequest) -> bool,
     ) -> bool {
         let entry = &self.connections[slot];
         let Some(c) = entry.value.as_ref() else {
@@ -3715,7 +3412,30 @@ impl<P: PacketIo> Network<P> {
         {
             return w;
         }
-        stream.is_some_and(|s| s.writable_with_storage(None, request))
+        check_stream(c.core, request)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn slot_write_waiting_ready(&self, slot: usize) -> bool {
+        self.slot_write_waiting_ready_core(slot, self.stopped, |core, request| {
+            self.endpoint
+                .stream_state(core)
+                .is_ok_and(|s| s.writable_with_storage(None, request))
+        })
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn slot_write_waiting_ready_with_stream(
+        &self,
+        slot: usize,
+        stopped: bool,
+        stream: Option<ntcp::StreamState<'_>>,
+    ) -> bool {
+        self.slot_write_waiting_ready_core(slot, stopped, |_, request| {
+            stream.is_some_and(|s| s.writable_with_storage(None, request))
+        })
     }
 
     // The connection's next event, from what the change that queued it
@@ -3982,5 +3702,126 @@ impl<P: PacketIo> Network<P> {
         self.endpoint.cancel_tx_timestamps(self.conn(id)?.core)?;
         self.stamped.push(id.slot);
         Ok(())
+    }
+}
+
+enum ColdReadResult {
+    Connecting,
+    Empty,
+    Read {
+        state: State,
+        available: usize,
+        reason: Option<CloseReason>,
+        result: core::result::Result<(usize, usize, bool), EndpointError>,
+    },
+}
+
+trait NativeReadTarget {
+    fn is_empty(&self) -> bool;
+    fn has_room(&self, frames: usize, bytes: usize) -> bool;
+    fn drain_fast<P: PacketIo>(&mut self, net: &mut Network<P>, id: ConnId) -> Result<(usize, usize)>;
+    fn read_cold(
+        &mut self,
+        endpoint: &mut Endpoint,
+        core: ntcp::ConnectionId,
+        frames_done: usize,
+        bytes_done: usize,
+        timestamps: Option<&mut Option<RxReadTimestamps>>,
+    ) -> core::result::Result<ColdReadResult, EndpointError>;
+}
+
+struct ByteReadTarget<'a>(&'a mut [u8]);
+
+impl NativeReadTarget for ByteReadTarget<'_> {
+    #[inline(always)]
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    #[inline(always)]
+    fn has_room(&self, _frames: usize, bytes: usize) -> bool {
+        bytes < self.0.len()
+    }
+    #[inline(always)]
+    fn drain_fast<P: PacketIo>(&mut self, net: &mut Network<P>, id: ConnId) -> Result<(usize, usize)> {
+        Ok((0, net.read_fast_path_rx_prefix(id, self.0)))
+    }
+    #[inline(always)]
+    fn read_cold(
+        &mut self,
+        endpoint: &mut Endpoint,
+        core: ntcp::ConnectionId,
+        _frames_done: usize,
+        bytes_done: usize,
+        timestamps: Option<&mut Option<RxReadTimestamps>>,
+    ) -> core::result::Result<ColdReadResult, EndpointError> {
+        Ok(match endpoint.read_with_state(core, &mut self.0[bytes_done..], timestamps)? {
+            StreamRead::Connecting => ColdReadResult::Connecting,
+            StreamRead::Empty => ColdReadResult::Empty,
+            StreamRead::Read {
+                state,
+                available,
+                reason,
+                result,
+            } => ColdReadResult::Read {
+                state,
+                available,
+                reason,
+                result: result.map(|(len, waiting)| (0, len, waiting)),
+            },
+        })
+    }
+}
+
+struct FrameReadTarget<'a>(&'a mut [Option<ntcp_io::RxFrame>]);
+
+impl NativeReadTarget for FrameReadTarget<'_> {
+    #[inline(always)]
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    #[inline(always)]
+    fn has_room(&self, frames: usize, _bytes: usize) -> bool {
+        frames < self.0.len()
+    }
+    #[inline(always)]
+    fn drain_fast<P: PacketIo>(&mut self, net: &mut Network<P>, id: ConnId) -> Result<(usize, usize)> {
+        let mut frames = 0usize;
+        let mut bytes = 0usize;
+        while frames < self.0.len() {
+            match net.take_fast_path_rx_frame(id)? {
+                Some(frame) => {
+                    bytes += frame.len();
+                    self.0[frames] = Some(frame);
+                    frames += 1;
+                }
+                None => break,
+            }
+        }
+        Ok((frames, bytes))
+    }
+    #[inline(always)]
+    fn read_cold(
+        &mut self,
+        endpoint: &mut Endpoint,
+        core: ntcp::ConnectionId,
+        frames_done: usize,
+        _bytes_done: usize,
+        _timestamps: Option<&mut Option<RxReadTimestamps>>,
+    ) -> core::result::Result<ColdReadResult, EndpointError> {
+        Ok(match endpoint.read_frames_with_state(core, &mut self.0[frames_done..], None)? {
+            StreamReadFrames::Connecting => ColdReadResult::Connecting,
+            StreamReadFrames::Empty => ColdReadResult::Empty,
+            StreamReadFrames::Read {
+                state,
+                available,
+                reason,
+                result,
+            } => ColdReadResult::Read {
+                state,
+                available,
+                reason,
+                result,
+            },
+        })
     }
 }
