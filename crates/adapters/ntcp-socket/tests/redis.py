@@ -14,20 +14,11 @@ import sys
 import tempfile
 import time
 
+from harness import LIBRARY, ROOT, clean_env, setup_tun
 from socket_config import config_env
 
-ROOT = pathlib.Path(__file__).resolve().parents[4]
-LIBRARY = ROOT / 'target/debug/libntcp_socket.so'
 KERNEL, ENGINE, PORT = '10.73.0.1', '10.73.0.2', 16379
 TUN = 'ntcp0'
-
-
-def clean_env():
-    env = os.environ.copy()
-    for key in list(env):
-        if key in ('LD_PRELOAD', 'NTCP_SOCKET_CONFIG'):
-            del env[key]
-    return env
 
 
 def tool(name):
@@ -224,11 +215,7 @@ def exercise():
 def isolated(parent_namespace, artifact_dir):
     if str(os.stat('/proc/self/ns/net').st_ino) == parent_namespace:
         raise RuntimeError('refusing to change the parent network namespace')
-    ip = tool('ip')
-    run([ip, 'link', 'set', 'lo', 'up'])
-    run([ip, 'tuntap', 'add', 'dev', TUN, 'mode', 'tun'])
-    run([ip, 'addr', 'add', f'{KERNEL}/24', 'dev', TUN])
-    run([ip, 'link', 'set', TUN, 'mtu', '1500', 'up'])
+    setup_tun(mtu=1500)
     assert_engine_unassigned()
     with tempfile.TemporaryDirectory(prefix='redis-data-', dir=artifact_dir) as data:
         preload = clean_env() | {'LD_PRELOAD': str(LIBRARY)} | config_env(

@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 import concurrent.futures
-import os
 from pathlib import Path
 import socket
 import struct
@@ -10,25 +9,13 @@ import tempfile
 import threading
 import time
 
-from socket_config import config_env
-
-ROOT = Path(__file__).resolve().parents[4]
-LIBRARY = ROOT / 'target/debug/libntcp_socket.so'
-
-
-def clean_env():
-    return {k: v for k, v in os.environ.items()
-            if k not in ('LD_PRELOAD', 'NTCP_SOCKET_CONFIG')}
+from harness import build_adapter, clean_env, compile_c, preload_env, setup_tun, unshare_run
 
 
 def run_case(executable, virtual=False, preload=False):
     kernel = '10.73.0.1' if virtual else '127.0.0.1'
     local = '10.73.0.2' if virtual else kernel
-    env = clean_env()
-    if virtual or preload:
-        env['LD_PRELOAD'] = str(LIBRARY)
-    if virtual:
-        env.update(config_env(Path(executable).parent, io_interface='ntcp0', io_address=local))
+    env = preload_env(Path(executable).parent, virtual=virtual, preload=preload)
     done = threading.Event()
 
     def listener(port):
@@ -50,7 +37,6 @@ def run_case(executable, virtual=False, preload=False):
             client.shutdown(socket.SHUT_WR)
             assert client.recv(1) == b''
         with s.accept()[0]:
-            # No application drain: send timeout must bound real backpressure.
             assert done.wait(15)
 
     def reset_peer(s):
@@ -68,7 +54,6 @@ def run_case(executable, virtual=False, preload=False):
                                         'virtual' if virtual else 'native'],
                                        env=env, stdout=subprocess.PIPE, text=True)
             try:
-                # The C watchdog also bounds this pipe read.
                 assert process.stdout.readline().strip() == 'ACCEPT'
                 with socket.create_connection((local, 16401), timeout=3):
                     output, _ = process.communicate(timeout=15)
@@ -85,25 +70,16 @@ def run_case(executable, virtual=False, preload=False):
 
 def main():
     if len(sys.argv) == 3 and sys.argv[1] == '--isolated':
-        for args in (['ip', 'link', 'set', 'lo', 'up'],
-                     ['ip', 'tuntap', 'add', 'dev', 'ntcp0', 'mode', 'tun'],
-                     ['ip', 'addr', 'add', '10.73.0.1/24', 'dev', 'ntcp0'],
-                     ['ip', 'link', 'set', 'ntcp0', 'up']):
-            subprocess.run(args, env=clean_env(), check=True, timeout=10)
+        setup_tun()
         run_case(sys.argv[2], virtual=True)
         return
-    subprocess.run(['cargo', 'build', '-p', 'ntcp-socket'], cwd=ROOT,
-                   env=clean_env(), check=True, timeout=180)
+    build_adapter()
     with tempfile.TemporaryDirectory(prefix='ntcp-controls-') as directory:
         executable = Path(directory) / 'stream_controls'
-        subprocess.run(['cc', '-Wall', '-Wextra', '-Werror', '-O2', '-pthread',
-                        str(Path(__file__).with_suffix('.c')), '-o', str(executable)],
-                       env=clean_env(), check=True, timeout=30)
+        compile_c(Path(__file__).with_suffix('.c'), executable, extra=('-pthread',))
         run_case(executable)
         run_case(executable, preload=True)
-        subprocess.run(['unshare', '--user', '--map-root-user', '--net',
-                        sys.executable, str(Path(__file__).resolve()), '--isolated', str(executable)],
-                       env=clean_env(), check=True, timeout=30)
+        unshare_run(__file__, '--isolated', executable, timeout=30)
     print('PASS: native TCP vs TUN peek, faults, vectors, EOF/reset, timeout options, '
           'receive/mutex/accept/connect/send deadlines and inheritance')
 

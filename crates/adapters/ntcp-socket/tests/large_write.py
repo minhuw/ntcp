@@ -1,23 +1,18 @@
 #!/usr/bin/env python3
 import concurrent.futures
+from pathlib import Path
 import socket
 import subprocess
 import sys
 import tempfile
 import time
-from pathlib import Path
 
-from socket_config import config_env
-import timestamping
+from harness import build_adapter, compile_c, preload_env, setup_tun, unshare_run
 
 
 def run(binary, managed=False, preload=False):
-    env = timestamping.environment()
+    env = preload_env(Path(binary).parent, virtual=managed, preload=preload)
     host = '10.73.0.1' if managed else '127.0.0.1'
-    if preload or managed:
-        env['LD_PRELOAD'] = str(timestamping.LIBRARY)
-    if managed:
-        env.update(config_env(Path(binary).parent, io_interface='ntcp0', io_address='10.73.0.2'))
 
     def peer(listener):
         for case in range(16):
@@ -51,25 +46,16 @@ def run(binary, managed=False, preload=False):
 
 def main():
     if len(sys.argv) == 3 and sys.argv[1] == '--isolated':
-        for command in (['ip', 'link', 'set', 'lo', 'up'],
-                        ['ip', 'tuntap', 'add', 'dev', 'ntcp0', 'mode', 'tun'],
-                        ['ip', 'addr', 'add', '10.73.0.1/24', 'dev', 'ntcp0'],
-                        ['ip', 'link', 'set', 'ntcp0', 'up']):
-            subprocess.run(command, env=timestamping.environment(), check=True, timeout=10)
+        setup_tun()
         run(sys.argv[2], managed=True)
         return
-    subprocess.run(['cargo', 'build', '-p', 'ntcp-socket'], cwd=timestamping.ROOT,
-                   env=timestamping.environment(), check=True, timeout=180)
+    build_adapter()
     with tempfile.TemporaryDirectory(prefix='ntcp-large-write-') as directory:
-        binary = str(Path(directory) / 'large-write')
-        subprocess.run(['cc', '-O2', '-Wall', '-Wextra', '-Werror', '-pthread',
-                        str(Path(__file__).with_suffix('.c')), '-o', binary],
-                       env=timestamping.environment(), check=True)
+        binary = Path(directory) / 'large-write'
+        compile_c(Path(__file__).with_suffix('.c'), binary, extra=('-pthread',))
         run(binary)
         run(binary, preload=True)
-        subprocess.run(['unshare', '--user', '--map-root-user', '--net', sys.executable,
-                        str(Path(__file__).resolve()), '--isolated', binary],
-                       env=timestamping.environment(), check=True, timeout=35)
+        unshare_run(__file__, '--isolated', binary, timeout=35)
 
 
 if __name__ == '__main__':

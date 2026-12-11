@@ -1,22 +1,13 @@
 #!/usr/bin/env python3
 """Differential cancellation and socket stdio, including configured coexistence."""
 import concurrent.futures
-import os
 from pathlib import Path
 import socket
 import subprocess
 import sys
 import tempfile
 
-from socket_config import config_env
-
-ROOT = Path(__file__).resolve().parents[4]
-LIBRARY = ROOT / 'target/debug/libntcp_socket.so'
-
-
-def clean_env():
-    return {k: v for k, v in os.environ.items()
-            if k not in ('LD_PRELOAD', 'NTCP_SOCKET_CONFIG')}
+from harness import LIBRARY, ROOT, build_adapter, clean_env, compile_c, preload_env, setup_tun, unshare_run
 
 
 def run(args, env=None, timeout=30):
@@ -24,14 +15,9 @@ def run(args, env=None, timeout=30):
 
 
 def isolated(directory):
+    setup_tun()
     env = clean_env()
-    for args in (['ip', 'link', 'set', 'lo', 'up'],
-                 ['ip', 'tuntap', 'add', 'dev', 'ntcp0', 'mode', 'tun'],
-                 ['ip', 'addr', 'add', '10.73.0.1/24', 'dev', 'ntcp0'],
-                 ['ip', 'link', 'set', 'ntcp0', 'up']):
-        run(args)
-    preload = env | {'LD_PRELOAD': str(LIBRARY)} | config_env(
-        directory, io_interface='ntcp0', io_address='10.73.0.2')
+    preload = preload_env(directory, virtual=True)
     run([str(directory / 'cancellation'), '--coexist'], env=preload)
 
     def serve(listener, loaded):
@@ -42,7 +28,7 @@ def isolated(directory):
                 while not line.endswith(b'\r\n'):
                     byte = client.recv(1)
                     if not byte:
-                        break  # second connection is closed without payload
+                        break
                     line.extend(byte)
                 if not line:
                     continue
@@ -73,22 +59,19 @@ def main():
         isolated(Path(sys.argv[2]))
         return
     run([sys.executable, str(Path(__file__).with_name('boundary_mask.py'))])
-    run(['cargo', 'build', '-p', 'ntcp-socket'], timeout=180)
+    build_adapter()
     with tempfile.TemporaryDirectory(prefix='ntcp-boundary-') as directory:
         directory = Path(directory)
         for name in ('cancellation', 'stdio'):
-            run(['cc', '-Wall', '-Wextra', '-Werror', '-O2', '-pthread',
-                 str(Path(__file__).with_name(name + '.c')), '-o', str(directory / name)])
+            compile_c(Path(__file__).with_name(name + '.c'), directory / name, extra=('-pthread',))
         early = directory / 'early.so'
-        run(['cc', '-Wall', '-Wextra', '-Werror', '-O2', '-pthread', '-fPIC', '-shared',
-             '-DNTCP_EARLY', str(Path(__file__).with_name('cancellation.c')), '-o', str(early)])
-        # Loader runs the second preload's constructor before our constructor. The
-        # shell's true shares the library's glibc; the host's /bin/true does not.
+        compile_c(Path(__file__).with_name('cancellation.c'), early,
+                  extra=('-pthread', '-fPIC', '-shared', '-DNTCP_EARLY'))
+        # Loader runs the second preload's constructor before our constructor.
         run(['true'], env=clean_env() | {'LD_PRELOAD': f'{LIBRARY}:{early}'})
         for env in (clean_env(), clean_env() | {'LD_PRELOAD': str(LIBRARY)}):
             run([str(directory / 'cancellation')], env=env)
-        run(['unshare', '--user', '--map-root-user', '--net', sys.executable,
-             str(Path(__file__).resolve()), '--isolated', str(directory)], timeout=150)
+        unshare_run(__file__, '--isolated', directory, timeout=150)
     print('PASS Linux C cancellation boundary and managed socket stdio')
 
 

@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Native Linux differential checks; --native-only needs no core build or TUN."""
 import concurrent.futures
-import os
 from pathlib import Path
 import socket
 import subprocess
@@ -9,31 +8,19 @@ import sys
 import tempfile
 import threading
 
-from socket_config import config_env
-
-ROOT = Path(__file__).resolve().parents[4]
-LIBRARY = ROOT / 'target/debug/libntcp_socket.so'
-
-
-def clean_env():
-    return {k: v for k, v in os.environ.items()
-            if k not in ('LD_PRELOAD', 'NTCP_SOCKET_CONFIG')}
+from harness import build_adapter, clean_env, compile_c, preload_env, setup_tun, unshare_run
 
 
 def run(executable, virtual=False, preload=False):
-    env = clean_env()
+    env = preload_env(Path(executable).parent, virtual=virtual, preload=preload)
     host = '10.73.0.1' if virtual else '127.0.0.1'
-    if virtual or preload:
-        env['LD_PRELOAD'] = str(LIBRARY)
-    if virtual:
-        env.update(config_env(Path(executable).parent, io_interface='ntcp0', io_address='10.73.0.2'))
 
     def peer(listener):
         listener.settimeout(15)
         with listener.accept()[0] as client:
             client.settimeout(15)
-            for command, response in [(b'A', b'abcdef'), (b'B', b'xyz'),
-                                      (b'C', b'c'), (b'D', b'd'), (b'E', b'e'), (b'F', b'fin')]:
+            for command, response in ((b'A', b'abcdef'), (b'B', b'xyz'),
+                                      (b'C', b'c'), (b'D', b'd'), (b'E', b'e'), (b'F', b'fin')):
                 assert client.recv(1) == command
                 client.sendall(response)
             client.shutdown(socket.SHUT_WR)
@@ -70,28 +57,19 @@ def run(executable, virtual=False, preload=False):
 
 def main():
     if len(sys.argv) == 3 and sys.argv[1] == '--isolated':
-        for args in (['ip', 'link', 'set', 'lo', 'up'],
-                     ['ip', 'tuntap', 'add', 'dev', 'ntcp0', 'mode', 'tun'],
-                     ['ip', 'addr', 'add', '10.73.0.1/24', 'dev', 'ntcp0'],
-                     ['ip', 'link', 'set', 'ntcp0', 'up']):
-            subprocess.run(args, env=clean_env(), check=True, timeout=10)
+        setup_tun()
         run(sys.argv[2], virtual=True)
         return
     native_only = sys.argv[1:] == ['--native-only']
     if not native_only:
-        subprocess.run(['cargo', 'build', '-p', 'ntcp-socket'], cwd=ROOT,
-                       env=clean_env(), check=True, timeout=180)
+        build_adapter()
     with tempfile.TemporaryDirectory(prefix='ntcp-socket-features-') as directory:
         executable = Path(directory) / 'socket_features'
-        subprocess.run(['cc', '-Wall', '-Wextra', '-Werror', '-O2',
-                        str(Path(__file__).with_suffix('.c')), '-o', str(executable)],
-                       env=clean_env(), check=True, timeout=30)
+        compile_c(Path(__file__).with_suffix('.c'), executable)
         run(executable)
         if not native_only:
             run(executable, preload=True)
-            subprocess.run(['unshare', '--user', '--map-root-user', '--net',
-                            sys.executable, str(Path(__file__).resolve()), '--isolated', str(executable)],
-                           env=clean_env(), check=True, timeout=35)
+            unshare_run(__file__, '--isolated', executable, timeout=35)
 
 
 if __name__ == '__main__':
