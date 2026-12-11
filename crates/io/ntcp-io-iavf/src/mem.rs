@@ -205,6 +205,7 @@ impl DmaRegion {
     /// Allocate an [`AlignedRegion`] and reserve an IOVA from `allocator`
     /// without invoking VFIO ioctls (useful for offline unit tests and
     /// simulated Admin Queue / descriptor rings).
+    #[cfg(test)]
     pub fn allocate_unmapped(
         min_len: usize,
         policy: HugepagePolicy,
@@ -217,6 +218,7 @@ impl DmaRegion {
 
     /// Allocate a ring-sized [`AlignedRegion`] and reserve an IOVA from
     /// `allocator` without invoking VFIO ioctls.
+    #[cfg(test)]
     pub fn allocate_ring_unmapped(
         min_len: usize,
         policy: HugepagePolicy,

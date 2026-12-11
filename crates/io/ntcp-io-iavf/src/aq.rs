@@ -12,7 +12,7 @@
 use crate::{
     mem::DmaRegion,
     regs::{
-        self, BarAccess, MIN_BAR0_CORE_SIZE, VF_ARQBAH, VF_ARQBAL, VF_ARQH, VF_ARQLEN,
+        BarAccess, MIN_BAR0_CORE_SIZE, VF_ARQBAH, VF_ARQBAL, VF_ARQH, VF_ARQLEN,
         VF_ARQLEN_ARQCRIT, VF_ARQLEN_ARQOVFL, VF_ARQLEN_ARQVFE, VF_ARQLEN_ENABLE, VF_ARQT,
         VF_ATQBAH, VF_ATQBAL, VF_ATQH, VF_ATQLEN, VF_ATQLEN_ATQCRIT, VF_ATQLEN_ATQOVFL,
         VF_ATQLEN_ATQVFE, VF_ATQLEN_ENABLE, VF_ATQT, VfrState,
@@ -49,10 +49,6 @@ pub const MIN_AQ_RING_LEN: u16 = 2;
 /// field (`0x3FF`).
 pub const MAX_AQ_RING_LEN: u16 = 1023;
 
-/// Default synchronous ATQ completion writeback timeout (`IAVF_ASQ_CMD_TIMEOUT`
-/// = 250 ms).
-pub const DEFAULT_AQ_TIMEOUT: Duration = Duration::from_millis(250);
-
 // ============================================================================
 // Admin Queue Descriptor Flags (`iavf_adminq_cmd.h`)
 // ============================================================================
@@ -60,52 +56,41 @@ pub const DEFAULT_AQ_TIMEOUT: Duration = Duration::from_millis(250);
 /// Descriptor Done (`IAVF_AQ_FLAG_DD`, bit 0): written by hardware on completion.
 pub const AQ_FLAG_DD: u16 = 1 << 0;
 /// Command Completed (`IAVF_AQ_FLAG_CMP`, bit 1).
+#[cfg(test)]
 pub const AQ_FLAG_CMP: u16 = 1 << 1;
 /// Command Error (`IAVF_AQ_FLAG_ERR`, bit 2).
 pub const AQ_FLAG_ERR: u16 = 1 << 2;
-/// VF Error (`IAVF_AQ_FLAG_VFE`, bit 3).
-pub const AQ_FLAG_VFE: u16 = 1 << 3;
 /// Large Buffer (`IAVF_AQ_FLAG_LB`, bit 9): required when buffer > 512 bytes.
 pub const AQ_FLAG_LB: u16 = 1 << 9;
 /// Read (`IAVF_AQ_FLAG_RD`, bit 10): host -> firmware data transfer.
 pub const AQ_FLAG_RD: u16 = 1 << 10;
-/// VF Command (`IAVF_AQ_FLAG_VFC`, bit 11).
-pub const AQ_FLAG_VFC: u16 = 1 << 11;
 /// Indirect External Buffer (`IAVF_AQ_FLAG_BUF`, bit 12).
 pub const AQ_FLAG_BUF: u16 = 1 << 12;
 /// Set Interrupt (`IAVF_AQ_FLAG_SI`, bit 13).
 pub const AQ_FLAG_SI: u16 = 1 << 13;
-/// Enable Interrupt (`IAVF_AQ_FLAG_EI`, bit 14).
-pub const AQ_FLAG_EI: u16 = 1 << 14;
-/// Flush Enable (`IAVF_AQ_FLAG_FE`, bit 15).
-pub const AQ_FLAG_FE: u16 = 1 << 15;
 
 // ============================================================================
 // Admin Queue Opcodes & Return Codes (`iavf_adminq_cmd.h`)
 // ============================================================================
 
-/// Admin Queue shutdown command (`iavf_aqc_opc_queue_shutdown`).
-pub const AQ_OPC_QUEUE_SHUTDOWN: u16 = 0x0003;
 /// VF -> PF virtual channel mailbox send (`iavf_aqc_opc_send_msg_to_pf`).
 pub const AQ_OPC_SEND_MSG_TO_PF: u16 = 0x0801;
 /// PF -> VF virtual channel mailbox receive (`iavf_aqc_opc_send_msg_to_vf`).
+#[cfg(test)]
 pub const AQ_OPC_SEND_MSG_TO_VF: u16 = 0x0802;
 
 /// Admin Queue hardware return codes (`enum iavf_admin_queue_err`).
 pub const AQ_RC_OK: u16 = 0;
 pub const AQ_RC_EPERM: u16 = 1;
 pub const AQ_RC_ENOENT: u16 = 2;
-pub const AQ_RC_ESRCH: u16 = 3;
-pub const AQ_RC_EINTR: u16 = 4;
+#[cfg(test)]
 pub const AQ_RC_EIO: u16 = 5;
 pub const AQ_RC_ENXIO: u16 = 6;
 pub const AQ_RC_E2BIG: u16 = 7;
 pub const AQ_RC_EAGAIN: u16 = 8;
 pub const AQ_RC_ENOMEM: u16 = 9;
 pub const AQ_RC_EACCES: u16 = 10;
-pub const AQ_RC_EFAULT: u16 = 11;
 pub const AQ_RC_EBUSY: u16 = 12;
-pub const AQ_RC_EEXIST: u16 = 13;
 pub const AQ_RC_EINVAL: u16 = 14;
 pub const AQ_RC_ENOSPC: u16 = 16;
 pub const AQ_RC_ENOSYS: u16 = 17;
@@ -227,15 +212,8 @@ impl AqDesc {
         }
     }
 
-    /// Store a 64-bit DMA address into `addr_high` (`24..28`) and `addr_low`
-    /// (`28..32`) in little-endian wire order.
-    #[inline]
-    pub fn set_dma_addr(&mut self, iova: u64) {
-        self.addr_high = ((iova >> 32) as u32).to_le();
-        self.addr_low = (iova as u32).to_le();
-    }
-
     /// Read the 64-bit DMA address from `addr_high` and `addr_low`.
+    #[cfg(test)]
     #[inline]
     pub const fn dma_addr(&self) -> u64 {
         ((u32::from_le(self.addr_high) as u64) << 32) | (u32::from_le(self.addr_low) as u64)
@@ -269,16 +247,6 @@ impl AqDesc {
     #[inline]
     pub const fn cookie_low_host(&self) -> u32 {
         u32::from_le(self.cookie_low)
-    }
-
-    #[inline]
-    pub const fn param0_host(&self) -> u32 {
-        u32::from_le(self.param0)
-    }
-
-    #[inline]
-    pub const fn param1_host(&self) -> u32 {
-        u32::from_le(self.param1)
     }
 }
 
@@ -543,6 +511,7 @@ impl<B: BarAccess> AdminQueue<B> {
 
     /// Non-destructive check of `VFGEN_RSTAT` (`!= VfrState::VfActive`) and
     /// `VF_ATQLEN`/`VF_ARQLEN` error (`VFE | OVFL | CRIT`) or disable bits.
+    #[cfg(test)]
     pub fn check_reset_or_error(&self) -> Option<VfResetReason> {
         match self.bar.read_vfr_state() {
             VfrState::InProgress => return Some(VfResetReason::ResetInProgress),
@@ -772,6 +741,7 @@ impl<B: BarAccess> AdminQueue<B> {
     }
 
     /// Number of descriptors in each ATQ / ARQ ring.
+    #[cfg(test)]
     #[inline]
     pub const fn num_descs(&self) -> u16 {
         self.num_descs
@@ -783,31 +753,22 @@ impl<B: BarAccess> AdminQueue<B> {
         self.enabled
     }
 
-    /// Returns `true` once `VFGEN_RSTAT` has been observed in `VfActive`.
-    #[inline]
-    pub const fn saw_vf_active(&self) -> bool {
-        self.saw_vf_active
-    }
-
     /// Borrow the ATQ descriptor ring DMA region.
+    #[cfg(test)]
     #[inline]
     pub fn atq_ring(&self) -> &DmaRegion {
         &self.atq_ring
     }
 
     /// Borrow the ARQ descriptor ring DMA region.
+    #[cfg(test)]
     #[inline]
     pub fn arq_ring(&self) -> &DmaRegion {
         &self.arq_ring
     }
 
-    /// Borrow the ATQ payload buffer DMA region.
-    #[inline]
-    pub fn atq_bufs(&self) -> &DmaRegion {
-        &self.atq_bufs
-    }
-
     /// Borrow the ARQ payload buffer DMA region.
+    #[cfg(test)]
     #[inline]
     pub fn arq_bufs(&self) -> &DmaRegion {
         &self.arq_bufs
@@ -896,35 +857,6 @@ fn aq_retval_to_io_error(v_opcode: u32, flags: u16, raw_retval: u16) -> io::Erro
             "ATQ firmware rejected virtchnl opcode {v_opcode} (flags={flags:#x}, retval={raw_retval:#x}, rc={rc})"
         ),
     )
-}
-
-/// Convenience helper for checking `VFGEN_RSTAT` on any [`BarAccess`].
-#[inline]
-pub fn read_vf_reset_state(bar: &impl BarAccess) -> VfrState {
-    bar.read_vfr_state()
-}
-
-/// Non-destructive check of `VFGEN_RSTAT`, `VF_ATQLEN`, and `VF_ARQLEN`
-/// directly on a [`BarAccess`].
-pub fn inspect_bar_aq_health(bar: &impl BarAccess) -> Option<VfResetReason> {
-    if bar.len() < regs::MIN_BAR0_CORE_SIZE {
-        return Some(VfResetReason::HardwareDead);
-    }
-    match bar.read_vfr_state() {
-        VfrState::InProgress => return Some(VfResetReason::ResetInProgress),
-        VfrState::Completed => return Some(VfResetReason::ResetCompleted),
-        VfrState::Dead => return Some(VfResetReason::HardwareDead),
-        VfrState::VfActive => {}
-    }
-    let atqlen = bar.read32(VF_ATQLEN);
-    if (atqlen & ATQ_ERR_MASK) != 0 {
-        return Some(VfResetReason::AtqError(atqlen));
-    }
-    let arqlen = bar.read32(VF_ARQLEN);
-    if (arqlen & ARQ_ERR_MASK) != 0 {
-        return Some(VfResetReason::ArqError(arqlen));
-    }
-    None
 }
 
 #[cfg(test)]

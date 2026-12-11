@@ -50,7 +50,6 @@ use std::{
 pub const VFIO_API_VERSION: i32 = 0;
 
 /// VFIO IOMMU extension IDs from `<linux/vfio.h>`.
-pub const VFIO_TYPE1_IOMMU: u64 = 1;
 pub const VFIO_TYPE1V2_IOMMU: u64 = 3;
 pub const VFIO_NOIOMMU_IOMMU: u64 = 8;
 
@@ -73,15 +72,12 @@ pub const VFIO_GROUP_UNSET_CONTAINER: libc::Ioctl = vfio_io(5);
 pub const VFIO_GROUP_GET_DEVICE_FD: libc::Ioctl = vfio_io(6);
 pub const VFIO_DEVICE_GET_INFO: libc::Ioctl = vfio_io(7);
 pub const VFIO_DEVICE_GET_REGION_INFO: libc::Ioctl = vfio_io(8);
-pub const VFIO_DEVICE_GET_IRQ_INFO: libc::Ioctl = vfio_io(9);
-pub const VFIO_DEVICE_SET_IRQS: libc::Ioctl = vfio_io(10);
 pub const VFIO_DEVICE_RESET: libc::Ioctl = vfio_io(11);
 pub const VFIO_IOMMU_GET_INFO: libc::Ioctl = vfio_io(12);
 pub const VFIO_IOMMU_MAP_DMA: libc::Ioctl = vfio_io(13);
 pub const VFIO_IOMMU_UNMAP_DMA: libc::Ioctl = vfio_io(14);
 
 pub const VFIO_GROUP_FLAGS_VIABLE: u32 = 1 << 0;
-pub const VFIO_GROUP_FLAGS_CONTAINER_SET: u32 = 1 << 1;
 
 pub const VFIO_DEVICE_FLAGS_RESET: u32 = 1 << 0;
 pub const VFIO_DEVICE_FLAGS_PCI: u32 = 1 << 1;
@@ -89,13 +85,9 @@ pub const VFIO_DEVICE_FLAGS_PCI: u32 = 1 << 1;
 pub const VFIO_REGION_INFO_FLAG_READ: u32 = 1 << 0;
 pub const VFIO_REGION_INFO_FLAG_WRITE: u32 = 1 << 1;
 pub const VFIO_REGION_INFO_FLAG_MMAP: u32 = 1 << 2;
-pub const VFIO_REGION_INFO_FLAG_CAPS: u32 = 1 << 3;
 
 pub const VFIO_PCI_BAR0_REGION_INDEX: u32 = 0;
 pub const VFIO_PCI_CONFIG_REGION_INDEX: u32 = 7;
-
-pub const VFIO_IOMMU_INFO_PGSIZES: u32 = 1 << 0;
-pub const VFIO_IOMMU_INFO_CAPS: u32 = 1 << 1;
 
 pub const VFIO_DMA_MAP_FLAG_READ: u32 = 1 << 0;
 pub const VFIO_DMA_MAP_FLAG_WRITE: u32 = 1 << 1;
@@ -1158,7 +1150,6 @@ mod tests {
     #[test]
     fn vfio_ioctl_numbers_match_linux_vfio_h() {
         assert_eq!(VFIO_API_VERSION, 0);
-        assert_eq!(VFIO_TYPE1_IOMMU, 1);
         assert_eq!(VFIO_TYPE1V2_IOMMU, 3);
         assert_eq!(VFIO_NOIOMMU_IOMMU, 8);
 
@@ -1171,8 +1162,6 @@ mod tests {
         assert_eq!(VFIO_GROUP_GET_DEVICE_FD, 0x3b6a);
         assert_eq!(VFIO_DEVICE_GET_INFO, 0x3b6b);
         assert_eq!(VFIO_DEVICE_GET_REGION_INFO, 0x3b6c);
-        assert_eq!(VFIO_DEVICE_GET_IRQ_INFO, 0x3b6d);
-        assert_eq!(VFIO_DEVICE_SET_IRQS, 0x3b6e);
         assert_eq!(VFIO_DEVICE_RESET, 0x3b6f);
         assert_eq!(VFIO_IOMMU_GET_INFO, 0x3b70);
         assert_eq!(VFIO_IOMMU_MAP_DMA, 0x3b71);
@@ -1181,7 +1170,6 @@ mod tests {
         assert_eq!(VFIO_PCI_BAR0_REGION_INDEX, 0);
         assert_eq!(VFIO_PCI_CONFIG_REGION_INDEX, 7);
         assert_eq!(VFIO_GROUP_FLAGS_VIABLE, 1);
-        assert_eq!(VFIO_GROUP_FLAGS_CONTAINER_SET, 2);
         assert_eq!(VFIO_REGION_INFO_FLAG_READ, 1);
         assert_eq!(VFIO_REGION_INFO_FLAG_WRITE, 2);
         assert_eq!(VFIO_REGION_INFO_FLAG_MMAP, 4);

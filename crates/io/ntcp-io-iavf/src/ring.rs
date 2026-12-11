@@ -17,12 +17,14 @@ use crate::{
         TX_DESC_DTYPE_DONE, TX_DESC_DTYPE_MASK, TX_DESC_SIZE, TsoParams, TxDesc, TxOffload,
         parse_ipv4_tcp_headers, prepare_ipv4_tcp_tso_header,
     },
-    mem::{DmaRegion, HugepagePolicy, IovaAllocator, align_up},
+    mem::{DmaRegion, align_up},
     regs::{self, BarAccess},
 };
+#[cfg(test)]
+use crate::mem::{HugepagePolicy, IovaAllocator};
 use ntcp_io::{
-    FreeIndexRing, Payload, RX_BURST_MAX, RxChecksum, RxFrame, RxFrameVtable, TxChunk,
-    TxChunkSource, TxChunkVtable, TxPart,
+    FreeIndexRing, RX_BURST_MAX, RxChecksum, RxFrame, RxFrameVtable, TxChunk, TxChunkSource,
+    TxChunkVtable, TxPart,
 };
 use std::{
     collections::VecDeque,
@@ -165,6 +167,7 @@ impl RxBufPool {
     }
 
     /// Allocate an unmapped [`DmaRegion`] RX buffer pool for offline tests.
+    #[cfg(test)]
     pub fn allocate_unmapped(
         num_slots: u32,
         slot_size: u16,
@@ -174,11 +177,6 @@ impl RxBufPool {
         let bytes = Self::required_bytes(num_slots, slot_size)?;
         let dma = DmaRegion::allocate_unmapped(bytes, policy, allocator)?;
         Self::from_dma_region(dma, num_slots, slot_size)
-    }
-
-    #[inline]
-    pub fn dma(&self) -> &DmaRegion {
-        &self.inner.dma
     }
 
     #[inline]
@@ -247,6 +245,7 @@ impl RxBufPool {
     /// Caller must guarantee exclusive access to `slot_idx`. Backing memory is
     /// accessed via `DmaRegion`'s raw `NonNull<u8>` `mmap` pointer across
     /// disjoint lock-free slots.
+    #[cfg(test)]
     #[inline]
     #[allow(clippy::mut_from_ref)]
     pub unsafe fn slot_bytes_mut(&self, slot_idx: u32, len: usize) -> &mut [u8] {
@@ -292,8 +291,8 @@ impl RxBufPool {
 pub enum CompletedRx {
     /// Fast zero-copy single-slot completion (`EOF == 1` with no active scatter
     /// chain). Caller owns `slot_idx` and must either promote it via
-    /// [`RxRing::promote_to_rx_frame`] / [`RxRing::promote_slot_to_rx_frame`]
-    /// or recycle it via [`RxRing::release_completion`] / [`RxRing::release_slot`].
+    /// [`RxRing::promote_to_rx_frame`] or recycle it via
+    /// [`RxRing::release_completion`].
     Single {
         slot_idx: u32,
         len: u16,
@@ -316,12 +315,6 @@ impl CompletedRx {
             Self::Single { len, .. } => usize::from(*len),
             Self::Scattered { data, .. } => data.len(),
         }
-    }
-
-    /// Returns `true` if the completed packet has zero bytes.
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
     }
 
     /// Decoded hardware completion metadata.
@@ -431,15 +424,11 @@ impl RxRing {
     }
 
     #[inline]
-    pub fn desc_ring(&self) -> &DmaRegion {
-        &self.desc_ring
-    }
-
-    #[inline]
     pub fn desc_ring_iova(&self) -> u64 {
         self.desc_ring.iova()
     }
 
+    #[cfg(test)]
     #[inline]
     pub fn ring_size(&self) -> u16 {
         self.ring_size
@@ -452,16 +441,13 @@ impl RxRing {
         self.ring_size - 1
     }
 
-    #[inline]
-    pub fn next_to_clean(&self) -> u16 {
-        self.next_to_clean
-    }
-
+    #[cfg(test)]
     #[inline]
     pub fn next_to_use(&self) -> u16 {
         self.next_to_use
     }
 
+    #[cfg(test)]
     #[inline]
     pub fn posted_count(&self) -> u16 {
         self.posted
@@ -477,6 +463,7 @@ impl RxRing {
         self.rx_profile
     }
 
+    #[cfg(test)]
     #[inline]
     pub fn buf_pool(&self) -> &Arc<RxBufPool> {
         &self.buf_pool
@@ -502,15 +489,6 @@ impl RxRing {
     #[inline]
     pub fn rx_frames_outstanding(&self) -> usize {
         self.buf_pool.outstanding_frames()
-    }
-
-    /// Direct pointer to the completed packet's bytes (for `receive_rx_burst`).
-    #[inline]
-    pub fn completion_ptr(&self, comp: &CompletedRx) -> *const u8 {
-        match comp {
-            CompletedRx::Single { slot_idx, .. } => self.buf_pool.slot_ptr(*slot_idx),
-            CompletedRx::Scattered { data, .. } => data.as_ptr(),
-        }
     }
 
     /// Borrow the completed packet's bytes as a slice.
@@ -759,18 +737,6 @@ impl RxRing {
         None
     }
 
-    /// Promote a single completed DMA slot directly into an owned zero-copy
-    /// [`RxFrame`] backed by [`IAVF_RX_FRAME_VTABLE`].
-    ///
-    /// # Safety
-    /// Caller must exclusively own `slot_idx` from a [`CompletedRx::Single`]
-    /// completion and must not release or promote it again.
-    #[inline]
-    pub unsafe fn promote_slot_to_rx_frame(&self, slot_idx: u32, len: u16) -> RxFrame {
-        // SAFETY: caller transfers exclusive ownership of `slot_idx`.
-        unsafe { self.buf_pool.into_rx_frame(slot_idx, u32::from(len)) }
-    }
-
     /// Promote a [`CompletedRx`] into an owned [`RxFrame`]:
     /// - [`CompletedRx::Single`] -> zero-copy [`RxFrame`] via [`IAVF_RX_FRAME_VTABLE`];
     /// - [`CompletedRx::Scattered`] -> zero-copy [`RxFrame::from_vec`] over reassembled bytes.
@@ -789,12 +755,6 @@ impl RxRing {
         }
     }
 
-    /// Return a single DMA slot directly to [`RxBufPool`].
-    #[inline]
-    pub fn release_slot(&self, slot_idx: u32) {
-        self.buf_pool.release_slot(slot_idx);
-    }
-
     /// Release a synchronously consumed [`CompletedRx`] without creating an
     /// [`RxFrame`].
     #[inline]
@@ -806,6 +766,7 @@ impl RxRing {
 
     /// Inspect posted `(slot_idx, RxDesc)` at ring index `idx` (for offline
     /// tests and software-loopback harnesses).
+    #[cfg(test)]
     pub fn posted_desc_at(&self, idx: u16) -> (u32, RxDesc) {
         let idx = idx & self.mask;
         // SAFETY: `idx < ring_size`.
@@ -815,6 +776,7 @@ impl RxRing {
 
     /// Write a simulated hardware RX writeback descriptor at ring index `idx`
     /// with a `Release` fence (for offline tests and software-loopback harnesses).
+    #[cfg(test)]
     pub fn write_simulated_wb(&self, idx: u16, wb: RxDesc) {
         let idx = idx & self.mask;
         let ptr = self.desc_ptr(idx);
@@ -1010,6 +972,7 @@ impl IavfChunkPool {
     }
 
     /// Allocate an unmapped [`DmaRegion`] TX chunk pool for offline tests.
+    #[cfg(test)]
     pub fn allocate_unmapped(
         chunk_count: u32,
         chunk_size: usize,
@@ -1021,6 +984,7 @@ impl IavfChunkPool {
         Self::from_dma_region(dma, chunk_count, chunk_size)
     }
 
+    #[cfg(test)]
     #[inline]
     pub fn dma(&self) -> &DmaRegion {
         &self.inner.dma
@@ -1031,6 +995,7 @@ impl IavfChunkPool {
         self.inner.chunk_size
     }
 
+    #[cfg(test)]
     #[inline]
     pub fn chunk_count(&self) -> u32 {
         self.inner.chunk_count
@@ -1041,12 +1006,14 @@ impl IavfChunkPool {
         self.inner.free_chunks.approx_len()
     }
 
+    #[cfg(test)]
     #[inline]
     pub fn chunk_refcnt(&self, chunk_id: u32) -> u32 {
         self.inner.chunk_refs[chunk_id as usize].load(Ordering::Acquire)
     }
 
     /// Look up the DMA IOVA for `chunk_id` at byte `offset` (`< chunk_size`).
+    #[cfg(test)]
     #[inline]
     pub fn iova_for_chunk(&self, chunk_id: u32, offset: usize) -> Option<u64> {
         self.inner.iova_for_chunk(chunk_id, offset)
@@ -1108,13 +1075,6 @@ impl IavfChunkPool {
                 chunk_idx,
             },
         ))
-    }
-
-    /// Allocate a free chunk, copy `slices` contiguously into it, and return
-    /// `(iova, total_len, dma_ref)` (plus mutable header access via
-    /// [`Self::copy_slices_in_with_prep`]).
-    pub fn copy_slices_in(&self, slices: &[&[u8]]) -> Option<(u64, usize, IavfChunkDmaRef)> {
-        self.copy_slices_in_with_prep(slices, |_| true)
     }
 
     /// Allocate a free chunk, copy `slices` contiguously into it, invoke
@@ -1300,6 +1260,7 @@ impl TxBouncePool {
     }
 
     /// Allocate an unmapped [`DmaRegion`] TX bounce pool for offline tests.
+    #[cfg(test)]
     pub fn allocate_unmapped(
         buf_count: u32,
         buf_size: usize,
@@ -1311,6 +1272,7 @@ impl TxBouncePool {
         Self::from_dma_region(dma, buf_count, buf_size)
     }
 
+    #[cfg(test)]
     #[inline]
     pub fn dma(&self) -> &DmaRegion {
         &self.inner.dma
@@ -1331,6 +1293,7 @@ impl TxBouncePool {
         self.inner.free_slots.approx_len()
     }
 
+    #[cfg(test)]
     #[inline]
     pub fn same_pool(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.inner, &other.inner)
@@ -1353,6 +1316,7 @@ impl TxBouncePool {
         self.inner.slot_iova(slot_idx)
     }
 
+    #[cfg(test)]
     #[inline]
     pub fn slot_ptr(&self, slot_idx: u32) -> *const u8 {
         self.inner.slot_mut_ptr(slot_idx).cast_const()
@@ -1368,6 +1332,7 @@ impl TxBouncePool {
     ///
     /// Dropping the returned [`InPlaceBounceSlot`] without transferring it to
     /// [`TxRing`] automatically returns the slot to this pool.
+    #[cfg(test)]
     #[inline]
     pub fn acquire_in_place_slot(&self) -> Option<InPlaceBounceSlot<'_>> {
         let slot_idx = self.try_alloc_slot()?;
@@ -1397,6 +1362,7 @@ impl TxBouncePool {
     ///
     /// # Safety
     /// Caller must ensure no concurrent writer mutates `slot_idx`.
+    #[cfg(test)]
     #[inline]
     pub unsafe fn slot_bytes(&self, slot_idx: u32, len: usize) -> &[u8] {
         debug_assert!(len <= self.inner.buf_size);
@@ -1425,35 +1391,18 @@ impl TxBouncePool {
 /// [`TxRing::submit_in_place_scalar`] or [`Self::into_slot_idx`]. If dropped
 /// unconsumed (e.g., on ring-full backpressure), the slot is returned to
 /// [`TxBouncePool`] automatically.
+#[cfg(test)]
 pub struct InPlaceBounceSlot<'a> {
     pool: &'a TxBouncePool,
     slot_idx: u32,
     consumed: bool,
 }
 
+#[cfg(test)]
 impl<'a> InPlaceBounceSlot<'a> {
     #[inline]
     pub fn slot_idx(&self) -> u32 {
         self.slot_idx
-    }
-
-    #[inline]
-    pub fn iova(&self) -> u64 {
-        self.pool.slot_iova(self.slot_idx)
-    }
-
-    #[inline]
-    pub fn capacity(&self) -> usize {
-        self.pool.buf_size()
-    }
-
-    #[inline]
-    pub fn as_mut_slice(&mut self) -> &mut [u8] {
-        // SAFETY: `self` exclusively owns `self.slot_idx`.
-        unsafe {
-            self.pool
-                .slot_bytes_mut(self.slot_idx, self.pool.buf_size())
-        }
     }
 
     #[inline]
@@ -1475,6 +1424,7 @@ impl<'a> InPlaceBounceSlot<'a> {
     }
 }
 
+#[cfg(test)]
 impl Drop for InPlaceBounceSlot<'_> {
     fn drop(&mut self) {
         if !self.consumed {
@@ -1528,8 +1478,6 @@ pub enum TxHold {
     ChunkRef(IavfChunkDmaRef),
     /// Owned [`TxChunk`] held until hardware completes transmission.
     Chunk(TxChunk),
-    /// Owned [`Payload`] lease held until hardware completes transmission.
-    Payload(Payload),
 }
 
 #[derive(Default)]
@@ -1676,15 +1624,11 @@ impl TxRing {
     }
 
     #[inline]
-    pub fn desc_ring(&self) -> &DmaRegion {
-        &self.desc_ring
-    }
-
-    #[inline]
     pub fn desc_ring_iova(&self) -> u64 {
         self.desc_ring.iova()
     }
 
+    #[cfg(test)]
     #[inline]
     pub fn ring_size(&self) -> u16 {
         self.ring_size
@@ -1697,16 +1641,13 @@ impl TxRing {
         self.ring_size - 1
     }
 
+    #[cfg(test)]
     #[inline]
     pub fn next_to_use(&self) -> u16 {
         self.next_to_use
     }
 
-    #[inline]
-    pub fn next_to_clean(&self) -> u16 {
-        self.next_to_clean
-    }
-
+    #[cfg(test)]
     #[inline]
     pub fn in_flight_descs(&self) -> u16 {
         self.in_flight_descs
@@ -1718,20 +1659,11 @@ impl TxRing {
     }
 
     #[inline]
-    pub fn rs_thresh(&self) -> u16 {
-        self.rs_thresh
-    }
-
-    #[inline]
-    pub fn rs_pending(&self) -> u16 {
-        self.rs_pending
-    }
-
-    #[inline]
     pub fn pending_packets(&self) -> usize {
         self.pending_packets
     }
 
+    #[cfg(test)]
     #[inline]
     pub fn submissions_posted(&self) -> u64 {
         self.submissions_posted
@@ -1742,6 +1674,7 @@ impl TxRing {
         self.submissions_completed
     }
 
+    #[cfg(test)]
     #[inline]
     pub fn in_flight_submissions(&self) -> u64 {
         self.submissions_posted - self.submissions_completed
@@ -1903,6 +1836,7 @@ impl TxRing {
 
     /// Submit an [`InPlaceBounceSlot`] acquired from this ring's
     /// [`TxBouncePool`]. On error, the slot is automatically released on drop.
+    #[cfg(test)]
     pub fn submit_in_place_scalar(
         &mut self,
         slot: InPlaceBounceSlot<'_>,
@@ -2482,7 +2416,6 @@ impl TxRing {
                     TxHold::Bounce(slot_idx) => self.bounce_pool.release_slot(slot_idx),
                     TxHold::ChunkRef(dma_ref) => drop(dma_ref),
                     TxHold::Chunk(chunk) => drop(chunk),
-                    TxHold::Payload(payload) => drop(payload),
                 }
 
                 self.next_to_clean = idx.wrapping_add(1) & self.mask;
@@ -2511,6 +2444,7 @@ impl TxRing {
     }
 
     /// Inspect raw descriptor at ring index `idx` (for offline tests / loopback).
+    #[cfg(test)]
     pub fn desc_at(&self, idx: u16) -> TxDesc {
         let idx = idx & self.mask;
         // SAFETY: `idx < ring_size`.
@@ -2519,6 +2453,7 @@ impl TxRing {
 
     /// Simulate hardware writing `TX_DESC_DTYPE_DONE` (`0xF`) to descriptor
     /// `idx` (for offline tests and software-loopback harnesses).
+    #[cfg(test)]
     pub fn mark_simulated_done(&self, idx: u16) {
         let idx = idx & self.mask;
         let ptr = self.desc_ptr(idx);
@@ -2531,6 +2466,7 @@ impl TxRing {
 
     /// Simulate hardware completing every `RS`-marked descriptor currently
     /// queued in `rs_sentinels` (for offline tests and software-loopback harnesses).
+    #[cfg(test)]
     pub fn complete_all_simulated_rs(&self) -> usize {
         let mut count = 0usize;
         for sentinel in &self.rs_sentinels {
@@ -2555,7 +2491,6 @@ impl Drop for TxRing {
                 TxHold::Bounce(slot_idx) => self.bounce_pool.release_slot(slot_idx),
                 TxHold::ChunkRef(dma_ref) => drop(dma_ref),
                 TxHold::Chunk(chunk) => drop(chunk),
-                TxHold::Payload(payload) => drop(payload),
             }
             self.next_to_clean = idx.wrapping_add(1) & self.mask;
             self.in_flight_descs -= 1;

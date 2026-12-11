@@ -20,16 +20,19 @@
 //!   in-place TX, checksum offload, TSO, E810 Flex RX PTP timestamps).
 //! - [`host`]: EAL-free [`Port`], [`QueueHandle`], [`HostedQueue`], and [`Flow`].
 
-pub mod aq;
-pub mod desc;
-pub mod host;
-pub mod mem;
-pub mod native;
-pub mod regs;
-pub mod ring;
-pub mod sysfs;
-pub mod vfio;
-pub mod virtchnl;
+pub(crate) mod aq;
+pub(crate) mod desc;
+pub(crate) mod host;
+pub(crate) mod mem;
+pub(crate) mod native;
+pub(crate) mod regs;
+pub(crate) mod ring;
+pub(crate) mod sysfs;
+pub(crate) mod vfio;
+pub(crate) mod virtchnl;
+
+#[cfg(test)]
+mod offline_loopback_tests;
 
 #[cfg(feature = "native")]
 pub use host::{Flow, HostedQueue, Port, QueueHandle};
@@ -44,7 +47,7 @@ pub use ntcp_io::{
     CalibrationError, ClockCalibration, ClockFit, MAX_CALIBRATION_WINDOW, Rss, RssAlgorithm,
     bracketed_reading,
 };
-pub use regs::{BarAccess, MmioBar, MockBar, VfrState};
+pub use regs::{BarAccess, MmioBar, VfrState};
 pub use sysfs::{DeviceGeneration, IommuGroup, ResolvedVfDevice, resolve_vf_device};
 pub use vfio::{VfioBar0, VfioDevice, VfioIommuMode};
 

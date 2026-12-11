@@ -6,13 +6,11 @@
 //! `drivers/net/intel/iavf/base/virtchnl.h` and `iavf_vchnl.c`).
 //!
 //! All wire codecs perform explicit little-endian byte encoding/decoding on
-//! byte slices (zero unaligned pointer casts, zero host-endian assumptions),
-//! while `#[repr(C)]` ABI mirror structs in [`abi`] enforce compile-time
-//! `VIRTCHNL_CHECK_STRUCT_LEN` size and field-offset invariants.
+//! byte slices (zero unaligned pointer casts, zero host-endian assumptions).
 
 use crate::{
     DEFAULT_RSS_KEY_LEN, IavfCapabilities, RXDID_LEGACY_32B, RssAlgorithm,
-    aq::{AdminQueue, VfResetReason},
+    aq::AdminQueue,
     regs::{
         BarAccess, VFINT_DYN_CTL_INTERVAL_SHIFT, VFINT_DYN_CTL_ITR_INDX_SHIFT,
         VFINT_DYN_CTL_WB_ON_ITR, VFINT_DYN_CTL0, VFINT_ICR0_ENA1, VFQF_HKEY_MAX_INDEX,
@@ -23,7 +21,6 @@ use crate::{
 use std::{
     collections::VecDeque,
     fmt, io,
-    mem::size_of,
     sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Duration, Instant},
@@ -37,12 +34,6 @@ pub const DEFAULT_VIRTCHNL_TIMEOUT: Duration = Duration::from_secs(2);
 /// (matches DPDK `IAVF_CFG_Q_NUM_PER_BUF = 32`, well within the 4096 B AQ buffer).
 pub const MAX_QUEUE_PAIRS_PER_MSG: usize = 32;
 
-/// Maximum protocol header layers in `virtchnl_proto_hdrs`.
-pub const VIRTCHNL_MAX_NUM_PROTO_HDRS: usize = 32;
-
-/// Maximum actions in `virtchnl_filter_action_set`.
-pub const VIRTCHNL_MAX_NUM_ACTIONS: usize = 8;
-
 /// Hardware RSS LUT length programmed via legacy `VFQF_HLUT(0..=15)` registers.
 pub const LEGACY_RSS_LUT_LEN: usize = 64;
 
@@ -52,23 +43,15 @@ pub const LEGACY_RSS_LUT_LEN: usize = 64;
 
 pub const VIRTCHNL_VERSION_MAJOR: u32 = 1;
 pub const VIRTCHNL_VERSION_MINOR: u32 = 1;
-pub const VIRTCHNL_VERSION_MINOR_NO_VF_CAPS: u32 = 0;
 
 // `enum virtchnl_ops`
-pub const OP_UNKNOWN: u32 = 0;
 pub const OP_VERSION: u32 = 1;
-pub const OP_RESET_VF: u32 = 2;
 pub const OP_GET_VF_RESOURCES: u32 = 3;
-pub const OP_CONFIG_TX_QUEUE: u32 = 4;
-pub const OP_CONFIG_RX_QUEUE: u32 = 5;
 pub const OP_CONFIG_VSI_QUEUES: u32 = 6;
 pub const OP_CONFIG_IRQ_MAP: u32 = 7;
 pub const OP_ENABLE_QUEUES: u32 = 8;
 pub const OP_DISABLE_QUEUES: u32 = 9;
 pub const OP_ADD_ETH_ADDR: u32 = 10;
-pub const OP_DEL_ETH_ADDR: u32 = 11;
-pub const OP_ADD_VLAN: u32 = 12;
-pub const OP_DEL_VLAN: u32 = 13;
 pub const OP_CONFIG_PROMISCUOUS_MODE: u32 = 14;
 pub const OP_GET_STATS: u32 = 15;
 pub const OP_EVENT: u32 = 17;
@@ -79,16 +62,12 @@ pub const OP_GET_RSS_HENA_CAPS: u32 = 25;
 pub const OP_SET_RSS_HENA: u32 = 26;
 pub const OP_REQUEST_QUEUES: u32 = 29;
 pub const OP_GET_SUPPORTED_RXDIDS: u32 = 44;
-pub const OP_ADD_RSS_CFG: u32 = 45;
-pub const OP_DEL_RSS_CFG: u32 = 46;
 pub const OP_ADD_FDIR_FILTER: u32 = 47;
 pub const OP_DEL_FDIR_FILTER: u32 = 48;
-pub const OP_GET_MAX_RSS_QREGION: u32 = 50;
 pub const OP_1588_PTP_GET_CAPS: u32 = 60;
 pub const OP_1588_PTP_GET_TIME: u32 = 61;
 pub const OP_ENABLE_QUEUES_V2: u32 = 107;
 pub const OP_DISABLE_QUEUES_V2: u32 = 108;
-pub const OP_MAP_QUEUE_VECTOR: u32 = 111;
 
 // `enum virtchnl_status_code`
 pub const STATUS_SUCCESS: i32 = 0;
@@ -109,10 +88,7 @@ pub const VF_OFFLOAD_REQ_QUEUES: u32 = 1 << 6;
 pub const VF_CAP_ADV_LINK_SPEED: u32 = 1 << 7;
 pub const VF_LARGE_NUM_QPAIRS: u32 = 1 << 9;
 pub const VF_OFFLOAD_CRC: u32 = 1 << 10;
-pub const VF_OFFLOAD_VLAN_V2: u32 = 1 << 15;
-pub const VF_OFFLOAD_VLAN: u32 = 1 << 16;
 pub const VF_OFFLOAD_RX_POLLING: u32 = 1 << 17;
-pub const VF_OFFLOAD_RSS_PCTYPE_V2: u32 = 1 << 18;
 pub const VF_OFFLOAD_RSS_PF: u32 = 1 << 19;
 pub const VF_OFFLOAD_RX_FLEX_DESC: u32 = 1 << 26;
 pub const VF_OFFLOAD_ADV_RSS_PF: u32 = 1 << 27;
@@ -134,16 +110,13 @@ pub const DEFAULT_REQUESTED_VF_CAPS: u32 = VF_OFFLOAD_L2
     | VF_OFFLOAD_CRC;
 
 // `enum virtchnl_vsi_type`
-pub const VSI_TYPE_INVALID: i32 = 0;
 pub const VSI_TYPE_SRIOV: i32 = 6;
 
 // `enum virtchnl_rxq_info_flags`
 pub const RXQ_FLAG_PTP_RX_TSTAMP: u8 = 1 << 0;
 
 // `virtchnl_ether_addr::type`
-pub const ETHER_ADDR_LEGACY: u8 = 0;
 pub const ETHER_ADDR_PRIMARY: u8 = 1;
-pub const ETHER_ADDR_EXTRA: u8 = 2;
 
 // `virtchnl_promisc_info::flags`
 pub const FLAG_VF_UNICAST_PROMISC: u16 = 0x0001;
@@ -164,11 +137,6 @@ pub const HENA_NONF_IPV4_TCP: u64 = 1u64 << 33;
 pub const HENA_NONF_IPV4_SCTP: u64 = 1u64 << 34;
 pub const HENA_NONF_IPV4_OTHER: u64 = 1u64 << 35;
 pub const HENA_FRAG_IPV4: u64 = 1u64 << 36;
-pub const HENA_NONF_IPV6_UDP: u64 = 1u64 << 41;
-pub const HENA_NONF_IPV6_TCP: u64 = 1u64 << 43;
-pub const HENA_NONF_IPV6_SCTP: u64 = 1u64 << 44;
-pub const HENA_NONF_IPV6_OTHER: u64 = 1u64 << 45;
-pub const HENA_FRAG_IPV6: u64 = 1u64 << 46;
 
 // `enum virtchnl_queue_type` (V2 queue ops)
 pub const QUEUE_TYPE_TX: i32 = 0;
@@ -176,23 +144,21 @@ pub const QUEUE_TYPE_RX: i32 = 1;
 
 // `enum virtchnl_itr_idx`
 pub const ITR_IDX_0: u16 = 0;
-pub const ITR_IDX_1: u16 = 1;
 pub const ITR_IDX_NO_ITR: u16 = 3;
 
 // `enum virtchnl_event_codes`
-pub const EVENT_UNKNOWN: i32 = 0;
 pub const EVENT_LINK_CHANGE: i32 = 1;
 pub const EVENT_RESET_IMPENDING: i32 = 2;
 pub const EVENT_PF_DRIVER_CLOSE: i32 = 3;
-pub const EVENT_DCF_VSI_MAP_UPDATE: i32 = 4;
 
 // `PF_EVENT_SEVERITY_*`
+#[cfg(test)]
 pub const PF_EVENT_SEVERITY_INFO: i32 = 0;
-pub const PF_EVENT_SEVERITY_ATTENTION: i32 = 1;
-pub const PF_EVENT_SEVERITY_ACTION_REQUIRED: i32 = 2;
+#[cfg(test)]
 pub const PF_EVENT_SEVERITY_CERTAIN_DOOM: i32 = 255;
 
 // `enum virtchnl_link_speed` (legacy bitmask when ADV_LINK_SPEED is absent)
+#[cfg(test)]
 pub const LINK_SPEED_UNKNOWN: u32 = 0;
 pub const LINK_SPEED_2_5GB: u32 = 1 << 0;
 pub const LINK_SPEED_100MB: u32 = 1 << 1;
@@ -204,431 +170,26 @@ pub const LINK_SPEED_25GB: u32 = 1 << 6;
 pub const LINK_SPEED_5GB: u32 = 1 << 7;
 
 // FDIR protocol header types (`enum virtchnl_proto_hdr_type`)
-pub const PROTO_HDR_NONE: i32 = 0;
 pub const PROTO_HDR_ETH: i32 = 1;
-pub const PROTO_HDR_S_VLAN: i32 = 2;
-pub const PROTO_HDR_C_VLAN: i32 = 3;
 pub const PROTO_HDR_IPV4: i32 = 4;
-pub const PROTO_HDR_IPV6: i32 = 5;
 pub const PROTO_HDR_TCP: i32 = 6;
-pub const PROTO_HDR_UDP: i32 = 7;
-pub const PROTO_HDR_SCTP: i32 = 8;
 
 // FDIR `field_selector` bitmasks (`BIT(field & 31)` per `virtchnl.h`)
-pub const PROTO_HDR_ETH_FIELD_SRC: u32 = 1 << 0;
-pub const PROTO_HDR_ETH_FIELD_DST: u32 = 1 << 1;
-pub const PROTO_HDR_ETH_FIELD_ETHERTYPE: u32 = 1 << 2;
-
 pub const PROTO_HDR_IPV4_FIELD_SRC: u32 = 1 << 0;
 pub const PROTO_HDR_IPV4_FIELD_DST: u32 = 1 << 1;
-pub const PROTO_HDR_IPV4_FIELD_DSCP: u32 = 1 << 2;
-pub const PROTO_HDR_IPV4_FIELD_TTL: u32 = 1 << 3;
 pub const PROTO_HDR_IPV4_FIELD_PROT: u32 = 1 << 4;
-pub const PROTO_HDR_IPV4_FIELD_CHKSUM: u32 = 1 << 5;
 
 pub const PROTO_HDR_TCP_FIELD_SRC_PORT: u32 = 1 << 0;
 pub const PROTO_HDR_TCP_FIELD_DST_PORT: u32 = 1 << 1;
-pub const PROTO_HDR_TCP_FIELD_CHKSUM: u32 = 1 << 2;
-
-pub const PROTO_HDR_UDP_FIELD_SRC_PORT: u32 = 1 << 0;
-pub const PROTO_HDR_UDP_FIELD_DST_PORT: u32 = 1 << 1;
-pub const PROTO_HDR_UDP_FIELD_CHKSUM: u32 = 1 << 2;
 
 // FDIR action types (`enum virtchnl_action`)
-pub const ACTION_DROP: i32 = 0;
-pub const ACTION_TC_REDIRECT: i32 = 1;
-pub const ACTION_PASSTHRU: i32 = 2;
 pub const ACTION_QUEUE: i32 = 3;
-pub const ACTION_Q_REGION: i32 = 4;
 pub const ACTION_MARK: i32 = 5;
-pub const ACTION_COUNT: i32 = 6;
 
 // E810 PTP capabilities (`VIRTCHNL_1588_PTP_CAP_*`)
-pub const PTP_CAP_TX_TSTAMP: u32 = 1 << 0;
 pub const PTP_CAP_RX_TSTAMP: u32 = 1 << 1;
 pub const PTP_CAP_READ_PHC: u32 = 1 << 2;
-pub const PTP_CAP_WRITE_PHC: u32 = 1 << 3;
 pub const PTP_CAP_PHC_REGS: u32 = 1 << 4;
-
-// ============================================================================
-// Compile-Time ABI Layout Verification (`VIRTCHNL_CHECK_STRUCT_LEN`)
-// ============================================================================
-
-/// Exact `#[repr(C)]` ABI mirror definitions matching every
-/// `VIRTCHNL_CHECK_STRUCT_LEN` assertion in DPDK 26.03 `virtchnl.h`.
-///
-/// Actual serialization/deserialization uses explicit little-endian byte
-/// codecs rather than raw pointer casts; these structs anchor compile-time
-/// size and offset guarantees.
-pub mod abi {
-    use super::{VIRTCHNL_MAX_NUM_ACTIONS, VIRTCHNL_MAX_NUM_PROTO_HDRS};
-    use std::mem::{offset_of, size_of};
-
-    #[repr(C)]
-    pub struct VersionInfo {
-        pub major: u32,
-        pub minor: u32,
-    }
-
-    #[repr(C)]
-    pub struct VsiResource {
-        pub vsi_id: u16,
-        pub num_queue_pairs: u16,
-        pub vsi_type: i32,
-        pub qset_handle: u16,
-        pub default_mac_addr: [u8; 6],
-    }
-
-    #[repr(C)]
-    pub struct VfResource {
-        pub num_vsis: u16,
-        pub num_queue_pairs: u16,
-        pub max_vectors: u16,
-        pub max_mtu: u16,
-        pub vf_cap_flags: u32,
-        pub rss_key_size: u32,
-        pub rss_lut_size: u32,
-        pub vsi_res: [VsiResource; 1],
-    }
-
-    #[repr(C)]
-    pub struct TxqInfo {
-        pub vsi_id: u16,
-        pub queue_id: u16,
-        pub ring_len: u16,
-        pub headwb_enabled: u16,
-        pub dma_ring_addr: u64,
-        pub dma_headwb_addr: u64,
-    }
-
-    #[repr(C)]
-    pub struct RxqInfo {
-        pub vsi_id: u16,
-        pub queue_id: u16,
-        pub ring_len: u32,
-        pub hdr_size: u16,
-        pub splithdr_enabled: u16,
-        pub databuffer_size: u32,
-        pub max_pkt_size: u32,
-        pub crc_disable: u8,
-        pub rxdid: u8,
-        pub flags: u8,
-        pub pad1: u8,
-        pub dma_ring_addr: u64,
-        pub rx_split_pos: i32,
-        pub pad2: u32,
-    }
-
-    #[repr(C)]
-    pub struct QueuePairInfo {
-        pub txq: TxqInfo,
-        pub rxq: RxqInfo,
-    }
-
-    #[repr(C)]
-    pub struct VsiQueueConfigInfo {
-        pub vsi_id: u16,
-        pub num_queue_pairs: u16,
-        pub pad: u32,
-        pub qpair: [QueuePairInfo; 1],
-    }
-
-    #[repr(C)]
-    pub struct VfResRequest {
-        pub num_queue_pairs: u16,
-    }
-
-    #[repr(C)]
-    pub struct VectorMap {
-        pub vsi_id: u16,
-        pub vector_id: u16,
-        pub rxq_map: u16,
-        pub txq_map: u16,
-        pub rxitr_idx: u16,
-        pub txitr_idx: u16,
-    }
-
-    #[repr(C)]
-    pub struct IrqMapInfo {
-        pub num_vectors: u16,
-        pub vecmap: [VectorMap; 1],
-    }
-
-    #[repr(C)]
-    pub struct QueueSelect {
-        pub vsi_id: u16,
-        pub pad: u16,
-        pub rx_queues: u32,
-        pub tx_queues: u32,
-    }
-
-    #[repr(C)]
-    pub struct MaxRssQregion {
-        pub vport_id: u16,
-        pub qregion_width: u16,
-        pub pad: [u8; 4],
-    }
-
-    #[repr(C)]
-    pub struct EtherAddr {
-        pub addr: [u8; 6],
-        pub addr_type: u8,
-        pub pad: u8,
-    }
-
-    #[repr(C)]
-    pub struct EtherAddrList {
-        pub vsi_id: u16,
-        pub num_elements: u16,
-        pub list: [EtherAddr; 1],
-    }
-
-    #[repr(C)]
-    pub struct PromiscInfo {
-        pub vsi_id: u16,
-        pub flags: u16,
-    }
-
-    #[repr(C)]
-    pub struct EthStats {
-        pub rx_bytes: u64,
-        pub rx_unicast: u64,
-        pub rx_multicast: u64,
-        pub rx_broadcast: u64,
-        pub rx_discards: u64,
-        pub rx_unknown_protocol: u64,
-        pub tx_bytes: u64,
-        pub tx_unicast: u64,
-        pub tx_multicast: u64,
-        pub tx_broadcast: u64,
-        pub tx_discards: u64,
-        pub tx_errors: u64,
-    }
-
-    #[repr(C)]
-    pub struct RssKey {
-        pub vsi_id: u16,
-        pub key_len: u16,
-        pub key: [u8; 1],
-    }
-
-    #[repr(C)]
-    pub struct RssLut {
-        pub vsi_id: u16,
-        pub lut_entries: u16,
-        pub lut: [u8; 1],
-    }
-
-    #[repr(C)]
-    pub struct RssHena {
-        pub hena: u64,
-    }
-
-    #[repr(C)]
-    pub struct RssHfunc {
-        pub vsi_id: u16,
-        pub rss_algorithm: u16,
-        pub reserved: u32,
-    }
-
-    #[repr(C)]
-    pub struct SupportedRxdids {
-        pub supported_rxdids: u64,
-    }
-
-    #[repr(C)]
-    pub struct PfEvent {
-        pub event: i32,
-        pub data_word0: u32,
-        pub data_word1: u32,
-        pub severity: i32,
-    }
-
-    #[repr(C)]
-    pub struct QueueChunk {
-        pub queue_type: i32,
-        pub start_queue_id: u16,
-        pub num_queues: u16,
-    }
-
-    #[repr(C)]
-    pub struct QueueChunks {
-        pub num_chunks: u16,
-        pub rsvd: u16,
-        pub chunks: [QueueChunk; 1],
-    }
-
-    #[repr(C)]
-    pub struct DelEnaDisQueues {
-        pub vport_id: u16,
-        pub pad: u16,
-        pub chunks: QueueChunks,
-    }
-
-    #[repr(C)]
-    pub struct QueueVector {
-        pub queue_id: u16,
-        pub vector_id: u16,
-        pub pad: [u8; 4],
-        pub itr_idx: i32,
-        pub queue_type: i32,
-    }
-
-    #[repr(C)]
-    pub struct QueueVectorMaps {
-        pub vport_id: u16,
-        pub num_qv_maps: u16,
-        pub pad: [u8; 4],
-        pub qv_maps: [QueueVector; 1],
-    }
-
-    #[repr(C)]
-    pub struct ProtoHdr {
-        pub hdr_type: i32,
-        pub field_selector: u32,
-        pub buffer: [u8; 64],
-    }
-
-    #[repr(C)]
-    pub struct ProtoHdrs {
-        pub tunnel_level: u8,
-        pub pad: [u8; 3],
-        pub count: i32,
-        pub proto_hdr: [ProtoHdr; VIRTCHNL_MAX_NUM_PROTO_HDRS],
-    }
-
-    #[repr(C)]
-    pub struct FilterAction {
-        pub action_type: i32,
-        pub act_conf: [u8; 32],
-    }
-
-    #[repr(C)]
-    pub struct FilterActionSet {
-        pub count: i32,
-        pub actions: [FilterAction; VIRTCHNL_MAX_NUM_ACTIONS],
-    }
-
-    #[repr(C)]
-    pub struct FdirRule {
-        pub proto_hdrs: ProtoHdrs,
-        pub action_set: FilterActionSet,
-    }
-
-    #[repr(C)]
-    pub struct FdirAdd {
-        pub vsi_id: u16,
-        pub validate_only: u16,
-        pub flow_id: u32,
-        pub rule_cfg: FdirRule,
-        pub status: i32,
-    }
-
-    #[repr(C)]
-    pub struct FdirDel {
-        pub vsi_id: u16,
-        pub pad: u16,
-        pub flow_id: u32,
-        pub status: i32,
-    }
-
-    #[repr(C)]
-    pub struct PhcRegs {
-        pub clock_hi: u32,
-        pub clock_lo: u32,
-        pub pcie_region: u8,
-        pub rsvd: [u8; 15],
-    }
-
-    #[repr(C)]
-    pub struct PtpCaps {
-        pub phc_regs: PhcRegs,
-        pub caps: u32,
-        pub max_adj: i32,
-        pub tx_tstamp_idx: u8,
-        pub n_ext_ts: u8,
-        pub n_per_out: u8,
-        pub n_pins: u8,
-        pub tx_tstamp_format: u8,
-        pub rsvd: [u8; 11],
-    }
-
-    #[repr(C)]
-    pub struct PhcTime {
-        pub time: u64,
-        pub rsvd: [u8; 8],
-    }
-
-    const _: () = {
-        assert!(size_of::<VersionInfo>() == 8);
-        assert!(size_of::<VsiResource>() == 16);
-        assert!(size_of::<VfResource>() == 36);
-        assert!(size_of::<TxqInfo>() == 24);
-        assert!(size_of::<RxqInfo>() == 40);
-        assert!(offset_of!(RxqInfo, hdr_size) == 8);
-        assert!(offset_of!(RxqInfo, databuffer_size) == 12);
-        assert!(offset_of!(RxqInfo, max_pkt_size) == 16);
-        assert!(offset_of!(RxqInfo, crc_disable) == 20);
-        assert!(offset_of!(RxqInfo, rxdid) == 21);
-        assert!(offset_of!(RxqInfo, flags) == 22);
-        assert!(offset_of!(RxqInfo, dma_ring_addr) == 24);
-        assert!(offset_of!(RxqInfo, rx_split_pos) == 32);
-        assert!(offset_of!(RxqInfo, pad2) == 36);
-        assert!(size_of::<QueuePairInfo>() == 64);
-        assert!(size_of::<VsiQueueConfigInfo>() == 72);
-        assert!(size_of::<VfResRequest>() == 2);
-        assert!(size_of::<VectorMap>() == 12);
-        assert!(size_of::<IrqMapInfo>() == 14);
-        assert!(size_of::<QueueSelect>() == 12);
-        assert!(size_of::<MaxRssQregion>() == 8);
-        assert!(size_of::<EtherAddr>() == 8);
-        assert!(size_of::<EtherAddrList>() == 12);
-        assert!(size_of::<PromiscInfo>() == 4);
-        assert!(size_of::<EthStats>() == 96);
-        assert!(size_of::<RssKey>() == 6);
-        assert!(size_of::<RssLut>() == 6);
-        assert!(size_of::<RssHena>() == 8);
-        assert!(size_of::<RssHfunc>() == 8);
-        assert!(size_of::<SupportedRxdids>() == 8);
-        assert!(size_of::<PfEvent>() == 16);
-        assert!(size_of::<QueueChunk>() == 8);
-        assert!(size_of::<QueueChunks>() == 12);
-        assert!(size_of::<DelEnaDisQueues>() == 16);
-        assert!(size_of::<QueueVector>() == 16);
-        assert!(size_of::<QueueVectorMaps>() == 24);
-        assert!(size_of::<ProtoHdr>() == 72);
-        assert!(size_of::<ProtoHdrs>() == 2312);
-        assert!(offset_of!(ProtoHdrs, tunnel_level) == 0);
-        assert!(offset_of!(ProtoHdrs, count) == 4);
-        assert!(offset_of!(ProtoHdrs, proto_hdr) == 8);
-        assert!(size_of::<FilterAction>() == 36);
-        assert!(offset_of!(FilterAction, action_type) == 0);
-        assert!(offset_of!(FilterAction, act_conf) == 4);
-        assert!(size_of::<FilterActionSet>() == 292);
-        assert!(offset_of!(FilterActionSet, count) == 0);
-        assert!(offset_of!(FilterActionSet, actions) == 4);
-        assert!(size_of::<FdirRule>() == 2604);
-        assert!(offset_of!(FdirRule, proto_hdrs) == 0);
-        assert!(offset_of!(FdirRule, action_set) == 2312);
-        assert!(size_of::<FdirAdd>() == 2616);
-        assert!(offset_of!(FdirAdd, vsi_id) == 0);
-        assert!(offset_of!(FdirAdd, validate_only) == 2);
-        assert!(offset_of!(FdirAdd, flow_id) == 4);
-        assert!(offset_of!(FdirAdd, rule_cfg) == 8);
-        assert!(offset_of!(FdirAdd, status) == 2612);
-        assert!(size_of::<FdirDel>() == 12);
-        assert!(offset_of!(FdirDel, vsi_id) == 0);
-        assert!(offset_of!(FdirDel, flow_id) == 4);
-        assert!(offset_of!(FdirDel, status) == 8);
-        assert!(size_of::<PhcRegs>() == 24);
-        assert!(size_of::<PtpCaps>() == 48);
-        assert!(offset_of!(PtpCaps, phc_regs) == 0);
-        assert!(offset_of!(PtpCaps, caps) == 24);
-        assert!(offset_of!(PtpCaps, max_adj) == 28);
-        assert!(offset_of!(PtpCaps, tx_tstamp_format) == 36);
-        assert!(size_of::<PhcTime>() == 16);
-    };
-}
 
 // ============================================================================
 // High-Level Decoded Wire Types & Explicit Little-Endian Codecs
@@ -679,6 +240,7 @@ pub struct VsiResource {
 }
 
 impl VsiResource {
+    #[cfg(test)]
     pub fn encode(&self) -> [u8; 16] {
         let mut buf = [0u8; 16];
         buf[0..2].copy_from_slice(&self.vsi_id.to_le_bytes());
@@ -724,7 +286,7 @@ pub struct VfResources {
 
 impl VfResources {
     pub fn decode(bytes: &[u8], generation: DeviceGeneration) -> io::Result<Self> {
-        check_min_len("virtchnl_vf_resource", bytes, size_of::<abi::VfResource>())?;
+        check_min_len("virtchnl_vf_resource", bytes, 36)?;
         let num_vsis = read_u16_le(bytes, 0);
         let num_queue_pairs = read_u16_le(bytes, 2);
         let max_vectors = read_u16_le(bytes, 4);
@@ -801,8 +363,8 @@ impl VfResources {
         })
     }
 
-    /// Encode a `virtchnl_vf_resource` payload (primarily useful for software
-    /// PF simulators and round-trip codec verification).
+    /// Encode a `virtchnl_vf_resource` payload (software PF simulators / tests).
+    #[cfg(test)]
     pub fn encode_wire(
         num_queue_pairs: u16,
         max_vectors: u16,
@@ -847,6 +409,7 @@ impl TxQueueConfig {
         buf
     }
 
+    #[cfg(test)]
     pub fn decode(bytes: &[u8]) -> io::Result<Self> {
         check_min_len("virtchnl_txq_info", bytes, 24)?;
         Ok(Self {
@@ -899,6 +462,7 @@ impl RxQueueConfig {
         buf
     }
 
+    #[cfg(test)]
     pub fn decode(bytes: &[u8]) -> io::Result<Self> {
         check_min_len("virtchnl_rxq_info", bytes, 40)?;
         Ok(Self {
@@ -930,6 +494,7 @@ impl QueuePairConfig {
         buf
     }
 
+    #[cfg(test)]
     pub fn decode(bytes: &[u8]) -> io::Result<Self> {
         check_min_len("virtchnl_queue_pair_info", bytes, 64)?;
         Ok(Self {
@@ -951,8 +516,7 @@ pub fn encode_config_vsi_queues(vsi_id: u16, pairs: &[QueuePairConfig]) -> io::R
             ),
         ));
     }
-    let total =
-        size_of::<abi::VsiQueueConfigInfo>() + pairs.len() * size_of::<abi::QueuePairInfo>();
+    let total = 72 + pairs.len() * 64;
     let mut out = Vec::with_capacity(total);
     put_u16_le(&mut out, vsi_id);
     put_u16_le(&mut out, pairs.len() as u16);
@@ -988,6 +552,7 @@ impl VectorMap {
         buf
     }
 
+    #[cfg(test)]
     pub fn decode(bytes: &[u8]) -> io::Result<Self> {
         check_min_len("virtchnl_vector_map", bytes, 12)?;
         Ok(Self {
@@ -1013,7 +578,7 @@ pub fn encode_config_irq_map(vectors: &[VectorMap]) -> io::Result<Vec<u8>> {
             ),
         ));
     }
-    let total = size_of::<abi::IrqMapInfo>() + vectors.len() * size_of::<abi::VectorMap>();
+    let total = 14 + vectors.len() * 12;
     let mut out = Vec::with_capacity(total);
     put_u16_le(&mut out, vectors.len() as u16);
     for v in vectors {
@@ -1071,15 +636,6 @@ impl QueueChunk {
         buf[6..8].copy_from_slice(&self.num_queues.to_le_bytes());
         buf
     }
-
-    pub fn decode(bytes: &[u8]) -> io::Result<Self> {
-        check_min_len("virtchnl_queue_chunk", bytes, 8)?;
-        Ok(Self {
-            queue_type: read_i32_le(bytes, 0),
-            start_queue_id: read_u16_le(bytes, 4),
-            num_queues: read_u16_le(bytes, 6),
-        })
-    }
 }
 
 /// Encode `VIRTCHNL_OP_ENABLE_QUEUES_V2` / `VIRTCHNL_OP_DISABLE_QUEUES_V2`
@@ -1094,8 +650,7 @@ pub fn encode_del_ena_dis_queues(vport_id: u16, chunks: &[QueueChunk]) -> io::Re
             ),
         ));
     }
-    let total =
-        size_of::<abi::DelEnaDisQueues>() + (chunks.len() - 1) * size_of::<abi::QueueChunk>();
+    let total = 16 + (chunks.len() - 1) * 8;
     let mut out = Vec::with_capacity(total);
     put_u16_le(&mut out, vport_id);
     put_u16_le(&mut out, 0); // pad
@@ -1126,14 +681,6 @@ impl EthAddrEntry {
         }
     }
 
-    #[inline]
-    pub const fn extra(addr: [u8; 6]) -> Self {
-        Self {
-            addr,
-            addr_type: ETHER_ADDR_EXTRA,
-        }
-    }
-
     pub fn encode(&self) -> [u8; 8] {
         let mut buf = [0u8; 8];
         buf[0..6].copy_from_slice(&self.addr);
@@ -1142,6 +689,7 @@ impl EthAddrEntry {
         buf
     }
 
+    #[cfg(test)]
     pub fn decode(bytes: &[u8]) -> io::Result<Self> {
         check_min_len("virtchnl_ether_addr", bytes, 8)?;
         let mut addr = [0u8; 6];
@@ -1165,7 +713,7 @@ pub fn encode_eth_addr_list(vsi_id: u16, addrs: &[EthAddrEntry]) -> io::Result<V
             ),
         ));
     }
-    let total = size_of::<abi::EtherAddrList>() + addrs.len() * size_of::<abi::EtherAddr>();
+    let total = 12 + addrs.len() * 8;
     let mut out = Vec::with_capacity(total);
     put_u16_le(&mut out, vsi_id);
     put_u16_le(&mut out, addrs.len() as u16);
@@ -1210,6 +758,7 @@ pub struct VirtchnlEthStats {
 }
 
 impl VirtchnlEthStats {
+    #[cfg(test)]
     pub fn encode(&self) -> [u8; 96] {
         let mut buf = [0u8; 96];
         let fields = [
@@ -1264,7 +813,7 @@ pub fn encode_rss_key(vsi_id: u16, key: &[u8]) -> io::Result<Vec<u8>> {
             format!("RSS key length {} must be in 1..=256", key.len()),
         ));
     }
-    let total = size_of::<abi::RssKey>() + key.len() - 1;
+    let total = 6 + key.len() - 1;
     let mut out = Vec::with_capacity(total);
     put_u16_le(&mut out, vsi_id);
     put_u16_le(&mut out, key.len() as u16);
@@ -1283,7 +832,7 @@ pub fn encode_rss_lut(vsi_id: u16, lut: &[u8]) -> io::Result<Vec<u8>> {
             format!("RSS LUT entry count {} must be in 1..=2048", lut.len()),
         ));
     }
-    let total = size_of::<abi::RssLut>() + lut.len() - 1;
+    let total = 6 + lut.len() - 1;
     let mut out = Vec::with_capacity(total);
     put_u16_le(&mut out, vsi_id);
     put_u16_le(&mut out, lut.len() as u16);
@@ -1339,40 +888,6 @@ pub const fn hena_mask_for_ipv4(ipv4_tcp: bool, ipv4: bool, ipv4_fragments: bool
         mask |= HENA_FRAG_IPV4;
     }
     mask
-}
-
-/// Decoded `VIRTCHNL_OP_GET_MAX_RSS_QREGION` response (8 B).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct MaxRssQregion {
-    pub vport_id: u16,
-    pub qregion_width: u16,
-}
-
-impl MaxRssQregion {
-    pub fn encode(&self) -> [u8; 8] {
-        let mut buf = [0u8; 8];
-        buf[0..2].copy_from_slice(&self.vport_id.to_le_bytes());
-        buf[2..4].copy_from_slice(&self.qregion_width.to_le_bytes());
-        buf
-    }
-
-    pub fn decode(bytes: &[u8]) -> io::Result<Self> {
-        check_min_len("virtchnl_max_rss_qregion", bytes, 8)?;
-        Ok(Self {
-            vport_id: read_u16_le(bytes, 0),
-            qregion_width: read_u16_le(bytes, 2),
-        })
-    }
-
-    /// Maximum queue count covered by a single RSS region (`2^qregion_width`).
-    #[inline]
-    pub const fn max_queues(self) -> u16 {
-        if self.qregion_width >= 15 {
-            1u16 << 15
-        } else {
-            1u16 << self.qregion_width
-        }
-    }
 }
 
 /// Program legacy register-based RSS (`VFQF_HENA`, `VFQF_HKEY`, `VFQF_HLUT`)
@@ -1463,6 +978,7 @@ impl FdirProgramStatus {
         }
     }
 
+    #[cfg(test)]
     pub const fn to_raw(self) -> i32 {
         match self {
             Self::Success => 0,
@@ -1521,13 +1037,6 @@ pub enum FdirPattern {
 pub enum FdirDestAction {
     /// Steer matching packets to a single RX queue (`VIRTCHNL_ACTION_QUEUE`).
     Queue { index: u16 },
-    /// Steer matching packets to a power-of-two RSS queue region
-    /// (`VIRTCHNL_ACTION_Q_REGION`, `region = log2(count)`).
-    QueueRegion { index: u16, region: u8 },
-    /// Drop matching packets (`VIRTCHNL_ACTION_DROP`).
-    Drop,
-    /// Continue normal RSS/switch processing (`VIRTCHNL_ACTION_PASSTHRU`).
-    Passthru,
 }
 
 /// Complete E810 FDIR rule specification for `VIRTCHNL_OP_ADD_FDIR_FILTER`.
@@ -1600,7 +1109,7 @@ impl FdirRuleSpec {
 
     /// Encode this rule into the exact 2616-byte `virtchnl_fdir_add` wire layout.
     pub fn encode_add(&self, vsi_id: u16) -> Vec<u8> {
-        let mut buf = vec![0u8; size_of::<abi::FdirAdd>()];
+        let mut buf = vec![0u8; 2616];
 
         // Header: vsi_id (0..2), validate_only (2..4), flow_id (4..8) = 0
         buf[0..2].copy_from_slice(&vsi_id.to_le_bytes());
@@ -1705,17 +1214,6 @@ impl FdirRuleSpec {
                     slot[4..6].copy_from_slice(&index.to_le_bytes());
                     slot[6] = 0;
                 }
-                FdirDestAction::QueueRegion { index, region } => {
-                    slot[0..4].copy_from_slice(&ACTION_Q_REGION.to_le_bytes());
-                    slot[4..6].copy_from_slice(&index.to_le_bytes());
-                    slot[6] = region;
-                }
-                FdirDestAction::Drop => {
-                    slot[0..4].copy_from_slice(&ACTION_DROP.to_le_bytes());
-                }
-                FdirDestAction::Passthru => {
-                    slot[0..4].copy_from_slice(&ACTION_PASSTHRU.to_le_bytes());
-                }
             }
             action_count += 1;
         }
@@ -1754,7 +1252,7 @@ pub struct FdirAddResponse {
 
 impl FdirAddResponse {
     pub fn decode(bytes: &[u8]) -> io::Result<Self> {
-        check_min_len("virtchnl_fdir_add", bytes, size_of::<abi::FdirAdd>())?;
+        check_min_len("virtchnl_fdir_add", bytes, 2616)?;
         Ok(Self {
             vsi_id: read_u16_le(bytes, 0),
             validate_only: read_u16_le(bytes, 2) != 0,
@@ -1783,6 +1281,7 @@ pub struct FdirDelResponse {
 }
 
 impl FdirDelResponse {
+    #[cfg(test)]
     pub fn encode(&self) -> [u8; 12] {
         let mut buf = [0u8; 12];
         buf[0..2].copy_from_slice(&self.vsi_id.to_le_bytes());
@@ -1828,6 +1327,7 @@ pub struct PtpCaps {
 }
 
 impl PtpCaps {
+    #[cfg(test)]
     pub fn encode(&self) -> [u8; 48] {
         let mut buf = [0u8; 48];
         buf[0..4].copy_from_slice(&self.phc_regs.clock_hi.to_le_bytes());
@@ -1899,28 +1399,6 @@ pub fn decode_phc_time(bytes: &[u8]) -> io::Result<u64> {
     Ok(read_u64_le(bytes, 0))
 }
 
-/// Extend a 32-bit E810 Flex RX descriptor timestamp (`ts_high`, lower 32 bits
-/// of 64-bit PHC nanoseconds) using a recent 64-bit PHC reading `phc_ns`.
-///
-/// Uses the exact signed half-range wraparound formula from DPDK 26.03
-/// `iavf_tstamp_convert_32b_64b`:
-/// - `delta = ts_high.wrapping_sub(phc_ns as u32)`
-/// - If `delta > 0x7FFF_FFFF`: timestamp is behind `phc_ns` ->
-///   `phc_ns - ((phc_ns as u32).wrapping_sub(ts_high) as u64)`
-/// - Else: timestamp is at or ahead of `phc_ns` ->
-///   `phc_ns + (delta as u64)`
-#[inline]
-pub const fn extend_rx_timestamp_32_to_64(phc_ns: u64, ts_high: u32) -> u64 {
-    let phc_lo = phc_ns as u32;
-    let delta = ts_high.wrapping_sub(phc_lo);
-    if delta > (u32::MAX / 2) {
-        let back = phc_lo.wrapping_sub(ts_high);
-        phc_ns.wrapping_sub(back as u64)
-    } else {
-        phc_ns.wrapping_add(delta as u64)
-    }
-}
-
 // ============================================================================
 // Asynchronous PF Events (`VIRTCHNL_OP_EVENT`)
 // ============================================================================
@@ -1988,6 +1466,7 @@ impl PfEvent {
         })
     }
 
+    #[cfg(test)]
     pub fn encode(&self, adv_link_speed: bool) -> [u8; 16] {
         let mut buf = [0u8; 16];
         match *self {
@@ -2023,6 +1502,7 @@ impl PfEvent {
     }
 }
 
+#[cfg(test)]
 const fn mbps_to_legacy_link_speed(mbps: u32) -> u32 {
     match mbps {
         100 => LINK_SPEED_100MB,
@@ -2110,6 +1590,7 @@ impl<B: BarAccess> VirtchnlClient<B> {
     }
 
     /// Override the synchronous command reply timeout.
+    #[cfg(test)]
     pub fn set_timeout(&mut self, timeout: Duration) {
         self.timeout = timeout;
     }
@@ -2121,49 +1602,18 @@ impl<B: BarAccess> VirtchnlClient<B> {
         self.reset_detected.load(Ordering::Acquire)
     }
 
-    /// Clear the latched `reset_detected` flag (only after re-initializing the
-    /// Admin Queue post-reset).
-    #[inline]
-    pub fn clear_reset_detected(&self) {
-        self.reset_detected.store(false, Ordering::Release);
-    }
-
-    /// Latest link state observed via `VIRTCHNL_EVENT_LINK_CHANGE` as
-    /// `(link_up, link_speed_mbps)`.
-    #[inline]
-    pub const fn link_state(&self) -> (bool, u32) {
-        (self.link_up, self.link_speed_mbps)
-    }
-
     /// Negotiated `virtchnl` version if [`Self::negotiate_version`] or
     /// [`Self::handshake_and_get_resources`] has completed.
+    #[cfg(test)]
     #[inline]
     pub const fn negotiated_version(&self) -> Option<VersionInfo> {
         self.negotiated_version
-    }
-
-    /// Non-destructive check of hardware `VFGEN_RSTAT` / `ATQLEN` / `ARQLEN`.
-    #[inline]
-    pub fn check_reset_or_error(&self) -> Option<VfResetReason> {
-        self.aq.check_reset_or_error()
-    }
-
-    /// Borrow the underlying [`AdminQueue`].
-    #[inline]
-    pub fn aq(&self) -> &AdminQueue<B> {
-        &self.aq
     }
 
     /// Mutably borrow the underlying [`AdminQueue`].
     #[inline]
     pub fn aq_mut(&mut self) -> &mut AdminQueue<B> {
         &mut self.aq
-    }
-
-    /// Unwrap the underlying [`AdminQueue`].
-    #[inline]
-    pub fn into_aq(self) -> AdminQueue<B> {
-        self.aq
     }
 
     /// Drain any pending async [`PfEvent`]s buffered during prior commands or
@@ -2575,13 +2025,6 @@ impl<B: BarAccess> VirtchnlClient<B> {
         Ok(())
     }
 
-    /// Execute `VIRTCHNL_OP_DEL_ETH_ADDR`.
-    pub fn del_eth_addr(&mut self, vsi_id: u16, addrs: &[EthAddrEntry]) -> io::Result<()> {
-        let payload = encode_eth_addr_list(vsi_id, addrs)?;
-        let _ = self.execute_cmd(OP_DEL_ETH_ADDR, &payload)?;
-        Ok(())
-    }
-
     /// Execute `VIRTCHNL_OP_CONFIG_PROMISCUOUS_MODE`.
     pub fn config_promiscuous(
         &mut self,
@@ -2640,12 +2083,6 @@ impl<B: BarAccess> VirtchnlClient<B> {
         Ok(())
     }
 
-    /// Execute `VIRTCHNL_OP_GET_MAX_RSS_QREGION`.
-    pub fn get_max_rss_qregion(&mut self) -> io::Result<MaxRssQregion> {
-        let resp = self.execute_cmd(OP_GET_MAX_RSS_QREGION, &[])?;
-        MaxRssQregion::decode(&resp)
-    }
-
     /// Program legacy BAR0 `VFQF_*` RSS registers directly when the PF
     /// advertises `VF_OFFLOAD_RSS_REG` without `VF_OFFLOAD_RSS_AQ` / `RSS_PF`.
     pub fn configure_legacy_rss_regs(&self, key: &[u8], lut: &[u8], hena: u64) -> io::Result<()> {
@@ -2696,11 +2133,8 @@ impl<B: BarAccess> VirtchnlClient<B> {
     /// Execute `VIRTCHNL_OP_1588_PTP_GET_CAPS` (48 B) with a custom requested
     /// capability bitmask.
     pub fn get_ptp_caps_with_mask(&mut self, requested_caps: u32) -> io::Result<PtpCaps> {
-        let req = PtpCaps {
-            caps: requested_caps,
-            ..Default::default()
-        }
-        .encode();
+        let mut req = [0u8; 48];
+        req[24..28].copy_from_slice(&requested_caps.to_le_bytes());
         let resp = self.execute_cmd(OP_1588_PTP_GET_CAPS, &req)?;
         PtpCaps::decode(&resp)
     }
@@ -2711,27 +2145,6 @@ impl<B: BarAccess> VirtchnlClient<B> {
         let req = encode_phc_time(0);
         let resp = self.execute_cmd(OP_1588_PTP_GET_TIME, &req)?;
         decode_phc_time(&resp)
-    }
-
-    // ------------------------------------------------------------------------
-    // VF Reset
-    // ------------------------------------------------------------------------
-
-    /// Send `VIRTCHNL_OP_RESET_VF` (no reply expected from PF) and immediately
-    /// disable the Admin Queue.
-    ///
-    /// Callers must wait for `VFGEN_RSTAT` to return to `Completed`/`VfActive`
-    /// and construct a fresh [`AdminQueue`] + [`VirtchnlClient`] after reset.
-    pub fn reset_vf(&mut self) -> io::Result<()> {
-        let send_res = self.aq.send_msg_to_pf(OP_RESET_VF, &[], self.timeout);
-        self.aq.disable();
-        self.reset_detected.store(true, Ordering::Release);
-        match send_res {
-            Ok(()) => Ok(()),
-            // PF may begin resetting hardware before ATQ writeback completes.
-            Err(err) if err.kind() == io::ErrorKind::ConnectionReset => Ok(()),
-            Err(err) => Err(err),
-        }
     }
 }
 
@@ -2847,7 +2260,7 @@ mod tests {
         mem::{DmaRegion, HugepagePolicy, IovaAllocator},
         regs::{
             MockBar, VF_ARQBAH, VF_ARQBAL, VF_ARQH, VF_ARQLEN, VF_ATQBAH, VF_ATQBAL, VF_ATQH,
-            VF_ATQLEN, VF_ATQLEN_ENABLE, VF_ATQT, VfrState,
+            VF_ATQLEN, VF_ATQLEN_ENABLE, VF_ATQT,
         },
     };
     use std::{
@@ -2879,7 +2292,6 @@ mod tests {
         phc_time_ns: u64,
         stats: VirtchnlEthStats,
         hena_caps: u64,
-        max_rss_qregion_width: u16,
         request_queues_grant_limit: u16,
     }
 
@@ -2935,7 +2347,6 @@ mod tests {
                     | HENA_NONF_IPV4_UDP
                     | HENA_NONF_IPV4_OTHER
                     | HENA_FRAG_IPV4,
-                max_rss_qregion_width: 4, // 16 queues
                 request_queues_grant_limit: 16,
             }
         }
@@ -2958,7 +2369,6 @@ mod tests {
         enabled_tx_mask: u32,
         promisc_flags: u16,
         mac_filters: Vec<EthAddrEntry>,
-        reset_vf_received: bool,
     }
 
     struct MockPfBar {
@@ -2987,7 +2397,6 @@ mod tests {
                     enabled_tx_mask: 0,
                     promisc_flags: 0,
                     mac_filters: Vec::new(),
-                    reset_vf_received: false,
                 }),
             })
         }
@@ -3077,11 +2486,6 @@ mod tests {
                     assert_eq!(ver, VersionInfo::V1_1);
                     let reply = VersionInfo::V1_1.encode();
                     self.push_arq_locked(&st.dma_maps, OP_VERSION, STATUS_SUCCESS, &reply);
-                }
-                OP_RESET_VF => {
-                    assert!(req.is_empty());
-                    st.reset_vf_received = true;
-                    // Per spec: PF sends NO reply to RESET_VF.
                 }
                 OP_GET_VF_RESOURCES => {
                     assert_eq!(req.len(), 4);
@@ -3187,12 +2591,6 @@ mod tests {
                     }
                     self.push_arq_locked(&st.dma_maps, OP_ADD_ETH_ADDR, STATUS_SUCCESS, &[]);
                 }
-                OP_DEL_ETH_ADDR => {
-                    assert!(req.len() >= 12);
-                    let n = usize::from(read_u16_le(req, 2));
-                    assert_eq!(req.len(), 12 + n * 8);
-                    self.push_arq_locked(&st.dma_maps, OP_DEL_ETH_ADDR, STATUS_SUCCESS, &[]);
-                }
                 OP_CONFIG_PROMISCUOUS_MODE => {
                     assert_eq!(req.len(), 4);
                     st.promisc_flags = read_u16_le(req, 2);
@@ -3243,20 +2641,6 @@ mod tests {
                     assert_eq!(req.len(), 8);
                     st.last_hfunc = Some(read_u16_le(req, 2));
                     self.push_arq_locked(&st.dma_maps, OP_CONFIG_RSS_HFUNC, STATUS_SUCCESS, &[]);
-                }
-                OP_GET_MAX_RSS_QREGION => {
-                    assert!(req.is_empty());
-                    let reply = MaxRssQregion {
-                        vport_id: st.cfg.vsi_id,
-                        qregion_width: st.cfg.max_rss_qregion_width,
-                    }
-                    .encode();
-                    self.push_arq_locked(
-                        &st.dma_maps,
-                        OP_GET_MAX_RSS_QREGION,
-                        STATUS_SUCCESS,
-                        &reply,
-                    );
                 }
                 OP_ADD_FDIR_FILTER => {
                     assert_eq!(req.len(), 2616);
@@ -3423,44 +2807,6 @@ mod tests {
     }
 
     #[test]
-    fn wire_struct_sizes_match_dpdk_virtchnl_check_struct_len() {
-        assert_eq!(size_of::<abi::VersionInfo>(), 8);
-        assert_eq!(size_of::<abi::VsiResource>(), 16);
-        assert_eq!(size_of::<abi::VfResource>(), 36);
-        assert_eq!(size_of::<abi::TxqInfo>(), 24);
-        assert_eq!(size_of::<abi::RxqInfo>(), 40);
-        assert_eq!(size_of::<abi::QueuePairInfo>(), 64);
-        assert_eq!(size_of::<abi::VsiQueueConfigInfo>(), 72);
-        assert_eq!(size_of::<abi::VectorMap>(), 12);
-        assert_eq!(size_of::<abi::IrqMapInfo>(), 14);
-        assert_eq!(size_of::<abi::QueueSelect>(), 12);
-        assert_eq!(size_of::<abi::EtherAddr>(), 8);
-        assert_eq!(size_of::<abi::EtherAddrList>(), 12);
-        assert_eq!(size_of::<abi::PromiscInfo>(), 4);
-        assert_eq!(size_of::<abi::EthStats>(), 96);
-        assert_eq!(size_of::<abi::RssKey>(), 6);
-        assert_eq!(size_of::<abi::RssLut>(), 6);
-        assert_eq!(size_of::<abi::RssHena>(), 8);
-        assert_eq!(size_of::<abi::RssHfunc>(), 8);
-        assert_eq!(size_of::<abi::SupportedRxdids>(), 8);
-        assert_eq!(size_of::<abi::PfEvent>(), 16);
-        assert_eq!(size_of::<abi::MaxRssQregion>(), 8);
-        assert_eq!(size_of::<abi::QueueChunk>(), 8);
-        assert_eq!(size_of::<abi::QueueChunks>(), 12);
-        assert_eq!(size_of::<abi::DelEnaDisQueues>(), 16);
-        assert_eq!(size_of::<abi::ProtoHdr>(), 72);
-        assert_eq!(size_of::<abi::ProtoHdrs>(), 2312);
-        assert_eq!(size_of::<abi::FilterAction>(), 36);
-        assert_eq!(size_of::<abi::FilterActionSet>(), 292);
-        assert_eq!(size_of::<abi::FdirRule>(), 2604);
-        assert_eq!(size_of::<abi::FdirAdd>(), 2616);
-        assert_eq!(size_of::<abi::FdirDel>(), 12);
-        assert_eq!(size_of::<abi::PhcRegs>(), 24);
-        assert_eq!(size_of::<abi::PtpCaps>(), 48);
-        assert_eq!(size_of::<abi::PhcTime>(), 16);
-    }
-
-    #[test]
     fn full_vf_boot_handshake_rss_queues_stats_and_v2_ops() {
         let pf = MockPfBar::new(MockPfConfig::e810());
         let mut client = make_client(pf.clone());
@@ -3539,7 +2885,7 @@ mod tests {
             "WB_ON_ITR should be enabled on vector 1 when advertised"
         );
 
-        // 6. RSS configuration: KEY, LUT, HENA, HFUNC, MAX_RSS_QREGION
+        // 6. RSS configuration: KEY, LUT, HENA, HFUNC
         client.config_rss_key(7, &DEFAULT_RSS_KEY).unwrap();
         let lut: Vec<u8> = (0..64u8).map(|i| i % 2).collect();
         client.config_rss_lut(7, &lut).unwrap();
@@ -3547,8 +2893,6 @@ mod tests {
         let hena = hena_caps & hena_mask_for_ipv4(true, true, true);
         client.set_rss_hena(hena).unwrap();
         client.config_rss_hfunc(7, RssAlgorithm::Toeplitz).unwrap();
-        let qreg = client.get_max_rss_qregion().unwrap();
-        assert_eq!(qreg.max_queues(), 16);
 
         {
             let st = pf.state.lock().unwrap();
@@ -3562,16 +2906,7 @@ mod tests {
         client
             .add_eth_addr(
                 7,
-                &[
-                    EthAddrEntry::primary([0x02, 0x00, 0x00, 0xE8, 0x10, 0x01]),
-                    EthAddrEntry::extra([0x02, 0x00, 0x00, 0xE8, 0x10, 0x02]),
-                ],
-            )
-            .unwrap();
-        client
-            .del_eth_addr(
-                7,
-                &[EthAddrEntry::extra([0x02, 0x00, 0x00, 0xE8, 0x10, 0x02])],
+                &[EthAddrEntry::primary([0x02, 0x00, 0x00, 0xE8, 0x10, 0x01])],
             )
             .unwrap();
         client.config_promiscuous(7, true, false).unwrap();
@@ -3711,27 +3046,27 @@ mod tests {
 
         // Forward wraparound: 0xFFFF_FF00 -> 0x0000_0080 crosses into epoch 6!
         assert_eq!(
-            extend_rx_timestamp_32_to_64(phc, 0x0000_0080),
+            crate::desc::extend_rx_timestamp(0x0000_0080, phc),
             0x0000_0006_0000_0080
         );
         // Slightly earlier packet before PHC read (no wrap)
         assert_eq!(
-            extend_rx_timestamp_32_to_64(phc, 0xFFFF_FE00),
+            crate::desc::extend_rx_timestamp(0xFFFF_FE00, phc),
             0x0000_0005_FFFF_FE00
         );
         // Backward wraparound: PHC already wrapped to 0x0000_0080, packet arrived at 0xFFFF_FF00!
         assert_eq!(
-            extend_rx_timestamp_32_to_64(0x0000_0006_0000_0080, 0xFFFF_FF00),
+            crate::desc::extend_rx_timestamp(0xFFFF_FF00, 0x0000_0006_0000_0080),
             0x0000_0005_FFFF_FF00
         );
         // Exact half-range boundary (`0x7FFF_FFFF` forward vs `0x8000_0000` backward)
         let base = 0x0000_0010_0000_0000u64;
         assert_eq!(
-            extend_rx_timestamp_32_to_64(base, 0x7FFF_FFFF),
+            crate::desc::extend_rx_timestamp(0x7FFF_FFFF, base),
             base + 0x7FFF_FFFF
         );
         assert_eq!(
-            extend_rx_timestamp_32_to_64(base, 0x8000_0000),
+            crate::desc::extend_rx_timestamp(0x8000_0000, base),
             base - 0x8000_0000
         );
     }
@@ -3821,15 +3156,6 @@ mod tests {
             RequestQueuesOutcome::ResetInitiated
         );
         assert!(client.reset_detected());
-
-        // Fresh client testing explicit RESET_VF (no PF reply, AQ disabled)
-        let pf2 = MockPfBar::new(MockPfConfig::e810());
-        let mut client2 = make_client(pf2.clone());
-        client2.reset_vf().unwrap();
-        assert!(pf2.state.lock().unwrap().reset_vf_received);
-        assert!(!client2.aq().is_enabled());
-        assert!(client2.reset_detected());
-        assert_eq!(pf2.read_vfr_state(), VfrState::VfActive);
     }
 
     #[test]

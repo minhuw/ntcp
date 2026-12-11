@@ -49,20 +49,15 @@ pub const IAVF_TX_MAX_TSO_LEN: u32 = 0x3_FFFF;
 pub const RX_DESC_QW1_DD: u64 = 1 << 0;
 
 // Flex RX WB `status_error0` (`QW1` bytes `8..10`, LE `u16`).
+#[cfg(test)]
 pub const RX_FLEX_STAT0_DD: u16 = 1 << 0;
 pub const RX_FLEX_STAT0_EOF: u16 = 1 << 1;
 pub const RX_FLEX_STAT0_HBO: u16 = 1 << 2;
 pub const RX_FLEX_STAT0_L3L4P: u16 = 1 << 3;
 pub const RX_FLEX_STAT0_IPE: u16 = 1 << 4;
 pub const RX_FLEX_STAT0_L4E: u16 = 1 << 5;
-pub const RX_FLEX_STAT0_EIPE: u16 = 1 << 6;
-pub const RX_FLEX_STAT0_EUDPE: u16 = 1 << 7;
 pub const RX_FLEX_STAT0_RXE: u16 = 1 << 10;
 pub const RX_FLEX_STAT0_RSS_VALID: u16 = 1 << 12;
-pub const RX_FLEX_STAT0_L2TAG1P: u16 = 1 << 13;
-
-// Flex RX WB `status_error1` (`QW2` bytes `16..18`, LE `u16`).
-pub const RX_FLEX_STAT1_L2TAG2P: u16 = 1 << 11;
 
 /// Flex RX WB `ts_low` (`QW2` byte `19`) bit 0: hardware PTP timestamp valid.
 pub const RX_FLEX_TS_LOW_VALID: u8 = 1 << 0;
@@ -77,19 +72,17 @@ pub const RX_FLEX_PTYPE_MASK: u16 = 0x03FF;
 pub const RX_PKT_LEN_MASK: u16 = 0x3FFF;
 
 // Legacy 32B RX WB (`RXDID=1`) `QW1` (`status_error_len`, LE `u64`).
+#[cfg(test)]
 pub const RX_LEGACY_STAT_DD: u64 = 1 << 0;
 pub const RX_LEGACY_STAT_EOF: u64 = 1 << 1;
-pub const RX_LEGACY_STAT_L2TAG1P: u64 = 1 << 2;
 pub const RX_LEGACY_STAT_L3L4P: u64 = 1 << 3;
 pub const RX_LEGACY_STAT_FLM: u64 = 1 << 11;
 pub const RX_LEGACY_FLTSTAT_SHIFT: u32 = 12;
-pub const RX_LEGACY_FLTSTAT_MASK: u64 = 0x3 << RX_LEGACY_FLTSTAT_SHIFT;
 pub const RX_LEGACY_FLTSTAT_RSS_HASH: u64 = 0x3;
 pub const RX_LEGACY_ERR_RXE: u64 = 1 << 19;
 pub const RX_LEGACY_ERR_HBO: u64 = 1 << 21;
 pub const RX_LEGACY_ERR_IPE: u64 = 1 << 22;
 pub const RX_LEGACY_ERR_L4E: u64 = 1 << 23;
-pub const RX_LEGACY_ERR_EIPE: u64 = 1 << 24;
 pub const RX_LEGACY_ERR_OVERSIZE: u64 = 1 << 25;
 pub const RX_LEGACY_PTYPE_SHIFT: u32 = 30;
 pub const RX_LEGACY_PTYPE_MASK: u64 = 0xFF;
@@ -120,16 +113,12 @@ pub const TX_DESC_CMD_RS: u64 = 0x002;
 pub const TX_DESC_CMD_ICRC: u64 = 0x004;
 /// Insert VLAN tag from `L2TAG1`.
 pub const TX_DESC_CMD_IL2TAG1: u64 = 0x008;
-/// Inner IP packet type: IPv6.
-pub const TX_DESC_CMD_IIPT_IPV6: u64 = 0x020;
 /// Inner IP packet type: IPv4 without IPv4 header checksum offload.
 pub const TX_DESC_CMD_IIPT_IPV4: u64 = 0x040;
 /// Inner IP packet type: IPv4 with hardware IPv4 header checksum offload.
 pub const TX_DESC_CMD_IIPT_IPV4_CSUM: u64 = 0x060;
 /// L4 transport type: TCP checksum offload.
 pub const TX_DESC_CMD_L4T_TCP: u64 = 0x100;
-/// L4 transport type: SCTP checksum offload.
-pub const TX_DESC_CMD_L4T_SCTP: u64 = 0x200;
 /// L4 transport type: UDP checksum offload.
 pub const TX_DESC_CMD_L4T_UDP: u64 = 0x300;
 
@@ -201,6 +190,7 @@ impl RxDescProfile {
     }
 
     /// Return the canonical hardware `RXDID` number for this profile.
+    #[cfg(test)]
     #[inline]
     pub const fn rxdid(self) -> u8 {
         match self {
@@ -258,6 +248,7 @@ const _: () = assert!(align_of::<RxDesc>() == 16);
 
 /// Parameters for synthesizing a Flex RX writeback descriptor (offline tests &
 /// software-loopback harnesses).
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct FlexRxWriteback {
     pub rxdid: u8,
@@ -275,6 +266,7 @@ pub struct FlexRxWriteback {
 }
 
 /// Parameters for synthesizing a Legacy 32B (`RXDID=1`) RX writeback descriptor.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct LegacyRxWriteback {
     pub l2tag1: u16,
@@ -296,12 +288,14 @@ impl RxDesc {
     }
 
     /// Return the little-endian decoded `QW0` (`pkt_addr` in Read format).
+    #[cfg(test)]
     #[inline]
     pub const fn read_pkt_addr(&self) -> u64 {
         u64::from_le(self.qw[0])
     }
 
     /// Return the little-endian decoded `QW1` (`hdr_addr` in Read format).
+    #[cfg(test)]
     #[inline]
     pub const fn read_hdr_addr(&self) -> u64 {
         u64::from_le(self.qw[1])
@@ -311,12 +305,14 @@ impl RxDesc {
     ///
     /// Bit 0 of `QW1` is `DD` in both Flex (`status_error0[0]`) and Legacy
     /// (`status_error_len[0]`) 32-byte writeback descriptors.
+    #[cfg(test)]
     #[inline]
     pub const fn is_dd(&self) -> bool {
         (u64::from_le(self.qw[1]) & RX_DESC_QW1_DD) != 0
     }
 
     /// Construct a Flex RX writeback descriptor from structured fields.
+    #[cfg(test)]
     #[inline]
     pub const fn from_flex_wb(wb: FlexRxWriteback) -> Self {
         let qw0 = (wb.rxdid as u64)
@@ -332,6 +328,7 @@ impl RxDesc {
     }
 
     /// Construct a Legacy 32-byte (`RXDID=1`) RX writeback descriptor.
+    #[cfg(test)]
     #[inline]
     pub const fn from_legacy_wb(wb: LegacyRxWriteback) -> Self {
         let qw0 = ((wb.l2tag1 as u64) << 16) | ((wb.rss_hash as u64) << 32);
@@ -489,6 +486,7 @@ impl RxDesc {
     }
 
     /// Encode this descriptor into its exact 32-byte DMA wire representation.
+    #[cfg(test)]
     #[inline]
     pub const fn to_bytes(&self) -> [u8; RX_DESC_SIZE] {
         let mut out = [0u8; RX_DESC_SIZE];
@@ -507,26 +505,6 @@ impl RxDesc {
             i += 1;
         }
         out
-    }
-
-    /// Decode a 32-byte DMA wire buffer into an [`RxDesc`].
-    #[inline]
-    pub const fn from_bytes(bytes: [u8; RX_DESC_SIZE]) -> Self {
-        let qw0 = u64::from_ne_bytes([
-            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-        ]);
-        let qw1 = u64::from_ne_bytes([
-            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
-        ]);
-        let qw2 = u64::from_ne_bytes([
-            bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22], bytes[23],
-        ]);
-        let qw3 = u64::from_ne_bytes([
-            bytes[24], bytes[25], bytes[26], bytes[27], bytes[28], bytes[29], bytes[30], bytes[31],
-        ]);
-        Self {
-            qw: [qw0, qw1, qw2, qw3],
-        }
     }
 }
 
@@ -757,6 +735,7 @@ impl TxDesc {
     /// Build an EOP TX Data descriptor (`DTYPE = 0x0`), automatically setting
     /// `TX_DESC_CMD_EOP | TX_DESC_CMD_ICRC` (required by Intel HW for Ethernet
     /// FCS) plus `offload` bits and optional `RS`.
+    #[cfg(test)]
     #[inline]
     pub const fn data_eop(
         buffer_addr: u64,
@@ -792,42 +771,49 @@ impl TxDesc {
     }
 
     /// Return the decoded `QW0` (`buffer_addr` for Data, `0` for non-tunneled TSO CTX).
+    #[cfg(test)]
     #[inline]
     pub const fn qw0(&self) -> u64 {
         u64::from_le(self.qw[0])
     }
 
     /// Return the decoded `QW1`.
+    #[cfg(test)]
     #[inline]
     pub const fn qw1(&self) -> u64 {
         u64::from_le(self.qw[1])
     }
 
     /// Return the 4-bit `DTYPE` field (`QW1[3:0]`).
+    #[cfg(test)]
     #[inline]
     pub const fn dtype(&self) -> u64 {
         self.qw1() & TX_DESC_DTYPE_MASK
     }
 
     /// Returns `true` when hardware has written `TX_DESC_DTYPE_DONE` (`0xF`).
+    #[cfg(test)]
     #[inline]
     pub const fn is_done(&self) -> bool {
         self.dtype() == TX_DESC_DTYPE_DONE
     }
 
     /// Return the unshifted 10-bit Data `CMD` field (`QW1[13:4]`).
+    #[cfg(test)]
     #[inline]
     pub const fn data_cmd(&self) -> u64 {
         (self.qw1() >> TX_DESC_CMD_SHIFT) & TX_DESC_CMD_MASK
     }
 
     /// Return the 14-bit Data `TX_BUF_SZ` field (`QW1[47:34]`).
+    #[cfg(test)]
     #[inline]
     pub const fn data_buf_size(&self) -> u16 {
         ((self.qw1() >> TX_DESC_BSZ_SHIFT) & TX_DESC_BSZ_MASK) as u16
     }
 
     /// Return `(maclen, iplen, l4len)` raw encoded fields from Data `OFFSET` (`QW1[33:16]`).
+    #[cfg(test)]
     #[inline]
     pub const fn data_offset_fields(&self) -> (u8, u8, u8) {
         let q = self.qw1();
@@ -838,38 +824,31 @@ impl TxDesc {
     }
 
     /// Return the 16-bit `L2TAG1` field (`QW1[63:48]`).
+    #[cfg(test)]
     #[inline]
     pub const fn data_l2tag1(&self) -> u16 {
         ((self.qw1() >> TX_DESC_L2TAG1_SHIFT) & TX_DESC_L2TAG1_MASK) as u16
     }
 
     /// Return the 16-bit Context `CMD` field (`QW1[19:4]`).
+    #[cfg(test)]
     #[inline]
     pub const fn ctx_cmd(&self) -> u64 {
         (self.qw1() >> TX_CTX_CMD_SHIFT) & TX_CTX_CMD_MASK
     }
 
     /// Return the 18-bit Context `TLEN` field (`QW1[47:30]`).
+    #[cfg(test)]
     #[inline]
     pub const fn ctx_tlen(&self) -> u32 {
         ((self.qw1() >> TX_CTX_TLEN_SHIFT) & TX_CTX_TLEN_MASK) as u32
     }
 
     /// Return the 14-bit Context `MSS` field (`QW1[63:50]`).
+    #[cfg(test)]
     #[inline]
     pub const fn ctx_mss(&self) -> u16 {
         ((self.qw1() >> TX_CTX_MSS_SHIFT) & TX_CTX_MSS_MASK) as u16
-    }
-
-    /// Encode this descriptor into its exact 16-byte DMA wire representation.
-    #[inline]
-    pub const fn to_bytes(&self) -> [u8; TX_DESC_SIZE] {
-        let b0 = self.qw[0].to_ne_bytes();
-        let b1 = self.qw[1].to_ne_bytes();
-        [
-            b0[0], b0[1], b0[2], b0[3], b0[4], b0[5], b0[6], b0[7], b1[0], b1[1], b1[2], b1[3],
-            b1[4], b1[5], b1[6], b1[7],
-        ]
     }
 }
 
@@ -988,69 +967,6 @@ pub const fn ipv4_tcp_pseudo_header_csum(src_ip: [u8; 4], dst_ip: [u8; 4], tcp_l
     sum = (sum & 0xFFFF) + (sum >> 16);
     sum = (sum & 0xFFFF) + (sum >> 16);
     sum as u16
-}
-
-/// Prepare an Ethernet + IPv4 header in place for scalar IPv4 header checksum
-/// offload (`IIPT_IPV4_CSUM`), zeroing the IPv4 header checksum field.
-#[inline]
-pub fn prepare_ipv4_csum_header(header: &mut [u8]) -> Option<TxOffload> {
-    let info = parse_ipv4_header(header)?;
-    let ip_csum_off = usize::from(info.l2_len) + 10;
-    header[ip_csum_off] = 0;
-    header[ip_csum_off + 1] = 0;
-    Some(TxOffload {
-        ipv4_csum: true,
-        tcp_csum: false,
-        udp_csum: false,
-        l2_len: info.l2_len,
-        l3_len: info.l3_len,
-        l4_len: 0,
-        l2_tag1: 0,
-    })
-}
-
-/// Prepare an Ethernet + IPv4 + TCP header in place for scalar hardware IPv4
-/// and/or TCP checksum offload.
-///
-/// - When `ipv4_csum` is `true`, zeroes the IPv4 header checksum field (`IIPT_IPV4_CSUM`).
-/// - When `tcp_csum` is `true`, writes the non-inverted 1's-complement IPv4 TCP
-///   pseudo-header sum (with `tcp_len = total_pkt_len - l2_len - l3_len`) into
-///   the TCP checksum field.
-#[inline]
-pub fn prepare_ipv4_tcp_csum_header(
-    header: &mut [u8],
-    total_pkt_len: usize,
-    ipv4_csum: bool,
-    tcp_csum: bool,
-) -> Option<TxOffload> {
-    if !ipv4_csum && !tcp_csum {
-        return Some(TxOffload::none());
-    }
-    let info = parse_ipv4_tcp_headers(header)?;
-    let l2_l3 = usize::from(info.l2_len) + usize::from(info.l3_len);
-    if total_pkt_len < info.total_header_len() {
-        return None;
-    }
-    let tcp_len_usize = total_pkt_len - l2_l3;
-    let tcp_len = u16::try_from(tcp_len_usize).ok()?;
-
-    if ipv4_csum {
-        let ip_csum_off = usize::from(info.l2_len) + 10;
-        header[ip_csum_off] = 0;
-        header[ip_csum_off + 1] = 0;
-    }
-    if tcp_csum {
-        let phdr = ipv4_tcp_pseudo_header_csum(info.src_ip, info.dst_ip, tcp_len);
-        let tcp_csum_off = l2_l3 + 16;
-        header[tcp_csum_off..tcp_csum_off + 2].copy_from_slice(&phdr.to_be_bytes());
-    }
-    Some(TxOffload::ipv4_tcp(
-        info.l2_len,
-        info.l3_len,
-        info.l4_len,
-        ipv4_csum,
-        tcp_csum,
-    ))
 }
 
 /// Prepare an Ethernet + IPv4 + TCP aggregate header in place for Intel IAVF
@@ -1587,27 +1503,15 @@ mod tests {
         let dst = [192, 168, 1, 99];
         let payload = b"hello world from intel e810 iavf pure rust!";
 
-        // 1. Scalar IPv4 + TCP checksum offload with IP options (24B) + TCP options (32B).
+        // 1. Scalar IPv4 + TCP pseudo-header seed matches RFC 793 SW checksum when HW completes it.
         let total_len = 14 + 24 + 32 + payload.len();
         let mut pkt = build_ipv4_tcp_header(src, dst, 1, 3, total_len);
         pkt.extend_from_slice(payload);
-
-        let offload = prepare_ipv4_tcp_csum_header(&mut pkt, total_len, true, true).unwrap();
-        assert_eq!(offload.l2_len, 14);
-        assert_eq!(offload.l3_len, 24);
-        assert_eq!(offload.l4_len, 32);
-        assert!(offload.ipv4_csum);
-        assert!(offload.tcp_csum);
-        // IPv4 checksum zeroed
-        assert_eq!(&pkt[24..26], &[0, 0]);
-        // TCP checksum holds non-inverted pseudo-header sum with tcp_len
+        let info = parse_ipv4_tcp_headers(&pkt).unwrap();
+        assert_eq!((info.l2_len, info.l3_len, info.l4_len), (14, 24, 32));
         let tcp_off = 14 + 24;
         let expected_phdr = ipv4_tcp_pseudo_header_csum(src, dst, (32 + payload.len()) as u16);
-        assert_eq!(
-            u16::from_be_bytes([pkt[tcp_off + 16], pkt[tcp_off + 17]]),
-            expected_phdr
-        );
-        // Simulate NIC completing the TCP checksum: must match full RFC 793 SW checksum!
+        pkt[tcp_off + 16..tcp_off + 18].copy_from_slice(&expected_phdr.to_be_bytes());
         let hw_csum = hw_complete_tcp_csum(&pkt[tcp_off..]);
         let sw_csum = sw_full_tcp_csum(src, dst, &pkt[tcp_off..]);
         assert_eq!(hw_csum, sw_csum);

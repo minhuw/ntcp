@@ -13,14 +13,14 @@
 use std::{
     fmt, io,
     ptr::{self, NonNull},
-    sync::{
-        Arc,
-        atomic::{AtomicU32, Ordering},
-    },
+    sync::Arc,
 };
+#[cfg(test)]
+use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Standard Intel IAVF BAR0 aperture size (64 KiB, covering all VF registers
 /// including legacy `VFQF_HLUT` through `0xD03C`).
+#[cfg(test)]
 pub const MIN_BAR0_SIZE: usize = 0x1_0000;
 
 /// Minimum BAR0 span required to cover `VFGEN_RSTAT` (`0x8800`) and all Admin
@@ -38,6 +38,7 @@ pub const VFGEN_RSTAT_VFR_STATE_MASK: u32 = 0x3 << VFGEN_RSTAT_VFR_STATE_SHIFT;
 
 /// Value returned by PCIe reads while the VF is undergoing hardware reset
 /// (`0xDEAD_BEEF & 0x3 == 3`).
+#[cfg(test)]
 pub const VF_RESET_READ_DEAD: u32 = 0xDEAD_BEEF;
 
 /// Decoded VF reset state from `VFGEN_RSTAT[1:0]` (`enum virtchnl_vfr_states`).
@@ -94,7 +95,6 @@ pub const VF_ATQBAL: usize = 0x7C00;
 /// Admin Transmit Queue Tail (`IAVF_VF_ATQT1`).
 pub const VF_ATQT: usize = 0x8400;
 
-pub const VF_ATQLEN_LEN_MASK: u32 = 0x3FF;
 pub const VF_ATQLEN_ATQVFE: u32 = 1 << 28;
 pub const VF_ATQLEN_ATQOVFL: u32 = 1 << 29;
 pub const VF_ATQLEN_ATQCRIT: u32 = 1 << 30;
@@ -115,8 +115,6 @@ pub const VF_ARQH: usize = 0x7400;
 /// Admin Receive Queue Length & Control (`IAVF_VF_ARQLEN1`).
 pub const VF_ARQLEN: usize = 0x8000;
 
-pub const VF_ARQH_MASK: u32 = 0x3FF;
-pub const VF_ARQLEN_LEN_MASK: u32 = 0x3FF;
 pub const VF_ARQLEN_ARQVFE: u32 = 1 << 28;
 pub const VF_ARQLEN_ARQOVFL: u32 = 1 << 29;
 pub const VF_ARQLEN_ARQCRIT: u32 = 1 << 30;
@@ -151,8 +149,6 @@ pub const fn qrx_tail(queue: u16) -> usize {
 pub const VFINT_DYN_CTL0: usize = 0x5C00;
 /// Dynamic interrupt control base for queue vectors (`IAVF_VFINT_DYN_CTLN1(n)`).
 pub const VFINT_DYN_CTLN_BASE: usize = 0x3800;
-/// Maximum vector index for `IAVF_VFINT_DYN_CTLN1(0..=63)`.
-pub const VFINT_DYN_CTLN_MAX_INDEX: u16 = 63;
 
 /// Compute BAR0 byte offset for `IAVF_VFINT_DYN_CTLN1(vec_idx)`.
 #[inline]
@@ -160,46 +156,16 @@ pub const fn vfint_dyn_ctln(vec_idx: u16) -> usize {
     VFINT_DYN_CTLN_BASE + (vec_idx as usize) * 4
 }
 
+#[cfg(test)]
 pub const VFINT_DYN_CTL_INTENA: u32 = 1 << 0;
-pub const VFINT_DYN_CTL_CLEARPBA: u32 = 1 << 1;
-pub const VFINT_DYN_CTL_SWINT_TRIG: u32 = 1 << 2;
 pub const VFINT_DYN_CTL_ITR_INDX_SHIFT: u32 = 3;
-pub const VFINT_DYN_CTL_ITR_INDX_MASK: u32 = 0x3 << VFINT_DYN_CTL_ITR_INDX_SHIFT;
 pub const VFINT_DYN_CTL_INTERVAL_SHIFT: u32 = 5;
-pub const VFINT_DYN_CTL_INTERVAL_MASK: u32 = 0xFFF << VFINT_DYN_CTL_INTERVAL_SHIFT;
-pub const VFINT_DYN_CTL_SW_ITR_INDX_ENA: u32 = 1 << 24;
-pub const VFINT_DYN_CTL_SW_ITR_INDX_SHIFT: u32 = 25;
-pub const VFINT_DYN_CTL_SW_ITR_INDX_MASK: u32 = 0x3 << VFINT_DYN_CTL_SW_ITR_INDX_SHIFT;
 pub const VFINT_DYN_CTL_WB_ON_ITR: u32 = 1 << 30;
-
-/// Interrupt Cause Register 0 (`IAVF_VFINT_ICR01`).
-pub const VFINT_ICR01: usize = 0x4800;
-pub const VFINT_ICR01_QUEUE_0: u32 = 1 << 1;
-pub const VFINT_ICR01_LINK_STAT_CHANGE: u32 = 1 << 25;
-pub const VFINT_ICR01_ADMINQ: u32 = 1 << 30;
 
 /// Interrupt Cause Enable 0 (`IAVF_VFINT_ICR0_ENA1`).
 pub const VFINT_ICR0_ENA1: usize = 0x5000;
+#[cfg(test)]
 pub const VFINT_ICR0_ENA1_ADMINQ: u32 = 1 << 30;
-
-/// Interrupt Status Control 0 (`IAVF_VFINT_STAT_CTL01`).
-pub const VFINT_STAT_CTL01: usize = 0x5400;
-
-/// Interrupt Throttling Rate 0 base (`IAVF_VFINT_ITR01(i) = 0x4C00 + 4 * i`, `i = 0..=2`).
-pub const VFINT_ITR01_BASE: usize = 0x4C00;
-
-#[inline]
-pub const fn vfint_itr01(idx: u16) -> usize {
-    VFINT_ITR01_BASE + (idx as usize) * 4
-}
-
-/// Interrupt Throttling Rate N base (`IAVF_VFINT_ITRN1(i, n) = 0x2800 + 64 * i + 4 * n`).
-pub const VFINT_ITRN1_BASE: usize = 0x2800;
-
-#[inline]
-pub const fn vfint_itrn1(itr_idx: u16, vec_idx: u16) -> usize {
-    VFINT_ITRN1_BASE + (itr_idx as usize) * 64 + (vec_idx as usize) * 4
-}
 
 // ============================================================================
 // Legacy Register-Based RSS (`VIRTCHNL_VF_OFFLOAD_RSS_REG`)
@@ -483,10 +449,12 @@ impl BarAccess for MmioBar {
 ///
 /// Used by Wave 1B (`aq`, `virtchnl`, `ring`) and Wave 2 unit/loopback tests
 /// without requiring physical NIC hardware.
+#[cfg(test)]
 pub struct MockBar {
     regs: Box<[AtomicU32]>,
 }
 
+#[cfg(test)]
 impl fmt::Debug for MockBar {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MockBar")
@@ -495,6 +463,7 @@ impl fmt::Debug for MockBar {
     }
 }
 
+#[cfg(test)]
 impl MockBar {
     /// Allocate a zero-initialized simulated BAR0 of `byte_len` bytes (must be
     /// a positive multiple of 4).
@@ -546,6 +515,7 @@ impl MockBar {
     }
 }
 
+#[cfg(test)]
 impl BarAccess for MockBar {
     #[inline]
     fn len(&self) -> usize {
@@ -609,13 +579,7 @@ mod tests {
         assert_eq!(vfint_dyn_ctln(0), 0x3800);
         assert_eq!(vfint_dyn_ctln(1), 0x3804);
         assert_eq!(vfint_dyn_ctln(63), 0x38FC);
-        assert_eq!(VFINT_ICR01, 0x4800);
         assert_eq!(VFINT_ICR0_ENA1, 0x5000);
-        assert_eq!(VFINT_STAT_CTL01, 0x5400);
-        assert_eq!(vfint_itr01(0), 0x4C00);
-        assert_eq!(vfint_itr01(2), 0x4C08);
-        assert_eq!(vfint_itrn1(0, 0), 0x2800);
-        assert_eq!(vfint_itrn1(1, 3), 0x284C);
         assert_eq!(VFINT_DYN_CTL_WB_ON_ITR, 1 << 30);
 
         // Legacy RSS registers

@@ -11,7 +11,7 @@
 //! across `EOF = 0` descriptor chains.
 
 use ntcp_io::{ClockCalibration, ClockDomain, PacketIo, RX_BURST_MAX, TimestampUnit, TxCompletion};
-use ntcp_io_iavf::{
+use crate::{
     DeviceGeneration, HostedQueue, Iavf, IavfConfig, IavfDevice, Port, PortConfig,
     RXDID_COMMS_OVS_1, RXDID_LEGACY_32B, RxDescriptorFormat,
     aq::{AQ_DESC_SIZE, AQ_FLAG_CMP, AQ_FLAG_DD, AQ_OPC_SEND_MSG_TO_VF, AqDesc},
@@ -1826,7 +1826,7 @@ fn e2e_e810_port_boot_flex22_fdir_mark_to_ntcp() {
     let mut nic_cfg = small_port_config(1, 1500);
     nic_cfg.rx_descriptor_format = RxDescriptorFormat::FlexNic;
     let nic_port = Port::start_with_device(nic_dev, nic_cfg).unwrap();
-    assert_eq!(nic_port.rxdid(), ntcp_io_iavf::RXDID_FLEX_NIC);
+    assert_eq!(nic_port.rxdid(), crate::RXDID_FLEX_NIC);
     let mut nic_q = nic_port.take_queue(0).unwrap().into_hosted();
     assert_eq!(
         nic_q.install_fast_path_flow_mark(SERVER_IP, CLIENT_IP, 8080, 40000, 1),

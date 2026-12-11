@@ -166,7 +166,7 @@ impl<B: BarAccess> Iavf<B> {
     /// `queue_id` selects the `QRX_TAIL` / `QTX_TAIL` doorbells written
     /// through `bar`. Call [`Self::prime_rx`] before enabling the hardware
     /// queue so every RX descriptor is posted.
-    pub fn new(bar: B, queue_id: u16, rx: RxRing, tx: TxRing, cfg: IavfConfig) -> Self {
+    pub(crate) fn new(bar: B, queue_id: u16, rx: RxRing, tx: TxRing, cfg: IavfConfig) -> Self {
         let tx_chunks = tx.chunk_pool().as_ref().clone();
         let rx_ts = match (cfg.rx_timestamp_clock, cfg.phc_ns) {
             (Some(clock), Some(phc_ns)) if rx.rx_profile().is_flex() => {
@@ -219,13 +219,14 @@ impl<B: BarAccess> Iavf<B> {
     /// Both pointers must address this queue's live, 4-byte-aligned
     /// `QTX_TAIL(queue_id)` / `QRX_TAIL(queue_id)` registers and stay mapped
     /// for the lifetime of `self`.
-    pub unsafe fn set_doorbell_regs(&mut self, tx_tail: NonNull<u32>, rx_tail: NonNull<u32>) {
+    pub(crate) unsafe fn set_doorbell_regs(&mut self, tx_tail: NonNull<u32>, rx_tail: NonNull<u32>) {
         self.tx_tail_reg = Some(tx_tail);
         self.rx_tail_reg = Some(rx_tail);
     }
 
+    #[cfg(test)]
     #[inline]
-    pub fn bar(&self) -> &B {
+    pub(crate) fn bar(&self) -> &B {
         &self.bar
     }
 
@@ -235,27 +236,19 @@ impl<B: BarAccess> Iavf<B> {
     }
 
     #[inline]
-    pub fn rx_ring(&self) -> &RxRing {
+    pub(crate) fn rx_ring(&self) -> &RxRing {
         &self.rx
     }
 
+    #[cfg(test)]
     #[inline]
-    pub fn rx_ring_mut(&mut self) -> &mut RxRing {
-        &mut self.rx
-    }
-
-    #[inline]
-    pub fn tx_ring(&self) -> &TxRing {
+    pub(crate) fn tx_ring(&self) -> &TxRing {
         &self.tx
     }
 
+    #[cfg(test)]
     #[inline]
-    pub fn tx_ring_mut(&mut self) -> &mut TxRing {
-        &mut self.tx
-    }
-
-    #[inline]
-    pub fn tx_chunks(&self) -> &IavfChunkPool {
+    pub(crate) fn tx_chunks(&self) -> &IavfChunkPool {
         &self.tx_chunks
     }
 
