@@ -675,9 +675,13 @@ impl EthtoolStatsReader {
         resolve_rx_missed(self.query_ethtool(), &self.sysfs_rx_missed_path)
     }
 
-    /// Read port-level [`DeviceCounters`] matching `Port::device_counters()`
-    /// semantics (`rx_nombuf: 0`, `rx_missed` from hardware ethtool/sysfs,
-    /// `tx_nombuf: 0`), never touching worker threads.
+    /// Read kernel netdev [`DeviceCounters`] (`rx_nombuf: 0`, `rx_missed` from
+    /// kernel `SIOCETHTOOL` / sysfs, `tx_nombuf: 0`), never touching worker
+    /// threads.
+    ///
+    /// Note: on ConnectX this reads the kernel `mlx5e` netdev's counter set
+    /// (`counter_set_id: 0`), which does not observe drops on user-space DevX
+    /// RQs; `Port::device_counters()` therefore does not delegate here.
     pub fn device_counters(&self) -> io::Result<DeviceCounters> {
         self.device_counters_with_rx_nombuf(0)
     }

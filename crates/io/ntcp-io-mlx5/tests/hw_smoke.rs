@@ -113,8 +113,11 @@ fn unprivileged_connectx_devx_prm_probe() {
     if let Some(mmio) = ctx.read_clock_mmio() {
         assert!(mmio >= c0, "MMIO clock {mmio} behind rt_clock {c0}");
     }
+    // Kernel netdev `SIOCETHTOOL` probe (separate from DevX `Port::device_counters()`).
     let ethtool = EthtoolStatsReader::new(&resolved.netdev_name);
-    let counters = ethtool.device_counters().expect("EthtoolStatsReader::device_counters");
+    let counters = ethtool
+        .device_counters()
+        .expect("EthtoolStatsReader::device_counters");
     eprintln!(
         "HW_PROBE rt_clock={c1} rx_missed={} rx_nombuf={}",
         counters.rx_missed, counters.rx_nombuf
@@ -536,8 +539,10 @@ fn isolated_single_queue_devx_lifecycle() {
         eprintln!("HW_SMOKE read_clock_mmio={mmio} (vs read_clock={t1})");
     }
 
-    let port_counters = port.device_counters().expect("Port::device_counters");
-    assert_eq!(port_counters.tx_nombuf, 0);
+    let port_counters_err = port
+        .device_counters()
+        .expect_err("Port::device_counters must return Unsupported until DevX q_counter is wired");
+    assert_eq!(port_counters_err.kind(), io::ErrorKind::Unsupported);
 
     // Install isolated dummy-IP steering rules.
     let ip_flow = port
@@ -560,7 +565,13 @@ fn isolated_single_queue_devx_lifecycle() {
     assert!(!queue.fast_path_burst_supported());
     let qt = queue.read_clock().expect("HostedQueue::read_clock");
     assert!(qt >= t0);
-    let _qc = queue.device_counters().expect("HostedQueue::device_counters");
+    let queue_counters_err = queue
+        .device_counters()
+        .expect_err("HostedQueue::device_counters must return Unsupported until DevX q_counter is wired");
+    assert_eq!(queue_counters_err.kind(), io::ErrorKind::Unsupported);
+    let io_counters_err = PacketIo::device_counters(&queue)
+        .expect_err("<HostedQueue as PacketIo>::device_counters must return Unsupported");
+    assert_eq!(io_counters_err.kind(), io::ErrorKind::Unsupported);
 
     // Install & remove a hardware FLOW_TAG fast-path mark rule on our dummy 4-tuple.
     let mark_handle = queue

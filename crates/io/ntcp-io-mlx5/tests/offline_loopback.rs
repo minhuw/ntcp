@@ -1070,3 +1070,37 @@ fn wait_on_time_scheduled_tx_and_hw_tx_timestamps_wire_roundtrip() {
     assert_eq!(io.poll_tx_scheduling_error().unwrap(), None);
     assert_eq!(io.tx_submissions_completed(), 1);
 }
+
+// ---------------------------------------------------------------------------
+// Integration Test 4: Network<Mlx5> device_counters() returns Unsupported
+// ---------------------------------------------------------------------------
+
+#[test]
+fn network_over_mlx5_reports_unsupported_device_counters() {
+    let (io, _mem) = SimEndpointMem::create(64, 32, false, Mlx5Config::default(), false, 256);
+    assert_eq!(
+        io.device_counters().unwrap_err().kind(),
+        std::io::ErrorKind::Unsupported
+    );
+
+    let net = Network::new(
+        make_net_config(CLIENT_IP, CLIENT_MAC, SERVER_MAC),
+        io,
+        [0x33; 32],
+        0,
+    )
+    .expect("Network::new(Mlx5)");
+
+    // Pure in-memory stack counters remain infallible, while device_counters()
+    // and combined counters() fail with Unsupported instead of fabricating
+    // kernel ethtool or zero rx_missed values.
+    let _ = net.stack_counters();
+    assert_eq!(
+        net.device_counters().unwrap_err().kind(),
+        std::io::ErrorKind::Unsupported
+    );
+    assert_eq!(
+        net.counters().unwrap_err().kind(),
+        std::io::ErrorKind::Unsupported
+    );
+}

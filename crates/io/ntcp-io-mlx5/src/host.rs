@@ -37,7 +37,7 @@ use crate::{
         CqRing, MPRQ_WQE_SIZE, Mlx5ChunkPool, MprqPool, MprqRing, RegularRqRing, RegularRxPool,
         SqConfig, SqRing, TxBouncePool,
     },
-    sysfs::{EthtoolStatsReader, ResolvedDevice, resolve_device},
+    sysfs::{ResolvedDevice, resolve_device},
     wqe::{DS_SIZE, WQEBB_SIZE, write_rq_dbr},
 };
 #[cfg(feature = "native")]
@@ -428,8 +428,7 @@ struct PortInner {
     // 8. DevX device context (closed VERY LAST)
     ctx: Arc<DevxContext>,
 
-    // Lock-free non-owner stats & immutable port metadata
-    ethtool: EthtoolStatsReader,
+    // Immutable port metadata
     resolved: ResolvedDevice,
     config: PortConfig,
     hca_caps: HcaCapabilities,
@@ -450,7 +449,7 @@ struct PortInner {
 }
 
 #[cfg(feature = "native")]
-// SAFETY: All DevX/DR/ethtool handles inside `PortInner` are `Send + Sync`;
+// SAFETY: All DevX/DR handles inside `PortInner` are `Send + Sync`;
 // per-queue exclusive ownership is enforced by `taken`.
 unsafe impl Send for PortInner {}
 #[cfg(feature = "native")]
@@ -459,18 +458,6 @@ unsafe impl Sync for PortInner {}
 
 #[cfg(feature = "native")]
 impl PortInner {
-    fn sum_rx_nombuf(&self) -> u64 {
-        self.rx_queues
-            .iter()
-            .map(|q| q.rx_nombuf.load(Ordering::Relaxed))
-            .sum()
-    }
-
-    fn port_device_counters(&self) -> io::Result<DeviceCounters> {
-        self.ethtool
-            .device_counters_with_rx_nombuf(self.sum_rx_nombuf())
-    }
-
     fn read_clock(&self) -> io::Result<u64> {
         if let Some(ts) = self.ctx.read_clock_mmio() {
             return Ok(ts);
@@ -484,8 +471,7 @@ impl PortInner {
 }
 
 /// Owned ConnectX (`mlx5`) DevX Ethernet port with isolated `mlx5dv_dr` flow
-/// steering, optional multi-queue RSS (`RQT` + Indirect `TIR`), and lock-free
-/// non-owner hardware statistics (`Port::device_counters`).
+/// steering and optional multi-queue RSS (`RQT` + Indirect `TIR`).
 ///
 /// Requires no global EAL singleton: multiple independent ports may coexist
 /// cleanly in the same process.
@@ -936,7 +922,6 @@ impl Port {
             )?
         };
 
-        let ethtool = EthtoolStatsReader::new(&resolved.netdev_name);
         let taken = (0..config.queues)
             .map(|_| AtomicBool::new(false))
             .collect();
@@ -953,7 +938,6 @@ impl Port {
                 port_cq_uar,
                 pd,
                 ctx,
-                ethtool,
                 resolved,
                 config,
                 hca_caps,
@@ -1085,12 +1069,14 @@ impl Port {
         self.inner.wait_on_time
     }
 
-    /// Non-owner port-level [`DeviceCounters`] (`Send + Sync`): reads hardware
-    /// `rx_missed` via `SIOCETHTOOL` (`rx_out_of_buffer` / `rx_missed_errors`)
-    /// plus lock-free aggregated `rx_nombuf`, leaving `tx_nombuf: 0` (read
-    /// per-queue via [`HostedQueue::tx_nombuf`] without touching workers).
+    /// Port-level [`DeviceCounters`].
+    ///
+    /// Returns `Err(io::ErrorKind::Unsupported)` until dedicated DevX
+    /// `q_counter` objects (`ALLOC_Q_COUNTER` / `QUERY_Q_COUNTER`) are wired
+    /// onto DevX RQs. Kernel `SIOCETHTOOL` `rx_out_of_buffer` counters belong
+    /// to `mlx5e` (`counter_set_id: 0`) and do not observe DevX RQ drops.
     pub fn device_counters(&self) -> io::Result<DeviceCounters> {
-        self.inner.port_device_counters()
+        Err(crate::unsupported_device_counters())
     }
 
     /// Steer all IPv4 packets addressed to `dst` directly to `queue`.
@@ -1674,12 +1660,15 @@ impl HostedQueue {
         self.io.tx_nombuf()
     }
 
-    /// Combines this queue's pure-memory `tx_nombuf` with port-level hardware
-    /// `rx_missed` / `rx_nombuf` from [`Port::device_counters`].
+    /// Queue/port [`DeviceCounters`].
+    ///
+    /// Returns `Err(io::ErrorKind::Unsupported)` until dedicated DevX
+    /// `q_counter` objects (`ALLOC_Q_COUNTER` / `QUERY_Q_COUNTER`) are wired
+    /// onto DevX RQs. Queue-local software counts remain available via
+    /// [`Self::tx_nombuf`], [`Self::rx_queue_stats`], and
+    /// [`Self::tx_queue_stats`].
     pub fn device_counters(&self) -> io::Result<DeviceCounters> {
-        let mut counters = self.port.port_device_counters()?;
-        counters.tx_nombuf = self.io.tx_nombuf();
-        Ok(counters)
+        Err(crate::unsupported_device_counters())
     }
 
     #[inline]
@@ -2052,5 +2041,18 @@ mod tests {
         assert_send::<QueueHandle>();
         assert_send::<HostedQueue>();
         assert_send::<Flow>();
+
+        // Compile-time check that Port, HostedQueue, and <HostedQueue as PacketIo>
+        // expose fallible device_counters() -> io::Result<DeviceCounters>.
+        let _: fn(&Port) -> io::Result<DeviceCounters> = Port::device_counters;
+        let _: fn(&HostedQueue) -> io::Result<DeviceCounters> = HostedQueue::device_counters;
+        let _: fn(&HostedQueue) -> io::Result<DeviceCounters> =
+            <HostedQueue as PacketIo>::device_counters;
+    }
+
+    #[test]
+    fn host_device_counters_error_is_unsupported() {
+        let err = crate::unsupported_device_counters();
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
     }
 }

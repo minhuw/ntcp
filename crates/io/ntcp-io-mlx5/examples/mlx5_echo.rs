@@ -4,9 +4,8 @@
 //! Demonstrates EAL-free `Port::start`, safe default `isolate: true` steering
 //! (`steer_ipv4` + `steer_arp` for 1 queue, or `steer_ipv4_rss` with hardware
 //! Toeplitz RSS + `SharedFlows` + `SharedNeighbors` for N queues), fast-path
-//! burst RX + zero-copy in-place SQ eMPW TX, optional hardware LRO/TSO,
-//! elastic vs strict 2 MiB hugepages, and lock-free non-owner
-//! `Port::device_counters()` reporting.
+//! burst RX + zero-copy in-place SQ eMPW TX, optional hardware LRO/TSO, and
+//! elastic vs strict 2 MiB hugepages.
 //!
 //! Usage:
 //!   mlx5_echo --device <data0|0000:3b:00.0|mlx5_0> --local-ip <A.B.C.D>
@@ -25,7 +24,7 @@ use ntcp_native::{
 };
 use std::{
     collections::{HashMap, VecDeque},
-    io::Read,
+    io::{self, Read},
     net::{IpAddr, Ipv4Addr},
     process::ExitCode,
     sync::{
@@ -666,14 +665,22 @@ fn run(args: Args) -> Result<(), String> {
         }
     }
 
-    let dev_counters = port
-        .device_counters()
-        .map_err(|e| format!("device_counters: {e}"))?;
     println!("METRIC accepted={total_accepted}");
     println!("METRIC bytes_echoed={total_echoed}");
     println!("METRIC fast_path_bytes={total_fast}");
-    println!("METRIC rx_missed={}", dev_counters.rx_missed);
-    println!("METRIC rx_nombuf={}", dev_counters.rx_nombuf);
+    match port.device_counters() {
+        Ok(dev_counters) => {
+            println!("METRIC rx_missed={}", dev_counters.rx_missed);
+            println!("METRIC rx_nombuf={}", dev_counters.rx_nombuf);
+        }
+        Err(err) if err.kind() == io::ErrorKind::Unsupported => {
+            eprintln!("mlx5_echo: device_counters unread (unsupported: {err})");
+        }
+        Err(err) => {
+            eprintln!("mlx5_echo: device_counters failed: {err}");
+            errors.push(format!("device_counters: {err}"));
+        }
+    }
     println!("METRIC tx_nombuf={total_tx_nombuf}");
 
     drop(flows);

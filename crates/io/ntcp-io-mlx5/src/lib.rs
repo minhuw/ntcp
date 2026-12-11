@@ -45,6 +45,13 @@ pub use host::{Flow, HostedQueue, Port, QueueHandle};
 
 use std::io;
 
+pub(crate) fn unsupported_device_counters() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        "mlx5 DevX RQ hardware drop counters (q_counter) are not wired yet",
+    )
+}
+
 /// Maximum complete Ethernet frame length accepted by the backend.
 pub const MAX_PACKET_LEN: usize = 65_535;
 

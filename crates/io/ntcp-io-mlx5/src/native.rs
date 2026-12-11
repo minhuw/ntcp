@@ -1352,11 +1352,11 @@ impl PacketIo for Mlx5 {
 
     #[inline]
     fn device_counters(&self) -> io::Result<DeviceCounters> {
-        // Pure in-memory queue-local counter only (no syscall or lock).
-        Ok(DeviceCounters {
-            tx_nombuf: self.sq.stats.tx_nombuf,
-            ..DeviceCounters::default()
-        })
+        // Raw `Mlx5` has no DevX `q_counter` for hardware `rx_missed` drops;
+        // return `Unsupported` rather than fabricating `rx_missed: 0`.
+        // Queue-local software counters remain available via `tx_nombuf()`,
+        // `rx_queue_stats()`, and `tx_queue_stats()`.
+        Err(crate::unsupported_device_counters())
     }
 
     #[cfg(feature = "rx-poll-window")]
@@ -2937,5 +2937,25 @@ mod tests {
             .transmit(&small)
             .expect_err("hardware TX error CQE during WouldBlock retry must propagate");
         assert_eq!(err.kind(), io::ErrorKind::Other);
+    }
+
+    #[test]
+    fn device_counters_returns_unsupported() {
+        let (mut io, _rings) = make_test_mlx5(Mlx5Config::default(), false);
+        assert_eq!(
+            io.device_counters().unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+
+        // Even after a queue-local TX ring exhaustion (`tx_nombuf > 0`),
+        // `device_counters()` must still return `Err(Unsupported)` rather than
+        // fabricating `rx_missed: 0` without a wired DevX `q_counter`.
+        let small = [0x44u8; 64];
+        while io.transmit(&small).unwrap() == TxOutcome::Submitted {}
+        assert_eq!(io.tx_nombuf(), 1);
+        assert_eq!(
+            io.device_counters().unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
     }
 }
