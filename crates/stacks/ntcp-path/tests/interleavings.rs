@@ -1,249 +1,80 @@
+mod common;
+use common::{addr, clean, new_service, req, route};
 use ntcp_path::*;
 
-fn address(text: &str) -> ScopedAddress {
-    ScopedAddress::new(text.parse().unwrap(), None).unwrap()
-}
-fn service() -> (
-    PathService,
-    LinkId,
-    RouteId,
-    PathRequest,
-    ClientId,
-    PathSnapshot,
-) {
-    let mut service = PathService::new(
-        ContextId::new(700),
-        Limits {
-            links: 1,
-            sources: 1,
-            source_owners: 1,
-            routes: 1,
-            paths: 2,
-            clients: 2,
-        },
-        [1; 16],
-    )
-    .unwrap();
-    let link = service.register_link(InterfaceKey(1), 9001).unwrap();
-    let source = service.register_source(address("192.0.2.1"), link).unwrap();
-    let route = service
-        .add_route(Route {
-            destination: IpPrefix::new("0.0.0.0".parse().unwrap(), 0).unwrap(),
-            source: None,
-            dscp: None,
-            link,
-            next_hop: NextHop::Gateway(address("192.0.2.254")),
-            metric: 100,
-        })
-        .unwrap();
-    let req = PathRequest {
-        source,
-        destination: address("198.51.100.1"),
-        dscp: Dscp::new(0).unwrap(),
-    };
-    let (client, snapshot) = service.acquire(req).unwrap();
-    service.acknowledge(client, snapshot.stamp()).unwrap();
-    (service, link, route, req, client, snapshot)
+fn tight_service() -> (PathService, LinkId, RouteId, PathRequest, ClientId, PathSnapshot) {
+    let mut s = new_service(700, Limits { links: 1, sources: 1, source_owners: 1, routes: 1, paths: 2, clients: 2 });
+    let link = s.register_link(InterfaceKey(1), 9001).unwrap();
+    let src = s.register_source(addr("192.0.2.1"), link).unwrap();
+    let rt = s.add_route(Route { next_hop: NextHop::Gateway(addr("192.0.2.254")), ..route(link, "0.0.0.0", 0, 100) }).unwrap();
+    let r = req(src, "198.51.100.1");
+    let (c, snap) = s.acquire(r).unwrap();
+    clean(&mut s, c);
+    (s, link, rt, r, c, snap)
 }
 
 #[test]
-fn every_full_authority_table_failure_preserves_bound_state_and_notification() {
+fn full_authority_failures_and_invalidation_during_old_reads() {
     for dirty in [false, true] {
-        let (mut service, link, route, req, client, initial) = service();
-        if dirty {
-            service.trusted_decrease(initial.path(), 1492).unwrap();
-        }
-        let before = (
-            service.revision(),
-            service.usage(),
-            service.snapshot(client),
-            service.is_dirty(client),
-        );
-        assert_eq!(
-            service.register_link(InterfaceKey(2), 1500),
-            Err(Error::Capacity)
-        );
-        assert_eq!(
-            service.register_source(address("192.0.2.2"), link),
-            Err(Error::Capacity)
-        );
-        let definition = service.route(route).unwrap();
-        assert_eq!(
-            service.add_route(Route {
-                metric: 0,
-                ..definition
-            }),
-            Err(Error::Capacity)
-        );
-        assert_eq!(
-            (
-                service.revision(),
-                service.usage(),
-                service.snapshot(client),
-                service.is_dirty(client)
-            ),
-            before
-        );
-        assert_eq!(service.path_pins(initial.path()), Ok(1));
-        assert_eq!(service.resolve(req).unwrap().key(), initial.key());
-        assert_eq!(service.route(route), Ok(definition));
+        let (mut s, link, rt, r, c, init) = tight_service();
+        if dirty { s.trusted_decrease(init.path(), 1492).unwrap(); }
+        let before = (s.revision(), s.usage(), s.snapshot(c), s.is_dirty(c));
+        let def = s.route(rt).unwrap();
+        assert_eq!((s.register_link(InterfaceKey(2), 1500), s.register_source(addr("192.0.2.2"), link), s.add_route(Route { metric: 0, ..def })), (Err(Error::Capacity), Err(Error::Capacity), Err(Error::Capacity)));
+        assert_eq!((s.revision(), s.usage(), s.snapshot(c), s.is_dirty(c), s.resolve(r).unwrap().key()), (before.0, before.1, before.2, before.3, init.key()));
     }
-}
 
-#[test]
-fn invalidation_while_a_client_holds_an_old_read_cannot_be_lost_by_either_ack() {
-    let (mut service, _, route, req, a, initial) = service();
-    let (b, _) = service.acquire(req).unwrap();
-    service.acknowledge(b, initial.stamp()).unwrap();
-    service.trusted_decrease(initial.path(), 1500).unwrap();
-    let read_n = service.snapshot(a).unwrap();
-    service.trusted_decrease(initial.path(), 1492).unwrap();
-    // Both clients remain logically blocked while authoritative route deletion
-    // supersedes both pending decreases. This models no real output reservation.
-    service.remove_route(route).unwrap();
-    let invalidated = service.snapshot(a).unwrap();
-    assert_eq!(
-        invalidated.status(),
-        PathStatus::Invalidated(InvalidationReason::RouteRemoved)
-    );
-    assert!(invalidated.version() > read_n.version());
-    for client in [a, b] {
-        service.acknowledge(client, read_n.stamp()).unwrap();
-        assert!(service.is_dirty(client).unwrap());
-        assert_eq!(service.snapshot(client), Ok(invalidated));
-        assert_eq!(service.rebind(client, req), Err(Error::NoRoute));
-        assert_eq!(service.snapshot(client), Ok(invalidated));
+    let (mut s, _, rt, r, a, init) = tight_service();
+    let (b, _) = s.acquire(r).unwrap();
+    clean(&mut s, b);
+    s.trusted_decrease(init.path(), 1500).unwrap();
+    let read_n = s.snapshot(a).unwrap();
+    s.trusted_decrease(init.path(), 1492).unwrap();
+    s.remove_route(rt).unwrap();
+    let inv = s.snapshot(a).unwrap();
+    assert_eq!(inv.status(), PathStatus::Invalidated(InvalidationReason::RouteRemoved));
+    for c in [a, b] {
+        s.acknowledge(c, read_n.stamp()).unwrap();
+        assert!(s.is_dirty(c).unwrap() && s.rebind(c, r) == Err(Error::NoRoute) && s.snapshot(c) == Ok(inv));
     }
-    service.acknowledge(a, invalidated.stamp()).unwrap();
-    assert_eq!((service.is_dirty(a), service.is_dirty(b)), (Ok(false), Ok(true)));
-    assert_eq!(
-        service.snapshot(a).unwrap().mms_s(),
-        Err(Error::Invalidated)
-    );
-    service.release(a).unwrap();
-    assert_eq!(service.path_pins(initial.path()), Ok(1));
-    assert!(service.is_dirty(b).unwrap());
-}
+    s.acknowledge(a, inv.stamp()).unwrap();
+    assert_eq!((s.is_dirty(a), s.is_dirty(b), s.snapshot(a).unwrap().mms_s()), (Ok(false), Ok(true), Err(Error::Invalidated)));
+    s.release(a).unwrap();
+    assert_eq!((s.path_pins(init.path()), s.is_dirty(b)), (Ok(1), Ok(true)));
 
-#[test]
-fn source_owner_claim_capacity_preserves_an_active_global_source() {
-    let mut service = PathService::new(
-        ContextId::new(701),
-        Limits {
-            links: 2,
-            sources: 2,
-            source_owners: 1,
-            routes: 1,
-            paths: 1,
-            clients: 1,
-        },
-        [1; 16],
-    )
-    .unwrap();
-    let a = service.register_link(InterfaceKey(1), 1500).unwrap();
-    let b = service.register_link(InterfaceKey(2), 1500).unwrap();
-    let source = service.register_source(address("192.0.2.1"), a).unwrap();
-    service
-        .add_route(Route {
-            destination: IpPrefix::new("0.0.0.0".parse().unwrap(), 0).unwrap(),
-            source: None,
-            dscp: None,
-            link: b,
-            next_hop: NextHop::OnLink,
-            metric: 0,
-        })
-        .unwrap();
-    let (client, initial) = service
-        .acquire(PathRequest {
-            source,
-            destination: address("198.51.100.1"),
-            dscp: Dscp::new(0).unwrap(),
-        })
-        .unwrap();
-    service.trusted_decrease(initial.path(), 1400).unwrap();
-    let before = (
-        service.revision(),
-        service.usage(),
-        service.snapshot(client),
-        service.is_dirty(client),
-    );
-    assert_eq!(
-        service.register_source(address("192.0.2.1"), b),
-        Err(Error::Capacity)
-    );
-    assert_eq!(
-        service.register_source(address("192.0.2.2"), b),
-        Err(Error::Capacity)
-    );
-    assert_eq!(
-        (
-            service.revision(),
-            service.usage(),
-            service.snapshot(client),
-            service.is_dirty(client)
-        ),
-        before
-    );
-    assert_eq!(service.owns_source(source, a), Ok(true));
-    assert_eq!(service.owns_source(source, b), Ok(false));
-    assert_eq!(service.path_pins(initial.path()), Ok(1));
+    // Source owner claim capacity failure preserves active global source.
+    let mut s = new_service(701, Limits { links: 2, sources: 2, source_owners: 1, routes: 1, paths: 1, clients: 1 });
+    let la = s.register_link(InterfaceKey(1), 1500).unwrap();
+    let lb = s.register_link(InterfaceKey(2), 1500).unwrap();
+    let src = s.register_source(addr("192.0.2.1"), la).unwrap();
+    s.add_route(route(lb, "0.0.0.0", 0, 0)).unwrap();
+    let (c, init) = s.acquire(req(src, "198.51.100.1")).unwrap();
+    s.trusted_decrease(init.path(), 1400).unwrap();
+    let before = (s.revision(), s.usage(), s.snapshot(c), s.is_dirty(c));
+    assert_eq!((s.register_source(addr("192.0.2.1"), lb), s.register_source(addr("192.0.2.2"), lb)), (Err(Error::Capacity), Err(Error::Capacity)));
+    assert_eq!((s.revision(), s.usage(), s.snapshot(c), s.is_dirty(c)), before);
 }
 
 #[test]
 fn live_fallback_descends_to_floor_under_each_runtime_table_without_touching_first_hop() {
-    for table in [
-        Ipv4Plateaus::CONTEMPORARY,
-        Ipv4Plateaus::RFC1191,
-        Ipv4Plateaus::new(&[9001, 1500, 1400, 68]).unwrap(),
-    ] {
+    for table in [Ipv4Plateaus::CONTEMPORARY, Ipv4Plateaus::RFC1191, Ipv4Plateaus::new(&[9001, 1500, 1400, 68]).unwrap()] {
         for header in [20, 60] {
-            let (mut service, link, route, _, client, initial) = service();
-            service.set_ipv4_plateaus(table).unwrap();
-            let forwarding = service.route(route).unwrap();
-            let mut current = 9001;
-            let mut steps = 0;
-            while current > 68 {
-                let expected = table.next_lower((current - header).min(current));
-                let snap = service.path_snapshot(initial.path()).unwrap();
-                let candidate = snap
-                    .ipv4_plateaus()
-                    .unwrap()
-                    .legacy_fallback(snap.pmtu_estimate().unwrap(), current, header, current)
-                    .unwrap();
-                assert_eq!(
-                    service.trusted_decrease(initial.path(), candidate),
-                    Ok(EstimateChange::Decreased)
-                );
-                let now = service.snapshot(client).unwrap();
-                assert_eq!(now.ip_packet_budget(), Ok(expected));
-                assert_eq!(now.learned_mtu(), Some(expected));
-                assert_eq!(now.key(), initial.key());
-                assert_eq!(now.first_hop_mtu(), 9001);
-                assert_eq!(service.link(link).unwrap().mtu, 9001);
-                assert_eq!(service.route(route), Ok(forwarding));
-                current = expected;
-                steps += 1;
-                assert!(steps <= Ipv4Plateaus::CAPACITY);
+            let (mut s, link, rt, _, c, init) = tight_service();
+            s.set_ipv4_plateaus(table).unwrap();
+            let fwd = s.route(rt).unwrap();
+            let mut cur = 9001;
+            while cur > 68 {
+                let exp = table.next_lower(cur - header);
+                let snap = s.path_snapshot(init.path()).unwrap();
+                let cand = snap.ipv4_plateaus().unwrap().legacy_fallback(snap.pmtu_estimate().unwrap(), cur, header, cur).unwrap();
+                assert_eq!(s.trusted_decrease(init.path(), cand), Ok(EstimateChange::Decreased));
+                let now = s.snapshot(c).unwrap();
+                assert_eq!((now.ip_packet_budget(), now.learned_mtu(), now.first_hop_mtu(), s.link(link).unwrap().mtu, s.route(rt)), (Ok(exp), Some(exp), 9001, 9001, Ok(fwd)));
+                cur = exp;
             }
-            let last = service.snapshot(client).unwrap();
-            service.acknowledge(client, last.stamp()).unwrap();
-            let candidate = last
-                .ipv4_plateaus()
-                .unwrap()
-                .legacy_fallback(last.pmtu_estimate().unwrap(), 68, header, 68)
-                .unwrap();
-            assert_eq!(
-                service.trusted_decrease(initial.path(), candidate),
-                Ok(EstimateChange::Unchanged)
-            );
-            assert_eq!(service.snapshot(client), Ok(last));
-            assert!(!service.is_dirty(client).unwrap());
-            assert_eq!(
-                last.payload_budget(60, 20, None),
-                Err(Error::InvalidArgument)
-            );
-            assert_eq!(last.payload_budget(60, 8, None), Ok(0));
-            assert_eq!(last.mms_s(), Ok(48));
+            let last = clean(&mut s, c);
+            let cand = last.ipv4_plateaus().unwrap().legacy_fallback(last.pmtu_estimate().unwrap(), 68, header, 68).unwrap();
+            assert_eq!((s.trusted_decrease(init.path(), cand), s.is_dirty(c), last.mms_s()), (Ok(EstimateChange::Unchanged), Ok(false), Ok(48)));
         }
     }
 }

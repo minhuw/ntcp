@@ -1,7 +1,4 @@
-//! The clients of each cached path, so that a change to a path reaches its
-//! clients without a pass over every client: a list per path slot, in the
-//! order the clients joined it. A path slot is reused only once no client
-//! pins it, so a slot's list holds the clients of its current incarnation.
+//! The clients of each cached path, so that a change to a path reaches its clients without a pass over every client: a list per path slot, in the order the clients joined it.
 
 use super::index::filled;
 use super::*;

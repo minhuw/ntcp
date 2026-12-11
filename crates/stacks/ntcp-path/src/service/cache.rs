@@ -71,10 +71,7 @@ pub struct PathSnapshot {
     negative_revision: u64,
     retry_not_before: u64,
     ipv4_plateaus: crate::plateaus::SnapshotPlateaus,
-    // Administrative restriction of this incarnation's packet budget carried
-    // from its route's retained admission state at installation: a cap, not
-    // learned network state. Kept through upward sets and clears; only
-    // confirmed delivery on this incarnation relaxes it.
+    // Administrative restriction of this incarnation's packet budget carried from its route's retained admission state at installation: a cap, not learned network state.
     restriction: Option<u32>,
     // The owner's effective administrative estimate and discovery policy,
     // delivered to clients with the snapshot.
@@ -131,12 +128,7 @@ impl PathSnapshot {
     pub const fn ipv4_plateaus(self) -> Option<Ipv4Plateaus> {
         self.ipv4_plateaus.table()
     }
-    /// An administrative cap on this incarnation's packet budget that came
-    /// from its route's retained restriction when the path was installed
-    /// (after idle eviction or for another destination of the route). It is
-    /// never delivery proof and is not learned network state. Upward sets
-    /// and clears keep it, so they never restore a larger accepted value;
-    /// only confirmed delivery on this incarnation relaxes it.
+    /// An administrative cap on this incarnation's packet budget that came from its route's retained restriction when the path was installed (after idle eviction or for another destination of the route).
     pub const fn administrative_restriction(&self) -> Option<u32> {
         self.restriction
     }
@@ -150,37 +142,16 @@ impl PathSnapshot {
     pub const fn discovery_disabled(&self) -> bool {
         self.discovery_disabled
     }
-    /// Advances (to the policy generation of the change) every time the
-    /// effective discovery policy of this incarnation changes, so size
-    /// evidence selected under an older policy is recognizably stale even
-    /// after a disable followed by a re-enable.
+    /// Advances (to the policy generation of the change) every time the effective discovery policy of this incarnation changes, so size evidence selected under an older policy is recognizably stale even after a disable followed by a re-enable.
     pub const fn discovery_revision(&self) -> u64 {
         self.discovery_revision
     }
-    /// The complete IP header length H of output on this path before any
-    /// IPv4 options its sender adds: the family's base header and, on an SR
-    /// route of n segments, the Segment Routing Header listing them and the
-    /// final destination (8 + 16(n + 1) octets). Fixed for the path, whose
-    /// key names the route generation.
+    /// The complete IP header length H of output on this path before any IPv4 options its sender adds: the family's base header and, on an SR route of n segments, the Segment Routing Header listing them and the final destination (8 + 16(n + 1) octets).
     pub const fn ip_header_len(&self) -> u32 {
         self.ip_header_len
     }
 
-    /// Ordinary wire lengths only: IPv6's 65535 payload octets plus40 base
-    /// header octets. Physical jumbo MTUs remain separately observable.
-    ///
-    /// On an IPv6 path whose owner disabled discovery (RFC 8201 section
-    /// 5.6) every physical packet is at most the IPv6 minimum link MTU
-    /// (1280 octets, RFC 8200 section 5), whatever the network estimate:
-    /// the budget every client of the path sizes its output with.
-    /// On an IPv4 path whose owner disabled discovery (RFC 1191 section 6.6)
-    /// packets go without DF, so the budget is the RFC 1122 section 3.3.3
-    /// sending limit used without discovery: the owner's administrative
-    /// value when one is set (actual knowledge of the path, never above the
-    /// accepted network estimate), otherwise at most 576 octets when the
-    /// destination is reached through a gateway or forwarder (not on a
-    /// connected network) and the accepted estimate, bounded by the link
-    /// MTU, when it is on-link.
+    /// Ordinary wire lengths only: IPv6's 65535 payload octets plus40 base header octets.
     //= https://www.rfc-editor.org/rfc/rfc8201#section-5.6
     //= reason=The owner's discovery-disable flag on a path, or on the route it resolves through, set through Host::administration and by the ntcp-pathctl utility (8201-080), caps that path's IPv6 packet budget at the IPv6 minimum link MTU of 1280 octets (PathSnapshot::ip_packet_budget), counting every IP header and any Fragment header; the uncapped network estimate is still the one compared with administrative values, and an administrative value above 1280 stays cached. Every packet the Host sends on the path obeys it: Host::admin_apply applies the budget to existing TCP connections in the same transaction (reservation-safe budget application keeps submitted prefixes) and future connections are created under it, the submission barrier refuses a larger packet, each physical software-GSO segment is cut to it, UDP Refuse admits only datagrams that fit whole, Fragment mode and Echo replies cut packets to at most 1280 octets, and Host::udp_send's payload limit follows the same budget. Connections created with PMTUD disabled enforce the same ceiling on their own (8201-004); the path flag is the separate administrative control. Tests: ntcp-host src/tests/admin.rs (existing and future TCP output and retransmissions, SYN, SYN-ACK, FIN and RST control segments and stateless resets, and every physical GSO segment of an aggregate held across the disable and of new aggregates, at most 1280 octets), emitter.rs discovery_disable_caps_ipv6_flows_at_1280_and_refuses_probes and ingress.rs echo_replies_on_a_discovery_disabled_ipv6_route_are_at_most_1280; the integration/rfc_host admin and native-admin cases capture every IPv6 packet of tun_echo and the native runtime (existing and new TCP connections, control segments and UDP source fragments) at most 1280 octets after ntcp-pathctl disables discovery on a path or route, with stream and datagram hashes intact, while a neighbor destination keeps 1500-octet packets.
     //# The former can be accomplished by associating a flag with the path; when a packet is sent on a path with this flag set, the IP layer does not send packets larger than the IPv6 minimum link MTU.
@@ -216,17 +187,7 @@ impl PathSnapshot {
         self.discovery_disabled && self.key.destination.is_ipv4()
     }
 
-    /// RFC 1191 section 5's current PMTU estimate for this path incarnation
-    /// (complete IP octets): the accepted network estimate (first hop,
-    /// learned value and any retained administrative restriction, within
-    /// the family wire ceiling) WITHOUT the discovery-policy sending limit
-    /// of `ip_packet_budget` (IPv4 576 through a gateway or forwarder or the
-    /// owner's value, IPv6 1280). It is the reference every estimate
-    /// comparison uses: correcting a legacy IPv4 Datagram Too Big quote,
-    /// deriving a correlated PTB's estimate and lowering a search baseline,
-    /// so a validated PTB for an earlier submission learns the same network
-    /// value whether or not the owner disabled discovery. It is NOT a
-    /// sending limit: packets are sized with `ip_packet_budget`.
+    /// RFC 1191 section 5's current PMTU estimate for this path incarnation (complete IP octets): the accepted network estimate (first hop, learned value and any retained administrative restriction, within the family wire ceiling) WITHOUT the discovery-policy sending limit of `ip_packet_budget` (IPv4 576 through a gateway or forwarder or the owner's value, IPv6 1280).
     pub fn pmtu_estimate(&self) -> Result<u32, Error> {
         if self.status != PathStatus::Valid {
             return Err(Error::Invalidated);
@@ -234,10 +195,7 @@ impl PathSnapshot {
         Ok(self.last_pmtu_estimate())
     }
 
-    /// The `pmtu_estimate` this incarnation held when it was last valid:
-    /// invalidation freezes it, so it stays readable after the path's
-    /// route, source or link is gone. A report of what the path learned,
-    /// never output authority or a sending budget.
+    /// The `pmtu_estimate` this incarnation held when it was last valid: invalidation freezes it, so it stays readable after the path's route, source or link is gone.
     pub fn last_pmtu_estimate(&self) -> u32 {
         let ceiling = if self.key.destination.is_ipv4() {
             65535
@@ -303,12 +261,7 @@ pub(super) struct CachedPath {
     // useful. Once learned, the separate learned ceiling governs decreases.
     pub(super) unlearned_mtu: u32,
     pub(super) pins: usize,
-    // Exact-path owner policy: a nonempty policy is an administrative pin
-    // that keeps this incarnation out of idle eviction until cleared or
-    // invalidated. It migrates only across a forwarding transition (a
-    // Redirect override installed or ended beneath the same route): the
-    // invalidated incarnation keeps it until the same flow's next
-    // incarnation is installed and takes it.
+    // Exact-path owner policy: a nonempty policy is an administrative pin that keeps this incarnation out of idle eviction until cleared or invalidated.
     pub(super) admin: PathAdmin,
     // The learned ceiling owner-trusted application evidence raised, while
     // it is still the learned ceiling: provenance only, never Host proof.
@@ -382,11 +335,7 @@ pub enum DeliveryConfirmation {
 }
 
 impl PathService {
-    /// Commit after the authority operation has preflighted its revision and
-    /// generations. Re-resolve ALL valid paths, including still-live routes
-    /// shadowed by additions or metric changes. No allocation or fallible work
-    /// remains here. Invalidations are sticky until rebind/release; later table
-    /// changes can never revive an old path, even if its key resolves again.
+    /// Commit after the authority operation has preflighted its revision and generations.
     //= https://www.rfc-editor.org/rfc/rfc1191#section-6.3
     //= reason=T7 PathService invalidates bound paths on route/source/link changes, including shadowing routes, route removal and a source address or egress link that moves to or leaves another interface (ntcp-path tests/lifecycle.rs every_route_mutation_reconsiders_pinned_paths_including_live_shadowed_routes, source_ownership_and_link_deletion_only_revoke_lost_authority, egress_link_removal_and_recreation_never_reuses_a_bound_path). T8 Host rebinds actual native/TUN TCP owners, and T10 Host::service_changes notifies every TCP binding and Host UDP flow of the replacement on the next service pass (a failed rebind stays dirty with bounded backpressure, then converges once the bad route is deleted: failed_client_stays_dirty_while_others_are_served) while the submission barrier refuses held packets the current path no longer carries (dual-family Host and native reservation-race tests). T9 correlation never lets a stale or invalidated path incarnation change an estimate. T18 receives IPv4 and ICMPv6 Redirects, validated against the destination's current first hop, the arrival link and the quoted traffic (the live connection its addresses and ports name, for an IPv4 Redirect only with the quoted sequence in that connection's send window as Linux checks it, or an exact committed submission of a stateless reply or datagram), as bounded overrides beneath the selected administrative route (PathService::redirect); installing or replacing one and each event that ends one (route replacement or removal, link removal, neighbor unreachability, loss of the IPv6 Router flag, eviction) invalidates the affected paths, and Host::service_changes then notifies their TCP and UDP clients (ntcp-path tests/redirect.rs, ntcp-host src/tests/redirect.rs). Namespace evidence (T19, integration/rfc_host redirect cases, IPv4 and IPv6): after a Linux router R1's route to the destination moves to R2 on the shared link, R1's kernel answers the native runtime's next captured submission with a Redirect (its OutRedirects or Icmp6OutRedirects counter rising by the Redirects captured) naming R2 and quoting that submission; the native runtime accepts it, both established TCP flows and a later connection then leave with R2's Ethernet address, ntcp-pathctl shows the replacement path identity, next hop and client membership, a destination outside the Redirect keeps R1, and every stream completes with exact hashes.
     //# PMTU estimates may disappear from the routing table if the per-host routes are removed; this can happen in response to an ICMP Redirect message, or because certain routing-table daemons delete old routes after several minutes. Also, on a multi-homed host a topology change may result in the use of a different source interface. When this happens, if the packetization layer is not notified then it may continue to use a cached PMTU value that is now too small. One solution is to notify the packetization layer of a possible PMTU change whenever a Redirect message causes a route change, and whenever a route is simply deleted from the routing table.
@@ -420,10 +369,7 @@ impl PathService {
                     );
                 }
                 Err(_) => {
-                    // Invalidation releases the administrative pin and its
-                    // policy: the target no longer exists for the owner.
-                    // Across a forwarding transition the same flow goes on
-                    // through the same route, and its successor takes it.
+                    // Invalidation releases the administrative pin and its policy: the target no longer exists for the owner.
                     if !self.forwarding_transition(old.key) {
                         path.admin = PathAdmin::default();
                     }
@@ -471,10 +417,7 @@ impl PathService {
         }
     }
 
-    /// Deterministic bounded cache policy: reuse a matching valid path, then a
-    /// free slot, then the lowest-index idle slot. Live clients pin paths even
-    /// after invalidation. Eviction is resource reclamation, never delivery or
-    /// permission to grow a live estimate.
+    /// Deterministic bounded cache policy: reuse a matching valid path, then a free slot, then the lowest-index idle slot.
     fn path_slot(&self, key: PathKey) -> Result<(usize, bool), Error> {
         let matching = self.index.chain(self.index.bucket(&key)).find(|&index| {
             self.paths.slots[index]
@@ -613,10 +556,7 @@ impl PathService {
         id
     }
 
-    // The exact-path policy an invalidated incarnation of `key`'s flow
-    // kept across a forwarding transition: its slot, policy and snapshot.
-    // `bucket` is the flow's. At most one incarnation keeps it: the next
-    // one installed takes it.
+    // The exact-path policy an invalidated incarnation of `key`'s flow kept across a forwarding transition: its slot, policy and snapshot.
     fn carried_admin(
         &self,
         key: PathKey,
@@ -649,10 +589,7 @@ impl PathService {
         let resolved = self.resolve(request)?;
         self.acquire_selected(resolved)
     }
-    /// Acquire a path after the caller's own `resolve_via` of the same
-    /// arguments gave `resolved`, which it checked: that selection is taken
-    /// while the service is unchanged since (as Linux connects on the route
-    /// ip_route_connect chose), and made again otherwise.
+    /// Acquire a path after the caller's own `resolve_via` of the same arguments gave `resolved`, which it checked: that selection is taken while the service is unchanged since (as Linux connects on the route ip_route_connect chose), and made again otherwise.
     pub fn acquire_resolved(
         &mut self,
         request: PathRequest,
@@ -718,10 +655,7 @@ impl PathService {
         Ok((client, self.snapshot(client)?))
     }
 
-    /// Rebind in place with fresh client authority. On ANY error, old binding,
-    /// pinning, pending invalidation, counters and cache are unchanged. A full
-    /// pinned cache reports Capacity even if releasing this client could free a
-    /// slot: the owner must pause/retry or explicitly release authority first.
+    /// Rebind in place with fresh client authority.
     pub fn rebind(
         &mut self,
         client: ClientId,
@@ -814,12 +748,7 @@ impl PathService {
         let path = self.clients.get_ref(self.context, client.0)?.path;
         Ok(&self.paths.get_ref(self.context, path.0)?.snapshot)
     }
-    /// `validate_selection` of an observed path's key, without selecting a
-    /// route again while that path is still valid: every revision re-resolves
-    /// every valid path and invalidates, for good, each whose selection
-    /// changed (`commit_revision`), and nothing else changes selection, so a
-    /// path still valid is still its key's selection. An invalidated or
-    /// released path, or one of another incarnation, is checked in full.
+    /// `validate_selection` of an observed path's key, without selecting a route again while that path is still valid: every revision re-resolves every valid path and invalidates, for good, each whose selection changed (`commit_revision`), and nothing else changes selection, so a path still valid is still its key's selection.
     pub fn validate_snapshot(&self, snapshot: &PathSnapshot) -> Result<(), Error> {
         let path = snapshot.path().0;
         if path.context == self.context
@@ -848,13 +777,7 @@ impl PathService {
         self.dirty_queue.len()
     }
 
-    /// Takes the client queued first: its handle while it is still dirty,
-    /// otherwise (acknowledged or released since, or none queued) None. A
-    /// client is queued when it is acquired or rebound, and when a change to
-    /// its path dirties it, once until it is taken: a holder serves the
-    /// clients that may need it without a pass over every client. Taking
-    /// does not acknowledge; a holder that could not serve the client queues
-    /// it again (`requeue_dirty`).
+    /// Takes the client queued first: its handle while it is still dirty, otherwise (acknowledged or released since, or none queued) None.
     pub fn take_dirty(&mut self) -> Option<ClientId> {
         let slot = self.dirty_queue.pop_front()?;
         self.queued[slot] = false;
@@ -892,11 +815,7 @@ impl PathService {
         Ok(())
     }
 
-    /// Trusted NETWORK fact producer only. The later host must validate the
-    /// actually submitted quote and owner/key before calling. A path generation
-    /// is stable across budget versions: useful older submissions can decrease
-    /// it again. No packetization version equality, ACK, timer or TCP state is
-    /// treated as network provenance here. No remote-address route creation.
+    /// Trusted NETWORK fact producer only.
     //= https://www.rfc-editor.org/rfc/rfc1191#section-6.2
     //= reason=T7 PathService keys learned estimates by canonical context, source, destination/scope, routing DSCP, link, next-hop and route generation, excluding ECN and ports. T8 Host binds actual native/TUN TCP owners to these records; public tests preserve source/destination/DSCP/scoped-link isolation.
     //# In general, the IP layer should associate each PMTU value that it has learned with a specific path. A path is identified by a source address, a destination address and an IP type-of-service. (Some implementations do not record the source address of paths; this is acceptable for single-homed hosts, which have only one possible source address.)
@@ -909,9 +828,6 @@ impl PathService {
     }
 
     /// Trusted producer supplies an absolute conservative discovery deadline.
-    /// Equal/larger observations preserve the learned estimate and negative
-    /// revision, but a later deadline still restarts the hold: growth selected
-    /// before this fresh report must not be confirmed or submitted.
     pub fn trusted_decrease_with_hold(
         &mut self,
         path: PathId,
@@ -953,13 +869,7 @@ impl PathService {
         Ok(EstimateChange::Decreased)
     }
 
-    /// Trusted positive NETWORK fact: an unfragmented packet of exactly
-    /// `ip_len` complete IP octets, selected at `selected_at` under
-    /// `negative_revision` and definitely submitted on this path incarnation,
-    /// was delivered. The host proves that provenance; this checks it is
-    /// still current at `now` (caller timebase of the hold deadline). Raising
-    /// records `Some(ip_len)`, never the historical unlearned value, so a
-    /// later physical increase cannot lift past what was proven.
+    /// Trusted positive NETWORK fact: an unfragmented packet of exactly `ip_len` complete IP octets, selected at `selected_at` under `negative_revision` and definitely submitted on this path incarnation, was delivered.
     //= https://www.rfc-editor.org/rfc/rfc4821#section-5.2
     //= reason=PathService is the IP-layer store of per-path state, keyed by context, source, destination/scope, routing DSCP, link, next hop and route generation. Host stores correlated ICMP PTB MTUs there (TCP reports at or above the connection's proven delivery at once; reports below it only when that exact report's quoted-data timeout applies it, never because of loss inference, with a derived size that is independent of the connection's estimate because a legacy IPv4 report without a Next-Hop MTU is corrected against the Host's shared path estimate, RFC 1191 section 5's current PMTU estimate, never the connection's estimate; UDP datagram and fragment, Echo adjunct probe and path-level reports) with a 600-second hold, and Host::service_changes publishes TCP's PLPMTUD-confirmed size through PathService::confirm_delivery only for a definitely submitted, unfragmented probe selected after the hold under an unchanged negative revision, raising other flows' ordinary ceiling without local delivery proof; the Host's ICMP Echo adjunct offers the forward delivery an exact Echo Reply certifies through the same confirm_delivery rules. Loss-inferred decreases and probe state stay connection-local. Dual-family Host tests with real probes across the 600-second deadline verify it.
     //# The IP layer SHOULD be used to store the cached PMTU value and other shared state such as MTU values reported by ICMP PTB messages. Ideally, this shared state should be associated with a specific path traversed by packets exchanged between the source and destination nodes. However, in most cases a node will not have enough information to completely and accurately identify such a path. Rather, a node must associate a PMTU value with some local representation of a path. It is left to the implementation to select the local representation of a path.
@@ -981,10 +891,7 @@ impl PathService {
         )
     }
 
-    /// `confirm_delivery` under exactly the same rules, recording where the
-    /// delivery fact came from: a raise by owner-trusted application
-    /// evidence is reported with that provenance until the learned ceiling
-    /// changes again.
+    /// `confirm_delivery` under exactly the same rules, recording where the delivery fact came from: a raise by owner-trusted application evidence is reported with that provenance until the learned ceiling changes again.
     pub fn confirm_delivery_as(
         &mut self,
         path: PathId,

@@ -1,12 +1,4 @@
-//! The path cache's lookups, none of them a pass over the cached paths:
-//! the incarnations of each flow by a keyed hash, the lowest free slot and
-//! the lowest-index idle slot.
-//!
-//! A destination is chosen by the peer, so the hash is keyed with a secret
-//! the embedding supplies (`PathService::new`): without the key, peers
-//! cannot steer their paths into one chain. Linux keys its next-hop
-//! exception hashes the same way (SipHash under a boot-random key,
-//! `fnhe_hashfun` and `rt6_exception_hash`).
+//! The path cache's lookups, none of them a pass over the cached paths: the incarnations of each flow by a keyed hash, the lowest free slot and the lowest-index idle slot.
 
 use super::*;
 use core::hash::Hasher;
@@ -80,10 +72,7 @@ impl PathIndex {
         })
     }
 
-    // The bucket of `key`'s flow: a hash of the fields `same_flow`
-    // compares, so that every incarnation of a flow, whatever its first
-    // hop, is on one chain. Handles contribute their slots (truncated: equal
-    // flows need only hash equally), and an address its family.
+    // The bucket of `key`'s flow: a hash of the fields `same_flow` compares, so that every incarnation of a flow, whatever its first hop, is on one chain.
     pub(super) fn bucket(&self, key: &PathKey) -> usize {
         let mut hash = siphasher::sip::SipHasher13::new_with_key(&self.key);
         for address in [key.destination(), key.forwarding_destination()] {

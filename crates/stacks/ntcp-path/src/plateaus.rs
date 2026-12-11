@@ -52,11 +52,7 @@ impl Ipv4Plateaus {
     };
     pub const HISTORICAL: Self = Self::RFC1191;
 
-    // A compact deployment policy, not an exhaustive catalogue or path guarantee:
-    // AWS 9001/8500/1500: https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/network_mtu.html
-    // Google 8896/1500/1460: https://docs.cloud.google.com/vpc/docs/mtu
-    // PPPoE 1492: RFC2516 section 7; RFC4638 permits negotiated larger MTUs.
-    // RFC791 supplies ceiling65535, receive/reassembly fallback576, floor68.
+    // A compact deployment policy, not an exhaustive catalogue or path guarantee: AWS 9001/8500/1500: https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/network_mtu.html Google 8896/1500/1460: https://docs.cloud.google.com/vpc/docs/mtu PPPoE 1492: RFC2516 section 7; RFC4638 permits negotiated larger MTUs.
     pub const CONTEMPORARY: Self = Self {
         values: [
             65535, 9001, 8896, 8500, 1500, 1492, 1460, 576, 68, 0, 0, 0, 0, 0, 0, 0,
@@ -93,10 +89,7 @@ impl Ipv4Plateaus {
             .unwrap_or(68)
     }
 
-    /// Legacy zero-next-hop fallback. The caller must correlate the quote with
-    /// an actually submitted IPv4 packet, validate its header, and supply the
-    /// exact sent IP size. This pure arithmetic does not authenticate feedback.
-    /// `header_bytes` is bytes, not the wire IHL word count.
+    /// Legacy zero-next-hop fallback.
     pub fn legacy_fallback(
         &self,
         current_estimate: u32,

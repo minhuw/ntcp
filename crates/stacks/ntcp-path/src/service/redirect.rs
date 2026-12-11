@@ -1,18 +1,4 @@
-//! Redirect overrides (RFC 1122 section 3.2.2.2; RFC 4861 sections 8.3 and
-//! 7.3.3). A validated Redirect changes the first hop of one destination
-//! beneath the administrative route that selects it: the override is
-//! attached to that exact route generation and never becomes a route of
-//! its own, so route selection, route policy and its retained restriction
-//! are unchanged and the override cannot outlive the route. Each override
-//! carries a forwarding generation from the service's nonwrapping domain,
-//! which every path key resolved through it holds, so an override that is
-//! replaced, or ends and is installed again, never names an earlier path
-//! incarnation. An override ends only by an event: its route replaced or
-//! removed, its link removed, its target or the router that sent it found
-//! unreachable, its router target no longer a router, or eviction from the
-//! bounded population (one slot per cached path); neither RFC defines a
-//! lifetime for it. Every change invalidates the paths whose selection it
-//! changes, which notifies their clients.
+//! Redirect overrides (RFC 1122 section 3.2.2.2; RFC 4861 sections 8.3 and 7.3.3).
 
 use super::*;
 
@@ -95,22 +81,7 @@ impl PathService {
         self.redirects[slot] = redirect;
     }
 
-    /// Install a Redirect for the forwarding destination of `key` received
-    /// from `sender`: from now on that destination's packets through the
-    /// same route leave for `target`, for every type of service, or only
-    /// for the key's when `type_of_service` is set. A Redirect for every
-    /// type of service moves every type of service whose first hop is the
-    /// sender: each override of the destination leaving for the sender,
-    /// and the selection for every type of service only when the sender is
-    /// its first hop (the target of the override for every type of service,
-    /// else the route's own next hop). `key` must still be the
-    /// authoritative selection (a stale route generation or link is
-    /// refused), `sender` its current first hop, which is a router (a
-    /// destination reached directly is never redirected), and `target` a
-    /// unicast address of the key's link other than this host's own there
-    /// (a link-local address is compared with its zone, RFC 4007). The
-    /// caller validates the Redirect's evidence and family rules first. The
-    /// paths it moves are invalidated and their clients dirty.
+    /// Install a Redirect for the forwarding destination of `key` received from `sender`: from now on that destination's packets through the same route leave for `target`, for every type of service, or only for the key's when `type_of_service` is set.
     pub fn redirect(
         &mut self,
         key: PathKey,

@@ -8,10 +8,7 @@ use core::{
 
 use crate::{Error, Ipv4Plateaus};
 
-/// Supplied by the authoritative embedding. A value must identify exactly one
-/// service for its entire lifetime, including restarts with retained handles.
-/// Embeddings must allocate distinct values for independent network contexts;
-/// addresses and interface indices do not establish context identity.
+/// Supplied by the authoritative embedding.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct ContextId(u64);
 
@@ -126,18 +123,10 @@ impl ScopedAddress {
     }
 }
 
-/// Largest SR segment list: the Segment Routing Header carries the n
-/// segments and the final destination as 16-octet entries, and its 8-bit
-/// Hdr Ext Len counts 8-octet units after the first 8 (RFC 8200 4.4), so
-/// 2(n + 1) <= 255.
+/// Largest SR segment list: the Segment Routing Header carries the n segments and the final destination as 16-octet entries, and its 8-bit Hdr Ext Len counts 8-octet units after the first 8 (RFC 8200 4.4), so 2(n + 1) <= 255.
 pub(crate) const MAX_SEGMENTS: usize = 126;
 
-/// Whether `segments` S1..Sn may be configured for SR routes to
-/// `destination` (`PathService::add_segment_route`): an IPv6 prefix of
-/// final destinations beyond the link, and 1..=`MAX_SEGMENTS` segments
-/// each forwarded to beyond this link, so no scoped, multicast, loopback or
-/// unspecified address names an SR node. Embeddings check configuration
-/// with it before installation.
+/// Whether `segments` S1..Sn may be configured for SR routes to `destination` (`PathService::add_segment_route`): an IPv6 prefix of final destinations beyond the link, and 1..=`MAX_SEGMENTS` segments each forwarded to beyond this link, so no scoped, multicast, loopback or unspecified address names an SR node.
 pub fn check_segment_route(destination: IpPrefix, segments: &[Ipv6Addr]) -> Result<(), Error> {
     if segments.is_empty()
         || segments.len() > MAX_SEGMENTS
@@ -259,11 +248,7 @@ pub enum NextHop {
     Forwarder(ForwarderId),
 }
 
-/// Forwarding policy only. No transport ceilings, ports or peer MSS participate.
-/// Precedence: longest destination prefix, longest source prefix (Some /0 beats
-/// None), exact DSCP, then lowest metric. Equal-priority definitions are rejected
-/// even if they would choose the same hop. Link-local prefixes on distinct links
-/// are disjoint zones and may coexist. Allocation order never breaks a tie.
+/// Forwarding policy only.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Route {
     pub destination: IpPrefix,
@@ -432,11 +417,7 @@ pub struct ResolvedPath {
     key: PathKey,
     first_hop_mtu: u32,
     link_version: u64,
-    // The service revision the selection was made at: every change of
-    // what selection reads (routes and their segments, sources and their
-    // owners, links, Redirect overrides) commits a newer one, so a
-    // selection made at the current revision is the selection now
-    // (`acquire_resolved`).
+    // The service revision the selection was made at: every change of what selection reads (routes and their segments, sources and their owners, links, Redirect overrides) commits a newer one, so a selection made at the current revision is the selection now (`acquire_resolved`).
     revision: u64,
 }
 
@@ -539,10 +520,7 @@ pub struct PathService {
     // slot is allocated with the table, so acquiring and releasing a client
     // never allocates nor passes over the clients.
     free_clients: Vec<usize>,
-    // The client slots dirtied since they were last taken (`take_dirty`),
-    // oldest first, and per slot whether it is queued, so that a slot is
-    // queued once however often it is dirtied: room for every slot is
-    // allocated with the table.
+    // The client slots dirtied since they were last taken (`take_dirty`), oldest first, and per slot whether it is queued, so that a slot is queued once however often it is dirtied: room for every slot is allocated with the table.
     dirty_queue: VecDeque<usize>,
     queued: Vec<bool>,
     // Owner policy per route slot, preallocated beside the route table.
@@ -963,13 +941,7 @@ impl PathService {
         self.add_segment_route(route, &[])
     }
 
-    /// A Segment Routing route (RFC 8754 4.1, an SR source node, as Linux
-    /// seg6 inline encapsulation): a packet whose final destination D the
-    /// route selects carries a Segment Routing Header listing `segments`
-    /// S1..Sn and D, and is forwarded towards S1 over the route's link and
-    /// next hop. The list is immutable for the route generation; an empty
-    /// list is an ordinary route. IPv6 only, at most `MAX_SEGMENTS` unscoped
-    /// unicast segments; the list is allocated before anything changes.
+    /// A Segment Routing route (RFC 8754 4.1, an SR source node, as Linux seg6 inline encapsulation): a packet whose final destination D the route selects carries a Segment Routing Header listing `segments` S1..Sn and D, and is forwarded towards S1 over the route's link and next hop.
     pub fn add_segment_route(
         &mut self,
         route: Route,
@@ -1000,20 +972,6 @@ impl PathService {
     }
 
     /// Replacement always creates fresh authority, even for identical text.
-    /// The occupied slot is reused, so replacement works at route capacity.
-    /// Owner administrative policy moves to the replacement; learned path
-    /// state does not (paths through the old generation are invalidated).
-    /// A replacement whose destination family differs from the old route's
-    /// is an unrelated route for administration, like a removal followed by
-    /// an addition: it inherits no policy, hold or restriction. A
-    /// same-family replacement keeps the record, also onto a link of
-    /// another MTU; a carried estimate above the new first hop then means
-    /// exactly what a stored estimate means after `set_link_mtu` lowers its
-    /// link: it caps nothing above the first hop, and search targets are
-    /// clipped by the first hop.
-    /// The replacement is an ordinary route: an SR route's segment list ends
-    /// with its generation. A failed replacement changes no route,
-    /// generation, segment list or administrative policy.
     pub fn replace_route(&mut self, old: RouteId, route: Route) -> Result<RouteId, Error> {
         self.route(old)?;
         self.validate_route(route)?;
@@ -1048,10 +1006,6 @@ impl PathService {
     }
 
     /// Explicit originating source-route context, never inferred from ingress.
-    /// Both final and forwarding destinations participate in canonical identity.
-    /// A forwarding destination equal to the final destination is `resolve`;
-    /// any other selects by the forwarding destination among ordinary routes
-    /// only, since an SR route's prefix describes final destinations.
     pub fn resolve_via(&self, request: PathRequest, forwarding_destination: ScopedAddress) -> Result<ResolvedPath, Error> {
         self.select(
             request,

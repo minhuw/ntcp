@@ -1,37 +1,4 @@
-//! Owner administrative policy of forwarding routes and resolved paths
-//! (RFC 1191 section 6.6, RFC 8201 section 5.6). This module stores,
-//! validates and reports policy and applies its estimate operations, which
-//! compare the combined administrative estimate of each affected path with
-//! that path's accepted network estimate (learned or unlearned), never with
-//! an earlier administrative request or a transport-clipped size:
-//! - below it (downward): a trusted administrative restriction that lowers
-//!   the accepted estimate at once, advances the negative revision, extends
-//!   the hold to max(old, now + hold) and dirties every client of the path;
-//!   while set, the value also caps `confirm_delivery`;
-//! - at or above it (equal or upward): stored as the cached administrative
-//!   estimate; no accepted estimate, hold or negative revision changes.
-//!   Growth needs real delivery evidence through `confirm_delivery`;
-//! - clear: removes the constraint without cancelling holds or restoring an
-//!   older larger accepted value.
-//!
-//! Every change of a path's effective administrative estimate or discovery
-//! policy is delivered to its clients in its snapshot (a new version, dirty
-//! clients), so packetization layers can cap their size search with it.
-//! A route keeps its policy and conservative admission state in its
-//! preallocated record: the outstanding administrative hold and the lowest
-//! administrative value its estimate actually imposed on a path through it
-//! (a downward set on a live path, or a path installed under the value).
-//! An upward set raises neither; clearing the route's estimate drops the
-//! retained restriction (the owner withdrew the value) and keeps the hold.
-//! A path installed through the route later (after idle eviction or for
-//! another destination) starts from its unlearned first-hop estimate capped
-//! by the smaller of that retained restriction and the current
-//! administrative value, as a restriction with administrative provenance
-//! (never as learned state), and with the outstanding hold, so
-//! reacquisition never promotes a deferred upward request. A live
-//! incarnation's restriction is kept through later upward sets and clears
-//! and relaxes only through confirmed delivery on that incarnation, so a
-//! clear never restores an older larger accepted value on a live path.
+//! Owner administrative policy of forwarding routes and resolved paths (RFC 1191 section 6.6, RFC 8201 section 5.6).
 
 use super::*;
 
@@ -215,18 +182,9 @@ pub(in crate::service) struct RouteAdmin {
     route_generation: u64,
     pub(super) policy: AdminPolicy,
     generation: u64,
-    // Outstanding administrative hold (absolute, caller timebase) of the
-    // latest downward restriction through this route: future paths start
-    // with retry_not_before at least this. Clearing the policy keeps it; a
-    // past deadline has no effect.
+    // Outstanding administrative hold (absolute, caller timebase) of the latest downward restriction through this route: future paths start with retry_not_before at least this.
     pub(super) hold: u64,
-    // The lowest value the route's administrative estimate imposed on a
-    // path through it (a downward set on a live path or the installation of
-    // a path under the value): future paths start capped by it. A lower
-    // imposed value lowers it and upward sets keep it, since only confirmed
-    // delivery on a path incarnation relaxes a restriction and that
-    // evidence is the incarnation's own, never route-wide; clearing the
-    // route's estimate drops it (the owner withdrew the value).
+    // The lowest value the route's administrative estimate imposed on a path through it (a downward set on a live path or the installation of a path under the value): future paths start capped by it.
     pub(super) restriction: Option<u32>,
 }
 
@@ -339,11 +297,7 @@ impl PathService {
         self.admin_revision
     }
 
-    // The snapshot of the cached path in slot `index` with `change`
-    // applied, when the change affects it, and whether the change restricts
-    // it below its accepted estimate (the caller then records the negative
-    // revision). `generation` is the change's policy generation and
-    // `not_before` the restriction's hold deadline.
+    // The snapshot of the cached path in slot `index` with `change` applied, when the change affects it, and whether the change restricts it below its accepted estimate (the caller then records the negative revision).
     fn admin_refresh(
         &self,
         change: AdminChange,
@@ -397,10 +351,7 @@ impl PathService {
             .map(|e| e.value)
     }
 
-    /// Read-only validation: target authority, expected generation, value
-    /// bounds and counter and hold arithmetic (`now + hold`, in the caller
-    /// timebase of path deadlines, when the change restricts any affected
-    /// path). Nothing changes on any outcome.
+    /// Read-only validation: target authority, expected generation, value bounds and counter and hold arithmetic (`now + hold`, in the caller timebase of path deadlines, when the change restricts any affected path).
     pub fn prepare_admin(&self, change: AdminChange, now: u64, hold: u64) -> Result<AdminPlan, Error> {
         let (current, generation, ipv4, first_hop) = match change.target {
             AdminTarget::Route(route) => {
@@ -485,13 +436,7 @@ impl PathService {
         match plan.change.target {
             AdminTarget::Route(route) => {
                 let old = self.route_admin(route).unwrap_or_default();
-                // A downward set imposed the route's value on a live path:
-                // future paths through the route start no higher. The
-                // retained restriction lasts while the route carries an
-                // administrative estimate (an upward set keeps it, so a
-                // reacquired path never starts from the deferred value);
-                // clearing the estimate withdraws it for future paths and
-                // keeps only the outstanding hold.
+                // A downward set imposed the route's value on a live path: future paths through the route start no higher.
                 let imposed = plan.restriction.and(policy.estimate);
                 let retained = policy.estimate.and(lower(old.restriction, imposed));
                 self.route_admin[route.0.slot] = RouteAdmin {
@@ -553,10 +498,7 @@ impl PathService {
         Some(snapshot)
     }
 
-    /// Read-only preview of a plan still current for this service: each
-    /// valid path it affects, as (current snapshot, snapshot after commit).
-    /// Clients validate the candidate snapshots before anything is stored;
-    /// `commit_admin` then installs exactly these snapshots.
+    /// Read-only preview of a plan still current for this service: each valid path it affects, as (current snapshot, snapshot after commit).
     pub fn preview_admin(
         &self,
         plan: AdminPlan,
@@ -574,12 +516,7 @@ impl PathService {
         }))
     }
 
-    // Explicit single replacement carries owner policy to the fresh route
-    // generation; learned path state is never carried (paths re-resolve).
-    // A replacement whose destination family differs is an unrelated route
-    // for administration (like a removal followed by an addition): the
-    // record's values are in the old family's terms, so nothing is carried.
-    // Call before the old generation is overwritten.
+    // Explicit single replacement carries owner policy to the fresh route generation; learned path state is never carried (paths re-resolve).
     pub(in crate::service) fn transfer_route_admin(
         &mut self,
         old: RouteId,
