@@ -343,7 +343,6 @@ dependencies = [
  "ntcp-clock",
  "ntcp-egress",
  "ntcp-ethernet",
- "ntcp-fast-path",
  "ntcp-host",
  "ntcp-icmp",
  "ntcp-io",
