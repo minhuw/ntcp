@@ -10,6 +10,8 @@ description = "Pure-Rust Intel E810/X710 SR-IOV IAVF direct VFIO-PCI packet I/O 
 [features]
 default = ["native"]
 native = []
+# Opt-in live Intel E810/X710 SR-IOV VF hardware smoke tests (`tests/hw_smoke.rs`).
+hw-smoke = ["native"]
 # Clock each hardware receive burst for owner-window diagnostics.
 rx-poll-window = []
 
@@ -26,4 +28,4 @@ required-features = ["native"]
 
 [[test]]
 name = "hw_smoke"
-required-features = ["native"]
+required-features = ["hw-smoke"]
