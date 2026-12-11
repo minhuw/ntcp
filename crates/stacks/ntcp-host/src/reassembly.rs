@@ -1,23 +1,4 @@
-//! Bounded IPv4/IPv6 fragment reassembly: one engine per Host context, run on
-//! arriving fragments after physical framing and local destination authority
-//! are validated and before protocol demultiplexing.
-//!
-//! The assembly slots and the output buffer for one reconstructed datagram
-//! are allocated fallibly once, from `ReassemblyLimits`. Everything a
-//! fragment brings is allocated fallibly when it is stored and freed when
-//! its assembly completes or is discarded: its octets (fragment zero's
-//! header, retained for quoting, included) and room for its descriptor in
-//! its assembly's list. Storage so follows the fragments actually held, and
-//! each allocation is charged against `ReassemblyLimits::buffered_bytes`, as
-//! Linux charges every queued fragment's truesize against its
-//! ipfrag_high_thresh (net/ipv4/inet_fragment.c). Network input has no
-//! backpressure, so exhaustion of any bound discards the arriving fragment
-//! and is counted; live assemblies are never evicted for newcomers. Linux
-//! has evicted none since 4.17 either: past its threshold it drops
-//! fragments, and queues end at their timeout.
-//!
-//! `Host::receive` (module `ingress`) feeds this engine and queues its
-//! errors for the Host ICMP output.
+//! Bounded IPv4/IPv6 fragment reassembly: one engine per Host context, run on arriving fragments after physical framing and local destination authority are validated and before protocol demultiplexing.
 
 use alloc::{boxed::Box, vec::Vec};
 use core::net::IpAddr;
@@ -26,11 +7,7 @@ use ntcp_path::{LinkId, SourceId};
 
 use crate::Error;
 
-/// Host reassembly configuration. Zero assemblies disables reassembly:
-/// fragments are then discarded as before. Enabled reassembly must be able
-/// to reconstruct at least an IPv4 datagram of 576 octets (RFC 1122 section
-/// 3.3.2) and an IPv6 packet of 1500 octets (RFC 8200 section 5) under the
-/// worst conforming fragmentation, so these limits are validated together.
+/// Host reassembly configuration.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ReassemblyLimits {
     /// Concurrent datagrams under reassembly, IPv6 rejection markers
@@ -38,12 +15,7 @@ pub struct ReassemblyLimits {
     pub assemblies: usize,
     /// Distinct fragments one assembly holds (exact duplicates take none).
     pub fragments: usize,
-    /// Octets charged across all assemblies: every held fragment's data,
-    /// the header of each first fragment, and each assembly's descriptor
-    /// list at the capacity it has grown to (2, 4, 8, ... descriptors, at
-    /// most `fragments`). One datagram may use all of it; physical input
-    /// limits apply to each fragment separately. `datagram_charge` states
-    /// what one datagram may need.
+    /// Octets charged across all assemblies: every held fragment's data, the header of each first fragment, and each assembly's descriptor list at the capacity it has grown to (2, 4, 8, ... descriptors, at most `fragments`).
     pub buffered_bytes: usize,
     /// Largest reconstructed IPv4 datagram, header included (Total Length,
     /// at most 65535).
@@ -62,10 +34,7 @@ pub struct ReassemblyLimits {
 const IPV6_TIMEOUT_SECONDS: u64 = 60;
 const IPV4_HEADER: usize = 20;
 const IPV6_HEADER: usize = 40;
-// Every fragment but the last carries a multiple of 8 data octets (RFC 791
-// section 3.2, RFC 8200 section 4.5), so 8 is the smallest conforming
-// non-final fragment: capacity is promised only as far as descriptors cover
-// a datagram split into such fragments.
+// Every fragment but the last carries a multiple of 8 data octets (RFC 791 section 3.2, RFC 8200 section 4.5), so 8 is the smallest conforming non-final fragment: capacity is promised only as far as descriptors cover a datagram split into such fragments.
 const MIN_FRAGMENT: usize = 8;
 // Octets one descriptor takes in its assembly's list.
 pub(crate) const DESCRIPTOR: usize = core::mem::size_of::<Fragment>();
@@ -98,11 +67,7 @@ impl ReassemblyLimits {
         }
     }
 
-    /// Largest complete IP datagram of the family that every configured
-    /// bound admits under the worst conforming fragmentation: the
-    /// reconstructed maximum, the descriptors at 8 data octets each and
-    /// the buffered bytes that charge (`datagram_charge`). None when
-    /// disabled.
+    /// Largest complete IP datagram of the family that every configured bound admits under the worst conforming fragmentation: the reconstructed maximum, the descriptors at 8 data octets each and the buffered bytes that charge (`datagram_charge`).
     pub fn datagram_capacity(&self, ipv6: bool) -> Option<usize> {
         if !self.enabled() {
             return None;
@@ -127,11 +92,7 @@ impl ReassemblyLimits {
         Some(low)
     }
 
-    /// The most one datagram of `datagram` octets, IP header included,
-    /// charges against `buffered_bytes` under the worst conforming
-    /// fragmentation (8-octet fragments): its octets, fragment zero's
-    /// stored header (an IPv6 one with its 8-octet Fragment header) and
-    /// its assembly's descriptor list grown for that many fragments.
+    /// The most one datagram of `datagram` octets, IP header included, charges against `buffered_bytes` under the worst conforming fragmentation (8-octet fragments): its octets, fragment zero's stored header (an IPv6 one with its 8-octet Fragment header) and its assembly's descriptor list grown for that many fragments.
     pub fn datagram_charge(&self, datagram: usize, ipv6: bool) -> usize {
         let (_, header, stored_extra) = self.family(ipv6);
         let count = datagram.saturating_sub(header).div_ceil(MIN_FRAGMENT);
@@ -234,10 +195,7 @@ pub(crate) enum Discard {
     Bytes,
 }
 
-/// Admission evidence from the Host: the arrival link, the local source
-/// registration owning the destination there, and whether the link layer
-/// addressed the frame to a multicast or broadcast destination (which
-/// suppresses ICMP errors, RFC 1122 section 3.2.2 and RFC 4443 2.4(e)).
+/// Admission evidence from the Host: the arrival link, the local source registration owning the destination there, and whether the link layer addressed the frame to a multicast or broadcast destination (which suppresses ICMP errors, RFC 1122 section 3.2.2 and RFC 4443 2.4(e)).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Arrival {
     pub link: LinkId,
@@ -330,16 +288,7 @@ pub(crate) enum Input<'a> {
     Discarded(Discard),
 }
 
-/// A reconstructed datagram, valid until the next engine call. `packet` is
-/// a complete IP packet: fragment zero's header (IPv4 options included) with
-/// lengths, fragmentation fields, checksum and the RFC 3168 section 5.3 ECN
-/// result rewritten; an IPv6 packet keeps fragment zero's unfragmentable
-/// part, without its Fragment header, with the Next Header that selected it
-/// repaired to the Fragment header's and the Payload Length counting the
-/// retained extension headers (RFC 8200 section 4.5). `first_header` is
-/// fragment zero's header exactly as it arrived (an IPv6 Fragment header
-/// included), and `first_data` the length of fragment zero's data, so the
-/// first fragment is `first_header` followed by that much data.
+/// A reconstructed datagram, valid until the next engine call.
 #[derive(Debug)]
 pub(crate) struct Reassembled<'a> {
     pub packet: &'a [u8],
@@ -361,11 +310,7 @@ pub(crate) struct Expired<'a> {
     pub first_fragment: &'a [u8],
 }
 
-// Datagram identity. IPv4 (RFC 791 section 3.2): source, destination,
-// protocol and Identification. IPv6 (RFC 8200 section 4.5): source,
-// destination and Identification; the Fragment Next Header may differ
-// between fragments and is not part of it. A link-local address names a
-// node only within its link, so the arrival link joins the identity then.
+// Datagram identity.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Key {
     source: IpAddr,
@@ -583,10 +528,7 @@ impl Reassembly {
         }
     }
 
-    /// Discard (counted) an arriving IPv6 fragment of `identification`
-    /// whose datagram has a live rejection marker, before receive
-    /// processing of its headers could answer it with an ICMP error (the
-    /// marker's precedence in `admit`, for a packet refused before it).
+    /// Discard (counted) an arriving IPv6 fragment of `identification` whose datagram has a live rejection marker, before receive processing of its headers could answer it with an ICMP error (the marker's precedence in `admit`, for a packet refused before it).
     pub fn rejects(
         &mut self,
         now: Instant,
@@ -628,16 +570,7 @@ impl Reassembly {
             (!ipv6).then_some(p.protocol),
             p.identification,
         );
-        // RFC 5722 section 4:
-        //   When reassembling an IPv6 datagram, if one or more of its
-        //   constituent fragments is determined to be an overlapping
-        //   fragment, the entire datagram (and any constituent fragments,
-        //   including those not yet received) MUST be silently discarded.
-        // A live rejection marker therefore discards its datagram's later
-        // fragments before any check that could answer them with an ICMP
-        // error (RFC 8200 section 4.5: no ICMP error messages for an
-        // abandoned overlapping packet). After the marker's deadline the
-        // key is no longer that datagram's.
+        // RFC 5722 section 4: When reassembling an IPv6 datagram, if one or more of its constituent fragments is determined to be an overlapping fragment, the entire datagram (and any constituent fragments, including those not yet received) MUST be silently discarded.
         if self.marked(now, key) {
             return Err(Discard::Rejected);
         }
@@ -645,12 +578,7 @@ impl Reassembly {
         if p.more && len == 0 {
             return Err(Discard::Empty);
         }
-        // RFC 8200 section 4.5:
-        //   If the length of a fragment, as derived from the fragment packet's
-        //   Payload Length field, is not a multiple of 8 octets and the M flag
-        //   of that fragment is 1, then that fragment must be discarded
-        // RFC 791 section 3.2 likewise sends every non-final IPv4 fragment
-        // on an 8-octet boundary.
+        // RFC 8200 section 4.5: If the length of a fragment, as derived from the fragment packet's Payload Length field, is not a multiple of 8 octets and the M flag of that fragment is 1, then that fragment must be discarded RFC 791 section 3.2 likewise sends every non-final IPv4 fragment on an 8-octet boundary.
         if p.more && len % 8 != 0 {
             return Err(Discard::Misaligned);
         }
@@ -679,12 +607,7 @@ impl Reassembly {
         if end as usize + base > capacity {
             return Err(Discard::Capacity);
         }
-        // RFC 8200 section 4.5:
-        //   If the first fragment does not include all headers through an
-        //   Upper-Layer header, then that fragment should be discarded and
-        //   an ICMP Parameter Problem, Code 3, message should be sent to the
-        //   source of the fragment, with the Pointer field set to zero.
-        // IPv4 has no such rule: a legal tiny first fragment is accepted.
+        // RFC 8200 section 4.5: If the first fragment does not include all headers through an Upper-Layer header, then that fragment should be discarded and an ICMP Parameter Problem, Code 3, message should be sent to the source of the fragment, with the Pointer field set to zero.
         if ipv6 && p.offset == 0 && !upper_layer_complete(p.upper_protocol, &p.data[p.upper..]) {
             return Err(Discard::IncompleteHeader);
         }
@@ -757,14 +680,7 @@ impl Reassembly {
     ) -> Result<Admitted, Discard> {
         let ipv6 = p.ipv6_family();
         let mut slot = self.slots[index].unwrap();
-        // RFC 791 section 3.2:
-        //   the options field is copied
-        // Copied options must agree among all fragments of one datagram:
-        // their immutable content is the original datagram's. A source
-        // route's recorded addresses and pointer are rewritten in transit
-        // and only its kind and length are compared; non-copied options
-        // (fragment zero's alone) and TTL/DSCP may differ, the reassembled
-        // datagram keeping fragment zero's (RFC 815).
+        // RFC 791 section 3.2: the options field is copied Copied options must agree among all fragments of one datagram: their immutable content is the original datagram's.
         if let Some((copied, len)) = copied {
             match slot.copied_len {
                 None => {
@@ -783,12 +699,7 @@ impl Reassembly {
                 Some(_) => {}
             }
         }
-        // RFC 3168 section 5.3:
-        //   Reassembly of a fragmented packet MUST NOT lose indications of
-        //   congestion.
-        // Every validated fragment of the datagram counts: stored, exact
-        // duplicate (evaluated before duplicate elimination) or refused for
-        // space, so no copy that saw congestion is forgotten.
+        // RFC 3168 section 5.3: Reassembly of a fragmented packet MUST NOT lose indications of congestion.
         slot.ecn |= 1 << p.ecn;
         let held = &self.held[index];
         let max_end = held.iter().map(Fragment::end).max().unwrap_or(0);
@@ -821,12 +732,7 @@ impl Reassembly {
                 self.slots[index] = Some(slot);
                 return Ok(duplicate);
             }
-            // RFC 8200 section 4.5:
-            //   If any of the fragments being reassembled overlap with any
-            //   other fragments being reassembled for the same packet,
-            //   reassembly of that packet must be abandoned and all the
-            //   fragments that have been received for that packet must be
-            //   discarded, and no ICMP error messages should be sent.
+            // RFC 8200 section 4.5: If any of the fragments being reassembled overlap with any other fragments being reassembled for the same packet, reassembly of that packet must be abandoned and all the fragments that have been received for that packet must be discarded, and no ICMP error messages should be sent.
             Some(Err(Discard::Overlap)) => {
                 self.slots[index].as_mut().unwrap().rejected = true;
                 self.abandon(index);
@@ -856,10 +762,7 @@ impl Reassembly {
         // copy at offset zero (IPv4 overlap) stores its data only.
         let zero = p.offset == 0 && slot.first.is_none();
         let header_len = if zero { p.header.len() } else { 0 };
-        // The datagram keeps fragment zero's actual header, IPv4 options or
-        // the IPv6 unfragmentable part included, so its length counts
-        // against the reconstructed limits; every stored extent is checked
-        // again when fragment zero arrives after them.
+        // The datagram keeps fragment zero's actual header, IPv4 options or the IPv6 unfragmentable part included, so its length counts against the reconstructed limits; every stored extent is checked again when fragment zero arrives after them.
         let stored = if ipv6 { ntcp_ip6::FRAGMENT_HEADER } else { 0 };
         let header = match slot.first {
             Some(first) => first.header_len - stored,
@@ -868,10 +771,7 @@ impl Reassembly {
             None => IPV4_HEADER,
         };
         let extent = max_end.max(end) as usize;
-        // Admission checked this fragment's own extent against its own
-        // unfragmentable part; fragment zero's arrival can still place data
-        // stored before it beyond the largest Payload Length, which no
-        // single fragment caused.
+        // Admission checked this fragment's own extent against its own unfragmentable part; fragment zero's arrival can still place data stored before it beyond the largest Payload Length, which no single fragment caused.
         let refused = if ipv6 && oversize(header, extent) {
             Some(if zero {
                 Discard::Contradiction
@@ -1035,13 +935,7 @@ impl Reassembly {
         }
     }
 
-    /// Discard every assembly whose deadline has passed or whose arrival
-    /// link no longer owns its local address (`live`), oldest state first.
-    /// `expired` receives each timed-out assembly whose fragment zero
-    /// arrived, for its Time Exceeded; markers and retired assemblies are
-    /// discarded silently. Runs on every Host service pass, with or without
-    /// traffic. Returns the fragments discarded with timed-out assemblies
-    /// and with those whose local address went away.
+    /// Discard every assembly whose deadline has passed or whose arrival link no longer owns its local address (`live`), oldest state first.
     pub fn expire(
         &mut self,
         now: Instant,
@@ -1127,22 +1021,7 @@ const NOT_ECT: u8 = 1 << 0;
 const CE: u8 = 1 << 3;
 const ECT1: u8 = 1 << 1;
 
-// RFC 3168 section 5.3:
-//   In other words, if any fragment of an IP packet to be
-//   reassembled has the CE codepoint set, then one of two actions MUST be
-//   taken:
-// The complete table over the codepoints seen (None drops the datagram):
-// - one codepoint only: kept unchanged (RFC 3168 section 5.3);
-// - CE with any Not-ECT: dropped, since CE may not be set then and the
-//   congestion indication may not be lost;
-// - CE with ECT(0)/ECT(1) only: CE;
-// - ECT(0) with ECT(1), no CE or Not-ECT: ECT(0). Both mean ECN-capable
-//   and routers treat them alike (RFC 3168 section 5); a mixture names no
-//   single sender choice, so the reassembler claims only classic ECT(0)
-//   rather than ECT(1), which RFC 9331 reserves to identify L4S traffic;
-// - ECT with Not-ECT, no CE: Not-ECT. No congestion indication exists to
-//   lose, and a datagram partly sent Not-ECT (or bleached on the way) is
-//   not claimed ECN-capable; dropping it would discard data for no signal.
+// RFC 3168 section 5.3: In other words, if any fragment of an IP packet to be reassembled has the CE codepoint set, then one of two actions MUST be taken: The complete table over the codepoints seen (None drops the datagram): - one codepoint only: kept unchanged (RFC 3168 section 5.3); - CE with any Not-ECT: dropped, since CE may not be set then and the congestion indication may not be lost; - CE with ECT(0)/ECT(1) only: CE; - ECT(0) with ECT(1), no CE or Not-ECT: ECT(0).
 //= https://www.rfc-editor.org/rfc/rfc3168#section-5.3
 //= reason=The Host reassembly engine records the ECN codepoint of every validated fragment of a datagram, including exact duplicates (evaluated before duplicate elimination) and fragments refused for space, and at completion applies one published table: identical codepoints are kept unchanged; CE with any Not-ECT fragment drops the datagram instead of reassembling it; CE with ECT(0)/ECT(1) fragments only yields CE; ECT(0) with ECT(1) yields ECT(0); ECT with Not-ECT yields Not-ECT. Other drops are the engine's validation and resource discards. Host::receive routes every received fragment through this engine before demultiplexing.
 //# Reassembly of a fragmented packet MUST NOT lose indications of
@@ -1178,13 +1057,7 @@ pub(crate) fn ecn_result(seen: u8) -> Option<u8> {
     Some(if seen == ECT1 { 1 } else { 2 })
 }
 
-// RFC 7112 and RFC 8200 section 4.5: fragment zero must hold the whole
-// header chain through the upper-layer header. The walker already required
-// every extension header after the Fragment header to lie within the
-// fragment; `data` starts at the upper-layer header: a TCP header through
-// its Data Offset, UDP's 8 octets, or the 8-octet fixed part every ICMPv6
-// message has (RFC 4443 sections 2.1, 3 and 4). No Next Header needs
-// nothing, and other upper layers are not interpreted here.
+// RFC 7112 and RFC 8200 section 4.5: fragment zero must hold the whole header chain through the upper-layer header.
 fn upper_layer_complete(protocol: u8, data: &[u8]) -> bool {
     match protocol {
         6 => data.len() >= 20 && data.len() >= usize::from(data[12] >> 4) * 4,
@@ -1193,10 +1066,7 @@ fn upper_layer_complete(protocol: u8, data: &[u8]) -> bool {
     }
 }
 
-// RFC 1122 section 3.2.1.3: a host silently discards datagrams whose source
-// is not a single host (this network, limited broadcast, Class D/E,
-// loopback from outside). RFC 4291 sections 2.5.2, 2.5.3 and 2.7: IPv6
-// unspecified, loopback and multicast sources likewise.
+// RFC 1122 section 3.2.1.3: a host silently discards datagrams whose source is not a single host (this network, limited broadcast, Class D/E, loopback from outside).
 pub(crate) fn admissible_source(source: IpAddr) -> bool {
     match source {
         IpAddr::V4(a) => {

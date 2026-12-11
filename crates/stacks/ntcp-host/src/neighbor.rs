@@ -1,10 +1,4 @@
-// Bounded host Neighbor Discovery for configured addresses (RFC 4861 address
-// resolution and Neighbor Unreachability Detection, RFC 4862 section 5.4
-// Duplicate Address Detection) on Ethernet ports. No router, prefix or
-// autoconfiguration state exists: routes and addresses are configured. All
-// storage is allocated fallibly when the Host is created; each neighbor is
-// keyed by its link (with generation) and next-hop address and shared by
-// every path that uses it.
+// Bounded host Neighbor Discovery for configured addresses (RFC 4861 address resolution and Neighbor Unreachability Detection, RFC 4862 section 5.4 Duplicate Address Detection) on Ethernet ports.
 use alloc::vec::Vec;
 use core::{
     cell::Cell,
@@ -36,17 +30,11 @@ const MAX_RTR_SOLICITATION_DELAY_MS: u64 = 1_000;
 pub struct NeighborLimits {
     /// Neighbor cache entries, shared by every ND-capable port.
     pub entries: usize,
-    /// Output attempts held while their next hop is resolved (RFC 4861
-    /// section 7.2.2). A held attempt stays with its owner, blocked and
-    /// never transmitted; it is retried once resolved, through the
-    /// ordinary egress revalidation, and failed otherwise.
+    /// Output attempts held while their next hop is resolved (RFC 4861 section 7.2.2).
     pub pending_packets: usize,
     /// Configured addresses on ND-capable ports (each with its DAD state).
     pub addresses: usize,
     /// Advertisements answering solicitations, queued for control output.
-    /// A solicitation arriving while every slot is occupied is not
-    /// answered: its sender retransmits it (RFC 4861 section 7.2.2), and a
-    /// later copy is answered once a slot frees.
     pub answers: usize,
 }
 
@@ -152,19 +140,9 @@ pub(crate) enum ControlToken {
 // What the backend's outcome for one control message means.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ControlOutcome {
-    // Definitely submitted. A solicitation consumes an attempt and starts
-    // its RetransTimer spacing; a DAD probe counts toward
-    // DupAddrDetectTransmits and, on a port that loops back multicast, its
-    // own copy is expected back. An answer is done.
+    // Definitely submitted.
     Submitted,
-    // Possibly submitted: it may be on the wire, so every solicitation
-    // starts its RetransTimer spacing (RFC 4861 section 7.3.3, RFC 4862
-    // section 5.4.2). A resolution or unreachability solicitation also
-    // consumes an attempt, failure following one RetransTimer after the
-    // final one. A DAD probe does not count (an address is assigned only
-    // after definitely submitted probes), but on a looping port its own
-    // copy may come back and is expected. An answer ends: the solicitor
-    // retransmits.
+    // Possibly submitted: it may be on the wire, so every solicitation starts its RetransTimer spacing (RFC 4861 section 7.3.3, RFC 4862 section 5.4.2).
     Uncertain,
     // Certainly not submitted and retried later: nothing is consumed and no
     // spacing starts; an answer stays queued.
@@ -216,10 +194,7 @@ struct Entry {
     // to it.
     mapped_at: Instant,
     router: bool,
-    // The state's timer: REACHABLE expiry, DELAY end, or for INCOMPLETE and
-    // PROBE the time the next solicitation is due (or, once all were
-    // submitted, failure). For STALE, which has no timer, when the entry
-    // became STALE: the order in which idle entries are reclaimed.
+    // The state's timer: REACHABLE expiry, DELAY end, or for INCOMPLETE and PROBE the time the next solicitation is due (or, once all were submitted, failure).
     deadline: Instant,
     // Earliest time at which an upper-layer confirmation for a REACHABLE
     // entry re-arms ReachableTime and draws fresh jitter.
@@ -377,11 +352,7 @@ impl<T: Copy + PartialEq> Neighbors<T> {
             generation: 0,
         })
     }
-    // The neighbour-state generation (ARP's `neighbor_generation`): while
-    // it is unchanged, a link-layer address `connected` returned is what
-    // `output` returns, and the Host sends a connection's output to it
-    // without resolving, as Linux's neigh_output sends to a connected
-    // entry by neigh_hh_output.
+    // The neighbour-state generation (ARP's `neighbor_generation`): while it is unchanged, a link-layer address `connected` returned is what `output` returns, and the Host sends a connection's output to it without resolving, as Linux's neigh_output sends to a connected entry by neigh_hh_output.
     pub(crate) fn generation(&self) -> u64 {
         self.generation
     }
@@ -612,10 +583,7 @@ impl<T: Copy + PartialEq> Neighbors<T> {
         events: &mut impl FnMut(NdEvent),
     ) -> Result<(), Error> {
         self.port(link).ok_or(Error::InvalidContext)?;
-        // A solicitation for a target that is not an address of this port
-        // is discarded before any cache update (RFC 4861 section 7.2.3):
-        // it may reach this node through all-nodes or a solicited-node
-        // group it shares with the real target.
+        // A solicitation for a target that is not an address of this port is discarded before any cache update (RFC 4861 section 7.2.3): it may reach this node through all-nodes or a solicited-node group it shares with the real target.
         let Some(slot) = self.address(link, ns.target) else {
             return Ok(());
         };
@@ -714,13 +682,7 @@ impl<T: Copy + PartialEq> Neighbors<T> {
         }
     }
 
-    // A valid Redirect's target (RFC 4861 section 8.3). Its Target
-    // Link-Layer Address creates a STALE entry or updates a different
-    // mapping to STALE; the same mapping keeps its state. A target that is
-    // not the destination is a router, with or without a mapping (an entry
-    // created later for it is marked by `mark_router`); a new entry for a
-    // target that is the destination is not, and an existing one keeps its
-    // flag. Without a free or reclaimable entry nothing is learned.
+    // A valid Redirect's target (RFC 4861 section 8.3).
     pub(crate) fn redirect(
         &mut self,
         link: LinkId,
@@ -826,10 +788,7 @@ impl<T: Copy + PartialEq> Neighbors<T> {
                     e.sent = 0;
                     NaBranch::UpdatedChanged
                 } else {
-                    // The state is kept, and with it the progress of
-                    // INCOMPLETE or PROBE: such an advertisement confirms
-                    // nothing (RFC 4861 section 7.2.5), so neither its
-                    // solicitations nor its failure time restart.
+                    // The state is kept, and with it the progress of INCOMPLETE or PROBE: such an advertisement confirms nothing (RFC 4861 section 7.2.5), so neither its solicitations nor its failure time restart.
                     NaBranch::UpdatedUnchanged
                 }
             }
@@ -844,11 +803,7 @@ impl<T: Copy + PartialEq> Neighbors<T> {
         Ok(branch)
     }
 
-    // Reachability is confirmed on `link`: a fresh ReachableTime is drawn
-    // (RFC 4861 section 6.3.2 re-randomizes it at least every few hours;
-    // every confirmation re-arm satisfies that), returning the REACHABLE
-    // deadline and the earliest time another upper-layer confirmation will
-    // re-arm it.
+    // Reachability is confirmed on `link`: a fresh ReachableTime is drawn (RFC 4861 section 6.3.2 re-randomizes it at least every few hours; every confirmation re-arm satisfies that), returning the REACHABLE deadline and the earliest time another upper-layer confirmation will re-arm it.
     fn confirmation(
         &mut self,
         link: LinkId,
@@ -870,10 +825,7 @@ impl<T: Copy + PartialEq> Neighbors<T> {
         Ok((deadline, confirm_after))
     }
 
-    // An upper-layer reachability hint (RFC 4861 section 7.3.1): forward
-    // progress through the neighbor by a packet submitted at `carried_at`.
-    // It never resolves INCOMPLETE and confirms nothing when the mapping
-    // has changed since: the packet went to another link-layer address.
+    // An upper-layer reachability hint (RFC 4861 section 7.3.1): forward progress through the neighbor by a packet submitted at `carried_at`.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn confirm(
         &mut self,
@@ -933,12 +885,7 @@ impl<T: Copy + PartialEq> Neighbors<T> {
 
     // Egress.
 
-    // The disposition of output `tag` for `address` on `link`. A usable
-    // mapping is returned (the first use of a STALE one starts DELAY, RFC
-    // 4861 section 7.3.3); otherwise it is held (once, however often it is
-    // retried), a pending slot being reserved before an INCOMPLETE entry is
-    // created, so exhaustion of either is backpressure (Error::Capacity)
-    // that leaves no entry behind.
+    // The disposition of output `tag` for `address` on `link`.
     pub(crate) fn output(
         &mut self,
         link: LinkId,
@@ -1037,11 +984,7 @@ impl<T: Copy + PartialEq> Neighbors<T> {
         self.pending[slot] = None;
     }
 
-    // A slot for a new entry: a free one, else the entry STALE the longest
-    // with no held output. A STALE entry is idle (its first use starts
-    // DELAY), so reclaiming it costs at most a new resolution, while active
-    // entries (INCOMPLETE, REACHABLE, DELAY, PROBE) and entries owing held
-    // output stay pinned and their exhaustion is backpressure.
+    // A slot for a new entry: a free one, else the entry STALE the longest with no held output.
     fn vacancy(&self) -> Option<usize> {
         if let Some(slot) = self.entries.iter().position(Option::is_none) {
             return Some(slot);
@@ -1069,12 +1012,7 @@ impl<T: Copy + PartialEq> Neighbors<T> {
 
     // Control output.
 
-    // The next control message for `link` due at `now`: answers first,
-    // then DAD and neighbor solicitations. Polling changes nothing;
-    // `complete` applies the backend's outcome (see ControlOutcome), so a
-    // solicitation never known to be unsent is spaced by RetransTimer,
-    // blocked data never holds control output back, and neither does
-    // another port's blocked transmit path.
+    // The next control message for `link` due at `now`: answers first, then DAD and neighbor solicitations.
     pub(crate) fn next_control(
         &self,
         link: LinkId,
@@ -1195,10 +1133,7 @@ impl<T: Copy + PartialEq> Neighbors<T> {
 
     // Caller-time service.
 
-    // Apply every timer due at `now`: REACHABLE to STALE after
-    // ReachableTime, DELAY to PROBE after DELAY_FIRST_PROBE_TIME, failure a
-    // full RetransTimer after the final solicitation or probe, and DAD
-    // completion one RetransTimer after the final submitted probe.
+    // Apply every timer due at `now`: REACHABLE to STALE after ReachableTime, DELAY to PROBE after DELAY_FIRST_PROBE_TIME, failure a full RetransTimer after the final solicitation or probe, and DAD completion one RetransTimer after the final submitted probe.
     pub(crate) fn service(&mut self, now: Instant, events: &mut impl FnMut(NdEvent)) {
         for slot in 0..self.entries.len() {
             let Some(mut e) = self.entries[slot] else {

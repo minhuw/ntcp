@@ -1,17 +1,4 @@
 //! The physical input pipeline and the Host's own ICMP output.
-//!
-//! Every arriving IP packet passes one pipeline: physical framing, local
-//! destination authority, then reassembly, before any protocol
-//! demultiplexing. Its result is a complete datagram (the arriving packet
-//! itself, or a reconstruction from fragments) that the existing dispatch
-//! handles exactly like an unfragmented one: transport checksums, address
-//! policy, ICMP correlation and owner generations are all evaluated on the
-//! complete datagram.
-//!
-//! Messages the Host originates itself (Echo Replies and the errors of
-//! `icmp_error`) wait in one bounded queue, its slots allocated once and
-//! each message's octets as it is queued, that the embedding drains through
-//! `Host::icmp_output` under current path authority.
 
 use alloc::vec::Vec;
 use core::net::IpAddr;
@@ -115,25 +102,12 @@ impl PlainIngressFamily for core::net::Ipv6Addr {
     }
 }
 
-/// Storage for ICMP messages this Host originates. Zero `messages` (the
-/// `managed_limits` default) originates none: an embedding enables the
-/// queue only together with a drain (`Host::icmp_output`), since queued
-/// messages are sent nowhere else. `managed_icmp_output_limits` adds the
-/// path client a drain uses.
+/// Storage for ICMP messages this Host originates.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct IcmpOutputLimits {
-    /// Messages queued for the drain; later ones are dropped and counted,
-    /// except that a message held for an identifier gives way to them
-    /// (`Host::icmp_output`). The queue's slots are allocated with the
-    /// Host; each message's octets are allocated, at its length, as it is
-    /// queued and freed as it leaves (`Host::icmp_memory`).
+    /// Messages queued for the drain; later ones are dropped and counted, except that a message held for an identifier gives way to them (`Host::icmp_output`).
     pub messages: usize,
-    /// Largest ICMP message (header and data) the queue takes. At least an
-    /// ICMPv6 error with RFC 4443 section 2.4(c)'s maximal quote, so that
-    /// no originated error is truncated by storage; an Echo Request whose
-    /// reply is larger is not answered (never truncated, RFC 1122 section
-    /// 3.2.2.6, RFC 4443 section 4.2). A message's IPv4 options are stored
-    /// beside it, not in it.
+    /// Largest ICMP message (header and data) the queue takes.
     pub message_bytes: usize,
     /// TTL or Hop Limit of originated messages (RFC 1122 section 3.2.1.7).
     pub hop_limit: u8,
@@ -196,18 +170,9 @@ pub struct IcmpOutputCounters {
     /// their source route is not authorized
     /// (`EchoDisposition::UnauthorizedRoute`).
     pub unauthorized_routes: u64,
-    /// Queued messages discarded at the drain: no route or source any more,
-    /// larger than the path allows and beyond the peer reassembly guarantee,
-    /// or no identifier available for its fragments, refused by the backend
-    /// (`BackendOutcome::NotSubmitted`), no neighbor storage, or a failed
-    /// neighbor resolution on an ND-capable port; and held messages
-    /// (waiting for an identifier on a DF-clear route, or for neighbor
-    /// resolution) displaced by a new message arriving at a full queue.
+    /// Queued messages discarded at the drain: no route or source any more, larger than the path allows and beyond the peer reassembly guarantee, or no identifier available for its fragments, refused by the backend (`BackendOutcome::NotSubmitted`), no neighbor storage, or a failed neighbor resolution on an ND-capable port; and held messages (waiting for an identifier on a DF-clear route, or for neighbor resolution) displaced by a new message arriving at a full queue.
     pub unsent: u64,
-    /// Messages the rate limits refused (`IcmpRateLimits`): the bucket
-    /// shared by every limited message, Linux's Icmp RateLimitGlobal (its
-    /// ICMP_MIB_RATELIMITGLOBAL), and a destination's own bucket,
-    /// RateLimitHost.
+    /// Messages the rate limits refused (`IcmpRateLimits`): the bucket shared by every limited message, Linux's Icmp RateLimitGlobal (its ICMP_MIB_RATELIMITGLOBAL), and a destination's own bucket, RateLimitHost.
     pub rate_limited_global: u64,
     pub rate_limited_host: u64,
 }
@@ -221,10 +186,7 @@ pub enum EchoDisposition {
     /// `IcmpOutputLimits::message_bytes`, the rate limits refused it (only
     /// when their mask names Echo Replies) or output is disabled.
     Dropped,
-    /// Not answered because the reply would take the reversed return route
-    /// of the request's IPv4 source route, which the endpoint's address
-    /// policy does not authorize (`Endpoint::admits_return_route`); counted
-    /// in `IcmpOutputCounters::unauthorized_routes`.
+    /// Not answered because the reply would take the reversed return route of the request's IPv4 source route, which the endpoint's address policy does not authorize (`Endpoint::admits_return_route`); counted in `IcmpOutputCounters::unauthorized_routes`.
     UnauthorizedRoute,
 }
 
@@ -433,16 +395,9 @@ pub struct Envelope {
     // included (RFC 6946), whatever the reconstruction's bytes now hold;
     // Neighbor Discovery refuses such messages (RFC 6980 section 5).
     fragment_header: bool,
-    // From `receive`, which verified the header checksum of each IPv4
-    // packet as it arrived (`ntcp_ip::parse_fragment`); a reassembled
-    // datagram's header is fragment zero's, sealed again by reassembly.
-    // Destination processing then leaves the checksum alone, as Linux
-    // verifies it once, in ip_rcv_core.
+    // From `receive`, which verified the header checksum of each IPv4 packet as it arrived (`ntcp_ip::parse_fragment`); a reassembled datagram's header is fragment zero's, sealed again by reassembly.
     received: bool,
-    // The link layer addressed the arriving frame (for a reassembled
-    // datagram, its last fragment's) to a multicast or broadcast
-    // destination: no ICMP error answers it (RFC 1122 section 3.2.2,
-    // RFC 4443 section 2.4(e.3)).
+    // The link layer addressed the arriving frame (for a reassembled datagram, its last fragment's) to a multicast or broadcast destination: no ICMP error answers it (RFC 1122 section 3.2.2, RFC 4443 section 2.4(e.3)).
     link_multicast: bool,
 }
 
@@ -470,12 +425,7 @@ impl Envelope {
     }
 }
 
-/// One complete IP datagram from `Host::receive`: an unfragmented packet as
-/// it arrived, or a datagram reconstructed from fragments (fragment zero's
-/// header, IPv4 options included, with lengths and fragmentation fields
-/// rewritten; an IPv6 datagram without its Fragment header). `Host::process`
-/// validates and processes it like any arriving packet; its result
-/// (`Processed`) is what dispatch takes.
+/// One complete IP datagram from `Host::receive`: an unfragmented packet as it arrived, or a datagram reconstructed from fragments (fragment zero's header, IPv4 options included, with lengths and fragmentation fields rewritten; an IPv6 datagram without its Fragment header).
 #[derive(Clone, Copy, Debug)]
 pub struct Datagram<'a> {
     envelope: Envelope,
@@ -494,11 +444,7 @@ impl<'a> Datagram<'a> {
     }
 }
 
-/// Metadata of a complete datagram after destination processing
-/// (`Host::process`), kept with its bytes while an embedding retains them
-/// (`Processed::envelope`, `ProcessedEnvelope::datagram`). It holds the
-/// processed outer header, so rejoining and dispatching it again never
-/// processes or records anything a second time.
+/// Metadata of a complete datagram after destination processing (`Host::process`), kept with its bytes while an embedding retains them (`Processed::envelope`, `ProcessedEnvelope::datagram`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ProcessedEnvelope {
     envelope: Envelope,
@@ -520,12 +466,7 @@ impl ProcessedEnvelope {
     }
 }
 
-/// One complete datagram admitted to this Host and processed as its
-/// destination: the authoritative ingress context, the addresses (the
-/// destination is one this Host context owns), traffic class, protocol,
-/// complete header length, reassembly provenance, every IPv4 option except
-/// NOP and EOL as processed, and the immutable payload. TCP and every ICMP
-/// consumer take their outer metadata from it.
+/// One complete datagram admitted to this Host and processed as its destination: the authoritative ingress context, the addresses (the destination is one this Host context owns), traffic class, protocol, complete header length, reassembly provenance, every IPv4 option except NOP and EOL as processed, and the immutable payload.
 #[derive(Clone, Copy, Debug)]
 pub struct Processed<'a> {
     envelope: ProcessedEnvelope,
@@ -603,10 +544,7 @@ pub enum Received<'a> {
     Discarded,
 }
 
-// The ICMPv6 types Linux's icmpv6_rcv hands to Neighbor Discovery (Router
-// Solicitation and Advertisement, Neighbor Solicitation and Advertisement,
-// Redirect: RFC 4861 section 4) and to MLD (Query, MLDv1 Report and Done:
-// RFC 2710 section 3; MLDv2 Report: RFC 3810 section 5.2).
+// The ICMPv6 types Linux's icmpv6_rcv hands to Neighbor Discovery (Router Solicitation and Advertisement, Neighbor Solicitation and Advertisement, Redirect: RFC 4861 section 4) and to MLD (Query, MLDv1 Report and Done: RFC 2710 section 3; MLDv2 Report: RFC 3810 section 5.2).
 fn link_control(kind: u8) -> bool {
     matches!(kind, 130..=137 | 143)
 }
@@ -652,19 +590,7 @@ fn recorded_options<'a>(options: &[u8], out: &'a mut [u8; 40]) -> &'a [u8] {
 }
 
 impl Host {
-    /// Physical input: framing against the arrival link's receive
-    /// capabilities, then local destination authority, then reassembly.
-    /// Nothing is allocated, and no assembly state is created, before the
-    /// fragment's framing, its local destination and its source pass.
-    ///
-    /// `link_multicast` states that the link layer addressed the frame to a
-    /// multicast or broadcast destination; ICMP errors are then suppressed
-    /// (RFC 1122 section 3.2.2, RFC 4443 section 2.4(e)). An unfragmented
-    /// packet is returned as it arrived. A completed datagram, and an IPv6
-    /// atomic fragment without its Fragment header (RFC 6946: processed as a
-    /// non-fragmented packet), are written to `out`, which then owns them:
-    /// an embedding may retain them until dispatch. An `out` too small for
-    /// the datagram discards it as Unsupported.
+    /// Physical input: framing against the arrival link's receive capabilities, then local destination authority, then reassembly.
     pub fn receive<'o>(
         &mut self,
         context: IngressContext,
@@ -692,10 +618,7 @@ impl Host {
         };
         let piece = match frame.first().ok_or(ntcp_ip::Error::Truncated)? >> 4 {
             4 => {
-                // Source-route admission and completion, per fragment and
-                // before reassembly (RFC 1122 section 3.2.1.8). The header
-                // checksum is verified here, once for each arriving packet
-                // (RFC 1122 section 3.2.1.2, cited at ntcp_ip::ipv4_bounds).
+                // Source-route admission and completion, per fragment and before reassembly (RFC 1122 section 3.2.1.8).
                 let packet = self.receive_ipv4(now, frame, capabilities.ipv4)?;
                 if packet.fragmentation.is_complete() {
                     return Ok(Received::Datagram(whole));
@@ -854,10 +777,7 @@ impl Host {
             .inspect_err(|&error| self.count_header_error(frame, error))?)
     }
 
-    /// Deliver a complete, optionless physical IPv4/TCP or extension-free
-    /// IPv6/TCP datagram directly. A caller receiving a different kind of
-    /// packet, or holding a transmit reservation that could defer input,
-    /// continues with `receive_processed`.
+    /// Deliver a complete, optionless physical IPv4/TCP or extension-free IPv6/TCP datagram directly.
     #[allow(clippy::too_many_arguments)]
     pub fn receive_tcp_frame(
         &mut self,
@@ -900,10 +820,7 @@ impl Host {
         Ok(None)
     }
 
-    /// Validate port capabilities, GRO/LRO admission, and local destination
-    /// ownership for a parsed [`ntcp_ip::PlainTcp`] datagram without entering
-    /// `endpoint`. Callers batching segments into `Endpoint::input_batch` call
-    /// this per segment and [`Host::take_endpoint_progress`] after the batch.
+    /// Validate port capabilities, GRO/LRO admission, and local destination ownership for a parsed [`ntcp_ip::PlainTcp`] datagram without entering `endpoint`.
     #[inline]
     pub fn admit_plain_tcp(
         &mut self,
@@ -1056,10 +973,7 @@ impl Host {
         Ok(disposition)
     }
 
-    /// Validate port capabilities, GRO/LRO admission, and local destination
-    /// ownership for a parsed [`ntcp_ip6::PlainTcp6`] datagram without entering
-    /// `endpoint`. Callers batching segments into `Endpoint::input_batch` call
-    /// this per segment and [`Host::take_endpoint_progress`] after the batch.
+    /// Validate port capabilities, GRO/LRO admission, and local destination ownership for a parsed [`ntcp_ip6::PlainTcp6`] datagram without entering `endpoint`.
     #[inline]
     pub fn admit_plain_tcp6(
         &mut self,
@@ -1077,10 +991,7 @@ impl Host {
         self.admit_plain_tcp_inner(endpoint, context, now, bytes, destination, metadata)
     }
 
-    /// Deliver an extension-free, unfragmented IPv6/TCP header validated in
-    /// one pass (mirroring [`Host::receive_plain_tcp`]). A caller that can
-    /// defer reserved input checks the endpoint's output reservations before
-    /// delivery.
+    /// Deliver an extension-free, unfragmented IPv6/TCP header validated in one pass (mirroring [`Host::receive_plain_tcp`]).
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub fn receive_plain_tcp6(
@@ -1121,14 +1032,7 @@ impl Host {
         Ok(disposition)
     }
 
-    /// Receive and process a datagram on this host in one pass. A complete
-    /// physical IPv4 or extension-free IPv6 packet carries its validated
-    /// header directly into destination processing. Fragments, IPv6 extension
-    /// headers, and neighbor traffic use the receive service.
-    ///
-    /// Returns `Ok(None)` when the frame was consumed internally (for example,
-    /// a buffered fragment or neighbor-discovery/non-datagram control frame)
-    /// and there is no datagram to dispatch.
+    /// Receive and process a datagram on this host in one pass.
     pub fn receive_processed<'a>(
         &mut self,
         context: IngressContext,
@@ -1176,11 +1080,7 @@ impl Host {
         }
     }
 
-    // One-pass receive + destination processing for an ordinary unfragmented,
-    // extension-free IPv6 packet (TCP, UDP, or non-ND ICMPv6). Returns
-    // `Ok(None)` when the packet needs the general receive path (not IPv6,
-    // shorter than base header, carries extension/fragment headers,
-    // unrecognized Next Header, No Next Header, or ND ICMPv6 types 135..=137).
+    // One-pass receive + destination processing for an ordinary unfragmented, extension-free IPv6 packet (TCP, UDP, or non-ND ICMPv6).
     pub(crate) fn try_receive_plain_ipv6_processed<'a>(
         &mut self,
         context: IngressContext,
@@ -1252,11 +1152,6 @@ impl Host {
     }
 
     // An arriving IPv4 packet refused with `error` (`ipv4_header_errors`).
-    // A packet of an IP version the port does not receive, refused by its
-    // version alone, before any of its headers (an ICMP message's
-    // included) is looked at: Linux's ip6_rcv_core drops an IPv6 packet on
-    // a device with disable_ipv6 first thing (IPV6DISABLED). Recorded here,
-    // so the caller does not classify it by its upper layer.
     #[cold]
     #[inline(never)]
     fn version_refused(&mut self, now: Instant, frame: &[u8], reason: DropReason) -> Error {
@@ -1266,14 +1161,7 @@ impl Host {
         Error::Unsupported
     }
 
-    // An ICMPv6 Neighbor Discovery or MLD message `packet` (`link_control`)
-    // that reached dispatch, which processes none: refused, as Linux's
-    // icmpv6_rcv refuses any ICMPv6 message, by its checksum and then its
-    // length as an ICMP error; an ND message with a Fragment header (RFC
-    // 6980 section 5) as a fragment; otherwise recorded as
-    // IPV6_NDISC_IGNORED, never as an invalid ICMP message: Linux hands
-    // these to ndisc_rcv and the MLD handlers, which process or ignore them
-    // without counting an ICMP error.
+    // An ICMPv6 Neighbor Discovery or MLD message `packet` (`link_control`) that reached dispatch, which processes none: refused, as Linux's icmpv6_rcv refuses any ICMPv6 message, by its checksum and then its length as an ICMP error; an ND message with a Fragment header (RFC 6980 section 5) as a fragment; otherwise recorded as IPV6_NDISC_IGNORED, never as an invalid ICMP message: Linux hands these to ndisc_rcv and the MLD handlers, which process or ignore them without counting an ICMP error.
     #[cold]
     #[inline(never)]
     fn link_control_refused(
@@ -1305,19 +1193,7 @@ impl Host {
         self.ipv4_header_errors += u64::from(ntcp_ip::header_error(frame, error));
     }
 
-    // `receive` under `Ipv6Receive::Extensions`. Physical framing first: a
-    // packet shorter or longer than its declared length is dropped before
-    // any of its headers is examined, and the destination must be one this
-    // context owns (no multicast destination reaches option processing).
-    // A fragment of a datagram abandoned for overlap is discarded silently
-    // before any of its headers can draw an error (RFC 5722 section 4); an
-    // atomic fragment is no fragment of it (RFC 6946 section 4).
-    // Then the headers before any Fragment header are processed on this
-    // packet; an unfragmented packet, an atomic fragment and a completed
-    // datagram are processed through their whole chain, which repeats only
-    // the side-effect-free unfragmentable part of a reassembled one. A
-    // refusal queues its Parameter Problem about the packet it was found in
-    // (the reconstruction, after reassembly) and is returned.
+    // `receive` under `Ipv6Receive::Extensions`.
     fn receive_extensions<'o>(
         &mut self,
         context: IngressContext,
@@ -1443,11 +1319,7 @@ impl Host {
         }))
     }
 
-    // Receive processing of one complete packet's chain (RFC 8200 section
-    // 4): its fault, or for a chain without a Fragment header an upper layer
-    // this Host does not process, queues the Parameter Problem and refuses
-    // the packet. A Fragment header is accepted only on an arriving packet
-    // (`fragment`); one left in a reconstruction is not reassembled again.
+    // Receive processing of one complete packet's chain (RFC 8200 section 4): its fault, or for a chain without a Fragment header an upper layer this Host does not process, queues the Parameter Problem and refuses the packet.
     fn receive_chain<'p>(
         &mut self,
         now: Instant,
@@ -1484,10 +1356,7 @@ impl Host {
         Err(refused.into())
     }
 
-    // A fragment is admitted for a destination this context owns on any of
-    // its links (an ICMP error may return asymmetrically; transport input is
-    // held to its arrival link after completion, like unfragmented input);
-    // a link-local destination only on the arrival link.
+    // A fragment is admitted for a destination this context owns on any of its links (an ICMP error may return asymmetrically; transport input is held to its arrival link after completion, like unfragmented input); a link-local destination only on the arrival link.
     fn local_in_context(
         &self,
         context: IngressContext,
@@ -1507,11 +1376,7 @@ impl Host {
             .ok_or(ntcp_path::Error::NoRoute.into())
     }
 
-    /// Discard expired assemblies and those whose local address or arrival
-    /// link this context no longer owns, queueing RFC 1122 section 3.3.2's
-    /// (or RFC 8200 section 4.5's) Time Exceeded for each expired one whose
-    /// fragment zero arrived. Run by every `service_changes` pass, with or
-    /// without traffic.
+    /// Discard expired assemblies and those whose local address or arrival link this context no longer owns, queueing RFC 1122 section 3.3.2's (or RFC 8200 section 4.5's) Time Exceeded for each expired one whose fragment zero arrived.
     pub(crate) fn expire_reassembly(&mut self, now: Instant) {
         let Self {
             reassembly,
@@ -1555,15 +1420,7 @@ impl Host {
         }
     }
 
-    /// A complete datagram another Host context received (`receive`) on a
-    /// port this context also serves, the contexts dividing the port's
-    /// flows, taken over as one that arrived on `context`: an unfragmented
-    /// packet stays within the link's physical limit, and one the other
-    /// context reassembled within this context's reassembly capacity, as if
-    /// reassembled here. The other context did no destination processing,
-    /// so `process` and dispatch here process and record it once. A
-    /// `Processed` datagram cannot be handed over: its envelope holds the
-    /// processing of its own context, which every other refuses.
+    /// A complete datagram another Host context received (`receive`) on a port this context also serves, the contexts dividing the port's flows, taken over as one that arrived on `context`: an unfragmented packet stays within the link's physical limit, and one the other context reassembled within this context's reassembly capacity, as if reassembled here.
     pub fn adopt_datagram<'a>(
         &self,
         context: IngressContext,
@@ -1579,10 +1436,7 @@ impl Host {
         })
     }
 
-    /// The processed header and payload of a datagram, with transport
-    /// ingress ownership (the destination is a source registered on its
-    /// arrival link), as `decode_ingress` checks for an unfragmented frame.
-    /// Nothing is parsed or recorded again.
+    /// The processed header and payload of a datagram, with transport ingress ownership (the destination is a source registered on its arrival link), as `decode_ingress` checks for an unfragmented frame.
     pub fn decode_datagram<'a>(
         &self,
         processed: Processed<'a>,
@@ -1604,24 +1458,7 @@ impl Host {
         Ok(processed.packet())
     }
 
-    /// Destination processing of one complete datagram from `receive`, the
-    /// single step between reassembly and protocol dispatch: validation as
-    /// for any arriving packet (source-route admission included), admission
-    /// of a destination this context owns on any of its links (the dispatch
-    /// of transport and Echo input then holds it to the arrival link), and,
-    /// when the link's profile enables interpretation, Record Route and
-    /// Timestamp recording of that destination exactly once
-    /// (`Ipv4Options::record_with`). `timestamps` is sampled at most once, and
-    /// only for a Timestamp slot this host may write; without it Record Route
-    /// is still recorded and Timestamp slots are kept. A Timestamp option
-    /// whose overflow count cannot advance discards the datagram
-    /// (`Error::Codec(Options)`). Every option except NOP and EOL is kept in
-    /// the result, whatever the profile; quoted headers inside an ICMP error
-    /// are payload and never processed.
-    ///
-    /// Dispatch (`input_datagram`, `input_icmp_datagram`) and retention
-    /// (`Processed::envelope`) use the result as is: a datagram is processed
-    /// once, however often its dispatch is retried.
+    /// Destination processing of one complete datagram from `receive`, the single step between reassembly and protocol dispatch: validation as for any arriving packet (source-route admission included), admission of a destination this context owns on any of its links (the dispatch of transport and Echo input then holds it to the arrival link), and, when the link's profile enables interpretation, Record Route and Timestamp recording of that destination exactly once (`Ipv4Options::record_with`).
     //= https://www.rfc-editor.org/rfc/rfc1122#section-3.2.1.8
     //# All IP options (except NOP or END-OF-LIST) received in datagrams MUST be
     //# passed to the transport layer (or to ICMP processing when the datagram is
@@ -1726,21 +1563,7 @@ impl Host {
         self.input_datagram_frame(endpoint, now, processed, &mut None, metadata, outgoing_dscp)
     }
 
-    /// `input_datagram` of a datagram received in `frame`, which
-    /// `processed` borrows: a TCP segment whose bytes lie in the frame is
-    /// taken in by reference (`Endpoint::input_frame_with_path_provider`),
-    /// the frame trimmed to the segment (its Ethernet and IP headers and
-    /// any Ethernet padding dropped), so that the payload the connection
-    /// accepts is held as the frame itself. Anything else (ICMP, UDP, a
-    /// datagram reassembled or rewritten into the caller's completion
-    /// buffer) is dispatched from its bytes as `input_datagram` does. The
-    /// frame stays in `frame` unless a receive queue holds it (then `frame`
-    /// is None), untouched when it was not handed to the Endpoint, else
-    /// trimmed to the segment or less; trimming releases nothing, so the
-    /// caller's bytes of the datagram stay valid while it lives
-    /// (`RxFrame::advance`). With `frame` None, this is `input_datagram`,
-    /// whose one body it is: TCP takes the frame out and puts back what
-    /// the Endpoint gives back (`input_transport`).
+    /// `input_datagram` of a datagram received in `frame`, which `processed` borrows: a TCP segment whose bytes lie in the frame is taken in by reference (`Endpoint::input_frame_with_path_provider`), the frame trimmed to the segment (its Ethernet and IP headers and any Ethernet padding dropped), so that the payload the connection accepts is held as the frame itself.
     pub fn input_datagram_frame(
         &mut self,
         endpoint: &mut ntcp::Endpoint,
@@ -1787,11 +1610,7 @@ impl Host {
         )
     }
 
-    /// The single ICMP dispatch for one processed datagram: an Echo Request
-    /// is answered by the Host's Echo service, every other message goes to
-    /// error classification and correlation (`input_icmp`). Each consumer
-    /// receives the processed outer header; the outer packet is not parsed
-    /// again.
+    /// The single ICMP dispatch for one processed datagram: an Echo Request is answered by the Host's Echo service, every other message goes to error classification and correlation (`input_icmp`).
     pub fn input_icmp_datagram(
         &mut self,
         endpoint: &mut ntcp::Endpoint,
@@ -1837,12 +1656,7 @@ impl Host {
         } else {
             (128, 129)
         };
-        // Neighbor Discovery is consumed by `receive` from unfragmented
-        // packets only, on an ND-capable port; MLD is never consumed. Such a
-        // message that reaches dispatch (on a port without ND, after
-        // physical input bypassed, or with a Fragment header, which RFC
-        // 6980 section 5 refuses) is not processed, and is not an ICMP
-        // error either.
+        // Neighbor Discovery is consumed by `receive` from unfragmented packets only, on an ND-capable port; MLD is never consumed.
         if packet.ip.source.is_ipv6()
             && packet
                 .payload
@@ -1878,29 +1692,7 @@ impl Host {
     //= https://www.rfc-editor.org/rfc/rfc1122#section-3.2.2.6
     //# Every host MUST implement an ICMP Echo server function that
     //# receives Echo Requests and sends corresponding Echo Replies.
-    // RFC 1122 section 3.2.2.6 and RFC 4443 sections 4.1 and 4.2: the reply
-    // comes from the request's specific destination (one of this Host's
-    // unicast addresses on the arrival link) and echoes identifier, sequence
-    // and every data octet unmodified. The request may have been
-    // reassembled; its checksum covers the complete message. A reply that
-    // cannot be stored whole is not sent rather than truncated.
-    //
-    // RFC 1122 section 3.2.2.6:
-    //   If a Record Route and/or Time Stamp option is received in an ICMP
-    //   Echo Request, this option (these options) SHOULD be updated to
-    //   include the current host and included in the IP header of the Echo
-    //   Reply message, without "truncation".
-    //   If a Source Route option is received in an ICMP Echo Request, the
-    //   return route MUST be reversed and used as a Source Route option for
-    //   the Echo Reply message.
-    // Destination processing already updated Record Route and Timestamp
-    // with this host; with interpretation enabled they are carried as
-    // processed, lengths and free slots included, and never recorded again.
-    // Without it the profile declines that optional processing (RFC 1122
-    // section 3.2.1.8) and the reply carries neither. Other options are not
-    // reflected. Admission admitted the source route; the reply takes its
-    // reversed return route only when the endpoint's route policy
-    // authorizes it, as for TCP, and is otherwise not sent.
+    // RFC 1122 section 3.2.2.6 and RFC 4443 sections 4.1 and 4.2: the reply comes from the request's specific destination (one of this Host's unicast addresses on the arrival link) and echoes identifier, sequence and every data octet unmodified.
     fn echo(
         &mut self,
         endpoint: &ntcp::Endpoint,
@@ -2081,10 +1873,7 @@ impl Host {
             ..self.icmp_output.counters
         }
     }
-    /// Bytes of storage the Host's ICMP origination holds now: its output
-    /// queue, the messages in it and the rate limits' destination entries
-    /// (`IcmpRateLimits::destinations`). It changes only as messages are
-    /// queued or leave, and as the entries are first allocated.
+    /// Bytes of storage the Host's ICMP origination holds now: its output queue, the messages in it and the rate limits' destination entries (`IcmpRateLimits::destinations`).
     #[inline]
     pub fn icmp_memory(&self) -> usize {
         self.icmp_output.memory() + self.errors.memory()
@@ -2095,53 +1884,7 @@ impl Host {
         self.icmp_output.len
     }
 
-    /// Send the oldest queued ICMP message through the datagram emitter
-    /// under current path authority: its source must still be this Host's
-    /// and a route must reach its destination through a usable port. A
-    /// message within the connectionless effective size goes out whole; a
-    /// larger one within the peer reassembly guarantee (RFC 1122 section
-    /// 3.3.3, RFC 8200 section 5, or `DatagramLimits` deployment knowledge)
-    /// is source-fragmented to that size, every IPv4 fragment with DF; one
-    /// beyond the guarantee goes out whole when the path budget allows it.
-    /// Errors are built within their quote limits and never need
-    /// fragmentation. `submit` is called once per physical packet, in order.
-    /// WouldBlock or Rejected before any packet was submitted keeps the
-    /// message queued; once a packet may have reached the link the message
-    /// is consumed and the returned outcome is the one that stopped the
-    /// transaction (Submitted when every packet went out). None when the
-    /// queue is empty. An error consumes the message unsent (counted).
-    /// On a discovery-disabled IPv4 route every message leaves DF clear and
-    /// needs a leased Identification (RFC 1191 section 6.6, RFC 6864): while
-    /// the RFC 6864 ceiling withholds one, the message stays queued (nothing
-    /// submitted) and is sized again at the next attempt; an identifier is
-    /// never reused. Only that message
-    /// waits: it moves behind the other queued messages and the call goes on
-    /// with the next one, so output to other destinations is not held behind
-    /// it. WouldBlock when every queued message waits for an identifier and
-    /// no adjunct probe is due. A message whose next hop on an ND-capable
-    /// port (`register_neighbor_port`) has no usable mapping waits the same
-    /// way while Neighbor Discovery resolves it (RFC 4861 section 7.2.2's
-    /// per-neighbor queue): it is sent, to the resolved address, by a pass
-    /// after resolution, and discarded (counted unsent) when resolution
-    /// fails; a cached mapping is used at once (`UdpEgress::link_layer`),
-    /// the first use of a STALE one starting DELAY. Exhausted neighbor
-    /// storage discards the message, counted unsent.
-    /// From that attempt on the message is held,
-    /// and a held message never keeps a new one out of the queue: a new Echo
-    /// Reply or error arriving at a full queue that holds one takes the place
-    /// of the held message that has waited longest, which is discarded
-    /// (counted unsent) while the others keep their order. A full queue with
-    /// no held message drops the new message (counted dropped).
-    /// `packet` holds the complete datagram plus, when it is fragmented, one
-    /// fragment: `message_bytes` + 40 + the link MTU suffices whatever header
-    /// the selected route adds, since a whole packet, any Segment Routing
-    /// Header included, is within the path budget and a fragmented message
-    /// is cut to at most that budget.
-    ///
-    /// When the queue is empty, or holds only messages waiting for an
-    /// identifier, the call sends the Echo adjunct's next due probe instead
-    /// (`Host::adjunct_due`), one unfragmented packet; None when the queue
-    /// is empty and no probe is due.
+    /// Send the oldest queued ICMP message through the datagram emitter under current path authority: its source must still be this Host's and a route must reach its destination through a usable port.
     pub fn icmp_output(
         &mut self,
         now: Instant,
@@ -2187,10 +1930,7 @@ impl Host {
         submit: &mut impl FnMut(UdpEgress, &[u8]) -> BackendOutcome,
     ) -> Result<Option<BackendOutcome>, Error> {
         let mut result = Err(DatagramError::Host(Error::Obsolete));
-        // On a route that keeps DF, a message that the path budget carries
-        // whole is never lost for want of an identifier: without one it goes
-        // out unfragmented. On a DF-clear route the whole packet needs one
-        // too, so a retryable shortage holds the message instead.
+        // On a route that keeps DF, a message that the path budget carries whole is never lost for want of an identifier: without one it goes out unfragmented.
         for fragments in [true, false] {
             let plan = match self.plan_icmp_output(queued, packet, fragments) {
                 Ok(plan) => plan,
@@ -2274,11 +2014,7 @@ impl Host {
                 );
                 Err(match error {
                     DatagramError::Host(error) => error,
-                    // No identifier on a route that keeps DF for a message
-                    // the budget cannot carry whole (MDL ceiling), or none
-                    // can ever be issued (no allocator, entropy failure): the
-                    // message is not sent rather than held at the head of the
-                    // queue.
+                    // No identifier on a route that keeps DF for a message the budget cannot carry whole (MDL ceiling), or none can ever be issued (no allocator, entropy failure): the message is not sent rather than held at the head of the queue.
                     _ => Error::Capacity,
                 })
             }
@@ -2315,15 +2051,7 @@ impl Host {
             self.header_plan(snapshot.key())?.len + options.map_or(0, |o| o.as_bytes().len());
         let hop_limit = self.icmp_output.limits.hop_limit;
         let (_, message) = self.icmp_output.front().ok_or(Error::Obsolete)?;
-        // An error is encoded again, behind the header of the route selected
-        // now, from the quote stored for a minimal header: the quote is
-        // truncated (and the checksum recomputed) whenever that header is
-        // longer, at every attempt, so after WouldBlock or a route
-        // replacement the packet stays within the family's error size and an
-        // IPv6 error is never fragmented; a header that leaves no room for
-        // the ICMP header within the minimum MTU is not sent. An IPv4
-        // error's header never grows, and one longer than the path's size
-        // is fragmented like other Host ICMP output.
+        // An error is encoded again, behind the header of the route selected now, from the quote stored for a minimal header: the quote is truncated (and the checksum recomputed) whenever that header is longer, at every attempt, so after WouldBlock or a route replacement the packet stays within the family's error size and an IPv6 error is never fragmented; a header that leaves no room for the ICMP header within the minimum MTU is not sent.
         let data_len = match queued.error {
             Some(kind) => ntcp_icmp::encode_error(
                 ip,
@@ -2447,12 +2175,7 @@ impl Host {
     //#      protocol (e.g., UDP) is unable to demultiplex the
     //#      datagram but has no protocol mechanism to inform the
     //#      sender.
-    // Queue error `kind` about `processed`, a datagram for this Host that no
-    // transport protocol or port took, under the rules every originated
-    // error obeys (`originate`): never about a link-layer multicast or
-    // broadcast, an ICMP error, a non-initial fragment or a source that is
-    // not one host, and within the rate limits. It quotes the datagram as
-    // received or reassembled.
+    // Queue error `kind` about `processed`, a datagram for this Host that no transport protocol or port took, under the rules every originated error obeys (`originate`): never about a link-layer multicast or broadcast, an ICMP error, a non-initial fragment or a source that is not one host, and within the rate limits.
     pub(crate) fn queue_unreachable(
         &mut self,
         now: Instant,
@@ -2590,10 +2313,7 @@ pub(crate) fn queue_originated(
     }
 }
 
-// The prefix length of the route a message from `ip.source` to
-// `ip.destination` about a packet that arrived on `link` takes, which
-// shortens an IPv6 destination's rate-limit interval
-// (`RateLimiter::allow`): 128, no shortening, when none is selected.
+// The prefix length of the route a message from `ip.source` to `ip.destination` about a packet that arrived on `link` takes, which shortens an IPv6 destination's rate-limit interval (`RateLimiter::allow`): 128, no shortening, when none is selected.
 pub(crate) fn route_prefix(paths: &ntcp_path::PathService, ip: IpMetadata, link: LinkId) -> u8 {
     let link_local = matches!(ip.source, IpAddr::V6(v) if v.is_unicast_link_local());
     let zone = link_local.then_some(link);

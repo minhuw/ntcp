@@ -1,34 +1,4 @@
-//! Owner-authorized path administration (RFC 1191 section 6.6, RFC 8201
-//! section 5.6). Mutable Host access is owner authority: the owner issues an
-//! `Administration` capability bound to this Host instance and hands it to a
-//! delegated administrator (the local control server) instead of the Host.
-//! Route and path identifiers are provenance, never authority.
-//!
-//! Scope. Per-route and per-path policy (discovery disable, administrative
-//! estimate) is stored by `PathService`; Host-wide administration covers the
-//! IPv4 plateau table (the validated `PathService` replacement every user
-//! reads) and RFC 4821 search aging (each connection's `SearchAging`, at
-//! least 300 seconds or infinity); both apply to every existing and future
-//! user through the serialized transaction. Validation here is read-only.
-//! `admin_apply` is the serialized transaction: it validates every client
-//! of every affected path read-only, then stores policy, applies its
-//! estimate operation (see `ntcp_path` administration) and brings every
-//! client to the new snapshot in the same call: a downward estimate lowers
-//! each affected path's accepted estimate with a fresh negative revision
-//! and the Host's 600-second hold; an equal estimate is a no-op; an
-//! upward estimate changes no accepted estimate, hold or confirmed bound and
-//! is delivered to clients only as a search cap and a once-per-value
-//! targeted attempt (TCP PLPMTUD and the Echo adjunct), whose deferral or
-//! clip `admin_clients` reports. A discovery disable (RFC 1191 6.6, RFC
-//! 8201 5.6) stops every probe on the path (TCP, the adjunct, UDP Probe
-//! mode, and at the submission barrier) and TCP size-search changes, and
-//! on IPv6 caps the path's packet budget, hence every physical packet, at
-//! the 1280-octet minimum link MTU. No change is refused for output in
-//! flight: a TCP reservation is always withdrawable (the submission barrier
-//! refuses an oversized or probe attempt and the connection rebuilds the
-//! unsent suffix), and best-effort stateless and ICMP output is revalidated
-//! where it leaves, exactly as after a trusted PTB decrease, so a remote
-//! peer cannot hold the owner's restriction off.
+//! Owner-authorized path administration (RFC 1191 section 6.6, RFC 8201 section 5.6).
 
 use crate::udp::UdpFlowId;
 use crate::{Error, Host, path};
@@ -68,14 +38,7 @@ pub enum AdminClient {
     /// The Host's ICMP Echo adjunct, while it keeps sizing state (demand,
     /// search and confirmed lower bound) for the path.
     Adjunct,
-    /// The Host's Echo service and ICMP output (configured ICMP output):
-    /// replies and errors to the path's destination are sized at drain by
-    /// the path's connectionless size and budget. `queued` messages are
-    /// routed over the path now. Its report's `usable_ip_packet` is the
-    /// smallest size the drain uses for any of them: while one carries a
-    /// source route, the size that is never raised by the adjunct-confirmed
-    /// bound, which understates an option-free message's size on a path
-    /// with such a bound; otherwise the connectionless size.
+    /// The Host's Echo service and ICMP output (configured ICMP output): replies and errors to the path's destination are sized at drain by the path's connectionless size and budget.
     Echo { queued: usize },
 }
 
@@ -242,10 +205,7 @@ impl Host {
         Ok(self.paths.ipv4_plateaus())
     }
 
-    /// Read-only candidate validation at caller time `now`: authority, exact
-    /// target, expected generation, value bounds, counters and the hold
-    /// arithmetic of a downward restriction (now + the Host's 600-second
-    /// decrease hold). Nothing changes on any outcome.
+    /// Read-only candidate validation at caller time `now`: authority, exact target, expected generation, value bounds, counters and the hold arithmetic of a downward restriction (now + the Host's 600-second decrease hold).
     pub fn admin_validate(
         &self,
         capability: &Administration,
@@ -294,44 +254,6 @@ impl Host {
     }
 
     /// The serialized administration transaction for a validated candidate.
-    ///
-    /// Validation (read-only, nothing changes on failure): the capability
-    /// and candidate belong to this Host and the service is unchanged since
-    /// `admin_validate`; then every affected path's candidate snapshot is
-    /// checked against every client on it: each live TCP binding must accept
-    /// the snapshot (`Endpoint::validate_path_budget`: binding authority and
-    /// a complete-header budget carrying its IP and TCP headers with options
-    /// and one payload octet) and still forward over the path.
-    ///
-    /// Best-effort output never blocks a change (budget-only reductions keep
-    /// the reservation-safe application a trusted PTB decrease uses): a held
-    /// stateless output lease (reset, challenge ACK) is revalidated at its
-    /// submission and refused by the barrier when its final bytes no longer
-    /// fit, and a queued ICMP message (Echo Reply or error) is sized at
-    /// emission by `icmp_output`, which discards and counts unsent one that
-    /// can no longer leave. An administrative budget reduction (a downward
-    /// estimate, and the sending limit a discovery disable applies: on IPv4
-    /// 576 octets through a gateway or forwarder or the owner's value, on
-    /// IPv6 1280 octets) is never refused as busy either: it keeps the
-    /// reservation-safe budget application of a trusted PTB decrease, so an
-    /// indivisible held reservation larger than the new budget (a SYN
-    /// carrying TFO data, a D-SACK pair) fails its owner exactly as after
-    /// that decrease (the poll that finds it fails the owner and returns
-    /// `ReservationMtuTooSmall`), while other connections on the path
-    /// continue. A SYN sized without a peer MSS already fits 576 (IPv4) or
-    /// 1280 (IPv6) octets, so only an owner value below its size affects it.
-    ///
-    /// Apply (after validation, nothing fallible is left): store the policy
-    /// and estimate operation, bring each TCP binding on an affected path to
-    /// its new snapshot by budget-only application (reserved output keeps
-    /// its submitted prefix; oversized unsent bytes fail the submission
-    /// barrier and are rebuilt) and acknowledge exactly that stamp, update
-    /// each UDP flow's coalesced change notification, and deliver the policy
-    /// to the Echo adjunct (a disable voids its outstanding probe's size
-    /// result, so a late reply publishes nothing while a correlated PTB for
-    /// it is still a trusted decrease). A binding left dirty by an earlier
-    /// deferred topology change keeps that notification for
-    /// `service_changes`. Returns the target's new policy generation.
     pub fn admin_apply(
         &mut self,
         capability: &Administration,
@@ -359,11 +281,7 @@ impl Host {
         Ok(candidate.plan.generation())
     }
 
-    /// Replace the Host-wide IPv4 plateau table (RFC 1191 section 7) every
-    /// user reads, through the serialized transaction: the validated
-    /// `PathService` replacement (nothing changes when it fails), then every
-    /// TCP binding and UDP flow is brought to its new snapshot at once. An
-    /// identical table is a no-op.
+    /// Replace the Host-wide IPv4 plateau table (RFC 1191 section 7) every user reads, through the serialized transaction: the validated `PathService` replacement (nothing changes when it fails), then every TCP binding and UDP flow is brought to its new snapshot at once.
     pub fn admin_set_ipv4_plateaus(
         &mut self,
         capability: &Administration,
@@ -388,13 +306,7 @@ impl Host {
         Ok(self.search_aging)
     }
 
-    /// Set the search aging (RFC 4821 section 7.3: at least 300 seconds, or
-    /// infinity) of every existing TCP connection with PLPMTUD and of every
-    /// future one (adopted by `service_changes` before its first output).
-    /// Every existing connection is validated read-only first; on failure
-    /// nothing changes. Mandatory PTB holds and failure cooldowns are
-    /// separate timers and are never shortened. An identical value is a
-    /// no-op.
+    /// Set the search aging (RFC 4821 section 7.3: at least 300 seconds, or infinity) of every existing TCP connection with PLPMTUD and of every future one (adopted by `service_changes` before its first output).
     pub fn admin_set_search_aging(
         &mut self,
         capability: &Administration,
@@ -446,14 +358,7 @@ impl Host {
         }
     }
 
-    // Bring each live TCP binding whose path this change produced a new
-    // snapshot for (stamped with the service revision the change committed,
-    // when it advanced past `since`) to that snapshot by budget-only
-    // application, and every UDP flow and the adjunct to its newest
-    // snapshot. Any other dirty binding (an earlier deferred topology
-    // change) keeps its notification for `service_changes`, whose refresh
-    // performs the forwarding and rebind checks; so does an affected
-    // binding whose outgoing selection changed or that fails to apply.
+    // Bring each live TCP binding whose path this change produced a new snapshot for (stamped with the service revision the change committed, when it advanced past `since`) to that snapshot by budget-only application, and every UDP flow and the adjunct to its newest snapshot.
     fn admin_fanout(&mut self, endpoint: &mut Endpoint, since: u64) {
         let revision = self.paths.revision();
         for index in 0..self.bindings.len() {

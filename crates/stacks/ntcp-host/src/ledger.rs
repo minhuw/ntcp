@@ -1,15 +1,4 @@
-//! Bounded evidence of the physical IP submissions made through `Host` that
-//! no connection accounts for: the Endpoint's stateless replies (resets,
-//! cookie SYN-ACKs) and Host datagrams.
-//!
-//! An ICMP error about a connection is checked against that connection's own
-//! sent sequence space (RFC 5927 section 4.1, as Linux does), so connections
-//! record nothing here. An error about anything else is only plausible
-//! feedback if it quotes a packet this host actually handed to a link: that
-//! evidence lives here, reserved before the backend call and sealed after it
-//! without allocation or fallible lookup. This is plausibility against
-//! off-path forgery, not authentication against an attacker who has observed
-//! the exact packet.
+//! Bounded evidence of the physical IP submissions made through `Host` that no connection accounts for: the Endpoint's stateless replies (resets, cookie SYN-ACKs) and Host datagrams.
 
 use crate::Error;
 use crate::live::Live;
@@ -29,20 +18,14 @@ pub struct LedgerLimits {
     pub history_per_owner: usize,
     /// Reserved-but-unsealed physical attempts (each segment counts).
     pub concurrent_attempts: usize,
-    /// Evicted datagrams whose exact signature stays correlatable for the
-    /// horizon, shared by datagram owners (see `managed_udp_limits`).
-    /// Beyond it the oldest signatures fold into their flow's own summary,
-    /// which keeps them ambiguous at the cost of that flow's attribution.
+    /// Evicted datagrams whose exact signature stays correlatable for the horizon, shared by datagram owners (see `managed_udp_limits`).
     pub datagram_evidence: usize,
     /// How long an entry and every tombstone may still correlate, in caller
     /// time units. See `feedback_horizon`.
     pub feedback_horizon: Instant,
 }
 
-/// Default horizon: one maximum segment lifetime for the original packet to
-/// reach the reporting router plus one for the ICMP error to return. RFC 8085
-/// section 3.3 relies on the same two-minute MSL for delayed datagrams but
-/// sets no hard maximum, so the embedding's configured MSL is the bound.
+/// Default horizon: one maximum segment lifetime for the original packet to reach the reporting router plus one for the ICMP error to return.
 pub fn feedback_horizon(timebase: ntcp::CallerTimebase) -> Option<Instant> {
     timebase
         .max_segment_lifetime_us
@@ -81,23 +64,14 @@ pub enum Selector {
         length: u16,
         checksum: u16,
     },
-    /// Fragment zero of a UDP datagram this Host source-fragmented (offset
-    /// zero, MF / M set). Its leading data octets are the UDP header of the
-    /// complete datagram, so these fields are its recorded data prefix;
-    /// `length` exceeds the fragment's own data.
+    /// Fragment zero of a UDP datagram this Host source-fragmented (offset zero, MF / M set).
     UdpFirstFragment {
         source_port: u16,
         destination_port: u16,
         length: u16,
         checksum: u16,
     },
-    /// A non-first fragment of a datagram this Host source-fragmented: no
-    /// transport field is on the wire (RFC 791 section 3.2, RFC 8200 section
-    /// 4.5), so the record is portless. `offset` is its data offset in
-    /// octets, `more` its MF / M flag and `prefix` its leading data octets.
-    /// `logical_ports` name the datagram's flow tuple for the owner's
-    /// advice only; they are not on the wire and never take part in
-    /// matching or in summary keys.
+    /// A non-first fragment of a datagram this Host source-fragmented: no transport field is on the wire (RFC 791 section 3.2, RFC 8200 section 4.5), so the record is portless.
     Fragment {
         offset: u16,
         more: bool,
@@ -109,10 +83,7 @@ pub enum Selector {
     Other,
 }
 
-/// The first min(8, fragment data length) data octets of a non-first
-/// fragment: what every ICMPv4 error quotes beyond the header (RFC 792,
-/// RFC 1122 section 3.2.2), and the only content of such a fragment a quote
-/// can be checked against.
+/// The first min(8, fragment data length) data octets of a non-first fragment: what every ICMPv4 error quotes beyond the header (RFC 792, RFC 1122 section 3.2.2), and the only content of such a fragment a quote can be checked against.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FragmentPrefix {
     bytes: [u8; 8],
@@ -200,10 +171,7 @@ pub enum QuotedSelector {
         length: u16,
         checksum: u16,
     },
-    /// Any other quoted fragment: its position, MF / M flag and the leading
-    /// data octets present in the quote. Nothing in it is parsed as a
-    /// transport header, and its Identification is not part of it (RFC 6864
-    /// section 4.1 limits the IPv4 ID to fragmentation and reassembly).
+    /// Any other quoted fragment: its position, MF / M flag and the leading data octets present in the quote.
     Fragment {
         offset: u16,
         more: bool,
@@ -213,15 +181,6 @@ pub enum QuotedSelector {
 }
 
 /// Correlation of one quote with physical evidence.
-///
-/// Evidence is exact or lossy. Exact evidence (live entries and exact
-/// evicted-datagram signatures) matched every selector field of a recorded
-/// submission and is the only positive evidence: nothing may act on a quote
-/// without it. Lossy history (tombstone summaries, merged covers, discarded
-/// summaries) only admits what it might have held; it never creates a
-/// match, a path or an owner, and only takes them away: a lossy hit denies
-/// owner-level attribution, and withdraws path agreement unless it is known
-/// to hold this same path incarnation.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Correlation {
     /// Exact matches: live entries plus exact evicted-datagram signatures.
@@ -234,12 +193,7 @@ pub struct Correlation {
     /// Present only for exactly one live match and nothing else.
     #[cfg(any(test, feature = "test-support"))]
     pub unique: Option<Record>,
-    /// Owner-level identity: every live match belongs to one owner generation
-    /// and one submission, no evicted signature or tombstone matches, and the
-    /// owner was not blinded by a discarded summary. Identical TCP replies of
-    /// the stateless lane (the same span) are one range; identical datagrams
-    /// stay distinct submissions, so they are never merged here. The latest
-    /// such record is reported.
+    /// Owner-level identity: every live match belongs to one owner generation and one submission, no evicted signature or tombstone matches, and the owner was not blinded by a discarded summary.
     pub owner: Option<Record>,
     // Path agreement of every exact and lossy hit: None without any hit,
     // Some(None) when they disagree or a lossy hit's path is unknown.
@@ -250,11 +204,7 @@ impl Correlation {
     fn hit(&self) -> bool {
         self.hits.is_some()
     }
-    /// Combine the correlations of two alternative readings of one quote
-    /// (RFC 1191's legacy length correction). Hits under both readings,
-    /// lossy ones included, are ambiguous at the owner level and must agree
-    /// on the path; the exact matches of either reading remain the only
-    /// positive evidence.
+    /// Combine the correlations of two alternative readings of one quote (RFC 1191's legacy length correction).
     pub(crate) fn either(self, other: Self) -> Self {
         if !self.hit() {
             return other;
@@ -295,10 +245,7 @@ pub(crate) struct Pending {
 /// keys, so one flow's evictions cannot widen into another flow's quotes.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum Key {
-    /// Exact addresses, protocol and ports, and the link of a link-local
-    /// source (`zone`). Every flow generation sending under the same scoped
-    /// four-tuple shares it, so reuse stays ambiguous; the same link-local
-    /// four-tuple on another link is another flow.
+    /// Exact addresses, protocol and ports, and the link of a link-local source (`zone`).
     Flow {
         source: IpAddr,
         destination: IpAddr,
@@ -366,10 +313,7 @@ impl Key {
                     ..
                 },
             ) => (a, x, p, port) == (b, y, q, other_port),
-            // A datagram flow's non-first fragments are recorded under the
-            // portless key of their addresses and protocol (see `seal`, which
-            // keeps the flow's own key), so any flow bound to that source
-            // and protocol may have submitted under it.
+            // A datagram flow's non-first fragments are recorded under the portless key of their addresses and protocol (see `seal`, which keeps the flow's own key), so any flow bound to that source and protocol may have submitted under it.
             (
                 Owner::Datagram { .. },
                 Self::Flow {
@@ -405,12 +349,7 @@ impl Key {
     }
 }
 
-/// Horizons of discarded summaries, folded by key class. Each class keeps
-/// the latest horizon of any discarded key hashing to it, so an owner is
-/// only ever blinded too long or too broadly, never too little. A
-/// collision costs an unrelated key attribution until that horizon (path-
-/// level action is unaffected); an off-path sender that can churn flows to
-/// overflow the summaries could already cause this for its own keys.
+/// Horizons of discarded summaries, folded by key class.
 struct Discarded {
     // Exact keys (connected flows, the stateless lane).
     keys: Vec<Instant>,
@@ -439,10 +378,7 @@ impl Discarded {
             _ => self.keys[self.class(key)],
         }
     }
-    // Whether a discarded summary may have held a submission this quote
-    // names: one of its own flow key's class (in the quote's zone), or
-    // (unless a datagram flow's match exists, see `correlate`) of the
-    // stateless lane.
+    // Whether a discarded summary may have held a submission this quote names: one of its own flow key's class (in the quote's zone), or (unless a datagram flow's match exists, see `correlate`) of the stateless lane.
     fn shadows(
         &self,
         quote: &QuoteKey,
@@ -475,13 +411,7 @@ impl core::hash::Hasher for Fnv {
     }
 }
 
-/// Field-wise merge of one key's evicted history: a `None` field matches
-/// anything, so merging only ever widens what the tombstone may match within
-/// its key. TCP replies that consume no sequence space (bare RSTs, carrying
-/// a sequence point) are summarized apart from those that do (SYN-ACKs), and
-/// both keep their complete-length range: otherwise a point would widen the
-/// cover over the sequence space around it, and a quote of a reply there (a
-/// different packet length) would be falsely ambiguous.
+/// Field-wise merge of one key's evicted history: a `None` field matches anything, so merging only ever widens what the tombstone may match within its key.
 #[derive(Clone, Copy, Debug)]
 struct Tombstone {
     key: Key,
@@ -570,19 +500,13 @@ enum Cover {
         start: u32,
         end: u32,
     },
-    // UDP lengths, and the checksum while every summarized datagram agrees
-    // on it. Only datagrams that overflowed the exact signature store are
-    // summarized, and only within their own four-tuple. Whole datagrams and
-    // first fragments of one flow share it (their four-tuple is one key).
+    // UDP lengths, and the checksum while every summarized datagram agrees on it.
     Length {
         min: u16,
         max: u16,
         checksum: Option<u16>,
     },
-    // Non-first fragments of every flow between one address pair and
-    // protocol (their portless key): the offset range, and MF while every
-    // summarized fragment agrees on it. Data prefixes are not summarized,
-    // so any prefix is admitted.
+    // Non-first fragments of every flow between one address pair and protocol (their portless key): the offset range, and MF while every summarized fragment agrees on it.
     Fragment {
         min: u16,
         max: u16,
@@ -818,10 +742,7 @@ fn evidence_matches(e: &Evidence, quote: &QuoteKey) -> bool {
                     checksum: c,
                 },
             ) => (source_port, destination_port, length, checksum) == (s, d, l, c),
-            // A later fragment carries no ports: only its exact physical
-            // evidence (the common fields above, offset, MF and every
-            // recorded data octet) identifies it, never its flow tuple and
-            // never the IPv4 Identification (RFC 6864 section 4.1).
+            // A later fragment carries no ports: only its exact physical evidence (the common fields above, offset, MF and every recorded data octet) identifies it, never its flow tuple and never the IPv4 Identification (RFC 6864 section 4.1).
             (
                 Selector::Fragment {
                     offset,
@@ -849,10 +770,7 @@ pub(crate) struct Ledger {
     live_owners: Live,
     live_pending: Live,
     live_tombstones: Live,
-    // No history entry, evicted datagram signature or summary expires
-    // before this, so `expire` has nothing
-    // to remove until then. A lower bound: whatever leaves earlier by
-    // another route leaves it in place.
+    // No history entry, evicted datagram signature or summary expires before this, so `expire` has nothing to remove until then.
     next_expiry: Instant,
     // Per owner record: the key its submissions use, and the time until
     // which it gets no owner-level attribution because a summary its quotes
@@ -903,10 +821,7 @@ impl Ledger {
             occupied: crate::table(limits.owners, 0)?,
             pending: crate::table(limits.concurrent_attempts, None)?,
             datagrams: crate::table(limits.datagram_evidence, None)?,
-            // A connected datagram flow submits under one key,
-            // as does the stateless lane, and each record can retain one
-            // released predecessor's key until the horizon. Unconnected flows
-            // talking to more remotes than this rely on `fold`'s discard.
+            // A connected datagram flow submits under one key, as does the stateless lane, and each record can retain one released predecessor's key until the horizon.
             tombstones: crate::table(summaries, None)?,
             // One class per summary slot: a discard only happens when every
             // slot is live, so the classes scale with the churn the
@@ -1137,10 +1052,7 @@ impl Ledger {
             if let Some(owner) = self.owners[p.owner] {
                 self.blind[p.owner] = self.blind[p.owner].max(self.discarded.until(owner, key));
             }
-            // A non-first fragment's portless key is shared by every flow
-            // between its addresses; the owner keeps the key of its flow
-            // (sealed with fragment zero, which always precedes it), which
-            // `may_share` relates to portless keys.
+            // A non-first fragment's portless key is shared by every flow between its addresses; the owner keeps the key of its flow (sealed with fragment zero, which always precedes it), which `may_share` relates to portless keys.
             if ports(evidence.transport).is_some() || self.keys[p.owner].is_none() {
                 self.keys[p.owner] = Some(key);
             }
@@ -1195,10 +1107,7 @@ impl Ledger {
             return;
         }
         let e = record.evidence;
-        // An evicted datagram keeps its exact signature while there is room,
-        // so only a byte-identical datagram stays ambiguous with it. When
-        // full, the signature closest to its horizon moves to its flow's
-        // summary instead.
+        // An evicted datagram keeps its exact signature while there is room, so only a byte-identical datagram stays ambiguous with it.
         if matches!(e.owner, Owner::Datagram { .. }) && !self.datagrams.is_empty() {
             let slot = (0..self.datagrams.len())
                 .find(|&s| self.datagrams[s].is_none_or(|(_, until)| until <= now))
@@ -1232,17 +1141,7 @@ impl Ledger {
         let slot = match (0..self.tombstones.len()).find(|&s| live(&self.tombstones[s]).is_none()) {
             Some(slot) => slot,
             None => {
-                // Every slot holds another key's unexpired history (more
-                // released owners with recent submissions than records). The
-                // summary closest to its horizon is discarded; merging it into
-                // another key would make unrelated flows ambiguous. Instead,
-                // every owner that could submit under the discarded key loses
-                // owner-level attribution until that horizon: owners that
-                // already submitted under it now, and owners that first
-                // submit under its class later, when they seal. Owners of
-                // other keys keep attribution. Quotes of the discarded key's
-                // class also lose path agreement (`Discarded::shadows`): the
-                // lost history's paths are unknown.
+                // Every slot holds another key's unexpired history (more released owners with recent submissions than records).
                 let slot = (0..self.tombstones.len())
                     .min_by_key(|&s| self.tombstones[s].unwrap().until)
                     .unwrap();
@@ -1361,11 +1260,7 @@ impl Ledger {
         self.correlate_in(now, quote, None)
     }
 
-    /// `correlate` within one zone: a quote whose source is link-local names
-    /// an address of the link it arrived on, so identical traffic of another
-    /// link is not a candidate, and neither the lossy history nor the
-    /// discarded summaries and blinding of another link's identical flow
-    /// deny it. Unscoped quotes (`zone` None) search every link.
+    /// `correlate` within one zone: a quote whose source is link-local names an address of the link it arrived on, so identical traffic of another link is not a candidate, and neither the lossy history nor the discarded summaries and blinding of another link's identical flow deny it.
     pub fn correlate_in(&self, now: Instant, quote: &QuoteKey, zone: Option<LinkId>) -> Correlation {
         let mut live = 0;
         #[cfg(any(test, feature = "test-support"))]
@@ -1414,10 +1309,7 @@ impl Ledger {
         }
         // Lossy history from here on: it can only take away.
         let mut summarized = false;
-        // The stateless lane's merged summary does not shadow a flow's own
-        // match: the lane sends only TCP replies to arbitrary peers, so it
-        // never sent a flow's datagram, and its replies would otherwise make
-        // every flow ambiguous under reset load.
+        // The stateless lane's merged summary does not shadow a flow's own match: the lane sends only TCP replies to arbitrary peers, so it never sent a flow's datagram, and its replies would otherwise make every flow ambiguous under reset load.
         for t in self
             .tombstones
             .iter()

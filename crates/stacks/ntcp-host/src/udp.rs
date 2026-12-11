@@ -1,12 +1,4 @@
 //! Host UDP (RFC 768) flows on the managed path authority.
-//!
-//! A flow is a bound local socket address with an optional fixed remote. It
-//! is admitted by the Endpoint's own address policy, sends through the same
-//! path resolution as TCP, records physical-submission evidence of every
-//! datagram in the ledger, and receives
-//! protocol-17 datagrams that pass the UDP checksum. ICMP errors quoting its
-//! datagrams are correlated by the single Host dispatcher and become bounded,
-//! consumed events. All storage is allocated once by `Host::new`.
 
 use crate::emitter::{
     DatagramError, DatagramReport, IPV4_PEER_REASSEMBLY, IPV6_PEER_REASSEMBLY, Piece, Plan,
@@ -45,31 +37,13 @@ pub struct UdpLimits {
     /// event: each report describes the path as recently observed, so the
     /// newest supersedes the oldest for an application that fell behind.
     pub events: usize,
-    /// Datagrams per flow that, once evicted from the ledger's per-owner
-    /// history, keep an exact signature for the feedback horizon, so ICMP
-    /// quoting any other datagram stays attributable. Size it as the flow's
-    /// sustained send rate times the horizon; past it the oldest signatures
-    /// fold into a summary of their own four-tuple, which keeps them
-    /// ambiguous at the cost of that four-tuple's owner-level advice.
+    /// Datagrams per flow that, once evicted from the ledger's per-owner history, keep an exact signature for the feedback horizon, so ICMP quoting any other datagram stays attributable.
     pub evicted_signatures: usize,
-    /// Probe-mode receipts one flow may hold unreported (RFC 4821 section 9
-    /// outcome reporting). Each definite Probe-mode submission takes one
-    /// until its outcome is reported or it becomes unusable (expired after
-    /// the feedback horizon, or stale because the flow's path or its
-    /// negative or discovery-policy revision changed); a Probe-mode send
-    /// with none free is refused before submission. Size it as the probes
-    /// the application keeps outstanding at once; at least one per flow.
-    /// It is configured once, here, for every flow the Host opens under this
-    /// configuration; there is no per-flow override.
+    /// Probe-mode receipts one flow may hold unreported (RFC 4821 section 9 outcome reporting).
     pub probe_receipts: usize,
 }
 
-/// Add UDP capacity to limits from `managed_limits`: one path client and
-/// cache entry per flow (a flow pins the path it currently sends on), one
-/// ledger owner per flow, concurrent attempts for one datagram (a
-/// datagram's reservation lives only inside a single send call: one ticket,
-/// or one per fragment up to `limits.datagrams.max_fragments`), and each
-/// flow's evicted-signature budget.
+/// Add UDP capacity to limits from `managed_limits`: one path client and cache entry per flow (a flow pins the path it currently sends on), one ledger owner per flow, concurrent attempts for one datagram (a datagram's reservation lives only inside a single send call: one ticket, or one per fragment up to `limits.datagrams.max_fragments`), and each flow's evicted-signature budget.
 pub fn managed_udp_limits(
     paths: ntcp_path::Limits,
     limits: crate::Limits,
@@ -138,13 +112,7 @@ pub enum UdpEvent {
     },
 }
 
-/// What a flow may send to its pinned destination now: the path's MMS_S
-/// (RFC 1191 section 6.1: path MTU less the minimum IP header) and the
-/// largest UDP payload one unfragmented datagram may carry, with the path
-/// incarnation and shared version they were read from. `udp_send` never
-/// divides a datagram, so an application using it sizes each one against
-/// this before building it; `udp_datagram_limits` reports what the
-/// fragmenting and probing modes of `udp_send_datagram` accept.
+/// What a flow may send to its pinned destination now: the path's MMS_S (RFC 1191 section 6.1: path MTU less the minimum IP header) and the largest UDP payload one unfragmented datagram may carry, with the path incarnation and shared version they were read from.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct UdpPathLimits {
     pub destination: IpAddr,
@@ -181,19 +149,10 @@ pub enum UdpSent {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum UdpSendError {
     /// The datagram exceeds what the current path allows unfragmented.
-    /// `udp_send` never splits a datagram (IPv4 with DF, except on a route
-    /// or path whose owner disabled discovery, where it leaves without DF
-    /// under that route's sending limit); it is refused, and `max_payload`
-    /// is the largest UDP payload this flow may send whole to that
-    /// destination now. Fragmentation and probes are selected through
-    /// `udp_send_datagram`.
     TooBig {
         max_payload: usize,
     },
-    /// A DF-clear IPv4 datagram (a discovery-disabled route) has no
-    /// Identification available now (the RFC 6864 ceiling or entropy);
-    /// nothing was recorded, and the caller holds the datagram and retries
-    /// rather than reuse a value.
+    /// A DF-clear IPv4 datagram (a discovery-disabled route) has no Identification available now (the RFC 6864 ceiling or entropy); nothing was recorded, and the caller holds the datagram and retries rather than reuse a value.
     Backpressure(IdentifierBackpressure),
     /// The backend certainly did not submit it; nothing was recorded.
     NotSubmitted(BackendOutcome),
@@ -347,12 +306,7 @@ impl Udp {
     }
 }
 
-// `header` is the complete IP header length of the path's route
-// (`Host::header_plan`): the flow's MMS_S is the path budget less it. A
-// budget that no longer holds the indivisible header and the UDP header
-// (an SR route's Segment Routing Header after a PMTU decrease, a lower
-// administrative estimate or link MTU) admits no datagram: Unsupported,
-// never a truncated header, another route or an invented payload size.
+// `header` is the complete IP header length of the path's route (`Host::header_plan`): the flow's MMS_S is the path budget less it.
 fn udp_limits(snapshot: ntcp_path::PathSnapshot, header: usize) -> Result<UdpPathLimits, Error> {
     let destination = snapshot.key().destination().address();
     let budget = snapshot.ip_packet_budget().map_err(Error::from)? as usize;
@@ -402,12 +356,7 @@ fn supported(address: SocketAddr) -> bool {
 }
 
 impl Host {
-    /// Bind a flow to `local` (a source this Host owns) and optionally one
-    /// `remote`. Addresses pass the Endpoint's own policy (Open with a remote,
-    /// Bind without). A connected flow acquires its path now, so an
-    /// unroutable association fails here; an unconnected one acquires it at
-    /// its first send. One flow per exact (local, remote) binding; a duplicate
-    /// is AddressInUse, as for a TCP tuple.
+    /// Bind a flow to `local` (a source this Host owns) and optionally one `remote`.
     pub fn udp_open(
         &mut self,
         endpoint: &Endpoint,
@@ -418,14 +367,7 @@ impl Host {
         self.udp_open_scoped(endpoint, local, remote, None, options)
     }
 
-    /// `udp_open` for a flow whose IPv6 link-local local address (or fixed
-    /// remote) is scoped to the link `zone`, present exactly when one of
-    /// them is link-local (as for a `ScopedTuple`). The flow's source, path
-    /// and ledger evidence are those of that link, it receives only
-    /// datagrams arriving on it, and the identical binding on another link
-    /// is a separate flow. A zone whose link was removed or replaced owns
-    /// no source: such an open, and every later send of a flow whose link
-    /// went away, is refused (`SourceNotOwned`).
+    /// `udp_open` for a flow whose IPv6 link-local local address (or fixed remote) is scoped to the link `zone`, present exactly when one of them is link-local (as for a `ScopedTuple`).
     pub fn udp_open_scoped(
         &mut self,
         endpoint: &Endpoint,
@@ -530,14 +472,7 @@ impl Host {
         Ok(())
     }
 
-    /// Send one datagram as one physical attempt. Everything fallible happens
-    /// first: address policy, current path authority (rebinding when the
-    /// destination or routing changed), the unfragmented size policy, exact
-    /// RFC 768 encoding with its checksum, and the evidence reservation.
-    /// `submit` is the single backend call; afterwards the evidence is sealed
-    /// (Submitted, or possibly submitted for an unknown outcome) or cancelled
-    /// without allocation or fallible lookup. A certain non-submission
-    /// records nothing, and the caller may retry with a new call.
+    /// Send one datagram as one physical attempt.
     //= https://www.rfc-editor.org/rfc/rfc1191#section-6.1
     //= reason=T7 PathService stores shared IP estimates, T8 Host binds actual native/TUN TCP factories and T9 Host ICMP dispatch processes correlated Datagram Too Big messages. T10 lets packetization layers respond: TCP connections receive each shared change by budget application in Host::service_changes, and Host UDP flows read their payload limit (Host::udp_path_limits) and change notifications (Host::udp_path_change) to resize. Host::udp_send sends each UDP datagram unfragmented, with DF except on an owner-flagged route (UdpSendError::TooBig reports the allowable payload); T13's Host::udp_send_datagram adds an explicit per-flow default and per-send mode: Fragment source-fragments a datagram larger than the connectionless effective size within the peer reassembly guarantee or a stated capability (every IPv4 fragment keeps DF and carries an Identification from the Host allocator), Refuse keeps udp_send's contract, and Probe sends one unfragmented datagram above the estimate. The integration/rfc_host fragment and fragment-ptb cases show datagram users that do not resize served by intentional source fragmentation on a real path (tun_echo replies and a driven Host UDP flow, refragmented at 1280 after a real router PTB). IPv4 TCP sets DF by default; native sockets configured with IP_MTU_DISCOVER=IP_PMTUDISC_DONT clear it on ordinary output, each such packet carrying an Identification leased from the same allocator, while their PLPMTUD probes keep DF. T12's owner route or path discovery disable (1191-093, the user's recorded decision B) leaves DF clear on every Host::udp_send and Host::udp_send_datagram UDP datagram and source fragment of the flagged IPv4 route, each with a leased Identification, under the RFC 1122 section 3.3.3 sending limit, so a datagram protocol that relies on fragmentation in the network has that DF-clear choice; the owner sets that flag with the ntcp-pathctl utility through the opt-in local control socket of the native runtime or tun_echo (T12 stage 6). The integration/rfc_host admin cases show it on the wire: after the ntcp-pathctl utility disables discovery on tun_echo's IPv4 path to one destination, every packet to it, source fragments of UDP replies included, leaves with DF clear and its own nonzero leased Identification, at most 576 octets through the Forwarder route or at most the owner's administrative value when one is set, while another destination through the same route keeps DF on its packets and fragments. Host::udp_send, the T9 whole-datagram API that tun_echo's Refuse-mode UDP echo replies use, leaves its IPv4 datagrams on such a route DF clear with a leased Identification as well, holding a datagram on identifier backpressure (UdpSendError::Backpressure) and refusing one above the sending limit with its payload limit (ntcp-host test disabled_ipv4_route_clears_df_on_whole_udp_send_datagrams); the integration/rfc_host admin refuse case captures tun_echo's Refuse-mode replies after ntcp-pathctl disables discovery on its IPv4 path: DF clear, distinct nonzero Identifications and at most 576 octets, a larger reply refused locally with the 548-octet payload limit, while the neighbor destination keeps DF and re-enabling restores it. Route isolation of the IPv4 policy is shown in-process: ntcp-host test disabling_one_ipv4_route_leaves_a_neighbor_route_keeping_df_on_fragments disables one of two routes sharing a link and next hop, whose fragments leave DF clear while the other route keeps DF on its fragments; on the wire, the integration/rfc_host icmp route-isolation case gives the datagram_drive Host a second route (the same link and Forwarder next hop, selected by DSCP): after the owner disables discovery on its default route, that route's source fragments leave DF clear with one nonzero leased Identification per datagram and at most 576 octets, while the neighboring enabled route keeps DF on its fragments and the peer reassembles both.
     //# We therefore believe that the IP layer should store PMTU information and that the ICMP layer should process received Datagram Too Big messages. The packetization layers must still be able to respond to changes in the Path MTU, by changing the size of the datagrams they send, and must also be able to specify that datagrams are sent with the DF bit set. We do not want the IP layer to simply set the DF bit in every packet, since it is possible that a packetization layer, perhaps a UDP application outside the kernel, is unable to change its datagram size. Protocols involving intentional fragmentation, while inelegant, are sometimes successful (NFS being the primary example), and we do not want to break such protocols.
@@ -597,10 +532,7 @@ impl Host {
         Ok(self.udp_path(id.slot, flow, remote)?.1)
     }
 
-    /// The newest shared change to the flow's pinned path since it was last
-    /// taken, consumed once. Sends and queries acknowledge the path service
-    /// but never consume this, so a change is not lost to a send that raced
-    /// with it.
+    /// The newest shared change to the flow's pinned path since it was last taken, consumed once.
     //= https://www.rfc-editor.org/rfc/rfc8201#section-5.1
     //= reason=PathService stores IPv6 estimates and Host ICMPv6 dispatch processes correlated Packet Too Big messages. TCP learns MMS_S changes through Host::service_changes budget application; a Host UDP flow reads MMS_S and its payload limit with Host::udp_path_limits and receives each shared change through Host::udp_path_change (coalesced to the newest version and not consumed by sends), without a failed send. Dual-family Host tests, tun_echo and the isolated namespace shared-fanout case verify it.
     //# It is therefore suggested that the IP layer store PMTU information and that the ICMPv6 layer process received Packet Too Big messages. The packetization layers may respond to changes in the PMTU by changing the size of the messages they send. To support this layering, packetization layers require a way to learn of changes in the value of MMS_S, the "maximum send transport-message size" [RFC1122].
@@ -626,12 +558,7 @@ impl Host {
         Ok(true)
     }
 
-    // The flow's current authority for `remote`: the live snapshot when it
-    // still selects the same request and forwarding destination, otherwise
-    // a checked rebind (or first acquisition). Every send consumes the
-    // newest shared estimate, acknowledging what it observed; a shared
-    // change it acknowledges is first recorded as the flow's notification,
-    // always naming the destination whose path changed.
+    // The flow's current authority for `remote`: the live snapshot when it still selects the same request and forwarding destination, otherwise a checked rebind (or first acquisition).
     fn udp_path(
         &mut self,
         slot: usize,
@@ -764,18 +691,7 @@ impl Host {
         }
     }
 
-    // Protocol 17 for an address this link owns. The checksum is verified
-    // over the pseudo-header (a received IPv4 zero means none was sent; IPv6
-    // requires one), the addresses pass the same Incoming policy as TCP, and
-    // a connected flow's exact binding takes precedence over an unconnected
-    // one. No matching flow, a full queue or an oversized payload drops the
-    // datagram; no matching flow also draws a Port Unreachable, after the
-    // checksum, as Linux's __udp4_lib_rcv (net/ipv4/udp.c:2456-2461) and
-    // __udp6_lib_rcv (net/ipv6/udp.c:1029-1033) send it
-    // (`Host::queue_unreachable`).
-    // A datagram with an IPv6 link-local address is scoped to its arrival
-    // `link` and reaches only a flow of that zone.
-    // Record a received UDP datagram's discard.
+    // Protocol 17 for an address this link owns.
     #[cold]
     #[inline(never)]
     fn drop_udp(
@@ -873,10 +789,7 @@ impl Host {
 }
 
 impl Host {
-    /// Set the flow's default send mode and the peer reassembly capability
-    /// it states (complete reconstructed IP octets, from explicit
-    /// application, protocol or deployment knowledge; None keeps the
-    /// receiver guarantee). A send may override both.
+    /// Set the flow's default send mode and the peer reassembly capability it states (complete reconstructed IP octets, from explicit application, protocol or deployment knowledge; None keeps the receiver guarantee).
     pub fn udp_set_send(&mut self, id: UdpFlowId, send: UdpSend) -> Result<(), Error> {
         self.udp.flow(id)?;
         check_capability(send)?;
@@ -884,11 +797,7 @@ impl Host {
         Ok(())
     }
 
-    /// The limits `udp_send_datagram` applies to `remote` under `send` (the
-    /// flow default when None): the unfragmented payload limit, the size
-    /// fragments are cut to, the largest logical datagram the mode accepts
-    /// and the peer guarantee in force. Pins the destination like
-    /// `udp_path_limits`.
+    /// The limits `udp_send_datagram` applies to `remote` under `send` (the flow default when None): the unfragmented payload limit, the size fragments are cut to, the largest logical datagram the mode accepts and the peer guarantee in force.
     pub fn udp_datagram_limits(
         &mut self,
         endpoint: &Endpoint,
@@ -976,29 +885,7 @@ impl Host {
         })
     }
 
-    /// Send one datagram under `send` (the flow default when None):
-    ///
-    /// - Refuse: exactly `udp_send`'s contract, reported as one packet.
-    /// - Fragment: a datagram within the connectionless effective size goes
-    ///   out unfragmented; a larger one within the peer guarantee (or stated
-    ///   capability) and `max_fragments` is fragmented to that size even
-    ///   below the first-hop MTU (RFC 4821 section 8), each IPv4 fragment
-    ///   with DF; one that may not be fragmented still goes whole within the
-    ///   shared ordinary budget; beyond both the send is refused with
-    ///   `PeerLimit` (RFC 1122 section 3.3.3, RFC 8200 section 5) or
-    ///   `TooBig`. `UdpDatagramLimits::fragments` states the same decision.
-    /// - Probe: one unfragmented datagram up to the first-hop MTU (RFC 4821
-    ///   section 9); only the learned-size admission is bypassed, and the
-    ///   returned record proves submission, not delivery. A receipt is
-    ///   reserved first (refused with `ReceiptsExhausted`, or with
-    ///   `RetrySuppressed` after a reported timeout failure at that size);
-    ///   a definite submission's record carries it for
-    ///   `Host::udp_report_probe`.
-    ///
-    /// The UDP checksum is computed once over the complete datagram.
-    /// `packet` must hold `UdpDatagramLimits::buffer_len(payload.len())`
-    /// octets. `submit` is called once per physical packet, in order; the
-    /// transaction stops at the first outcome that is not Submitted.
+    /// Send one datagram under `send` (the flow default when None).
     //= https://www.rfc-editor.org/rfc/rfc4821#section-8
     //= reason=Host::udp_send_datagram's Fragment mode (crates/stacks/ntcp-host/src/udp.rs) fragments, in the host IP layer, an application datagram larger than the connectionless effective Path MTU E = min(shared ordinary budget, max(connectionless initial eff_pmtu, adjunct-confirmed lower bound)), which the probe outcomes a flow's application reports (4821-160) raise or bound for that flow only, to E even when it is smaller than the first-hop MTU, within the receiver reassembly guarantee (IPv4 576, IPv6 1500) or a capability the application states; a datagram the guarantee forbids fragmenting still goes whole within the shared budget. Every IPv4 fragment carries DF (except on an owner-disabled IPv4 route, the user's recorded decision B under RFC 1191 section 6.6, where every packet leaves DF clear) and a leased Identification, and IPv6 uses the same emitter, so the behavior is the same in both families. Host tests cut a 3000-octet datagram at E = 1280 below a 1500 first hop into 1276-octet IPv4 and 1280-octet IPv6 fragments with DF on each IPv4 fragment and one complete-datagram checksum; the integration/rfc_host fragment case captures tun_echo replies cut to E below the 1500 first hop, and fragment-ptb shows a real router PTB for an oversized DF first fragment lowering the path so the next datagram is refragmented at 1280. Section 9's exception is Probe mode (4821-158).
     //# It is RECOMMENDED that IPv4 implementations use a strategy that mimics IPv6 functionality. When an application sends datagrams that are larger than the effective Path MTU, they SHOULD be fragmented to the Path MTU in the host IP layer even if they are smaller than the MTU of the first link, directly attached to the host. The DF bit SHOULD be set on the fragments, so they will not be fragmented again in the network. This technique will minimize the likelihood that applications will rely on IPv4 fragmentation in a way that cannot be implemented in IPv6. At least one major operating system already uses this strategy. Section 9 describes some exceptions to this rule when the application is sending oversized packets for probing or diagnostic purposes.

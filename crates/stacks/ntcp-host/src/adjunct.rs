@@ -1,64 +1,4 @@
-//! Connectionless sizing and the ICMP Echo adjunct prober (RFC 4821 section
-//! 10.3).
-//!
-//! Datagrams the Host source-fragments (Host UDP in Fragment mode, Echo
-//! Replies) are cut to the connectionless effective size E = min(shared
-//! ordinary budget, max(connectionless initial, confirmed lower bound)). The
-//! confirmed lower bound is this module's: per path incarnation, the largest
-//! unfragmented Echo Request whose matching Echo Reply proved forward
-//! delivery. It is Host-certified state about one path, separate from the
-//! shared learned ceilings: it is never written to shared state as a negative
-//! observation and never lowers another client's budget. Where the path has a
-//! learned ceiling below a confirmed size, the confirmation is offered to
-//! `PathService::confirm_delivery`, which applies its own revision, hold and
-//! first-hop rules (an unlearned path answers NotLarger: nothing is
-//! manufactured).
-//!
-//! RFC 4821 section 10.3 recommends that IP fragmentation used as a
-//! packetization layer rely on shared path state plus an adjunct protocol to
-//! probe the Path MTU, naming ICMP Echo among the candidates while preferring
-//! forward-only methods. Echo is used here because every host must implement
-//! the responder (RFC 1122 section 3.2.2.6, RFC 4443 section 4.1), the Host
-//! can verify the reply against an unpredictable identifier, sequence and
-//! data nonce it chose, and a matching reply proves forward delivery of the
-//! unfragmented request. Forward-only methods need the destination's
-//! cooperation in a protocol of its choosing, which raw IP datagrams do not
-//! have. The return path's MTU never enters the result: a reply that was
-//! fragmented on its way back still proves only forward delivery of the
-//! request.
-//!
-//! Probing is driven by demand: a path on which the Host sent a fragmented
-//! datagram keeps that demand until a search has serviced it (after the
-//! path's conservative hold), with no further sends needed and no
-//! datagram-count threshold. At most one probe per path is outstanding and
-//! the number of paths with state is bounded by `AdjunctLimits::paths`; a
-//! full table replaces the least recently used path without an outstanding
-//! probe (the bounded counterpart of RFC 4821 section 10.3's illustrative LRU
-//! cache), and demand that finds every entry probing is dropped and counted.
-//! Silence and ICMP errors other than a Packet Too Big lower only the
-//! search's upper bound, never E or a shared ceiling; a correlated Packet Too
-//! Big for a probe is an ordinary trusted decrease of the probe's path.
-//!
-//! The owner's administrative estimate of the path (RFC 1191 section 6.6,
-//! RFC 8201 section 5.6: actual knowledge of its PMTU) replaces the largest
-//! fragmented datagram as the search's upper bound, intersected with the
-//! first hop and the search's negative evidence. It is never delivery
-//! evidence: it changes neither E nor the confirmed lower bound. Once per
-//! administrative value, the first probe the existing demand, hold,
-//! outstanding-probe, retry and restart rules allow targets the value
-//! (within those bounds) instead of the midpoint; a failure lowers the
-//! search's upper bound as any other, and a later value is clipped by that
-//! negative evidence until the search restarts. The latest value's attempt
-//! (deferred, or sent and possibly clipped) is reported with the TCP
-//! diagnostic vocabulary through the administration query. A discovery
-//! disable makes the outstanding probe ineligible for size results in the
-//! administration transaction itself (a later re-enable does not revive it)
-//! and no probe leaves while it holds: a reply to a probe sent before a
-//! disable proves no size and narrows nothing, while a correlated Packet Too
-//! Big for it is still the ordinary trusted shared decrease (the router's
-//! report is a network fact about a packet definitely sent). The ineligible
-//! probe stays correlatable until its reply deadline, then lapses without
-//! loss evidence.
+//! Connectionless sizing and the ICMP Echo adjunct prober (RFC 4821 section 10.3).
 
 use alloc::vec::Vec;
 use ntcp::{
@@ -91,13 +31,7 @@ pub struct AdjunctLimits {
     /// lower bound), each with at most one outstanding probe. Zero (the
     /// default) disables the adjunct: E is then the configured initial value.
     pub paths: usize,
-    /// How long a probe waits for its Echo Reply before it counts as lost,
-    /// in milliseconds. There is no round-trip sample for a connectionless
-    /// path; the default of 3 seconds is the conservative initial
-    /// retransmission timeout RFC 6298 section 2 keeps as its fallback and
-    /// RFC 1122 section 4.2.3.1 used, so an ordinary reply is not mistaken
-    /// for a loss. A late reply only makes the search stop lower (benign,
-    /// RFC 4821 section 10.3); the next restart probes again.
+    /// How long a probe waits for its Echo Reply before it counts as lost, in milliseconds.
     pub reply_timeout_ms: u32,
     /// RFC 4821 section 7.3's timer after convergence before the search
     /// restarts from its initial upper bound; at least 300 seconds.
@@ -151,10 +85,7 @@ pub struct AdjunctCounters {
 /// The adjunct's view of an ICMP message about one of its probes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ProbeOutcome {
-    /// A matching Echo Reply: forward delivery of `size` complete IP octets
-    /// is certified and the path's confirmed lower bound is at least `size`.
-    /// `published` is `confirm_delivery`'s disposition (None when the path
-    /// incarnation is no longer valid).
+    /// A matching Echo Reply: forward delivery of `size` complete IP octets is certified and the path's confirmed lower bound is at least `size`.
     Confirmed {
         size: u32,
         published: Option<DeliveryConfirmation>,
@@ -236,10 +167,7 @@ struct Entry {
 }
 
 impl Entry {
-    // The search's initial upper bound: the first hop, capped by the
-    // administrative estimate when one is set and otherwise by the largest
-    // fragmented datagram (no larger size is needed without other
-    // knowledge of the path).
+    // The search's initial upper bound: the first hop, capped by the administrative estimate when one is set and otherwise by the largest fragmented datagram (no larger size is needed without other knowledge of the path).
     fn ceiling(&self, first_hop: u32) -> u32 {
         first_hop.min(self.admin.unwrap_or(self.demand))
     }
@@ -252,12 +180,7 @@ impl Entry {
         if self.disabled
             && let Some(probe) = &mut self.probe
         {
-            // RFC 1191 6.6 / RFC 8201 5.6: discovery is not done on this
-            // path. The outstanding probe loses size-result eligibility
-            // (its reply publishes nothing and its loss narrows nothing)
-            // but stays correlatable until its reply deadline, so a PTB for
-            // it still lowers the shared estimate. Demand and the confirmed
-            // bound are kept.
+            // RFC 1191 6.6 / RFC 8201 5.6: discovery is not done on this path.
             probe.eligible = false;
         }
         let value = snapshot.administrative_estimate();
@@ -419,10 +342,7 @@ impl Host {
         Ok(snapshot.ip_packet_budget()?.min(floor))
     }
 
-    /// The connectionless effective size for a datagram that leaves over
-    /// `snapshot`'s path but does not follow the direct route the adjunct
-    /// probes (a source-routed one): min(shared ordinary budget,
-    /// connectionless initial), never raised by a Host-confirmed bound.
+    /// The connectionless effective size for a datagram that leaves over `snapshot`'s path but does not follow the direct route the adjunct probes (a source-routed one): min(shared ordinary budget, connectionless initial), never raised by a Host-confirmed bound.
     pub(crate) fn connectionless_unconfirmed_size(
         &self,
         snapshot: PathSnapshot,
@@ -539,12 +459,7 @@ impl Host {
             .min()
     }
 
-    /// Drop the state of paths that are no longer valid incarnations, take
-    /// in each path's administrative estimate and count every probe whose
-    /// reply deadline passed as lost: RFC 4821 section 7.6.2 sets
-    /// search_high to the probe size minus one. Neither lowers E or any
-    /// shared value. An armed administrative target that cannot be probed
-    /// at `now` records the precondition blocking it.
+    /// Drop the state of paths that are no longer valid incarnations, take in each path's administrative estimate and count every probe whose reply deadline passed as lost: RFC 4821 section 7.6.2 sets search_high to the probe size minus one.
     // Deliver each tracked path's current snapshot (administrative estimate
     // and discovery policy) to its entry at once, without a time step.
     pub(crate) fn adjunct_observe(&mut self) {
@@ -690,10 +605,7 @@ impl Host {
                     .min(entry.admin.unwrap_or(u32::MAX)),
             ),
         };
-        // RFC 4821 section 7.3: each packetization layer MUST determine when
-        // probing has converged. Fragments carry their data in multiples of
-        // 8 octets (RFC 791 section 3.2, RFC 8200 section 4.5), so a range
-        // narrower than 8 octets cannot enlarge any fragment.
+        // RFC 4821 section 7.3: each packetization layer MUST determine when probing has converged.
         if high < low.saturating_add(8) {
             entry.search = Search::Converged(now);
             entry.not_before = now;
@@ -702,21 +614,13 @@ impl Host {
             self.adjunct.entries[index] = Some(entry);
             return Ok(None);
         }
-        // Halve the range (RFC 4821 section 7.3's binary search): a lost
-        // Echo costs one packet, never retransmitted data. Integer progress:
-        // low < size <= high. An armed administrative target is probed
-        // instead, within the same bounds (high carries the first hop, the
-        // value itself and negative evidence).
+        // Halve the range (RFC 4821 section 7.3's binary search): a lost Echo costs one packet, never retransmitted data.
         let size = match entry.admin_target {
             Some(target) => target.min(high),
             None => low + (high - low).div_ceil(2),
         };
         entry.search = Search::Active { low, high };
-        // The header H of the route the path selected (an SR route's
-        // Segment Routing Header included) is indivisible: a probe of
-        // `size` complete octets must hold it, the Echo header and the
-        // whole nonce, or it is not sent; it is never truncated, sent over
-        // another route or credited with data it cannot carry.
+        // The header H of the route the path selected (an SR route's Segment Routing Header included) is indivisible: a probe of `size` complete octets must hold it, the Echo header and the whole nonce, or it is not sent; it is never truncated, sent over another route or credited with data it cannot carry.
         let header = self.header_plan(snapshot.key())?.len;
         let Some(data_len) = (size as usize)
             .checked_sub(header + 8)
@@ -874,10 +778,7 @@ impl Host {
         Ok(Some(outcome))
     }
 
-    // The probe of `path` held for its neighbor's resolution, which ended
-    // (`resolved`) or is still waiting (None): due at once when resolved;
-    // after a failure counted unsent and retried after the probe timeout,
-    // as for other probes not sent. False when no entry holds a probe.
+    // The probe of `path` held for its neighbor's resolution, which ended (`resolved`) or is still waiting (None): due at once when resolved; after a failure counted unsent and retried after the probe timeout, as for other probes not sent.
     pub(crate) fn adjunct_settle(
         &mut self,
         path: ntcp_path::PathId,
@@ -923,12 +824,7 @@ impl Host {
         Ok(snapshot)
     }
 
-    /// An Echo Reply addressed to this Host: certified forward delivery when
-    /// it matches an outstanding, definitely submitted probe exactly (reply
-    /// addresses reversed, identifier, sequence and every data octet of the
-    /// nonce pattern) within its timeout on the probe's still-valid path
-    /// incarnation. A reply reassembled from fragments proves the same
-    /// forward delivery; its return path is not measured.
+    /// An Echo Reply addressed to this Host: certified forward delivery when it matches an outstanding, definitely submitted probe exactly (reply addresses reversed, identifier, sequence and every data octet of the nonce pattern) within its timeout on the probe's still-valid path incarnation.
     //= https://www.rfc-editor.org/rfc/rfc4821#section-10.3
     //= reason=IP fragmentation is a packetization layer under unmodified applications here (Host UDP Fragment mode, Echo Replies (a reply to an IPv4 source-routed Echo Request takes the reversed, policy-authorized return route, registers no adjunct demand and is never sized by an adjunct-confirmed bound, while IPv6 Echo Replies use only owner-configured routes)), and it relies on Path MTU sharing plus an adjunct: fragments are cut to E, bounded by the shared PathService ordinary budget, which correlated PTBs about fragments and probes lower for every client; the Host-owned ICMP Echo adjunct (crates/stacks/ntcp-host/src/adjunct.rs) probes each path with fragmentation demand using unfragmented Echo Requests (DF on IPv4) carrying an unpredictable identifier, sequence and data nonce, sized by an RFC 4821 section 7.3 search between E (exclusive) and min(first-hop MTU, largest fragmented datagram). Only an exact, timely Echo Reply to a definitely submitted probe raises the path's confirmed lower bound and, under a learned ceiling below it, is offered to PathService::confirm_delivery (NotLarger on an unlearned path); silence and other errors lower only the search's upper bound, and a correlated PTB for a probe is an ordinary trusted decrease. Echo is used despite the preference for forward-only methods because every host implements the responder, the Host verifies its own nonce, and an exact reply proves forward delivery of the unfragmented request; a reply reassembled from fragments proves the same, so the return path limits the result only where the responder cannot deliver its reply at all (the search then stops lower, which is safe). Host tests cover the converging search, silence, forged, stale, mismatched and reassembled replies, a PTB for a probe and publication only under PathService rules; the integration/rfc_host fragment case raises IPv4 E only after a real Echo Reply and draws a real router PTB for a probe above 1280, and adjunct-silence shows that unanswered probes lower nothing.
     //# To support IP fragmentation as a Packetization Layer under an unmodified application, an implementation SHOULD rely on the Path MTU sharing described in Section 5.2 plus an adjunct protocol to probe the Path MTU. There are a number of protocols that might be used for the purpose, such as ICMP ECHO and ECHO REPLY, or "traceroute" style UDP datagrams that trigger ICMP messages. Use of ICMP ECHO and ECHO REPLY will probe both forward and return paths, so the sender will only be able to take advantage of the minimum of the two. Other methods that probe only the forward path are preferred if available.
@@ -1027,11 +923,7 @@ impl Host {
         })
     }
 
-    /// An ICMP error whose quote is an unfragmented Echo Request: matched
-    /// against outstanding probes by addresses, the quoted packet length
-    /// (or RFC 1191 section 5's inflated reading from a legacy IPv4 router),
-    /// identifier and sequence. None when it quotes no probe. `message` is
-    /// the error's ICMP message, the payload of its processed datagram.
+    /// An ICMP error whose quote is an unfragmented Echo Request: matched against outstanding probes by addresses, the quoted packet length (or RFC 1191 section 5's inflated reading from a legacy IPv4 router), identifier and sequence.
     pub(crate) fn adjunct_error(
         &mut self,
         now: Instant,

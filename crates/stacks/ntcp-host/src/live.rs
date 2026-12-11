@@ -1,11 +1,4 @@
-//! The occupied slots of a fixed table, kept in ascending order, so that
-//! passes made on every service call visit live entries rather than the
-//! configured capacity.
-//!
-//! Backed by a 3-level 64-ary bitmap (`words` -> `summary` -> `root`):
-//! `insert`, `remove`, `contains`, `len`, and `next` are O(1) with zero
-//! `memmove` and zero allocation after `Live::new`, while `next` and `iter`
-//! preserve exact ascending slot order.
+//! The occupied slots of a fixed table, kept in ascending order, so that passes made on every service call visit live entries rather than the configured capacity.
 
 use crate::Error;
 use alloc::vec::Vec;

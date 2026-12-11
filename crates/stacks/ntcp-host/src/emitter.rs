@@ -1,32 +1,4 @@
-//! The Host datagram emitter: one transaction that sends a complete datagram
-//! the Host originates (a UDP datagram or an ICMP message) unfragmented or
-//! as source fragments, with per-fragment submission evidence.
-//!
-//! RFC 4821 section 8 recommends that IPv4 hosts mimic IPv6: datagrams
-//! larger than the effective Path MTU are fragmented in the host, even when
-//! smaller than the first-hop MTU, and DF is set on the fragments (RFC 4821
-//! 4821-062/155). Every IPv4 fragment therefore carries DF, except on a
-//! route or path whose owner disabled discovery: there the IP layer leaves
-//! DF clear on every packet whatever the upper layer requests (RFC 1191
-//! section 6.6, the user's recorded disposition for administratively
-//! flagged routes), source fragments and whole datagrams alike, each whole
-//! DF-clear datagram with its own leased Identification. Every IPv6
-//! fragment repeats the unfragmentable part, the base header and on an SR
-//! route its Segment Routing Header, before the Fragment header and the
-//! fragment data (RFC 8200 section 4.5); fragment zero carries the complete
-//! upper-layer header. The upper-layer checksum, computed once over the
-//! complete datagram with the final destination, stays valid. IPv6 atomic
-//! fragments are never originated (RFC 8021): a datagram that fits is sent
-//! unfragmented. TCP never enters this emitter.
-//!
-//! The transaction reserves every local resource before the first fragment
-//! (the identifier lease and one independently sealable ledger ticket per
-//! fragment), submits fragments in order, revalidating the path authority
-//! for each, and stops at the first uncertain or certainly unsuccessful
-//! backend outcome. Fragments that were submitted or possibly submitted are
-//! sealed one by one; only the unattempted suffix is cancelled. A sent
-//! prefix is never reported as unsent, and a whole retry is a new datagram
-//! with a new identifier.
+//! The Host datagram emitter: one transaction that sends a complete datagram the Host originates (a UDP datagram or an ICMP message) unfragmented or as source fragments, with per-fragment submission evidence.
 
 use core::net::{IpAddr, Ipv6Addr};
 
@@ -48,10 +20,7 @@ pub const IPV6_PEER_REASSEMBLY: u32 = 1500;
 /// Configuration of the datagram emitter.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct DatagramLimits {
-    /// Most fragments one datagram may use. Each holds one ledger ticket
-    /// for the duration of a transaction (`managed_udp_limits` adds them to
-    /// the concurrent attempts); a datagram that would need more is refused
-    /// as too big. Zero sends nothing fragmented.
+    /// Most fragments one datagram may use.
     pub max_fragments: usize,
     /// The identifier allocator's storage and maximum datagram lifetime.
     pub identifiers: IdentifierLimits,
@@ -67,11 +36,7 @@ pub struct DatagramLimits {
     pub adjunct: crate::AdjunctLimits,
 }
 
-/// Initial effective PMTU used to size fragments for connectionless senders
-/// (RFC 4821 section 7.2), separate from TCP's search and from shared learned
-/// ceilings: it is never written into shared state and never lowers another
-/// client's budget. Fragment size = min(shared ordinary budget, max(initial,
-/// the adjunct's confirmed lower bound for the path)).
+/// Initial effective PMTU used to size fragments for connectionless senders (RFC 4821 section 7.2), separate from TCP's search and from shared learned ceilings: it is never written into shared state and never lowers another client's budget.
 //= https://www.rfc-editor.org/rfc/rfc4821#section-10.3
 //= reason=The Host has a separate Host-wide control for the connectionless initial eff_pmtu, DatagramLimits::connectionless (ConnectionlessSizing, crates/stacks/ntcp-host/src/emitter.rs), distinct from TCP's PLPMTUD configuration: by default RFC 4821 section 7.2's suggested 1024 octets for IPv4 and the 1280-octet IPv6 minimum link MTU, validated when the Host is created. Until the Echo adjunct confirms a larger size, Host UDP Fragment mode and Echo Replies (a reply to an IPv4 source-routed Echo Request takes the reversed, policy-authorized return route, registers no adjunct demand and is never sized by an adjunct-confirmed bound, while IPv6 Echo Replies use only owner-configured routes) cut fragments to min(shared ordinary budget, initial value), even below a 1500 first hop, and the initial value is never written into shared state or lowers another client's budget. Host tests assert the 1024/1280 effective size and fragments within it under a 1500 budget; the integration/rfc_host fragment case captures 1020-octet IPv4 and 1280-octet IPv6 reply fragments before any probe.
 //# Since connectionless protocols might not keep enough state to effectively diagnose MTU black holes, it would be more robust to err on the side of using too small of an initial MTU (e.g., 1 kByte or less) prior to probing a path to measure the MTU. For this reason, implementations that use IP fragmentation SHOULD use an initial eff_pmtu, which is selected as described in Section 7.2, except using a separate global control for the default initial eff_mtu for connectionless protocols.
@@ -124,11 +89,7 @@ pub enum UdpSendMode {
     Probe,
 }
 
-/// Mode and the peer reassembly capability, in complete reconstructed IP
-/// octets, that the application knows from explicit application, protocol or
-/// deployment knowledge. Receiving a large datagram from the peer is not such
-/// knowledge. None assumes only the receiver guarantee: IPv4 576 (RFC 1122
-/// sections 3.3.2 and 3.3.3), IPv6 1500 (RFC 8200 section 5).
+/// Mode and the peer reassembly capability, in complete reconstructed IP octets, that the application knows from explicit application, protocol or deployment knowledge.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct UdpSend {
     pub mode: UdpSendMode,
@@ -144,37 +105,18 @@ impl Default for UdpSend {
     }
 }
 
-/// What a flow may send to one destination now, and how
-/// `udp_send_datagram` will send each payload size under `send`.
-///
-/// Fragment mode's rule, which `fragments` and `buffer_len` state exactly:
-/// a payload within `effective_payload` goes whole; a larger one within
-/// `fragmentable_payload` is cut into fragments of `effective_size`; a
-/// payload that cannot be fragmented but is within `unfragmented_payload`
-/// goes whole (Fragment mode is never stricter than Refuse mode); anything
-/// larger is refused.
+/// What a flow may send to one destination now, and how `udp_send_datagram` will send each payload size under `send`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct UdpDatagramLimits {
     pub path: crate::UdpPathLimits,
     pub send: UdpSend,
-    /// Largest UDP payload one unfragmented datagram carries under the
-    /// shared ordinary budget (`path.max_payload`). This is the limit Refuse
-    /// mode and `udp_send` enforce; in Fragment mode a payload below it but
-    /// above `effective_payload` is still fragmented when the peer guarantee
-    /// allows it.
+    /// Largest UDP payload one unfragmented datagram carries under the shared ordinary budget (`path.max_payload`).
     pub unfragmented_payload: usize,
-    /// The flow's connectionless effective size (complete IP octets):
-    /// min(shared ordinary budget, the flow's probe upper bound,
-    /// max(connectionless initial PMTU, the adjunct's confirmed lower bound,
-    /// the flow's confirmed probe size)). Fragments are cut to it (RFC 4821
-    /// sections 7.2, 8, 9 and 10.3).
+    /// The flow's connectionless effective size (complete IP octets): min(shared ordinary budget, the flow's probe upper bound, max(connectionless initial PMTU, the adjunct's confirmed lower bound, the flow's confirmed probe size)).
     pub effective_size: u32,
     /// Largest UDP payload whose datagram fits `effective_size` whole.
     pub effective_payload: usize,
-    /// Largest UDP payload Fragment mode fragments: bounded by the peer
-    /// guarantee in force, `max_fragments` and the family's datagram size.
-    /// At or below `effective_payload` when nothing can be fragmented (and
-    /// zero outside Fragment mode).
+    /// Largest UDP payload Fragment mode fragments: bounded by the peer guarantee in force, `max_fragments` and the family's datagram size.
     pub fragmentable_payload: usize,
     /// Largest UDP payload this mode accepts: in Fragment mode the larger of
     /// `fragmentable_payload` and `unfragmented_payload`, the first-hop
@@ -211,10 +153,7 @@ impl UdpDatagramLimits {
     }
 }
 
-/// The record of a Probe-mode submission. It proves no delivery and writes
-/// no shared state (RFC 4821 section 9). A definite submission carries the
-/// one receipt its application reports the outcome with
-/// (`Host::udp_report_probe`); an uncertain one carries none.
+/// The record of a Probe-mode submission.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ProbeRecord {
     /// False when the backend outcome was unknown.
@@ -306,13 +245,7 @@ pub struct ConnectedGsoGrant {
     pub receipt: ntcp::PhysicalReceipt,
 }
 
-/// Write the outer IP header of an unfragmentable TCP GSO/TSO aggregate into
-/// `space` in one pass.
-///
-/// For IPv4, writes an optionless 20-byte header with `DF = 1`, `ip_id = 0`,
-/// and a zeroed header checksum (`[0, 0]`) per HW TSO / IP checksum offload
-/// convention without computing a throwaway software checksum. For IPv6,
-/// writes the 40-byte base header via [`ntcp_ip6::write_plain_tcp_header`].
+/// Write the outer IP header of an unfragmentable TCP GSO/TSO aggregate into `space` in one pass.
 #[inline]
 pub fn write_tcp_gso_ip_header(
     space: &mut [u8],
@@ -349,10 +282,7 @@ pub fn write_tcp_gso_ip_header(
     }
 }
 
-/// Encode the outer IP header (zeroed IPv4 checksum for HW TSO offload, or
-/// 40-byte IPv6 base header) and zero-checksum TCP aggregate header for `view`
-/// into `buf[link_header..]` in one pass. Returns the encoded IP + TCP header
-/// length (`resident_ip_len`).
+/// Encode the outer IP header (zeroed IPv4 checksum for HW TSO offload, or 40-byte IPv6 base header) and zero-checksum TCP aggregate header for `view` into `buf[link_header..]` in one pass.
 #[inline]
 pub fn encode_tcp_gso_header(
     buf: &mut [u8],
@@ -600,12 +530,7 @@ impl Host {
         })
     }
 
-    /// Send `plan`'s datagram. Unfragmented: the complete packet is already
-    /// encoded in `packet[..len]` by the caller and `evidence(0)` describes
-    /// it. Fragmented: the transport bytes (checksummed over the complete
-    /// datagram) are at `packet[size..size + data_len]`; each fragment is
-    /// built in `packet[..size]`. `evidence` yields each piece's record, or
-    /// None for messages the ledger does not track (Host ICMP output).
+    /// Send `plan`'s datagram.
     //= https://www.rfc-editor.org/rfc/rfc4821#section-4
     //= reason=Host fragmentation mimics IPv6 and happens only in the host: Host UDP datagrams in Fragment mode and the Host's Echo Replies (a reply to an IPv4 source-routed Echo Request takes the reversed, policy-authorized return route, registers no adjunct demand and is never sized by an adjunct-confirmed bound, while IPv6 Echo Replies use only owner-configured routes) leave through one datagram emitter (Host::transmit, crates/stacks/ntcp-host/src/emitter.rs) that cuts an IPv4 datagram larger than the connectionless effective size with ntcp_ip::Fragmenter, which sets DF on every fragment, just as it cuts IPv6 (every fragment repeats the unfragmentable part, the base header and on an owner-configured Segment Routing route its Segment Routing Header, before the Fragment header, and the first fragment holds the complete upper-layer header); the atomic IPv4 encoder (encode_present) sets DF on every unfragmented packet, and TCP never enters source fragmentation. Host tests assert DF on every IPv4 fragment and packet of a fragmented send, the tun_echo IPv4 path asserts DF on TCP packets and PLPMTUD probes, and the integration/rfc_host fragment, fragment-ptb and adjunct-silence cases check DF on every captured IPv4 fragment and probe. User disposition of the SHOULD (recorded): an application that sets IP_MTU_DISCOVER=IP_PMTUDISC_DONT on a native socket gets its ordinary IPv4 TCP output without DF, an application-requested exception; every such packet carries an Identification leased from the Host allocator for its (source, destination, TCP) tuple, the RFC 6864 ceiling holds the packet instead of reusing a value, its PLPMTUD probes keep DF and TCP is never source-fragmented (ntcp-socket tests managed_dont_leases_identifiers_keeps_df_on_probes_and_holds_at_the_ceiling and dont_packets_are_identified_from_startup). User disposition for administratively flagged routes (recorded decision B): on an IPv4 route or path whose owner disabled discovery (RFC 1191 section 6.6, which RFC 4821 does not update) every packet of TCP, Host::udp_send, Host::udp_send_datagram and Echo replies, Host source fragments included, leaves DF clear with a leased Identification and a recomputed header checksum under the RFC 1122 section 3.3.3 sending limit, and no probe is sent there; fragments on enabled routes keep DF (ntcp-host tests disabled_ipv4_route_clears_df_on_udp_datagrams_and_source_fragments, disabling_one_ipv4_route_leaves_a_neighbor_route_keeping_df_on_fragments and disabled_ipv4_route_clears_df_on_whole_udp_send_datagrams).
     //# All hosts SHOULD use IPv4 fragmentation in a mode that mimics IPv6 functionality. All fragmentation SHOULD be done on the host, and all IPv4 packets, including fragments, SHOULD have the DF bit set such that they will not be fragmented (again) in the network. See Section 8.
@@ -800,17 +725,7 @@ impl Host {
         Ok(report)
     }
 
-    /// Clear DF on one atomically encoded IPv4 packet (DF set,
-    /// Identification 0) and give it an Identification leased for its
-    /// (source, final destination, protocol) tuple, recomputing the header
-    /// checksum. The final destination is the one that reassembles it: the
-    /// last address of a source route in its options, otherwise the header
-    /// destination (`ntcp_ip::final_destination`), the same tuple a
-    /// fragmented datagram to it leases from. A leased 0 is passed over: every atomic datagram of this
-    /// stack carries 0, and a middlebox that clears their DF would make
-    /// them collide with this one (it stays leased and is never sent).
-    /// Backpressure (the RFC 6864 ceiling) leaves the packet unchanged: the
-    /// caller holds it, never reusing a value.
+    /// Clear DF on one atomically encoded IPv4 packet (DF set, Identification 0) and give it an Identification leased for its (source, final destination, protocol) tuple, recomputing the header checksum.
     pub fn lease_df_clear(
         &mut self,
         now: Instant,
@@ -838,18 +753,7 @@ impl Host {
         Ok(identification)
     }
 
-    /// The inverse of `lease_df_clear` for a held packet whose final bytes
-    /// must no longer leave DF clear: an embedding rewrote it for a
-    /// DF-clear submission that did not happen (the backend would block),
-    /// and before its retry the owner re-enabled discovery on its path
-    /// while its connection does not ask for IP_PMTUDISC_DONT. When the
-    /// packet is a whole IPv4 datagram (MF clear, offset 0) with DF clear,
-    /// this restores the atomic header the encoder produced (DF set,
-    /// Identification 0, header checksum recomputed) and returns true; the
-    /// unused leased Identification stays leased and is never reissued
-    /// early. Its submission then proves size like any DF-set packet.
-    /// Anything else (IPv6, DF already set, a fragment, a short buffer) is
-    /// left unchanged and returns false.
+    /// The inverse of `lease_df_clear` for a held packet whose final bytes must no longer leave DF clear: an embedding rewrote it for a DF-clear submission that did not happen (the backend would block), and before its retry the owner re-enabled discovery on its path while its connection does not ask for IP_PMTUDISC_DONT.
     pub fn restore_atomic_header(ip: &mut [u8]) -> bool {
         if ip.len() < ntcp_ip::IPV4_HEADER
             || ip[0] >> 4 != 4

@@ -1,9 +1,4 @@
-// The Host's IPv4 neighbor backend: ARP (RFC 826) resolution of IPv4 next
-// hops on neighbor ports. Every IPv4 neighbor access of the Host goes
-// through the `Ipv4NeighborTable` calls, served by the Host's own cache
-// (`Limits::ipv4_neighbors`; the default, nothing, registers no link) or by
-// a table the embedding installs, such as one port's table shared by the
-// Hosts of its queues.
+// The Host's IPv4 neighbor backend: ARP (RFC 826) resolution of IPv4 next hops on neighbor ports.
 use alloc::boxed::Box;
 use core::any::Any;
 use core::cell::Cell;
@@ -43,11 +38,7 @@ impl CachedNeighbor {
     }
 }
 
-/// The IPv4 neighbor (ARP) state behind a Host's neighbor calls
-/// (`Host::set_ipv4_neighbor_table`). Times are the Host's caller time; a
-/// table clamps them never to move backwards. Every call is made by the
-/// Host's owner, so a table shared beyond one Host synchronizes itself.
-/// The embedding reaches its own table type again through `Any`.
+/// The IPv4 neighbor (ARP) state behind a Host's neighbor calls (`Host::set_ipv4_neighbor_table`).
 pub trait Ipv4NeighborTable: Any + Send {
     /// Whether `link`'s IPv4 next hops are resolved here.
     fn has_link(&self, link: LinkId) -> bool;
@@ -128,14 +119,7 @@ pub trait Ipv4NeighborTable: Any + Send {
     fn entry(&self, _link: LinkId, _address: Ipv4Addr) -> Option<(ArpState, Option<[u8; 6]>)> {
         None
     }
-    /// A cached resolution that can satisfy an output immediately without
-    /// entering the normal resolution or hold path.
-    ///
-    /// Contract: while a valid mapping for `(link, address)` at `now` is
-    /// locally available, implementations must return the exact MAC that
-    /// `resolve` would return without mutating neighbor state, and `None`
-    /// otherwise (on a miss, expired or invalid entry, or unknown/foreign
-    /// link). Returning `None` falls back to `resolve`.
+    /// A cached resolution that can satisfy an output immediately without entering the normal resolution or hold path.
     fn cached_resolution(&self, _link: LinkId, _address: Ipv4Addr, _now: Instant) -> Option<[u8; 6]> {
         None
     }
@@ -163,12 +147,7 @@ pub trait Ipv4NeighborTable: Any + Send {
         *destination = cached.mac;
         Some(cached.needs_confirmation)
     }
-    /// The neighbour-state generation (`ArpCache::neighbor_generation`):
-    /// it changes whenever a REACHABLE or PERMANENT entry leaves that
-    /// state, changes its MAC or is removed. While it is unchanged, a MAC
-    /// `connected` returned is what `resolve` returns, and the Host sends a
-    /// connection's output to it without calling `resolve`. None (the
-    /// default): every output resolves.
+    /// The neighbour-state generation (`ArpCache::neighbor_generation`): it changes whenever a REACHABLE or PERMANENT entry leaves that state, changes its MAC or is removed.
     fn generation(&self) -> Option<u64> {
         None
     }

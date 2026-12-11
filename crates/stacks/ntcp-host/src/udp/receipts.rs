@@ -1,47 +1,4 @@
-//! Probe-outcome reporting for Host UDP flows (RFC 4821 section 9: an
-//! application implementing PLPMTUD informs the stack about each probe's
-//! outcome as described in section 7.6).
-//!
-//! Receipts. A definite Probe-mode submission yields exactly one opaque
-//! `ProbeReceipt`, bound to state the Host retains: the Host instance, the
-//! flow slot and generation, the path incarnation and key, its negative and
-//! discovery-policy revisions, the exact size and the submission time. The
-//! capacity is reserved before the submission (`UdpLimits::probe_receipts`
-//! per flow); an uncertain or failed submission issues none. A receipt is
-//! usable until the Host's feedback horizon (twice the configured MSL) after
-//! its submission: the probe and any answer to it are gone from the network
-//! by then, so a later report cannot describe that probe, and the same
-//! horizon already bounds ICMP correlation of the submission. Expired and
-//! stale receipts (the flow sends on another path incarnation, or a
-//! decrease or discovery-policy change followed the submission) are
-//! reclaimed when the flow next reserves one, so unreported receipts never
-//! exhaust a flow.
-//!
-//! Outcomes. `Host::udp_report_probe` consumes a valid receipt exactly once
-//! and changes only that flow's own bounds for the path (RFC 4821 section
-//! 7.6): Success raises its confirmed size (search_low and eff_pmtu);
-//! IsolatedLoss sets its upper bound (search_high) to the probe size minus
-//! one, never below the family minimum; TimeoutFailure infers no isolation
-//! (the application owns its congestion response and recovery) and
-//! suppresses the flow's Probe-mode sends at or above that size until the
-//! failed probe's receipt would have expired (section 7.6.3 asks for a
-//! longer interval after a timeout failure; without a round-trip sample for
-//! the flow the Host's only bound on that failure's network consequences is
-//! the feedback horizon); Inconclusive preserves every bound and permits a
-//! same-sized retry (section 7.6.2). The bounds size the flow's fragments
-//! and are reported by `udp_datagram_limits`. Silence and losses never
-//! lower shared state: shared decreases come only from correlated PTBs and
-//! administrative restrictions.
-//!
-//! Shared publication (RFC 4821 section 11: an untrusted packetization
-//! protocol should not write shared state). Only a Success reported with
-//! the flow's owner-granted `UdpSharedWriter` is additionally offered to
-//! `PathService::confirm_delivery_as` under its incarnation, negative
-//! revision, hold and first-hop rules, recorded as owner-trusted
-//! application evidence. The local effect and the shared attempt are
-//! reported separately: an invalid receipt or capability changes nothing;
-//! a valid one always applies its local effect, and a shared refusal never
-//! undoes it.
+//! Probe-outcome reporting for Host UDP flows (RFC 4821 section 9: an application implementing PLPMTUD informs the stack about each probe's outcome as described in section 7.6).
 
 use super::{Flow, Udp, UdpFlowId};
 use crate::{Administration, Error, Host};
@@ -328,15 +285,7 @@ impl Host {
         Ok(())
     }
 
-    /// Report the outcome of the probe `receipt` names (RFC 4821 sections 7.6
-    /// and 9), consuming it. Everything is checked before anything changes:
-    /// the receipt must have been issued by this Host to this live flow
-    /// generation, unaltered and unreported, before its expiry, while the
-    /// flow still sends on the probe's path incarnation under the negative
-    /// and discovery-policy revisions it was sized against; `writer`, when
-    /// presented, must be the flow's current grant. The outcome then
-    /// changes only this flow's bounds; a Success with `writer` is also
-    /// offered to the shared estimate, reported separately in `shared`.
+    /// Report the outcome of the probe `receipt` names (RFC 4821 sections 7.6 and 9), consuming it.
     //= https://www.rfc-editor.org/rfc/rfc4821#section-2
     //= reason=PathService is the IP-layer path information cache shared by the Host's packetization protocols. TCP runs its own PLPMTUD, reads the cache through Host::service_changes budget application and updates it with correlated PTBs and with probe-confirmed sizes (a definitely submitted, unfragmented probe selected after the hold whose span the peer acknowledged, published through PathService::confirm_delivery). A correlated TCP report about the connection's current path at or above its proven delivery lowers the cache at once when lower and otherwise restarts its hold; one below proven delivery is deferred whatever the connection's loss-inferred estimate and changes nothing shared until that exact report's quoted-data timeout applies it, when the larger of the Host estimate and the report's own policy-derived size is published; cumulative progress past the quoted data refutes it. The report's derived size never depends on the connection's estimate: a legacy IPv4 report without a Next-Hop MTU is corrected against the Host's shared path estimate, RFC 1191 section 5's current PMTU estimate, never the connection's estimate. Loss-inferred decreases stay connection-local. Host UDP flows read MMS_S and the payload limit (Host::udp_path_limits, Host::udp_path_change), and their source fragments are sized from the shared ordinary budget; they lower the cache only through correlated PTBs quoting their datagrams or fragments. The Host-owned ICMP Echo adjunct is a Host-trusted writer: the forward delivery an exact, timely Echo Reply certifies for a definitely submitted, unfragmented probe is offered to PathService::confirm_delivery under its revision, hold and first-hop rules (4821-183). T13's Probe mode (Host::udp_send_datagram with UdpSendMode::Probe) lets a datagram application send its own probes above the estimate up to the first-hop MTU, unfragmented with IPv4 DF; a probe submission writes nothing shared. Host::udp_report_probe takes the application's outcome for each definitely submitted probe (4821-160): an ordinary flow's report changes only its own search state, whose bounds size that flow's fragments, and an application updates the shared cache only with authority granted by the Host owner (4821-195): a Success reported with the owner-granted, flow-scoped UdpSharedWriter is offered to PathService::confirm_delivery_as under the same revision, hold and first-hop rules and recorded as owner-trusted application evidence. The integration/rfc_host probe-report case reports outcomes observed by a real receiver (4821-160). Each packetization protocol therefore has its own PLPMTUD and the means to access and update the shared cache: TCP directly, a datagram application through Host UDP Probe mode and Host::udp_report_probe (shared writes only with the owner's grant) and the Host's IP fragmentation through its Echo adjunct; dual-family Host tests in crates/stacks/ntcp-host/src/tests/probe_receipts.rs show an ordinary flow's report changing only its own bounds and an owner-granted Success reaching PathService with its separately reported result.
     //# Most of the difficulty in implementing PLPMTUD arises because it needs to be implemented in several different places within a single node. In general, each Packetization Protocol needs to have its own implementation of PLPMTUD. Furthermore, the natural mechanism to share Path MTU information between concurrent or subsequent connections is a path information cache in the IP layer. The various Packetization Protocols need to have the means to access and update the shared cache in the IP layer. This memo describes PLPMTUD in terms of its primary subsystems without fully describing how they are assembled into a complete implementation.

@@ -1,8 +1,4 @@
-// The Host side of Neighbor Discovery: ND-capable Ethernet port
-// registration, configured addresses under Duplicate Address Detection, ND
-// ingress ahead of ordinary destination admission, control output and
-// caller-time service (`neighbor` holds the state). The same calls resolve
-// the IPv4 next hops of a neighbor port by ARP (`arp` holds that state).
+// The Host side of Neighbor Discovery: ND-capable Ethernet port registration, configured addresses under Duplicate Address Detection, ND ingress ahead of ordinary destination admission, control output and caller-time service (`neighbor` holds the state).
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use ntcp::{Instant, IpMetadata};
 use ntcp_icmp::{
@@ -28,11 +24,7 @@ const SOLICITATION: u8 = 135;
 const ADVERTISEMENT: u8 = 136;
 const REDIRECT: u8 = 137;
 
-/// One neighbor control packet written by `Host::neighbor_output`: `len`
-/// octets for `link`, carried in an Ethernet frame of type `ethertype` to
-/// `destination`: a complete IPv6 ND packet (to a 33:33 group or a resolved
-/// neighbor), or an ARP body (broadcast, or unicast to the station it
-/// answers or probes). Its ticket completes it.
+/// One neighbor control packet written by `Host::neighbor_output`: `len` octets for `link`, carried in an Ethernet frame of type `ethertype` to `destination`: a complete IPv6 ND packet (to a 33:33 group or a resolved neighbor), or an ARP body (broadcast, or unicast to the station it answers or probes).
 #[must_use = "an uncompleted ND transmission is polled again"]
 #[derive(Debug, Eq, PartialEq)]
 pub struct NeighborTransmit {
@@ -73,10 +65,7 @@ pub struct NeighborReport {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NeighborHop {
     Resolved([u8; 6]),
-    /// Address resolution is pending. The attempt is held, not transmitted:
-    /// the embedding keeps it blocked (`BackendOutcome::WouldBlock`), so
-    /// nothing is committed, charged or trained, until `neighbor_wake`
-    /// releases it.
+    /// Address resolution is pending.
     Held,
 }
 
@@ -90,10 +79,7 @@ pub enum NeighborWake {
         owner: Owner,
         attempt: TransmitAttempt,
     },
-    /// Resolution failed (RFC 4861 section 7.2.2; for an IPv4 next hop,
-    /// ARP's requests went unanswered): the owner's advice is
-    /// Address Unreachable, which RFC 4443 classes as a soft error; the
-    /// attempt was never transmitted.
+    /// Resolution failed (RFC 4861 section 7.2.2; for an IPv4 next hop, ARP's requests went unanswered): the owner's advice is Address Unreachable, which RFC 4443 classes as a soft error; the attempt was never transmitted.
     Unreachable {
         owner: Owner,
         attempt: TransmitAttempt,
@@ -123,15 +109,7 @@ fn v6(address: IpAddr) -> Option<Ipv6Addr> {
 }
 
 impl Host {
-    /// Register a neighbor Ethernet port: its next hops are resolved by this
-    /// Host (`Forwarding::IpNextHop`), its addresses are configured through
-    /// `add_neighbor_address`, and its ReachableTime is drawn from the
-    /// Host's entropy, which must be set. IPv6 next hops are resolved by
-    /// Neighbor Discovery, whose addresses stay tentative until Duplicate
-    /// Address Detection completes (`Limits::neighbors` storage). When the
-    /// port receives IPv4 and `Limits::ipv4_neighbors` provides storage, its
-    /// IPv4 next hops are resolved by ARP; such a port that does not
-    /// receive IPv6 takes no Neighbor Discovery storage.
+    /// Register a neighbor Ethernet port: its next hops are resolved by this Host (`Forwarding::IpNextHop`), its addresses are configured through `add_neighbor_address`, and its ReachableTime is drawn from the Host's entropy, which must be set.
     pub fn register_neighbor_port(
         &mut self,
         interface: InterfaceKey,
@@ -175,14 +153,7 @@ impl Host {
         Ok(context)
     }
 
-    /// Configure `address` on a neighbor port. An IPv6 address is tentative
-    /// (no ordinary traffic leaves from it and none is received for it)
-    /// until DAD, which starts once `neighbor_membership_ready` states its
-    /// groups are joined, completes in `service_neighbors`; with
-    /// DupAddrDetectTransmits 0 it is published at once. An IPv4 address on
-    /// a port that resolves IPv4 by ARP is published at once (no conflict
-    /// detection): ARP answers requests for it, and the port's first one is
-    /// the source of its requests.
+    /// Configure `address` on a neighbor port.
     pub fn add_neighbor_address(
         &mut self,
         link: LinkId,
@@ -226,10 +197,7 @@ impl Host {
         Ok(AddressState::Assigned)
     }
 
-    /// Configure a permanent mapping for an IPv4 neighbor on a port that
-    /// resolves IPv4 by ARP: it never expires and what ARP learns never
-    /// replaces it. Neighbor Discovery keeps no such entries (`Unsupported`
-    /// for an IPv6 neighbor).
+    /// Configure a permanent mapping for an IPv4 neighbor on a port that resolves IPv4 by ARP: it never expires and what ARP learns never replaces it.
     pub fn add_static_neighbor(
         &mut self,
         link: LinkId,
@@ -250,11 +218,7 @@ impl Host {
         Ok(())
     }
 
-    /// Resolve the IPv4 next hops of neighbor ports through `table` instead
-    /// of this Host's own cache (`Limits::ipv4_neighbors`, then unused):
-    /// for example one Ethernet port's table, shared by the Hosts of its
-    /// queues. Every port registered afterwards that receives IPv4 resolves
-    /// it there. Refused (`InvalidContext`) once a link is registered.
+    /// Resolve the IPv4 next hops of neighbor ports through `table` instead of this Host's own cache (`Limits::ipv4_neighbors`, then unused): for example one Ethernet port's table, shared by the Hosts of its queues.
     pub fn set_ipv4_neighbor_table(
         &mut self,
         table: Box<dyn Ipv4NeighborTable>,
@@ -350,19 +314,7 @@ impl Host {
         report
     }
 
-    /// The Ethernet next hop of `context`'s output attempt, held for
-    /// `owner` on a neighbor port: its next hop's cached mapping (the first
-    /// use of a STALE one starts DELAY; STALE, DELAY and PROBE never block
-    /// output), or Held while it is resolved, by Neighbor Discovery for an
-    /// IPv6 next hop and by ARP for an IPv4 one (`Unsupported` on a port
-    /// that does not resolve the family). Exhausted neighbor or pending
-    /// storage is backpressure (`Error::Capacity`) that leaves no entry
-    /// behind. A TCP owner keeps the address it found while the entry is
-    /// REACHABLE or PERMANENT and uses it until that entry changes, without
-    /// resolving again and so without refreshing the entry's use time, as
-    /// Linux's neigh_output sends to a NUD_CONNECTED entry; an IPv4 table
-    /// installed with `set_ipv4_neighbor_table` takes part when it reports
-    /// a generation (`Ipv4NeighborTable::generation`).
+    /// The Ethernet next hop of `context`'s output attempt, held for `owner` on a neighbor port: its next hop's cached mapping (the first use of a STALE one starts DELAY; STALE, DELAY and PROBE never block output), or Held while it is resolved, by Neighbor Discovery for an IPv6 next hop and by ARP for an IPv4 one (`Unsupported` on a port that does not resolve the family).
     //= https://www.rfc-editor.org/rfc/rfc8201#section-3
     //= reason=No same-link bypass: PathService::select resolves an on-link route's next hop to the destination itself and keys, estimates and correlates that path exactly as a gateway path, so on-link destinations get the same shared estimate, Packet Too Big processing and PLPMTUD; the Host resolves the next hop by bounded host Neighbor Discovery (Host::resolve_neighbor holds output until an NS/NA exchange maps it), which changes no Path MTU state. Host test on_link_route_resolves_by_neighbor_discovery_and_keeps_pmtud: an on-link route is resolved by NS/NA before the SYN leaves and a downstream PTB correlated with a definitely submitted data segment lowers the path estimate to 1280 while the 1500 first-hop fact stays; core wire test ipv6_same_prefix_proxy_wire_path_does_not_bypass_downstream_ptb: 1500-to-1280 feedback, bounded repair and real receiver progress for a same-/64 peer. Namespace evidence (T19, AC-22; integration/rfc_host nd-proxy cases): the native runtime selects a destination inside its /64 through its on-link route, and a Linux router answers its Neighbor Solicitation for that destination, which lies behind it, as an NDP proxy (proxy_ndp with ip -6 neigh add proxy); no native segment precedes the solicited proxy NA and every segment carries the router's MAC with the destination's IPv6 address. After the router's downstream link falls from 1500 to 1280 its kernel-generated PTB (MTU 1280, valid checksum, Icmp6OutPktTooBigs rising by the PTBs captured) quotes a captured native packet larger than 1280, the dropped range is repaired in packets of at most 1280 octets, complete bidirectional hashed streams reach EOF with the native runtime as client and as server, the 1500-octet first-hop MTU stays, and existing and new sockets report 1280 through IPV6_MTU. The black-hole variant (the router's outgoing PTBs dropped by an owned nft rule) still delivers the stream through connection-local PLPMTUD fallback without a shared-estimate change, and the gateway variant shows the same PTB processing through an io.gateway route resolved by NS/NA.
     //# Note that Path MTU Discovery must be performed even in cases where a node "thinks" a destination is attached to the same link as itself, as it might have a PMTU lower than the link MTU. In a situation such as when a neighboring router acts as proxy [ND] for some destination, the destination can appear to be directly connected, but it is in fact more than one hop away.
@@ -554,13 +506,7 @@ impl Host {
         })
     }
 
-    // The Ethernet destination of Host-originated ICMP output leaving
-    // through `key`, resolved as transport output is (RFC 4861 sections
-    // 7.2.2 and 7.3.3): None where the embedding resolves the next hop (a
-    // port that is not ND-capable), a cached mapping (the first use of a
-    // STALE one starts DELAY), or Held while it is resolved for `held`; an
-    // IPv4 next hop on a port that resolves IPv4 by ARP is resolved there.
-    // Exhausted neighbor or pending storage is `Error::Capacity`.
+    // The Ethernet destination of Host-originated ICMP output leaving through `key`, resolved as transport output is (RFC 4861 sections 7.2.2 and 7.3.3): None where the embedding resolves the next hop (a port that is not ND-capable), a cached mapping (the first use of a STALE one starts DELAY), or Held while it is resolved for `held`; an IPv4 next hop on a port that resolves IPv4 by ARP is resolved there.
     pub(crate) fn host_output_neighbor(
         &mut self,
         key: ntcp_path::PathKey,
@@ -583,12 +529,7 @@ impl Host {
         Ok(Some(self.neighbor_hop(key.link(), next_hop, now, held)?))
     }
 
-    // Held Host ICMP output whose resolution ended: a queued message is
-    // sent by the next `icmp_output` pass, or discarded and counted unsent
-    // when resolution failed or its entry disappeared (no ICMP error is
-    // originated about it); a held Echo adjunct probe is due again, or
-    // waits its retry timeout. The slot of a message or probe that is gone
-    // (displaced at a full queue, its path changed) is freed.
+    // Held Host ICMP output whose resolution ended: a queued message is sent by the next `icmp_output` pass, or discarded and counted unsent when resolution failed or its entry disappeared (no ICMP error is originated about it); a held Echo adjunct probe is due again, or waits its retry timeout.
     pub(crate) fn settle_held_icmp(&mut self, now: Instant) {
         for slot in 0..self.neighbors.pending_slots() {
             let Some((held, ended)) = self.neighbors.pending_at(slot) else {
@@ -630,14 +571,7 @@ impl Host {
         }
     }
 
-    /// ARP input: the body of an ARP frame (EtherType 0x0806; Ethernet
-    /// padding may follow it) received on a port that resolves IPv4 by ARP,
-    /// which the embedding addressed to this port's MAC or to broadcast.
-    /// It learns and confirms mappings, may release held output, and queues
-    /// the reply to a request for one of the port's IPv4 addresses for
-    /// `neighbor_output`. ARP is not IP, so it does not pass `receive`,
-    /// whose input is an IP packet: the embedding, which parses the
-    /// Ethernet header, routes it here by its EtherType.
+    /// ARP input: the body of an ARP frame (EtherType 0x0806; Ethernet padding may follow it) received on a port that resolves IPv4 by ARP, which the embedding addressed to this port's MAC or to broadcast.
     pub fn receive_arp(
         &mut self,
         context: IngressContext,
@@ -667,15 +601,7 @@ impl Host {
         self.ipv4_neighbors.table().counters()
     }
 
-    // ND ingress on an ND-capable port, before ordinary destination
-    // admission (a solicitation goes to a group, or to a tentative address
-    // this context does not yet own): `Received::Neighbor`, or a Redirect's
-    // outcome. None for anything that is not a Neighbor Solicitation,
-    // Advertisement or Redirect, which then takes the ordinary path. The Hop Limit is the arriving packet's; a message in a packet
-    // carrying a Fragment header, an atomic fragment included, is refused
-    // (RFC 6980 section 5). A later fragment cannot be recognized here, and
-    // its reassembly (to a unicast address this context owns) is refused
-    // at dispatch by the Fragment-header provenance it keeps.
+    // ND ingress on an ND-capable port, before ordinary destination admission (a solicitation goes to a group, or to a tentative address this context does not yet own): `Received::Neighbor`, or a Redirect's outcome.
     pub(crate) fn neighbor_receive(
         &mut self,
         context: IngressContext,
@@ -771,14 +697,7 @@ impl Host {
             })
     }
 
-    /// Write `link`'s next due neighbor control packet into `out`: ND
-    /// (answers, DAD probes, then resolution and unreachability
-    /// solicitations), then ARP (replies, then broadcast requests and
-    /// unicast probes). It is independent of data output and of other
-    /// ports: neither blocked data nor another port's blocked transmit path
-    /// holds it back. A solicitation or request counts, and its
-    /// RetransTimer spacing starts, only once `complete_neighbor_output`
-    /// reports it possibly or definitely submitted.
+    /// Write `link`'s next due neighbor control packet into `out`: ND (answers, DAD probes, then resolution and unreachability solicitations), then ARP (replies, then broadcast requests and unicast probes).
     pub fn neighbor_output(
         &mut self,
         link: LinkId,
@@ -879,17 +798,7 @@ impl Host {
         }))
     }
 
-    /// The backend's outcome for one ND control packet. `Submitted`
-    /// consumes a solicitation attempt and advances DAD. `Unknown` (it may
-    /// be on the wire) starts the RetransTimer spacing of every
-    /// solicitation and consumes a resolution or unreachability attempt,
-    /// but does not advance DAD; on a port that loops back multicast, the
-    /// DAD probe's own copy is then expected. `WouldBlock`, `Rejected` and
-    /// `NotSubmitted` (certainly unsent) consume nothing and leave the
-    /// solicitation due. An answer ends on any outcome except `WouldBlock`
-    /// and `Rejected`, which keep it for a retry. An ARP request is
-    /// consumed and spaced like a resolution solicitation, and an ARP reply
-    /// ends like an answer.
+    /// The backend's outcome for one ND control packet.
     pub fn complete_neighbor_output(
         &mut self,
         ticket: NeighborTicket,

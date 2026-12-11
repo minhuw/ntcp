@@ -1,13 +1,4 @@
-// Redirect reception for both families (never originated): validation of
-// the message against this Host's own forwarding authority and the traffic
-// it quotes (a live connection, or the submission evidence of a stateless
-// reply or datagram), then a bounded override beneath the administrative route
-// (`PathService::redirect`), whose installation invalidates the paths it
-// moves; `Host::service_changes` then brings every TCP binding and UDP flow
-// on them to the new first hop (RFC 1191 section 6.3: the packetization
-// layer learns of the possible PMTU change). Held output meets the
-// submission barrier, which refuses what the current path no longer
-// carries.
+// Redirect reception for both families (never originated): validation of the message against this Host's own forwarding authority and the traffic it quotes (a live connection, or the submission evidence of a stateless reply or datagram), then a bounded override beneath the administrative route (`PathService::redirect`), whose installation invalidates the paths it moves; `Host::service_changes` then brings every TCP binding and UDP flow on them to the new first hop (RFC 1191 section 6.3: the packetization layer learns of the possible PMTU change).
 use core::net::{IpAddr, Ipv6Addr};
 use ntcp::Instant;
 use ntcp_icmp::{Ipv6Redirect, Quote};
@@ -27,10 +18,7 @@ pub enum RedirectOutcome {
 /// Why a wire-valid Redirect changed nothing.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RedirectRejection {
-    /// No usable quote: an ICMPv6 Redirect without a Redirected Header
-    /// whose quote names a packet this Host sent. RFC 4861 section 8.1
-    /// does not require the option; this Host's policy accepts a Redirect
-    /// only for traffic it has on the redirected path.
+    /// No usable quote: an ICMPv6 Redirect without a Redirected Header whose quote names a packet this Host sent.
     NoEvidence,
     /// The quote names no live connection's addresses and ports and matches
     /// no exact committed submission of a stateless reply or datagram, or
@@ -56,17 +44,7 @@ pub enum RedirectRejection {
 }
 
 impl Host {
-    // The current authoritative path of the traffic `quoted` (as
-    // `quoted_message`, whose quoted packet starts at offset 8) belongs to,
-    // on which a Redirect from `sender` arrived over `context`'s link: for a
-    // TCP quote, the live connection its addresses and ports name, as Linux
-    // finds the socket (connections keep no per-segment evidence); otherwise
-    // the exact committed submission it quotes. With `endpoint`, the quoted
-    // sequence must also lie in that connection's send window, as Linux's
-    // tcp_v4_err checks before following a Redirect: an IPv4 Redirect can
-    // come from off the link. An IPv6 one cannot (Hop Limit 255 from a
-    // link-local source, RFC 4861 section 8.1), and its ND input has no
-    // Endpoint.
+    // The current authoritative path of the traffic `quoted` (as `quoted_message`, whose quoted packet starts at offset 8) belongs to, on which a Redirect from `sender` arrived over `context`'s link: for a TCP quote, the live connection its addresses and ports name, as Linux finds the socket (connections keep no per-segment evidence); otherwise the exact committed submission it quotes.
     fn redirected_path(
         &self,
         endpoint: Option<&ntcp::Endpoint>,
@@ -130,15 +108,7 @@ impl Host {
         Ok(key)
     }
 
-    // RFC 792 and RFC 1122 section 3.2.2.2, with the run's strict
-    // rejection of every case RFC 1122 says SHOULD be discarded: the
-    // Redirect must come from the current first-hop gateway of the quoted
-    // traffic's destination over the link its path leaves through, and the
-    // new gateway must be reached directly over that link. Host and Network
-    // Redirects update that one destination, whatever its type of service,
-    // without inventing a network mask; the type-of-service forms apply to
-    // the DSCP of the quoted traffic's path, never the quoted (possibly
-    // remarked) bits.
+    // RFC 792 and RFC 1122 section 3.2.2.2, with the run's strict rejection of every case RFC 1122 says SHOULD be discarded: the Redirect must come from the current first-hop gateway of the quoted traffic's destination over the link its path leaves through, and the new gateway must be reached directly over that link.
     pub(crate) fn redirect_ipv4(
         &mut self,
         endpoint: &ntcp::Endpoint,
@@ -186,16 +156,7 @@ impl Host {
         self.install_redirect(key, sender, gateway, redirect.code.type_of_service())
     }
 
-    // RFC 4861 sections 8.1 and 8.3, from a link-local `source` on an
-    // ND-capable port (the decoder checked the message itself). The sender
-    // must be the current first-hop router of the quoted traffic's
-    // forwarding destination over the arrival link, and the ICMPv6
-    // Destination must be that destination, so a quote for one destination
-    // never authorizes another. The target need not match any on-link
-    // prefix. A target equal to the destination makes it on-link; any other
-    // target is a router. A Target Link-Layer Address updates the neighbor
-    // cache as section 8.3 describes. All flows to the destination move,
-    // whatever their flow label.
+    // RFC 4861 sections 8.1 and 8.3, from a link-local `source` on an ND-capable port (the decoder checked the message itself).
     pub(crate) fn redirect_ipv6(
         &mut self,
         context: IngressContext,

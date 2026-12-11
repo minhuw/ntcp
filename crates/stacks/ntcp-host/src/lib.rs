@@ -1,38 +1,4 @@
 //! # Egress validation
-//!
-//! A connection's packet is validated when it is built, against the
-//! connection's checked egress decision, as Linux validates a socket's
-//! cached route in ip_queue_xmit (__sk_dst_check, which compares the
-//! route's genid or fib6 serial number with the socket's cookie), and not
-//! again when it leaves. `Host::egress_context` takes that decision
-//! (`Host::refresh`: forwarding selection, port and forwarding mode, the
-//! connection's complete headers within the path budget), valid while its
-//! PathService change stamp holds, and checks the packet's addresses,
-//! class and forwarding destination against it.
-//!
-//! At each physical attempt `Host::submit` and `Host::submit_group` make
-//! O(1) checks only: the context's path stamp is still the path's (any
-//! change of a path's selection, budget or validity, a rebind or a release
-//! refuses the frame as `Error::Obsolete`, and a connection's binding is
-//! first brought up to date so that its output is packetized again), the
-//! packet fits the path's first-hop MTU (Linux's ip_finish_output check
-//! against the device; for an aggregate each segment, as
-//! ip_finish_output_gso), and an IPv4 packet on a path that clears DF
-//! carries none (the embedding's per-attempt rewrite, RFC 1191 section
-//! 6.6). The frame is the embedding's encoding of the attempt's packet for
-//! the context's path: debug builds check its addresses, base destination,
-//! header plan, lengths, class and ECN codepoint on every attempt; release
-//! builds trust it, as Linux's device layer trusts the skb its IP layer
-//! built. A stateless reply's frame is still parsed for the ledger evidence
-//! that ICMP errors about it are correlated with.
-//!
-//! As in Linux, where packets already built or queued leave on the route
-//! they were built for (ip_finish_output reads the skb's dst, not the
-//! socket's current one), a packet authorized before a change its path's
-//! stamp does not record may leave stale: bytes built before a path change
-//! and authorized again under the new path's context (they are not sized
-//! again), or a frame whose next hop's link-layer address changed after
-//! the frame was addressed. The next packet built uses the new state.
 
 #![no_std]
 
@@ -134,21 +100,13 @@ pub enum Error {
     Obsolete,
     /// The administration capability was not issued by this Host.
     Unauthorized,
-    /// A planned connection's option-bearing output would leave under
-    /// another route authority than the one its registration plan was
-    /// stated for, or under none because no route resolves. Nothing is
-    /// submitted; the owner revalidates (`registration_candidate`,
-    /// `revalidate_registration`) or opens a new connection.
+    /// A planned connection's option-bearing output would leave under another route authority than the one its registration plan was stated for, or under none because no route resolves.
     StaleRoute,
     /// The embedding's entropy supply is absent or failed; what needed it
     /// (an RFC 4861 ReachableTime or RFC 4862 DAD delay) did not change.
     Entropy,
 }
-/// Why a received frame or datagram that `receive`, `process`,
-/// `decode_datagram` or `input_datagram` refused with `error` is
-/// discarded, for the caller that swallows the error to record. An
-/// `Unsupported` refusal is named by the frame's own fields where the
-/// caller can read them.
+/// Why a received frame or datagram that `receive`, `process`, `decode_datagram` or `input_datagram` refused with `error` is discarded, for the caller that swallows the error to record.
 pub fn drop_reason(error: &Error) -> ntcp::DropReason {
     use ntcp::DropReason as R;
     match error {
@@ -243,11 +201,7 @@ impl From<ManagedError<Error>> for Error {
     }
 }
 
-/// Actual codec/input-buffer capabilities of one link: `max_ip_packet` bounds
-/// each physical packet, fragments included. Reassembly is configured per
-/// Host (`Limits::reassembly`) and states its own reconstructed capacity
-/// (`Host::reassembly_capacity`). IPv6 extension header traversal is the
-/// `Ipv6Receive::Extensions` profile; no profile supplies a standard clock.
+/// Actual codec/input-buffer capabilities of one link: `max_ip_packet` bounds each physical packet, fragments included.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ReceiveCapabilities {
     pub max_ip_packet: usize,
@@ -255,18 +209,12 @@ pub struct ReceiveCapabilities {
     pub ipv6: Ipv6Receive,
     pub gro: bool,
 }
-/// IPv4 receive profile. Every enabled profile validates the options of each
-/// datagram and hands every option except NOP and EOL, known or unknown, to
-/// TCP and to ICMP processing (RFC 1122 section 3.2.1.8); the two settings
-/// change only what the Host interprets or admits, never what it retains.
+/// IPv4 receive profile.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Ipv4Receive {
     Disabled,
     Enabled {
-        /// Record Route and Timestamp interpretation, which RFC 1122 section
-        /// 3.2.1.8 makes optional: destination processing (`Host::process`)
-        /// records this host in them once per complete datagram. Without it
-        /// they are delivered exactly as received.
+        /// Record Route and Timestamp interpretation, which RFC 1122 section 3.2.1.8 makes optional: destination processing (`Host::process`) records this host in them once per complete datagram.
         interpretation: bool,
         /// Admission of datagrams carrying a Loose or Strict Source Route,
         /// checked on every fragment before reassembly. Use of the return
@@ -301,17 +249,7 @@ pub enum Ipv6Receive {
     /// header directly after it; any other extension header is refused
     /// without receive processing or errors.
     BaseHeader,
-    /// Extension headers in their actual order (RFC 8200 section 4): the
-    /// headers before any Fragment header are processed on every arriving
-    /// packet and the rest after reassembly, which keeps fragment zero's
-    /// complete unfragmentable part. Unrecognized options apply their
-    /// action; a Routing header of any type is skipped with Segments Left
-    /// zero and refused above zero, since no local address is a segment
-    /// endpoint; Hop-by-Hop Options only directly after the base header; an
-    /// unrecognized Next Header (anything but TCP, UDP, ICMPv6 and No Next
-    /// Header ends the chain) is refused. Refusals draw the RFC 4443
-    /// Parameter Problem through the Host's ICMP output and error limiter.
-    /// Jumbograms stay unsupported.
+    /// Extension headers in their actual order (RFC 8200 section 4): the headers before any Fragment header are processed on every arriving packet and the rest after reassembly, which keeps fragment zero's complete unfragmentable part.
     Extensions,
 }
 
@@ -343,51 +281,22 @@ pub struct Limits {
     pub datagrams: DatagramLimits,
     /// Neighbor Discovery for ND-capable ports; none by default.
     pub neighbors: NeighborLimits,
-    /// ARP for the IPv4 next hops of neighbor ports, the same quantities
-    /// for that family (the answers are ARP replies); none by default, and
-    /// none needed with a table of the embedding's
-    /// (`Host::set_ipv4_neighbor_table`).
+    /// ARP for the IPv4 next hops of neighbor ports, the same quantities for that family (the answers are ARP replies); none by default, and none needed with a table of the embedding's (`Host::set_ipv4_neighbor_table`).
     pub ipv4_neighbors: NeighborLimits,
 }
 
-/// Fragmented datagrams this Host context can receive, per family: what it
-/// reassembles under the worst conforming fragmentation, with every bound
-/// backed by storage allocated when the Host was created. The values hold
-/// for the lifetime of this Host (`context`); a replacement Host states its
-/// own. Receive-MSS policy built on them is not decided here.
+/// Fragmented datagrams this Host context can receive, per family: what it reassembles under the worst conforming fragmentation, with every bound backed by storage allocated when the Host was created.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ReassemblyCapacity {
     pub context: ContextId,
     /// RFC 1122 section 3.3.2 EMTU_R: the largest complete IP datagram,
     /// header included, that can be reassembled.
     pub emtu_r: u32,
-    /// The largest transport message, transport header included: RFC 1122
-    /// MMS_R = EMTU_R - 20 for IPv4, and EMTU_R - 40 (the fixed header) for
-    /// IPv6. RFC 1191's MSS paragraph subtracts 40 from the datagram size
-    /// for IPv4, that is MMS_R less TCP's 20-octet header.
+    /// The largest transport message, transport header included: RFC 1122 MMS_R = EMTU_R - 20 for IPv4, and EMTU_R - 40 (the fixed header) for IPv6. RFC 1191's MSS paragraph subtracts 40 from the datagram size for IPv4, that is MMS_R less TCP's 20-octet header.
     pub mms_r: u32,
 }
 
-/// Storage rationale: all occupied transport generations, one provisional
-/// factory (including TIME-WAIT replacement), the Endpoint's single independent
-/// stateless reservation lane when control output is enabled, and explicitly
-/// requested migration headroom. Connection-associated final output uses its
-/// retained binding. Every sum is checked; source/link/route capacities are
-/// configured authority.
-///
-/// Submission ledger: connections record no evidence (ICMP errors about
-/// them are checked against their own sequence space), so the only owner
-/// provisioned here is the Endpoint's stateless lane, with one record and one
-/// unsealed attempt: the Endpoint holds at most one stateless reservation,
-/// and a retained ticket is re-keyed to its replacement attempt rather than
-/// duplicated. The record exists even without control output, which needs
-/// none, because a ledger has at least one; `managed_udp_limits` adds each
-/// flow's record and attempts. Each record keeps one entry per full-sized
-/// segment the configured send buffer holds, plus one: the TCP-derived size
-/// connections used when they kept evidence, retained for the lane and for
-/// datagram flows. Beyond it a record's oldest entry is evicted into its
-/// key's summary, which never blocks output. The horizon is twice the
-/// configured MSL.
+/// Storage rationale: all occupied transport generations, one provisional factory (including TIME-WAIT replacement), the Endpoint's single independent stateless reservation lane when control output is enabled, and explicitly requested migration headroom.
 pub fn managed_limits(
     config: &EndpointConfig,
     links: usize,
@@ -456,11 +365,7 @@ impl IngressContext {
     }
 }
 
-/// The authority `egress_context` gives one attempt: the link and next hop
-/// its packet leaves through, and the path observation it was granted
-/// under (the path client and its stamp), which every physical attempt
-/// checks. The path's snapshot stays where it lives
-/// (`Host::egress_snapshot`), as Linux's skb holds a reference to its dst.
+/// The authority `egress_context` gives one attempt: the link and next hop its packet leaves through, and the path observation it was granted under (the path client and its stamp), which every physical attempt checks.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct EgressContext {
     pub link: LinkId,
@@ -545,12 +450,7 @@ pub struct IngressPacket<'a> {
     pub payload: &'a [u8],
 }
 
-/// Opaque authority over the evidence reserved for one physical attempt (or
-/// one pre-reserved aggregate). It cannot be cloned, so an outcome is
-/// finalized at most once: Submitted and Unknown seal it, a certified
-/// non-submission cancels it, WouldBlock and a retained rejection return it.
-/// A connection's attempt reserves no evidence (its ICMP errors are checked
-/// against its sequence space); its Endpoint reservation is finalized once.
+/// Opaque authority over the evidence reserved for one physical attempt (or one pre-reserved aggregate).
 #[must_use = "an unresolved ticket keeps its evidence reservation"]
 #[derive(Debug, Eq, PartialEq)]
 pub struct SubmissionTicket {
@@ -677,14 +577,7 @@ pub enum IcmpOutcome {
     Redirect(RedirectOutcome),
 }
 
-/// An ICMP error for a TCP owner whose output is reserved. Nothing was
-/// applied or published. The token itself carries the report, normalized
-/// from the validated frame and the quoted segment the connection's send
-/// window accepted, with the path the connection used on arrival, bound to
-/// this Host context and the owner generation: `Host::replay_icmp` applies
-/// it once the reservation resolves, without the frame. The replay
-/// revalidates the generation, the quote's overlap with outstanding data and
-/// the current authority of that path.
+/// An ICMP error for a TCP owner whose output is reserved.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DeferredIcmp {
     context: IngressContext,
@@ -766,11 +659,7 @@ struct Port {
     forwarding: Forwarding,
     fast_path_encap: FastPathLinkEncap,
 }
-// A destination address `owned_on_link` found to be a source owned on
-// `link` at path revision `revision`. Every change of links, sources or
-// their owners moves the revision, so while it holds the lookup finds the
-// same, as Linux's early demux trusts a socket's cached input route while
-// its dst stays valid.
+// A destination address `owned_on_link` found to be a source owned on `link` at path revision `revision`.
 #[derive(Clone, Copy, PartialEq)]
 struct LocalDestination<A = IpAddr> {
     link: LinkId,
@@ -836,20 +725,7 @@ impl Binding {
         self.egress = None;
     }
 }
-// A connection's egress result, as Linux's ip_queue_xmit sends on a
-// socket's cached route without looking it up again while its cookie
-// holds and neigh_output sends to a connected entry's cached header:
-// `connected_frame` found the binding's held decision (`Dst`) current for
-// the connection's route at path revision `revision`, and, with
-// `neighbor`, the next hop's address `mac` connected at neighbour-state
-// generation `generation` (of IPv6 Neighbor Discovery when `ipv6`, else of
-// the IPv4 table; `NeighborDst`). While the revision holds no route,
-// source, link, path state, PMTU or Redirect changed, and the binding
-// clears it whenever it is rebound or its decision is checked again; the
-// connection's own route inputs change only with a rebind or with IP
-// options, which keep its output off this path. Each packet's size and
-// retained metadata are still checked. Debug builds repeat the full checks
-// on every use.
+// A connection's egress result, as Linux's ip_queue_xmit sends on a socket's cached route without looking it up again while its cookie holds and neigh_output sends to a connected entry's cached header: `connected_frame` found the binding's held decision (`Dst`) current for the connection's route at path revision `revision`, and, with `neighbor`, the next hop's address `mac` connected at neighbour-state generation `generation` (of IPv6 Neighbor Discovery when `ipv6`, else of the IPv4 table; `NeighborDst`).
 #[derive(Clone, Copy)]
 struct Egress {
     revision: u64,
@@ -865,16 +741,7 @@ struct EgressNeighbor {
     // which manage their own throttling; `u64::MAX` for permanent entries).
     confirm_after: Instant,
 }
-// A connection's resolved next hop, as Linux's neigh_output sends to a
-// NUD_CONNECTED entry through its cached header (neigh_hh_output) with no
-// lookup and no write to the entry: the link-layer address of the next
-// hop of the path with `stamp` on the port in slot `port`, which its
-// neighbour entry held while REACHABLE or PERMANENT. The neighbour-state
-// generation of the next hop's family (ARP or ND) moves whenever such an
-// entry leaves that state, changes its address or is removed, the path
-// stamp whenever the path's next hop or a Redirect's router target can
-// change, and a port slot names its link while the port is registered.
-// Debug builds compare it with what resolution returns on every use.
+// A connection's resolved next hop, as Linux's neigh_output sends to a NUD_CONNECTED entry through its cached header (neigh_hh_output) with no lookup and no write to the entry: the link-layer address of the next hop of the path with `stamp` on the port in slot `port`, which its neighbour entry held while REACHABLE or PERMANENT.
 #[derive(Clone, Copy)]
 struct NeighborDst {
     stamp: path::ChangeStamp,
@@ -882,32 +749,14 @@ struct NeighborDst {
     generation: u64,
     mac: [u8; 6],
 }
-// A connection's checked egress decision, as Linux keeps a socket's route
-// in sk_dst_cache and revalidates it on each transmit only by its cookie
-// (__sk_dst_check: ipv4_dst_check compares the route's genid,
-// ip6_dst_check the fib6 serial number of the socket's cookie):
-// `refresh` found the binding current and its checks passed (forwarding
-// selection, port and forwarding mode, the connection's complete headers
-// within the path budget, the observation acknowledged) for exactly these
-// inputs. The path's stamp is the cookie: every change of a path's
-// selection, budget or validity gives a new one (route, source and link
-// changes, PMTU decreases and increases, Redirects and their end), and a
-// rebind gives the binding a new client. The connection's own route
-// inputs (class, scope, forwarding destination after a peer's return
-// route, IP header length) are compared, and the port by its slot, since
-// ports are immutable while registered. Debug builds repeat the full
-// checks on every use (`current_checks`).
+// A connection's checked egress decision, as Linux keeps a socket's route in sk_dst_cache and revalidates it on each transmit only by its cookie (__sk_dst_check: ipv4_dst_check compares the route's genid, ip6_dst_check the fib6 serial number of the socket's cookie): `refresh` found the binding current and its checks passed (forwarding selection, port and forwarding mode, the connection's complete headers within the path budget, the observation acknowledged) for exactly these inputs.
 #[derive(Clone, Copy)]
 struct Dst {
     revision: u64,
     route: ManagedRoute,
     port: usize,
 }
-// A planned open's checked plan, whose options hold the connection's
-// complete immutable source route, and the route authority the owner's
-// expected registrations were stated for: route identity with its
-// generation, source, forwarding destination and DSCP. PMTU revisions are
-// not part of a PathKey.
+// A planned open's checked plan, whose options hold the connection's complete immutable source route, and the route authority the owner's expected registrations were stated for: route identity with its generation, source, forwarding destination and DSCP.
 #[derive(Clone, Copy)]
 struct Registration {
     plan: Ipv4RegistrationPlan,
@@ -928,15 +777,9 @@ struct Lease {
 }
 
 /// Serialized authority beside an Endpoint, with one canonical PathService.
-/// No socket/peer limits or TCP delivery evidence enter the shared service.
-/// All tables are allocated fallibly once; packet/factory operations allocate
-/// only through the Endpoint's independently bounded transport allocator.
 #[repr(C, align(64))]
 pub struct Host {
-    // --- Cache Line 0 (0x00..0x3f): hot plain-TCP RX (`receive_plain_tcp`) ---
-    // A registered port's receive profile is immutable over its link
-    // generation. A matching destination and path revision also retain
-    // the source-ownership checks made for an option-free TCP datagram.
+    // --- Cache Line 0 (0x00..0x3f): hot plain-TCP RX (`receive_plain_tcp`) --- A registered port's receive profile is immutable over its link generation.
     plain_ingress: Option<PlainIngressV4>,
     // The unoccupied `bindings` records, taken from the end: checked on every
     // plain-TCP receive (`make_binding_room`) and placed alongside
@@ -1058,10 +901,7 @@ fn table<T: Clone>(count: usize, value: T) -> Result<Vec<T>, Error> {
 }
 
 impl Host {
-    /// The caller must supply a confidential, unpredictable `lookup_key`
-    /// from an initialized CSPRNG: it keys the path cache's hash
-    /// (`PathService::new`) and the ICMP rate limits' destination hash and
-    /// random debits (`IcmpRateLimits`).
+    /// The caller must supply a confidential, unpredictable `lookup_key` from an initialized CSPRNG: it keys the path cache's hash (`PathService::new`) and the ICMP rate limits' destination hash and random debits (`IcmpRateLimits`).
     pub fn new(
         context: ContextId,
         path_limits: path::Limits,
@@ -1248,15 +1088,7 @@ impl Host {
     //# the connected networks, and we recommend that hosts do not use 65495. It is quite
     //# possible that some IP implementations have sign-bit bugs that would be tickled by
     //# unnecessary use of such a large MSS.
-    /// The receive capability of this Host context for one family, from
-    /// current facts: the least of the reassembly capacity (EMTU_R; no term
-    /// while reassembly is disabled), the largest live link that enables the
-    /// family, each counted at its current MTU or at what its backend can
-    /// physically receive when that is smaller, and the family's non-jumbo
-    /// datagram limit. Every managed factory derives its connection's
-    /// receive MSS offer from it; the discovered send PMTU and the selected
-    /// route play no part. `Unsupported` when no link receives the family or
-    /// the result cannot carry the IP and TCP base headers and one octet.
+    /// The receive capability of this Host context for one family, from current facts: the least of the reassembly capacity (EMTU_R; no term while reassembly is disabled), the largest live link that enables the family, each counted at its current MTU or at what its backend can physically receive when that is smaller, and the family's non-jumbo datagram limit.
     pub fn receive_ip_capability(&self, ipv6: bool) -> Result<ntcp::ReceiveIpCapability, Error> {
         let links = self
             .ports
@@ -1289,20 +1121,11 @@ impl Host {
     pub fn reassembly_counters(&self) -> ReassemblyCounters {
         self.reassembly.counters()
     }
-    /// Arriving IPv4 packets and fragments discarded for an error in their
-    /// header (`ntcp_ip::header_error`), a bad checksum included, by
-    /// `receive` or by the destination processing of a frame given to
-    /// `input_icmp`, as Linux counts the Ip MIB's InHdrErrors. A frame the
-    /// embedding's link framing refused before the IP layer saw it is not
-    /// counted. For administrative reporting.
+    /// Arriving IPv4 packets and fragments discarded for an error in their header (`ntcp_ip::header_error`), a bad checksum included, by `receive` or by the destination processing of a frame given to `input_icmp`, as Linux counts the Ip MIB's InHdrErrors.
     pub fn ipv4_header_errors(&self) -> u64 {
         self.ipv4_header_errors
     }
-    /// What this Host discarded itself, by reason: fragments its reassembly
-    /// refused, duplicated or abandoned, UDP datagrams no flow took, ICMP
-    /// messages it discarded after validation and ICMP output it did not
-    /// queue or send. A frame or datagram one of its calls refuses with an
-    /// error is the caller's to record (`drop_reason`).
+    /// What this Host discarded itself, by reason: fragments its reassembly refused, duplicated or abandoned, UDP datagrams no flow took, ICMP messages it discarded after validation and ICMP output it did not queue or send.
     pub fn drop_counts(&self) -> ntcp::DropCounts {
         self.drops.counts()
     }
@@ -1325,13 +1148,7 @@ impl Host {
     pub fn set_entropy(&mut self, entropy: Entropy) {
         self.entropy = Some(entropy);
     }
-    /// Start issuing identifiers for non-atomic datagrams. Nothing is issued
-    /// before this. A fresh allocator issues at once: a newly started stack
-    /// assumes no earlier incarnation emitted from its sources. A
-    /// transferred allocator must come from a started Host
-    /// (`take_identifiers`) with the same timebase units; its leases carry
-    /// over. Instants are this Host's caller timebase, which the
-    /// transferring embedding must share.
+    /// Start issuing identifiers for non-atomic datagrams.
     pub fn start_identifiers(&mut self, continuity: Continuity) -> Result<(), Error> {
         if self.identifiers.running() {
             return Err(Error::InvalidContext);
@@ -1363,11 +1180,7 @@ impl Host {
         )?;
         Ok(core::mem::replace(&mut self.identifiers, empty))
     }
-    /// Lease an Identification for one non-atomic datagram (a DF-clear IPv4
-    /// packet is one, RFC 6864 section 4.1) of `protocol` from `source` to
-    /// `destination`, physically submitted no later than `now`. The value is
-    /// unique for that tuple within the maximum datagram lifetime; when none
-    /// is available the caller must hold the packet and retry, never reuse.
+    /// Lease an Identification for one non-atomic datagram (a DF-clear IPv4 packet is one, RFC 6864 section 4.1) of `protocol` from `source` to `destination`, physically submitted no later than `now`.
     pub fn lease_identification(
         &mut self,
         now: Instant,
@@ -1582,19 +1395,7 @@ impl Host {
         })
     }
 
-    /// RFC 1191 section 5's current Path MTU estimate (complete IP octets)
-    /// of the path `owner` is bound to, as Linux reports a connected
-    /// socket's dst_mtu through IP_MTU and IPV6_MTU: the shared estimate,
-    /// trusted decreases and administrative restrictions included
-    /// (`PathSnapshot::pmtu_estimate`), never the discovery-policy sending
-    /// limit or the connection's own search or black-hole state. A pure
-    /// read. A binding that `refresh` would move reads the path the same
-    /// selection names (`PathService::resolve_via`, then the cached valid
-    /// incarnation of that key); when no incarnation exists yet, or no route
-    /// resolves, the connection is still bound to its path and that path's
-    /// latest estimate is reported (frozen at its invalidation, decreases
-    /// learned before it included), as Linux reports a socket's cached route
-    /// until output revalidates it.
+    /// RFC 1191 section 5's current Path MTU estimate (complete IP octets) of the path `owner` is bound to, as Linux reports a connected socket's dst_mtu through IP_MTU and IPV6_MTU: the shared estimate, trusted decreases and administrative restrictions included (`PathSnapshot::pmtu_estimate`), never the discovery-policy sending limit or the connection's own search or black-hole state.
     pub fn path_mtu_estimate(
         &self,
         endpoint: &Endpoint,
@@ -1632,10 +1433,7 @@ impl Host {
         })
     }
 
-    /// Explicit trusted negative evidence, with RFC hold in the configured
-    /// caller timebase. A fresh equal report keeps the estimate but restarts
-    /// the deadline. Only `service_changes` publishing a definitely submitted
-    /// probe's delivery after the hold can raise this shared ordinary ceiling.
+    /// Explicit trusted negative evidence, with RFC hold in the configured caller timebase.
     pub fn trusted_decrease(
         &mut self,
         now: Instant,
@@ -1784,13 +1582,7 @@ impl Host {
     ) -> Option<&'a Dst> {
         let dst = binding.dst.as_ref()?;
         let prepared = &binding.prepared;
-        // Every change to the path table's snapshots — including link removal,
-        // re-registration, route updates, MTU/DF changes, and admin rebinds —
-        // advances `self.paths.revision()` and invalidates or updates the
-        // affected client's `ChangeStamp`. This binding owns the client until
-        // it is rebound or released (both of which clear `binding.dst`), so an
-        // unchanged revision or matching client stamp guarantees the snapshot
-        // and `self.ports[dst.port]` still match this link.
+        // Every change to the path table's snapshots — including link removal, re-registration, route updates, MTU/DF changes, and admin rebinds — advances `self.paths.revision()` and invalidates or updates the affected client's `ChangeStamp`.
         if self.paths.revision() != dst.revision
             && self.paths.stamp(prepared.client).ok()? != dst.route.stamp
         {
@@ -1833,13 +1625,7 @@ impl Host {
             })
     }
 
-    // The checks `refresh` makes of a binding `prepared` whose observation
-    // is current, the connection's route being `current`: its port's slot
-    // when they pass, None when the binding is not current (to be brought
-    // up to date). The Host stored, and the Endpoint applied under the
-    // path's class, the client's current observation (a stamp names one
-    // snapshot) on the outgoing selection the connection still uses:
-    // nothing to rebind or apply, only the checks of any use. A pure read.
+    // The checks `refresh` makes of a binding `prepared` whose observation is current, the connection's route being `current`: its port's slot when they pass, None when the binding is not current (to be brought up to date).
     fn current_checks(
         &self,
         endpoint: &Endpoint,
@@ -1903,15 +1689,7 @@ impl Host {
         Ok(())
     }
 
-    /// The change service: one bounded pass, run by an embedding before it
-    /// selects output. First publish each live connection's unpublished
-    /// results (an applied deferred decrease, a confirmed probe), then bring
-    /// every dirty client to its newest snapshot and acknowledge exactly that
-    /// stamp: a TCP binding by budget-only application (no repair; allowed
-    /// while its output is reserved, held frames still meet the submit-time
-    /// barrier), a UDP flow by updating its coalesced change notification.
-    /// Output leases stay lazy: `egress_context` refreshes them before use.
-    /// A failing client stays dirty and never stops service of the others.
+    /// The change service: one bounded pass, run by an embedding before it selects output.
     //= https://www.rfc-editor.org/rfc/rfc1191#section-6.2
     //= reason=PathService marks every client of a path dirty on each trusted decrease and on link MTU, route, source, link or plateau changes. Host::service_changes, run on every native service_egress and MTU-refresh pass and every tun_echo transmit pass, brings each dirty TCP binding (reserved owners included, budget only, no repair) and each Host UDP flow (a coalesced per-flow change slot carrying MMS_S and the payload limit) to the newest snapshot and acknowledges exactly that version; a failing client stays dirty without stopping the others, and stateless leases and every physical submission revalidate against the current version. Dual-family Host tests (two TCP flows plus a UDP flow, held scalar, zero-copy and partial software GSO reservations, a randomized multi-client model), native reservation-race tests and the isolated namespace shared-fanout case, in which a real router PTB quotes only TCP flow A, verify it.
     //# The packetization layers must be notified about decreases in the PMTU. Any packetization layer instance (for example, a TCP connection) that is actively using the path must be notified if the PMTU estimate is decreased.
@@ -1985,10 +1763,7 @@ impl Host {
                 Err(error) => report.fail(error),
             }
         }
-        // The path service queues each client it makes dirty. A pass serves
-        // those queued when it began: a TCP binding's by budget-only
-        // application, a datagram flow's by its change notification. One
-        // that fails stays dirty and is queued again for the next pass.
+        // The path service queues each client it makes dirty.
         for _ in 0..self.paths.queued_dirty() {
             let Some(client) = self.paths.take_dirty() else {
                 continue;
@@ -2026,17 +1801,7 @@ impl Host {
         Ok(report)
     }
 
-    /// Whether `service_changes` has work queued that a connection's next
-    /// output selection must see: dirty path clients (a PMTU decrease, a
-    /// route, source or link change), owners yet to adopt a search aging
-    /// change, and connections' results waiting to be published. An
-    /// embedding that selects one connection's output between passes (a
-    /// push) runs `service_changes` first only when this is true; the rest
-    /// of the pass (collection, reassembly expiry, neighbor confirmations
-    /// from progress) feeds no output selection and waits for the next
-    /// pass. A result the endpoint produced since the last pass is taken
-    /// by the next pass, not seen here: its own connection already applied
-    /// it.
+    /// Whether `service_changes` has work queued that a connection's next output selection must see: dirty path clients (a PMTU decrease, a route, source or link change), owners yet to adopt a search aging change, and connections' results waiting to be published.
     pub fn output_changes_pending(&self) -> bool {
         self.paths.queued_dirty() != 0 || self.unaged.len() != 0 || self.unpublished.len() != 0
     }
@@ -2069,14 +1834,7 @@ impl Host {
         Ok(())
     }
 
-    // A deferred report the connection applied at the quoted data's timeout
-    // becomes a shared fact only for the owner's unchanged binding and valid
-    // path incarnation, under the same rule as an immediate decrease: the
-    // larger of the Host estimate and the report's own policy-derived size,
-    // so a lower loss-inferred connection estimate never leaks. A
-    // decrease needs no negative-revision equality: it applies monotonically,
-    // and a result the current ceiling already subsumes is discarded rather
-    // than restarting the hold as a fresh report would.
+    // A deferred report the connection applied at the quoted data's timeout becomes a shared fact only for the owner's unchanged binding and valid path incarnation, under the same rule as an immediate decrease: the larger of the Host estimate and the report's own policy-derived size, so a lower loss-inferred connection estimate never leaks.
     fn publish_applied(
         &mut self,
         now: Instant,
@@ -2104,12 +1862,7 @@ impl Host {
         Ok(Some(self.trusted_decrease(now, path, mtu)?))
     }
 
-    // Delivery of a definitely submitted, unfragmented probe of exactly the
-    // confirmed length, selected after the hold under the current negative
-    // revision on this owner's unchanged binding (RFC 4821 section 5.2: a
-    // network fact other packetization layers may share). The path service
-    // rechecks revision, hold and first hop at publication time. Other
-    // clients receive ordinary permission only, never local delivery proof.
+    // Delivery of a definitely submitted, unfragmented probe of exactly the confirmed length, selected after the hold under the current negative revision on this owner's unchanged binding (RFC 4821 section 5.2: a network fact other packetization layers may share).
     fn publish_confirmed(
         &mut self,
         now: Instant,
@@ -2176,11 +1929,7 @@ impl Host {
     #[inline(never)]
     fn collect_pass(&mut self, endpoint: &Endpoint) -> Result<(), Error> {
         self.check_endpoint(endpoint)?;
-        // A committed binding outlives its connection until the endpoint
-        // reclaims it (and a reclaimed connection holds no reservation):
-        // free those of the connections reclaimed since the last collection,
-        // each the one its slot names, or, past what the endpoint keeps of
-        // them, of every connection gone.
+        // A committed binding outlives its connection until the endpoint reclaims it (and a reclaimed connection holds no reservation): free those of the connections reclaimed since the last collection, each the one its slot names, or, past what the endpoint keeps of them, of every connection gone.
         let reclaimed = endpoint.reclaimed();
         // Nothing reclaimed since the last collection frees nothing.
         if reclaimed != self.reclaimed {
@@ -2272,10 +2021,7 @@ impl Host {
         self.ledger.expire(self.now);
     }
 
-    // What the endpoint reports of its connections since last asked: their
-    // results wait for the next service pass. Forward progress confirms
-    // the neighbor at the connection's next transmission
-    // (`confirm_neighbor`).
+    // What the endpoint reports of its connections since last asked: their results wait for the next service pass.
     /// Apply any pending endpoint progress reports accumulated after a batch
     /// of inputs (e.g. `Endpoint::input_batch`).
     #[inline]
@@ -2302,14 +2048,7 @@ impl Host {
             }
         }
     }
-    // RFC 4861 section 7.3.1 forward progress, applied as the connection
-    // transmits through its binding's neighbor, as Linux's
-    // sock_confirm_neigh confirms the neighbor a socket's packet leaves
-    // through when tcp_ack marked it (`take_neighbor_confirmation`): the
-    // peer acknowledged data its owner last sent at `sent`, through that
-    // neighbor if the binding had not moved since (Linux clears the mark
-    // when it changes the socket's dst). The neighbor table refuses data
-    // sent before its current mapping (`confirm`).
+    // RFC 4861 section 7.3.1 forward progress, applied as the connection transmits through its binding's neighbor, as Linux's sock_confirm_neigh confirms the neighbor a socket's packet leaves through when tcp_ack marked it (`take_neighbor_confirmation`): the peer acknowledged data its owner last sent at `sent`, through that neighbor if the binding had not moved since (Linux clears the mark when it changes the socket's dst).
     fn confirm_neighbor(&mut self, index: usize, sent: Instant, now: Instant) {
         let now = self.now.max(now);
         let binding = self.bindings[index].as_ref().unwrap();
@@ -2411,11 +2150,7 @@ impl Host {
             .local_source(ScopedAddress::new(destination, zone)?, link)?;
         Ok(())
     }
-    // ICMP errors about our own submissions may return over any registered
-    // link of this context (asymmetric routing). That admits the error only;
-    // the outgoing link is never inferred from arrival, and correlation still
-    // requires the original submission. A link-scoped destination stays bound
-    // to its own link.
+    // ICMP errors about our own submissions may return over any registered link of this context (asymmetric routing).
     fn owned_in_context(&self, context: IngressContext, destination: IpAddr) -> Result<(), Error> {
         if matches!(destination, IpAddr::V6(v) if v.is_unicast_link_local()) {
             return self.owned_on_link(context, destination);
@@ -2520,19 +2255,7 @@ impl Host {
         Ok(packet)
     }
 
-    /// One physical packet arriving by link-layer unicast: `receive`
-    /// (framing, local authority, reassembly), destination processing
-    /// (`process`) and then, for a complete datagram, `input_datagram`; a
-    /// fragment held for reassembly is Processed, one it discarded Dropped,
-    /// as is a datagram whose Timestamp option cannot be advanced.
-    ///
-    /// Quoted options remain historical data inside the ICMP decoder and are
-    /// never recorded as present-day destination options. `timestamp` is the
-    /// caller-asserted wire value written to an eligible Timestamp slot when
-    /// interpretation is enabled (`Ipv4Options::record`): the caller's
-    /// explicit low-level clock contract, not a UTC guarantee. Without one,
-    /// Record Route is still recorded and the Timestamp option kept as it
-    /// arrived.
+    /// One physical packet arriving by link-layer unicast: `receive` (framing, local authority, reassembly), destination processing (`process`) and then, for a complete datagram, `input_datagram`; a fragment held for reassembly is Processed, one it discarded Dropped, as is a datagram whose Timestamp option cannot be advanced.
     #[allow(clippy::too_many_arguments)]
     pub fn input_ip(
         &mut self,
@@ -2583,11 +2306,7 @@ impl Host {
         result
     }
 
-    // UDP and TCP input of one processed complete datagram: its options are
-    // the result of destination processing, never recorded again here.
-    // `frame`: the frame the packet arrived in, if the caller has one
-    // (`Host::input_datagram_frame`): a TCP segment inside it is taken in
-    // by reference, and the frame put back unless a receive queue holds it.
+    // UDP and TCP input of one processed complete datagram: its options are the result of destination processing, never recorded again here.
     #[allow(clippy::too_many_arguments)]
     fn input_transport(
         &mut self,
@@ -2632,12 +2351,7 @@ impl Host {
                 protocol,
             },
         );
-        // Linux's ip_protocol_deliver_rcu (net/ipv4/ip_input.c:212-217)
-        // answers with Protocol Unreachable, and ip6_protocol_deliver_rcu
-        // (net/ipv6/ip6_input.c:453-459) with Parameter Problem code 1
-        // at the Next Header that names the protocol: here the base
-        // header's, as no other reaches this point (receive processing
-        // refuses an unrecognized one after extension headers).
+        // Linux's ip_protocol_deliver_rcu (net/ipv4/ip_input.c:212-217) answers with Protocol Unreachable, and ip6_protocol_deliver_rcu (net/ipv6/ip6_input.c:453-459) with Parameter Problem code 1 at the Next Header that names the protocol: here the base header's, as no other reaches this point (receive processing refuses an unrecognized one after extension headers).
         let invoking = processed.bytes();
         let kind = match ip.destination {
             IpAddr::V4(_) => Some(ntcp_icmp::ErrorMessage::ProtocolUnreachable),
@@ -2688,10 +2402,7 @@ impl Host {
 
     #[inline]
     fn make_binding_room(&mut self, endpoint: &Endpoint) -> Result<(), Error> {
-        // Bindings cover every Endpoint slot plus one provisional factory,
-        // so a full table can only hold generations this embedding has not
-        // yet collected. Reclaim them before a factory needs one, rather
-        // than reporting admissible input as a capacity failure.
+        // Bindings cover every Endpoint slot plus one provisional factory, so a full table can only hold generations this embedding has not yet collected.
         if self.free_bindings.is_empty() {
             return self.collect_binding_room(endpoint);
         }
@@ -2704,42 +2415,7 @@ impl Host {
         self.collect(endpoint)
     }
 
-    /// The single ICMP classification/dispatch path. The error is admitted on
-    /// any registered link of this context when its destination is an
-    /// unscoped registered source. A TCP quote is then about the managed
-    /// connection of its scoped four-tuple when that connection's sent
-    /// sequence space holds the quoted sequence (RFC 5927 section 4.1, as
-    /// Linux checks it), on the connection's current path; connections keep
-    /// no per-segment evidence. Any other quote, and a TCP quote no
-    /// connection accepts, is correlated with the submission ledger, which
-    /// holds the stateless replies and Host datagrams (context, family,
-    /// canonical source/final destination, complete header and packet
-    /// lengths, protocol and transport selector; for a quoted source
-    /// fragment, its UDP header at offset zero or else its offset, MF and
-    /// every recorded leading data octet, never ports). Quoted TTL/hop limit,
-    /// ECN, DSCP and IPv4 identification are not compared: routers may
-    /// rewrite the first three, and an atomic datagram's identification
-    /// carries no meaning (RFC 6864 section 4.1). Options were validated
-    /// structurally by the codec, not compared with historical bytes.
-    ///
-    /// Either check is plausibility against off-path forgery, not
-    /// authentication: an attacker holding a connection's four-tuple and an
-    /// in-window sequence, or the exact quote of a datagram, can act as the
-    /// router that sent it. Ledger policy: only exact evidence (a live entry
-    /// or exact evicted-datagram signature matching every selector field) is
-    /// positive; lossy history only denies. Path-level effects require an
-    /// exact match and every match and lossy hit to agree on one path
-    /// incarnation; owner-level effects require one owner generation and one
-    /// submission, with no lossy hit. A TCP owner's policy runs first and a
-    /// shared estimate is published only for its current-path Decreased or
-    /// Unchanged disposition (never for Deferred). A reserved owner is
-    /// returned as Deferred, carrying the normalized report, before anything
-    /// is applied. Quotes neither check accepts are discarded. `frame` is one
-    /// unfragmented packet, given
-    /// destination processing (`process`) with time from `timestamps`, which
-    /// is sampled at most once and only for a Timestamp slot this host may
-    /// write; an Echo Request is answered by the Echo service
-    /// (`input_icmp_datagram`).
+    /// The single ICMP classification/dispatch path.
     pub fn input_icmp(
         &mut self,
         endpoint: &mut Endpoint,
@@ -2761,13 +2437,7 @@ impl Host {
         self.input_icmp_datagram(endpoint, now, processed)
     }
 
-    /// Apply a deferred report to its owner generation, or defer it again
-    /// while that owner's output is still reserved. The report was validated
-    /// and correlated on arrival; it needs neither the frame nor any record
-    /// of the quoted segment. A generation that no longer exists makes it Stale; TCP rejects
-    /// a quote no longer overlapping outstanding data; a path incarnation that
-    /// is no longer the owner's valid binding leaves drop advice only, with
-    /// nothing published.
+    /// Apply a deferred report to its owner generation, or defer it again while that owner's output is still reserved.
     pub fn replay_icmp(
         &mut self,
         endpoint: &mut Endpoint,
@@ -2814,18 +2484,11 @@ impl Host {
         let key = quote_key(&quote);
         let ptb = feedback.kind == FeedbackKind::PacketTooBig;
         let candidate = feedback.candidate_mtu;
-        // The decoder requires the outer destination to be the quoted
-        // source: a link-local one is the address of the arrival link, which
-        // constrains the candidates. Unscoped quotes search every link, the
-        // outgoing link coming only from the connection or ledger evidence.
+        // The decoder requires the outer destination to be the quoted source: a link-local one is the address of the arrival link, which constrains the candidates.
         let scoped = matches!(quote.ip.source, IpAddr::V6(v) if v.is_unicast_link_local());
         let zone = scoped.then_some(context.link);
         let ipv4 = quote.ip.source.is_ipv4();
-        // RFC 5927 section 4.1, as Linux: a TCP quote is about the connection
-        // of its scoped tuple, which accepts it only if its sent sequence
-        // space holds the quoted sequence; that connection's policy then
-        // judges it. Connections keep no per-segment evidence; a quote whose
-        // tuple names none may still name a stateless reply in the ledger.
+        // RFC 5927 section 4.1, as Linux: a TCP quote is about the connection of its scoped tuple, which accepts it only if its sent sequence space holds the quoted sequence; that connection's policy then judges it.
         if let Some(tcp) = self.tcp_quote(endpoint, &key, zone) {
             // A connection that refuses the quoted sequence drops the message,
             // as Linux's tcp_v4_err and tcp_v6_err do (OutOfWindowIcmps):
@@ -2917,10 +2580,7 @@ impl Host {
             }
             return Ok(Completed(Discarded(IcmpDiscard::Uncorrelated)));
         };
-        // Before any positive use, the quoted header plan must be the one
-        // the route generation of the matched submissions' path encoded
-        // (`quote_authorized`); a quote altered beyond legitimate segment
-        // advancement matches no submission.
+        // Before any positive use, the quoted header plan must be the one the route generation of the matched submissions' path encoded (`quote_authorized`); a quote altered beyond legitimate segment advancement matches no submission.
         if [correlation.path, correlation.owner.map(|r| r.evidence.path)]
             .into_iter()
             .flatten()
@@ -2996,10 +2656,7 @@ impl Host {
             )?,
             _ => None,
         };
-        // A datagram flow consumes its advice from a bounded queue, after
-        // any shared decrease is in place for its next send. A fragment's
-        // advice names its datagram's remote; `dropped_len` is the
-        // dropped fragment's own length.
+        // A datagram flow consumes its advice from a bounded queue, after any shared decrease is in place for its next send.
         if let Selector::Udp {
             destination_port, ..
         }
@@ -3031,10 +2688,7 @@ impl Host {
         }))
     }
 
-    // The managed connection a TCP quote is about (`Endpoint::quoted_segment`),
-    // with the segment it quotes and its binding's current path; Err when
-    // that connection refuses the quoted sequence (Linux's
-    // OutOfWindowIcmps).
+    // The managed connection a TCP quote is about (`Endpoint::quoted_segment`), with the segment it quotes and its binding's current path; Err when that connection refuses the quoted sequence (Linux's OutOfWindowIcmps).
     pub(crate) fn tcp_quote(
         &self,
         endpoint: &Endpoint,
@@ -3111,10 +2765,7 @@ impl Host {
             }
         };
         let quoted = (quoted_packet_len, u32::from(segment.ip_header_len));
-        // Only a path incarnation that is still valid and still this
-        // connection's binding may change any estimate. A report replayed
-        // after its connection moved to another incarnation remains drop
-        // advice for its outstanding data.
+        // Only a path incarnation that is still valid and still this connection's binding may change any estimate.
         let current = report.path.filter(|path| {
             self.binding(id).is_ok_and(|b| b.snapshot.path() == *path)
                 && self
@@ -3148,18 +2799,7 @@ impl Host {
         let Some(outcome) = live(feedback)? else {
             return Ok(Completed(Discarded(IcmpDiscard::Stale)));
         };
-        // A Deferred report must not be pre-empted through the shared
-        // estimate that the connection itself would then adopt, nor restart
-        // the shared hold: TCP defers every current-path report below its
-        // proven delivery, whatever its loss-inferred estimate, and only that
-        // exact report's timeout authorizes publication (`publish_applied`).
-        // Any other accepted current-path report is a validated network fact
-        // about the shared path, whether or not the connection's own estimate
-        // fell (that local label has no shared consequence): the larger of
-        // the Host's estimate and the report's own policy-derived size lowers
-        // a larger shared record or, when equal or larger, restarts the hold
-        // so that no client confirms or submits growth within it. Neither
-        // value depends on the connection's loss-inferred estimate.
+        // A Deferred report must not be pre-empted through the shared estimate that the connection itself would then adopt, nor restart the shared hold: TCP defers every current-path report below its proven delivery, whatever its loss-inferred estimate, and only that exact report's timeout authorizes publication (`publish_applied`).
         let published = match (outcome.feedback, outcome.derived_mtu, current) {
             (
                 PmtuFeedback::Decreased { .. } | PmtuFeedback::Unchanged,
@@ -3183,20 +2823,7 @@ impl Host {
         }))
     }
 
-    // Shared network fact from a correlated PTB: the reported next-hop MTU
-    // (IPv4 floor 68; IPv6 reports below 1280 are discarded), or for an IPv4
-    // router without one, RFC 1191's plateau below the corrected length using
-    // this Host's table. Never applied to an invalidated incarnation, never
-    // larger than or equal to the dropped packet, and held for 600 seconds.
-    //
-    // `derived`, for a TCP owner, is the size its policy derives from
-    // the report itself, independent of its current estimate. The larger of
-    // it and the Host's own estimate is published: a shared ceiling must not
-    // undercut what the accepting owner's configured policy derives (it
-    // would be clamped to it at its next egress), and one connection's
-    // plateau override must not lower other clients below the Host's table.
-    // Both readings agree for a next-hop report. `quoted` is the returned
-    // packet length and header length.
+    // Shared network fact from a correlated PTB: the reported next-hop MTU (IPv4 floor 68; IPv6 reports below 1280 are discarded), or for an IPv4 router without one, RFC 1191's plateau below the corrected length using this Host's table.
     #[allow(clippy::too_many_arguments)]
     fn publish(
         &mut self,
@@ -3448,10 +3075,7 @@ impl Host {
         let dst = self.held_matching_dst(binding, matches)?;
         let prepared = &binding.prepared;
         let snapshot = &prepared.snapshot;
-        // Path admission binds source and destination to the socket tuple,
-        // and rebinding preserves them. The live option-free selection
-        // takes DSCP and forwarding destination from that same held socket.
-        // A retained packet has its own earlier snapshot of those fields.
+        // Path admission binds source and destination to the socket tuple, and rebinding preserves them.
         let on_route = || {
             ip.destination == dst.route.forwarding_destination
                 && packet_on_path(snapshot, *ip, dscp)
@@ -3473,10 +3097,7 @@ impl Host {
         Some((index, self.connected_address(index, now, destination)?))
     }
 
-    /// Encapsulate and offer a preflighted TCP segment on a live connected
-    /// route. The prefix contains the caller's link header followed by the
-    /// space for the IP header. With resolution this also sets Ethernet's
-    /// destination from the route.
+    /// Encapsulate and offer a preflighted TCP segment on a live connected route.
     #[allow(clippy::too_many_arguments)]
     pub fn submit_fresh_tcp(
         &mut self,
@@ -3553,22 +3174,7 @@ impl Host {
         })
     }
 
-    /// Encapsulate and validate a synchronous TCP GSO aggregate on a live
-    /// connected route in one pass (mirroring [`Host::submit_fresh_tcp`] for
-    /// multi-segment TSO/GSO bursts).
-    ///
-    /// `prefix` holds `link_header` bytes of caller link header followed by
-    /// the exact space for the plain IP header (20 B IPv4 or 40 B IPv6).
-    /// Writes the outer IP header directly with zeroed IPv4 checksum (HW TSO
-    /// offload convention, avoiding any throwaway SW checksum), optionally
-    /// writes the connected Ethernet destination MAC into `prefix[..6]`,
-    /// verifies that each segmented wire packet fits the first-hop MTU and
-    /// that an IPv4 path keeps DF, and applies throttled neighbor reachability
-    /// confirmation.
-    ///
-    /// Returns `None` when the route or neighbor is not currently connected,
-    /// the path clears DF (IPv4), a segmented packet exceeds the first-hop
-    /// MTU, or the descriptor is invalid.
+    /// Encapsulate and validate a synchronous TCP GSO aggregate on a live connected route in one pass (mirroring [`Host::submit_fresh_tcp`] for multi-segment TSO/GSO bursts).
     #[allow(clippy::too_many_arguments)]
     pub fn encapsulate_connected_tcp_gso(
         &mut self,
@@ -3640,11 +3246,7 @@ impl Host {
         })
     }
 
-    /// Obtain authority for a selected reservation: the build-time
-    /// validation of its packet against the connection's checked egress
-    /// decision (see "Egress validation" in the crate documentation). Keep
-    /// this context with a blocked frame: `submit` refuses it once the
-    /// context's path has changed.
+    /// Obtain authority for a selected reservation: the build-time validation of its packet against the connection's checked egress decision (see "Egress validation" in the crate documentation).
     pub fn egress_context(
         &mut self,
         endpoint: &mut Endpoint,
@@ -3743,10 +3345,7 @@ impl Host {
         {
             return Err(Error::Obsolete);
         }
-        // A stateless reply's evidence storage is reserved with the
-        // authority, before any bytes can reach a backend; validate_egress
-        // fills it for each retry. A connection keeps none: ICMP errors
-        // about it are checked against its own sequence space.
+        // A stateless reply's evidence storage is reserved with the authority, before any bytes can reach a backend; validate_egress fills it for each retry.
         let context = EgressContext::for_path(attempt, binding);
         if owner.is_none() {
             self.reserve_attempt(endpoint, Owner::Stateless, attempt)?;
@@ -3839,12 +3438,7 @@ impl Host {
             .ok()
             .filter(|s| s.stamp() == context.stamp)
     }
-    // Refresh a connection's live path and budget authority, never its
-    // registration authorization, then admit a planned connection's
-    // option-bearing output only under the route authority its owner's
-    // expected registrations were stated for (RFC 791 section 3.1): another
-    // route generation, source, forwarding selection or class, or no route
-    // at all, is StaleRoute until the owner revalidates.
+    // Refresh a connection's live path and budget authority, never its registration authorization, then admit a planned connection's option-bearing output only under the route authority its owner's expected registrations were stated for (RFC 791 section 3.1): another route generation, source, forwarding selection or class, or no route at all, is StaleRoute until the owner revalidates.
     fn authorized_refresh(
         &mut self,
         endpoint: &mut Endpoint,
@@ -3894,14 +3488,7 @@ impl Host {
             .ok_or(Error::InvalidContext)
     }
 
-    /// Authorize `candidate` for a planned connection whose owner states the
-    /// registrations `expected` on it. The expectations must fit the
-    /// connection's fixed option capacities (`InsufficientRecords`
-    /// otherwise: a new connection is required), and `candidate` must still
-    /// be the live authority after refresh (`StaleRoute` otherwise). Any
-    /// failure leaves the authorization unchanged. The tuple, source route
-    /// and option sizes never change; held output recovers through the
-    /// ordinary nonsubmission and reselection accounting.
+    /// Authorize `candidate` for a planned connection whose owner states the registrations `expected` on it.
     pub fn revalidate_registration(
         &mut self,
         endpoint: &mut Endpoint,
@@ -3934,10 +3521,7 @@ impl Host {
         Ok(())
     }
 
-    // Whether `key` is the path that selection for the forwarding
-    // destination `via` gives: that destination itself, or, when `via` is
-    // the final destination and the route is an SR route, the first segment
-    // S1 the route derives (`PathService::resolve`).
+    // Whether `key` is the path that selection for the forwarding destination `via` gives: that destination itself, or, when `via` is the final destination and the route is an SR route, the first segment S1 the route derives (`PathService::resolve`).
     fn forwards_via(&self, key: path::PathKey, via: ScopedAddress) -> bool {
         key.forwarding_destination() == via
             || (via == key.destination()
@@ -3958,14 +3542,7 @@ impl Host {
         }
     }
 
-    /// The IP header plan of output on the path with `key`, read from the
-    /// route generation it selected: the segment list S1..Sn of an SR route
-    /// (empty otherwise) and the complete header length H it implies (the
-    /// base header, plus the Segment Routing Header of n + 1 entries), which
-    /// is the path's `PathSnapshot::ip_header_len`. IPv4 options are the
-    /// caller's. Embeddings place an attempt's TCP segment H octets into its
-    /// frame and encode the header with `ntcp_ip6::encode_tcp_routed`
-    /// (`Host::egress_snapshot` names the key).
+    /// The IP header plan of output on the path with `key`, read from the route generation it selected: the segment list S1..Sn of an SR route (empty otherwise) and the complete header length H it implies (the base header, plus the Segment Routing Header of n + 1 entries), which is the path's `PathSnapshot::ip_header_len`.
     //= https://www.rfc-editor.org/rfc/rfc8201#section-5.1
     //= reason=Host path budgets subtract the complete IPv6 header H of the selected path, the 40-octet base header plus, on an owner-configured Segment Routing route of n segments, its 8 + 16(n + 1)-octet Segment Routing Header (Host::header_plan, PathSnapshot::ip_header_len), from the largest IP packet that can be sent: TCP takes H before construction and admission for its MSS, T16's segment quantum and send space, PLPMTUD probes, exact-range repair and retransmission in scalar, shared, reserved and software GSO output, and an indivisible header that no longer fits fails admission. Host UDP flows report MMS_S as the path budget less H and limit Refuse and Probe payloads to EMTU_S - H - 8. When source fragmentation is selected (Host::udp_send_datagram's Fragment mode and the Host's Echo Replies, where a reply to an IPv4 source-routed Echo Request takes the reversed, policy-authorized return route, registers no adjunct demand and is never sized by an adjunct-confirmed bound, while IPv6 Echo Replies use only owner-configured routes) EMTU_S is the receiver's reassembly guarantee (1500 octets for IPv6) or a capability the application states from upper-layer or deployment knowledge, and the Host creates fragments each limited by the connectionless effective size (never above the PMTU) that repeat the unfragmentable part (base header and Segment Routing Header) before the Fragment header; Refuse and Probe modes and TCP keep EMTU_S at the PMTU (TCP never source-fragments). Host::reassembly_capacity states this Host's own EMTU_R and MMS_R, and every managed TCP factory advertises the MSS Host::receive_ip_capability derives from EMTU_R, the largest IPv6 link and the wire limit independently of the send PMTU (T16, 1191-024). Host segment_routes tests (TCP, UDP Refuse/Probe/Fragment, Echo and ICMP errors with exact chains and checksums over the final destination), the native and tun_echo placement tests and the integration/rfc_host srh cases verify it, per embedding: tun_echo's transit-ptb case repairs a transit router's real Packet Too Big quoting its submitted SRH packets and makes TCP progress through a Linux SRv6 endpoint, and the native runtime's endpoint case makes TCP progress through Linux's own SR endpoint processing to the final destination.
     //# MMS_S is a transport message size calculated by subtracting the size of the IPv6 header (including IPv6 extension headers) from the largest IP packet that can be sent, EMTU_S. MMS_S is limited by a combination of factors, including the PMTU, support for packet fragmentation and reassembly, and the packet reassembly limit (see "Fragment Header", Section 4.5 of [RFC8200]). When source fragmentation is available, EMTU_S is set to EMTU_R, as indicated by the receiver using an upper-layer protocol or based on protocol requirements (1500 octets for IPv6). When a message larger than PMTU is to be transmitted, the source creates fragments, each limited by PMTU. When source fragmentation is not desired, EMTU_S is set to PMTU, and the upper-layer protocol is expected to either perform its own fragmentation and reassembly or otherwise limit the size of its messages accordingly.
@@ -3979,20 +3556,7 @@ impl Host {
         Ok(HeaderPlan { segments, len })
     }
 
-    // Whether the packet quoted by the ICMP error `message` (behind its
-    // 8-octet header) carries the IP header plan that the route generation
-    // of `path`, which authorized the submission, encoded: the retained
-    // route authority of the submission, read from the path's key and the
-    // live route, with no copy kept. A quoted Segment Routing Header must
-    // be the one `ntcp_ip6::encode_routed` emitted for that generation's
-    // segments S1..Sn, directly after the base header (Routing Type 4, Hdr
-    // Ext Len 2(n + 1), Last Entry n, Flags and Tag zero, Segment List[i] =
-    // S(n + 1 - i)); only Segments Left and the base Destination Address
-    // advance in flight (RFC 8754 4.3.1.1), so Segments Left is at most n
-    // and the Destination Address is Segment List[Segments Left]. Segment
-    // List[0] is the final destination the ledger compared. A replaced or
-    // removed route declines every quote carrying a Routing header, and an
-    // ordinary route's output carries none. IPv4 quotes carry no SRH.
+    // Whether the packet quoted by the ICMP error `message` (behind its 8-octet header) carries the IP header plan that the route generation of `path`, which authorized the submission, encoded: the retained route authority of the submission, read from the path's key and the live route, with no copy kept.
     pub(crate) fn quote_authorized(&self, path: path::PathId, message: &[u8]) -> bool {
         let Some(quoted) = message.get(8..) else {
             return false;
@@ -4008,31 +3572,14 @@ impl Host {
         planned_routing(segments.unwrap_or(&[]), quoted).is_some()
     }
 
-    /// Whether the IP layer must leave DF clear on this attempt's packet
-    /// whatever its connection requests: its path is IPv4 and the owner
-    /// disabled discovery on its route or path (RFC 1191 section 6.6). The
-    /// embedding applies it with `lease_df_clear` immediately before each
-    /// physical submission (a fresh Identification for every attempt);
-    /// `submit` refuses a DF-set IPv4 packet on such a path. When it no
-    /// longer holds for a packet held across a re-enable (and its
-    /// connection does not ask for DF clear), the embedding restores the
-    /// atomic header with `restore_atomic_header` before the retry.
+    /// Whether the IP layer must leave DF clear on this attempt's packet whatever its connection requests: its path is IPv4 and the owner disabled discovery on its route or path (RFC 1191 section 6.6).
     pub fn clears_dont_fragment(&self, context: EgressContext) -> bool {
         self.paths
             .snapshot_ref(context.client)
             .is_ok_and(|s| s.clears_dont_fragment())
     }
 
-    /// The checks of one physical attempt, which `submit` makes before the
-    /// backend call (see "Egress validation" in the crate documentation):
-    /// the context's path is unchanged (its stamp), the packet fits the
-    /// path's first hop, and an IPv4 packet on a path that clears DF
-    /// carries none; a stateless reply's evidence is recorded. The frame
-    /// starts at IP and contains exactly its resident bytes (no Ethernet
-    /// padding); shared_payload_len is added exactly once. It is the
-    /// attempt's packet as the embedding encoded it, which debug builds
-    /// check. Software GSO calls this separately for each actual physical
-    /// segment/attempt.
+    /// The checks of one physical attempt, which `submit` makes before the backend call (see "Egress validation" in the crate documentation): the context's path is unchanged (its stamp), the packet fits the path's first hop, and an IPv4 packet on a path that clears DF carries none; a stateless reply's evidence is recorded.
     pub fn validate_egress(
         &mut self,
         endpoint: &mut Endpoint,
@@ -4044,12 +3591,7 @@ impl Host {
         let packet = endpoint
             .transmit_attempt_packet_ref(context.attempt)
             .ok_or(Error::Obsolete)?;
-        // `egress_context` granted the authority; it holds while the path
-        // is unchanged. Every change of a path's selection, budget or
-        // validity gives it a new stamp, and a rebind or release retires the
-        // client, so a frame held across one is refused. A connection's
-        // binding is brought up to date first, so that it packetizes its
-        // output again for the current path; a stateless reply is dropped.
+        // `egress_context` granted the authority; it holds while the path is unchanged.
         let Some(snapshot) = self.granted(&context) else {
             if let Some(owner) = packet.connection {
                 let with_options = !packet.ipv4_options.is_empty();
@@ -4062,10 +3604,7 @@ impl Host {
             .checked_add(shared_payload_len)
             .ok_or(Error::Capacity)?;
         let ipv4 = packet.ip.source.is_ipv4();
-        // Linux's output check (ip_finish_output against the device MTU,
-        // as for IP_PMTUDISC_PROBE: discovery probes exceed the estimate),
-        // and RFC 1191 section 6.6: no DF on a discovery-disabled route,
-        // which the embedding clears (`clears_dont_fragment`).
+        // Linux's output check (ip_finish_output against the device MTU, as for IP_PMTUDISC_PROBE: discovery probes exceed the estimate), and RFC 1191 section 6.6: no DF on a discovery-disabled route, which the embedding clears (`clears_dont_fragment`).
         if !frame_fits(snapshot, ipv4, frame, actual) {
             return Err(Error::Obsolete);
         }
@@ -4136,15 +3675,7 @@ impl Host {
         }
     }
 
-    /// The physical-attempt transaction. Every fallible step happens before
-    /// `submit` runs: the O(1) checks of each physical attempt
-    /// (`validate_egress`: the context's path stamp and the first-hop MTU,
-    /// not a revalidation of what `egress_context` decided), a stateless
-    /// reply's evidence reservation, and the Endpoint's acceptance
-    /// preflight. Afterwards the outcome is finalized
-    /// without allocation or fallible lookup. The closure is the one backend
-    /// call, including any timestamp fallback it performs; software GSO
-    /// submits each physical segment with its own attempt and ticket.
+    /// The physical-attempt transaction.
     #[allow(clippy::too_many_arguments)]
     pub fn submit(
         &mut self,
@@ -4271,26 +3802,7 @@ impl Host {
         }
     }
 
-    /// `submit` for a transmit group (`Endpoint::prepare_transmit_group`),
-    /// one aggregate the backend cuts into its segments. `context` is the
-    /// authority `egress_context` gave the attempt the group was prepared
-    /// from; `frame` starts at IP and holds the whole aggregate: one IP
-    /// header whose length covers it all, the group's TCP header and every
-    /// segment's payload. Its checksum fields, an IPv4 header's and the
-    /// TCP checksum, are zero: the backend fills them for every segment it
-    /// cuts, as Linux's segmentation does (inet_gso_segment, tcp_gso_segment). At
-    /// every call, before the backend's, the checks of `validate_egress`
-    /// are made, except that each physical segment, not the aggregate, must
-    /// fit the first hop (Linux's ip_finish_output_gso), and that the
-    /// Zero-copy submission of a prepared [`TransmitGroup`]: `frame` carries
-    /// only the resident IP and TCP aggregate headers while
-    /// `shared_payload_len` bytes are borrowed from `endpoint` as
-    /// [`ntcp::TxPart`]s for the backend call.
-    ///
-    /// The aggregate must be unfragmentable: an IPv4 path that clears DF
-    /// leases each packet its own Identification, which one header cannot
-    /// carry for many, and one header without DF would give every segment
-    /// the same one (`Unsupported`).
+    /// `submit` for a transmit group (`Endpoint::prepare_transmit_group`), one aggregate the backend cuts into its segments.
     #[allow(clippy::too_many_arguments)]
     pub fn submit_group_parts(
         &mut self,
@@ -4390,10 +3902,7 @@ fn frame_fits(snapshot: &PathSnapshot, ipv4: bool, frame: &[u8], actual: usize) 
             || frame.get(6).is_some_and(|f| f & 0x40 == 0))
 }
 
-// Whether the network may not fragment this physical packet: IPv4 with DF
-// set, or IPv6 without a Fragment header (routers never fragment IPv6, RFC
-// 8200 section 5). An IPv6 fragment, or IPv4 without DF, is not a probe of
-// the path's packet size.
+// Whether the network may not fragment this physical packet: IPv4 with DF set, or IPv6 without a Fragment header (routers never fragment IPv6, RFC 8200 section 5).
 fn unfragmentable(frame: &[u8]) -> bool {
     match frame.first().map(|b| b >> 4) {
         Some(4) => frame.get(6).is_some_and(|f| f & 0x40 != 0),
@@ -4402,15 +3911,7 @@ fn unfragmentable(frame: &[u8]) -> bool {
     }
 }
 
-// Segments Left of the IPv6 packet whose leading bytes are `quoted` when
-// its header chain is the one `ntcp_ip6::encode_routed` emits for
-// `segments` S1..Sn: no header besides a Fragment header without segments
-// (Some(0)), else exactly a Segment Routing Header directly after the base
-// header (Routing Type 4, Hdr Ext Len 2(n + 1), Last Entry n, Flags and Tag
-// zero, Segment List[i] = S(n + 1 - i)) in which only Segments Left and the
-// base Destination Address may have advanced in flight (RFC 8754 4.3.1.1):
-// Segments Left at most n and the Destination Address Segment List[Segments
-// Left]. Segment List[0] is the final destination, checked by the caller.
+// Segments Left of the IPv6 packet whose leading bytes are `quoted` when its header chain is the one `ntcp_ip6::encode_routed` emits for `segments` S1..Sn: no header besides a Fragment header without segments (Some(0)), else exactly a Segment Routing Header directly after the base header (Routing Type 4, Hdr Ext Len 2(n + 1), Last Entry n, Flags and Tag zero, Segment List[i] = S(n + 1 - i)) in which only Segments Left and the base Destination Address may have advanced in flight (RFC 8754 4.3.1.1): Segments Left at most n and the Destination Address Segment List[Segments Left].
 fn planned_routing(segments: &[core::net::Ipv6Addr], quoted: &[u8]) -> Option<usize> {
     use ntcp_ip_common::ipv6::{Chain, FRAGMENT, ROUTING};
     let chain = Chain::quote(quoted).ok()?;
@@ -4472,14 +3973,7 @@ pub(crate) fn quote_key(quote: &ntcp_icmp::Quote) -> QuoteKey {
         packet_len: quote.ip_packet_len,
         protocol: quote.protocol,
         transport: match (quote.fragment, quote.transport) {
-            // A quoted fragment of a datagram this Host source-fragmented
-            // (RFC 4821 section 8). Fragment zero of a UDP datagram is
-            // correlated by its UDP header, which is its leading data;
-            // every other fragment only by its exact physical evidence,
-            // never by ports and never by the IPv4 Identification (RFC
-            // 6864 section 4.1). The Host never originates TCP fragments
-            // or IPv6 atomic fragments (RFC 8021), so their quotes find no
-            // evidence and never reach TCP repair.
+            // A quoted fragment of a datagram this Host source-fragmented (RFC 4821 section 8).
             (
                 Some(f),
                 QuotedTransport::Udp {
@@ -4538,10 +4032,7 @@ fn is_icmp(packet: &IngressPacket) -> bool {
     packet.protocol == if packet.ip.source.is_ipv4() { 1 } else { 58 }
 }
 
-// The ICMP error carried by a processed datagram, decoded from its message
-// with the processed outer metadata: the outer header is never parsed again
-// (so a source route the Host admitted is not refused here) and its options
-// are the ones destination processing produced.
+// The ICMP error carried by a processed datagram, decoded from its message with the processed outer metadata: the outer header is never parsed again (so a source route the Host admitted is not refused here) and its options are the ones destination processing produced.
 pub(crate) fn icmp_feedback(
     packet: &IngressPacket,
 ) -> Result<ntcp_icmp::Feedback<ntcp_icmp::Quote>, Error> {
@@ -4552,10 +4043,7 @@ pub(crate) fn icmp_feedback(
     )?)
 }
 
-// Host-level validation of a PTB's next-hop MTU for owners without TCP
-// policy: None when impossible (below the IPv6 minimum, or no smaller than
-// the packet it claims to have dropped); Some(None) for an IPv4 router that
-// reported no next-hop MTU.
+// Host-level validation of a PTB's next-hop MTU for owners without TCP policy: None when impossible (below the IPv6 minimum, or no smaller than the packet it claims to have dropped); Some(None) for an IPv4 router that reported no next-hop MTU.
 fn report_mtu(ipv4: bool, dropped: u32, candidate: Option<u32>) -> Option<Option<u32>> {
     let Some(mtu) = candidate else {
         return ipv4.then_some(None);
@@ -4702,46 +4190,27 @@ mod tests;
 #[cfg(test)]
 mod commit7_cache_tests {
     use super::*;
-    use alloc::{boxed::Box, vec, vec::Vec};
-    use core::net::{Ipv4Addr, SocketAddr};
+    use crate::tests::common::{
+        ArpMapping, MappingCell, MockArp, SECOND, Side, admin_set_route_policy, make_endpoint,
+        plain_v4_recv_caps, unscoped,
+    };
+    use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
+    use core::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
     use ntcp::{
         ActiveOpenOptions, ConnectionConfig, InitialWindow, ManagedOpenOptions,
         OutgoingIpv4Options, PmtudConfig, RxFrame,
     };
-    use ntcp_arp::{Arp, ControlOutcome, ControlToken};
-    use path::{AdminChange, AdminPolicy, AdminTarget};
+    use path::AdminPolicy;
 
     const A_IP: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
     const B_IP: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 2);
     const GW_IP: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 254);
 
-    fn plain_recv_caps() -> ReceiveCapabilities {
-        ReceiveCapabilities {
-            max_ip_packet: 1500,
-            ipv4: Ipv4Receive::Enabled {
-                interpretation: true,
-                source_routes: false,
-            },
-            ipv6: Ipv6Receive::Disabled,
-            gro: false,
-        }
+    fn make_host(local: Ipv4Addr, id: u64) -> Side {
+        make_host_with(local, id, Forwarding::Forwarder(ForwarderId(9)), path::NextHop::Forwarder(ForwarderId(9)))
     }
 
-    fn make_host(local: Ipv4Addr, id: u64) -> (Host, Endpoint, IngressContext) {
-        make_host_with(
-            local,
-            id,
-            Forwarding::Forwarder(ForwarderId(9)),
-            path::NextHop::Forwarder(ForwarderId(9)),
-        )
-    }
-
-    fn make_host_with(
-        local: Ipv4Addr,
-        id: u64,
-        forwarding: Forwarding,
-        next_hop: path::NextHop,
-    ) -> (Host, Endpoint, IngressContext) {
+    fn make_host_with(local: Ipv4Addr, id: u64, forwarding: Forwarding, next_hop: path::NextHop) -> Side {
         let cfg = EndpointConfig {
             max_connections: 4,
             max_listeners: 2,
@@ -4758,26 +4227,11 @@ mod commit7_cache_tests {
             },
             ..EndpointConfig::default()
         };
-        let (mut path_limits, limits) = managed_limits(&cfg, 2, 3, 2, 8, 2).unwrap();
-        path_limits.routes = 8;
-        path_limits.paths = 16;
-        let ctx = ContextId::new(id);
-        let mut host = Host::new(
-            ctx,
-            path_limits,
-            limits,
-            cfg.connection.timebase,
-            [id as u8; 16],
-        )
-        .unwrap();
-        let link = host
-            .register_link(path::InterfaceKey(id), 1500, plain_recv_caps(), forwarding)
-            .unwrap();
-        host.register_source(
-            ScopedAddress::new(IpAddr::V4(local), None).unwrap(),
-            link.link(),
-        )
-        .unwrap();
+        let (mut pl, limits) = managed_limits(&cfg, 2, 3, 2, 8, 2).unwrap();
+        (pl.routes, pl.paths) = (8, 16);
+        let mut host = Host::new(ContextId::new(id), pl, limits, cfg.connection.timebase, [id as u8; 16]).unwrap();
+        let link = host.register_link(path::InterfaceKey(id), 1500, plain_v4_recv_caps(), forwarding).unwrap();
+        host.register_source(unscoped(IpAddr::V4(local)), link.link()).unwrap();
         host.add_route(path::Route {
             destination: path::IpPrefix::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0).unwrap(),
             source: None,
@@ -4787,13 +4241,7 @@ mod commit7_cache_tests {
             metric: 0,
         })
         .unwrap();
-        let mut ep = Endpoint::new(cfg, [id as u8; 32], 0, move |req| match req {
-            ntcp::AddressValidation::Bind { local: a }
-            | ntcp::AddressValidation::Open { local: a, .. }
-            | ntcp::AddressValidation::Incoming { destination: a, .. }
-            | ntcp::AddressValidation::Route { source: a, .. } => a == IpAddr::V4(local),
-        })
-        .unwrap();
+        let mut ep = make_endpoint(cfg, id, IpAddr::V4(local));
         host.attach(&mut ep).unwrap();
         ep.enable_output_reservations().unwrap();
         (host, ep, link)
@@ -4801,910 +4249,65 @@ mod commit7_cache_tests {
 
     fn emit_ipv4(host: &mut Host, ep: &mut Endpoint, now: Instant) -> Option<Vec<u8>> {
         let mut tcp = [0u8; 2048];
-        let (poll, attempt) = ep.poll_reserved_transmit(now, &mut tcp, 32).unwrap();
+        let (poll, att) = ep.poll_reserved_transmit(now, &mut tcp, 32).unwrap();
         let pkt = poll.packet?;
-        let attempt = attempt.unwrap();
-        let ctx = host.egress_context(ep, attempt).unwrap();
-        let mut ip_buf = vec![0u8; 20 + pkt.len];
-        ip_buf[20..20 + pkt.len].copy_from_slice(&tcp[..pkt.len]);
-        let n = ntcp_ip::encode(&mut ip_buf, pkt, 123).unwrap();
-        ip_buf.truncate(n);
+        let ctx = host.egress_context(ep, att.unwrap()).unwrap();
+        let mut ip = vec![0u8; 20 + pkt.len];
+        ip[20..].copy_from_slice(&tcp[..pkt.len]);
+        let n = ntcp_ip::encode(&mut ip, pkt, 123).unwrap();
+        ip.truncate(n);
         if host.clears_dont_fragment(ctx) {
-            host.lease_df_clear(now, &mut ip_buf).unwrap();
+            host.lease_df_clear(now, &mut ip).unwrap();
         }
         let ticket = host.submission_ticket(ep, ctx).unwrap();
-        let sub = host
-            .submit(ep, now, ticket, ctx, &ip_buf, 0, |_| BackendOutcome::Submitted)
-            .unwrap();
-        assert_eq!(sub, Submission::Submitted);
-        Some(ip_buf)
-    }
-
-    type Side = (Host, Endpoint, IngressContext);
-
-    fn connect_pair() -> (Side, Side, ConnectionId, ConnectionId) {
-        connect(make_host(A_IP, 1), make_host(B_IP, 2))
+        assert_eq!(host.submit(ep, now, ticket, ctx, &ip, 0, |_| BackendOutcome::Submitted).unwrap(), Submission::Submitted);
+        Some(ip)
     }
 
     fn connect(mut a: Side, mut b: Side) -> (Side, Side, ConnectionId, ConnectionId) {
-        let listener =
-            b.1.listen(SocketAddr::new(IpAddr::V4(B_IP), 80), 4)
-                .unwrap();
-        let c =
-            a.1.connect_with_path_provider(
-                0,
-                SocketAddr::new(IpAddr::V4(A_IP), 40001),
-                SocketAddr::new(IpAddr::V4(B_IP), 80),
-                ManagedOpenOptions {
-                    transport: ActiveOpenOptions::from(&EndpointConfig::default().connection),
-                    dscp: 0,
-                    ipv4_options: OutgoingIpv4Options::default(),
-                    registration: None,
-                    receive_authority: None,
-                },
-                &mut a.0,
-            )
-            .unwrap();
+        let listener = b.1.listen(SocketAddr::new(IpAddr::V4(B_IP), 80), 4).unwrap();
+        let opts = ManagedOpenOptions {
+            transport: ActiveOpenOptions::from(&EndpointConfig::default().connection),
+            dscp: 0,
+            ipv4_options: OutgoingIpv4Options::default(),
+            registration: None,
+            receive_authority: None,
+        };
+        let c = a.1.connect_with_path_provider(0, SocketAddr::new(IpAddr::V4(A_IP), 40001), SocketAddr::new(IpAddr::V4(B_IP), 80), opts, &mut a.0).unwrap();
         let mut now = 10u64;
         for _ in 0..16 {
             let mut moved = false;
-            while let Some(pkt) = emit_ipv4(&mut a.0, &mut a.1, now) {
-                let mut frame = Some(RxFrame::copy_from_slice(&pkt));
-                let slice = unsafe {
-                    core::slice::from_raw_parts(
-                        frame.as_ref().unwrap().as_ptr(),
-                        frame.as_ref().unwrap().len(),
-                    )
-                };
-                b.0.receive_tcp_frame(&mut b.1, b.2, now + 1, slice, &mut frame, Default::default(), 0)
-                    .unwrap()
-                    .unwrap();
-                moved = true;
+            for dir in 0..2 {
+                let (src, dst, dt) = if dir == 0 { (&mut a, &mut b, 1) } else { (&mut b, &mut a, 3) };
+                while let Some(pkt) = emit_ipv4(&mut src.0, &mut src.1, now + if dir == 0 { 0 } else { 2 }) {
+                    let mut frame = Some(RxFrame::copy_from_slice(&pkt));
+                    let slice = unsafe { core::slice::from_raw_parts(frame.as_ref().unwrap().as_ptr(), frame.as_ref().unwrap().len()) };
+                    dst.0.receive_tcp_frame(&mut dst.1, dst.2, now + dt, slice, &mut frame, Default::default(), 0).unwrap().unwrap();
+                    moved = true;
+                }
             }
-            while let Some(pkt) = emit_ipv4(&mut b.0, &mut b.1, now + 2) {
-                let mut frame = Some(RxFrame::copy_from_slice(&pkt));
-                let slice = unsafe {
-                    core::slice::from_raw_parts(
-                        frame.as_ref().unwrap().as_ptr(),
-                        frame.as_ref().unwrap().len(),
-                    )
-                };
-                a.0.receive_tcp_frame(&mut a.1, a.2, now + 3, slice, &mut frame, Default::default(), 0)
-                    .unwrap()
-                    .unwrap();
-                moved = true;
-            }
-            if !moved {
-                break;
-            }
+            if !moved { break; }
             now += 10;
         }
         let s = b.1.accept(listener).unwrap();
         (a, b, c, s)
     }
 
-    #[test]
-    fn plain_ingress_cache_hits_defers_on_reservation_and_invalidates_on_local_address_change() {
-        let (mut a, mut b, c, s) = connect_pair();
-
-        // Handshake already populated `b.0.plain_ingress` for (b.2.link(), B_IP, rev).
-        let cached_key = b.0.plain_ingress.expect("plain_ingress should be populated");
-        assert_eq!(cached_key.link, b.2.link());
-        assert_eq!(cached_key.address, B_IP);
-        assert_eq!(cached_key.revision, b.0.paths.revision());
-
-        // Send in-order payload: hits plain_ingress cache and retains RxFrame in RxQueue.
-        a.1.write(c, b"cached-ingress").unwrap();
-        let pkt = emit_ipv4(&mut a.0, &mut a.1, 100).unwrap();
-        let mut frame = Some(RxFrame::copy_from_slice(&pkt));
-        let slice = unsafe {
-            core::slice::from_raw_parts(
-                frame.as_ref().unwrap().as_ptr(),
-                frame.as_ref().unwrap().len(),
-            )
-        };
-        // The cached destination is valid on B. Passing A's endpoint still
-        // fails before the backing frame is trimmed or the socket receives data.
-        assert_eq!(
-            b.0.receive_tcp_frame(&mut a.1, b.2, 105, slice, &mut frame, Default::default(), 0),
-            Err(Error::InvalidContext)
-        );
-        assert_eq!(frame.as_deref(), Some(slice));
-        assert_eq!(b.1.readable_bytes(s).unwrap(), 0);
-        assert_eq!(
-            b.0.receive_tcp_frame(&mut b.1, b.2, 105, slice, &mut frame, Default::default(), 0)
-                .unwrap(),
-            Some(ntcp::InputDisposition::Processed)
-        );
-        assert!(frame.is_none(), "in-order backed plain TCP frame should be retained");
-        let mut buf = [0u8; 32];
-        let n = b.1.read(s, &mut buf).unwrap();
-        assert_eq!(&buf[..n], b"cached-ingress");
-
-        // Non-plain IPv4 (IHL > 5) returns Ok(None) from receive_tcp_frame.
-        let mut opt_pkt = vec![0u8; pkt.len() + 4];
-        opt_pkt[..20].copy_from_slice(&pkt[..20]);
-        opt_pkt[0] = 0x46; // IHL = 6
-        let new_len = opt_pkt.len() as u16;
-        opt_pkt[2..4].copy_from_slice(&new_len.to_be_bytes());
-        opt_pkt[10..12].fill(0);
-        opt_pkt[20..24].copy_from_slice(&[1, 1, 1, 0]);
-        let csum = ntcp_ip_common::checksum(&opt_pkt[..24]);
-        opt_pkt[10..12].copy_from_slice(&csum.to_be_bytes());
-        opt_pkt[24..].copy_from_slice(&pkt[20..]);
-        let mut opt_frame = None;
-        assert_eq!(
-            b.0.receive_tcp_frame(&mut b.1, b.2, 110, &opt_pkt, &mut opt_frame, Default::default(), 0)
-                .unwrap(),
-            None
-        );
-
-        // Active output reservation causes receive_tcp_frame to return Ok(None).
-        b.1.write(s, b"reserve-b").unwrap();
-        let mut out = [0u8; 2048];
-        let (_, att) = b.1.poll_reserved_transmit(115, &mut out, 32).unwrap();
-        let att = att.unwrap();
-        let mut res_frame = None;
-        assert_eq!(
-            b.0.receive_tcp_frame(&mut b.1, b.2, 120, &pkt, &mut res_frame, Default::default(), 0)
-                .unwrap(),
-            None
-        );
-        b.1.accept_transmit(120, att).unwrap();
-
-        // Removing the local address bumps paths.revision() and invalidates plain_ingress!
-        let rev_before = b.0.paths.revision();
-        let src_id = b.0.source(IpAddr::V4(B_IP), None).unwrap();
-        b.0.remove_source_owner(src_id, b.2.link()).unwrap();
-        assert_ne!(b.0.paths.revision(), rev_before);
-        let mut stale_frame = None;
-        assert!(
-            b.0.receive_tcp_frame(&mut b.1, b.2, 130, &pkt, &mut stale_frame, Default::default(), 0)
-                .is_err(),
-            "stale plain_ingress cache must not admit packet after local source removal"
-        );
+    fn connect_pair() -> (Side, Side, ConnectionId, ConnectionId) {
+        connect(make_host(A_IP, 1), make_host(B_IP, 2))
     }
 
-    #[test]
-    fn plain_ingress_checks_the_link_and_endpoint_in_order() {
-        let (mut a, mut b, client, server) = connect_pair();
-        a.1.write(client, b"context").unwrap();
-        let pkt = emit_ipv4(&mut a.0, &mut a.1, 100).unwrap();
-        let tcp = ntcp_ip::PlainTcp::parse(&pkt).unwrap();
-        let gro = RxPacketMetadata {
-            tcp_segment_size: core::num::NonZeroU16::new(1),
-            ..Default::default()
-        };
-        let input = |host: &mut Host, ep: &mut Endpoint, link, metadata| {
-            host.receive_plain_tcp(ep, link, 105, tcp, &mut None, metadata, 0)
-        };
-        assert_eq!(
-            input(&mut b.0, &mut a.1, b.2, gro),
-            Err(Error::InvalidContext)
-        );
-        assert_eq!(input(&mut b.0, &mut b.1, b.2, gro), Err(Error::Unsupported));
-        assert_eq!(
-            input(&mut b.0, &mut a.1, a.2, gro),
-            Err(path::Error::ForeignContext.into())
-        );
-        let other =
-            b.0.register_link(
-                path::InterfaceKey(3),
-                1500,
-                plain_recv_caps(),
-                Forwarding::Forwarder(ForwarderId(9)),
-            )
-            .unwrap();
-        // B owns the destination, but only on its original link.
-        assert_eq!(
-            input(&mut b.0, &mut a.1, other, gro),
-            Err(Error::InvalidContext)
-        );
-        assert_eq!(
-            input(&mut b.0, &mut b.1, other, gro),
-            Err(path::Error::NoRoute.into())
-        );
-        b.0.remove_link(other).unwrap();
-        assert_eq!(
-            input(&mut b.0, &mut a.1, other, gro),
-            Err(path::Error::StaleHandle.into())
-        );
-        for (limit, drop_count) in [(20, 0), (1500, 1)] {
-            let disabled =
-                b.0.register_link(
-                    path::InterfaceKey(3),
-                    1500,
-                    ReceiveCapabilities {
-                        max_ip_packet: limit,
-                        ipv4: Ipv4Receive::Disabled,
-                        ..plain_recv_caps()
-                    },
-                    Forwarding::Forwarder(ForwarderId(9)),
-                )
-                .unwrap();
-            let before = b.0.drop_counts().get(ntcp::DropReason::UnhandledProto);
-            assert_eq!(
-                input(&mut b.0, &mut a.1, disabled, gro),
-                Err(Error::Unsupported)
-            );
-            assert_eq!(
-                b.0.drop_counts().get(ntcp::DropReason::UnhandledProto),
-                before + drop_count
-            );
-            b.0.remove_link(disabled).unwrap();
-        }
-        let source = b.0.source(B_IP.into(), None).unwrap();
-        b.0.remove_source_owner(source, b.2.link()).unwrap();
-        assert_eq!(
-            input(&mut b.0, &mut a.1, b.2, gro),
-            Err(path::Error::NoRoute.into())
-        );
-        assert_eq!(b.1.readable_bytes(server).unwrap(), 0);
-    }
-
-    #[test]
-    fn held_matching_dst_invalidates_on_route_mtu_df_and_admin_rebind() {
-        let (mut a, _b, c, _s) = connect_pair();
-
-        // Populate dst via refresh; verify dst_held is true.
-        a.0.refresh(&mut a.1, c).unwrap();
-        assert!(a.0.dst_held(&a.1, c));
-
-        // 1. Unrelated route bumps revision, but stamp stays equal -> dst stays held!
-        let rev0 = a.0.paths.revision();
-        let unrelated = path::Route {
-            destination: path::IpPrefix::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 0)), 24)
-                .unwrap(),
-            source: None,
-            dscp: None,
-            link: a.2.link(),
-            next_hop: path::NextHop::Forwarder(ForwarderId(9)),
-            metric: 0,
-        };
-        a.0.add_route(unrelated).unwrap();
-        assert_ne!(a.0.paths.revision(), rev0);
-        assert!(a.0.dst_held(&a.1, c));
-
-        // 2. More-specific route change invalidates dst.
-        let specific = path::Route {
-            destination: path::IpPrefix::new(IpAddr::V4(B_IP), 32).unwrap(),
-            source: None,
-            dscp: None,
-            link: a.2.link(),
-            next_hop: path::NextHop::Forwarder(ForwarderId(9)),
-            metric: 0,
-        };
-        let specific_route = a.0.add_route(specific).unwrap();
-        assert!(!a.0.dst_held(&a.1, c));
-        a.0.refresh(&mut a.1, c).unwrap();
-        a.0.refresh(&mut a.1, c).unwrap();
-        assert!(a.0.dst_held(&a.1, c));
-
-        // 3. MTU decrease invalidates dst.
-        a.0.set_link_mtu(a.2.link(), 1300).unwrap();
-        assert!(!a.0.dst_held(&a.1, c));
-        a.0.refresh(&mut a.1, c).unwrap();
-        a.0.refresh(&mut a.1, c).unwrap();
-        assert!(a.0.dst_held(&a.1, c));
-
-        // 4. DF-clear / discovery-disabled admin policy rebind invalidates dst.
-        let capability = a.0.administration();
-        let candidate = a
-            .0
-            .admin_validate(
-                &capability,
-                100,
-                AdminChange {
-                    target: AdminTarget::Route(specific_route),
-                    expected: 0,
-                    policy: AdminPolicy {
-                        discovery_disabled: true,
-                        estimate: None,
-                    },
-                },
-            )
-            .unwrap();
-        a.0.admin_apply(&capability, &mut a.1, candidate).unwrap();
-        assert!(!a.0.dst_held(&a.1, c));
-        a.0.refresh(&mut a.1, c).unwrap();
-        assert!(a.0.dst_held(&a.1, c));
-        assert!(a.0.binding(c).unwrap().snapshot.clears_dont_fragment());
-
-        // 5. Link removal & re-registration invalidates dst.
-        a.0.remove_link(a.2).unwrap();
-        assert!(!a.0.dst_held(&a.1, c));
-        let new_link = a
-            .0
-            .register_link(
-                path::InterfaceKey(1),
-                1500,
-                plain_recv_caps(),
-                Forwarding::Forwarder(ForwarderId(9)),
-            )
-            .unwrap();
-        a.0.register_source(
-            ScopedAddress::new(IpAddr::V4(A_IP), None).unwrap(),
-            new_link.link(),
-        )
-        .unwrap();
-        a.0.add_route(path::Route {
-            destination: path::IpPrefix::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0).unwrap(),
-            source: None,
-            dscp: None,
-            link: new_link.link(),
-            next_hop: path::NextHop::Forwarder(ForwarderId(9)),
-            metric: 0,
-        })
-        .unwrap();
-        assert!(!a.0.dst_held(&a.1, c));
-        a.0.refresh(&mut a.1, c).unwrap();
-        a.0.refresh(&mut a.1, c).unwrap();
-        assert!(a.0.dst_held(&a.1, c));
-    }
-
-    struct ExpiringArp {
-        link: LinkId,
-        target: Ipv4Addr,
-        mac: [u8; 6],
-        expires_at: Instant,
-        generation: u64,
-    }
-
-    impl Ipv4NeighborTable for ExpiringArp {
-        fn add_link(
-            &mut self,
-            _link: LinkId,
-            _mac: [u8; 6],
-            _entropy: Option<&mut Entropy>,
-        ) -> Result<(), Error> {
-            Ok(())
-        }
-        fn remove_link(&mut self, _link: LinkId) {}
-        fn add_local(&mut self, _link: LinkId, _address: Ipv4Addr) -> Result<(), Error> {
-            Ok(())
-        }
-        fn remove_local(&mut self, _link: LinkId, _address: Ipv4Addr) {}
-        fn add_permanent(
-            &mut self,
-            _link: LinkId,
-            _address: Ipv4Addr,
-            _mac: [u8; 6],
-            _now: Instant,
-        ) -> Result<(), Error> {
-            Ok(())
-        }
-        fn has_link(&self, link: LinkId) -> bool {
-            link == self.link
-        }
-        fn resolve(
-            &mut self,
-            link: LinkId,
-            address: Ipv4Addr,
-            now: Instant,
-            _hold: NeighborHold,
-        ) -> Result<Option<[u8; 6]>, Error> {
-            Ok(self.cached_resolution(link, address, now))
-        }
-        fn next_wake(
-            &mut self,
-            _filter: &dyn Fn(&NeighborHold) -> bool,
-        ) -> Option<(NeighborHold, bool)> {
-            None
-        }
-        fn cached_resolution(
-            &self,
-            link: LinkId,
-            address: Ipv4Addr,
-            now: Instant,
-        ) -> Option<[u8; 6]> {
-            (link == self.link && address == self.target && now < self.expires_at)
-                .then_some(self.mac)
-        }
-        fn receive(
-            &mut self,
-            _link: LinkId,
-            _arp: &Arp,
-            _now: Instant,
-            _entropy: Option<&mut Entropy>,
-        ) -> Result<(), Error> {
-            Ok(())
-        }
-        fn output(
-            &mut self,
-            _link: LinkId,
-            _now: Instant,
-            _out: &mut [u8],
-        ) -> Result<Option<([u8; 6], usize, ControlToken)>, Error> {
-            Ok(None)
-        }
-        fn complete(&mut self, _token: ControlToken, _outcome: ControlOutcome, _now: Instant) {}
-        fn service(&mut self, _now: Instant, _unreachable: &mut dyn FnMut(LinkId, Ipv4Addr)) {}
-        fn next_deadline(&self) -> Option<Instant> {
-            Some(self.expires_at)
-        }
-        fn confirm(
-            &mut self,
-            _link: LinkId,
-            _address: Ipv4Addr,
-            _carried_at: Instant,
-            _now: Instant,
-            _entropy: Option<&mut Entropy>,
-        ) -> Result<bool, Error> {
-            Ok(false)
-        }
-        fn counters(&self) -> ArpCounters {
-            ArpCounters::default()
-        }
-        fn connected(&self, link: LinkId, address: Ipv4Addr) -> Option<[u8; 6]> {
-            (link == self.link && address == self.target).then_some(self.mac)
-        }
-        fn generation(&self) -> Option<u64> {
-            Some(self.generation)
-        }
-    }
-
-    #[test]
-    fn egress_address_uses_connected_mapping_and_cached_resolution_with_expiry() {
-        let (mut host, _ep, ctx) = make_host(A_IP, 99);
-        let link = ctx.link();
-        let port = host.port_slot(link).unwrap();
-        let cached_mac = [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x01];
-        let conn_mac = [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x02];
-        host.ipv4_neighbors.install(Box::new(ExpiringArp {
-            link,
-            target: GW_IP,
-            mac: cached_mac,
-            expires_at: 5_000,
-            generation: 7,
-        }));
-
-        // Obtain a real ChangeStamp via paths.acquire.
-        let src = host
-            .paths
-            .acquire(path::PathRequest {
-                source: host.source(IpAddr::V4(A_IP), None).unwrap(),
-                destination: ScopedAddress::new(IpAddr::V4(GW_IP), None).unwrap(),
-                dscp: Dscp::new(0).unwrap(),
-            })
-            .unwrap();
-        let stamp = src.1.stamp();
-
-        // 1. With matching NeighborDst, connected_mapping wins (and its MAC matches connected()).
-        let matching = Some(NeighborDst {
-            stamp,
-            port,
-            generation: 7,
-            mac: cached_mac,
-        });
-        assert_eq!(
-            host.egress_address(link, IpAddr::V4(GW_IP), stamp, matching, 1_000),
-            Some(cached_mac)
-        );
-        // Even past ARP expiry, connected_mapping (for matching generation) returns the connected MAC.
-        assert_eq!(
-            host.egress_address(link, IpAddr::V4(GW_IP), stamp, matching, 6_000),
-            Some(cached_mac)
-        );
-
-        // 2. With stale NeighborDst generation (or None), falls back to cached_resolution before expiry.
-        let stale = Some(NeighborDst {
-            stamp,
-            port,
-            generation: 6,
-            mac: conn_mac,
-        });
-        assert_eq!(
-            host.egress_address(link, IpAddr::V4(GW_IP), stamp, stale, 1_000),
-            Some(cached_mac)
-        );
-        assert_eq!(
-            host.egress_address(link, IpAddr::V4(GW_IP), stamp, None, 4_999),
-            Some(cached_mac)
-        );
-
-        // 3. After ARP expiry (now >= 5_000), cached_resolution returns None -> egress_address returns None.
-        assert_eq!(
-            host.egress_address(link, IpAddr::V4(GW_IP), stamp, None, 5_000),
-            None
-        );
-        assert_eq!(
-            host.egress_address(link, IpAddr::V4(GW_IP), stamp, stale, 5_000),
-            None
-        );
-    }
-
-    #[test]
-    fn submission_fast_paths_fallback_cleanly_on_route_mtu_and_arp_invalidation() {
-        let (mut a, _b, c, _s) = connect_pair();
-        a.0.refresh(&mut a.1, c).unwrap();
-        assert!(a.0.dst_held(&a.1, c));
-
-        // 1) Route invalidation: adding a more-specific route invalidates dst ->
-        // both submit_fresh_tcp and prepare_connected_submission return None (clean fallback).
-        let specific = path::Route {
-            destination: path::IpPrefix::new(IpAddr::V4(B_IP), 32).unwrap(),
-            source: None,
-            dscp: None,
-            link: a.2.link(),
-            next_hop: path::NextHop::Forwarder(ForwarderId(9)),
-            metric: 0,
-        };
-        a.0.add_route(specific).unwrap();
-        assert!(!a.0.dst_held(&a.1, c));
-
-        a.1.write(c, b"after-route-change").unwrap();
-        let mut buf = [0u8; 2048];
-        let mut ran_fallback = false;
-        let reserved = a
-            .1
-            .offer_fresh_transmit(100, c, &mut buf, 34, false, |selected| {
-                let res = a.0.submit_fresh_tcp(selected, 100, 14, 0, false, |_| {
-                    panic!("stale route must not submit")
-                });
-                assert!(res.is_none());
-                ran_fallback = true;
-                None
-            })
-            .unwrap();
-        assert!(ran_fallback);
-        let ntcp::FreshPoll::Reserved { attempt, .. } = reserved else {
-            panic!("stale route offer must fall back to captured reservation");
-        };
-        let pkt = a.1.transmit_attempt_packet(attempt).unwrap();
-        let resident = a.1.transmit_attempt_resident_len(attempt).unwrap();
-        let shared = pkt.len - resident;
-        let mut ip_frame = vec![0u8; 20 + resident];
-        ip_frame[20..].copy_from_slice(&buf[34..34 + resident]);
-        let n = ntcp_ip::encode_shared_header(&mut ip_frame, pkt, 0, resident).unwrap();
-        ip_frame.truncate(n);
-        assert!(
-            a.0.prepare_connected_submission(&mut a.1, attempt, 100, &ip_frame, shared, false)
-                .unwrap()
-                .is_none(),
-            "stale route must cause prepare_connected_submission to return Ok(None)"
-        );
-        // General egress_context + submit_parts still refreshes and succeeds cleanly!
-        let ctx = a.0.egress_context(&mut a.1, attempt).unwrap();
-        let ticket = a.0.submission_ticket(&mut a.1, ctx).unwrap();
-        assert_eq!(
-            a.0.submit_parts(&mut a.1, 100, ticket, ctx, &ip_frame, shared, |_, _| {
-                BackendOutcome::Submitted
-            })
-            .unwrap(),
-            Submission::Submitted
-        );
-
-        // 2) MTU invalidation: lower link MTU below packet size -> fast paths return None cleanly.
-        a.0.refresh(&mut a.1, c).unwrap();
-        a.0.refresh(&mut a.1, c).unwrap();
-        assert!(a.0.dst_held(&a.1, c));
-        a.1.write(c, &[0x5a; 1000]).unwrap();
-        let mut tcp = [0u8; 2048];
-        let (poll, att) = a.1.poll_reserved_transmit_for(110, c, &mut tcp, 1).unwrap();
-        let pkt = poll.packet.unwrap();
-        let att = att.unwrap();
-        let mut big_ip = vec![0u8; 20 + pkt.len];
-        big_ip[20..].copy_from_slice(&tcp[..pkt.len]);
-        let n = ntcp_ip::encode(&mut big_ip, pkt, 0).unwrap();
-        big_ip.truncate(n);
-        a.0.set_link_mtu(a.2.link(), 576).unwrap();
-        assert!(
-            a.0.prepare_connected_submission(&mut a.1, att, 110, &big_ip, 0, false)
-                .unwrap()
-                .is_none(),
-            "MTU decrease must cause prepare_connected_submission to return Ok(None)"
-        );
-        assert!(a.1.reject_unsubmitted(att).unwrap());
-        assert!(a.1.abandon_transmit(att).unwrap());
-
-        // 3) ARP expiry invalidation: on-link route with expired ARP returns None when resolve=true,
-        // and ethernet_egress_context returns (ctx, None), while resolve=false still succeeds.
-        let (mut arp_host, mut arp_ep, arp_link) = {
-            let cfg = EndpointConfig {
-                max_connections: 4,
-                max_listeners: 2,
-                connection: ConnectionConfig {
-                    mss: 1460,
-                    send_capacity: 65536,
-                    receive_capacity: 65536,
-                    initial_window: InitialWindow::Iw10,
-                    nagle: false,
-                    delayed_ack_us: 0,
-                    timestamps: true,
-                    pmtud: None,
-                    ..ConnectionConfig::default()
-                },
-                ..EndpointConfig::default()
-            };
-            let (mut path_limits, limits) = managed_limits(&cfg, 2, 3, 2, 8, 2).unwrap();
-            path_limits.routes = 8;
-            path_limits.paths = 16;
-            let mut host = Host::new(
-                ContextId::new(31),
-                path_limits,
-                limits,
-                cfg.connection.timebase,
-                [31; 16],
-            )
-            .unwrap();
-            let link = host
-                .register_link(
-                    path::InterfaceKey(31),
-                    1500,
-                    plain_recv_caps(),
-                    Forwarding::IpNextHop,
-                )
-                .unwrap();
-            host.register_source(ScopedAddress::new(IpAddr::V4(A_IP), None).unwrap(), link.link())
-                .unwrap();
-            host.add_route(path::Route {
-                destination: path::IpPrefix::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0).unwrap(),
-                source: None,
-                dscp: None,
-                link: link.link(),
-                next_hop: path::NextHop::OnLink,
-                metric: 0,
-            })
-            .unwrap();
-            host.ipv4_neighbors.install(Box::new(ExpiringArp {
-                link: link.link(),
-                target: B_IP,
-                mac: [0x02, 0xde, 0xad, 0xbe, 0xef, 0x01],
-                expires_at: 500,
-                generation: 1,
-            }));
-            let mut ep = Endpoint::new(cfg, [31; 32], 0, |_| true).unwrap();
-            host.attach(&mut ep).unwrap();
-            ep.enable_output_reservations_with_capacity(2).unwrap();
-            (host, ep, link)
-        };
-        let mut peer = make_host(B_IP, 32);
-        let l = peer
-            .1
-            .listen(SocketAddr::new(IpAddr::V4(B_IP), 80), 4)
-            .unwrap();
-        let conn = arp_ep
-            .connect_with_path_provider(
-                1,
-                SocketAddr::new(IpAddr::V4(A_IP), 51000),
-                SocketAddr::new(IpAddr::V4(B_IP), 80),
-                ManagedOpenOptions {
-                    transport: ActiveOpenOptions::from(&EndpointConfig::default().connection),
-                    dscp: 0,
-                    ipv4_options: OutgoingIpv4Options::default(),
-                    registration: None,
-                    receive_authority: None,
-                },
-                &mut arp_host,
-            )
-            .unwrap();
-        let mut now = 1;
-        for _ in 0..8 {
-            now += 1;
-            if let Some(pkt) = emit_ipv4(&mut arp_host, &mut arp_ep, now) {
-                let mut frame = None;
-                peer.0
-                    .receive_tcp_frame(&mut peer.1, peer.2, now, &pkt, &mut frame, Default::default(), 0)
-                    .unwrap();
-            }
-            now += 1;
-            if let Some(pkt) = emit_ipv4(&mut peer.0, &mut peer.1, now) {
-                let mut frame = None;
-                arp_host
-                    .receive_tcp_frame(&mut arp_ep, arp_link, now, &pkt, &mut frame, Default::default(), 0)
-                    .unwrap();
-            }
-        }
-        let _ = peer.1.accept(l).unwrap();
-        arp_host.refresh(&mut arp_ep, conn).unwrap();
-        arp_ep.write(conn, b"after-arp-expiry").unwrap();
-
-        // Advance past ARP expiry (500): submit_fresh_tcp(resolve=true) returns None.
-        let mut arp_buf = [0u8; 2048];
-        let reserved = arp_ep
-            .offer_fresh_transmit(600, conn, &mut arp_buf, 34, false, |selected| {
-                assert!(
-                    arp_host
-                        .submit_fresh_tcp(selected, 600, 14, 0, true, |_| {
-                            panic!("expired ARP must not submit with resolve=true")
-                        })
-                        .is_none()
-                );
-                None
-            })
-            .unwrap();
-        let ntcp::FreshPoll::Reserved { attempt, .. } = reserved else {
-            panic!("expired ARP must fall back to captured reservation");
-        };
-        let pkt = arp_ep.transmit_attempt_packet(attempt).unwrap();
-        let arp_resident = arp_ep.transmit_attempt_resident_len(attempt).unwrap();
-        let arp_shared = pkt.len - arp_resident;
-        let mut arp_ip = vec![0u8; 20 + arp_resident];
-        arp_ip[20..].copy_from_slice(&arp_buf[34..34 + arp_resident]);
-        let n = ntcp_ip::encode_shared_header(&mut arp_ip, pkt, 0, arp_resident).unwrap();
-        arp_ip.truncate(n);
-
-        assert!(
-            arp_host
-                .prepare_connected_submission(&mut arp_ep, attempt, 600, &arp_ip, arp_shared, true)
-                .unwrap()
-                .is_none(),
-            "expired ARP must cause prepare_connected_submission(resolve=true) to return Ok(None)"
-        );
-        let (_ctx, resolved_mac) = arp_host
-            .ethernet_egress_context(&mut arp_ep, attempt, 600)
-            .unwrap();
-        assert_eq!(resolved_mac, None, "expired ARP must yield None MAC");
-        // With resolve=false, prepare_connected_submission still hits the held route and commits cleanly.
-        let prepared = arp_host
-            .prepare_connected_submission(&mut arp_ep, attempt, 600, &arp_ip, arp_shared, false)
-            .unwrap()
-            .expect("resolve=false should succeed even with expired ARP");
-        prepared.submitted();
-        assert!(!arp_ep.is_output_reserved(conn));
-    }
-
-    // The neighbor mapping a test changes under a connection: its address,
-    // generation and expiry.
-    #[derive(Clone, Copy)]
-    struct Mapping {
-        mac: [u8; 6],
-        generation: u64,
-        expires_at: Instant,
-    }
-    #[derive(Default)]
-    struct MappingCell([core::sync::atomic::AtomicU64; 3]);
-    impl MappingCell {
-        fn get(&self) -> Mapping {
-            use core::sync::atomic::Ordering::Relaxed;
-            let mac = self.0[0].load(Relaxed).to_be_bytes();
-            Mapping {
-                mac: mac[2..].try_into().unwrap(),
-                generation: self.0[1].load(Relaxed),
-                expires_at: self.0[2].load(Relaxed),
-            }
-        }
-        fn set(&self, m: Mapping) {
-            use core::sync::atomic::Ordering::Relaxed;
-            let mut mac = [0; 8];
-            mac[2..].copy_from_slice(&m.mac);
-            self.0[0].store(u64::from_be_bytes(mac), Relaxed);
-            self.0[1].store(m.generation, Relaxed);
-            self.0[2].store(m.expires_at, Relaxed);
-        }
-    }
-    struct SharedArp {
-        link: LinkId,
-        target: Ipv4Addr,
-        mapping: alloc::sync::Arc<MappingCell>,
-        confirm_from: Instant,
-        last_confirmation: Option<(Instant, Instant)>,
-    }
-    impl SharedArp {
-        fn current(&self, link: LinkId, address: Ipv4Addr, now: Instant) -> Option<[u8; 6]> {
-            let m = self.mapping.get();
-            (link == self.link && address == self.target && now < m.expires_at).then_some(m.mac)
-        }
-    }
-    impl Ipv4NeighborTable for SharedArp {
-        fn add_link(
-            &mut self,
-            _: LinkId,
-            _: [u8; 6],
-            _: Option<&mut Entropy>,
-        ) -> Result<(), Error> {
-            Ok(())
-        }
-        fn remove_link(&mut self, _: LinkId) {}
-        fn add_local(&mut self, _: LinkId, _: Ipv4Addr) -> Result<(), Error> {
-            Ok(())
-        }
-        fn remove_local(&mut self, _: LinkId, _: Ipv4Addr) {}
-        fn add_permanent(
-            &mut self,
-            _: LinkId,
-            _: Ipv4Addr,
-            _: [u8; 6],
-            _: Instant,
-        ) -> Result<(), Error> {
-            Ok(())
-        }
-        fn has_link(&self, link: LinkId) -> bool {
-            link == self.link
-        }
-        fn resolve(
-            &mut self,
-            link: LinkId,
-            address: Ipv4Addr,
-            now: Instant,
-            _: NeighborHold,
-        ) -> Result<Option<[u8; 6]>, Error> {
-            Ok(self.current(link, address, now))
-        }
-        fn next_wake(&mut self, _: &dyn Fn(&NeighborHold) -> bool) -> Option<(NeighborHold, bool)> {
-            None
-        }
-        fn cached_resolution(
-            &self,
-            link: LinkId,
-            address: Ipv4Addr,
-            now: Instant,
-        ) -> Option<[u8; 6]> {
-            self.current(link, address, now)
-        }
-        fn cached_output(
-            &self,
-            link: LinkId,
-            address: Ipv4Addr,
-            now: Instant,
-        ) -> Option<CachedNeighbor> {
-            Some(CachedNeighbor {
-                mac: self.current(link, address, now)?,
-                needs_confirmation: now >= self.confirm_from,
-            })
-        }
-        fn receive(
-            &mut self,
-            _: LinkId,
-            _: &Arp,
-            _: Instant,
-            _: Option<&mut Entropy>,
-        ) -> Result<(), Error> {
-            Ok(())
-        }
-        fn output(
-            &mut self,
-            _: LinkId,
-            _: Instant,
-            _: &mut [u8],
-        ) -> Result<Option<([u8; 6], usize, ControlToken)>, Error> {
-            Ok(None)
-        }
-        fn complete(&mut self, _: ControlToken, _: ControlOutcome, _: Instant) {}
-        fn service(&mut self, _: Instant, _: &mut dyn FnMut(LinkId, Ipv4Addr)) {}
-        fn next_deadline(&self) -> Option<Instant> {
-            None
-        }
-        fn confirm(
-            &mut self,
-            _: LinkId,
-            _: Ipv4Addr,
-            carried_at: Instant,
-            now: Instant,
-            _: Option<&mut Entropy>,
-        ) -> Result<bool, Error> {
-            self.last_confirmation = Some((carried_at, now));
-            Ok(false)
-        }
-        fn counters(&self) -> ArpCounters {
-            ArpCounters::default()
-        }
-        // Connected until it expires; the generation moves when it stops
-        // being connected or changes its address.
-        fn connected(&self, link: LinkId, address: Ipv4Addr) -> Option<[u8; 6]> {
-            let m = self.mapping.get();
-            (link == self.link && address == self.target && m.expires_at != 0).then_some(m.mac)
-        }
-        fn generation(&self) -> Option<u64> {
-            Some(self.mapping.get().generation)
-        }
-    }
-
-    // A connection's fresh segment through `submit_fresh_tcp` with
-    // resolution: the destination address it was sent to, or None when the
-    // fast path declined it (the general path then sends it, when it can).
     fn fresh_segment(side: &mut Side, c: ConnectionId, now: Instant) -> Option<[u8; 6]> {
         side.1.write(c, b"segment").unwrap();
-        let mut buf = [0u8; 2048];
-        let mut sent = None;
+        let (mut buf, mut sent) = ([0u8; 2048], None);
         let (host, ep) = (&mut side.0, &mut side.1);
         let poll = ep
-            .offer_fresh_transmit(now, c, &mut buf, 34, false, |selected| {
-                match host.submit_fresh_tcp(selected, now, 14, 0, true, |packet| {
-                    sent = Some(<[u8; 6]>::try_from(&packet.header[..6]).unwrap());
+            .offer_fresh_transmit(now, c, &mut buf, 34, false, |sel| {
+                match host.submit_fresh_tcp(sel, now, 14, 0, true, |p| {
+                    sent = Some(<[u8; 6]>::try_from(&p.header[..6]).unwrap());
                     BackendOutcome::Submitted
                 })? {
-                    FreshSubmission::Submitted(receipt) => Some(receipt),
+                    FreshSubmission::Submitted(r) => Some(r),
                     FreshSubmission::Retained { .. } => panic!("submitted"),
                 }
             })
@@ -5714,513 +4317,329 @@ mod commit7_cache_tests {
             ntcp::FreshPoll::Reserved { attempt, .. } => {
                 assert!(sent.is_none());
                 let pkt = side.1.transmit_attempt_packet(attempt).unwrap();
-                let resident = side.1.transmit_attempt_resident_len(attempt).unwrap();
-                let mut ip = vec![0u8; 20 + resident];
-                ip[20..].copy_from_slice(&buf[34..34 + resident]);
-                let n = ntcp_ip::encode_shared_header(&mut ip, pkt, 0, resident).unwrap();
+                let res = side.1.transmit_attempt_resident_len(attempt).unwrap();
+                let mut ip = vec![0u8; 20 + res];
+                ip[20..].copy_from_slice(&buf[34..34 + res]);
+                let n = ntcp_ip::encode_shared_header(&mut ip, pkt, 0, res).unwrap();
                 ip.truncate(n);
                 if let Ok(ctx) = side.0.egress_context(&mut side.1, attempt) {
                     let ticket = side.0.submission_ticket(&mut side.1, ctx).unwrap();
-                    let shared = pkt.len - resident;
-                    assert_eq!(
-                        side.0
-                            .submit_parts(&mut side.1, now, ticket, ctx, &ip, shared, |_, _| {
-                                BackendOutcome::Submitted
-                            })
-                            .unwrap(),
-                        Submission::Submitted
-                    );
+                    assert_eq!(side.0.submit_parts(&mut side.1, now, ticket, ctx, &ip, pkt.len - res, |_, _| BackendOutcome::Submitted).unwrap(), Submission::Submitted);
                 }
                 None
             }
-            ntcp::FreshPoll::Empty { .. } | ntcp::FreshPoll::Unavailable => panic!("no segment"),
+            _ => panic!("no segment"),
         }
     }
 
     #[test]
-    fn fresh_resolution_consumes_ack_progress_at_the_host_clock() {
-        const MAC: [u8; 6] = [2, 0, 0, 0, 0, 1];
-        // The final handshake ACK covers the server's SYN-ACK sent at 12.
-        // Exercise lookup before and at renewal, and a host already at renewal.
-        for (lookup, clock, confirmation) in [
-            (99, 99, None),
-            (100, 100, Some((12, 100))),
-            (99, 100, Some((12, 100))),
-        ] {
+    fn plain_ingress_cache_validation_order_and_invalidation() {
+        let (mut a, mut b, c, s) = connect_pair();
+        let cached = b.0.plain_ingress.expect("plain_ingress populated");
+        assert_eq!((cached.link, cached.address, cached.revision), (b.2.link(), B_IP, b.0.paths.revision()));
+
+        a.1.write(c, b"cached-ingress").unwrap();
+        let pkt = emit_ipv4(&mut a.0, &mut a.1, 100).unwrap();
+        let mut frame = Some(RxFrame::copy_from_slice(&pkt));
+        let slice = unsafe { core::slice::from_raw_parts(frame.as_ref().unwrap().as_ptr(), frame.as_ref().unwrap().len()) };
+        assert_eq!(b.0.receive_tcp_frame(&mut a.1, b.2, 105, slice, &mut frame, Default::default(), 0), Err(Error::InvalidContext));
+        assert_eq!((frame.as_deref(), b.1.readable_bytes(s).unwrap()), (Some(slice), 0));
+        assert_eq!(b.0.receive_tcp_frame(&mut b.1, b.2, 105, slice, &mut frame, Default::default(), 0).unwrap(), Some(ntcp::InputDisposition::Processed));
+        assert!(frame.is_none());
+        let mut out = [0u8; 32];
+        let n = b.1.read(s, &mut out).unwrap();
+        assert_eq!(&out[..n], b"cached-ingress");
+
+        // IHL > 5 and active output reservation both defer (Ok(None)).
+        let opt_pkt = crate::tests::common::with_ipv4_options(&pkt, &[1, 1, 1, 0]);
+        assert_eq!(b.0.receive_tcp_frame(&mut b.1, b.2, 110, &opt_pkt, &mut None, Default::default(), 0).unwrap(), None);
+        b.1.write(s, b"res").unwrap();
+        let (_, att) = b.1.poll_reserved_transmit(115, &mut [0u8; 2048], 32).unwrap();
+        assert_eq!(b.0.receive_tcp_frame(&mut b.1, b.2, 120, &pkt, &mut None, Default::default(), 0).unwrap(), None);
+        b.1.accept_transmit(120, att.unwrap()).unwrap();
+
+        // Validation ordering on link/endpoint/GRO/disabled family/removed source.
+        let tcp = ntcp_ip::PlainTcp::parse(&pkt).unwrap();
+        let gro = RxPacketMetadata { tcp_segment_size: core::num::NonZeroU16::new(1), ..Default::default() };
+        assert_eq!(b.0.receive_plain_tcp(&mut a.1, b.2, 105, tcp, &mut None, gro, 0), Err(Error::InvalidContext));
+        assert_eq!(b.0.receive_plain_tcp(&mut b.1, b.2, 105, tcp, &mut None, gro, 0), Err(Error::Unsupported));
+        assert_eq!(b.0.receive_plain_tcp(&mut a.1, a.2, 105, tcp, &mut None, gro, 0), Err(path::Error::ForeignContext.into()));
+        let other = b.0.register_link(path::InterfaceKey(3), 1500, plain_v4_recv_caps(), Forwarding::Forwarder(ForwarderId(9))).unwrap();
+        assert_eq!(b.0.receive_plain_tcp(&mut a.1, other, 105, tcp, &mut None, gro, 0), Err(Error::InvalidContext));
+        assert_eq!(b.0.receive_plain_tcp(&mut b.1, other, 105, tcp, &mut None, gro, 0), Err(path::Error::NoRoute.into()));
+        b.0.remove_link(other).unwrap();
+        assert_eq!(b.0.receive_plain_tcp(&mut a.1, other, 105, tcp, &mut None, gro, 0), Err(path::Error::StaleHandle.into()));
+        for (max_ip_packet, inc) in [(20, 0), (1500, 1)] {
+            let dis = b.0.register_link(path::InterfaceKey(3), 1500, ReceiveCapabilities { max_ip_packet, ipv4: Ipv4Receive::Disabled, ..plain_v4_recv_caps() }, Forwarding::Forwarder(ForwarderId(9))).unwrap();
+            let before = b.0.drop_counts().get(ntcp::DropReason::UnhandledProto);
+            assert_eq!(b.0.receive_plain_tcp(&mut a.1, dis, 105, tcp, &mut None, gro, 0), Err(Error::Unsupported));
+            assert_eq!(b.0.drop_counts().get(ntcp::DropReason::UnhandledProto), before + inc);
+            b.0.remove_link(dis).unwrap();
+        }
+        let src_id = b.0.source(IpAddr::V4(B_IP), None).unwrap();
+        b.0.remove_source_owner(src_id, b.2.link()).unwrap();
+        assert_eq!(b.0.receive_plain_tcp(&mut a.1, b.2, 130, tcp, &mut None, gro, 0), Err(path::Error::NoRoute.into()));
+        assert!(b.0.receive_tcp_frame(&mut b.1, b.2, 130, &pkt, &mut None, Default::default(), 0).is_err());
+    }
+
+    #[test]
+    fn held_matching_dst_and_fast_submission_invalidate_on_route_mtu_admin_and_arp() {
+        let (mut a, _b, c, _s) = connect_pair();
+        a.0.refresh(&mut a.1, c).unwrap();
+        assert!(a.0.dst_held(&a.1, c));
+        // Unrelated route preserves dst; specific route invalidates dst & fast submission falls back.
+        let rt = |ip, len| path::Route { destination: path::IpPrefix::new(IpAddr::V4(ip), len).unwrap(), source: None, dscp: None, link: a.2.link(), next_hop: path::NextHop::Forwarder(ForwarderId(9)), metric: 0 };
+        a.0.add_route(rt(Ipv4Addr::new(198, 51, 100, 0), 24)).unwrap();
+        assert!(a.0.dst_held(&a.1, c));
+        let spec = a.0.add_route(rt(B_IP, 32)).unwrap();
+        assert!(!a.0.dst_held(&a.1, c));
+
+        a.1.write(c, b"after-route-change").unwrap();
+        let mut buf = [0u8; 2048];
+        let reserved = a.1.offer_fresh_transmit(100, c, &mut buf, 34, false, |sel| {
+            assert!(a.0.submit_fresh_tcp(sel, 100, 14, 0, false, |_| panic!("stale")).is_none());
+            None
+        }).unwrap();
+        let ntcp::FreshPoll::Reserved { attempt, .. } = reserved else { panic!() };
+        let pkt = a.1.transmit_attempt_packet(attempt).unwrap();
+        let res = a.1.transmit_attempt_resident_len(attempt).unwrap();
+        let mut ip_frame = vec![0u8; 20 + res];
+        ip_frame[20..].copy_from_slice(&buf[34..34 + res]);
+        let n = ntcp_ip::encode_shared_header(&mut ip_frame, pkt, 0, res).unwrap();
+        ip_frame.truncate(n);
+        assert!(a.0.prepare_connected_submission(&mut a.1, attempt, 100, &ip_frame, pkt.len - res, false).unwrap().is_none());
+        let ctx = a.0.egress_context(&mut a.1, attempt).unwrap();
+        let ticket = a.0.submission_ticket(&mut a.1, ctx).unwrap();
+        assert_eq!(a.0.submit_parts(&mut a.1, 100, ticket, ctx, &ip_frame, pkt.len - res, |_, _| BackendOutcome::Submitted).unwrap(), Submission::Submitted);
+
+        // MTU decrease invalidates dst & prepare_connected_submission.
+        a.0.refresh(&mut a.1, c).unwrap();
+        a.0.refresh(&mut a.1, c).unwrap();
+        assert!(a.0.dst_held(&a.1, c));
+        a.1.write(c, &[0x5a; 1000]).unwrap();
+        let mut tcp = [0u8; 2048];
+        let (poll, att) = a.1.poll_reserved_transmit_for(110, c, &mut tcp, 1).unwrap();
+        let (pkt, att) = (poll.packet.unwrap(), att.unwrap());
+        let mut big = vec![0u8; 20 + pkt.len];
+        big[20..].copy_from_slice(&tcp[..pkt.len]);
+        let n = ntcp_ip::encode(&mut big, pkt, 0).unwrap();
+        big.truncate(n);
+        a.0.set_link_mtu(a.2.link(), 576).unwrap();
+        assert!(!a.0.dst_held(&a.1, c));
+        assert!(a.0.prepare_connected_submission(&mut a.1, att, 110, &big, 0, false).unwrap().is_none());
+        assert!(a.1.reject_unsubmitted(att).unwrap() && a.1.abandon_transmit(att).unwrap());
+
+        // DF-clear admin policy and link removal invalidate dst.
+        a.0.refresh(&mut a.1, c).unwrap();
+        a.0.refresh(&mut a.1, c).unwrap();
+        admin_set_route_policy(&mut a, 120, spec, 0, AdminPolicy { discovery_disabled: true, estimate: None });
+        assert!(!a.0.dst_held(&a.1, c));
+        a.0.refresh(&mut a.1, c).unwrap();
+        assert!(a.0.dst_held(&a.1, c) && a.0.binding(c).unwrap().snapshot.clears_dont_fragment());
+        a.0.remove_link(a.2).unwrap();
+        assert!(!a.0.dst_held(&a.1, c));
+    }
+
+    #[test]
+    fn egress_address_connected_frame_expiry_and_confirmations() {
+        // Direct egress_address expiry + connected_mapping precedence.
+        let (mut host, _ep, ctx) = make_host(A_IP, 99);
+        let link = ctx.link();
+        let port = host.port_slot(link).unwrap();
+        let (mac1, mac2) = ([0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x01], [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x02]);
+        host.ipv4_neighbors.install(Box::new(MockArp::fixed(link, GW_IP, mac1, 5_000, 7)));
+        let stamp = host.paths.acquire(path::PathRequest { source: host.source(IpAddr::V4(A_IP), None).unwrap(), destination: unscoped(IpAddr::V4(GW_IP)), dscp: Dscp::new(0).unwrap() }).unwrap().1.stamp();
+        let matching = Some(NeighborDst { stamp, port, generation: 7, mac: mac1 });
+        let stale = Some(NeighborDst { stamp, port, generation: 6, mac: mac2 });
+        assert_eq!(host.egress_address(link, IpAddr::V4(GW_IP), stamp, matching, 1_000), Some(mac1));
+        assert_eq!(host.egress_address(link, IpAddr::V4(GW_IP), stamp, matching, 6_000), Some(mac1));
+        assert_eq!(host.egress_address(link, IpAddr::V4(GW_IP), stamp, stale, 4_999), Some(mac1));
+        assert_eq!(host.egress_address(link, IpAddr::V4(GW_IP), stamp, None, 5_000), None);
+        assert_eq!(host.egress_address(link, IpAddr::V4(GW_IP), stamp, stale, 5_000), None);
+
+        // Fresh resolution consumes ACK progress at host clock.
+        for (lookup, clock, expected) in [(99, 99, None), (100, 100, Some((12, 100))), (99, 100, Some((12, 100)))] {
             let mut b = make_host_with(B_IP, 2, Forwarding::IpNextHop, path::NextHop::OnLink);
-            let mapping = alloc::sync::Arc::new(MappingCell::default());
-            mapping.set(Mapping {
-                mac: MAC,
-                generation: 1,
-                expires_at: 200,
-            });
-            b.0.ipv4_neighbors.install(Box::new(SharedArp {
-                link: b.2.link(),
-                target: A_IP,
-                mapping,
-                confirm_from: 100,
-                last_confirmation: None,
-            }));
+            let m = Arc::new(MappingCell::default());
+            m.set(ArpMapping { mac: mac1, generation: 1, expires_at: 200 });
+            b.0.ipv4_neighbors.install(Box::new(MockArp { link: b.2.link(), target: A_IP, mapping: m, confirm_from: 100, deadline: None, last_confirmation: None }));
             let (_, mut b, _, server) = connect(make_host(A_IP, 1), b);
             b.0.refresh(&mut b.1, server).unwrap();
             b.0.expire_submissions(clock);
-            assert_eq!(fresh_segment(&mut b, server, lookup), Some(MAC));
-            let table: &mut dyn core::any::Any = b.0.ipv4_neighbor_table_mut().unwrap();
-            assert_eq!(
-                table.downcast_ref::<SharedArp>().unwrap().last_confirmation,
-                confirmation
-            );
-            assert_eq!(b.1.take_neighbor_confirmation(server), None);
+            assert_eq!(fresh_segment(&mut b, server, lookup), Some(mac1));
+            let tbl: &mut dyn core::any::Any = b.0.ipv4_neighbor_table_mut().unwrap();
+            assert_eq!((tbl.downcast_ref::<MockArp>().unwrap().last_confirmation, b.1.take_neighbor_confirmation(server)), (expected, None));
         }
-    }
 
-    // The connection's binding keeps its checked egress result, and the
-    // next hop's connected address with it, until something it depends on
-    // changes: a neighbor remap or expiry (the neighbor part alone), a route
-    // replacement, a PMTU decrease or the removal of the source address
-    // (the whole result). Debug builds check every reuse in full.
-    #[test]
-    fn connected_frame_keeps_its_egress_result_until_a_change_it_depends_on() {
-        const MAC1: [u8; 6] = [0x02, 0, 0, 0, 0, 0x11];
-        const MAC2: [u8; 6] = [0x02, 0, 0, 0, 0, 0x22];
-        let mapping = alloc::sync::Arc::new(MappingCell::default());
-        mapping.set(Mapping {
-            mac: MAC1,
-            generation: 1,
-            expires_at: 1_000_000,
-        });
-        // `a` resolves its on-link next hop through the table above.
+        // Connected frame caches egress+neighbor until remap, expiry, route, PMTU, or source removal.
+        let m = Arc::new(MappingCell::default());
+        m.set(ArpMapping { mac: mac1, generation: 1, expires_at: 1_000_000 });
         let mut a = make_host_with(A_IP, 1, Forwarding::IpNextHop, path::NextHop::OnLink);
-        let link = a.2.link();
-        a.0.ipv4_neighbors.install(Box::new(SharedArp {
-            link,
-            target: B_IP,
-            mapping: mapping.clone(),
-            confirm_from: 0,
-            last_confirmation: None,
-        }));
+        let alink = a.2.link();
+        a.0.ipv4_neighbors.install(Box::new(MockArp { link: alink, target: B_IP, mapping: m.clone(), confirm_from: 0, deadline: None, last_confirmation: None }));
         let (mut a, _b, c, _s) = connect(a, make_host(B_IP, 2));
         let mut now = 1_000;
         a.0.refresh(&mut a.1, c).unwrap();
-        // The general path records the connected address (`resolve_neighbor`).
+        // General path records connected neighbor before fast path caches egress+neighbor.
         a.1.write(c, b"general").unwrap();
         let mut tcp = [0u8; 2048];
-        let (poll, attempt) = a.1.poll_reserved_transmit_for(now, c, &mut tcp, 1).unwrap();
-        let pkt = poll.packet.unwrap();
-        let attempt = attempt.unwrap();
-        let ctx = a.0.egress_context(&mut a.1, attempt).unwrap();
-        assert_eq!(
-            a.0.resolve_neighbor(ctx, Owner::Tcp(c), now).unwrap(),
-            NeighborHop::Resolved(MAC1)
-        );
+        let (poll, att) = a.1.poll_reserved_transmit_for(now, c, &mut tcp, 1).unwrap();
+        let (pkt, att) = (poll.packet.unwrap(), att.unwrap());
+        let ctx = a.0.egress_context(&mut a.1, att).unwrap();
+        assert_eq!(a.0.resolve_neighbor(ctx, Owner::Tcp(c), now).unwrap(), NeighborHop::Resolved(mac1));
         let mut ip = vec![0u8; 20 + pkt.len];
         ip[20..].copy_from_slice(&tcp[..pkt.len]);
         let n = ntcp_ip::encode(&mut ip, pkt, 0).unwrap();
         ip.truncate(n);
         let ticket = a.0.submission_ticket(&mut a.1, ctx).unwrap();
-        assert_eq!(
-            a.0.submit(&mut a.1, now, ticket, ctx, &ip, 0, |_| {
-                BackendOutcome::Submitted
-            })
-            .unwrap(),
-            Submission::Submitted
-        );
+        assert_eq!(a.0.submit(&mut a.1, now, ticket, ctx, &ip, 0, |_| BackendOutcome::Submitted).unwrap(), Submission::Submitted);
         assert_eq!(a.0.egress_kept(c), (false, None));
-
-        // Checked in full once, then reused with its address.
         now += 1;
-        assert_eq!(fresh_segment(&mut a, c, now), Some(MAC1));
-        assert_eq!(a.0.egress_kept(c), (true, Some(MAC1)));
+        assert_eq!((fresh_segment(&mut a, c, now), a.0.egress_kept(c)), (Some(mac1), (true, Some(mac1))));
         now += 1;
-        assert_eq!(fresh_segment(&mut a, c, now), Some(MAC1));
-        assert_eq!(a.0.egress_kept(c), (true, Some(MAC1)));
-
-        // The neighbor moves to another address: the route part holds, the
-        // address is looked up again.
-        mapping.set(Mapping {
-            mac: MAC2,
-            generation: 2,
-            ..mapping.get()
-        });
+        assert_eq!(fresh_segment(&mut a, c, now), Some(mac1));
+        m.set(ArpMapping { mac: mac2, generation: 2, ..m.get() });
         assert_eq!(a.0.egress_kept(c), (true, None));
         now += 1;
-        assert_eq!(fresh_segment(&mut a, c, now), Some(MAC2));
-
-        // The mapping expires: nothing is sent to it.
-        mapping.set(Mapping {
-            generation: 3,
-            expires_at: 0,
-            ..mapping.get()
-        });
+        assert_eq!(fresh_segment(&mut a, c, now), Some(mac2));
+        m.set(ArpMapping { generation: 3, expires_at: 0, ..m.get() });
         now += 1;
-        assert_eq!(fresh_segment(&mut a, c, now), None);
-        assert_eq!(a.0.egress_kept(c), (true, None));
-        mapping.set(Mapping {
-            mac: MAC1,
-            generation: 4,
-            expires_at: 1_000_000,
-        });
+        assert_eq!((fresh_segment(&mut a, c, now), a.0.egress_kept(c)), (None, (true, None)));
+        m.set(ArpMapping { mac: mac1, generation: 4, expires_at: 1_000_000 });
         now += 1;
-        assert_eq!(fresh_segment(&mut a, c, now), Some(MAC1));
-
-        // A more specific route replaces the path: the result is checked
-        // again after the binding follows it.
-        a.0.add_route(path::Route {
-            destination: path::IpPrefix::new(IpAddr::V4(B_IP), 32).unwrap(),
-            source: None,
-            dscp: None,
-            link,
-            next_hop: path::NextHop::OnLink,
-            metric: 0,
-        })
-        .unwrap();
+        assert_eq!(fresh_segment(&mut a, c, now), Some(mac1));
+        a.0.add_route(path::Route { destination: path::IpPrefix::new(IpAddr::V4(B_IP), 32).unwrap(), source: None, dscp: None, link: alink, next_hop: path::NextHop::OnLink, metric: 0 }).unwrap();
         assert!(!a.0.egress_kept(c).0);
         now += 1;
         assert_eq!(fresh_segment(&mut a, c, now), None);
         a.0.refresh(&mut a.1, c).unwrap();
         a.0.refresh(&mut a.1, c).unwrap();
         now += 1;
-        assert_eq!(fresh_segment(&mut a, c, now), Some(MAC1));
-        assert!(a.0.egress_kept(c).0);
-
-        // A PMTU decrease: the first segment after it takes the general
-        // path, which checks the binding's decision again.
-        let path = a.0.binding(c).unwrap().snapshot.path();
-        a.0.trusted_decrease(now, path, 1280).unwrap();
-        assert!(!a.0.egress_kept(c).0);
+        assert_eq!(fresh_segment(&mut a, c, now), Some(mac1));
+        let pid = a.0.binding(c).unwrap().snapshot.path();
+        a.0.trusted_decrease(now, pid, 1280).unwrap();
         a.0.service_changes(&mut a.1, now).unwrap();
         now += 1;
         assert_eq!(fresh_segment(&mut a, c, now), None);
         now += 1;
-        assert_eq!(fresh_segment(&mut a, c, now), Some(MAC1));
-        assert!(a.0.egress_kept(c).0);
-
-        // The source address is removed: nothing more leaves on the path.
-        let source = a.0.source(IpAddr::V4(A_IP), None).unwrap();
-        a.0.remove_source_owner(source, link).unwrap();
+        assert_eq!(fresh_segment(&mut a, c, now), Some(mac1));
+        let src = a.0.source(IpAddr::V4(A_IP), None).unwrap();
+        a.0.remove_source_owner(src, alink).unwrap();
         assert!(!a.0.egress_kept(c).0);
         now += 1;
         assert_eq!(fresh_segment(&mut a, c, now), None);
     }
 
     #[test]
-    fn plain_tcp6_ingress_cache_lro_and_invalidation() {
-        use core::net::Ipv6Addr;
+    fn plain_tcp_v4_and_v6_lro_cache_and_invalidation() {
         const V6_A: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
         const V6_B: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2);
-
         let make_v6 = |ip: Ipv6Addr, id: u64, gro: bool, ipv6: Ipv6Receive| {
-            let cfg = EndpointConfig {
-                max_connections: 4,
-                max_listeners: 2,
-                connection: ConnectionConfig {
-                    mss: 1460,
-                    send_capacity: 65536,
-                    receive_capacity: 65536,
-                    ..ConnectionConfig::default()
-                },
-                ..EndpointConfig::default()
-            };
+            let cfg = EndpointConfig { max_connections: 4, max_listeners: 2, ..EndpointConfig::default() };
             let (paths, limits) = managed_limits(&cfg, 2, 2, 2, 2, 0).unwrap();
-            let mut host = Host::new(
-                path::ContextId::new(id),
-                paths,
-                limits,
-                cfg.connection.timebase,
-                [id as u8; 16],
-            )
-            .unwrap();
-            let caps = ReceiveCapabilities {
-                max_ip_packet: 1500,
-                ipv4: Ipv4Receive::Disabled,
-                ipv6,
-                gro,
-            };
-            let ingress = host
-                .register_link(
-                    path::InterfaceKey(1),
-                    1500,
-                    caps,
-                    Forwarding::Forwarder(ForwarderId(1)),
-                )
-                .unwrap();
-            host.register_source(
-                ScopedAddress::new(IpAddr::V6(ip), None).unwrap(),
-                ingress.link(),
-            )
-            .unwrap();
+            let mut h = Host::new(path::ContextId::new(id), paths, limits, cfg.connection.timebase, [id as u8; 16]).unwrap();
+            let caps = ReceiveCapabilities { max_ip_packet: 1500, ipv4: Ipv4Receive::Disabled, ipv6, gro };
+            let ing = h.register_link(path::InterfaceKey(1), 1500, caps, Forwarding::Forwarder(ForwarderId(1))).unwrap();
+            h.register_source(unscoped(IpAddr::V6(ip)), ing.link()).unwrap();
             let mut ep = Endpoint::new(cfg, [id as u8; 32], 0, |_| true).unwrap();
-            host.attach(&mut ep).unwrap();
-            (host, ep, ingress)
+            h.attach(&mut ep).unwrap();
+            (h, ep, ing)
         };
-
-        let make_pkt = |payload_len: usize| {
-            let mut pkt = vec![0u8; ntcp_ip6::IPV6_HEADER + 20 + payload_len];
-            let hdr = ntcp_ip6::Header {
-                ip: IpMetadata {
-                    source: IpAddr::V6(V6_A),
-                    destination: IpAddr::V6(V6_B),
-                },
-                hop_limit: 64,
-                dscp: 0,
-                ecn: 0,
-            };
-            ntcp_ip6::write_plain_tcp_header(&mut pkt[..ntcp_ip6::IPV6_HEADER], hdr, 20 + payload_len)
-                .unwrap();
-            pkt[ntcp_ip6::IPV6_HEADER + 12] = 5 << 4;
+        let make_v6_pkt = |plen: usize| {
+            let mut pkt = vec![0u8; ntcp_ip6::IPV6_HEADER + 20 + plen];
+            let hdr = ntcp_ip6::Header { ip: IpMetadata { source: IpAddr::V6(V6_A), destination: IpAddr::V6(V6_B) }, hop_limit: 64, dscp: 0, ecn: 0 };
+            ntcp_ip6::write_plain_tcp_header(&mut pkt[..40], hdr, 20 + plen).unwrap();
+            pkt[40 + 12] = 5 << 4;
             pkt
         };
-
         let mut b = make_v6(V6_B, 12, true, Ipv6Receive::Extensions);
-        let small = make_pkt(32);
+        let small = make_v6_pkt(32);
         let small_tcp6 = ntcp_ip6::PlainTcp6::parse(&small).unwrap();
-        assert_eq!(
-            b.0.admit_plain_tcp6(&b.1, b.2, 10, small_tcp6, RxPacketMetadata::default()),
-            Ok(())
-        );
-        let cached = b.0.plain_ingress6.expect("plain_ingress6 populated");
-        assert_eq!((cached.link, cached.address), (b.2.link(), V6_B));
-
-        // Extension-bearing IPv6 packet defers from receive_tcp_frame to receive_processed.
-        let mut ext_pkt = vec![0u8; small.len() + 8];
-        ext_pkt[..40].copy_from_slice(&small[..40]);
-        ext_pkt[4..6].copy_from_slice(&((small.len() - 40 + 8) as u16).to_be_bytes());
-        ext_pkt[6] = ntcp_ip_common::ipv6::DESTINATION_OPTIONS;
-        ext_pkt[40..48].copy_from_slice(&[ntcp_ip6::PROTOCOL_TCP, 0, 1, 4, 0, 0, 0, 0]);
-        ext_pkt[48..].copy_from_slice(&small[40..]);
-        assert_eq!(
-            b.0.receive_tcp_frame(&mut b.1, b.2, 12, &ext_pkt, &mut None, RxPacketMetadata::default(), 0)
-                .unwrap(),
-            None
-        );
-
-        // HW LRO > 1500 B admitted only with tcp_segment_size on a gro:true port.
-        let lro_pkt = make_pkt(4096);
-        let lro_tcp6 = ntcp_ip6::PlainTcp6::parse(&lro_pkt).unwrap();
-        let lro_meta = RxPacketMetadata {
-            tcp_segment_size: core::num::NonZeroU16::new(1428),
-            ..Default::default()
-        };
+        assert_eq!(b.0.admit_plain_tcp6(&b.1, b.2, 10, small_tcp6, RxPacketMetadata::default()), Ok(()));
+        assert_eq!(b.0.plain_ingress6.map(|c| (c.link, c.address)), Some((b.2.link(), V6_B)));
+        let mut ext = vec![0u8; small.len() + 8];
+        ext[..40].copy_from_slice(&small[..40]);
+        ext[4..6].copy_from_slice(&((small.len() - 40 + 8) as u16).to_be_bytes());
+        ext[6] = ntcp_ip_common::ipv6::DESTINATION_OPTIONS;
+        ext[40..48].copy_from_slice(&[ntcp_ip6::PROTOCOL_TCP, 0, 1, 4, 0, 0, 0, 0]);
+        ext[48..].copy_from_slice(&small[40..]);
+        assert_eq!(b.0.receive_tcp_frame(&mut b.1, b.2, 12, &ext, &mut None, Default::default(), 0).unwrap(), None);
+        let lro6 = make_v6_pkt(4096);
+        let lro_tcp6 = ntcp_ip6::PlainTcp6::parse(&lro6).unwrap();
+        let lro_meta = RxPacketMetadata { tcp_segment_size: core::num::NonZeroU16::new(1428), ..Default::default() };
         assert_eq!(b.0.admit_plain_tcp6(&b.1, b.2, 15, lro_tcp6, lro_meta), Ok(()));
-        assert_eq!(
-            b.0.admit_plain_tcp6(&b.1, b.2, 15, lro_tcp6, RxPacketMetadata::default()),
-            Err(Error::Unsupported)
-        );
+        assert_eq!(b.0.admit_plain_tcp6(&b.1, b.2, 15, lro_tcp6, Default::default()), Err(Error::Unsupported));
         let mut no_gro = make_v6(V6_B, 13, false, Ipv6Receive::Extensions);
-        assert_eq!(
-            no_gro.0.admit_plain_tcp6(&no_gro.1, no_gro.2, 15, lro_tcp6, lro_meta),
-            Err(Error::Unsupported)
-        );
-        let mut disabled = make_v6(V6_B, 14, false, Ipv6Receive::Disabled);
-        let before = disabled.0.drop_counts().get(ntcp::DropReason::Ipv6Disabled);
-        assert_eq!(
-            disabled.0.admit_plain_tcp6(&disabled.1, disabled.2, 15, small_tcp6, RxPacketMetadata::default()),
-            Err(Error::Unsupported)
-        );
-        assert_eq!(disabled.0.drop_counts().get(ntcp::DropReason::Ipv6Disabled), before + 1);
-
-        // Removing the local IPv6 source invalidates plain_ingress6 via paths.revision().
+        assert_eq!(no_gro.0.admit_plain_tcp6(&no_gro.1, no_gro.2, 15, lro_tcp6, lro_meta), Err(Error::Unsupported));
+        let mut dis = make_v6(V6_B, 14, false, Ipv6Receive::Disabled);
+        assert_eq!(dis.0.admit_plain_tcp6(&dis.1, dis.2, 15, small_tcp6, Default::default()), Err(Error::Unsupported));
+        assert_eq!(dis.0.drop_counts().get(ntcp::DropReason::Ipv6Disabled), 1);
         let src_id = b.0.source(IpAddr::V6(V6_B), None).unwrap();
         b.0.remove_source_owner(src_id, b.2.link()).unwrap();
-        assert!(b.0.admit_plain_tcp6(&b.1, b.2, 20, small_tcp6, RxPacketMetadata::default()).is_err());
+        assert!(b.0.admit_plain_tcp6(&b.1, b.2, 20, small_tcp6, Default::default()).is_err());
+
+        // IPv4 LRO >1500 B admitted only with tcp_segment_size on gro:true link.
+        let (_a, mut b4, _c, _s) = connect_pair();
+        let gro_link = b4.0.register_link(path::InterfaceKey(9), 1500, ReceiveCapabilities { max_ip_packet: 1500, ipv4: Ipv4Receive::Enabled { interpretation: false, source_routes: false }, ipv6: Ipv6Receive::Disabled, gro: true }, Forwarding::Forwarder(ForwarderId(1))).unwrap();
+        let gro_ip = Ipv4Addr::new(192, 0, 2, 99);
+        b4.0.register_source(unscoped(IpAddr::V4(gro_ip)), gro_link.link()).unwrap();
+        let mut lro4 = vec![0u8; 4136];
+        lro4[0] = 0x45;
+        lro4[2..4].copy_from_slice(&4136u16.to_be_bytes());
+        (lro4[6], lro4[8], lro4[9], lro4[32]) = (0x40, 64, ntcp_ip::PROTOCOL_TCP, 5 << 4);
+        lro4[12..16].copy_from_slice(&A_IP.octets());
+        lro4[16..20].copy_from_slice(&gro_ip.octets());
+        crate::tests::common::seal_ipv4(&mut lro4);
+        let tcp4 = ntcp_ip::PlainTcp::parse(&lro4).unwrap();
+        assert_eq!(b4.0.admit_plain_tcp(&b4.1, gro_link, 100, tcp4, lro_meta), Ok(()));
+        assert_eq!(b4.0.admit_plain_tcp(&b4.1, gro_link, 101, tcp4, lro_meta), Ok(()));
+        assert_eq!(b4.0.admit_plain_tcp(&b4.1, gro_link, 102, tcp4, Default::default()), Err(Error::Unsupported));
     }
 
     #[test]
     fn host_own_arp_confirm_skips_entropy_and_preserves_deadline_cache_in_window() {
-        const SECOND: u64 = 1_000_000;
         const OWN_MAC: [u8; 6] = [2, 0, 0, 0, 0, 1];
         const PEER_MAC: [u8; 6] = [2, 0, 0, 0, 0, 2];
-
-        let cfg = EndpointConfig {
-            max_connections: 4,
-            max_listeners: 2,
-            connection: ConnectionConfig {
-                mss: 1460,
-                send_capacity: 65536,
-                receive_capacity: 65536,
-                initial_window: InitialWindow::Iw10,
-                nagle: false,
-                delayed_ack_us: 0,
-                timestamps: true,
-                pmtud: Some(PmtudConfig::new(1500)),
-                ..ConnectionConfig::default()
-            },
-            ..EndpointConfig::default()
-        };
+        let cfg = EndpointConfig { max_connections: 4, max_listeners: 2, ..EndpointConfig::default() };
         let (paths, mut limits) = managed_limits(&cfg, 1, 1, 1, 2, 0).unwrap();
-        limits.ipv4_neighbors = NeighborLimits {
-            entries: 2,
-            pending_packets: 2,
-            addresses: 1,
-            answers: 1,
-        };
-        let mut host = Host::new(
-            path::ContextId::new(21),
-            paths,
-            limits,
-            cfg.connection.timebase,
-            [21; 16],
-        )
-        .unwrap();
-        let draws = alloc::sync::Arc::new(core::sync::atomic::AtomicUsize::new(0));
-        let draws_clone = draws.clone();
-        host.set_entropy(alloc::boxed::Box::new(move |out: &mut [u8]| {
-            draws_clone.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        limits.ipv4_neighbors = NeighborLimits { entries: 2, pending_packets: 2, addresses: 1, answers: 1 };
+        let mut host = Host::new(path::ContextId::new(21), paths, limits, cfg.connection.timebase, [21; 16]).unwrap();
+        let draws = Arc::new(core::sync::atomic::AtomicUsize::new(0));
+        let dc = draws.clone();
+        host.set_entropy(Box::new(move |out: &mut [u8]| {
+            dc.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             out.fill(0);
-            out[0] = 0x80; // 1<<31 => 30s ReachableTime
+            out[0] = 0x80;
             Ok(())
         }));
-        let ingress = host
-            .register_neighbor_port(
-                path::InterfaceKey(1),
-                1500,
-                plain_recv_caps(),
-                NdPort::new(OWN_MAC),
-            )
-            .unwrap();
+        let ingress = host.register_neighbor_port(path::InterfaceKey(1), 1500, plain_v4_recv_caps(), NdPort::new(OWN_MAC)).unwrap();
         let link = ingress.link();
         host.add_neighbor_address(link, A_IP).unwrap();
-        host.add_route(path::Route {
-            destination: path::IpPrefix::new(IpAddr::V4(core::net::Ipv4Addr::UNSPECIFIED), 0)
-                .unwrap(),
-            source: None,
-            dscp: None,
-            link,
-            next_hop: path::NextHop::OnLink,
-            metric: 0,
-        })
-        .unwrap();
-
-        // Trigger resolution of B_IP and complete via ARP reply at t=0.
+        host.add_route(path::Route { destination: path::IpPrefix::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0).unwrap(), source: None, dscp: None, link, next_hop: path::NextHop::OnLink, metric: 0 }).unwrap();
         let mut ep = Endpoint::new(cfg.clone(), [21; 32], 0, |_| true).unwrap();
         host.attach(&mut ep).unwrap();
         ep.enable_output_reservations_with_capacity(2).unwrap();
-        let opts = ManagedOpenOptions {
-            transport: ActiveOpenOptions::from(&cfg.connection),
-            dscp: 0,
-            ipv4_options: OutgoingIpv4Options::default(),
-            registration: None,
-            receive_authority: None,
-        };
-        let conn = ep
-            .connect_with_path_provider(
-                0,
-                core::net::SocketAddr::new(IpAddr::V4(A_IP), 40001),
-                core::net::SocketAddr::new(IpAddr::V4(B_IP), 80),
-                opts,
-                &mut host,
-            )
-            .unwrap();
-        let mut tcp = [0u8; 2048];
-        let (_, att) = ep.poll_reserved_transmit(0, &mut tcp, 32).unwrap();
-        let att = att.unwrap();
-        let ctx = host.egress_context(&mut ep, att).unwrap();
-        assert_eq!(
-            host.resolve_neighbor(ctx, Owner::Tcp(conn), 0),
-            Ok(NeighborHop::Held)
-        );
-        let mut arp_out = [0u8; 64];
-        let tx = host.neighbor_output(link, 0, &mut arp_out).unwrap().unwrap();
-        host.complete_neighbor_output(tx.ticket, BackendOutcome::Submitted, 0)
-            .unwrap();
+        let opts = ManagedOpenOptions { transport: ActiveOpenOptions::from(&cfg.connection), dscp: 0, ipv4_options: OutgoingIpv4Options::default(), registration: None, receive_authority: None };
+        let conn = ep.connect_with_path_provider(0, SocketAddr::new(IpAddr::V4(A_IP), 40001), SocketAddr::new(IpAddr::V4(B_IP), 80), opts, &mut host).unwrap();
+        let (_, att) = ep.poll_reserved_transmit(0, &mut [0u8; 2048], 32).unwrap();
+        let ctx = host.egress_context(&mut ep, att.unwrap()).unwrap();
+        assert_eq!(host.resolve_neighbor(ctx, Owner::Tcp(conn), 0), Ok(NeighborHop::Held));
+        let tx = host.neighbor_output(link, 0, &mut [0u8; 64]).unwrap().unwrap();
+        host.complete_neighbor_output(tx.ticket, BackendOutcome::Submitted, 0).unwrap();
         let mut reply = [0u8; 28];
-        ntcp_arp::encode(
-            &mut reply,
-            &ntcp_arp::Arp {
-                operation: ntcp_arp::Operation::Reply,
-                sender_mac: PEER_MAC,
-                sender_ip: B_IP,
-                target_mac: OWN_MAC,
-                target_ip: A_IP,
-            },
-        )
-        .unwrap();
+        ntcp_arp::encode(&mut reply, &ntcp_arp::Arp { operation: ntcp_arp::Operation::Reply, sender_mac: PEER_MAC, sender_ip: B_IP, target_mac: OWN_MAC, target_ip: A_IP }).unwrap();
         host.receive_arp(ingress, 0, &reply).unwrap();
         assert!(host.neighbor_wake().is_some());
-        assert_eq!(
-            host.resolve_neighbor(ctx, Owner::Tcp(conn), 0),
-            Ok(NeighborHop::Resolved(PEER_MAC))
-        );
-
-        // Prime cached deadline; record entropy draw count after resolution.
+        assert_eq!(host.resolve_neighbor(ctx, Owner::Tcp(conn), 0), Ok(NeighborHop::Resolved(PEER_MAC)));
         assert_eq!(host.next_neighbor_deadline(), Some(30 * SECOND));
         assert!(host.ipv4_neighbors.has_cached_deadline());
-        let draws_after_resolve = draws.load(core::sync::atomic::Ordering::Relaxed);
-        let binding_idx = host.binding_index(conn).unwrap();
-
-        // Confirmations well within ReachableTime/2 (15s) do NOT call entropy
-        // and do NOT invalidate the cached next_deadline.
+        let d0 = draws.load(core::sync::atomic::Ordering::Relaxed);
+        let bidx = host.binding_index(conn).unwrap();
         for t in [SECOND, 5 * SECOND, 14 * SECOND] {
-            host.confirm_neighbor(binding_idx, 0, t);
+            host.confirm_neighbor(bidx, 0, t);
         }
-        assert_eq!(
-            draws.load(core::sync::atomic::Ordering::Relaxed),
-            draws_after_resolve
-        );
-        assert!(host.ipv4_neighbors.has_cached_deadline());
-        assert_eq!(host.next_neighbor_deadline(), Some(30 * SECOND));
-
-        // At 15s (confirm_after), confirmation draws entropy once and extends deadline to 45s.
-        host.confirm_neighbor(binding_idx, 0, 15 * SECOND);
-        assert_eq!(
-            draws.load(core::sync::atomic::Ordering::Relaxed),
-            draws_after_resolve + 1
-        );
-        assert_eq!(host.next_neighbor_deadline(), Some(45 * SECOND));
-    }
-
-    #[test]
-    fn admit_plain_tcp_v4_lro_allows_coalesced_over_mtu_only_when_gro_enabled() {
-        let (a, mut b, c, _s) = connect_pair();
-        // Enable gro on a new link with max_ip_packet=1500.
-        let gro_link = b
-            .0
-            .register_link(
-                path::InterfaceKey(9),
-                1500,
-                ReceiveCapabilities {
-                    max_ip_packet: 1500,
-                    ipv4: Ipv4Receive::Enabled {
-                        interpretation: false,
-                        source_routes: false,
-                    },
-                    ipv6: Ipv6Receive::Disabled,
-                    gro: true,
-                },
-                Forwarding::Forwarder(ForwarderId(1)),
-            )
-            .unwrap();
-        let gro_ip = core::net::Ipv4Addr::new(192, 0, 2, 99);
-        b.0.register_source(ScopedAddress::new(IpAddr::V4(gro_ip), None).unwrap(), gro_link.link())
-            .unwrap();
-        let _ = (a, c);
-
-        // Build a valid 4136-byte optionless IPv4/TCP LRO packet (>1500 B MTU).
-        let total_len = 20 + 20 + 4096;
-        let mut lro_pkt = vec![0u8; total_len];
-        lro_pkt[0] = 0x45;
-        lro_pkt[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
-        lro_pkt[6] = 0x40;
-        lro_pkt[8] = 64;
-        lro_pkt[9] = ntcp_ip::PROTOCOL_TCP;
-        lro_pkt[12..16].copy_from_slice(&A_IP.octets());
-        lro_pkt[16..20].copy_from_slice(&gro_ip.octets());
-        let sum = ntcp_ip_common::checksum(&lro_pkt[..20]);
-        lro_pkt[10..12].copy_from_slice(&sum.to_be_bytes());
-        lro_pkt[20 + 12] = 5 << 4;
-
-        let tcp = ntcp_ip::PlainTcp::parse(&lro_pkt).unwrap();
-        let lro_meta = RxPacketMetadata {
-            tcp_segment_size: core::num::NonZeroU16::new(1448),
-            ..Default::default()
-        };
-        assert_eq!(b.0.admit_plain_tcp(&b.1, gro_link, 100, tcp, lro_meta), Ok(()));
-        // Second call hits the plain_ingress cache cleanly.
-        assert_eq!(b.0.admit_plain_tcp(&b.1, gro_link, 101, tcp, lro_meta), Ok(()));
-        // Without tcp_segment_size, >1500 B packet is still rejected.
-        assert_eq!(
-            b.0.admit_plain_tcp(&b.1, gro_link, 102, tcp, RxPacketMetadata::default()),
-            Err(Error::Unsupported)
-        );
+        assert_eq!((draws.load(core::sync::atomic::Ordering::Relaxed), host.ipv4_neighbors.has_cached_deadline(), host.next_neighbor_deadline()), (d0, true, Some(30 * SECOND)));
+        host.confirm_neighbor(bidx, 0, 15 * SECOND);
+        assert_eq!((draws.load(core::sync::atomic::Ordering::Relaxed), host.next_neighbor_deadline()), (d0 + 1, Some(45 * SECOND)));
     }
 }

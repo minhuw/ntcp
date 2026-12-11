@@ -1,28 +1,4 @@
-//! Identification allocation for the non-atomic datagrams this Host
-//! originates, and the entropy dependency it draws on.
-//!
-//! RFC 6864 section 4.3: the IPv4 Identification of a non-atomic datagram
-//! MUST NOT be repeated for the same (source, destination, protocol) within
-//! the maximum datagram lifetime (MDL), whatever flow, route or DSCP carried
-//! it; a source that cannot meet this MUST NOT send. RFC 6864 sections 1 and
-//! 3.2 treat the MDL as an operational estimate (120 seconds is the default
-//! here, RFC 6864 section 1's figure, not a guaranteed network maximum): no
-//! finite lifetime protects against a packet the network delays without
-//! bound, which is why every lease is held for the whole configured MDL and
-//! never evicted. RFC 8200 section 4.5 requires an IPv6 Identification that
-//! differs from every other recently fragmented packet with the same source
-//! and destination; RFC 7739 section 5 recommends making it unpredictable,
-//! so IPv6 values come from the entropy supply with an exact check against
-//! every outstanding lease of the pair.
-//!
-//! Continuity: a lease outlives addresses, links, routes and the Host
-//! context itself. A replacement Host in the same process receives this
-//! allocator, with the same timebase (`Host::take_identifiers`,
-//! `Continuity::Transfer`). A newly started stack assumes no earlier
-//! incarnation emitted from its sources and issues at once
-//! (`Continuity::Fresh`), as Linux does after a reboot. Hosts that use one
-//! source address at the same time must share one allocator; a Host never
-//! issues from an allocator another Host owns, because transfer moves it.
+//! Identification allocation for the non-atomic datagrams this Host originates, and the entropy dependency it draws on.
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -67,16 +43,10 @@ impl Default for IdentifierLimits {
 /// used: RFC 6864 section 3.2 treats 120 seconds as the operational MDL).
 pub const DEFAULT_LIFETIME_SECONDS: u32 = 120;
 
-/// Bounded retries for an IPv6 value that collides with a live lease of the
-/// same pair. With 2^32 values a single retry already makes repeated
-/// collision negligible unless the table is close to the whole space, which
-/// no realistic `ipv6_leases` is; exhausting the retries is backpressure.
+/// Bounded retries for an IPv6 value that collides with a live lease of the same pair.
 const IPV6_RETRIES: usize = 4;
 
-/// IPv4 identifiers are tracked in 256 blocks of 256 values per tuple: a
-/// block may be re-entered only once every value issued from it has
-/// expired. This bounds the state per tuple (2 KiB) at the cost of up to
-/// 255 values of granularity below the RFC 6864 ceiling of 65536 per MDL.
+/// IPv4 identifiers are tracked in 256 blocks of 256 values per tuple: a block may be re-entered only once every value issued from it has expired.
 const BLOCKS: usize = 256;
 
 /// Why no identifier was issued: explicit backpressure, never a reused
@@ -225,10 +195,7 @@ impl IdentifierAllocator {
                         None => IdentifierBackpressure::Unavailable,
                     });
                 };
-                // RFC 7739 section 5.1: a per-destination counter starting
-                // at a random value keeps the sequence of one tuple from
-                // revealing another's. The start is a random block boundary
-                // so that the full 65536 values are usable within one MDL.
+                // RFC 7739 section 5.1: a per-destination counter starting at a random value keeps the sequence of one tuple from revealing another's.
                 let mut start = [0; 2];
                 entropy
                     .ok_or(IdentifierBackpressure::Entropy)?(&mut start)

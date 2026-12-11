@@ -1,11 +1,4 @@
-//! ICMP errors the Host originates about packets it could not reassemble,
-//! whose IPv6 extension headers its receive processing refused, or that no
-//! transport protocol or port of it takes: family-specific suppression,
-//! Linux's rate limits (which also bound Echo Replies whose type a mask
-//! names), and message construction.
-//!
-//! `Host::receive` (module `ingress`) and transport input feed this engine
-//! and queue its errors for the Host ICMP output.
+//! ICMP errors the Host originates about packets it could not reassemble, whose IPv6 extension headers its receive processing refused, or that no transport protocol or port of it takes: family-specific suppression, Linux's rate limits (which also bound Echo Replies whose type a mask names), and message construction.
 
 use alloc::vec::Vec;
 use core::hash::Hasher;
@@ -17,28 +10,14 @@ use ntcp_path::LinkId;
 use crate::reassembly::{Arrival, Discard, admissible_source};
 use ntcp_ip6::{Fault, OptionAction};
 
-/// The rate limits on ICMP messages this Host originates, Linux's (6.12)
-/// with its sysctl defaults. A message whose type its family's mask names
-/// needs a token from a bucket shared by every such message of both
-/// families (icmp_global_allow, net/ipv4/icmp.c:232-261) and then one from
-/// its destination's own bucket (inet_peer_xrlim_allow,
-/// net/ipv4/inetpeer.c:266-288); a message whose type the mask does not
-/// name, Echo Replies by default, is not limited (icmpv4_mask_allow,
-/// icmp.c:276-285; icmpv6_mask_allow, net/ipv6/icmp.c:166-176). Linux's
-/// defaults limit ICMPv4 Destination Unreachable (but Fragmentation
-/// Needed), Source Quench, Time Exceeded and Parameter Problem, and every
-/// ICMPv6 error but Packet Too Big. RFC 4443 section 2.4(f) requires ICMPv6
-/// errors to be rate limited; this is its token-bucket method.
+/// The rate limits on ICMP messages this Host originates, Linux's (6.12) with its sysctl defaults.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct IcmpRateLimits {
     /// Tokens the shared bucket gains per second: net.ipv4.icmp_msgs_per_sec,
     /// 1000. It refills at most once per 20 ms, as Linux's (icmp.c:247), so
     /// below 50 per second no limited message is sent.
     pub per_second: u32,
-    /// The shared bucket's depth: net.ipv4.icmp_msgs_burst, 50. Each message
-    /// that passes both buckets takes 0, 1 or 2 tokens from it, uniformly at
-    /// random (icmp_global_consume, icmp.c:264-272), so that its level tells
-    /// an observer nothing exact about the errors other parties drew.
+    /// The shared bucket's depth: net.ipv4.icmp_msgs_burst, 50. Each message that passes both buckets takes 0, 1 or 2 tokens from it, uniformly at random (icmp_global_consume, icmp.c:264-272), so that its level tells an observer nothing exact about the errors other parties drew.
     pub burst: u32,
     /// A destination's bucket gains one message per interval, in
     /// milliseconds, and holds six (XRLIM_BURST_FACTOR):
@@ -48,23 +27,12 @@ pub struct IcmpRateLimits {
     /// 4, 11 and 12). Types above 18 and Fragmentation Needed are never
     /// limited.
     pub ipv4_mask: u32,
-    /// net.ipv6.icmp.ratelimit, 1000, shortened for a destination reached
-    /// through a route of prefix length p below 128 by a factor of
-    /// 2^((128 - p) / 32), as Linux's icmpv6_xrlim_allow
-    /// (net/ipv6/icmp.c:218-223) does for its route's rt6i_dst.plen.
+    /// net.ipv6.icmp.ratelimit, 1000, shortened for a destination reached through a route of prefix length p below 128 by a factor of 2^((128 - p) / 32), as Linux's icmpv6_xrlim_allow (net/ipv6/icmp.c:218-223) does for its route's rt6i_dst.plen.
     pub ipv6_interval_ms: u32,
     /// Bit n (of word n / 128) limits ICMPv6 type n: net.ipv6.icmp.ratemask,
     /// 0-1,3-127 (net/ipv6/af_inet6.c:970-971).
     pub ipv6_mask: [u128; 2],
-    /// Destinations whose buckets are kept at once. Linux keeps one
-    /// inet_peer per destination, freed by age (net/ipv4/inetpeer.c), and
-    /// sends without one when it cannot allocate it (inetpeer.c:272-273):
-    /// here a destination whose bucket refilled (six intervals idle) gives
-    /// its entry up, and a destination that finds no free entry is limited
-    /// by the shared bucket alone. Entries are kept in sets of four, by a
-    /// keyed hash of the address, so that a sender cannot choose which
-    /// destination's entry it takes. Storage, about 40 bytes an entry, is
-    /// allocated at the first limited message; 0 keeps none.
+    /// Destinations whose buckets are kept at once.
     pub destinations: usize,
 }
 
@@ -145,13 +113,7 @@ impl RateLimiter {
         self.peers.capacity() * core::mem::size_of::<Option<Peer>>()
     }
 
-    /// Whether a message of `kind` (ICMP type and code) to `destination`
-    /// may be sent at `now`, taking its tokens if so. `prefix` gives the
-    /// prefix length of the route an IPv6 message takes; it is read only
-    /// for a limited IPv6 message. In Linux's order (__icmp_send,
-    /// icmp.c:690-751; icmp6_send, net/ipv6/icmp.c:545-585): the type's
-    /// mask, then the shared bucket, then the destination's, and only a
-    /// message both pass debits the shared one.
+    /// Whether a message of `kind` (ICMP type and code) to `destination` may be sent at `now`, taking its tokens if so.
     pub fn allow(
         &mut self,
         now: Instant,
@@ -191,10 +153,7 @@ impl RateLimiter {
         true
     }
 
-    // icmp_global_allow (icmp.c:232-261): a positive credit admits;
-    // otherwise, at least 20 ms after the last refill, the bucket gains
-    // `per_second` tokens a second for the time since (at most a second's
-    // worth), up to `burst`, and the message is admitted.
+    // icmp_global_allow (icmp.c:232-261): a positive credit admits; otherwise, at least 20 ms after the last refill, the bucket gains `per_second` tokens a second for the time since (at most a second's worth), up to `burst`, and the message is admitted.
     fn shared(&mut self, now: Instant) -> bool {
         if self.credit > 0 {
             return true;
@@ -216,10 +175,7 @@ impl RateLimiter {
         true
     }
 
-    // inet_peer_xrlim_allow (inetpeer.c:266-288): a destination's tokens
-    // are time, gained at one unit per unit, capped at six timeouts; a
-    // message takes one timeout's worth. A new destination starts with a
-    // full bucket (inet_getpeer sets rate_last 60 s back, inetpeer.c:222).
+    // inet_peer_xrlim_allow (inetpeer.c:266-288): a destination's tokens are time, gained at one unit per unit, capped at six timeouts; a message takes one timeout's worth.
     fn destination(&mut self, now: Instant, destination: IpAddr, timeout: u64) -> bool {
         let Some(index) = self.entry(now, destination) else {
             return true;
@@ -303,12 +259,7 @@ pub(crate) enum ReassemblyError {
 }
 
 impl ReassemblyError {
-    /// RFC 8200 section 4.5's errors for a discarded IPv6 fragment whose
-    /// Fragment header is at `fragment`: a non-final length not a multiple
-    /// of 8 (code 0 at the Payload Length field), a reassembled Payload
-    /// Length beyond 65535 (code 0 at the Fragment Offset field) and a first
-    /// fragment without the complete header chain (code 3, pointer 0).
-    /// Overlap is silent, and IPv4 defines no error for these cases.
+    /// RFC 8200 section 4.5's errors for a discarded IPv6 fragment whose Fragment header is at `fragment`: a non-final length not a multiple of 8 (code 0 at the Payload Length field), a reassembled Payload Length beyond 65535 (code 0 at the Fragment Offset field) and a first fragment without the complete header chain (code 3, pointer 0).
     pub fn for_discard(ipv6: bool, discard: Discard, fragment: usize) -> Option<Self> {
         if !ipv6 {
             return None;
@@ -322,13 +273,7 @@ impl ReassemblyError {
         Some(Self::ParameterProblem { code, pointer })
     }
 
-    /// The Parameter Problem for a header chain that receive processing
-    /// refused (RFC 8200 section 4, RFC 4443 section 3.4): code 0 for an
-    /// impossible length or a Routing header with Segments Left above zero,
-    /// code 1 for a misplaced Hop-by-Hop Options header, code 2 for an
-    /// unrecognized option whose action reports it, code 3 for a first
-    /// fragment whose chain continues past it (RFC 7112). Physical
-    /// truncation and options whose action discards silently draw none.
+    /// The Parameter Problem for a header chain that receive processing refused (RFC 8200 section 4, RFC 4443 section 3.4): code 0 for an impossible length or a Routing header with Segments Left above zero, code 1 for a misplaced Hop-by-Hop Options header, code 2 for an unrecognized option whose action reports it, code 3 for a first fragment whose chain continues past it (RFC 7112).
     pub fn for_fault(fault: Fault) -> Option<Self> {
         let (code, pointer) = match fault {
             Fault::Truncated | Fault::Version => return None,
@@ -388,13 +333,7 @@ impl ReassemblyError {
     }
 }
 
-/// The error `kind` about `invoking` (the packet as it arrived, or the
-/// datagram a transport protocol refused), unless the family's rules
-/// suppress it or the rate limits refuse it (`RateLimiter::allow`, whose
-/// tokens it takes). `multicast_exception`: `kind` is the error a
-/// link-layer multicast or broadcast may draw (`ReassemblyError::message`).
-/// `prefix` gives the prefix length of the route the error takes
-/// (`RateLimiter::allow`).
+/// The error `kind` about `invoking` (the packet as it arrived, or the datagram a transport protocol refused), unless the family's rules suppress it or the rate limits refuse it (`RateLimiter::allow`, whose tokens it takes).
 pub(crate) fn originate(
     limiter: &mut RateLimiter,
     now: Instant,
@@ -415,10 +354,7 @@ pub(crate) fn originate(
     {
         return None;
     }
-    // The invoking destination is a unicast address this Host owns: the
-    // Host admits no other destination (a multicast one is refused by
-    // `ipv6_allowed` as well), so the error's source is that address
-    // (RFC 4443 section 2.2(a)).
+    // The invoking destination is a unicast address this Host owns: the Host admits no other destination (a multicast one is refused by `ipv6_allowed` as well), so the error's source is that address (RFC 4443 section 2.2(a)).
     let reply = IpMetadata {
         source: ip.destination,
         destination: ip.source,
@@ -437,11 +373,7 @@ pub(crate) fn originate(
     })
 }
 
-/// The ICMP message of `error` about `invoking`, quoting as much of it as
-/// an extension-free outer header allows, in storage of its length; the
-/// output sizes the quote again for the header actually selected
-/// (`Host::icmp_output`). None if the quote cannot be built or the
-/// allocator refuses the storage.
+/// The ICMP message of `error` about `invoking`, quoting as much of it as an extension-free outer header allows, in storage of its length; the output sizes the quote again for the header actually selected (`Host::icmp_output`).
 pub(crate) fn build(error: OriginatedError, invoking: &[u8]) -> Option<Vec<u8>> {
     let (outer_header, limit) = match error.ip.source {
         IpAddr::V4(_) => (ntcp_ip::IPV4_HEADER, ntcp_icmp::ICMPV4_ERROR_LIMIT),
@@ -494,10 +426,7 @@ fn invoking_addresses(b: &[u8]) -> Option<IpMetadata> {
 //#      host -- e.g., a zero address, a loopback address, a
 //#      broadcast address, a multicast address, or a Class E
 //#      address.
-// An ICMP error message, a datagram to an IP broadcast or multicast address
-// or sent as a link-layer broadcast, a non-initial fragment, or one whose
-// source is not a single host. An ICMP datagram whose type is missing or
-// unknown cannot be shown not to be an error and gets none either.
+// An ICMP error message, a datagram to an IP broadcast or multicast address or sent as a link-layer broadcast, a non-initial fragment, or one whose source is not a single host.
 fn ipv4_allowed(b: &[u8]) -> bool {
     let Some(header) = b.first().map(|v| usize::from(v & 15) * 4) else {
         return false;
@@ -528,20 +457,7 @@ fn ipv4_allowed(b: &[u8]) -> bool {
     }
 }
 
-// RFC 4443 section 2.4:
-//   (e) An ICMPv6 error message MUST NOT be originated as a result of
-//   receiving the following:
-// An ICMPv6 error or Redirect, a packet to a multicast address or sent as a
-// link-layer multicast or broadcast (`originate` applies the code 2
-// exception; this Host originates no Packet Too Big), or a source that is
-// not a single node. The upper layer is found by generic framing alone, as
-// Linux's is_ineligible does with ipv6_skip_exthdr: the refusal being
-// answered may be a placement or option rule, so no such rule may hide an
-// ICMPv6 error behind it. A chain whose framing overruns the Payload Length
-// before an upper layer is not shown to be an ICMPv6 message. There is no
-// IPv6 rule for non-initial fragments; but data of a non-initial fragment
-// is opaque, so one whose Fragment header names ICMPv6 cannot be classified
-// and gets no error, nor does an ICMPv6 message without its type.
+// RFC 4443 section 2.4: (e) An ICMPv6 error message MUST NOT be originated as a result of receiving the following: An ICMPv6 error or Redirect, a packet to a multicast address or sent as a link-layer multicast or broadcast (`originate` applies the code 2 exception; this Host originates no Packet Too Big), or a source that is not a single node.
 fn ipv6_allowed(b: &[u8]) -> bool {
     let (Some(destination), Some(payload)) = (b.get(24..40), b.get(4..6)) else {
         return false;
