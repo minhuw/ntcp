@@ -1,58 +1,26 @@
-// The IPv4 policy of a discovery-disabled route (RFC 1191 section 6.6 with
-// RFC 791 fragmentation and the RFC 1122 section 3.3.3 sending limit): DF
-// clear on every packet, TCP and UDP, whole packets and source fragments,
-// each datagram with a leased Identification and a valid header checksum;
-// the sending limit applied to existing and future users; identifier
-// backpressure holds output; re-enabling restores DF without size proof.
+use super::common::{MDL, Side, admin_set_route_policy};
 use super::*;
-use path::{AdminChange, AdminPolicy, AdminTarget};
+use path::AdminPolicy;
 
-type Side = (Host, Endpoint, IngressContext);
-
-const MDL: u64 = 120_000_000;
+const UDP: UdpLimits = UdpLimits { flows: 2, receive_datagrams: 1, max_payload: 4000, events: 1, evicted_signatures: 1, probe_receipts: 2 };
+const UDP_OPTS: UdpOptions = UdpOptions { dscp: 0, hop_limit: 64 };
 
 fn set_route(a: &mut Side, route: path::RouteId, policy: AdminPolicy, now: u64) {
-    let capability = a.0.administration();
-    let expected = a
-        .0
-        .admin_routes(&capability)
-        .unwrap()
-        .find(|r| r.route == route)
-        .unwrap()
-        .generation;
-    let candidate = a
-        .0
-        .admin_validate(
-            &capability,
-            now,
-            AdminChange {
-                target: AdminTarget::Route(route),
-                expected,
-                policy,
-            },
-        )
-        .unwrap();
-    a.0.admin_apply(&capability, &mut a.1, candidate).unwrap();
+    let cap = a.0.administration();
+    let expected = a.0.admin_routes(&cap).unwrap().find(|r| r.route == route).unwrap().generation;
+    admin_set_route_policy(a, now, route, expected, policy);
 }
 
 fn disabled(estimate: Option<u32>) -> AdminPolicy {
-    AdminPolicy {
-        discovery_disabled: true,
-        estimate,
-    }
+    AdminPolicy { discovery_disabled: true, estimate }
 }
 
-// An IPv4 header the network may fragment: DF clear, the given
-// Identification, a valid checksum.
-fn assert_df_clear(packet: &[u8]) -> u16 {
-    assert_eq!(packet[0] >> 4, 4);
-    assert_eq!(packet[6] & 0x40, 0, "DF clear");
-    let header = usize::from(packet[0] & 0x0f) * 4;
-    assert_eq!(ntcp_ip_common::checksum(&packet[..header]), 0, "header checksum");
-    u16::from_be_bytes([packet[4], packet[5]])
+fn assert_df_clear(pkt: &[u8]) -> u16 {
+    assert_eq!((pkt[0] >> 4, pkt[6] & 0x40), (4, 0));
+    assert_eq!(ntcp_ip_common::checksum(&pkt[..usize::from(pkt[0] & 0x0f) * 4]), 0);
+    u16::from_be_bytes([pkt[4], pkt[5]])
 }
 
-// Exchange until quiet, checking every packet `a` emits with `check`.
 fn exchange(a: &mut Side, b: &mut Side, now: &mut u64, mut check: impl FnMut(&[u8])) {
     for _ in 0..512 {
         *now += 10;
@@ -66,260 +34,18 @@ fn exchange(a: &mut Side, b: &mut Side, now: &mut u64, mut check: impl FnMut(&[u
             input(&mut a.0, &mut a.1, a.2, *now + 3, &frame, 0);
             work = true;
         }
-        if !work {
-            return;
-        }
+        if !work { return; }
     }
     panic!("wire exchange did not quiesce");
 }
 
-// An existing and a future TCP connection on a disabled IPv4 route through
-// a forwarder: every segment (data, ACK, SYN) leaves without DF, with a
-// fresh nonzero Identification and a recomputed checksum, at most 576
-// octets without an owner value and at most the owner's value with one. A
-// DF-set packet fails the submission barrier. The DF-clear ACKed data never
-// raises search_low; re-enabling restores DF without stale size proof.
-#[test]
-fn disabled_ipv4_route_clears_df_and_applies_the_sending_limit_to_tcp() {
-    for (estimate, limit) in [(None, 576), (Some(1400), 1400)] {
-        let cfg = config(4);
-        let (local, remote) = addresses(false);
-        let identity = 9900 + u64::from(limit);
-        let mut a = managed_identified(local, identity, cfg.clone());
-        let mut b = managed(remote, identity + 1, cfg.clone());
-        let listener = b.1.listen(remote, 4).unwrap();
-        let tcp = a
-            .1
-            .connect_with_path_provider(0, local, remote, options(&cfg, 0), &mut a.0)
-            .unwrap();
-        let mut now = 0;
-        pump(&mut a, &mut b, &mut now);
-        b.1.accept(listener).unwrap();
-        let before = a.1.path_mtu_info(tcp).unwrap().unwrap();
-        // With the owner value above search_low, its DF-clear deliveries
-        // would raise it if they counted as size proof.
-        if estimate.is_some() {
-            assert!(before.search_low < limit);
-        }
-        let route = a.0.binding(tcp).unwrap().snapshot.key().route();
-        now += 10;
-        set_route(&mut a, route, disabled(estimate), now);
-        assert_eq!(a.0.service_changes(&mut a.1, now).unwrap().failed, 0);
-        assert_eq!(
-            a.0.binding(tcp).unwrap().snapshot.ip_packet_budget(),
-            Ok(limit)
-        );
-
-        // The barrier refuses a DF-set packet on the disabled route.
-        a.1.write(tcp, &[7; 6000]).unwrap();
-        now += 10;
-        let (attempt, _, frame) = selected(&mut a.1, now).unwrap();
-        assert_ne!(frame[6] & 0x40, 0, "the codec encodes DF");
-        assert!(frame.len() <= limit as usize);
-        let context = a.0.egress_context(&mut a.1, attempt).unwrap();
-        assert!(a.0.clears_dont_fragment(context));
-        let ticket = a.0.submission_ticket(&mut a.1, context).unwrap();
-        let refused = a
-            .0
-            .submit(&mut a.1, now, ticket, context, &frame, 0, |_| {
-                panic!("a DF-set packet is never submitted on a disabled route")
-            })
-            .err()
-            .unwrap();
-        assert_eq!(refused.error, Error::Obsolete);
-        a.0.cancel_submission(refused.ticket);
-        assert!(a.1.reject_unsubmitted(attempt).unwrap());
-
-        // Everything the embedding then submits goes without DF.
-        let mut identifiers = Vec::new();
-        let mut largest = 0;
-        exchange(&mut a, &mut b, &mut now, |frame| {
-            assert!(frame.len() <= limit as usize, "{} > {limit}", frame.len());
-            largest = largest.max(frame.len());
-            identifiers.push(assert_df_clear(frame));
-        });
-        assert_eq!(largest, limit as usize, "data segments fill the limit");
-        assert!(!identifiers.contains(&0));
-        let mut unique = identifiers.clone();
-        unique.sort_unstable();
-        unique.dedup();
-        assert_eq!(unique.len(), identifiers.len(), "no Identification repeats");
-        let progress = a.1.send_progress(tcp).unwrap();
-        assert_eq!(progress.acknowledged, progress.queued_end);
-        // DF-clear deliveries are no unfragmented-size evidence.
-        let after = a.1.path_mtu_info(tcp).unwrap().unwrap();
-        assert_eq!(after.search_low, before.search_low);
-
-        // A future connection is created under the limit, SYN included.
-        let second = a
-            .1
-            .connect_with_path_provider(
-                now,
-                SocketAddr::new(local.ip(), 1001),
-                remote,
-                options(&cfg, 0),
-                &mut a.0,
-            )
-            .unwrap();
-        let mut syn = true;
-        exchange(&mut a, &mut b, &mut now, |frame| {
-            if syn {
-                syn = false;
-                assert_eq!(frame[9], 6);
-            }
-            assert_df_clear(frame);
-        });
-        b.1.accept(listener).unwrap();
-        a.1.write(second, &[9; 4000]).unwrap();
-        exchange(&mut a, &mut b, &mut now, |frame| {
-            assert!(frame.len() <= limit as usize);
-            assert_df_clear(frame);
-        });
-        let progress = a.1.send_progress(second).unwrap();
-        assert_eq!(progress.acknowledged, progress.queued_end);
-
-        // Re-enabling restores DF (atomic datagrams, Identification 0);
-        // search_low grows again only through DF-set deliveries made after
-        // it, never from the DF-clear ones before.
-        set_route(
-            &mut a,
-            route,
-            AdminPolicy {
-                discovery_disabled: false,
-                estimate,
-            },
-            now,
-        );
-        assert_eq!(a.0.service_changes(&mut a.1, now).unwrap().failed, 0);
-        a.1.write(tcp, &[3; 3000]).unwrap();
-        let mut proven = 0;
-        exchange(&mut a, &mut b, &mut now, |frame| {
-            assert_ne!(frame[6] & 0x40, 0, "DF again");
-            assert_eq!(&frame[4..6], &[0, 0]);
-            proven = proven.max(frame.len() as u32);
-        });
-        let progress = a.1.send_progress(tcp).unwrap();
-        assert_eq!(progress.acknowledged, progress.queued_end);
-        let search_low = a.1.path_mtu_info(tcp).unwrap().unwrap().search_low;
-        assert!(search_low <= proven.max(before.search_low), "{search_low} > {proven}");
-    }
-}
-
-// Without an available identifier a DF-clear packet cannot be built: the
-// rewrite is refused and leaves the bytes untouched, so the embedding holds
-// the packet (never sending a reused value) and retries.
-#[test]
-fn df_clear_rewrite_backpressures_without_touching_the_packet() {
-    let cfg = config(2);
+fn udp_side(id: u64) -> Side {
     let (local, _) = addresses(false);
-    let mut a = managed_limited(local, 9950, cfg.clone(), false, None, None, |p, mut l| {
-        l.datagrams.identifiers = IdentifierLimits {
-            lifetime_seconds: DEFAULT_LIFETIME_SECONDS,
-            ipv4_tuples: 1,
-            ipv6_leases: 1,
-        };
-        (p, l, 1)
-    });
-    // An atomic IPv4 TCP packet as the codec encodes it: DF, Identification 0.
-    let mut frame = vec![0; 40];
-    frame[..20].copy_from_slice(&[
-        0x45, 0, 0, 40, 0, 0, 0x40, 0, 64, 6, 0, 0, 192, 0, 2, 1, 192, 0, 2, 2,
-    ]);
-    let checksum = ntcp_ip_common::checksum(&frame[..20]);
-    frame[10..12].copy_from_slice(&checksum.to_be_bytes());
-    let original = frame.clone();
-    // Not started: unavailable.
-    assert_eq!(
-        a.0.lease_df_clear(5, &mut frame),
-        Err(IdentifierBackpressure::Unavailable)
-    );
-    assert_eq!(frame, original);
-    a.0.set_entropy(std::boxed::Box::new(|out: &mut [u8]| {
-        out.fill(0);
-        Ok(())
-    }));
-    a.0.start_identifiers(Continuity::Fresh).unwrap();
-    // Then every lease is distinct and nonzero (a leased 0 is skipped)
-    // until the RFC 6864 ceiling of the tuple holds the packet.
-    let mut seen = std::collections::BTreeSet::new();
-    loop {
-        let mut copy = original.clone();
-        match a.0.lease_df_clear(MDL, &mut copy) {
-            Ok(id) => {
-                assert_ne!(id, 0);
-                assert_eq!(assert_df_clear(&copy), id);
-                assert!(seen.insert(id), "Identification {id} repeated");
-            }
-            Err(IdentifierBackpressure::Exhausted { .. }) => break,
-            Err(other) => panic!("{other:?}"),
-        }
-        assert!(seen.len() < 65536);
-    }
-    assert!(seen.len() >= 65536 - 512);
-    let mut copy = original.clone();
-    assert!(a.0.lease_df_clear(MDL + 1, &mut copy).is_err());
-    assert_eq!(copy, original);
-    // One MDL later identifiers are available again.
-    assert!(a.0.lease_df_clear(2 * MDL + 1, &mut copy).is_ok());
-}
-
-// The inverse rewrite for a held packet that no longer needs DF clear
-// restores exactly the atomic encoding (DF set, Identification 0, valid
-// checksum) of a whole IPv4 datagram, and touches nothing else: a packet
-// that already has DF, an IPv4 fragment (MF or an offset) and IPv6.
-#[test]
-fn restore_atomic_header_inverts_the_df_clear_rewrite_of_whole_datagrams_only() {
-    let mut atomic = vec![0; 40];
-    atomic[..20].copy_from_slice(&[
-        0x45, 0, 0, 40, 0, 0, 0x40, 0, 64, 6, 0, 0, 192, 0, 2, 1, 192, 0, 2, 2,
-    ]);
-    let checksum = ntcp_ip_common::checksum(&atomic[..20]);
-    atomic[10..12].copy_from_slice(&checksum.to_be_bytes());
-    let mut untouched = atomic.clone();
-    assert!(!Host::restore_atomic_header(&mut untouched));
-    assert_eq!(untouched, atomic);
-    let mut cleared = atomic.clone();
-    cleared[4..6].copy_from_slice(&12544u16.to_be_bytes());
-    crate::emitter::clear_dont_fragment(&mut cleared);
-    assert_eq!(assert_df_clear(&cleared), 12544);
-    let mut restored = cleared.clone();
-    assert!(Host::restore_atomic_header(&mut restored));
-    assert_eq!(restored, atomic);
-    for (byte, value) in [(6, 0x20), (7, 0x01)] {
-        let mut fragment = cleared.clone();
-        fragment[byte] |= value;
-        let before = fragment.clone();
-        assert!(!Host::restore_atomic_header(&mut fragment));
-        assert_eq!(fragment, before);
-    }
-    let mut ipv6 = vec![0x60; 48];
-    assert!(!Host::restore_atomic_header(&mut ipv6));
-    assert_eq!(ipv6, vec![0x60; 48]);
-}
-
-const UDP: UdpLimits = UdpLimits {
-    flows: 2,
-    receive_datagrams: 1,
-    max_payload: 4000,
-    events: 1,
-    evicted_signatures: 1,
-    probe_receipts: 2,
-};
-
-fn udp_side(identity: u64) -> Side {
-    let (local, _) = addresses(false);
-    let mut side = managed_limited(local, identity, config(2), false, None, None, |p, mut l| {
+    let mut s = managed_limited(local, id, config(2), false, None, None, |p, mut l| {
         l.datagrams = DatagramLimits {
             max_fragments: 8,
-            identifiers: IdentifierLimits {
-                lifetime_seconds: 120,
-                ipv4_tuples: 2,
-                ipv6_leases: 2,
-            },
-            connectionless: ConnectionlessSizing {
-                ipv4: 1280,
-                ipv6: 1280,
-            },
+            identifiers: IdentifierLimits { lifetime_seconds: 120, ipv4_tuples: 2, ipv6_leases: 2 },
+            connectionless: ConnectionlessSizing { ipv4: 1280, ipv6: 1280 },
             peer_reassembly_ipv4: None,
             peer_reassembly_ipv6: None,
             adjunct: AdjunctLimits::default(),
@@ -327,150 +53,194 @@ fn udp_side(identity: u64) -> Side {
         let (p, l) = managed_udp_limits(p, l, UDP).unwrap();
         (p, l, 1)
     });
-    side.0.set_entropy(std::boxed::Box::new(|out: &mut [u8]| {
-        out.fill(0x33);
-        Ok(())
-    }));
-    side.0.start_identifiers(Continuity::Fresh).unwrap();
-    side
+    s.0.set_entropy(std::boxed::Box::new(|out: &mut [u8]| { out.fill(0x33); Ok(()) }));
+    s.0.start_identifiers(Continuity::Fresh).unwrap();
+    s
 }
 
-fn udp_send(
-    a: &mut Side,
-    now: u64,
-    flow: UdpFlowId,
-    send: UdpSend,
-    payload: &[u8],
-) -> (Result<DatagramReport, DatagramError>, Vec<Vec<u8>>) {
-    let mut packet = vec![0; 8192];
-    let mut sent = Vec::new();
-    let result = a.0.udp_send_datagram(
-        &a.1,
-        now,
-        flow,
-        None,
-        Some(send),
-        payload,
-        &mut packet,
-        |_, bytes| {
-            sent.push(bytes.to_vec());
-            BackendOutcome::Submitted
-        },
-    );
-    (result, sent)
+fn udp_send(a: &mut Side, now: u64, flow: UdpFlowId, send: UdpSend, payload: &[u8]) -> (Result<DatagramReport, DatagramError>, Vec<Vec<u8>>) {
+    let (mut pkt, mut sent) = (vec![0; 8192], Vec::new());
+    let res = a.0.udp_send_datagram(&a.1, now, flow, None, Some(send), payload, &mut pkt, |_, b| {
+        sent.push(b.to_vec());
+        BackendOutcome::Submitted
+    });
+    (res, sent)
 }
 
-// Host UDP on a disabled IPv4 route: whole datagrams and source fragments
-// go without DF (fragments keep MF, offsets and the one Identification of
-// their datagram) under the 576-octet forwarder limit, which
-// udp_datagram_limits reports; Probe is refused; re-enabling restores DF on
-// every packet and fragment.
+fn udp_send_whole(a: &mut Side, now: u64, flow: UdpFlowId, payload: &[u8]) -> (Result<UdpSent, UdpSendError>, Vec<Vec<u8>>) {
+    let (mut pkt, mut sent) = (vec![0; 8192], Vec::new());
+    let res = a.0.udp_send(&a.1, now, flow, None, payload, &mut pkt, |_, b| {
+        sent.push(b.to_vec());
+        BackendOutcome::Submitted
+    });
+    (res, sent)
+}
+
+#[test]
+fn disabled_ipv4_route_clears_df_and_applies_the_sending_limit_to_tcp() {
+    for (estimate, limit) in [(None, 576), (Some(1400), 1400)] {
+        let cfg = config(4);
+        let (local, remote) = addresses(false);
+        let id = 9900 + u64::from(limit);
+        let (mut a, mut b) = (managed_identified(local, id, cfg.clone()), managed(remote, id + 1, cfg.clone()));
+        let listener = b.1.listen(remote, 4).unwrap();
+        let tcp = a.1.connect_with_path_provider(0, local, remote, options(&cfg, 0), &mut a.0).unwrap();
+        let mut now = 0;
+        pump(&mut a, &mut b, &mut now);
+        b.1.accept(listener).unwrap();
+        let before = a.1.path_mtu_info(tcp).unwrap().unwrap();
+        if estimate.is_some() { assert!(before.search_low < limit); }
+        let route = a.0.binding(tcp).unwrap().snapshot.key().route();
+        now += 10;
+        set_route(&mut a, route, disabled(estimate), now);
+        assert_eq!((a.0.service_changes(&mut a.1, now).unwrap().failed, a.0.binding(tcp).unwrap().snapshot.ip_packet_budget()), (0, Ok(limit)));
+
+        // Submission barrier refuses a DF-set packet on the disabled route.
+        a.1.write(tcp, &[7; 6000]).unwrap();
+        now += 10;
+        let (attempt, _, frame) = selected(&mut a.1, now).unwrap();
+        assert!(frame[6] & 0x40 != 0 && frame.len() <= limit as usize);
+        let ctx = a.0.egress_context(&mut a.1, attempt).unwrap();
+        assert!(a.0.clears_dont_fragment(ctx));
+        let tkt = a.0.submission_ticket(&mut a.1, ctx).unwrap();
+        let refused = a.0.submit(&mut a.1, now, tkt, ctx, &frame, 0, |_| panic!("never submitted")).err().unwrap();
+        assert_eq!(refused.error, Error::Obsolete);
+        a.0.cancel_submission(refused.ticket);
+        assert!(a.1.reject_unsubmitted(attempt).unwrap());
+
+        let (mut ids, mut largest) = (Vec::new(), 0);
+        exchange(&mut a, &mut b, &mut now, |f| {
+            assert!(f.len() <= limit as usize);
+            largest = largest.max(f.len());
+            ids.push(assert_df_clear(f));
+        });
+        assert_eq!(largest, limit as usize);
+        assert!(!ids.contains(&0));
+        let mut uniq = ids.clone();
+        uniq.sort_unstable();
+        uniq.dedup();
+        assert_eq!(uniq.len(), ids.len());
+        let prog = a.1.send_progress(tcp).unwrap();
+        assert_eq!((prog.acknowledged, a.1.path_mtu_info(tcp).unwrap().unwrap().search_low), (prog.queued_end, before.search_low));
+
+        // Future connection created under the limit, SYN included.
+        let second = a.1.connect_with_path_provider(now, SocketAddr::new(local.ip(), 1001), remote, options(&cfg, 0), &mut a.0).unwrap();
+        let mut first = true;
+        exchange(&mut a, &mut b, &mut now, |f| {
+            if first { first = false; assert_eq!(f[9], 6); }
+            assert_df_clear(f);
+        });
+        b.1.accept(listener).unwrap();
+        a.1.write(second, &[9; 4000]).unwrap();
+        exchange(&mut a, &mut b, &mut now, |f| { assert!(f.len() <= limit as usize); assert_df_clear(f); });
+        let prog = a.1.send_progress(second).unwrap();
+        assert_eq!(prog.acknowledged, prog.queued_end);
+
+        // Re-enabling restores DF and atomic id=0.
+        set_route(&mut a, route, AdminPolicy { discovery_disabled: false, estimate }, now);
+        assert_eq!(a.0.service_changes(&mut a.1, now).unwrap().failed, 0);
+        a.1.write(tcp, &[3; 3000]).unwrap();
+        let mut proven = 0u32;
+        exchange(&mut a, &mut b, &mut now, |f| {
+            assert!(f[6] & 0x40 != 0 && &f[4..6] == &[0, 0]);
+            proven = proven.max(f.len() as u32);
+        });
+        let prog = a.1.send_progress(tcp).unwrap();
+        assert_eq!(prog.acknowledged, prog.queued_end);
+        assert!(a.1.path_mtu_info(tcp).unwrap().unwrap().search_low <= proven.max(before.search_low));
+    }
+}
+
+#[test]
+fn df_clear_rewrite_backpressure_and_atomic_restore() {
+    let cfg = config(2);
+    let (local, _) = addresses(false);
+    let mut a = managed_limited(local, 9950, cfg, false, None, None, |p, mut l| {
+        l.datagrams.identifiers = IdentifierLimits { lifetime_seconds: DEFAULT_LIFETIME_SECONDS, ipv4_tuples: 1, ipv6_leases: 1 };
+        (p, l, 1)
+    });
+    let mut atomic = vec![0; 40];
+    atomic[..20].copy_from_slice(&[0x45, 0, 0, 40, 0, 0, 0x40, 0, 64, 6, 0, 0, 192, 0, 2, 1, 192, 0, 2, 2]);
+    let sum = ntcp_ip_common::checksum(&atomic[..20]);
+    atomic[10..12].copy_from_slice(&sum.to_be_bytes());
+    let mut frame = atomic.clone();
+    assert_eq!((a.0.lease_df_clear(5, &mut frame), &frame), (Err(IdentifierBackpressure::Unavailable), &atomic));
+    a.0.set_entropy(std::boxed::Box::new(|out: &mut [u8]| { out.fill(0); Ok(()) }));
+    a.0.start_identifiers(Continuity::Fresh).unwrap();
+    let mut seen = std::collections::BTreeSet::new();
+    loop {
+        let mut copy = atomic.clone();
+        match a.0.lease_df_clear(MDL, &mut copy) {
+            Ok(id) => { assert!(id != 0 && assert_df_clear(&copy) == id && seen.insert(id) && seen.len() < 65536); }
+            Err(IdentifierBackpressure::Exhausted { .. }) => break,
+            Err(other) => panic!("{other:?}"),
+        }
+    }
+    assert!(seen.len() >= 65536 - 512);
+    let mut copy = atomic.clone();
+    assert!(a.0.lease_df_clear(MDL + 1, &mut copy).is_err() && copy == atomic);
+    assert!(a.0.lease_df_clear(2 * MDL + 1, &mut copy).is_ok());
+
+    // restore_atomic_header inverts DF-clear whole datagrams only.
+    let mut untouched = atomic.clone();
+    assert!(!Host::restore_atomic_header(&mut untouched) && untouched == atomic);
+    let mut cleared = atomic.clone();
+    cleared[4..6].copy_from_slice(&12544u16.to_be_bytes());
+    crate::emitter::clear_dont_fragment(&mut cleared);
+    assert_eq!(assert_df_clear(&cleared), 12544);
+    let mut restored = cleared.clone();
+    assert!(Host::restore_atomic_header(&mut restored) && restored == atomic);
+    for (byte, val) in [(6, 0x20), (7, 0x01)] {
+        let mut frag = cleared.clone();
+        frag[byte] |= val;
+        let before = frag.clone();
+        assert!(!Host::restore_atomic_header(&mut frag) && frag == before);
+    }
+    let mut ipv6 = vec![0x60; 48];
+    assert!(!Host::restore_atomic_header(&mut ipv6) && ipv6 == vec![0x60; 48]);
+}
+
 #[test]
 fn disabled_ipv4_route_clears_df_on_udp_datagrams_and_source_fragments() {
-    let refuse = UdpSend {
-        mode: UdpSendMode::Refuse,
-        peer_capability: None,
-    };
-    let fragment = UdpSend {
-        mode: UdpSendMode::Fragment,
-        peer_capability: Some(4000),
-    };
-    let probe = UdpSend {
-        mode: UdpSendMode::Probe,
-        peer_capability: None,
-    };
+    let refuse = UdpSend { mode: UdpSendMode::Refuse, peer_capability: None };
+    let fragment = UdpSend { mode: UdpSendMode::Fragment, peer_capability: Some(4000) };
+    let probe = UdpSend { mode: UdpSendMode::Probe, peer_capability: None };
     let mut a = udp_side(9960);
     let (local, remote) = addresses(false);
-    let remote = SocketAddr::new(remote.ip(), 7);
-    let flow = a.0.udp_open(&a.1, local, Some(remote), UdpOptions { dscp: 0, hop_limit: 64 }).unwrap();
+    let flow = a.0.udp_open(&a.1, local, Some(SocketAddr::new(remote.ip(), 7)), UDP_OPTS).unwrap();
     let path = a.0.udp_path_limits(&a.1, flow, None).unwrap().path;
     let route = a.0.paths().path_snapshot(path).unwrap().key().route();
     set_route(&mut a, route, disabled(None), 10);
-    let limits = a.0.udp_datagram_limits(&a.1, flow, None, Some(refuse)).unwrap();
-    assert_eq!(limits.max_payload, 576 - 28);
-    let limits = a.0.udp_datagram_limits(&a.1, flow, None, Some(fragment)).unwrap();
-    assert_eq!(limits.effective_size, 576);
-    assert_eq!(
-        a.0.udp_datagram_limits(&a.1, flow, None, Some(probe)).unwrap().max_payload,
-        0
-    );
-    assert_eq!(
-        udp_send(&mut a, 20, flow, probe, &[1; 100]).0.err(),
-        Some(DatagramError::DiscoveryDisabled)
-    );
-    assert_eq!(
-        udp_send(&mut a, 20, flow, refuse, &[1; 549]).0.err(),
-        Some(DatagramError::TooBig { max_payload: 548 })
-    );
-    let (result, sent) = udp_send(&mut a, 30, flow, refuse, &[2; 548]);
-    let report = result.unwrap();
-    assert_eq!(sent.len(), 1);
-    assert_eq!(sent[0].len(), 576);
+    assert_eq!(a.0.udp_datagram_limits(&a.1, flow, None, Some(refuse)).unwrap().max_payload, 548);
+    assert_eq!(a.0.udp_datagram_limits(&a.1, flow, None, Some(fragment)).unwrap().effective_size, 576);
+    assert_eq!(a.0.udp_datagram_limits(&a.1, flow, None, Some(probe)).unwrap().max_payload, 0);
+    assert_eq!(udp_send(&mut a, 20, flow, probe, &[1; 100]).0.err(), Some(DatagramError::DiscoveryDisabled));
+    assert_eq!(udp_send(&mut a, 20, flow, refuse, &[1; 549]).0.err(), Some(DatagramError::TooBig { max_payload: 548 }));
+    let (rep, sent) = udp_send(&mut a, 30, flow, refuse, &[2; 548]);
     let whole = assert_df_clear(&sent[0]);
-    assert_ne!(whole, 0);
-    assert_eq!(report.identification, Some(u32::from(whole)));
+    assert!(sent.len() == 1 && sent[0].len() == 576 && whole != 0 && rep.unwrap().identification == Some(u32::from(whole)));
     assert_eq!(u16::from_be_bytes([sent[0][6], sent[0][7]]) & 0x3fff, 0);
 
-    let (result, sent) = udp_send(&mut a, 40, flow, fragment, &[3; 1500]);
-    let report = result.unwrap();
-    assert_eq!(report.fragments, sent.len());
-    assert!(sent.len() >= 3);
-    let mut offset = 0;
-    for (index, packet) in sent.iter().enumerate() {
-        assert!(packet.len() <= 576);
-        let id = assert_df_clear(packet);
-        assert_eq!(Some(u32::from(id)), report.identification);
-        assert_ne!(id, whole);
-        let flags = u16::from_be_bytes([packet[6], packet[7]]);
-        assert_eq!(flags & 0x2000 != 0, index + 1 != sent.len(), "MF");
-        assert_eq!(usize::from(flags & 0x1fff) * 8, offset);
-        offset += packet.len() - 20;
+    let (rep, sent) = udp_send(&mut a, 40, flow, fragment, &[3; 1500]);
+    let rep = rep.unwrap();
+    assert!(rep.fragments == sent.len() && sent.len() >= 3);
+    let mut off = 0;
+    for (i, p) in sent.iter().enumerate() {
+        let id = assert_df_clear(p);
+        let flags = u16::from_be_bytes([p[6], p[7]]);
+        assert!(p.len() <= 576 && Some(u32::from(id)) == rep.identification && id != whole);
+        assert_eq!((flags & 0x2000 != 0, usize::from(flags & 0x1fff) * 8), (i + 1 != sent.len(), off));
+        off += p.len() - 20;
     }
-    assert_eq!(offset, 8 + 1500);
+    assert_eq!(off, 8 + 1500);
 
-    // Re-enabled: DF on whole datagrams and on every fragment again.
-    set_route(
-        &mut a,
-        route,
-        AdminPolicy {
-            discovery_disabled: false,
-            estimate: None,
-        },
-        50,
-    );
-    let (result, sent) = udp_send(&mut a, 60, flow, refuse, &[4; 1000]);
-    assert_eq!(result.unwrap().identification, None);
-    assert_ne!(sent[0][6] & 0x40, 0);
-    let (result, sent) = udp_send(&mut a, 70, flow, fragment, &[5; 3000]);
-    assert!(result.is_ok());
-    assert!(sent.len() > 1);
-    for packet in &sent {
-        assert_ne!(packet[6] & 0x40, 0, "an enabled route keeps DF on fragments");
-    }
+    set_route(&mut a, route, AdminPolicy { discovery_disabled: false, estimate: None }, 50);
+    let (r, s) = udp_send(&mut a, 60, flow, refuse, &[4; 1000]);
+    assert!(r.unwrap().identification.is_none() && s[0][6] & 0x40 != 0);
+    let (r, s) = udp_send(&mut a, 70, flow, fragment, &[5; 3000]);
+    assert!(r.is_ok() && s.len() > 1 && s.iter().all(|p| p[6] & 0x40 != 0));
 }
 
-fn udp_send_whole(
-    a: &mut Side,
-    now: u64,
-    flow: UdpFlowId,
-    payload: &[u8],
-) -> (Result<UdpSent, UdpSendError>, Vec<Vec<u8>>) {
-    let mut packet = vec![0; 8192];
-    let mut sent = Vec::new();
-    let result = a.0.udp_send(&a.1, now, flow, None, payload, &mut packet, |_, bytes| {
-        sent.push(bytes.to_vec());
-        BackendOutcome::Submitted
-    });
-    (result, sent)
-}
-
-// The T9 whole-datagram API on a disabled IPv4 route: without an
-// identifier (an entropy failure) nothing is submitted (identifier
-// backpressure, its evidence reservation released); afterwards each
-// datagram leaves without DF with
-// its own nonzero leased Identification and a valid header checksum,
-// within the 576-octet forwarder sending limit. Re-enabled, it is atomic
-// again: DF set and Identification 0.
 #[test]
 //= https://www.rfc-editor.org/rfc/rfc1191#section-6.1
 //= type=test
@@ -483,119 +253,54 @@ fn udp_send_whole(
 fn disabled_ipv4_route_clears_df_on_whole_udp_send_datagrams() {
     let mut a = udp_side(9980);
     let (local, remote) = addresses(false);
-    let remote = SocketAddr::new(remote.ip(), 7);
-    let flow = a.0.udp_open(&a.1, local, Some(remote), UdpOptions { dscp: 0, hop_limit: 64 }).unwrap();
+    let flow = a.0.udp_open(&a.1, local, Some(SocketAddr::new(remote.ip(), 7)), UDP_OPTS).unwrap();
     let path = a.0.udp_path_limits(&a.1, flow, None).unwrap().path;
     let route = a.0.paths().path_snapshot(path).unwrap().key().route();
-    let (result, sent) = udp_send_whole(&mut a, 5, flow, &[1; 1000]);
-    assert_eq!(result, Ok(UdpSent::Submitted(1028)));
-    assert_ne!(sent[0][6] & 0x40, 0, "an enabled route keeps DF");
-    assert_eq!(u16::from_be_bytes([sent[0][4], sent[0][5]]), 0);
+    let (res, sent) = udp_send_whole(&mut a, 5, flow, &[1; 1000]);
+    assert!(res == Ok(UdpSent::Submitted(1028)) && sent[0][6] & 0x40 != 0 && &sent[0][4..6] == &[0, 0]);
 
     set_route(&mut a, route, disabled(None), 10);
-    assert_eq!(
-        udp_send_whole(&mut a, 20, flow, &[2; 549]).0,
-        Err(UdpSendError::TooBig { max_payload: 548 })
-    );
-    a.0.set_entropy(std::boxed::Box::new(|_: &mut [u8]| Err(EntropyError)));
-    let (result, sent) = udp_send_whole(&mut a, 20, flow, &[2; 548]);
-    assert_eq!(
-        result,
-        Err(UdpSendError::Backpressure(IdentifierBackpressure::Entropy))
-    );
-    assert!(sent.is_empty());
-    a.0.set_entropy(std::boxed::Box::new(|out: &mut [u8]| {
-        out.fill(0x33);
-        Ok(())
-    }));
+    assert_eq!(udp_send_whole(&mut a, 20, flow, &[2; 549]).0, Err(UdpSendError::TooBig { max_payload: 548 }));
+    a.0.set_entropy(std::boxed::Box::new(|_| Err(EntropyError)));
+    let (res, sent) = udp_send_whole(&mut a, 20, flow, &[2; 548]);
+    assert_eq!((res, sent.is_empty()), (Err(UdpSendError::Backpressure(IdentifierBackpressure::Entropy)), true));
+    a.0.set_entropy(std::boxed::Box::new(|out: &mut [u8]| { out.fill(0x33); Ok(()) }));
     let mut seen = Vec::new();
     for (now, len) in [(MDL, 548), (MDL + 1, 100)] {
-        let (result, sent) = udp_send_whole(&mut a, now, flow, &vec![3; len]);
-        assert_eq!(result, Ok(UdpSent::Submitted(28 + len)));
-        assert_eq!(sent.len(), 1);
+        let (res, sent) = udp_send_whole(&mut a, now, flow, &vec![3; len]);
         let id = assert_df_clear(&sent[0]);
-        assert_ne!(id, 0);
-        assert!(!seen.contains(&id), "one Identification per datagram");
+        assert!(res == Ok(UdpSent::Submitted(28 + len)) && sent.len() == 1 && id != 0 && !seen.contains(&id));
         seen.push(id);
         assert_eq!(u16::from_be_bytes([sent[0][6], sent[0][7]]) & 0x3fff, 0);
     }
 
-    set_route(
-        &mut a,
-        route,
-        AdminPolicy {
-            discovery_disabled: false,
-            estimate: None,
-        },
-        MDL + 2,
-    );
-    let (result, sent) = udp_send_whole(&mut a, MDL + 3, flow, &[4; 1000]);
-    assert_eq!(result, Ok(UdpSent::Submitted(1028)));
-    assert_ne!(sent[0][6] & 0x40, 0);
-    assert_eq!(u16::from_be_bytes([sent[0][4], sent[0][5]]), 0);
+    set_route(&mut a, route, AdminPolicy { discovery_disabled: false, estimate: None }, MDL + 2);
+    let (res, sent) = udp_send_whole(&mut a, MDL + 3, flow, &[4; 1000]);
+    assert!(res == Ok(UdpSent::Submitted(1028)) && sent[0][6] & 0x40 != 0 && &sent[0][4..6] == &[0, 0]);
 }
 
-// Route isolation of the IPv4 policy: with a more specific neighbor route
-// through the same link and next hop, disabling discovery on the default
-// route leaves DF clear (with leased Identifications) on the fragments of a
-// flow through it, under the 576-octet forwarder limit, while a flow
-// through the neighbor route keeps DF on every source fragment at its own
-// unchanged size. Disabling the neighbor instead reverses it.
 #[test]
 fn disabling_one_ipv4_route_leaves_a_neighbor_route_keeping_df_on_fragments() {
-    let fragment = UdpSend {
-        mode: UdpSendMode::Fragment,
-        peer_capability: Some(4000),
-    };
+    let fragment = UdpSend { mode: UdpSendMode::Fragment, peer_capability: Some(4000) };
     let mut a = udp_side(9980);
     let (local, remote) = addresses(false);
-    let remote = SocketAddr::new(remote.ip(), 7);
-    let defaulted = a.0.udp_open(&a.1, local, Some(remote), UdpOptions { dscp: 0, hop_limit: 64 }).unwrap();
-    let path = a.0.udp_path_limits(&a.1, defaulted, None).unwrap().path;
-    let default_route = a.0.paths().path_snapshot(path).unwrap().key().route();
-    let definition = a.0.paths().route(default_route).unwrap();
-    let neighbor_route = a
-        .0
-        .add_route(path::Route {
-            destination: path::IpPrefix::new("203.0.113.0".parse().unwrap(), 24).unwrap(),
-            ..definition
-        })
-        .unwrap();
-    let neighbor_peer = SocketAddr::new("203.0.113.7".parse().unwrap(), 7);
-    let neighbor = a.0.udp_open(&a.1, local, Some(neighbor_peer), UdpOptions { dscp: 0, hop_limit: 64 }).unwrap();
-    let neighbor_path = a.0.udp_path_limits(&a.1, neighbor, None).unwrap().path;
-    assert_eq!(a.0.paths().path_snapshot(neighbor_path).unwrap().key().route(), neighbor_route);
+    let defaulted = a.0.udp_open(&a.1, local, Some(SocketAddr::new(remote.ip(), 7)), UDP_OPTS).unwrap();
+    let dpath = a.0.udp_path_limits(&a.1, defaulted, None).unwrap().path;
+    let default_route = a.0.paths().path_snapshot(dpath).unwrap().key().route();
+    let def = a.0.paths().route(default_route).unwrap();
+    let nb_route = a.0.add_route(path::Route { destination: path::IpPrefix::new("203.0.113.0".parse().unwrap(), 24).unwrap(), ..def }).unwrap();
+    let neighbor = a.0.udp_open(&a.1, local, Some(SocketAddr::new("203.0.113.7".parse().unwrap(), 7)), UDP_OPTS).unwrap();
+    let npath = a.0.udp_path_limits(&a.1, neighbor, None).unwrap().path;
+    assert_eq!(a.0.paths().path_snapshot(npath).unwrap().key().route(), nb_route);
     let mut now = 10;
-    for (disabled_route, (off, on)) in [
-        (default_route, (defaulted, neighbor)),
-        (neighbor_route, (neighbor, defaulted)),
-    ] {
-        set_route(&mut a, disabled_route, disabled(None), now);
-        let (result, sent) = udp_send(&mut a, now + 1, off, fragment, &[6; 1500]);
-        let report = result.unwrap();
-        assert!(sent.len() >= 3);
-        for packet in &sent {
-            assert!(packet.len() <= 576);
-            assert_eq!(Some(u32::from(assert_df_clear(packet))), report.identification);
-        }
-        let (result, sent) = udp_send(&mut a, now + 2, on, fragment, &[7; 3000]);
-        let report = result.unwrap();
-        assert!(sent.len() > 1);
-        for packet in &sent {
-            assert!(packet.len() <= 1280);
-            assert_ne!(packet[6] & 0x40, 0, "the neighbor route keeps DF on fragments");
-            assert_eq!(ntcp_ip_common::checksum(&packet[..20]), 0);
-        }
-        assert!(report.identification.is_some());
-        set_route(
-            &mut a,
-            disabled_route,
-            AdminPolicy {
-                discovery_disabled: false,
-                estimate: None,
-            },
-            now + 3,
-        );
+    for (dis_route, (off, on)) in [(default_route, (defaulted, neighbor)), (nb_route, (neighbor, defaulted))] {
+        set_route(&mut a, dis_route, disabled(None), now);
+        let (rep, sent) = udp_send(&mut a, now + 1, off, fragment, &[6; 1500]);
+        let id = rep.unwrap().identification;
+        assert!(sent.len() >= 3 && sent.iter().all(|p| p.len() <= 576 && Some(u32::from(assert_df_clear(p))) == id));
+        let (rep, sent) = udp_send(&mut a, now + 2, on, fragment, &[7; 3000]);
+        assert!(rep.unwrap().identification.is_some() && sent.len() > 1 && sent.iter().all(|p| p.len() <= 1280 && p[6] & 0x40 != 0 && ntcp_ip_common::checksum(&p[..20]) == 0));
+        set_route(&mut a, dis_route, AdminPolicy { discovery_disabled: false, estimate: None }, now + 3);
         now += 10;
     }
 }

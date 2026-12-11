@@ -1,102 +1,60 @@
-// The Host datagram emitter: send modes, the peer guarantee, source
-// fragments on the wire, identifier leases and partial submissions, and
-// Echo Replies through the same transaction.
+use super::common::{MDL, Side};
 use super::*;
+use path::{AdminChange, AdminPolicy, AdminTarget};
 use std::boxed::Box;
 use std::sync::{Arc, Mutex};
 
-type Side = (Host, Endpoint, IngressContext);
+const UDP: UdpLimits = UdpLimits { flows: 1, receive_datagrams: 1, max_payload: 4000, events: 1, evicted_signatures: 1, probe_receipts: 2 };
+const UDP_OPTS: UdpOptions = UdpOptions { dscp: 0, hop_limit: 64 };
 
-const UDP: UdpLimits = UdpLimits {
-    flows: 1,
-    receive_datagrams: 1,
-    max_payload: 4000,
-    events: 1,
-    evicted_signatures: 1,
-    probe_receipts: 2,
-};
-
-fn datagrams(ipv4_initial: u32) -> DatagramLimits {
+fn datagrams(ipv4: u32) -> DatagramLimits {
     DatagramLimits {
         max_fragments: 8,
-        identifiers: IdentifierLimits {
-            lifetime_seconds: 120,
-            ipv4_tuples: 2,
-            ipv6_leases: 16,
-        },
-        connectionless: ConnectionlessSizing {
-            ipv4: ipv4_initial,
-            ipv6: 1280,
-        },
+        identifiers: IdentifierLimits { lifetime_seconds: 120, ipv4_tuples: 2, ipv6_leases: 16 },
+        connectionless: ConnectionlessSizing { ipv4, ipv6: 1280 },
         peer_reassembly_ipv4: None,
         peer_reassembly_ipv6: None,
         adjunct: AdjunctLimits::default(),
     }
 }
 
-// Deterministic counter entropy, so tests can force IPv6 collisions.
 fn counter_entropy(state: Arc<Mutex<u32>>) -> Entropy {
     Box::new(move |out: &mut [u8]| {
         let mut s = state.lock().unwrap();
-        for b in out.iter_mut() {
-            *b = *s as u8;
-        }
+        out.fill(*s as u8);
         *s = s.wrapping_add(1);
         Ok(())
     })
 }
 
-fn side(local: SocketAddr, identity: u64, limits: DatagramLimits) -> Side {
-    let cfg = config(2);
-    let mut side = managed_limited(local, identity, cfg, false, None, None, |p, mut l| {
-        l.datagrams = limits;
+fn raw_side(local: SocketAddr, id: u64, lim: DatagramLimits) -> Side {
+    managed_limited(local, id, config(2), false, None, None, |p, mut l| {
+        l.datagrams = lim;
         let (p, l) = managed_udp_limits(p, l, UDP).unwrap();
         (p, l, 1)
-    });
-    side.0
-        .set_entropy(counter_entropy(Arc::new(Mutex::new(0x5a))));
-    side.0.start_identifiers(Continuity::Fresh).unwrap();
-    side
+    })
 }
 
-fn options() -> UdpOptions {
-    UdpOptions {
-        dscp: 0,
-        hop_limit: 64,
-    }
+fn side(local: SocketAddr, id: u64, lim: DatagramLimits) -> Side {
+    let mut s = raw_side(local, id, lim);
+    s.0.set_entropy(counter_entropy(Arc::new(Mutex::new(0x5a))));
+    s.0.start_identifiers(Continuity::Fresh).unwrap();
+    s
 }
 
-fn fragment(capability: Option<u32>) -> UdpSend {
-    UdpSend {
-        mode: UdpSendMode::Fragment,
-        peer_capability: capability,
-    }
+fn fragment(peer_capability: Option<u32>) -> UdpSend {
+    UdpSend { mode: UdpSendMode::Fragment, peer_capability }
 }
 
-const MDL: u64 = 120_000_000;
-
-// Parse one physical packet: (offset, more, identification, header, data).
-fn piece(packet: &[u8]) -> (usize, bool, u32, usize, Vec<u8>) {
-    if packet[0] >> 4 == 4 {
-        let p = ntcp_ip::parse_fragment(packet, false).unwrap();
+fn piece(pkt: &[u8]) -> (usize, bool, u32, usize, Vec<u8>) {
+    if pkt[0] >> 4 == 4 {
+        let p = ntcp_ip::parse_fragment(pkt, false).unwrap();
         assert!(p.fragmentation.dont_fragment, "DF on every IPv4 packet");
-        (
-            usize::from(p.fragmentation.offset),
-            p.fragmentation.more_fragments,
-            u32::from(p.fragmentation.identification),
-            p.header.len(),
-            p.payload.to_vec(),
-        )
+        (usize::from(p.fragmentation.offset), p.fragmentation.more_fragments, u32::from(p.fragmentation.identification), p.header.len(), p.payload.to_vec())
     } else {
-        let p = ntcp_ip6::parse_fragment(packet).unwrap();
+        let p = ntcp_ip6::parse_fragment(pkt).unwrap();
         match p.fragment {
-            Some(f) => (
-                usize::from(f.offset),
-                f.more_fragments,
-                f.identification,
-                48,
-                p.payload.to_vec(),
-            ),
+            Some(f) => (usize::from(f.offset), f.more_fragments, f.identification, 48, p.payload.to_vec()),
             None => (0, false, 0, 40, p.payload.to_vec()),
         }
     }
@@ -110,24 +68,13 @@ fn send(
     payload: &[u8],
     mut outcome: impl FnMut(usize) -> BackendOutcome,
 ) -> (Result<DatagramReport, DatagramError>, Vec<Vec<u8>>) {
-    let mut packet = vec![0; 8192];
-    let mut sent = Vec::new();
-    // Every send happens one MDL into the test's time.
-    let result = a.0.udp_send_datagram(
-        &a.1,
-        MDL + now,
-        flow,
-        None,
-        mode,
-        payload,
-        &mut packet,
-        |_, bytes| {
-            let o = outcome(sent.len());
-            sent.push(bytes.to_vec());
-            o
-        },
-    );
-    (result, sent)
+    let (mut pkt, mut sent) = (vec![0; 8192], Vec::new());
+    let res = a.0.udp_send_datagram(&a.1, MDL + now, flow, None, mode, payload, &mut pkt, |_, b| {
+        let o = outcome(sent.len());
+        sent.push(b.to_vec());
+        o
+    });
+    (res, sent)
 }
 
 #[test]
@@ -142,164 +89,39 @@ fn send(
 fn fragment_mode_cuts_to_the_effective_size_with_df_and_one_checksum() {
     for v6 in [false, true] {
         let (local, remote) = addresses(v6);
-        // The connectionless size (1280) is below the 1500 first hop.
         let mut a = side(local, 81, datagrams(1280));
-        let flow = a.0.udp_open(&a.1, local, Some(remote), options()).unwrap();
-        let limits = a
-            .0
-            .udp_datagram_limits(&a.1, flow, None, Some(fragment(Some(4000))))
-            .unwrap();
-        assert_eq!(limits.effective_size, 1280);
-        assert_eq!(limits.guarantee, 4000);
-        assert!(limits.guarantee_stated);
-        assert_eq!(
-            limits.unfragmented_payload,
-            1500 - if v6 { 48 } else { 28 }
-        );
-        assert_eq!(limits.max_payload, 4000 - if v6 { 48 } else { 28 });
+        let flow = a.0.udp_open(&a.1, local, Some(remote), UDP_OPTS).unwrap();
+        let overhead = if v6 { 48 } else { 28 };
+        let limits = a.0.udp_datagram_limits(&a.1, flow, None, Some(fragment(Some(4000)))).unwrap();
+        assert_eq!((limits.effective_size, limits.guarantee, limits.guarantee_stated), (1280, 4000, true));
+        assert_eq!((limits.unfragmented_payload, limits.max_payload), (1500 - overhead, 4000 - overhead));
         let payload: Vec<u8> = (0..3000u32).map(|i| (i * 13) as u8).collect();
-        let (report, sent) = send(&mut a, 5, flow, Some(fragment(Some(4000))), &payload, |_| {
-            BackendOutcome::Submitted
-        });
+        let (report, sent) = send(&mut a, 5, flow, Some(fragment(Some(4000))), &payload, |_| BackendOutcome::Submitted);
         let report = report.unwrap();
-        assert_eq!(report.fragments, 3);
-        assert_eq!((report.submitted, report.possibly_submitted), (3, 0));
-        assert_eq!(report.terminal, None);
-        assert_eq!(sent.len(), 3);
-        let mut data = Vec::new();
-        let mut ids = Vec::new();
+        assert_eq!((report.fragments, report.submitted, report.possibly_submitted, report.terminal, sent.len()), (3, 3, 0, None, 3));
+        let (mut data, mut ids) = (Vec::new(), Vec::new());
         for (i, bytes) in sent.iter().enumerate() {
             let (offset, more, id, header, chunk) = piece(bytes);
-            assert_eq!(offset, data.len());
-            assert_eq!(more, i != 2);
+            assert_eq!((offset, more, header), (data.len(), i != 2, if v6 { 48 } else { 20 }));
             if more {
-                // 1276-octet IPv4 fragments (1256 data) and 1280-octet IPv6
-                // fragments on a 1280 effective size.
-                assert_eq!(bytes.len(), if v6 { 1280 } else { 1276 });
-                assert_eq!(chunk.len() % 8, 0);
+                assert_eq!((bytes.len(), chunk.len() % 8), (if v6 { 1280 } else { 1276 }, 0));
             }
-            assert_eq!(header, if v6 { 48 } else { 20 });
             ids.push(id);
             data.extend_from_slice(&chunk);
         }
         assert!(ids.iter().all(|id| Some(*id) == report.identification));
-        // The checksum covers the complete datagram once.
-        let udp = ntcp_ip_common::parse_udp(local.ip(), remote.ip(), &data).unwrap();
-        assert_eq!(udp.payload, &payload[..]);
-        // One ledger record per fragment: the first carries the UDP
-        // selector of the complete datagram, later ones are portless with
-        // their offset, MF and first eight data octets.
+        assert_eq!(ntcp_ip_common::parse_udp(local.ip(), remote.ip(), &data).unwrap().payload, &payload[..]);
         let records: Vec<_> = a.0.ledger.records().collect();
         assert_eq!(records.len(), 3);
-        assert!(matches!(
-            records[0].evidence.transport,
-            Selector::UdpFirstFragment { length, .. } if usize::from(length) == 8 + payload.len()
-        ));
+        assert!(matches!(records[0].evidence.transport, Selector::UdpFirstFragment { length, .. } if usize::from(length) == 8 + payload.len()));
         for (r, bytes) in records[1..].iter().zip(&sent[1..]) {
             let (offset, more, _, header, chunk) = piece(bytes);
-            assert_eq!(
-                r.evidence.transport,
-                Selector::Fragment {
-                    offset: offset as u16,
-                    more,
-                    prefix: FragmentPrefix::new(&chunk[..8]),
-                    logical_ports: (local.port(), remote.port()),
-                }
-            );
+            assert_eq!(r.evidence.transport, Selector::Fragment { offset: offset as u16, more, prefix: FragmentPrefix::new(&chunk[..8]), logical_ports: (local.port(), remote.port()) });
             assert_eq!(r.evidence.header_len as usize, header);
         }
-        let lens: Vec<_> = records.iter().map(|r| r.evidence.packet_len as usize).collect();
-        assert_eq!(lens, sent.iter().map(Vec::len).collect::<Vec<_>>());
-
-        // A second datagram to the same destination gets a new identifier.
-        let (second, _) = send(&mut a, 6, flow, Some(fragment(Some(4000))), &payload, |_| {
-            BackendOutcome::Submitted
-        });
+        assert_eq!(records.iter().map(|r| r.evidence.packet_len as usize).collect::<Vec<_>>(), sent.iter().map(Vec::len).collect::<Vec<_>>());
+        let (second, _) = send(&mut a, 6, flow, Some(fragment(Some(4000))), &payload, |_| BackendOutcome::Submitted);
         assert_ne!(second.unwrap().identification, report.identification);
-    }
-}
-
-#[test]
-fn peer_guarantee_refuses_unless_capability_is_stated_and_never_below_the_path() {
-    for v6 in [false, true] {
-        let (local, remote) = addresses(v6);
-        let mut a = side(local, 82, datagrams(1024));
-        let flow = a.0.udp_open(&a.1, local, Some(remote), options()).unwrap();
-        let overhead = if v6 { 48 } else { 28 };
-        let guarantee = if v6 { 1500 } else { 576 };
-        // 3000 octets exceed the receiver guarantee: refused with it.
-        let (result, sent) = send(&mut a, 5, flow, Some(fragment(None)), &[1; 3000], |_| {
-            BackendOutcome::Submitted
-        });
-        assert_eq!(
-            result,
-            Err(DatagramError::PeerLimit {
-                max_payload: 1500 - overhead,
-                guarantee,
-            })
-        );
-        assert!(sent.is_empty());
-        // Within the path budget a datagram is never refused by the rule:
-        // beyond the IPv4 guarantee it is simply not fragmented. IPv6's
-        // 1500 guarantee covers the whole 1500 link, so it is fragmented to
-        // the 1280 effective size.
-        let (result, sent) = send(&mut a, 6, flow, Some(fragment(None)), &[2; 1400], |_| {
-            BackendOutcome::Submitted
-        });
-        let report = result.unwrap();
-        if v6 {
-            assert_eq!(report.fragments, 2);
-            assert!(report.identification.is_some());
-        } else {
-            assert_eq!((report.fragments, report.identification), (1, None));
-            assert_eq!(sent[0].len(), 1400 + overhead);
-        }
-        // Within the guarantee and above the effective size: fragmented.
-        let payload = vec![3; guarantee as usize - overhead];
-        let (result, sent) = send(&mut a, 7, flow, Some(fragment(None)), &payload, |_| {
-            BackendOutcome::Submitted
-        });
-        let report = result.unwrap();
-        if v6 {
-            assert_eq!(report.fragments, 2);
-            assert!(sent.iter().all(|p| p.len() <= 1280));
-        } else {
-            // 576 < 1024: within the effective size, one packet.
-            assert_eq!(report.fragments, 1);
-        }
-        // The flow default applies when no override is given.
-        a.0.udp_set_send(flow, fragment(Some(4000))).unwrap();
-        let (result, _) = send(&mut a, 8, flow, None, &[4; 3000], |_| {
-            BackendOutcome::Submitted
-        });
-        assert!(result.unwrap().fragments > 1);
-    }
-}
-
-#[test]
-fn refuse_mode_and_udp_send_keep_the_unfragmented_contract() {
-    for v6 in [false, true] {
-        let (local, remote) = addresses(v6);
-        let mut a = side(local, 83, datagrams(1024));
-        let flow = a.0.udp_open(&a.1, local, Some(remote), options()).unwrap();
-        let max_payload = 1500 - if v6 { 48 } else { 28 };
-        let (result, sent) = send(&mut a, 5, flow, None, &[0; 1600], |_| {
-            BackendOutcome::Submitted
-        });
-        assert_eq!(result, Err(DatagramError::TooBig { max_payload }));
-        assert!(sent.is_empty());
-        let mut packet = vec![0; 4000];
-        assert_eq!(
-            a.0.udp_send(&a.1, 5, flow, None, &[0; 1600], &mut packet, |_, _| {
-                BackendOutcome::Submitted
-            }),
-            Err(UdpSendError::TooBig { max_payload })
-        );
-        let (result, sent) = send(&mut a, 6, flow, None, &[0; 1000], |_| {
-            BackendOutcome::Submitted
-        });
-        assert_eq!(result.unwrap().fragments, 1);
-        assert_eq!(sent.len(), 1);
     }
 }
 
@@ -321,324 +143,27 @@ fn refuse_mode_and_udp_send_keep_the_unfragmented_contract() {
 //= reason=Host::udp_send_datagram's Probe mode (UdpSendMode::Probe, crates/stacks/ntcp-host/src/udp.rs), selected per send or as a flow default beside Fragment (fragments a datagram that is too large) and Refuse (rejects it; udp_send's contract), sends one application datagram larger than the current estimate (the shared learned budget, eff_pmtu) and up to the first-hop link MTU unfragmented: IPv4 with DF, IPv6 without a Fragment header. It bypasses only the learned-size admission and keeps first-hop, path-generation and exact-byte validation. Its ProbeRecord states definite or uncertain submission, flow generation, path incarnation, version and negative revision, size, the estimate it exceeded and the submission time; it proves submission, not delivery, and writes no shared state (the application reports the outcome through Host::udp_report_probe, 4821-160). Host tests send a probe above a learned 1280 estimate within the 1500 first hop and assert one unfragmented packet (DF on IPv4), the record, an uncertain record for an unknown backend outcome, refusal beyond the first hop and an unchanged shared limit; the integration/rfc_host probe-mode case sends 1400- and 1500-octet probes above a router-taught 1280 estimate in both families and captures each as one unfragmented packet (DF on IPv4) drawing a real router PTB.
 //# All application probing techniques require the ability to send messages that are larger than the current eff_pmtu described in Section 9.
 fn probe_mode_sends_one_unfragmented_datagram_above_the_estimate() {
+    let probe = UdpSend { mode: UdpSendMode::Probe, peer_capability: None };
     for v6 in [false, true] {
         let (local, remote) = addresses(v6);
         let mut a = side(local, 84, datagrams(1024));
-        let flow = a.0.udp_open(&a.1, local, Some(remote), options()).unwrap();
+        let flow = a.0.udp_open(&a.1, local, Some(remote), UDP_OPTS).unwrap();
         let path = a.0.udp_path_limits(&a.1, flow, None).unwrap().path;
         a.0.trusted_decrease(1, path, 1280).unwrap();
         let overhead = if v6 { 48 } else { 28 };
-        let probe = UdpSend {
-            mode: UdpSendMode::Probe,
-            peer_capability: None,
-        };
         let limits = a.0.udp_datagram_limits(&a.1, flow, None, Some(probe)).unwrap();
-        assert_eq!(limits.unfragmented_payload, 1280 - overhead);
-        assert_eq!(limits.max_payload, 1500 - overhead);
-        // Above the 1280 estimate, within the 1500 first hop.
-        let (result, sent) = send(&mut a, 5, flow, Some(probe), &[7; 1400], |_| {
-            BackendOutcome::Submitted
-        });
-        let report = result.unwrap();
-        let record = report.probe.unwrap();
-        assert_eq!(sent.len(), 1);
-        let (offset, more, _, header, _) = piece(&sent[0]);
-        assert_eq!((offset, more, header), (0, false, if v6 { 40 } else { 20 }));
-        assert!(record.definite);
-        assert_eq!(record.size as usize, 1400 + overhead);
-        assert_eq!(record.above, Some(1280));
-        assert_eq!(record.path, path);
-        assert_eq!(record.submitted_at, MDL + 5);
-        // An unknown outcome is an uncertain probe.
-        let (result, _) = send(&mut a, 6, flow, Some(probe), &[7; 1400], |_| {
-            BackendOutcome::Unknown
-        });
-        assert!(!result.unwrap().probe.unwrap().definite);
-        // Never beyond the first hop.
-        let (result, sent) = send(&mut a, 7, flow, Some(probe), &[7; 1600], |_| {
-            BackendOutcome::Submitted
-        });
-        assert_eq!(
-            result,
-            Err(DatagramError::TooBig {
-                max_payload: 1500 - overhead
-            })
-        );
-        assert!(sent.is_empty());
-        // The probe wrote no shared state.
-        assert_eq!(
-            a.0.udp_path_limits(&a.1, flow, None).unwrap().max_payload,
-            1280 - overhead
-        );
+        assert_eq!((limits.unfragmented_payload, limits.max_payload), (1280 - overhead, 1500 - overhead));
+        let (res, sent) = send(&mut a, 5, flow, Some(probe), &[7; 1400], |_| BackendOutcome::Submitted);
+        let rec = res.unwrap().probe.unwrap();
+        let (off, more, _, hdr, _) = piece(&sent[0]);
+        assert_eq!((sent.len(), off, more, hdr), (1, 0, false, if v6 { 40 } else { 20 }));
+        assert_eq!((rec.definite, rec.size as usize, rec.above, rec.path, rec.submitted_at), (true, 1400 + overhead, Some(1280), path, MDL + 5));
+        let (res, _) = send(&mut a, 6, flow, Some(probe), &[7; 1400], |_| BackendOutcome::Unknown);
+        assert!(!res.unwrap().probe.unwrap().definite);
+        let (res, sent) = send(&mut a, 7, flow, Some(probe), &[7; 1600], |_| BackendOutcome::Submitted);
+        assert_eq!((res, sent.is_empty()), (Err(DatagramError::TooBig { max_payload: 1500 - overhead }), true));
+        assert_eq!(a.0.udp_path_limits(&a.1, flow, None).unwrap().max_payload, 1280 - overhead);
     }
-}
-
-#[test]
-fn partial_and_unknown_outcomes_at_every_fragment_boundary() {
-    for v6 in [false, true] {
-        let (local, remote) = addresses(v6);
-        for stop in 0..3 {
-            for terminal in [
-                BackendOutcome::WouldBlock,
-                BackendOutcome::NotSubmitted,
-                BackendOutcome::Unknown,
-            ] {
-                let mut a = side(local, 85, datagrams(1280));
-                let flow = a.0.udp_open(&a.1, local, Some(remote), options()).unwrap();
-                let (result, sent) =
-                    send(&mut a, 5, flow, Some(fragment(Some(4000))), &[9; 3000], |i| {
-                        if i < stop {
-                            BackendOutcome::Submitted
-                        } else {
-                            terminal
-                        }
-                    });
-                // The transaction stops at the first non-Submitted outcome.
-                assert_eq!(sent.len(), stop + 1);
-                let records: Vec<_> = a.0.ledger.records().collect();
-                let possibly = usize::from(terminal == BackendOutcome::Unknown);
-                if stop == 0 && possibly == 0 {
-                    assert_eq!(result, Err(DatagramError::NotSubmitted(terminal)));
-                } else {
-                    let report = result.unwrap();
-                    assert_eq!(report.fragments, 3);
-                    assert_eq!(report.submitted, stop);
-                    assert_eq!(report.possibly_submitted, possibly);
-                    assert_eq!(report.terminal, Some(terminal));
-                }
-                // Submitted and possibly submitted fragments are sealed one
-                // by one; the unattempted suffix leaves nothing behind.
-                assert_eq!(records.len(), stop + possibly);
-                assert_eq!(
-                    records.iter().filter(|r| r.possibly_submitted).count(),
-                    possibly
-                );
-                assert_eq!(a.0.ledger.pending_count(), 0);
-                // A whole retry is a new datagram with a new identifier.
-                let first = piece(&sent[0]).2;
-                let (retry, again) =
-                    send(&mut a, 6, flow, Some(fragment(Some(4000))), &[9; 3000], |_| {
-                        BackendOutcome::Submitted
-                    });
-                assert_eq!(retry.unwrap().submitted, 3);
-                assert_ne!(piece(&again[0]).2, first);
-            }
-        }
-    }
-}
-
-#[test]
-fn identifiers_backpressure_without_entropy_or_before_the_start() {
-    for v6 in [false, true] {
-        let (local, remote) = addresses(v6);
-        let cfg = config(2);
-        let mut a = managed_limited(local, 86, cfg, false, None, None, |p, mut l| {
-            l.datagrams = datagrams(1280);
-            let (p, l) = managed_udp_limits(p, l, UDP).unwrap();
-            (p, l, 1)
-        });
-        let flow = a.0.udp_open(&a.1, local, Some(remote), options()).unwrap();
-        let big = fragment(Some(4000));
-        // Not started: unavailable.
-        let (result, sent) = send(&mut a, 5, flow, Some(big), &[1; 3000], |_| {
-            BackendOutcome::Submitted
-        });
-        assert_eq!(
-            result,
-            Err(DatagramError::Backpressure(
-                IdentifierBackpressure::Unavailable
-            ))
-        );
-        assert!(sent.is_empty());
-        a.0.start_identifiers(Continuity::Fresh).unwrap();
-        assert_eq!(
-            a.0.start_identifiers(Continuity::Fresh),
-            Err(Error::InvalidContext)
-        );
-        // No entropy: no weak fallback.
-        let (result, _) = send(&mut a, 10 + MDL, flow, Some(big), &[1; 3000], |_| {
-            BackendOutcome::Submitted
-        });
-        assert_eq!(
-            result,
-            Err(DatagramError::Backpressure(IdentifierBackpressure::Entropy))
-        );
-        a.0.set_entropy(Box::new(|_: &mut [u8]| Err(EntropyError)));
-        let (result, _) = send(&mut a, 10 + MDL, flow, Some(big), &[1; 3000], |_| {
-            BackendOutcome::Submitted
-        });
-        assert_eq!(
-            result,
-            Err(DatagramError::Backpressure(IdentifierBackpressure::Entropy))
-        );
-        // Unfragmented datagrams need no identifier.
-        let (result, _) = send(&mut a, 10 + MDL, flow, Some(big), &[1; 1000], |_| {
-            BackendOutcome::Submitted
-        });
-        assert_eq!(result.unwrap().identification, None);
-        a.0.set_entropy(counter_entropy(Arc::new(Mutex::new(1))));
-        let (result, _) = send(&mut a, 10 + MDL, flow, Some(big), &[1; 3000], |_| {
-            BackendOutcome::Submitted
-        });
-        assert!(result.unwrap().identification.is_some());
-    }
-}
-
-#[test]
-fn ipv4_identifiers_are_unique_per_tuple_until_the_mdl_ceiling() {
-    let mut allocator = IdentifierAllocator::new(
-        IdentifierLimits {
-            lifetime_seconds: 120,
-            ipv4_tuples: 2,
-            ipv6_leases: 0,
-        },
-        1_000_000,
-    )
-    .unwrap();
-    allocator.start();
-    const B: u64 = MDL;
-    let mut entropy = counter_entropy(Arc::new(Mutex::new(0xff)));
-    let (s, d): (IpAddr, IpAddr) = ("192.0.2.1".parse().unwrap(), "192.0.2.2".parse().unwrap());
-    let other: IpAddr = "192.0.2.3".parse().unwrap();
-    let mut seen = std::collections::HashSet::new();
-    // 65536 values per (source, destination, protocol) within one MDL,
-    // wrapping from the random start; then explicit backpressure.
-    let mut last = None;
-    for i in 0..65536u32 {
-        let id = allocator.issue(B + 1 + u64::from(i), s, d, 17, Some(&mut entropy)).unwrap();
-        assert!(seen.insert(id), "identifier {id} reused within the MDL");
-        last = Some(id);
-    }
-    assert_eq!(seen.len(), 65536);
-    // The first value was 0xff00 (a random block start): it wrapped.
-    assert_eq!(last, Some(0xfeff));
-    let blocked = allocator.issue(B + 70_000, s, d, 17, Some(&mut entropy));
-    assert!(matches!(
-        blocked,
-        Err(IdentifierBackpressure::Exhausted { retry_at }) if retry_at > B + 70_000
-    ));
-    // Other protocols and destinations have their own space.
-    assert!(allocator.issue(B + 70_000, s, d, 1, Some(&mut entropy)).is_ok());
-    // Both tuple slots are live and never evicted for a third tuple.
-    assert!(matches!(
-        allocator.issue(B + 70_000, s, other, 17, Some(&mut entropy)),
-        Err(IdentifierBackpressure::Exhausted { .. })
-    ));
-    // After the MDL the oldest block is reusable again.
-    let Err(IdentifierBackpressure::Exhausted { retry_at }) = blocked else {
-        unreachable!()
-    };
-    assert!(allocator.issue(retry_at, s, d, 17, Some(&mut entropy)).is_ok());
-}
-
-#[test]
-fn ipv6_identifiers_check_every_live_lease_and_bound_collisions() {
-    let mut allocator = IdentifierAllocator::new(
-        IdentifierLimits {
-            lifetime_seconds: 1,
-            ipv4_tuples: 0,
-            ipv6_leases: 3,
-        },
-        1_000_000,
-    )
-    .unwrap();
-    allocator.start();
-    const B: u64 = 1_000_000;
-    let (s, d): (IpAddr, IpAddr) = (
-        "2001:db8::1".parse().unwrap(),
-        "2001:db8::2".parse().unwrap(),
-    );
-    // Constant entropy: every draw collides after the first lease.
-    let mut constant: Entropy = Box::new(|out: &mut [u8]| {
-        out.fill(7);
-        Ok(())
-    });
-    let first = allocator.issue(B + 1, s, d, 17, Some(&mut constant)).unwrap();
-    assert_eq!(first, 0x0707_0707);
-    assert!(matches!(
-        allocator.issue(B + 2, s, d, 17, Some(&mut constant)),
-        Err(IdentifierBackpressure::Exhausted { .. })
-    ));
-    // Another pair may hold the same value.
-    let other: IpAddr = "2001:db8::3".parse().unwrap();
-    assert_eq!(allocator.issue(B + 2, s, other, 17, Some(&mut constant)), Ok(first));
-    // Distinct draws fill the table; a full table of live leases is
-    // backpressure until the oldest expires, never an eviction.
-    let mut entropy = counter_entropy(Arc::new(Mutex::new(1)));
-    allocator.issue(B + 3, s, d, 17, Some(&mut entropy)).unwrap();
-    assert_eq!(
-        allocator.issue(B + 4, s, d, 17, Some(&mut entropy)),
-        Err(IdentifierBackpressure::Exhausted { retry_at: B + 1_000_001 })
-    );
-    assert!(allocator.issue(B + 1_000_001, s, d, 17, Some(&mut entropy)).is_ok());
-    // An expired lease no longer blocks its value.
-    assert_eq!(
-        allocator.issue(B + 1_000_002, s, d, 17, Some(&mut constant)),
-        Ok(first)
-    );
-}
-
-#[test]
-fn live_leases_survive_route_removal_and_host_replacement() {
-    let (local, remote) = addresses(false);
-    let mut a = side(local, 87, datagrams(1280));
-    let flow = a.0.udp_open(&a.1, local, Some(remote), options()).unwrap();
-    let big = fragment(Some(4000));
-    let mut ids = std::collections::HashSet::new();
-    for now in 1..=3 {
-        let (r, _) = send(&mut a, now, flow, Some(big), &[1; 3000], |_| {
-            BackendOutcome::Submitted
-        });
-        assert!(ids.insert(r.unwrap().identification.unwrap()));
-    }
-    // A successor Host receives the allocator with its leases.
-    let allocator = a.0.take_identifiers().unwrap();
-    let (result, _) = send(&mut a, 4, flow, Some(big), &[1; 3000], |_| {
-        BackendOutcome::Submitted
-    });
-    assert!(matches!(result, Err(DatagramError::Backpressure(_))));
-    let mut b = managed_limited(local, 88, config(2), false, None, None, |p, mut l| {
-        l.datagrams = datagrams(1280);
-        let (p, l) = managed_udp_limits(p, l, UDP).unwrap();
-        (p, l, 1)
-    });
-    // Same counter entropy as `a`: a fresh allocator would restart at the
-    // same random value and repeat a's identifiers.
-    b.0.set_entropy(counter_entropy(Arc::new(Mutex::new(0x5a))));
-    b.0.start_identifiers(Continuity::Transfer(allocator)).unwrap();
-    let flow = b.0.udp_open(&b.1, local, Some(remote), options()).unwrap();
-    for now in 5..=7 {
-        let (r, _) = send(&mut b, now, flow, Some(big), &[1; 3000], |_| {
-            BackendOutcome::Submitted
-        });
-        assert!(ids.insert(r.unwrap().identification.unwrap()));
-    }
-    // A never-started allocator carries no continuity.
-    let mut c = managed_limited(local, 89, config(2), false, None, None, |p, mut l| {
-        l.datagrams = datagrams(1280);
-        let (p, l) = managed_udp_limits(p, l, UDP).unwrap();
-        (p, l, 1)
-    });
-    let unstarted = c.0.take_identifiers().unwrap();
-    assert_eq!(
-        b.0.start_identifiers(Continuity::Transfer(unstarted)),
-        Err(Error::InvalidContext)
-    );
-}
-
-#[test]
-fn physical_receipt_reflects_the_actual_fragmentation_fields() {
-    let mut v4 = [0u8; 20];
-    v4[0] = 0x45;
-    assert!(!unfragmentable(&v4));
-    v4[6] = 0x40;
-    assert!(unfragmentable(&v4));
-    let mut v6 = [0u8; 48];
-    v6[0] = 0x60;
-    v6[6] = 6;
-    assert!(unfragmentable(&v6));
-    v6[6] = 44;
-    assert!(!unfragmentable(&v6));
 }
 
 #[test]
@@ -649,194 +174,208 @@ fn physical_receipt_reflects_the_actual_fragmentation_fields() {
 fn reported_limits_and_buffer_follow_the_send_decision_between_the_two_sizes() {
     for v6 in [false, true] {
         let (local, remote) = addresses(v6);
-        // Effective size 1024 (IPv4) / 1280 (IPv6) below the 1500 budget.
         let mut a = side(local, 90, datagrams(1024));
-        let flow = a.0.udp_open(&a.1, local, Some(remote), options()).unwrap();
+        let flow = a.0.udp_open(&a.1, local, Some(remote), UDP_OPTS).unwrap();
         let overhead = if v6 { 48 } else { 28 };
         let effective = if v6 { 1280 } else { 1024 };
-        // Above the effective payload, within the shared budget.
         let payload = vec![6u8; 1240];
         let complete = payload.len() + overhead;
-        for capability in [Some(4000), None] {
-            let mode = fragment(capability);
-            let limits = a.0.udp_datagram_limits(&a.1, flow, None, Some(mode)).unwrap();
-            assert_eq!(limits.effective_size, effective);
-            assert_eq!(limits.effective_payload, effective as usize - overhead);
-            assert_eq!(limits.unfragmented_payload, 1500 - overhead);
-            assert!(payload.len() > limits.effective_payload);
-            assert!(payload.len() <= limits.unfragmented_payload);
-            // Without a stated capability IPv4 may not fragment beyond 576,
-            // so the datagram goes whole; IPv6's 1500 guarantee covers it.
-            let fragmented = capability.is_some() || v6;
-            assert_eq!(limits.fragments(payload.len()), fragmented);
-            assert_eq!(
-                limits.fragmentable_payload,
-                match (capability, v6) {
-                    (Some(_), _) => 4000 - overhead,
-                    (None, false) => 576 - overhead,
-                    (None, true) => 1500 - overhead,
-                }
-            );
-            let len = limits.buffer_len(payload.len());
-            assert_eq!(
-                len,
-                if fragmented {
-                    effective as usize + 8 + payload.len()
-                } else {
-                    complete
-                }
-            );
-            if fragmented {
-                // One octet less cannot hold the datagram and one fragment.
+        for cap in [Some(4000), None] {
+            let mode = fragment(cap);
+            let lim = a.0.udp_datagram_limits(&a.1, flow, None, Some(mode)).unwrap();
+            let frag = cap.is_some() || v6;
+            assert_eq!((lim.effective_size, lim.effective_payload, lim.unfragmented_payload, lim.fragments(payload.len())), (effective, effective as usize - overhead, 1500 - overhead, frag));
+            assert_eq!(lim.fragmentable_payload, match (cap, v6) { (Some(_), _) => 4000 - overhead, (None, false) => 576 - overhead, (None, true) => 1500 - overhead });
+            let len = lim.buffer_len(payload.len());
+            assert_eq!(len, if frag { effective as usize + 8 + payload.len() } else { complete });
+            if frag {
                 let mut short = vec![0; len - 1];
-                assert_eq!(
-                    a.0.udp_send_datagram(
-                        &a.1,
-                        MDL + 5,
-                        flow,
-                        None,
-                        Some(mode),
-                        &payload,
-                        &mut short,
-                        |_, _| panic!("nothing is submitted"),
-                    ),
-                    Err(DatagramError::Host(Error::Capacity))
-                );
+                assert_eq!(a.0.udp_send_datagram(&a.1, MDL + 5, flow, None, Some(mode), &payload, &mut short, |_, _| panic!("none")), Err(DatagramError::Host(Error::Capacity)));
             }
-            let mut packet = vec![0; len];
-            let mut sent = Vec::new();
-            let report = a
-                .0
-                .udp_send_datagram(
-                    &a.1,
-                    MDL + 6,
-                    flow,
-                    None,
-                    Some(mode),
-                    &payload,
-                    &mut packet,
-                    |_, bytes| {
-                        sent.push(bytes.len());
-                        BackendOutcome::Submitted
-                    },
-                )
-                .unwrap();
-            assert_eq!(report.ip_len, complete);
-            if fragmented {
-                assert_eq!(report.fragments, 2);
-                assert!(sent.iter().all(|&n| n <= effective as usize));
+            let (mut pkt, mut sent) = (vec![0; len], Vec::new());
+            let rep = a.0.udp_send_datagram(&a.1, MDL + 6, flow, None, Some(mode), &payload, &mut pkt, |_, b| { sent.push(b.len()); BackendOutcome::Submitted }).unwrap();
+            assert_eq!(rep.ip_len, complete);
+            if frag {
+                assert!(rep.fragments == 2 && sent.iter().all(|&n| n <= effective as usize));
             } else {
-                assert_eq!((report.fragments, report.identification), (1, None));
-                assert_eq!(sent, [complete]);
+                assert_eq!((rep.fragments, rep.identification, sent.as_slice()), (1, None, &[complete][..]));
             }
         }
-        // Within the effective size: whole, and the buffer is the datagram.
-        let limits = a
-            .0
-            .udp_datagram_limits(&a.1, flow, None, Some(fragment(Some(4000))))
-            .unwrap();
-        let small = limits.effective_payload;
-        assert!(!limits.fragments(small));
-        assert_eq!(limits.buffer_len(small), small + overhead);
-        // Refuse mode never fragments.
-        let refuse = a
-            .0
-            .udp_datagram_limits(&a.1, flow, None, Some(UdpSend::default()))
-            .unwrap();
-        assert_eq!(refuse.fragmentable_payload, 0);
-        assert!(!refuse.fragments(payload.len()));
-        assert_eq!(refuse.buffer_len(payload.len()), complete);
+        let lim = a.0.udp_datagram_limits(&a.1, flow, None, Some(fragment(Some(4000)))).unwrap();
+        assert!(!lim.fragments(lim.effective_payload) && lim.buffer_len(lim.effective_payload) == lim.effective_payload + overhead);
+        let refuse = a.0.udp_datagram_limits(&a.1, flow, None, Some(UdpSend::default())).unwrap();
+        assert_eq!((refuse.fragmentable_payload, refuse.fragments(payload.len()), refuse.buffer_len(payload.len())), (0, false, complete));
     }
 }
 
-// RFC 8201 section 5.6 / RFC 1191 section 6.6: an owner discovery disable
-// on an IPv6 path is applied to an existing flow by the transaction (its
-// change notification carries the capped limit at once): Refuse admits only
-// datagrams that fit 1280 octets whole, Fragment cuts every physical packet
-// to at most 1280, Probe is refused with DiscoveryDisabled before anything
-// is submitted. IPv4 Probe is refused too and the IPv4 limit drops to 576
-// octets (RFC 1122 section 3.3.3, off-link next hop); clearing the policy
-// restores the earlier limits without any learned estimate.
 #[test]
-fn discovery_disable_caps_ipv6_flows_at_1280_and_refuses_probes() {
-    use path::{AdminChange, AdminPolicy, AdminTarget};
-    let probe = UdpSend {
-        mode: UdpSendMode::Probe,
-        peer_capability: None,
-    };
-    let refuse = UdpSend {
-        mode: UdpSendMode::Refuse,
-        peer_capability: None,
-    };
+fn emitter_modes_peer_guarantee_and_discovery_disable() {
     for v6 in [false, true] {
         let (local, remote) = addresses(v6);
-        let remote = SocketAddr::new(remote.ip(), 7);
+        let (overhead, guarantee) = if v6 { (48, 1500u32) } else { (28, 576u32) };
+        let mut a = side(local, 82, datagrams(1024));
+        let flow = a.0.udp_open(&a.1, local, Some(remote), UDP_OPTS).unwrap();
+        // Peer guarantee refuses beyond guarantee unless stated; never below path budget.
+        let (res, sent) = send(&mut a, 5, flow, Some(fragment(None)), &[1; 3000], |_| BackendOutcome::Submitted);
+        assert_eq!((res, sent.is_empty()), (Err(DatagramError::PeerLimit { max_payload: 1500 - overhead, guarantee }), true));
+        let (res, sent) = send(&mut a, 6, flow, Some(fragment(None)), &[2; 1400], |_| BackendOutcome::Submitted);
+        let rep = res.unwrap();
+        if v6 { assert!(rep.fragments == 2 && rep.identification.is_some()); } else { assert_eq!((rep.fragments, rep.identification, sent[0].len()), (1, None, 1400 + overhead)); }
+        let (res, sent) = send(&mut a, 7, flow, Some(fragment(None)), &vec![3; guarantee as usize - overhead], |_| BackendOutcome::Submitted);
+        if v6 { assert!(res.unwrap().fragments == 2 && sent.iter().all(|p| p.len() <= 1280)); } else { assert_eq!(res.unwrap().fragments, 1); }
+        a.0.udp_set_send(flow, fragment(Some(4000))).unwrap();
+        assert!(send(&mut a, 8, flow, None, &[4; 3000], |_| BackendOutcome::Submitted).0.unwrap().fragments > 1);
+
+        // Refuse mode and udp_send preserve unfragmented contract.
+        let mut a = side(local, 83, datagrams(1024));
+        let flow = a.0.udp_open(&a.1, local, Some(remote), UDP_OPTS).unwrap();
+        let max_payload = 1500 - overhead;
+        let (res, sent) = send(&mut a, 5, flow, None, &[0; 1600], |_| BackendOutcome::Submitted);
+        assert_eq!((res, sent.is_empty()), (Err(DatagramError::TooBig { max_payload }), true));
+        let mut pkt = vec![0; 4000];
+        assert_eq!(a.0.udp_send(&a.1, 5, flow, None, &[0; 1600], &mut pkt, |_, _| BackendOutcome::Submitted), Err(UdpSendError::TooBig { max_payload }));
+        let (res, sent) = send(&mut a, 6, flow, None, &[0; 1000], |_| BackendOutcome::Submitted);
+        assert_eq!((res.unwrap().fragments, sent.len()), (1, 1));
+
+        // Discovery disable caps existing flow immediately, refuses Probe, and restores cleanly.
+        let remote7 = SocketAddr::new(remote.ip(), 7);
         let mut a = side(local, 9900 + u64::from(v6), datagrams(576));
-        let flow = a.0.udp_open(&a.1, local, Some(remote), options()).unwrap();
+        let flow = a.0.udp_open(&a.1, local, Some(remote7), UDP_OPTS).unwrap();
         let before = a.0.udp_path_limits(&a.1, flow, None).unwrap();
         let path = before.path;
-        let overhead = if v6 { 48 } else { 28 };
-        assert_eq!(before.max_payload, 1500 - overhead);
-        let capability = a.0.administration();
-        let set = |a: &mut Side, disabled: bool| {
-            let expected = a.0.admin_path(&capability, path).unwrap().generation;
-            let candidate = a
-                .0
-                .admin_validate(
-                    &capability,
-                    MDL,
-                    AdminChange {
-                        target: AdminTarget::Path(path),
-                        expected,
-                        policy: AdminPolicy {
-                            discovery_disabled: disabled,
-                            estimate: None,
-                        },
-                    },
-                )
-                .unwrap();
-            a.0.admin_apply(&capability, &mut a.1, candidate).unwrap();
+        let cap = a.0.administration();
+        let set_dis = |a: &mut Side, dis: bool| {
+            let exp = a.0.admin_path(&cap, path).unwrap().generation;
+            let c = a.0.admin_validate(&cap, MDL, AdminChange { target: AdminTarget::Path(path), expected: exp, policy: AdminPolicy { discovery_disabled: dis, estimate: None } }).unwrap();
+            a.0.admin_apply(&cap, &mut a.1, c).unwrap();
         };
-        set(&mut a, true);
-        let change = a.0.udp_path_change(flow).unwrap().unwrap();
-        // IPv4: the RFC 1122 section 3.3.3 limit of a forwarder next hop.
-        let cap = if v6 { 1280 } else { 576 };
-        assert_eq!(change.max_payload, cap - overhead);
-        assert_eq!(
-            a.0.udp_datagram_limits(&a.1, flow, None, Some(probe)).unwrap().max_payload,
-            0
-        );
-        let (result, sent) = send(&mut a, 1, flow, Some(probe), &[1; 100], |_| {
-            panic!("no probe is submitted")
-        });
-        assert_eq!(result.err(), Some(DatagramError::DiscoveryDisabled));
-        assert!(sent.is_empty());
+        let probe = UdpSend { mode: UdpSendMode::Probe, peer_capability: None };
+        let refuse = UdpSend { mode: UdpSendMode::Refuse, peer_capability: None };
+        set_dis(&mut a, true);
+        assert_eq!(a.0.udp_path_change(flow).unwrap().unwrap().max_payload, (if v6 { 1280 } else { 576 }) - overhead);
+        assert_eq!(a.0.udp_datagram_limits(&a.1, flow, None, Some(probe)).unwrap().max_payload, 0);
+        let (res, sent) = send(&mut a, 1, flow, Some(probe), &[1; 100], |_| panic!("no probe"));
+        assert_eq!((res.err(), sent.is_empty()), (Some(DatagramError::DiscoveryDisabled), true));
         if v6 {
-            let (result, _) = send(&mut a, 2, flow, Some(refuse), &[2; 1400], |_| {
-                BackendOutcome::Submitted
-            });
-            assert_eq!(
-                result.err(),
-                Some(DatagramError::TooBig {
-                    max_payload: 1280 - overhead
-                })
-            );
-            let (result, sent) = send(&mut a, 3, flow, Some(refuse), &[3; 1280 - 48], |_| {
-                BackendOutcome::Submitted
-            });
-            assert!(result.is_ok());
-            assert_eq!(sent.len(), 1);
-            assert_eq!(sent[0].len(), 1280);
-            let (result, sent) = send(&mut a, 4, flow, Some(fragment(None)), &[4; 1400], |_| {
-                BackendOutcome::Submitted
-            });
-            assert!(result.is_ok());
-            assert!(sent.len() > 1);
-            assert!(sent.iter().all(|p| p.len() <= 1280));
+            assert_eq!(send(&mut a, 2, flow, Some(refuse), &[2; 1400], |_| BackendOutcome::Submitted).0.err(), Some(DatagramError::TooBig { max_payload: 1280 - overhead }));
+            let (r, s) = send(&mut a, 3, flow, Some(refuse), &[3; 1280 - 48], |_| BackendOutcome::Submitted);
+            assert!(r.is_ok() && s.len() == 1 && s[0].len() == 1280);
+            let (r, s) = send(&mut a, 4, flow, Some(fragment(None)), &[4; 1400], |_| BackendOutcome::Submitted);
+            assert!(r.is_ok() && s.len() > 1 && s.iter().all(|p| p.len() <= 1280));
         }
-        set(&mut a, false);
-        let after = a.0.udp_path_change(flow).unwrap().unwrap();
-        assert_eq!(after.max_payload, before.max_payload);
-        assert_eq!(a.0.paths().path_snapshot(path).unwrap().learned_mtu(), None);
+        set_dis(&mut a, false);
+        assert_eq!((a.0.udp_path_change(flow).unwrap().unwrap().max_payload, a.0.paths().path_snapshot(path).unwrap().learned_mtu()), (before.max_payload, None));
     }
+}
+
+#[test]
+fn partial_outcomes_and_unfragmentable_flag() {
+    for v6 in [false, true] {
+        let (local, remote) = addresses(v6);
+        for stop in 0..3 {
+            for term in [BackendOutcome::WouldBlock, BackendOutcome::NotSubmitted, BackendOutcome::Unknown] {
+                let mut a = side(local, 85, datagrams(1280));
+                let flow = a.0.udp_open(&a.1, local, Some(remote), UDP_OPTS).unwrap();
+                let (res, sent) = send(&mut a, 5, flow, Some(fragment(Some(4000))), &[9; 3000], |i| if i < stop { BackendOutcome::Submitted } else { term });
+                assert_eq!(sent.len(), stop + 1);
+                let records: Vec<_> = a.0.ledger.records().collect();
+                let poss = usize::from(term == BackendOutcome::Unknown);
+                if stop == 0 && poss == 0 {
+                    assert_eq!(res, Err(DatagramError::NotSubmitted(term)));
+                } else {
+                    let rep = res.unwrap();
+                    assert_eq!((rep.fragments, rep.submitted, rep.possibly_submitted, rep.terminal), (3, stop, poss, Some(term)));
+                }
+                assert_eq!((records.len(), records.iter().filter(|r| r.possibly_submitted).count(), a.0.ledger.pending_count()), (stop + poss, poss, 0));
+                let (retry, again) = send(&mut a, 6, flow, Some(fragment(Some(4000))), &[9; 3000], |_| BackendOutcome::Submitted);
+                assert!(retry.unwrap().submitted == 3 && piece(&again[0]).2 != piece(&sent[0]).2);
+            }
+        }
+    }
+    let mut v4 = [0u8; 20];
+    v4[0] = 0x45;
+    assert!(!unfragmentable(&v4));
+    v4[6] = 0x40;
+    assert!(unfragmentable(&v4));
+    let mut v6 = [0u8; 48];
+    (v6[0], v6[6]) = (0x60, 6);
+    assert!(unfragmentable(&v6));
+    v6[6] = 44;
+    assert!(!unfragmentable(&v6));
+}
+
+#[test]
+fn identifier_allocation_bounds_and_transfer() {
+    // Unstarted and missing/failing entropy backpressure; unfragmented needs none.
+    for v6 in [false, true] {
+        let (local, remote) = addresses(v6);
+        let mut a = raw_side(local, 86, datagrams(1280));
+        let flow = a.0.udp_open(&a.1, local, Some(remote), UDP_OPTS).unwrap();
+        let big = fragment(Some(4000));
+        assert_eq!(send(&mut a, 5, flow, Some(big), &[1; 3000], |_| BackendOutcome::Submitted).0, Err(DatagramError::Backpressure(IdentifierBackpressure::Unavailable)));
+        a.0.start_identifiers(Continuity::Fresh).unwrap();
+        assert_eq!(a.0.start_identifiers(Continuity::Fresh), Err(Error::InvalidContext));
+        assert_eq!(send(&mut a, 10 + MDL, flow, Some(big), &[1; 3000], |_| BackendOutcome::Submitted).0, Err(DatagramError::Backpressure(IdentifierBackpressure::Entropy)));
+        a.0.set_entropy(Box::new(|_| Err(EntropyError)));
+        assert_eq!(send(&mut a, 10 + MDL, flow, Some(big), &[1; 3000], |_| BackendOutcome::Submitted).0, Err(DatagramError::Backpressure(IdentifierBackpressure::Entropy)));
+        assert_eq!(send(&mut a, 10 + MDL, flow, Some(big), &[1; 1000], |_| BackendOutcome::Submitted).0.unwrap().identification, None);
+        a.0.set_entropy(counter_entropy(Arc::new(Mutex::new(1))));
+        assert!(send(&mut a, 10 + MDL, flow, Some(big), &[1; 3000], |_| BackendOutcome::Submitted).0.unwrap().identification.is_some());
+    }
+
+    // IPv4: 65536 unique per tuple per MDL, then backpressure until oldest block expires.
+    let mut alloc4 = IdentifierAllocator::new(IdentifierLimits { lifetime_seconds: 120, ipv4_tuples: 2, ipv6_leases: 0 }, 1_000_000).unwrap();
+    alloc4.start();
+    let mut ent = counter_entropy(Arc::new(Mutex::new(0xff)));
+    let (s, d, other): (IpAddr, IpAddr, IpAddr) = ("192.0.2.1".parse().unwrap(), "192.0.2.2".parse().unwrap(), "192.0.2.3".parse().unwrap());
+    let (mut seen, mut last) = (std::collections::HashSet::new(), None);
+    for i in 0..65536u32 {
+        let id = alloc4.issue(MDL + 1 + u64::from(i), s, d, 17, Some(&mut ent)).unwrap();
+        assert!(seen.insert(id));
+        last = Some(id);
+    }
+    assert_eq!((seen.len(), last), (65536, Some(0xfeff)));
+    let Err(IdentifierBackpressure::Exhausted { retry_at }) = alloc4.issue(MDL + 70_000, s, d, 17, Some(&mut ent)) else { panic!("exhausted") };
+    assert!(retry_at > MDL + 70_000);
+    assert!(alloc4.issue(MDL + 70_000, s, d, 1, Some(&mut ent)).is_ok());
+    assert!(matches!(alloc4.issue(MDL + 70_000, s, other, 17, Some(&mut ent)), Err(IdentifierBackpressure::Exhausted { .. })));
+    assert!(alloc4.issue(retry_at, s, d, 17, Some(&mut ent)).is_ok());
+
+    // IPv6: checks live leases, bounds collisions, expires cleanly.
+    let mut alloc6 = IdentifierAllocator::new(IdentifierLimits { lifetime_seconds: 1, ipv4_tuples: 0, ipv6_leases: 3 }, 1_000_000).unwrap();
+    alloc6.start();
+    const B: u64 = 1_000_000;
+    let (s6, d6, o6): (IpAddr, IpAddr, IpAddr) = ("2001:db8::1".parse().unwrap(), "2001:db8::2".parse().unwrap(), "2001:db8::3".parse().unwrap());
+    let mut constant: Entropy = Box::new(|out| { out.fill(7); Ok(()) });
+    let first = alloc6.issue(B + 1, s6, d6, 17, Some(&mut constant)).unwrap();
+    assert_eq!(first, 0x0707_0707);
+    assert!(matches!(alloc6.issue(B + 2, s6, d6, 17, Some(&mut constant)), Err(IdentifierBackpressure::Exhausted { .. })));
+    assert_eq!(alloc6.issue(B + 2, s6, o6, 17, Some(&mut constant)), Ok(first));
+    let mut ent = counter_entropy(Arc::new(Mutex::new(1)));
+    alloc6.issue(B + 3, s6, d6, 17, Some(&mut ent)).unwrap();
+    assert_eq!(alloc6.issue(B + 4, s6, d6, 17, Some(&mut ent)), Err(IdentifierBackpressure::Exhausted { retry_at: B + 1_000_001 }));
+    assert!(alloc6.issue(B + 1_000_001, s6, d6, 17, Some(&mut ent)).is_ok());
+    assert_eq!(alloc6.issue(B + 1_000_002, s6, d6, 17, Some(&mut constant)), Ok(first));
+
+    // Continuity transfer carries live leases across Host replacement; unstarted rejected.
+    let (local, remote) = addresses(false);
+    let mut a = side(local, 87, datagrams(1280));
+    let flow = a.0.udp_open(&a.1, local, Some(remote), UDP_OPTS).unwrap();
+    let big = fragment(Some(4000));
+    let mut ids = std::collections::HashSet::new();
+    for now in 1..=3 {
+        assert!(ids.insert(send(&mut a, now, flow, Some(big), &[1; 3000], |_| BackendOutcome::Submitted).0.unwrap().identification.unwrap()));
+    }
+    let taken = a.0.take_identifiers().unwrap();
+    assert!(matches!(send(&mut a, 4, flow, Some(big), &[1; 3000], |_| BackendOutcome::Submitted).0, Err(DatagramError::Backpressure(_))));
+    let mut b = raw_side(local, 88, datagrams(1280));
+    b.0.set_entropy(counter_entropy(Arc::new(Mutex::new(0x5a))));
+    b.0.start_identifiers(Continuity::Transfer(taken)).unwrap();
+    let flow = b.0.udp_open(&b.1, local, Some(remote), UDP_OPTS).unwrap();
+    for now in 5..=7 {
+        assert!(ids.insert(send(&mut b, now, flow, Some(big), &[1; 3000], |_| BackendOutcome::Submitted).0.unwrap().identification.unwrap()));
+    }
+    let mut c = raw_side(local, 89, datagrams(1280));
+    let unstarted = c.0.take_identifiers().unwrap();
+    assert_eq!(b.0.start_identifiers(Continuity::Transfer(unstarted)), Err(Error::InvalidContext));
 }

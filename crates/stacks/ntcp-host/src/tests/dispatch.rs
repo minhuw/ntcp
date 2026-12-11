@@ -1,604 +1,221 @@
+use super::common::{Side, input_plain, ip_header_len, make_endpoint, router_icmp, router_ptb, seal_ipv4, send_ok, tcp_report, unscoped};
 use super::*;
 use core::net::Ipv6Addr;
 use ntcp::Event;
 
-type Side = (Host, Endpoint, IngressContext);
+const UNCORRELATED: IcmpDispatch = IcmpDispatch::Completed(IcmpOutcome::Discarded(IcmpDiscard::Uncorrelated));
+const OUT_OF_WINDOW: IcmpDispatch = IcmpDispatch::Completed(IcmpOutcome::Discarded(IcmpDiscard::OutOfWindow));
 
-fn send(side: &mut Side, now: u64) -> Option<Vec<u8>> {
-    let (attempt, _, frame) = selected(&mut side.1, now)?;
-    let context = side.0.egress_context(&mut side.1, attempt).unwrap();
-    let ticket = side.0.submission_ticket(&mut side.1, context).unwrap();
-    let result = side
-        .0
-        .submit(&mut side.1, now, ticket, context, &frame, 0, |_| {
-            BackendOutcome::Submitted
-        })
-        .unwrap();
-    assert!(result == Submission::Submitted);
-    Some(frame)
-}
-fn connected(v6: bool, cfg: &EndpointConfig, identity: u64) -> (Side, Side, ConnectionId) {
+fn connected(v6: bool, cfg: &EndpointConfig, id: u64) -> (Side, Side, ConnectionId) {
     let (local, remote) = addresses(v6);
-    let mut a = managed(local, identity, cfg.clone());
-    let mut b = managed(remote, identity + 1, cfg.clone());
+    let (mut a, mut b) = (managed(local, id, cfg.clone()), managed(remote, id + 1, cfg.clone()));
     b.1.listen(remote, 1).unwrap();
-    let id =
-        a.1.connect_with_path_provider(0, local, remote, options(cfg, 0), &mut a.0)
-            .unwrap();
+    let cid = a.1.connect_with_path_provider(0, local, remote, options(cfg, 0), &mut a.0).unwrap();
     let mut now = 0;
     pump(&mut a, &mut b, &mut now);
-    (a, b, id)
+    (a, b, cid)
 }
-pub(super) fn header(frame: &[u8]) -> usize {
-    if frame[0] >> 4 == 6 {
-        40
-    } else {
-        usize::from(frame[0] & 15) * 4
-    }
-}
-pub(super) fn seal_ipv4(frame: &mut [u8]) {
-    if frame[0] >> 4 == 4 {
-        let h = header(frame);
-        frame[10..12].fill(0);
-        let sum = ntcp_icmp::checksum(&frame[..h]);
-        frame[10..12].copy_from_slice(&sum.to_be_bytes());
-    }
-}
-// A router (never the peer) reports an error quoting `frame`'s header and
-// first eight transport bytes. `value` fills ICMP bytes 4..8 (the MTU).
-pub(super) fn icmp(frame: &[u8], kind: (u8, u8), value: u32) -> Vec<u8> {
-    let h = header(frame);
-    let v6 = frame[0] >> 4 == 6;
-    let mut packet = vec![0; h + 8 + h + 8];
-    packet[..h].copy_from_slice(&frame[..h]);
-    if v6 {
-        packet[8..24].copy_from_slice(&"2001:db8::fe".parse::<Ipv6Addr>().unwrap().octets());
-        packet[24..40].copy_from_slice(&frame[8..24]);
-        packet[4..6].copy_from_slice(&((8 + h + 8) as u16).to_be_bytes());
-        packet[6] = 58;
-    } else {
-        packet[12..16].copy_from_slice(&[192, 0, 2, 254]);
-        packet[16..20].copy_from_slice(&frame[12..16]);
-        let total = packet.len() as u16;
-        packet[2..4].copy_from_slice(&total.to_be_bytes());
-        packet[9] = 1;
-    }
-    packet[h] = kind.0;
-    packet[h + 1] = kind.1;
-    packet[h + 4..h + 8].copy_from_slice(&value.to_be_bytes());
-    packet[h + 8..].copy_from_slice(&frame[..h + 8]);
-    seal_ipv4(&mut packet);
-    let sum = if v6 {
-        ntcp_icmp::icmpv6_checksum(
-            IpMetadata {
-                source: Ipv6Addr::from(<[u8; 16]>::try_from(&packet[8..24]).unwrap()).into(),
-                destination: Ipv6Addr::from(<[u8; 16]>::try_from(&packet[24..40]).unwrap()).into(),
-            },
-            &packet[h..],
-        )
-        .unwrap()
-    } else {
-        ntcp_icmp::checksum(&packet[h..])
-    };
-    packet[h + 2..h + 4].copy_from_slice(&sum.to_be_bytes());
-    packet
-}
-pub(super) fn ptb(frame: &[u8], mtu: u32) -> Vec<u8> {
-    icmp(frame, if frame[0] >> 4 == 6 { (2, 0) } else { (3, 4) }, mtu)
-}
-// A quote of a packet this host never sent: mutate the original first.
+
 fn forged(frame: &[u8], mtu: u32, mutate: impl FnOnce(&mut Vec<u8>, usize)) -> Vec<u8> {
     let mut copy = frame.to_vec();
-    mutate(&mut copy, header(frame));
+    mutate(&mut copy, ip_header_len(frame));
     seal_ipv4(&mut copy);
-    ptb(&copy, mtu)
+    router_ptb(&copy, mtu)
 }
-fn dispatch(side: &mut Side, now: u64, report: &[u8]) -> IcmpDispatch {
-    side.0.input_icmp(&mut side.1, side.2, now, report, None).unwrap()
-}
-fn smaller(v6: bool) -> u32 {
-    if v6 { 1280 } else { 1100 }
-}
-fn learned(side: &Side, id: ConnectionId) -> Option<u32> {
-    let path = side.0.binding(id).unwrap().snapshot.path();
-    side.0.paths().path_snapshot(path).unwrap().learned_mtu()
-}
-fn current_mtu(side: &Side, id: ConnectionId) -> u32 {
-    side.1.path_mtu_info(id).unwrap().unwrap().current_mtu
-}
-fn drain_events(endpoint: &mut Endpoint) -> Vec<Event> {
-    std::iter::from_fn(|| endpoint.next_event()).collect()
-}
-pub(super) fn tcp_report(dispatch: IcmpDispatch) -> (TcpReport, Option<path::EstimateChange>) {
-    match dispatch {
-        IcmpDispatch::Completed(IcmpOutcome::Tcp {
-            report, published, ..
-        }) => (report, published),
-        other => panic!("{other:?}"),
-    }
-}
-pub(super) fn quote_key(frame: &[u8]) -> QuoteKey {
-    let quote = ntcp_icmp::decode_icmp(&ptb(frame, 1280)).unwrap().quoted;
-    QuoteKey {
-        source: quote.ip.source,
-        destination: quote.ip.destination,
-        header_len: u32::from(quote.ip_header_len),
-        packet_len: quote.ip_packet_len,
-        protocol: 6,
-        transport: QuotedSelector::Tcp {
-            source_port: quote.source_port,
-            destination_port: quote.destination_port,
-            sequence: quote.sequence,
-        },
-    }
-}
-const UNCORRELATED: IcmpDispatch =
-    IcmpDispatch::Completed(IcmpOutcome::Discarded(IcmpDiscard::Uncorrelated));
-const OUT_OF_WINDOW: IcmpDispatch =
-    IcmpDispatch::Completed(IcmpOutcome::Discarded(IcmpDiscard::OutOfWindow));
 
-// RFC 5927 section 4.1, as Linux: a router PTB names the connection of its
-// quoted four-tuple, which accepts it only if its sent sequence space
-// [SND.UNA, SND.NXT] holds the quoted sequence. Forgeries with another
-// address or port, an out-of-window sequence (dropped as OutOfWindowIcmps),
-// or a context that never sent the segment change nothing; a forgery that
-// keeps the four-tuple and an in-window sequence is accepted like the
-// router's own report.
+fn dispatch(s: &mut Side, now: u64, rep: &[u8]) -> IcmpDispatch {
+    s.0.input_icmp(&mut s.1, s.2, now, rep, None).unwrap()
+}
+
+fn smaller(v6: bool) -> u32 { if v6 { 1280 } else { 1100 } }
+fn learned(s: &Side, id: ConnectionId) -> Option<u32> { s.0.paths().path_snapshot(s.0.binding(id).unwrap().snapshot.path()).unwrap().learned_mtu() }
+fn current_mtu(s: &Side, id: ConnectionId) -> u32 { s.1.path_mtu_info(id).unwrap().unwrap().current_mtu }
+fn drain_events(ep: &mut Endpoint) -> Vec<Event> { std::iter::from_fn(|| ep.next_event()).collect() }
+
+fn quote_key(frame: &[u8]) -> QuoteKey {
+    let q = ntcp_icmp::decode_icmp(&router_ptb(frame, 1280)).unwrap().quoted;
+    QuoteKey {
+        source: q.ip.source,
+        destination: q.ip.destination,
+        header_len: u32::from(q.ip_header_len),
+        packet_len: q.ip_packet_len,
+        protocol: 6,
+        transport: QuotedSelector::Tcp { source_port: q.source_port, destination_port: q.destination_port, sequence: q.sequence },
+    }
+}
+
 #[test]
-fn router_ptb_publishes_after_tcp_decrease_and_forgeries_change_nothing() {
+fn router_ptb_forgeries_deferral_unchanged_and_rebind() {
     for v6 in [false, true] {
         let cfg = config(2);
-        let (mut a, _b, id) = connected(v6, &cfg, 2000);
-        let (_, remote) = addresses(v6);
-        a.1.write(id, &[1; 1400]).unwrap();
-        let original = send(&mut a, 100).unwrap();
-        assert_eq!(original.len(), 1452 + if v6 { 20 } else { 0 });
+        let (local, remote) = addresses(v6);
         let mtu = smaller(v6);
-        let report = ptb(&original, mtu);
-        let feedback = ntcp_icmp::decode_icmp(&report).unwrap();
-        assert_ne!(feedback.outer.source, remote.ip(), "router, not the peer");
+        // Forgeries, out-of-window drops, protocol check, valid PTB, and in-window quotes.
+        let (mut a, _b, id) = connected(v6, &cfg, 2000);
+        a.1.write(id, &[1; 1400]).unwrap();
+        let orig = send_ok(&mut a, 100).unwrap();
+        assert_eq!(orig.len(), 1452 + if v6 { 20 } else { 0 });
+        let rep = router_ptb(&orig, mtu);
+        assert_ne!(ntcp_icmp::decode_icmp(&rep).unwrap().outer.source, remote.ip());
         let before = (current_mtu(&a, id), learned(&a, id));
-        // Wrong address or ports: no connection. The connection's own
-        // four-tuple with a sequence half the space away: outside its window.
-        let forgeries = [
-            forged(&original, mtu, |f, _| {
-                let at = if v6 { 39 } else { 19 };
-                f[at] ^= 1;
-            }),
-            forged(&original, mtu, |f, h| f[h + 1] ^= 1),
-            forged(&original, mtu, |f, h| f[h + 3] ^= 1),
-        ];
-        for (n, forgery) in forgeries.iter().enumerate() {
-            assert_eq!(dispatch(&mut a, 101, forgery), UNCORRELATED, "forgery {n}");
+        for f in [
+            forged(&orig, mtu, |b, _| b[if v6 { 39 } else { 19 }] ^= 1),
+            forged(&orig, mtu, |b, h| b[h + 1] ^= 1),
+            forged(&orig, mtu, |b, h| b[h + 3] ^= 1),
+        ] {
+            assert_eq!(dispatch(&mut a, 101, &f), UNCORRELATED);
         }
         let drops = a.0.drop_counts()[ntcp::DropReason::IcmpOutOfWindow];
-        let outside = forged(&original, mtu, |f, h| f[h + 4] ^= 0x80);
-        assert_eq!(dispatch(&mut a, 101, &outside), OUT_OF_WINDOW);
-        assert_eq!(
-            a.0.drop_counts()[ntcp::DropReason::IcmpOutOfWindow],
-            drops + 1
-        );
-        // Another protocol never names the connection.
-        let key = quote_key(&original);
-        assert!(a.0.tcp_quote(&a.1, &key, None).is_some());
-        assert!(
-            a.0.tcp_quote(
-                &a.1,
-                &QuoteKey {
-                    protocol: 17,
-                    ..key
-                },
-                None
-            )
-            .is_none()
-        );
-        // Wrong context: another Host never submitted this packet.
-        let (local, _) = addresses(v6);
+        assert_eq!(dispatch(&mut a, 101, &forged(&orig, mtu, |b, h| b[h + 4] ^= 0x80)), OUT_OF_WINDOW);
+        assert_eq!(a.0.drop_counts()[ntcp::DropReason::IcmpOutOfWindow], drops + 1);
+        let key = quote_key(&orig);
+        assert!(a.0.tcp_quote(&a.1, &key, None).is_some() && a.0.tcp_quote(&a.1, &QuoteKey { protocol: 17, ..key }, None).is_none());
         let mut other = managed(local, 2100, cfg.clone());
-        assert_eq!(dispatch(&mut other, 101, &report), UNCORRELATED);
-        assert_eq!((current_mtu(&a, id), learned(&a, id)), before);
-
-        let (report, published) = tcp_report(dispatch(&mut a, 102, &report));
-        assert!(matches!(
-            report,
-            TcpReport::PacketTooBig(PmtuFeedback::Decreased { .. })
-        ));
-        assert_eq!(published, Some(path::EstimateChange::Decreased));
-        assert_eq!(current_mtu(&a, id), mtu);
-        assert_eq!(learned(&a, id), Some(mtu));
-        // The four-tuple and an in-window sequence are all a quote must
-        // keep: another length, or a later sequence of the outstanding
-        // segment, is the connection's too.
-        for forgery in [
-            forged(&original, mtu, |f, _| {
-                let at = if v6 { 4 } else { 2 };
-                let len = u16::from_be_bytes([f[at], f[at + 1]]) - 4;
-                f[at..at + 2].copy_from_slice(&len.to_be_bytes());
-            }),
-            forged(&original, mtu, |f, h| {
-                let sequence = u32::from_be_bytes(f[h + 4..h + 8].try_into().unwrap());
-                f[h + 4..h + 8].copy_from_slice(&sequence.wrapping_add(1).to_be_bytes());
-            }),
+        assert_eq!((dispatch(&mut other, 101, &rep), current_mtu(&a, id), learned(&a, id)), (UNCORRELATED, before.0, before.1));
+        let (r, pub_) = tcp_report(dispatch(&mut a, 102, &rep));
+        assert!(matches!(r, TcpReport::PacketTooBig(PmtuFeedback::Decreased { .. })));
+        assert_eq!((pub_, current_mtu(&a, id), learned(&a, id)), (Some(path::EstimateChange::Decreased), mtu, Some(mtu)));
+        for f in [
+            forged(&orig, mtu, |b, _| { let at = if v6 { 4 } else { 2 }; let len = u16::from_be_bytes([b[at], b[at + 1]]) - 4; b[at..at + 2].copy_from_slice(&len.to_be_bytes()); }),
+            forged(&orig, mtu, |b, h| { let seq = u32::from_be_bytes(b[h + 4..h + 8].try_into().unwrap()); b[h + 4..h + 8].copy_from_slice(&seq.wrapping_add(1).to_be_bytes()); }),
         ] {
-            let (report, _) = tcp_report(dispatch(&mut a, 103, &forgery));
-            assert_ne!(report, TcpReport::PacketTooBig(PmtuFeedback::Rejected));
+            assert_ne!(tcp_report(dispatch(&mut a, 103, &f)).0, TcpReport::PacketTooBig(PmtuFeedback::Rejected));
         }
-        let repair = send(&mut a, 104).unwrap();
-        assert!(repair.len() <= mtu as usize);
-    }
-}
+        assert!(send_ok(&mut a, 104).unwrap().len() <= mtu as usize);
 
-#[test]
-fn deferred_tcp_report_is_not_preempted_by_shared_publication() {
-    for v6 in [false, true] {
-        let cfg = config(2);
+        // Deferred TCP report (below proven delivery) does not publish to shared cache.
         let (mut a, mut b, id) = connected(v6, &cfg, 2010);
         a.1.write(id, &[2; 1400]).unwrap();
-        let delivered = send(&mut a, 100).unwrap();
+        let delivered = send_ok(&mut a, 100).unwrap();
         input(&mut b.0, &mut b.1, b.2, 101, &delivered, 0);
         let ack = emit(&mut b.0, &mut b.1, 102).unwrap();
         input(&mut a.0, &mut a.1, a.2, 103, &ack, 0);
         a.1.write(id, &[3; 1400]).unwrap();
-        let outstanding = send(&mut a, 104).unwrap();
+        let out = send_ok(&mut a, 104).unwrap();
         let before = current_mtu(&a, id);
-        let (report, published) =
-            tcp_report(dispatch(&mut a, 105, &ptb(&outstanding, smaller(v6))));
-        // Below the proven 1452/1472-byte delivery: TCP defers, and so the
-        // shared estimate, which TCP would adopt on refresh, is untouched.
-        assert_eq!(report, TcpReport::PacketTooBig(PmtuFeedback::Deferred));
-        assert_eq!(published, None);
-        assert_eq!(learned(&a, id), None);
-        assert_eq!(current_mtu(&a, id), before);
+        assert_eq!(tcp_report(dispatch(&mut a, 105, &router_ptb(&out, mtu))), (TcpReport::PacketTooBig(PmtuFeedback::Deferred), None));
+        assert_eq!((learned(&a, id), current_mtu(&a, id)), (None, before));
         a.0.refresh(&mut a.1, id).unwrap();
         assert_eq!(current_mtu(&a, id), before);
-    }
-}
 
-#[test]
-fn unchanged_estimate_drop_advice_is_consumed_without_side_effects() {
-    for v6 in [false, true] {
-        let cfg = config(2);
+        // Unchanged estimate drop advice restarts hold without side effects; impossible rejected.
         let (mut a, _b, id) = connected(v6, &cfg, 2020);
         a.1.write(id, &[4; 1400]).unwrap();
-        let original = send(&mut a, 100).unwrap();
-        let mtu = smaller(v6);
-        let (report, _) = tcp_report(dispatch(&mut a, 101, &ptb(&original, mtu)));
-        assert!(matches!(
-            report,
-            TcpReport::PacketTooBig(PmtuFeedback::Decreased { .. })
-        ));
-        // Drain the repair the decrease created; it is never delivered.
+        let orig = send_ok(&mut a, 100).unwrap();
+        assert!(matches!(tcp_report(dispatch(&mut a, 101, &router_ptb(&orig, mtu))).0, TcpReport::PacketTooBig(PmtuFeedback::Decreased { .. })));
         let mut now = 102;
-        while send(&mut a, now).is_some() {
-            now += 1;
-        }
+        while send_ok(&mut a, now).is_some() { now += 1; }
         drain_events(&mut a.1);
-        let snapshot = a.0.binding(id).unwrap().snapshot;
-        let before = (
-            a.1.path_mtu_info(id).unwrap(),
-            a.1.next_deadline(),
-            a.1.send_progress(id).unwrap(),
-        );
-        // Equal and still-smaller-than-the-packet reports identify a drop.
-        // Each is still a fresh validated report about the shared path: the
-        // shared estimate stays, its hold restarts from this report.
+        let snap = a.0.binding(id).unwrap().snapshot;
+        let before = (a.1.path_mtu_info(id).unwrap(), a.1.next_deadline(), a.1.send_progress(id).unwrap());
         let units = cfg.connection.timebase.units_per_second;
-        for candidate in [mtu, mtu + 50] {
+        for cand in [mtu, mtu + 50] {
             now += 1;
-            let (report, published) = tcp_report(dispatch(&mut a, now, &ptb(&original, candidate)));
-            assert_eq!(report, TcpReport::PacketTooBig(PmtuFeedback::Unchanged));
-            assert_eq!(published, Some(path::EstimateChange::Unchanged));
-            let shared = a.0.paths().path_snapshot(snapshot.path()).unwrap();
-            assert_eq!(shared.learned_mtu(), snapshot.learned_mtu());
-            assert_eq!(shared.negative_revision(), snapshot.negative_revision());
-            assert_eq!(shared.retry_not_before(), now + 600 * units);
+            assert_eq!(tcp_report(dispatch(&mut a, now, &router_ptb(&orig, cand))), (TcpReport::PacketTooBig(PmtuFeedback::Unchanged), Some(path::EstimateChange::Unchanged)));
+            let sh = a.0.paths().path_snapshot(snap.path()).unwrap();
+            assert_eq!((sh.learned_mtu(), sh.negative_revision(), sh.retry_not_before()), (snap.learned_mtu(), snap.negative_revision(), now + 600 * units));
         }
-        // Impossible reports are rejected outright.
-        let size = original.len() as u32;
-        let mut impossible = vec![size];
-        if v6 {
-            impossible.push(1279);
+        let mut impossible = vec![orig.len() as u32];
+        if v6 { impossible.push(1279); }
+        for cand in impossible {
+            assert_eq!(tcp_report(dispatch(&mut a, now, &router_ptb(&orig, cand))).0, TcpReport::PacketTooBig(PmtuFeedback::Rejected));
         }
-        for candidate in impossible {
-            let (report, _) = tcp_report(dispatch(&mut a, now, &ptb(&original, candidate)));
-            assert_eq!(report, TcpReport::PacketTooBig(PmtuFeedback::Rejected));
-        }
-        let after = (
-            a.1.path_mtu_info(id).unwrap(),
-            a.1.next_deadline(),
-            a.1.send_progress(id).unwrap(),
-        );
-        assert_eq!(
-            before, after,
-            "no local increase, deadline or progress change"
-        );
-        assert!(selected(&mut a.1, now).is_none(), "no repeated head retry");
-        assert!(drain_events(&mut a.1).is_empty(), "no fabricated error");
-    }
-}
+        assert_eq!((a.1.path_mtu_info(id).unwrap(), a.1.next_deadline(), a.1.send_progress(id).unwrap()), before);
+        assert!(selected(&mut a.1, now).is_none() && drain_events(&mut a.1).is_empty());
 
-// Connections keep no record of the path each segment left on: like Linux,
-// which applies a PTB to the socket's current route, a report quoting a
-// segment sent before the connection moved to another path incarnation
-// lowers the current one, never the old.
-#[test]
-fn ptb_after_a_path_change_applies_to_the_current_path() {
-    for v6 in [false, true] {
-        let cfg = config(2);
+        // PTB after path change applies to current path, never old path.
         let (mut a, _b, id) = connected(v6, &cfg, 2030);
         a.1.write(id, &[5; 1400]).unwrap();
-        let original = send(&mut a, 100).unwrap();
+        let orig = send_ok(&mut a, 100).unwrap();
         let old = a.0.binding(id).unwrap().snapshot.path();
         a.0.rebind_dscp(&mut a.1, id, 8).unwrap();
         assert_ne!(a.0.binding(id).unwrap().snapshot.path(), old);
-        let (report, published) = tcp_report(dispatch(&mut a, 101, &ptb(&original, smaller(v6))));
-        assert!(matches!(report, TcpReport::PacketTooBig(_)));
-        assert_ne!(report, TcpReport::PacketTooBig(PmtuFeedback::Rejected));
-        assert_eq!(published, Some(path::EstimateChange::Decreased));
-        assert_eq!(learned(&a, id), Some(smaller(v6)));
+        let (r, pub_) = tcp_report(dispatch(&mut a, 101, &router_ptb(&orig, mtu)));
+        assert!(matches!(r, TcpReport::PacketTooBig(_)) && r != TcpReport::PacketTooBig(PmtuFeedback::Rejected));
+        assert_eq!((pub_, learned(&a, id)), (Some(path::EstimateChange::Decreased), Some(mtu)));
         a.0.refresh(&mut a.1, id).unwrap();
-        assert!(current_mtu(&a, id) <= smaller(v6));
-        if let Ok(snapshot) = a.0.paths().path_snapshot(old) {
-            assert_eq!(snapshot.learned_mtu(), None);
-        }
+        assert!(current_mtu(&a, id) <= mtu);
+        if let Ok(s) = a.0.paths().path_snapshot(old) { assert_eq!(s.learned_mtu(), None); }
     }
 }
 
 #[test]
-fn correlated_errors_and_source_quench() {
-    for v6 in [false, true] {
-        let cfg = config(2);
-        let (mut a, _b, id) = connected(v6, &cfg, 2040);
-        a.1.write(id, &[6; 500]).unwrap();
-        let original = send(&mut a, 100).unwrap();
-        drain_events(&mut a.1);
-        let unreachable = if v6 { (1, 0) } else { (3, 1) };
-        // A sequence outside the connection's send window.
-        let mut wrong = original.clone();
-        let h = header(&wrong);
-        wrong[h + 4] ^= 0x80;
-        seal_ipv4(&mut wrong);
-        assert_eq!(
-            dispatch(&mut a, 101, &icmp(&wrong, unreachable, 0)),
-            OUT_OF_WINDOW
-        );
-        assert!(drain_events(&mut a.1).is_empty());
-        let (report, published) =
-            tcp_report(dispatch(&mut a, 102, &icmp(&original, unreachable, 0)));
-        assert_eq!(
-            report,
-            TcpReport::NetworkError {
-                error: NetworkError::SoftUnreachable,
-                accepted: true
-            }
-        );
-        assert_eq!(published, None);
-        assert!(drain_events(&mut a.1).iter().any(|e| matches!(
-            e,
-            Event::Connection(c, events) if *c == id
-                && events.network_error == Some(NetworkError::SoftUnreachable)
-        )));
-        assert_eq!(a.1.state(id).unwrap(), State::Established);
-        if !v6 {
-            let quench = icmp(&original, (4, 0), 0);
-            assert_eq!(
-                dispatch(&mut a, 103, &quench),
-                IcmpDispatch::Completed(IcmpOutcome::Discarded(IcmpDiscard::SourceQuench))
-            );
-            assert_eq!(
-                a.0.input_ip(
-                    &mut a.1,
-                    a.2,
-                    103,
-                    &quench,
-                    RxPacketMetadata::default(),
-                    0,
-                    None
-                ),
-                Ok(ntcp::InputDisposition::Dropped)
-            );
-            assert!(drain_events(&mut a.1).is_empty());
-        }
-    }
-}
-
-#[test]
-fn reserved_owner_defers_without_effect_and_replay_revalidates_generation() {
-    for v6 in [false, true] {
-        let cfg = config(2);
-        let (mut a, _b, id) = connected(v6, &cfg, 2050);
-        a.1.write(id, &[7; 2800]).unwrap();
-        let original = send(&mut a, 100).unwrap();
-        let (held, _, frame) = selected(&mut a.1, 101).unwrap();
-        assert!(a.1.is_output_reserved(id));
-        let report = ptb(&original, smaller(v6));
-        let before = (current_mtu(&a, id), learned(&a, id));
-        let IcmpDispatch::Deferred(deferred) = dispatch(&mut a, 102, &report) else {
-            panic!("reserved owner must defer");
-        };
-        assert_eq!((deferred.owner(), deferred.context()), (id, a.2));
-        // The established entrypoint keeps OutputReserved, nothing applied.
-        assert_eq!(
-            a.0.input_ip(
-                &mut a.1,
-                a.2,
-                102,
-                &report,
-                RxPacketMetadata::default(),
-                0,
-                None
-            ),
-            Err(Error::Endpoint(EndpointError::OutputReserved))
-        );
-        assert_eq!((current_mtu(&a, id), learned(&a, id)), before);
-        // Still reserved: replay defers again.
-        assert!(matches!(
-            a.0.replay_icmp(&mut a.1, deferred, 103).unwrap(),
-            IcmpDispatch::Deferred(_)
-        ));
-        // The held attempt is submitted; the reservation resolves.
-        let context = a.0.egress_context(&mut a.1, held).unwrap();
-        let ticket = a.0.submission_ticket(&mut a.1, context).unwrap();
-        let result =
-            a.0.submit(&mut a.1, 103, ticket, context, &frame, 0, |_| {
-                BackendOutcome::Submitted
-            })
-            .unwrap();
-        assert!(result == Submission::Submitted);
-        assert!(!a.1.is_output_reserved(id));
-        let (report_out, published) = tcp_report(a.0.replay_icmp(&mut a.1, deferred, 104).unwrap());
-        assert!(matches!(
-            report_out,
-            TcpReport::PacketTooBig(PmtuFeedback::Decreased { .. })
-        ));
-        assert_eq!(published, Some(path::EstimateChange::Decreased));
-        assert_eq!(learned(&a, id), Some(smaller(v6)));
-        // The generation ends: a later replay of the same frame is stale.
-        a.1.abort(id).unwrap();
-        a.1.release(id).unwrap();
-        assert_eq!(
-            a.0.replay_icmp(&mut a.1, deferred, 105).unwrap(),
-            IcmpDispatch::Completed(IcmpOutcome::Discarded(IcmpDiscard::Stale))
-        );
-        // Fresh input about the released generation names no connection.
-        a.0.collect(&a.1).unwrap();
-        assert_eq!(dispatch(&mut a, 106, &report), UNCORRELATED);
-    }
-}
-
-// A deferred report acts only for the generation it was correlated with,
-// never for a later one: after that owner is released, a new connection
-// reusing its slot on another tuple is untouched by the replay, while a
-// fresh report quoting the new connection's own SYN acts for it.
-#[test]
-fn replay_never_applies_a_deferred_report_to_another_live_generation() {
+fn correlated_errors_source_quench_and_reserved_replay() {
     for v6 in [false, true] {
         let cfg = config(2);
         let (local, remote) = addresses(v6);
+        let mtu = smaller(v6);
+        // Soft unreachable, out-of-window discard, and IPv4 Source Quench discard.
+        let (mut a, _b, id) = connected(v6, &cfg, 2040);
+        a.1.write(id, &[6; 500]).unwrap();
+        let orig = send_ok(&mut a, 100).unwrap();
+        drain_events(&mut a.1);
+        let unreach = if v6 { (1, 0) } else { (3, 1) };
+        let mut wrong = orig.clone();
+        let wh = ip_header_len(&wrong);
+        wrong[wh + 4] ^= 0x80;
+        seal_ipv4(&mut wrong);
+        assert_eq!(dispatch(&mut a, 101, &router_icmp(&wrong, unreach, 0)), OUT_OF_WINDOW);
+        assert!(drain_events(&mut a.1).is_empty());
+        assert_eq!(tcp_report(dispatch(&mut a, 102, &router_icmp(&orig, unreach, 0))), (TcpReport::NetworkError { error: NetworkError::SoftUnreachable, accepted: true }, None));
+        assert!(drain_events(&mut a.1).iter().any(|e| matches!(e, Event::Connection(c, ev) if *c == id && ev.network_error == Some(NetworkError::SoftUnreachable))));
+        assert_eq!(a.1.state(id).unwrap(), State::Established);
+        if !v6 {
+            let quench = router_icmp(&orig, (4, 0), 0);
+            assert_eq!(dispatch(&mut a, 103, &quench), IcmpDispatch::Completed(IcmpOutcome::Discarded(IcmpDiscard::SourceQuench)));
+            assert_eq!(input_plain(&mut a, 103, &quench), Ok(ntcp::InputDisposition::Dropped));
+            assert!(drain_events(&mut a.1).is_empty());
+        }
+
+        // Reserved owner defers; replay applies after submission, and becomes stale after release.
+        let (mut a, _b, id) = connected(v6, &cfg, 2050);
+        a.1.write(id, &[7; 2800]).unwrap();
+        let orig = send_ok(&mut a, 100).unwrap();
+        let (held, _, frame) = selected(&mut a.1, 101).unwrap();
+        assert!(a.1.is_output_reserved(id));
+        let rep = router_ptb(&orig, mtu);
+        let before = (current_mtu(&a, id), learned(&a, id));
+        let IcmpDispatch::Deferred(def) = dispatch(&mut a, 102, &rep) else { panic!("defer") };
+        assert_eq!((def.owner(), def.context()), (id, a.2));
+        assert_eq!(input_plain(&mut a, 102, &rep), Err(Error::Endpoint(EndpointError::OutputReserved)));
+        assert_eq!((current_mtu(&a, id), learned(&a, id)), before);
+        assert!(matches!(a.0.replay_icmp(&mut a.1, def, 103).unwrap(), IcmpDispatch::Deferred(_)));
+        let ctx = a.0.egress_context(&mut a.1, held).unwrap();
+        let tkt = a.0.submission_ticket(&mut a.1, ctx).unwrap();
+        assert!(a.0.submit(&mut a.1, 103, tkt, ctx, &frame, 0, |_| BackendOutcome::Submitted).unwrap() == Submission::Submitted);
+        assert!(!a.1.is_output_reserved(id));
+        let (r, pub_) = tcp_report(a.0.replay_icmp(&mut a.1, def, 104).unwrap());
+        assert!(matches!(r, TcpReport::PacketTooBig(PmtuFeedback::Decreased { .. })) && (pub_, learned(&a, id)) == (Some(path::EstimateChange::Decreased), Some(mtu)));
+        a.1.abort(id).unwrap();
+        a.1.release(id).unwrap();
+        assert_eq!(a.0.replay_icmp(&mut a.1, def, 105).unwrap(), IcmpDispatch::Completed(IcmpOutcome::Discarded(IcmpDiscard::Stale)));
+        a.0.collect(&a.1).unwrap();
+        assert_eq!(dispatch(&mut a, 106, &rep), UNCORRELATED);
+
+        // Deferred report never applies to a later connection reusing the same slot.
         let (mut a, _b, id) = connected(v6, &cfg, 2060);
         a.1.write(id, &[7; 2800]).unwrap();
-        let original = send(&mut a, 100).unwrap();
+        let orig = send_ok(&mut a, 100).unwrap();
         let (held, _, frame) = selected(&mut a.1, 101).unwrap();
-        let IcmpDispatch::Deferred(deferred) = dispatch(&mut a, 102, &ptb(&original, smaller(v6)))
-        else {
-            panic!("reserved owner must defer");
-        };
-        assert_eq!(deferred.owner(), id);
-        let context = a.0.egress_context(&mut a.1, held).unwrap();
-        let ticket = a.0.submission_ticket(&mut a.1, context).unwrap();
-        a.0.submit(&mut a.1, 103, ticket, context, &frame, 0, |_| {
-            BackendOutcome::Submitted
-        })
-        .unwrap();
-        assert!(!a.1.is_output_reserved(id));
+        let IcmpDispatch::Deferred(def) = dispatch(&mut a, 102, &router_ptb(&orig, mtu)) else { panic!("defer") };
+        let ctx = a.0.egress_context(&mut a.1, held).unwrap();
+        let tkt = a.0.submission_ticket(&mut a.1, ctx).unwrap();
+        a.0.submit(&mut a.1, 103, tkt, ctx, &frame, 0, |_| BackendOutcome::Submitted).unwrap();
         a.1.abort(id).unwrap();
         a.1.release(id).unwrap();
         a.0.collect(&a.1).unwrap();
-        while send(&mut a, 104).is_some() {}
-        let second_local = SocketAddr::new(local.ip(), local.port() + 1);
-        let other =
-            a.1.connect_with_path_provider(104, second_local, remote, options(&cfg, 0), &mut a.0)
-                .unwrap();
+        while send_ok(&mut a, 104).is_some() {}
+        let other = a.1.connect_with_path_provider(104, SocketAddr::new(local.ip(), local.port() + 1), remote, options(&cfg, 0), &mut a.0).unwrap();
         assert_ne!(other, id);
-        let syn = send(&mut a, 104).unwrap();
+        let syn = send_ok(&mut a, 104).unwrap();
         drain_events(&mut a.1);
         let before = (current_mtu(&a, other), learned(&a, other));
-        assert_eq!(
-            a.0.replay_icmp(&mut a.1, deferred, 105).unwrap(),
-            IcmpDispatch::Completed(IcmpOutcome::Discarded(IcmpDiscard::Stale))
-        );
-        assert_eq!(a.1.state(other).unwrap(), State::SynSent);
-        assert!(drain_events(&mut a.1).is_empty());
-        assert_eq!((current_mtu(&a, other), learned(&a, other)), before);
-        assert!(
-            selected(&mut a.1, 105).is_none(),
-            "no output for the new owner"
-        );
-        // A fresh report quoting the new owner's own SYN does belong to it.
-        let unreachable = if v6 { (1, 4) } else { (3, 3) };
-        assert!(matches!(
-            dispatch(&mut a, 106, &icmp(&syn, unreachable, 0)),
-            IcmpDispatch::Completed(IcmpOutcome::Tcp { owner, .. }) if owner == other
-        ));
+        assert_eq!(a.0.replay_icmp(&mut a.1, def, 105).unwrap(), IcmpDispatch::Completed(IcmpOutcome::Discarded(IcmpDiscard::Stale)));
+        assert_eq!((a.1.state(other).unwrap(), current_mtu(&a, other), learned(&a, other)), (State::SynSent, before.0, before.1));
+        assert!(drain_events(&mut a.1).is_empty() && selected(&mut a.1, 105).is_none());
+        let port_unreach = if v6 { (1, 4) } else { (3, 3) };
+        assert!(matches!(dispatch(&mut a, 106, &router_icmp(&syn, port_unreach, 0)), IcmpDispatch::Completed(IcmpOutcome::Tcp { owner, .. }) if owner == other));
     }
-}
-
-// One Host context with two links; the local address is registered (and
-// routed) on link 1 only.
-fn two_links(v6: bool, identity: u64, cfg: &EndpointConfig) -> (Side, IngressContext) {
-    let (local, _) = addresses(v6);
-    let (mut paths, limits) = managed_limits(cfg, 2, 2, 2, 4, 1).unwrap();
-    paths.paths += 1;
-    let mut host = Host::new(
-        ContextId::new(identity),
-        paths,
-        limits,
-        cfg.connection.timebase,
-        [1; 16],
-    )
-    .unwrap();
-    let capabilities = ReceiveCapabilities {
-        max_ip_packet: 65575,
-        ipv4: Ipv4Receive::Enabled {
-            interpretation: true,
-            source_routes: false,
-        },
-        ipv6: Ipv6Receive::BaseHeader,
-        gro: false,
-    };
-    let first = host
-        .register_link(
-            InterfaceKey(1),
-            1500,
-            capabilities,
-            Forwarding::Forwarder(ForwarderId(9)),
-        )
-        .unwrap();
-    let second = host
-        .register_link(
-            InterfaceKey(2),
-            1500,
-            capabilities,
-            Forwarding::Forwarder(ForwarderId(10)),
-        )
-        .unwrap();
-    host.register_source(ScopedAddress::new(local.ip(), None).unwrap(), first.link())
-        .unwrap();
-    if v6 {
-        host.register_source(
-            ScopedAddress::new("fe80::1".parse().unwrap(), Some(first.link())).unwrap(),
-            first.link(),
-        )
-        .unwrap();
-    }
-    host.add_route(path::Route {
-        destination: path::IpPrefix::new(if v6 { "::" } else { "0.0.0.0" }.parse().unwrap(), 0)
-            .unwrap(),
-        source: None,
-        dscp: None,
-        link: first.link(),
-        next_hop: path::NextHop::Forwarder(ForwarderId(9)),
-        metric: 0,
-    })
-    .unwrap();
-    let mut endpoint =
-        Endpoint::new(
-            cfg.clone(),
-            [identity as u8; 32],
-            0,
-            move |request| match request {
-                ntcp::AddressValidation::Bind { local: address }
-                | ntcp::AddressValidation::Open { local: address, .. } => address == local.ip(),
-                ntcp::AddressValidation::Incoming { destination, .. } => destination == local.ip(),
-                ntcp::AddressValidation::Route { source, .. } => source == local.ip(),
-            },
-        )
-        .unwrap();
-    host.attach(&mut endpoint).unwrap();
-    endpoint
-        .enable_output_reservations_with_capacity(1)
-        .unwrap();
-    ((host, endpoint, first), second)
 }
 
 #[test]
@@ -606,64 +223,48 @@ fn asymmetric_arrival_admits_unscoped_errors_only() {
     for v6 in [false, true] {
         let cfg = config(2);
         let (local, remote) = addresses(v6);
-        let (mut a, second) = two_links(v6, 2060, &cfg);
+        let (mut paths, limits) = managed_limits(&cfg, 2, 2, 2, 4, 1).unwrap();
+        paths.paths += 1;
+        let mut host = Host::new(ContextId::new(2060), paths, limits, cfg.connection.timebase, [1; 16]).unwrap();
+        let caps = ReceiveCapabilities { max_ip_packet: 65575, ipv4: Ipv4Receive::Enabled { interpretation: true, source_routes: false }, ipv6: Ipv6Receive::BaseHeader, gro: false };
+        let first = host.register_link(InterfaceKey(1), 1500, caps, Forwarding::Forwarder(ForwarderId(9))).unwrap();
+        let second = host.register_link(InterfaceKey(2), 1500, caps, Forwarding::Forwarder(ForwarderId(10))).unwrap();
+        host.register_source(unscoped(local.ip()), first.link()).unwrap();
+        if v6 {
+            host.register_source(ScopedAddress::new("fe80::1".parse().unwrap(), Some(first.link())).unwrap(), first.link()).unwrap();
+        }
+        host.add_route(path::Route {
+            destination: path::IpPrefix::new(if v6 { "::" } else { "0.0.0.0" }.parse().unwrap(), 0).unwrap(),
+            source: None,
+            dscp: None,
+            link: first.link(),
+            next_hop: path::NextHop::Forwarder(ForwarderId(9)),
+            metric: 0,
+        }).unwrap();
+        let mut ep = make_endpoint(cfg.clone(), 2060, local.ip());
+        host.attach(&mut ep).unwrap();
+        ep.enable_output_reservations_with_capacity(1).unwrap();
+        let mut a = (host, ep, first);
         let mut b = managed(remote, 2061, cfg.clone());
         b.1.listen(remote, 1).unwrap();
-        let id =
-            a.1.connect_with_path_provider(0, local, remote, options(&cfg, 0), &mut a.0)
-                .unwrap();
+        let id = a.1.connect_with_path_provider(0, local, remote, options(&cfg, 0), &mut a.0).unwrap();
         let mut now = 0;
         pump(&mut a, &mut b, &mut now);
         a.1.write(id, &[8; 1400]).unwrap();
-        let original = send(&mut a, now + 10).unwrap();
-        // TCP ingress ownership is unchanged: the address is not owned on
-        // the second link, so a peer segment arriving there is refused.
-        b.1.write(
-            b.1.connection_id(Tuple {
-                local: remote,
-                remote: local,
-            })
-            .unwrap(),
-            &[1; 10],
-        )
-        .unwrap();
+        let orig = send_ok(&mut a, now + 10).unwrap();
+        let peer_id = b.1.connection_id(Tuple { local: remote, remote: local }).unwrap();
+        b.1.write(peer_id, &[1; 10]).unwrap();
         let data = emit(&mut b.0, &mut b.1, now + 11).unwrap();
-        assert_eq!(
-            a.0.input_ip(
-                &mut a.1,
-                second,
-                now + 12,
-                &data,
-                RxPacketMetadata::default(),
-                0,
-                None
-            ),
-            Err(Error::Path(path::Error::NoRoute))
-        );
-        // The router's error about our submission returns over link 2.
-        let report = ptb(&original, smaller(v6));
-        let (report, published) =
-            tcp_report(a.0.input_icmp(&mut a.1, second, now + 13, &report, None).unwrap());
-        assert!(matches!(
-            report,
-            TcpReport::PacketTooBig(PmtuFeedback::Decreased { .. })
-        ));
-        assert_eq!(published, Some(path::EstimateChange::Decreased));
-        // The outgoing link is not inferred from arrival.
-        assert_eq!(a.0.binding(id).unwrap().snapshot.key().link(), a.2.link());
+        assert_eq!(a.0.input_ip(&mut a.1, second, now + 12, &data, RxPacketMetadata::default(), 0, None), Err(Error::Path(path::Error::NoRoute)));
+        let (r, pub_) = tcp_report(a.0.input_icmp(&mut a.1, second, now + 13, &router_ptb(&orig, smaller(v6)), None).unwrap());
+        assert!(matches!(r, TcpReport::PacketTooBig(PmtuFeedback::Decreased { .. })));
+        assert_eq!((pub_, a.0.binding(id).unwrap().snapshot.key().link()), (Some(path::EstimateChange::Decreased), a.2.link()));
         if v6 {
-            // A link-scoped destination stays bound to its own link.
-            let mut scoped = original.clone();
+            let mut scoped = orig;
             scoped[8..24].copy_from_slice(&"fe80::1".parse::<Ipv6Addr>().unwrap().octets());
-            let report = ptb(&scoped, 1280);
-            assert_eq!(
-                a.0.input_icmp(&mut a.1, second, now + 14, &report, None),
-                Err(Error::Path(path::Error::NoRoute))
-            );
-            assert_eq!(
-                a.0.input_icmp(&mut a.1, a.2, now + 14, &report, None).unwrap(),
-                UNCORRELATED
-            );
+            let rep = router_ptb(&scoped, 1280);
+            assert_eq!(a.0.input_icmp(&mut a.1, second, now + 14, &rep, None), Err(Error::Path(path::Error::NoRoute)));
+            assert_eq!(a.0.input_icmp(&mut a.1, a.2, now + 14, &rep, None).unwrap(), UNCORRELATED);
         }
     }
 }
