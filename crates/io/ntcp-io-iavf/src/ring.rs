@@ -23,17 +23,20 @@ use crate::{
 #[cfg(test)]
 use crate::mem::{HugepagePolicy, IovaAllocator};
 use ntcp_io::{
-    FreeIndexRing, RX_BURST_MAX, RxChecksum, RxFrame, RxFrameVtable, TxChunk, TxChunkSource,
-    TxChunkVtable, TxPart,
+    RX_BURST_MAX, RxChecksum, RxFrame, TxChunk, TxPart,
+    slab::{
+        FixedRxSlab, RxSlabVtable, TxBounceSlab, TxChunkDmaRef, TxChunkSlab, TxChunkSlabVtable,
+    },
 };
 use std::{
     collections::VecDeque,
     fmt, io,
+    ops::Deref,
     ptr::{self, NonNull},
     slice,
     sync::{
         Arc,
-        atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering, fence},
+        atomic::{Ordering, fence},
     },
 };
 
@@ -48,72 +51,23 @@ pub const DEFAULT_TX_RS_THRESH: u16 = 32;
 pub const MIN_TX_BOUNCE_BUF_SIZE: usize = 2048;
 
 // ============================================================================
-// 1. Pre-Registered DMA RX Buffer Pool (`RxBufPool`) + `RxFrameVtable`
+// 1. Pre-Registered DMA RX Buffer Pool (`RxBufPool`)
 // ============================================================================
 
-struct RxBufPoolInner {
-    dma: DmaRegion,
-    slot_size: u16,
-    num_slots: u32,
-    free_slots: FreeIndexRing,
-    outstanding_frames: AtomicUsize,
-}
-
-impl RxBufPoolInner {
-    #[inline]
-    fn slot_mut_ptr(&self, slot_idx: u32) -> *mut u8 {
-        debug_assert!(slot_idx < self.num_slots);
-        // SAFETY: `slot_idx * slot_size < dma.len()` validated at construction.
-        unsafe {
-            self.dma
-                .as_mut_ptr()
-                .add((slot_idx as usize) * usize::from(self.slot_size))
-        }
-    }
-
-    #[inline]
-    fn slot_iova(&self, slot_idx: u32) -> u64 {
-        debug_assert!(slot_idx < self.num_slots);
-        self.dma.iova() + (slot_idx as u64) * u64::from(self.slot_size)
-    }
-}
-
-/// Vtable used by zero-copy [`RxFrame`]s borrowed from an [`RxBufPool`].
-///
-/// `context` is an `Arc::into_raw` pointer to `RxBufPoolInner`; `token` is
-/// `slot_idx as usize`. Dropping the `RxFrame` on any thread returns the exact
-/// slot lock-free and drops the `Arc` reference so the backing [`DmaRegion`]
-/// stays mapped until the final borrowed frame is released.
-pub static IAVF_RX_FRAME_VTABLE: RxFrameVtable = RxFrameVtable {
-    release: release_iavf_rx_frame,
-};
-
-// SAFETY (caller): `context` is a live `Arc<RxBufPoolInner>` raw pointer minted
-// by `RxBufPool::into_rx_frame`, and `token` is its exclusively owned slot.
-unsafe fn release_iavf_rx_frame(context: *mut (), token: usize) {
-    // SAFETY: reconstructs the exact `Arc` reference passed into `RxFrame`.
-    let inner = unsafe { Arc::from_raw(context.cast::<RxBufPoolInner>()) };
-    let pushed = inner.free_slots.try_push(token as u32);
-    debug_assert!(pushed, "RxBufPool free ring overflow on RxFrame release");
-    inner.outstanding_frames.fetch_sub(1, Ordering::Relaxed);
-}
+/// Static vtable for zero-copy [`RxFrame`]s borrowed from an [`RxBufPool`].
+pub static IAVF_RX_FRAME_VTABLE: RxSlabVtable<DmaRegion> = RxSlabVtable::new();
 
 /// Fixed-slot pre-registered DMA RX buffer pool with lock-free cross-thread
-/// [`RxFrame`] return.
-#[derive(Clone)]
-pub struct RxBufPool {
-    inner: Arc<RxBufPoolInner>,
-}
+/// [`RxFrame`] return, backed by [`FixedRxSlab<DmaRegion>`].
+#[derive(Clone, Debug)]
+pub struct RxBufPool(FixedRxSlab<DmaRegion>);
 
-impl fmt::Debug for RxBufPool {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RxBufPool")
-            .field("iova", &format_args!("{:#x}", self.inner.dma.iova()))
-            .field("num_slots", &self.inner.num_slots)
-            .field("slot_size", &self.inner.slot_size)
-            .field("free", &self.free_count())
-            .field("outstanding_frames", &self.outstanding_frames())
-            .finish()
+impl Deref for RxBufPool {
+    type Target = FixedRxSlab<DmaRegion>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
     }
 }
 
@@ -130,40 +84,18 @@ impl RxBufPool {
                 "RxBufPool requires num_slots > 0 and 128-byte-aligned slot_size in 1024..=16256",
             ));
         }
-        (num_slots as usize)
-            .checked_mul(usize::from(slot_size))
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "RxBufPool size overflow"))
+        FixedRxSlab::<DmaRegion>::required_bytes(num_slots, u32::from(slot_size))
     }
 
     /// Wrap a pre-mapped [`DmaRegion`] as a fixed-slot RX buffer pool.
     pub fn from_dma_region(dma: DmaRegion, num_slots: u32, slot_size: u16) -> io::Result<Self> {
-        let required = Self::required_bytes(num_slots, slot_size)?;
-        if dma.len() < required {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "RxBufPool DmaRegion too small: len={} < required={required}",
-                    dma.len()
-                ),
-            ));
-        }
-        if dma.iova().checked_add(required as u64).is_none() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "RxBufPool IOVA range overflow",
-            ));
-        }
-        let free_slots = FreeIndexRing::new(num_slots as usize);
-        free_slots.populate_range(num_slots);
-        Ok(Self {
-            inner: Arc::new(RxBufPoolInner {
-                dma,
-                slot_size,
-                num_slots,
-                free_slots,
-                outstanding_frames: AtomicUsize::new(0),
-            }),
-        })
+        let _ = Self::required_bytes(num_slots, slot_size)?;
+        Ok(Self(FixedRxSlab::from_memory(
+            dma,
+            num_slots,
+            u32::from(slot_size),
+            &IAVF_RX_FRAME_VTABLE,
+        )?))
     }
 
     /// Allocate an unmapped [`DmaRegion`] RX buffer pool for offline tests.
@@ -181,104 +113,12 @@ impl RxBufPool {
 
     #[inline]
     pub fn slot_size(&self) -> u16 {
-        self.inner.slot_size
-    }
-
-    #[inline]
-    pub fn num_slots(&self) -> u32 {
-        self.inner.num_slots
-    }
-
-    #[inline]
-    pub fn free_count(&self) -> usize {
-        self.inner.free_slots.approx_len()
-    }
-
-    #[inline]
-    pub fn outstanding_frames(&self) -> usize {
-        self.inner.outstanding_frames.load(Ordering::Relaxed)
-    }
-
-    #[inline]
-    pub fn try_alloc_slot(&self) -> Option<u32> {
-        self.inner.free_slots.try_pop()
-    }
-
-    #[inline]
-    pub fn release_slot(&self, slot_idx: u32) {
-        debug_assert!(slot_idx < self.inner.num_slots);
-        let ok = self.inner.free_slots.try_push(slot_idx);
-        debug_assert!(ok, "RxBufPool double-release of slot {slot_idx}");
+        self.0.slot_size() as u16
     }
 
     #[inline]
     pub fn slot_iova(&self, slot_idx: u32) -> u64 {
-        self.inner.slot_iova(slot_idx)
-    }
-
-    #[inline]
-    pub fn slot_ptr(&self, slot_idx: u32) -> *const u8 {
-        self.inner.slot_mut_ptr(slot_idx).cast_const()
-    }
-
-    #[inline]
-    pub fn slot_mut_ptr(&self, slot_idx: u32) -> *mut u8 {
-        self.inner.slot_mut_ptr(slot_idx)
-    }
-
-    /// Immutable byte slice covering `len` bytes of a completed RX slot.
-    ///
-    /// # Safety
-    /// Caller must exclusively own `slot_idx` (DMA write completed and slot not
-    /// yet returned to the free ring).
-    #[inline]
-    pub unsafe fn slot_bytes(&self, slot_idx: u32, len: usize) -> &[u8] {
-        debug_assert!(len <= usize::from(self.inner.slot_size));
-        // SAFETY: caller guarantees exclusive read access to initialized DMA bytes.
-        unsafe { slice::from_raw_parts(self.slot_ptr(slot_idx), len) }
-    }
-
-    /// Mutable byte slice covering `len` bytes of an RX slot (for offline
-    /// hardware simulation tests).
-    ///
-    /// # Safety
-    /// Caller must guarantee exclusive access to `slot_idx`. Backing memory is
-    /// accessed via `DmaRegion`'s raw `NonNull<u8>` `mmap` pointer across
-    /// disjoint lock-free slots.
-    #[cfg(test)]
-    #[inline]
-    #[allow(clippy::mut_from_ref)]
-    pub unsafe fn slot_bytes_mut(&self, slot_idx: u32, len: usize) -> &mut [u8] {
-        debug_assert!(len <= usize::from(self.inner.slot_size));
-        // SAFETY: caller guarantees exclusive mutable access to `slot_idx`.
-        unsafe { slice::from_raw_parts_mut(self.slot_mut_ptr(slot_idx), len) }
-    }
-
-    /// Promote a completed DMA slot into an owned zero-copy [`RxFrame`].
-    ///
-    /// # Safety
-    /// Hardware must have finished writing `len` bytes into `slot_idx`, and
-    /// caller transfers exclusive ownership of `slot_idx` to the returned frame.
-    pub unsafe fn into_rx_frame(&self, slot_idx: u32, len: u32) -> RxFrame {
-        debug_assert!(slot_idx < self.inner.num_slots);
-        debug_assert!(len <= u32::from(self.inner.slot_size));
-        self.inner
-            .outstanding_frames
-            .fetch_add(1, Ordering::Relaxed);
-        let data = NonNull::new(self.slot_mut_ptr(slot_idx)).expect("non-null RX slab slot");
-        let ctx = Arc::into_raw(Arc::clone(&self.inner)).cast_mut().cast();
-        // SAFETY: `data..data + len` is initialized by NIC DMA and remains
-        // immutable until `IAVF_RX_FRAME_VTABLE::release` returns `slot_idx`.
-        unsafe {
-            RxFrame::from_raw_parts(
-                data,
-                len,
-                u32::from(self.inner.slot_size),
-                &IAVF_RX_FRAME_VTABLE,
-                ctx,
-                slot_idx as usize,
-            )
-        }
+        self.0.slot_dma_addr(slot_idx)
     }
 }
 
@@ -813,165 +653,44 @@ impl Drop for RxRing {
 // 3. Pre-Registered DMA TX Chunk Slab (`IavfChunkPool` / `IavfChunkSource`)
 // ============================================================================
 
-static NEXT_CHUNK_SLAB_ID: AtomicU64 = AtomicU64::new(1);
+/// Static vtable identifying DMA-mapped transmit chunks from [`IavfChunkPool`].
+pub static IAVF_TX_CHUNK_VTABLE: TxChunkSlabVtable<DmaRegion> = TxChunkSlabVtable::new();
 
-struct IavfChunkPoolInner {
-    slab_id: u64,
-    dma: DmaRegion,
-    chunk_size: usize,
-    chunk_count: u32,
-    chunk_refs: Box<[AtomicU32]>,
-    free_chunks: FreeIndexRing,
-}
-
-impl IavfChunkPoolInner {
-    #[inline]
-    fn chunk_mut_ptr(&self, chunk_idx: u32) -> *mut u8 {
-        debug_assert!(chunk_idx < self.chunk_count);
-        // SAFETY: `chunk_idx * chunk_size < dma.len()` validated at construction.
-        unsafe {
-            self.dma
-                .as_mut_ptr()
-                .add((chunk_idx as usize) * self.chunk_size)
-        }
-    }
-
-    #[inline]
-    fn iova_for_chunk(&self, chunk_idx: u32, offset: usize) -> Option<u64> {
-        if chunk_idx >= self.chunk_count || offset >= self.chunk_size {
-            return None;
-        }
-        let byte_off = (chunk_idx as u64)
-            .checked_mul(self.chunk_size as u64)?
-            .checked_add(offset as u64)?;
-        self.dma.iova().checked_add(byte_off)
-    }
-
-    #[inline]
-    fn release_chunk_ref(&self, chunk_idx: u32) {
-        let prev = self.chunk_refs[chunk_idx as usize].fetch_sub(1, Ordering::AcqRel);
-        debug_assert!(prev >= 1, "IavfChunkPool chunk {chunk_idx} ref underflow");
-        if prev == 1 {
-            let ok = self.free_chunks.try_push(chunk_idx);
-            debug_assert!(ok, "IavfChunkPool free_chunks overflow");
-        }
-    }
-}
-
-/// Vtable identifying DMA-mapped transmit chunks allocated from [`IavfChunkSource`].
-///
-/// `context` is an `Arc::into_raw` pointer to `IavfChunkPoolInner`; `token` is
-/// `chunk_idx as usize`.
-pub static IAVF_TX_CHUNK_VTABLE: TxChunkVtable = TxChunkVtable {
-    release: release_iavf_tx_chunk,
-};
-
-// SAFETY (caller): `context` is a live `Arc<IavfChunkPoolInner>` raw pointer
-// minted by `IavfChunkSource::allocate`, and `token` is the chunk index.
-unsafe fn release_iavf_tx_chunk(context: *mut (), token: usize) {
-    // SAFETY: reconstructs the `TxChunk` owner's `Arc` reference.
-    let inner = unsafe { Arc::from_raw(context.cast::<IavfChunkPoolInner>()) };
-    inner.release_chunk_ref(token as u32);
-}
-
-/// In-flight DMA reference pinning one chunk in [`IavfChunkPool`] until
-/// hardware reports `TX_DESC_DTYPE_DONE` (`0xF`) on the corresponding `RS`
-/// descriptor.
-pub struct IavfChunkDmaRef {
-    inner: Arc<IavfChunkPoolInner>,
-    chunk_idx: u32,
-}
-
-impl fmt::Debug for IavfChunkDmaRef {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("IavfChunkDmaRef")
-            .field("slab_id", &self.inner.slab_id)
-            .field("chunk_idx", &self.chunk_idx)
-            .finish()
-    }
-}
-
-impl Drop for IavfChunkDmaRef {
-    fn drop(&mut self) {
-        self.inner.release_chunk_ref(self.chunk_idx);
-    }
-}
+/// In-flight DMA reference pinning one chunk in [`IavfChunkPool`].
+pub type IavfChunkDmaRef = TxChunkDmaRef<DmaRegion>;
 
 /// Shared handle to a pre-registered VFIO DMA transmit chunk slab (default
-/// 64 KiB chunks × 256 = 16 MiB/queue).
-#[derive(Clone)]
-pub struct IavfChunkPool {
-    inner: Arc<IavfChunkPoolInner>,
-}
+/// 64 KiB chunks × 256 = 16 MiB/queue), backed by [`TxChunkSlab<DmaRegion>`].
+#[derive(Clone, Debug)]
+pub struct IavfChunkPool(TxChunkSlab<DmaRegion>);
 
-impl fmt::Debug for IavfChunkPool {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("IavfChunkPool")
-            .field("slab_id", &self.inner.slab_id)
-            .field("iova", &format_args!("{:#x}", self.inner.dma.iova()))
-            .field("chunk_count", &self.inner.chunk_count)
-            .field("chunk_size", &self.inner.chunk_size)
-            .field("free", &self.free_count())
-            .finish()
+impl Deref for IavfChunkPool {
+    type Target = TxChunkSlab<DmaRegion>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
     }
 }
 
 impl IavfChunkPool {
-    /// Compute required byte length for `chunk_count` chunks of `chunk_size` B.
     pub fn required_bytes(chunk_count: u32, chunk_size: usize) -> io::Result<usize> {
-        if chunk_count == 0
-            || chunk_size == 0
-            || !chunk_size.is_multiple_of(64)
-            || u32::try_from(chunk_size).is_err()
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "IavfChunkPool requires chunk_count > 0 and 64-byte-aligned chunk_size <= u32::MAX",
-            ));
-        }
-        (chunk_count as usize)
-            .checked_mul(chunk_size)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "TX chunk slab overflow"))
+        TxChunkSlab::<DmaRegion>::required_bytes(chunk_count, chunk_size)
     }
 
-    /// Wrap a pre-mapped [`DmaRegion`] as a transmit chunk pool.
     pub fn from_dma_region(
         dma: DmaRegion,
         chunk_count: u32,
         chunk_size: usize,
     ) -> io::Result<Self> {
-        let required = Self::required_bytes(chunk_count, chunk_size)?;
-        if dma.len() < required {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "IavfChunkPool DmaRegion too small: len={} < required={required}",
-                    dma.len()
-                ),
-            ));
-        }
-        if dma.iova().checked_add(required as u64).is_none() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "IavfChunkPool IOVA range overflow",
-            ));
-        }
-        let free_chunks = FreeIndexRing::new(chunk_count as usize);
-        free_chunks.populate_range(chunk_count);
-        let chunk_refs = (0..chunk_count).map(|_| AtomicU32::new(0)).collect();
-        Ok(Self {
-            inner: Arc::new(IavfChunkPoolInner {
-                slab_id: NEXT_CHUNK_SLAB_ID.fetch_add(1, Ordering::Relaxed),
-                dma,
-                chunk_size,
-                chunk_count,
-                chunk_refs,
-                free_chunks,
-            }),
-        })
+        Ok(Self(TxChunkSlab::from_memory(
+            dma,
+            chunk_count,
+            chunk_size,
+            &IAVF_TX_CHUNK_VTABLE,
+        )?))
     }
 
-    /// Allocate an unmapped [`DmaRegion`] TX chunk pool for offline tests.
     #[cfg(test)]
     pub fn allocate_unmapped(
         chunk_count: u32,
@@ -987,169 +706,13 @@ impl IavfChunkPool {
     #[cfg(test)]
     #[inline]
     pub fn dma(&self) -> &DmaRegion {
-        &self.inner.dma
+        self.0.memory()
     }
 
-    #[inline]
-    pub fn chunk_size(&self) -> usize {
-        self.inner.chunk_size
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub fn chunk_count(&self) -> u32 {
-        self.inner.chunk_count
-    }
-
-    #[inline]
-    pub fn free_count(&self) -> usize {
-        self.inner.free_chunks.approx_len()
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub fn chunk_refcnt(&self, chunk_id: u32) -> u32 {
-        self.inner.chunk_refs[chunk_id as usize].load(Ordering::Acquire)
-    }
-
-    /// Look up the DMA IOVA for `chunk_id` at byte `offset` (`< chunk_size`).
     #[cfg(test)]
     #[inline]
     pub fn iova_for_chunk(&self, chunk_id: u32, offset: usize) -> Option<u64> {
-        self.inner.iova_for_chunk(chunk_id, offset)
-    }
-
-    /// Create an [`IavfChunkSource`] implementing [`ntcp_io::TxChunkSource`].
-    pub fn source(&self) -> IavfChunkSource {
-        IavfChunkSource { pool: self.clone() }
-    }
-
-    /// Validate that `chunk` belongs to this slab and `offset..offset + len`
-    /// lies within its filled prefix, returning `(chunk_id, iova)` without
-    /// incrementing the chunk refcount.
-    #[inline]
-    pub fn validate_chunk_slice(
-        &self,
-        chunk: &TxChunk,
-        offset: usize,
-        len: usize,
-    ) -> Option<(u32, u64)> {
-        if !ptr::eq(chunk.vtable(), &IAVF_TX_CHUNK_VTABLE) {
-            return None;
-        }
-        let chunk_inner = chunk.context().cast::<IavfChunkPoolInner>();
-        let my_ptr = Arc::as_ptr(&self.inner);
-        if !ptr::eq(chunk_inner, my_ptr) {
-            // SAFETY: `chunk` has `IAVF_TX_CHUNK_VTABLE`, so `chunk_inner` is a
-            // live `IavfChunkPoolInner`.
-            let other_id = unsafe { (*chunk_inner).slab_id };
-            if other_id != self.inner.slab_id {
-                return None;
-            }
-        }
-        if len == 0 || offset.checked_add(len)? > chunk.len() {
-            return None;
-        }
-        let chunk_id = u32::try_from(chunk.token()).ok()?;
-        let iova = self.inner.iova_for_chunk(chunk_id, offset)?;
-        Some((chunk_id, iova))
-    }
-
-    /// If `chunk` belongs to this slab and `offset..offset + len` is a valid
-    /// non-empty filled range, pin the chunk for DMA and return
-    /// `(iova, dma_ref)`.
-    #[inline]
-    pub fn retain_chunk_slice(
-        &self,
-        chunk: &TxChunk,
-        offset: usize,
-        len: usize,
-    ) -> Option<(u64, IavfChunkDmaRef)> {
-        let (chunk_idx, iova) = self.validate_chunk_slice(chunk, offset, len)?;
-        let prev = self.inner.chunk_refs[chunk_idx as usize].fetch_add(1, Ordering::Relaxed);
-        debug_assert!(prev >= 1, "live TxChunk must have refcnt >= 1");
-        Some((
-            iova,
-            IavfChunkDmaRef {
-                inner: Arc::clone(&self.inner),
-                chunk_idx,
-            },
-        ))
-    }
-
-    /// Allocate a free chunk, copy `slices` contiguously into it, invoke
-    /// `prep(&mut chunk_bytes[..total])` (for in-place TSO/CSUM header prep),
-    /// and return `(iova, total_len, dma_ref)` if `prep` returns `true`.
-    pub fn copy_slices_in_with_prep(
-        &self,
-        slices: &[&[u8]],
-        prep: impl FnOnce(&mut [u8]) -> bool,
-    ) -> Option<(u64, usize, IavfChunkDmaRef)> {
-        let total = slices
-            .iter()
-            .try_fold(0usize, |acc, s| acc.checked_add(s.len()))?;
-        if total == 0 || total > self.inner.chunk_size {
-            return None;
-        }
-        let chunk_idx = self.inner.free_chunks.try_pop()?;
-        let prev = self.inner.chunk_refs[chunk_idx as usize].swap(1, Ordering::Release);
-        debug_assert_eq!(prev, 0, "popped IavfChunk {chunk_idx} had nonzero refs");
-        let base = self.inner.chunk_mut_ptr(chunk_idx);
-        let mut off = 0usize;
-        for s in slices {
-            if !s.is_empty() {
-                // SAFETY: `chunk_idx` is exclusively owned and `off + s.len() <= chunk_size`.
-                unsafe { ptr::copy_nonoverlapping(s.as_ptr(), base.add(off), s.len()) };
-                off += s.len();
-            }
-        }
-        // SAFETY: `base..base + total` is uniquely owned and initialized above.
-        let ok = prep(unsafe { slice::from_raw_parts_mut(base, total) });
-        if !ok {
-            self.inner.release_chunk_ref(chunk_idx);
-            return None;
-        }
-        let iova = self.inner.iova_for_chunk(chunk_idx, 0)?;
-        Some((
-            iova,
-            total,
-            IavfChunkDmaRef {
-                inner: Arc::clone(&self.inner),
-                chunk_idx,
-            },
-        ))
-    }
-}
-
-/// [`ntcp_io::TxChunkSource`] backed by a pre-registered VFIO DMA chunk slab.
-pub struct IavfChunkSource {
-    pool: IavfChunkPool,
-}
-
-impl TxChunkSource for IavfChunkSource {
-    fn chunk_size(&self) -> usize {
-        self.pool.chunk_size()
-    }
-
-    fn allocate(&mut self) -> Option<TxChunk> {
-        let inner = &self.pool.inner;
-        let chunk_idx = inner.free_chunks.try_pop()?;
-        let prev = inner.chunk_refs[chunk_idx as usize].swap(1, Ordering::Release);
-        debug_assert_eq!(prev, 0, "popped IavfChunk {chunk_idx} had nonzero refs");
-        let data = NonNull::new(inner.chunk_mut_ptr(chunk_idx))?;
-        let ctx = Arc::into_raw(Arc::clone(inner)).cast_mut().cast();
-        // SAFETY: `data..data + chunk_size` is uniquely owned by this `TxChunk`
-        // until filled ranges are submitted for DMA; `IAVF_TX_CHUNK_VTABLE`
-        // releases the owner's share once from any thread.
-        Some(unsafe {
-            TxChunk::from_raw_parts(
-                data,
-                inner.chunk_size as u32,
-                &IAVF_TX_CHUNK_VTABLE,
-                ctx,
-                chunk_idx as usize,
-            )
-        })
+        self.0.dma_addr_for_chunk(chunk_id, offset)
     }
 }
 
@@ -1157,47 +720,16 @@ impl TxChunkSource for IavfChunkSource {
 // 4. Pre-Registered DMA TX Bounce Pool (`TxBouncePool` & `InPlaceBounceSlot`)
 // ============================================================================
 
-struct TxBouncePoolInner {
-    dma: DmaRegion,
-    buf_size: usize,
-    buf_count: u32,
-    free_slots: FreeIndexRing,
-}
+/// Pre-registered DMA bounce pool backed by [`TxBounceSlab<DmaRegion>`].
+#[derive(Clone, Debug)]
+pub struct TxBouncePool(TxBounceSlab<DmaRegion>);
 
-impl TxBouncePoolInner {
-    #[inline]
-    fn slot_mut_ptr(&self, slot_idx: u32) -> *mut u8 {
-        debug_assert!(slot_idx < self.buf_count);
-        // SAFETY: `slot_idx * buf_size < dma.len()` validated at construction.
-        unsafe {
-            self.dma
-                .as_mut_ptr()
-                .add((slot_idx as usize) * self.buf_size)
-        }
-    }
+impl Deref for TxBouncePool {
+    type Target = TxBounceSlab<DmaRegion>;
 
     #[inline]
-    fn slot_iova(&self, slot_idx: u32) -> u64 {
-        debug_assert!(slot_idx < self.buf_count);
-        self.dma.iova() + (slot_idx as u64) * (self.buf_size as u64)
-    }
-}
-
-/// Pre-registered DMA bounce pool for caller `&[u8]` copies, zero-copy TX
-/// headers, and single-pass in-place fast-path TX construction.
-#[derive(Clone)]
-pub struct TxBouncePool {
-    inner: Arc<TxBouncePoolInner>,
-}
-
-impl fmt::Debug for TxBouncePool {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("TxBouncePool")
-            .field("iova", &format_args!("{:#x}", self.inner.dma.iova()))
-            .field("buf_count", &self.inner.buf_count)
-            .field("buf_size", &self.inner.buf_size)
-            .field("free", &self.free_count())
-            .finish()
+    fn deref(&self) -> &Self::Target {
+        &self.0
     }
 }
 
@@ -1216,50 +748,14 @@ impl TxBouncePool {
         }
     }
 
-    /// Required byte size for `buf_count` bounce slots of `buf_size` bytes.
     pub fn required_bytes(buf_count: u32, buf_size: usize) -> io::Result<usize> {
-        if buf_count == 0 || buf_size < 64 || !buf_size.is_multiple_of(64) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "TxBouncePool requires buf_count > 0 and 64-byte-aligned buf_size >= 64",
-            ));
-        }
-        (buf_count as usize)
-            .checked_mul(buf_size)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "TxBouncePool overflow"))
+        TxBounceSlab::<DmaRegion>::required_bytes(buf_count, buf_size)
     }
 
-    /// Wrap a pre-mapped [`DmaRegion`] as a fixed-slot TX bounce pool.
     pub fn from_dma_region(dma: DmaRegion, buf_count: u32, buf_size: usize) -> io::Result<Self> {
-        let required = Self::required_bytes(buf_count, buf_size)?;
-        if dma.len() < required {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "TxBouncePool DmaRegion too small: len={} < required={required}",
-                    dma.len()
-                ),
-            ));
-        }
-        if dma.iova().checked_add(required as u64).is_none() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "TxBouncePool IOVA range overflow",
-            ));
-        }
-        let free_slots = FreeIndexRing::new(buf_count as usize);
-        free_slots.populate_range(buf_count);
-        Ok(Self {
-            inner: Arc::new(TxBouncePoolInner {
-                dma,
-                buf_size,
-                buf_count,
-                free_slots,
-            }),
-        })
+        Ok(Self(TxBounceSlab::from_memory(dma, buf_count, buf_size)?))
     }
 
-    /// Allocate an unmapped [`DmaRegion`] TX bounce pool for offline tests.
     #[cfg(test)]
     pub fn allocate_unmapped(
         buf_count: u32,
@@ -1275,63 +771,25 @@ impl TxBouncePool {
     #[cfg(test)]
     #[inline]
     pub fn dma(&self) -> &DmaRegion {
-        &self.inner.dma
-    }
-
-    #[inline]
-    pub fn buf_size(&self) -> usize {
-        self.inner.buf_size
-    }
-
-    #[inline]
-    pub fn buf_count(&self) -> u32 {
-        self.inner.buf_count
-    }
-
-    #[inline]
-    pub fn free_count(&self) -> usize {
-        self.inner.free_slots.approx_len()
+        self.0.memory()
     }
 
     #[cfg(test)]
     #[inline]
     pub fn same_pool(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.inner, &other.inner)
-    }
-
-    #[inline]
-    pub fn try_alloc_slot(&self) -> Option<u32> {
-        self.inner.free_slots.try_pop()
-    }
-
-    #[inline]
-    pub fn release_slot(&self, slot_idx: u32) {
-        debug_assert!(slot_idx < self.inner.buf_count);
-        let ok = self.inner.free_slots.try_push(slot_idx);
-        debug_assert!(ok, "TxBouncePool double-release of slot {slot_idx}");
+        self.0.same_slab(&other.0)
     }
 
     #[inline]
     pub fn slot_iova(&self, slot_idx: u32) -> u64 {
-        self.inner.slot_iova(slot_idx)
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub fn slot_ptr(&self, slot_idx: u32) -> *const u8 {
-        self.inner.slot_mut_ptr(slot_idx).cast_const()
+        self.0.slot_dma_addr(slot_idx)
     }
 
     #[inline]
-    pub fn slot_mut_ptr(&self, slot_idx: u32) -> *mut u8 {
-        self.inner.slot_mut_ptr(slot_idx)
+    pub fn copy_in(&self, bytes: &[u8]) -> Option<u32> {
+        self.0.copy_in_slot(bytes)
     }
 
-    /// Acquire a pre-mapped DMA bounce slot for single-pass in-place TX writing
-    /// (`transmit_fast_path_in_place_staged`) or header construction.
-    ///
-    /// Dropping the returned [`InPlaceBounceSlot`] without transferring it to
-    /// [`TxRing`] automatically returns the slot to this pool.
     #[cfg(test)]
     #[inline]
     pub fn acquire_in_place_slot(&self) -> Option<InPlaceBounceSlot<'_>> {
@@ -1341,47 +799,6 @@ impl TxBouncePool {
             slot_idx,
             consumed: false,
         })
-    }
-
-    /// Copy `bytes` into a freshly allocated bounce slot and return `slot_idx`.
-    #[inline]
-    pub fn copy_in(&self, bytes: &[u8]) -> Option<u32> {
-        if bytes.is_empty() || bytes.len() > self.inner.buf_size {
-            return None;
-        }
-        let slot_idx = self.try_alloc_slot()?;
-        let dst = self.slot_mut_ptr(slot_idx);
-        // SAFETY: `slot_idx` is exclusively owned and `bytes.len() <= buf_size`.
-        unsafe {
-            ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
-        }
-        Some(slot_idx)
-    }
-
-    /// Read immutable bytes from a bounce slot (for offline tests / loopback).
-    ///
-    /// # Safety
-    /// Caller must ensure no concurrent writer mutates `slot_idx`.
-    #[cfg(test)]
-    #[inline]
-    pub unsafe fn slot_bytes(&self, slot_idx: u32, len: usize) -> &[u8] {
-        debug_assert!(len <= self.inner.buf_size);
-        // SAFETY: caller guarantees valid initialized range.
-        unsafe { slice::from_raw_parts(self.slot_ptr(slot_idx), len) }
-    }
-
-    /// Mutable view of an exclusively owned bounce slot.
-    ///
-    /// # Safety
-    /// Caller must hold exclusive ownership of `slot_idx` (not posted to DMA).
-    /// Backing memory is accessed via `DmaRegion`'s raw `NonNull<u8>` `mmap`
-    /// pointer across disjoint lock-free slots.
-    #[inline]
-    #[allow(clippy::mut_from_ref)]
-    pub unsafe fn slot_bytes_mut(&self, slot_idx: u32, len: usize) -> &mut [u8] {
-        debug_assert!(len <= self.inner.buf_size);
-        // SAFETY: caller guarantees exclusive access to `slot_idx`.
-        unsafe { slice::from_raw_parts_mut(self.slot_mut_ptr(slot_idx), len) }
     }
 }
 
@@ -2513,7 +1930,7 @@ mod tests {
         },
         regs::MockBar,
     };
-    use ntcp_io::ChunkSlice;
+    use ntcp_io::{ChunkSlice, TxChunkSource};
 
     fn make_ipv4_tcp_hdr(total_pkt_len: usize) -> Vec<u8> {
         let mut hdr = vec![0u8; 54];

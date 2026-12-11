@@ -3,6 +3,7 @@ mod helpers;
 #[cfg(target_os = "linux")]
 pub mod mem;
 mod ring;
+pub mod slab;
 pub use calibration::{
     CalibrationError, ClockCalibration, ClockFit, MAX_CALIBRATION_WINDOW, bracketed_reading,
 };

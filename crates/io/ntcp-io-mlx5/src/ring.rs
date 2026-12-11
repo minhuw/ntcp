@@ -35,18 +35,24 @@ use crate::{
 use crate::cqe::MLX5_CQE_INIT_OP_OWN;
 use ntcp_io::{
     FreeIndexRing, RX_BURST_MAX, RxFrame, RxFrameVtable, TcpSegmentationError, TransmitError,
-    TxChunk, TxChunkSource, TxChunkVtable, TxOutcome, mem::AlignedRegion,
+    TxChunk, TxOutcome,
+    mem::AlignedRegion,
+    slab::{FixedRxSlab, SlabMemory, TxBounceSlab, TxChunkDmaRef, TxChunkSlab},
 };
 #[cfg(any(feature = "native", test))]
-use ntcp_io::mem::HugepagePolicy;
+use ntcp_io::{
+    mem::HugepagePolicy,
+    slab::{RxSlabVtable, TxChunkSlabVtable},
+};
+#[cfg(any(feature = "native", test))]
+use std::io;
 use std::{
     num::NonZeroU16,
+    ops::Deref,
     ptr::{self, NonNull},
     slice,
     sync::atomic::{AtomicU32, AtomicUsize, Ordering, fence},
 };
-#[cfg(any(feature = "native", test))]
-use std::{io, sync::atomic::AtomicU64};
 
 // ---------------------------------------------------------------------------
 // 1. Completion Queue Ring (`CqRing`)
@@ -194,73 +200,71 @@ impl CqRing {
 // 2. Regular RX Pool & Cyclic Regular RQ (`RegularRxPool`, `RegularRqRing`)
 // ---------------------------------------------------------------------------
 
-struct RegularRxPoolInner {
+/// MR-backed aligned region pairing an [`AlignedRegion`] with an atomic `lkey`
+/// populated after `ibv_reg_mr` registers the memory.
+#[derive(Debug)]
+pub struct MrRegion {
     region: AlignedRegion,
     lkey: AtomicU32,
-    slot_size: u32,
-    num_slots: u32,
-    free_slots: FreeIndexRing,
-    outstanding_frames: AtomicUsize,
-    pool_refs: AtomicUsize,
 }
 
-impl RegularRxPoolInner {
+impl MrRegion {
+    #[cfg(any(feature = "native", test))]
+    pub fn allocate(bytes: usize, lkey: u32, policy: HugepagePolicy) -> io::Result<Self> {
+        Ok(Self {
+            region: AlignedRegion::allocate(bytes, policy)?,
+            lkey: AtomicU32::new(lkey),
+        })
+    }
+
+    #[cfg(feature = "native")]
     #[inline]
-    fn slot_ptr(&self, slot_idx: u32) -> *mut u8 {
-        debug_assert!(slot_idx < self.num_slots);
-        // SAFETY: `slot_idx * slot_size < region.len()`.
-        unsafe {
-            self.region
-                .as_mut_ptr()
-                .add((slot_idx as usize) * (self.slot_size as usize))
-        }
+    pub fn region(&self) -> &AlignedRegion {
+        &self.region
     }
 
     #[inline]
-    unsafe fn release_ref(ptr: *mut Self) {
-        // SAFETY: caller transfers one reference counted in `pool_refs`.
-        if unsafe { (*ptr).pool_refs.fetch_sub(1, Ordering::Release) } == 1 {
-            fence(Ordering::Acquire);
-            // SAFETY: last reference dropped; reconstruct Box and unmap region.
-            drop(unsafe { Box::from_raw(ptr) });
-        }
+    pub fn lkey(&self) -> u32 {
+        self.lkey.load(Ordering::Acquire)
+    }
+
+    #[cfg(any(feature = "native", test))]
+    #[inline]
+    pub fn set_lkey(&self, lkey: u32) {
+        self.lkey.store(lkey, Ordering::Release);
     }
 }
 
-/// Vtable used by [`RxFrame`]s borrowed from a [`RegularRxPool`].
-/// `context` is `*mut RegularRxPoolInner`; `token` is `slot_idx as usize`.
-pub static REGULAR_RX_FRAME_VTABLE: RxFrameVtable = RxFrameVtable {
-    release: release_regular_rx_frame,
-};
+impl SlabMemory for MrRegion {
+    #[inline]
+    fn as_mut_ptr(&self) -> *mut u8 {
+        self.region.as_mut_ptr()
+    }
 
-// SAFETY (caller): `context` is a live `RegularRxPoolInner` reference minted
-// by `RegularRxPool::into_rx_frame`, and `token` is its exclusively owned slot.
-unsafe fn release_regular_rx_frame(context: *mut (), token: usize) {
-    let inner_ptr = context.cast::<RegularRxPoolInner>();
-    // SAFETY: `pool_refs >= 1` until `release_ref` below.
-    let inner = unsafe { &*inner_ptr };
-    let pushed = inner.free_slots.try_push(token as u32);
-    debug_assert!(pushed, "RegularRxPool free ring overflow on frame release");
-    inner.outstanding_frames.fetch_sub(1, Ordering::Relaxed);
-    // SAFETY: releases this frame's reference on the backing slab.
-    unsafe { RegularRxPoolInner::release_ref(inner_ptr) };
+    #[inline]
+    fn len(&self) -> usize {
+        self.region.len()
+    }
 }
 
-/// Fixed-slot RX buffer slab with lock-free single-frame exact return.
-///
-/// Dropping a borrowed [`RxFrame`] immediately returns its exact slot to the
-/// lock-free free stack from any thread, even after the [`RegularRqRing`] and
-/// [`RegularRxPool`] handle have been dropped.
-pub struct RegularRxPool {
-    inner: NonNull<RegularRxPoolInner>,
-}
+/// Static vtable used by [`RxFrame`]s borrowed from a [`RegularRxPool`].
+#[cfg(any(feature = "native", test))]
+pub static REGULAR_RX_FRAME_VTABLE: RxSlabVtable<MrRegion> = RxSlabVtable::new();
 
-// SAFETY: `RegularRxPoolInner` is fully synchronized via atomics / lock-free ring.
-unsafe impl Send for RegularRxPool {}
-unsafe impl Sync for RegularRxPool {}
+/// Fixed-slot RX buffer slab backed by [`FixedRxSlab<MrRegion>`].
+#[derive(Clone, Debug)]
+pub struct RegularRxPool(FixedRxSlab<MrRegion>);
+
+impl Deref for RegularRxPool {
+    type Target = FixedRxSlab<MrRegion>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
 
 impl RegularRxPool {
-    /// Allocate a fixed-slot RX buffer slab (`num_slots * slot_size` bytes).
     #[cfg(any(feature = "native", test))]
     pub fn new(
         num_slots: u32,
@@ -268,141 +272,35 @@ impl RegularRxPool {
         lkey: u32,
         policy: HugepagePolicy,
     ) -> io::Result<Self> {
-        if num_slots == 0 || slot_size < 64 || !slot_size.is_multiple_of(64) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid RegularRxPool geometry",
-            ));
-        }
-        let total_bytes = (num_slots as usize)
-            .checked_mul(slot_size as usize)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "RX slab overflow"))?;
-        let region = AlignedRegion::allocate(total_bytes, policy)?;
-        let free_slots = FreeIndexRing::new(num_slots as usize);
-        free_slots.populate_range(num_slots);
-        let boxed = Box::new(RegularRxPoolInner {
-            region,
-            lkey: AtomicU32::new(lkey),
-            slot_size,
+        let total = FixedRxSlab::<MrRegion>::required_bytes(num_slots, slot_size)?;
+        let mr = MrRegion::allocate(total, lkey, policy)?;
+        Ok(Self(FixedRxSlab::from_memory(
+            mr,
             num_slots,
-            free_slots,
-            outstanding_frames: AtomicUsize::new(0),
-            pool_refs: AtomicUsize::new(1),
-        });
-        Ok(Self {
-            inner: NonNull::from(Box::leak(boxed)),
-        })
+            slot_size,
+            &REGULAR_RX_FRAME_VTABLE,
+        )?))
     }
 
-    /// Update the MR `lkey` after `ibv_reg_mr` registers [`Self::region`].
     #[cfg(feature = "native")]
     pub fn set_lkey(&self, lkey: u32) {
-        // SAFETY: `self` holds a live `pool_refs` reference; `lkey` is atomic.
-        unsafe {
-            self.inner.as_ref().lkey.store(lkey, Ordering::Release);
-        }
+        self.0.memory().set_lkey(lkey);
     }
 
     #[cfg(feature = "native")]
     #[inline]
     pub fn region(&self) -> &AlignedRegion {
-        // SAFETY: `self` holds a live `pool_refs` reference.
-        unsafe { &self.inner.as_ref().region }
+        self.0.memory().region()
     }
 
     #[inline]
     pub fn lkey(&self) -> u32 {
-        unsafe { self.inner.as_ref().lkey.load(Ordering::Acquire) }
-    }
-
-    #[inline]
-    pub fn slot_size(&self) -> u32 {
-        unsafe { self.inner.as_ref().slot_size }
-    }
-
-    #[inline]
-    pub fn num_slots(&self) -> u32 {
-        unsafe { self.inner.as_ref().num_slots }
-    }
-
-    #[inline]
-    pub fn outstanding_frames(&self) -> usize {
-        unsafe {
-            self.inner
-                .as_ref()
-                .outstanding_frames
-                .load(Ordering::Relaxed)
-        }
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub fn free_count(&self) -> usize {
-        unsafe { self.inner.as_ref().free_slots.approx_len() }
-    }
-
-    #[inline]
-    pub fn try_alloc_slot(&self) -> Option<u32> {
-        unsafe { self.inner.as_ref().free_slots.try_pop() }
-    }
-
-    #[inline]
-    pub fn release_slot(&self, slot_idx: u32) {
-        let inner = unsafe { self.inner.as_ref() };
-        let ok = inner.free_slots.try_push(slot_idx);
-        debug_assert!(ok, "RegularRxPool double-release of slot {slot_idx}");
+        self.0.memory().lkey()
     }
 
     #[inline]
     pub fn slot_addr(&self, slot_idx: u32) -> u64 {
-        let inner = unsafe { self.inner.as_ref() };
-        inner.slot_ptr(slot_idx) as usize as u64
-    }
-
-    /// Mutable byte slice for offline test hardware simulation.
-    ///
-    /// # Safety
-    /// Caller must guarantee exclusive access to `slot_idx`.
-    #[cfg(test)]
-    #[inline]
-    pub unsafe fn slot_bytes_mut(&mut self, slot_idx: u32, len: usize) -> &mut [u8] {
-        let inner = unsafe { self.inner.as_ref() };
-        debug_assert!(len <= inner.slot_size as usize);
-        unsafe { slice::from_raw_parts_mut(inner.slot_ptr(slot_idx), len) }
-    }
-
-    /// Promote a completed slot into an owned [`RxFrame`] backed directly by
-    /// this pool's DMA memory (zero copy).
-    ///
-    /// # Safety
-    /// Hardware must have finished writing `len` bytes to `slot_idx`, and
-    /// caller transfers exclusive ownership of `slot_idx` to the returned frame.
-    pub unsafe fn into_rx_frame(&self, slot_idx: u32, len: u32) -> RxFrame {
-        let inner = unsafe { self.inner.as_ref() };
-        debug_assert!(len <= inner.slot_size);
-        inner.pool_refs.fetch_add(1, Ordering::Relaxed);
-        inner.outstanding_frames.fetch_add(1, Ordering::Relaxed);
-        let data = NonNull::new(inner.slot_ptr(slot_idx)).expect("non-null mmap slot");
-        // SAFETY: `data..data + len` is initialized by NIC DMA and remains
-        // immutable until `REGULAR_RX_FRAME_VTABLE::release` returns `slot_idx`.
-        unsafe {
-            RxFrame::from_raw_parts(
-                data,
-                len,
-                inner.slot_size,
-                &REGULAR_RX_FRAME_VTABLE,
-                self.inner.as_ptr().cast(),
-                slot_idx as usize,
-            )
-        }
-    }
-}
-
-impl Drop for RegularRxPool {
-    fn drop(&mut self) {
-        // SAFETY: releases the pool handle's own reference; backing memory stays
-        // alive until all borrowed `RxFrame`s drop.
-        unsafe { RegularRxPoolInner::release_ref(self.inner.as_ptr()) };
+        self.0.slot_dma_addr(slot_idx)
     }
 }
 
@@ -1184,121 +1082,27 @@ impl Drop for MprqRing {
 // 4. Pre-Registered MR `Mlx5ChunkSource` & `TxBouncePool`
 // ---------------------------------------------------------------------------
 
+/// Static vtable identifying DMA-registered transmit chunks from [`Mlx5ChunkPool`].
 #[cfg(any(feature = "native", test))]
-static NEXT_SLAB_ID: AtomicU64 = AtomicU64::new(1);
+pub static MLX5_TX_CHUNK_VTABLE: TxChunkSlabVtable<MrRegion> = TxChunkSlabVtable::new();
 
-struct Mlx5ChunkPoolInner {
-    slab_id: u64,
-    region: AlignedRegion,
-    lkey: AtomicU32,
-    chunk_size: usize,
-    chunk_count: u32,
-    chunk_refs: Box<[AtomicU32]>,
-    free_chunks: FreeIndexRing,
-    pool_refs: AtomicUsize,
-}
+/// In-flight DMA reference to one [`Mlx5ChunkPool`] chunk.
+pub type Mlx5ChunkDmaRef = TxChunkDmaRef<MrRegion>;
 
-impl Mlx5ChunkPoolInner {
-    #[inline]
-    fn chunk_ptr(&self, chunk_idx: u32) -> *mut u8 {
-        debug_assert!(chunk_idx < self.chunk_count);
-        // SAFETY: `chunk_idx * chunk_size < region.len()`.
-        unsafe {
-            self.region
-                .as_mut_ptr()
-                .add((chunk_idx as usize) * self.chunk_size)
-        }
-    }
+/// Shared handle to a pre-registered MR TX chunk slab backed by [`TxChunkSlab<MrRegion>`].
+#[derive(Clone, Debug)]
+pub struct Mlx5ChunkPool(TxChunkSlab<MrRegion>);
+
+impl Deref for Mlx5ChunkPool {
+    type Target = TxChunkSlab<MrRegion>;
 
     #[inline]
-    fn release_chunk_ref(&self, chunk_idx: u32) {
-        let prev = self.chunk_refs[chunk_idx as usize].fetch_sub(1, Ordering::AcqRel);
-        debug_assert!(prev >= 1, "Mlx5ChunkPool chunk {chunk_idx} ref underflow");
-        if prev == 1 {
-            let ok = self.free_chunks.try_push(chunk_idx);
-            debug_assert!(ok, "Mlx5ChunkPool free_chunks overflow");
-        }
-    }
-
-    #[inline]
-    unsafe fn release_pool_ref(ptr: *mut Self) {
-        // SAFETY: caller transfers one reference counted in `pool_refs`.
-        if unsafe { (*ptr).pool_refs.fetch_sub(1, Ordering::Release) } == 1 {
-            fence(Ordering::Acquire);
-            // SAFETY: last reference dropped; reconstruct Box and unmap slab.
-            drop(unsafe { Box::from_raw(ptr) });
-        }
-    }
-}
-
-/// Vtable identifying DMA-registered transmit chunks allocated from
-/// [`Mlx5ChunkSource`]. `context` is `*mut Mlx5ChunkPoolInner`; `token` is
-/// `chunk_idx as usize`.
-pub static MLX5_TX_CHUNK_VTABLE: TxChunkVtable = TxChunkVtable {
-    release: release_mlx5_tx_chunk,
-};
-
-// SAFETY (caller): `context` is a live `Mlx5ChunkPoolInner` reference minted by
-// `Mlx5ChunkSource::allocate`, and `token` is the chunk index.
-unsafe fn release_mlx5_tx_chunk(context: *mut (), token: usize) {
-    let inner_ptr = context.cast::<Mlx5ChunkPoolInner>();
-    // SAFETY: `pool_refs >= 1` until `release_pool_ref` below.
-    let inner = unsafe { &*inner_ptr };
-    inner.release_chunk_ref(token as u32);
-    // SAFETY: releases the `TxChunk` owner's reference on the slab.
-    unsafe { Mlx5ChunkPoolInner::release_pool_ref(inner_ptr) };
-}
-
-/// In-flight DMA reference to one [`Mlx5ChunkPool`] chunk, held in the SQ
-/// shadow ring until TX CQ `wqe_counter` confirms hardware finished reading it.
-pub struct Mlx5ChunkDmaRef {
-    inner: NonNull<Mlx5ChunkPoolInner>,
-    chunk_idx: u32,
-}
-
-// SAFETY: `Mlx5ChunkPoolInner` is synchronized by atomics.
-unsafe impl Send for Mlx5ChunkDmaRef {}
-
-impl Drop for Mlx5ChunkDmaRef {
-    fn drop(&mut self) {
-        // SAFETY: this ref holds both a `chunk_refs[chunk_idx]` count and a
-        // `pool_refs` count minted in `Mlx5ChunkPool::retain_chunk_slice`.
-        unsafe {
-            self.inner.as_ref().release_chunk_ref(self.chunk_idx);
-            Mlx5ChunkPoolInner::release_pool_ref(self.inner.as_ptr());
-        }
-    }
-}
-
-/// Shared handle to a pre-registered MR TX chunk slab.
-pub struct Mlx5ChunkPool {
-    inner: NonNull<Mlx5ChunkPoolInner>,
-}
-
-// SAFETY: `Mlx5ChunkPoolInner` is thread-safe (`Send + Sync`).
-unsafe impl Send for Mlx5ChunkPool {}
-unsafe impl Sync for Mlx5ChunkPool {}
-
-impl Clone for Mlx5ChunkPool {
-    fn clone(&self) -> Self {
-        unsafe {
-            self.inner
-                .as_ref()
-                .pool_refs
-                .fetch_add(1, Ordering::Relaxed)
-        };
-        Self { inner: self.inner }
-    }
-}
-
-impl Drop for Mlx5ChunkPool {
-    fn drop(&mut self) {
-        unsafe { Mlx5ChunkPoolInner::release_pool_ref(self.inner.as_ptr()) };
+    fn deref(&self) -> &Self::Target {
+        &self.0
     }
 }
 
 impl Mlx5ChunkPool {
-    /// Allocate a pre-registered MR TX chunk slab (`chunk_count * chunk_size`).
     #[cfg(any(feature = "native", test))]
     pub fn new(
         chunk_count: u32,
@@ -1306,180 +1110,48 @@ impl Mlx5ChunkPool {
         lkey: u32,
         policy: HugepagePolicy,
     ) -> io::Result<Self> {
-        if chunk_count == 0
-            || chunk_size == 0
-            || !chunk_size.is_multiple_of(64)
-            || u32::try_from(chunk_size).is_err()
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid Mlx5ChunkPool geometry",
-            ));
-        }
-        let total_bytes = (chunk_count as usize)
-            .checked_mul(chunk_size)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "TX chunk slab overflow"))?;
-        let region = AlignedRegion::allocate(total_bytes, policy)?;
-        let free_chunks = FreeIndexRing::new(chunk_count as usize);
-        free_chunks.populate_range(chunk_count);
-        let chunk_refs = (0..chunk_count).map(|_| AtomicU32::new(0)).collect();
-        let boxed = Box::new(Mlx5ChunkPoolInner {
-            slab_id: NEXT_SLAB_ID.fetch_add(1, Ordering::Relaxed),
-            region,
-            lkey: AtomicU32::new(lkey),
-            chunk_size,
+        let total = TxChunkSlab::<MrRegion>::required_bytes(chunk_count, chunk_size)?;
+        let mr = MrRegion::allocate(total, lkey, policy)?;
+        Ok(Self(TxChunkSlab::from_memory(
+            mr,
             chunk_count,
-            chunk_refs,
-            free_chunks,
-            pool_refs: AtomicUsize::new(1),
-        });
-        Ok(Self {
-            inner: NonNull::from(Box::leak(boxed)),
-        })
+            chunk_size,
+            &MLX5_TX_CHUNK_VTABLE,
+        )?))
     }
 
     #[cfg(any(feature = "native", test))]
     pub fn set_lkey(&self, lkey: u32) {
-        unsafe { self.inner.as_ref().lkey.store(lkey, Ordering::Release) };
+        self.0.memory().set_lkey(lkey);
     }
 
     #[cfg(feature = "native")]
     #[inline]
     pub fn region(&self) -> &AlignedRegion {
-        unsafe { &self.inner.as_ref().region }
+        self.0.memory().region()
     }
 
     #[cfg(test)]
     #[inline]
     pub fn lkey(&self) -> u32 {
-        unsafe { self.inner.as_ref().lkey.load(Ordering::Acquire) }
+        self.0.memory().lkey()
     }
 
-    #[inline]
-    pub fn chunk_size(&self) -> usize {
-        unsafe { self.inner.as_ref().chunk_size }
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub fn free_count(&self) -> usize {
-        unsafe { self.inner.as_ref().free_chunks.approx_len() }
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub fn chunk_refcnt(&self, chunk_idx: u32) -> u32 {
-        unsafe { self.inner.as_ref().chunk_refs[chunk_idx as usize].load(Ordering::Acquire) }
-    }
-
-    /// Create a [`TxChunkSource`] backed by this MR slab.
-    pub fn source(&self) -> Mlx5ChunkSource {
-        Mlx5ChunkSource { pool: self.clone() }
-    }
-
-    /// Copy one or more slices into a free pre-registered MR chunk (for large
-    /// bounce or unregistered TSO aggregates up to [`Self::chunk_size`]) and
-    /// return `(dma_addr, lkey, total_len, dma_ref)`.
+    /// Copy `slices` into a free pre-registered MR chunk and return `(dma_addr, lkey, total_len, dma_ref)`.
     pub fn copy_slices_in(&self, slices: &[&[u8]]) -> Option<(u64, u32, u32, Mlx5ChunkDmaRef)> {
-        let total = slices
-            .iter()
-            .try_fold(0usize, |acc, s| acc.checked_add(s.len()))?;
-        let inner = unsafe { self.inner.as_ref() };
-        if total == 0 || total > inner.chunk_size {
-            return None;
-        }
-        let chunk_idx = inner.free_chunks.try_pop()?;
-        let prev = inner.chunk_refs[chunk_idx as usize].swap(1, Ordering::Release);
-        debug_assert_eq!(prev, 0, "popped Mlx5Chunk {chunk_idx} had nonzero refs");
-        inner.pool_refs.fetch_add(1, Ordering::Relaxed);
-        let base = inner.chunk_ptr(chunk_idx);
-        let mut off = 0usize;
-        for s in slices {
-            if !s.is_empty() {
-                // SAFETY: `off + s.len() <= total <= inner.chunk_size`, uniquely owned.
-                unsafe { ptr::copy_nonoverlapping(s.as_ptr(), base.add(off), s.len()) };
-                off += s.len();
-            }
-        }
-        Some((
-            base as usize as u64,
-            inner.lkey.load(Ordering::Acquire),
-            total as u32,
-            Mlx5ChunkDmaRef {
-                inner: self.inner,
-                chunk_idx,
-            },
-        ))
+        let (addr, total, dma_ref) = self.0.copy_slices_in(slices)?;
+        Some((addr, self.0.memory().lkey(), total as u32, dma_ref))
     }
 
-    /// If `chunk` belongs to this slab, pin it for DMA and return
-    /// `(dma_addr, lkey, dma_ref)` for the slice `offset..offset + len`.
+    /// Pin `chunk` for DMA and return `(dma_addr, lkey, dma_ref)` for `offset..offset + len`.
     pub fn retain_chunk_slice(
         &self,
         chunk: &TxChunk,
         offset: usize,
         len: usize,
     ) -> Option<(u64, u32, Mlx5ChunkDmaRef)> {
-        if !ptr::eq(chunk.vtable(), &MLX5_TX_CHUNK_VTABLE) {
-            return None;
-        }
-        let chunk_inner = chunk.context().cast::<Mlx5ChunkPoolInner>();
-        let my_inner = unsafe { self.inner.as_ref() };
-        if !ptr::eq(chunk_inner, self.inner.as_ptr()) {
-            // Confirm slab identity mismatch cleanly.
-            let other_id = unsafe { (*chunk_inner).slab_id };
-            if other_id != my_inner.slab_id {
-                return None;
-            }
-        }
-        if offset.checked_add(len)? > chunk.len() {
-            return None;
-        }
-        let chunk_idx = chunk.token() as u32;
-        let prev = my_inner.chunk_refs[chunk_idx as usize].fetch_add(1, Ordering::Relaxed);
-        debug_assert!(prev >= 1, "live TxChunk must have refcnt >= 1");
-        my_inner.pool_refs.fetch_add(1, Ordering::Relaxed);
-        let addr = (chunk.as_ptr() as usize + offset) as u64;
-        Some((
-            addr,
-            my_inner.lkey.load(Ordering::Acquire),
-            Mlx5ChunkDmaRef {
-                inner: self.inner,
-                chunk_idx,
-            },
-        ))
-    }
-}
-
-/// [`ntcp_io::TxChunkSource`] backed by a pre-registered ConnectX MR slab.
-pub struct Mlx5ChunkSource {
-    pool: Mlx5ChunkPool,
-}
-
-impl TxChunkSource for Mlx5ChunkSource {
-    fn chunk_size(&self) -> usize {
-        self.pool.chunk_size()
-    }
-
-    fn allocate(&mut self) -> Option<TxChunk> {
-        let inner = unsafe { self.pool.inner.as_ref() };
-        let chunk_idx = inner.free_chunks.try_pop()?;
-        let prev = inner.chunk_refs[chunk_idx as usize].swap(1, Ordering::Release);
-        debug_assert_eq!(prev, 0, "popped Mlx5Chunk {chunk_idx} had nonzero refs");
-        inner.pool_refs.fetch_add(1, Ordering::Relaxed);
-        let data = NonNull::new(inner.chunk_ptr(chunk_idx))?;
-        // SAFETY: `data..data + chunk_size` is uniquely owned by this chunk
-        // until filled ranges are handed to SQ SGEs; `MLX5_TX_CHUNK_VTABLE`
-        // releases the owner's share once from any thread.
-        Some(unsafe {
-            TxChunk::from_raw_parts(
-                data,
-                inner.chunk_size as u32,
-                &MLX5_TX_CHUNK_VTABLE,
-                self.pool.inner.as_ptr().cast(),
-                chunk_idx as usize,
-            )
-        })
+        let (addr, dma_ref) = self.0.retain_chunk_slice(chunk, offset, len)?;
+        Some((addr, self.0.memory().lkey(), dma_ref))
     }
 }
 
@@ -1487,76 +1159,19 @@ impl TxChunkSource for Mlx5ChunkSource {
 // Pre-Registered TX Bounce Slab (`TxBouncePool`)
 // ---------------------------------------------------------------------------
 
-struct TxBouncePoolInner {
-    region: AlignedRegion,
-    lkey: AtomicU32,
-    buf_size: usize,
-    buf_count: u32,
-    free_bufs: FreeIndexRing,
-    pool_refs: AtomicUsize,
-}
+/// Owned reference to one allocated TX bounce buffer, recycled on drop.
+pub type TxBounceLease = ntcp_io::slab::TxBounceLease<MrRegion>;
 
-impl TxBouncePoolInner {
-    #[inline]
-    fn buf_ptr(&self, idx: u32) -> *mut u8 {
-        debug_assert!(idx < self.buf_count);
-        unsafe { self.region.as_mut_ptr().add((idx as usize) * self.buf_size) }
-    }
+/// Pre-registered MR bounce slab backed by [`TxBounceSlab<MrRegion>`].
+#[derive(Clone, Debug)]
+pub struct TxBouncePool(TxBounceSlab<MrRegion>);
+
+impl Deref for TxBouncePool {
+    type Target = TxBounceSlab<MrRegion>;
 
     #[inline]
-    unsafe fn release_pool_ref(ptr: *mut Self) {
-        if unsafe { (*ptr).pool_refs.fetch_sub(1, Ordering::Release) } == 1 {
-            fence(Ordering::Acquire);
-            drop(unsafe { Box::from_raw(ptr) });
-        }
-    }
-}
-
-/// Owned reference to one allocated TX bounce buffer, automatically recycled
-/// when dropped on TX CQ completion.
-pub struct TxBounceLease {
-    inner: NonNull<TxBouncePoolInner>,
-    buf_idx: u32,
-}
-
-// SAFETY: `TxBouncePoolInner` is thread-safe.
-unsafe impl Send for TxBounceLease {}
-
-impl Drop for TxBounceLease {
-    fn drop(&mut self) {
-        unsafe {
-            let ok = self.inner.as_ref().free_bufs.try_push(self.buf_idx);
-            debug_assert!(ok, "TxBouncePool overflow on release");
-            TxBouncePoolInner::release_pool_ref(self.inner.as_ptr());
-        }
-    }
-}
-
-/// Pre-registered MR bounce slab for caller `&[u8]` frames exceeding
-/// `tx_inline_max` (or unregistered payload fallback).
-pub struct TxBouncePool {
-    inner: NonNull<TxBouncePoolInner>,
-}
-
-// SAFETY: `TxBouncePoolInner` is synchronized via lock-free `FreeIndexRing` and atomics.
-unsafe impl Send for TxBouncePool {}
-unsafe impl Sync for TxBouncePool {}
-
-impl Clone for TxBouncePool {
-    fn clone(&self) -> Self {
-        unsafe {
-            self.inner
-                .as_ref()
-                .pool_refs
-                .fetch_add(1, Ordering::Relaxed)
-        };
-        Self { inner: self.inner }
-    }
-}
-
-impl Drop for TxBouncePool {
-    fn drop(&mut self) {
-        unsafe { TxBouncePoolInner::release_pool_ref(self.inner.as_ptr()) };
+    fn deref(&self) -> &Self::Target {
+        &self.0
     }
 }
 
@@ -1568,75 +1183,26 @@ impl TxBouncePool {
         lkey: u32,
         policy: HugepagePolicy,
     ) -> io::Result<Self> {
-        if buf_count == 0 || buf_size < 64 || !buf_size.is_multiple_of(64) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid TxBouncePool geometry",
-            ));
-        }
-        let total = (buf_count as usize).checked_mul(buf_size).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidInput, "TX bounce slab overflow")
-        })?;
-        let region = AlignedRegion::allocate(total, policy)?;
-        let free_bufs = FreeIndexRing::new(buf_count as usize);
-        free_bufs.populate_range(buf_count);
-        let boxed = Box::new(TxBouncePoolInner {
-            region,
-            lkey: AtomicU32::new(lkey),
-            buf_size,
-            buf_count,
-            free_bufs,
-            pool_refs: AtomicUsize::new(1),
-        });
-        Ok(Self {
-            inner: NonNull::from(Box::leak(boxed)),
-        })
+        let total = TxBounceSlab::<MrRegion>::required_bytes(buf_count, buf_size)?;
+        let mr = MrRegion::allocate(total, lkey, policy)?;
+        Ok(Self(TxBounceSlab::from_memory(mr, buf_count, buf_size)?))
     }
 
     #[cfg(feature = "native")]
     pub fn set_lkey(&self, lkey: u32) {
-        unsafe { self.inner.as_ref().lkey.store(lkey, Ordering::Release) };
+        self.0.memory().set_lkey(lkey);
     }
 
     #[cfg(feature = "native")]
     #[inline]
     pub fn region(&self) -> &AlignedRegion {
-        unsafe { &self.inner.as_ref().region }
-    }
-
-    #[inline]
-    pub fn buf_size(&self) -> usize {
-        unsafe { self.inner.as_ref().buf_size }
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub fn free_count(&self) -> usize {
-        unsafe { self.inner.as_ref().free_bufs.approx_len() }
+        self.0.memory().region()
     }
 
     /// Copy `bytes` into a free bounce buffer and return `(dma_addr, lkey, len, lease)`.
     pub fn copy_in(&self, bytes: &[u8]) -> Option<(u64, u32, u32, TxBounceLease)> {
-        let inner = unsafe { self.inner.as_ref() };
-        if bytes.len() > inner.buf_size {
-            return None;
-        }
-        let buf_idx = inner.free_bufs.try_pop()?;
-        inner.pool_refs.fetch_add(1, Ordering::Relaxed);
-        let ptr = inner.buf_ptr(buf_idx);
-        // SAFETY: `buf_idx` is exclusively owned by this lease and `bytes.len() <= buf_size`.
-        unsafe {
-            ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
-        }
-        Some((
-            ptr as usize as u64,
-            inner.lkey.load(Ordering::Acquire),
-            bytes.len() as u32,
-            TxBounceLease {
-                inner: self.inner,
-                buf_idx,
-            },
-        ))
+        let (addr, len, lease) = self.0.copy_in_lease(bytes)?;
+        Some((addr, self.0.memory().lkey(), len as u32, lease))
     }
 }
 
@@ -2887,6 +2453,7 @@ impl SqRing {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ntcp_io::TxChunkSource;
     use crate::{
         cqe::{
             Cqe64, MLX5_CQE_FORMAT_COMPRESSED, MLX5_CQE_L2_OK, MLX5_CQE_L3_OK, MLX5_CQE_L4_OK,

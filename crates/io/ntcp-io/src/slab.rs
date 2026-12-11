@@ -1,0 +1,687 @@
+//! Generic lock-free DMA/MR slab pools shared by native NIC drivers (`iavf`, `mlx5`).
+//!
+//! Three slab shapes share one [`SlabCore<M>`] backing layout:
+//! - [`FixedRxSlab<M>`]: fixed-slot RX buffer slab promoting completed DMA slots
+//!   directly into zero-copy [`RxFrame`]s with lock-free cross-thread return.
+//! - [`TxChunkSlab<M>`]: pre-registered TX chunk slab backing [`TxChunkSource`],
+//!   per-chunk DMA reference pinning ([`TxChunkDmaRef<M>`]), and contiguous copy-in.
+//! - [`TxBounceSlab<M>`]: fixed-slot TX bounce slab supporting raw slot indices
+//!   and RAII leases ([`TxBounceLease<M>`]).
+
+use crate::{FreeIndexRing, RxFrame, RxFrameVtable, TxChunk, TxChunkSource, TxChunkVtable};
+use std::{
+    fmt, io,
+    marker::PhantomData,
+    ptr::{self, NonNull},
+    slice,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
+    },
+};
+
+/// Backing DMA/MR memory region owned by a lock-free slab pool.
+pub trait SlabMemory: Send + Sync + 'static {
+    fn as_mut_ptr(&self) -> *mut u8;
+    fn len(&self) -> usize;
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Base DMA address of byte offset `0` (defaults to virtual address for MRs;
+    /// VFIO IOVA regions override to return their programmed IOVA).
+    #[inline]
+    fn dma_base(&self) -> u64 {
+        self.as_mut_ptr() as usize as u64
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl SlabMemory for crate::mem::AlignedRegion {
+    #[inline]
+    fn as_mut_ptr(&self) -> *mut u8 {
+        Self::as_mut_ptr(self)
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        Self::len(self)
+    }
+}
+
+/// Shared fixed-slot backing storage for all three slab pool types.
+struct SlabCore<M: SlabMemory> {
+    memory: M,
+    slot_size: usize,
+    slot_count: u32,
+    free_slots: FreeIndexRing,
+}
+
+impl<M: SlabMemory> SlabCore<M> {
+    fn required_bytes(slot_count: u32, slot_size: usize, label: &str) -> io::Result<usize> {
+        if slot_count == 0
+            || slot_size < 64
+            || !slot_size.is_multiple_of(64)
+            || u32::try_from(slot_size).is_err()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "{label} requires count > 0 and 64-byte-aligned size in 64..=u32::MAX"
+                ),
+            ));
+        }
+        (slot_count as usize)
+            .checked_mul(slot_size)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("{label} overflow")))
+    }
+
+    fn new(memory: M, slot_count: u32, slot_size: usize, label: &str) -> io::Result<Self> {
+        let required = Self::required_bytes(slot_count, slot_size, label)?;
+        if memory.len() < required {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{label} memory too small: len={} < required={required}", memory.len()),
+            ));
+        }
+        if memory.dma_base().checked_add(required as u64).is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{label} DMA address range overflow"),
+            ));
+        }
+        let free_slots = FreeIndexRing::new(slot_count as usize);
+        free_slots.populate_range(slot_count);
+        Ok(Self {
+            memory,
+            slot_size,
+            slot_count,
+            free_slots,
+        })
+    }
+
+    #[inline]
+    fn slot_mut_ptr(&self, idx: u32) -> *mut u8 {
+        debug_assert!(idx < self.slot_count);
+        // SAFETY: `idx * slot_size < memory.len()` validated in `Self::new`.
+        unsafe { self.memory.as_mut_ptr().add((idx as usize) * self.slot_size) }
+    }
+
+    #[inline]
+    fn slot_dma_addr(&self, idx: u32) -> u64 {
+        debug_assert!(idx < self.slot_count);
+        self.memory.dma_base() + (idx as u64) * (self.slot_size as u64)
+    }
+
+    #[inline]
+    fn dma_addr_at(&self, idx: u32, offset: usize) -> Option<u64> {
+        if idx >= self.slot_count || offset >= self.slot_size {
+            return None;
+        }
+        let byte_off = (idx as u64)
+            .checked_mul(self.slot_size as u64)?
+            .checked_add(offset as u64)?;
+        self.memory.dma_base().checked_add(byte_off)
+    }
+
+    #[inline]
+    fn release(&self, idx: u32, label: &str) {
+        debug_assert!(idx < self.slot_count);
+        let ok = self.free_slots.try_push(idx);
+        debug_assert!(ok, "{label} double-release or overflow of slot {idx}");
+    }
+
+    #[inline]
+    unsafe fn slot_bytes(&self, idx: u32, len: usize) -> &[u8] {
+        debug_assert!(len <= self.slot_size);
+        unsafe { slice::from_raw_parts(self.slot_mut_ptr(idx).cast_const(), len) }
+    }
+
+    #[inline]
+    #[allow(clippy::mut_from_ref)]
+    unsafe fn slot_bytes_mut(&self, idx: u32, len: usize) -> &mut [u8] {
+        debug_assert!(len <= self.slot_size);
+        unsafe { slice::from_raw_parts_mut(self.slot_mut_ptr(idx), len) }
+    }
+}
+
+// ============================================================================
+// 1. Fixed-Slot RX Slab (`FixedRxSlab<M>`)
+// ============================================================================
+
+struct FixedRxSlabInner<M: SlabMemory> {
+    core: SlabCore<M>,
+    outstanding_frames: AtomicUsize,
+    vtable: &'static RxFrameVtable,
+}
+
+// SAFETY: `context` is an `Arc::into_raw` pointer to `FixedRxSlabInner<M>`.
+unsafe fn release_fixed_rx_frame<M: SlabMemory>(context: *mut (), token: usize) {
+    let inner = unsafe { Arc::from_raw(context.cast::<FixedRxSlabInner<M>>()) };
+    inner.core.release(token as u32, "FixedRxSlab");
+    inner.outstanding_frames.fetch_sub(1, Ordering::Relaxed);
+}
+
+/// Type-safe static [`RxFrameVtable`] for a [`FixedRxSlab<M>`].
+pub struct RxSlabVtable<M: SlabMemory> {
+    raw: RxFrameVtable,
+    _marker: PhantomData<fn() -> M>,
+}
+
+impl<M: SlabMemory> RxSlabVtable<M> {
+    pub const fn new() -> Self {
+        Self {
+            raw: RxFrameVtable {
+                release: release_fixed_rx_frame::<M>,
+            },
+            _marker: PhantomData,
+        }
+    }
+}
+
+impl<M: SlabMemory> Default for RxSlabVtable<M> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Fixed-slot DMA/MR RX buffer slab with lock-free cross-thread [`RxFrame`] return.
+pub struct FixedRxSlab<M: SlabMemory> {
+    inner: Arc<FixedRxSlabInner<M>>,
+}
+
+impl<M: SlabMemory> Clone for FixedRxSlab<M> {
+    fn clone(&self) -> Self {
+        Self { inner: Arc::clone(&self.inner) }
+    }
+}
+
+impl<M: SlabMemory> fmt::Debug for FixedRxSlab<M> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FixedRxSlab")
+            .field("dma_base", &format_args!("{:#x}", self.inner.core.memory.dma_base()))
+            .field("num_slots", &self.num_slots())
+            .field("slot_size", &self.slot_size())
+            .field("free", &self.free_count())
+            .field("outstanding_frames", &self.outstanding_frames())
+            .finish()
+    }
+}
+
+impl<M: SlabMemory> FixedRxSlab<M> {
+    pub fn required_bytes(num_slots: u32, slot_size: u32) -> io::Result<usize> {
+        SlabCore::<M>::required_bytes(num_slots, slot_size as usize, "FixedRxSlab")
+    }
+
+    pub fn from_memory(
+        memory: M,
+        num_slots: u32,
+        slot_size: u32,
+        vtable: &'static RxSlabVtable<M>,
+    ) -> io::Result<Self> {
+        let core = SlabCore::new(memory, num_slots, slot_size as usize, "FixedRxSlab")?;
+        Ok(Self {
+            inner: Arc::new(FixedRxSlabInner {
+                core,
+                outstanding_frames: AtomicUsize::new(0),
+                vtable: &vtable.raw,
+            }),
+        })
+    }
+
+    #[inline] pub fn memory(&self) -> &M { &self.inner.core.memory }
+    #[inline] pub fn slot_size(&self) -> u32 { self.inner.core.slot_size as u32 }
+    #[inline] pub fn num_slots(&self) -> u32 { self.inner.core.slot_count }
+    #[inline] pub fn free_count(&self) -> usize { self.inner.core.free_slots.approx_len() }
+    #[inline] pub fn outstanding_frames(&self) -> usize { self.inner.outstanding_frames.load(Ordering::Relaxed) }
+    #[inline] pub fn try_alloc_slot(&self) -> Option<u32> { self.inner.core.free_slots.try_pop() }
+    #[inline] pub fn release_slot(&self, slot_idx: u32) { self.inner.core.release(slot_idx, "FixedRxSlab"); }
+    #[inline] pub fn slot_dma_addr(&self, slot_idx: u32) -> u64 { self.inner.core.slot_dma_addr(slot_idx) }
+    #[inline] pub fn slot_ptr(&self, slot_idx: u32) -> *const u8 { self.inner.core.slot_mut_ptr(slot_idx).cast_const() }
+    #[inline] pub fn slot_mut_ptr(&self, slot_idx: u32) -> *mut u8 { self.inner.core.slot_mut_ptr(slot_idx) }
+
+    /// # Safety
+    /// Caller must exclusively own `slot_idx` with `len` initialized bytes.
+    #[inline]
+    pub unsafe fn slot_bytes(&self, slot_idx: u32, len: usize) -> &[u8] {
+        unsafe { self.inner.core.slot_bytes(slot_idx, len) }
+    }
+
+    /// # Safety
+    /// Caller must guarantee exclusive mutable access to `slot_idx`.
+    #[inline]
+    #[allow(clippy::mut_from_ref)]
+    pub unsafe fn slot_bytes_mut(&self, slot_idx: u32, len: usize) -> &mut [u8] {
+        unsafe { self.inner.core.slot_bytes_mut(slot_idx, len) }
+    }
+
+    /// Promote a completed DMA slot into an owned zero-copy [`RxFrame`].
+    ///
+    /// # Safety
+    /// Hardware must have finished writing `len` bytes into `slot_idx`, and
+    /// caller transfers exclusive ownership of `slot_idx` to the returned frame.
+    pub unsafe fn into_rx_frame(&self, slot_idx: u32, len: u32) -> RxFrame {
+        debug_assert!(slot_idx < self.inner.core.slot_count && len <= self.slot_size());
+        self.inner.outstanding_frames.fetch_add(1, Ordering::Relaxed);
+        let data = NonNull::new(self.slot_mut_ptr(slot_idx)).expect("non-null RX slab slot");
+        let ctx = Arc::into_raw(Arc::clone(&self.inner)).cast_mut().cast();
+        unsafe {
+            RxFrame::from_raw_parts(
+                data,
+                len,
+                self.slot_size(),
+                self.inner.vtable,
+                ctx,
+                slot_idx as usize,
+            )
+        }
+    }
+}
+
+// ============================================================================
+// 2. Pre-Registered TX Chunk Slab (`TxChunkSlab<M>`)
+// ============================================================================
+
+static NEXT_TX_CHUNK_SLAB_ID: AtomicU64 = AtomicU64::new(1);
+
+struct TxChunkSlabInner<M: SlabMemory> {
+    slab_id: u64,
+    core: SlabCore<M>,
+    chunk_refs: Box<[AtomicU32]>,
+    vtable: &'static TxChunkVtable,
+}
+
+impl<M: SlabMemory> TxChunkSlabInner<M> {
+    #[inline]
+    fn release_chunk_ref(&self, chunk_idx: u32) {
+        let prev = self.chunk_refs[chunk_idx as usize].fetch_sub(1, Ordering::AcqRel);
+        debug_assert!(prev >= 1, "TxChunkSlab chunk {chunk_idx} ref underflow");
+        if prev == 1 {
+            self.core.release(chunk_idx, "TxChunkSlab");
+        }
+    }
+}
+
+// SAFETY: `context` is a live `Arc<TxChunkSlabInner<M>>` raw pointer.
+unsafe fn release_tx_chunk<M: SlabMemory>(context: *mut (), token: usize) {
+    let inner = unsafe { Arc::from_raw(context.cast::<TxChunkSlabInner<M>>()) };
+    inner.release_chunk_ref(token as u32);
+}
+
+/// Type-safe static [`TxChunkVtable`] for a [`TxChunkSlab<M>`].
+pub struct TxChunkSlabVtable<M: SlabMemory> {
+    raw: TxChunkVtable,
+    _marker: PhantomData<fn() -> M>,
+}
+
+impl<M: SlabMemory> TxChunkSlabVtable<M> {
+    pub const fn new() -> Self {
+        Self {
+            raw: TxChunkVtable {
+                release: release_tx_chunk::<M>,
+            },
+            _marker: PhantomData,
+        }
+    }
+}
+
+impl<M: SlabMemory> Default for TxChunkSlabVtable<M> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// In-flight DMA reference pinning one chunk in [`TxChunkSlab<M>`].
+pub struct TxChunkDmaRef<M: SlabMemory> {
+    inner: Arc<TxChunkSlabInner<M>>,
+    chunk_idx: u32,
+}
+
+impl<M: SlabMemory> fmt::Debug for TxChunkDmaRef<M> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TxChunkDmaRef")
+            .field("slab_id", &self.inner.slab_id)
+            .field("chunk_idx", &self.chunk_idx)
+            .finish()
+    }
+}
+
+impl<M: SlabMemory> Drop for TxChunkDmaRef<M> {
+    fn drop(&mut self) {
+        self.inner.release_chunk_ref(self.chunk_idx);
+    }
+}
+
+/// Shared handle to a pre-registered DMA/MR TX chunk slab.
+pub struct TxChunkSlab<M: SlabMemory> {
+    inner: Arc<TxChunkSlabInner<M>>,
+}
+
+impl<M: SlabMemory> Clone for TxChunkSlab<M> {
+    fn clone(&self) -> Self {
+        Self { inner: Arc::clone(&self.inner) }
+    }
+}
+
+impl<M: SlabMemory> fmt::Debug for TxChunkSlab<M> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TxChunkSlab")
+            .field("slab_id", &self.inner.slab_id)
+            .field("dma_base", &format_args!("{:#x}", self.inner.core.memory.dma_base()))
+            .field("chunk_count", &self.chunk_count())
+            .field("chunk_size", &self.chunk_size())
+            .field("free", &self.free_count())
+            .finish()
+    }
+}
+
+impl<M: SlabMemory> TxChunkSlab<M> {
+    pub fn required_bytes(chunk_count: u32, chunk_size: usize) -> io::Result<usize> {
+        SlabCore::<M>::required_bytes(chunk_count, chunk_size, "TxChunkSlab")
+    }
+
+    pub fn from_memory(
+        memory: M,
+        chunk_count: u32,
+        chunk_size: usize,
+        vtable: &'static TxChunkSlabVtable<M>,
+    ) -> io::Result<Self> {
+        let core = SlabCore::new(memory, chunk_count, chunk_size, "TxChunkSlab")?;
+        let chunk_refs = (0..chunk_count).map(|_| AtomicU32::new(0)).collect();
+        Ok(Self {
+            inner: Arc::new(TxChunkSlabInner {
+                slab_id: NEXT_TX_CHUNK_SLAB_ID.fetch_add(1, Ordering::Relaxed),
+                core,
+                chunk_refs,
+                vtable: &vtable.raw,
+            }),
+        })
+    }
+
+    #[inline] pub fn memory(&self) -> &M { &self.inner.core.memory }
+    #[inline] pub fn chunk_size(&self) -> usize { self.inner.core.slot_size }
+    #[inline] pub fn chunk_count(&self) -> u32 { self.inner.core.slot_count }
+    #[inline] pub fn free_count(&self) -> usize { self.inner.core.free_slots.approx_len() }
+    #[inline] pub fn chunk_refcnt(&self, id: u32) -> u32 { self.inner.chunk_refs[id as usize].load(Ordering::Acquire) }
+    #[inline] pub fn dma_addr_for_chunk(&self, id: u32, offset: usize) -> Option<u64> { self.inner.core.dma_addr_at(id, offset) }
+    pub fn source(&self) -> TxChunkSlabSource<M> { TxChunkSlabSource { slab: self.clone() } }
+
+    #[inline]
+    pub fn validate_chunk_slice(&self, chunk: &TxChunk, offset: usize, len: usize) -> Option<(u32, u64)> {
+        if !ptr::eq(chunk.vtable(), self.inner.vtable) {
+            return None;
+        }
+        let chunk_inner = chunk.context().cast::<TxChunkSlabInner<M>>();
+        if !ptr::eq(chunk_inner, Arc::as_ptr(&self.inner))
+            // SAFETY: `chunk` carries `self.inner.vtable`, so `chunk_inner` is live.
+            && unsafe { (*chunk_inner).slab_id } != self.inner.slab_id
+        {
+            return None;
+        }
+        if len == 0 || offset.checked_add(len)? > chunk.len() {
+            return None;
+        }
+        let chunk_idx = u32::try_from(chunk.token()).ok()?;
+        let dma_addr = self.inner.core.dma_addr_at(chunk_idx, offset)?;
+        Some((chunk_idx, dma_addr))
+    }
+
+    #[inline]
+    pub fn retain_chunk_slice(
+        &self,
+        chunk: &TxChunk,
+        offset: usize,
+        len: usize,
+    ) -> Option<(u64, TxChunkDmaRef<M>)> {
+        let (chunk_idx, dma_addr) = self.validate_chunk_slice(chunk, offset, len)?;
+        let prev = self.inner.chunk_refs[chunk_idx as usize].fetch_add(1, Ordering::Relaxed);
+        debug_assert!(prev >= 1, "live TxChunk must have refcnt >= 1");
+        Some((dma_addr, TxChunkDmaRef { inner: Arc::clone(&self.inner), chunk_idx }))
+    }
+
+    #[inline]
+    pub fn copy_slices_in(&self, slices: &[&[u8]]) -> Option<(u64, usize, TxChunkDmaRef<M>)> {
+        self.copy_slices_in_with_prep(slices, |_| true)
+    }
+
+    pub fn copy_slices_in_with_prep(
+        &self,
+        slices: &[&[u8]],
+        prep: impl FnOnce(&mut [u8]) -> bool,
+    ) -> Option<(u64, usize, TxChunkDmaRef<M>)> {
+        let total = slices.iter().try_fold(0usize, |acc, s| acc.checked_add(s.len()))?;
+        if total == 0 || total > self.inner.core.slot_size {
+            return None;
+        }
+        let chunk_idx = self.inner.core.free_slots.try_pop()?;
+        let prev = self.inner.chunk_refs[chunk_idx as usize].swap(1, Ordering::Release);
+        debug_assert_eq!(prev, 0, "popped TxChunk {chunk_idx} had nonzero refs");
+        let base = self.inner.core.slot_mut_ptr(chunk_idx);
+        let mut off = 0usize;
+        for s in slices {
+            if !s.is_empty() {
+                // SAFETY: `chunk_idx` is uniquely owned and `off + s.len() <= slot_size`.
+                unsafe { ptr::copy_nonoverlapping(s.as_ptr(), base.add(off), s.len()) };
+                off += s.len();
+            }
+        }
+        // SAFETY: `base..base + total` is uniquely owned and initialized above.
+        if !prep(unsafe { slice::from_raw_parts_mut(base, total) }) {
+            self.inner.release_chunk_ref(chunk_idx);
+            return None;
+        }
+        let dma_addr = self.inner.core.dma_addr_at(chunk_idx, 0)?;
+        Some((dma_addr, total, TxChunkDmaRef { inner: Arc::clone(&self.inner), chunk_idx }))
+    }
+}
+
+/// [`TxChunkSource`] backed by a [`TxChunkSlab<M>`].
+pub struct TxChunkSlabSource<M: SlabMemory> {
+    slab: TxChunkSlab<M>,
+}
+
+impl<M: SlabMemory> TxChunkSource for TxChunkSlabSource<M> {
+    fn chunk_size(&self) -> usize {
+        self.slab.chunk_size()
+    }
+
+    fn allocate(&mut self) -> Option<TxChunk> {
+        let inner = &self.slab.inner;
+        let chunk_idx = inner.core.free_slots.try_pop()?;
+        let prev = inner.chunk_refs[chunk_idx as usize].swap(1, Ordering::Release);
+        debug_assert_eq!(prev, 0, "popped TxChunk {chunk_idx} had nonzero refs");
+        let data = NonNull::new(inner.core.slot_mut_ptr(chunk_idx))?;
+        let ctx = Arc::into_raw(Arc::clone(inner)).cast_mut().cast();
+        Some(unsafe {
+            TxChunk::from_raw_parts(
+                data,
+                inner.core.slot_size as u32,
+                inner.vtable,
+                ctx,
+                chunk_idx as usize,
+            )
+        })
+    }
+}
+
+// ============================================================================
+// 3. Pre-Registered TX Bounce Slab (`TxBounceSlab<M>`)
+// ============================================================================
+
+/// RAII lease on one slot in a [`TxBounceSlab<M>`], recycled on drop.
+pub struct TxBounceLease<M: SlabMemory> {
+    core: Arc<SlabCore<M>>,
+    slot_idx: u32,
+}
+
+impl<M: SlabMemory> fmt::Debug for TxBounceLease<M> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TxBounceLease").field("slot_idx", &self.slot_idx).finish()
+    }
+}
+
+impl<M: SlabMemory> Drop for TxBounceLease<M> {
+    fn drop(&mut self) {
+        self.core.release(self.slot_idx, "TxBounceSlab");
+    }
+}
+
+/// Fixed-slot DMA/MR TX bounce slab supporting raw slot indices and RAII leases.
+pub struct TxBounceSlab<M: SlabMemory> {
+    core: Arc<SlabCore<M>>,
+}
+
+impl<M: SlabMemory> Clone for TxBounceSlab<M> {
+    fn clone(&self) -> Self {
+        Self { core: Arc::clone(&self.core) }
+    }
+}
+
+impl<M: SlabMemory> fmt::Debug for TxBounceSlab<M> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TxBounceSlab")
+            .field("dma_base", &format_args!("{:#x}", self.core.memory.dma_base()))
+            .field("buf_count", &self.buf_count())
+            .field("buf_size", &self.buf_size())
+            .field("free", &self.free_count())
+            .finish()
+    }
+}
+
+impl<M: SlabMemory> TxBounceSlab<M> {
+    pub fn required_bytes(buf_count: u32, buf_size: usize) -> io::Result<usize> {
+        SlabCore::<M>::required_bytes(buf_count, buf_size, "TxBounceSlab")
+    }
+
+    pub fn from_memory(memory: M, buf_count: u32, buf_size: usize) -> io::Result<Self> {
+        Ok(Self {
+            core: Arc::new(SlabCore::new(memory, buf_count, buf_size, "TxBounceSlab")?),
+        })
+    }
+
+    #[inline] pub fn memory(&self) -> &M { &self.core.memory }
+    #[inline] pub fn buf_size(&self) -> usize { self.core.slot_size }
+    #[inline] pub fn buf_count(&self) -> u32 { self.core.slot_count }
+    #[inline] pub fn free_count(&self) -> usize { self.core.free_slots.approx_len() }
+    #[inline] pub fn same_slab(&self, other: &Self) -> bool { Arc::ptr_eq(&self.core, &other.core) }
+    #[inline] pub fn try_alloc_slot(&self) -> Option<u32> { self.core.free_slots.try_pop() }
+    #[inline] pub fn release_slot(&self, slot_idx: u32) { self.core.release(slot_idx, "TxBounceSlab"); }
+    #[inline] pub fn slot_dma_addr(&self, slot_idx: u32) -> u64 { self.core.slot_dma_addr(slot_idx) }
+    #[inline] pub fn slot_ptr(&self, slot_idx: u32) -> *const u8 { self.core.slot_mut_ptr(slot_idx).cast_const() }
+    #[inline] pub fn slot_mut_ptr(&self, slot_idx: u32) -> *mut u8 { self.core.slot_mut_ptr(slot_idx) }
+
+    /// # Safety
+    /// Caller must ensure no concurrent writer mutates `slot_idx`.
+    #[inline]
+    pub unsafe fn slot_bytes(&self, slot_idx: u32, len: usize) -> &[u8] {
+        unsafe { self.core.slot_bytes(slot_idx, len) }
+    }
+
+    /// # Safety
+    /// Caller must hold exclusive ownership of `slot_idx`.
+    #[inline]
+    #[allow(clippy::mut_from_ref)]
+    pub unsafe fn slot_bytes_mut(&self, slot_idx: u32, len: usize) -> &mut [u8] {
+        unsafe { self.core.slot_bytes_mut(slot_idx, len) }
+    }
+
+    #[inline]
+    pub fn copy_in_slot(&self, bytes: &[u8]) -> Option<u32> {
+        if bytes.is_empty() || bytes.len() > self.core.slot_size {
+            return None;
+        }
+        let slot_idx = self.try_alloc_slot()?;
+        unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), self.slot_mut_ptr(slot_idx), bytes.len()) };
+        Some(slot_idx)
+    }
+
+    #[inline]
+    pub fn copy_in_lease(&self, bytes: &[u8]) -> Option<(u64, usize, TxBounceLease<M>)> {
+        if bytes.len() > self.core.slot_size {
+            return None;
+        }
+        let slot_idx = self.try_alloc_slot()?;
+        if !bytes.is_empty() {
+            unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), self.slot_mut_ptr(slot_idx), bytes.len()) };
+        }
+        Some((
+            self.slot_dma_addr(slot_idx),
+            bytes.len(),
+            TxBounceLease { core: Arc::clone(&self.core), slot_idx },
+        ))
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use crate::mem::{AlignedRegion, HugepagePolicy};
+
+    static TEST_RX_VTABLE: RxSlabVtable<AlignedRegion> = RxSlabVtable::new();
+    static TEST_CHUNK_VTABLE: TxChunkSlabVtable<AlignedRegion> = TxChunkSlabVtable::new();
+
+    #[test]
+    fn fixed_rx_slab_zero_copy_cross_thread_return() {
+        let mem = AlignedRegion::allocate(4 * 256, HugepagePolicy::RegularOnly).unwrap();
+        let slab = FixedRxSlab::from_memory(mem, 4, 256, &TEST_RX_VTABLE).unwrap();
+        let slot = slab.try_alloc_slot().unwrap();
+        unsafe { slab.slot_bytes_mut(slot, 4).copy_from_slice(b"ntcp") };
+        let frame = unsafe { slab.into_rx_frame(slot, 4) };
+        assert_eq!(frame.as_slice(), b"ntcp");
+        assert_eq!(slab.outstanding_frames(), 1);
+        let slab_drop = slab.clone();
+        drop(slab);
+        std::thread::spawn(move || drop(frame)).join().unwrap();
+        assert_eq!(slab_drop.outstanding_frames(), 0);
+        assert_eq!(slab_drop.free_count(), 4);
+    }
+
+    #[test]
+    fn tx_chunk_slab_refcount_identity_and_copy_in() {
+        let mem_a = AlignedRegion::allocate(2 * 1024, HugepagePolicy::RegularOnly).unwrap();
+        let mem_b = AlignedRegion::allocate(2 * 1024, HugepagePolicy::RegularOnly).unwrap();
+        let slab_a = TxChunkSlab::from_memory(mem_a, 2, 1024, &TEST_CHUNK_VTABLE).unwrap();
+        let slab_b = TxChunkSlab::from_memory(mem_b, 2, 1024, &TEST_CHUNK_VTABLE).unwrap();
+
+        let mut src_a = slab_a.source();
+        let mut chunk = src_a.allocate().unwrap();
+        chunk.append(&[0xAB; 128]);
+        assert!(slab_b.retain_chunk_slice(&chunk, 0, 64).is_none());
+        let mut heap = TxChunk::heap(128);
+        heap.append(&[1u8; 32]);
+        assert!(slab_a.retain_chunk_slice(&heap, 0, 16).is_none());
+
+        let id = chunk.token() as u32;
+        let (addr, dma_ref) = slab_a.retain_chunk_slice(&chunk, 16, 64).unwrap();
+        assert_eq!(addr, slab_a.dma_addr_for_chunk(id, 16).unwrap());
+        assert_eq!(slab_a.chunk_refcnt(id), 2);
+        drop(chunk);
+        assert_eq!(slab_a.chunk_refcnt(id), 1);
+        drop(dma_ref);
+        assert_eq!(slab_a.chunk_refcnt(id), 0);
+        assert_eq!(slab_a.free_count(), 2);
+
+        assert!(slab_a.copy_slices_in_with_prep(&[b"abc"], |_| false).is_none());
+        let (_, len, lease) = slab_a.copy_slices_in(&[b"ab", b"cd"]).unwrap();
+        assert_eq!(len, 4);
+        drop(lease);
+        assert_eq!(slab_a.free_count(), 2);
+    }
+
+    #[test]
+    fn tx_bounce_slab_slot_and_lease_lifecycle() {
+        let mem = AlignedRegion::allocate(2 * 256, HugepagePolicy::RegularOnly).unwrap();
+        let slab = TxBounceSlab::from_memory(mem, 2, 256).unwrap();
+        let slot = slab.copy_in_slot(b"hello").unwrap();
+        assert_eq!(unsafe { slab.slot_bytes(slot, 5) }, b"hello");
+        let (addr, len, lease) = slab.copy_in_lease(b"world").unwrap();
+        assert_eq!(len, 5);
+        assert_ne!(addr, slab.slot_dma_addr(slot));
+        assert!(slab.copy_in_slot(b"x").is_none());
+        slab.release_slot(slot);
+        drop(lease);
+        assert_eq!(slab.free_count(), 2);
+    }
+}

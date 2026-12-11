@@ -288,6 +288,23 @@ impl Deref for DmaRegion {
     }
 }
 
+impl ntcp_io::slab::SlabMemory for DmaRegion {
+    #[inline]
+    fn as_mut_ptr(&self) -> *mut u8 {
+        self.region.as_mut_ptr()
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.region.len()
+    }
+
+    #[inline]
+    fn dma_base(&self) -> u64 {
+        self.iova
+    }
+}
+
 impl DerefMut for DmaRegion {
     #[inline]
     fn deref_mut(&mut self) -> &mut AlignedRegion {
