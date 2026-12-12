@@ -155,7 +155,7 @@ impl DrMatchSpec {
     pub fn ipv4_dst(dst: Ipv4Addr) -> Self {
         let mut spec = Self::catch_all();
         spec.set_ethertype(ETHERTYPE_IPV4, u16::MAX);
-        spec.set_ip_version(4, 0x0f);
+        spec.set_ip_version(4, 4);
         spec.set_dst_ipv4(dst, Ipv4Addr::BROADCAST);
         spec
     }
@@ -1542,8 +1542,8 @@ mod tests {
         // ethertype at bytes 6..8 = 0x0800
         assert_eq!(&spec.mask[6..8], &[0xff, 0xff]);
         assert_eq!(&spec.value[6..8], &[0x08, 0x00]);
-        // ip_version at byte 18, bits 4..1 => mask 0x1e, value (4 << 1) = 0x08
-        assert_eq!(spec.mask[18], 0x1e);
+        // ip_version at byte 18, bits 4..1 => mask (4 << 1) = 0x08, value (4 << 1) = 0x08
+        assert_eq!(spec.mask[18], 0x08);
         assert_eq!(spec.value[18], 0x08);
         // dst_ipv4 at bytes 60..64 (outer_headers bytes 48..60 reserved zero)
         assert_eq!(&spec.mask[48..60], &[0u8; 12]);
