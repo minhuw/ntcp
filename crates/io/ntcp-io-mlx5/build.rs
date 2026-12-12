@@ -46,7 +46,6 @@ fn native() {
         .includes(&mlx5.include_paths)
         .includes(&ibverbs.include_paths)
         .flag_if_supported("-std=gnu11")
-        .opt_level(2)
         .warnings(true)
         .extra_warnings(true);
 
