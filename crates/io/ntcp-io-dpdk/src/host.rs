@@ -7,8 +7,9 @@
 //! (see `eal_args`).
 
 use crate::native::{
-    Dpdk, RX_BURST_LEN, driver_name, fast_free_check, pool_geometry, rx_checksum_check,
-    rx_ipv4_checksum_check, rx_lro_check, tso_check, tx_checksum_check, tx_ipv4_checksum_check,
+    Dpdk, RX_BURST_LEN, TxCopyRefusals, driver_name, fast_free_check, pool_geometry,
+    rx_checksum_check, rx_ipv4_checksum_check, rx_lro_check, tso_check, tx_checksum_check,
+    tx_ipv4_checksum_check,
 };
 use ntcp_io::{
     BorrowedFrame, ClockDescriptor, ClockDomain, DeviceCounters, OwnedPacket, PacketIo,
@@ -1624,6 +1625,11 @@ impl HostedQueue {
     /// See `Dpdk::tx_external`.
     pub fn tx_external(&self) -> u64 {
         self.io.tx_external()
+    }
+
+    /// See `Dpdk::tx_copy_refusals`.
+    pub fn tx_copy_refusals(&self) -> TxCopyRefusals {
+        self.io.tx_copy_refusals()
     }
 
     /// See `Dpdk::tx_copybreak`.

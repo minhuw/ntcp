@@ -110,6 +110,41 @@ pub struct TxQueueStats {
     pub accepted_per_burst: [u64; TX_STAGE_LEN + 1],
 }
 
+/// Packets `transmit_packet` copied although zero-copy TX was on and their
+/// payload above `tx_copybreak`, because it could not go as external
+/// buffers. Each packet counts under the first field whose condition
+/// refused it, so the three partition the refusals; the device accepted
+/// each packet, as it did each of `Dpdk::tx_external`'s.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct TxCopyRefusals {
+    /// The header is empty, longer than a pool mbuf's room, or shorter than
+    /// the offloads it requests need in the head mbuf.
+    pub head_room: TxCopied,
+    /// The head, one descriptor per payload part (adjacent ranges of one
+    /// chunk merged) and any Ethernet pad exceed the queue's segment limit
+    /// (`enable_zero_copy`) or the TSO descriptor limit.
+    pub segment_limit: TxCopied,
+    /// A payload part is in memory the device cannot address: neither a
+    /// chunk of the queue's `tx_chunk_source` nor a `DpdkBuffer` payload.
+    pub not_dma_backed: TxCopied,
+}
+
+/// Copied packets of one `TxCopyRefusals` reason.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct TxCopied {
+    pub packets: u64,
+    /// Their payload octets, the header (copied either way) not included.
+    pub bytes: u64,
+}
+
+// Why `transmit_external_packet` left a packet to the copy path: its checks,
+// one of which failed, for `copied_refused`.
+#[derive(Clone, Copy)]
+struct Refused {
+    header_fits_head: bool,
+    seg_limit_ok: bool,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct RxView {
@@ -558,6 +593,8 @@ pub struct Dpdk {
     tx_nombuf: u64,
     // Packets `transmit_packet` submitted with external payload buffers.
     tx_external: u64,
+    // Packets above `tx_copybreak` it copied instead, by reason.
+    tx_copy_refusals: TxCopyRefusals,
     // Reference-counted external-buffer tracker (shim.c struct ntcp_tx_out,
     // biased by +1 for the adapter itself); outlives the adapter while > 1.
     tx_out: NonNull<AtomicU64>,
@@ -800,6 +837,7 @@ impl Dpdk {
             fast_path_flow_marks_disabled: false,
             tx_nombuf: 0,
             tx_external: 0,
+            tx_copy_refusals: TxCopyRefusals::default(),
             tx_out,
             frames_taken: 0,
             frames: NonNull::from(Box::leak(Box::new(RxFrameCount::new()))),
@@ -815,6 +853,14 @@ impl Dpdk {
     /// buffers (zero-copy) rather than copied; the device accepted each.
     pub fn tx_external(&self) -> u64 {
         self.tx_external
+    }
+
+    /// Packets `transmit_packet` would have submitted with external buffers
+    /// but copied, by the reason their payload could not go external; with
+    /// `tx_external` they count every packet it submitted with payload above
+    /// `tx_copybreak` while zero-copy TX was on.
+    pub fn tx_copy_refusals(&self) -> TxCopyRefusals {
+        self.tx_copy_refusals
     }
 
     /// Transmit attempts on this queue that found its mbuf pool empty.
@@ -1290,6 +1336,25 @@ impl Dpdk {
         TxOutcome::WouldBlock
     }
 
+    // A packet `transmit_external_packet` refused that the copy path then
+    // submitted, under the first of its checks that failed. Cold: the
+    // stack's chunks from `tx_chunk_source` with a header in the head mbuf
+    // go external, and a measurement expects these to stay zero.
+    #[cold]
+    #[inline(never)]
+    fn copied_refused(&mut self, refused: Refused, payload_len: usize) {
+        let refusals = &mut self.tx_copy_refusals;
+        let reason = if !refused.header_fits_head {
+            &mut refusals.head_room
+        } else if !refused.seg_limit_ok {
+            &mut refusals.segment_limit
+        } else {
+            &mut refusals.not_dma_backed
+        };
+        reason.packets += 1;
+        reason.bytes += payload_len as u64;
+    }
+
     // The copy path packs spans into mbufs by byte count. Only external
     // buffers use a descriptor per span and need to coalesce chunk ranges.
     fn transmit_copied_packet(
@@ -1326,7 +1391,7 @@ impl Dpdk {
         offload: &TxOffload,
         max_descriptors: u16,
         limit: u16,
-    ) -> Option<i32> {
+    ) -> Result<i32, Refused> {
         // Skip zero-length parts and merge adjacent TxPart::Chunk slices from
         // the same TxChunk with contiguous byte ranges (invariant I9).
         let mut merged = SmallBuf::<MergedPart<'_>, INLINE_PARTS>::new();
@@ -1382,7 +1447,10 @@ impl Dpdk {
             });
 
         if !(header_fits_head && seg_limit_ok && all_dma_backed) {
-            return None;
+            return Err(Refused {
+                header_fits_head,
+                seg_limit_ok,
+            });
         }
         let mut ext_parts = SmallBuf::<ExtPart, INLINE_PARTS>::new();
         for &part in merged_slice {
@@ -1427,7 +1495,7 @@ impl Dpdk {
         // to live DPDK chunks (owner ref held across this call) or freshly
         // boxed `Payload` leases over `DpdkBuffer` (all taken by C on every
         // path).
-        Some(unsafe {
+        Ok(unsafe {
             ntcp_dpdk_packet_transmit_ext(
                 self.port,
                 self.tx_queue,
@@ -2118,13 +2186,22 @@ impl PacketIo for Dpdk {
         let external = self
             .shared_limit
             .filter(|_| total_len - packet.header.len() > self.tx_copybreak)
-            .and_then(|limit| {
+            .map(|limit| {
                 self.transmit_external_packet(packet, total_len, &offload, max_descriptors, limit)
             });
         let result = match external {
-            Some(result) => {
+            Some(Ok(result)) => {
                 if result == 1 {
                     self.tx_external += 1;
+                }
+                result
+            }
+            // Counted once submitted, as `tx_external`: the caller retries
+            // a packet the stage or pool had no room for.
+            Some(Err(refused)) => {
+                let result = self.transmit_copied_packet(packet, &offload, max_descriptors);
+                if result == 1 {
+                    self.copied_refused(refused, total_len - packet.header.len());
                 }
                 result
             }

@@ -36,7 +36,8 @@ pub use host::{Eal, Flow, HostedQueue, Port, PortConfig, QueueHandle, Rss, RssAl
 mod native;
 #[cfg(feature = "native")]
 pub use native::{
-    DEFAULT_TX_COPYBREAK, Dpdk, DpdkBuffer, MAX_PACKET_LEN, RxTimestampStatus, TxQueueStats,
+    DEFAULT_TX_COPYBREAK, Dpdk, DpdkBuffer, MAX_PACKET_LEN, RxTimestampStatus, TxCopied,
+    TxCopyRefusals, TxQueueStats,
 };
 
 /// Compiled-in C compiler predefined macros captured when `src/shim.c` was

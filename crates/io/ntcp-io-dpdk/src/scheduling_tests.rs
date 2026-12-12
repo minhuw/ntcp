@@ -1421,6 +1421,56 @@ fn build_tcp_header(v6: bool, l4: usize, payload_len: usize, for_tso: bool) -> V
     hdr
 }
 
+// Each refusal reason's (packets, bytes): head room, segment limit, DMA
+// backing.
+type RefusalDelta = [(u64, u64); 3];
+
+// The change of each refusal reason from `before` to `now`.
+fn refusal_delta(before: TxCopyRefusals, now: TxCopyRefusals) -> RefusalDelta {
+    let reasons = |r: TxCopyRefusals| [r.head_room, r.segment_limit, r.not_dma_backed];
+    let (before, now) = (reasons(before), reasons(now));
+    core::array::from_fn(|i| {
+        (
+            now[i].packets - before[i].packets,
+            now[i].bytes - before[i].bytes,
+        )
+    })
+}
+
+// Takes the oldest frame off the ring, checks it holds `header` and
+// `payload`, and returns whether any of its segments is an external buffer.
+unsafe fn take_frame(header: &[u8], payload: &[TxPart<'_>]) -> bool {
+    let mut info = TestTxInfo::default();
+    let mut segs = [TestTxSeg::default(); 16];
+    let m = unsafe { ntcp_test_tx_dequeue(&mut info, segs.as_mut_ptr(), 16) };
+    assert!(!m.is_null());
+    assert!(usize::from(info.nb_segs) <= segs.len());
+    let mut expected = header.to_vec();
+    for part in payload {
+        expected.extend_from_slice(part.bytes());
+    }
+    let mut wire = vec![0u8; info.pkt_len as usize];
+    unsafe { ntcp_test_tx_read(m, wire.as_mut_ptr(), wire.len() as u32) };
+    assert_eq!(wire, expected);
+    let external = segs[..usize::from(info.nb_segs)]
+        .iter()
+        .any(|seg| seg.external != 0);
+    unsafe { ntcp_test_tx_free(m) };
+    external
+}
+
+// `transmit_packet` of `header` and `payload`, submitted and flushed, then
+// `take_frame`.
+unsafe fn transmit_and_take(io: &mut Dpdk, header: &[u8], payload: &[TxPart<'_>]) -> bool {
+    assert_eq!(
+        io.transmit_packet(&TxPacket { header, payload }, TransmitRequest::default())
+            .unwrap(),
+        TxOutcome::Submitted
+    );
+    io.flush_transmit().unwrap();
+    unsafe { take_frame(header, payload) }
+}
+
 unsafe fn chunk_and_transmit_packet_ring_test(io: &mut Dpdk) {
     use ntcp_io::{ChunkSlice, Payload, PayloadSlice};
     use std::sync::{
@@ -1860,6 +1910,7 @@ unsafe fn chunk_and_transmit_packet_ring_test(io: &mut Dpdk) {
             TxPart::Chunk(ChunkSlice::new(&c, 0..100).unwrap()),
             TxPart::Shared(PayloadSlice::new(&heap_payload, 0..200).unwrap()),
         ];
+        let refusals = io.tx_copy_refusals();
         assert_eq!(
             io.transmit_packet(
                 &TxPacket {
@@ -1883,6 +1934,10 @@ unsafe fn chunk_and_transmit_packet_ring_test(io: &mut Dpdk) {
         assert_eq!(&wire[54..154], &data[..100]);
         assert_eq!(&wire[154..354], &[0x77; 200]);
         unsafe { ntcp_test_tx_free(m) };
+        assert_eq!(
+            refusal_delta(refusals, io.tx_copy_refusals()),
+            [(0, 0), (0, 0), (1, 300)]
+        );
 
         // NOMBUF on extbuf path: returns WouldBlock, bumps tx_nombuf, restores refcnt & releases leases.
         let mut buf2 = unsafe { DpdkBuffer::allocate(1024) }.unwrap();
@@ -2216,6 +2271,113 @@ unsafe fn chunk_and_transmit_packet_ring_test(io: &mut Dpdk) {
             unsafe { ntcp_test_tx_free(m) };
         }
         io.tx_scheduling = None;
+    }
+
+    // 6. Payload above copybreak that cannot go external is copied and
+    // counted, packets and payload octets, under the first check refusing
+    // it: header in the head mbuf, segment limit, DMA-backed parts.
+    {
+        let mut src = chunk::DpdkChunkSource::new(chunk::DEFAULT_DPDK_CHUNK_SIZE);
+        let mut c = src.allocate().unwrap();
+        let data: Vec<u8> = (0..2048).map(|i| ((i * 17) % 251) as u8).collect();
+        c.append(&data);
+        let heap = Payload::from_vec((0..700).map(|i| (i % 233) as u8).collect());
+        let header = [0x55u8; 54];
+        // One octet over a pool mbuf's room (128 in this fixture).
+        let long = vec![0x56u8; usize::from(io.pool_room) + 1];
+        let chunk = [TxPart::Chunk(ChunkSlice::new(&c, 0..600).unwrap())];
+        let heap_part = [TxPart::Shared(PayloadSlice::new(&heap, 0..700).unwrap())];
+        // Eight chunk ranges no two adjacent: with the head, one descriptor
+        // over the limit of 8; then the same with the last in heap memory.
+        let scattered: [TxPart<'_>; 8] = core::array::from_fn(|i| {
+            TxPart::Chunk(ChunkSlice::new(&c, i * 200..i * 200 + 100).unwrap())
+        });
+        let mut scattered_heap = scattered;
+        scattered_heap[7] = TxPart::Shared(PayloadSlice::new(&heap, 0..100).unwrap());
+        assert_eq!(io.shared_limit, Some(8));
+        assert_eq!(io.tx_copybreak(), DEFAULT_TX_COPYBREAK);
+
+        let z = (0, 0);
+        let cases: [(&[u8], &[TxPart<'_>], RefusalDelta); 8] = [
+            // The header empty or longer than the head mbuf's room.
+            (&[], &chunk, [(1, 600), z, z]),
+            (&long, &chunk, [(1, 600), z, z]),
+            (&header, &scattered, [z, (1, 800), z]),
+            (&header, &heap_part, [z, z, (1, 700)]),
+            // Two or three checks failing count under the first.
+            (&long, &scattered, [(1, 800), z, z]),
+            (&long, &heap_part, [(1, 700), z, z]),
+            (&header, &scattered_heap, [z, (1, 800), z]),
+            (&long, &scattered_heap, [(1, 800), z, z]),
+        ];
+        for (header, payload, expected) in cases {
+            let (refusals, external) = (io.tx_copy_refusals(), io.tx_external());
+            assert!(!unsafe { transmit_and_take(io, header, payload) });
+            assert_eq!(refusal_delta(refusals, io.tx_copy_refusals()), expected);
+            assert_eq!(io.tx_external(), external);
+        }
+
+        // Payload going external counts none, nor payload at copybreak,
+        // never offered to the external path though each fails one check,
+        // nor anything while zero-copy TX is off.
+        let (refusals, external) = (io.tx_copy_refusals(), io.tx_external());
+        assert!(unsafe { transmit_and_take(io, &header, &chunk) });
+        assert_eq!(io.tx_external(), external + 1);
+        let at_break = [TxPart::Chunk(ChunkSlice::new(&c, 0..512).unwrap())];
+        let heap_at_break = [TxPart::Shared(PayloadSlice::new(&heap, 0..512).unwrap())];
+        let scattered_at_break: [TxPart<'_>; 8] = core::array::from_fn(|i| {
+            TxPart::Chunk(ChunkSlice::new(&c, i * 200..i * 200 + 64).unwrap())
+        });
+        let uncounted: [(&[u8], &[TxPart<'_>]); 3] = [
+            (&long, &at_break),
+            (&header, &scattered_at_break),
+            (&header, &heap_at_break),
+        ];
+        for (header, payload) in uncounted {
+            assert!(!unsafe { transmit_and_take(io, header, payload) });
+        }
+        io.shared_limit = None;
+        assert!(!unsafe { transmit_and_take(io, &long, &chunk) });
+        assert!(!unsafe { transmit_and_take(io, &header, &heap_part) });
+        io.shared_limit = Some(8);
+        assert_eq!(io.tx_copy_refusals(), refusals);
+        assert_eq!(io.tx_external(), external + 1);
+
+        // A refused packet the copy path had no mbuf or stage room for
+        // counts once the caller's retry is submitted, not per attempt.
+        let packet = TxPacket {
+            header: &header,
+            payload: &heap_part,
+        };
+        let nombuf = io.device_counters().unwrap().tx_nombuf;
+        for leave in [0u32, 1] {
+            unsafe { ntcp_test_hold(leave) };
+            assert_eq!(
+                io.transmit_packet(&packet, TransmitRequest::default())
+                    .unwrap(),
+                TxOutcome::WouldBlock
+            );
+            assert_eq!(unsafe { ntcp_test_available() }, leave);
+            unsafe { ntcp_test_release() };
+        }
+        assert_eq!(io.device_counters().unwrap().tx_nombuf, nombuf + 2);
+        assert_eq!(io.tx_copy_refusals(), refusals);
+        let frames = unsafe {
+            fill_ring(io, |io| {
+                io.transmit_packet(&packet, TransmitRequest::default())
+                    .unwrap()
+            })
+        };
+        assert_eq!(
+            refusal_delta(refusals, io.tx_copy_refusals()),
+            [z, z, (frames as u64, 700 * frames as u64)]
+        );
+        unsafe {
+            drain_ring(io, frames, |_| {
+                assert!(!take_frame(&header, &heap_part));
+            })
+        };
+        assert_eq!(io.tx_external(), external + 1);
     }
 
     io.shared_limit = None;
