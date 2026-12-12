@@ -11,6 +11,7 @@
 use ntcp_io::PacketIo;
 use ntcp_io_mlx5::{
     HugepagePolicy, Port, PortConfig, RxMode,
+    dr::DrTableKind,
     ffi::{DevxContext, MrAccessFlags, UarPreference},
     mem::{AlignedRegion, PAGE_SIZE_4K},
     prm::{
@@ -31,6 +32,20 @@ const TEST_REMOTE_PORT: u16 = 40000;
 
 fn test_device() -> String {
     std::env::var("NTCP_MLX5_TEST_DEV").unwrap_or_else(|_| "mlx5_1".to_owned())
+}
+
+/// The steering table `Port::start` must pick on the test device. ConnectX-5,
+/// ConnectX-6 Dx and ConnectX-7 PFs (Guava, r650) have DR software steering,
+/// so the default is `software`; `NTCP_MLX5_TEST_DEV` may name any device, so a
+/// run on one without it (e.g. a restricted VF) must say
+/// `NTCP_MLX5_TEST_STEERING_TABLE=root` rather than have the test accept
+/// either table and miss a silent fall back to the root table.
+fn expected_steering_table() -> DrTableKind {
+    match std::env::var("NTCP_MLX5_TEST_STEERING_TABLE").as_deref() {
+        Err(std::env::VarError::NotPresent) | Ok("software") => DrTableKind::Software,
+        Ok("root") => DrTableKind::Root,
+        other => panic!("NTCP_MLX5_TEST_STEERING_TABLE must be software or root, got {other:?}"),
+    }
 }
 
 fn is_permission_denied(err: &io::Error) -> bool {
@@ -507,6 +522,7 @@ fn isolated_single_queue_devx_lifecycle() {
     assert!(port.is_isolated());
     assert_eq!(port.queues(), 1);
     assert_eq!(port.driver_name().unwrap(), "mlx5_devx");
+    assert_eq!(port.steering_table(), expected_steering_table());
 
     let caps = port.capabilities();
     let mac = port.mac_address().expect("mac_address");
@@ -619,6 +635,7 @@ fn isolated_multi_queue_rss_and_mprq_lro_lifecycle() {
 
     assert!(port.is_isolated());
     assert_eq!(port.queues(), 2);
+    assert_eq!(port.steering_table(), expected_steering_table());
 
     let rss = port
         .rss()

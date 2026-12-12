@@ -13,9 +13,16 @@
 //!   (`level = 0`). Unmatched packets for unrelated IPs never even leave the
 //!   root table, and unmatched ports for a steered IP fall through `DEFAULT_MISS`
 //!   back to the kernel.
-//! - When software steering is unavailable (e.g., restricted VF), the manager
-//!   falls back transparently to kernel-managed root-table (`level = 0`) rules
-//!   with identical priority ordering and isolation semantics.
+//! - When the domain has no software steering (rdma-core fails the `level = 1`
+//!   table with `EOPNOTSUPP`, e.g. a restricted VF), the manager installs
+//!   kernel-managed root-table (`level = 0`) rules instead, with identical
+//!   priority ordering and isolation semantics, and reports
+//!   [`DrTableKind::Root`]. Any other failure while setting up the software
+//!   table fails [`DrSteering::new`].
+//! - IPv4 rules match the outer `ip_version` nibble alone (EtherType
+//!   unmatched), in the form the table they land in accepts: mask `0xf` in the
+//!   root table, mask == value == `4` in the software table
+//!   ([`DrMatchSpec::set_ipv4_version`]).
 //! - Priority order (strict, lower numeric priority wins):
 //!   1. [`PRIO_FLOW_MARK`] (`0`): 4-tuple IPv4/TCP exact `FLOW_TAG` mark rules
 //!   2. [`PRIO_TCP_PORT`] (`1`): `steer_tcp_port` (IPv4 dst + masked TCP dport)
@@ -86,6 +93,27 @@ const OFF_UDP_DPORT: usize = 30; // bytes 30..32
 const OFF_SRC_IPV4: usize = 44; // bytes 32..48 union, ipv4 at +12 => 44..48
 const OFF_DST_IPV4: usize = 60; // bytes 48..64 union, ipv4 at +12 => 60..64
 
+/// The `mlx5dv_dr` NIC_RX table a rule is installed in, which decides which
+/// layer validates its match mask.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum DrTableKind {
+    /// Level-1 software-steering table: rdma-core builds the STEs itself and
+    /// checks the mask (`dr_matcher_set_ste_builders`).
+    Software,
+    /// Level-0 root table: rdma-core hands the rule to the kernel
+    /// (`mlx5dv_create_flow`) and firmware (DMFS) checks it.
+    Root,
+}
+
+impl std::fmt::Display for DrTableKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Software => "software table (level 1)",
+            Self::Root => "root table (level 0)",
+        })
+    }
+}
+
 /// Flags for [`DrSteering::sync`] (`mlx5dv_dr_domain_sync`).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct DrSyncFlags(u32);
@@ -151,11 +179,10 @@ impl DrMatchSpec {
         }
     }
 
-    /// Match all IPv4 packets addressed to `dst`.
-    pub fn ipv4_dst(dst: Ipv4Addr) -> Self {
+    /// Match all IPv4 packets addressed to `dst`, for a rule installed in `table`.
+    pub fn ipv4_dst(dst: Ipv4Addr, table: DrTableKind) -> Self {
         let mut spec = Self::catch_all();
-        spec.set_ethertype(ETHERTYPE_IPV4, u16::MAX);
-        spec.set_ip_version(4, 0x0f);
+        spec.set_ipv4_version(table);
         spec.set_dst_ipv4(dst, Ipv4Addr::BROADCAST);
         spec
     }
@@ -168,18 +195,23 @@ impl DrMatchSpec {
     }
 
     /// Match IPv4 TCP packets addressed to `dst` whose destination port masked
-    /// with `mask` equals `port`.
+    /// with `mask` equals `port`, for a rule installed in `table`.
     ///
     /// Rejects `port` with bits set outside `mask` (`InvalidInput`), matching
     /// `ntcp-io-dpdk`'s `Port::steer_tcp_port` contract.
-    pub fn tcp_dst_port(dst: Ipv4Addr, port: u16, mask: u16) -> io::Result<Self> {
+    pub fn tcp_dst_port(
+        dst: Ipv4Addr,
+        port: u16,
+        mask: u16,
+        table: DrTableKind,
+    ) -> io::Result<Self> {
         if (port & !mask) != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "tcp port has bits outside its mask",
             ));
         }
-        let mut spec = Self::ipv4_dst(dst);
+        let mut spec = Self::ipv4_dst(dst, table);
         spec.set_ip_protocol(IPPROTO_TCP, u8::MAX);
         if mask != 0 {
             spec.set_tcp_dport(port, mask);
@@ -187,14 +219,16 @@ impl DrMatchSpec {
         Ok(spec)
     }
 
-    /// Match an exact IPv4 TCP 4-tuple `(src_ip, src_port) -> (dst_ip, dst_port)`.
+    /// Match an exact IPv4 TCP 4-tuple `(src_ip, src_port) -> (dst_ip, dst_port)`,
+    /// for a rule installed in `table`.
     pub fn tcp_4tuple(
         src_ip: Ipv4Addr,
         dst_ip: Ipv4Addr,
         src_port: u16,
         dst_port: u16,
+        table: DrTableKind,
     ) -> Self {
-        let mut spec = Self::ipv4_dst(dst_ip);
+        let mut spec = Self::ipv4_dst(dst_ip, table);
         spec.set_ip_protocol(IPPROTO_TCP, u8::MAX);
         spec.set_src_ipv4(src_ip, Ipv4Addr::BROADCAST);
         spec.set_tcp_sport(src_port, u16::MAX);
@@ -203,15 +237,41 @@ impl DrMatchSpec {
     }
 
     /// Match ingress IPv4 TCP packets from `(remote_ip, remote_port)` to
-    /// `(local_ip, local_port)` for `PacketIo::install_fast_path_flow_mark`.
+    /// `(local_ip, local_port)` for `PacketIo::install_fast_path_flow_mark`,
+    /// for a rule installed in `table`.
     #[inline]
     pub fn fast_path_flow_mark(
         local_ip: Ipv4Addr,
         remote_ip: Ipv4Addr,
         local_port: u16,
         remote_port: u16,
+        table: DrTableKind,
     ) -> Self {
-        Self::tcp_4tuple(remote_ip, local_ip, remote_port, local_port)
+        Self::tcp_4tuple(remote_ip, local_ip, remote_port, local_port, table)
+    }
+
+    /// Match IPv4 by the outer `ip_version` nibble alone, EtherType unmatched,
+    /// in the form the layer that validates `table` accepts. The two layers
+    /// want opposite masks, so every IPv4 builder takes the table and chooses
+    /// here, as DPDK's mlx5 PMD does (`flow_dv_set_match_ip_version`,
+    /// drivers/net/mlx5/mlx5_flow_dv.c:9296-9307 in 26.03: mask `0xf` in group 0,
+    /// mask == value elsewhere, EtherType always 0):
+    /// - [`DrTableKind::Root`]: mask `0xf`. Firmware (DMFS) rejects a partial
+    ///   ip_version mask combined with an IP address match with `BAD_PARAM`
+    ///   (`EINVAL`); Linux mirrors that rule for its own software steering in
+    ///   commit ffb0753b9547 (v6.6 mlx5/core/steering/dr_ste.c:694-711).
+    /// - [`DrTableKind::Software`]: mask == value == `4`. rdma-core 65.0
+    ///   `dr_ste_build_pre_check_spec` (providers/mlx5/dr_ste.c:771-788) fails
+    ///   any other nonzero mask, or a value different from the mask, with
+    ///   `EOPNOTSUPP`; it cannot be left out either, as only an ip_version mask
+    ///   of 4 selects the IPv4 address/L4 STE builders (dr_matcher.c:804, 838).
+    pub fn set_ipv4_version(&mut self, table: DrTableKind) {
+        let mask = match table {
+            DrTableKind::Root => 0x0f,
+            DrTableKind::Software => 4,
+        };
+        self.set_ethertype(0, 0);
+        self.set_ip_version(4, mask);
     }
 
     /// Set outer source MAC match (`smac_47_16` + `smac_15_0`, bytes 0..6).
@@ -418,22 +478,27 @@ unsafe impl Sync for DrTable {}
 #[cfg(feature = "native")]
 impl DrTable {
     fn new(domain: &Arc<DrDomain>, level: u32) -> io::Result<Arc<Self>> {
+        Self::new_or_errno(domain, level)?
+            .map_err(|rc| errno_to_io_error(&format!("mlx5dv_dr_table_create(level={level})"), rc))
+    }
+
+    /// [`Self::new`], returning the negative errno of a failed
+    /// `mlx5dv_dr_table_create` unformatted (inner `Err`) so the caller can
+    /// tell one errno from another.
+    fn new_or_errno(domain: &Arc<DrDomain>, level: u32) -> io::Result<Result<Arc<Self>, i32>> {
         let mut table_ptr = std::ptr::null_mut();
         // SAFETY: `domain.raw` is a live `mlx5dv_dr_domain`.
         let rc =
             unsafe { raw::ntcp_mlx5_dr_table_create(domain.raw.as_ptr(), level, &mut table_ptr) };
         if rc < 0 {
-            return Err(errno_to_io_error(
-                &format!("mlx5dv_dr_table_create(level={level})"),
-                rc,
-            ));
+            return Ok(Err(rc));
         }
         let raw = NonNull::new(table_ptr)
             .ok_or_else(|| io::Error::other("mlx5dv_dr_table_create returned NULL"))?;
-        Ok(Arc::new(Self {
+        Ok(Ok(Arc::new(Self {
             raw,
             _domain: Arc::clone(domain),
-        }))
+        })))
     }
 }
 
@@ -677,10 +742,21 @@ impl Drop for DrRule {
     }
 }
 
+/// Prefix `err` with the rule (or setup step) it failed, keeping its kind, so
+/// a root-table jump and the software-table rule behind it never fail with the
+/// same text.
+#[cfg(feature = "native")]
+fn with_context(op: &str, err: io::Error) -> io::Error {
+    io::Error::new(err.kind(), format!("{op}: {err}"))
+}
+
+// Every spec builds both its matcher's key and its rule's value, and the
+// IPv4 builders pick the ip_version mask from `table`, so a value is never
+// paired with a matcher built from another table's mask.
 #[cfg(feature = "native")]
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 struct MatcherKey {
-    is_root: bool,
+    table: DrTableKind,
     priority: u16,
     criteria_enable: u8,
     mask: [u8; OUTER_HEADERS_LEN],
@@ -759,23 +835,23 @@ impl DrState {
         self.sw_table.is_some()
     }
 
-    fn active_table(&self) -> (bool, Arc<DrTable>) {
+    fn active_table(&self) -> (DrTableKind, Arc<DrTable>) {
         match &self.sw_table {
-            Some(sw) => (false, Arc::clone(sw)),
-            None => (true, Arc::clone(&self.root_table)),
+            Some(sw) => (DrTableKind::Software, Arc::clone(sw)),
+            None => (DrTableKind::Root, Arc::clone(&self.root_table)),
         }
     }
 
     fn get_or_create_matcher(
         &mut self,
-        is_root: bool,
+        kind: DrTableKind,
         table: &Arc<DrTable>,
         priority: u16,
         spec: &DrMatchSpec,
         resizable_hint: Option<Option<u32>>,
     ) -> io::Result<Arc<DrMatcher>> {
         let key = MatcherKey {
-            is_root,
+            table: kind,
             priority,
             criteria_enable: spec.criteria_enable,
             mask: spec.mask,
@@ -784,7 +860,9 @@ impl DrState {
             return Ok(Arc::clone(existing));
         }
         let matcher = DrMatcher::new(table, priority, spec.criteria_enable, &spec.mask)?;
-        if !is_root && let Some(hint) = resizable_hint {
+        if kind == DrTableKind::Software
+            && let Some(hint) = resizable_hint
+        {
             matcher.set_resizable_layout(hint);
         }
         self.matchers.insert(key, Arc::clone(&matcher));
@@ -834,9 +912,16 @@ impl DrState {
                 .expect("SW table has dest_table action"),
         );
         let root_table = Arc::clone(&self.root_table);
-        let spec = DrMatchSpec::ipv4_dst(dst);
-        let matcher = self.get_or_create_matcher(true, &root_table, 0, &spec, None)?;
-        let rule = DrRule::new(&matcher, &spec.value, vec![dest_action])?;
+        let spec = DrMatchSpec::ipv4_dst(dst, DrTableKind::Root);
+        let rule = self
+            .get_or_create_matcher(DrTableKind::Root, &root_table, 0, &spec, None)
+            .and_then(|matcher| DrRule::new(&matcher, &spec.value, vec![dest_action]))
+            .map_err(|e| {
+                with_context(
+                    &format!("{} jump for {dst} to the software table", DrTableKind::Root),
+                    e,
+                )
+            })?;
         self.root_ipv4_jumps
             .insert(dst, RefCountedRule { _rule: rule, refs: 1 });
         Ok(())
@@ -872,8 +957,15 @@ impl DrState {
         );
         let root_table = Arc::clone(&self.root_table);
         let spec = DrMatchSpec::arp();
-        let matcher = self.get_or_create_matcher(true, &root_table, 0, &spec, None)?;
-        let rule = DrRule::new(&matcher, &spec.value, vec![dest_action])?;
+        let rule = self
+            .get_or_create_matcher(DrTableKind::Root, &root_table, 0, &spec, None)
+            .and_then(|matcher| DrRule::new(&matcher, &spec.value, vec![dest_action]))
+            .map_err(|e| {
+                with_context(
+                    &format!("{} ARP jump to the software table", DrTableKind::Root),
+                    e,
+                )
+            })?;
         self.root_arp_jump = Some(RefCountedRule { _rule: rule, refs: 1 });
         Ok(())
     }
@@ -906,14 +998,17 @@ impl DrState {
             return Ok(());
         }
         let spec = DrMatchSpec::arp();
-        let (is_root, table) = self.active_table();
-        let matcher = self.get_or_create_matcher(is_root, &table, PRIO_IPV4, &spec, None)?;
+        let (kind, table) = self.active_table();
+        let what = format!("ARP rule in the {kind}");
+        let matcher = self
+            .get_or_create_matcher(kind, &table, PRIO_IPV4, &spec, None)
+            .map_err(|e| with_context(&what, e))?;
         let (key, action) = self.acquire_tir_action(dest_tir)?;
         let rule = match DrRule::new(&matcher, &spec.value, vec![action]) {
             Ok(rule) => rule,
             Err(e) => {
                 self.release_tir_action(key);
-                return Err(e);
+                return Err(with_context(&what, e));
             }
         };
         if let Err(e) = self.acquire_root_arp_jump() {
@@ -969,7 +1064,7 @@ impl DrState {
 struct DrSteeringInner {
     state: Mutex<DrState>,
     isolate: bool,
-    sw_steering: bool,
+    active_table: DrTableKind,
 }
 
 /// Thread-safe `mlx5dv_dr` NIC_RX steering manager.
@@ -987,7 +1082,7 @@ impl std::fmt::Debug for DrSteering {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DrSteering")
             .field("isolate", &self.inner.isolate)
-            .field("sw_steering", &self.inner.sw_steering)
+            .field("active_table", &self.inner.active_table)
             .finish()
     }
 }
@@ -1029,10 +1124,16 @@ impl DrSteering {
         let domain = DrDomain::new_nic_rx(ctx)?;
         let root_table = DrTable::new(&domain, 0)?;
 
-        // Attempt to initialize a level-1 userspace software steering table.
-        // In isolated mode, we ONLY enable SW steering if `default_miss` can be
-        // installed in `sw_table` so unmatched packets are guaranteed to return
-        // to the kernel `mlx5e` driver rather than being dropped.
+        // Initialize the level-1 userspace software steering table. rdma-core
+        // 65.0 `mlx5dv_dr_table_create` fails a `level != 0` table with
+        // `EOPNOTSUPP` exactly when `dr_domain_caps_init` left the domain without
+        // software steering (providers/mlx5/dr_table.c:176-178; dr_domain.c:314-410
+        // sets `supp_sw_steering` only for a DevX-capable device whose NIC RX
+        // reports `sw_owner`/`sw_owner_v2`). Nothing else on that path sets
+        // `EOPNOTSUPP` (the rest is ICM allocation, the send ring and the DevX
+        // CREATE_FLOW_TABLE command), so only that errno selects the root table;
+        // every other failure here fails port start rather than silently
+        // leaving rules in the root table.
         let mut sw_table = None;
         let mut dest_sw_table_action = None;
         let mut base_rules = Vec::new();
@@ -1040,108 +1141,115 @@ impl DrSteering {
         let mut tir_actions = HashMap::new();
 
         let catch_all = DrMatchSpec::catch_all();
-        if let Ok(sw) = DrTable::new(&domain, 1)
-            && let Ok(jump_act) = DrAction::dest_table(&sw)
-        {
+        let sw = match DrTable::new_or_errno(&domain, 1)? {
+            Ok(sw) => Some(sw),
+            Err(rc) if rc == -libc::EOPNOTSUPP => None,
+            Err(rc) => return Err(errno_to_io_error("mlx5dv_dr_table_create(level=1)", rc)),
+        };
+        if let Some(sw) = sw {
+            let jump_act = DrAction::dest_table(&sw)?;
             if config.isolate {
-                if let Ok(miss_act) = DrAction::default_miss()
-                    && let Ok(miss_matcher) = DrMatcher::new(
-                        &sw,
-                        PRIO_DEFAULT_MISS,
-                        catch_all.criteria_enable,
-                        &catch_all.mask,
-                    )
-                    && let Ok(miss_rule) =
-                        DrRule::new(&miss_matcher, &catch_all.value, vec![miss_act])
-                {
-                    matchers.insert(
-                        MatcherKey {
-                            is_root: false,
-                            priority: PRIO_DEFAULT_MISS,
-                            criteria_enable: catch_all.criteria_enable,
-                            mask: catch_all.mask,
-                        },
-                        miss_matcher,
-                    );
-                    base_rules.push(miss_rule);
-                    sw_table = Some(sw);
-                    dest_sw_table_action = Some(jump_act);
-                }
+                // Isolated mode: a lowest-priority `DEFAULT_MISS` rule in the SW
+                // table returns packets that hit a root jump but no SW rule to
+                // the kernel `mlx5e` driver rather than dropping them.
+                let what = format!("DEFAULT_MISS rule in the {}", DrTableKind::Software);
+                let miss_act = DrAction::default_miss()?;
+                let miss_matcher = DrMatcher::new(
+                    &sw,
+                    PRIO_DEFAULT_MISS,
+                    catch_all.criteria_enable,
+                    &catch_all.mask,
+                )
+                .map_err(|e| with_context(&what, e))?;
+                let miss_rule = DrRule::new(&miss_matcher, &catch_all.value, vec![miss_act])
+                    .map_err(|e| with_context(&what, e))?;
+                matchers.insert(
+                    MatcherKey {
+                        table: DrTableKind::Software,
+                        priority: PRIO_DEFAULT_MISS,
+                        criteria_enable: catch_all.criteria_enable,
+                        mask: catch_all.mask,
+                    },
+                    miss_matcher,
+                );
+                base_rules.push(miss_rule);
             } else {
                 let default_tir_obj = default_tir.as_ref().expect("checked Some above");
                 let tir_key = Arc::as_ptr(default_tir_obj) as usize;
                 let tir_act = DrAction::dest_devx_tir(default_tir_obj)?;
-                if let Ok(sw_matcher) = DrMatcher::new(
+                let sw_what = format!("catch-all TIR rule in the {}", DrTableKind::Software);
+                let sw_matcher = DrMatcher::new(
                     &sw,
                     PRIO_CATCH_ALL,
                     catch_all.criteria_enable,
                     &catch_all.mask,
-                ) && let Ok(sw_rule) =
+                )
+                .map_err(|e| with_context(&sw_what, e))?;
+                let sw_rule =
                     DrRule::new(&sw_matcher, &catch_all.value, vec![Arc::clone(&tir_act)])
-                    && let Ok(root_matcher) = DrMatcher::new(
-                        &root_table,
-                        0,
-                        catch_all.criteria_enable,
-                        &catch_all.mask,
-                    )
-                    && let Ok(root_jump) = DrRule::new(
-                        &root_matcher,
-                        &catch_all.value,
-                        vec![Arc::clone(&jump_act)],
-                    )
-                {
-                    matchers.insert(
-                        MatcherKey {
-                            is_root: false,
-                            priority: PRIO_CATCH_ALL,
-                            criteria_enable: catch_all.criteria_enable,
-                            mask: catch_all.mask,
-                        },
-                        sw_matcher,
-                    );
-                    matchers.insert(
-                        MatcherKey {
-                            is_root: true,
-                            priority: 0,
-                            criteria_enable: catch_all.criteria_enable,
-                            mask: catch_all.mask,
-                        },
-                        root_matcher,
-                    );
-                    tir_actions.insert(
-                        tir_key,
-                        TirActionSlot {
-                            action: tir_act,
-                            refs: 1,
-                        },
-                    );
-                    // Push SW rule first, then root jump so reverse teardown
-                    // removes the root jump before the SW catch-all.
-                    base_rules.push(sw_rule);
-                    base_rules.push(root_jump);
-                    sw_table = Some(sw);
-                    dest_sw_table_action = Some(jump_act);
-                }
+                        .map_err(|e| with_context(&sw_what, e))?;
+                let root_what =
+                    format!("{} catch-all jump to the software table", DrTableKind::Root);
+                let root_matcher =
+                    DrMatcher::new(&root_table, 0, catch_all.criteria_enable, &catch_all.mask)
+                        .map_err(|e| with_context(&root_what, e))?;
+                let root_jump =
+                    DrRule::new(&root_matcher, &catch_all.value, vec![Arc::clone(&jump_act)])
+                        .map_err(|e| with_context(&root_what, e))?;
+                matchers.insert(
+                    MatcherKey {
+                        table: DrTableKind::Software,
+                        priority: PRIO_CATCH_ALL,
+                        criteria_enable: catch_all.criteria_enable,
+                        mask: catch_all.mask,
+                    },
+                    sw_matcher,
+                );
+                matchers.insert(
+                    MatcherKey {
+                        table: DrTableKind::Root,
+                        priority: 0,
+                        criteria_enable: catch_all.criteria_enable,
+                        mask: catch_all.mask,
+                    },
+                    root_matcher,
+                );
+                tir_actions.insert(
+                    tir_key,
+                    TirActionSlot {
+                        action: tir_act,
+                        refs: 1,
+                    },
+                );
+                // Push SW rule first, then root jump so reverse teardown
+                // removes the root jump before the SW catch-all.
+                base_rules.push(sw_rule);
+                base_rules.push(root_jump);
             }
+            sw_table = Some(sw);
+            dest_sw_table_action = Some(jump_act);
         }
 
-        // Non-isolated fallback when level-1 SW steering is unavailable: install
-        // the catch-all rule directly in the root table at `PRIO_CATCH_ALL`.
+        // Non-isolated mode without level-1 SW steering: install the catch-all
+        // rule directly in the root table at `PRIO_CATCH_ALL`.
         if !config.isolate && sw_table.is_none() {
             let default_tir_obj = default_tir.as_ref().expect("checked Some above");
             let tir_key = Arc::as_ptr(default_tir_obj) as usize;
             let tir_act = DrAction::dest_devx_tir(default_tir_obj)?;
+            let what = format!("catch-all TIR rule in the {}", DrTableKind::Root);
             let root_matcher = DrMatcher::new(
                 &root_table,
                 PRIO_CATCH_ALL,
                 catch_all.criteria_enable,
                 &catch_all.mask,
-            )?;
+            )
+            .map_err(|e| with_context(&what, e))?;
             let root_rule =
-                DrRule::new(&root_matcher, &catch_all.value, vec![Arc::clone(&tir_act)])?;
+                DrRule::new(&root_matcher, &catch_all.value, vec![Arc::clone(&tir_act)])
+                    .map_err(|e| with_context(&what, e))?;
             matchers.insert(
                 MatcherKey {
-                    is_root: true,
+                    table: DrTableKind::Root,
                     priority: PRIO_CATCH_ALL,
                     criteria_enable: catch_all.criteria_enable,
                     mask: catch_all.mask,
@@ -1158,7 +1266,11 @@ impl DrSteering {
             base_rules.push(root_rule);
         }
 
-        let sw_steering = sw_table.is_some();
+        let active_table = if sw_table.is_some() {
+            DrTableKind::Software
+        } else {
+            DrTableKind::Root
+        };
         let state = DrState {
             fast_path_marks: HashMap::new(),
             arp_rule: None,
@@ -1175,7 +1287,7 @@ impl DrSteering {
             flow_mark_log_hint: config.flow_mark_log_hint,
             next_mark_handle: 1,
         };
-        if sw_steering {
+        if active_table == DrTableKind::Software {
             let _ = state.sync_if_sw(DrSyncFlags::SW_HW);
         }
 
@@ -1183,7 +1295,7 @@ impl DrSteering {
             inner: Arc::new(DrSteeringInner {
                 state: Mutex::new(state),
                 isolate: config.isolate,
-                sw_steering,
+                active_table,
             }),
         })
     }
@@ -1195,7 +1307,15 @@ impl DrSteering {
 
     #[inline]
     pub fn is_sw_steering(&self) -> bool {
-        self.inner.sw_steering
+        self.inner.active_table == DrTableKind::Software
+    }
+
+    /// The table `steer_*` and fast-path mark rules are installed in:
+    /// [`DrTableKind::Software`] behind per-destination root-table jumps, or
+    /// [`DrTableKind::Root`] directly when the domain has no software steering.
+    #[inline]
+    pub fn active_table(&self) -> DrTableKind {
+        self.inner.active_table
     }
 
     /// Synchronize SW steering updates / HW steering cache (`mlx5dv_dr_domain_sync`).
@@ -1211,20 +1331,23 @@ impl DrSteering {
 
     /// Steer all IPv4 packets addressed to `dst` to `dest_tir` at [`PRIO_IPV4`].
     pub fn steer_ipv4(&self, dst: Ipv4Addr, dest_tir: &Arc<DevxObject>) -> io::Result<DrFlow> {
-        let spec = DrMatchSpec::ipv4_dst(dst);
         let mut state = self
             .inner
             .state
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let (is_root, table) = state.active_table();
-        let matcher = state.get_or_create_matcher(is_root, &table, PRIO_IPV4, &spec, None)?;
+        let (kind, table) = state.active_table();
+        let spec = DrMatchSpec::ipv4_dst(dst, kind);
+        let what = format!("steer_ipv4({dst}) rule in the {kind}");
+        let matcher = state
+            .get_or_create_matcher(kind, &table, PRIO_IPV4, &spec, None)
+            .map_err(|e| with_context(&what, e))?;
         let (tir_key, tir_act) = state.acquire_tir_action(dest_tir)?;
         let rule = match DrRule::new(&matcher, &spec.value, vec![tir_act]) {
             Ok(r) => r,
             Err(e) => {
                 state.release_tir_action(tir_key);
-                return Err(e);
+                return Err(with_context(&what, e));
             }
         };
         if let Err(e) = state.acquire_root_ipv4_jump(dst) {
@@ -1253,20 +1376,23 @@ impl DrSteering {
         rss_tir: &Arc<DevxObject>,
         q0_tir_for_arp: Option<&Arc<DevxObject>>,
     ) -> io::Result<DrFlow> {
-        let spec = DrMatchSpec::ipv4_dst(dst);
         let mut state = self
             .inner
             .state
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let (is_root, table) = state.active_table();
-        let matcher = state.get_or_create_matcher(is_root, &table, PRIO_IPV4, &spec, None)?;
+        let (kind, table) = state.active_table();
+        let spec = DrMatchSpec::ipv4_dst(dst, kind);
+        let what = format!("steer_ipv4_rss({dst}) rule in the {kind}");
+        let matcher = state
+            .get_or_create_matcher(kind, &table, PRIO_IPV4, &spec, None)
+            .map_err(|e| with_context(&what, e))?;
         let (tir_key, tir_act) = state.acquire_tir_action(rss_tir)?;
         let rule = match DrRule::new(&matcher, &spec.value, vec![tir_act]) {
             Ok(r) => r,
             Err(e) => {
                 state.release_tir_action(tir_key);
-                return Err(e);
+                return Err(with_context(&what, e));
             }
         };
         if let Err(e) = state.acquire_root_ipv4_jump(dst) {
@@ -1319,20 +1445,23 @@ impl DrSteering {
         mask: u16,
         dest_tir: &Arc<DevxObject>,
     ) -> io::Result<DrFlow> {
-        let spec = DrMatchSpec::tcp_dst_port(dst, port, mask)?;
         let mut state = self
             .inner
             .state
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let (is_root, table) = state.active_table();
-        let matcher = state.get_or_create_matcher(is_root, &table, PRIO_TCP_PORT, &spec, None)?;
+        let (kind, table) = state.active_table();
+        let spec = DrMatchSpec::tcp_dst_port(dst, port, mask, kind)?;
+        let what = format!("steer_tcp_port({dst}, {port:#06x}/{mask:#06x}) rule in the {kind}");
+        let matcher = state
+            .get_or_create_matcher(kind, &table, PRIO_TCP_PORT, &spec, None)
+            .map_err(|e| with_context(&what, e))?;
         let (tir_key, tir_act) = state.acquire_tir_action(dest_tir)?;
         let rule = match DrRule::new(&matcher, &spec.value, vec![tir_act]) {
             Ok(r) => r,
             Err(e) => {
                 state.release_tir_action(tir_key);
-                return Err(e);
+                return Err(with_context(&what, e));
             }
         };
         if let Err(e) = state.acquire_root_ipv4_jump(dst) {
@@ -1367,16 +1496,17 @@ impl DrSteering {
         dest_tir: &Arc<DevxObject>,
     ) -> Option<u64> {
         let mark = validate_flow_mark(mark)?;
-        let spec = DrMatchSpec::fast_path_flow_mark(local_ip, remote_ip, local_port, remote_port);
         let mut state = self
             .inner
             .state
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let (is_root, table) = state.active_table();
+        let (kind, table) = state.active_table();
+        let spec =
+            DrMatchSpec::fast_path_flow_mark(local_ip, remote_ip, local_port, remote_port, kind);
         let hint = state.flow_mark_log_hint;
         let matcher = state
-            .get_or_create_matcher(is_root, &table, PRIO_FLOW_MARK, &spec, Some(hint))
+            .get_or_create_matcher(kind, &table, PRIO_FLOW_MARK, &spec, Some(hint))
             .ok()?;
         let tag_act = DrAction::tag(mark).ok()?;
         let (tir_key, tir_act) = state.acquire_tir_action(dest_tir).ok()?;
@@ -1536,23 +1666,157 @@ mod tests {
     #[test]
     fn ipv4_dst_spec_matches_connectx_prm_bit_offsets() {
         let dst = Ipv4Addr::new(10, 20, 30, 40);
-        let spec = DrMatchSpec::ipv4_dst(dst);
-        spec.validate().unwrap();
-        assert_eq!(spec.criteria_enable, MATCH_CRITERIA_OUTER_HEADERS);
-        // ethertype at bytes 6..8 = 0x0800
-        assert_eq!(&spec.mask[6..8], &[0xff, 0xff]);
-        assert_eq!(&spec.value[6..8], &[0x08, 0x00]);
-        // ip_version at byte 18, bits 4..1 => mask 0x1e, value (4 << 1) = 0x08
-        assert_eq!(spec.mask[18], 0x1e);
-        assert_eq!(spec.value[18], 0x08);
-        // dst_ipv4 at bytes 60..64 (outer_headers bytes 48..60 reserved zero)
-        assert_eq!(&spec.mask[48..60], &[0u8; 12]);
-        assert_eq!(&spec.mask[60..64], &[0xff, 0xff, 0xff, 0xff]);
-        assert_eq!(&spec.value[60..64], &[10, 20, 30, 40]);
-        // src_ipv4 and L4 fields remain unmasked
-        assert_eq!(&spec.mask[16..18], &[0, 0]);
-        assert_eq!(&spec.mask[20..24], &[0, 0, 0, 0]);
-        assert_eq!(&spec.mask[44..48], &[0, 0, 0, 0]);
+        // ip_version at byte 18, bits 4..1: root mask 0xf => 0x1e, software
+        // mask 4 => (4 << 1) = 0x08; the value is (4 << 1) = 0x08 in both.
+        for (table, ip_version_mask_byte) in
+            [(DrTableKind::Root, 0x1e), (DrTableKind::Software, 0x08)]
+        {
+            let spec = DrMatchSpec::ipv4_dst(dst, table);
+            spec.validate().unwrap();
+            assert_eq!(spec.criteria_enable, MATCH_CRITERIA_OUTER_HEADERS);
+            // ethertype at bytes 6..8 stays unmatched
+            assert_eq!(&spec.mask[6..8], &[0, 0], "{table}");
+            assert_eq!(&spec.value[6..8], &[0, 0], "{table}");
+            assert_eq!(spec.mask[18], ip_version_mask_byte, "{table}");
+            assert_eq!(spec.value[18], 0x08, "{table}");
+            // dst_ipv4 at bytes 60..64 (outer_headers bytes 48..60 reserved zero)
+            assert_eq!(&spec.mask[48..60], &[0u8; 12]);
+            assert_eq!(&spec.mask[60..64], &[0xff, 0xff, 0xff, 0xff]);
+            assert_eq!(&spec.value[60..64], &[10, 20, 30, 40]);
+            // src_ipv4 and L4 fields remain unmasked
+            assert_eq!(&spec.mask[16..18], &[0, 0]);
+            assert_eq!(&spec.mask[20..24], &[0, 0, 0, 0]);
+            assert_eq!(&spec.mask[44..48], &[0, 0, 0, 0]);
+        }
+    }
+
+    /// The outer `ip_version` nibble (byte 18, bits 4..1) of a mask or value.
+    fn ip_version_nibble(bytes: &[u8; OUTER_HEADERS_LEN]) -> u8 {
+        (bytes[OFF_IP_VERSION_BYTE] >> 1) & 0x0f
+    }
+
+    /// rdma-core 65.0 software (level >= 1) table rule:
+    /// `dr_ste_build_pre_check_spec` (providers/mlx5/dr_ste.c:771-788), run on
+    /// the matcher mask (dr_matcher.c:773) and again with each rule's value
+    /// (dr_ste.c:837), fails with `EOPNOTSUPP` unless a nonzero ip_version mask
+    /// is 4 or 6 and the value equals it.
+    fn sw_table_accepts(spec: &DrMatchSpec) -> bool {
+        let (m, v) = (
+            ip_version_nibble(&spec.mask),
+            ip_version_nibble(&spec.value),
+        );
+        m == 0 || ((m == 4 || m == 6) && v == m)
+    }
+
+    /// Firmware (DMFS) root-table rule, as Linux mirrors it for its own
+    /// software steering (commit ffb0753b9547, "Don't allow match on IP w/o
+    /// matching on full ethertype/ip_version", v6.6
+    /// drivers/net/ethernet/mellanox/mlx5/core/steering/dr_ste.c:694-711): a
+    /// nonzero ip_version mask must be `0xf`; without one, a src/dst IP match
+    /// needs the full EtherType mask. Firmware fails anything else `BAD_PARAM`,
+    /// which reaches `mlx5dv_dr_rule_create` as `EINVAL`.
+    fn root_table_accepts(spec: &DrMatchSpec) -> bool {
+        let m = ip_version_nibble(&spec.mask);
+        let ip_match = spec.mask[32..64].iter().any(|&b| b != 0);
+        if m != 0 {
+            m == 0x0f
+        } else {
+            !ip_match || spec.mask[6..8] == [0xff, 0xff]
+        }
+    }
+
+    /// Every spec the builders produce for a rule in `table`, with a label.
+    fn builder_specs(table: DrTableKind) -> Vec<(&'static str, DrMatchSpec)> {
+        let local = Ipv4Addr::new(10, 10, 1, 10);
+        let remote = Ipv4Addr::new(10, 10, 1, 1);
+        vec![
+            ("catch_all", DrMatchSpec::catch_all()),
+            ("arp", DrMatchSpec::arp()),
+            ("ipv4_dst", DrMatchSpec::ipv4_dst(local, table)),
+            (
+                "tcp_dst_port(full)",
+                DrMatchSpec::tcp_dst_port(local, 8080, 0xffff, table).unwrap(),
+            ),
+            (
+                "tcp_dst_port(partial)",
+                DrMatchSpec::tcp_dst_port(local, 0x1f40, 0xfffc, table).unwrap(),
+            ),
+            (
+                "tcp_dst_port(any)",
+                DrMatchSpec::tcp_dst_port(local, 0, 0, table).unwrap(),
+            ),
+            (
+                "tcp_4tuple",
+                DrMatchSpec::tcp_4tuple(remote, local, 40000, 8080, table),
+            ),
+            (
+                "fast_path_flow_mark",
+                DrMatchSpec::fast_path_flow_mark(local, remote, 8080, 40000, table),
+            ),
+        ]
+    }
+
+    #[test]
+    fn every_builder_spec_satisfies_the_rule_of_the_table_it_is_built_for() {
+        for (name, spec) in builder_specs(DrTableKind::Software) {
+            spec.validate().unwrap();
+            assert!(
+                sw_table_accepts(&spec),
+                "{name} for the software table fails rdma-core dr_ste_build_pre_check_spec: \
+                 mask[18]={:#04x} value[18]={:#04x}",
+                spec.mask[18],
+                spec.value[18],
+            );
+        }
+        for (name, spec) in builder_specs(DrTableKind::Root) {
+            spec.validate().unwrap();
+            assert!(
+                root_table_accepts(&spec),
+                "{name} for the root table fails the firmware ip_version rule: \
+                 mask[6..8]={:02x?} mask[18]={:#04x}",
+                &spec.mask[6..8],
+                spec.mask[18],
+            );
+        }
+    }
+
+    #[test]
+    fn ipv4_specs_differ_per_table_and_neither_form_suits_the_other_table() {
+        // The two layers want opposite ip_version masks, so the table really
+        // has to be chosen per rule: a software-table IPv4 spec is rejected by
+        // firmware in the root table and a root-table spec by rdma-core in the
+        // software table. This also keeps both predicates from passing vacuously.
+        let sw = builder_specs(DrTableKind::Software);
+        let root = builder_specs(DrTableKind::Root);
+        for ((name, sw_spec), (_, root_spec)) in sw.iter().zip(&root) {
+            let is_ipv4 = ip_version_nibble(&sw_spec.mask) != 0;
+            assert_eq!(is_ipv4, ip_version_nibble(&root_spec.mask) != 0, "{name}");
+            if is_ipv4 {
+                assert_ne!(sw_spec, root_spec, "{name}");
+                assert!(!root_table_accepts(sw_spec), "{name}");
+                assert!(!sw_table_accepts(root_spec), "{name}");
+            } else {
+                assert_eq!(sw_spec, root_spec, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn ipv4_builders_match_ip_version_only_with_ethertype_unmatched() {
+        for (table, mask_nibble) in [(DrTableKind::Software, 4), (DrTableKind::Root, 0x0f)] {
+            for (name, spec) in builder_specs(table) {
+                if matches!(name, "catch_all" | "arp") {
+                    continue;
+                }
+                assert_eq!(&spec.mask[6..8], &[0, 0], "{name} {table} ethertype mask");
+                assert_eq!(&spec.value[6..8], &[0, 0], "{name} {table} ethertype value");
+                assert_eq!(ip_version_nibble(&spec.mask), mask_nibble, "{name} {table}");
+                assert_eq!(ip_version_nibble(&spec.value), 4, "{name} {table}");
+                // Bits of byte 18 outside the ip_version nibble stay unmatched.
+                assert_eq!(spec.mask[18] & !0x1e, 0, "{name} {table}");
+                assert_eq!(&spec.mask[60..64], &[0xff; 4], "{name} {table} dst_ipv4");
+            }
+        }
     }
 
     #[test]
@@ -1570,7 +1834,7 @@ mod tests {
     fn tcp_dst_port_handles_full_and_partial_masks_and_rejects_unmasked_bits() {
         let dst = Ipv4Addr::new(192, 168, 1, 9);
         // Partial mask: match ports 8000..=8003 (0x1f40 & 0xfffc)
-        let spec = DrMatchSpec::tcp_dst_port(dst, 0x1f40, 0xfffc).unwrap();
+        let spec = DrMatchSpec::tcp_dst_port(dst, 0x1f40, 0xfffc, DrTableKind::Software).unwrap();
         spec.validate().unwrap();
         assert_eq!(spec.mask[16], 0xff);
         assert_eq!(spec.value[16], IPPROTO_TCP);
@@ -1579,12 +1843,13 @@ mod tests {
         assert_eq!(&spec.mask[20..22], &[0, 0]);
 
         // Mask 0 matches all TCP to dst without setting tcp_dport mask
-        let all_tcp = DrMatchSpec::tcp_dst_port(dst, 0, 0).unwrap();
+        let all_tcp = DrMatchSpec::tcp_dst_port(dst, 0, 0, DrTableKind::Software).unwrap();
         all_tcp.validate().unwrap();
         assert_eq!(&all_tcp.mask[22..24], &[0, 0]);
 
         // Unmasked bits in `port` are rejected with InvalidInput
-        let err = DrMatchSpec::tcp_dst_port(dst, 0x1f41, 0xfffc).unwrap_err();
+        let err =
+            DrMatchSpec::tcp_dst_port(dst, 0x1f41, 0xfffc, DrTableKind::Software).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 
@@ -1592,7 +1857,13 @@ mod tests {
     fn fast_path_flow_mark_encodes_ingress_4tuple_direction_and_validates_tag() {
         let local_ip = Ipv4Addr::new(10, 0, 0, 2);
         let remote_ip = Ipv4Addr::new(10, 0, 0, 1);
-        let spec = DrMatchSpec::fast_path_flow_mark(local_ip, remote_ip, 8080, 54321);
+        let spec = DrMatchSpec::fast_path_flow_mark(
+            local_ip,
+            remote_ip,
+            8080,
+            54321,
+            DrTableKind::Software,
+        );
         spec.validate().unwrap();
         assert_eq!(spec.criteria_enable, MATCH_CRITERIA_OUTER_HEADERS);
         assert_eq!(spec.value[16], IPPROTO_TCP);
@@ -1630,7 +1901,7 @@ mod tests {
 
     #[test]
     fn validate_catches_unmasked_value_bits() {
-        let mut bad = DrMatchSpec::ipv4_dst(Ipv4Addr::new(10, 0, 0, 1));
+        let mut bad = DrMatchSpec::ipv4_dst(Ipv4Addr::new(10, 0, 0, 1), DrTableKind::Root);
         bad.value[22] = 0x12; // bit set while mask[22] == 0
         assert_eq!(bad.validate().unwrap_err().kind(), io::ErrorKind::InvalidInput);
 
