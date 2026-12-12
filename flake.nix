@@ -48,10 +48,21 @@
           inherit machine;
         }).overrideAttrs
           (
-            old:
+            finalAttrs: old:
             {
               mesonBuildType = "release";
               hardeningDisable = [ "all" ];
+
+              # What Stackbench's DPDK gate (tests/provenance/dpdk-gate.nix) checks against the
+              # derivation's own -Dmachine, mesonBuildType and version, read from the values meson
+              # gets so the two cannot differ.
+              passthru = (old.passthru or { }) // {
+                stackbenchDpdk = {
+                  inherit (finalAttrs) version;
+                  inherit machine;
+                  buildtype = finalAttrs.mesonBuildType;
+                };
+              };
 
               # Matches Stackbench's mlx5-stats-fail-loud.patch: fails mlx5_dev_start with -ENOTSUP if
               # priv->q_counters == NULL, returns -rte_errno instead of cached imissed in mlx5_stats_get
@@ -78,9 +89,10 @@
               # nixpkgs' cc-wrapper strips -march=native unless NIX_ENFORCE_NO_NATIVE=0, both
               # when building DPDK and when consumers (devShell, xylem) compile against
               # libdpdk.pc's Cflags. Propagate via setupHook so consumers keep -march=native.
-              env = (old.env or { }) // {
-                NIX_ENFORCE_NO_NATIVE = "0";
-              };
+              # A derivation attribute, not in env: stdenv's preHook exports it from .attrs.sh,
+              # and in env it would collide with the top-level attribute Stackbench's native
+              # adapter sets (make-derivation.nix asserts env and arguments do not overlap).
+              NIX_ENFORCE_NO_NATIVE = "0";
               setupHook = pkgs.writeText "dpdk-mlx5-native-setup-hook" ''
                 export NIX_ENFORCE_NO_NATIVE=0
               '';
