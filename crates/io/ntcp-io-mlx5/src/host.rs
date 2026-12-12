@@ -18,7 +18,7 @@ use std::io;
 use crate::{
     DEFAULT_RSS_KEY, Rss, RssAlgorithm, RxQueueStats, TxQueueStats,
     cqe::{MLX5_CQE_INIT_OP_OWN, cqe64_ptr_at},
-    dr::{DrFlow, DrSteering, DrSteeringConfig},
+    dr::{DrFlow, DrSteering, DrSteeringConfig, DrTableKind},
     ffi::{
         DeviceCaps, DevxContext, DevxObject, DevxUar, DevxUmem, MemoryRegion, MrAccessFlags,
         ProtectionDomain, UarPreference,
@@ -921,6 +921,17 @@ impl Port {
                 Some(default_tir),
             )?
         };
+        // `DrSteering::new` picks the root table only for rdma-core's "domain
+        // has no software steering" answer; say so once per port, since it
+        // changes which layer validates every rule.
+        if steering.active_table() == DrTableKind::Root {
+            eprintln!(
+                "ntcp-io-mlx5: {} (netdev {}, pci {}) has no mlx5dv_dr software steering \
+                 (mlx5dv_dr_table_create(level=1): EOPNOTSUPP); installing steering rules \
+                 in the root table",
+                resolved.ibdev_name, resolved.netdev_name, resolved.pci_addr,
+            );
+        }
 
         let taken = (0..config.queues)
             .map(|_| AtomicBool::new(false))
@@ -1022,6 +1033,12 @@ impl Port {
     #[inline]
     pub fn is_isolated(&self) -> bool {
         self.inner.config.isolate
+    }
+
+    /// The `mlx5dv_dr` table this port's steering rules are installed in.
+    #[inline]
+    pub fn steering_table(&self) -> DrTableKind {
+        self.inner.steering.active_table()
     }
 
     #[inline]
