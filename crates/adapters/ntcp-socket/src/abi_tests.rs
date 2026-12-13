@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT AND GPL-2.0-or-later
 use super::*;
-use crate::test_support::{ipv4_tcp, parse_tcp, run_child, run_child_env, sockaddr_v4};
+use crate::test_support::{run_child, sockaddr_v4};
 #[cfg(feature = "packet-test")]
-use crate::test_support::{pkt_capture, pkt_socket, upstream_profile};
+use crate::test_support::{ipv4_tcp, parse_tcp, pkt_capture, pkt_socket, run_child_env, upstream_profile};
 #[cfg(feature = "packet-test")]
 use ntcp::wire::{self, ACK, FIN, SYN, URG};
 
