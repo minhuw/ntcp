@@ -1,337 +1,199 @@
-#define _GNU_SOURCE
-#include <arpa/inet.h>
-#include <assert.h>
-#include <errno.h>
-#include <fcntl.h>
+// SPDX-License-Identifier: MIT AND GPL-2.0-or-later
+#include "common.h"
 #include <pthread.h>
 #include <signal.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 #include <sys/ioctl.h>
-#include <sys/mman.h>
 #include <sys/sendfile.h>
-#include <sys/socket.h>
-#include <unistd.h>
 
 static unsigned char data[150000];
 static volatile sig_atomic_t broken_pipes;
-static void broken_pipe(int signal_number) { (void)signal_number; ++broken_pipes; }
-static int connect_to(const char *host) {
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    assert(fd >= 0);
-    struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(16406)};
-    assert(inet_pton(AF_INET, host, &a.sin_addr) == 1);
-    assert(connect(fd, (struct sockaddr *)&a, sizeof(a)) == 0);
-    return fd;
-}
+static void broken_pipe(int sig) { (void)sig; ++broken_pipes; }
+static void close2(int p[2]) { close(p[0]); close(p[1]); }
+static void check5(int fd) { unsigned char b[5]; CHECK(read(fd, b, 5) == 5 && !memcmp(b, data, 5)); }
+
 static void freebind_check(void) {
-    int fd = socket(AF_INET, SOCK_STREAM, 0), alias = dup(fd), value = -1;
-    socklen_t len = sizeof(value);
-    assert(fd >= 0 && alias >= 0);
-    assert(getsockopt(fd, SOL_IP, IP_FREEBIND, &value, &len) == 0 && value == 0);
-    struct sockaddr_in a = {.sin_family = AF_INET};
-    assert(inet_pton(AF_INET, "198.51.100.17", &a.sin_addr) == 1);
-    assert(bind(fd, (struct sockaddr *)&a, sizeof(a)) == -1 && errno == EADDRNOTAVAIL);
+    int fd = socket(AF_INET, SOCK_STREAM, 0), alias = dup(fd);
+    CHECK(fd >= 0 && alias >= 0 && get_opt_int(fd, SOL_IP, IP_FREEBIND) == 0);
+    struct sockaddr_in a = addr4("198.51.100.17", 0), name; socklen_t len = sizeof(name);
+    CHECK_ERRNO(bind(fd, (struct sockaddr *)&a, sizeof(a)), EADDRNOTAVAIL);
     unsigned char byte = 1;
-    assert(setsockopt(alias, SOL_IP, IP_FREEBIND, &byte, 1) == 0);
-    assert(getsockopt(fd, SOL_IP, IP_FREEBIND, &value, &len) == 0 && value == 1);
-    value = 0;
-    assert(setsockopt(fd, SOL_IP, IP_FREEBIND, &value, sizeof(value)) == 0);
-    assert(bind(fd, (struct sockaddr *)&a, sizeof(a)) == -1 && errno == EADDRNOTAVAIL);
-    value = 1;
-    assert(setsockopt(alias, SOL_IP, IP_FREEBIND, &value, sizeof(value)) == 0);
-    assert(bind(fd, (struct sockaddr *)&a, sizeof(a)) == 0);
-    assert(listen(fd, 1) == 0);
-    struct sockaddr_in name; len = sizeof(name);
-    assert(getsockname(fd, (struct sockaddr *)&name, &len) == 0);
-    assert(name.sin_addr.s_addr == a.sin_addr.s_addr && name.sin_port != 0);
+    CHECK(!setsockopt(alias, SOL_IP, IP_FREEBIND, &byte, 1) && get_opt_int(fd, SOL_IP, IP_FREEBIND) == 1);
+    set_opt_int(fd, SOL_IP, IP_FREEBIND, 0);
+    CHECK_ERRNO(bind(fd, (struct sockaddr *)&a, sizeof(a)), EADDRNOTAVAIL);
+    set_opt_int(alias, SOL_IP, IP_FREEBIND, 1);
+    CHECK(!bind(fd, (struct sockaddr *)&a, sizeof(a)) && !listen(fd, 1) &&
+          !getsockname(fd, (struct sockaddr *)&name, &len) && name.sin_addr.s_addr == a.sin_addr.s_addr && name.sin_port != 0);
     close(alias); close(fd);
 }
+
 struct bridge { int in, out; ssize_t result; };
-static void *bridge(void *arg) {
-    struct bridge *b = arg;
-    b->result = splice(b->in, NULL, b->out, NULL, 5, 0);
-    return NULL;
-}
-static double now(void) {
-    struct timespec t;
-    assert(clock_gettime(CLOCK_MONOTONIC, &t) == 0);
-    return t.tv_sec + t.tv_nsec / 1e9;
-}
+static void *bridge(void *arg) { struct bridge *b = arg; b->result = splice(b->in, NULL, b->out, NULL, 5, 0); return NULL; }
 struct release_pipe { int fd, drain; };
 static void *release_pipe(void *arg) {
-    struct release_pipe *p = arg;
-    usleep(200000);
-    unsigned char bytes[4096];
-    if (p->drain) assert(read(p->fd, bytes, sizeof(bytes)) == sizeof(bytes));
-    else assert(write(p->fd, data, 5) == 5);
+    struct release_pipe *p = arg; unsigned char bytes[4096]; usleep(200000);
+    if (p->drain) CHECK(read(p->fd, bytes, sizeof(bytes)) == sizeof(bytes));
+    else CHECK(write(p->fd, data, 5) == 5);
     return NULL;
 }
-static void cancellation_check(void) {
-    int p[2], s[2];
-    assert(pipe(p) == 0 && socketpair(AF_UNIX, SOCK_STREAM, 0, s) == 0);
-    struct bridge b = {p[0], s[0], -1}; pthread_t thread;
-    assert(pthread_create(&thread, NULL, bridge, &b) == 0);
-    usleep(50000);
-    assert(pthread_cancel(thread) == 0);
-    void *result;
-    assert(pthread_join(thread, &result) == 0 && result == PTHREAD_CANCELED);
-    close(p[0]); close(p[1]); close(s[0]); close(s[1]);
+static size_t fill_pipe(int p[2], unsigned char fill_byte) {
+    CHECK(!pipe2(p, O_NONBLOCK));
+    unsigned char marker[4096]; memset(marker, fill_byte, sizeof(marker));
+    size_t fill = 0; ssize_t n;
+    while ((n = write(p[1], marker, sizeof(marker))) > 0) fill += (size_t)n;
+    CHECK(errno == EAGAIN && fill >= sizeof(marker));
+    return fill;
 }
+static void drain_pipe(int p0, size_t n) {
+    unsigned char buf[4096];
+    while (n) { size_t c = n < sizeof(buf) ? n : sizeof(buf); read_exact(p0, buf, c); n -= c; }
+}
+static void cancellation_check(void) {
+    int p[2], s[2]; CHECK(!pipe(p) && !socketpair(AF_UNIX, SOCK_STREAM, 0, s));
+    struct bridge b = {p[0], s[0], -1}; pthread_t th; void *res;
+    CHECK(!pthread_create(&th, NULL, bridge, &b)); usleep(50000);
+    CHECK(!pthread_cancel(th) && !pthread_join(th, &res) && res == PTHREAD_CANCELED);
+    close2(p); close2(s);
+}
+
 int main(int argc, char **argv) {
-    assert(argc == 2);
-    signal(SIGPIPE, broken_pipe);
+    CHECK(argc == 2); signal(SIGPIPE, broken_pipe);
     for (size_t i = 0; i < sizeof(data); ++i) data[i] = i % 251;
     freebind_check(); cancellation_check();
     int file = memfd_create("ntcp-file-transfer", MFD_CLOEXEC);
-    assert(file >= 0 && write(file, data, sizeof(data)) == sizeof(data));
+    CHECK(file >= 0 && write(file, data, sizeof(data)) == sizeof(data));
+
     for (int test = 0; test < 26; ++test) {
         fprintf(stderr, "transfer case %d\n", test);
-        int fd = connect_to(argv[1]);
-        if (test == 0) assert(ftruncate(file, 5) == 0);
-        if (test == 2) assert(pwrite(file, data, sizeof(data), 0) == sizeof(data));
-        assert(lseek(file, 0, SEEK_SET) == 0);
+        int fd = connect4(argv[1], 16406, 0);
+        if (test == 0) CHECK(!ftruncate(file, 5));
+        if (test == 2) CHECK(pwrite(file, data, sizeof(data), 0) == sizeof(data));
+        CHECK(lseek(file, 0, SEEK_SET) == 0);
         if (test == 0) {
-            assert(sendfile(fd, file, NULL, 5) == 5);
-            assert(lseek(file, 0, SEEK_CUR) == 5);
+            CHECK(sendfile(fd, file, NULL, 5) == 5 && lseek(file, 0, SEEK_CUR) == 5);
         } else if (test == 1) {
-            off_t offset = 0;
-            assert(sendfile(fd, file, &offset, 5) == 5 && offset == 5);
-            assert(lseek(file, 0, SEEK_CUR) == 0);
-            offset = 5;
-            assert(sendfile(fd, file, &offset, 5) == 0 && offset == 5);
-            assert(sendfile(fd, file, &offset, SIZE_MAX) == -1 && errno == EINVAL && offset == 5);
-            offset = -1;
-            assert(sendfile(fd, file, &offset, 5) == -1 && errno == EINVAL && offset == -1);
+            off_t off = 0;
+            CHECK(sendfile(fd, file, &off, 5) == 5 && off == 5 && lseek(file, 0, SEEK_CUR) == 0);
+            off = 5; CHECK(sendfile(fd, file, &off, 5) == 0 && off == 5);
+            CHECK_ERRNO(sendfile(fd, file, &off, SIZE_MAX), EINVAL); CHECK(off == 5);
+            off = -1; CHECK_ERRNO(sendfile(fd, file, &off, 5), EINVAL); CHECK(off == -1);
         } else if (test == 2 || test == 3) {
-            int alias = dup(fd), fa = dup(file);
-            assert(alias >= 0 && fa >= 0);
-            assert(dup2(fa, fd) == fd); // Managed-over-native replacement must preserve alias.
-            off64_t offset = 0;
-            while (offset < (off64_t)sizeof(data)) {
-                ssize_t n = sendfile64(alias, fa, test == 2 ? &offset : NULL, test == 2 ? (size_t)INT64_MAX : sizeof(data) - offset);
-                assert(n > 0);
-                if (test == 3) offset += n;
+            int alias = dup(fd), fa = dup(file); CHECK(alias >= 0 && fa >= 0 && dup2(fa, fd) == fd);
+            for (off64_t off = 0; off < (off64_t)sizeof(data);) {
+                ssize_t n = sendfile64(alias, fa, test == 2 ? &off : NULL, test == 2 ? (size_t)INT64_MAX : sizeof(data) - (size_t)off);
+                CHECK(n > 0); if (test == 3) off += n;
             }
-            assert(lseek(file, 0, SEEK_CUR) == (test == 2 ? 0 : (off_t)sizeof(data)));
+            CHECK(lseek(file, 0, SEEK_CUR) == (test == 2 ? 0 : (off_t)sizeof(data)));
             close(fd); fd = alias; close(fa);
         } else if (test == 4) {
-            assert(sendfile(fd, file, (off_t *)(uintptr_t)1, 5) == -1 && errno == EFAULT);
-            assert(lseek(file, 0, SEEK_CUR) == 0);
-            assert(sendfile(fd, file, NULL, 5) == 5);
+            FAULT(sendfile(fd, file, (off_t *)(uintptr_t)1, 5));
+            CHECK(lseek(file, 0, SEEK_CUR) == 0 && sendfile(fd, file, NULL, 5) == 5);
         } else if (test == 5) {
-            int p[2]; assert(pipe(p) == 0);
-            off64_t offset = 0;
-            assert(splice(p[0], &offset, fd, NULL, 1, SPLICE_F_NONBLOCK) == -1 && errno == ESPIPE);
-            assert(splice(p[0], NULL, fd, &offset, 1, SPLICE_F_NONBLOCK) == -1 && errno == EINVAL);
-            assert(splice(p[0], NULL, fd, (off64_t *)(uintptr_t)1, 1, SPLICE_F_NONBLOCK) == -1 && errno == EFAULT);
-            assert(splice(p[1], NULL, fd, NULL, 1, SPLICE_F_NONBLOCK) == -1 && errno == EBADF);
-            assert(splice(fd, NULL, p[0], NULL, 1, SPLICE_F_NONBLOCK) == -1 && errno == EBADF);
-            assert(splice(p[0], NULL, fd, NULL, 1, SPLICE_F_NONBLOCK) == -1 && errno == EAGAIN);
-            assert(splice(p[0], NULL, fd, NULL, 1, 0x80000000) == -1 && errno == EINVAL);
-            size_t at = 0;
-            while (at < sizeof(data)) {
+            int p[2]; off64_t off = 0; CHECK(!pipe(p));
+            CHECK_ERRNO(splice(p[0], &off, fd, NULL, 1, SPLICE_F_NONBLOCK), ESPIPE);
+            CHECK_ERRNO(splice(p[0], NULL, fd, &off, 1, SPLICE_F_NONBLOCK), EINVAL);
+            FAULT(splice(p[0], NULL, fd, (off64_t *)(uintptr_t)1, 1, SPLICE_F_NONBLOCK));
+            CHECK_ERRNO(splice(p[1], NULL, fd, NULL, 1, SPLICE_F_NONBLOCK), EBADF);
+            CHECK_ERRNO(splice(fd, NULL, p[0], NULL, 1, SPLICE_F_NONBLOCK), EBADF);
+            CHECK_ERRNO(splice(p[0], NULL, fd, NULL, 1, SPLICE_F_NONBLOCK), EAGAIN);
+            CHECK_ERRNO(splice(p[0], NULL, fd, NULL, 1, 0x80000000), EINVAL);
+            for (size_t at = 0; at < sizeof(data);) {
                 size_t chunk = sizeof(data) - at; if (chunk > 4096) chunk = 4096;
-                assert(write(p[1], data + at, chunk) == (ssize_t)chunk);
-                size_t sent = 0;
-                while (sent < chunk) {
-                    ssize_t n = splice(p[0], NULL, fd, NULL, chunk - sent, SPLICE_F_MORE);
-                    assert(n > 0); sent += n;
-                }
+                CHECK(write(p[1], data + at, chunk) == (ssize_t)chunk);
+                for (size_t sent = 0; sent < chunk;) { ssize_t n = splice(p[0], NULL, fd, NULL, chunk - sent, SPLICE_F_MORE); CHECK(n > 0); sent += (size_t)n; }
                 at += chunk;
             }
-            close(p[1]);
-            assert(splice(p[0], NULL, fd, NULL, 1, 0) == 0);
-            assert(fcntl(p[0], F_GETFL) == O_RDONLY);
-            close(p[0]);
+            close(p[1]); CHECK(splice(p[0], NULL, fd, NULL, 1, 0) == 0 && fcntl(p[0], F_GETFL) == O_RDONLY); close(p[0]);
         } else if (test == 6 || test == 7) {
-            int value = 4096; assert(setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &value, sizeof(value)) == 0);
-            assert(fcntl(fd, F_SETFL, O_NONBLOCK) == 0);
-            int p[2]; assert(pipe(p) == 0);
-            size_t accepted = 0; int blocked = 0;
-            off_t offset = 0;
-            while (accepted < sizeof(data)) {
+            set_opt_int(fd, SOL_SOCKET, SO_SNDBUF, 4096); set_nonblock(fd, 1);
+            int p[2], blocked = 0; off_t off = 0; CHECK(!pipe(p));
+            for (size_t acc = 0; acc < sizeof(data);) {
                 ssize_t n;
-                if (test == 6) {
-                    off_t before = offset;
-                    n = sendfile(fd, file, &offset, sizeof(data) - accepted);
-                    if (n < 0) assert(offset == before);
-                } else {
-                    int queued; assert(ioctl(p[0], FIONREAD, &queued) == 0);
-                    if (!queued) {
-                        size_t chunk = sizeof(data) - accepted; if (chunk > 4096) chunk = 4096;
-                        assert(write(p[1], data + accepted, chunk) == (ssize_t)chunk);
-                        queued = chunk;
-                    }
-                    n = splice(p[0], NULL, fd, NULL, queued, SPLICE_F_NONBLOCK);
-                    if (n < 0) { int after; assert(ioctl(p[0], FIONREAD, &after) == 0 && after == queued); }
+                if (test == 6) { off_t b = off; n = sendfile(fd, file, &off, sizeof(data) - acc); if (n < 0) CHECK(off == b); }
+                else {
+                    int q, a; CHECK(!ioctl(p[0], FIONREAD, &q));
+                    if (!q) { size_t c = sizeof(data) - acc; if (c > 4096) c = 4096; CHECK(write(p[1], data + acc, c) == (ssize_t)c); q = (int)c; }
+                    n = splice(p[0], NULL, fd, NULL, (size_t)q, SPLICE_F_NONBLOCK);
+                    if (n < 0) CHECK(!ioctl(p[0], FIONREAD, &a) && a == q);
                 }
-                if (n < 0) { assert(errno == EAGAIN); ++blocked; usleep(1000); }
-                else { assert(n > 0); accepted += n; }
+                if (n < 0) { CHECK(errno == EAGAIN); ++blocked; usleep(1000); } else { CHECK(n > 0); acc += (size_t)n; }
             }
-            assert(blocked > 0);
-            close(p[0]); close(p[1]);
+            CHECK(blocked > 0); close2(p);
         } else if (test == 8) {
-            int p[2]; assert(pipe2(p, O_NONBLOCK) == 0);
-            unsigned char marker[4096]; memset(marker, 0xfe, sizeof(marker));
-            size_t fill = 0; ssize_t n;
-            while ((n = write(p[1], marker, sizeof(marker))) > 0) fill += n;
-            assert(errno == EAGAIN);
-            usleep(100000);
-            assert(splice(fd, NULL, p[1], NULL, 5, SPLICE_F_NONBLOCK) == -1 && errno == EAGAIN);
-            assert(read(p[0], marker, sizeof(marker)) == sizeof(marker)); fill -= sizeof(marker);
+            int p[2]; size_t fill = fill_pipe(p, 0xfe); usleep(100000);
+            CHECK_ERRNO(splice(fd, NULL, p[1], NULL, 5, SPLICE_F_NONBLOCK), EAGAIN);
+            drain_pipe(p[0], 4096); fill -= 4096;
             ssize_t first = splice(fd, NULL, p[1], NULL, sizeof(data), SPLICE_F_NONBLOCK);
-            assert(first > 0 && first <= (ssize_t)sizeof(marker));
-            while (fill) { n = read(p[0], marker, fill < sizeof(marker) ? fill : sizeof(marker)); assert(n > 0); fill -= n; }
-            assert(read(p[0], marker, first) == first && memcmp(marker, data, first) == 0);
-            size_t received = first;
-            while (received < sizeof(data)) {
-                n = splice(fd, NULL, p[1], NULL, sizeof(data) - received, 0);
-                if (n < 0) { assert(errno == EAGAIN); usleep(1000); continue; }
-                assert(n > 0);
-                unsigned char buf[65536]; assert(read(p[0], buf, n) == n);
-                assert(memcmp(buf, data + received, n) == 0); received += n;
+            CHECK(first > 0 && first <= 4096); drain_pipe(p[0], fill);
+            unsigned char buf[65536]; read_exact(p[0], buf, (size_t)first); CHECK(!memcmp(buf, data, (size_t)first));
+            for (size_t rec = (size_t)first; rec < sizeof(data);) {
+                ssize_t n = splice(fd, NULL, p[1], NULL, sizeof(data) - rec, 0);
+                if (n < 0) { CHECK(errno == EAGAIN); usleep(1000); continue; }
+                CHECK(n > 0); read_exact(p[0], buf, (size_t)n); CHECK(!memcmp(buf, data + rec, (size_t)n)); rec += (size_t)n;
             }
-            assert(fcntl(p[1], F_GETFL) & O_NONBLOCK);
-            close(p[0]); close(p[1]);
+            CHECK(fcntl(p[1], F_GETFL) & O_NONBLOCK); close2(p);
         } else if (test == 9 || test == 10) {
-            if (test == 9) assert(fcntl(fd, F_SETFL, O_NONBLOCK) == 0);
-            int p[2]; assert(pipe(p) == 0);
-            struct bridge b = {test == 9 ? p[0] : fd, test == 9 ? fd : p[1], -1};
-            pthread_t thread; assert(pthread_create(&thread, NULL, bridge, &b) == 0);
-            usleep(100000);
-            int dummy = open("/dev/null", O_RDWR); assert(dummy >= 0);
-            assert(dup2(dummy, fd) == fd);
-            assert(dup2(dummy, test == 9 ? p[0] : p[1]) >= 0);
-            if (test == 9) assert(write(p[1], data, 5) == 5);
-            assert(pthread_join(thread, NULL) == 0 && b.result == 5);
-            if (test == 10) { unsigned char buf[5]; assert(read(p[0], buf, 5) == 5 && memcmp(buf, data, 5) == 0); }
-            close(dummy); close(p[0]); close(p[1]); close(fd);
-            continue;
+            if (test == 9) set_nonblock(fd, 1);
+            int p[2]; CHECK(!pipe(p));
+            struct bridge b = {test == 9 ? p[0] : fd, test == 9 ? fd : p[1], -1}; pthread_t th;
+            CHECK(!pthread_create(&th, NULL, bridge, &b)); usleep(100000);
+            int dummy = open("/dev/null", O_RDWR); CHECK(dummy >= 0 && dup2(dummy, fd) == fd && dup2(dummy, test == 9 ? p[0] : p[1]) >= 0);
+            if (test == 9) CHECK(write(p[1], data, 5) == 5);
+            CHECK(!pthread_join(th, NULL) && b.result == 5);
+            if (test == 10) check5(p[0]);
+            close(dummy); close2(p); close(fd); continue;
         } else if (test == 11) {
-            int p[2]; assert(pipe(p) == 0);
-            struct timeval timeout = {.tv_usec = 60000};
-            assert(setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) == 0);
-            struct release_pipe release = {p[1], 0}; pthread_t thread;
-            assert(pthread_create(&thread, NULL, release_pipe, &release) == 0);
-            double begin = now();
-            assert(splice(p[0], NULL, fd, NULL, 5, 0) == 5);
-            assert(now() - begin >= .15);
-            assert(pthread_join(thread, NULL) == 0);
-            assert(splice(p[0], NULL, fd, NULL, 5, SPLICE_F_NONBLOCK) == -1 && errno == EAGAIN);
-            assert(shutdown(fd, SHUT_WR) == 0);
-            assert(write(p[1], data, 5) == 5);
+            int p[2], q; CHECK(!pipe(p)); set_timeo_us(fd, SO_SNDTIMEO, 60000);
+            struct release_pipe rel = {p[1], 0}; pthread_t th; CHECK(!pthread_create(&th, NULL, release_pipe, &rel));
+            double begin = now_sec();
+            CHECK(splice(p[0], NULL, fd, NULL, 5, 0) == 5 && now_sec() - begin >= .15 && !pthread_join(th, NULL));
+            CHECK_ERRNO(splice(p[0], NULL, fd, NULL, 5, SPLICE_F_NONBLOCK), EAGAIN);
+            CHECK(!shutdown(fd, SHUT_WR) && write(p[1], data, 5) == 5);
             sig_atomic_t before = broken_pipes;
-            assert(splice(p[0], NULL, fd, NULL, 5, 0) == -1 && errno == EPIPE);
-            assert(broken_pipes == before + 1);
-            assert(sendfile(fd, file, NULL, 5) == -1 && errno == EPIPE);
-            assert(broken_pipes == before + 2 && lseek(file, 0, SEEK_CUR) == 0);
-            int queued; assert(ioctl(p[0], FIONREAD, &queued) == 0 && queued == 5);
-            close(p[0]); close(p[1]);
-        }
-        if (test == 12) {
-            off_t *offset = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-            assert(offset != MAP_FAILED); *offset = 0;
-            assert(mprotect(offset, 4096, PROT_READ) == 0);
-            assert(sendfile(fd, file, offset, 5) == -1 && errno == EFAULT && *offset == 0);
-            assert(lseek(file, 0, SEEK_CUR) == 0);
-            assert(munmap(offset, 4096) == 0);
-            assert(sendfile(fd, file, (off_t *)(uintptr_t)1, 0) == -1 && errno == EFAULT);
-        }
-        if (test == 13) {
-            int p[2]; assert(pipe(p) == 0); close(p[0]);
-            usleep(100000);
+            CHECK_ERRNO(splice(p[0], NULL, fd, NULL, 5, 0), EPIPE); CHECK(broken_pipes == before + 1);
+            CHECK_ERRNO(sendfile(fd, file, NULL, 5), EPIPE);
+            CHECK(broken_pipes == before + 2 && lseek(file, 0, SEEK_CUR) == 0 && !ioctl(p[0], FIONREAD, &q) && q == 5);
+            close2(p);
+        } else if (test == 12) {
+            off_t *off = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            CHECK(off != MAP_FAILED); *off = 0; CHECK(!mprotect(off, 4096, PROT_READ));
+            FAULT(sendfile(fd, file, off, 5)); CHECK(*off == 0 && lseek(file, 0, SEEK_CUR) == 0 && !munmap(off, 4096));
+            FAULT(sendfile(fd, file, (off_t *)(uintptr_t)1, 0));
+        } else if (test == 13) {
+            int p[2]; CHECK(!pipe(p)); close(p[0]); usleep(100000);
             sig_atomic_t before = broken_pipes;
-            assert(splice(fd, NULL, p[1], NULL, 5, 0) == -1 && errno == EPIPE);
-            assert(broken_pipes == before + 1);
-            unsigned char bytes[5]; assert(read(fd, bytes, 5) == 5 && memcmp(bytes, data, 5) == 0);
-            close(p[1]);
+            CHECK_ERRNO(splice(fd, NULL, p[1], NULL, 5, 0), EPIPE); CHECK(broken_pipes == before + 1);
+            check5(fd); close(p[1]);
+        } else if (test == 14) {
+            int p[2]; size_t fill = fill_pipe(p, 0xfe); set_nonblock(p[1], 0); set_nonblock(fd, 1); usleep(100000);
+            struct bridge b = {fd, p[1], -1}; pthread_t th; CHECK(!pthread_create(&th, NULL, bridge, &b)); usleep(100000);
+            drain_pipe(p[0], 4096); CHECK(!pthread_join(th, NULL) && b.result == 5);
+            drain_pipe(p[0], fill - 4096); check5(p[0]); CHECK(fcntl(p[1], F_GETFL) == O_WRONLY); close2(p);
+        } else if (test == 15 || test == 16) {
+            unsigned char ready, zeros[4096] = {0}; CHECK(read(fd, &ready, 1) == 1); set_opt_int(fd, SOL_SOCKET, SO_SNDBUF, 4096);
+            double begin = now_sec();
+            do { ssize_t n = send(fd, zeros, sizeof(zeros), MSG_DONTWAIT); if (n < 0) { CHECK(errno == EAGAIN); usleep(1000); } } while (now_sec() - begin < .3);
+            CHECK_ERRNO(send(fd, zeros, sizeof(zeros), MSG_DONTWAIT), EAGAIN);
+            int p[2]; CHECK(!pipe2(p, test == 16 ? O_NONBLOCK : 0) && write(p[1], data, 5) == 5);
+            begin = now_sec(); ssize_t sent = splice(p[0], NULL, fd, NULL, 5, test == 15 ? SPLICE_F_NONBLOCK : 0);
+            fprintf(stderr, "saturated case %d: result %zd errno %d elapsed %.3f\n", test, sent, errno, now_sec() - begin);
+            CHECK(sent == 5 && now_sec() - begin >= .1); close2(p);
+        } else if (test == 17) {
+            int p[2]; size_t fill = fill_pipe(p, 0); set_nonblock(p[1], 0); set_timeo_us(fd, SO_RCVTIMEO, 120000);
+            struct release_pipe rel = {p[0], 1}; pthread_t th; CHECK(!pthread_create(&th, NULL, release_pipe, &rel));
+            double begin = now_sec();
+            CHECK(splice(fd, NULL, p[1], NULL, 5, 0) == 5 && now_sec() - begin >= .2 && !pthread_join(th, NULL));
+            drain_pipe(p[0], fill - 4096); check5(p[0]); close2(p);
+        } else {
+            int combo = test - 18, p[2]; CHECK(!pipe2(p, combo & 2 ? O_NONBLOCK : 0));
+            if (combo & 4) set_nonblock(fd, 1);
+            double begin = now_sec(); ssize_t n = splice(fd, NULL, p[1], NULL, 5, combo & 1 ? SPLICE_F_NONBLOCK : 0);
+            if (combo & 4) { CHECK(n == -1 && errno == EAGAIN && now_sec() - begin < .15); set_nonblock(fd, 0); CHECK(splice(fd, NULL, p[1], NULL, 5, 0) == 5); }
+            else CHECK(n == 5 && now_sec() - begin >= .15);
+            check5(p[0]); close2(p);
         }
-        if (test == 14) {
-            int p[2]; assert(pipe2(p, O_NONBLOCK) == 0);
-            unsigned char marker[4096]; memset(marker, 0xfe, sizeof(marker));
-            size_t fill = 0; ssize_t n;
-            while ((n = write(p[1], marker, sizeof(marker))) > 0) fill += n;
-            assert(errno == EAGAIN);
-            assert(fcntl(p[1], F_SETFL, 0) == 0);
-            assert(fcntl(fd, F_SETFL, O_NONBLOCK) == 0);
-            usleep(100000);
-            struct bridge b = {fd, p[1], -1}; pthread_t thread;
-            assert(pthread_create(&thread, NULL, bridge, &b) == 0);
-            usleep(100000);
-            assert(read(p[0], marker, sizeof(marker)) == sizeof(marker)); fill -= sizeof(marker);
-            assert(pthread_join(thread, NULL) == 0 && b.result == 5);
-            while (fill) { n = read(p[0], marker, fill < sizeof(marker) ? fill : sizeof(marker)); assert(n > 0); fill -= n; }
-            assert(read(p[0], marker, 5) == 5 && memcmp(marker, data, 5) == 0);
-            assert(fcntl(p[1], F_GETFL) == O_WRONLY);
-            close(p[0]); close(p[1]);
-        }
-        if (test == 15 || test == 16) {
-            // Fill both TCP queues while the peer deliberately does not read.
-            unsigned char ready; assert(read(fd, &ready, 1) == 1);
-            int value = 4096;
-            assert(setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &value, sizeof(value)) == 0);
-            unsigned char zeros[4096] = {0};
-            double begin = now();
-            do {
-                ssize_t n = send(fd, zeros, sizeof(zeros), MSG_DONTWAIT);
-                if (n < 0) { assert(errno == EAGAIN); usleep(1000); }
-            } while (now() - begin < .3);
-            assert(send(fd, zeros, sizeof(zeros), MSG_DONTWAIT) == -1 && errno == EAGAIN);
-            int p[2]; assert(pipe2(p, test == 16 ? O_NONBLOCK : 0) == 0);
-            assert(write(p[1], data, 5) == 5);
-            begin = now();
-            ssize_t sent = splice(p[0], NULL, fd, NULL, 5, test == 15 ? SPLICE_F_NONBLOCK : 0);
-            fprintf(stderr, "saturated case %d: result %zd errno %d elapsed %.3f\n", test, sent, errno, now() - begin);
-            assert(sent == 5);
-            assert(now() - begin >= .1);
-            close(p[0]); close(p[1]);
-        }
-        if (test == 17) {
-            // Pipe wait exceeds SO_RCVTIMEO; data then arrives within a fresh
-            // socket budget, but after the original budget would have expired.
-            int p[2]; assert(pipe2(p, O_NONBLOCK) == 0);
-            unsigned char marker[4096] = {0}; ssize_t n; size_t fill = 0;
-            while ((n = write(p[1], marker, sizeof(marker))) > 0) fill += n;
-            assert(errno == EAGAIN && fill >= sizeof(marker));
-            assert(fcntl(p[1], F_SETFL, 0) == 0);
-            struct timeval timeout = {.tv_usec = 120000};
-            assert(setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0);
-            struct release_pipe release = {p[0], 1}; pthread_t thread;
-            assert(pthread_create(&thread, NULL, release_pipe, &release) == 0);
-            double begin = now();
-            assert(splice(fd, NULL, p[1], NULL, 5, 0) == 5);
-            assert(now() - begin >= .2);
-            assert(pthread_join(thread, NULL) == 0);
-            fill -= sizeof(marker);
-            while (fill) { n = read(p[0], marker, sizeof(marker)); assert(n > 0); fill -= n; }
-            assert(read(p[0], marker, 5) == 5 && memcmp(marker, data, 5) == 0);
-            close(p[0]); close(p[1]);
-        }
-        if (test >= 18) {
-            // Empty TCP source, available pipe: only socket O_NONBLOCK decides
-            // whether to wait, regardless of pipe flags or SPLICE_F_NONBLOCK.
-            int combo = test - 18, p[2];
-            assert(pipe2(p, combo & 2 ? O_NONBLOCK : 0) == 0);
-            if (combo & 4) assert(fcntl(fd, F_SETFL, O_NONBLOCK) == 0);
-            double begin = now();
-            ssize_t n = splice(fd, NULL, p[1], NULL, 5, combo & 1 ? SPLICE_F_NONBLOCK : 0);
-            if (combo & 4) {
-                assert(n == -1 && errno == EAGAIN && now() - begin < .15);
-                assert(fcntl(fd, F_SETFL, 0) == 0);
-                assert(splice(fd, NULL, p[1], NULL, 5, 0) == 5);
-            } else assert(n == 5 && now() - begin >= .15);
-            unsigned char bytes[5];
-            assert(read(p[0], bytes, 5) == 5 && memcmp(bytes, data, 5) == 0);
-            close(p[0]); close(p[1]);
-        }
-        if (test != 11) assert(shutdown(fd, SHUT_WR) == 0);
-        unsigned char byte;
-        while (read(fd, &byte, 1) > 0) {}
+        if (test != 11) CHECK(!shutdown(fd, SHUT_WR));
+        unsigned char byte; while (read(fd, &byte, 1) > 0) {}
         close(fd);
     }
-    close(file);
-    return 0;
+    close(file); return 0;
 }

@@ -1,17 +1,14 @@
 #!/usr/bin/env python3
 """Scalar/software-range native transfer differential; no hardware offload."""
+import sys, tempfile
 from pathlib import Path
-import sys
-import tempfile
-
 from harness import build_adapter, compile_c, unshare_run
 from pacing import isolated
 
 
 def main():
     if len(sys.argv) == 6 and sys.argv[1] == '--isolated':
-        isolated(sys.argv[2], sys.argv[3], 'false', int(sys.argv[4]), sys.argv[5] == 'range')
-        return
+        isolated(sys.argv[2], sys.argv[3], 'false', int(sys.argv[4]), sys.argv[5] == 'range'); return
     build_adapter()
     with tempfile.TemporaryDirectory(prefix='ntcp-gso-') as directory:
         binary = Path(directory) / 'egress'
@@ -23,5 +20,4 @@ def main():
                     print(f'PASS {backend} capacity={capacity} {mode}: identical checked bidirectional payloads')
 
 
-if __name__ == '__main__':
-    main()
+if __name__ == '__main__': main()

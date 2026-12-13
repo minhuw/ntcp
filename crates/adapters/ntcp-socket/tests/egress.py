@@ -1,17 +1,14 @@
 #!/usr/bin/env python3
 """Serial native paced multiflow smoke; copying backends, not GSO/wire timing."""
+import sys, tempfile
 from pathlib import Path
-import sys
-import tempfile
-
 from harness import build_adapter, compile_c, unshare_run
 from pacing import isolated
 
 
 def main():
     if len(sys.argv) == 5 and sys.argv[1] == '--isolated':
-        isolated(sys.argv[2], sys.argv[3], 'true', int(sys.argv[4]))
-        return
+        isolated(sys.argv[2], sys.argv[3], 'true', int(sys.argv[4])); return
     build_adapter()
     with tempfile.TemporaryDirectory(prefix='ntcp-egress-') as directory:
         binary = Path(directory) / 'egress'
@@ -22,5 +19,4 @@ def main():
                 print(f'PASS {backend} capacity={capacity}: 4 paced flows, bounded pool, checked bidirectional payloads')
 
 
-if __name__ == '__main__':
-    main()
+if __name__ == '__main__': main()
