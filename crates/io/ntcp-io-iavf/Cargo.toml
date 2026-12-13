@@ -20,6 +20,7 @@ libc = "0.2"
 ntcp-io = { version = "0.0.1", path = "../ntcp-io" }
 
 [dev-dependencies]
+ntcp-io = { version = "0.0.1", path = "../ntcp-io", features = ["example-support"] }
 ntcp-native = { path = "../../adapters/ntcp-native", version = "0.0.1" }
 
 [[example]]

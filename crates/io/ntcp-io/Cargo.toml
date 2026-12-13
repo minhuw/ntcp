@@ -7,6 +7,10 @@ license = "MIT"
 description = "Caller-driven packet I/O adapters for ntcp"
 repository = "https://github.com/minhuw/ntcp"
 
+[features]
+default = []
+example-support = []
+
 [dependencies]
 ntcp-buffer = { version = "0.0.1", path = "../../net/ntcp-buffer" }
 

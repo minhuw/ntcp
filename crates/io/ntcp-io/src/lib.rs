@@ -1,4 +1,6 @@
 mod calibration;
+#[cfg(all(target_os = "linux", feature = "example-support"))]
+pub mod example_support;
 mod helpers;
 #[cfg(target_os = "linux")]
 pub mod mem;

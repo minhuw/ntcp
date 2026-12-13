@@ -1,26 +1,189 @@
 //! Closed-loop xylem-echo client on an AF_XDP port over `ntcp-native` + `ntcp-io-af-xdp`.
 
-#[path = "../../ntcp-io/examples/support/rpc_client.rs"]
-mod rpc_client;
-
+use ntcp_io::{
+    PacketIo,
+    example_support::{
+        Finished, NANOS, REQUEST_LEN, fill_request, format_mac, now_ns, parse_neighbor, percentile,
+        random_secret, set_affinity, single_cpu,
+    },
+};
 use ntcp_io_af_xdp::{Port, PortConfig, QueueHandle, Rss, RssFields, RssFunction, Rule, XdpMode};
-use ntcp_native::{DEFAULT_FLOW_KEY, FlowOwnership, SharedFlowLimits, SharedFlows, SharedNeighbors};
-use rpc_client::{
-    Finished, REQUEST_LEN, RpcReport, build_network, build_shared_neighbors, format_mac, now_ns,
-    parse_neighbor, print_base_metrics, random_secret, run_exchange, serve_others, set_affinity,
-    single_cpu,
+use ntcp_native::{
+    CallerTimebase, ConnId, DEFAULT_FLOW_KEY, Error as NetError, EthernetNextHop, Event,
+    FlowOwnership, Link, Network, NetworkConfig, ReadOutcome, SharedFlowLimits, SharedFlows,
+    SharedNeighborLimits, SharedNeighbors, WorkBudget, WriteOptions,
 };
 use std::{
+    collections::HashMap,
     io,
-    net::{Ipv4Addr, SocketAddrV4},
+    net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
     process::ExitCode,
     sync::{Arc, atomic::AtomicUsize},
     time::Duration,
 };
 
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const DRAIN: Duration = Duration::from_secs(3);
+const LINGER: Duration = Duration::from_secs(1);
 const PORT_TAG: u16 = 0xC000;
 const MIN_FLOW_KEY: usize = 16;
 const ROUND_ROBIN_ENTRIES: usize = 128;
+
+#[derive(Default)]
+struct RpcReport {
+    requests: u64, window_ns: u64,
+    software_rtt: Vec<u64>,
+    counters: ntcp_native::Counters,
+    errors: Vec<String>,
+}
+
+struct Pending { id: u64, written: usize, received: usize, started: u64 }
+struct Connection { id: ConnId, connected: bool, closed: bool, request: Vec<u8>, response: Vec<u8>, pending: Option<Pending> }
+
+fn serve_others<P: PacketIo>(network: &mut Network<P>, finished: &Finished) {
+    let mut events = [Event::NetworkStopped; 64];
+    while !finished.all() {
+        if network.drive(now_ns(), WorkBudget::new(64, 64, 64, 64)).is_err() { return; }
+        while network.drain_events(&mut events).more {}
+    }
+}
+
+fn build_shared_neighbors(
+    mac: [u8; 6], threads: usize, shares: &[usize], static_neighbors: usize,
+) -> Result<SharedNeighbors, Box<dyn std::error::Error>> {
+    Ok(SharedNeighbors::new(mac, NANOS, SharedNeighborLimits {
+        members: threads, entries: 64 + static_neighbors, held: shares.iter().map(|s| s + 1).sum(), replies: 16,
+    })?)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_network<P: PacketIo>(
+    ip: Ipv4Addr, prefix: u8, gateway: Option<Ipv4Addr>, static_neighbors: &[(Ipv4Addr, [u8; 6])],
+    max_connections: usize, queue: P, secret: [u8; 32],
+    neighbors: &SharedNeighbors, flows: Option<(&SharedFlows, usize)>,
+) -> Result<Network<P>, String> {
+    let mut config = NetworkConfig::new(IpAddr::V4(ip), 1500);
+    config.tcp.max_connections = max_connections;
+    config.tcp.connection.timebase = CallerTimebase { units_per_second: NANOS, ..CallerTimebase::default() };
+    config.link = Link::Ethernet { local_mac: neighbors.local_mac(), next_hop: EthernetNextHop::Arp { prefix_len: prefix, gateway } };
+    config.static_neighbors = static_neighbors.to_vec();
+    match flows {
+        Some((flows, member)) => Network::with_shared_flows(config, queue, secret, now_ns(), Some(neighbors), flows, member),
+        None => Network::with_shared_neighbors(config, queue, secret, now_ns(), neighbors),
+    }.map_err(|e| format!("network: {e}"))
+}
+
+fn run_exchange<P: PacketIo>(
+    network: &mut Network<P>, server: SocketAddrV4, duration: Duration,
+    count: usize, index: usize, report: &mut RpcReport,
+) -> Result<(), String> {
+    let (mut connections, mut slots) = (Vec::with_capacity(count), HashMap::new());
+    for slot in 0..count {
+        let id = network.connect(SocketAddr::V4(server)).map_err(|e| format!("connect: {e}"))?;
+        network.set_nodelay(id, true).map_err(|e| format!("nodelay: {e}"))?;
+        slots.insert(id, slot);
+        connections.push(Connection { id, connected: false, closed: false, request: vec![0; REQUEST_LEN], response: vec![0; REQUEST_LEN], pending: None });
+    }
+    let (budget, mut events) = (WorkBudget::new(64, 64, 64, 64), [Event::NetworkStopped; 64]);
+    let (mut next_request, started) = ((index as u64) << 48, now_ns());
+    let (mut window, mut closing_since, mut rtt_reserved, mut last_done) = (None::<(u64, u64)>, None::<u64>, false, 0u64);
+
+    loop {
+        let now = now_ns();
+        network.drive(now, budget).map_err(|e| format!("drive: {e}"))?;
+
+        loop {
+            let batch = network.drain_events(&mut events);
+            for &event in &events[..batch.written] {
+                match event {
+                    Event::Connected(id) => if let Some(&s) = slots.get(&id) { connections[s].connected = true; }
+                    Event::Closed { connection, reason } => if let Some(&s) = slots.get(&connection) {
+                        connections[s].closed = true;
+                        if closing_since.is_none() { report.errors.push(format!("connection {s} closed by the network: {reason:?}")); }
+                    }
+                    Event::NetworkStopped => return Err(format!("network stopped: {:?}", network.failure())),
+                    _ => {}
+                }
+            }
+            if !batch.more { break; }
+        }
+        if !report.errors.is_empty() { break; }
+
+        match (window, closing_since) {
+            (None, _) if connections.iter().all(|c| c.connected) => window = Some((now, now + duration.as_nanos() as u64)),
+            (None, _) if now - started > CONNECT_TIMEOUT.as_nanos() as u64 => return Err("connections not established in time".into()),
+            (Some((_, end)), None) if now >= end + DRAIN.as_nanos() as u64 || (now >= end && connections.iter().all(|c| c.pending.is_none())) => {
+                let stranded = connections.iter().filter(|c| c.pending.is_some()).count();
+                if stranded != 0 { report.errors.push(format!("{stranded} responses missing after the drain")); }
+                for c in &connections { network.close(c.id).map_err(|e| format!("close: {e}"))?; }
+                closing_since = Some(now);
+            }
+            (Some(_), Some(since)) if connections.iter().all(|c| c.closed) || now - since > LINGER.as_nanos() as u64 => break,
+            _ => {}
+        }
+        let (Some((_, end)), None) = (window, closing_since) else { continue };
+
+        for c in &mut connections {
+            if c.pending.is_none() && now < end {
+                fill_request(&mut c.request, next_request);
+                c.pending = Some(Pending { id: next_request, written: 0, received: 0, started: now_ns() });
+                next_request += 1;
+            }
+            let Some(pending) = &mut c.pending else { continue };
+            let size = c.request.len();
+            if pending.written < size {
+                match network.try_write(c.id, &c.request[pending.written..], WriteOptions::default()) {
+                    Ok(r) => pending.written += r.accepted,
+                    Err(e) if e.is_would_block() => {}
+                    Err(e) => return Err(format!("write: {e}")),
+                }
+            }
+            match network.try_read(c.id, &mut c.response[pending.received..]) {
+                Ok(ReadOutcome::Data { len, .. }) => pending.received += len,
+                Ok(ReadOutcome::Eof) => return Err("server closed the connection".into()),
+                Ok(ReadOutcome::EmptyBuffer) => {}
+                Err(e) if e.is_would_block() => {}
+                Err(NetError::ConnectionClosed(r)) => return Err(format!("connection closed: {r:?}")),
+                Err(e) => return Err(format!("read: {e}")),
+            }
+            if pending.received < size { continue; }
+            let (done, pending) = (now_ns(), c.pending.take().unwrap());
+            if c.response != c.request {
+                let at = (0..size).find(|&i| c.response[i] != c.request[i]).unwrap();
+                let shown = at..size.min(at + REQUEST_LEN);
+                return Err(format!("echo of request {:#x} differs at octet {at} of {size}: sent {:02x?}, received {:02x?}", pending.id, &c.request[shown.clone()], &c.response[shown]));
+            }
+            if !std::mem::replace(&mut rtt_reserved, true) { report.software_rtt.reserve(1 << 20); }
+            (report.requests, last_done) = (report.requests + 1, done);
+            report.software_rtt.push(done - pending.started);
+        }
+    }
+    if let Some((start, _)) = window { report.window_ns = last_done.saturating_sub(start); }
+    Ok(())
+}
+
+fn print_base_metrics(reports: &[RpcReport], neighbors: &SharedNeighbors) -> (u64, usize) {
+    let requests: u64 = reports.iter().map(|r| r.requests).sum();
+    let rate: f64 = reports.iter().filter(|r| r.window_ns != 0).map(|r| r.requests as f64 * NANOS as f64 / r.window_ns as f64).sum();
+    let mut software: Vec<u64> = reports.iter().flat_map(|r| r.software_rtt.iter().copied()).collect();
+    software.sort_unstable();
+    let errors: usize = reports.iter().map(|r| r.errors.len()).sum();
+    for (index, report) in reports.iter().enumerate() {
+        for error in &report.errors { eprintln!("ERROR worker {index}: {error}"); }
+    }
+    println!("METRIC requests={requests}\nMETRIC requests_per_second={rate:.1}");
+    if !software.is_empty() {
+        println!("METRIC sw_rtt_p50_ns={}\nMETRIC sw_rtt_p99_ns={}", percentile(&software, 0.5), percentile(&software, 0.99));
+    }
+    let arp = neighbors.counters();
+    println!(
+        "METRIC arp_sent={}\nMETRIC arp_received={}\nMETRIC arp_resolution_failures={}\nMETRIC arp_requests_sent={}\nMETRIC arp_replies_sent={}",
+        reports.iter().map(|r| r.counters.arp_sent).sum::<u64>(),
+        reports.iter().map(|r| r.counters.arp_received).sum::<u64>(),
+        arp.resolution_failures, arp.requests_sent, arp.replies_sent,
+    );
+    (requests, errors)
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Steering { Auto, Rules, Rss, Software }
@@ -141,8 +304,8 @@ fn serve(mut w: Worker, a: &Args) -> RpcReport {
     if let Err(e) = (|| -> Result<(), String> {
         if let Some(cpu) = &w.cpu { set_affinity(cpu).map_err(|e| format!("sched_setaffinity: {e}"))?; }
         let queue = w.handle.attach().map_err(|e| format!("attach: {e}"))?;
-        let mut net = build_network(w.ip, a.prefix, a.gateway, &a.neighbors, w.connections, false, queue, w.secret, &w.neighbors, w.flows.as_ref().map(|f| (f, w.index)))?;
-        let outcome = run_exchange(&mut net, a.server, a.duration, REQUEST_LEN, w.connections, w.index, false, None, None, |_| Err(io::Error::from(io::ErrorKind::Unsupported)), &mut report);
+        let mut net = build_network(w.ip, a.prefix, a.gateway, &a.neighbors, w.connections, queue, w.secret, &w.neighbors, w.flows.as_ref().map(|f| (f, w.index)))?;
+        let outcome = run_exchange(&mut net, a.server, a.duration, w.connections, w.index, &mut report);
         w.finished.mark();
         serve_others(&mut net, &w.finished);
         report.counters = net.counters();
@@ -241,7 +404,7 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
     let unsteered = port.unsteered()?;
     drop((rules, addresses));
 
-    let (requests, errors) = print_base_metrics(&reports, &neighbors, false);
+    let (requests, errors) = print_base_metrics(&reports, &neighbors);
     if args.shared.is_some() {
         for (i, r) in reports.iter().enumerate() {
             eprintln!("MEMBER {i} queue={} requests={} handed_off={} handoffs_received={} handoffs_dropped={}",

@@ -1,13 +1,177 @@
 //! Multi-queue Intel E810 / X710 SR-IOV VF (`iavf` over VFIO-PCI) TCP echo server.
 
-#[path = "../../ntcp-io/examples/support/echo_server.rs"]
-mod echo_server;
-
-use echo_server::{CommonArgs, EchoReport, STOP_REQUESTED, format_mac, install_signal_handlers, run_worker};
-use ntcp_io_iavf::{Port, PortConfig, RxQueueStats, TxQueueStats};
-use std::{process::ExitCode, sync::atomic::Ordering, time::{Duration, Instant}};
+use ntcp_io::{
+    PacketIo, Rss,
+    example_support::{
+        EchoArgs, EchoReport, NANOS, STOP_REQUESTED, format_mac, install_signal_handlers, now_ns,
+        pin_cpu, random_secret,
+    },
+};
+use ntcp_io_iavf::{PfEvent, Port, PortConfig, RxQueueStats, TxQueueStats};
+use ntcp_native::{
+    CallerTimebase, ConnId, DEFAULT_FLOW_KEY, EthernetNextHop, Event, FlowOwnership, Link,
+    Network, NetworkConfig, ReadOutcome, SharedFlowLimits, SharedFlows, SharedNeighborLimits,
+    SharedNeighbors, WorkBudget,
+};
+use std::{
+    collections::{HashMap, VecDeque},
+    net::IpAddr,
+    process::ExitCode,
+    sync::{Arc, atomic::Ordering},
+    time::{Duration, Instant},
+};
 
 const MAINTENANCE_PERIOD: Duration = Duration::from_millis(500);
+const READ_BUF_LEN: usize = 64 * 1024;
+const EVENT_BATCH: usize = 64;
+const LISTEN_BACKLOG: usize = 1024;
+
+#[derive(Default)]
+struct EchoConn { pending: VecDeque<u8>, eof_received: bool, closing: bool }
+
+fn network_config(args: &EchoArgs, mac: [u8; 6], mtu: u32, rx_timestamps: bool) -> NetworkConfig {
+    let mut cfg = NetworkConfig::new(IpAddr::V4(args.local_ip), mtu);
+    cfg.tcp.connection.timebase = CallerTimebase { units_per_second: NANOS, ..CallerTimebase::default() };
+    cfg.link = Link::Ethernet { local_mac: mac, next_hop: EthernetNextHop::Arp { prefix_len: args.prefix, gateway: args.gateway } };
+    cfg.static_neighbors = args.neighbors.clone();
+    if rx_timestamps { cfg.rx_timestamp_ranges = 256; }
+    cfg
+}
+
+fn shared_neighbors(args: &EchoArgs, mac: [u8; 6], max_connections: usize) -> Result<Option<Arc<SharedNeighbors>>, String> {
+    if args.queues <= 1 { return Ok(None); }
+    let members = usize::from(args.queues);
+    SharedNeighbors::new(mac, NANOS, SharedNeighborLimits {
+        members, entries: 64 + args.neighbors.len(), held: members * (max_connections + 1), replies: 16,
+    }).map(|s| Some(Arc::new(s))).map_err(|e| format!("SharedNeighbors::new: {e}"))
+}
+
+fn shared_flows(args: &EchoArgs, rss: Option<Rss>, rx_desc: usize, mtu: usize) -> Result<Option<Arc<SharedFlows>>, String> {
+    if args.queues <= 1 { return Ok(None); }
+    let rss = rss.ok_or_else(|| "RSS unexpectedly disabled for multi-queue port".to_owned())?;
+    let ownership = FlowOwnership::Hash {
+        key: if rss.key.is_empty() { DEFAULT_FLOW_KEY.to_vec() } else { rss.key },
+        table: rss.reta.into_iter().map(usize::from).collect(),
+    };
+    let limits = SharedFlowLimits {
+        members: usize::from(args.queues), inbox_packets: rx_desc, packet_bytes: mtu, redirected_flows: 1024,
+        ..SharedFlowLimits::default()
+    };
+    SharedFlows::new(ownership, limits).map(|f| Some(Arc::new(f))).map_err(|e| format!("SharedFlows::new: {e}"))
+}
+
+fn close_conn<P: PacketIo>(net: &mut Network<P>, id: ConnId, state: &mut EchoConn, shutdown: bool) {
+    if shutdown { let _ = net.shutdown_write(id); }
+    let _ = net.close(id);
+    state.closing = true;
+}
+
+fn flush_pending<P: PacketIo>(net: &mut Network<P>, id: ConnId, state: &mut EchoConn, report: &mut EchoReport) {
+    while !state.pending.is_empty() {
+        let (head, _) = state.pending.as_slices();
+        match net.write_turn(id, head, true, now_ns) {
+            Ok((0, _)) => break,
+            Err(err) if err.is_would_block() => break,
+            Ok((written, _)) => { state.pending.drain(..written); report.bytes_echoed += written as u64; }
+            Err(_) => { close_conn(net, id, state, false); return; }
+        }
+    }
+    if state.eof_received && state.pending.is_empty() && !state.closing {
+        close_conn(net, id, state, true);
+    }
+}
+
+fn echo_connection<P: PacketIo>(net: &mut Network<P>, id: ConnId, state: &mut EchoConn, read_buf: &mut [u8], report: &mut EchoReport) {
+    flush_pending(net, id, state, report);
+    while state.pending.len() < READ_BUF_LEN {
+        match net.try_read(id, read_buf) {
+            Ok(ReadOutcome::Data { len, .. }) if len > 0 => {
+                if state.pending.is_empty() {
+                    match net.write_turn(id, &read_buf[..len], true, now_ns) {
+                        Ok((written, _)) => {
+                            report.bytes_echoed += written as u64;
+                            if written < len { state.pending.extend(&read_buf[written..len]); break; }
+                        }
+                        Err(err) if err.is_would_block() => { state.pending.extend(&read_buf[..len]); break; }
+                        Err(_) => { close_conn(net, id, state, false); return; }
+                    }
+                } else {
+                    state.pending.extend(&read_buf[..len]);
+                }
+            }
+            Ok(ReadOutcome::Eof) => {
+                state.eof_received = true;
+                if state.pending.is_empty() && !state.closing { close_conn(net, id, state, true); }
+                break;
+            }
+            Ok(ReadOutcome::Data { .. } | ReadOutcome::EmptyBuffer) => break,
+            Err(err) if err.is_would_block() => break,
+            Err(_) => { close_conn(net, id, state, false); return; }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_worker<P: PacketIo, S: Default>(
+    queue_id: u16,
+    cpu: Option<usize>,
+    attach: impl FnOnce() -> Result<P, String>,
+    base_cfg: NetworkConfig,
+    listen_port: u16,
+    shared_neighbors: Option<Arc<SharedNeighbors>>,
+    shared_flows: Option<Arc<SharedFlows>>,
+    member_idx: usize,
+    deadline: Option<Instant>,
+    collect_stats: impl FnOnce(&P) -> S,
+) -> (EchoReport, S) {
+    let mut report = EchoReport { queue: queue_id, ..Default::default() };
+    macro_rules! fail {
+        ($fmt:literal $(, $arg:expr)*) => {{ report.error = Some(format!($fmt $(, $arg)*)); return (report, S::default()); }};
+    }
+    if let Some(c) = cpu && let Err(err) = pin_cpu(c) { fail!("queue {queue_id} pin CPU {c}: {err}"); }
+    let io = match attach() { Ok(io) => io, Err(err) => fail!("queue {queue_id} attach: {err}") };
+    let secret = match random_secret() { Ok(s) => s, Err(err) => fail!("queue {queue_id} secret: {err}") };
+    let mut net = match (&shared_flows, &shared_neighbors) {
+        (Some(flows), Some(neighbors)) => Network::with_shared_flows(base_cfg, io, secret, now_ns(), Some(neighbors.as_ref()), flows.as_ref(), member_idx),
+        (_, Some(neighbors)) => Network::with_shared_neighbors(base_cfg, io, secret, now_ns(), neighbors.as_ref()),
+        _ => Network::new(base_cfg, io, secret, now_ns()),
+    }.unwrap_or_else(|err| panic!("queue {queue_id} Network::new failed: {err}"));
+
+    let listener = match net.listen(listen_port, LISTEN_BACKLOG) {
+        Ok(l) => l,
+        Err(err) => { report.error = Some(format!("queue {queue_id} listen({listen_port}): {err}")); return (report, collect_stats(net.backend())); }
+    };
+    let (mut conns, mut read_buf, mut events, budget) =
+        (HashMap::<ConnId, EchoConn>::new(), vec![0u8; READ_BUF_LEN], [Event::NetworkStopped; EVENT_BATCH], WorkBudget::new(64, 64, 64, 64));
+
+    while !STOP_REQUESTED.load(Ordering::Relaxed) && !deadline.is_some_and(|end| Instant::now() >= end) {
+        if let Err(err) = net.drive(now_ns(), budget) { report.error = Some(format!("queue {queue_id} drive: {err}")); break; }
+        loop {
+            let drained = net.drain_events(&mut events);
+            for &ev in &events[..drained.written] {
+                match ev {
+                    Event::Acceptable(lid) if lid == listener => {
+                        while let Ok(id) = net.accept(listener) {
+                            let _ = net.set_nodelay(id, true);
+                            conns.insert(id, EchoConn::default());
+                            report.accepted += 1;
+                        }
+                    }
+                    Event::Readable(id) => if let Some(s) = conns.get_mut(&id) { echo_connection(&mut net, id, s, &mut read_buf, &mut report); }
+                    Event::Writable(id) => if let Some(s) = conns.get_mut(&id) { flush_pending(&mut net, id, s, &mut report); }
+                    Event::Closed { connection, .. } => { conns.remove(&connection); }
+                    Event::NetworkStopped => { report.error = Some(format!("queue {queue_id} network stopped")); break; }
+                    _ => {}
+                }
+            }
+            if !drained.more { break; }
+        }
+    }
+    let fp = net.fast_path_stats();
+    (report.tx_fast_writes, report.tx_fast_wire_packets) = (fp.tx_fast_writes, fp.tx_fast_wire_packets);
+    let stats = collect_stats(net.backend());
+    (report, stats)
+}
 
 const USAGE: &str = "usage: iavf_echo --bdf <PCI BDF> --ip <A.B.C.D> \
 [--prefix <LEN>] [--gateway <A.B.C.D>] [--neighbor <IP=MAC>]... [--port <PORT>] \
@@ -16,7 +180,7 @@ const USAGE: &str = "usage: iavf_echo --bdf <PCI BDF> --ip <A.B.C.D> \
 [--in-place-tx | --no-in-place-tx] [--duration <SECS>]";
 
 struct Args {
-    common: CommonArgs,
+    common: EchoArgs,
     bdf: String,
     mtu: u16,
     rss: bool,
@@ -28,7 +192,7 @@ struct Args {
 
 fn parse_args() -> Result<Args, String> {
     let mut args = Args {
-        common: CommonArgs::default(), bdf: String::new(), mtu: 1500, rss: false,
+        common: EchoArgs::default(), bdf: String::new(), mtu: 1500, rss: false,
         timestamps: false, allow_noiommu: false, promiscuous: false, checksum_offload: true,
     };
     let mut iter = std::env::args().skip(1);
@@ -66,7 +230,17 @@ fn maintain(port: &Port, workers: &[std::thread::JoinHandle<(EchoReport, IavfSta
             eprintln!("iavf_echo: PHC refresh failed: {err}");
         }
         match port.check_events() {
-            Ok(events) => for event in events { println!("EVENT {event:?}"); },
+            Ok(events) => for event in events {
+                match event {
+                    PfEvent::LinkChange { link_up, link_speed_mbps, severity } => {
+                        println!("EVENT link_up={link_up} speed_mbps={link_speed_mbps} severity={severity}");
+                    }
+                    PfEvent::ResetImpending { severity } | PfEvent::PfDriverClose { severity } => {
+                        println!("EVENT {event:?} severity={severity}");
+                    }
+                    PfEvent::Unknown { .. } => println!("EVENT {event:?}"),
+                }
+            },
             Err(err) => eprintln!("iavf_echo: check_events failed: {err}"),
         }
         if port.reset_detected() {
@@ -100,10 +274,10 @@ fn run(args: Args) -> Result<(), String> {
         eprintln!("iavf_echo: PTP RX timestamps unavailable on this VF; continuing without");
     }
 
-    let mut net_cfg = args.common.network_config(mac, u32::from(mtu), port.clock().is_some());
+    let mut net_cfg = network_config(&args.common, mac, u32::from(mtu), port.clock().is_some());
     net_cfg.tcp.connection.mss = mtu.saturating_sub(40);
-    let shared_neighbors = args.common.shared_neighbors(mac, net_cfg.tcp.max_connections)?;
-    let shared_flows = args.common.shared_flows(port.rss(), rx_desc, usize::from(mtu))?;
+    let shared_neighbors = shared_neighbors(&args.common, mac, net_cfg.tcp.max_connections)?;
+    let shared_flows = shared_flows(&args.common, port.rss(), rx_desc, usize::from(mtu))?;
 
     let deadline = args.common.duration.map(|d| Instant::now() + d);
     let mut handles = Vec::with_capacity(usize::from(args.common.queues));
