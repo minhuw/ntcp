@@ -224,10 +224,10 @@ impl FastPathChunkPool {
         }
         let mut dq = VecDeque::new();
         match self.append_into_vec_deque(&mut dq, data, reclaim) {
-            Ok(()) => Ok(FlightSpans::from_vec_deque(dq)),
+            Ok(()) => FlightSpans::try_from_vec_deque(self, dq),
             Err(ChunkAllocError::Exhausted) if allow_heap_fallback => {
                 self.append_heap_span(&mut dq, data)?;
-                Ok(FlightSpans::from_vec_deque(dq))
+                FlightSpans::try_from_vec_deque(self, dq)
             }
             Err(err) => Err(err),
         }
@@ -272,13 +272,17 @@ impl ChunkUnsentQueue {
     /// directly so DMA chunk exhaustion never loses committed fast-TX bytes.
     #[cold]
     #[inline(never)]
-    pub(crate) fn push_cold_spill_bytes(&mut self, pool: &mut FastPathChunkPool, data: &[u8]) {
+    pub(crate) fn push_cold_spill_bytes(
+        &mut self,
+        pool: &mut FastPathChunkPool,
+        data: &[u8],
+    ) -> Result<(), ChunkAllocError> {
         if data.is_empty() {
-            return;
+            return Ok(());
         }
-        pool.append_heap_span(&mut self.spans, data)
-            .expect("cold spill heap allocation");
+        pool.append_heap_span(&mut self.spans, data)?;
         self.total_bytes = self.total_bytes.saturating_add(data.len());
+        Ok(())
     }
 
     #[inline]
@@ -400,6 +404,39 @@ impl ChunkUnsentQueue {
     }
 
     #[inline]
+    pub(crate) fn copy_prefix_into_uninit<'a>(
+        &self,
+        pool: &FastPathChunkPool,
+        dst: &'a mut [core::mem::MaybeUninit<u8>],
+    ) -> &'a [u8] {
+        let (mut off, need) = (0usize, dst.len());
+        for span in &self.spans {
+            if off >= need {
+                break;
+            }
+            let take = (span.len as usize).min(need - off);
+            let src = &pool.span_bytes(span)[..take];
+            #[allow(unsafe_code)]
+            // SAFETY: `src` and `dst[off..off + take]` are non-overlapping valid
+            // ranges of `take` bytes (`off + take <= dst.len()`).
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    src.as_ptr(),
+                    dst[off..off + take].as_mut_ptr().cast::<u8>(),
+                    take,
+                );
+            }
+            off += take;
+        }
+        debug_assert_eq!(off, need);
+        #[allow(unsafe_code)]
+        // SAFETY: `dst[..off]` was initialized by `copy_nonoverlapping` above.
+        unsafe {
+            core::slice::from_raw_parts(dst.as_ptr().cast::<u8>(), off)
+        }
+    }
+
+    #[inline]
     pub(crate) fn front_span_bytes<'a>(&'a self, pool: &'a FastPathChunkPool) -> Option<&'a [u8]> {
         self.spans.front().map(|s| pool.span_bytes(s))
     }
@@ -492,12 +529,25 @@ pub(crate) enum FlightSpans {
 }
 
 impl FlightSpans {
-    pub(crate) fn from_vec_deque(mut dq: VecDeque<ChunkSpan>) -> Self {
+    pub(crate) fn try_from_vec_deque(
+        pool: &mut FastPathChunkPool,
+        mut dq: VecDeque<ChunkSpan>,
+    ) -> Result<Self, ChunkAllocError> {
         match dq.len() {
-            0 => Self::Empty,
-            1 => Self::One(dq.pop_front().unwrap()),
-            2 => Self::Two([dq.pop_front().unwrap(), dq.pop_front().unwrap()]),
-            _ => Self::Many(dq.into_iter().collect()),
+            0 => Ok(Self::Empty),
+            1 => Ok(Self::One(dq.pop_front().unwrap())),
+            2 => Ok(Self::Two([dq.pop_front().unwrap(), dq.pop_front().unwrap()])),
+            len => {
+                let mut v = Vec::new();
+                if v.try_reserve_exact(len).is_err() {
+                    while let Some(span) = dq.pop_front() {
+                        pool.release_ref(span.chunk);
+                    }
+                    return Err(ChunkAllocError::OutOfMemory);
+                }
+                v.extend(dq);
+                Ok(Self::Many(v))
+            }
         }
     }
     #[inline(always)]
@@ -985,7 +1035,9 @@ impl HandoffTracker {
         let mut flags = Vec::new();
         flags.try_reserve_exact(max_connections).map_err(|_| AllocError::OutOfMemory)?;
         flags.resize(max_connections, 0);
-        Ok(Self { flags, pending: Vec::new(), pending_ptb: Vec::new() })
+        let mut pending = Vec::new();
+        pending.try_reserve_exact(max_connections).map_err(|_| AllocError::OutOfMemory)?;
+        Ok(Self { flags, pending, pending_ptb: Vec::new() })
     }
     #[inline(always)] pub(crate) fn is_empty(&self) -> bool { self.pending.is_empty() }
     #[inline(always)] pub(crate) fn pending_slots(&self) -> &[u32] { &self.pending }
@@ -993,6 +1045,11 @@ impl HandoffTracker {
     pub(crate) fn is_pending(&self, core_slot: u32) -> bool {
         !self.pending.is_empty()
             && self.flags.get(core_slot as usize).is_some_and(|&f| (f & FLAG_PENDING) != 0)
+    }
+    #[inline(always)]
+    pub(crate) fn is_pto_latched(&self, core_slot: u32) -> bool {
+        !self.pending.is_empty()
+            && self.flags.get(core_slot as usize).is_some_and(|&f| (f & FLAG_PTO) != 0)
     }
     #[cold]
     #[inline(never)]
@@ -1285,5 +1342,182 @@ mod tests {
         q.clear(&mut pool);
         pool.release_tail();
         assert_eq!((retx.live_count(), pool.live()), (0, 0));
+    }
+
+    struct LimitedChunkSource {
+        chunk_size: usize,
+        remaining: usize,
+    }
+    impl TxChunkSource for LimitedChunkSource {
+        fn chunk_size(&self) -> usize { self.chunk_size }
+        fn allocate(&mut self) -> Option<TxChunk> {
+            if self.remaining == 0 {
+                return None;
+            }
+            self.remaining -= 1;
+            TxChunk::try_heap(self.chunk_size)
+        }
+    }
+
+    #[test]
+    fn chunk_unsent_max_bytes_within_parts_compact_prefix_and_exhaustion_rollback() {
+        // 1. `max_bytes_within_parts` respects part limit and coalesces contiguous same-chunk spans.
+        let mut pool = FastPathChunkPool::new();
+        pool.ensure_source(|| Box::new(ntcp_io::HeapChunkSource::new(16)));
+        let mut q = ChunkUnsentQueue::new(0, 1, 0);
+        let mut reclaim = || Ok(0usize);
+        let mut expected = Vec::new();
+        for i in 0u8..12 {
+            // 12 * 16B = 192B across 12 distinct chunks (> MAX_FAST_PATH_TX_PARTS = 8).
+            let blk = [i.wrapping_add(1); 16];
+            expected.extend_from_slice(&blk);
+            q.push_bytes(&mut pool, &blk, 1, &mut reclaim).unwrap();
+        }
+        assert_eq!(q.max_bytes_within_parts(&pool, 0, MAX_FAST_PATH_TX_PARTS), 0);
+        assert_eq!(q.max_bytes_within_parts(&pool, 192, 0), 0);
+        assert_eq!(q.max_bytes_within_parts(&pool, 192, 3), 48);
+        assert_eq!(q.max_bytes_within_parts(&pool, 192, MAX_FAST_PATH_TX_PARTS), 128);
+        assert_eq!(q.max_bytes_within_parts(&pool, 50, MAX_FAST_PATH_TX_PARTS), 50);
+
+        // 2. `compact_prefix` collapses 10 fragmented chunks (160B) into <= MAX_FAST_PATH_TX_PARTS
+        //    on a larger chunk source while keeping exact byte order & trailing suffix intact.
+        let mut big_pool = FastPathChunkPool::new();
+        big_pool.ensure_source(|| Box::new(ntcp_io::HeapChunkSource::new(256)));
+        let mut q2 = ChunkUnsentQueue::new(0, 1, 0);
+        // Push 10 separate heap spans so `q2.spans.len() == 10 > MAX_FAST_PATH_TX_PARTS`.
+        for i in 0u8..10 {
+            q2.push_cold_spill_bytes(&mut big_pool, &[0x20 + i; 16]).unwrap();
+        }
+        q2.push_cold_spill_bytes(&mut big_pool, b"TAIL").unwrap();
+        assert_eq!(q2.max_bytes_within_parts(&big_pool, 160, MAX_FAST_PATH_TX_PARTS), 128);
+        q2.compact_prefix(&mut big_pool, 160, &mut reclaim).unwrap();
+        assert_eq!(q2.len(), 164);
+        assert_eq!(q2.max_bytes_within_parts(&big_pool, 160, MAX_FAST_PATH_TX_PARTS), 160);
+        let mut out = vec![0u8; 164];
+        q2.copy_prefix_into(&big_pool, &mut out);
+        for i in 0..10 {
+            assert_eq!(&out[i * 16..(i + 1) * 16], &[0x20 + i as u8; 16]);
+        }
+        assert_eq!(&out[160..], b"TAIL");
+        q2.clear(&mut big_pool);
+        big_pool.release_tail();
+        assert_eq!(big_pool.live(), 0);
+        q.clear(&mut pool);
+        pool.release_tail();
+        assert_eq!(pool.live(), 0);
+
+        // 3. Exhaustion `rollback_vec_deque` restores exact span count, back len, and pool.live().
+        let mut lim_pool = FastPathChunkPool::new();
+        lim_pool.ensure_source(|| Box::new(LimitedChunkSource { chunk_size: 32, remaining: 2 }));
+        let mut spans = VecDeque::new();
+        lim_pool.append_into_vec_deque(&mut spans, &[0xAA; 20], &mut reclaim).unwrap();
+        let live_before = lim_pool.live();
+        assert_eq!((spans.len(), spans[0].len), (1, 20));
+        // Asking for 60B extends the 20B back span by 12B, fills a 2nd 32B chunk, then exhausts
+        // on the 3rd chunk: rollback must undo both the new chunk and the back span extension.
+        let err = lim_pool.append_into_vec_deque(&mut spans, &[0xBB; 60], &mut reclaim);
+        assert!(matches!(err, Err(ChunkAllocError::Exhausted)));
+        assert_eq!((spans.len(), spans[0].len, lim_pool.live()), (1, 20, live_before));
+        assert_eq!(lim_pool.span_bytes(&spans[0]), &[0xAA; 20]);
+        while let Some(s) = spans.pop_front() {
+            lim_pool.release_ref(s.chunk);
+        }
+        lim_pool.release_tail();
+        assert_eq!(lim_pool.live(), 0);
+    }
+
+    #[test]
+    fn mixed_ring_chunk_oom_rollback_and_closed_slot_terminal_handoff() {
+        use crate::test_support::{BUDGET, FastPathHarness, make_pattern};
+        use crate::WriteOptions;
+
+        // 1. Mixed `[retx_ring prefix, chunk_retx suffix]` OOM-blocked handoff rollback & retry.
+        {
+            let mut h = FastPathHarness::stage2(
+                1500, 4096, 32, Some(crate::test_support::dpdk_tso_caps()), true, |_| {},
+                |cfg| {
+                    cfg.tcp.max_buffer_bytes = 256 * 1024;
+                    cfg.tcp.connection.send_capacity = 64 * 1024;
+                    cfg.tcp.connection.send_capacity_max = 64 * 1024;
+                },
+                7590,
+            );
+            let (pool, core, cs) = (h.server_pool.clone().unwrap(), h.server_core(), h.server_core_slot());
+            let p_ring = make_pattern(300, 7, 1);
+            let p_chunk = make_pattern(5_792, 13, 2);
+            assert_eq!(h.server.write_turn(h.s, &p_ring, true, || h.now).unwrap().0, p_ring.len());
+            assert_eq!(h.server.try_write(h.s, &p_chunk, WriteOptions::default()).unwrap().accepted, p_chunk.len());
+            h.server.push(h.s, h.now).unwrap();
+            let ring_before = h.server.fast_path.as_ref().unwrap().retx_ring.live_count();
+            let chunk_before = h.server.fast_path.as_ref().unwrap().chunk_retx.live_count();
+            assert!(ring_before >= 1 && chunk_before >= 1);
+            h.to_client.borrow_mut().clear();
+
+            // Block handoff via OOM: both retx_ring prefix and chunk_retx suffix stay intact.
+            h.server.endpoint.set_embedding_charge(256 * 1024);
+            assert!(!h.server.sync_fast_path_conn_to_cold(core));
+            assert_eq!(h.server.fast_path.as_ref().unwrap().retx_ring.live_count(), ring_before);
+            assert_eq!(h.server.fast_path.as_ref().unwrap().chunk_retx.live_count(), chunk_before);
+            assert!(h.server.is_fast_path_handoff_pending(cs));
+
+            // Free memory: retry succeeds and injects `[ring prefix, chunk suffix]` in order.
+            h.server.endpoint.set_embedding_charge(0);
+            assert!(h.server.sync_fast_path_conn_to_cold(core));
+            assert_eq!(h.server.fast_path.as_ref().unwrap().retx_ring.live_count(), 0);
+            assert_eq!(h.server.fast_path.as_ref().unwrap().chunk_retx.live_count(), 0);
+            assert!(!h.server.is_fast_path_handoff_pending(cs));
+            h.pump_server_to_client(&[p_ring.as_slice(), p_chunk.as_slice()].concat(), 80, 20_000);
+            drop(h);
+            assert_eq!(pool.live(), 0);
+        }
+
+        // 2. Closed-slot terminal handoff discards ring flights, chunk flights, pending RX, and delack cleanly.
+        {
+            let mut h = FastPathHarness::stage2(
+                1500, 4096, 32, Some(crate::test_support::dpdk_tso_caps()), true, |_| {}, |_| {}, 7591,
+            );
+            let (pool, core, cs) = (h.server_pool.clone().unwrap(), h.server_core(), h.server_core_slot());
+            let p_ring = make_pattern(256, 3, 4);
+            let p_chunk = make_pattern(4_344, 5, 6);
+            assert_eq!(h.server.write_turn(h.s, &p_ring, true, || h.now).unwrap().0, p_ring.len());
+            assert_eq!(h.server.try_write(h.s, &p_chunk, WriteOptions::default()).unwrap().accepted, p_chunk.len());
+            h.server.push(h.s, h.now).unwrap();
+            assert!(h.server.fast_path.as_ref().unwrap().retx_ring.live_count() >= 1);
+            assert!(h.server.fast_path.as_ref().unwrap().chunk_retx.live_count() >= 1);
+
+            // Abort core directly so `fast_path_slot_is_closed(cs)` is true while fast-path
+            // side tables still hold live ring flights, chunk flights, pending RX, and PTO flags.
+            h.server.endpoint.abort(core).unwrap();
+            assert!(h.server.endpoint.fast_path_slot_is_closed(cs));
+            let mut pending_rx = PendingFastRx::default();
+            pending_rx.push_back(ntcp_io::RxFrame::copy_from_slice(b"unread-on-closed"));
+            let outcome = {
+                let fp = h.server.fast_path.as_deref_mut().unwrap();
+                fp.handoff.mark_pending(cs, true, false);
+                sync_core_slot_to_cold_with_chunks(
+                    &mut h.server.endpoint,
+                    fp.retx_ring.as_mut(),
+                    fp.conn_tx_fifo.get_mut(cs as usize),
+                    &mut fp.chunk_retx,
+                    &mut fp.chunk_pool,
+                    &mut fp.handoff_payload_scratch,
+                    Some(&mut pending_rx),
+                    fp.delack_ring.as_mut(),
+                    fp.conn_delack_slot.get_mut(cs as usize),
+                    &mut fp.handoff,
+                    cs,
+                    h.now,
+                )
+            };
+            assert!(matches!(outcome, HandoffOutcome::Synced { rx_injected: false, pto_promoted: false, delack_promoted: false }));
+            assert!(pending_rx.is_empty());
+            assert_eq!(h.server.fast_path.as_ref().unwrap().retx_ring.live_count(), 0);
+            assert_eq!(h.server.fast_path.as_ref().unwrap().chunk_retx.live_count(), 0);
+            let _ = h.server.fast_path.as_deref_mut().unwrap().clear_handoff_pending(cs);
+            let now = h.tick(1_000);
+            let _ = h.server.drive(now, BUDGET);
+            drop(h);
+            assert_eq!(pool.live(), 0);
+        }
     }
 }

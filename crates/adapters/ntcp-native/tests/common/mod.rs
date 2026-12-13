@@ -272,6 +272,10 @@ impl PacketIo for BurstWire {
     fn receive(&mut self, out: &mut [u8]) -> io::Result<Option<usize>> { let Some(p) = self.incoming.pop() else { return Ok(None) }; out[..p.len()].copy_from_slice(&p); Ok(Some(p.len())) }
     fn transmit(&mut self, packet: &[u8]) -> io::Result<TxOutcome> { let mut f = packet.to_vec(); Self::finish(&mut f, false); self.outgoing.push(f); Ok(TxOutcome::Submitted) }
     fn fast_path_burst_supported(&self) -> bool { true }
+    fn rx_next_batch_hint(&mut self, max: usize) -> Option<usize> {
+        let n = self.incoming.len().min(max).min(RX_BURST_MAX);
+        (n != 0).then_some(n)
+    }
     fn receive_rx_burst(&mut self, out: &mut [RxBurstSlot]) -> io::Result<usize> {
         self.active_burst.clear();
         let (cap, mut n) = (out.len().min(RX_BURST_MAX), 0);

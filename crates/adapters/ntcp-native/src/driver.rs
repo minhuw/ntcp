@@ -528,21 +528,27 @@ impl<P: PacketIo> Network<P> {
             Err(error) => return Err(error),
         }
         let mut report = DriveReport::default();
-        let mut fast_tx_total = if FAST_PATH && self.fast_path_active_flag {
+        let (mut fast_tx_segs, mut fast_tx_subs) = if FAST_PATH && self.fast_path_active_flag {
             self.prepare_drive_fast_path(budget.receive, budget.transmit)?
         } else {
-            0
+            (0, 0)
         };
         if FAST_PATH {
-            report.transmitted += fast_tx_total;
+            report.transmitted += fast_tx_segs;
         }
         let discarded = self.drop_total();
-        let result = self.drive_inner::<FAST_PATH, ETHERNET>(now, budget, &mut report, &mut fast_tx_total);
+        let result = self.drive_inner::<FAST_PATH, ETHERNET>(
+            now,
+            budget,
+            &mut report,
+            &mut fast_tx_segs,
+            &mut fast_tx_subs,
+        );
         report.discarded = (self.drop_total() - discarded) as usize;
         self.wake_members_for_memory();
         self.counters.received += report.received as u64;
         self.counters.transmitted += if FAST_PATH {
-            report.transmitted.saturating_sub(fast_tx_total) as u64
+            report.transmitted.saturating_sub(fast_tx_segs) as u64
         } else {
             report.transmitted as u64
         };
@@ -1143,7 +1149,8 @@ impl<P: PacketIo> Network<P> {
         now: Instant,
         budget: WorkBudget,
         report: &mut DriveReport,
-        fast_tx_total: &mut usize,
+        fast_tx_segs: &mut usize,
+        fast_tx_subs: &mut usize,
     ) -> Result<()> {
         begin_member(&mut self.host, &mut self.member_probe);
         self.maintain_connections()?;
@@ -1159,7 +1166,14 @@ impl<P: PacketIo> Network<P> {
             || (budget.receive != 0 && !self.receive_free.is_empty())
         {
             let mut rx = std::mem::take(&mut self.rx);
-            let received = self.drive_receive::<FAST_PATH, ETHERNET>(now, budget, &mut rx, report, fast_tx_total);
+            let received = self.drive_receive::<FAST_PATH, ETHERNET>(
+                now,
+                budget,
+                &mut rx,
+                report,
+                fast_tx_segs,
+                fast_tx_subs,
+            );
             self.rx = rx;
             received?;
         }
@@ -1168,14 +1182,55 @@ impl<P: PacketIo> Network<P> {
             report.more_work |= self.endpoint.on_timeout(now, budget.timers)?;
         }
         if FAST_PATH
+            && self.fast_path_has_handoff_pending()
+            && (report.received != 0 || self.fast_path_handoff_retry_ready())
+        {
+            core::hint::cold_path();
+            let _ = self.retry_pending_fast_path_handoffs(now);
+        }
+        let cold_egress_due = |this: &Self| {
+            this.endpoint.has_pending_output()
+                || this.icmp_due()
+                || if this.shared_neighbors {
+                    this.member_probe.as_ref().and_then(|p| p.idle(now)) != Some(false)
+                } else {
+                    !this.control.is_empty()
+                        && (this.arp_input
+                            || this.host.next_neighbor_deadline().is_some_and(|at| at <= now))
+                }
+        };
+        let mut unsent_deferred_for_egress = false;
+        if FAST_PATH
             && self.fast_path_active_flag
             && self.fast_path.as_deref().is_some_and(|r| !r.unsent_tx_conns.is_empty())
         {
-            let rem_tx = budget.transmit.saturating_sub(*fast_tx_total);
+            let rem_tx = budget.transmit.saturating_sub(*fast_tx_subs);
             if rem_tx != 0 {
-                let unsent_tx = self.drain_fast_path_unsent_tx(now, rem_tx, report)?;
-                report.transmitted += unsent_tx;
-                *fast_tx_total += unsent_tx;
+                // Reserve half the remaining submission budget for cold `drive_egress`
+                // (ARP/ICMP/SYN/retransmits/cold TCP) whenever it has due work,
+                // alternating on `rem_tx == 1`, so bulk fast-path GSO senders cannot
+                // starve cold control or data egress.
+                let unsent_budget = if cold_egress_due(self) {
+                    if rem_tx == 1 {
+                        if (self.tx_epoch & 1) == 0 {
+                            1
+                        } else {
+                            unsent_deferred_for_egress = true;
+                            0
+                        }
+                    } else {
+                        rem_tx / 2
+                    }
+                } else {
+                    rem_tx
+                };
+                if unsent_budget != 0 {
+                    let (unsent_segs, unsent_subs) =
+                        self.drain_fast_path_unsent_tx(now, unsent_budget, report)?;
+                    report.transmitted += unsent_segs;
+                    *fast_tx_segs += unsent_segs;
+                    *fast_tx_subs += unsent_subs;
+                }
             }
         }
         let quiet = !self.endpoint.has_pending_output()
@@ -1186,19 +1241,39 @@ impl<P: PacketIo> Network<P> {
                 self.control.is_empty()
             };
         if !quiet {
+            let tx_before_egress = report.transmitted;
             let tx_budget = if FAST_PATH {
-                budget.transmit.saturating_sub(*fast_tx_total)
+                budget.transmit.saturating_sub(*fast_tx_subs)
             } else {
                 budget.transmit
             };
             self.drive_egress(now, tx_budget, report)?;
+            if FAST_PATH
+                && unsent_deferred_for_egress
+                && report.transmitted == tx_before_egress
+                && !report.tx_blocked
+                && self.fast_path_active_flag
+                && self.fast_path.as_deref().is_some_and(|r| !r.unsent_tx_conns.is_empty())
+            {
+                let rem_tx = budget.transmit.saturating_sub(*fast_tx_subs);
+                if rem_tx != 0 {
+                    let (unsent_segs, unsent_subs) =
+                        self.drain_fast_path_unsent_tx(now, rem_tx, report)?;
+                    report.transmitted += unsent_segs;
+                    *fast_tx_segs += unsent_segs;
+                    *fast_tx_subs += unsent_subs;
+                }
+            }
         }
         self.flush_transmit_mode::<FAST_PATH>()?;
         if budget.reclaim != 0 {
             report.reclaimed = self.io.reclaim_transmit(budget.reclaim).map_err(Error::Backend)?;
         }
         self.collect_core_events_for_drive::<FAST_PATH>();
-        if FAST_PATH && self.fast_path_has_handoff_pending() {
+        if FAST_PATH
+            && self.fast_path_has_handoff_pending()
+            && (self.fast_path_handoff_retry_ready() || self.fast_path_handoff_retry_due(now))
+        {
             core::hint::cold_path();
             let _ = self.retry_pending_fast_path_handoffs(now);
         }
@@ -1298,7 +1373,8 @@ impl<P: PacketIo> Network<P> {
         budget: WorkBudget,
         rx: &mut Vec<u8>,
         report: &mut DriveReport,
-        fast_tx_total: &mut usize,
+        fast_tx_segs: &mut usize,
+        fast_tx_subs: &mut usize,
     ) -> Result<()> {
         let (mut receive_work, _) = if self.retained.is_empty() {
             (0, 0)
@@ -1332,11 +1408,12 @@ impl<P: PacketIo> Network<P> {
                     .min(self.receive_free.len())
                     .min(RX_BURST_MAX);
                 if FAST_PATH && self.has_active_fast_path_flows() {
-                    let rem_tx = budget.transmit.saturating_sub(*fast_tx_total);
-                    let (received, fast_tx) =
+                    let rem_tx = budget.transmit.saturating_sub(*fast_tx_subs);
+                    let (received, fast_segs, fast_subs) =
                         self.drive_rx_burst_fast_path(now, cap, rem_tx, &mut receive_work, report)?;
-                    report.transmitted += fast_tx;
-                    *fast_tx_total += fast_tx;
+                    report.transmitted += fast_segs;
+                    *fast_tx_segs += fast_segs;
+                    *fast_tx_subs += fast_subs;
                     if self.has_active_fast_rx_live() {
                         // Return immediately so caller reads borrowed zero-copy RX slots directly.
                         if received == cap {
@@ -1493,48 +1570,7 @@ impl<P: PacketIo> Network<P> {
             } else {
                 bytes
             };
-            let mut fragment = false;
-            let mut syn = None;
-            if self.inlet.is_some()
-                && let Some(flows) = &self.flows
-            {
-                let key = flows::key(frame);
-                fragment = matches!(key, flows::Key::Fragment { .. });
-                let route = flows.elsewhere(key);
-                if let Some(owner) = route.to {
-                    let handoff = flows::Handoff {
-                        timestamps: packet.timestamps,
-                        tcp_segment_size: packet.tcp_segment_size,
-                        fragment,
-                        reassembled: None,
-                        syn: matches!(key, flows::Key::Flow { syn: true, .. }),
-                        held: route.held,
-                    };
-                    match arrival.take() {
-                        Some(mut moved) => {
-                            moved.advance(frame.as_ptr() as usize - moved.as_ptr() as usize);
-                            moved.truncate(frame.len());
-                            self.hand_off_frame(owner, moved, handoff);
-                        }
-                        None => self.hand_off(owner, frame, handoff),
-                    }
-                    continue;
-                }
-                if let flows::Key::Flow { local, remote, syn: true } = key {
-                    syn = Some((local, remote, route.held));
-                }
-            }
-            let result = match syn {
-                Some((local, remote, held)) => self.take_syn(
-                    Syn { local, remote, held, packet: *packet, reassembled: None },
-                    frame,
-                    |network| network.input(frame, packet, false, &mut arrival),
-                ),
-                None => self.input(frame, packet, fragment, &mut arrival),
-            };
-            if let Err(error) = result {
-                self.input_failed(&error, frame);
-            }
+            self.deliver_ip_frame(frame, packet, &mut arrival);
             drop(arrival);
         }
         if handoffs && receive_work < budget.receive {
@@ -2281,7 +2317,7 @@ impl<P: PacketIo> Network<P> {
                 }
                 if let Some((frame, packet)) = self.promote_rx_slot_checked(slot)? {
                     let mut arrival = Some(frame);
-                    self.deliver_promoted_frame(now, &packet, &mut arrival)?;
+                    self.deliver_promoted_frame(now, &packet, &mut arrival, slot.rss_hash)?;
                 }
             }
             Ok(())
@@ -2562,7 +2598,15 @@ impl<P: PacketIo> Network<P> {
             let (ports0, hdr0) = ([tp0[0], tp0[1], tp0[2], tp0[3]], usize::from(tp0[12] >> 4) * 4);
             if hdr0 < 20 || hdr0 > tp0.len() { return Ok(0); }
             let pure_ack = tp0.len() == hdr0;
-            if !pure_ack && (tp0[13] & 0x08) != 0 { return Ok(0); }
+            let payload_len0 = tp0.len() - hdr0;
+            // Data GRO runs require exact `ACK` (no `PSH`/control flags) on the first segment.
+            if !pure_ack && tp0[13] != 0x10 { return Ok(0); }
+            let tc0 = tcp6_0.traffic_class();
+            let seq0 = u32::from_be_bytes([tp0[4], tp0[5], tp0[6], tp0[7]]);
+            let ack0 = [tp0[8], tp0[9], tp0[10], tp0[11]];
+            let win0 = [tp0[14], tp0[15]];
+            let mut next_seq = seq0.wrapping_add(payload_len0 as u32);
+            let mut total_bytes = payload_len0;
 
             let mut run_len = 1usize;
             for &slot in &slots[start + 1..] {
@@ -2579,8 +2623,26 @@ impl<P: PacketIo> Network<P> {
                 }
                 let hdr = usize::from(tp[12] >> 4) * 4;
                 if hdr < 20 || hdr > tp.len() || (tp.len() == hdr) != pure_ack { break; }
-                run_len += 1;
-                if !pure_ack && (tp[13] & 0x08) != 0 { break; }
+                if !pure_ack {
+                    let payload_len = tp.len() - hdr;
+                    let seq = u32::from_be_bytes([tp[4], tp[5], tp[6], tp[7]]);
+                    if (tp[13] & !0x08) != 0x10
+                        || tcp6.traffic_class() != tc0
+                        || seq != next_seq
+                        || tp[8..12] != ack0
+                        || tp[14..16] != win0
+                        || payload_len > payload_len0
+                        || total_bytes + payload_len > crate::gro::GRO_MAX_RUN_BYTES
+                    {
+                        break;
+                    }
+                    next_seq = next_seq.wrapping_add(payload_len as u32);
+                    total_bytes += payload_len;
+                    run_len += 1;
+                    if (tp[13] & 0x08) != 0 || payload_len < payload_len0 { break; }
+                } else {
+                    run_len += 1;
+                }
             }
             if run_len < 2 { return Ok(0); }
             if !pure_ack {
@@ -2986,6 +3048,56 @@ impl<P: PacketIo> Network<P> {
         }
     }
 
+    fn deliver_ip_frame(
+        &mut self,
+        frame: &[u8],
+        packet: &ReceivedPacket,
+        arrival: &mut Option<RxFrame>,
+    ) {
+        let mut fragment = false;
+        let mut syn = None;
+        if self.inlet.is_some()
+            && let Some(flows) = &self.flows
+        {
+            let key = flows::key(frame);
+            fragment = matches!(key, flows::Key::Fragment { .. });
+            let route = flows.elsewhere(key);
+            if let Some(owner) = route.to {
+                let handoff = flows::Handoff {
+                    timestamps: packet.timestamps,
+                    tcp_segment_size: packet.tcp_segment_size,
+                    fragment,
+                    reassembled: None,
+                    syn: matches!(key, flows::Key::Flow { syn: true, .. }),
+                    held: route.held,
+                };
+                match arrival.take() {
+                    Some(mut moved) => {
+                        moved.advance(frame.as_ptr() as usize - moved.as_ptr() as usize);
+                        moved.truncate(frame.len());
+                        self.hand_off_frame(owner, moved, handoff);
+                    }
+                    None => self.hand_off(owner, frame, handoff),
+                }
+                return;
+            }
+            if let flows::Key::Flow { local, remote, syn: true } = key {
+                syn = Some((local, remote, route.held));
+            }
+        }
+        let result = match syn {
+            Some((local, remote, held)) => self.take_syn(
+                Syn { local, remote, held, packet: *packet, reassembled: None },
+                frame,
+                |network| network.input(frame, packet, false, arrival),
+            ),
+            None => self.input(frame, packet, fragment, arrival),
+        };
+        if let Err(error) = result {
+            self.input_failed(&error, frame);
+        }
+    }
+
     /// Deliver one promoted Ethernet `RxFrame` from fast-path slow fallback.
     #[cold]
     #[inline(never)]
@@ -2994,6 +3106,7 @@ impl<P: PacketIo> Network<P> {
         now: Instant,
         packet: &ReceivedPacket,
         arrival: &mut Option<RxFrame>,
+        rss_hash: u32,
     ) -> Result<()> {
         #[allow(unsafe_code)]
         // SAFETY: `arrival` owns a live `RxFrame` whose bytes stay valid until
@@ -3010,24 +3123,15 @@ impl<P: PacketIo> Network<P> {
             local_mac,
             bytes,
             arrival,
-            None,
+            Some(rss_hash),
             |this| this.receive_metadata(packet),
         ) {
             return Ok(());
         }
-        if self.fast_path_burst_active() {
-            core::hint::cold_path();
-            if self.fast_path_sync_or_drop_cold_raw(bytes) {
-                let _ = arrival.take();
-                return Ok(());
-            }
-        }
         let Some(frame) = self.parse_eth_or_arp(bytes, local_mac) else {
             return Ok(());
         };
-        if let Err(error) = self.input(frame, packet, false, arrival) {
-            self.input_failed(&error, frame);
-        }
+        self.deliver_ip_frame(frame, packet, arrival);
         Ok(())
     }
 
@@ -3883,7 +3987,9 @@ impl<P: PacketIo> Network<P> {
                 && !self.endpoint.is_output_reserved(core)
                 && !matches!(self.endpoint.state(core)?, State::Closed | State::TimeWait)
             {
-                if self.fast_path_burst_active() && !self.sync_fast_path_conn_to_cold(core) {
+                if self.fast_path_burst_active()
+                    && !self.clear_fast_path_conn_state(index, core, false)
+                {
                     self.maintain.push(index);
                     continue;
                 }

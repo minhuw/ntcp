@@ -957,3 +957,336 @@ fn shared_buffer_memory_defaults_and_wakes() {
         assert!(wake.poll_and_reset(0) && lan.network(0).counters().memory_refused_opens == 1 && mem.buffer_bytes() == lan.network(0).counters().buffer_bytes + lan.network(1).counters().buffer_bytes);
     }
 }
+
+#[test]
+fn burst_wire_shared_flows_handoff_take_syn_and_redirect() {
+    let flows = hash_flows(2, INBOX);
+    let neighbors = neighbors_for(2);
+    let make_member = |k: usize| {
+        let mut cfg = flow_cfg(ADDRESS, PORT_MAC, MEMBER_CONNS);
+        cfg.tcp.max_listeners = 4;
+        cfg.tcp.connection.adaptive_ack = false;
+        cfg.tcp.connection.delayed_ack_us = 0;
+        let incoming = Queue::default();
+        let outgoing = Queue::default();
+        let net = Network::with_shared_flows(
+            cfg,
+            BurstWire::new(incoming.clone(), outgoing.clone(), 1500),
+            SECRET,
+            0,
+            Some(&neighbors),
+            &flows,
+            k,
+        )
+        .unwrap();
+        (net, incoming, outgoing)
+    };
+    let mut members = [make_member(0), make_member(1)];
+    let (peer_in, peer_out) = (Queue::default(), Queue::default());
+    let mut peer_cfg = flow_cfg(PEER, PEER_MAC, 80);
+    peer_cfg.tcp.connection.adaptive_ack = false;
+    peer_cfg.tcp.connection.delayed_ack_us = 0;
+    let mut peer = Network::new(
+        peer_cfg,
+        BurstWire::new(peer_in.clone(), peer_out.clone(), 1500),
+        [9; 32],
+        0,
+    )
+    .unwrap();
+
+    // Part A: Foreign-flow handoff + take_syn on BurstWire (`drive_rx_burst` -> `deliver_promoted_frame`).
+    // Both members listen on `LISTEN`; ALL peer packets land on member 0 (Dispatch::Queue0),
+    // arriving in multi-frame bursts so `drive_rx_burst` promotes and routes them via `deliver_ip_frame`.
+    let l0 = members[0].0.listen(LISTEN, 64).unwrap();
+    let l1 = members[1].0.listen(LISTEN, 64).unwrap();
+    // Part B: SYN redirect + `take_syn` on BurstWire. Only member 1 listens on `LISTEN + 1`;
+    // peer connects from ports whose hash owner is member 0, so member 0 must redirect the SYNs to member 1.
+    let redir_port = LISTEN + 1;
+    let l1_redir = members[1].0.listen(redir_port, 64).unwrap();
+
+    let local_listen = SocketAddrV4::new(ADDRESS, LISTEN);
+    let local_redir = SocketAddrV4::new(ADDRESS, redir_port);
+    let ports_m0 = peer_ports_of(&flows, local_listen, 0, 4);
+    let ports_m1 = peer_ports_of(&flows, local_listen, 1, 4);
+    let ports_redir: Vec<u16> = (30_000..)
+        .filter(|&p| flows.owner(local_redir, SocketAddrV4::new(PEER, p)) == Some(0))
+        .take(4)
+        .collect();
+
+    let mut clients = Vec::new();
+    for (i, &p) in ports_m0.iter().chain(&ports_m1).enumerate() {
+        let c = peer
+            .connect_from(SocketAddr::new(ADDRESS.into(), LISTEN), Some(p))
+            .unwrap();
+        clients.push((c, payload(i, 3 * MSS), 0usize, Vec::new()));
+    }
+    for (i, &p) in ports_redir.iter().enumerate() {
+        let c = peer
+            .connect_from(SocketAddr::new(ADDRESS.into(), redir_port), Some(p))
+            .unwrap();
+        clients.push((c, payload(100 + i, 2 * MSS), 0usize, Vec::new()));
+    }
+
+    let mut s0_conns: Vec<(ConnId, VecDeque<u8>)> = Vec::new();
+    let mut s1_conns: Vec<(ConnId, VecDeque<u8>)> = Vec::new();
+    let mut now = 0u64;
+    let mut done = false;
+    while now < 5 * SECOND {
+        for (net, _, out) in &mut members {
+            net.drive(now, BUDGET).unwrap();
+            for frame in out.drain() {
+                peer_in.push(frame);
+            }
+        }
+        peer.drive(now, BUDGET).unwrap();
+        // Deliver ALL frames from peer to member 0's BurstWire queue so member 0 receives
+        // multi-frame bursts containing own flows, foreign flows (member 1), and redirected SYNs.
+        for frame in peer_out.drain() {
+            members[0].1.push(frame);
+        }
+        while let Ok(c) = members[0].0.accept(l0) {
+            s0_conns.push((c, VecDeque::new()));
+        }
+        while let Ok(c) = members[1].0.accept(l1) {
+            s1_conns.push((c, VecDeque::new()));
+        }
+        while let Ok(c) = members[1].0.accept(l1_redir) {
+            s1_conns.push((c, VecDeque::new()));
+        }
+        for (c, q) in &mut s0_conns {
+            q.extend(read_all(&mut members[0].0, *c));
+            if !q.is_empty() {
+                let n = write_all(&mut members[0].0, *c, q.make_contiguous());
+                q.drain(..n);
+            }
+        }
+        for (c, q) in &mut s1_conns {
+            q.extend(read_all(&mut members[1].0, *c));
+            if !q.is_empty() {
+                let n = write_all(&mut members[1].0, *c, q.make_contiguous());
+                q.drain(..n);
+            }
+        }
+        for (c, data, sent, got) in &mut clients {
+            if *sent < data.len() {
+                *sent += write_all(&mut peer, *c, &data[*sent..]);
+            }
+            got.extend(read_all(&mut peer, *c));
+        }
+        if clients.iter().all(|(_, data, _, got)| got.len() >= data.len()) {
+            done = true;
+            break;
+        }
+        now += TICK;
+    }
+    assert!(done, "BurstWire SharedFlows connections did not complete echo");
+    for (i, (_, data, _, got)) in clients.iter().enumerate() {
+        assert_eq!(got, data, "BurstWire SharedFlows client {i} payload mismatch");
+    }
+    assert_eq!(s0_conns.len(), ports_m0.len());
+    assert_eq!(s1_conns.len(), ports_m1.len() + ports_redir.len());
+    let c0 = members[0].0.counters();
+    let c1 = members[1].0.counters();
+    assert!(c0.handed_off > 0 && c1.handoffs_received > 0 && c0.handoffs_dropped == 0);
+    assert!(c0.redirected >= ports_redir.len() as u64);
+    assert_eq!(flows.redirected(0), ports_redir.len());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn burst_wire_shared_flows_oom_handoff_wakes_and_delivers() {
+    use common::wake_fd::WakeFd;
+
+    let make_cfg = |local: Ipv4Addr, mac: [u8; 6], conns: usize| {
+        let mut c = eth_arp_config(local, mac, None);
+        c.tcp.max_connections = conns;
+        c.tcp.autocorking = false;
+        c.tcp.connection.send_capacity = 65_536;
+        c.tcp.connection.send_capacity_min = 4_096;
+        c.tcp.connection.receive_capacity = 65_536;
+        c.tcp.connection.adaptive_ack = false;
+        c.tcp.connection.delayed_ack_us = 0;
+        c
+    };
+
+    // Measure baseline + 16 KiB cold write charge to size a tight SharedBufferMemory.
+    let build_pair = |mem: Option<ntcp::BufferMemory>| {
+        let flows = SharedFlows::new(
+            hash_ownership(2, TABLE),
+            SharedFlowLimits {
+                memory_batch_bytes: 1,
+                buffer_memory: mem,
+                ..flow_limits(2, INBOX)
+            },
+        )
+        .unwrap();
+        let neighbors = neighbors_for(2);
+        let mk = |k| {
+            let (rx, tx) = (Queue::default(), Queue::default());
+            let net = Network::with_shared_flows(
+                make_cfg(ADDRESS, PORT_MAC, MEMBER_CONNS),
+                BurstWire::new(rx.clone(), tx.clone(), 1500),
+                SECRET,
+                0,
+                Some(&neighbors),
+                &flows,
+                k,
+            )
+            .unwrap();
+            (net, rx, tx)
+        };
+        let members = [mk(0), mk(1)];
+        let (peer_rx, peer_tx) = (Queue::default(), Queue::default());
+        let peer = Network::new(
+            make_cfg(PEER, PEER_MAC, 64),
+            BurstWire::new(peer_rx.clone(), peer_tx.clone(), 1500),
+            [9; 32],
+            0,
+        )
+        .unwrap();
+        (flows, members, (peer, peer_rx, peer_tx))
+    };
+
+    let (flows0, mut m0, mut p0) = build_pair(None);
+    let lp0 = p0.0.listen(7100, 8).unwrap();
+    let c0_probe = m0[0].0.connect(SocketAddr::new(PEER.into(), 7100)).unwrap();
+    let c1_probe = m0[1].0.connect(SocketAddr::new(PEER.into(), 7100)).unwrap();
+    let mut t = 0u64;
+    while t < 2 * SECOND {
+        for (net, _, tx) in &mut m0 {
+            net.drive(t, BUDGET).unwrap();
+            for f in tx.drain() { p0.1.push(f); }
+        }
+        p0.0.drive(t, BUDGET).unwrap();
+        for f in p0.2.drain() { m0[0].1.push(f); }
+        while p0.0.accept(lp0).is_ok() {}
+        if m0[0].0.connection_info(c0_probe).unwrap().state == State::Established
+            && m0[1].0.connection_info(c1_probe).unwrap().state == State::Established
+        {
+            break;
+        }
+        t += TICK;
+    }
+    let base_bytes = flows0.buffer_memory().unwrap().buffer_bytes();
+    drop((m0, p0, flows0));
+
+    let high = base_bytes + 48_000;
+    let tight = Some(ntcp::BufferMemory {
+        low: base_bytes.min(high - 2).max(1),
+        pressure: high,
+        high,
+    });
+    let (flows, mut members, mut peer) = build_pair(tight);
+    let wake0 = WakeFd::new();
+    members[0].0.set_neighbor_wake_fd(wake0.clone_fd()).unwrap();
+    let lp = peer.0.listen(7100, 8).unwrap();
+    let s0 = members[0].0.connect(SocketAddr::new(PEER.into(), 7100)).unwrap();
+    let s1 = members[1].0.connect(SocketAddr::new(PEER.into(), 7100)).unwrap();
+    let mut peer_conns = Vec::new();
+    let mut now = 0u64;
+    let step_all = |members: &mut [(Network<BurstWire>, Queue, Queue); 2],
+                    peer: &mut (Network<BurstWire>, Queue, Queue),
+                    peer_conns: &mut Vec<ConnId>,
+                    now: u64| {
+        for (net, _, tx) in members.iter_mut() {
+            net.drive(now, BUDGET).unwrap();
+            for f in tx.drain() { peer.1.push(f); }
+        }
+        peer.0.drive(now, BUDGET).unwrap();
+        for f in peer.2.drain() { members[0].1.push(f); }
+        while let Ok(c) = peer.0.accept(lp) { peer_conns.push(c); }
+    };
+    while now < 2 * SECOND {
+        step_all(&mut members, &mut peer, &mut peer_conns, now);
+        if members[0].0.connection_info(s0).unwrap().state == State::Established
+            && members[1].0.connection_info(s1).unwrap().state == State::Established
+            && peer_conns.len() == 2
+        {
+            break;
+        }
+        now += TICK;
+    }
+    let p_s0 = *peer_conns
+        .iter()
+        .find(|&&c| peer.0.connection_info(c).unwrap().peer == members[0].0.connection_info(s0).unwrap().local)
+        .unwrap();
+
+    // Warm member 0's connection onto fast path via one clean round-trip.
+    members[0].0.set_nodelay(s0, true).unwrap();
+    assert_eq!(write_ok(&mut members[0].0, s0, b"warm"), 4);
+    for _ in 0..30 {
+        now += TICK;
+        step_all(&mut members, &mut peer, &mut peer_conns, now);
+        if read_all(&mut peer.0, p_s0) == b"warm" {
+            break;
+        }
+    }
+    for _ in 0..20 {
+        now += TICK;
+        step_all(&mut members, &mut peer, &mut peer_conns, now);
+    }
+
+    // Queue 5,792 B of fast-path flights on member 0 (leaving packets held on wire)
+    // plus 4,096 B of queued unsent TX, while member 1 saturates SharedBufferMemory.
+    let mut expected = Vec::new();
+    for i in 0u8..4 {
+        let seg = vec![0x30 + i; 1448];
+        expected.extend_from_slice(&seg);
+        assert_eq!(members[0].0.write_turn(s0, &seg, true, || now).unwrap().0, seg.len());
+    }
+    let unsent = (0..4096).map(|i| ((i * 29 + 7) & 0xff) as u8).collect::<Vec<_>>();
+    expected.extend_from_slice(&unsent);
+    assert_eq!(write_ok(&mut members[0].0, s0, &unsent), unsent.len());
+    // Hold member 0's TX packets in transit so flights stay unacked while OOM hits.
+    let held_on_wire = members[0].2.drain();
+
+    // Saturate shared BufferMemory from member 1 until WouldBlock.
+    let filler = vec![0xBBu8; 65_536];
+    let held_mem = write_all(&mut members[1].0, s1, &filler);
+    assert!(held_mem > 0 && held_mem < filler.len());
+    // Trigger cold handoff on member 0 -> OOM blocks handoff (`Err(Error::NoMemory)`).
+    assert!(matches!(members[0].0.set_nodelay(s0, true), Err(Error::NoMemory)));
+    now += TICK;
+    let rep = members[0].0.drive(now, BUDGET).unwrap();
+    assert!(!rep.more_work, "OOM-blocked handoff must not busy-poll");
+    assert!(
+        members[0].0.next_deadline().is_some(),
+        "OOM-blocked handoff with unacked/unsent bytes must keep a finite next_deadline"
+    );
+    wake0.poll_and_reset(0);
+
+    // Member 1 frees shared BufferMemory by aborting its holder connection.
+    members[1].0.abort(s1).unwrap();
+    let mut woken = false;
+    for _ in 0..10 {
+        now += TICK;
+        members[1].0.drive(now, BUDGET).unwrap();
+        members[1].2.clear();
+        if wake0.poll_and_reset(0) {
+            woken = true;
+            break;
+        }
+    }
+    assert!(woken, "freeing memory on sibling member must signal member 0's wake fd");
+    assert_eq!(
+        members[0].0.next_deadline(),
+        Some(members[0].0.now()),
+        "woken member must schedule immediate retry drive"
+    );
+
+    // Restore the held wire flights and let member 0's woken drive complete handoff + deliver all bytes!
+    for f in held_on_wire {
+        peer.1.push(f);
+    }
+    let mut got = Vec::new();
+    for _ in 0..400 {
+        now += 1_000;
+        step_all(&mut members, &mut peer, &mut peer_conns, now);
+        got.extend(read_all(&mut peer.0, p_s0));
+        if got.len() >= expected.len() {
+            break;
+        }
+    }
+    assert_eq!(got, expected, "all unacked + unsent bytes must arrive in order after OOM wakeup");
+    let _ = flows;
+}

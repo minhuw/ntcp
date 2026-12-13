@@ -173,6 +173,8 @@ struct Slot {
     redirected: Mutex<Redirected>,
     inbox: Inbox<Handoff>,
     wake: Wake,
+    handoff_memory_waiting: AtomicBool,
+    handoff_memory_woken: AtomicBool,
 }
 
 // Pre-reserved SipHash map bounded to `bound` flows; reserving 2*bound keeps load < 0.5
@@ -291,6 +293,8 @@ impl SharedFlows {
                 redirected: Mutex::new(Redirected::new(limits.redirected_flows)?),
                 inbox: Inbox::new(limits.inbox_packets, limits.packet_bytes)?,
                 wake: Wake::default(),
+                handoff_memory_waiting: AtomicBool::new(false),
+                handoff_memory_woken: AtomicBool::new(false),
             });
         }
         let reassembly = reserve_with(limits.members, || None)?;
@@ -710,12 +714,38 @@ impl Member {
         }
         Ok(())
     }
+    #[inline]
+    pub(crate) fn set_handoff_memory_waiting(&self, waiting: bool) {
+        let slot = &self.shared.slots[self.index];
+        slot.handoff_memory_waiting.store(waiting, Ordering::Release);
+        if !waiting {
+            slot.handoff_memory_woken.store(false, Ordering::Relaxed);
+        }
+    }
+    #[inline]
+    pub(crate) fn handoff_memory_woken(&self) -> bool {
+        self.shared.slots[self.index]
+            .handoff_memory_woken
+            .load(Ordering::Acquire)
+    }
+    #[inline]
+    pub(crate) fn take_handoff_memory_woken(&self) -> bool {
+        self.shared.slots[self.index]
+            .handoff_memory_woken
+            .swap(false, Ordering::AcqRel)
+    }
     #[inline(never)]
     pub(crate) fn wake_memory_waiters(&self) {
         let Some(memory) = &self.shared.memory else { return };
         for (index, slot) in self.shared.slots.iter().enumerate() {
-            if index != self.index && memory.waiting(index) {
-                slot.wake.wake();
+            if index != self.index {
+                let handoff = slot.handoff_memory_waiting.load(Ordering::Acquire);
+                if handoff {
+                    slot.handoff_memory_woken.store(true, Ordering::Release);
+                }
+                if handoff || memory.waiting(index) {
+                    slot.wake.wake();
+                }
             }
         }
     }

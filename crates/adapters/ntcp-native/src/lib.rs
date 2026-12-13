@@ -2087,7 +2087,8 @@ impl<P: PacketIo> Network<P> {
             let cursor = c.read_cursor;
             c.read_waiting = true;
             c.pending_events = (c.pending_events & !READABLE) | (u8::from(more_fast) * READABLE);
-            if c.pending_events != 0 || c.write_waiting.is_some() {
+            let (has_pending, has_writer) = (c.pending_events != 0, c.write_waiting.is_some());
+            if has_pending || (has_writer && self.slot_write_waiting_ready(id.slot)) {
                 self.ready.push(id.slot);
             }
             return Some(Ok((frames, total, cursor, None)));
@@ -2140,8 +2141,12 @@ impl<P: PacketIo> Network<P> {
             c.read_waiting = true;
             c.pending_events = (c.pending_events & !READABLE) | (u8::from(more_fast || more_core) * READABLE);
         }
-        if c.pending_events != 0 || c.write_waiting.is_some() {
+        let (has_pending, has_writer) = (c.pending_events != 0, c.write_waiting.is_some());
+        if has_pending || (has_writer && self.slot_write_waiting_ready(id.slot)) {
             self.ready.push(id.slot);
+        }
+        if core_read && self.flows.is_some() {
+            self.wake_members_for_memory();
         }
         Some(Ok((frames, total, cursor, metadata)))
     }
@@ -2241,10 +2246,14 @@ impl<P: PacketIo> Network<P> {
             } else {
                 c.refresh_after_read(Seen { state, reason, unread });
             }
-            if c.pending_events != 0 || c.write_waiting.is_some() {
+            let (cursor, core) = (c.read_cursor, c.core);
+            let (has_pending, has_writer) = (c.pending_events != 0, c.write_waiting.is_some());
+            if has_pending || (has_writer && self.slot_write_waiting_ready(id.slot)) {
                 self.ready.push(id.slot);
             }
-            let (cursor, core) = (c.read_cursor, c.core);
+            if error.is_none() && len > 0 && self.flows.is_some() {
+                self.wake_members_for_memory();
+            }
             if FAST_PATH && error.is_none() && len > 0 && state == State::Established {
                 core::hint::cold_path();
                 self.note_read_fast_path_graduation(core, unread);
@@ -2468,7 +2477,7 @@ impl<P: PacketIo> Network<P> {
         c.read_waiting = false;
         c.write_waiting = None;
         self.clear_empty_reader(id);
-        self.clear_fast_path_conn_state(id.slot, core, abort);
+        let _ = self.clear_fast_path_conn_state(id.slot, core, abort);
         self.touch(id.slot);
         Ok(())
     }
@@ -2524,10 +2533,13 @@ impl<P: PacketIo> Network<P> {
                         && !closing
                         && !c.released
                         && !self.stopped;
-                    if c.pending_events != 0 || c.write_waiting.is_some() || closing || c.released {
+                    let released = c.released;
+                    let push_ready = c.pending_events != 0 || closing || released;
+                    let has_writer = c.write_waiting.is_some();
+                    if push_ready || (has_writer && self.slot_write_waiting_ready(slot)) {
                         self.ready.push(slot);
                     }
-                    if closing && !c.released {
+                    if closing && !released {
                         self.maintain.push(slot);
                     }
                     if timestamps {
@@ -2604,7 +2616,7 @@ impl<P: PacketIo> Network<P> {
 
     #[cold]
     #[inline(never)]
-    fn slot_write_waiting_ready(&self, slot: usize) -> bool {
+    pub(crate) fn slot_write_waiting_ready(&self, slot: usize) -> bool {
         self.slot_write_waiting_ready_core(slot, self.stopped, |core, request| {
             self.endpoint
                 .stream_state(core)
