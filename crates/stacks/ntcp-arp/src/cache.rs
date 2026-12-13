@@ -86,7 +86,6 @@ pub struct ArpCounters {
 struct Interface<L> {
     link: L,
     mac: [u8; 6],
-    reachable: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -172,8 +171,8 @@ impl<L: Copy + Eq, T: Copy + PartialEq> ArpCache<L, T> {
             return Err(Error::Duplicate);
         }
         let slot = self.interfaces.iter().position(Option::is_none).ok_or(Error::Capacity)?;
-        let reachable = reachable_time(self.nud.timers.base_reachable, random)?;
-        self.interfaces[slot] = Some(Interface { link, mac, reachable });
+        let _ = reachable_time(self.nud.timers.base_reachable, random)?;
+        self.interfaces[slot] = Some(Interface { link, mac });
         Ok(())
     }
 
@@ -258,6 +257,17 @@ impl<L: Copy + Eq, T: Copy + PartialEq> ArpCache<L, T> {
         Ok(())
     }
 
+    /// Remove the entry for `address`, permanent or dynamic; its held output fails.
+    pub fn remove_entry(&mut self, link: L, address: Ipv4Addr) -> bool {
+        match self.nud.find(link, address) {
+            Some(slot) => {
+                self.nud.fail(slot);
+                true
+            }
+            None => false,
+        }
+    }
+
     pub fn entry(&self, link: L, address: Ipv4Addr) -> Option<(ArpState, Option<[u8; 6]>)> {
         let e = self.nud.get(self.nud.find(link, address)?)?;
         Some((e.state, e.mac))
@@ -282,13 +292,7 @@ impl<L: Copy + Eq, T: Copy + PartialEq> ArpCache<L, T> {
         now: u64,
         random: &mut dyn FnMut() -> Option<u32>,
     ) -> Result<bool, Error> {
-        let (confirmed, reachable, _) = self.nud.confirm(link, address, carried_at, now, random)?;
-        if let Some(r) = reachable
-            && let Some(iface) = self.interfaces.iter_mut().flatten().find(|i| i.link == link)
-        {
-            iface.reachable = r;
-        }
-        Ok(confirmed)
+        Ok(self.nud.confirm(link, address, carried_at, now, random)?.0)
     }
 
     pub fn resolve(&mut self, link: L, address: Ipv4Addr, now: u64, tag: T) -> Result<Resolution, Error> {
@@ -342,13 +346,9 @@ impl<L: Copy + Eq, T: Copy + PartialEq> ArpCache<L, T> {
             && arp.target_mac == interface.mac
             && found.is_some_and(|s| matches!(self.nud.get(s).unwrap().state, ArpState::Incomplete | ArpState::Probe));
         let reachable = if solicited {
-            let (r, deadline, confirm_after) = confirmation_times(
+            Some(confirmation_times(
                 self.nud.timers.base_reachable, self.nud.timers.delay_first_probe, now, random,
-            )?;
-            if let Some(iface) = self.interfaces.iter_mut().flatten().find(|i| i.link == link) {
-                iface.reachable = r;
-            }
-            Some((deadline, confirm_after))
+            )?)
         } else {
             None
         };
@@ -368,7 +368,7 @@ impl<L: Copy + Eq, T: Copy + PartialEq> ArpCache<L, T> {
             if e.state != ArpState::Permanent {
                 let changed = e.mac != Some(arp.sender_mac);
                 if changed {
-                    if e.mac.is_some() { self.nud.remapped(); }
+                    if e.mac.is_some() { self.nud.bump_epoch(); }
                     e.mac = Some(arp.sender_mac);
                     e.mapped_at = now;
                 }

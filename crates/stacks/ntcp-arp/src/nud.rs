@@ -110,17 +110,17 @@ pub fn reachable_time(base: u64, random: &mut dyn FnMut() -> Option<u32>) -> Res
     Ok(base / 2 + ((u128::from(base) * r) >> 32) as u64)
 }
 
-/// Draw ReachableTime and compute `(reachable, deadline, confirm_after)`.
+/// Draw ReachableTime and compute `(deadline, confirm_after)`.
 pub fn confirmation_times(
     base: u64,
     delay: u64,
     now: u64,
     random: &mut dyn FnMut() -> Option<u32>,
-) -> Result<(u64, u64, u64), Error> {
+) -> Result<(u64, u64), Error> {
     let reachable = reachable_time(base, random)?;
     let deadline = now.saturating_add(reachable);
     let confirm_after = deadline.saturating_sub((reachable / 2).max(delay));
-    Ok((reachable, deadline, confirm_after))
+    Ok((deadline, confirm_after))
 }
 
 fn connected_mac<L, A>(entry: &Option<NudEntry<L, A>>) -> Option<[u8; 6]> {
@@ -162,6 +162,9 @@ impl<L: Copy + Eq, A: Copy + Eq, T: Copy + PartialEq> NudTable<L, A, T> {
     }
     pub fn epoch(&self) -> u64 { self.epoch }
     pub fn generation(&self) -> u64 { self.generation }
+    pub fn bump_epoch(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+    }
     pub fn remapped(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
         self.generation = self.generation.wrapping_add(1);
@@ -199,7 +202,7 @@ impl<L: Copy + Eq, A: Copy + Eq, T: Copy + PartialEq> NudTable<L, A, T> {
 
     pub fn occupy(&mut self, slot: usize, entry: NudEntry<L, A>) {
         if self.entries[slot].is_some_and(|e| e.mac.is_some()) {
-            self.remapped();
+            self.bump_epoch();
         }
         self.set_entry(slot, Some(entry));
     }
@@ -235,7 +238,7 @@ impl<L: Copy + Eq, A: Copy + Eq, T: Copy + PartialEq> NudTable<L, A, T> {
     pub fn fail(&mut self, slot: usize) {
         let e = self.entries[slot].unwrap();
         if e.mac.is_some() {
-            self.remapped();
+            self.bump_epoch();
         }
         let id = e.id;
         self.set_entry(slot, None);
@@ -258,7 +261,7 @@ impl<L: Copy + Eq, A: Copy + Eq, T: Copy + PartialEq> NudTable<L, A, T> {
         }
     }
 
-    /// Upper-layer confirmation: returns `(confirmed, rearmed_reachable, rearmed_confirm_after)`.
+    /// Upper-layer confirmation: returns `(confirmed, rearmed_confirm_after)`.
     pub fn confirm(
         &mut self,
         link: L,
@@ -266,25 +269,25 @@ impl<L: Copy + Eq, A: Copy + Eq, T: Copy + PartialEq> NudTable<L, A, T> {
         carried_at: u64,
         now: u64,
         random: &mut dyn FnMut() -> Option<u32>,
-    ) -> Result<(bool, Option<u64>, Option<u64>), Error> {
+    ) -> Result<(bool, Option<u64>), Error> {
         let Some(slot) = self.find(link, address) else {
-            return Ok((false, None, None));
+            return Ok((false, None));
         };
         let mut e = self.entries[slot].unwrap();
         if matches!(e.state, NudState::Incomplete | NudState::Permanent) || e.mapped_at > carried_at {
-            return Ok((false, None, None));
+            return Ok((false, None));
         }
         if e.state == NudState::Reachable && now < e.confirm_after {
-            return Ok((true, None, None));
+            return Ok((true, None));
         }
-        let (reachable, deadline, confirm_after) =
+        let (deadline, confirm_after) =
             confirmation_times(self.timers.base_reachable, self.timers.delay_first_probe, now, random)?;
         e.state = NudState::Reachable;
         e.deadline = deadline;
         e.confirm_after = confirm_after;
         e.sent = 0;
         self.update(slot, e);
-        Ok((true, Some(reachable), Some(confirm_after)))
+        Ok((true, Some(confirm_after)))
     }
 
     pub fn resolve(
@@ -383,13 +386,12 @@ impl<L: Copy + Eq, A: Copy + Eq, T: Copy + PartialEq> NudTable<L, A, T> {
         if p.failed {
             return Some((p.tag, Some(None)));
         }
-        let mac = self
-            .occupied
-            .iter()
-            .filter_map(|s| self.entries[s])
-            .find(|e| e.id == p.entry)
-            .and_then(|e| e.mac.filter(|_| e.state != NudState::Incomplete));
-        Some((p.tag, mac.map(Some)))
+        let ended = match self.occupied.iter().filter_map(|s| self.entries[s]).find(|e| e.id == p.entry) {
+            None => Some(None),
+            Some(e) if e.state != NudState::Incomplete => Some(e.mac),
+            Some(_) => None,
+        };
+        Some((p.tag, ended))
     }
 
     pub fn next_pending(&self, filter: impl Fn(T) -> bool) -> Option<(usize, T, Option<[u8; 6]>)> {
@@ -504,5 +506,23 @@ impl<L: Copy + Eq, A: Copy + Eq, T: Copy + PartialEq> NudTable<L, A, T> {
                 e => Some(e.deadline),
             })
             .min()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_at_matches_ended_wake_when_entry_missing() {
+        let timers = NudTimers { base_reachable: 30_000, retrans: 1_000, delay_first_probe: 5_000, mcast_solicit: 3, ucast_solicit: 3 };
+        let mut t = NudTable::<u8, u32, u32>::new(2, 2, timers).unwrap();
+        assert_eq!(t.resolve(0, 1, 0, 42, false, || Ok(())), Ok(Resolution::Held));
+        // Remove the entry directly without marking pending.failed: both pending_at and next_wake report Unreachable.
+        let slot = t.find(0, 1).unwrap();
+        t.set_entry(slot, None);
+        assert_eq!(t.pending_at(0), Some((42, Some(None))));
+        assert_eq!(t.next_pending(|_| true), Some((0, 42, None)));
+        assert_eq!(t.next_wake(|_| true), Some(Wake::Unreachable(42)));
     }
 }

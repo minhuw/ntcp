@@ -331,4 +331,26 @@ fn held_permanent_reclaim_errors_and_generations() {
     let g1 = c.neighbor_generation();
     service(&mut c, 40 * S);
     assert!(c.neighbor_generation() != g1 && c.connected(0, PEER_IP).is_none());
+
+    // remove_entry revokes a Permanent mapping (advancing epoch and generation) and resumes dynamic resolution.
+    let mut c = cache();
+    c.add_permanent(0, PEER_IP, PEER, 0).unwrap();
+    let (ep0, gn0) = (c.mapping_epoch(), c.neighbor_generation());
+    assert!(c.remove_entry(0, PEER_IP) && !c.remove_entry(0, PEER_IP));
+    assert!(c.mapping_epoch() != ep0 && c.neighbor_generation() != gn0 && c.entry(0, PEER_IP).is_none() && c.connected(0, PEER_IP).is_none());
+    assert_eq!(c.resolve(0, PEER_IP, S, 7), Ok(Resolution::Held));
+    assert!(c.next_control(0, S).is_some());
+
+    // Spoofed ARP floods / Stale MAC updates & Stale evictions bump mapping_epoch without thrashing neighbor_generation.
+    let mut c = cache_with(ArpLimits { entries: 2, ..limits() });
+    reachable(&mut c, 10 * S);
+    let (ep1, gn1) = (c.mapping_epoch(), c.neighbor_generation());
+    recv(&mut c, req_from(OTHER, OTHER_IP, LOCAL), 11 * S);
+    submit(&mut c, 11 * S).unwrap();
+    recv(&mut c, req_from([2, 0, 0, 0, 0, 0x33], OTHER_IP, LOCAL), 12 * S);
+    submit(&mut c, 12 * S).unwrap();
+    assert!(c.mapping_epoch() > ep1 && c.neighbor_generation() == gn1);
+    let ep2 = c.mapping_epoch();
+    recv(&mut c, req_from([2, 0, 0, 0, 0, 0x44], Ipv4Addr::new(192, 0, 2, 55), LOCAL), 13 * S);
+    assert!(c.mapping_epoch() > ep2 && c.neighbor_generation() == gn1 && c.connected(0, PEER_IP) == Some(PEER));
 }
