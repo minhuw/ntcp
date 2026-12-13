@@ -249,6 +249,40 @@ fn link_local_scopes_fast_open_reused_index_wildcard_and_global_ports() {
     scopes.sort(); assert_eq!(scopes, [1, 2]);
 }
 
+#[test]
+fn passive_link_local_inherits_listener_options_and_bumps_epollet_generation() {
+    let (mut a, sa) = two_port_owner("fe80::1", "fe80::1");
+    let mut peers = link_local_peers();
+    let l = listen_at(&mut a, v6("::", 8080, 0), Some(1));
+    set(&mut a, l, IPPROTO_IPV6, IPV6_TCLASS, 0x28);
+    set(&mut a, l, IPPROTO_IPV6, IPV6_MTU_DISCOVER, IP_PMTUDISC_DO);
+    set(&mut a, l, SOL_SOCKET, SO_ZEROCOPY, 1);
+    set(&mut a, l, SOL_SOCKET, SO_REUSEADDR, 1);
+
+    let g0 = a.execute(l, Op::Ready).unwrap().readiness_generations[0];
+    let c0 = new(&mut peers[0].0);
+    assert_eq!(peers[0].0.execute(c0, Op::Connect(v6("fe80::1", 8080, 1))).unwrap_err(), EINPROGRESS);
+    exchange_ports(&mut a, &sa, &mut peers);
+    let g1 = a.execute(l, Op::Ready).unwrap().readiness_generations[0];
+    assert!(g1 > g0, "first passive fe80:: handshake should bump accept generation");
+
+    // Leave the first child unaccepted so s.acceptable stays true, then complete a second fe80:: handshake.
+    let c1 = new(&mut peers[1].0);
+    assert_eq!(peers[1].0.execute(c1, Op::Connect(v6("fe80::1", 8080, 1))).unwrap_err(), EINPROGRESS);
+    exchange_ports(&mut a, &sa, &mut peers);
+    let g2 = a.execute(l, Op::Ready).unwrap().readiness_generations[0];
+    assert!(g2 > g1, "second passive fe80:: handshake should bump EPOLLET generation");
+
+    for _ in 0..2 {
+        let ch = a.execute(l, Op::Accept(0)).unwrap().value as u64;
+        assert_eq!(get(&mut a, ch, IPPROTO_IPV6, IPV6_TCLASS), 0x28);
+        assert_eq!(get(&mut a, ch, IPPROTO_IPV6, IPV6_MTU_DISCOVER), IP_PMTUDISC_DO);
+        assert_eq!(get(&mut a, ch, SOL_SOCKET, SO_ZEROCOPY), 1);
+        assert_eq!(get(&mut a, ch, SOL_SOCKET, SO_REUSEADDR), 1);
+        assert_eq!(a.endpoint.reuse_address(cid(&a, ch)), Ok(true));
+    }
+}
+
 fn nd_owner_gso(mtus: [Option<u32>; 2], gso: Option<ntcp::GsoLimits>) -> (Owner, [Wire; 3]) {
     let mut cfg = SocketConfig::new("external", "fe80::9".parse::<IpAddr>().unwrap());
     (cfg.io.prefix, cfg.io.gso, cfg.tcp.connection.timestamps, cfg.tcp.connection.delayed_ack_us) = (Some(64), gso, false, 0);

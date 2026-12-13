@@ -119,6 +119,7 @@ pub enum Op {
     #[cfg(feature = "tfo-linux-cookie")]
     SetFastOpenKey(LinuxSipHash24Key),
     Get(i32, i32),
+    GetErrorTo(usize, usize, u32),
     Name(bool),
     Ready,
     ReadyChanges(u64, Vec<u64>),
@@ -376,6 +377,7 @@ struct Socket {
     readiness: i32,
     readiness_generations: [u64; 5],
     published: [u64; 5],
+    in_changed: bool,
     keepalive: bool,
     idle: i32,
     interval: i32,
@@ -428,7 +430,7 @@ impl Socket {
             fast_open_limit: 0, fast_open_cookie_policy: None, fast_open_key_lease: None,
             fast_open_connect: false, receive_authority: None, server_cookie: None,
             client_policy: None, deferred_client_policy: None, deferred_peer: None, zone: None,
-            readiness: 0, readiness_generations: [0; 5], published: [0; 5],
+            readiness: 0, readiness_generations: [0; 5], published: [0; 5], in_changed: false,
             keepalive: false, idle: 7200, interval: 75, probes: 9,
             error: 0, soft_error: 0, connected: false, connect_pending: false, peer_fin: false,
             acceptable: false, write_shutdown: false, read_shutdown: false,
@@ -513,10 +515,11 @@ struct Owner {
     sockets: BTreeMap<u64, Socket>,
     connection_holders: HashMap<ConnectionId, u64>,
     listener_holders: HashMap<ListenerId, u64>,
-    changed: HashSet<u64>,
+    changed: Vec<u64>,
     changed_drain: Vec<u64>,
     leased: HashSet<u64>,
-    stamping: HashSet<u64>,
+    stamping: BTreeSet<u64>,
+    tx_chunk_size: Option<usize>,
     change_log: Vec<u64>,
     changes: u64,
     rx_software: usize,
@@ -780,8 +783,11 @@ impl Owner {
             AddressValidation::Route { .. } => false,
         })
         .map_err(engine)?;
+        let mut tx_chunk_size = None;
         if ports.len() == 1 && let Some(eth) = &ports[0].ethernet {
-            endpoint.enable_tx_chunk_source(eth.io.tx_chunk_source()).map_err(engine)?;
+            let source = eth.io.tx_chunk_source();
+            tx_chunk_size = Some(source.chunk_size());
+            endpoint.enable_tx_chunk_source(source).map_err(engine)?;
         }
         let ephemeral = endpoint.ephemeral_ports().map_err(engine)?;
         Ok(Self {
@@ -796,8 +802,8 @@ impl Owner {
             ipv4_clock: Default::default(), defaults, socket_policy: Default::default(),
             segment_routes: Vec::new(), sockets: BTreeMap::new(),
             connection_holders: HashMap::new(), listener_holders: HashMap::new(),
-            changed: HashSet::new(), changed_drain: Vec::new(), leased: HashSet::new(),
-            stamping: HashSet::new(), change_log: Vec::new(), changes: 0, rx_software: 0,
+            changed: Vec::new(), changed_drain: Vec::new(), leased: HashSet::new(),
+            stamping: BTreeSet::new(), tx_chunk_size, change_log: Vec::new(), changes: 0, rx_software: 0,
             local, clock, started, control: None,
             #[cfg(test)] test_now: None, #[cfg(test)] clock_reads: 0,
             #[cfg(test)] test_origin, #[cfg(test)] test_clock_failure: false,
@@ -1263,7 +1269,7 @@ impl Owner {
                 (s.nodelay, s.cork, s.inq, s.notsent_lowat, s.freebind, other.0, other.1, s.linger),
             ));
         }
-        if let Some(tuple) = tuple && let Some(cid) = self.endpoint.connection_id(tuple) {
+        if let Some(tuple) = tuple && let Some(cid) = self.arrival_connection(tuple, arrival) {
             if before_state == Some(State::SynReceived)
                 && matches!(self.endpoint.state(cid), Ok(State::Established | State::CloseWait))
                 && let Some(&(listener, _, _, _)) = self.child_timeouts.get(&cid)
@@ -1339,8 +1345,14 @@ impl Owner {
         self.queue_transmitting();
         let mut drain = std::mem::take(&mut self.changed_drain);
         drain.clear();
-        drain.extend(self.changed.drain());
-        for &id in &drain { let _ = self.refresh_readiness(id); }
+        std::mem::swap(&mut self.changed, &mut drain);
+        for &id in &drain {
+            if let Some(s) = self.sockets.get_mut(&id) {
+                s.in_changed = false;
+                let _ = self.refresh_readiness(id);
+            }
+        }
+        drain.clear();
         self.changed_drain = drain;
         self.queue_transmitting();
     }
@@ -1356,11 +1368,29 @@ impl Owner {
     fn queue_transmitting(&mut self) {
         let held = self.egress.iter().flat_map(|e| e.held_owners());
         for cid in self.endpoint.ready_connections().chain(held) {
-            if let Some(&id) = self.connection_holders.get(&cid) { self.changed.insert(id); }
+            if let Some(&id) = self.connection_holders.get(&cid)
+                && let Some(s) = self.sockets.get_mut(&id)
+                && !s.in_changed
+            {
+                s.in_changed = true;
+                self.changed.push(id);
+            }
         }
     }
-    fn touch(&mut self, id: u64) { if self.sockets.contains_key(&id) { self.changed.insert(id); } }
-    fn touch_all(&mut self) { self.changed.extend(self.sockets.keys().copied()); }
+    fn touch(&mut self, id: u64) {
+        if let Some(s) = self.sockets.get_mut(&id) && !s.in_changed {
+            s.in_changed = true;
+            self.changed.push(id);
+        }
+    }
+    fn touch_all(&mut self) {
+        for (&id, s) in &mut self.sockets {
+            if !s.in_changed {
+                s.in_changed = true;
+                self.changed.push(id);
+            }
+        }
+    }
     fn connection_socket(&self, cid: ConnectionId) -> Option<u64> {
         self.connection_holders.get(&cid).copied().filter(|id| self.sockets.get(id).is_some_and(|s| matches!(s.handle, Handle::Connection(c) if c == cid)))
     }
@@ -1393,8 +1423,6 @@ impl Owner {
         self.hold(id, s.handle, true);
         self.rx_software += usize::from(s.timestamps.options.flags & crate::timestamping::RX_SOFTWARE != 0);
         self.sockets.insert(id, s);
-        let extra = self.sockets.len().saturating_sub(self.changed.len());
-        self.changed.reserve(extra);
         self.touch(id);
         self.settle_timestamp_charge(id);
         Ok(id as i32)
@@ -2113,6 +2141,7 @@ impl Owner {
                     }
                     (SOL_SOCKET, SO_MARK) => {
                         if value != 0 && !self.packet_mark_supported() { return Err(EOPNOTSUPP); }
+                        self.check_handle(handle)?;
                         self.set_backend_mark(value as u32).map_err(|e| e.raw_os_error().unwrap_or(EOPNOTSUPP))?;
                         self.apply_handle_opt(handle, |ep, cid| ep.set_mark(cid, value as u32))?;
                         self.sockets.get_mut(&id).unwrap().mark = value as u32;
@@ -2225,6 +2254,7 @@ impl Owner {
                     }
                     (IPPROTO_TCP, TCP_FASTOPEN) => {
                         if value < 0 || !matches!(handle, Handle::Fresh | Handle::Listener(_)) || deferred { return Err(EINVAL); }
+                        self.check_handle(handle)?;
                         let limit = value.min(self.defaults.max_connections as i32);
                         if limit != 0 { self.endpoint.enable_fast_open().map_err(engine)?; }
                         if let Handle::Listener(l) = handle { self.endpoint.set_listener_fast_open(l, limit as usize).map_err(engine)?; }
@@ -2246,10 +2276,19 @@ impl Owner {
                     }
                     (IPPROTO_TCP, TCP_NOTSENT_LOWAT) => {
                         self.check_handle(handle)?;
+                        let prev = self.sockets[&id].notsent_lowat;
                         self.sockets.get_mut(&id).unwrap().notsent_lowat = value as u32;
-                        if self.refresh_readiness(id)? & EPOLLOUT != 0 {
-                            let s = self.sockets.get_mut(&id).unwrap();
-                            s.readiness_generations[1] = s.readiness_generations[1].wrapping_add(1);
+                        match self.refresh_readiness(id) {
+                            Ok(bits) => {
+                                if bits & EPOLLOUT != 0 {
+                                    let s = self.sockets.get_mut(&id).unwrap();
+                                    s.readiness_generations[1] = s.readiness_generations[1].wrapping_add(1);
+                                }
+                            }
+                            Err(e) => {
+                                self.sockets.get_mut(&id).unwrap().notsent_lowat = prev;
+                                return Err(e);
+                            }
                         }
                     }
                     (IPPROTO_TCP, TCP_INQ) => {
@@ -2323,6 +2362,15 @@ impl Owner {
                     (IPPROTO_TCP, TCP_KEEPCNT) => s.probes,
                     _ => return Err(self.unsupported_opt("socket option", ENOPROTOOPT)),
                 };
+            }
+            Op::GetErrorTo(p, len_ptr, requested) => {
+                let err = if s.error != 0 { s.error } else { s.soft_error };
+                let bytes = err.to_ne_bytes();
+                let n = (requested as usize).min(bytes.len());
+                copy_out(p as *mut u8, &bytes[..n])?;
+                store(len_ptr as *mut socklen_t, &(n as u32))?;
+                let s = self.sockets.get_mut(&id).unwrap();
+                if s.error != 0 { s.error = 0; } else { s.soft_error = 0; }
             }
             Op::Name(peer) => {
                 let zone = s.zone;

@@ -60,19 +60,19 @@ static FILE *(*_Atomic real_fdopen)(int, const char *);
 static int (*_Atomic real_fileno)(FILE *);
 static int (*_Atomic real_fileno_unlocked)(FILE *);
 static FILE *(*_Atomic real_cookie)(void *, const char *, cookie_io_functions_t);
-static _Atomic int initialized;
-static _Thread_local int resolving;
+static _Atomic int stdio_initialized;
+static _Thread_local int stdio_resolving;
 __attribute__((constructor)) static void resolve_stdio(void) {
-    resolving = 1;
+    stdio_resolving = 1;
     real_fdopen = dlsym(RTLD_NEXT, "fdopen");
     real_fileno = dlsym(RTLD_NEXT, "fileno");
     real_fileno_unlocked = dlsym(RTLD_NEXT, "fileno_unlocked");
     real_cookie = dlsym(RTLD_NEXT, "fopencookie");
-    resolving = 0;
-    atomic_store(&initialized, 1);
+    stdio_resolving = 0;
+    atomic_store(&stdio_initialized, 1);
 }
 static void ensure_stdio(void) {
-    if (!atomic_load(&initialized) && !resolving) resolve_stdio();
+    if (!atomic_load(&stdio_initialized) && !stdio_resolving) resolve_stdio();
 }
 static ssize_t cookie_read(void *p, char *buf, size_t n) {
     struct cookie *c = p;

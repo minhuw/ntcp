@@ -123,7 +123,7 @@ def redis(address, env, directory, log_path):
 
 def counters():
     link = json.loads(run([tool('ip'), '-j', '-s', 'link', 'show', 'dev', TUN]).stdout)[0]
-    stats = link.get('stats64', link['stats'])
+    stats = link.get('stats64') or link['stats']
     return stats['rx']['packets'], stats['tx']['packets']
 
 

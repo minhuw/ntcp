@@ -209,10 +209,35 @@ fn wait_slice_ms(deadline: Option<Instant>, immediate: bool, timeout: i32, max_m
     if immediate || timeout == 0 {
         0
     } else if let Some(d) = deadline {
-        (d.saturating_duration_since(Instant::now()).as_millis().min(i32::MAX as u128) as i32).clamp(0, max_ms)
+        d.saturating_duration_since(Instant::now())
+            .as_nanos()
+            .div_ceil(1_000_000)
+            .min(max_ms as u128) as i32
     } else {
         max_ms
     }
+}
+
+fn wait_slice_timespec(deadline: Option<Instant>, immediate: bool, max: Duration) -> timespec {
+    let slice = if immediate {
+        Duration::ZERO
+    } else if let Some(d) = deadline {
+        d.saturating_duration_since(Instant::now()).min(max)
+    } else {
+        max
+    };
+    timespec { tv_sec: slice.as_secs() as time_t, tv_nsec: slice.subsec_nanos() as i64 }
+}
+
+fn validate_epfd(epfd: i32) -> Result<()> {
+    let probe = raw(unsafe { syscall(SYS_eventfd2, 0, EFD_CLOEXEC) })? as i32;
+    let empty = epoll_event { events: 0, u64: 0 };
+    let validated = raw(unsafe { syscall(SYS_epoll_ctl, epfd, EPOLL_CTL_ADD, probe, &empty) });
+    if validated.is_ok() {
+        unsafe { syscall(SYS_epoll_ctl, epfd, EPOLL_CTL_DEL, probe, ptr::null::<epoll_event>()); }
+    }
+    unsafe { syscall(SYS_close, probe); }
+    validated.map(|_| ())
 }
 
 fn load_timespec(t: *const timespec) -> Result<Option<timespec>> {
@@ -269,19 +294,29 @@ pub unsafe extern "C" fn ntcp_managed_epoll_ctl(epfd: i32, op: i32, fd: i32, p: 
             map.remove(epfd);
         }
         if let std::collections::btree_map::Entry::Vacant(vacant) = map.epolls.entry(epfd) {
-            let probe = raw(unsafe { syscall(SYS_eventfd2, 0, EFD_CLOEXEC) })? as i32;
-            let empty = epoll_event { events: 0, u64: 0 };
-            let validated = raw(unsafe { syscall(SYS_epoll_ctl, epfd, EPOLL_CTL_ADD, probe, &empty) });
-            if validated.is_ok() {
-                unsafe { syscall(SYS_epoll_ctl, epfd, EPOLL_CTL_DEL, probe, ptr::null::<epoll_event>()); }
+            validate_epfd(epfd)?;
+            match op {
+                EPOLL_CTL_ADD => {}
+                EPOLL_CTL_MOD | EPOLL_CTL_DEL => return Err(ENOENT),
+                _ => return Err(EINVAL),
             }
-            unsafe { syscall(SYS_close, probe); }
-            validated?;
             let retained = raw(unsafe { syscall(SYS_fcntl, epfd, F_DUPFD_CLOEXEC, 0) })? as i32;
+            let slot = match reserve_fd(&EPOLL_FDS, epfd) {
+                Ok(slot) => slot,
+                Err(e) => {
+                    unsafe { syscall(SYS_close, retained); }
+                    return Err(e);
+                }
+            };
             let mut st: stat = unsafe { std::mem::zeroed() };
-            unsafe { syscall(SYS_fstat, epfd, &mut st); }
+            if unsafe { syscall(SYS_fstat, epfd, &mut st) } < 0 {
+                let e = errno();
+                EPOLL_FDS.release(slot);
+                unsafe { syscall(SYS_close, retained); }
+                return Err(e);
+            }
             vacant.insert(Epoll {
-                slot: reserve_fd(&EPOLL_FDS, epfd)?,
+                slot,
                 retained,
                 dev: st.st_dev,
                 ino: st.st_ino,
@@ -339,6 +374,7 @@ unsafe fn epwait(epfd: i32, p: *mut epoll_event, max: i32, timeout: i32, mask: *
     };
     let deadline = deadline(timeout);
     let cap = (max as usize).min(EVENTS);
+    let mut reprobes = 0u8;
     loop {
         let (since, probe) = {
             let mut map = EPOLLS.lock().map_err(|_| EIO)?;
@@ -441,7 +477,10 @@ unsafe fn epwait(epfd: i32, p: *mut epoll_event, max: i32, timeout: i32, mask: *
             }
         };
         if delivered + n != 0 { return Ok((delivered + n) as i64); }
-        if timeout == 0 || deadline.is_some_and(|d| Instant::now() >= d) { return Ok(0); }
+        if timeout == 0 || deadline.is_some_and(|d| Instant::now() >= d) {
+            if !unprobed || reprobes >= 2 { return Ok(0); }
+            reprobes += 1;
+        }
     }
 }
 
@@ -461,10 +500,21 @@ pub unsafe extern "C" fn ntcp_managed_poll(p: *mut pollfd, n: nfds_t, timeout: i
 }
 
 unsafe fn poll_impl(p: *mut pollfd, n: nfds_t, timeout: i32, mask: *const sigset_t) -> Result<i64> {
-    const ALLOWED_POLL: i16 = POLLIN | POLLOUT | POLLRDNORM | POLLWRNORM | POLLRDHUP | POLLERR | POLLHUP | POLLNVAL;
     if !SOCKET_FDS.any() || !unsafe { large_poll_virtual(p, n)? } {
         return raw(unsafe { syscall(SYS_poll, p, n, timeout) });
     }
+    let dur = (timeout >= 0).then(|| Duration::from_millis(timeout as u64));
+    unsafe { poll_virtual(p, n, dur, mask, Some(timeout)) }
+}
+
+unsafe fn poll_virtual(
+    p: *mut pollfd,
+    n: nfds_t,
+    timeout: Option<Duration>,
+    mask: *const sigset_t,
+    raw_timeout_ms: Option<i32>,
+) -> Result<i64> {
+    const ALLOWED_POLL: i16 = POLLIN | POLLOUT | POLLPRI | POLLRDNORM | POLLWRNORM | POLLRDHUP | POLLERR | POLLHUP | POLLNVAL;
     let count = poll_count(n)?;
     let mut original = load_array(p, count, count)?;
     let mut owned_fds = Vec::new();
@@ -472,11 +522,20 @@ unsafe fn poll_impl(p: *mut pollfd, n: nfds_t, timeout: i32, mask: *const sigset
         if let Some(id) = owned(fd.fd)? { owned_fds.push((i, id)); }
     }
     if owned_fds.is_empty() {
-        return raw(unsafe { syscall(SYS_poll, p, n, timeout) });
+        if let Some(ms) = raw_timeout_ms {
+            return raw(unsafe { syscall(SYS_poll, p, n, ms) });
+        }
+        let ts = timeout.map(|d| timespec {
+            tv_sec: d.as_secs().min(time_t::MAX as u64) as time_t,
+            tv_nsec: d.subsec_nanos() as i64,
+        });
+        let tp = ts.as_ref().map_or(ptr::null(), |t| t as *const _);
+        return raw(unsafe { syscall(SYS_ppoll, p, n, tp, mask, 8) });
     }
     let mut native = original.clone();
     for &(i, _) in &owned_fds { native[i].fd = -1; }
-    let deadline = deadline(timeout);
+    let immediate_zero = timeout == Some(Duration::ZERO);
+    let deadline = timeout.and_then(|d| Instant::now().checked_add(d));
     loop {
         for fd in &mut original { fd.revents = 0; }
         let mut virtual_ready = false;
@@ -489,11 +548,11 @@ unsafe fn poll_impl(p: *mut pollfd, n: nfds_t, timeout: i32, mask: *const sigset
             original[i].revents = rev;
             virtual_ready |= rev != 0;
         }
-        let ts = timespec { tv_sec: 0, tv_nsec: wait_slice_ms(deadline, virtual_ready, timeout, 1) as i64 * 1_000_000 };
+        let ts = wait_slice_timespec(deadline, virtual_ready || immediate_zero, Duration::from_millis(1));
         raw(unsafe { syscall(SYS_ppoll, native.as_mut_ptr(), n, &ts, mask, 8) })?;
         for (o, nv) in original.iter_mut().zip(&native) { o.revents |= nv.revents; }
         let ready = original.iter().filter(|p| p.revents != 0).count();
-        if ready != 0 || timeout == 0 || deadline.is_some_and(|d| Instant::now() >= d) {
+        if ready != 0 || immediate_zero || deadline.is_some_and(|d| Instant::now() >= d) {
             store_array(p, &original)?;
             return Ok(ready as i64);
         }
@@ -552,20 +611,32 @@ pub unsafe extern "C" fn ntcp_managed_select(n: i32, r: *mut fd_set, w: *mut fd_
         for p in &polls { has_virtual |= owned(p.fd)?.is_some(); }
         if !has_virtual { return raw(unsafe { syscall(SYS_select, n, r, w, e, t) }); }
         let timeout = if t.is_null() {
-            -1
+            None
         } else {
             let tv = load(t)?;
             if tv.tv_sec < 0 || tv.tv_usec < 0 || tv.tv_usec >= 1_000_000 { return Err(EINVAL); }
-            (tv.tv_sec.saturating_mul(1000) + (tv.tv_usec + 999) / 1000).min(i32::MAX as i64) as i32
+            Some(Duration::new(tv.tv_sec as u64, tv.tv_usec as u32 * 1000))
         };
         let started = Instant::now();
-        let result = unsafe { poll_impl(polls.as_mut_ptr(), polls.len() as nfds_t, timeout, ptr::null()) };
-        if !t.is_null() {
-            let left = Duration::from_millis(timeout as u64).saturating_sub(started.elapsed());
-            store(t, &timeval { tv_sec: left.as_secs() as time_t, tv_usec: left.subsec_micros() as suseconds_t })?;
+        let result = unsafe { poll_virtual(polls.as_mut_ptr(), polls.len() as nfds_t, timeout, ptr::null(), None) };
+        let write_timeout = |budget: Duration| -> Result<()> {
+            let left = budget.saturating_sub(started.elapsed());
+            store(t, &timeval {
+                tv_sec: left.as_secs().min(time_t::MAX as u64) as time_t,
+                tv_usec: left.subsec_micros() as suseconds_t,
+            })
+        };
+        match result {
+            Ok(_) => {
+                if polls.iter().any(|p| p.revents & POLLNVAL != 0) { return Err(EBADF); }
+                if let Some(budget) = timeout { write_timeout(budget)?; }
+            }
+            Err(EINTR) => {
+                if let Some(budget) = timeout { write_timeout(budget)?; }
+                return Err(EINTR);
+            }
+            Err(e) => return Err(e),
         }
-        result?;
-        if polls.iter().any(|p| p.revents & POLLNVAL != 0) { return Err(EBADF); }
         for i in 0..3 { if !ptrs[i].is_null() { unsafe { FD_ZERO(&mut sets[i]) }; } }
         let rev_masks = [POLLIN | POLLHUP | POLLERR, POLLOUT | POLLERR, POLLPRI];
         let mut count = 0;
@@ -719,9 +790,101 @@ mod tests {
 
         assert_eq!(poll_events(EPOLLIN | EPOLLOUT, POLLIN), POLLIN);
         assert_eq!(poll_events(EPOLLIN | EPOLLOUT, POLLOUT), POLLOUT);
+        assert_eq!(poll_events(EPOLLIN | EPOLLOUT, POLLPRI), 0);
         assert_eq!(poll_events(EPOLLIN | EPOLLRDHUP, 0), 0);
         assert_eq!(poll_events(EPOLLIN | EPOLLRDHUP, POLLIN | POLLRDHUP), POLLIN | POLLRDHUP);
         assert_eq!(poll_events(EPOLLERR | EPOLLHUP, 0), POLLERR | POLLHUP);
+    }
+
+    #[test]
+    fn epoll_ctl_untracked_ops_and_sub_ms_wait_rounding() {
+        let (fd, t) = token(SOCK_CLOEXEC).unwrap();
+        install(fd, t, 986).unwrap();
+        PID.store(unsafe { syscall(SYS_getpid) as i32 }, Ordering::Release);
+        let epfd = unsafe { syscall(SYS_epoll_create1, EPOLL_CLOEXEC) as i32 };
+        let mut ev = epoll_event { events: EPOLLIN as u32, u64: 1 };
+        assert_eq!((unsafe { ntcp_managed_epoll_ctl(epfd, EPOLL_CTL_DEL, fd, ptr::null_mut()) }, errno()), (-1, ENOENT));
+        assert!(!tracked_epoll(epfd) && !is_epoll(epfd).unwrap());
+        assert_eq!((unsafe { ntcp_managed_epoll_ctl(epfd, EPOLL_CTL_MOD, fd, &mut ev) }, errno()), (-1, ENOENT));
+        assert!(!tracked_epoll(epfd) && !is_epoll(epfd).unwrap());
+        assert_eq!((unsafe { ntcp_managed_epoll_ctl(epfd, 99, fd, &mut ev) }, errno()), (-1, EINVAL));
+        assert!(!tracked_epoll(epfd) && !is_epoll(epfd).unwrap());
+        TOKENS.lock().unwrap().remove(&fd);
+        unsafe { syscall(SYS_close, fd); syscall(SYS_close, epfd); }
+
+        let sub_ms = Instant::now() + Duration::from_micros(400);
+        assert_eq!(wait_slice_ms(Some(sub_ms), false, 10, 10), 1);
+        let ts = wait_slice_timespec(Some(sub_ms), false, Duration::from_millis(1));
+        assert_eq!(ts.tv_sec, 0);
+        assert!(ts.tv_nsec > 0 && ts.tv_nsec <= 400_000);
+    }
+
+    #[test]
+    fn select_exceptfds_timeout_and_epoll_unprobed_reprobe() {
+        if !crate::test_support::run_child(
+            "readiness::tests::select_exceptfds_timeout_and_epoll_unprobed_reprobe",
+            "NTCP_TEST_SELECT_EXCEPT_CHILD",
+        ) {
+            return;
+        }
+        assert!(RUNTIME.set(Ok(Runtime::in_memory_test())).is_ok());
+        let id = call(0, Op::New(SOCK_NONBLOCK)).unwrap().value as u64;
+        let (fd, t) = token(SOCK_CLOEXEC).unwrap();
+        install(fd, t, id).unwrap();
+
+        let (mut rfds, mut wfds, mut efds): (fd_set, fd_set, fd_set) = unsafe {
+            (std::mem::zeroed(), std::mem::zeroed(), std::mem::zeroed())
+        };
+        unsafe { FD_SET(fd, &mut rfds); FD_SET(fd, &mut wfds); FD_SET(fd, &mut efds); }
+        let mut tv = timeval { tv_sec: 0, tv_usec: 0 };
+        assert_eq!(unsafe { ntcp_managed_select(fd + 1, &mut rfds, &mut wfds, &mut efds, &mut tv) }, 0);
+        assert!(!unsafe { FD_ISSET(fd, &efds) });
+
+        let mut pfd = pollfd { fd, events: POLLIN | POLLPRI, revents: 0 };
+        assert_eq!(unsafe { ntcp_managed_poll(&mut pfd, 1, 0) }, 0);
+        assert_eq!(pfd.revents, 0);
+
+        let peer = crate::test_support::sockaddr_v4(std::net::Ipv4Addr::new(10, 73, 0, 9), 80);
+        assert_eq!(
+            (unsafe { ntcp_managed_connect(fd, (&peer as *const sockaddr_in).cast(), std::mem::size_of::<sockaddr_in>() as socklen_t) }, errno()),
+            (-1, EINPROGRESS)
+        );
+        assert_eq!(unsafe { ntcp_managed_shutdown(fd, SHUT_RDWR) }, 0);
+
+        unsafe { FD_ZERO(&mut rfds); FD_ZERO(&mut efds); FD_SET(fd, &mut rfds); FD_SET(fd, &mut efds); }
+        let mut big_tv = timeval { tv_sec: 3_000_000, tv_usec: 500_000 };
+        assert_eq!(unsafe { ntcp_managed_select(fd + 1, &mut rfds, ptr::null_mut(), &mut efds, &mut big_tv) }, 1);
+        assert!(unsafe { FD_ISSET(fd, &rfds) } && !unsafe { FD_ISSET(fd, &efds) });
+        assert!(big_tv.tv_sec >= 2_999_990 && big_tv.tv_sec <= 3_000_000);
+
+        // Error (EBADF) must not clobber *timeout.
+        let closed_fd = unsafe { syscall(SYS_eventfd2, 0, EFD_CLOEXEC) as i32 };
+        assert!(closed_fd >= 0);
+        unsafe { syscall(SYS_close, closed_fd); }
+        unsafe { FD_ZERO(&mut rfds); FD_SET(fd, &mut rfds); FD_SET(closed_fd, &mut rfds); }
+        let mut err_tv = timeval { tv_sec: 42, tv_usec: 123_456 };
+        let nfds = fd.max(closed_fd) + 1;
+        assert_eq!((unsafe { ntcp_managed_select(nfds, &mut rfds, ptr::null_mut(), ptr::null_mut(), &mut err_tv) }, errno()), (-1, EBADF));
+        assert_eq!((err_tv.tv_sec, err_tv.tv_usec), (42, 123_456));
+
+        // epoll_wait(..., 0) with stale changes (unprobed = true) must re-probe instead of returning 0.
+        let epfd = unsafe { syscall(SYS_epoll_create1, EPOLL_CLOEXEC) as i32 };
+        let mut ev = epoll_event { events: (EPOLLIN | EPOLLHUP) as u32, u64: fd as u64 };
+        assert_eq!(unsafe { ntcp_managed_epoll_ctl(epfd, EPOLL_CTL_ADD, fd, &mut ev) }, 0);
+        {
+            let mut map = EPOLLS.lock().unwrap();
+            let ep = map.epolls.get_mut(&epfd).unwrap();
+            ep.changes = u64::MAX;
+            ep.ready.clear();
+            ep.regs.get_mut(&(fd, id)).unwrap().queued = false;
+        }
+        let mut out = [epoll_event { events: 0, u64: 0 }; 4];
+        assert_eq!(unsafe { ntcp_managed_epoll_wait(epfd, out.as_mut_ptr(), 4, 0) }, 1);
+        let got = out[0].u64;
+        assert_eq!(got, fd as u64);
+
+        assert_eq!(unsafe { ntcp_managed_close(epfd) }, 0);
+        assert_eq!(unsafe { ntcp_managed_close(fd) }, 0);
     }
 }
 

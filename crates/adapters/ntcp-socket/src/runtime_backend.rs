@@ -636,9 +636,20 @@ impl Owner {
             self.backend_mark_nonzero = mark != 0;
             return Ok(());
         }
-        for port in &mut self.ports {
-            if let Some(io) = port.io_mut() { io.set_packet_mark(mark)?; }
-            else if mark != 0 { return Err(std::io::Error::from(std::io::ErrorKind::Unsupported)); }
+        for i in 0..self.ports.len() {
+            let res = if let Some(io) = self.ports[i].io_mut() {
+                io.set_packet_mark(mark)
+            } else if mark != 0 {
+                Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+            } else {
+                Ok(())
+            };
+            if let Err(e) = res {
+                for prev in &mut self.ports[..i] {
+                    if let Some(io) = prev.io_mut() { let _ = io.set_packet_mark(0); }
+                }
+                return Err(e);
+            }
         }
         self.backend_mark_nonzero = mark != 0;
         Ok(())

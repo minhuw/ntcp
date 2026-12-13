@@ -103,7 +103,7 @@ static void native_close_cleanup(void *unused) {
 }
 int ntcp_c_close(int fd) {
     ensure_boundary();
-    if (internal) { MANAGED(int, close, (fd)); }
+    if (internal) return syscall(SYS_close, fd);
     int state;
     pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &state);
     int native = ntcp_boundary_native_enter();
@@ -154,7 +154,9 @@ static int (*_Atomic real_socket)(int, int, int);
 int ntcp_c_socket(int domain, int kind, int protocol) {
     ensure_boundary();
     if (!real_socket || internal) return syscall(SYS_socket, domain, kind, protocol);
-    if (!NTCP_RUST_CALL(int, ntcp_boundary_socket(domain, kind))) return real_socket(domain, kind, protocol);
+    int res = NTCP_RUST_CALL(int, ntcp_boundary_socket(domain, kind));
+    if (res < 0) return -1;
+    if (res == 0) return real_socket(domain, kind, protocol);
     MANAGED(int, socket, (domain, kind, protocol));
 }
 

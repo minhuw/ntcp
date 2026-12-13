@@ -7,9 +7,13 @@ SOURCE = Path(__file__).resolve().parents[1] / 'src'
 
 
 def main():
-    decls = '\n'.join((SOURCE / name).read_text() for name in ('boundary.c', 'stdio.c', 'variadic.c'))
+    decls = '\n'.join(
+        subprocess.check_output(['cc', '-E', '-P', '-I', str(SOURCE), str(SOURCE / name)], text=True)
+        for name in ('boundary.c', 'stdio.c', 'variadic.c')
+    )
     stubs, seen = [], set()
-    for res, name, args in re.findall(r'extern (\w+) (ntcp_\w+)(\([^;]*\));', decls):
+    for res, name, args in re.findall(r'extern\s+([\w\s\*]+?)\s+(ntcp_\w+)\s*(\([^;]*\))\s*;', decls):
+        res = ' '.join(res.split())
         if name in seen: continue
         seen.add(name)
         call = f"probe({int(name.startswith('ntcp_boundary_'))})"

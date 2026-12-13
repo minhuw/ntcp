@@ -368,3 +368,158 @@ fn syncnt_maxseg_marks_and_time_wait_metadata() {
     b.test_now = Some(7_000); let fd = b.execute(l, Op::Accept(SOCK_NONBLOCK)).unwrap().value as u64;
     assert_eq!((b.sockets[&fd].receive_timeout_us, b.execute(fd, Op::Read(8)).unwrap().bytes), (123_000, b"data".to_vec()));
 }
+
+#[test]
+fn short_write_single_tx_chunk_nonblocking_and_blocking() {
+    static VTABLE: ntcp_io::slab::TxChunkSlabVtable<ntcp_io::mem::AlignedRegion> =
+        ntcp_io::slab::TxChunkSlabVtable::new();
+    let mem = ntcp_io::mem::AlignedRegion::allocate(16 * 1024, ntcp_io::mem::HugepagePolicy::RegularOnly).unwrap();
+    let slab = ntcp_io::slab::TxChunkSlab::from_memory(mem, 1, 16 * 1024, &VTABLE).unwrap();
+    let (mut a, mut b) = (owner(2), owner(3));
+    a.endpoint.enable_tx_chunk_source(Box::new(slab.source())).unwrap();
+    a.tx_chunk_size = Some(16 * 1024);
+    let l = new(&mut b, SOCK_NONBLOCK);
+    b.execute(l, Op::Bind("10.73.0.3:16379".parse().unwrap())).unwrap();
+    b.execute(l, Op::Listen(16)).unwrap();
+    let c = new(&mut a, SOCK_NONBLOCK);
+    assert_eq!(a.execute(c, Op::Connect("10.73.0.3:16379".parse().unwrap())).unwrap_err(), EINPROGRESS);
+    pump(&mut a, &mut b);
+    let srv = b.execute(l, Op::Accept(SOCK_NONBLOCK)).unwrap().value as u64;
+
+    // Nonblocking 32 KiB send with 1 x 16 KiB chunk returns accepted prefix without panicking.
+    let payload: Vec<u8> = (0..32 * 1024).map(|i| (i % 251) as u8).collect();
+    let (reply, rx) = mpsc::sync_channel(1);
+    let mut nb = Request {
+        id: c,
+        op: Op::Send(vec![(payload.as_ptr() as usize, payload.len())], MSG_DONTWAIT),
+        reply,
+        deadline: None,
+        send: None,
+        closing: None,
+    };
+    assert!(a.service(&mut nb));
+    let n = rx.recv().unwrap().unwrap().value as usize;
+    assert!(n > 0 && n <= 16 * 1024, "expected partial prefix <= 16 KiB, got {n}");
+    let mut got = Vec::new();
+    for _ in 0..32 {
+        advance(&mut a, &mut b);
+        while let Ok(r) = b.execute(srv, Op::Read(BYTES)) {
+            if r.bytes.is_empty() { break; }
+            got.extend(r.bytes);
+        }
+        if got.len() == n { break; }
+    }
+    assert_eq!(got, payload[..n]);
+
+    // Blocking 32 KiB send with 1 x 16 KiB chunk completes across chunk recycling without panicking.
+    let (mut blk, brx) = logical_request(&mut a, c, Op::Send(vec![(payload.as_ptr() as usize, payload.len())], 0));
+    let (mut got2, mut done) = (Vec::new(), false);
+    for _ in 0..128 {
+        if !done { done = a.service(&mut blk); }
+        advance(&mut a, &mut b);
+        while let Ok(r) = b.execute(srv, Op::Read(BYTES)) {
+            if r.bytes.is_empty() { break; }
+            got2.extend(r.bytes);
+        }
+        if done && got2.len() == payload.len() { break; }
+    }
+    assert!(done);
+    assert_eq!(brx.recv().unwrap().unwrap().value as usize, payload.len());
+    assert_eq!(got2, payload);
+}
+
+#[test]
+fn send_advances_endpoint_clock_before_user_timeout_anchor() {
+    let (mut a, mut b, c, srv, _) = pair();
+    let cid = cid_of(&a, c);
+    a.test_now = Some(20_000);
+    b.test_now = Some(20_000);
+    a.endpoint.advance_clock(20_000).unwrap();
+    a.endpoint.set_application_timeout(cid, Some(500)).unwrap();
+
+    // Idle forward past the 500us user timeout without running on_timeout first.
+    a.test_now = Some(20_800);
+    b.test_now = Some(20_800);
+    let data = b"fresh-clock";
+    let (reply, rx) = mpsc::sync_channel(1);
+    let mut req = Request {
+        id: c,
+        op: Op::Send(vec![(data.as_ptr() as usize, data.len())], MSG_DONTWAIT),
+        reply,
+        deadline: None,
+        send: None,
+        closing: None,
+    };
+    assert!(a.service(&mut req));
+    assert_eq!(rx.recv().unwrap().unwrap().value, data.len() as i32);
+
+    // Timeout check at 20_800 must NOT abort immediately since deadline is anchored to 20_800 + 500 = 21_300.
+    a.endpoint.on_timeout(20_800, BUDGET).unwrap();
+    assert_eq!(a.endpoint.state(cid), Ok(State::Established));
+    pump(&mut a, &mut b);
+    assert_eq!(b.execute(srv, Op::Read(64)).unwrap().bytes, data);
+
+    // SO_ERROR GetErrorTo must not consume socket error on EFAULT.
+    a.sockets.get_mut(&c).unwrap().error = ECONNREFUSED;
+    let ro = unsafe { mmap(ptr::null_mut(), 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) };
+    let no_acc = unsafe { mmap(ptr::null_mut(), 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) };
+    assert!(ro != MAP_FAILED && no_acc != MAP_FAILED);
+    unsafe { *ro.cast::<socklen_t>() = 4; assert_eq!(mprotect(ro, 4096, PROT_READ), 0); }
+    let (mut val, mut len) = (0i32, 4u32);
+    assert_eq!(a.execute(c, Op::GetErrorTo(no_acc as usize, (&raw mut len) as usize, 4)).unwrap_err(), EFAULT);
+    assert_eq!(a.sockets[&c].error, ECONNREFUSED);
+    assert_eq!(a.execute(c, Op::GetErrorTo((&raw mut val) as usize, ro as usize, 4)).unwrap_err(), EFAULT);
+    assert_eq!(a.sockets[&c].error, ECONNREFUSED);
+    a.execute(c, Op::GetErrorTo((&raw mut val) as usize, (&raw mut len) as usize, 4)).unwrap();
+    assert_eq!((val, len, a.sockets[&c].error), (ECONNREFUSED, 4, 0));
+    unsafe { assert_eq!((munmap(ro, 4096), munmap(no_acc, 4096)), (0, 0)); }
+}
+
+#[test]
+fn transfer_reserves_bytes_and_timestamp_metadata_before_pipe_consumption() {
+    let (mut a, mut b, client, server, _) = pair();
+    let (mut source, mut staging) = ([-1; 2], [-1; 2]);
+    unsafe {
+        assert_eq!(syscall(SYS_pipe2, source.as_mut_ptr(), O_NONBLOCK | O_CLOEXEC), 0);
+        assert_eq!(syscall(SYS_pipe2, staging.as_mut_ptr(), O_NONBLOCK | O_CLOEXEC), 0);
+        assert_eq!(syscall(SYS_write, source[1], b"abc".as_ptr(), 3), 3);
+    }
+    let _fds: Vec<_> = source.into_iter().chain(staging).map(Retained).collect();
+    let queued = || {
+        let mut count = 0i32;
+        assert_eq!(unsafe { syscall(SYS_ioctl, source[0], FIONREAD, &mut count) }, 0);
+        count
+    };
+    let op = Op::Transfer { source: source[0], staging, offset: None, count: 3, flags: MSG_MORE };
+    let written = a.execute(client, Op::Write(vec![7; BYTES])).unwrap().value as u64;
+    assert!(written > 0 && written <= BYTES as u64);
+    assert_eq!(a.execute(client, op.clone()).unwrap_err(), EAGAIN);
+    assert_eq!(queued(), 3);
+    pump(&mut a, &mut b);
+    while b.execute(server, Op::Read(BYTES)).is_ok() {}
+    advance(&mut a, &mut b);
+    a.execute(client, Op::Set(SOL_SOCKET, SO_RCVBUF, 1)).unwrap();
+    timestamp_set(&mut a, client, ts::TX_SCHED | ts::TX_SOFTWARE | ts::TX_ACK | ts::SOFTWARE | ts::OPT_TSONLY);
+    let mut records = 0;
+    loop {
+        match a.execute(client, Op::WriteFlags(vec![9], MSG_MORE)) {
+            Ok(_) => { records += 1; assert!(records < 128); }
+            Err(error) => { assert_eq!(error, ENOBUFS); break; }
+        }
+    }
+    assert_eq!(a.execute(client, op.clone()).unwrap_err(), ENOBUFS);
+    assert_eq!(queued(), 3);
+    a.execute(client, Op::Set(SOL_SOCKET, SO_RCVBUF, 65536)).unwrap();
+    assert_eq!(a.execute(client, op.clone()).unwrap().value, 3);
+    assert_eq!(queued(), 0);
+    let cid = cid_of(&a, client);
+    assert_eq!(a.endpoint.send_progress(cid).unwrap().queued_end, written + records + 3);
+    assert_eq!(a.sockets[&client].timestamps.reserved(), (records as usize + 1) * 3);
+    let (mut fresh, _, client, _, _) = pair();
+    assert_eq!(unsafe { syscall(SYS_write, source[1], b"abc".as_ptr(), 3) }, 3);
+    fresh.execute(client, Op::Set(IPPROTO_TCP, TCP_NOTSENT_LOWAT, 2)).unwrap();
+    assert_eq!(fresh.execute(client, op).unwrap().value, 3);
+    assert_eq!(queued(), 0);
+    let mut packet = [0; 1480];
+    assert!(fresh.endpoint.poll_transmit(fresh.now(), &mut packet, BUDGET).unwrap().packet.is_none());
+}

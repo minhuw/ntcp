@@ -89,6 +89,7 @@ pub(super) struct LogicalSend {
     wait_handshake: bool,
     pending_fast_open: Option<ConnectionId>,
     batch_turns: usize,
+    short: bool,
 }
 
 impl LogicalSend {
@@ -103,7 +104,7 @@ impl LogicalSend {
             sources, total, accepted: 0, index: 0, offset: 0, flags, bits,
             cid: None, end: 0, cookie: None, zc: None, lease: None, zc_pending: false,
             zerocopy: socket.zerocopy && flags & MSG_ZEROCOPY != 0,
-            destination, fast_open_started: false, wait_handshake: false, pending_fast_open: None, batch_turns: 0,
+            destination, fast_open_started: false, wait_handshake: false, pending_fast_open: None, batch_turns: 0, short: false,
         })
     }
     #[cfg(test)]
@@ -158,7 +159,10 @@ impl Owner {
             }
             if collected {
                 socket.settle_timestamp_charge(timestamp_total);
-                changed.insert(id);
+                if !socket.in_changed {
+                    socket.in_changed = true;
+                    changed.push(id);
+                }
             }
             !socket.zc_leases.is_empty()
         });
@@ -176,6 +180,7 @@ impl Owner {
     //# TFO cookie request automatically. The caller needs to write the data again when the socket is
     //# connected.
     fn send_step(&mut self, id: u64, send: &mut LogicalSend, blocking: bool) -> Result<()> {
+        send.short = false;
         let deferred = self.sockets.get(&id).ok_or(EBADF)?.deferred_peer.is_some();
         if !send.fast_open_started && (send.flags & MSG_FASTOPEN != 0 || deferred) && !self.socket_policy.fast_open_client_enabled {
             return Err(EOPNOTSUPP);
@@ -275,7 +280,7 @@ impl Owner {
             let bytes = send.copy_chunk(count)?;
             let n = self.timestamp_write_bits(id, cid, &bytes, flags, send.bits)?;
             if n != 0 && let Some(state) = &send.lease { state.copied(); }
-            debug_assert_eq!(n, bytes.len());
+            send.short = n < bytes.len();
             n
         };
         send.advance(n);
@@ -335,12 +340,22 @@ impl Owner {
         let mut send = request.send.take().unwrap();
         let blocking = wait && send.flags & MSG_DONTWAIT == 0 && self.sockets.get(&request.id).is_some_and(|s| s.flags & SOCK_NONBLOCK == 0);
         let expired = request.deadline.is_some_and(|d| Instant::now() >= d);
-        let result = if expired { Err(EAGAIN) } else { self.send_step(request.id, &mut send, blocking) };
-        let continuing = !blocking && !expired && !send.done() && send.cid.is_some() && !send.wait_handshake
+        let result = if expired {
+            Err(EAGAIN)
+        } else {
+            match self.clock().and_then(|now| {
+                self.endpoint.advance_clock(now).map_err(engine)?;
+                self.collect_paths()
+            }) {
+                Ok(()) => self.send_step(request.id, &mut send, blocking),
+                Err(e) => Err(e),
+            }
+        };
+        let continuing = !blocking && !expired && !send.done() && !send.short && send.cid.is_some() && !send.wait_handshake
             && result.is_ok() && (self.batched_send(request.id) || send.lease.is_some()) && send.batch_turns < BUDGET;
         if (blocking || continuing) && !expired && !send.done() && (result.is_ok() || matches!(result, Err(EAGAIN))) {
             if let Some(s) = self.sockets.get(&request.id) && let Handle::Connection(cid) = s.handle {
-                if self.socket_send_room(request.id, cid).unwrap_or(0) == 0 || matches!(result, Err(EAGAIN)) {
+                if send.short || self.socket_send_room(request.id, cid).unwrap_or(0) == 0 || matches!(result, Err(EAGAIN)) {
                     let more = !self.batched_send(request.id) || send.flags & MSG_MORE != 0;
                     let _ = self.endpoint.finish_send(cid, send.end, more, false, true);
                 }
@@ -376,7 +391,8 @@ impl Owner {
         let bits = self.sockets[&id].timestamps.options.flags;
         self.reserve_send_completion(id, true, false, bits, false)?;
         let mut source_error = None;
-        let transferred = self.timestamp_write_from(id, cid, count.min(BYTES).min(max_rw_count()), flags, bits, |room| {
+        let cap = self.tx_chunk_size.map_or(BYTES, |s| s.min(BYTES));
+        let transferred = self.timestamp_write_from(id, cid, count.min(cap).min(max_rw_count()), flags, bits, |room| {
             let mut bytes = Vec::new();
             bytes.try_reserve_exact(room).map_err(|_| ENOBUFS)?;
             bytes.resize(room, 0);

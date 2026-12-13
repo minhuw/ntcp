@@ -117,17 +117,22 @@ fn unconnected_stream_send_errno_payload_and_sigpipe_match_native() {
                 let (fd, id) = if managed { new_managed(Op::New(SOCK_NONBLOCK)) } else { (syscall(SYS_socket, AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0) as i32, 0) };
                 if state != 0 { if managed { call(id, Op::Bind("10.73.0.2:0".parse().unwrap())).unwrap(); } else { let a = sockaddr_v4(Ipv4Addr::LOCALHOST, 0); assert_eq!(syscall(SYS_bind, fd, &a, 16), 0); } }
                 if state == 2 { assert_eq!(listen(fd, 1), 0); }
-                for (zc, nosig) in [(false, false), (true, true)] {
-                    let (on, flags) = (i32::from(zc), if zc { MSG_ZEROCOPY } else { 0 } | if nosig { MSG_NOSIGNAL } else { 0 });
+                for zc in [false, true] {
+                    let on = i32::from(zc);
                     assert_eq!(setsockopt(fd, SOL_SOCKET, SO_ZEROCOPY, (&raw const on).cast(), 4), 0);
-                    for (p, len) in [(ptr::null(), 0), (b"x".as_ptr().cast(), 1), (ptr::dangling::<c_void>(), 1)] {
-                        for op in 0..3 {
-                            if op == 2 && nosig { continue; }
-                            let res = match op { 0 => send(fd, p, len, flags), 1 => { let mut iov = iovec { iov_base: p.cast_mut(), iov_len: len }; let mut m: msghdr = std::mem::zeroed(); m.msg_iov = &mut iov; m.msg_iovlen = 1; sendmsg(fd, &m, flags) } _ => write(fd, p, len) };
-                            let ts = timespec { tv_sec: 0, tv_nsec: 0 };
-                            assert_eq!((res, errno(), sigtimedwait(&mask, ptr::null_mut(), &ts)), (-1, EPIPE, if nosig { -1 } else { SIGPIPE }));
+                    for nosig in [false, true] {
+                        let flags = if zc { MSG_ZEROCOPY } else { 0 } | if nosig { MSG_NOSIGNAL } else { 0 };
+                        for (p, len) in [(ptr::null(), 0), (b"x".as_ptr().cast(), 1), (ptr::null(), 1), (ptr::dangling::<c_void>(), 1)] {
+                            for op in 0..3 {
+                                if op == 2 && nosig { continue; }
+                                let res = match op { 0 => send(fd, p, len, flags), 1 => { let mut iov = iovec { iov_base: p.cast_mut(), iov_len: len }; let mut m: msghdr = std::mem::zeroed(); m.msg_iov = &mut iov; m.msg_iovlen = 1; sendmsg(fd, &m, flags) } _ => write(fd, p, len) };
+                                let ts = timespec { tv_sec: 0, tv_nsec: 0 };
+                                assert_eq!((res, errno(), sigtimedwait(&mask, ptr::null_mut(), &ts)), (-1, EPIPE, if nosig { -1 } else { SIGPIPE }));
+                            }
                         }
                     }
+                    let mut m: msghdr = std::mem::zeroed();
+                    assert_eq!((recvmsg(fd, &mut m, MSG_ERRQUEUE | MSG_DONTWAIT), errno()), (-1, EAGAIN));
                 }
                 assert_eq!(close(fd), 0);
             }
@@ -169,7 +174,7 @@ fn shared_abi_large_stream_read_requests() {
             match kind.as_str() {
                 "read" => read(fd, p, n), "recv" => recv(fd, p, n, flags), "readv" => readv(fd, vecs.as_ptr(), 2),
                 "recvmsg" => { let mut m: msghdr = std::mem::zeroed(); (m.msg_iov, m.msg_iovlen) = (vecs.as_mut_ptr(), 2); recvmsg(fd, &mut m, flags) }
-                _ => { let (mut peer, mut len): (sockaddr_in, socklen_t) = (std::mem::zeroed(), 16); let r = recvfrom(fd, p, n, flags, (&raw mut peer).cast(), &mut len); assert_eq!(peer.sin_port, 8080u16.to_be()); r }
+                _ => { let (mut peer, mut len): (sockaddr_in, socklen_t) = (std::mem::zeroed(), 16); let r = recvfrom(fd, p, n, flags, (&raw mut peer).cast(), &mut len); if r >= 0 { assert_eq!(peer.sin_port, 8080u16.to_be()); } else { assert_eq!(peer.sin_port, 0); } r }
             }
         };
         let ((fd, mut h), mut out) = (connected_pair(), vec![0xa5; 100_000]);
@@ -192,7 +197,7 @@ fn shared_abi_large_stream_read_requests() {
 #[test]
 fn shared_abi_inq_splice_and_lowat() {
     const CHILD: &str = "NTCP_TEST_INQ_ALL_CHILD";
-    if std::env::var_os(CHILD).is_none() { for c in ["inq", "splice", "lowat", "pipeline"] { run_child_env("abi_tests::shared_abi_inq_splice_and_lowat", CHILD, &[(CHILD, c)]); } return; }
+    if std::env::var_os(CHILD).is_none() { for c in ["inq", "splice", "lowat", "pipeline-gso", "pipeline-paced-gso"] { run_child_env("abi_tests::shared_abi_inq_splice_and_lowat", CHILD, &[(CHILD, c)]); } return; }
     match std::env::var(CHILD).unwrap().as_str() {
         "inq" => {
             packet_test::start((Ipv4Addr::new(192, 0, 2, 1), upstream_profile("immediate-ack"))).unwrap();
@@ -204,11 +209,53 @@ fn shared_abi_inq_splice_and_lowat() {
                     assert!(recvmsg(fd, &mut m, flags) == exp as isize && m.msg_controllen == 24 && i32::from_ne_bytes(ctrl[12..16].try_into().unwrap()) == TCP_INQ);
                     i32::from_ne_bytes(ctrl[16..20].try_into().unwrap())
                 };
-                let ((fd, mut h), mut buf, mut rest) = (connected_pair(), [0u8; 2], [0u8; 6]);
+                let ((fd, mut h), mut peek, mut rest) = (connected_pair(), [0u8; 2], [0u8; 2]);
                 inject_peer(h, TS, b"abcdef"); assert_eq!(parse_tcp(&pkt_capture()).1.header.acknowledgment, 107);
-                assert_eq!((recv_inq(fd, &mut buf, MSG_PEEK, 2), recv_inq(fd, &mut buf, 0, 2)), (6, 4)); assert_eq!(&buf, b"ab");
-                (h.sequence, h.flags) = (107, h.flags | FIN); inject_peer(h, TS, b"xy"); assert_eq!(parse_tcp(&pkt_capture()).1.header.acknowledgment, 110);
-                assert_eq!(recv_inq(fd, &mut rest, 0, 6), 1); assert_eq!(&rest, b"cdefxy"); assert_eq!(recv_inq(fd, &mut rest, 0, 0), 1); close(fd);
+                assert_eq!(recv_inq(fd, &mut peek, MSG_PEEK, 2), 6); assert_eq!(&peek, b"ab");
+
+                // Concurrent alias read + ancillary copy failure: no replay of ab, no loss of cd.
+                let alias = dup(fd);
+                assert!(alias >= 0);
+                let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+                let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+                let reader = std::thread::spawn(move || {
+                    READ_TO_BEFORE_LOCK.with(|hook| {
+                        *hook.borrow_mut() = Some(Box::new(move || {
+                            entered_tx.send(()).unwrap();
+                            resume_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+                        }));
+                    });
+                    let mut data = [0u8; 2];
+                    assert_eq!(read(alias, data.as_mut_ptr().cast(), 2), 2);
+                    assert_eq!(&data, b"ab");
+                    assert_eq!(close(alias), 0);
+                });
+                entered_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+                let fault = mmap(ptr::null_mut(), 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                assert_ne!(fault, MAP_FAILED);
+                let mut iov = iovec { iov_base: peek.as_mut_ptr().cast(), iov_len: 2 };
+                let mut m: msghdr = std::mem::zeroed();
+                (m.msg_iov, m.msg_iovlen, m.msg_control, m.msg_controllen) = (&mut iov, 1, fault, 24);
+                assert_eq!((recvmsg(fd, &mut m, 0), errno()), (-1, EFAULT));
+                resume_tx.send(()).unwrap();
+                reader.join().unwrap();
+                assert_eq!(recv_inq(fd, &mut rest, 0, 2), 2); assert_eq!(&rest, b"cd");
+                assert_eq!(recv_inq(fd, &mut rest, 0, 2), 0); assert_eq!(&rest, b"ef");
+
+                // Address and payload faults leave data available for retry, then EOF reports INQ=1.
+                (h.sequence, h.flags) = (107, h.flags | FIN); inject_peer(h, TS, b"xyz");
+                assert_eq!(parse_tcp(&pkt_capture()).1.header.acknowledgment, 111);
+                m.msg_control = ptr::null_mut(); m.msg_controllen = 0;
+                (m.msg_name, m.msg_namelen) = (fault, 16);
+                assert_eq!((recvmsg(fd, &mut m, 0), errno()), (-1, EFAULT));
+                m.msg_name = ptr::null_mut(); m.msg_namelen = 0;
+                (*m.msg_iov).iov_base = fault;
+                assert_eq!((recvmsg(fd, &mut m, 0), errno()), (-1, EFAULT));
+                let mut last = [0u8; 3];
+                assert_eq!(recv_inq(fd, &mut last, 0, 3), 1); assert_eq!(&last, b"xyz");
+                assert_eq!(recv_inq(fd, &mut last, 0, 0), 1);
+                assert_eq!(read(fd, last.as_mut_ptr().cast(), 3), 0);
+                assert_eq!((munmap(fault, 4096), close(fd)), (0, 0));
             }
         }
         "splice" => {
@@ -225,18 +272,91 @@ fn shared_abi_inq_splice_and_lowat() {
             packet_test::start((Ipv4Addr::new(192, 0, 2, 1), upstream_profile("lowat4000,immediate-ack"))).unwrap();
             unsafe {
                 let (fd, mut h) = connected_pair(); h.window = 0; inject_peer(h, TS, b"x"); assert_eq!(parse_tcp(&pkt_capture()).1.header.acknowledgment, 102);
-                let (alias, mut raw, mut len, bytes, unlim) = (dup(fd), u32::MAX, 4u32, vec![7u8; 2000], u32::MAX);
-                assert!(getsockopt(alias, IPPROTO_TCP, TCP_NOTSENT_LOWAT, (&raw mut raw).cast(), &mut len) == 0 && raw == 0 && write(fd, bytes.as_ptr().cast(), 2000) == 2000);
-                let mut p = pollfd { fd: alias, events: POLLOUT, revents: 0 };
-                assert!(readiness::poll(&mut p, 1, 0) == 0 && setsockopt(alias, IPPROTO_TCP, TCP_NOTSENT_LOWAT, (&raw const unlim).cast(), 4) == 0 && readiness::poll(&mut p, 1, 0) == 1);
-                close(alias); close(fd);
+                h.sequence = 102;
+                let (alias, mut raw, mut len) = (dup(fd), u32::MAX, 4u32);
+                assert!(alias >= 0 && getsockopt(alias, IPPROTO_TCP, TCP_NOTSENT_LOWAT, (&raw mut raw).cast(), &mut len) == 0 && raw == 0);
+                let epfd = readiness::epoll_create1(EPOLL_CLOEXEC);
+                assert!(epfd >= 0);
+                for registered in [fd, alias] {
+                    let mut ev = epoll_event { events: (EPOLLOUT | EPOLLET) as u32, u64: registered as u64 };
+                    assert_eq!(readiness::epoll_ctl(epfd, EPOLL_CTL_ADD, registered, &mut ev), 0);
+                }
+                let poll = |expected: i32| {
+                    let mut p = [pollfd { fd, events: POLLOUT, revents: 0 }, pollfd { fd: alias, events: POLLOUT, revents: 0 }];
+                    assert_eq!(readiness::poll(p.as_mut_ptr(), 2, 0), expected);
+                    for entry in p { assert_eq!(entry.revents, if expected == 0 { 0 } else { POLLOUT }); }
+                };
+                let edges = |expected: i32| {
+                    let mut evs = [epoll_event { events: 0, u64: 0 }; 2];
+                    assert_eq!(readiness::epoll_wait(epfd, evs.as_mut_ptr(), 2, 0), expected);
+                    if expected == 2 {
+                        let mut ids = evs.map(|e| e.u64); ids.sort();
+                        let mut want = [fd as u64, alias as u64]; want.sort();
+                        assert_eq!(ids, want);
+                    }
+                };
+                poll(2); edges(2); edges(0);
+                let bytes = vec![7u8; 9000];
+                assert_eq!(write(fd, bytes.as_ptr().cast(), 1999), 1999);
+                poll(2);
+                let iov = iovec { iov_base: bytes.as_ptr().cast_mut().cast(), iov_len: 1 };
+                assert_eq!(writev(alias, &iov, 1), 1);
+                poll(0); edges(0);
+                let fill = vec![7u8; 65535];
+                let mut fiov = iovec { iov_base: fill.as_ptr().cast_mut().cast(), iov_len: fill.len() };
+                let mut msg: msghdr = std::mem::zeroed(); (msg.msg_iov, msg.msg_iovlen) = (&mut fiov, 1);
+                let tail = sendmsg(fd, &msg, MSG_MORE);
+                assert!(tail > 2000 && tail < fill.len() as isize);
+                let queued = 2000 + tail as usize;
+                assert_eq!((send(alias, bytes.as_ptr().cast(), 1, MSG_MORE), errno()), (-1, EAGAIN));
+                poll(0);
+                for (val, exp) in [(u32::MAX, 2), (0, 0)] {
+                    assert_eq!(setsockopt(alias, IPPROTO_TCP, TCP_NOTSENT_LOWAT, (&raw const val).cast(), 4), 0);
+                    assert_eq!(getsockopt(fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, (&raw mut raw).cast(), &mut len), 0);
+                    assert_eq!(raw, val); poll(exp); edges(exp); edges(0);
+                }
+                h.window = 65535;
+                inject_peer(h, TS, &[]);
+                let mut sent = 0;
+                while sent < queued {
+                    let pkt = pkt_capture();
+                    let (_, seg) = parse_tcp(&pkt);
+                    sent += seg.payload.len();
+                    h.acknowledgment = seg.header.sequence.wrapping_add(seg.payload.len() as u32);
+                    inject_peer(h, TS, &[]);
+                }
+                assert_eq!(sent, queued);
+                poll(2); edges(2); edges(0);
+                assert_eq!((close(epfd), close(alias), close(fd)), (0, 0, 0));
             }
         }
-        _ => {
-            packet_test::start_with_options(packet_profile::profile("local=192.0.2.1,pipeline-paced-gso").unwrap(), packet_test::Options { queue_capacity: 1, egress_capacity: 1 }).unwrap();
+        profile => {
+            packet_test::start_with_options(packet_profile::profile(&format!("local=192.0.2.1,{profile}")).unwrap(), packet_test::Options { queue_capacity: 1, egress_capacity: 1 }).unwrap();
             let ((first, _), (second, _), payload, on) = (connected_pair(), connected_pair(), vec![0x5au8; 1608], 1i32);
+            let before = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_micros() as i64;
             assert!(unsafe { write(first, payload.as_ptr().cast(), 1608) == 1608 && setsockopt(second, IPPROTO_TCP, TCP_NODELAY, (&raw const on).cast(), 4) == 0 });
-            assert_eq!((0..3).map(|_| parse_tcp(&pkt_capture()).1.payload.len()).sum::<usize>(), 1608);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            let start = std::time::Instant::now();
+            let mut packets = Vec::new();
+            while packets.len() != 3 {
+                match packet_test::try_capture(65535) {
+                    Ok((bytes, stamp)) => packets.push((bytes, stamp)),
+                    Err(EAGAIN) if start.elapsed() < std::time::Duration::from_secs(2) => std::thread::sleep(std::time::Duration::from_millis(1)),
+                    result => panic!("capture: {result:?}"),
+                }
+            }
+            let (mut next, mut total) = (parse_tcp(&packets[0].0).1.header.sequence, 0);
+            for (bytes, stamp) in &packets {
+                let (_, seg) = parse_tcp(bytes);
+                assert_eq!(seg.header.sequence, next);
+                assert!(!seg.payload.is_empty() && seg.payload.len() <= 536 && seg.payload.iter().all(|&b| b == 0x5a));
+                next = next.wrapping_add(seg.payload.len() as u32);
+                total += seg.payload.len();
+                assert!(*stamp >= before);
+            }
+            assert_eq!(total, payload.len());
+            assert!(packets[1].1 > packets[0].1 && packets[2].1 > packets[1].1);
+            assert_eq!(packet_test::try_capture(65535), Err(EAGAIN));
             unsafe { close(first); close(second); }
         }
     }
@@ -261,16 +381,49 @@ fn public_authority_simultaneous_open_early_read_reset_and_fin() {
         assert!(setsockopt(authority, IPPROTO_TCP, TCP_FASTOPEN, (&raw const on).cast(), 4) == 0 && bind(authority, (&raw const loc).cast(), 16) == 0 && listen(authority, 4) == 0);
         b.connect_fast_open(0, "192.0.2.2:41001".parse().unwrap(), "192.0.2.1:9000".parse().unwrap(), &[]).unwrap();
         packet_test::inject(emit(&mut b)).unwrap(); feed(&mut b, &pkt_capture()); packet_test::inject(emit(&mut b)).unwrap();
-        for (i, reset) in [false, true].into_iter().enumerate() {
+        for (i, mode) in ["msg", "deferred", "reset", "fin-only", "fin-data"].into_iter().enumerate() {
             let (active, la, pa) = (pkt_socket(), sockaddr_v4(Ipv4Addr::new(192, 0, 2, 1), 42000 + i as u16 * 2), sockaddr_v4(Ipv4Addr::new(192, 0, 2, 2), 42001 + i as u16 * 2));
             let alias = dup(active); assert_eq!(bind(active, (&raw const la).cast(), 16), 0); set_fast_open_receive_authority(alias, Some(authority)).unwrap();
-            assert_eq!(sendto(active, b"from-A".as_ptr().cast(), 6, MSG_FASTOPEN, (&raw const pa).cast(), 16), 6);
-            let (id_b, n) = b.connect_fast_open_with_receive_authority(0, format!("192.0.2.2:{}", 42001 + i * 2).parse().unwrap(), format!("192.0.2.1:{}", 42000 + i * 2).parse().unwrap(), b"from-B", opts, None, ntcp::FastOpenClientPolicy::RequireCookie, Some(lb)).unwrap();
-            assert_eq!(n, 6);
-            let (sa, sb) = (pkt_capture(), emit(&mut b)); feed(&mut b, &sa); packet_test::inject(sb).unwrap();
-            let (ra, rb, mut cnt, mut buf) = (pkt_capture(), emit(&mut b), 0i32, [0u8; 16]);
+            if mode == "deferred" {
+                let one = 1i32;
+                assert_eq!(setsockopt(active, IPPROTO_TCP, TCP_FASTOPEN_CONNECT, (&raw const one).cast(), 4), 0);
+                assert_eq!(connect(active, (&raw const pa).cast(), 16), 0);
+                assert_eq!(set_fast_open_receive_authority(alias, None).unwrap_err().raw_os_error(), Some(EINVAL));
+                assert_eq!(write(active, b"from-A".as_ptr().cast(), 6), 6);
+            } else {
+                assert_eq!(sendto(active, b"from-A".as_ptr().cast(), 6, MSG_FASTOPEN, (&raw const pa).cast(), 16), 6);
+            }
+            let (id_b, n) = b.connect_fast_open_with_receive_authority(0, format!("192.0.2.2:{}", 42001 + i * 2).parse().unwrap(), format!("192.0.2.1:{}", 42000 + i * 2).parse().unwrap(), if mode == "fin-only" { b"" } else { b"from-B" }, opts, None, ntcp::FastOpenClientPolicy::RequireCookie, Some(lb)).unwrap();
+            assert_eq!(n, if mode == "fin-only" { 0 } else { 6 });
+            let (sa, mut sb) = (pkt_capture(), emit(&mut b));
+            if mode.starts_with("fin-") {
+                let (ip, s) = parse_tcp(&sb);
+                let hdr = wire::Header { flags: s.header.flags | FIN, ..s.header };
+                let (raw_opts, payload) = (s.raw_options.to_vec(), s.payload.to_vec());
+                wire::encode(ip, hdr, &raw_opts, &payload, &mut sb[20..]).unwrap();
+            }
+            feed(&mut b, &sa); packet_test::inject(sb).unwrap();
+            let (ra, rb, mut cnt, mut buf) = (pkt_capture(), emit(&mut b), -1i32, [0u8; 16]);
+            if mode.starts_with("fin-") {
+                let expected = if mode == "fin-only" { 0 } else { 6 };
+                assert!(abi_ioctl(alias, FIONREAD as _, &mut cnt) == 0 && cnt == expected);
+                let ep = readiness::epoll_create1(EPOLL_CLOEXEC);
+                let mut ev = epoll_event { events: (EPOLLIN | EPOLLOUT | EPOLLRDHUP) as u32, u64: 7 };
+                assert_eq!(readiness::epoll_ctl(ep, EPOLL_CTL_ADD, alias, &mut ev), 0);
+                for drained in [false, true] {
+                    let mut p = pollfd { fd: alias, events: POLLIN | POLLOUT, revents: 0 };
+                    assert!(readiness::poll(&mut p, 1, 0) == 1 && p.revents & (POLLIN | POLLOUT) == POLLIN);
+                    assert!(readiness::epoll_wait(ep, &mut ev, 1, 0) == 1 && ev.events & (EPOLLIN | EPOLLOUT | EPOLLRDHUP) as u32 == (EPOLLIN | EPOLLRDHUP) as u32);
+                    let want = if drained { 0 } else { expected as isize };
+                    assert_eq!((recv(alias, buf.as_mut_ptr().cast(), 16, MSG_PEEK), read(active, buf.as_mut_ptr().cast(), 16)), (want, want));
+                    if want != 0 { assert_eq!(&buf[..want as usize], b"from-B"); }
+                    assert_eq!((connect(active, (&raw const pa).cast(), 16), errno()), (-1, EALREADY));
+                }
+                assert!(abi_ioctl(alias, FIONREAD as _, &mut cnt) == 0 && cnt == 0 && close(ep) == 0);
+                continue;
+            }
             assert!(abi_ioctl(alias, FIONREAD as _, &mut cnt) == 0 && cnt == 6);
-            if reset {
+            if mode == "reset" {
                 b.abort(id_b).unwrap(); packet_test::inject(emit(&mut b)).unwrap();
                 assert_eq!((connect(active, (&raw const pa).cast(), 16), errno(), recv(alias, buf.as_mut_ptr().cast(), 16, MSG_PEEK), read(active, buf.as_mut_ptr().cast(), 6)), (-1, ECONNREFUSED, 6, 6));
                 assert!(&buf[..6] == b"from-B" && read(alias, buf.as_mut_ptr().cast(), 16) == -1 && errno() == ENOTCONN);

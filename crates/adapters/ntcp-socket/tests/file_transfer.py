@@ -19,7 +19,7 @@ def run(binary, virtual=False, preload=False):
                 expected = pattern[:5] if case in (0, 1, 4, 9, 11, 12) else pattern if case in (2, 3, 5, 6, 7) else b''
                 if case in (15, 16):
                     assert len(received) > 5 and received[-5:] == pattern[:5]
-                    conn.sendall(len(received).to_bytes(4, 'big'))
+                    assert not any(received[:-5])
                 else: assert received == expected, (case, len(received), len(expected))
     run_peer(host, 16406, peer, [binary, host], env=preload_env(Path(binary).parent, virtual=virtual, preload=preload),
              timeout=35, peer_timeout=10, listen_timeout=8)

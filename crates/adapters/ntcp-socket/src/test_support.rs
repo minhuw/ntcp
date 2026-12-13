@@ -112,14 +112,15 @@ pub(crate) fn upstream_profile(options: &str) -> crate::packet_profile::Profile 
 }
 #[cfg(feature = "packet-test")]
 pub(crate) fn pkt_capture() -> Vec<u8> {
-    for _ in 0..400 {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
         match packet_test::try_capture(65535) {
             Ok((bytes, _)) => return bytes,
-            Err(EAGAIN) => std::thread::sleep(std::time::Duration::from_millis(2)),
+            Err(EAGAIN) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(2)),
+            Err(EAGAIN) => panic!("timed out waiting for packet_test::try_capture"),
             Err(e) => panic!("try_capture failed: {e}"),
         }
     }
-    panic!("timed out waiting for packet_test::try_capture")
 }
 #[cfg(feature = "packet-test")]
 pub(crate) fn pkt_socket() -> i32 {

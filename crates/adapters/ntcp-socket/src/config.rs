@@ -462,6 +462,7 @@ impl SocketConfig {
             (None, Some(_)) => return Err(invalid()),
             _ => {}
         }
+        config.tcp.connection.send_ip_payload_limit = if config.io.address.is_ipv4() { 1480 } else { 1460 };
         config.validate()?;
         Ok(config)
     }

@@ -23,8 +23,22 @@
 #include <unistd.h>
 
 #define DIE(msg) do { perror(msg); abort(); } while (0)
-#define CHECK(expr) assert(expr)
-#define CHECK_ERRNO(expr, err) do { errno = 0; assert((expr) == -1 && errno == (err)); } while (0)
+#define CHECK(expr) do { \
+    if (!(expr)) { \
+        fprintf(stderr, "%s:%d: CHECK failed: %s (errno=%d: %s)\n", __FILE__, __LINE__, #expr, errno, strerror(errno)); \
+        abort(); \
+    } \
+} while (0)
+#define CHECK_ERRNO(expr, err) do { \
+    errno = 0; \
+    long long ntcp_res_ = (long long)(expr); \
+    int ntcp_err_ = errno; \
+    if (ntcp_res_ != -1 || ntcp_err_ != (err)) { \
+        fprintf(stderr, "%s:%d: CHECK_ERRNO failed: %s returned %lld errno=%d expected=%d\n", \
+                __FILE__, __LINE__, #expr, ntcp_res_, ntcp_err_, (err)); \
+        abort(); \
+    } \
+} while (0)
 #define FAULT(expr) CHECK_ERRNO(expr, EFAULT)
 
 static inline double now_sec(void) { struct timespec t; CHECK(!clock_gettime(CLOCK_MONOTONIC, &t)); return t.tv_sec + t.tv_nsec / 1e9; }

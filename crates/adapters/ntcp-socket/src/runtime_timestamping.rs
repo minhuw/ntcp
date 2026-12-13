@@ -177,7 +177,6 @@ impl Owner {
         }
     }
     pub(super) fn remove_socket(&mut self, id: u64) -> Option<Socket> {
-        self.changed.remove(&id);
         self.leased.remove(&id);
         self.stamping.remove(&id);
         let s = self.sockets.remove(&id)?;
@@ -210,8 +209,14 @@ impl Owner {
             base = if flags & OPT_ID_TCP != 0 { p.next_write_sequence } else { p.unacknowledged_sequence };
         }
         if let Some(c) = cid {
+            let before = self.endpoint.buffer_bytes();
             self.endpoint.set_tx_timestamp_capacity(c, PHASES).map_err(engine)?;
-            self.endpoint.set_rx_timestamp_capacity(c, PHASES).map_err(engine)?;
+            if let Err(e) = self.endpoint.set_rx_timestamp_capacity(c, PHASES) {
+                if self.endpoint.buffer_bytes() != before {
+                    let _ = self.endpoint.set_tx_timestamp_capacity(c, 0);
+                }
+                return Err(engine(e));
+            }
         }
         if let Some(l) = listener {
             self.endpoint.set_listener_rx_timestamp_capacity(l, PHASES).map_err(engine)?;
@@ -311,7 +316,10 @@ impl Owner {
         } else {
             self.endpoint.write_with_options_and_notsent_lowat(cid, bytes, more, eor, None).map_err(engine)?
         };
-        assert_eq!(n, bytes.len());
+        assert!(n <= bytes.len());
+        if n == 0 && !bytes.is_empty() {
+            return Err(EAGAIN);
+        }
         if n != 0 {
             self.update_send_batch(id, cid, progress.queued_end, n, goal, batch_start, flags);
             if phases != 0 {
@@ -387,7 +395,10 @@ impl Owner {
             }
             if drained {
                 s.settle_timestamp_charge(timestamp_total);
-                changed.insert(id);
+                if !s.in_changed {
+                    s.in_changed = true;
+                    changed.push(id);
+                }
             }
             !(exhausted && s.timestamps.pending.is_empty())
         });
@@ -483,5 +494,35 @@ mod tests {
         assert_eq!(old.convert(77, Clock::DeviceTicks { identity: 1, units_per_second: None }), None);
         assert_eq!(old.convert(77, Clock::DeviceTicks { identity: 1, units_per_second: Some(1000) }), None);
         assert_eq!(old.convert(77, Clock::DeviceTicks { identity: 1, units_per_second: Some(1_000_000_000) }), Some(77));
+    }
+
+    #[test]
+    fn so_timestamping_rx_enomem_rolls_back_tx_capacity() {
+        let (mut owner, _peer, client, _, _) = crate::runtime::tests::pair();
+        let Handle::Connection(cid) = owner.sockets[&client].handle else { panic!() };
+        let initial_bytes = owner.endpoint.buffer_bytes();
+        // Probe how many bytes tx_timestamp_capacity(PHASES) needs, then cap max_buffer_bytes
+        // so tx succeeds while rx fails with ENOMEM.
+        owner.endpoint.set_tx_timestamp_capacity(cid, PHASES).unwrap();
+        let tx_only_bytes = owner.endpoint.buffer_bytes();
+        assert!(tx_only_bytes > initial_bytes);
+        owner.endpoint.set_tx_timestamp_capacity(cid, 0).unwrap();
+        assert_eq!(owner.endpoint.buffer_bytes(), initial_bytes);
+
+        let local = Ipv4Addr::new(10, 73, 0, 2);
+        let mut cfg = EndpointConfig {
+            max_buffer_bytes: tx_only_bytes,
+            ..EndpointConfig::default()
+        };
+        cfg.connection.send_capacity = 65536;
+        cfg.connection.receive_capacity = 65536;
+        let mut tight = Owner::with_config(local, (local, 24), [1; 32], None, cfg).unwrap();
+        let s = tight.execute(0, Op::New(SOCK_NONBLOCK)).unwrap().value as u64;
+        assert_eq!(tight.execute(s, Op::Connect("10.73.0.3:80".parse().unwrap())).unwrap_err(), EINPROGRESS);
+        let before = tight.endpoint.buffer_bytes();
+        let err = tight.execute(s, Op::Set(SOL_SOCKET, 37, (SOFTWARE | RX_SOFTWARE | TX_SOFTWARE) as i32)).unwrap_err();
+        assert_eq!(err, ENOMEM);
+        assert_eq!(tight.endpoint.buffer_bytes(), before);
+        assert_eq!(tight.sockets[&s].timestamps.options.flags, 0);
     }
 }

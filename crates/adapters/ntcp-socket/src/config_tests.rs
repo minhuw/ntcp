@@ -80,6 +80,9 @@ fn fast_open_cookie_lifetime_and_key_leases() {
 fn parser_defaults_options_limits_and_typed_validation() {
     let base = ok("");
     assert_eq!(format!("{base:?}"), format!("{:?}", SocketConfig::new("ntcp0", "10.73.0.2".parse::<IpAddr>().unwrap())));
+    let base_v6 = SocketConfig::parse("io.interface=ntcp0\nio.address=2001:db8::1\n").unwrap();
+    assert_eq!(base_v6.tcp.connection.send_ip_payload_limit, 1460);
+    assert_eq!(format!("{base_v6:?}"), format!("{:?}", SocketConfig::new("ntcp0", "2001:db8::1".parse::<IpAddr>().unwrap())));
     assert_eq!(SocketConfig::parse(&format!(" # comment\n\n {BASE}io.prefix = 24\n")).unwrap().io.prefix, Some(24));
     assert_eq!((base.tcp.max_connections, base.tcp.max_listeners, base.tcp.max_buffer_bytes, base.io.egress_capacity, base.io.output_reservation_timeout_ms, base.socket.notsent_lowat, base.socket.fast_open_client_enabled, base.socket.fast_open_client_policy), (512, 512, 128 * 1024 * 1024, 32, 1000, u32::MAX, true, ntcp::FastOpenClientPolicy::RequireCookie));
     let paced = ok("io.backend=af-packet\nio.next_hop_mac=02:00:00:00:00:01\nio.receive_aggregation=true\nio.gso_max_bytes=65536\nio.gso_max_segments=16\ntcp.pacing=true\ntcp.pacing_gain_percent=150\ntcp.pacing_max_bytes_per_second=18446744073709551615\ntcp.pacing_burst_segments=3\ntcp.pacing_initial_window_burst=false\ntcp.max_connections=20000\ntcp.max_listeners=1024\ntcp.timer_wheel=custom:2000,128,10\ntcp.wmem=4096 16384 4194304\ntcp.rmem=4096\t131072  33554432\ntcp.mem=1000 2000 3000000\ntcp.advertised_mss=600\nsocket.notsent_lowat=4000\nsocket.fast_open_client_enabled=false\nsocket.fast_open_client_policy=application-protected\n");

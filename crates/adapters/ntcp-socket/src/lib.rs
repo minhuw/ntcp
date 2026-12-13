@@ -781,6 +781,9 @@ pub unsafe extern "C" fn ntcp_managed_connect(fd: i32, p: *const sockaddr, len: 
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ntcp_managed_close(fd: i32) -> i32 {
+    if INTERNAL.with(Cell::get) {
+        return unsafe { syscall(SYS_close, fd) as i32 };
+    }
     if let Some(_native) = NativeMutation::enter()
         && !inherited(&SOCKET_FDS, fd)
         && !readiness::tracked_epoll(fd)
@@ -1056,15 +1059,15 @@ pub unsafe extern "C" fn ntcp_managed_recvmsg(fd: i32, p: *mut msghdr, flags: i3
             return Err(runtime::unsupported_option("send/recv flags"));
         }
         let n = i32::try_from(m.msg_iovlen).map_err(|_| EINVAL)?;
-        if !m.msg_name.is_null() {
-            unsafe { output_addr(call(id, Op::Name(true))?.addr.unwrap(), m.msg_name.cast(), &mut m.msg_namelen)?; }
-        }
         if !(0..=1024).contains(&n) { return Err(EINVAL); }
         let vectors = load_array(m.msg_iov, n as usize, 1024)?;
         let total = validate_iovecs(&vectors, true)?;
         let dests: Vec<_> = vectors.iter().map(|v| (v.iov_base as usize, v.iov_len)).collect();
         read_into(fd, id, total, flags, |bytes| {
             copy_to_destinations(bytes, &dests)?;
+            if !m.msg_name.is_null() {
+                unsafe { output_addr(call(id, Op::Name(true))?.addr.unwrap(), m.msg_name.cast(), &mut m.msg_namelen)?; }
+            }
             let inq = call(id, Op::Inq(if flags & MSG_PEEK != 0 { 0 } else { bytes.len() }))?;
             let stamp = call(id, Op::RxTimestamp(bytes.len()))?;
             copy_recvmsg_timestamp(
@@ -1095,11 +1098,16 @@ pub unsafe extern "C" fn ntcp_managed_recvfrom(
         let Some(id) = owned(fd)? else { return raw(unsafe { syscall(SYS_recvfrom, fd, p, n, flags, addr, len) }) };
         if !addr.is_null() && len.is_null() { return Err(EFAULT); }
         if flags & !(MSG_DONTWAIT | MSG_PEEK) != 0 { return Err(runtime::unsupported_option("send/recv flags")); }
+        if n != 0 && p.is_null() { return Err(EFAULT); }
         if n > isize::MAX as usize { return Err(EINVAL); }
-        if !addr.is_null() {
-            unsafe { output_addr(call(id, Op::Name(true))?.addr.unwrap(), addr, len)?; }
+        if addr.is_null() {
+            read_to(fd, id, n, flags, vec![(p as usize, n)], Vec::new())
+        } else {
+            read_into(fd, id, n, flags, |bytes| {
+                copy_to_destinations(bytes, &[(p as usize, n)])?;
+                unsafe { output_addr(call(id, Op::Name(true))?.addr.unwrap(), addr, len) }
+            })
         }
-        read_to(fd, id, n, flags, vec![(p as usize, n)], Vec::new())
     }) as ssize_t
 }
 
@@ -1138,6 +1146,7 @@ pub unsafe extern "C" fn ntcp_managed_setsockopt(
     ffi(|| {
         let Some(id) = owned(fd)? else { return raw(unsafe { syscall(SYS_setsockopt, fd, level, name, p, len) }) };
         socket_option_feature(level, name)?;
+        if (len as i32) < 0 { return Err(EINVAL); }
         if (level, name) == (IPPROTO_TCP, TCP_FASTOPEN_KEY) {
             #[cfg(feature = "tfo-linux-cookie")]
             {
@@ -1215,7 +1224,11 @@ pub unsafe extern "C" fn ntcp_managed_getsockopt(
         }
         if p.is_null() || len.is_null() { return Err(EFAULT); }
         let requested = load(len)?;
-        if level == IPPROTO_TCP && (requested as i32) < 0 { return Err(EINVAL); }
+        if (requested as i32) < 0 { return Err(EINVAL); }
+        if (level, name) == (SOL_SOCKET, SO_ERROR) {
+            call(id, Op::GetErrorTo(p as usize, len as usize, requested))?;
+            return Ok(0);
+        }
         if let Some(send) = timeout_option(level, name) {
             let micros = call(id, Op::GetTimeout(send))?.timeout_us;
             let mut value = [0u8; 16];
@@ -1303,6 +1316,9 @@ fn duplicate_registered(fd: i32, new: Option<i32>, cmd: i32, arg: c_ulong) -> Re
             None => syscall(SYS_fcntl, fd, cmd, arg),
         }
     };
+    if INTERNAL.with(Cell::get) {
+        return raw(kernel()).map(|fd| (fd, false));
+    }
     if let Some(_native) = NativeMutation::enter()
         && !inherited(&SOCKET_FDS, fd)
         && !readiness::tracked_epoll(fd)
@@ -1798,6 +1814,92 @@ mod tests {
         assert_eq!((unsafe { recv(fd, out.as_mut_ptr().cast(), 1, MSG_DONTWAIT) }, errno()), (-1, EAGAIN));
         drop(guard);
         for d in [fd, alias] { TOKENS.lock().unwrap().remove(&d); unsafe { syscall(SYS_close, d); } }
+    }
+
+    #[test]
+    fn internal_close_dup_negative_optlen_and_zero_splice_validation() {
+        if !run_child(
+            "tests::internal_close_dup_negative_optlen_and_zero_splice_validation",
+            "NTCP_TEST_INTERNAL_ABI_CHILD",
+        ) {
+            return;
+        }
+        // internal == 1 close() and dup() bypass directly without EDEADLK even while FD_MUTATION is locked.
+        let efd = unsafe { syscall(SYS_eventfd2, 0, EFD_CLOEXEC) as i32 };
+        assert!(efd >= 0);
+        let _mut = Mutation::enter();
+        let old = set_internal(true);
+        let d = unsafe { dup(efd) };
+        assert!(d >= 0);
+        assert_eq!(unsafe { close(d) }, 0);
+        assert_eq!(unsafe { close(efd) }, 0);
+        set_internal(old);
+        drop(_mut);
+
+        assert!(RUNTIME.set(Ok(Runtime::in_memory_test())).is_ok());
+        let (fd, _) = new_in_memory(SOCK_NONBLOCK);
+
+        // Negative optlen rejected unconditionally across option levels.
+        let val = 1i32;
+        for (lvl, opt) in [
+            (SOL_SOCKET, SO_REUSEADDR),
+            (SOL_SOCKET, SO_LINGER),
+            (SOL_SOCKET, SO_RCVTIMEO),
+            (IPPROTO_IP, IP_TOS),
+            (IPPROTO_TCP, TCP_NODELAY),
+        ] {
+            for neg in [u32::MAX, 1u32 << 31] {
+                assert_eq!((unsafe { ntcp_managed_setsockopt(fd, lvl, opt, (&val as *const i32).cast(), neg) }, errno()), (-1, EINVAL), "set {lvl}/{opt}");
+                let (mut out, mut len) = ([0u8; 16], neg);
+                assert_eq!((unsafe { ntcp_managed_getsockopt(fd, lvl, opt, out.as_mut_ptr().cast(), &mut len) }, errno()), (-1, EINVAL), "get {lvl}/{opt}");
+            }
+        }
+
+        // n == 0 splice validates bad fds, non-pipe fds, offsets, and bad flags.
+        let mut p = [-1; 2];
+        assert_eq!(unsafe { syscall(SYS_pipe2, p.as_mut_ptr(), O_CLOEXEC) }, 0);
+        assert_eq!((unsafe { file_transfer::ntcp_managed_splice(-1, ptr::null_mut(), fd, ptr::null_mut(), 0, 0) }, errno()), (-1, EBADF));
+        assert_eq!((unsafe { file_transfer::ntcp_managed_splice(fd, ptr::null_mut(), -1, ptr::null_mut(), 0, 0) }, errno()), (-1, EBADF));
+        assert_eq!((unsafe { file_transfer::ntcp_managed_splice(p[1], ptr::null_mut(), fd, ptr::null_mut(), 0, 0) }, errno()), (-1, EBADF));
+        assert_eq!((unsafe { file_transfer::ntcp_managed_splice(fd, ptr::null_mut(), p[0], ptr::null_mut(), 0, 0) }, errno()), (-1, EBADF));
+        assert_eq!((unsafe { file_transfer::ntcp_managed_splice(p[0], ptr::null_mut(), fd, ptr::null_mut(), 0, 0x8000_0000) }, errno()), (-1, EINVAL));
+        assert_eq!(unsafe { file_transfer::ntcp_managed_splice(p[0], ptr::null_mut(), fd, ptr::null_mut(), 0, 0) }, 0);
+        assert_eq!(unsafe { file_transfer::ntcp_managed_splice(fd, ptr::null_mut(), p[1], ptr::null_mut(), 0, 0) }, 0);
+
+        // recvfrom / recvmsg validate args and fail without clobbering caller's addr buffer.
+        let mut peer: sockaddr_in = unsafe { std::mem::zeroed() };
+        peer.sin_port = 0x1234;
+        let mut alen = std::mem::size_of::<sockaddr_in>() as socklen_t;
+        let mut buf = [0u8; 8];
+        assert_eq!((unsafe { ntcp_managed_recvfrom(fd, buf.as_mut_ptr().cast(), buf.len(), MSG_DONTWAIT, (&raw mut peer).cast(), &mut alen) }, errno()), (-1, ENOTCONN));
+        assert_eq!(peer.sin_port, 0x1234);
+        let mut msg: msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_name = (&raw mut peer).cast();
+        msg.msg_namelen = alen;
+        msg.msg_iovlen = 2000;
+        assert_eq!((unsafe { ntcp_managed_recvmsg(fd, &mut msg, MSG_DONTWAIT) }, errno()), (-1, EINVAL));
+        assert_eq!(peer.sin_port, 0x1234);
+
+        // getsockopt(SO_ERROR) must not consume the error on EFAULT (null/unmapped val or read-only len).
+        let (efd_sock, id_err) = new_in_memory(SOCK_NONBLOCK);
+        let ro = unsafe { mmap(ptr::null_mut(), 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) };
+        assert_ne!(ro, MAP_FAILED);
+        unsafe { *ro.cast::<socklen_t>() = 4; assert_eq!(mprotect(ro, 4096, PROT_READ), 0); }
+        let no_acc = unsafe { mmap(ptr::null_mut(), 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) };
+        assert_ne!(no_acc, MAP_FAILED);
+        let mut elen: socklen_t = 4;
+        let mut ev = -1i32;
+        assert_eq!((unsafe { ntcp_managed_getsockopt(efd_sock, SOL_SOCKET, SO_ERROR, ptr::null_mut(), &mut elen) }, errno()), (-1, EFAULT));
+        assert_eq!((unsafe { ntcp_managed_getsockopt(efd_sock, SOL_SOCKET, SO_ERROR, no_acc, &mut elen) }, errno()), (-1, EFAULT));
+        assert_eq!((unsafe { ntcp_managed_getsockopt(efd_sock, SOL_SOCKET, SO_ERROR, (&raw mut ev).cast(), ro.cast()) }, errno()), (-1, EFAULT));
+        let _ = id_err;
+        unsafe { assert_eq!((munmap(ro, 4096), munmap(no_acc, 4096), close(efd_sock)), (0, 0, 0)); }
+
+        unsafe {
+            assert_eq!(close(p[0]), 0);
+            assert_eq!(close(p[1]), 0);
+            assert_eq!(close(fd), 0);
+        }
     }
 
     #[test]

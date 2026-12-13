@@ -107,8 +107,74 @@ pub(super) mod packets {
                 assert_eq!((getsockopt(alias, IPPROTO_TCP, TCP_INFO, ptr::null_mut(), &mut len), errno(), write(alias, ptr::null(), 2), errno(), sendto(alias, ptr::null(), 2, MSG_FASTOPEN, (&raw const target).cast(), 16), errno()), (-1, EFAULT, -1, EPIPE, -1, EFAULT));
                 assert!(close(fd) == 0 && getsockopt(alias, IPPROTO_TCP, TCP_INFO, again.as_mut_ptr().cast(), &mut alen) == 0 && again == full && close(alias) == 0);
             }
+            reset_reuse_then_rto_keeps_fast_open_blocking_send(&addr);
         }
         packet_test::stop();
+    }
+
+    // Reuse the reset service with SYN-data; its RTO leaves Fast Open on for the next send.
+    #[cfg(feature = "linux")]
+    unsafe fn reset_reuse_then_rto_keeps_fast_open_blocking_send(addr: &sockaddr_in) {
+        unsafe {
+            for timeout in [true, false] {
+                let fd = pkt_socket();
+                let alias = dup(fd);
+                assert!(alias >= 0 && set(fd, TCP_SYNCNT, 1) == 0 && set(fd, TCP_NODELAY, 1) == 0);
+                call(owned(fd).unwrap().unwrap(), Op::Flags(F_SETFL, 0)).unwrap();
+                let addr = *addr;
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                let send = std::thread::spawn(move || {
+                    let bytes = [42u8; 2000];
+                    let res = sendto(alias, bytes.as_ptr().cast(), bytes.len(), MSG_FASTOPEN, (&raw const addr).cast(), 16);
+                    tx.send((res, errno())).unwrap();
+                });
+                let syn = pkt_capture();
+                let (_, initial) = parse_tcp(&syn);
+                assert!(initial.header.flags & wire::SYN != 0 && initial.options.fast_open.is_some() && !initial.payload.is_empty());
+                assert!(rx.try_recv().is_err());
+                if timeout {
+                    let retry = (0..8)
+                        .find_map(|_| {
+                            let pkt = pkt_capture();
+                            (parse_tcp(&pkt).1.header.source_port == initial.header.source_port).then_some(pkt)
+                        })
+                        .expect("SYN-data falls back to an ordinary SYN retry");
+                    let (_, rseg) = parse_tcp(&retry);
+                    assert!(rseg.header.sequence == initial.header.sequence && rseg.payload.is_empty() && rseg.options.fast_open.is_none());
+                    assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(), (-1, ETIMEDOUT));
+                    let (mut full, mut len) = ([0u8; 280], 280u32);
+                    assert!(getsockopt(fd, IPPROTO_TCP, TCP_INFO, full.as_mut_ptr().cast(), &mut len) == 0 && full[0] == 7 && full[5] & 32 == 0);
+                    for size in [0u32, 1, 7, 192, 193, 280, 300] {
+                        let (mut bytes, mut l) = ([0xa5u8; 300], size);
+                        assert_eq!(getsockopt(alias, IPPROTO_TCP, TCP_INFO, bytes.as_mut_ptr().cast(), &mut l), 0);
+                        assert_eq!((l, &bytes[..l as usize]), (size.min(280), &full[..l as usize]));
+                        assert!(bytes[l as usize..].iter().all(|&b| b == 0xa5));
+                    }
+                    let (mut error, mut elen) = (-1i32, 4u32);
+                    assert!(getsockopt(alias, SOL_SOCKET, SO_ERROR, (&raw mut error).cast(), &mut elen) == 0 && error == 0);
+                    assert_eq!(close(fd), 0);
+                    let (mut again, mut alen) = ([0u8; 280], 280u32);
+                    assert!(getsockopt(alias, IPPROTO_TCP, TCP_INFO, again.as_mut_ptr().cast(), &mut alen) == 0 && again == full);
+                } else {
+                    let mut first = Some(reply(&initial));
+                    assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap().0, 2000);
+                    let mut received = initial.payload.to_vec();
+                    while received.len() < 2000 {
+                        let pkt = first.take().unwrap_or_else(pkt_capture);
+                        let (_, data) = parse_tcp(&pkt);
+                        assert!(!data.payload.is_empty() && data.header.flags & wire::SYN == 0);
+                        assert_eq!(data.header.sequence, initial.header.sequence.wrapping_add(1 + received.len() as u32));
+                        received.extend_from_slice(data.payload);
+                    }
+                    assert_eq!(received, [42; 2000]);
+                    assert!(matches!(packet_test::try_capture(65535), Err(EAGAIN)));
+                    assert_eq!(close(fd), 0);
+                }
+                send.join().unwrap();
+                assert_eq!(close(alias), 0);
+                while packet_test::try_capture(65535).is_ok() {}
+            }
+        }
     }
 
     #[test]

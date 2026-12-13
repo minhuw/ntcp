@@ -191,7 +191,6 @@ pub unsafe extern "C" fn ntcp_managed_splice(
     input: i32, inoff: *mut loff_t, out: i32, outoff: *mut loff_t, n: usize, flags: u32,
 ) -> ssize_t {
     ffi(|| {
-        if n == 0 { return Ok(0); }
         let (input, output) = (PinnedFd::new(input)?, PinnedFd::new(out)?);
         let ids = (owned(input.0)?, owned(output.0)?);
         if ids == (None, None) {
@@ -203,10 +202,14 @@ pub unsafe extern "C" fn ntcp_managed_splice(
         match ids {
             (None, Some(id)) if mode(input.0)? == S_IFIFO => {
                 reject_splice_offsets(inoff, outoff)?;
+                pipe_nonblock(input.0, false, flags)?;
+                if n == 0 { return Ok(0); }
                 send_source(id, input.0, None, n, flags)
             }
             (Some(id), None) if mode(output.0)? == S_IFIFO => {
                 reject_splice_offsets(outoff, inoff)?;
+                pipe_nonblock(output.0, true, flags)?;
+                if n == 0 { return Ok(0); }
                 receive_pipe(input.0, id, output.0, n, flags)
             }
             _ => Err(EINVAL),

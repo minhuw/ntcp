@@ -38,6 +38,8 @@ pub struct UpstreamOptions {
     pub link_mtu: Option<u32>,
     pub budget128m: bool,
     pub budget224m: bool,
+    pub prealloc3: bool,
+    pub prealloc4: bool,
     pub immediate_ack: bool,
     pub peer_ack_delay200ms: bool,
     pub reno: bool,
@@ -76,6 +78,7 @@ impl Profile {
                     (o.application_protected_tfo_client, "application-protected-tfo-client"),
                     (o.early_response, "early-response"), (o.pmtud1500, "pmtud1500"),
                     (o.budget128m, "budget128m"), (o.budget224m, "budget224m"),
+                    (o.prealloc3, "prealloc3"), (o.prealloc4, "prealloc4"),
                     (o.immediate_ack, "immediate-ack"), (o.peer_ack_delay200ms, "peer-ack-delay200ms"),
                     (o.reno, "reno"), (o.paced, "paced"), (o.no_gso, "no-gso"), (o.receive64k, "receive64k"),
                 ] {
@@ -93,7 +96,7 @@ impl Profile {
 
 pub fn profile(flags: &str) -> Result<(IpAddr, Profile)> {
     let (mut local, mut selected, mut o, mut has_opts) = (None, None, UpstreamOptions::default(), false);
-    let (mut adaptive_ack, mut prealloc3, mut prealloc4, mut abort_with_ack, mut coalesce_rw) = (false, false, false, false, false);
+    let (mut adaptive_ack, mut abort_with_ack, mut coalesce_rw) = (false, false, false);
     for flag in flags.split(',') {
         if let Some(ip) = flag.strip_prefix("local=") {
             if local.is_some() { return Err(unsupported("duplicate local in so_flags")); }
@@ -134,7 +137,7 @@ pub fn profile(flags: &str) -> Result<(IpAddr, Profile)> {
                 "application-protected-tfo-client" => &mut o.application_protected_tfo_client,
                 "early-response" => &mut o.early_response, "pmtud1500" => &mut o.pmtud1500,
                 "budget128m" => &mut o.budget128m, "budget224m" => &mut o.budget224m,
-                "prealloc3" => &mut prealloc3, "prealloc4" => &mut prealloc4,
+                "prealloc3" => &mut o.prealloc3, "prealloc4" => &mut o.prealloc4,
                 "immediate-ack" => &mut o.immediate_ack, "peer-ack-delay200ms" => &mut o.peer_ack_delay200ms,
                 "abort-with-ack" => &mut abort_with_ack, "coalesce-read-window" => &mut coalesce_rw,
                 "reno" => &mut o.reno, "paced" => &mut o.paced, "no-gso" => &mut o.no_gso, "receive64k" => &mut o.receive64k,
@@ -148,7 +151,7 @@ pub fn profile(flags: &str) -> Result<(IpAddr, Profile)> {
     let mut sel = selected.ok_or_else(|| unsupported("so_flags requires exactly one profile"))?;
     if matches!(sel, Profile::Upstream(_)) {
         if (o.budget128m && o.budget224m) || (adaptive_ack && o.immediate_ack)
-            || (prealloc3 && prealloc4) || (o.pmtud1500 && o.link_mtu.is_some())
+            || (o.prealloc3 && o.prealloc4) || (o.pmtud1500 && o.link_mtu.is_some())
             || (o.cookie_key.is_some() && !o.linux_cookie)
         {
             return Err(unsupported("conflicting upstream options"));
@@ -178,7 +181,7 @@ pub(crate) fn config(profile: Profile) -> EndpointConfig {
     if let Profile::Upstream(o) = profile {
         cfg.reuse_time_wait = true;
         cfg.max_buffer_bytes = if o.budget224m { 224 } else if o.budget128m { 128 } else { 32 } * 1024 * 1024;
-        cfg.preallocate_connections = 1;
+        cfg.preallocate_connections = if o.prealloc4 { 4 } else if o.prealloc3 { 3 } else { 1 };
         c.receive_capacity = if o.receive64k { 65535 } else { 8 * 1024 * 1024 };
         c.initial_window = ntcp::InitialWindow::Iw10;
         c.congestion_algorithm = if o.reno { ntcp::CongestionAlgorithm::Reno } else { ntcp::CongestionAlgorithm::Cubic };
@@ -268,13 +271,18 @@ mod tests {
             && c.abort_with_ack && c.output_group_flush && c.initial_window == ntcp::InitialWindow::Iw10
             && c.receive_capacity == 8 * 1024 * 1024 && c.delayed_ack_us == 200_000
             && base.max_buffer_bytes == 32 * 1024 * 1024 && base.preallocate_connections == 1);
+        let default_profile = sel("");
         for tok in [
             "no-timestamps", "ecn", "adaptive-ack", "lowat4000", "pmtud1500", "budget128m", "budget224m",
             "prealloc3", "prealloc4", "early-response", "immediate-ack", "peer-ack-delay200ms",
             "abort-with-ack", "coalesce-read-window", "reno", "paced", "receive64k", "no-gso",
         ] {
             let p = sel(&format!(",{tok}"));
-            assert_eq!(profile(&format!("{},local=192.0.2.1", p.flags())).unwrap().1, p, "{tok}");
+            let flags = p.flags();
+            assert_eq!(profile(&format!("{flags},local=192.0.2.1")).unwrap().1, p, "{tok}");
+            let legacy_noop = matches!(tok, "adaptive-ack" | "abort-with-ack" | "coalesce-read-window");
+            assert_eq!(p != default_profile, !legacy_noop, "{tok}");
+            assert_eq!(flags.split(',').any(|f| f == tok), !legacy_noop, "{tok}: {flags}");
             let mut a = config(p);
             let c = &mut a.connection;
             match tok {
@@ -283,6 +291,7 @@ mod tests {
                 "lowat4000" => assert_eq!(notsent_lowat(p), 4000),
                 "pmtud1500" => assert_eq!(format!("{:?}", c.pmtud.take().unwrap()), format!("{:?}", ntcp::PmtudConfig::new(1500))),
                 "budget128m" | "budget224m" => { assert_eq!(a.max_buffer_bytes, if tok == "budget128m" { 128 } else { 224 } << 20); a.max_buffer_bytes = base.max_buffer_bytes; }
+                "prealloc3" | "prealloc4" => { assert_eq!(a.preallocate_connections, if tok == "prealloc3" { 3 } else { 4 }); a.preallocate_connections = base.preallocate_connections; }
                 "early-response" => { assert!(c.fast_open_early_response); c.fast_open_early_response = false; }
                 "immediate-ack" => { assert!(!c.adaptive_ack && c.delayed_ack_us == 0); c.delayed_ack_us = 200_000; c.adaptive_ack = true; }
                 "peer-ack-delay200ms" => { assert_eq!(c.peer_max_ack_delay_us, 200_000); c.peer_max_ack_delay_us = base.connection.peer_max_ack_delay_us; }
@@ -290,7 +299,8 @@ mod tests {
                 "paced" => { assert!(c.pacing == Some(ntcp::PacingConfig::default()) && c.prr_pacing); c.pacing = None; c.prr_pacing = false; }
                 "receive64k" => { assert_eq!(c.receive_capacity, 65535); c.receive_capacity = base.connection.receive_capacity; }
                 "no-gso" => assert_eq!(gso(p), None),
-                _ => {}
+                "adaptive-ack" | "abort-with-ack" | "coalesce-read-window" => {}
+                other => unreachable!("untested token {other}"),
             }
             assert_eq!(format!("{a:?}"), format!("{base:?}"), "{tok}");
             assert_eq!(gso(p).is_some(), tok != "no-gso");

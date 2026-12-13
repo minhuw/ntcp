@@ -46,6 +46,7 @@ impl Owner {
     // Called after failed completion (immediately or after final read); keeps terminal snapshot.
     pub(super) fn release_failed_connect(&mut self, id: u64, cid: ConnectionId) {
         self.set_handle(id, Handle::Fresh);
+        self.stamping.remove(&id);
         let s = self.sockets.get_mut(&id).unwrap();
         (s.peer_fin, s.write_shutdown, s.read_shutdown) = (false, false, false);
         let options = s.timestamps.options;
