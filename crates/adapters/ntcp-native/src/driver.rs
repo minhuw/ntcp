@@ -2325,17 +2325,24 @@ impl<P: PacketIo> Network<P> {
         receive_work: &mut usize,
         report: &mut DriveReport,
     ) -> Result<usize> {
-        let mut slots = [RxBurstSlot::default(); RX_BURST_MAX];
-        let received = match self.io.receive_rx_burst(&mut slots[..cap]) {
-            Ok(0) => return Ok(0),
-            Ok(n) => n,
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(0),
-            Err(e) => return Err(Error::Backend(e)),
+        let cap = cap.min(RX_BURST_MAX);
+        if self.rx_burst_slots.is_none() {
+            self.alloc_rx_burst_slots_cold()?;
+        }
+        let received = {
+            let slots = self.rx_burst_slots.as_deref_mut().unwrap();
+            match self.io.receive_rx_burst(&mut slots[..cap]) {
+                Ok(0) => return Ok(0),
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(0),
+                Err(e) => return Err(Error::Backend(e)),
+            }
         };
         let Link::Ethernet { local_mac, .. } = self.config.link else {
             self.io.release_rx_burst(received);
             return Ok(0);
         };
+        let slots = self.rx_burst_slots.take().unwrap();
         let result = (|| -> Result<()> {
             let mut i = 0usize;
             while i < received {
@@ -2378,6 +2385,7 @@ impl<P: PacketIo> Network<P> {
             }
             Ok(())
         })();
+        self.rx_burst_slots = Some(slots);
         self.io.release_rx_burst(received);
         result?;
         Ok(received)

@@ -470,7 +470,7 @@ pub fn verify_rx_tcp_ipv4_checksum(
     ntcp_ip_common::checksum_with_sum(tcp_bytes, pseudo) == 0
 }
 
-/// 32-byte vertical bitmask over `frame[0..32]` for single-`vptest` L2+L3 validation: - `[0..6]`: Ethernet destination MAC (`0xFF`) - `[12..14]`: EtherType `0x0800` (`0xFF`) - `[14]`: IPv4 `ver=4, ihl=5` (`0xFF`) - `[20..22]`: flags/frag_off: reserved (`0x80`), MF (`0x20`), offset (`0x1FFF`) must be zero; DF (`0x40`) is ignored (`0xBF, 0xFF`) - `[23]`: IPv4 protocol `6` (TCP) (`0xFF`)
+/// 32-byte vertical bitmask over `frame[2..34]` for single-`vptest` L2+L3 validation: - `[2..6]`: Ethernet destination MAC[2..6] (`0xFF`, with `[0..2]` checked in scalar) - `[12..14]`: EtherType `0x0800` (`0xFF`) - `[14]`: IPv4 `ver=4, ihl=5` (`0xFF`) - `[20..22]`: flags/frag_off: reserved (`0x80`), MF (`0x20`), offset (`0x1FFF`) must be zero; DF (`0x40`) is ignored (`0xBF, 0xFF`) - `[23]`: IPv4 protocol `6` (TCP) (`0xFF`) - `[30..34]`: destination IPv4 (`0xFF`). All four 64-bit lanes are non-zero so LLVM lowers `_mm256_testz_si256` directly to `vpxor` + `vptest`.
 #[cfg(any(
     all(target_arch = "x86_64", target_feature = "avx2"),
     all(test, target_arch = "x86_64")
@@ -483,7 +483,7 @@ struct AlignedMask([u8; 32]);
     all(test, target_arch = "x86_64")
 ))]
 static RX_L2L3_MASK: AlignedMask = AlignedMask([
-    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, // 0..6: dst MAC
+    0xFF, 0xFF, 0xFF, 0xFF, // 2..6: dst MAC[2..6]
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // 6..12: src MAC
     0xFF, 0xFF, // 12..14: EtherType
     0xFF, // 14: ver_ihl
@@ -495,7 +495,7 @@ static RX_L2L3_MASK: AlignedMask = AlignedMask([
     0xFF, // 23: protocol
     0x00, 0x00, // 24..26: checksum
     0x00, 0x00, 0x00, 0x00, // 26..30: src IPv4
-    0x00, 0x00, // 30..32: dst IPv4 (checked as full u32 at 30..34)
+    0xFF, 0xFF, 0xFF, 0xFF, // 30..34: dst IPv4
 ]);
 
 #[cfg(any(
@@ -523,31 +523,37 @@ unsafe fn validate_rx_eth_ipv4_tcp_avx2<'a, const ALLOW_SW_L4: bool>(
         return None;
     }
 
+    let mac_hi = u16::from_ne_bytes([local_mac[0], local_mac[1]]);
+    if u16::from_ne_bytes([frame[0], frame[1]]) != mac_hi {
+        return None;
+    }
+
     let e0 = u64::from_le_bytes([
-        local_mac[0],
-        local_mac[1],
         local_mac[2],
         local_mac[3],
         local_mac[4],
         local_mac[5],
         0,
         0,
+        0,
+        0,
     ]) as i64;
-    const E1: i64 = u64::from_le_bytes([0, 0, 0, 0, 0x08, 0x00, 0x45, 0x00]) as i64;
-    const E2: i64 = u64::from_le_bytes([0, 0, 0, 0, 0, 0, 0, PROTOCOL_TCP]) as i64;
+    const E1: i64 = u64::from_le_bytes([0, 0, 0x08, 0x00, 0x45, 0x00, 0, 0]) as i64;
+    const E2: i64 = u64::from_le_bytes([0, 0, 0, 0, 0, PROTOCOL_TCP, 0, 0]) as i64;
+    let e3 = (u64::from(local_ipv4_be) << 32) as i64;
 
-    // SAFETY: `frame.len() >= 54 >= 34`, `RX_L2L3_MASK` is 32-byte aligned,
-    // and AVX2 is guaranteed by `#[target_feature(enable = "avx2")]`.
+    // SAFETY: `frame.len() >= 54 >= 34`, so `frame[2..34]` is 32 valid bytes;
+    // `RX_L2L3_MASK` is 32-byte aligned (all four 64-bit lanes non-zero, so LLVM
+    // emits `vpxor` + `vptest`), and AVX2 is guaranteed by `target_feature`.
     let hdr_ok = unsafe {
-        let hdr = _mm256_loadu_si256(frame.as_ptr().cast::<__m256i>());
-        let expected = _mm256_set_epi64x(0, E2, E1, e0);
+        let hdr = _mm256_loadu_si256(frame.as_ptr().add(2).cast::<__m256i>());
+        let expected = _mm256_set_epi64x(e3, E2, E1, e0);
         let mask = _mm256_load_si256(RX_L2L3_MASK.0.as_ptr().cast::<__m256i>());
         let diff = _mm256_xor_si256(hdr, expected);
         _mm256_testz_si256(diff, mask) != 0
     };
 
-    let dst_ip_be = u32::from_ne_bytes([frame[30], frame[31], frame[32], frame[33]]);
-    if !hdr_ok || dst_ip_be != local_ipv4_be {
+    if !hdr_ok {
         return None;
     }
 
@@ -566,17 +572,20 @@ unsafe fn validate_rx_eth_ipv4_tcp_avx2<'a, const ALLOW_SW_L4: bool>(
         }
     }
 
-    let peer_ipv4_be = u32::from_ne_bytes([frame[26], frame[27], frame[28], frame[29]]);
+    let peer_ipv4_be = u32::from_ne_bytes(frame[26..30].try_into().unwrap());
     // Slice to exact IP payload end (`14 + ip_len`) so short Ethernet frames
     // (`< 60 B`) drop trailer padding before any SW TCP checksum verification.
     let tcp_bytes = &frame[FAST_PATH_ETH_IPV4_LEN..ETH_HEADER_LEN + ip_len];
-    if ALLOW_SW_L4 && !l4_good && !verify_rx_tcp_ipv4_checksum(peer_ipv4_be, dst_ip_be, tcp_bytes) {
+    if ALLOW_SW_L4
+        && !l4_good
+        && !verify_rx_tcp_ipv4_checksum(peer_ipv4_be, local_ipv4_be, tcp_bytes)
+    {
         return None;
     }
 
     Some(FastPathRxL2L3 {
         peer_ipv4_be,
-        local_ipv4_be: dst_ip_be,
+        local_ipv4_be,
         ip_total_len,
         tcp_bytes,
     })

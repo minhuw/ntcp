@@ -495,6 +495,7 @@ pub struct Network<P: PacketIo> {
     #[cfg(debug_assertions)]
     frames_handed_out: usize,
     fast_path: Option<Box<fast_path::FastPathState>>,
+    rx_burst_slots: Option<Box<[ntcp_io::RxBurstSlot; ntcp_io::RX_BURST_MAX]>>,
     // Last: drop everything holding backend RxFrames before `io`.
     io: P,
 }
@@ -512,6 +513,13 @@ fn try_vec_fill<T: Clone>(capacity: usize, val: T) -> Result<Vec<T>> {
     let mut v = try_vec_cap(capacity)?;
     v.resize(capacity, val);
     Ok(v)
+}
+fn alloc_rx_burst_slots() -> Result<Box<[ntcp_io::RxBurstSlot; ntcp_io::RX_BURST_MAX]>> {
+    let slots = try_vec_fill(ntcp_io::RX_BURST_MAX, ntcp_io::RxBurstSlot::default())?;
+    Ok(slots
+        .into_boxed_slice()
+        .try_into()
+        .expect("RX_BURST_MAX length matches"))
 }
 fn table<T>(capacity: usize) -> Result<Vec<Slot<T>>> {
     let mut v = try_vec_cap(capacity)?;
@@ -1032,6 +1040,11 @@ impl<P: PacketIo> Network<P> {
         } else {
             None
         };
+        let rx_burst_slots = if io.fast_path_burst_supported() {
+            Some(alloc_rx_burst_slots()?)
+        } else {
+            None
+        };
         let rss_hash_trusted = flows
             .as_ref()
             .zip(io.rx_rss_toeplitz_key())
@@ -1110,8 +1123,17 @@ impl<P: PacketIo> Network<P> {
             #[cfg(debug_assertions)]
             frames_handed_out: 0,
             fast_path,
+            rx_burst_slots,
             io,
         })
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn alloc_rx_burst_slots_cold(&mut self) -> Result<()> {
+        let slots = alloc_rx_burst_slots()?;
+        self.rx_burst_slots = Some(slots);
+        Ok(())
     }
     // A link whose fixed MAC or L3 endpoint is the forwarder of every
     // destination: the owned address and a default route through it.
@@ -1885,7 +1907,12 @@ impl<P: PacketIo> Network<P> {
         now: impl FnOnce() -> Instant,
     ) -> Result<(usize, Option<TimedPush>)> {
         if self.has_fast_path_write_work() {
-            return self.write_turn_fast_enabled(id, data, push_short, now);
+            let mut now = Some(now);
+            let fast = self.write_turn_fast_enabled(id, data, push_short, &mut now);
+            if fast.is_fast_push_ok() {
+                return Ok((data.len(), Some((fast.instant(), Ok(fast.push_report())))));
+            }
+            return self.write_turn_fast_finish_cold(fast, id, data, push_short, now);
         }
         self.with_stream_turn(
             #[inline(always)]
@@ -1900,24 +1927,46 @@ impl<P: PacketIo> Network<P> {
     }
 
     #[inline(never)]
-    fn write_turn_fast_enabled(
+    fn write_turn_fast_enabled<F: FnOnce() -> Instant>(
         &mut self,
         id: ConnId,
         data: &[u8],
         push_short: bool,
-        now: impl FnOnce() -> Instant,
-    ) -> Result<(usize, Option<TimedPush>)> {
+        now: &mut Option<F>,
+    ) -> fast_path::FastWriteOutcome {
         if self.fast_path_drive_mode == FAST_PATH_DRIVE_QUIESCED {
             core::hint::cold_path();
             let _ = self.rearm_fast_path_if_active();
         }
-        let mut now = Some(now);
-        if !data.is_empty()
-            && let Some(res) = self.write_turn_fast_path(id, data, push_short, &mut now)
-        {
-            return res;
+        if data.is_empty() {
+            return fast_path::FastWriteOutcome::FALLBACK;
         }
-        let now = now.expect("write_turn_fast_path leaves clock unread on None");
+        self.write_turn_fast_path(id, data, push_short, now)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn write_turn_fast_finish_cold<F: FnOnce() -> Instant>(
+        &mut self,
+        fast: fast_path::FastWriteOutcome,
+        id: ConnId,
+        data: &[u8],
+        push_short: bool,
+        now: Option<F>,
+    ) -> Result<(usize, Option<TimedPush>)> {
+        if fast.is_accepted_no_push() {
+            return Ok((fast.value as usize, None));
+        }
+        if !fast.is_fallback() {
+            return self
+                .fast_path
+                .as_deref_mut()
+                .unwrap()
+                .cold_write_result
+                .take()
+                .expect("cold_write_result populated for COLD_STORED");
+        }
+        let now = now.expect("write_turn_fast_path leaves clock unread on fallback");
         self.with_stream_turn(
             #[inline(always)]
             move |net| {
@@ -2009,6 +2058,7 @@ impl<P: PacketIo> Network<P> {
         })
     }
     /// Reads available stream bytes into `out`, updating `READABLE` readiness to match remaining data/EOF.
+    #[inline]
     pub fn try_read(&mut self, id: ConnId, out: &mut [u8]) -> Result<ReadOutcome> {
         let empty = out.is_empty();
         self.read_into(id, out, |len, end, last_byte_timestamps| {
@@ -2027,6 +2077,7 @@ impl<P: PacketIo> Network<P> {
     }
 
     /// Reads as `try_read`, returning copied bytes (`0` on EOF or empty `out`).
+    #[inline]
     pub fn try_read_len(&mut self, id: ConnId, out: &mut [u8]) -> Result<usize> {
         self.read_into(id, out, |len, _, _| len)
     }
@@ -2038,6 +2089,7 @@ impl<P: PacketIo> Network<P> {
     }
 
     /// Zero-copy receive into caller-supplied [`ntcp_io::RxFrame`] slots with `try_read` semantics.
+    #[inline]
     pub fn try_read_frames(
         &mut self,
         id: ConnId,
@@ -2099,38 +2151,124 @@ impl<P: PacketIo> Network<P> {
             return Err(Error::WouldBlock(BlockReason::Receive));
         }
         if self.fast_path.is_some() {
-            self.read_target_fast_enabled(id, target)
-        } else {
-            self.read_target_impl::<false, T>(id, target)
+            let fast = self.read_target_fast_enabled(id, target);
+            if fast.is_fast_bytes() {
+                return Ok((0, fast.bytes(), fast.cursor, None));
+            }
+            if fast.is_would_block_recv() {
+                return Err(Error::WouldBlock(BlockReason::Receive));
+            }
+            if fast.is_fast_frames() {
+                return Ok((fast.frames(), fast.frame_bytes(), fast.cursor, None));
+            }
+            return self.take_cold_read_result();
         }
+        self.read_target_cold_only(id, target)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn store_cold_read_result(
+        &mut self,
+        res: Result<(usize, usize, u64, Option<RxReadTimestamps>)>,
+    ) -> fast_path::FastReadOutcome {
+        self.fast_path.as_deref_mut().unwrap().cold_read_result = Some(res);
+        fast_path::FastReadOutcome::COLD_STORED
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn take_cold_read_result(&mut self) -> Result<(usize, usize, u64, Option<RxReadTimestamps>)> {
+        self.fast_path
+            .as_deref_mut()
+            .unwrap()
+            .cold_read_result
+            .take()
+            .expect("cold_read_result populated for COLD_STORED")
+    }
+
+    #[inline(always)]
+    fn pack_fast_read_result(
+        &mut self,
+        res: Result<(usize, usize, u64, Option<RxReadTimestamps>)>,
+    ) -> fast_path::FastReadOutcome {
+        match res {
+            Ok((frames, total, cursor, None)) => {
+                match fast_path::FastReadOutcome::fast_frames(frames, total, cursor) {
+                    Some(outcome) => outcome,
+                    None => self.store_cold_read_result(Ok((frames, total, cursor, None))),
+                }
+            }
+            Err(Error::WouldBlock(BlockReason::Receive)) => {
+                fast_path::FastReadOutcome::WOULD_BLOCK_RECV
+            }
+            other => self.store_cold_read_result(other),
+        }
+    }
+
+    #[inline(never)]
+    fn read_target_cold_only<T: NativeReadTarget>(
+        &mut self,
+        id: ConnId,
+        target: T,
+    ) -> Result<(usize, usize, u64, Option<RxReadTimestamps>)> {
+        self.read_target_impl::<false, T>(id, target)
     }
 
     #[inline(never)]
     fn read_target_fast_enabled<T: NativeReadTarget>(
         &mut self,
         id: ConnId,
-        target: T,
-    ) -> Result<(usize, usize, u64, Option<RxReadTimestamps>)> {
-        self.read_target_impl::<true, T>(id, target)
+        mut target: T,
+    ) -> fast_path::FastReadOutcome {
+        if self.has_any_fast_path_rx() {
+            let fast = self.read_target_fast_path(id, &mut target);
+            if !fast.is_no_fast_rx() {
+                return fast;
+            }
+        }
+        if !self.stopped
+            && !target.is_empty()
+            && self.has_active_fast_path_flows()
+            && let Ok(c) = id.connection_mut(self.instance, &mut self.connections)
+            && !c.is_closed_or_released()
+        {
+            let core_slot = c.core.index() as u32;
+            if self
+                .endpoint
+                .fast_path_slot_hot(core_slot)
+                .is_some_and(|h| h.fast_ok())
+            {
+                c.read_waiting = true;
+                c.pending_events &= !READABLE;
+                return fast_path::FastReadOutcome::WOULD_BLOCK_RECV;
+            }
+        }
+        self.read_target_fast_cold_fallback(id, target)
     }
 
-    #[inline(never)]
+    #[inline(always)]
     fn read_target_fast_path<T: NativeReadTarget>(
         &mut self,
         id: ConnId,
         target: &mut T,
-    ) -> Option<Result<(usize, usize, u64, Option<RxReadTimestamps>)>> {
+    ) -> fast_path::FastReadOutcome {
         if let Err(err) = self.running().and_then(|()| self.conn_open_mut(id).map(|_| ())) {
-            return Some(Err(err));
+            core::hint::cold_path();
+            return self.store_cold_read_result(Err(err));
         }
         if target.is_empty() {
             self.flush_fast_read_cursor(id.slot);
-            return Some(Ok((0, 0, self.connections[id.slot].value.as_ref().unwrap().read_cursor, None)));
+            let cursor = self.connections[id.slot].value.as_ref().unwrap().read_cursor;
+            return fast_path::FastReadOutcome::fast_bytes(0, cursor);
         }
-        let (mut frames, mut total) = match target.drain_fast(self, id) {
-            Ok((0, 0)) => return None,
+        let (frames, total) = match target.drain_fast(self, id) {
+            Ok((0, 0)) => return fast_path::FastReadOutcome::NO_FAST_RX,
             Ok(pair) => pair,
-            Err(err) => return Some(Err(err)),
+            Err(err) => {
+                core::hint::cold_path();
+                return self.store_cold_read_result(Err(err));
+            }
         };
         self.flush_fast_read_cursor(id.slot);
         let more_fast = self.has_fast_path_rx_slot(id.slot);
@@ -2145,8 +2283,27 @@ impl<P: PacketIo> Network<P> {
             if has_pending || (has_writer && self.slot_write_waiting_ready(id.slot)) {
                 self.ready.push(id.slot);
             }
-            return Some(Ok((frames, total, cursor, None)));
+            return match fast_path::FastReadOutcome::fast_frames(frames, total, cursor) {
+                Some(outcome) => outcome,
+                None => self.store_cold_read_result(Ok((frames, total, cursor, None))),
+            };
         }
+        self.read_target_fast_mixed_cold(id, target, core, core_slot, frames, total, more_fast)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn read_target_fast_mixed_cold<T: NativeReadTarget>(
+        &mut self,
+        id: ConnId,
+        target: &mut T,
+        core: ntcp::ConnectionId,
+        core_slot: u32,
+        mut frames: usize,
+        mut total: usize,
+        more_fast: bool,
+    ) -> fast_path::FastReadOutcome {
         let mut sync_still_pending = false;
         if self.endpoint.fast_path_slot_sync_pending(core_slot) {
             let _ = self.sync_fast_path_conn_to_cold_for_read(core);
@@ -2202,7 +2359,18 @@ impl<P: PacketIo> Network<P> {
         if core_read && self.flows.is_some() {
             self.wake_members_for_memory();
         }
-        Some(Ok((frames, total, cursor, metadata)))
+        self.pack_fast_read_result(Ok((frames, total, cursor, metadata)))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn read_target_fast_cold_fallback<T: NativeReadTarget>(
+        &mut self,
+        id: ConnId,
+        target: T,
+    ) -> fast_path::FastReadOutcome {
+        let res = self.read_target_impl::<true, T>(id, target);
+        self.pack_fast_read_result(res)
     }
 
     #[inline(always)]
@@ -2211,12 +2379,6 @@ impl<P: PacketIo> Network<P> {
         id: ConnId,
         mut target: T,
     ) -> Result<(usize, usize, u64, Option<RxReadTimestamps>)> {
-        if FAST_PATH
-            && self.has_any_fast_path_rx()
-            && let Some(res) = self.read_target_fast_path(id, &mut target)
-        {
-            return res;
-        }
         self.running()?;
         let has_fast_flows = FAST_PATH && self.has_active_fast_path_flows();
         let c = id.connection_mut(self.instance, &mut self.connections)?;

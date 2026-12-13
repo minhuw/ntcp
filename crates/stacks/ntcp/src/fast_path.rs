@@ -60,12 +60,13 @@ pub(crate) const FAST_PATH_FLAG_RCV_GROW_NEEDED: u32 = 1 << 31;
 
 const PRED_HDR_MASK: u32 = 0xfff7_0000;
 const ALIGNED_TSOPT_WORD: u32 = 0x0101_080a;
+const ALIGNED_TSOPT_WIRE: u32 = ALIGNED_TSOPT_WORD.to_be();
 const MAX_FAST_RTT_US: u32 = 60_000_000;
 const MAX_FAST_NS_RTT_US: u32 = 2_000_000;
 
 #[inline(always)]
 fn be_u32(b: &[u8], off: usize) -> u32 {
-    u32::from_be_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+    u32::from_be_bytes(b[off..off + 4].try_into().unwrap())
 }
 
 #[cold]
@@ -748,17 +749,26 @@ impl Endpoint {
             return FastPathPipeRxOutcome::SlowPath(FastPathRxFallbackReason::SlotNotFast);
         }
         let has_ts = (hot_flags & FAST_PATH_FLAG_TIMESTAMPS) != 0;
-        let hdr_len = if has_ts { 32usize } else { 20usize };
-        if tcp_bytes.len() < hdr_len {
+        let Some((hdr20, after_base)) = tcp_bytes.split_first_chunk::<20>() else {
             return FastPathPipeRxOutcome::SlowPath(FastPathRxFallbackReason::HeaderFlagsOrOptions);
-        }
-
+        };
+        let ts_opt: Option<&[u8; 12]> = if has_ts {
+            let Some((opt12, _)) = after_base.split_first_chunk::<12>() else {
+                return FastPathPipeRxOutcome::SlowPath(
+                    FastPathRxFallbackReason::HeaderFlagsOrOptions,
+                );
+            };
+            Some(opt12)
+        } else {
+            None
+        };
+        let hdr_len = if has_ts { 32usize } else { 20usize };
         let req_len = tcp_bytes.len() - hdr_len;
         let (pkt_ports, seq, ack, word3) = (
-            be_u32(tcp_bytes, 0).rotate_left(16),
-            be_u32(tcp_bytes, 4),
-            be_u32(tcp_bytes, 8),
-            be_u32(tcp_bytes, 12),
+            be_u32(hdr20, 0).rotate_left(16),
+            be_u32(hdr20, 4),
+            be_u32(hdr20, 8),
+            be_u32(hdr20, 12),
         );
         let had_flight = (hot_flags & FAST_PATH_FLAG_HAS_FLIGHT) != 0;
         let (flight_bytes, acked_bytes) = (hot.snd_nxt.wrapping_sub(hot.snd_una), ack.wrapping_sub(hot.snd_una));
@@ -785,11 +795,13 @@ impl Endpoint {
             | u32::from(pkt_snd_wnd < u32::from(hot.mss))
             | u32::from(single_rtt_overflow);
 
-        let (mut ts_val, mut ts_ecr, mut ts_hdr) = (0u32, 0u32, ALIGNED_TSOPT_WORD);
+        let (mut ts_val, mut ts_hdr_wire) = (0u32, ALIGNED_TSOPT_WIRE);
+        let mut alt_ts_ecr: Option<u32> = None;
         let bad_no_ts = bad;
-        if has_ts {
-            (ts_hdr, ts_val, ts_ecr) = (be_u32(tcp_bytes, 20), be_u32(tcp_bytes, 24), be_u32(tcp_bytes, 28));
-            bad |= (ts_hdr ^ ALIGNED_TSOPT_WORD) | (ts_val.wrapping_sub(hot.ts_recent) >> 31);
+        if let Some(opt12) = ts_opt {
+            ts_hdr_wire = u32::from_ne_bytes(opt12[0..4].try_into().unwrap());
+            ts_val = be_u32(opt12, 4);
+            bad |= (ts_hdr_wire ^ ALIGNED_TSOPT_WIRE) | (ts_val.wrapping_sub(hot.ts_recent) >> 31);
         }
 
         let candidate_bytes = u32::from(hot.rcv_wnd_wire) << ((hot_flags >> FAST_PATH_LOCAL_SCALE_SHIFT) & 0xF);
@@ -800,11 +812,12 @@ impl Endpoint {
         bad |= u32::from(rcv_wnd_exhausted);
 
         if bad != 0 {
-            if has_ts && ts_hdr != ALIGNED_TSOPT_WORD
-                && let Some(opt12) = tcp_bytes.get(20..32).and_then(|s| <[u8; 12]>::try_from(s).ok())
-                && let Some((alt_val, alt_ecr)) = parse_alt_12b_tsopt(&opt12)
+            if let Some(opt12) = ts_opt
+                && ts_hdr_wire != ALIGNED_TSOPT_WIRE
+                && let Some((alt_val, alt_ecr)) = parse_alt_12b_tsopt(opt12)
             {
-                (ts_val, ts_ecr) = (alt_val, alt_ecr);
+                ts_val = alt_val;
+                alt_ts_ecr = Some(alt_ecr);
                 bad = bad_no_ts | (ts_val.wrapping_sub(hot.ts_recent) >> 31) | u32::from(rcv_wnd_exhausted);
             }
             if bad != 0 {
@@ -965,7 +978,10 @@ impl Endpoint {
             }
             if cold_rtt_us != 0 { self.fast_path_record_cold_min_rtt(idx, cold_rtt_us, burst_now_us); }
             if drs_grow_needed { self.fast_path_grow_window_in_place(idx, req_len); }
-            if rcv_autotune_check { self.fast_path_rcv_autotune_tick(idx, burst_now_us, req_len, has_ts.then_some(ts_ecr)); }
+            if rcv_autotune_check {
+                let ts_ecr = ts_opt.map(|opt12| alt_ts_ecr.unwrap_or_else(|| be_u32(opt12, 8)));
+                self.fast_path_rcv_autotune_tick(idx, burst_now_us, req_len, ts_ecr);
+            }
         }
 
         if req_len != 0 {

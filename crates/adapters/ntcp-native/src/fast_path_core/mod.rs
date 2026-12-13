@@ -41,29 +41,43 @@ pub(crate) fn prefetch_t0<T>(ptr: *const T) {
 }
 
 /// Copy `src` into `dst[..src.len()]`, keeping small RPC replies (`<= 128 B`)
-/// inline without a `memcpy@PLT` call.
+/// inline without a `memcpy@PLT` call or per-tier slice bounds checks.
 #[inline(always)]
 pub(crate) fn copy_small_slice(dst: &mut [u8], src: &[u8]) {
     let len = src.len();
-    debug_assert!(dst.len() >= len);
-    if len <= 128 {
-        if len >= 64 {
-            dst[..64].copy_from_slice(&src[..64]);
-            dst[len - 64..len].copy_from_slice(&src[len - 64..len]);
-        } else if len >= 32 {
-            dst[..32].copy_from_slice(&src[..32]);
-            dst[len - 32..len].copy_from_slice(&src[len - 32..len]);
-        } else if len >= 16 {
-            dst[..16].copy_from_slice(&src[..16]);
-            dst[len - 16..len].copy_from_slice(&src[len - 16..len]);
-        } else if len >= 8 {
-            dst[..8].copy_from_slice(&src[..8]);
-            dst[len - 8..len].copy_from_slice(&src[len - 8..len]);
+    assert!(dst.len() >= len);
+    let d = dst.as_mut_ptr();
+    let s = src.as_ptr();
+    #[allow(unsafe_code)]
+    // SAFETY: `dst: &mut [u8]` and `src: &[u8]` are non-overlapping valid
+    // slices, and `dst.len() >= len == src.len()` was verified above. Every
+    // branch below accesses only byte offsets in `0..len`.
+    unsafe {
+        if len <= 128 {
+            if len >= 64 {
+                core::ptr::copy_nonoverlapping(s, d, 64);
+                core::ptr::copy_nonoverlapping(s.add(len - 64), d.add(len - 64), 64);
+            } else if len >= 32 {
+                core::ptr::copy_nonoverlapping(s, d, 32);
+                core::ptr::copy_nonoverlapping(s.add(len - 32), d.add(len - 32), 32);
+            } else if len >= 16 {
+                core::ptr::copy_nonoverlapping(s, d, 16);
+                core::ptr::copy_nonoverlapping(s.add(len - 16), d.add(len - 16), 16);
+            } else if len >= 8 {
+                core::ptr::copy_nonoverlapping(s, d, 8);
+                core::ptr::copy_nonoverlapping(s.add(len - 8), d.add(len - 8), 8);
+            } else if len >= 4 {
+                core::ptr::copy_nonoverlapping(s, d, 4);
+                core::ptr::copy_nonoverlapping(s.add(len - 4), d.add(len - 4), 4);
+            } else if len >= 2 {
+                core::ptr::copy_nonoverlapping(s, d, 2);
+                core::ptr::copy_nonoverlapping(s.add(len - 2), d.add(len - 2), 2);
+            } else if len != 0 {
+                *d = *s;
+            }
         } else {
-            dst[..len].copy_from_slice(src);
+            core::ptr::copy_nonoverlapping(s, d, len);
         }
-    } else {
-        dst[..len].copy_from_slice(src);
     }
 }
 
@@ -404,6 +418,65 @@ impl PendingFastRx {
     pub(crate) fn restore_from_options(&mut self, frames: Vec<Option<RxFrame>>) {
         for frame in frames.into_iter().flatten() {
             self.push_back(frame);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::copy_small_slice;
+
+    #[test]
+    fn copy_small_slice_matches_memcpy_all_lengths_and_alignments() {
+        const MAX_LEN: usize = 260;
+        const GUARD: usize = 32;
+        const BUF_LEN: usize = MAX_LEN + 2 * GUARD + 32;
+        let mut src_backing = [0u8; BUF_LEN];
+        for (i, b) in src_backing.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(73)).wrapping_add(19) & 0xff) as u8;
+        }
+        let mut dst_backing = [0u8; BUF_LEN];
+
+        for len in 0..=MAX_LEN {
+            for src_align in 0..32 {
+                let src = &src_backing[GUARD + src_align..GUARD + src_align + len];
+                // Cover all dst alignments 0..31; rotate dst_align with len+src_align
+                // for full coverage of every (len, dst_align) and (src_align, dst_align) pair,
+                // and exhaustively test all 32x32 alignment pairs at every tier boundary.
+                let exhaustive = matches!(
+                    len,
+                    0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 15 | 16 | 17 | 31 | 32 | 33 | 63 | 64 | 65 | 71 | 89 | 127 | 128 | 129 | 192 | 256 | 260
+                );
+                let dst_range = if exhaustive {
+                    0..32
+                } else {
+                    let a = (len + src_align) & 31;
+                    a..a + 1
+                };
+                for dst_align in dst_range {
+                    dst_backing.fill(0xA5);
+                    let dst_start = GUARD + dst_align;
+                    // Also leave trailing capacity past `len` to verify no overwrite beyond `len`.
+                    let extra = (len ^ src_align ^ dst_align) & 15;
+                    copy_small_slice(
+                        &mut dst_backing[dst_start..dst_start + len + extra],
+                        src,
+                    );
+                    assert!(
+                        dst_backing[..dst_start].iter().all(|&b| b == 0xA5),
+                        "prefix clobbered for len={len} src_align={src_align} dst_align={dst_align}"
+                    );
+                    assert_eq!(
+                        &dst_backing[dst_start..dst_start + len],
+                        src,
+                        "payload mismatch for len={len} src_align={src_align} dst_align={dst_align}"
+                    );
+                    assert!(
+                        dst_backing[dst_start + len..].iter().all(|&b| b == 0xA5),
+                        "suffix clobbered for len={len} src_align={src_align} dst_align={dst_align}"
+                    );
+                }
+            }
         }
     }
 }
