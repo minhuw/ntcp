@@ -1,10 +1,5 @@
-//! Pure-Rust Intel IAVF RX/TX descriptor rings, lock-free borrowed [`RxFrame`]
-//! buffer pools, multi-segment `EOF=0` scatter reassembly, and pre-mapped DMA
-//! TX bounce and zero-copy chunk slabs.
-//!
-//! Every ring engine runs identically over VFIO-IOMMU [`DmaRegion`] + hardware
-//! [`crate::regs::MmioBar`] and over unmapped [`DmaRegion`] + [`crate::regs::MockBar`]
-//! for deterministic offline unit and loopback testing.
+//! Intel IAVF RX/TX descriptor rings, lock-free [`RxFrame`] buffer pools,
+//! multi-segment `EOF=0` scatter reassembly, and pre-mapped DMA TX bounce and zero-copy chunk slabs.
 
 use crate::{
     MAX_PACKET_LEN, MAX_RING_DESC, MAX_RX_BUF_SIZE, MIN_RING_DESC, MIN_RX_BUF_SIZE,
@@ -24,9 +19,7 @@ use crate::{
 use crate::mem::{HugepagePolicy, IovaAllocator};
 use ntcp_io::{
     RX_BURST_MAX, RxChecksum, RxFrame, TxChunk, TxPart,
-    slab::{
-        FixedRxSlab, RxSlabVtable, TxBounceSlab, TxChunkDmaRef, TxChunkSlab, TxChunkSlabVtable,
-    },
+    slab::{FixedRxSlab, RxSlabVtable, TxBounceSlab, TxChunkDmaRef, TxChunkSlab, TxChunkSlabVtable},
 };
 use std::{
     collections::VecDeque,
@@ -34,121 +27,86 @@ use std::{
     ops::Deref,
     ptr::{self, NonNull},
     slice,
-    sync::{
-        Arc,
-        atomic::{Ordering, fence},
-    },
+    sync::{Arc, atomic::{Ordering, fence}},
 };
 
-/// Default RX refill batch threshold (descriptors) for batched `QRX_TAIL`
-/// doorbells on the steady-state receive path.
 pub const DEFAULT_RX_REFILL_THRESH: u16 = 16;
-
-/// Default TX Report-Status (`RS`) batch interval (descriptors).
 pub const DEFAULT_TX_RS_THRESH: u16 = 32;
-
-/// Minimum recommended TX bounce buffer size (bytes) for 1500 B MTU.
 pub const MIN_TX_BOUNCE_BUF_SIZE: usize = 2048;
 
-// ============================================================================
-// 1. Pre-Registered DMA RX Buffer Pool (`RxBufPool`)
-// ============================================================================
+fn invalid(msg: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, msg.into())
+}
 
-/// Static vtable for zero-copy [`RxFrame`]s borrowed from an [`RxBufPool`].
+fn ring_required_bytes(name: &str, ring_size: u16, desc_size: usize) -> io::Result<usize> {
+    if !ring_size.is_power_of_two() || !(MIN_RING_DESC..=MAX_RING_DESC).contains(&ring_size) {
+        return Err(invalid(format!("{name} size must be a power of two in 64..=4096")));
+    }
+    Ok(usize::from(ring_size) * desc_size)
+}
+
+fn validate_and_zero_ring_dma(name: &str, desc_ring: &DmaRegion, required: usize) -> io::Result<()> {
+    if desc_ring.len() < required {
+        return Err(invalid(format!("{name} DmaRegion too small: len={} < required={required}", desc_ring.len())));
+    }
+    if !desc_ring.iova().is_multiple_of(RING_BASE_ALIGN as u64)
+        || !(desc_ring.as_ptr() as usize).is_multiple_of(RING_BASE_ALIGN)
+    {
+        return Err(invalid(format!("{name} base address and IOVA must be 128-byte aligned")));
+    }
+    // SAFETY: `desc_ring` is exclusively owned and has at least `required` bytes.
+    unsafe { ptr::write_bytes(desc_ring.as_mut_ptr(), 0, required) };
+    Ok(())
+}
+
+// --- 1. Pre-Registered DMA RX Buffer Pool (`RxBufPool`) ---
+
 pub static IAVF_RX_FRAME_VTABLE: RxSlabVtable<DmaRegion> = RxSlabVtable::new();
 
-/// Fixed-slot pre-registered DMA RX buffer pool with lock-free cross-thread
-/// [`RxFrame`] return, backed by [`FixedRxSlab<DmaRegion>`].
 #[derive(Clone, Debug)]
 pub struct RxBufPool(FixedRxSlab<DmaRegion>);
 
 impl Deref for RxBufPool {
     type Target = FixedRxSlab<DmaRegion>;
-
     #[inline]
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
+    fn deref(&self) -> &Self::Target { &self.0 }
 }
 
 impl RxBufPool {
-    /// Compute the minimum byte size required for `num_slots` slots of
-    /// `slot_size` bytes (`slot_size` 128 B-aligned in `1024..=16_256`).
     pub fn required_bytes(num_slots: u32, slot_size: u16) -> io::Result<usize> {
         if num_slots == 0
             || !(MIN_RX_BUF_SIZE..=MAX_RX_BUF_SIZE).contains(&slot_size)
             || !slot_size.is_multiple_of(RX_BUF_ALIGN)
         {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "RxBufPool requires num_slots > 0 and 128-byte-aligned slot_size in 1024..=16256",
-            ));
+            return Err(invalid("RxBufPool requires num_slots > 0 and 128-byte-aligned slot_size in 1024..=16256"));
         }
         FixedRxSlab::<DmaRegion>::required_bytes(num_slots, u32::from(slot_size))
     }
 
-    /// Wrap a pre-mapped [`DmaRegion`] as a fixed-slot RX buffer pool.
     pub fn from_dma_region(dma: DmaRegion, num_slots: u32, slot_size: u16) -> io::Result<Self> {
         let _ = Self::required_bytes(num_slots, slot_size)?;
-        Ok(Self(FixedRxSlab::from_memory(
-            dma,
-            num_slots,
-            u32::from(slot_size),
-            &IAVF_RX_FRAME_VTABLE,
-        )?))
+        Ok(Self(FixedRxSlab::from_memory(dma, num_slots, u32::from(slot_size), &IAVF_RX_FRAME_VTABLE)?))
     }
 
-    /// Allocate an unmapped [`DmaRegion`] RX buffer pool for offline tests.
     #[cfg(test)]
-    pub fn allocate_unmapped(
-        num_slots: u32,
-        slot_size: u16,
-        policy: HugepagePolicy,
-        allocator: &IovaAllocator,
-    ) -> io::Result<Self> {
-        let bytes = Self::required_bytes(num_slots, slot_size)?;
-        let dma = DmaRegion::allocate_unmapped(bytes, policy, allocator)?;
+    pub fn allocate_unmapped(num_slots: u32, slot_size: u16, policy: HugepagePolicy, alloc: &IovaAllocator) -> io::Result<Self> {
+        let dma = DmaRegion::allocate_unmapped(Self::required_bytes(num_slots, slot_size)?, policy, alloc)?;
         Self::from_dma_region(dma, num_slots, slot_size)
     }
 
-    #[inline]
-    pub fn slot_size(&self) -> u16 {
-        self.0.slot_size() as u16
-    }
-
-    #[inline]
-    pub fn slot_iova(&self, slot_idx: u32) -> u64 {
-        self.0.slot_dma_addr(slot_idx)
-    }
+    #[inline] pub fn slot_size(&self) -> u16 { self.0.slot_size() as u16 }
+    #[inline] pub fn slot_iova(&self, slot_idx: u32) -> u64 { self.0.slot_dma_addr(slot_idx) }
 }
 
-// ============================================================================
-// 2. 32-Byte RX Descriptor Ring (`RxRing`) + Multi-Segment Scatter Reassembly
-// ============================================================================
+// --- 2. 32-Byte RX Descriptor Ring (`RxRing`) + Multi-Segment Scatter Reassembly ---
 
-/// Completed packet popped from [`RxRing::poll_one`].
 #[derive(Debug, Eq, PartialEq)]
 pub enum CompletedRx {
-    /// Fast zero-copy single-slot completion (`EOF == 1` with no active scatter
-    /// chain). Caller owns `slot_idx` and must either promote it via
-    /// [`RxRing::promote_to_rx_frame`] or recycle it via
-    /// [`RxRing::release_completion`].
-    Single {
-        slot_idx: u32,
-        len: u16,
-        meta: RxCompletionMeta,
-    },
-    /// Slow multi-segment reassembled packet (`EOF == 0` descriptor chain). All
-    /// DMA descriptor slots were recycled back to [`RxBufPool`] immediately
-    /// during reassembly; `data` owns the contiguous packet bytes (`<= 65_535`).
-    Scattered {
-        data: Vec<u8>,
-        meta: RxCompletionMeta,
-    },
+    Single { slot_idx: u32, len: u16, meta: RxCompletionMeta },
+    Scattered { data: Vec<u8>, meta: RxCompletionMeta },
 }
 
 impl CompletedRx {
-    /// Total byte length of the completed packet.
     #[inline]
     pub fn len(&self) -> usize {
         match self {
@@ -157,7 +115,6 @@ impl CompletedRx {
         }
     }
 
-    /// Decoded hardware completion metadata.
     #[inline]
     pub fn meta(&self) -> &RxCompletionMeta {
         match self {
@@ -173,8 +130,6 @@ struct ScatterAccum {
     buf: Vec<u8>,
 }
 
-/// 32-byte Intel IAVF RX descriptor ring with single-slot zero-copy fast path
-/// and multi-segment `EOF == 0` scatter fallback.
 pub struct RxRing {
     desc_ring: DmaRegion,
     ring_size: u16,
@@ -189,65 +144,21 @@ pub struct RxRing {
     pub stats: RxQueueStats,
 }
 
-// SAFETY: `RxRing` is owned exclusively by one RX queue thread; its DMA ring
-// and shared `Arc<RxBufPool>` are `Send`.
+// SAFETY: `RxRing` is owned by one RX queue thread; its DMA ring and `Arc<RxBufPool>` are `Send`.
 unsafe impl Send for RxRing {}
 
 impl RxRing {
-    /// Required byte length for an `RxRing` of `ring_size` 32-byte descriptors.
     pub fn required_ring_bytes(ring_size: u16) -> io::Result<usize> {
-        if !ring_size.is_power_of_two() || !(MIN_RING_DESC..=MAX_RING_DESC).contains(&ring_size) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "RxRing size must be a power of two in 64..=4096",
-            ));
-        }
-        Ok(usize::from(ring_size) * RX_DESC_SIZE)
+        ring_required_bytes("RxRing", ring_size, RX_DESC_SIZE)
     }
 
-    /// Construct a new [`RxRing`] over a pre-mapped 128-byte-aligned [`DmaRegion`].
-    pub fn new(
-        desc_ring: DmaRegion,
-        ring_size: u16,
-        rx_profile: RxDescProfile,
-        buf_pool: Arc<RxBufPool>,
-    ) -> io::Result<Self> {
+    pub fn new(desc_ring: DmaRegion, ring_size: u16, rx_profile: RxDescProfile, buf_pool: Arc<RxBufPool>) -> io::Result<Self> {
         let required = Self::required_ring_bytes(ring_size)?;
-        if desc_ring.len() < required {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "RxRing DmaRegion too small: len={} < required={required}",
-                    desc_ring.len()
-                ),
-            ));
-        }
-        if !desc_ring.iova().is_multiple_of(RING_BASE_ALIGN as u64)
-            || !(desc_ring.as_ptr() as usize).is_multiple_of(RING_BASE_ALIGN)
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "RxRing base address and IOVA must be 128-byte aligned",
-            ));
-        }
-        // Zero all descriptors so every DD bit starts clear.
-        // SAFETY: `desc_ring` is exclusively owned and has at least `required` bytes.
-        unsafe {
-            ptr::write_bytes(desc_ring.as_mut_ptr(), 0, required);
-        }
-        let sw_slots = vec![u32::MAX; usize::from(ring_size)].into_boxed_slice();
+        validate_and_zero_ring_dma("RxRing", &desc_ring, required)?;
         Ok(Self {
-            desc_ring,
-            ring_size,
-            mask: ring_size - 1,
-            next_to_clean: 0,
-            next_to_use: 0,
-            posted: 0,
-            rx_profile,
-            sw_slots,
-            buf_pool,
-            scatter: ScatterAccum::default(),
-            stats: RxQueueStats::default(),
+            desc_ring, ring_size, mask: ring_size - 1, next_to_clean: 0, next_to_use: 0, posted: 0,
+            rx_profile, sw_slots: vec![u32::MAX; usize::from(ring_size)].into_boxed_slice(),
+            buf_pool, scatter: ScatterAccum::default(), stats: RxQueueStats::default(),
         })
     }
 
@@ -255,69 +166,20 @@ impl RxRing {
     fn desc_ptr(&self, idx: u16) -> *mut RxDesc {
         debug_assert!(idx < self.ring_size);
         // SAFETY: `desc_ring` is 128-byte aligned and covers `ring_size * 32` bytes.
-        unsafe {
-            self.desc_ring
-                .as_mut_ptr()
-                .cast::<RxDesc>()
-                .add(usize::from(idx))
-        }
+        unsafe { self.desc_ring.as_mut_ptr().cast::<RxDesc>().add(usize::from(idx)) }
     }
 
-    #[inline]
-    pub fn desc_ring_iova(&self) -> u64 {
-        self.desc_ring.iova()
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub fn ring_size(&self) -> u16 {
-        self.ring_size
-    }
-
-    /// Maximum descriptors simultaneously posted to hardware (`ring_size - 1`,
-    /// keeping 1 sentinel descriptor free so `HEAD != TAIL` when full).
-    #[inline]
-    pub fn max_posted(&self) -> u16 {
-        self.ring_size - 1
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub fn next_to_use(&self) -> u16 {
-        self.next_to_use
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub fn posted_count(&self) -> u16 {
-        self.posted
-    }
-
-    #[inline]
-    pub fn free_descs(&self) -> u16 {
-        self.max_posted() - self.posted
-    }
-
-    #[inline]
-    pub fn rx_profile(&self) -> RxDescProfile {
-        self.rx_profile
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub fn buf_pool(&self) -> &Arc<RxBufPool> {
-        &self.buf_pool
-    }
-
-    #[inline]
-    pub fn slot_ptr(&self, slot_idx: u32) -> *const u8 {
-        self.buf_pool.slot_ptr(slot_idx)
-    }
-
-    #[inline]
-    pub fn rx_frame_truesize(&self) -> u32 {
-        u32::from(self.buf_pool.slot_size())
-    }
+    #[inline] pub fn desc_ring_iova(&self) -> u64 { self.desc_ring.iova() }
+    #[cfg(test)] #[inline] pub fn ring_size(&self) -> u16 { self.ring_size }
+    #[inline] pub fn max_posted(&self) -> u16 { self.ring_size - 1 }
+    #[cfg(test)] #[inline] pub fn next_to_use(&self) -> u16 { self.next_to_use }
+    #[cfg(test)] #[inline] pub fn posted_count(&self) -> u16 { self.posted }
+    #[inline] pub fn free_descs(&self) -> u16 { self.max_posted() - self.posted }
+    #[inline] pub fn rx_profile(&self) -> RxDescProfile { self.rx_profile }
+    #[cfg(test)] #[inline] pub fn buf_pool(&self) -> &Arc<RxBufPool> { &self.buf_pool }
+    #[inline] pub fn slot_ptr(&self, slot_idx: u32) -> *const u8 { self.buf_pool.slot_ptr(slot_idx) }
+    #[inline] pub fn rx_frame_truesize(&self) -> u32 { u32::from(self.buf_pool.slot_size()) }
+    #[inline] pub fn rx_frames_outstanding(&self) -> usize { self.buf_pool.outstanding_frames() }
 
     #[inline]
     pub fn rx_frame_budget(&self) -> usize {
@@ -326,36 +188,18 @@ impl RxRing {
             .saturating_sub(RX_BURST_MAX)
     }
 
-    #[inline]
-    pub fn rx_frames_outstanding(&self) -> usize {
-        self.buf_pool.outstanding_frames()
-    }
-
-    /// Borrow the completed packet's bytes as a slice.
-    ///
     /// # Safety
-    /// For [`CompletedRx::Single`], `slot_idx` must still be exclusively owned
-    /// (neither promoted nor released).
+    /// For [`CompletedRx::Single`], `slot_idx` must remain exclusively owned.
     #[inline]
     pub unsafe fn completion_slice<'a>(&'a self, comp: &'a CompletedRx) -> &'a [u8] {
         match comp {
-            CompletedRx::Single { slot_idx, len, .. } => {
-                // SAFETY: caller owns `slot_idx` until promotion or release.
-                unsafe { self.buf_pool.slot_bytes(*slot_idx, usize::from(*len)) }
-            }
+            CompletedRx::Single { slot_idx, len, .. } => unsafe { self.buf_pool.slot_bytes(*slot_idx, usize::from(*len)) },
             CompletedRx::Scattered { data, .. } => data.as_slice(),
         }
     }
 
-    /// Refill up to `max` free RX descriptor slots from [`RxBufPool`], zeroing
-    /// `hdr_addr` (`DD = 0`) on every entry. Returns the count of newly posted
-    /// descriptors (caller is responsible for ringing `QRX_TAIL` after a
-    /// `Release` fence).
     fn refill_inner(&mut self, max: usize) -> usize {
         let target = usize::from(self.free_descs()).min(max);
-        if target == 0 {
-            return 0;
-        }
         let mut posted_now = 0usize;
         while posted_now < target {
             let Some(slot_idx) = self.buf_pool.try_alloc_slot() else {
@@ -364,11 +208,8 @@ impl RxRing {
             };
             let idx = self.next_to_use;
             let entry = RxDesc::read_entry(self.buf_pool.slot_iova(slot_idx));
-            let ptr = self.desc_ptr(idx);
             // SAFETY: `idx < ring_size` is currently software-owned (unposted).
-            unsafe {
-                ptr::write_volatile(ptr, entry);
-            }
+            unsafe { ptr::write_volatile(self.desc_ptr(idx), entry) };
             self.sw_slots[usize::from(idx)] = slot_idx;
             self.next_to_use = idx.wrapping_add(1) & self.mask;
             self.posted += 1;
@@ -377,48 +218,30 @@ impl RxRing {
         if posted_now > 0 {
             self.stats.reposted_descs += posted_now as u64;
         }
-        debug_assert_eq!(
-            self.next_to_use.wrapping_sub(self.next_to_clean) & self.mask,
-            self.posted
-        );
+        debug_assert_eq!(self.next_to_use.wrapping_sub(self.next_to_clean) & self.mask, self.posted);
         posted_now
     }
 
-    /// Pop free slots from [`RxBufPool`], populate RX Read descriptors (with
-    /// `hdr_addr = 0` so `DD` is cleared), issue `fence(Release)`, and write
-    /// `QRX_TAIL(queue_id)` if at least one descriptor was posted.
-    ///
-    /// Always leaves 1 sentinel descriptor free (`max_posted = ring_size - 1`).
-    pub fn refill_and_ring_doorbell<B: BarAccess>(&mut self, bar: &B, queue_id: u16) -> usize {
-        self.refill_max_and_ring_doorbell(bar, queue_id, usize::from(self.ring_size))
-    }
-
-    /// Bounded variant of [`Self::refill_and_ring_doorbell`] posting at most
-    /// `max` descriptors.
-    pub fn refill_max_and_ring_doorbell<B: BarAccess>(
-        &mut self,
-        bar: &B,
-        queue_id: u16,
-        max: usize,
-    ) -> usize {
+    #[inline(always)]
+    fn refill_and_ring_with(&mut self, max: usize, write_tail: impl FnOnce(u32)) -> usize {
         let posted = self.refill_inner(max);
         if posted > 0 {
             fence(Ordering::Release);
-            bar.write32(regs::qrx_tail(queue_id), u32::from(self.next_to_use));
+            write_tail(u32::from(self.next_to_use));
         }
         posted
     }
 
-    /// Batched hot-path refill: only refills and rings `QRX_TAIL(queue_id)` when
-    /// at least `batch_thresh` descriptors are free or fewer than `batch_thresh`
-    /// descriptors remain posted to hardware.
+    pub fn refill_and_ring_doorbell<B: BarAccess>(&mut self, bar: &B, queue_id: u16) -> usize {
+        self.refill_max_and_ring_doorbell(bar, queue_id, usize::from(self.ring_size))
+    }
+
+    pub fn refill_max_and_ring_doorbell<B: BarAccess>(&mut self, bar: &B, queue_id: u16, max: usize) -> usize {
+        self.refill_and_ring_with(max, |tail| bar.write32(regs::qrx_tail(queue_id), tail))
+    }
+
     #[inline]
-    pub fn maybe_refill_and_ring_doorbell<B: BarAccess>(
-        &mut self,
-        bar: &B,
-        queue_id: u16,
-        batch_thresh: u16,
-    ) -> usize {
+    pub fn maybe_refill_and_ring_doorbell<B: BarAccess>(&mut self, bar: &B, queue_id: u16, batch_thresh: u16) -> usize {
         if self.free_descs() >= batch_thresh || self.posted < batch_thresh {
             self.refill_and_ring_doorbell(bar, queue_id)
         } else {
@@ -426,54 +249,38 @@ impl RxRing {
         }
     }
 
-    /// Hot-path refill ringing a pre-validated raw `QRX_TAIL(q)` MMIO pointer
-    /// (from [`crate::regs::MmioBar::reg_ptr`]) with zero trait indirection.
-    ///
     /// # Safety
     /// `tail_reg` must point to a live, 4-byte-aligned `QRX_TAIL` MMIO register.
     #[inline]
     pub unsafe fn refill_and_ring_ptr(&mut self, tail_reg: NonNull<u32>) -> usize {
-        let posted = self.refill_inner(usize::from(self.ring_size));
-        if posted > 0 {
-            fence(Ordering::Release);
+        self.refill_and_ring_with(usize::from(self.ring_size), |tail| {
             // SAFETY: caller guarantees `tail_reg` is a valid MMIO doorbell register.
-            unsafe {
-                ptr::write_volatile(tail_reg.as_ptr(), u32::from(self.next_to_use).to_le());
-            }
-        }
-        posted
+            unsafe { ptr::write_volatile(tail_reg.as_ptr(), tail.to_le()) };
+        })
     }
 
-    /// Batched hot-path refill using a pre-validated raw `QRX_TAIL(q)` pointer.
-    ///
     /// # Safety
     /// `tail_reg` must point to a live, 4-byte-aligned `QRX_TAIL` MMIO register.
     #[inline]
-    pub unsafe fn maybe_refill_and_ring_ptr(
-        &mut self,
-        tail_reg: NonNull<u32>,
-        batch_thresh: u16,
-    ) -> usize {
+    pub unsafe fn maybe_refill_and_ring_ptr(&mut self, tail_reg: NonNull<u32>, batch_thresh: u16) -> usize {
         if self.free_descs() >= batch_thresh || self.posted < batch_thresh {
-            // SAFETY: forwarded to `refill_and_ring_ptr`.
             unsafe { self.refill_and_ring_ptr(tail_reg) }
         } else {
             0
         }
     }
 
-    /// Poll one completed packet from the RX descriptor ring.
-    ///
-    /// - **Fast path (`EOF == 1`, no active scatter chain)**: zero-copy
-    ///   [`CompletedRx::Single`].
-    /// - **Slow path (`EOF == 0` chain)**: accumulates segments up to
-    ///   [`MAX_PACKET_LEN`], immediately recycles every DMA slot to
-    ///   [`RxBufPool`], drops malformed/oversize/error chains cleanly without
-    ///   leaking slots, and emits [`CompletedRx::Scattered`] on final `EOF == 1`.
+    #[inline]
+    fn record_good_rx(&mut self, pkt_len: usize, meta: &RxCompletionMeta) {
+        self.stats.packets += 1;
+        self.stats.bytes += pkt_len as u64;
+        if meta.l3_ok { self.stats.csum_l3_good += 1; }
+        if meta.l4_checksum == RxChecksum::Good { self.stats.csum_l4_good += 1; }
+    }
+
     #[inline]
     pub fn poll_one(&mut self) -> Option<CompletedRx> {
         let slot_cap = usize::from(self.buf_pool.slot_size());
-
         while self.posted > 0 {
             let idx = self.next_to_clean;
             let ptr = self.desc_ptr(idx);
@@ -482,10 +289,7 @@ impl RxRing {
             if (u64::from_le(qw1) & RX_DESC_QW1_DD) == 0 {
                 return None;
             }
-            // Acquire fence ensures QW0/QW2/QW3 and DMA payload reads observe
-            // everything hardware wrote before setting `DD = 1`.
             fence(Ordering::Acquire);
-
             // SAFETY: hardware has handed ownership of descriptor `idx` back.
             let desc = unsafe {
                 RxDesc {
@@ -497,7 +301,6 @@ impl RxRing {
                     ],
                 }
             };
-
             let slot_idx = self.sw_slots[usize::from(idx)];
             debug_assert_ne!(slot_idx, u32::MAX, "cleaning unposted RX descriptor {idx}");
             self.sw_slots[usize::from(idx)] = u32::MAX;
@@ -514,19 +317,8 @@ impl RxRing {
                     self.buf_pool.release_slot(slot_idx);
                     continue;
                 }
-                self.stats.packets += 1;
-                self.stats.bytes += pkt_len as u64;
-                if meta.l3_ok {
-                    self.stats.csum_l3_good += 1;
-                }
-                if meta.l4_checksum == RxChecksum::Good {
-                    self.stats.csum_l4_good += 1;
-                }
-                return Some(CompletedRx::Single {
-                    slot_idx,
-                    len: meta.pkt_len,
-                    meta,
-                });
+                self.record_good_rx(pkt_len, &meta);
+                return Some(CompletedRx::Single { slot_idx, len: meta.pkt_len, meta });
             }
 
             // Slow multi-segment scatter chain (`EOF == 0` or continuing chain).
@@ -542,13 +334,11 @@ impl RxRing {
                 if self.scatter.buf.len().saturating_add(seg_len) > MAX_PACKET_LEN {
                     self.scatter.failed = true;
                 } else if seg_len > 0 {
-                    // SAFETY: hardware completed DMA write into `slot_idx` and
-                    // we release it immediately after copying.
+                    // SAFETY: hardware completed DMA write into `slot_idx`; released right after.
                     let seg = unsafe { self.buf_pool.slot_bytes(slot_idx, seg_len) };
                     self.scatter.buf.extend_from_slice(seg);
                 }
             }
-            // Recycle EVERY scatter DMA slot immediately so no chain can pin or leak slots.
             self.buf_pool.release_slot(slot_idx);
 
             if meta.eof {
@@ -562,41 +352,24 @@ impl RxRing {
                 }
                 let data = std::mem::take(&mut self.scatter.buf);
                 meta.pkt_len = data.len() as u16;
-                self.stats.packets += 1;
                 self.stats.multiseg_packets += 1;
-                self.stats.bytes += data.len() as u64;
-                if meta.l3_ok {
-                    self.stats.csum_l3_good += 1;
-                }
-                if meta.l4_checksum == RxChecksum::Good {
-                    self.stats.csum_l4_good += 1;
-                }
+                self.record_good_rx(data.len(), &meta);
                 return Some(CompletedRx::Scattered { data, meta });
             }
         }
         None
     }
 
-    /// Promote a [`CompletedRx`] into an owned [`RxFrame`]:
-    /// - [`CompletedRx::Single`] -> zero-copy [`RxFrame`] via [`IAVF_RX_FRAME_VTABLE`];
-    /// - [`CompletedRx::Scattered`] -> zero-copy [`RxFrame::from_vec`] over reassembled bytes.
-    ///
     /// # Safety
-    /// `comp` must come directly from [`Self::poll_one`] and not have been
-    /// released or promoted previously.
+    /// `comp` must come from [`Self::poll_one`] and not have been released or promoted.
     #[inline]
     pub unsafe fn promote_to_rx_frame(&self, comp: CompletedRx) -> RxFrame {
         match comp {
-            CompletedRx::Single { slot_idx, len, .. } => {
-                // SAFETY: caller transfers exclusive ownership of `slot_idx`.
-                unsafe { self.buf_pool.into_rx_frame(slot_idx, u32::from(len)) }
-            }
+            CompletedRx::Single { slot_idx, len, .. } => unsafe { self.buf_pool.into_rx_frame(slot_idx, u32::from(len)) },
             CompletedRx::Scattered { data, .. } => RxFrame::from_vec(data),
         }
     }
 
-    /// Release a synchronously consumed [`CompletedRx`] without creating an
-    /// [`RxFrame`].
     #[inline]
     pub fn release_completion(&self, comp: CompletedRx) {
         if let CompletedRx::Single { slot_idx, .. } = comp {
@@ -604,24 +377,16 @@ impl RxRing {
         }
     }
 
-    /// Inspect posted `(slot_idx, RxDesc)` at ring index `idx` (for offline
-    /// tests and software-loopback harnesses).
     #[cfg(test)]
     pub fn posted_desc_at(&self, idx: u16) -> (u32, RxDesc) {
         let idx = idx & self.mask;
-        // SAFETY: `idx < ring_size`.
         let desc = unsafe { ptr::read_volatile(self.desc_ptr(idx)) };
         (self.sw_slots[usize::from(idx)], desc)
     }
 
-    /// Write a simulated hardware RX writeback descriptor at ring index `idx`
-    /// with a `Release` fence (for offline tests and software-loopback harnesses).
     #[cfg(test)]
     pub fn write_simulated_wb(&self, idx: u16, wb: RxDesc) {
-        let idx = idx & self.mask;
-        let ptr = self.desc_ptr(idx);
-        // Write QW0, QW2, QW3 before QW1 (which contains DD bit 0) just as HW does.
-        // SAFETY: `idx < ring_size`.
+        let ptr = self.desc_ptr(idx & self.mask);
         unsafe {
             ptr::write_volatile(&raw mut (*ptr).qw[0], wb.qw[0]);
             ptr::write_volatile(&raw mut (*ptr).qw[2], wb.qw[2]);
@@ -634,8 +399,6 @@ impl RxRing {
 
 impl Drop for RxRing {
     fn drop(&mut self) {
-        // Recycle all still-posted DMA slots back to `RxBufPool` so dropping a
-        // ring never leaks buffers.
         while self.posted > 0 {
             let idx = self.next_to_clean;
             let slot_idx = self.sw_slots[usize::from(idx)];
@@ -649,28 +412,18 @@ impl Drop for RxRing {
     }
 }
 
-// ============================================================================
-// 3. Pre-Registered DMA TX Chunk Slab (`IavfChunkPool` / `IavfChunkSource`)
-// ============================================================================
+// --- 3. Pre-Registered DMA TX Chunk Slab (`IavfChunkPool`) ---
 
-/// Static vtable identifying DMA-mapped transmit chunks from [`IavfChunkPool`].
 pub static IAVF_TX_CHUNK_VTABLE: TxChunkSlabVtable<DmaRegion> = TxChunkSlabVtable::new();
-
-/// In-flight DMA reference pinning one chunk in [`IavfChunkPool`].
 pub type IavfChunkDmaRef = TxChunkDmaRef<DmaRegion>;
 
-/// Shared handle to a pre-registered VFIO DMA transmit chunk slab (default
-/// 64 KiB chunks × 256 = 16 MiB/queue), backed by [`TxChunkSlab<DmaRegion>`].
 #[derive(Clone, Debug)]
 pub struct IavfChunkPool(TxChunkSlab<DmaRegion>);
 
 impl Deref for IavfChunkPool {
     type Target = TxChunkSlab<DmaRegion>;
-
     #[inline]
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
+    fn deref(&self) -> &Self::Target { &self.0 }
 }
 
 impl IavfChunkPool {
@@ -678,59 +431,29 @@ impl IavfChunkPool {
         TxChunkSlab::<DmaRegion>::required_bytes(chunk_count, chunk_size)
     }
 
-    pub fn from_dma_region(
-        dma: DmaRegion,
-        chunk_count: u32,
-        chunk_size: usize,
-    ) -> io::Result<Self> {
-        Ok(Self(TxChunkSlab::from_memory(
-            dma,
-            chunk_count,
-            chunk_size,
-            &IAVF_TX_CHUNK_VTABLE,
-        )?))
+    pub fn from_dma_region(dma: DmaRegion, chunk_count: u32, chunk_size: usize) -> io::Result<Self> {
+        Ok(Self(TxChunkSlab::from_memory(dma, chunk_count, chunk_size, &IAVF_TX_CHUNK_VTABLE)?))
     }
 
     #[cfg(test)]
-    pub fn allocate_unmapped(
-        chunk_count: u32,
-        chunk_size: usize,
-        policy: HugepagePolicy,
-        allocator: &IovaAllocator,
-    ) -> io::Result<Self> {
-        let bytes = Self::required_bytes(chunk_count, chunk_size)?;
-        let dma = DmaRegion::allocate_unmapped(bytes, policy, allocator)?;
+    pub fn allocate_unmapped(chunk_count: u32, chunk_size: usize, policy: HugepagePolicy, alloc: &IovaAllocator) -> io::Result<Self> {
+        let dma = DmaRegion::allocate_unmapped(Self::required_bytes(chunk_count, chunk_size)?, policy, alloc)?;
         Self::from_dma_region(dma, chunk_count, chunk_size)
     }
 
-    #[cfg(test)]
-    #[inline]
-    pub fn dma(&self) -> &DmaRegion {
-        self.0.memory()
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub fn iova_for_chunk(&self, chunk_id: u32, offset: usize) -> Option<u64> {
-        self.0.dma_addr_for_chunk(chunk_id, offset)
-    }
+    #[cfg(test)] #[inline] pub fn dma(&self) -> &DmaRegion { self.0.memory() }
+    #[cfg(test)] #[inline] pub fn iova_for_chunk(&self, chunk_id: u32, offset: usize) -> Option<u64> { self.0.dma_addr_for_chunk(chunk_id, offset) }
 }
 
-// ============================================================================
-// 4. Pre-Registered DMA TX Bounce Pool (`TxBouncePool` & `InPlaceBounceSlot`)
-// ============================================================================
+// --- 4. Pre-Registered DMA TX Bounce Pool (`TxBouncePool` & `InPlaceBounceSlot`) ---
 
-/// Pre-registered DMA bounce pool backed by [`TxBounceSlab<DmaRegion>`].
 #[derive(Clone, Debug)]
 pub struct TxBouncePool(TxBounceSlab<DmaRegion>);
 
 impl Deref for TxBouncePool {
     type Target = TxBounceSlab<DmaRegion>;
-
     #[inline]
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
+    fn deref(&self) -> &Self::Target { &self.0 }
 }
 
 impl TxBouncePool {
@@ -741,11 +464,7 @@ impl TxBouncePool {
             Some(v) => v,
             None => MIN_TX_BOUNCE_BUF_SIZE,
         };
-        if aligned < MIN_TX_BOUNCE_BUF_SIZE {
-            MIN_TX_BOUNCE_BUF_SIZE
-        } else {
-            aligned
-        }
+        if aligned < MIN_TX_BOUNCE_BUF_SIZE { MIN_TX_BOUNCE_BUF_SIZE } else { aligned }
     }
 
     pub fn required_bytes(buf_count: u32, buf_size: usize) -> io::Result<usize> {
@@ -757,57 +476,23 @@ impl TxBouncePool {
     }
 
     #[cfg(test)]
-    pub fn allocate_unmapped(
-        buf_count: u32,
-        buf_size: usize,
-        policy: HugepagePolicy,
-        allocator: &IovaAllocator,
-    ) -> io::Result<Self> {
-        let bytes = Self::required_bytes(buf_count, buf_size)?;
-        let dma = DmaRegion::allocate_unmapped(bytes, policy, allocator)?;
+    pub fn allocate_unmapped(buf_count: u32, buf_size: usize, policy: HugepagePolicy, alloc: &IovaAllocator) -> io::Result<Self> {
+        let dma = DmaRegion::allocate_unmapped(Self::required_bytes(buf_count, buf_size)?, policy, alloc)?;
         Self::from_dma_region(dma, buf_count, buf_size)
     }
 
-    #[cfg(test)]
-    #[inline]
-    pub fn dma(&self) -> &DmaRegion {
-        self.0.memory()
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub fn same_pool(&self, other: &Self) -> bool {
-        self.0.same_slab(&other.0)
-    }
-
-    #[inline]
-    pub fn slot_iova(&self, slot_idx: u32) -> u64 {
-        self.0.slot_dma_addr(slot_idx)
-    }
-
-    #[inline]
-    pub fn copy_in(&self, bytes: &[u8]) -> Option<u32> {
-        self.0.copy_in_slot(bytes)
-    }
+    #[cfg(test)] #[inline] pub fn dma(&self) -> &DmaRegion { self.0.memory() }
+    #[cfg(test)] #[inline] pub fn same_pool(&self, other: &Self) -> bool { self.0.same_slab(&other.0) }
+    #[inline] pub fn slot_iova(&self, slot_idx: u32) -> u64 { self.0.slot_dma_addr(slot_idx) }
+    #[inline] pub fn copy_in(&self, bytes: &[u8]) -> Option<u32> { self.0.copy_in_slot(bytes) }
 
     #[cfg(test)]
     #[inline]
     pub fn acquire_in_place_slot(&self) -> Option<InPlaceBounceSlot<'_>> {
-        let slot_idx = self.try_alloc_slot()?;
-        Some(InPlaceBounceSlot {
-            pool: self,
-            slot_idx,
-            consumed: false,
-        })
+        Some(InPlaceBounceSlot { pool: self, slot_idx: self.try_alloc_slot()?, consumed: false })
     }
 }
 
-/// RAII handle to an exclusively acquired pre-mapped DMA bounce slot.
-///
-/// Write packet bytes directly via [`Self::as_mut_slice`], then transfer to
-/// [`TxRing::submit_in_place_scalar`] or [`Self::into_slot_idx`]. If dropped
-/// unconsumed (e.g., on ring-full backpressure), the slot is returned to
-/// [`TxBouncePool`] automatically.
 #[cfg(test)]
 pub struct InPlaceBounceSlot<'a> {
     pool: &'a TxBouncePool,
@@ -817,23 +502,14 @@ pub struct InPlaceBounceSlot<'a> {
 
 #[cfg(test)]
 impl<'a> InPlaceBounceSlot<'a> {
-    #[inline]
-    pub fn slot_idx(&self) -> u32 {
-        self.slot_idx
-    }
+    #[inline] pub fn slot_idx(&self) -> u32 { self.slot_idx }
 
     #[inline]
     pub fn as_mut_slice_len(&mut self, len: usize) -> &mut [u8] {
-        assert!(
-            len <= self.pool.buf_size(),
-            "in-place slice exceeds slot capacity"
-        );
-        // SAFETY: `self` exclusively owns `self.slot_idx`.
+        assert!(len <= self.pool.buf_size(), "in-place slice exceeds slot capacity");
         unsafe { self.pool.slot_bytes_mut(self.slot_idx, len) }
     }
 
-    /// Transfer raw ownership of `slot_idx` to the caller (disabling automatic
-    /// drop release).
     #[inline]
     pub fn into_slot_idx(mut self) -> u32 {
         self.consumed = true;
@@ -844,56 +520,37 @@ impl<'a> InPlaceBounceSlot<'a> {
 #[cfg(test)]
 impl Drop for InPlaceBounceSlot<'_> {
     fn drop(&mut self) {
-        if !self.consumed {
-            self.pool.release_slot(self.slot_idx);
-        }
+        if !self.consumed { self.pool.release_slot(self.slot_idx); }
     }
 }
 
-// ============================================================================
-// 5. 16-Byte TX Descriptor Ring (`TxRing`)
-// ============================================================================
+// --- 5. 16-Byte TX Descriptor Ring (`TxRing`) ---
 
-/// Error returned by [`TxRing`] submission methods (certifies nothing was
-/// submitted into the hardware ring).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TxSubmitError {
-    /// TX descriptor ring or bounce/chunk pool lacks room right now (`WouldBlock`).
     RingFull,
-    /// Packet requires more than [`IAVF_TX_MAX_DATA_SEGS`] (8) data descriptors
-    /// after splitting slices to `<= IAVF_TX_SPLIT_STRIDE` (`16_320` B).
     TooManySegments,
-    /// Invalid length, foreign/unregistered chunk, unsupported `TxPart::Shared`,
-    /// or out-of-range TSO parameters.
     InvalidInput,
 }
 
 impl fmt::Display for TxSubmitError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::RingFull => f.write_str("TX ring or DMA pool full (WouldBlock)"),
-            Self::TooManySegments => {
-                f.write_str("TX packet exceeds hardware 8-data-descriptor limit")
-            }
-            Self::InvalidInput => f.write_str("invalid TX packet or offload parameters"),
-        }
+        f.write_str(match self {
+            Self::RingFull => "TX ring or DMA pool full (WouldBlock)",
+            Self::TooManySegments => "TX packet exceeds hardware 8-data-descriptor limit",
+            Self::InvalidInput => "invalid TX packet or offload parameters",
+        })
     }
 }
 
 impl std::error::Error for TxSubmitError {}
 
-/// Per-descriptor ownership retention released in FIFO order when hardware
-/// writes `TX_DESC_DTYPE_DONE` (`0xF`) on the next `RS` descriptor.
 #[derive(Debug, Default)]
 pub enum TxHold {
-    /// No buffer owned by this descriptor (e.g., TSO Context or non-final split desc).
     #[default]
     None,
-    /// Pre-mapped TX bounce slot index to return to [`TxBouncePool`].
     Bounce(u32),
-    /// DMA refcount pin on a slice of a chunk in [`IavfChunkPool`].
     ChunkRef(IavfChunkDmaRef),
-    /// Owned [`TxChunk`] held until hardware completes transmission.
     Chunk(TxChunk),
 }
 
@@ -916,9 +573,6 @@ const fn data_descs_for_len(len: usize) -> usize {
     len.div_ceil(IAVF_TX_SPLIT_STRIDE)
 }
 
-/// 16-byte Intel IAVF TX descriptor ring with automatic `<= 16_320 B` chunk
-/// splitting, hardware CSUM/TSO submission, batched `RS` signaling, and
-/// `DESC_DONE (0xF)` FIFO reclamation (`TxCompletion::Counter`).
 pub struct TxRing {
     desc_ring: DmaRegion,
     ring_size: u16,
@@ -939,92 +593,31 @@ pub struct TxRing {
     pub stats: TxQueueStats,
 }
 
-// SAFETY: `TxRing` is owned exclusively by one TX queue thread; all owned
-// resources (`DmaRegion`, `Arc<TxBouncePool>`, `Arc<IavfChunkPool>`, `TxHold`)
-// are `Send`.
+// SAFETY: `TxRing` is owned by one TX queue thread; all owned fields are `Send`.
 unsafe impl Send for TxRing {}
 
 impl TxRing {
-    /// Required byte length for a `TxRing` of `ring_size` 16-byte descriptors.
     pub fn required_ring_bytes(ring_size: u16) -> io::Result<usize> {
-        if !ring_size.is_power_of_two() || !(MIN_RING_DESC..=MAX_RING_DESC).contains(&ring_size) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "TxRing size must be a power of two in 64..=4096",
-            ));
-        }
-        Ok(usize::from(ring_size) * TX_DESC_SIZE)
+        ring_required_bytes("TxRing", ring_size, TX_DESC_SIZE)
     }
 
-    /// Construct a new [`TxRing`] with default `rs_thresh = 32`.
-    pub fn new(
-        desc_ring: DmaRegion,
-        ring_size: u16,
-        bounce_pool: Arc<TxBouncePool>,
-        chunk_pool: Arc<IavfChunkPool>,
-    ) -> io::Result<Self> {
-        Self::with_rs_thresh(
-            desc_ring,
-            ring_size,
-            DEFAULT_TX_RS_THRESH,
-            bounce_pool,
-            chunk_pool,
-        )
+    pub fn new(desc_ring: DmaRegion, ring_size: u16, bounce_pool: Arc<TxBouncePool>, chunk_pool: Arc<IavfChunkPool>) -> io::Result<Self> {
+        Self::with_rs_thresh(desc_ring, ring_size, DEFAULT_TX_RS_THRESH, bounce_pool, chunk_pool)
     }
 
-    /// Construct a new [`TxRing`] with an explicit `rs_thresh` (clamped into
-    /// `1..=ring_size / 2`).
     pub fn with_rs_thresh(
-        desc_ring: DmaRegion,
-        ring_size: u16,
-        rs_thresh: u16,
-        bounce_pool: Arc<TxBouncePool>,
-        chunk_pool: Arc<IavfChunkPool>,
+        desc_ring: DmaRegion, ring_size: u16, rs_thresh: u16,
+        bounce_pool: Arc<TxBouncePool>, chunk_pool: Arc<IavfChunkPool>,
     ) -> io::Result<Self> {
         let required = Self::required_ring_bytes(ring_size)?;
-        if desc_ring.len() < required {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "TxRing DmaRegion too small: len={} < required={required}",
-                    desc_ring.len()
-                ),
-            ));
-        }
-        if !desc_ring.iova().is_multiple_of(RING_BASE_ALIGN as u64)
-            || !(desc_ring.as_ptr() as usize).is_multiple_of(RING_BASE_ALIGN)
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "TxRing base address and IOVA must be 128-byte aligned",
-            ));
-        }
-        // SAFETY: `desc_ring` is exclusively owned and has at least `required` bytes.
-        unsafe {
-            ptr::write_bytes(desc_ring.as_mut_ptr(), 0, required);
-        }
-        let rs_thresh = rs_thresh.clamp(1, (ring_size / 2).max(1));
-        let sw_ring = (0..usize::from(ring_size))
-            .map(|_| TxSlotMeta::default())
-            .collect();
+        validate_and_zero_ring_dma("TxRing", &desc_ring, required)?;
+        let sw_ring = (0..usize::from(ring_size)).map(|_| TxSlotMeta::default()).collect();
         Ok(Self {
-            desc_ring,
-            ring_size,
-            mask: ring_size - 1,
-            next_to_use: 0,
-            next_to_clean: 0,
-            in_flight_descs: 0,
-            rs_thresh,
-            rs_pending: 0,
-            last_eop_idx: None,
-            pending_packets: 0,
-            submissions_posted: 0,
-            submissions_completed: 0,
-            sw_ring,
-            rs_sentinels: VecDeque::with_capacity(usize::from(ring_size)),
-            bounce_pool,
-            chunk_pool,
-            stats: TxQueueStats::default(),
+            desc_ring, ring_size, mask: ring_size - 1, next_to_use: 0, next_to_clean: 0,
+            in_flight_descs: 0, rs_thresh: rs_thresh.clamp(1, (ring_size / 2).max(1)),
+            rs_pending: 0, last_eop_idx: None, pending_packets: 0, submissions_posted: 0,
+            submissions_completed: 0, sw_ring, rs_sentinels: VecDeque::with_capacity(usize::from(ring_size)),
+            bounce_pool, chunk_pool, stats: TxQueueStats::default(),
         })
     }
 
@@ -1032,90 +625,27 @@ impl TxRing {
     fn desc_ptr(&self, idx: u16) -> *mut TxDesc {
         debug_assert!(idx < self.ring_size);
         // SAFETY: `desc_ring` is 128-byte aligned and covers `ring_size * 16` bytes.
-        unsafe {
-            self.desc_ring
-                .as_mut_ptr()
-                .cast::<TxDesc>()
-                .add(usize::from(idx))
-        }
+        unsafe { self.desc_ring.as_mut_ptr().cast::<TxDesc>().add(usize::from(idx)) }
     }
 
-    #[inline]
-    pub fn desc_ring_iova(&self) -> u64 {
-        self.desc_ring.iova()
-    }
+    #[inline] pub fn desc_ring_iova(&self) -> u64 { self.desc_ring.iova() }
+    #[cfg(test)] #[inline] pub fn ring_size(&self) -> u16 { self.ring_size }
+    #[inline] pub fn max_in_flight(&self) -> u16 { self.ring_size - 1 }
+    #[cfg(test)] #[inline] pub fn next_to_use(&self) -> u16 { self.next_to_use }
+    #[cfg(test)] #[inline] pub fn in_flight_descs(&self) -> u16 { self.in_flight_descs }
+    #[inline] pub fn free_descs(&self) -> usize { usize::from(self.max_in_flight() - self.in_flight_descs) }
+    #[inline] pub fn pending_packets(&self) -> usize { self.pending_packets }
+    #[cfg(test)] #[inline] pub fn submissions_posted(&self) -> u64 { self.submissions_posted }
+    #[inline] pub fn submissions_completed(&self) -> u64 { self.submissions_completed }
+    #[cfg(test)] #[inline] pub fn in_flight_submissions(&self) -> u64 { self.submissions_posted - self.submissions_completed }
+    #[inline] pub fn bounce_pool(&self) -> &Arc<TxBouncePool> { &self.bounce_pool }
+    #[inline] pub fn chunk_pool(&self) -> &Arc<IavfChunkPool> { &self.chunk_pool }
 
-    #[cfg(test)]
-    #[inline]
-    pub fn ring_size(&self) -> u16 {
-        self.ring_size
-    }
-
-    /// Maximum simultaneously in-flight descriptors (`ring_size - 1`, leaving
-    /// 1 sentinel descriptor so `HEAD != TAIL` when full).
-    #[inline]
-    pub fn max_in_flight(&self) -> u16 {
-        self.ring_size - 1
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub fn next_to_use(&self) -> u16 {
-        self.next_to_use
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub fn in_flight_descs(&self) -> u16 {
-        self.in_flight_descs
-    }
-
-    #[inline]
-    pub fn free_descs(&self) -> usize {
-        usize::from(self.max_in_flight() - self.in_flight_descs)
-    }
-
-    #[inline]
-    pub fn pending_packets(&self) -> usize {
-        self.pending_packets
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub fn submissions_posted(&self) -> u64 {
-        self.submissions_posted
-    }
-
-    #[inline]
-    pub fn submissions_completed(&self) -> u64 {
-        self.submissions_completed
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub fn in_flight_submissions(&self) -> u64 {
-        self.submissions_posted - self.submissions_completed
-    }
-
-    #[inline]
-    pub fn bounce_pool(&self) -> &Arc<TxBouncePool> {
-        &self.bounce_pool
-    }
-
-    #[inline]
-    pub fn chunk_pool(&self) -> &Arc<IavfChunkPool> {
-        &self.chunk_pool
-    }
-
-    /// Push one raw descriptor and its retention metadata at `next_to_use`.
     #[inline]
     fn push_desc(&mut self, desc: TxDesc, hold: TxHold, is_eop: bool) -> u16 {
         let idx = self.next_to_use;
-        let ptr = self.desc_ptr(idx);
         // SAFETY: caller verified `free_descs()` before pushing.
-        unsafe {
-            ptr::write_volatile(ptr, desc);
-        }
+        unsafe { ptr::write_volatile(self.desc_ptr(idx), desc) };
         let slot = &mut self.sw_ring[usize::from(idx)];
         debug_assert!(matches!(slot.hold, TxHold::None) && !slot.is_eop);
         slot.hold = hold;
@@ -1125,18 +655,11 @@ impl TxRing {
         idx
     }
 
-    /// Account for a completed packet submission spanning `descs_used`
-    /// descriptors ending at `eop_idx`, recording an `RsSentinel` when
-    /// `set_rs` was set on the EOP descriptor.
     #[inline]
     fn finish_packet_submission(&mut self, eop_idx: u16, descs_used: u16, set_rs: bool) {
         self.rs_pending += descs_used;
         if set_rs {
-            self.rs_sentinels.push_back(RsSentinel {
-                desc_idx: eop_idx,
-                desc_count: self.rs_pending,
-                confirmed_done: false,
-            });
+            self.rs_sentinels.push_back(RsSentinel { desc_idx: eop_idx, desc_count: self.rs_pending, confirmed_done: false });
             self.rs_pending = 0;
             self.last_eop_idx = None;
         } else {
@@ -1145,163 +668,133 @@ impl TxRing {
         self.submissions_posted += 1;
         self.pending_packets += 1;
         self.stats.packets += 1;
-        debug_assert_eq!(
-            self.next_to_use.wrapping_sub(self.next_to_clean) & self.mask,
-            self.in_flight_descs
-        );
+        debug_assert_eq!(self.next_to_use.wrapping_sub(self.next_to_clean) & self.mask, self.in_flight_descs);
     }
 
-    /// Write a DMA buffer range `(base_iova, len)` auto-split into `<= 16_320 B`
-    /// Data descriptors. Attaches `hold` to the last descriptor of this range;
-    /// if `eop_fields` is `Some((cmd, offset_bits, l2_tag1))`, applies them to
-    /// that last descriptor and marks `is_eop = true`. Returns the index of the
-    /// final descriptor written.
-    fn push_split_range(
-        &mut self,
-        base_iova: u64,
-        len: usize,
-        hold: TxHold,
-        eop_fields: Option<(u64, u64, u16)>,
-    ) -> u16 {
-        let mut off = 0usize;
-        let mut hold = Some(hold);
-        loop {
-            let rem = len - off;
-            let seg = rem.min(IAVF_TX_SPLIT_STRIDE);
-            let is_last = off + seg == len;
-            let iova = base_iova + off as u64;
-            let desc = if is_last {
-                if let Some((cmd, offset_bits, l2_tag1)) = eop_fields {
-                    TxDesc::data(iova, seg as u16, cmd, offset_bits, l2_tag1)
-                } else {
-                    TxDesc::data_segment(iova, seg as u16)
-                }
-            } else {
-                TxDesc::data_segment(iova, seg as u16)
-            };
-            let desc_hold = if is_last {
-                hold.take().unwrap_or(TxHold::None)
-            } else {
-                TxHold::None
-            };
-            let idx = self.push_desc(desc, desc_hold, is_last && eop_fields.is_some());
-            off += seg;
-            if is_last {
-                return idx;
-            }
-        }
+    #[inline]
+    fn scalar_eop(&self, descs_used: usize, offload: TxOffload) -> (bool, (u64, u64, u16)) {
+        let set_rs = (usize::from(self.rs_pending) + descs_used) >= usize::from(self.rs_thresh);
+        let cmd = TX_DESC_CMD_EOP | TX_DESC_CMD_ICRC | offload.cmd_bits() | if set_rs { TX_DESC_CMD_RS } else { 0 };
+        (set_rs, (cmd, offload.offset_bits(), offload.l2_tag1))
     }
 
-    /// Submit a scalar packet already stored in `bounce_slot` (`len` bytes).
-    ///
-    /// Automatically zero-pads packets shorter than [`IAVF_TX_MIN_PKT_LEN`]
-    /// (`17` B) in place inside the bounce slot.
-    ///
-    /// Ownership: on `Ok(())`, ownership of `bounce_slot` transfers to
-    /// [`TxRing`] until reclaimed; on `Err(_)`, ownership remains with the
-    /// caller and nothing was submitted.
-    pub fn submit_bounce_scalar(
-        &mut self,
-        bounce_slot: u32,
-        len: usize,
-        offload: TxOffload,
-    ) -> Result<(), TxSubmitError> {
-        let buf_cap = self.bounce_pool.buf_size();
-        if bounce_slot >= self.bounce_pool.buf_count() || len == 0 || len > buf_cap {
-            return Err(TxSubmitError::InvalidInput);
-        }
-        let wire_len = len.max(IAVF_TX_MIN_PKT_LEN);
-        if wire_len > buf_cap {
-            return Err(TxSubmitError::InvalidInput);
-        }
-        let descs_needed = data_descs_for_len(wire_len);
-        if descs_needed > IAVF_TX_MAX_DATA_SEGS {
+    #[inline]
+    fn tso_eop(&self, descs_used: usize, tso: TsoParams) -> (bool, (u64, u64, u16)) {
+        let set_rs = (usize::from(self.rs_pending) + descs_used) >= usize::from(self.rs_thresh);
+        let cmd = TX_DESC_CMD_EOP | TX_DESC_CMD_ICRC | TX_DESC_CMD_IIPT_IPV4_CSUM | TX_DESC_CMD_L4T_TCP
+            | if tso.l2_tag1 != 0 { TX_DESC_CMD_IL2TAG1 } else { 0 }
+            | if set_rs { TX_DESC_CMD_RS } else { 0 };
+        (set_rs, (cmd, tso.offset_bits(), tso.l2_tag1))
+    }
+
+    #[inline]
+    fn check_desc_budget(&mut self, data_descs: usize, total_ring_descs: usize) -> Result<(), TxSubmitError> {
+        if data_descs > IAVF_TX_MAX_DATA_SEGS {
             return Err(TxSubmitError::TooManySegments);
         }
-        if descs_needed > self.free_descs() {
+        if total_ring_descs > self.free_descs() {
             self.stats.tx_nombuf += 1;
             return Err(TxSubmitError::RingFull);
         }
-        if len < IAVF_TX_MIN_PKT_LEN {
-            // SAFETY: caller transferred exclusive ownership of `bounce_slot`
-            // and `IAVF_TX_MIN_PKT_LEN <= buf_cap`.
-            let pad = unsafe {
-                slice::from_raw_parts_mut(
-                    self.bounce_pool.slot_mut_ptr(bounce_slot).add(len),
-                    IAVF_TX_MIN_PKT_LEN - len,
-                )
-            };
-            pad.fill(0);
-        }
-
-        let set_rs = (usize::from(self.rs_pending) + descs_needed) >= usize::from(self.rs_thresh);
-        let mut cmd = TX_DESC_CMD_EOP | TX_DESC_CMD_ICRC | offload.cmd_bits();
-        if set_rs {
-            cmd |= TX_DESC_CMD_RS;
-        }
-        let base_iova = self.bounce_pool.slot_iova(bounce_slot);
-        let eop_idx = self.push_split_range(
-            base_iova,
-            wire_len,
-            TxHold::Bounce(bounce_slot),
-            Some((cmd, offload.offset_bits(), offload.l2_tag1)),
-        );
-        self.finish_packet_submission(eop_idx, descs_needed as u16, set_rs);
-        self.stats.bounce_packets += 1;
         Ok(())
     }
 
-    /// Submit an [`InPlaceBounceSlot`] acquired from this ring's
-    /// [`TxBouncePool`]. On error, the slot is automatically released on drop.
+    #[inline]
+    fn check_bounce_len(&mut self, len: usize) -> Result<(usize, usize), TxSubmitError> {
+        let buf_cap = self.bounce_pool.buf_size();
+        let wire_len = len.max(IAVF_TX_MIN_PKT_LEN);
+        if len == 0 || wire_len > buf_cap {
+            return Err(TxSubmitError::InvalidInput);
+        }
+        let descs = data_descs_for_len(wire_len);
+        self.check_desc_budget(descs, descs)?;
+        Ok((wire_len, descs))
+    }
+
+    #[inline]
+    fn commit_bounce_slot(&mut self, slot_idx: u32, len: usize, wire_len: usize, descs: usize, offload: TxOffload) {
+        if len < IAVF_TX_MIN_PKT_LEN {
+            // SAFETY: caller transferred exclusive ownership of `slot_idx` and `IAVF_TX_MIN_PKT_LEN <= buf_cap`.
+            unsafe { slice::from_raw_parts_mut(self.bounce_pool.slot_mut_ptr(slot_idx).add(len), IAVF_TX_MIN_PKT_LEN - len) }
+                .fill(0);
+        }
+        let (set_rs, eop_fields) = self.scalar_eop(descs, offload);
+        let eop_idx = self.push_split_range(self.bounce_pool.slot_iova(slot_idx), wire_len, TxHold::Bounce(slot_idx), Some(eop_fields));
+        self.finish_packet_submission(eop_idx, descs as u16, set_rs);
+        self.stats.bounce_packets += 1;
+    }
+
+    fn validate_chunk_parts(&self, header_len: usize, chunk_parts: &[TxPart<'_>]) -> Result<(usize, usize, usize), TxSubmitError> {
+        let (mut data_descs, mut payload_len, mut non_empty) = (data_descs_for_len(header_len), 0usize, 0usize);
+        for part in chunk_parts {
+            if part.is_empty() { continue; }
+            let TxPart::Chunk(cs) = part else { return Err(TxSubmitError::InvalidInput); };
+            self.chunk_pool.validate_chunk_slice(cs.chunk(), cs.offset(), cs.len()).ok_or(TxSubmitError::InvalidInput)?;
+            data_descs += data_descs_for_len(cs.len());
+            payload_len = payload_len.checked_add(cs.len()).ok_or(TxSubmitError::InvalidInput)?;
+            non_empty += 1;
+        }
+        Ok((data_descs, payload_len, non_empty))
+    }
+
+    fn push_chunk_parts(&mut self, chunk_parts: &[TxPart<'_>], non_empty: usize, eop_fields: (u64, u64, u16)) -> u16 {
+        let (mut seen, mut eop_idx) = (0usize, 0u16);
+        for part in chunk_parts {
+            if part.is_empty() { continue; }
+            seen += 1;
+            let TxPart::Chunk(cs) = part else { unreachable!("validated above") };
+            let (base_iova, dma_ref) = self.chunk_pool.retain_chunk_slice(cs.chunk(), cs.offset(), cs.len()).expect("pre-validated chunk slice");
+            eop_idx = self.push_split_range(base_iova, cs.len(), TxHold::ChunkRef(dma_ref), (seen == non_empty).then_some(eop_fields));
+        }
+        eop_idx
+    }
+
+    /// Write `(base_iova, len)` auto-split into `<= 16_320 B` Data descriptors.
+    fn push_split_range(&mut self, base_iova: u64, len: usize, hold: TxHold, eop_fields: Option<(u64, u64, u16)>) -> u16 {
+        let mut off = 0usize;
+        let mut hold = Some(hold);
+        loop {
+            let seg = (len - off).min(IAVF_TX_SPLIT_STRIDE);
+            let is_last = off + seg == len;
+            let iova = base_iova + off as u64;
+            let desc = match (is_last, eop_fields) {
+                (true, Some((cmd, offset_bits, l2_tag1))) => TxDesc::data(iova, seg as u16, cmd, offset_bits, l2_tag1),
+                _ => TxDesc::data_segment(iova, seg as u16),
+            };
+            let desc_hold = if is_last { hold.take().unwrap_or(TxHold::None) } else { TxHold::None };
+            let idx = self.push_desc(desc, desc_hold, is_last && eop_fields.is_some());
+            off += seg;
+            if is_last { return idx; }
+        }
+    }
+
+    pub fn submit_bounce_scalar(&mut self, bounce_slot: u32, len: usize, offload: TxOffload) -> Result<(), TxSubmitError> {
+        if bounce_slot >= self.bounce_pool.buf_count() {
+            return Err(TxSubmitError::InvalidInput);
+        }
+        let (wire_len, descs) = self.check_bounce_len(len)?;
+        self.commit_bounce_slot(bounce_slot, len, wire_len, descs, offload);
+        Ok(())
+    }
+
     #[cfg(test)]
-    pub fn submit_in_place_scalar(
-        &mut self,
-        slot: InPlaceBounceSlot<'_>,
-        len: usize,
-        offload: TxOffload,
-    ) -> Result<(), TxSubmitError> {
-        debug_assert!(
-            slot.pool.same_pool(&self.bounce_pool),
-            "InPlaceBounceSlot belongs to a different TxBouncePool"
-        );
-        let slot_idx = slot.slot_idx();
-        self.submit_bounce_scalar(slot_idx, len, offload)?;
+    pub fn submit_in_place_scalar(&mut self, slot: InPlaceBounceSlot<'_>, len: usize, offload: TxOffload) -> Result<(), TxSubmitError> {
+        debug_assert!(slot.pool.same_pool(&self.bounce_pool), "InPlaceBounceSlot belongs to a different TxBouncePool");
+        self.submit_bounce_scalar(slot.slot_idx(), len, offload)?;
         let _ = slot.into_slot_idx();
         Ok(())
     }
 
-    /// Single-pass fast-path in-place TX (`transmit_fast_path_in_place_staged`):
-    /// validates ring & bounce-pool capacity BEFORE invoking `write`, exposes a
-    /// direct DMA `&mut [u8]` slice of exact length `len` to `write` (which
-    /// returns the packet's [`TxOffload`]), zero-pads `< 17 B` if needed, and
-    /// submits the descriptor(s).
-    ///
-    /// On `Err(_)`, `write` is **never** invoked and nothing is submitted.
+    /// Single-pass in-place TX: validates capacity before invoking `write`; on `Err`, `write` never ran.
     pub fn submit_in_place_with<F>(&mut self, len: usize, write: F) -> Result<(), TxSubmitError>
     where
         F: FnOnce(&mut [u8]) -> Result<TxOffload, TxSubmitError>,
     {
-        let buf_cap = self.bounce_pool.buf_size();
-        if len == 0 || len > buf_cap {
-            return Err(TxSubmitError::InvalidInput);
-        }
-        let wire_len = len.max(IAVF_TX_MIN_PKT_LEN);
-        if wire_len > buf_cap {
-            return Err(TxSubmitError::InvalidInput);
-        }
-        let descs_needed = data_descs_for_len(wire_len);
-        if descs_needed > IAVF_TX_MAX_DATA_SEGS {
-            return Err(TxSubmitError::TooManySegments);
-        }
-        if descs_needed > self.free_descs() {
-            self.stats.tx_nombuf += 1;
-            return Err(TxSubmitError::RingFull);
-        }
+        let (wire_len, descs) = self.check_bounce_len(len)?;
         let Some(slot_idx) = self.bounce_pool.try_alloc_slot() else {
             self.stats.tx_nombuf += 1;
             return Err(TxSubmitError::RingFull);
         };
-
         // SAFETY: `slot_idx` is exclusively owned by this call.
         let slice = unsafe { self.bounce_pool.slot_bytes_mut(slot_idx, len) };
         let offload = match write(slice) {
@@ -1311,344 +804,95 @@ impl TxRing {
                 return Err(err);
             }
         };
-        if len < IAVF_TX_MIN_PKT_LEN {
-            // SAFETY: `slot_idx` is exclusively owned and `IAVF_TX_MIN_PKT_LEN <= buf_cap`.
-            let pad = unsafe {
-                slice::from_raw_parts_mut(
-                    self.bounce_pool.slot_mut_ptr(slot_idx).add(len),
-                    IAVF_TX_MIN_PKT_LEN - len,
-                )
-            };
-            pad.fill(0);
-        }
-
-        let set_rs = (usize::from(self.rs_pending) + descs_needed) >= usize::from(self.rs_thresh);
-        let mut cmd = TX_DESC_CMD_EOP | TX_DESC_CMD_ICRC | offload.cmd_bits();
-        if set_rs {
-            cmd |= TX_DESC_CMD_RS;
-        }
-        let base_iova = self.bounce_pool.slot_iova(slot_idx);
-        let eop_idx = self.push_split_range(
-            base_iova,
-            wire_len,
-            TxHold::Bounce(slot_idx),
-            Some((cmd, offload.offset_bits(), offload.l2_tag1)),
-        );
-        self.finish_packet_submission(eop_idx, descs_needed as u16, set_rs);
-        self.stats.bounce_packets += 1;
+        self.commit_bounce_slot(slot_idx, len, wire_len, descs, offload);
         Ok(())
     }
 
-    /// Copy caller `&[u8]` bytes into a bounce slot (zero-padding `< 17 B`) and
-    /// submit a scalar TX packet.
-    pub fn submit_copy_scalar(
-        &mut self,
-        bytes: &[u8],
-        offload: TxOffload,
-    ) -> Result<(), TxSubmitError> {
+    pub fn submit_copy_scalar(&mut self, bytes: &[u8], offload: TxOffload) -> Result<(), TxSubmitError> {
         self.submit_in_place_with(bytes.len(), |dst| {
             dst.copy_from_slice(bytes);
             Ok(offload)
         })
     }
 
-    /// Submit a zero-copy scalar packet: header in `header_bounce_slot`
-    /// (`header_len` B) followed by zero-copy `TxPart::Chunk` payload slices
-    /// from [`IavfChunkPool`], auto-splitting any slice `> 16_320 B`.
-    ///
-    /// On `Ok(())`, ownership of `header_bounce_slot` transfers to [`TxRing`]
-    /// until reclaimed; on `Err(_)`, nothing is submitted and ownership of
-    /// `header_bounce_slot` remains with the caller.
     pub fn submit_zero_copy_scalar(
-        &mut self,
-        header_bounce_slot: u32,
-        header_len: usize,
-        chunk_parts: &[TxPart<'_>],
-        offload: TxOffload,
+        &mut self, header_bounce_slot: u32, header_len: usize, chunk_parts: &[TxPart<'_>], offload: TxOffload,
     ) -> Result<(), TxSubmitError> {
-        let buf_cap = self.bounce_pool.buf_size();
-        if header_bounce_slot >= self.bounce_pool.buf_count()
-            || header_len == 0
-            || header_len > buf_cap
-        {
+        if header_bounce_slot >= self.bounce_pool.buf_count() || header_len == 0 || header_len > self.bounce_pool.buf_size() {
             return Err(TxSubmitError::InvalidInput);
         }
-
-        // First pass: validate all parts and count total data descriptors
-        // without mutating any state or refcounts.
-        let mut total_data_descs = data_descs_for_len(header_len);
-        let mut total_payload_len = 0usize;
-        let mut non_empty_parts = 0usize;
-
-        for part in chunk_parts {
-            if part.is_empty() {
-                continue;
-            }
-            match part {
-                TxPart::Chunk(cs) => {
-                    self.chunk_pool
-                        .validate_chunk_slice(cs.chunk(), cs.offset(), cs.len())
-                        .ok_or(TxSubmitError::InvalidInput)?;
-                    total_data_descs += data_descs_for_len(cs.len());
-                    total_payload_len = total_payload_len
-                        .checked_add(cs.len())
-                        .ok_or(TxSubmitError::InvalidInput)?;
-                    non_empty_parts += 1;
-                }
-                TxPart::Shared(_) => return Err(TxSubmitError::InvalidInput),
-            }
-        }
-
-        if non_empty_parts == 0 {
+        let (total_data_descs, payload_len, non_empty) = self.validate_chunk_parts(header_len, chunk_parts)?;
+        if non_empty == 0 {
             return self.submit_bounce_scalar(header_bounce_slot, header_len, offload);
         }
-        let total_len = header_len
-            .checked_add(total_payload_len)
-            .ok_or(TxSubmitError::InvalidInput)?;
+        let total_len = header_len.checked_add(payload_len).ok_or(TxSubmitError::InvalidInput)?;
         if !(IAVF_TX_MIN_PKT_LEN..=MAX_PACKET_LEN).contains(&total_len) {
             return Err(TxSubmitError::InvalidInput);
         }
-        if total_data_descs > IAVF_TX_MAX_DATA_SEGS {
-            return Err(TxSubmitError::TooManySegments);
-        }
-        if total_data_descs > self.free_descs() {
-            self.stats.tx_nombuf += 1;
-            return Err(TxSubmitError::RingFull);
-        }
+        self.check_desc_budget(total_data_descs, total_data_descs)?;
 
-        let set_rs =
-            (usize::from(self.rs_pending) + total_data_descs) >= usize::from(self.rs_thresh);
-        let mut eop_cmd = TX_DESC_CMD_EOP | TX_DESC_CMD_ICRC | offload.cmd_bits();
-        if set_rs {
-            eop_cmd |= TX_DESC_CMD_RS;
-        }
-        let eop_fields = (eop_cmd, offload.offset_bits(), offload.l2_tag1);
-
-        // Header data descriptor(s) (non-EOP since `non_empty_parts > 0`).
-        let hdr_iova = self.bounce_pool.slot_iova(header_bounce_slot);
-        let _ = self.push_split_range(
-            hdr_iova,
-            header_len,
-            TxHold::Bounce(header_bounce_slot),
-            None,
-        );
-
-        // Zero-copy chunk payload descriptors.
-        let mut seen = 0usize;
-        let mut eop_idx = 0u16;
-        for part in chunk_parts {
-            if part.is_empty() {
-                continue;
-            }
-            seen += 1;
-            let is_final_part = seen == non_empty_parts;
-            let TxPart::Chunk(cs) = part else {
-                unreachable!("validated above")
-            };
-            let (base_iova, dma_ref) = self
-                .chunk_pool
-                .retain_chunk_slice(cs.chunk(), cs.offset(), cs.len())
-                .expect("pre-validated chunk slice");
-            eop_idx = self.push_split_range(
-                base_iova,
-                cs.len(),
-                TxHold::ChunkRef(dma_ref),
-                is_final_part.then_some(eop_fields),
-            );
-        }
-
+        let (set_rs, eop_fields) = self.scalar_eop(total_data_descs, offload);
+        let _ = self.push_split_range(self.bounce_pool.slot_iova(header_bounce_slot), header_len, TxHold::Bounce(header_bounce_slot), None);
+        let eop_idx = self.push_chunk_parts(chunk_parts, non_empty, eop_fields);
         self.finish_packet_submission(eop_idx, total_data_descs as u16, set_rs);
         self.stats.sge_packets += 1;
         Ok(())
     }
 
-    /// Submit a zero-copy hardware TSO aggregate:
-    /// 1 TSO Context descriptor (`DTYPE=0x1`) + header bounce descriptor(s) +
-    /// auto-split (`<= 16_320 B`) `TxPart::Chunk` payload descriptors, with
-    /// `IIPT_IPV4_CSUM | L4T_TCP | EOP | ICRC` (+ `RS` when signaled) on the
-    /// final descriptor.
-    ///
-    /// Caller must have already prepared the header in `header_bounce_slot` via
-    /// [`crate::desc::prepare_ipv4_tcp_tso_header`] (IPv4 csum zeroed, TCP csum
-    /// set to non-inverted pseudo-header sum with `tcp_len = 0`).
-    ///
-    /// On `Ok(())`, ownership of `header_bounce_slot` transfers to [`TxRing`]
-    /// until reclaimed; on `Err(_)`, nothing is submitted and ownership remains
-    /// with the caller.
     pub fn submit_zero_copy_tso(
-        &mut self,
-        header_bounce_slot: u32,
-        header_len: usize,
-        chunk_parts: &[TxPart<'_>],
-        tso_params: TsoParams,
+        &mut self, header_bounce_slot: u32, header_len: usize, chunk_parts: &[TxPart<'_>], tso_params: TsoParams,
     ) -> Result<(), TxSubmitError> {
-        let buf_cap = self.bounce_pool.buf_size();
         if header_bounce_slot >= self.bounce_pool.buf_count()
             || header_len == 0
-            || header_len > buf_cap
+            || header_len > self.bounce_pool.buf_size()
             || !tso_params.is_valid()
         {
             return Err(TxSubmitError::InvalidInput);
         }
-
-        let mut total_data_descs = data_descs_for_len(header_len);
-        let mut total_payload_len = 0usize;
-        let mut non_empty_parts = 0usize;
-
-        for part in chunk_parts {
-            if part.is_empty() {
-                continue;
-            }
-            match part {
-                TxPart::Chunk(cs) => {
-                    self.chunk_pool
-                        .validate_chunk_slice(cs.chunk(), cs.offset(), cs.len())
-                        .ok_or(TxSubmitError::InvalidInput)?;
-                    total_data_descs += data_descs_for_len(cs.len());
-                    total_payload_len = total_payload_len
-                        .checked_add(cs.len())
-                        .ok_or(TxSubmitError::InvalidInput)?;
-                    non_empty_parts += 1;
-                }
-                TxPart::Shared(_) => return Err(TxSubmitError::InvalidInput),
-            }
-        }
-
-        let total_pkt_len = header_len
-            .checked_add(total_payload_len)
-            .ok_or(TxSubmitError::InvalidInput)?;
+        let (total_data_descs, payload_len, non_empty) = self.validate_chunk_parts(header_len, chunk_parts)?;
+        let total_pkt_len = header_len.checked_add(payload_len).ok_or(TxSubmitError::InvalidInput)?;
         let proto_hdr_len = tso_params.header_len();
-        if total_pkt_len <= proto_hdr_len
-            || (total_pkt_len - proto_hdr_len) != tso_params.tlen as usize
-        {
+        if total_pkt_len <= proto_hdr_len || (total_pkt_len - proto_hdr_len) != tso_params.tlen as usize {
             return Err(TxSubmitError::InvalidInput);
         }
-        if total_data_descs > IAVF_TX_MAX_DATA_SEGS {
-            return Err(TxSubmitError::TooManySegments);
-        }
-        let total_ring_descs = 1 + total_data_descs; // 1 TSO Context + N Data
-        if total_ring_descs > self.free_descs() {
-            self.stats.tx_nombuf += 1;
-            return Err(TxSubmitError::RingFull);
-        }
+        let total_ring_descs = 1 + total_data_descs;
+        self.check_desc_budget(total_data_descs, total_ring_descs)?;
 
-        let set_rs =
-            (usize::from(self.rs_pending) + total_ring_descs) >= usize::from(self.rs_thresh);
-        let mut eop_cmd =
-            TX_DESC_CMD_EOP | TX_DESC_CMD_ICRC | TX_DESC_CMD_IIPT_IPV4_CSUM | TX_DESC_CMD_L4T_TCP;
-        if tso_params.l2_tag1 != 0 {
-            eop_cmd |= TX_DESC_CMD_IL2TAG1;
-        }
-        if set_rs {
-            eop_cmd |= TX_DESC_CMD_RS;
-        }
-        let eop_fields = (eop_cmd, tso_params.offset_bits(), tso_params.l2_tag1);
-
-        // 1. TSO Context descriptor (`DTYPE = 0x1`).
+        let (set_rs, eop_fields) = self.tso_eop(total_ring_descs, tso_params);
         self.push_desc(TxDesc::tso_context(tso_params), TxHold::None, false);
-
-        // 2. Header data descriptor(s) (EOP only if all payload sat inside header bounce slot).
-        let hdr_iova = self.bounce_pool.slot_iova(header_bounce_slot);
         let mut eop_idx = self.push_split_range(
-            hdr_iova,
-            header_len,
-            TxHold::Bounce(header_bounce_slot),
-            (non_empty_parts == 0).then_some(eop_fields),
+            self.bounce_pool.slot_iova(header_bounce_slot), header_len,
+            TxHold::Bounce(header_bounce_slot), (non_empty == 0).then_some(eop_fields),
         );
-
-        // 3. Zero-copy chunk payload data descriptors.
-        let mut seen = 0usize;
-        for part in chunk_parts {
-            if part.is_empty() {
-                continue;
-            }
-            seen += 1;
-            let is_final_part = seen == non_empty_parts;
-            let TxPart::Chunk(cs) = part else {
-                unreachable!("validated above")
-            };
-            let (base_iova, dma_ref) = self
-                .chunk_pool
-                .retain_chunk_slice(cs.chunk(), cs.offset(), cs.len())
-                .expect("pre-validated chunk slice");
-            eop_idx = self.push_split_range(
-                base_iova,
-                cs.len(),
-                TxHold::ChunkRef(dma_ref),
-                is_final_part.then_some(eop_fields),
-            );
+        if non_empty > 0 {
+            eop_idx = self.push_chunk_parts(chunk_parts, non_empty, eop_fields);
         }
-
         self.finish_packet_submission(eop_idx, total_ring_descs as u16, set_rs);
         self.stats.tso_packets += 1;
-        if non_empty_parts > 0 {
-            self.stats.sge_packets += 1;
-        } else {
-            self.stats.bounce_packets += 1;
-        }
+        if non_empty > 0 { self.stats.sge_packets += 1; } else { self.stats.bounce_packets += 1; }
         Ok(())
     }
 
-    /// Submit a single contiguous pre-mapped DMA chunk (`base_iova`, `total_len`)
-    /// as a hardware TSO aggregate (auto-splitting `total_len` into `<= 16_320 B`
-    /// descriptors + 1 TSO Context descriptor).
-    pub fn submit_chunk_tso(
-        &mut self,
-        base_iova: u64,
-        total_len: usize,
-        chunk_ref: IavfChunkDmaRef,
-        tso_params: TsoParams,
-    ) -> Result<(), TxSubmitError> {
-        if total_len == 0 || !tso_params.is_valid() {
-            return Err(TxSubmitError::InvalidInput);
-        }
+    pub fn submit_chunk_tso(&mut self, base_iova: u64, total_len: usize, chunk_ref: IavfChunkDmaRef, tso_params: TsoParams) -> Result<(), TxSubmitError> {
         let proto_hdr_len = tso_params.header_len();
-        if total_len <= proto_hdr_len || (total_len - proto_hdr_len) != tso_params.tlen as usize {
+        if total_len == 0 || !tso_params.is_valid() || total_len <= proto_hdr_len || (total_len - proto_hdr_len) != tso_params.tlen as usize {
             return Err(TxSubmitError::InvalidInput);
         }
         let data_descs = data_descs_for_len(total_len);
-        if data_descs > IAVF_TX_MAX_DATA_SEGS {
-            return Err(TxSubmitError::TooManySegments);
-        }
         let total_ring_descs = 1 + data_descs;
-        if total_ring_descs > self.free_descs() {
-            self.stats.tx_nombuf += 1;
-            return Err(TxSubmitError::RingFull);
-        }
+        self.check_desc_budget(data_descs, total_ring_descs)?;
 
-        let set_rs =
-            (usize::from(self.rs_pending) + total_ring_descs) >= usize::from(self.rs_thresh);
-        let mut eop_cmd =
-            TX_DESC_CMD_EOP | TX_DESC_CMD_ICRC | TX_DESC_CMD_IIPT_IPV4_CSUM | TX_DESC_CMD_L4T_TCP;
-        if tso_params.l2_tag1 != 0 {
-            eop_cmd |= TX_DESC_CMD_IL2TAG1;
-        }
-        if set_rs {
-            eop_cmd |= TX_DESC_CMD_RS;
-        }
-        let eop_fields = (eop_cmd, tso_params.offset_bits(), tso_params.l2_tag1);
-
+        let (set_rs, eop_fields) = self.tso_eop(total_ring_descs, tso_params);
         self.push_desc(TxDesc::tso_context(tso_params), TxHold::None, false);
-        let eop_idx = self.push_split_range(
-            base_iova,
-            total_len,
-            TxHold::ChunkRef(chunk_ref),
-            Some(eop_fields),
-        );
+        let eop_idx = self.push_split_range(base_iova, total_len, TxHold::ChunkRef(chunk_ref), Some(eop_fields));
         self.finish_packet_submission(eop_idx, total_ring_descs as u16, set_rs);
         self.stats.tso_packets += 1;
         self.stats.sge_packets += 1;
         Ok(())
     }
 
-    /// Copy a contiguous TSO aggregate `&[u8]` (up to `chunk_pool.chunk_size()`)
-    /// into a free DMA chunk, prepare its IPv4/TCP TSO headers in place, and
-    /// submit it as 1 TSO Context + auto-split Data descriptors.
     pub fn submit_copy_tso(&mut self, packet: &[u8], mss: u16) -> Result<(), TxSubmitError> {
-        if packet.is_empty()
-            || packet.len() > self.chunk_pool.chunk_size()
-            || !(IAVF_TX_MIN_MSS..=IAVF_TX_MAX_MSS).contains(&mss)
-        {
+        if packet.is_empty() || packet.len() > self.chunk_pool.chunk_size() || !(IAVF_TX_MIN_MSS..=IAVF_TX_MAX_MSS).contains(&mss) {
             return Err(TxSubmitError::InvalidInput);
         }
         let info = parse_ipv4_tcp_headers(packet).ok_or(TxSubmitError::InvalidInput)?;
@@ -1657,160 +901,101 @@ impl TxRing {
             return Err(TxSubmitError::InvalidInput);
         }
         let data_descs = data_descs_for_len(packet.len());
-        if data_descs > IAVF_TX_MAX_DATA_SEGS {
-            return Err(TxSubmitError::TooManySegments);
-        }
-        if 1 + data_descs > self.free_descs() {
-            self.stats.tx_nombuf += 1;
-            return Err(TxSubmitError::RingFull);
-        }
-        let mut parsed: Option<TsoParams> = None;
-        let copied = self.chunk_pool.copy_slices_in_with_prep(&[packet], |buf| {
+        self.check_desc_budget(data_descs, 1 + data_descs)?;
+        let mut parsed = None;
+        let Some((base_iova, total_len, chunk_ref)) = self.chunk_pool.copy_slices_in_with_prep(&[packet], |buf| {
             parsed = prepare_ipv4_tcp_tso_header(buf, buf.len(), mss);
             parsed.is_some()
-        });
-        let Some((base_iova, total_len, chunk_ref)) = copied else {
+        }) else {
             self.stats.tx_nombuf += 1;
             return Err(TxSubmitError::RingFull);
         };
-        let tso_params = parsed.expect("pre-validated IPv4/TCP TSO header");
-        self.submit_chunk_tso(base_iova, total_len, chunk_ref, tso_params)
+        self.submit_chunk_tso(base_iova, total_len, chunk_ref, parsed.expect("pre-validated IPv4/TCP TSO header"))
     }
 
-    /// Submit an owned [`TxChunk`] (allocated from this ring's [`IavfChunkPool`])
-    /// directly as a scalar packet (`offset..offset + len`), holding the owned
-    /// `TxChunk` in [`TxHold::Chunk`] until hardware reports `DESC_DONE`.
-    pub fn submit_owned_chunk_scalar(
-        &mut self,
-        chunk: TxChunk,
-        offset: usize,
-        len: usize,
-        offload: TxOffload,
-    ) -> Result<(), TxSubmitError> {
-        let (_, base_iova) = self
-            .chunk_pool
-            .validate_chunk_slice(&chunk, offset, len)
-            .ok_or(TxSubmitError::InvalidInput)?;
+    pub fn submit_owned_chunk_scalar(&mut self, chunk: TxChunk, offset: usize, len: usize, offload: TxOffload) -> Result<(), TxSubmitError> {
+        let (_, base_iova) = self.chunk_pool.validate_chunk_slice(&chunk, offset, len).ok_or(TxSubmitError::InvalidInput)?;
         if !(IAVF_TX_MIN_PKT_LEN..=MAX_PACKET_LEN).contains(&len) {
             return Err(TxSubmitError::InvalidInput);
         }
-        let descs_needed = data_descs_for_len(len);
-        if descs_needed > IAVF_TX_MAX_DATA_SEGS {
-            return Err(TxSubmitError::TooManySegments);
-        }
-        if descs_needed > self.free_descs() {
-            self.stats.tx_nombuf += 1;
-            return Err(TxSubmitError::RingFull);
-        }
-        let set_rs = (usize::from(self.rs_pending) + descs_needed) >= usize::from(self.rs_thresh);
-        let mut cmd = TX_DESC_CMD_EOP | TX_DESC_CMD_ICRC | offload.cmd_bits();
-        if set_rs {
-            cmd |= TX_DESC_CMD_RS;
-        }
-        let eop_idx = self.push_split_range(
-            base_iova,
-            len,
-            TxHold::Chunk(chunk),
-            Some((cmd, offload.offset_bits(), offload.l2_tag1)),
-        );
-        self.finish_packet_submission(eop_idx, descs_needed as u16, set_rs);
+        let descs = data_descs_for_len(len);
+        self.check_desc_budget(descs, descs)?;
+        let (set_rs, eop_fields) = self.scalar_eop(descs, offload);
+        let eop_idx = self.push_split_range(base_iova, len, TxHold::Chunk(chunk), Some(eop_fields));
+        self.finish_packet_submission(eop_idx, descs as u16, set_rs);
         self.stats.sge_packets += 1;
         Ok(())
     }
 
-    /// Ensure any un-signaled staged descriptors carry `RS` on the final EOP
-    /// descriptor before ringing `QTX_TAIL`, so even small bursts or idle queues
-    /// always receive a `DESC_DONE (0xF)` completion writeback.
     #[inline]
     fn arm_pending_rs_before_doorbell(&mut self) {
         if let Some(eop_idx) = self.last_eop_idx.take() {
             debug_assert!(self.rs_pending > 0);
             let ptr = self.desc_ptr(eop_idx);
-            // SAFETY: `eop_idx` has NOT been exposed to hardware via `QTX_TAIL` yet.
+            // SAFETY: `eop_idx` has not been exposed to hardware via `QTX_TAIL` yet.
             unsafe {
                 let qw1 = u64::from_le(ptr::read_volatile(&raw const (*ptr).qw[1]));
-                let patched = qw1 | (TX_DESC_CMD_RS << TX_DESC_CMD_SHIFT);
-                ptr::write_volatile(&raw mut (*ptr).qw[1], patched.to_le());
+                ptr::write_volatile(&raw mut (*ptr).qw[1], (qw1 | (TX_DESC_CMD_RS << TX_DESC_CMD_SHIFT)).to_le());
             }
-            self.rs_sentinels.push_back(RsSentinel {
-                desc_idx: eop_idx,
-                desc_count: self.rs_pending,
-                confirmed_done: false,
-            });
+            self.rs_sentinels.push_back(RsSentinel { desc_idx: eop_idx, desc_count: self.rs_pending, confirmed_done: false });
             self.rs_pending = 0;
         }
     }
 
-    /// Flush staged TX descriptors to hardware: patches `RS` onto the trailing
-    /// un-signaled EOP descriptor (if any), executes `fence(Release)`, and
-    /// writes `QTX_TAIL(queue_id)`. Returns the number of packets flushed.
-    pub fn ring_doorbell<B: BarAccess>(&mut self, bar: &B, queue_id: u16) -> usize {
+    #[inline(always)]
+    fn ring_doorbell_with(&mut self, write_tail: impl FnOnce(u32)) -> usize {
         if self.pending_packets == 0 {
             self.stats.empty_flushes += 1;
             return 0;
         }
         self.arm_pending_rs_before_doorbell();
         fence(Ordering::Release);
-        bar.write32(regs::qtx_tail(queue_id), u32::from(self.next_to_use));
+        write_tail(u32::from(self.next_to_use));
 
         let flushed = self.pending_packets;
         self.pending_packets = 0;
         self.stats.doorbells += 1;
         self.stats.nonempty_flushes += 1;
-        let bin = flushed.min(TX_STAGE_LEN);
-        self.stats.accepted_per_burst[bin] += 1;
+        self.stats.accepted_per_burst[flushed.min(TX_STAGE_LEN)] += 1;
         flushed
     }
 
-    /// Hot-path doorbell flush writing directly to a pre-validated raw
-    /// `QTX_TAIL(q)` MMIO pointer (from [`crate::regs::MmioBar::reg_ptr`]).
-    ///
+    pub fn ring_doorbell<B: BarAccess>(&mut self, bar: &B, queue_id: u16) -> usize {
+        self.ring_doorbell_with(|tail| bar.write32(regs::qtx_tail(queue_id), tail))
+    }
+
     /// # Safety
     /// `tail_reg` must point to a live, 4-byte-aligned `QTX_TAIL` MMIO register.
     #[inline]
     pub unsafe fn ring_doorbell_ptr(&mut self, tail_reg: NonNull<u32>) -> usize {
-        if self.pending_packets == 0 {
-            self.stats.empty_flushes += 1;
-            return 0;
-        }
-        self.arm_pending_rs_before_doorbell();
-        fence(Ordering::Release);
-        // SAFETY: caller guarantees `tail_reg` is a valid MMIO doorbell register.
-        unsafe {
-            ptr::write_volatile(tail_reg.as_ptr(), u32::from(self.next_to_use).to_le());
-        }
-
-        let flushed = self.pending_packets;
-        self.pending_packets = 0;
-        self.stats.doorbells += 1;
-        self.stats.nonempty_flushes += 1;
-        let bin = flushed.min(TX_STAGE_LEN);
-        self.stats.accepted_per_burst[bin] += 1;
-        flushed
+        self.ring_doorbell_with(|tail| {
+            // SAFETY: caller guarantees `tail_reg` is a valid MMIO doorbell register.
+            unsafe { ptr::write_volatile(tail_reg.as_ptr(), tail.to_le()) };
+        })
     }
 
-    /// Poll `RS` sentinel descriptors for hardware `TX_DESC_DTYPE_DONE` (`0xF`),
-    /// reclaiming at most `budget` completed packet submissions in strict FIFO
-    /// order, releasing all held bounce slots and `TxChunk` / `IavfChunkDmaRef`
-    /// handles, and advancing [`Self::submissions_completed`].
+    #[inline]
+    fn release_hold(&self, hold: TxHold) {
+        match hold {
+            TxHold::None => {}
+            TxHold::Bounce(slot_idx) => self.bounce_pool.release_slot(slot_idx),
+            TxHold::ChunkRef(dma_ref) => drop(dma_ref),
+            TxHold::Chunk(chunk) => drop(chunk),
+        }
+    }
+
     pub fn reclaim_completed(&mut self, budget: usize) -> usize {
         self.stats.reclaim_polls += 1;
         if budget == 0 {
             return 0;
         }
-
-        let mut reclaimed_packets = 0usize;
-        let mut acquired_fence = false;
-
+        let (mut reclaimed_packets, mut acquired_fence) = (0usize, false);
         while reclaimed_packets < budget {
-            let Some(&sentinel) = self.rs_sentinels.front() else {
-                break;
-            };
+            let Some(&sentinel) = self.rs_sentinels.front() else { break; };
             let mut remaining = sentinel.desc_count;
             if !sentinel.confirmed_done {
-                let ptr = self.desc_ptr(sentinel.desc_idx);
                 // SAFETY: `sentinel.desc_idx < ring_size`.
-                let qw1 = unsafe { ptr::read_volatile(&raw const (*ptr).qw[1]) };
+                let qw1 = unsafe { ptr::read_volatile(&raw const (*self.desc_ptr(sentinel.desc_idx)).qw[1]) };
                 if (u64::from_le(qw1) & TX_DESC_DTYPE_MASK) != TX_DESC_DTYPE_DONE {
                     break;
                 }
@@ -1820,69 +1005,42 @@ impl TxRing {
                 }
                 self.rs_sentinels.front_mut().unwrap().confirmed_done = true;
             }
-
             while remaining > 0 && reclaimed_packets < budget {
                 let idx = self.next_to_clean;
                 let slot = &mut self.sw_ring[usize::from(idx)];
-                let hold = std::mem::take(&mut slot.hold);
-                let is_eop = slot.is_eop;
-                slot.is_eop = false;
-
-                match hold {
-                    TxHold::None => {}
-                    TxHold::Bounce(slot_idx) => self.bounce_pool.release_slot(slot_idx),
-                    TxHold::ChunkRef(dma_ref) => drop(dma_ref),
-                    TxHold::Chunk(chunk) => drop(chunk),
-                }
-
+                let (hold, is_eop) = (std::mem::take(&mut slot.hold), std::mem::replace(&mut slot.is_eop, false));
+                self.release_hold(hold);
                 self.next_to_clean = idx.wrapping_add(1) & self.mask;
                 self.in_flight_descs -= 1;
                 remaining -= 1;
                 self.stats.tx_completions += 1;
-
                 if is_eop {
                     self.submissions_completed += 1;
                     reclaimed_packets += 1;
                 }
             }
-
             if remaining == 0 {
                 self.rs_sentinels.pop_front();
             } else {
                 self.rs_sentinels.front_mut().unwrap().desc_count = remaining;
             }
         }
-
-        debug_assert_eq!(
-            self.next_to_use.wrapping_sub(self.next_to_clean) & self.mask,
-            self.in_flight_descs
-        );
+        debug_assert_eq!(self.next_to_use.wrapping_sub(self.next_to_clean) & self.mask, self.in_flight_descs);
         reclaimed_packets
     }
 
-    /// Inspect raw descriptor at ring index `idx` (for offline tests / loopback).
     #[cfg(test)]
     pub fn desc_at(&self, idx: u16) -> TxDesc {
-        let idx = idx & self.mask;
-        // SAFETY: `idx < ring_size`.
-        unsafe { ptr::read_volatile(self.desc_ptr(idx)) }
+        unsafe { ptr::read_volatile(self.desc_ptr(idx & self.mask)) }
     }
 
-    /// Simulate hardware writing `TX_DESC_DTYPE_DONE` (`0xF`) to descriptor
-    /// `idx` (for offline tests and software-loopback harnesses).
     #[cfg(test)]
     pub fn mark_simulated_done(&self, idx: u16) {
-        let idx = idx & self.mask;
-        let ptr = self.desc_ptr(idx);
+        let ptr = self.desc_ptr(idx & self.mask);
         fence(Ordering::Release);
-        // SAFETY: `idx < ring_size`.
-        unsafe {
-            ptr::write_volatile(&raw mut (*ptr).qw[1], TX_DESC_DTYPE_DONE.to_le());
-        }
+        unsafe { ptr::write_volatile(&raw mut (*ptr).qw[1], TX_DESC_DTYPE_DONE.to_le()) };
     }
 
-    /// Simulate hardware completing every `RS`-marked descriptor currently
-    /// queued in `rs_sentinels` (for offline tests and software-loopback harnesses).
     #[cfg(test)]
     pub fn complete_all_simulated_rs(&self) -> usize {
         let mut count = 0usize;
@@ -1903,21 +1061,12 @@ impl Drop for TxRing {
             let slot = &mut self.sw_ring[usize::from(idx)];
             let hold = std::mem::take(&mut slot.hold);
             slot.is_eop = false;
-            match hold {
-                TxHold::None => {}
-                TxHold::Bounce(slot_idx) => self.bounce_pool.release_slot(slot_idx),
-                TxHold::ChunkRef(dma_ref) => drop(dma_ref),
-                TxHold::Chunk(chunk) => drop(chunk),
-            }
+            self.release_hold(hold);
             self.next_to_clean = idx.wrapping_add(1) & self.mask;
             self.in_flight_descs -= 1;
         }
     }
 }
-
-// ============================================================================
-// Unit Tests
-// ============================================================================
 
 #[cfg(test)]
 mod tests {
@@ -1946,12 +1095,7 @@ mod tests {
 
     fn flex_wb(pkt_len: u16, status_error0: u16, flex_meta0: u32, flex_meta1: u32) -> RxDesc {
         RxDesc::from_flex_wb(FlexRxWriteback {
-            rxdid: crate::RXDID_COMMS_OVS_1,
-            pkt_len,
-            status_error0,
-            flex_meta0,
-            flex_meta1,
-            ..Default::default()
+            rxdid: crate::RXDID_COMMS_OVS_1, pkt_len, status_error0, flex_meta0, flex_meta1, ..Default::default()
         })
     }
 
@@ -1974,8 +1118,7 @@ mod tests {
     fn rx_ring_single_slot_2048b_and_9216b_zero_copy_cross_thread_drop() {
         for (slot_size, pkt_len) in [(2048u16, 1514u16), (9216u16, 9014u16)] {
             let (mut ring, pool, bar) = test_rx_ring(64, 128, slot_size, RxDescProfile::FlexCommsOvs1);
-            assert_eq!((pool.free_count(), ring.max_posted()), (128, 63));
-            assert_eq!(ring.refill_and_ring_doorbell(&bar, 2), 63);
+            assert_eq!((pool.free_count(), ring.max_posted(), ring.refill_and_ring_doorbell(&bar, 2)), (128, 63, 63));
             assert_eq!((ring.posted_count(), ring.next_to_use(), bar.read32(regs::qrx_tail(2)), pool.free_count()), (63, 63, 63, 65));
 
             let (slot0, d0) = ring.posted_desc_at(0);
@@ -1984,14 +1127,9 @@ mod tests {
             let expected: Vec<u8> = (0..usize::from(pkt_len)).map(|i| ((i * 31 + 7) & 0xFF) as u8).collect();
             unsafe { pool.slot_bytes_mut(slot0, expected.len()).copy_from_slice(&expected) };
             ring.write_simulated_wb(0, RxDesc::from_flex_wb(FlexRxWriteback {
-                rxdid: crate::RXDID_COMMS_OVS_1,
-                ptype: 26,
-                pkt_len,
+                rxdid: crate::RXDID_COMMS_OVS_1, ptype: 26, pkt_len,
                 status_error0: RX_FLEX_STAT0_DD | RX_FLEX_STAT0_EOF | RX_FLEX_STAT0_L3L4P | RX_FLEX_STAT0_RSS_VALID,
-                flex_meta0: 0x123,
-                ts_low: RX_FLEX_TS_LOW_VALID,
-                flex_meta1: 0xDEAD_BEEF,
-                ts_high: 0xCAFE_BABE,
+                flex_meta0: 0x123, ts_low: RX_FLEX_TS_LOW_VALID, flex_meta1: 0xDEAD_BEEF, ts_high: 0xCAFE_BABE,
                 ..Default::default()
             }));
 
@@ -2004,7 +1142,6 @@ mod tests {
             let frame = unsafe { ring.promote_to_rx_frame(comp) };
             assert_eq!((frame.as_ptr(), frame.as_slice(), frame.truesize(), pool.outstanding_frames()), (direct_ptr, expected.as_slice(), usize::from(slot_size), 1));
 
-            // Drop RxRing before dropping RxFrame on another thread.
             drop(ring);
             assert_eq!(pool.free_count(), 127);
             std::thread::spawn(move || assert_eq!(frame.len(), usize::from(pkt_len))).join().unwrap();
@@ -2017,7 +1154,6 @@ mod tests {
         let (mut ring, pool, bar) = test_rx_ring(64, 128, 2048, RxDescProfile::FlexCommsOvs1);
         assert_eq!(ring.refill_and_ring_doorbell(&bar, 0), 63);
 
-        // 1. 9000-byte jumbo frame scattered across 5 x 2048 B slots (4x2048 + 808).
         let full_pkt: Vec<u8> = (0..9000).map(|i| ((i * 13 + 3) & 0xFF) as u8).collect();
         let seg_lens = [2048u16, 2048, 2048, 2048, 808];
         let mut off = 0usize;
@@ -2035,7 +1171,6 @@ mod tests {
         assert_eq!((meta.pkt_len, meta.eof, meta.l3_ok, meta.l4_checksum, meta.rss_hash, meta.flow_mark), (9000, true, true, RxChecksum::Good, Some(0xABCD_EF01), 0x55));
         assert_eq!((ring.stats.multiseg_packets, ring.stats.packets, ring.stats.bytes, pool.free_count()), (1, 1, 9000, 128 - 63 + 5));
 
-        // 2. Error chain (3 descriptors, middle has RXE) followed by a valid single packet.
         for (k, err) in [(5u16, false), (6u16, true), (7u16, false)] {
             let (slot_idx, _) = ring.posted_desc_at(k);
             unsafe { pool.slot_bytes_mut(slot_idx, 1024).fill(0xAA) };
@@ -2063,9 +1198,7 @@ mod tests {
         let mut chunk = src.allocate().unwrap();
         let chunk_id = chunk.token() as u32;
         assert_eq!((chunks.free_count(), chunks.chunk_refcnt(chunk_id)), (15, 1));
-        assert_eq!(chunk.append(&vec![0x5Au8; 4 * IAVF_TX_SPLIT_STRIDE]), 65_280);
-        assert_eq!(chunk.append(&[0xA5u8; 256]), 256);
-        assert_eq!(chunk.len(), 65_536);
+        assert_eq!((chunk.append(&vec![0x5Au8; 4 * IAVF_TX_SPLIT_STRIDE]), chunk.append(&[0xA5u8; 256]), chunk.len()), (65_280, 256, 65_536));
 
         let prep_hdr = |pay_len: usize| {
             let mut slot = bounce.acquire_in_place_slot().unwrap();
@@ -2074,7 +1207,6 @@ mod tests {
             (slot.into_slot_idx(), tso)
         };
 
-        // Case A: 65_280 B -> 1 CTX + 1 HDR + 4 payload = 6 descs.
         let (hdr_a, tso_a) = prep_hdr(65_280);
         ring.submit_zero_copy_tso(hdr_a, 54, &[TxPart::Chunk(ChunkSlice::new(&chunk, 0..65_280).unwrap())], tso_a).unwrap();
         assert_eq!((ring.in_flight_descs(), ring.submissions_posted(), chunks.chunk_refcnt(chunk_id)), (6, 1, 2));
@@ -2096,15 +1228,12 @@ mod tests {
         assert_eq!((ring.ring_doorbell(&bar, 1), bar.read32(regs::qtx_tail(1))), (1, 6));
         assert_ne!(ring.desc_at(5).data_cmd() & TX_DESC_CMD_RS, 0);
 
-        // Case B: full 65_536 B -> 1 CTX + 1 HDR + 5 payload = 7 descs.
         let (hdr_b, tso_b) = prep_hdr(65_536);
         ring.submit_zero_copy_tso(hdr_b, 54, &[TxPart::Chunk(ChunkSlice::new(&chunk, 0..65_536).unwrap())], tso_b).unwrap();
         assert_eq!((ring.in_flight_descs(), ring.desc_at(12).data_buf_size(), ring.ring_doorbell(&bar, 1), bar.read32(regs::qtx_tail(1)), chunks.chunk_refcnt(chunk_id)), (13, 256, 1, 13, 3));
 
-        // Drop owner TxChunk while in flight; reclaim pkt 1 then pkt 2 via RS sentinels.
         drop(chunk);
         assert_eq!((chunks.chunk_refcnt(chunk_id), chunks.free_count(), ring.reclaim_completed(64)), (2, 15, 0));
-
         ring.mark_simulated_done(5);
         assert_eq!((ring.reclaim_completed(64), ring.submissions_completed(), ring.in_flight_descs(), chunks.chunk_refcnt(chunk_id), bounce.free_count()), (1, 1, 7, 1, 63));
         ring.mark_simulated_done(12);
@@ -2115,19 +1244,16 @@ mod tests {
     fn tx_ring_enforces_min_pkt_padding_max_8_segs_rs_batching_and_ring_full() {
         let (mut ring, bounce, chunks, bar) = test_tx_ring(64, 128, 2048, 16, 64 * 1024);
 
-        // 1. Short packet (< 17 B) zero-padded to IAVF_TX_MIN_PKT_LEN.
         let mut slot = bounce.acquire_in_place_slot().unwrap();
         let slot_idx = slot.slot_idx();
         slot.as_mut_slice_len(64).fill(0xFF);
         slot.as_mut_slice_len(10).copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
         ring.submit_in_place_scalar(slot, 10, TxOffload::none()).unwrap();
         let d0 = ring.desc_at(0);
-        assert_eq!(d0.data_buf_size(), IAVF_TX_MIN_PKT_LEN as u16);
-        assert_eq!(d0.data_cmd() & (TX_DESC_CMD_EOP | TX_DESC_CMD_ICRC), TX_DESC_CMD_EOP | TX_DESC_CMD_ICRC);
+        assert_eq!((d0.data_buf_size(), d0.data_cmd() & (TX_DESC_CMD_EOP | TX_DESC_CMD_ICRC)), (IAVF_TX_MIN_PKT_LEN as u16, TX_DESC_CMD_EOP | TX_DESC_CMD_ICRC));
         let padded = unsafe { bounce.slot_bytes(slot_idx, IAVF_TX_MIN_PKT_LEN) };
         assert_eq!((&padded[..10], &padded[10..17]), (&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10][..], &[0u8; 7][..]));
 
-        // 2. TooManySegments: 1 header + 8 chunk parts = 9 data descs rejected cleanly.
         let mut chunk = chunks.source().allocate().unwrap();
         chunk.append(&[0x42u8; 512]);
         let eight_parts: Vec<_> = (0..8).map(|i| TxPart::Chunk(ChunkSlice::new(&chunk, i * 64..(i + 1) * 64).unwrap())).collect();
@@ -2136,7 +1262,6 @@ mod tests {
         assert_eq!(chunks.chunk_refcnt(chunk.token() as u32), 1);
         bounce.release_slot(hdr_idx);
 
-        // 3. Fill ring to capacity (63 descs) verifying RS batching at desc 31 and RingFull on 64th.
         for _ in 0..62 {
             ring.submit_in_place_with(64, |buf| { buf.fill(0x11); Ok(TxOffload::none()) }).unwrap();
         }
@@ -2152,7 +1277,6 @@ mod tests {
         assert_eq!((ring.complete_all_simulated_rs(), ring.reclaim_completed(10), ring.submissions_completed()), (2, 10, 10));
         assert_eq!((ring.reclaim_completed(64), ring.submissions_completed(), ring.in_flight_descs(), bounce.free_count()), (53, 63, 0, 128));
 
-        // 4. Wrap-around submission & reclaim across ring boundary (idx 63 -> 0..).
         for _ in 0..8 {
             ring.submit_copy_scalar(&[0x22u8; 128], TxOffload::none()).unwrap();
         }
@@ -2174,7 +1298,6 @@ mod tests {
 
     #[test]
     fn rx_ring_wraparound_batched_refill_oversize_scatter_and_legacy_profile() {
-        // 1. Wrap-around across 200 packets on a 64-desc Legacy32B ring with batched refill.
         let (mut ring, pool, bar) = test_rx_ring(64, 128, 2048, RxDescProfile::Legacy32B);
         assert_eq!(ring.refill_and_ring_doorbell(&bar, 0), 63);
         for seq in 0..200u32 {
@@ -2195,7 +1318,6 @@ mod tests {
         drop(ring);
         assert_eq!(pool.free_count(), 128);
 
-        // 2. Oversize scatter chain (> 65_535 B: 5 x 16_256 B) across split polls drops cleanly.
         let (mut ring, pool, bar) = test_rx_ring(64, 128, MAX_RX_BUF_SIZE, RxDescProfile::FlexCommsOvs1);
         assert_eq!(ring.refill_and_ring_doorbell(&bar, 0), 63);
         for i in 0..3u16 {
@@ -2219,13 +1341,11 @@ mod tests {
         let chunk_id = chunk.token() as u32;
         chunk.append(&[0x33u8; 4096]);
 
-        // 1. Zero-copy scalar with IPv4+TCP offload.
         let hdr_idx = bounce.copy_in(&make_ipv4_tcp_hdr(54 + 4096)).unwrap();
         ring.submit_zero_copy_scalar(hdr_idx, 54, &[TxPart::Chunk(ChunkSlice::new(&chunk, 0..4096).unwrap())], TxOffload::ipv4_tcp(14, 20, 20, true, true)).unwrap();
         assert_eq!((ring.in_flight_descs(), ring.desc_at(0).data_buf_size(), ring.desc_at(1).data_buf_size()), (2, 54, 4096));
         assert_eq!(ring.desc_at(1).data_cmd(), TX_DESC_CMD_EOP | TX_DESC_CMD_ICRC | TX_DESC_CMD_IIPT_IPV4_CSUM | TX_DESC_CMD_L4T_TCP);
 
-        // 2. Reject foreign heap TxChunk and TxPart::Shared cleanly.
         let mut heap_chunk = TxChunk::heap(256);
         heap_chunk.append(&[0x99; 64]);
         let shared = Payload::from_vec(vec![0x77; 64]);
@@ -2234,7 +1354,6 @@ mod tests {
         assert_eq!(ring.submit_zero_copy_scalar(tmp_hdr, 54, &[TxPart::Shared(PayloadSlice::new(&shared, 0..64).unwrap())], TxOffload::none()), Err(TxSubmitError::InvalidInput));
         bounce.release_slot(tmp_hdr);
 
-        // 3. Contiguous 64 KiB TSO aggregate via `submit_copy_tso` + invalid MSS rejection.
         let mut agg = make_ipv4_tcp_hdr(65_535);
         agg.resize(65_535, 0xCC);
         ring.submit_copy_tso(&agg, 1448).unwrap();
@@ -2243,7 +1362,6 @@ mod tests {
         assert_eq!(ring.submit_copy_tso(&agg, 100), Err(TxSubmitError::InvalidInput));
         assert_eq!(chunks.free_count(), free_before);
 
-        // 4. Owned chunk submission + drop TxRing while in flight + drop chunk after pool drop.
         let mut owned = src.allocate().unwrap();
         owned.append(&[0xABu8; 1024]);
         ring.submit_owned_chunk_scalar(owned, 0, 1024, TxOffload::none()).unwrap();
