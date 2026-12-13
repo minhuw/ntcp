@@ -492,9 +492,8 @@ impl Host {
         }
         let (prepared, path) = self.udp_path(id.slot, flow, remote.ip())?;
         let snap = prepared.snapshot;
-        let limits = self.datagram_limits(snap, path, send, flow.bounds)?;
         let (ipv4, header, data_len) = (remote.is_ipv4(), path.header_len, ntcp_ip::UDP_HEADER + payload.len());
-        let (complete, budget) = (header + data_len, snap.ip_packet_budget().map_err(Error::from)? as usize);
+        let complete = header + data_len;
         let ip = IpMetadata { source: flow.local.ip(), destination: remote.ip() };
         let mut receipt = None;
         let fragment_size = match send.mode {
@@ -504,6 +503,7 @@ impl Host {
             }
             UdpSendMode::Probe => {
                 if snap.discovery_disabled() { return Err(DatagramError::DiscoveryDisabled); }
+                let limits = self.datagram_limits(snap, path, send, flow.bounds)?;
                 if payload.len() > limits.max_payload { return Err(DatagramError::TooBig { max_payload: limits.max_payload }); }
                 if let Some(s) = limits.probe.suppressed && complete as u32 >= s.size && now < s.until {
                     return Err(DatagramError::RetrySuppressed { size: s.size, until: s.until });
@@ -512,6 +512,7 @@ impl Host {
                 None
             }
             UdpSendMode::Fragment => {
+                let limits = self.datagram_limits(snap, path, send, flow.bounds)?;
                 if limits.fragments(payload.len()) { Some(limits.effective_size as usize) }
                 else if payload.len() <= limits.effective_payload || payload.len() <= path.max_payload { None }
                 else if complete > limits.guarantee as usize { return Err(DatagramError::PeerLimit { max_payload: limits.max_payload, guarantee: limits.guarantee }); }
@@ -554,6 +555,7 @@ impl Host {
         let plan = Plan { ip, protocol: ntcp_ip::PROTOCOL_UDP, dscp, hop_limit, data_len, fragment_size, snapshot: snap, client: Some(prepared.client), options: None };
         let mut report = self.transmit(now, plan, packet, evidence, Some(owner), Some(ep), submit)?;
         if send.mode == UdpSendMode::Probe {
+            let budget = snap.ip_packet_budget().map_err(Error::from)? as usize;
             let definite = report.submitted == 1;
             let receipt = receipt.filter(|_| definite).map(|idx| self.issue_receipt(id, idx, snap, complete as u32, now));
             report.probe = Some(ProbeRecord {

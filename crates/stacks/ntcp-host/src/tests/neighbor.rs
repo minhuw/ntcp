@@ -183,3 +183,87 @@ fn advertisement_branches_redirects_and_router_flag_matrix() {
         }
     }
 }
+
+#[test]
+fn sourceless_nd_does_not_spin_generation_ignores_stale_and_remove_source_syncs() {
+    // 1. Sourceless ND port rejects creating Incomplete and leaves no deadline.
+    let mut ent = half_entropy();
+    let mut c = Neighbors::<u32>::new(limits(2, 2), 1, SECOND).unwrap();
+    let link = make_links(1)[0];
+    c.add_port(link, NdPort { dad_transmits: 0, ..NdPort::new(OWN) }, Some(&mut ent)).unwrap();
+    assert_eq!(c.output(link, neighbor(), 0, 1), Err(Error::Path(ntcp_path::Error::SourceNotOwned)));
+    assert_eq!((c.next_deadline(), c.next_control(link, 0)), (None, None));
+
+    // 2. Removing last assigned source fails Incomplete immediately and clears deadline.
+    c.add_address(link, own()).unwrap();
+    assert_eq!(c.output(link, neighbor(), 10, 1), Ok(Resolution::Held));
+    assert!(c.next_deadline().is_some());
+    c.remove_address(link, own());
+    assert_eq!((c.state(link, neighbor()), c.next_deadline()), (None, None));
+    let (slot, tag, mac) = c.next_pending(|_| true).unwrap();
+    assert_eq!((tag, mac), (1, None));
+    c.release(slot);
+
+    // 3. Removing last assigned source during Delay fails cleanly in service without spin-loop.
+    c.add_address(link, own()).unwrap();
+    c.solicitation(link, neighbor(), ns(own(), Some(MAC_A)), 20, &mut no_events).unwrap();
+    while let Some((_, tok)) = c.next_control(link, 20) { c.complete(tok, ControlOutcome::Submitted, 20); }
+    assert_eq!(c.output(link, neighbor(), 20, 2), Ok(Resolution::Ready(MAC_A)));
+    assert_eq!(c.state(link, neighbor()).unwrap().0, NeighborState::Delay);
+    c.remove_address(link, own());
+    let dl = c.next_deadline().unwrap();
+    let mut evs = Vec::new();
+    c.service(dl, &mut |e| evs.push(e));
+    assert_eq!((evs, c.state(link, neighbor()), c.next_deadline()), (vec![NdEvent::Unreachable { link, address: neighbor() }], None, None));
+
+    // 4. Removing last assigned source during Probe fails immediately and clears deadline.
+    c.add_address(link, own()).unwrap();
+    c.solicitation(link, neighbor(), ns(own(), Some(MAC_A)), 30, &mut no_events).unwrap();
+    while let Some((_, tok)) = c.next_control(link, 30) { c.complete(tok, ControlOutcome::Submitted, 30); }
+    assert_eq!(c.output(link, neighbor(), 30, 3), Ok(Resolution::Ready(MAC_A)));
+    let probe_at = 30 + 5 * SECOND;
+    c.service(probe_at, &mut no_events);
+    assert_eq!(c.state(link, neighbor()).unwrap().0, NeighborState::Probe);
+    c.remove_address(link, own());
+    assert_eq!((c.state(link, neighbor()), c.next_deadline()), (None, None));
+
+    // 5. Spoofed NS flood evicting Stale entries must not bump generation().
+    c.add_address(link, own()).unwrap();
+    assert_eq!(c.output(link, neighbor(), 100, 4), Ok(Resolution::Held));
+    c.advertisement(link, na(true, true, Some(MAC_A)), 100, Some(&mut ent), &mut no_events).unwrap();
+    let (slot, ..) = c.next_pending(|_| true).unwrap();
+    c.release(slot);
+    let g0 = c.generation();
+    for i in 1u16..8 {
+        let peer: Ipv6Addr = alloc::format!("fe80::{:x}", 0x100 + i).parse().unwrap();
+        c.solicitation(link, peer, ns(own(), Some([2, 0, 0, 0, 0, i as u8 + 0x10])), 100 + u64::from(i), &mut no_events).unwrap();
+        while let Some((_, tok)) = c.next_control(link, 100 + u64::from(i)) { c.complete(tok, ControlOutcome::Submitted, 100 + u64::from(i)); }
+    }
+    assert_eq!(c.generation(), g0);
+
+    // 6. Host::remove_source_owner syncs ND & ARP tables and allows re-adding via add_neighbor_address.
+    let cfg = config(2);
+    let (pl, mut hl) = managed_limits(&cfg, 2, 2, 2, 2, 0).unwrap();
+    hl.neighbors = limits(2, 2);
+    hl.ipv4_neighbors = limits(2, 2);
+    let mut host = Host::new(ContextId::new(88), pl, hl, cfg.connection.timebase, [88; 16]).unwrap();
+    host.set_entropy(half_entropy());
+    let caps = ReceiveCapabilities {
+        max_ip_packet: 1500,
+        ipv4: Ipv4Receive::Enabled { interpretation: false, source_routes: false },
+        ipv6: Ipv6Receive::BaseHeader,
+        gro: false,
+    };
+    let ing = host.register_neighbor_port(InterfaceKey(1), 1500, caps, NdPort { dad_transmits: 0, ..NdPort::new(OWN) }).unwrap();
+    let link = ing.link();
+    let v4 = core::net::Ipv4Addr::new(192, 0, 2, 10);
+    assert_eq!(host.add_neighbor_address(link, own()), Ok(AddressState::Assigned));
+    assert_eq!(host.add_neighbor_address(link, v4), Ok(AddressState::Assigned));
+    let src6 = host.paths().local_source(ScopedAddress::new(IpAddr::V6(own()), Some(link)).unwrap(), link).unwrap();
+    let src4 = host.paths().local_source(ScopedAddress::new(IpAddr::V4(v4), None).unwrap(), link).unwrap();
+    host.remove_source_owner(src6, link).unwrap();
+    host.remove_source_owner(src4, link).unwrap();
+    assert_eq!(host.neighbor_address_state(link, own()), None);
+    assert_eq!(host.add_neighbor_address(link, own()), Ok(AddressState::Assigned));
+    assert_eq!(host.add_neighbor_address(link, v4), Ok(AddressState::Assigned));
+}

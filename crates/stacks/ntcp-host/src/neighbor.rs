@@ -92,7 +92,6 @@ pub(crate) enum NdEvent {
 struct Interface {
     link: LinkId,
     port: NdPort,
-    reachable: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -209,8 +208,8 @@ impl<T: Copy + PartialEq> Neighbors<T> {
 
     pub(crate) fn add_port(&mut self, link: LinkId, port: NdPort, entropy: Option<&mut Entropy>) -> Result<(), Error> {
         let slot = self.interfaces.iter().position(Option::is_none).ok_or(Error::Capacity)?;
-        let reachable = reachable_time(self.nud.timers.base_reachable, &mut draw(entropy))?;
-        self.interfaces[slot] = Some(Interface { link, port, reachable });
+        let _ = reachable_time(self.nud.timers.base_reachable, &mut draw(entropy))?;
+        self.interfaces[slot] = Some(Interface { link, port });
         Ok(())
     }
 
@@ -244,7 +243,17 @@ impl<T: Copy + PartialEq> Neighbors<T> {
         Ok(self.address_state(link, address).unwrap())
     }
     pub(crate) fn remove_address(&mut self, link: LinkId, address: Ipv6Addr) {
-        if let Some(slot) = self.address(link, address) { self.addresses[slot] = None; }
+        let Some(slot) = self.address(link, address) else { return };
+        self.addresses[slot] = None;
+        if self.assigned_source(link).is_none() {
+            let mut next = 0;
+            while let Some(s) = self.nud.next_occupied(next) {
+                next = s + 1;
+                if self.nud.get(s).is_some_and(|e| e.link == link && matches!(e.state, NeighborState::Incomplete | NeighborState::Probe)) {
+                    self.nud.fail(s);
+                }
+            }
+        }
     }
     fn address(&self, link: LinkId, address: Ipv6Addr) -> Option<usize> {
         self.addresses.iter().position(|a| a.is_some_and(|a| a.link == link && a.address == address))
@@ -381,14 +390,10 @@ impl<T: Copy + PartialEq> Neighbors<T> {
         }
         let Some(slot) = self.nud.find(link, na.target) else { return Ok(NaBranch::NoEntry) };
         let mut e = self.nud.get(slot).unwrap();
-        let draw_reachable = |this: &mut Self, ent| -> Result<(Instant, Instant), Error> {
-            let (r, dl, after) = confirmation_times(
+        let draw_reachable = |this: &Self, ent| -> Result<(Instant, Instant), Error> {
+            Ok(confirmation_times(
                 this.nud.timers.base_reachable, this.nud.timers.delay_first_probe, now, &mut draw(ent),
-            )?;
-            if let Some(iface) = this.interfaces.iter_mut().flatten().find(|i| i.link == link) {
-                iface.reachable = r;
-            }
-            Ok((dl, after))
+            )?)
         };
         let mut router_lost = false;
         let branch = if e.state == NeighborState::Incomplete {
@@ -440,11 +445,7 @@ impl<T: Copy + PartialEq> Neighbors<T> {
         now: Instant,
         entropy: Option<&mut Entropy>,
     ) -> Result<bool, Error> {
-        let (confirmed, reachable, _) = self.nud.confirm(link, address, carried_at, now, &mut draw(entropy))?;
-        if let Some(r) = reachable && let Some(i) = self.interfaces.iter_mut().flatten().find(|i| i.link == link) {
-            i.reachable = r;
-        }
-        Ok(confirmed)
+        Ok(self.nud.confirm(link, address, carried_at, now, &mut draw(entropy))?.0)
     }
 
     fn confirm_with_next(
@@ -455,16 +456,15 @@ impl<T: Copy + PartialEq> Neighbors<T> {
         now: Instant,
         entropy: Option<&mut Entropy>,
     ) -> Result<Option<Instant>, Error> {
-        let (_, reachable, after) = self.nud.confirm(link, address, carried_at, now, &mut draw(entropy))?;
-        if let Some(r) = reachable && let Some(i) = self.interfaces.iter_mut().flatten().find(|i| i.link == link) {
-            i.reachable = r;
-        }
-        Ok(after)
+        Ok(self.nud.confirm(link, address, carried_at, now, &mut draw(entropy))?.1)
     }
 
     pub(crate) fn output(&mut self, link: LinkId, address: Ipv6Addr, now: Instant, tag: T) -> Result<Resolution, Error> {
         self.port(link).ok_or(Error::InvalidContext)?;
-        Ok(self.nud.resolve(link, address, now, tag, true, || Ok(()))?)
+        let has_src = self.assigned_source(link).is_some();
+        Ok(self.nud.resolve(link, address, now, tag, true, || {
+            has_src.then_some(()).ok_or(ntcp_arp::Error::NoSource)
+        })?)
     }
 
     pub(crate) fn next_pending(&self, filter: impl Fn(T) -> bool) -> Option<(usize, T, Option<[u8; 6]>)> {
@@ -536,7 +536,11 @@ impl<T: Copy + PartialEq> Neighbors<T> {
     }
 
     pub(crate) fn service(&mut self, now: Instant, events: &mut impl FnMut(NdEvent)) {
-        self.nud.service(now, |_| true, |link, address| events(NdEvent::Unreachable { link, address }));
+        let addresses = &self.addresses;
+        let has_source = |link| {
+            addresses.iter().flatten().any(|a| a.link == link && matches!(a.dad, Dad::Done(AddressState::Assigned)))
+        };
+        self.nud.service(now, has_source, |link, address| events(NdEvent::Unreachable { link, address }));
         for slot in 0..self.addresses.len() {
             let Some(mut a) = self.addresses[slot] else { continue };
             let transmits = self.port(a.link).map_or(0, |p| p.dad_transmits);

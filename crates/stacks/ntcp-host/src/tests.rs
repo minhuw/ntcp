@@ -189,6 +189,35 @@ fn stamp_rebuild_dscp_capacity_and_ingress_ownership() {
     assert_eq!(ep.managed_path(f2).unwrap(), other);
     h.rebind_dscp(&mut ep, f1, 12).unwrap();
     assert_eq!(h.binding(f1).unwrap().snapshot.path(), h.binding(f2).unwrap().snapshot.path());
+
+    // Rebinding DSCP to a path whose packet budget cannot carry headers + 1 byte returns Err without panic or mutation.
+    let mut cfg = config(4);
+    cfg.ipv4_options_enabled = true;
+    let (mut h, mut ep, _) = managed_limited(local, 73, cfg.clone(), false, None, None, |mut p, l| {
+        p.links = 2; p.source_owners = 2; p.routes = 2; (p, l, 2)
+    });
+    let tiny = h.register_link(
+        InterfaceKey(99),
+        68,
+        ReceiveCapabilities { max_ip_packet: 68, ipv4: Ipv4Receive::Enabled { interpretation: false, source_routes: false }, ipv6: Ipv6Receive::Disabled, gro: false },
+        Forwarding::Forwarder(ForwarderId(2)),
+    ).unwrap();
+    h.register_source(common::unscoped(local.ip()), tiny.link()).unwrap();
+    h.add_route(path::Route {
+        destination: path::IpPrefix::new(IpAddr::V4(core::net::Ipv4Addr::UNSPECIFIED), 0).unwrap(),
+        source: None,
+        dscp: Some(Dscp::new(46).unwrap()),
+        link: tiny.link(),
+        next_hop: path::NextHop::Forwarder(ForwarderId(2)),
+        metric: 0,
+    }).unwrap();
+    let mut opts = options(&cfg, 0);
+    (opts.ipv4_options.source_route, opts.ipv4_options.record_route_slots) = (Some(ntcp::SourceRoute::new(&[], false).unwrap()), Some(7));
+    opts.registration = Some(ntcp::Ipv4RegistrationPlan::new(local.ip(), remote.ip(), opts.ipv4_options, &ExpectedRegistrations { record_route: Some(2), timestamp: None }).unwrap());
+    let id = ep.connect_with_path_provider(0, local, remote, opts, &mut h).unwrap();
+    let (before_b, before_ep, before_rev) = (h.binding(id).unwrap(), ep.managed_path(id).unwrap(), h.paths().revision());
+    assert_eq!(h.rebind_dscp(&mut ep, id, 46), Err(Error::Endpoint(EndpointError::Connection(ntcp::Error::InvalidArgument))));
+    assert_eq!((h.binding(id).unwrap(), ep.managed_path(id).unwrap(), h.paths().revision()), (before_b, before_ep, before_rev));
 }
 
 #[test]

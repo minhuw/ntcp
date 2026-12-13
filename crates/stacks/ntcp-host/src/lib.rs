@@ -14,7 +14,9 @@ use ntcp::{
 use ntcp_icmp::{FeedbackKind, QuotedTransport};
 pub use ntcp_path as path;
 mod ledger;
+mod live;
 use ledger::Ledger;
+use live::Live;
 pub use ledger::{LedgerLimits, Owner, feedback_horizon};
 // Ledger inspection for the tests of crates that submit through a Host.
 #[cfg(any(test, feature = "test-support"))]
@@ -640,7 +642,11 @@ pub struct HeaderPlan<'a> {
     pub len: usize,
 }
 
-fn free_slots(count: usize) -> Result<Vec<usize>, Error> {
+pub(crate) fn free_slots(count: usize) -> Result<Vec<usize>, Error> {
+    count
+        .checked_mul(core::mem::size_of::<usize>())
+        .filter(|n| *n <= isize::MAX as usize)
+        .ok_or(Error::Capacity)?;
     let mut slots = Vec::new();
     slots.try_reserve_exact(count).map_err(|_| Error::Allocation)?;
     slots.extend((0..count).rev());
@@ -656,58 +662,6 @@ fn table<T: Clone>(count: usize, value: T) -> Result<Vec<T>, Error> {
     result.try_reserve_exact(count).map_err(|_| Error::Allocation)?;
     result.resize(count, value);
     Ok(result)
-}
-
-struct Live {
-    capacity: usize,
-    len: usize,
-    words: Vec<u64>,
-}
-
-impl Live {
-    fn new(capacity: usize) -> Result<Self, Error> {
-        Ok(Self { capacity, len: 0, words: table(capacity.div_ceil(64), 0)? })
-    }
-    #[inline]
-    fn insert(&mut self, slot: usize) {
-        debug_assert!(slot < self.capacity && !self.contains(slot));
-        self.words[slot >> 6] |= 1u64 << (slot & 63);
-        self.len += 1;
-    }
-    #[inline]
-    fn remove(&mut self, slot: usize) {
-        debug_assert!(slot < self.capacity && self.contains(slot));
-        self.words[slot >> 6] &= !(1u64 << (slot & 63));
-        self.len -= 1;
-    }
-    #[inline]
-    fn contains(&self, slot: usize) -> bool {
-        slot < self.capacity && (self.words[slot >> 6] & (1u64 << (slot & 63))) != 0
-    }
-    #[inline]
-    fn len(&self) -> usize { self.len }
-    #[inline]
-    fn next(&self, from: usize) -> Option<usize> {
-        if self.len == 0 || from >= self.capacity { return None; }
-        let mut w = from >> 6;
-        let tail = self.words[w] & (!0u64 << (from & 63));
-        if tail != 0 { return Some((w << 6) + tail.trailing_zeros() as usize); }
-        w += 1;
-        while w < self.words.len() {
-            let bits = self.words[w];
-            if bits != 0 { return Some((w << 6) + bits.trailing_zeros() as usize); }
-            w += 1;
-        }
-        None
-    }
-    fn iter(&self) -> impl Iterator<Item = usize> + '_ {
-        let mut cursor = 0;
-        core::iter::from_fn(move || {
-            let slot = self.next(cursor)?;
-            cursor = slot + 1;
-            Some(slot)
-        })
-    }
 }
 
 impl Host {
@@ -762,7 +716,7 @@ impl Host {
             holders: table(path_limits.clients, Holder::None)?,
             leases: table(limits.output_leases, None)?,
             live_leases: 0,
-            ledger: Ledger::new(limits.ledger)?,
+            ledger: Ledger::new_keyed(limits.ledger, lookup_key)?,
             udp: Udp::new(limits.udp)?,
             reassembly: Reassembly::new(limits.reassembly, ups)?,
             errors: RateLimiter::new(limits.icmp_rate, ups, lookup_key),
@@ -799,7 +753,13 @@ impl Host {
         Ok(id)
     }
     pub fn remove_source_owner(&mut self, source: path::SourceId, link: LinkId) -> Result<(), Error> {
+        let address = self.paths.source_address(source)?;
         self.paths.remove_source_owner(source, link)?;
+        match address.address() {
+            IpAddr::V6(v6) if self.neighbors.port(link).is_some() => self.neighbors.remove_address(link, v6),
+            IpAddr::V4(v4) if self.ipv4_neighbors.table().has_link(link) => self.ipv4_neighbors.table_mut().remove_local(link, v4),
+            _ => {}
+        }
         self.refresh_fast_path_local_identity();
         self.invalidate_fast_path_egress();
         Ok(())
@@ -1197,9 +1157,11 @@ impl Host {
         let via = scoped(old.forwarding_destination, old.zone)?;
         let resolved = self.paths.resolve_via(req, via)?;
         self.forwarding_resolved(resolved.key())?;
+        let (next_client, next_snapshot) = self.paths.preview_rebind(binding.client, req, via, resolved)?;
+        endpoint.validate_path_budget(owner, &PreparedPath { client: next_client, snapshot: next_snapshot })?;
         let (client, snapshot) = self.paths.rebind_resolved(binding.client, req, via, resolved)?;
         let prepared = PreparedPath { client, snapshot };
-        endpoint.apply_path_budget(owner, prepared).expect("preflighted path rebind");
+        endpoint.apply_path_budget(owner, prepared)?;
         let index = self.binding_index(owner).unwrap();
         let now = self.now;
         self.bindings[index].as_mut().unwrap().rebind(prepared, now);
@@ -1515,11 +1477,7 @@ impl Host {
     }
 
     fn reserve_attempt(&mut self, endpoint: &Endpoint, owner: Owner, attempt: TransmitAttempt) -> Result<usize, Error> {
-        let index = match self.ledger.admit(owner) {
-            Ok(i) => i,
-            Err(Error::Capacity) => { self.maintain_ledger(endpoint); self.ledger.admit(owner)? }
-            Err(e) => return Err(e),
-        };
+        let index = self.ledger.admit(owner)?;
         match self.ledger.reserve(index, attempt) {
             Err(Error::Capacity) => { self.maintain_ledger(endpoint); self.ledger.reserve(index, attempt) }
             result => result,
