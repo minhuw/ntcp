@@ -1509,9 +1509,10 @@ impl<P: PacketIo> Network<P> {
         }
     }
     // The full-scan form of `ports`, for debug builds.
+    #[cfg(debug_assertions)]
     fn check_port(&self, port: u16) {
         for binding in [Binding::Bound, Binding::Ephemeral] {
-            debug_assert_eq!(
+            assert_eq!(
                 self.ports.users(port, binding) as usize,
                 self.connections
                     .iter()
@@ -1530,6 +1531,8 @@ impl<P: PacketIo> Network<P> {
             );
         }
     }
+    #[cfg(not(debug_assertions))]
+    fn check_port(&self, _port: u16) {}
     fn port_in_use(&self, port: u16) -> bool {
         self.check_port(port);
         self.ports.users(port, Binding::Bound) != 0

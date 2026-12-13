@@ -19,3 +19,13 @@ lto = "fat"
 inherits = "release"
 debug-assertions = true
 overflow-checks = true
+
+# Fast optimized test profile (`--cargo-profile test-release` / `--profile test-release`):
+# matches release optimization with debug assertions and overflow checks disabled, while
+# avoiding fat-LTO / single-CGU compile overhead.
+[profile.test-release]
+inherits = "release"
+codegen-units = 16
+lto = false
+debug-assertions = false
+overflow-checks = false

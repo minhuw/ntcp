@@ -11394,7 +11394,7 @@ impl Connection {
         if self.output_idle() {
             let idle = self.check_time(now);
             #[cfg(debug_assertions)]
-            debug_assert_eq!(
+            assert_eq!(
                 self.select_output::<false, false, false>(
                     pool,
                     now,
