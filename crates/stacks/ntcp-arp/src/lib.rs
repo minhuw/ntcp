@@ -5,6 +5,7 @@
 extern crate alloc;
 
 mod cache;
+pub mod nud;
 
 pub use cache::{
     AddressKind, ArpCache, ArpCounters, ArpLimits, ArpState, ArpTimers, Control, ControlOutcome,
