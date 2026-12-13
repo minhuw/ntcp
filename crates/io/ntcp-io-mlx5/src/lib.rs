@@ -143,8 +143,11 @@ impl PortConfig {
             if cond { Ok(()) } else { Err(io::Error::new(io::ErrorKind::InvalidInput, msg)) }
         };
         check(!self.device.is_empty(), "device selector must not be empty")?;
-        check(self.queues > 0 && self.rx_desc > 0 && self.tx_desc > 0, "queues and descriptor counts must be nonzero")?;
-        check(self.rx_desc.is_power_of_two() && self.tx_desc.is_power_of_two(), "rx_desc and tx_desc must be powers of two")?;
+        check(self.queues > 0, "queues must be nonzero")?;
+        check(
+            self.rx_desc >= 2 && self.rx_desc.is_power_of_two() && self.tx_desc >= 4 && self.tx_desc.is_power_of_two(),
+            "rx_desc must be a power of two >= 2 and tx_desc must be a power of two >= 4",
+        )?;
         check(self.rx_buf_size >= 64 && self.rx_buf_size.is_multiple_of(64), "rx_buf_size must be >= 64 and 64-byte aligned")?;
         match self.rx_mode {
             RxMode::Regular => check(self.rx_buffers_per_queue > u32::from(self.rx_desc), "rx_buffers_per_queue must exceed rx_desc in Regular mode")?,
@@ -222,7 +225,14 @@ mod tests {
 
         let bad_cases: &[fn(&mut PortConfig)] = &[
             |c| c.device.clear(),
+            |c| c.queues = 0,
+            |c| c.rx_desc = 0,
+            |c| c.rx_desc = 1,
             |c| c.rx_desc = 1000,
+            |c| c.tx_desc = 0,
+            |c| c.tx_desc = 1,
+            |c| c.tx_desc = 2,
+            |c| c.tx_desc = 6,
             |c| c.rss_key = Some(vec![0u8; 40]),
             |c| { c.rss = true; c.rss_key = Some(vec![0u8; 16]); },
         ];
@@ -231,6 +241,10 @@ mod tests {
             mutate(&mut c);
             assert_eq!(c.validate().unwrap_err().kind(), io::ErrorKind::InvalidInput);
         }
+
+        let mut min_ok = PortConfig::new("data0");
+        (min_ok.rx_desc, min_ok.tx_desc) = (2, 4);
+        min_ok.validate().unwrap();
 
         let mut ok = PortConfig::new("0000:3b:00.0");
         (ok.rss, ok.rss_key, ok.require_hugepages) = (true, Some(vec![0u8; 40]), true);

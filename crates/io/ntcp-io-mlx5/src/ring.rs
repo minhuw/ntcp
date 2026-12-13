@@ -331,7 +331,8 @@ impl MprqPoolInner {
         let prev = self.chunk_refs[chunk_idx as usize].fetch_sub(1, Ordering::AcqRel);
         debug_assert!(prev >= 1, "MprqPool chunk {chunk_idx} refcount underflow");
         if prev == 1 {
-            debug_assert!(self.free_chunks.try_push(chunk_idx), "MprqPool free_chunks overflow");
+            let ok = self.free_chunks.try_push(chunk_idx);
+            debug_assert!(ok, "MprqPool free_chunks overflow");
         }
     }
 
@@ -637,6 +638,11 @@ impl TxBouncePool {
 
     pub fn copy_in(&self, bytes: &[u8]) -> Option<(u64, u32, u32, TxBounceLease)> {
         let (addr, len, lease) = self.0.copy_in_lease(bytes)?;
+        Some((addr, self.0.memory().lkey(), len as u32, lease))
+    }
+
+    pub fn copy_slices_in(&self, slices: &[&[u8]]) -> Option<(u64, u32, u32, TxBounceLease)> {
+        let (addr, len, lease) = self.0.copy_slices_in(slices)?;
         Some((addr, self.0.memory().lkey(), len as u32, lease))
     }
 }
@@ -1102,8 +1108,22 @@ impl SqRing {
     }
 
     pub fn post_bounce_signaled(&mut self, header: &[u8], payload: &[u8], bounce: &TxBouncePool, cs_flags: u8, force_cqe: bool) -> TxOutcome {
-        if payload.is_empty() {
+        self.post_bounce_slices_signaled(header, &[payload], bounce, cs_flags, force_cqe)
+    }
+
+    pub fn post_bounce_slices(&mut self, header: &[u8], slices: &[&[u8]], bounce: &TxBouncePool, cs_flags: u8) -> TxOutcome {
+        self.post_bounce_slices_signaled(header, slices, bounce, cs_flags, false)
+    }
+
+    pub fn post_bounce_slices_signaled(&mut self, header: &[u8], slices: &[&[u8]], bounce: &TxBouncePool, cs_flags: u8, force_cqe: bool) -> TxOutcome {
+        let Some(payload_len) = slices.iter().try_fold(0usize, |acc, s| acc.checked_add(s.len())) else {
+            return TxOutcome::Rejected;
+        };
+        if payload_len == 0 {
             return self.post_sge_signaled(header, &[], TxRetentions::new(), cs_flags, force_cqe);
+        }
+        if payload_len > bounce.buf_size() {
+            return TxOutcome::Rejected;
         }
         let total_ds = 1 + eth_seg_ds_count(header.len()) + 1;
         if total_ds > self.cfg.max_wqe_ds { return TxOutcome::Rejected; }
@@ -1112,7 +1132,7 @@ impl SqRing {
             self.stats.tx_nombuf += 1;
             return TxOutcome::WouldBlock;
         }
-        let Some((addr, lkey, len, lease)) = bounce.copy_in(payload) else {
+        let Some((addr, lkey, len, lease)) = bounce.copy_slices_in(slices) else {
             self.stats.tx_nombuf += 1;
             return TxOutcome::WouldBlock;
         };
@@ -1603,5 +1623,42 @@ mod tests {
         scq_mem.write_cqe(1, 4, CqeSize::Bytes64, build_err_cqe(0, MLX5_CQE_REQ_ERR, MLX5_CQE_SYNDROME_LOCAL_PROT_ERR, 0x22, 0x44, 2));
         assert_eq!(small.poll_completions(&mut stx_cq).unwrap_err().syndrome, MLX5_CQE_SYNDROME_LOCAL_PROT_ERR);
         assert_eq!((small.submissions_completed(), small.stats.tx_completions, stx_cq.ci(), scq_mem.read_dbr(0)), (1, 2, 2, 2));
+
+        // 3. `post_bounce_signaled` rejects payload > bounce.buf_size() without inflating tx_nombuf.
+        let bounce = TxBouncePool::new(2, 256, 0xbeef_0002, HugepagePolicy::RegularOnly).unwrap();
+        let nombuf_before = big.stats.tx_nombuf;
+        assert_eq!(big.post_bounce_signaled(&hdr, &[0x99u8; 257], &bounce, 0, false), TxOutcome::Rejected);
+        assert_eq!(big.post_bounce_slices(&hdr, &[&[0x11u8; 150], &[0x22u8; 107]], &bounce, 0), TxOutcome::Rejected);
+        assert_eq!((big.stats.tx_nombuf, bounce.free_count()), (nombuf_before, 2));
+        assert_eq!(big.post_bounce_slices(&hdr, &[&[0x11u8; 128], &[0x22u8; 128]], &bounce, 0), TxOutcome::Submitted);
+        assert_eq!(bounce.free_count(), 1);
+    }
+
+    #[test]
+    fn mprq_full_chunk_recycle_across_generations() {
+        // Exercises full MPRQ chunk release -> free_chunks.try_push -> refill loop across
+        // many generations (critical in `--release` where `debug_assert!` is stripped).
+        let rq_mem = SimRingMem::new(4 * MPRQ_WQE_SIZE);
+        let pool = MprqPool::new(4, 8, 4, 0x4444_5555, HugepagePolicy::RegularOnly).unwrap();
+        let mut mprq = unsafe { MprqRing::new(rq_mem.buf.as_mut_ptr(), rq_mem.dbr_ptr(), 4, false, pool) };
+        assert_eq!((mprq.refill(4), mprq.pool().free_chunk_count()), (4, 0));
+
+        for round in 0u16..24 {
+            let (chunk_idx, _) = mprq.posted_wqe_at(round);
+            unsafe { mprq.pool_mut().chunk_slice_mut(chunk_idx, 0, 128).fill((round & 0xff) as u8) };
+            let comp = mprq.complete(mprq_cqe(round, 0, 16, 128).decode_rx(true)).unwrap();
+            if round % 2 == 0 {
+                let frame = unsafe { mprq.promote_to_frame(comp) };
+                assert_eq!(frame.as_slice(), &[(round & 0xff) as u8; 128]);
+                assert_eq!(mprq.pool().free_chunk_count(), 0);
+                drop(frame);
+            } else {
+                mprq.release_completion(comp);
+            }
+            assert_eq!((mprq.pool().chunk_refcnt(chunk_idx), mprq.pool().free_chunk_count()), (0, 1));
+            assert_eq!(mprq.refill(1), 1);
+            assert_eq!(mprq.pool().free_chunk_count(), 0);
+        }
+        assert_eq!(mprq.stats.rx_nombuf, 0);
     }
 }

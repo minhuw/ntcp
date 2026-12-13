@@ -293,10 +293,10 @@ impl Mlx5 {
         }
     }
 
-    fn refill_rx_prefetch(&mut self, limit: usize) -> io::Result<usize> {
+    fn refill_rx_prefetch_raw(&mut self, limit: usize) -> Result<usize, ErrCqeInfo> {
         debug_assert_eq!(self.rx_next, self.rx_count);
         (self.rx_next, self.rx_count) = (0, 0);
-        if let Some(err) = self.pending_rx_err.take() { return Err(err_cqe_to_io_error("rx", err)); }
+        if let Some(err) = self.pending_rx_err.take() { return Err(err); }
         let target = limit.min(RX_BURST_MAX);
         if target == 0 { return Ok(0); }
 
@@ -322,7 +322,7 @@ impl Mlx5 {
                     self.rx.stats_mut().error_cqes += 1;
                     self.rx_cq.commit_dbr();
                     if count > 0 { self.pending_rx_err = Some(err); break; }
-                    return Err(err_cqe_to_io_error("rx", err));
+                    return Err(err);
                 }
             }
         }
@@ -340,6 +340,11 @@ impl Mlx5 {
         self.maybe_refill_rx(count == 0);
         self.rx_count = count;
         Ok(count)
+    }
+
+    #[inline]
+    fn refill_rx_prefetch(&mut self, limit: usize) -> io::Result<usize> {
+        self.refill_rx_prefetch_raw(limit).map_err(|err| err_cqe_to_io_error("rx", err))
     }
 
     #[inline]
@@ -542,9 +547,7 @@ impl Mlx5 {
             let res = if slices.len() == 1 {
                 self.tx_bounce.copy_in(slices[0])
             } else {
-                let mut tmp = Vec::with_capacity(payload_len);
-                for s in &slices { tmp.extend_from_slice(s); }
-                self.tx_bounce.copy_in(&tmp)
+                self.tx_bounce.copy_slices_in(&slices)
             };
             return Ok(res.map(|(a, l, n, lease)| { let mut r = TxRetentions::new(); r.push(TxRetention::Bounce(lease)); ((a, l, n), r) }));
         }
@@ -761,10 +764,13 @@ impl PacketIo for Mlx5 {
     fn consume_unannotated_frame_with_rss(&mut self, consume: impl FnOnce(&[u8], RxChecksum, Option<u32>) -> bool) -> BorrowedFrame {
         if self.rx_timestamp_clock.is_some() { return BorrowedFrame::Deferred; }
         if self.rx_next == self.rx_count {
-            match self.refill_rx_prefetch(RX_BURST_LEN) {
+            match self.refill_rx_prefetch_raw(RX_BURST_LEN) {
                 Ok(0) => return BorrowedFrame::Empty,
                 Ok(_) => {}
-                Err(_) => return BorrowedFrame::Deferred,
+                Err(err) => {
+                    self.pending_rx_err = Some(err);
+                    return BorrowedFrame::Deferred;
+                }
             }
         }
         let Some(comp) = self.rx_prefetch[self.rx_next] else { return BorrowedFrame::Empty; };
@@ -794,10 +800,13 @@ impl PacketIo for Mlx5 {
     fn rx_next_batch_hint(&mut self, max: usize) -> Option<usize> {
         if max < 2 || self.rx_timestamp_clock.is_some() { return Some(1); }
         if self.rx_next == self.rx_count {
-            match self.refill_rx_prefetch(RX_BURST_LEN) {
+            match self.refill_rx_prefetch_raw(RX_BURST_LEN) {
                 Ok(0) => return None,
                 Ok(_) => {}
-                Err(_) => return Some(1),
+                Err(err) => {
+                    self.pending_rx_err = Some(err);
+                    return Some(1);
+                }
             }
         }
         let avail = (self.rx_count - self.rx_next).min(max);
@@ -1021,16 +1030,17 @@ impl PacketIo for Mlx5 {
             let n = header.len().min(MAX_SGE_ETH_INLINE_HDR);
             (&header[..n], &header[n..], payload)
         };
+        let rem_len = rem_hdr.len() + tail_pay.len();
+        if rem_len > self.tx_bounce.buf_size() && rem_len > self.tx_chunks.chunk_size() {
+            return Err(TransmitError::Unsupported);
+        }
         self.submit_with_retry(|this| {
-            let out = if rem_hdr.is_empty() && tail_pay.len() <= this.tx_bounce.buf_size() {
-                this.sq.post_bounce(inl_hdr, tail_pay, &this.tx_bounce, cs_flags)
-            } else if rem_hdr.is_empty() && tail_pay.is_empty() {
-                this.sq.post_sge(inl_hdr, &[], TxRetentions::new(), cs_flags)
-            } else if rem_hdr.len() + tail_pay.len() <= this.tx_bounce.buf_size() {
-                let mut tmp = Vec::with_capacity(rem_hdr.len() + tail_pay.len());
-                tmp.extend_from_slice(rem_hdr);
-                tmp.extend_from_slice(tail_pay);
-                this.sq.post_bounce(inl_hdr, &tmp, &this.tx_bounce, cs_flags)
+            let out = if rem_len <= this.tx_bounce.buf_size() {
+                if rem_hdr.is_empty() {
+                    this.sq.post_bounce(inl_hdr, tail_pay, &this.tx_bounce, cs_flags)
+                } else {
+                    this.sq.post_bounce_slices(inl_hdr, &[rem_hdr, tail_pay], &this.tx_bounce, cs_flags)
+                }
             } else if let Some((a, l, n, d)) = this.tx_chunks.copy_slices_in(&[rem_hdr, tail_pay]) {
                 let mut ret = TxRetentions::new();
                 ret.push(TxRetention::Chunk(d));
@@ -1189,5 +1199,70 @@ mod tests {
         while io.transmit(&small).unwrap() == TxOutcome::Submitted {}
         rings.write_tx(1, build_err_cqe(0, MLX5_CQE_REQ_ERR, 0x05, 0x77, 0x30, 0));
         assert_eq!(io.transmit(&small).unwrap_err().kind(), io::ErrorKind::Other);
+    }
+
+    #[test]
+    fn rx_error_cqe_preserved_across_fast_and_hint_poll_paths() {
+        let (mut io, rings) = make_test_mlx5(Mlx5Config::default(), SqConfig { sqn: 0x40, sq_wqebbs: 32, ..Default::default() }, false);
+
+        // 1. Error CQE at head of CQ must survive `rx_next_batch_hint` and `consume_unannotated_frame_with_rss`.
+        rings.write_rx(0, build_err_cqe(0, MLX5_CQE_REQ_ERR, 0x11, 0xaa, 0x40, 0));
+        assert_eq!(io.rx_next_batch_hint(4), Some(1));
+        assert_eq!(io.consume_unannotated_frame_with_rss(|_, _, _| unreachable!()), BorrowedFrame::Deferred);
+        let mut out = [0u8; 128];
+        let err = io.receive_with_metadata(&mut out).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+        assert!(err.to_string().contains("syndrome=0x11"));
+        assert_eq!(io.rx_queue_stats().error_cqes, 1);
+
+        // 2. Good CQE followed by error CQE: good frame consumed first, then error preserved across hint/consume.
+        if let RxQueueKind::Regular(rq) = io.rx_mut() {
+            let (slot, _) = rq.posted_wqe_at(0);
+            unsafe { rq.pool_mut().slot_bytes_mut(slot, 64).fill(0xab) };
+        }
+        rings.write_rx(1, build_rx_cqe(0, 0, 64, true, true, 0x1234_5678, 0, 100));
+        rings.write_rx(2, build_err_cqe(0, MLX5_CQE_REQ_ERR, 0x22, 0xbb, 0x40, 1));
+        let mut saw_good = false;
+        assert_eq!(io.consume_unannotated_frame_with_rss(|b, _, _| { saw_good = b == &[0xab; 64]; true }), BorrowedFrame::Consumed);
+        assert!(saw_good);
+        assert_eq!(io.rx_next_batch_hint(4), Some(1));
+        assert_eq!(io.consume_unannotated_frame_with_rss(|_, _, _| unreachable!()), BorrowedFrame::Deferred);
+        let mut frame = None;
+        let err = io.receive_frame(&mut [], &mut frame).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+        assert!(err.to_string().contains("syndrome=0x22"));
+        assert_eq!(io.rx_queue_stats().error_cqes, 2);
+    }
+
+    #[test]
+    fn fast_path_copy_staged_multi_slice_bounce_and_chunk_size_rejection() {
+        let (rx_cq_buf, rx_cq_dbr, tx_cq_buf, tx_cq_dbr) = (alloc_ring(4096), alloc_ring(4096), alloc_ring(4096), alloc_ring(4096));
+        let (rq_buf, rq_dbr) = (alloc_ring(32 * DS_SIZE), alloc_ring(4096));
+        let (sq_buf, sq_dbr, bf_buf) = (alloc_ring(32 * WQEBB_SIZE), alloc_ring(4096), alloc_ring(4096));
+        let rx_cq = unsafe { CqRing::new(rx_cq_buf.as_mut_ptr(), rx_cq_dbr.as_mut_ptr().cast(), 6, CqeSize::Bytes64, MiniCqeResFormat::Hash) };
+        let tx_cq = unsafe { CqRing::new(tx_cq_buf.as_mut_ptr(), tx_cq_dbr.as_mut_ptr().cast(), 6, CqeSize::Bytes64, MiniCqeResFormat::Hash) };
+        let mut rq = unsafe { RegularRqRing::new(rq_buf.as_mut_ptr(), rq_dbr.as_mut_ptr().cast(), 32, RegularRxPool::new(64, 2048, 0x1111, HugepagePolicy::RegularOnly).unwrap()) };
+        rq.refill(32);
+        let sq = unsafe { SqRing::new(sq_buf.as_mut_ptr(), sq_dbr.as_mut_ptr().cast(), bf_buf.as_mut_ptr(), SqConfig { sqn: 0x41, sq_wqebbs: 32, tx_inline_max: 64, ..Default::default() }) };
+        let mut io = Mlx5::new(
+            rx_cq, tx_cq, RxQueueKind::Regular(rq), sq,
+            Mlx5ChunkPool::new(4, 4096, 0x2222, HugepagePolicy::RegularOnly).unwrap(),
+            TxBouncePool::new(8, 2048, 0x3333, HugepagePolicy::RegularOnly).unwrap(),
+            Mlx5Config::default(),
+        );
+
+        // 1. Header > MAX_SGE_ETH_INLINE_HDR (128) + payload fitting in bounce slab -> multi-slice bounce, no Vec alloc.
+        let hdr = vec![0xaa; 160];
+        let pay = vec![0xbb; 100];
+        assert_eq!(io.transmit_fast_path_copy_staged(&hdr, &pay, FastPathTxFlags::default()).unwrap(), TxOutcome::Submitted);
+        assert_eq!((io.tx_queue_stats().bounce_packets, io.tx_nombuf()), (1, 0));
+
+        // 2. Remainder exceeding chunk_size() (4096) rejected before retry with Unsupported and no tx_nombuf inflation.
+        let huge_pay = vec![0xcc; 5000];
+        assert!(matches!(
+            io.transmit_fast_path_copy_staged(&[0xdd; 64], &huge_pay, FastPathTxFlags::default()),
+            Err(TransmitError::Unsupported)
+        ));
+        assert_eq!(io.tx_nombuf(), 0);
     }
 }
