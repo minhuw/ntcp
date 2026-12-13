@@ -8357,3 +8357,205 @@ fn window_bound(b: &Connection, clamp: usize) -> Seq {
     b.receive.next().wrapping_add((b.receive.readable() as u32 + u32::from(b.receive.eof())).wrapping_neg()).wrapping_add(clamp as u32)
 }
 
+#[test]
+fn active_fin_and_abort_with_ack_carry_fresh_tsval() {
+    use crate::{Endpoint, EndpointConfig};
+
+    let build_seg = |meta: IpMetadata, h: wire::Header, opts: wire::Options, payload: &[u8]| {
+        let mut raw_opts = [0u8; 40];
+        let olen = wire::write_options(&opts, &mut raw_opts);
+        let mut buf = vec![0u8; 64 + olen + payload.len()];
+        let len = wire::encode(meta, h, &raw_opts[..olen], payload, &mut buf).unwrap();
+        buf.truncate(len);
+        buf
+    };
+
+    // Direct Connection coverage (passive fin_tsval & reset_tsval across offset wrap and abort_with_ack).
+    for offset in [0u32, 100, u32::MAX - 500] {
+        for abort_with_ack in [false, true] {
+            let cfg = ConnectionConfig {
+                timestamps: true,
+                sack: true,
+                delayed_ack_us: 0,
+                timestamp_granularity: TimestampGranularity::Milliseconds,
+                abort_with_ack,
+                ..config(65_536, 1460)
+            };
+            let peer_ip = ip(tuple());
+            let iss = 0x1000_0000u32;
+            let syn_raw = build_seg(
+                peer_ip,
+                wire::Header {
+                    source_port: tuple().local.port(),
+                    destination_port: tuple().remote.port(),
+                    sequence: 1000,
+                    acknowledgment: 0,
+                    flags: SYN,
+                    window: 20_000,
+                    urgent_pointer: 0,
+                },
+                wire::Options { mss: Some(1000), sack_permitted: true, timestamps: Some((100, 0)), ..Default::default() },
+                &[],
+            );
+            let syn = wire::parse(peer_ip, &syn_raw).unwrap();
+
+            // Subcase A: post-idle graceful close() emits FIN+ACK with advanced clock TSval & latest TSecr.
+            let mut fin_conn = Connection::passive(reverse(tuple()), cfg.clone(), iss, 0, &syn).unwrap();
+            fin_conn.set_timestamp_offset(offset);
+            let syn_ack = tx(&mut fin_conn, 0);
+            assert_eq!((syn_ack.flags(), syn_ack.o.timestamps), (SYN | ACK, Some((offset, 100))));
+            let ack_raw = build_seg(
+                peer_ip,
+                wire::Header {
+                    source_port: tuple().local.port(),
+                    destination_port: tuple().remote.port(),
+                    sequence: 1001,
+                    acknowledgment: iss.wrapping_add(1),
+                    flags: ACK,
+                    window: 20_000,
+                    urgent_pointer: 0,
+                },
+                wire::Options { timestamps: Some((200, offset)), ..Default::default() },
+                &[],
+            );
+            fin_conn.input(100_000, &wire::parse(peer_ip, &ack_raw).unwrap()).unwrap();
+            assert_eq!(fin_conn.state(), State::Established);
+            // Idle 1 second (+1_000_000 us -> t = 1_100_000 us = 1100 ms ticks from t = 0).
+            fin_conn.close().unwrap();
+            let fin = tx(&mut fin_conn, 1_100_000);
+            assert_eq!(fin_conn.state(), State::FinWait1);
+            let expected_ts = offset.wrapping_add(1100);
+            assert_eq!(
+                (fin.flags(), fin.seq(), fin.ack(), fin.p.is_empty(), fin.o.timestamps),
+                (FIN | ACK, iss.wrapping_add(1), 1001, true, Some((expected_ts, 200)))
+            );
+            assert!(expected_ts != offset && expected_ts != offset.wrapping_add(100));
+            // Retransmitted FIN after RTO also advances TSval cleanly.
+            let rto_at = fin_conn.rto_deadline.unwrap();
+            assert!(rto_at > 1_100_000);
+            fin_conn.timeout(rto_at).unwrap();
+            let rfin = tx(&mut fin_conn, rto_at);
+            assert_eq!(
+                (rfin.flags(), rfin.o.timestamps),
+                (FIN | ACK, Some((fin_conn.timestamp_value(rto_at), 200)))
+            );
+            assert_ne!(rfin.o.timestamps.unwrap().0, expected_ts);
+
+            // Subcase B: post-idle close() with unread data emits RST+ACK (or bare RST) with advanced clock TSval & latest TSecr.
+            let mut rst_conn = Connection::passive(reverse(tuple()), cfg, iss, 0, &syn).unwrap();
+            rst_conn.set_timestamp_offset(offset);
+            let sa = tx(&mut rst_conn, 0);
+            assert_eq!(sa.o.timestamps, Some((offset, 100)));
+            rst_conn.input(100_000, &wire::parse(peer_ip, &ack_raw).unwrap()).unwrap();
+            let data = [0x42u8; 1000];
+            let data_raw = build_seg(
+                peer_ip,
+                wire::Header {
+                    source_port: tuple().local.port(),
+                    destination_port: tuple().remote.port(),
+                    sequence: 1001,
+                    acknowledgment: iss.wrapping_add(1),
+                    flags: ACK,
+                    window: 20_000,
+                    urgent_pointer: 0,
+                },
+                wire::Options { timestamps: Some((201, offset)), ..Default::default() },
+                &data,
+            );
+            rst_conn.input(100_000, &wire::parse(peer_ip, &data_raw).unwrap()).unwrap();
+            let data_ack = tx(&mut rst_conn, 100_000);
+            assert_eq!(
+                (data_ack.flags(), data_ack.ack(), data_ack.o.timestamps, rst_conn.receive.readable()),
+                (ACK, 2001, Some((offset.wrapping_add(100), 201)), 1000)
+            );
+            // Idle 1 second with unread data queued, then close().
+            rst_conn.close().unwrap();
+            assert_eq!((rst_conn.state(), rst_conn.close_reason()), (State::Closed, Some(CloseReason::Aborted)));
+            let rst = tx(&mut rst_conn, 1_100_000);
+            if abort_with_ack {
+                assert_eq!(
+                    (rst.flags(), rst.seq(), rst.ack(), rst.p.is_empty(), rst.o.timestamps),
+                    (RST | ACK, iss.wrapping_add(1), 2001, true, Some((expected_ts, 201)))
+                );
+            } else {
+                assert_eq!(
+                    (rst.flags(), rst.seq(), rst.p.is_empty(), rst.o.timestamps),
+                    (RST, iss.wrapping_add(1), true, Some((expected_ts, 0)))
+                );
+            }
+        }
+    }
+
+    // End-to-end Endpoint check (IPv4 & IPv6) verifying Endpoint::close() + post-idle poll_transmit(1_100_000).
+    for ipv6 in [false, true] {
+        let (cli, srv): (SocketAddr, SocketAddr) = if ipv6 {
+            ("[2001:db8::1]:41000".parse().unwrap(), "[2001:db8::2]:8080".parse().unwrap())
+        } else {
+            (tuple().local, tuple().remote)
+        };
+        let peer_ip = IpMetadata { source: cli.ip(), destination: srv.ip() };
+        for unread_abort in [false, true] {
+            let mut ep_cfg = EndpointConfig::default();
+            ep_cfg.max_connections = 4;
+            ep_cfg.connection.timestamps = true;
+            ep_cfg.connection.sack = true;
+            ep_cfg.connection.delayed_ack_us = 0;
+            ep_cfg.connection.abort_with_ack = true;
+            let mut ep = Endpoint::new(ep_cfg, [7; 32], 0, |_| true).unwrap();
+            let l = ep.listen(srv, 4).unwrap();
+
+            let syn_raw = build_seg(
+                peer_ip,
+                wire::Header { source_port: cli.port(), destination_port: srv.port(), sequence: 5000, acknowledgment: 0, flags: SYN, window: 20_000, urgent_pointer: 0 },
+                wire::Options { mss: Some(1000), sack_permitted: true, timestamps: Some((100, 0)), ..Default::default() },
+                &[],
+            );
+            ep.input(0, peer_ip, &syn_raw).unwrap();
+            let mut out = [0u8; 2048];
+            let sa_tx = ep.poll_transmit(0, &mut out, 16).unwrap().packet.unwrap();
+            let sa = wire::parse(sa_tx.ip, &out[..sa_tx.len]).unwrap();
+            let (srv_iss, base_ts) = (sa.header.sequence, sa.options.timestamps.unwrap().0);
+            assert_eq!(sa.options.timestamps, Some((base_ts, 100)));
+
+            let ack_raw = build_seg(
+                peer_ip,
+                wire::Header { source_port: cli.port(), destination_port: srv.port(), sequence: 5001, acknowledgment: srv_iss.wrapping_add(1), flags: ACK, window: 20_000, urgent_pointer: 0 },
+                wire::Options { timestamps: Some((200, base_ts)), ..Default::default() },
+                &[],
+            );
+            ep.input(100_000, peer_ip, &ack_raw).unwrap();
+            let child = ep.accept(l).unwrap();
+            assert_eq!(ep.state(child), Ok(State::Established));
+
+            if unread_abort {
+                let data_raw = build_seg(
+                    peer_ip,
+                    wire::Header { source_port: cli.port(), destination_port: srv.port(), sequence: 5001, acknowledgment: srv_iss.wrapping_add(1), flags: ACK, window: 20_000, urgent_pointer: 0 },
+                    wire::Options { timestamps: Some((201, base_ts)), ..Default::default() },
+                    &[0x33u8; 1000],
+                );
+                ep.input(100_000, peer_ip, &data_raw).unwrap();
+                let ack_tx = ep.poll_transmit(100_000, &mut out, 16).unwrap().packet.unwrap();
+                let ack_seg = wire::parse(ack_tx.ip, &out[..ack_tx.len]).unwrap();
+                assert_eq!((ack_seg.header.flags, ack_seg.header.acknowledgment, ack_seg.options.timestamps), (ACK, 6001, Some((base_ts.wrapping_add(100), 201))));
+            }
+
+            // Close after 1 second idle and poll at t = 1_100_000 us.
+            ep.close(child).unwrap();
+            let fin_or_rst_tx = ep.poll_transmit(1_100_000, &mut out, 16).unwrap().packet.unwrap();
+            let seg = wire::parse(fin_or_rst_tx.ip, &out[..fin_or_rst_tx.len]).unwrap();
+            if unread_abort {
+                assert_eq!(
+                    (seg.header.flags, seg.header.sequence, seg.header.acknowledgment, seg.options.timestamps),
+                    (RST | ACK, srv_iss.wrapping_add(1), 6001, Some((base_ts.wrapping_add(1100), 201)))
+                );
+            } else {
+                assert_eq!(
+                    (seg.header.flags, seg.header.sequence, seg.header.acknowledgment, seg.options.timestamps),
+                    (FIN | ACK, srv_iss.wrapping_add(1), 5001, Some((base_ts.wrapping_add(1100), 200)))
+                );
+            }
+        }
+    }
+}
+

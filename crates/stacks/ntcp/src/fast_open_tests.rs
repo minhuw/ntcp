@@ -775,9 +775,8 @@ fn fast_open_active_options_validation_bounds_and_mtu_reduction() {
     }
 }
 
-#[cfg(feature = "packet-test-controls")]
 #[test]
-fn packet_test_timestamp_default_controls_active_passive_and_time_wait_reuse() {
+fn timestamp_default_controls_active_passive_and_time_wait_reuse() {
     for v6 in [false, true] {
         let (mut client, _) = tfo_endpoint(3, 1460, true, 1, false);
         let mut cfg = client.config.clone(); cfg.reuse_time_wait = true;
@@ -788,12 +787,12 @@ fn packet_test_timestamp_default_controls_active_passive_and_time_wait_reuse() {
         let mut opts = vec![2, 4, (940u16 >> 8) as u8, 940u16 as u8, 34, 6, 0xab, 0xcd, 0x12, 0x34]; opts.extend_from_slice(&ts_opt(2000, tsval));
         deliver(&mut client, 1000, &raw_option_packet(ip_meta(remote.ip(), local.ip()), seg_hdr(remote.port(), local.port(), 123, sh.sequence.wrapping_add(1), wire::SYN | wire::ACK, 8192), &opts, &[]));
         assert!(parse(&packet(&mut client, 1000)).options.timestamps.is_some());
-        client.packet_test_timestamp_default(false); client.write(old, b"old").unwrap();
+        client.set_test_timestamp_default(false); client.write(old, b"old").unwrap();
         assert_eq!((parse(&packet(&mut client, 1001)).options.timestamps.is_some(), client.connect_fast_open(1002, addresses(v6, 49201).0, remote, &[7; 2000]).unwrap().1, parse(&packet(&mut client, 1002)).options.timestamps.is_none()), (true, 900, true));
-        client.packet_test_timestamp_default(true); server.packet_test_timestamp_default(false);
+        client.set_test_timestamp_default(true); server.set_test_timestamp_default(false);
         client.connect(1003, addresses(v6, 49300).0, remote).unwrap(); xfer(&mut client, &mut server, 1003, 1004);
         assert!(parse(&packet(&mut server, 1004)).options.timestamps.is_none());
-        server.packet_test_timestamp_default(true);
+        server.set_test_timestamp_default(true);
         let l4 = addresses(v6, 49400).0; let cid = client.connect(1005, l4, remote).unwrap();
         let first_syn = xfer(&mut client, &mut server, 1005, 1010);
         xfer(&mut server, &mut client, 1010, 1020); xfer(&mut client, &mut server, 1020, 1030);
@@ -803,9 +802,9 @@ fn packet_test_timestamp_default_controls_active_passive_and_time_wait_reuse() {
         assert_eq!(server.state(child), Ok(State::TimeWait)); server.release(child).unwrap();
         let first = parse(&first_syn);
         let reuse = raw_option_packet(first_syn.0, seg_hdr(l4.port(), remote.port(), first.header.sequence, 0, wire::SYN, 8192), &ts_opt(first.options.timestamps.unwrap().0.wrapping_add(1000), 0), &[]);
-        server.packet_test_timestamp_default(false); deliver(&mut server, 1300, &reuse);
+        server.set_test_timestamp_default(false); deliver(&mut server, 1300, &reuse);
         assert_eq!((server.time_wait_connections(), parse(&packet(&mut server, 1300)).header.flags), (1, wire::ACK));
-        server.packet_test_timestamp_default(true); deliver(&mut server, 1301, &reuse);
+        server.set_test_timestamp_default(true); deliver(&mut server, 1301, &reuse);
         assert_eq!((server.time_wait_connections(), parse(&packet(&mut server, 1301)).options.timestamps.is_some()), (0, true));
     }
 }

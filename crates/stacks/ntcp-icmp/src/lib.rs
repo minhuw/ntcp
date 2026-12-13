@@ -336,3 +336,171 @@ pub fn encode_error(ip: IpMetadata, error: ErrorMessage, invoking: &[u8], outer_
     message[8..].copy_from_slice(&invoking[..quote]);
     seal_icmp(ip, kind, code, word, message)
 }
+
+#[cfg(all(test, any(feature = "ipv4", feature = "ipv6")))]
+mod golden_tests {
+    use super::*;
+
+    fn rfc1071_words(mut acc: u32, bytes: &[u8]) -> u32 {
+        for pair in bytes.chunks_exact(2) {
+            acc += u32::from(u16::from_be_bytes([pair[0], pair[1]]));
+        }
+        if let Some(&last) = bytes.chunks_exact(2).remainder().first() {
+            acc += u32::from(last) << 8;
+        }
+        while acc >> 16 != 0 {
+            acc = (acc & 0xffff) + (acc >> 16);
+        }
+        acc
+    }
+
+    #[cfg(feature = "ipv4")]
+    #[test]
+    fn icmpv4_ptb_and_time_exceeded_wire_golden_vectors() {
+        use core::net::Ipv4Addr;
+
+        let router = Ipv4Addr::new(192, 0, 2, 1);
+        let host = Ipv4Addr::new(192, 0, 2, 10);
+        let peer = Ipv4Addr::new(198, 51, 100, 20);
+        let outer = IpMetadata { source: router.into(), destination: host.into() };
+        let expected_quoted = TcpQuote {
+            ip: IpMetadata { source: host.into(), destination: peer.into() },
+            ip_packet_len: 1500,
+            ip_header_len: 20,
+            source_port: 54321,
+            destination_port: 443,
+            sequence: 0x1122_3344,
+        };
+
+        // Real-world ICMPv4 Fragmentation Needed / PTB (Type=3, Code=4, Next-Hop MTU=1400).
+        const ICMPV4_PTB_1400: [u8; 56] = [
+            0x45, 0xc0, 0x00, 0x38, 0x90, 0x01, 0x40, 0x00, 0x40, 0x01, 0x25, 0xf8, 0xc0, 0x00,
+            0x02, 0x01, 0xc0, 0x00, 0x02, 0x0a, 0x03, 0x04, 0xdd, 0x30, 0x00, 0x00, 0x05, 0x78,
+            0x45, 0x02, 0x05, 0xdc, 0x12, 0x34, 0x40, 0x00, 0x40, 0x06, 0x36, 0x94, 0xc0, 0x00,
+            0x02, 0x0a, 0xc6, 0x33, 0x64, 0x14, 0xd4, 0x31, 0x01, 0xbb, 0x11, 0x22, 0x33, 0x44,
+        ];
+        // Legacy RFC 1191 ICMPv4 Fragmentation Needed with Next-Hop MTU=0 (no candidate MTU).
+        const ICMPV4_PTB_ZERO: [u8; 56] = [
+            0x45, 0xc0, 0x00, 0x38, 0x90, 0x02, 0x40, 0x00, 0x40, 0x01, 0x25, 0xf7, 0xc0, 0x00,
+            0x02, 0x01, 0xc0, 0x00, 0x02, 0x0a, 0x03, 0x04, 0xe2, 0xa8, 0x00, 0x00, 0x00, 0x00,
+            0x45, 0x02, 0x05, 0xdc, 0x12, 0x34, 0x40, 0x00, 0x40, 0x06, 0x36, 0x94, 0xc0, 0x00,
+            0x02, 0x0a, 0xc6, 0x33, 0x64, 0x14, 0xd4, 0x31, 0x01, 0xbb, 0x11, 0x22, 0x33, 0x44,
+        ];
+        // Real-world ICMPv4 Time Exceeded in Transit (Type=11, Code=0).
+        const ICMPV4_TIME_EXCEEDED_TTL: [u8; 56] = [
+            0x45, 0xc0, 0x00, 0x38, 0x90, 0x03, 0x40, 0x00, 0x40, 0x01, 0x25, 0xf6, 0xc0, 0x00,
+            0x02, 0x01, 0xc0, 0x00, 0x02, 0x0a, 0x0b, 0x00, 0xda, 0xac, 0x00, 0x00, 0x00, 0x00,
+            0x45, 0x02, 0x05, 0xdc, 0x12, 0x34, 0x40, 0x00, 0x40, 0x06, 0x36, 0x94, 0xc0, 0x00,
+            0x02, 0x0a, 0xc6, 0x33, 0x64, 0x14, 0xd4, 0x31, 0x01, 0xbb, 0x11, 0x22, 0x33, 0x44,
+        ];
+
+        assert_eq!(!(rfc1071_words(0, &ICMPV4_PTB_1400[20..]) as u16), 0);
+        let ptb = decode_icmp(&ICMPV4_PTB_1400).unwrap();
+        assert_eq!(
+            (ptb.outer, ptb.kind, ptb.code, ptb.candidate_mtu, ptb.quoted, ptb.ipv4_network_error()),
+            (outer, FeedbackKind::PacketTooBig, 4, Some(1400), expected_quoted, None)
+        );
+
+        let ptb0 = decode_icmp(&ICMPV4_PTB_ZERO).unwrap();
+        assert_eq!(
+            (ptb0.kind, ptb0.code, ptb0.candidate_mtu, ptb0.quoted),
+            (FeedbackKind::PacketTooBig, 4, None, expected_quoted)
+        );
+
+        let te = decode_icmp(&ICMPV4_TIME_EXCEEDED_TTL).unwrap();
+        assert_eq!(
+            (te.outer, te.kind, te.code, te.candidate_mtu, te.quoted, te.ipv4_network_error()),
+            (outer, FeedbackKind::TimeExceeded, 0, None, expected_quoted, Some(ntcp::NetworkError::TimeExceeded))
+        );
+
+        let mut bad = ICMPV4_PTB_1400;
+        bad[27] ^= 1;
+        assert_eq!(decode_icmp(&bad), Err(Error::Checksum));
+
+        // Stable-field RFC wire invariants on encoded ICMPv4 Reassembly Time Exceeded (Type=11, Code=1).
+        let invoking = &ICMPV4_PTB_1400[28..];
+        let mut msg = [0u8; 64];
+        let n = encode_error(outer, ErrorMessage::ReassemblyTimeExceeded, invoking, 20, &mut msg).unwrap();
+        let out = &msg[..n];
+        assert_eq!((n, out[0], out[1], &out[4..8], &out[8..]), (8 + invoking.len(), 11, 1, &[0, 0, 0, 0][..], invoking));
+        assert_eq!(!(rfc1071_words(0, out) as u16), 0);
+        let decoded = decode_error(outer, Ipv4Options::default(), out).unwrap().tcp().unwrap();
+        assert_eq!((decoded.kind, decoded.code, decoded.quoted, decoded.ipv4_network_error()), (FeedbackKind::TimeExceeded, 1, expected_quoted, Some(ntcp::NetworkError::TimeExceeded)));
+    }
+
+    #[cfg(feature = "ipv6")]
+    #[test]
+    fn icmpv6_ptb_and_time_exceeded_wire_golden_vectors() {
+        use core::net::Ipv6Addr;
+
+        fn verify_icmpv6_rfc1071(src: Ipv6Addr, dst: Ipv6Addr, icmp: &[u8]) -> u16 {
+            let a = rfc1071_words(0, &src.octets());
+            let a = rfc1071_words(a, &dst.octets());
+            let len = (icmp.len() as u32).to_be_bytes();
+            let a = rfc1071_words(a, &[len[0], len[1], len[2], len[3], 0, 0, 0, 58]);
+            !(rfc1071_words(a, icmp) as u16)
+        }
+
+        let router = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
+        let host = Ipv6Addr::new(0x2001, 0xdb8, 1, 0, 0, 0, 0, 0x10);
+        let peer = Ipv6Addr::new(0x2001, 0xdb8, 2, 0, 0, 0, 0, 0x20);
+        let outer = IpMetadata { source: router.into(), destination: host.into() };
+        let expected_quoted = TcpQuote {
+            ip: IpMetadata { source: host.into(), destination: peer.into() },
+            ip_packet_len: 1500,
+            ip_header_len: 40,
+            source_port: 54321,
+            destination_port: 443,
+            sequence: 0x5566_7788,
+        };
+
+        // Real-world ICMPv6 Packet Too Big (Type=2, Code=0, MTU=1280).
+        const ICMPV6_PTB_1280: [u8; 96] = [
+            0x6c, 0x00, 0x00, 0x00, 0x00, 0x38, 0x3a, 0x40, 0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x20, 0x01, 0x0d, 0xb8,
+            0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x02, 0x00,
+            0x32, 0x74, 0x00, 0x00, 0x05, 0x00, 0x60, 0x20, 0x00, 0x00, 0x05, 0xb4, 0x06, 0x40,
+            0x20, 0x01, 0x0d, 0xb8, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x10, 0x20, 0x01, 0x0d, 0xb8, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x20, 0xd4, 0x31, 0x01, 0xbb, 0x55, 0x66, 0x77, 0x88,
+        ];
+        // Real-world ICMPv6 Time Exceeded (Type=3, Code=0, Hop Limit exceeded in transit).
+        const ICMPV6_TIME_EXCEEDED_HOP: [u8; 96] = [
+            0x6c, 0x00, 0x00, 0x00, 0x00, 0x38, 0x3a, 0x40, 0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x20, 0x01, 0x0d, 0xb8,
+            0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x03, 0x00,
+            0x36, 0x74, 0x00, 0x00, 0x00, 0x00, 0x60, 0x20, 0x00, 0x00, 0x05, 0xb4, 0x06, 0x40,
+            0x20, 0x01, 0x0d, 0xb8, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x10, 0x20, 0x01, 0x0d, 0xb8, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x20, 0xd4, 0x31, 0x01, 0xbb, 0x55, 0x66, 0x77, 0x88,
+        ];
+
+        assert_eq!(verify_icmpv6_rfc1071(router, host, &ICMPV6_PTB_1280[40..]), 0);
+        let ptb = decode_icmp(&ICMPV6_PTB_1280).unwrap();
+        assert_eq!(
+            (ptb.outer, ptb.kind, ptb.code, ptb.candidate_mtu, ptb.quoted, ptb.ipv6_network_error()),
+            (outer, FeedbackKind::PacketTooBig, 0, Some(1280), expected_quoted, None)
+        );
+
+        assert_eq!(verify_icmpv6_rfc1071(router, host, &ICMPV6_TIME_EXCEEDED_HOP[40..]), 0);
+        let te = decode_icmp(&ICMPV6_TIME_EXCEEDED_HOP).unwrap();
+        assert_eq!(
+            (te.outer, te.kind, te.code, te.candidate_mtu, te.quoted, te.ipv6_network_error()),
+            (outer, FeedbackKind::TimeExceeded, 0, None, expected_quoted, Some(ntcp::NetworkError::TimeExceeded))
+        );
+
+        let mut bad = ICMPV6_PTB_1280;
+        bad[47] ^= 1;
+        assert_eq!(decode_icmp(&bad), Err(Error::Checksum));
+
+        // Stable-field RFC wire invariants on encoded ICMPv6 Reassembly Time Exceeded (Type=3, Code=1).
+        let invoking = &ICMPV6_PTB_1280[48..];
+        let mut msg = [0u8; 80];
+        let n = encode_error(outer, ErrorMessage::ReassemblyTimeExceeded, invoking, 40, &mut msg).unwrap();
+        let out = &msg[..n];
+        assert_eq!((n, out[0], out[1], &out[4..8], &out[8..]), (8 + invoking.len(), 3, 1, &[0, 0, 0, 0][..], invoking));
+        assert_eq!(verify_icmpv6_rfc1071(router, host, out), 0);
+        let decoded = decode_error(outer, Ipv4Options::default(), out).unwrap().tcp().unwrap();
+        assert_eq!((decoded.kind, decoded.code, decoded.quoted, decoded.ipv6_network_error()), (FeedbackKind::TimeExceeded, 1, expected_quoted, Some(ntcp::NetworkError::TimeExceeded)));
+    }
+}

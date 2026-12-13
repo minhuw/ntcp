@@ -376,4 +376,107 @@ mod tests {
             assert_eq!((pf.fragment, pf.ip, pf.traffic_class, pf.hop_limit, pf.protocol, pf.header, pf.payload), (None, ip, (10 << 2) | 1, 55, next, &buf[..40], if next == 59 { &[][..] } else { &buf[40..] }));
         }
     }
+
+    #[test]
+    fn ipv6_tcp_ecn_wire_golden_vectors() {
+        let srv_to_cli = IpMetadata {
+            source: Ipv6Addr::new(0x2001, 0xdb8, 1, 0, 0, 0, 0, 1).into(),
+            destination: Ipv6Addr::new(0x2001, 0xdb8, 2, 0, 0, 0, 0, 2).into(),
+        };
+        let cli_to_srv = IpMetadata {
+            source: srv_to_cli.destination,
+            destination: srv_to_cli.source,
+        };
+
+        // Full IPv6 (TC=ECT(0), Flow=0xabcde, HopLimit=64) + TCP SYN-ACK (SYN|ACK|ECE, BSD option order + TFO 4B cookie).
+        const IPV6_FULL_SYNACK_ECT0_TFO: [u8; 92] = [
+            0x60, 0x2a, 0xbc, 0xde, 0x00, 0x34, 0x06, 0x40, 0x20, 0x01, 0x0d, 0xb8, 0x00, 0x01,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x20, 0x01, 0x0d, 0xb8,
+            0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x01, 0xbb,
+            0xd4, 0x31, 0x20, 0x00, 0x10, 0x00, 0x90, 0xab, 0xcd, 0xf0, 0xd0, 0x52, 0xff, 0xff,
+            0xb4, 0xb9, 0x00, 0x00, 0x02, 0x04, 0x05, 0xa0, 0x01, 0x03, 0x03, 0x06, 0x01, 0x01,
+            0x08, 0x0a, 0x9a, 0xbc, 0xde, 0xf0, 0x12, 0x34, 0x56, 0x78, 0x04, 0x02, 0x22, 0x06,
+            0xde, 0xad, 0xbe, 0xef, 0x00, 0x00, 0x00, 0x00,
+        ];
+        // Full IPv6 (TC=DSCP 34|CE=0x8b, Flow=0x12345, HopLimit=52) + TCP ACK|CWR + TS + RFC 2883 D-SACK.
+        const IPV6_FULL_ACK_CE_CWR_DSACK: [u8; 92] = [
+            0x68, 0xb1, 0x23, 0x45, 0x00, 0x34, 0x06, 0x34, 0x20, 0x01, 0x0d, 0xb8, 0x00, 0x02,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x20, 0x01, 0x0d, 0xb8,
+            0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0xd4, 0x31,
+            0x01, 0xbb, 0x90, 0xab, 0xcd, 0xf0, 0x00, 0x00, 0x13, 0x88, 0xd0, 0x90, 0x80, 0x00,
+            0xa8, 0x87, 0x00, 0x00, 0x01, 0x01, 0x08, 0x0a, 0x00, 0x02, 0x00, 0x04, 0x00, 0x01,
+            0x00, 0x02, 0x01, 0x01, 0x05, 0x12, 0x00, 0x00, 0x0f, 0xa0, 0x00, 0x00, 0x11, 0x94,
+            0x00, 0x00, 0x17, 0x70, 0x00, 0x00, 0x1b, 0x58,
+        ];
+
+        let p1 = parse(&IPV6_FULL_SYNACK_ECT0_TFO).unwrap();
+        let plain1 = PlainTcp6::parse(&IPV6_FULL_SYNACK_ECT0_TFO).unwrap();
+        assert_eq!((p1.ip, p1.traffic_class, p1.hop_limit, p1.protocol, p1.payload.len()), (srv_to_cli, 0x02, 64, PROTOCOL_TCP, 52));
+        assert_eq!((plain1.ip(), plain1.traffic_class(), plain1.hop_limit(), plain1.payload()), (srv_to_cli, 0x02, 64, p1.payload));
+        let t1 = ntcp::wire::parse(p1.ip, p1.payload).unwrap();
+        assert_eq!(
+            (
+                t1.header.flags,
+                t1.options.mss,
+                t1.options.window_scale,
+                t1.options.sack_permitted,
+                t1.options.timestamps,
+                t1.options.fast_open.map(|c| c.as_bytes().len()),
+            ),
+            (
+                ntcp::wire::SYN | ntcp::wire::ACK | ntcp::wire::ECE,
+                Some(1440),
+                Some(6),
+                true,
+                Some((0x9abc_def0, 0x1234_5678)),
+                Some(4),
+            )
+        );
+
+        let p2 = parse(&IPV6_FULL_ACK_CE_CWR_DSACK).unwrap();
+        let plain2 = PlainTcp6::parse(&IPV6_FULL_ACK_CE_CWR_DSACK).unwrap();
+        assert_eq!((p2.ip, p2.traffic_class, p2.hop_limit, p2.protocol, p2.payload.len()), (cli_to_srv, (34 << 2) | 3, 52, PROTOCOL_TCP, 52));
+        assert_eq!((plain2.ip(), plain2.traffic_class(), plain2.hop_limit(), plain2.payload()), (cli_to_srv, (34 << 2) | 3, 52, p2.payload));
+        let t2 = ntcp::wire::parse(p2.ip, p2.payload).unwrap();
+        assert_eq!(
+            (t2.header.flags, t2.header.acknowledgment, t2.options.timestamps, t2.options.sack_blocks),
+            (
+                ntcp::wire::ACK | ntcp::wire::CWR,
+                5000,
+                Some((0x0002_0004, 0x0001_0002)),
+                [Some((4000, 4500)), Some((6000, 7000)), None, None],
+            )
+        );
+
+        // Stable-field RFC wire invariants on ntcp-ip6 encoded output.
+        for (ip, dscp, ecn, tcp_bytes) in [
+            (srv_to_cli, 0u8, 2u8, &IPV6_FULL_SYNACK_ECT0_TFO[40..]),
+            (cli_to_srv, 34, 3, &IPV6_FULL_ACK_CE_CWR_DSACK[40..]),
+        ] {
+            let mut out = [0u8; 128];
+            out[40..40 + tcp_bytes.len()].copy_from_slice(tcp_bytes);
+            let tx = ntcp::Transmit {
+                ip,
+                hop_limit: 64,
+                dscp,
+                ecn,
+                ipv4_options: Default::default(),
+                tx_timestamp: None,
+                connection: None,
+                len: tcp_bytes.len(),
+                mark: 0,
+            };
+            let n = encode(&mut out, tx).unwrap();
+            let frame = &out[..n];
+            let expected_tc = (dscp << 2) | ecn;
+            assert_eq!(n, IPV6_HEADER + tcp_bytes.len());
+            assert_eq!(frame[0] >> 4, 6);
+            assert_eq!((frame[0] << 4) | (frame[1] >> 4), expected_tc);
+            assert_eq!(usize::from(u16::from_be_bytes([frame[4], frame[5]])), tcp_bytes.len());
+            assert_eq!((frame[6], frame[7]), (PROTOCOL_TCP, 64));
+            let reparsed = parse(frame).unwrap();
+            assert_eq!((reparsed.ip, reparsed.traffic_class, reparsed.hop_limit, reparsed.protocol), (ip, expected_tc, 64, PROTOCOL_TCP));
+            assert!(ntcp::wire::parse(reparsed.ip, reparsed.payload).is_ok());
+        }
+    }
 }

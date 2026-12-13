@@ -1552,7 +1552,7 @@ pub(crate) use managed::ManagedResults;
 pub struct Endpoint {
     managed_context: Option<ntcp_path::ContextId>,
     factory_transaction: Option<crate::managed_path::FactoryTransaction>,
-    #[cfg(feature = "packet-test-controls")]
+    #[cfg(any(test, feature = "packet-test-controls"))]
     test_timestamp_default: Option<bool>,
     fast_open_cookie_policy: crate::fast_open::ServerCookieContext,
     fast_open_credentials: crate::fast_open::CredentialRegistry,
@@ -1821,7 +1821,7 @@ impl Endpoint {
         Ok(Self {
             managed_context: None,
             factory_transaction: None,
-            #[cfg(feature = "packet-test-controls")]
+            #[cfg(any(test, feature = "packet-test-controls"))]
             test_timestamp_default: None,
             fast_open: None,
             fast_open_cookie_policy: crate::fast_open::ServerCookieContext::new(
@@ -2001,8 +2001,13 @@ impl Endpoint {
         self.test_timestamp_default = Some(enabled);
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_test_timestamp_default(&mut self, enabled: bool) {
+        self.test_timestamp_default = Some(enabled);
+    }
+
     fn new_connection_timestamps(&self) -> bool {
-        #[cfg(feature = "packet-test-controls")]
+        #[cfg(any(test, feature = "packet-test-controls"))]
         if let Some(enabled) = self.test_timestamp_default {
             return enabled;
         }
@@ -2010,7 +2015,7 @@ impl Endpoint {
     }
 
     fn timestamp_clock_required(&self) -> bool {
-        #[cfg(feature = "packet-test-controls")]
+        #[cfg(any(test, feature = "packet-test-controls"))]
         if self.test_timestamp_default.is_some() {
             return true;
         }
@@ -10388,7 +10393,7 @@ mod input_frame_tests;
 #[path = "receive_memory_tests.rs"]
 mod receive_memory_tests;
 
-#[cfg(all(test, feature = "packet-test-controls"))]
+#[cfg(test)]
 mod timestamp_default_control_tests {
     use super::*;
 
@@ -10399,7 +10404,7 @@ mod timestamp_default_control_tests {
                 let mut config = EndpointConfig::default();
                 config.connection.timestamps = originally_enabled;
                 let mut endpoint = Endpoint::new(config, [1; 32], 0, |_| true).unwrap();
-                endpoint.packet_test_timestamp_default(future_enabled);
+                endpoint.set_test_timestamp_default(future_enabled);
                 assert_eq!(endpoint.new_connection_timestamps(), future_enabled);
                 assert!(endpoint.check_clock(1000).is_ok());
                 assert_eq!(

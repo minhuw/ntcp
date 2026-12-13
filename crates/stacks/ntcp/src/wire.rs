@@ -1563,4 +1563,220 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn wire_golden_vectors() {
+        fn rfc1071_words(mut acc: u32, bytes: &[u8]) -> u32 {
+            for pair in bytes.chunks_exact(2) {
+                acc += u32::from(u16::from_be_bytes([pair[0], pair[1]]));
+            }
+            if let Some(&last) = bytes.chunks_exact(2).remainder().first() {
+                acc += u32::from(last) << 8;
+            }
+            while acc >> 16 != 0 {
+                acc = (acc & 0xffff) + (acc >> 16);
+            }
+            acc
+        }
+        fn verify_tcp_rfc1071(ip: IpMetadata, seg: &[u8]) -> u16 {
+            let mut acc = match (ip.source, ip.destination) {
+                (IpAddr::V4(s), IpAddr::V4(d)) => {
+                    let a = rfc1071_words(0, &s.octets());
+                    let a = rfc1071_words(a, &d.octets());
+                    rfc1071_words(a, &[0, 6, (seg.len() >> 8) as u8, seg.len() as u8])
+                }
+                (IpAddr::V6(s), IpAddr::V6(d)) => {
+                    let a = rfc1071_words(0, &s.octets());
+                    let a = rfc1071_words(a, &d.octets());
+                    let len = (seg.len() as u32).to_be_bytes();
+                    rfc1071_words(a, &[len[0], len[1], len[2], len[3], 0, 0, 0, 6])
+                }
+                _ => unreachable!(),
+            };
+            acc = rfc1071_words(acc, seg);
+            !(acc as u16)
+        }
+
+        let v4_ip = IpMetadata {
+            source: core::net::Ipv4Addr::new(192, 0, 2, 10).into(),
+            destination: core::net::Ipv4Addr::new(198, 51, 100, 20).into(),
+        };
+        let v6_srv_to_cli = IpMetadata {
+            source: core::net::Ipv6Addr::new(0x2001, 0xdb8, 1, 0, 0, 0, 0, 1).into(),
+            destination: core::net::Ipv6Addr::new(0x2001, 0xdb8, 2, 0, 0, 0, 0, 2).into(),
+        };
+        let v6_cli_to_srv = IpMetadata {
+            source: v6_srv_to_cli.destination,
+            destination: v6_srv_to_cli.source,
+        };
+
+        // 1. Real-world IPv4 Linux-style SYN with ECN (SYN|ECE|CWR), MSS=1460, SACK-Perm, TS, WScale=7, TFO 8B cookie.
+        const V4_SYN_ECN_TFO_TCP: [u8; 52] = [
+            0xd4, 0x31, 0x01, 0xbb, 0x90, 0xab, 0xcd, 0xef, 0x00, 0x00, 0x00, 0x00, 0xd0, 0xc2,
+            0xfa, 0xf0, 0xd1, 0x8b, 0x00, 0x00, 0x02, 0x04, 0x05, 0xb4, 0x04, 0x02, 0x08, 0x0a,
+            0x12, 0x34, 0x56, 0x78, 0x00, 0x00, 0x00, 0x00, 0x01, 0x03, 0x03, 0x07, 0x01, 0x01,
+            0x22, 0x0a, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef,
+        ];
+        // 2. Real-world IPv6 BSD-style SYN-ACK (different option order + EOL padding) with ECN (SYN|ACK|ECE),
+        //    MSS=1440, WScale=6, TS, SACK-Perm, TFO 4B cookie.
+        const V6_SYNACK_ECN_TFO_TCP: [u8; 52] = [
+            0x01, 0xbb, 0xd4, 0x31, 0x20, 0x00, 0x10, 0x00, 0x90, 0xab, 0xcd, 0xf0, 0xd0, 0x52,
+            0xff, 0xff, 0xb4, 0xb9, 0x00, 0x00, 0x02, 0x04, 0x05, 0xa0, 0x01, 0x03, 0x03, 0x06,
+            0x01, 0x01, 0x08, 0x0a, 0x9a, 0xbc, 0xde, 0xf0, 0x12, 0x34, 0x56, 0x78, 0x04, 0x02,
+            0x22, 0x06, 0xde, 0xad, 0xbe, 0xef, 0x00, 0x00, 0x00, 0x00,
+        ];
+        // 3. IPv4 ACK|CWR with TS + RFC 2018 priority-ordered NON-SORTED SACK blocks: [3000,4000), [1000,2000), [5000,6000).
+        const V4_ACK_CWR_UNSORTED_SACK_TCP: [u8; 60] = [
+            0xd4, 0x31, 0x01, 0xbb, 0x90, 0xab, 0xcd, 0xf0, 0x00, 0x00, 0x01, 0xf4, 0xf0, 0x90,
+            0x80, 0x00, 0x8b, 0x29, 0x00, 0x00, 0x01, 0x01, 0x08, 0x0a, 0x00, 0x01, 0x00, 0x02,
+            0x00, 0x00, 0x80, 0x01, 0x01, 0x01, 0x05, 0x1a, 0x00, 0x00, 0x0b, 0xb8, 0x00, 0x00,
+            0x0f, 0xa0, 0x00, 0x00, 0x03, 0xe8, 0x00, 0x00, 0x07, 0xd0, 0x00, 0x00, 0x13, 0x88,
+            0x00, 0x00, 0x17, 0x70,
+        ];
+        // 4a. IPv6 ACK with RFC 2883 D-SACK below cumulative ACK (ack=5000, DSACK [4000,4500), OOO [6000,7000)) + TS.
+        const V6_DSACK_BELOW_ACK_TCP: [u8; 52] = [
+            0xd4, 0x31, 0x01, 0xbb, 0x90, 0xab, 0xcd, 0xf0, 0x00, 0x00, 0x13, 0x88, 0xd0, 0x10,
+            0x80, 0x00, 0xa9, 0x07, 0x00, 0x00, 0x01, 0x01, 0x08, 0x0a, 0x00, 0x02, 0x00, 0x04,
+            0x00, 0x01, 0x00, 0x02, 0x01, 0x01, 0x05, 0x12, 0x00, 0x00, 0x0f, 0xa0, 0x00, 0x00,
+            0x11, 0x94, 0x00, 0x00, 0x17, 0x70, 0x00, 0x00, 0x1b, 0x58,
+        ];
+        // 4b. IPv6 ACK with RFC 2883 D-SACK contained inside 2nd block crossing 32-bit wrap.
+        const V6_DSACK_CONTAINED_WRAP_TCP: [u8; 40] = [
+            0xd4, 0x31, 0x01, 0xbb, 0x90, 0xab, 0xcd, 0xf0, 0xff, 0xff, 0xfe, 0x00, 0xa0, 0x10,
+            0x80, 0x00, 0x49, 0xa9, 0x00, 0x00, 0x01, 0x01, 0x05, 0x12, 0xff, 0xff, 0xff, 0x00,
+            0x00, 0x00, 0x01, 0x00, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x03, 0x00,
+        ];
+
+        let vectors: [(IpMetadata, &[u8], Header, Options); 5] = [
+            (
+                v4_ip,
+                &V4_SYN_ECN_TFO_TCP,
+                Header {
+                    source_port: 54321,
+                    destination_port: 443,
+                    sequence: 0x90ab_cdef,
+                    acknowledgment: 0,
+                    flags: SYN | ECE | CWR,
+                    window: 64240,
+                    urgent_pointer: 0,
+                },
+                Options {
+                    mss: Some(1460),
+                    window_scale: Some(7),
+                    timestamps: Some((0x1234_5678, 0)),
+                    fast_open: Some(FastOpenCookie::new(&[0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef]).unwrap()),
+                    sack_permitted: true,
+                    ..Options::default()
+                },
+            ),
+            (
+                v6_srv_to_cli,
+                &V6_SYNACK_ECN_TFO_TCP,
+                Header {
+                    source_port: 443,
+                    destination_port: 54321,
+                    sequence: 0x2000_1000,
+                    acknowledgment: 0x90ab_cdf0,
+                    flags: SYN | ACK | ECE,
+                    window: 65535,
+                    urgent_pointer: 0,
+                },
+                Options {
+                    mss: Some(1440),
+                    window_scale: Some(6),
+                    timestamps: Some((0x9abc_def0, 0x1234_5678)),
+                    fast_open: Some(FastOpenCookie::new(&[0xde, 0xad, 0xbe, 0xef]).unwrap()),
+                    sack_permitted: true,
+                    ..Options::default()
+                },
+            ),
+            (
+                v4_ip,
+                &V4_ACK_CWR_UNSORTED_SACK_TCP,
+                Header {
+                    source_port: 54321,
+                    destination_port: 443,
+                    sequence: 0x90ab_cdf0,
+                    acknowledgment: 500,
+                    flags: ACK | CWR,
+                    window: 32768,
+                    urgent_pointer: 0,
+                },
+                Options {
+                    timestamps: Some((0x0001_0002, 0x0000_8001)),
+                    sack_blocks: [Some((3000, 4000)), Some((1000, 2000)), Some((5000, 6000)), None],
+                    ..Options::default()
+                },
+            ),
+            (
+                v6_cli_to_srv,
+                &V6_DSACK_BELOW_ACK_TCP,
+                Header {
+                    source_port: 54321,
+                    destination_port: 443,
+                    sequence: 0x90ab_cdf0,
+                    acknowledgment: 5000,
+                    flags: ACK,
+                    window: 32768,
+                    urgent_pointer: 0,
+                },
+                Options {
+                    timestamps: Some((0x0002_0004, 0x0001_0002)),
+                    sack_blocks: [Some((4000, 4500)), Some((6000, 7000)), None, None],
+                    ..Options::default()
+                },
+            ),
+            (
+                v6_cli_to_srv,
+                &V6_DSACK_CONTAINED_WRAP_TCP,
+                Header {
+                    source_port: 54321,
+                    destination_port: 443,
+                    sequence: 0x90ab_cdf0,
+                    acknowledgment: 0xffff_fe00,
+                    flags: ACK,
+                    window: 32768,
+                    urgent_pointer: 0,
+                },
+                Options {
+                    sack_blocks: [
+                        Some((0xffff_ff00, 0x0000_0100)),
+                        Some((0xffff_ff00, 0x0000_0300)),
+                        None,
+                        None,
+                    ],
+                    ..Options::default()
+                },
+            ),
+        ];
+
+        for (ip, raw, expected_hdr, expected_opts) in vectors {
+            // Exact decode of real-world captured-format bytes.
+            assert_eq!(verify_tcp_rfc1071(ip, raw), 0);
+            let parsed = parse(ip, raw).unwrap();
+            assert_eq!(
+                (parsed.header, parsed.options, parsed.payload.is_empty()),
+                (expected_hdr, expected_opts, true)
+            );
+            let mut corrupted = raw.to_vec();
+            corrupted[13] ^= 0x01;
+            assert_eq!(parse(ip, &corrupted).err(), Some(WireError::InvalidChecksum));
+
+            // Stable-field RFC wire invariants on ntcp-encoded output (no brittle NOP/option-order pinning).
+            let mut raw_opts = [0u8; 40];
+            let olen = write_options(&expected_opts, &mut raw_opts);
+            let mut encoded = [0u8; 80];
+            let elen = encode(ip, expected_hdr, &raw_opts[..olen], &[], &mut encoded).unwrap();
+            let out = &encoded[..elen];
+            let data_offset = usize::from(out[12] >> 4) * 4;
+            assert!((20..=60).contains(&data_offset) && data_offset == elen && out[12] & 0x0f == 0);
+            assert_eq!(verify_tcp_rfc1071(ip, out), 0);
+            assert_eq!(out[13], expected_hdr.flags);
+            let reparsed = parse(ip, out).unwrap();
+            assert_eq!(
+                (reparsed.header, reparsed.options, reparsed.payload.is_empty()),
+                (expected_hdr, expected_opts, true)
+            );
+        }
+    }
 }

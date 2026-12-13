@@ -1037,10 +1037,9 @@ fn tw_segment_with_payload(ip: IpMetadata, old: wire::Header, seq: u32, ack: u32
 fn assert_time_wait_ack(output: &[(IpMetadata, Vec<u8>)], old: wire::Header) {
     let ack = seg(&output[0]); assert_eq!((output.len(), ack.header.flags, ack.header.sequence, ack.header.acknowledgment, ack.payload.is_empty()), (1, wire::ACK, old.sequence, old.acknowledgment, true));
 }
-#[cfg(feature = "packet-test-controls")]
 fn check_rfc6191(old_ts: bool, srv_ts: bool, cli_ts: bool, ts_d: u32, seq_d: u32, nseq: bool, aux: u8, payload: &[u8]) {
     let ((mut b, l, old, ip, h, last_ts), tuple) = (time_wait_endpoint(cfg_with(|c| c.connection.timestamps = old_ts)), srv_tuple());
-    b.packet_test_timestamp_default(srv_ts);
+    b.set_test_timestamp_default(srv_ts);
     let (base, dl, opts, en) = (b.buffer_bytes(), b.next_deadline(), b.received_ipv4_options(old).unwrap(), srv_ts && cli_ts);
     let (seq, ts) = ((if payload.is_empty() { h.acknowledgment } else { h.acknowledgment.wrapping_sub(1) }).wrapping_add(seq_d), last_ts.wrapping_add(ts_d));
     let exp = if old_ts && en { matches!(ts_d, 1 | 0x7fff_ffff) || ts_d == 0 && nseq } else { en || nseq };
@@ -1108,7 +1107,6 @@ fn check_rfc6191(old_ts: bool, srv_ts: bool, cli_ts: bool, ts_d: u32, seq_d: u32
 //# the ISN (Initial Sequence Number) and the Timestamps option (if present)
 //# of the incoming SYN segment are included in the heuristics performed for
 //# allowing a high connection-establishment rate.
-#[cfg(feature = "packet-test-controls")]
 #[test]
 fn rfc6191_reuse_all_timestamp_sequence_branches() {
     for old_ts in [false, true] { for srv_ts in [false, true] { for cli_ts in [false, true] { for ts_d in [u32::MAX, 0, 1] { for seq_d in [u32::MAX, 0, 1, 100] {
@@ -1163,7 +1161,6 @@ fn rfc6191_reuse_all_timestamp_sequence_branches() {
 //# the timestamp contained in the incoming SYN is equal to the last
 //# timestamp seen on the connection in the TIME-WAIT state (for that
 //# direction of the data transfer).
-#[cfg(feature = "packet-test-controls")]
 #[test]
 fn rfc6191_data_bearing_syn_uses_freshness_and_passive_authorization() {
     for old_ts in [false, true] { for srv_ts in [false, true] { for cli_ts in [false, true] { for ts_d in [u32::MAX, 0, 1] { for (sd, n) in [(0, false), (1, true)] { check_rfc6191(old_ts, srv_ts, cli_ts, ts_d, sd, n, 0, b"data"); } } } } }
@@ -2130,6 +2127,104 @@ fn tx_and_rx_timestamp_lifecycle_validation_and_listener_inheritance() {
     a.set_listener_rx_timestamp_capacity(la, 4).unwrap(); b.set_listener_rx_timestamp_capacity(lb, 3).unwrap();
     let cb = b.connect(0, remote, local).unwrap(); a.set_rx_timestamp_capacity(ca, 1).unwrap(); pump(&mut a, &mut b, 0);
     assert_eq!((a.state(ca), b.state(cb), a.rx_timestamp_status(ca).unwrap().capacity, b.rx_timestamp_status(cb).unwrap().capacity), (Ok(State::Established), Ok(State::Established), 1, 0));
+}
+
+#[test]
+fn close_in_syn_sent_elicits_rst_on_delayed_syn_ack() {
+    for ipv6 in [false, true] {
+        let (local, remote) = if ipv6 {
+            (sa("[2001:db8::1]:40000"), sa("[2001:db8::2]:8080"))
+        } else {
+            addresses()
+        };
+        let (tuple, incoming) = (Tuple { local, remote }, ip_meta(remote, local));
+        for abort_with_ack in [false, true] {
+            for release_before_syn_ack in [false, true] {
+                for with_ts in [false, true] {
+                    let mut a = ep(
+                        cfg_with(|c| {
+                            c.connection.timestamps = true;
+                            c.connection.abort_with_ack = abort_with_ack;
+                        }),
+                        1,
+                    );
+                    let client = a.connect(0, local, remote).unwrap();
+                    assert_eq!(a.state(client), Ok(State::SynSent));
+                    let syn_pkts = packets(&mut a, 0);
+                    assert_eq!(syn_pkts.len(), 1);
+                    let syn = seg(&syn_pkts[0]);
+                    assert_eq!(syn.header.flags & (wire::SYN | wire::ACK | wire::RST | wire::FIN), wire::SYN);
+                    let (iss, syn_ts) = (syn.header.sequence, syn.options.timestamps.unwrap().0);
+
+                    // Calling close() in SYN_SENT terminates locally without emitting FIN or RST.
+                    a.close(client).unwrap();
+                    assert_eq!(
+                        (a.state(client), a.close_reason(client), a.connection_id(tuple), a.next_deadline()),
+                        (Ok(State::Closed), Ok(Some(CloseReason::Normal)), None, None)
+                    );
+                    assert!(packets(&mut a, 0).is_empty());
+                    if release_before_syn_ack {
+                        a.release(client).unwrap();
+                        assert!(!a.connection_exists(client) && a.buffer_bytes() == 0);
+                    }
+
+                    // A delayed in-flight peer SYN-ACK arriving after close() elicits a bare RST (no ACK).
+                    let peer_ts = 0x1020_3040u32;
+                    let mut opts = vec![2, 4, 5, 180, 1, 3, 3, 7];
+                    if with_ts {
+                        opts.extend_from_slice(&[1, 1, 8, 10]);
+                        opts.extend_from_slice(&peer_ts.to_be_bytes());
+                        opts.extend_from_slice(&syn_ts.to_be_bytes());
+                    }
+                    let syn_ack = enc(
+                        incoming,
+                        wire::Header {
+                            source_port: remote.port(),
+                            destination_port: local.port(),
+                            sequence: 0x55aa_0001,
+                            acknowledgment: iss.wrapping_add(1),
+                            flags: wire::SYN | wire::ACK,
+                            window: 32_000,
+                            urgent_pointer: 0,
+                        },
+                        &opts,
+                        &[],
+                    );
+                    in_drop(&mut a, 100_000, incoming, &syn_ack);
+                    let out = packets(&mut a, 100_000);
+                    assert_eq!(out.len(), 1);
+                    let rst = seg(&out[0]);
+                    assert_eq!(
+                        (
+                            rst.header.source_port,
+                            rst.header.destination_port,
+                            rst.header.flags,
+                            rst.header.sequence,
+                            rst.header.acknowledgment,
+                            rst.header.window,
+                            rst.payload.is_empty(),
+                            rst.options.timestamps,
+                        ),
+                        (
+                            local.port(),
+                            remote.port(),
+                            wire::RST,
+                            iss.wrapping_add(1),
+                            0,
+                            0,
+                            true,
+                            with_ts.then_some((0, peer_ts)),
+                        )
+                    );
+                    assert!(packets(&mut a, 100_000).is_empty());
+                    if !release_before_syn_ack {
+                        a.release(client).unwrap();
+                        assert_eq!(a.buffer_bytes(), 0);
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[path = "endpoint_time_wait_tests.rs"]
