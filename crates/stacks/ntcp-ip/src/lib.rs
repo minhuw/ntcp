@@ -1,15 +1,9 @@
 #![no_std]
 use core::net::{IpAddr, Ipv4Addr};
-use ntcp::{
-    EncodedIpv4Options, IpMetadata, Ipv4Options, Ipv4TimestampProvider, OutgoingIpv4Options,
-};
-
+use ntcp::{EncodedIpv4Options, IpMetadata, Ipv4Options, Ipv4TimestampProvider, OutgoingIpv4Options};
 pub use ntcp_ip_common::{Error, PROTOCOL_TCP, PROTOCOL_UDP, UDP_HEADER, checksum};
 pub const IPV4_HEADER: usize = 20;
 
-/// Per-datagram IPv4 send parameters shared by every transport protocol.
-/// `ip.destination` is the final destination; a source route option places its
-/// first hop in the header while transport checksums keep the final address.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Header {
     pub ip: IpMetadata,
@@ -21,13 +15,7 @@ pub struct Header {
 
 impl From<ntcp::Transmit> for Header {
     fn from(t: ntcp::Transmit) -> Self {
-        Self {
-            ip: t.ip,
-            hop_limit: t.hop_limit,
-            dscp: t.dscp,
-            ecn: t.ecn,
-            ipv4_options: t.ipv4_options,
-        }
+        Self { ip: t.ip, hop_limit: t.hop_limit, dscp: t.dscp, ecn: t.ecn, ipv4_options: t.ipv4_options }
     }
 }
 
@@ -40,8 +28,6 @@ pub struct Packet<'a> {
     pub ipv4_options: Ipv4Options,
     pub payload: &'a [u8],
 }
-
-const IP_HEADER: usize = IPV4_HEADER;
 
 //= https://www.rfc-editor.org/rfc/rfc1122#section-3.2.1.7
 //= reason=Endpoint parsing accepts every TTL, including zero and one, after structural and checksum validation; originating TTL zero remains invalid.
@@ -59,8 +45,6 @@ const IP_HEADER: usize = IPV4_HEADER;
 //= https://www.rfc-editor.org/rfc/rfc6864#section-4.1
 //# All devices that examine IPv4 headers MUST ignore the IPv4 ID field of
 //# atomic datagrams.
-// Atomic endpoint codec: options are exposed in Packet; no ID is exposed. Only
-// the structural fragment API below reports Identification, for reassembly.
 //= https://www.rfc-editor.org/rfc/rfc1122#section-3.2.1.8
 //# All IP options (except NOP or END-OF-LIST) received in datagrams MUST be
 //# passed to the transport layer (or to ICMP processing when the datagram is
@@ -70,46 +54,35 @@ pub fn parse(bytes: &[u8], source_routes_enabled: bool) -> Result<Packet<'_>, Er
     parse_checked(bytes, source_routes_enabled, true)
 }
 
-/// `parse` of a complete datagram whose header the receiving host already
-/// validated, checksum included, as it arrived (`parse_fragment`): every
-/// check of `parse` but the header checksum, which is verified once per
-/// received packet, as Linux's ip_rcv_core verifies it once.
 pub fn parse_received(bytes: &[u8], source_routes_enabled: bool) -> Result<Packet<'_>, Error> {
     parse_checked(bytes, source_routes_enabled, false)
 }
 
-fn parse_checked(
-    bytes: &[u8],
-    source_routes_enabled: bool,
-    checksum: bool,
-) -> Result<Packet<'_>, Error> {
-    let (header, total, _) = bounds(bytes, false, checksum)?;
-    if total != bytes.len() {
-        return Err(Error::Length);
-    }
+fn parse_checked(bytes: &[u8], sr: bool, verify_sum: bool) -> Result<Packet<'_>, Error> {
+    let p = parse_raw(bytes, false, verify_sum, sr)?;
+    Ok(Packet { ip: p.ip, traffic_class: p.traffic_class, hop_limit: p.hop_limit, protocol: p.protocol, ipv4_options: p.ipv4_options, payload: p.payload })
+}
+
+#[inline]
+fn parse_raw(bytes: &[u8], fragments: bool, verify_sum: bool, source_routes_enabled: bool) -> Result<FragmentPacket<'_>, Error> {
+    let (header, total, fragmentation) = bounds(bytes, fragments, verify_sum)?;
+    if total != bytes.len() { return Err(Error::Length); }
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.2
     //# When received options are passed up to TCP from the IP layer, a TCP
     //# implementation MUST ignore options that it does not understand (MUST-
     //# 50).
-    let options = Ipv4Options::parse(&bytes[20..header], source_routes_enabled)
-        .map_err(|_| Error::Options)?;
-    Ok(Packet {
-        ip: IpMetadata {
-            source: v4(&bytes[12..16]).into(),
-            destination: v4(&bytes[16..20]).into(),
-        },
-        traffic_class: bytes[1],
-        hop_limit: bytes[8],
-        protocol: bytes[9],
-        ipv4_options: options,
-        payload: &bytes[header..],
+    let ipv4_options = Ipv4Options::parse(&bytes[20..header], source_routes_enabled).map_err(|_| Error::Options)?;
+    Ok(FragmentPacket {
+        ip: addresses(bytes), traffic_class: bytes[1], hop_limit: bytes[8], protocol: bytes[9],
+        ipv4_options, fragmentation, header: &bytes[..header], payload: &bytes[header..],
     })
 }
-fn v4(b: &[u8]) -> Ipv4Addr {
-    Ipv4Addr::new(b[0], b[1], b[2], b[3])
-}
-// Validate a complete header; declared packet length may exceed the supplied
-// bytes for ICMP quotes. Callers must check it before slicing packet data.
+
+#[inline]
+fn v4(b: &[u8]) -> Ipv4Addr { Ipv4Addr::new(b[0], b[1], b[2], b[3]) }
+#[inline]
+fn addresses(h: &[u8]) -> IpMetadata { IpMetadata { source: v4(&h[12..16]).into(), destination: v4(&h[16..20]).into() } }
+
 //= https://www.rfc-editor.org/rfc/rfc791#section-3.1
 //# The Version field indicates the format of the internet header. This
 //# document describes version 4.
@@ -132,123 +105,57 @@ fn v4(b: &[u8]) -> Ipv4Addr {
 //# A host MUST verify the IP header checksum on every received datagram and
 //# silently discard every datagram that has a bad checksum.
 pub fn ipv4_bounds(b: &[u8]) -> Result<(usize, usize), Error> {
-    let (header, total, _) = bounds(b, false, true)?;
-    Ok((header, total))
+    let (h, t, _) = bounds(b, false, true)?;
+    Ok((h, t))
 }
 
-/// `ipv4_bounds` for a packet that may be a fragment (MF or a nonzero
-/// offset): the validated header and total lengths with its fragmentation
-/// fields. Link framing uses it to delimit packets that reassembly accepts.
-pub fn ipv4_fragment_bounds(b: &[u8]) -> Result<(usize, usize, Fragmentation), Error> {
-    bounds(b, true, true)
-}
+pub fn ipv4_fragment_bounds(b: &[u8]) -> Result<(usize, usize, Fragmentation), Error> { bounds(b, true, true) }
+pub fn ipv4_received_bounds(b: &[u8]) -> Result<(usize, usize, Fragmentation), Error> { bounds(b, true, false) }
 
-/// `ipv4_fragment_bounds` for the link framing of a received packet that
-/// the IP layer then takes (`parse_fragment`), which verifies the header
-/// checksum: every other check, so that the checksum is verified once.
-pub fn ipv4_received_bounds(b: &[u8]) -> Result<(usize, usize, Fragmentation), Error> {
-    bounds(b, true, false)
-}
-
-/// Whether `parse`, `parse_fragment` or `parse_received` refused `b`
-/// (with `error`) for its header itself, which Linux counts as the Ip MIB's
-/// InHdrErrors (IPSTATS_MIB_INHDRERRORS, in ip_rcv_core and for options in
-/// ip_rcv_options): shorter than a header or than its IHL, a version other
-/// than 4, an IHL below 5 or a Total Length below it, the reserved flag, a
-/// bad checksum or malformed options. A Total Length other than the
-/// packet's (truncated, or not trimmed) and fragmentation are not.
 pub fn header_error(b: &[u8], error: Error) -> bool {
     match error {
-        Error::Truncated | Error::Version | Error::Invalid | Error::Checksum | Error::Options => {
-            true
-        }
+        Error::Truncated | Error::Version | Error::Invalid | Error::Checksum | Error::Options => true,
         Error::Length => bounds(b, true, false).is_err(),
         _ => false,
     }
 }
 
-// Shared header validation. The atomic entrypoints refuse every flag but DF
-// exactly as before; the fragment API admits MF and offsets. `checksum`:
-// verify the header checksum, unless the caller's packet was verified
-// before (received) or encoded here (sent).
-fn bounds(
-    b: &[u8],
-    fragments: bool,
-    checksum: bool,
-) -> Result<(usize, usize, Fragmentation), Error> {
-    if b.len() < 20 {
-        return Err(Error::Truncated);
-    }
-    if b[0] >> 4 != 4 {
-        return Err(Error::Version);
-    }
+fn bounds(b: &[u8], fragments: bool, verify_sum: bool) -> Result<(usize, usize, Fragmentation), Error> {
+    if b.len() < IPV4_HEADER { return Err(Error::Truncated); }
+    if b[0] >> 4 != 4 { return Err(Error::Version); }
     let header = usize::from(b[0] & 15) * 4;
     let total = usize::from(u16::from_be_bytes([b[2], b[3]]));
-    if header < 20 || total < header {
-        return Err(Error::Length);
-    }
-    if b.len() < header {
-        return Err(Error::Truncated);
-    }
+    if header < IPV4_HEADER || total < header { return Err(Error::Length); }
+    if b.len() < header { return Err(Error::Truncated); }
     let flags = u16::from_be_bytes([b[6], b[7]]);
-    if !fragments && flags & !0x4000 != 0 {
-        return Err(Error::FragmentationUnsupported);
-    }
-    // RFC 791 section 3.1: flag bit 0 is reserved and must be zero.
-    if flags & 0x8000 != 0 {
-        return Err(Error::Invalid);
-    }
-    if checksum && header_checksum(&b[..header]) != 0 {
-        return Err(Error::Checksum);
-    }
-    // Destination packets and ICMP quotes may both have an expired TTL.
-    Ok((
-        header,
-        total,
-        Fragmentation {
-            identification: u16::from_be_bytes([b[4], b[5]]),
-            dont_fragment: flags & 0x4000 != 0,
-            more_fragments: flags & 0x2000 != 0,
-            offset: (flags & 0x1fff) * 8,
-        },
-    ))
+    if !fragments && flags & !0x4000 != 0 { return Err(Error::FragmentationUnsupported); }
+    if flags & 0x8000 != 0 { return Err(Error::Invalid); }
+    if verify_sum && header_checksum(&b[..header]) != 0 { return Err(Error::Checksum); }
+    Ok((header, total, Fragmentation {
+        identification: u16::from_be_bytes([b[4], b[5]]),
+        dont_fragment: flags & 0x4000 != 0,
+        more_fragments: flags & 0x2000 != 0,
+        offset: (flags & 0x1fff) * 8,
+    }))
 }
 
-// With just the base header, checksum a fixed array so its five word
-// loads and end-around carries need no loop or tail handling.
 #[inline]
 fn header_checksum(header: &[u8]) -> u16 {
-    match <&[u8; IP_HEADER]>::try_from(header) {
-        Ok(base) => checksum(base),
-        Err(_) => checksum(header),
-    }
+    match <&[u8; IPV4_HEADER]>::try_from(header) { Ok(base) => checksum(base), Err(_) => checksum(header) }
 }
 
-/// Fragmentation fields of one IPv4 header (RFC 791 section 3.1).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Fragmentation {
-    /// Meaningful only for non-atomic datagrams (RFC 6864 section 4.1).
     pub identification: u16,
     pub dont_fragment: bool,
     pub more_fragments: bool,
-    /// Position of this fragment's data in octets; the wire field counts
-    /// 8-octet units, so this is always a multiple of 8.
     pub offset: u16,
 }
 
 impl Fragmentation {
-    /// No offset and no further fragments: the packet is a complete datagram
-    /// that bypasses reassembly whatever its DF bit.
-    pub fn is_complete(&self) -> bool {
-        !self.more_fragments && self.offset == 0
-    }
+    pub fn is_complete(&self) -> bool { !self.more_fragments && self.offset == 0 }
 }
 
-/// One received IPv4 datagram or fragment. `header` is the fragment's actual
-/// header including options: fragment zero's becomes the reassembled
-/// datagram's header (RFC 791 section 3.2, RFC 815) and is kept for quoting.
-/// `ipv4_options` are this fragment's options, structurally validated; later
-/// fragments carry only the copied subset.
 #[derive(Clone, Copy, Debug)]
 pub struct FragmentPacket<'a> {
     pub ip: IpMetadata,
@@ -261,108 +168,42 @@ pub struct FragmentPacket<'a> {
     pub payload: &'a [u8],
 }
 
-#[inline]
-fn plain_header(bytes: &[u8], protocol: u8) -> Option<&[u8; IP_HEADER]> {
-    let header = bytes.first_chunk::<IP_HEADER>()?;
-    if header[0] != 0x45
-        || header[9] != protocol
-        || u16::from_be_bytes([header[6], header[7]]) & !0x4000 != 0
-        || usize::from(u16::from_be_bytes([header[2], header[3]])) != bytes.len()
-        || checksum(header) != 0
-    {
-        return None;
-    }
-    Some(header)
-}
-
-fn addresses(header: &[u8]) -> IpMetadata {
-    IpMetadata {
-        source: v4(&header[12..16]).into(),
-        destination: v4(&header[16..20]).into(),
-    }
-}
-
-/// A complete, checksum-validated IPv4 datagram carrying TCP, without IP
-/// options or fragmentation. The link layer can pass its validation to IP.
 #[derive(Clone, Copy)]
-pub struct PlainTcp<'a> {
-    bytes: &'a [u8],
-}
+pub struct PlainTcp<'a> { bytes: &'a [u8] }
 
 impl<'a> PlainTcp<'a> {
     #[inline]
     pub fn parse(bytes: &'a [u8]) -> Option<Self> {
-        plain_header(bytes, PROTOCOL_TCP)?;
+        let h = bytes.first_chunk::<IPV4_HEADER>()?;
+        if h[0] != 0x45
+            || h[9] != PROTOCOL_TCP
+            || u16::from_be_bytes([h[6], h[7]]) & !0x4000 != 0
+            || usize::from(u16::from_be_bytes([h[2], h[3]])) != bytes.len()
+            || checksum(h) != 0
+        {
+            return None;
+        }
         Some(Self { bytes })
     }
 
-    /// A plain datagram whose TCP header occupies the entire IP payload.
-    /// The transport still validates the TCP checksum, options and flags.
     #[inline]
     pub fn parse_header_only(bytes: &'a [u8]) -> Option<Self> {
-        let tcp_words = bytes.get(IP_HEADER + 12)? >> 4;
-        if tcp_words < 5 || bytes.len() != IP_HEADER + usize::from(tcp_words) * 4 {
-            return None;
-        }
+        let tcp_words = bytes.get(IPV4_HEADER + 12)? >> 4;
+        if tcp_words < 5 || bytes.len() != IPV4_HEADER + usize::from(tcp_words) * 4 { return None; }
         Self::parse(bytes)
     }
 
-    pub fn bytes(self) -> &'a [u8] {
-        self.bytes
-    }
-
-    /// The wire source and destination of the validated IPv4 header.
-    pub fn addresses(self) -> (Ipv4Addr, Ipv4Addr) {
-        (v4(&self.bytes[12..16]), v4(&self.bytes[16..20]))
-    }
-
-    pub fn ip(self) -> IpMetadata {
-        addresses(self.bytes)
-    }
-
-    pub fn traffic_class(self) -> u8 {
-        self.bytes[1]
-    }
-
-    pub fn payload(self) -> &'a [u8] {
-        &self.bytes[IP_HEADER..]
-    }
+    pub fn bytes(self) -> &'a [u8] { self.bytes }
+    pub fn addresses(self) -> (Ipv4Addr, Ipv4Addr) { (v4(&self.bytes[12..16]), v4(&self.bytes[16..20])) }
+    pub fn ip(self) -> IpMetadata { addresses(self.bytes) }
+    pub fn traffic_class(self) -> u8 { self.bytes[1] }
+    pub fn payload(self) -> &'a [u8] { &self.bytes[IPV4_HEADER..] }
 }
 
-/// Parse one complete IPv4 packet that may be a fragment. Validation equals
-/// `parse` except that MF and a nonzero offset are reported, not refused;
-/// alignment, overlap and reconstructed-size rules belong to reassembly,
-/// which sees every fragment of the datagram.
-pub fn parse_fragment(
-    bytes: &[u8],
-    source_routes_enabled: bool,
-) -> Result<FragmentPacket<'_>, Error> {
-    let (header, total, fragmentation) = bounds(bytes, true, true)?;
-    if total != bytes.len() {
-        return Err(Error::Length);
-    }
-    let options = Ipv4Options::parse(&bytes[20..header], source_routes_enabled)
-        .map_err(|_| Error::Options)?;
-    Ok(FragmentPacket {
-        ip: addresses(bytes),
-        traffic_class: bytes[1],
-        hop_limit: bytes[8],
-        protocol: bytes[9],
-        ipv4_options: options,
-        fragmentation,
-        header: &bytes[..header],
-        payload: &bytes[header..],
-    })
+pub fn parse_fragment(bytes: &[u8], source_routes_enabled: bool) -> Result<FragmentPacket<'_>, Error> {
+    parse_raw(bytes, true, true, source_routes_enabled)
 }
 
-/// Source fragmentation of one complete IPv4 datagram (RFC 791 section 3.2).
-/// Built once from the datagram's header and encoded options: the first
-/// fragment carries every option, later fragments only the copied ones.
-/// Every fragment has DF set, so the network never fragments it again (RFC
-/// 4821 section 8 recommends host fragmentation mimicking IPv6), and all
-/// share the caller's Identification, which must be unique for the
-/// (source, destination, protocol) tuple within the maximum datagram lifetime
-/// (RFC 6864 section 4.3).
 #[derive(Clone, Copy, Debug)]
 pub struct Fragmenter {
     first: [u8; 60],
@@ -373,158 +214,68 @@ pub struct Fragmenter {
 }
 
 impl Fragmenter {
-    /// `data_len` is the length of the complete datagram's data (transport
-    /// header and payload, whose checksum already covers all of it).
-    pub fn new(
-        header: Header,
-        protocol: u8,
-        identification: u16,
-        data_len: usize,
-        timestamp: u32,
-    ) -> Result<Self, Error> {
-        Self::build(
-            header,
-            Area::Originate(timestamp),
-            protocol,
-            identification,
-            data_len,
-        )
+    pub fn new(header: Header, protocol: u8, identification: u16, data_len: usize, timestamp: u32) -> Result<Self, Error> {
+        Self::build(header, Area::Originate(timestamp), protocol, identification, data_len)
     }
 
-    /// `new` for a datagram that carries an already-encoded option area as
-    /// is (`encode_datagram_with_options`): the first fragment carries all
-    /// of it, later fragments its copied options, and nothing is recorded.
-    pub fn with_options(
-        header: Header,
-        options: &EncodedIpv4Options,
-        protocol: u8,
-        identification: u16,
-        data_len: usize,
-    ) -> Result<Self, Error> {
-        Self::build(
-            header,
-            Area::Encoded(options),
-            protocol,
-            identification,
-            data_len,
-        )
+    pub fn with_options(header: Header, options: &EncodedIpv4Options, protocol: u8, identification: u16, data_len: usize) -> Result<Self, Error> {
+        Self::build(header, Area::Encoded(options), protocol, identification, data_len)
     }
 
-    fn build(
-        header: Header,
-        area: Area<'_>,
-        protocol: u8,
-        identification: u16,
-        data_len: usize,
-    ) -> Result<Self, Error> {
-        let Header {
-            ip,
-            hop_limit,
-            dscp,
-            ecn,
-            ipv4_options,
-        } = header;
-        let (IpAddr::V4(source), IpAddr::V4(destination)) = (ip.source, ip.destination) else {
-            return Err(Error::Version);
-        };
-        if hop_limit == 0 || dscp > 63 || ecn > 3 {
-            return Err(Error::Invalid);
-        }
+    fn build(header: Header, area: Area<'_>, protocol: u8, identification: u16, data_len: usize) -> Result<Self, Error> {
+        let (IpAddr::V4(source), IpAddr::V4(destination)) = (header.ip.source, header.ip.destination) else { return Err(Error::Version); };
+        if header.hop_limit == 0 || header.dscp > 63 || header.ecn > 3 { return Err(Error::Invalid); }
         let mut options = [0; 40];
-        let (destination, option_len) =
-            option_area(ipv4_options, source, destination, area, &mut options)?;
-        // The reassembled datagram's Total Length is at most 65535 octets.
-        if data_len > usize::from(u16::MAX) - IP_HEADER - option_len {
-            return Err(Error::Length);
-        }
+        let (destination, option_len) = option_area(header.ipv4_options, source, destination, area, &mut options)?;
+        if data_len > usize::from(u16::MAX) - IPV4_HEADER - option_len { return Err(Error::Length); }
         let mut copied = [0; 40];
-        let copied_len = ntcp::copied_fragment_options(&options[..option_len], &mut copied)
-            .map_err(|_| Error::Options)?;
-        let template = |options: &[u8]| {
+        let copied_len = ntcp::copied_fragment_options(&options[..option_len], &mut copied).map_err(|_| Error::Options)?;
+        let template = |opts: &[u8]| {
             let mut h = [0; 60];
-            h[0] = 0x40 | ((IP_HEADER + options.len()) / 4) as u8;
-            h[1] = (dscp << 2) | ecn;
+            (h[0], h[1], h[8], h[9]) = (0x40 | ((IPV4_HEADER + opts.len()) / 4) as u8, (header.dscp << 2) | header.ecn, header.hop_limit, protocol);
             h[4..6].copy_from_slice(&identification.to_be_bytes());
-            h[8] = hop_limit;
-            h[9] = protocol;
             h[12..16].copy_from_slice(&source.octets());
             h[16..20].copy_from_slice(&destination.octets());
-            h[IP_HEADER..IP_HEADER + options.len()].copy_from_slice(options);
+            h[IPV4_HEADER..IPV4_HEADER + opts.len()].copy_from_slice(opts);
             h
         };
         Ok(Self {
-            first: template(&options[..option_len]),
-            first_len: (IP_HEADER + option_len) as u8,
-            later: template(&copied[..copied_len]),
-            later_len: (IP_HEADER + copied_len) as u8,
+            first: template(&options[..option_len]), first_len: (IPV4_HEADER + option_len) as u8,
+            later: template(&copied[..copied_len]), later_len: (IPV4_HEADER + copied_len) as u8,
             data_len: data_len as u16,
         })
     }
 
-    /// Header length of the fragment whose data starts at `offset`.
-    pub fn header_len(&self, offset: usize) -> usize {
-        usize::from(if offset == 0 {
-            self.first_len
-        } else {
-            self.later_len
-        })
-    }
+    pub fn header_len(&self, offset: usize) -> usize { usize::from(if offset == 0 { self.first_len } else { self.later_len }) }
 
-    /// Data octets of the fragment starting at `offset` within packets of at
-    /// most `packet_limit` octets: all remaining data if it fits, otherwise
-    /// the largest multiple of 8, because every later fragment's offset
-    /// counts 8-octet units (RFC 791 section 3.2).
     pub fn fragment_len(&self, offset: usize, packet_limit: usize) -> Result<usize, Error> {
-        let remaining = usize::from(self.data_len)
-            .checked_sub(offset)
-            .filter(|n| *n != 0 && offset.is_multiple_of(8))
-            .ok_or(Error::Invalid)?;
-        let room = packet_limit
-            .checked_sub(self.header_len(offset))
-            .ok_or(Error::Length)?;
-        if remaining <= room {
-            return Ok(remaining);
-        }
-        match room & !7 {
-            0 => Err(Error::Length),
-            len => Ok(len),
-        }
+        let rem = usize::from(self.data_len).checked_sub(offset).filter(|n| *n != 0 && offset.is_multiple_of(8)).ok_or(Error::Invalid)?;
+        let room = packet_limit.checked_sub(self.header_len(offset)).ok_or(Error::Length)?;
+        if rem <= room { return Ok(rem); }
+        match room & !7 { 0 => Err(Error::Length), len => Ok(len) }
     }
 
-    /// Write the fragment holding `data`, the complete datagram's data at
-    /// `offset`, into `packet`; returns the packet length. Header length,
-    /// Total Length, MF and the header checksum are computed per fragment.
-    /// A datagram that needs no fragmentation is not a fragment: encode it
-    /// with the atomic entrypoints instead.
     pub fn encode(&self, packet: &mut [u8], offset: usize, data: &[u8]) -> Result<usize, Error> {
         let end = offset.checked_add(data.len()).ok_or(Error::Length)?;
         let total = usize::from(self.data_len);
         let more = end < total;
-        if data.is_empty()
-            || end > total
-            || !offset.is_multiple_of(8)
-            || (more && !data.len().is_multiple_of(8))
-            || (offset == 0 && !more)
-        {
+        if data.is_empty() || end > total || !offset.is_multiple_of(8) || (more && !data.len().is_multiple_of(8)) || (offset == 0 && !more) {
             return Err(Error::Invalid);
         }
-        let (template, header_len) = if offset == 0 {
-            (&self.first, usize::from(self.first_len))
-        } else {
-            (&self.later, usize::from(self.later_len))
-        };
-        let len = header_len + data.len();
+        let (tpl, hl) = if offset == 0 { (&self.first, usize::from(self.first_len)) } else { (&self.later, usize::from(self.later_len)) };
+        let len = hl + data.len();
         let packet = packet.get_mut(..len).ok_or(Error::Length)?;
-        packet[..header_len].copy_from_slice(&template[..header_len]);
+        packet[..hl].copy_from_slice(&tpl[..hl]);
         packet[2..4].copy_from_slice(&(len as u16).to_be_bytes());
         let flags = 0x4000 | if more { 0x2000 } else { 0 } | (offset / 8) as u16;
         packet[6..8].copy_from_slice(&flags.to_be_bytes());
-        let sum = checksum(&packet[..header_len]);
+        let sum = checksum(&packet[..hl]);
         packet[10..12].copy_from_slice(&sum.to_be_bytes());
-        packet[header_len..].copy_from_slice(data);
+        packet[hl..].copy_from_slice(data);
         Ok(len)
     }
 }
+
 //= https://www.rfc-editor.org/rfc/rfc1191#section-2
 //= reason=The atomic IPv4 codec sets DF on every packet it encodes and ntcp_ip::Fragmenter sets DF on every fragment, which every Host-originated fragment keeps outside owner-disabled routes; the codec's ECN/DSCP matrix asserts 0x4000 with no fragment offset. Keeping DF is the selected behavior wherever the host performs Path MTU Discovery, not optional clear-DF termination. On an IPv4 route or path whose owner disabled discovery (RFC 1191 section 6.6, the user's recorded decision B, 1191-093) the host performs none, and its TCP, Host::udp_send_datagram and Echo reply packets, source fragments included, leave DF clear with leased Identifications. User disposition (recorded): a native connection whose application sets IP_MTU_DISCOVER=IP_PMTUDISC_DONT does not perform Path MTU Discovery with its ordinary output, which it sends as IPv4 TCP packets without DF, each carrying an Identification leased from the Host allocator for its (source, destination, TCP) tuple; its PLPMTUD probes keep DF.
 //# and sends all datagrams on that path with the DF bit set.
@@ -534,70 +285,37 @@ impl Fragmenter {
 //# Normally, the host continues to set DF in all datagrams, so that if the route
 //# changes and the new PMTU is lower, it will be discovered.
 
-/// Low-level caller contract: `timestamp` is a caller-asserted
-/// `ntcp::Ipv4Timestamp` wire value, recorded by an originated Timestamp
-/// option whose slot the origin writes.
 pub fn encode(packet: &mut [u8], transmit: ntcp::Transmit, timestamp: u32) -> Result<usize, Error> {
     let len = transmit.len;
-    let area = Area::Originate(timestamp);
-    encode_present(packet, transmit.into(), PROTOCOL_TCP, len, area, len)
+    encode_present(packet, transmit.into(), PROTOCOL_TCP, len, Area::Originate(timestamp), len)
 }
 
-/// `encode` recording the origin with time from `provider`
-/// (`OutgoingIpv4Options::encode_with`): sampled at most once, and only for
-/// an originated Timestamp slot the origin writes.
-pub fn encode_with(
-    packet: &mut [u8],
-    transmit: ntcp::Transmit,
-    provider: &mut dyn Ipv4TimestampProvider,
-) -> Result<usize, Error> {
+pub fn encode_with(packet: &mut [u8], transmit: ntcp::Transmit, provider: &mut dyn Ipv4TimestampProvider) -> Result<usize, Error> {
     let len = transmit.len;
-    let area = Area::Record(provider);
-    encode_present(packet, transmit.into(), PROTOCOL_TCP, len, area, len)
+    encode_present(packet, transmit.into(), PROTOCOL_TCP, len, Area::Record(provider), len)
 }
 
-/// A validated option-free IPv4/TCP header. Consecutive segments on the
-/// same route can reuse every field except total length and checksum.
+#[inline]
+fn check_shared_tcp(tcp_header_len: usize, total_len: usize) -> Result<(), Error> {
+    if !(20..=60).contains(&tcp_header_len) || !tcp_header_len.is_multiple_of(4) || tcp_header_len > total_len { return Err(Error::Length); }
+    Ok(())
+}
+
 #[derive(Default)]
 pub struct TcpHeaderCache(Option<(IpMetadata, [u8; IPV4_HEADER])>);
 
 impl TcpHeaderCache {
-    pub fn encode(
-        &mut self,
-        packet: &mut [u8],
-        transmit: &ntcp::Transmit,
-        timestamp: u32,
-    ) -> Result<usize, Error> {
+    pub fn encode(&mut self, packet: &mut [u8], transmit: &ntcp::Transmit, timestamp: u32) -> Result<usize, Error> {
         self.encode_present(packet, transmit, timestamp, transmit.len)
     }
 
-    /// Cached header-only variant of [`encode_shared_header`]: writes the IPv4
-    /// header around an already-encoded TCP header of `tcp_header_len` bytes
-    /// while the total IPv4 length reflects the full `transmit.len`.
-    pub fn encode_shared_header(
-        &mut self,
-        packet: &mut [u8],
-        transmit: &ntcp::Transmit,
-        timestamp: u32,
-        tcp_header_len: usize,
-    ) -> Result<usize, Error> {
-        if !(20..=60).contains(&tcp_header_len)
-            || !tcp_header_len.is_multiple_of(4)
-            || tcp_header_len > transmit.len
-        {
-            return Err(Error::Length);
-        }
+    pub fn encode_shared_header(&mut self, packet: &mut [u8], transmit: &ntcp::Transmit, timestamp: u32, tcp_header_len: usize) -> Result<usize, Error> {
+        check_shared_tcp(tcp_header_len, transmit.len)?;
         self.encode_present(packet, transmit, timestamp, tcp_header_len)
     }
 
     #[inline]
-    fn encode_present(
-        &mut self,
-        packet: &mut [u8],
-        transmit: &ntcp::Transmit,
-        timestamp: u32,
-        present: usize,
-    ) -> Result<usize, Error> {
+    fn encode_present(&mut self, packet: &mut [u8], transmit: &ntcp::Transmit, timestamp: u32, present: usize) -> Result<usize, Error> {
         let plain = transmit.ipv4_options.is_empty();
         if plain
             && let Some((ip, header)) = &mut self.0
@@ -606,17 +324,11 @@ impl TcpHeaderCache {
             && header[1] >> 2 == transmit.dscp
             && header[1] & 3 == transmit.ecn
         {
-            let total = IPV4_HEADER
-                .checked_add(transmit.len)
-                .and_then(|len| u16::try_from(len).ok())
-                .ok_or(Error::Length)?;
+            let total = IPV4_HEADER.checked_add(transmit.len).and_then(|l| u16::try_from(l).ok()).ok_or(Error::Length)?;
             let stored = IPV4_HEADER.checked_add(present).ok_or(Error::Length)?;
-            if packet.len() < stored {
-                return Err(Error::Length);
-            }
+            if packet.len() < stored { return Err(Error::Length); }
             let old = u16::from_be_bytes([header[2], header[3]]);
             if total != old {
-                // RFC 1624, Eq. 3, with the changing 16-bit total length.
                 let check = u16::from_be_bytes([header[10], header[11]]);
                 let sum = u32::from(!check) + u32::from(!old) + u32::from(total);
                 let sum = (sum & 0xffff) + (sum >> 16);
@@ -627,61 +339,24 @@ impl TcpHeaderCache {
             packet[..IPV4_HEADER].copy_from_slice(header);
             return Ok(stored);
         }
-        let stored = encode_present(
-            packet,
-            (*transmit).into(),
-            PROTOCOL_TCP,
-            transmit.len,
-            Area::Originate(timestamp),
-            present,
-        )?;
-        if plain {
-            self.0 = Some((transmit.ip, packet[..IPV4_HEADER].try_into().unwrap()));
-        }
+        let stored = encode_present(packet, (*transmit).into(), PROTOCOL_TCP, transmit.len, Area::Originate(timestamp), present)?;
+        if plain { self.0 = Some((transmit.ip, packet[..IPV4_HEADER].try_into().unwrap())); }
         Ok(stored)
     }
 }
 
-/// Write the fixed IPv4 header of a connected TCP segment. Its cached
-/// transport seed already sums both addresses and the protocol octet.
-pub fn write_connected_header(
-    headroom: &mut [u8],
-    segment: ntcp::ConnectedIpHeader<'_>,
-) -> Result<usize, Error> {
-    write_connected_header_fields(
-        headroom,
-        segment.fields(),
-        segment.tcp_len(),
-        segment.address_protocol_sum(),
-    )
+pub fn write_connected_header(headroom: &mut [u8], segment: ntcp::ConnectedIpHeader<'_>) -> Result<usize, Error> {
+    write_connected_header_fields(headroom, segment.fields(), segment.tcp_len(), segment.address_protocol_sum())
 }
 
 #[inline]
-fn write_connected_header_fields(
-    headroom: &mut [u8],
-    fields: ntcp::IpHeader,
-    tcp_len: usize,
-    address_protocol_sum: u16,
-) -> Result<usize, Error> {
-    let (IpAddr::V4(source), IpAddr::V4(destination)) = (fields.ip.source, fields.ip.destination)
-    else {
-        return Err(Error::Version);
-    };
-    let total = tcp_len
-        .checked_add(IPV4_HEADER)
-        .and_then(|len| u16::try_from(len).ok())
-        .ok_or(Error::Length)?;
+fn write_connected_header_fields(headroom: &mut [u8], fields: ntcp::IpHeader, tcp_len: usize, address_protocol_sum: u16) -> Result<usize, Error> {
+    let (IpAddr::V4(source), IpAddr::V4(destination)) = (fields.ip.source, fields.ip.destination) else { return Err(Error::Version); };
+    let total = tcp_len.checked_add(IPV4_HEADER).and_then(|l| u16::try_from(l).ok()).ok_or(Error::Length)?;
     let header = headroom.get_mut(..IPV4_HEADER).ok_or(Error::Length)?;
-    if fields.hop_limit == 0 || fields.dscp > 63 || fields.ecn > 3 {
-        return Err(Error::Invalid);
-    }
-    let class = fields.dscp << 2 | fields.ecn;
-    let first = u16::from_be_bytes([0x45, class]);
-    let sum = u32::from(address_protocol_sum)
-        + u32::from(first)
-        + u32::from(total)
-        + 0x4000
-        + (u32::from(fields.hop_limit) << 8);
+    if fields.hop_limit == 0 || fields.dscp > 63 || fields.ecn > 3 { return Err(Error::Invalid); }
+    let first = u16::from_be_bytes([0x45, fields.dscp << 2 | fields.ecn]);
+    let sum = u32::from(address_protocol_sum) + u32::from(first) + u32::from(total) + 0x4000 + (u32::from(fields.hop_limit) << 8);
     let sum = (sum & 0xffff) + (sum >> 16);
     let check = !((sum as u16).wrapping_add((sum >> 16) as u16));
     header[..2].copy_from_slice(&first.to_be_bytes());
@@ -694,64 +369,22 @@ fn write_connected_header_fields(
     Ok(IPV4_HEADER)
 }
 
-/// Encode IP around `len` transport bytes of `protocol` resident at
-/// `packet[IPV4_HEADER..]`; they move behind any options. Returns stored length.
-pub fn encode_datagram(
-    packet: &mut [u8],
-    header: Header,
-    protocol: u8,
-    len: usize,
-    timestamp: u32,
-) -> Result<usize, Error> {
-    let area = Area::Originate(timestamp);
-    encode_present(packet, header, protocol, len, area, len)
+pub fn encode_datagram(packet: &mut [u8], header: Header, protocol: u8, len: usize, timestamp: u32) -> Result<usize, Error> {
+    encode_present(packet, header, protocol, len, Area::Originate(timestamp), len)
 }
 
-/// `encode_datagram` with an already-encoded option area sent as is: nothing
-/// is recorded into it, so encoding a retry again produces the same header.
-/// `header.ip.destination` must be the area's final destination (the header
-/// names its first hop) and `header.ipv4_options` must originate nothing.
-pub fn encode_datagram_with_options(
-    packet: &mut [u8],
-    header: Header,
-    options: &EncodedIpv4Options,
-    protocol: u8,
-    len: usize,
-) -> Result<usize, Error> {
+pub fn encode_datagram_with_options(packet: &mut [u8], header: Header, options: &EncodedIpv4Options, protocol: u8, len: usize) -> Result<usize, Error> {
     encode_present(packet, header, protocol, len, Area::Encoded(options), len)
 }
 
-// Where the option area of an encoded datagram comes from.
-enum Area<'a> {
-    // Originated from `Header::ipv4_options`, recording with this timestamp.
-    Originate(u32),
-    // Originated from `Header::ipv4_options`, recording with this provider.
-    Record(&'a mut dyn Ipv4TimestampProvider),
-    // Sent as is.
-    Encoded(&'a EncodedIpv4Options),
-}
+enum Area<'a> { Originate(u32), Record(&'a mut dyn Ipv4TimestampProvider), Encoded(&'a EncodedIpv4Options) }
 
-// The option area in `out` and the header destination.
-fn option_area(
-    outgoing: OutgoingIpv4Options,
-    source: Ipv4Addr,
-    destination: Ipv4Addr,
-    area: Area<'_>,
-    out: &mut [u8; 40],
-) -> Result<(Ipv4Addr, usize), Error> {
+fn option_area(outgoing: OutgoingIpv4Options, source: Ipv4Addr, destination: Ipv4Addr, area: Area<'_>, out: &mut [u8; 40]) -> Result<(Ipv4Addr, usize), Error> {
     match area {
-        Area::Originate(timestamp) => outgoing
-            .encode(source, destination, timestamp, out)
-            .map_err(|_| Error::Options),
-        Area::Record(provider) => outgoing
-            .encode_with(source, destination, provider, out)
-            .map_err(|_| Error::Options),
+        Area::Originate(ts) => outgoing.encode(source, destination, ts, out).map_err(|_| Error::Options),
+        Area::Record(p) => outgoing.encode_with(source, destination, p, out).map_err(|_| Error::Options),
         Area::Encoded(encoded) => {
-            if !outgoing.is_empty()
-                || encoded.final_destination() != destination
-            {
-                return Err(Error::Options);
-            }
+            if !outgoing.is_empty() || encoded.final_destination() != destination { return Err(Error::Options); }
             let bytes = encoded.as_bytes();
             out[..bytes.len()].copy_from_slice(bytes);
             Ok((encoded.destination(), bytes.len()))
@@ -759,52 +392,17 @@ fn option_area(
     }
 }
 
-/// Encode a checksummed UDP datagram whose `payload_len` data bytes are
-/// resident at `packet[IPV4_HEADER + UDP_HEADER..]`. Returns the packet length.
-/// The payload is never modified; on error only header bytes may be.
-pub fn encode_udp(
-    packet: &mut [u8],
-    header: Header,
-    source_port: u16,
-    destination_port: u16,
-    payload_len: usize,
-    timestamp: u32,
-) -> Result<usize, Error> {
-    let len = ntcp_ip_common::encode_udp(
-        header.ip.source,
-        header.ip.destination,
-        source_port,
-        destination_port,
-        packet.get_mut(IP_HEADER..).ok_or(Error::Length)?,
-        payload_len,
-    )?;
+pub fn encode_udp(packet: &mut [u8], header: Header, source_port: u16, destination_port: u16, payload_len: usize, timestamp: u32) -> Result<usize, Error> {
+    let len = ntcp_ip_common::encode_udp(header.ip.source, header.ip.destination, source_port, destination_port, packet.get_mut(IPV4_HEADER..).ok_or(Error::Length)?, payload_len)?;
     encode_datagram(packet, header, PROTOCOL_UDP, len, timestamp)
 }
 
-/// Encode IP around an already checksummed TCP header. The remaining TCP bytes
-/// reside in immutable external payload ranges; only present header bytes move.
-pub fn encode_shared_header(
-    packet: &mut [u8],
-    transmit: ntcp::Transmit,
-    timestamp: u32,
-    tcp_header_len: usize,
-) -> Result<usize, Error> {
-    if !(20..=60).contains(&tcp_header_len)
-        || !tcp_header_len.is_multiple_of(4)
-        || tcp_header_len > transmit.len
-    {
-        return Err(Error::Length);
-    }
+pub fn encode_shared_header(packet: &mut [u8], transmit: ntcp::Transmit, timestamp: u32, tcp_header_len: usize) -> Result<usize, Error> {
+    check_shared_tcp(tcp_header_len, transmit.len)?;
     let len = transmit.len;
-    encode_present(
-        packet,
-        transmit.into(),
-        PROTOCOL_TCP,
-        len,
-        Area::Originate(timestamp),
-        tcp_header_len,
-    )
+    encode_present(packet, transmit.into(), PROTOCOL_TCP, len, Area::Originate(timestamp), tcp_header_len)
 }
+
 //= https://www.rfc-editor.org/rfc/rfc791#section-3.1
 //# Total Length is the length of the datagram, measured in octets, including
 //# internet header and data. This field allows the length of a datagram to
@@ -842,444 +440,175 @@ pub fn encode_shared_header(
 //= https://www.rfc-editor.org/rfc/rfc4821#section-4
 //= reason=Host fragmentation mimics IPv6 and happens only in the host: Host UDP datagrams in Fragment mode and the Host's Echo Replies (a reply to an IPv4 source-routed Echo Request takes the reversed, policy-authorized return route, registers no adjunct demand and is never sized by an adjunct-confirmed bound, while IPv6 Echo Replies use only owner-configured routes) leave through one datagram emitter (Host::transmit, crates/stacks/ntcp-host/src/emitter.rs) that cuts an IPv4 datagram larger than the connectionless effective size with ntcp_ip::Fragmenter, which sets DF on every fragment, just as it cuts IPv6 (every fragment repeats the unfragmentable part, the base header and on an owner-configured Segment Routing route its Segment Routing Header, before the Fragment header, and the first fragment holds the complete upper-layer header); the atomic IPv4 encoder (encode_present) sets DF on every unfragmented packet, and TCP never enters source fragmentation. Host tests assert DF on every IPv4 fragment and packet of a fragmented send, the tun_echo IPv4 path asserts DF on TCP packets and PLPMTUD probes, and the integration/rfc_host fragment, fragment-ptb and adjunct-silence cases check DF on every captured IPv4 fragment and probe. User disposition of the SHOULD (recorded): an application that sets IP_MTU_DISCOVER=IP_PMTUDISC_DONT on a native socket gets its ordinary IPv4 TCP output without DF, an application-requested exception; every such packet carries an Identification leased from the Host allocator for its (source, destination, TCP) tuple, the RFC 6864 ceiling holds the packet instead of reusing a value, its PLPMTUD probes keep DF and TCP is never source-fragmented (ntcp-socket tests managed_dont_leases_identifiers_keeps_df_on_probes_and_holds_at_the_ceiling and dont_packets_are_identified_from_startup). User disposition for administratively flagged routes (recorded decision B): on an IPv4 route or path whose owner disabled discovery (RFC 1191 section 6.6, which RFC 4821 does not update) every packet of TCP, Host::udp_send, Host::udp_send_datagram and Echo replies, Host source fragments included, leaves DF clear with a leased Identification and a recomputed header checksum under the RFC 1122 section 3.3.3 sending limit, and no probe is sent there; fragments on enabled routes keep DF (ntcp-host tests disabled_ipv4_route_clears_df_on_udp_datagrams_and_source_fragments, disabling_one_ipv4_route_leaves_a_neighbor_route_keeping_df_on_fragments and disabled_ipv4_route_clears_df_on_whole_udp_send_datagrams).
 //# All hosts SHOULD use IPv4 fragmentation in a mode that mimics IPv6 functionality. All fragmentation SHOULD be done on the host, and all IPv4 packets, including fragments, SHOULD have the DF bit set such that they will not be fragmented (again) in the network. See Section 8.
-fn encode_present(
-    packet: &mut [u8],
-    header: Header,
-    protocol: u8,
-    transport_len: usize,
-    area: Area<'_>,
-    present: usize,
-) -> Result<usize, Error> {
-    let Header {
-        ip,
-        hop_limit,
-        dscp,
-        ecn,
-        ipv4_options,
-    } = header;
-    let (IpAddr::V4(source), IpAddr::V4(destination)) = (ip.source, ip.destination) else {
-        return Err(Error::Version);
-    };
+fn encode_present(packet: &mut [u8], header: Header, protocol: u8, transport_len: usize, area: Area<'_>, present: usize) -> Result<usize, Error> {
+    let (IpAddr::V4(source), IpAddr::V4(destination)) = (header.ip.source, header.ip.destination) else { return Err(Error::Version); };
     let mut options = [0; 40];
-    let (destination, option_len) =
-        option_area(ipv4_options, source, destination, area, &mut options)?;
-    let header_len = IP_HEADER + option_len;
+    let (destination, option_len) = option_area(header.ipv4_options, source, destination, area, &mut options)?;
+    let header_len = IPV4_HEADER + option_len;
     let total_len = transport_len.checked_add(header_len).ok_or(Error::Length)?;
     let stored_len = header_len.checked_add(present).ok_or(Error::Length)?;
-    if total_len > usize::from(u16::MAX) || stored_len > packet.len() {
-        return Err(Error::Length);
-    }
-    if hop_limit == 0 || dscp > 63 || ecn > 3 {
-        return Err(Error::Invalid);
-    }
-    if option_len != 0 {
-        packet.copy_within(IP_HEADER..IP_HEADER + present, header_len);
-    }
-    let header = &mut packet[..header_len];
-    header[0] = 0x40 | (header_len / 4) as u8;
-    header[IP_HEADER..].copy_from_slice(&options[..option_len]);
-    header[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+    if total_len > usize::from(u16::MAX) || stored_len > packet.len() { return Err(Error::Length); }
+    if header.hop_limit == 0 || header.dscp > 63 || header.ecn > 3 { return Err(Error::Invalid); }
+    if option_len != 0 { packet.copy_within(IPV4_HEADER..IPV4_HEADER + present, header_len); }
+    let out = &mut packet[..header_len];
+    out[0] = 0x40 | (header_len / 4) as u8;
+    out[IPV4_HEADER..].copy_from_slice(&options[..option_len]);
+    out[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.1
     //# RFC 1122 allows that if a retransmitted packet is identical to the
     //# original packet (which implies not only that the data boundaries have
     //# not changed, but also that none of the headers have changed), then
     //# the same IPv4 Identification field MAY be used (see Section 3.2.1.5
     //# of RFC 1122) (MAY-4).
-    // Atomic IPv4 datagrams need no unique ID (RFC 6864); ID remains zero.
     //= https://www.rfc-editor.org/rfc/rfc3168#section-5.3
     //= reason=IPv4 example sets DF for all packets; ECN/DSCP matrix explicitly asserts DF and no fragment offset, including both ECT codepoints.
     //# ECN-capable packets MAY have the DF (Don't Fragment) bit set.
-    header[4..8].copy_from_slice(&[0, 0, 0x40, 0]); // ID = 0; DF: this codec never fragments.
-    header[10..12].fill(0);
-
+    out[4..8].copy_from_slice(&[0, 0, 0x40, 0]);
+    out[10..12].fill(0);
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.2
     //# Time to Live (TTL):  The TTL value used to send TCP segments MUST be
     //# configurable (MUST-49).
-    header[8] = hop_limit;
+    out[8] = header.hop_limit;
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.9
     //# TCP implementations
     //# SHOULD pass the current Differentiated Services field value without
     //# change to the IP layer, when it sends segments on the connection
     //# (SHLD-22).
-    header[1] = (dscp << 2) | (ecn & 3);
-    header[9] = protocol;
-    header[12..16].copy_from_slice(&source.octets());
-    header[16..20].copy_from_slice(&destination.octets());
-    let sum = header_checksum(header);
-    header[10..12].copy_from_slice(&sum.to_be_bytes());
+    out[1] = (header.dscp << 2) | (header.ecn & 3);
+    out[9] = protocol;
+    out[12..16].copy_from_slice(&source.octets());
+    out[16..20].copy_from_slice(&destination.octets());
+    let sum = header_checksum(out);
+    out[10..12].copy_from_slice(&sum.to_be_bytes());
     Ok(stored_len)
 }
 
-// Checked quoted header: returns metadata, header length, original packet
-// length, and protocol. Expired hop limits are valid in error quotes.
 pub fn quote_header(b: &[u8]) -> Result<(IpMetadata, usize, usize, u8), Error> {
-    let (ip, header, total, protocol, _) = quote(b, false, true)?;
-    Ok((ip, header, total, protocol))
+    let (ip, h, t, p, _) = quote(b, false, true)?; Ok((ip, h, t, p))
 }
 
-/// `quote_header` of a packet this host encoded for sending (`encode`):
-/// every check but the header checksum, which the encoder computed. As
-/// Linux, the host verifies no outgoing header checksum.
 pub fn egress_header(b: &[u8]) -> Result<(IpMetadata, usize, usize, u8), Error> {
-    let (ip, header, total, protocol, _) = quote(b, false, false)?;
-    Ok((ip, header, total, protocol))
+    let (ip, h, t, p, _) = quote(b, false, false)?; Ok((ip, h, t, p))
 }
 
-/// `quote_header` for a quoted datagram that may be a fragment; also returns
-/// its fragmentation fields. Later fragments carry the copied source route,
-/// so the final destination is recovered the same way.
-pub fn quote_fragment_header(
-    b: &[u8],
-) -> Result<(IpMetadata, usize, usize, u8, Fragmentation), Error> {
-    quote(b, true, true)
-}
+pub fn quote_fragment_header(b: &[u8]) -> Result<(IpMetadata, usize, usize, u8, Fragmentation), Error> { quote(b, true, true) }
 
-/// The final destination of an encoded IPv4 packet or fragment, checked as
-/// `quote_fragment_header` checks a quote: the last address of a source
-/// route still in progress, otherwise the header destination. A
-/// source-routed datagram's header names its next hop, but the final
-/// destination reassembles it by (source, destination, protocol,
-/// Identification) as it arrives there, so Identifications are leased for
-/// that address.
 pub fn final_destination(b: &[u8]) -> Result<Ipv4Addr, Error> {
-    match quote(b, true, true)?.0.destination {
-        IpAddr::V4(destination) => Ok(destination),
-        IpAddr::V6(_) => Err(Error::Version),
-    }
+    match quote(b, true, true)?.0.destination { IpAddr::V4(d) => Ok(d), IpAddr::V6(_) => Err(Error::Version) }
 }
 
-fn quote(
-    b: &[u8],
-    fragments: bool,
-    checksum: bool,
-) -> Result<(IpMetadata, usize, usize, u8, Fragmentation), Error> {
-    let (header, total, fragmentation) = bounds(b, fragments, checksum)?;
-    let mut destination = v4(&b[16..20]);
-    // Quotes can catch source-routed datagrams before their final hop. Core
-    // options parse intentionally rejects unfinished routes, so validate a
-    // bounded copy with its pointer completed and recover logical destination.
-    let mut options = [0; 40];
-    options[..header - 20].copy_from_slice(&b[20..header]);
-    let mut offset = 0;
-    while offset < header - 20 {
-        let kind = options[offset];
-        if kind == 0 {
-            break;
-        }
-        if kind == 1 {
-            offset += 1;
-            continue;
-        }
-        let len = usize::from(*options.get(offset + 1).ok_or(Error::Options)?);
-        if len < 2 || len > header - 20 - offset {
-            return Err(Error::Options);
-        }
+fn quote(b: &[u8], fragments: bool, verify_sum: bool) -> Result<(IpMetadata, usize, usize, u8, Fragmentation), Error> {
+    let (header, total, fragmentation) = bounds(b, fragments, verify_sum)?;
+    let (mut destination, opt_len, mut options, mut off) = (v4(&b[16..20]), header - 20, [0; 40], 0);
+    options[..opt_len].copy_from_slice(&b[20..header]);
+    while off < opt_len {
+        let kind = options[off];
+        if kind == 0 { break; }
+        if kind == 1 { off += 1; continue; }
+        let len = usize::from(*options.get(off + 1).ok_or(Error::Options)?);
+        if len < 2 || len > opt_len - off { return Err(Error::Options); }
         if matches!(kind, 131 | 137) {
-            if len < 3 || (len - 3) % 4 != 0 {
-                return Err(Error::Options);
-            }
-            let pointer = usize::from(options[offset + 2]);
-            if pointer < 4 || (pointer <= len && (pointer - 4) % 4 != 0) {
-                return Err(Error::Options);
-            }
-            if pointer <= len {
-                destination = v4(&options[offset + len - 4..offset + len]);
-            }
-            options[offset + 2] = (len + 1) as u8;
+            let ptr = usize::from(options[off + 2]);
+            if len < 3 || (len - 3) % 4 != 0 || ptr < 4 || (ptr <= len && (ptr - 4) % 4 != 0) { return Err(Error::Options); }
+            if ptr <= len { destination = v4(&options[off + len - 4..off + len]); }
+            options[off + 2] = (len + 1) as u8;
         }
-        offset += len;
+        off += len;
     }
-    Ipv4Options::parse(&options[..header - 20], true).map_err(|_| Error::Options)?;
-    Ok((
-        IpMetadata {
-            source: v4(&b[12..16]).into(),
-            destination: destination.into(),
-        },
-        header,
-        total,
-        b[9],
-        fragmentation,
-    ))
+    Ipv4Options::parse(&options[..opt_len], true).map_err(|_| Error::Options)?;
+    Ok((IpMetadata { source: v4(&b[12..16]).into(), destination: destination.into() }, header, total, b[9], fragmentation))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn tcp_header_cache_encodes_full_and_shared_headers_and_validates_errors() {
-        let mut cache = TcpHeaderCache::default();
-        let mut tx = ntcp::Transmit {
-            ip: IpMetadata {
-                source: Ipv4Addr::new(192, 0, 2, 30).into(),
-                destination: Ipv4Addr::new(198, 51, 100, 71).into(),
-            },
-            hop_limit: 64,
-            dscp: 0,
-            ecn: 0,
-            ipv4_options: Default::default(),
-            tx_timestamp: None,
-            connection: None,
-            len: 20,
-            mark: 0,
-        };
-        let mut pkt = [0x73u8; 2048];
-
-        // Cold fill, hit with different length (incremental checksum), then field changes.
-        for (len, dscp, ecn, hop_limit, dst) in [
-            (20usize, 0u8, 0u8, 64u8, Ipv4Addr::new(198, 51, 100, 71)),
-            (1480, 0, 0, 64, Ipv4Addr::new(198, 51, 100, 71)),
-            (512, 46, 2, 32, Ipv4Addr::new(10, 1, 2, 1)),
-            (100, 46, 2, 32, Ipv4Addr::new(10, 1, 2, 1)),
-        ] {
-            tx.len = len;
-            tx.dscp = dscp;
-            tx.ecn = ecn;
-            tx.hop_limit = hop_limit;
-            tx.ip.destination = dst.into();
-            let written = cache.encode(&mut pkt, &tx, 1).unwrap();
-            assert_eq!(written, IPV4_HEADER + len);
-            let parsed = parse(&pkt[..written], false).unwrap();
-            assert_eq!(parsed.ip, tx.ip);
-            assert_eq!(parsed.hop_limit, hop_limit);
-            assert_eq!(parsed.traffic_class, (dscp << 2) | ecn);
-            assert_eq!(parsed.protocol, PROTOCOL_TCP);
-            assert_eq!(parsed.payload.len(), len);
+    fn sample_tx(len: usize) -> ntcp::Transmit {
+        ntcp::Transmit {
+            ip: IpMetadata { source: Ipv4Addr::new(192, 0, 2, 30).into(), destination: Ipv4Addr::new(198, 51, 100, 71).into() },
+            hop_limit: 64, dscp: 0, ecn: 0, ipv4_options: Default::default(), tx_timestamp: None, connection: None, len, mark: 0,
         }
+    }
 
-        // Shared header stores only IPv4 + tcp_header_len while advertising full IP total len.
+    #[test]
+    fn tcp_header_cache_connected_plain_and_dirty_buffers() {
+        let (mut cache, mut tx, mut pkt) = (TcpHeaderCache::default(), sample_tx(20), [0x73u8; 2048]);
+        for (len, dscp, ecn, hop, dst) in [(20usize, 0u8, 0u8, 64u8, Ipv4Addr::new(198, 51, 100, 71)), (1480, 0, 0, 64, Ipv4Addr::new(198, 51, 100, 71)), (512, 46, 2, 32, Ipv4Addr::new(10, 1, 2, 1)), (100, 46, 2, 32, Ipv4Addr::new(10, 1, 2, 1))] {
+            (tx.len, tx.dscp, tx.ecn, tx.hop_limit, tx.ip.destination) = (len, dscp, ecn, hop, dst.into());
+            let w = cache.encode(&mut pkt, &tx, 1).unwrap();
+            let p = parse(&pkt[..w], false).unwrap();
+            assert_eq!((w, p.ip, p.hop_limit, p.traffic_class, p.protocol, p.payload.len()), (20 + len, tx.ip, hop, (dscp << 2) | ecn, 6, len));
+        }
         tx.len = 1480;
         let mut shared = [0x5au8; 128];
-        let stored = cache.encode_shared_header(&mut shared, &tx, 99, 32).unwrap();
-        assert_eq!(stored, IPV4_HEADER + 32);
-        assert_eq!(u16::from_be_bytes([shared[2], shared[3]]), (IPV4_HEADER + 1480) as u16);
-        assert_eq!(checksum(&shared[..IPV4_HEADER]), 0);
-        // Options bypass the plain cache and shift the present TCP header past options.
-        tx.ipv4_options = OutgoingIpv4Options {
-            record_route_slots: Some(3),
-            ..Default::default()
-        };
-        let stored_opt = cache.encode_shared_header(&mut shared, &tx, 99, 20).unwrap();
-        assert!(stored_opt > IPV4_HEADER + 20);
-        assert_eq!(checksum(&shared[..stored_opt - 20]), 0);
+        let s = cache.encode_shared_header(&mut shared, &tx, 99, 32).unwrap();
+        assert_eq!((s, u16::from_be_bytes([shared[2], shared[3]]), checksum(&shared[..20])), (52, 1500, 0));
+        tx.ipv4_options.record_route_slots = Some(3);
+        let os = cache.encode_shared_header(&mut shared, &tx, 99, 20).unwrap();
+        assert!(os > 40 && checksum(&shared[..os - 20]) == 0);
         tx.ipv4_options = Default::default();
-
-        // Error checks on cached hit and miss.
-        for bad_hdr in [16, 21, 64] {
-            assert_eq!(cache.encode_shared_header(&mut shared, &tx, 99, bad_hdr), Err(Error::Length));
+        for bad in [16, 21, 64] { assert_eq!(cache.encode_shared_header(&mut shared, &tx, 99, bad), Err(Error::Length)); }
+        for (l, d, cap, sh, err) in [(24, 0, 128, Some(32), Error::Length), (1480, 0, 51, Some(32), Error::Length), (65535, 0, 128, Some(32), Error::Length), (20, 64, 2048, None, Error::Invalid), (usize::MAX, 0, 2048, None, Error::Length)] {
+            (tx.len, tx.dscp) = (l, d);
+            let res = if let Some(h) = sh { cache.encode_shared_header(&mut shared[..cap], &tx, 99, h) } else { cache.encode(&mut pkt[..cap], &tx, 1) };
+            assert_eq!(res, Err(err));
         }
-        tx.len = 24;
-        assert_eq!(cache.encode_shared_header(&mut shared, &tx, 99, 32), Err(Error::Length));
-        tx.len = 1480;
-        let mut tiny = [0u8; IPV4_HEADER + 31];
-        assert_eq!(cache.encode_shared_header(&mut tiny, &tx, 99, 32), Err(Error::Length));
-        tx.len = usize::from(u16::MAX);
-        assert_eq!(cache.encode_shared_header(&mut shared, &tx, 99, 32), Err(Error::Length));
-        tx.len = 20;
-        tx.dscp = 64;
-        assert_eq!(cache.encode(&mut pkt, &tx, 1), Err(Error::Invalid));
-        tx.dscp = 0;
-        tx.len = usize::MAX;
-        assert_eq!(cache.encode(&mut pkt, &tx, 1), Err(Error::Length));
-    }
 
-    fn ipv4_address_protocol_sum(source: Ipv4Addr, destination: Ipv4Addr) -> u16 {
-        let sum = u64::from(u32::from(source)) + u64::from(u32::from(destination)) + u64::from(PROTOCOL_TCP);
+        let (src, dst) = (Ipv4Addr::new(192, 0, 2, 30), Ipv4Addr::new(198, 51, 100, 71));
+        let sum = u64::from(u32::from(src)) + u64::from(u32::from(dst)) + 6;
         let sum = (sum & 0xffff) + (sum >> 16);
         let sum = (sum & 0xffff) + (sum >> 16);
-        ((sum & 0xffff) + (sum >> 16)) as u16
-    }
-
-    #[test]
-    fn write_connected_header_encodes_valid_headers_and_rejects_invalid_inputs() {
-        let source = Ipv4Addr::new(192, 0, 2, 30);
-        let destination = Ipv4Addr::new(198, 51, 100, 71);
-        let valid_ip = IpMetadata {
-            source: source.into(),
-            destination: destination.into(),
-        };
-        let seed = ipv4_address_protocol_sum(source, destination);
-
-        for (dscp, ecn, hop_limit, tcp_len) in [
-            (0u8, 0u8, 64u8, 20usize),
-            (46, 2, 1, 1480),
-            (63, 3, 255, 65515),
-        ] {
-            let fields = ntcp::IpHeader {
-                ip: valid_ip,
-                hop_limit,
-                dscp,
-                ecn,
-            };
-            let mut headroom = [0x55u8; IPV4_HEADER + 4];
-            let written = write_connected_header_fields(&mut headroom, fields, tcp_len, seed).unwrap();
-            assert_eq!(written, IPV4_HEADER);
-            assert_eq!(headroom[0], 0x45);
-            assert_eq!(headroom[1], (dscp << 2) | ecn);
-            assert_eq!(u16::from_be_bytes([headroom[2], headroom[3]]), (IPV4_HEADER + tcp_len) as u16);
-            assert_eq!(&headroom[4..8], &[0, 0, 0x40, 0]);
-            assert_eq!(headroom[8], hop_limit);
-            assert_eq!(headroom[9], PROTOCOL_TCP);
-            assert_eq!(&headroom[12..16], &source.octets());
-            assert_eq!(&headroom[16..20], &destination.octets());
-            assert_eq!(checksum(&headroom[..IPV4_HEADER]), 0);
-            assert_eq!(&headroom[IPV4_HEADER..], &[0x55; 4]);
+        let (seed, ip) = (((sum & 0xffff) + (sum >> 16)) as u16, IpMetadata { source: src.into(), destination: dst.into() });
+        for (dscp, ecn, hop_limit, tcp_len) in [(0u8, 0u8, 64u8, 20usize), (46, 2, 1, 1480), (63, 3, 255, 65515)] {
+            let mut h = [0x55u8; 24];
+            let w = write_connected_header_fields(&mut h, ntcp::IpHeader { ip, hop_limit, dscp, ecn }, tcp_len, seed).unwrap();
+            assert_eq!((w, h[0], h[1], u16::from_be_bytes([h[2], h[3]]), &h[4..10], &h[12..20], checksum(&h[..20]), &h[20..]), (20, 0x45, (dscp << 2) | ecn, (20 + tcp_len) as u16, &[0, 0, 0x40, 0, hop_limit, 6][..], &[192, 0, 2, 30, 198, 51, 100, 71][..], 0, &[0x55; 4][..]));
         }
-
-        let mut headroom = [0u8; IPV4_HEADER];
-        let v6_fields = ntcp::IpHeader {
-            ip: IpMetadata {
-                source: core::net::Ipv6Addr::LOCALHOST.into(),
-                destination: core::net::Ipv6Addr::LOCALHOST.into(),
-            },
-            hop_limit: 64,
-            dscp: 0,
-            ecn: 0,
-        };
-        assert_eq!(write_connected_header_fields(&mut headroom, v6_fields, 20, 0), Err(Error::Version));
-
-        for bad in [
-            ntcp::IpHeader { ip: valid_ip, hop_limit: 0, dscp: 0, ecn: 0 },
-            ntcp::IpHeader { ip: valid_ip, hop_limit: 64, dscp: 64, ecn: 0 },
-            ntcp::IpHeader { ip: valid_ip, hop_limit: 64, dscp: 0, ecn: 4 },
-        ] {
-            assert_eq!(write_connected_header_fields(&mut headroom, bad, 20, seed), Err(Error::Invalid));
+        let mut h = [0u8; 20];
+        let v6 = ntcp::IpHeader { ip: IpMetadata { source: core::net::Ipv6Addr::LOCALHOST.into(), destination: core::net::Ipv6Addr::LOCALHOST.into() }, hop_limit: 64, dscp: 0, ecn: 0 };
+        assert_eq!(write_connected_header_fields(&mut h, v6, 20, 0), Err(Error::Version));
+        for bad in [ntcp::IpHeader { ip, hop_limit: 0, dscp: 0, ecn: 0 }, ntcp::IpHeader { ip, hop_limit: 64, dscp: 64, ecn: 0 }, ntcp::IpHeader { ip, hop_limit: 64, dscp: 0, ecn: 4 }] {
+            assert_eq!(write_connected_header_fields(&mut h, bad, 20, seed), Err(Error::Invalid));
         }
+        let good = ntcp::IpHeader { ip, hop_limit: 64, dscp: 0, ecn: 0 };
+        assert_eq!(write_connected_header_fields(&mut h, good, 65516, seed), Err(Error::Length));
+        assert_eq!(write_connected_header_fields(&mut h, good, usize::MAX, seed), Err(Error::Length));
+        assert_eq!(write_connected_header_fields(&mut [0u8; 19], good, 20, seed), Err(Error::Length));
 
-        let good = ntcp::IpHeader { ip: valid_ip, hop_limit: 64, dscp: 0, ecn: 0 };
-        assert_eq!(write_connected_header_fields(&mut headroom, good, 65516, seed), Err(Error::Length));
-        assert_eq!(write_connected_header_fields(&mut headroom, good, usize::MAX, seed), Err(Error::Length));
-        let mut short = [0u8; IPV4_HEADER - 1];
-        assert_eq!(write_connected_header_fields(&mut short, good, 20, seed), Err(Error::Length));
-    }
-
-    #[test]
-    fn plain_tcp_parse_accepts_valid_and_rejects_non_plain_packets() {
-        let source = Ipv4Addr::new(192, 0, 2, 10);
-        let destination = Ipv4Addr::new(198, 51, 100, 20);
-        let tcp_payload = b"0123456789abcdefghij";
-        let tx = ntcp::Transmit {
-            ip: IpMetadata {
-                source: source.into(),
-                destination: destination.into(),
-            },
-            hop_limit: 64,
-            dscp: 12,
-            ecn: 3,
-            ipv4_options: OutgoingIpv4Options::default(),
-            tx_timestamp: None,
-            connection: None,
-            len: tcp_payload.len(),
-            mark: 0,
-        };
-        let mut packet = [0u8; IPV4_HEADER + 20];
-        packet[IPV4_HEADER..].copy_from_slice(tcp_payload);
-        let len = encode(&mut packet, tx, 0).unwrap();
-
-        let parsed = PlainTcp::parse(&packet[..len]).unwrap();
-        assert_eq!(parsed.bytes(), &packet[..len]);
-        assert_eq!(parsed.addresses(), (source, destination));
-        assert_eq!(parsed.ip(), tx.ip);
-        assert_eq!(parsed.traffic_class(), (12 << 2) | 3);
-        assert_eq!(parsed.payload(), tcp_payload);
-
-        // Truncated packet
-        assert!(PlainTcp::parse(&packet[..IPV4_HEADER - 1]).is_none());
-        // Trailing bytes (length mismatch)
-        let mut padded = [0u8; IPV4_HEADER + 21];
-        padded[..len].copy_from_slice(&packet[..len]);
-        assert!(PlainTcp::parse(&padded).is_none());
-        // Bad checksum
-        let mut bad_cksum = packet;
-        bad_cksum[10] ^= 1;
-        assert!(PlainTcp::parse(&bad_cksum).is_none());
-        // Non-TCP protocol (UDP)
-        let mut udp_pkt = [0u8; IPV4_HEADER + 20];
-        udp_pkt[IPV4_HEADER..].copy_from_slice(tcp_payload);
-        let header = Header {
-            ip: tx.ip,
-            hop_limit: 64,
-            dscp: 0,
-            ecn: 0,
-            ipv4_options: OutgoingIpv4Options::default(),
-        };
-        let udp_len = encode_datagram(&mut udp_pkt, header, PROTOCOL_UDP, 20, 0).unwrap();
-        assert!(PlainTcp::parse(&udp_pkt[..udp_len]).is_none());
-        // Non-zero fragment flags (MF set) with recomputed checksum
-        let mut mf_pkt = packet;
-        mf_pkt[6] |= 0x20;
-        mf_pkt[10..12].fill(0);
-        let sum = checksum(&mf_pkt[..IPV4_HEADER]);
-        mf_pkt[10..12].copy_from_slice(&sum.to_be_bytes());
-        assert!(PlainTcp::parse(&mf_pkt).is_none());
-    }
-
-    #[test]
-    fn encode_present_overwrites_dirty_buffer_across_option_lengths() {
-        let source = Ipv4Addr::new(192, 0, 2, 10);
-        let destination = Ipv4Addr::new(198, 51, 100, 20);
-        let payload = b"dirty-buffer-payload-check-12345";
-        let header = Header {
-            ip: IpMetadata {
-                source: source.into(),
-                destination: destination.into(),
-            },
-            hop_limit: 53,
-            dscp: 46,
-            ecn: 2,
-            ipv4_options: OutgoingIpv4Options::default(),
-        };
-
+        // PlainTcp & dirty buffer encoding across 0..=40 option lengths
+        let (pay, body) = (b"0123456789abcdefghij", b"dirty-buffer-payload-check-12345");
+        let mut pt = sample_tx(20);
+        (pt.dscp, pt.ecn) = (12, 3);
+        let mut p40 = [0u8; 40];
+        p40[20..].copy_from_slice(pay);
+        encode(&mut p40, pt, 0).unwrap();
+        let p = PlainTcp::parse(&p40).unwrap();
+        assert_eq!((p.bytes(), p.addresses(), p.ip(), p.traffic_class(), p.payload()), (&p40[..], (src, dst), ip, (12 << 2) | 3, &pay[..]));
+        let (mut padded, mut bad_ck, mut mf, mut udp) = ([0u8; 41], p40, p40, [0u8; 40]);
+        padded[..40].copy_from_slice(&p40);
+        bad_ck[10] ^= 1;
+        mf[6] |= 0x20;
+        mf[10..12].fill(0);
+        let msum = checksum(&mf[..20]);
+        mf[10..12].copy_from_slice(&msum.to_be_bytes());
+        let hdr = Header { ip, hop_limit: 53, dscp: 46, ecn: 2, ipv4_options: Default::default() };
+        encode_datagram(&mut udp, hdr, PROTOCOL_UDP, 20, 0).unwrap();
+        for bad in [&p40[..19], &padded[..], &bad_ck[..], &udp[..], &mf[..]] { assert!(PlainTcp::parse(bad).is_none()); }
         for opt_len in (0..=40).step_by(4) {
             let mut carried = [0x5au8; 40];
-            if opt_len >= 4 {
-                carried[0] = 200;
-                carried[1] = opt_len as u8;
-            }
-            let encoded_opts =
-                EncodedIpv4Options::new(None, destination, &carried[..opt_len]).unwrap();
-            assert_eq!(encoded_opts.as_bytes().len(), opt_len);
-
-            let mut packet = [0xffu8; 128];
-            packet[IP_HEADER..IP_HEADER + payload.len()].copy_from_slice(payload);
-            let len = encode_datagram_with_options(
-                &mut packet,
-                header,
-                &encoded_opts,
-                PROTOCOL_TCP,
-                payload.len(),
-            )
-            .unwrap();
-            let header_len = IP_HEADER + opt_len;
-            assert_eq!(len, header_len + payload.len());
-            assert_eq!(packet[0], 0x40 | (header_len / 4) as u8);
-            assert_eq!(packet[1], (46 << 2) | 2);
-            assert_eq!(&packet[4..8], &[0, 0, 0x40, 0]);
-            assert_eq!(packet[8], 53);
-            assert_eq!(packet[9], PROTOCOL_TCP);
-            assert_eq!(checksum(&packet[..header_len]), 0);
-            assert_eq!(&packet[IP_HEADER..header_len], &carried[..opt_len]);
-            assert_eq!(&packet[header_len..len], payload);
-
-            let parsed = parse_fragment(&packet[..len], false).unwrap();
-            assert_eq!(parsed.ip, header.ip);
-            assert_eq!(parsed.traffic_class, (46 << 2) | 2);
-            assert_eq!(parsed.hop_limit, 53);
-            assert_eq!(parsed.protocol, PROTOCOL_TCP);
-            assert_eq!(parsed.fragmentation.identification, 0);
-            assert!(parsed.fragmentation.dont_fragment);
-            assert!(!parsed.fragmentation.more_fragments);
-            assert_eq!(parsed.fragmentation.offset, 0);
-            assert_eq!(parsed.payload, payload);
+            if opt_len >= 4 { (carried[0], carried[1]) = (200, opt_len as u8); }
+            let opts = EncodedIpv4Options::new(None, dst, &carried[..opt_len]).unwrap();
+            let mut buf = [0xffu8; 128];
+            buf[20..20 + body.len()].copy_from_slice(body);
+            let n = encode_datagram_with_options(&mut buf, hdr, &opts, PROTOCOL_TCP, body.len()).unwrap();
+            let hl = 20 + opt_len;
+            assert_eq!((n, buf[0], buf[1], &buf[4..10], checksum(&buf[..hl]), &buf[20..hl], &buf[hl..n]), (hl + body.len(), 0x40 | (hl / 4) as u8, (46 << 2) | 2, &[0, 0, 0x40, 0, 53, 6][..], 0, &carried[..opt_len], &body[..]));
+            let pf = parse_fragment(&buf[..n], false).unwrap();
+            assert_eq!((pf.ip, pf.traffic_class, pf.hop_limit, pf.protocol, pf.fragmentation, pf.payload), (ip, (46 << 2) | 2, 53, 6, Fragmentation { identification: 0, dont_fragment: true, more_fragments: false, offset: 0 }, &body[..]));
         }
-
-        // Also exercise the option_len == 0 direct encode_datagram path on a dirty buffer.
-        let mut packet = [0xffu8; 128];
-        packet[IP_HEADER..IP_HEADER + payload.len()].copy_from_slice(payload);
-        let len = encode_datagram(&mut packet, header, PROTOCOL_TCP, payload.len(), 0).unwrap();
-        assert_eq!(len, IP_HEADER + payload.len());
-        assert_eq!(&packet[4..8], &[0, 0, 0x40, 0]);
-        assert_eq!(checksum(&packet[..IP_HEADER]), 0);
-        assert_eq!(&packet[IP_HEADER..len], payload);
+        let mut buf = [0xffu8; 128];
+        buf[20..20 + body.len()].copy_from_slice(body);
+        let n = encode_datagram(&mut buf, hdr, PROTOCOL_TCP, body.len(), 0).unwrap();
+        assert_eq!((n, &buf[4..8], checksum(&buf[..20]), &buf[20..n]), (20 + body.len(), &[0, 0, 0x40, 0][..], 0, &body[..]));
     }
 }
