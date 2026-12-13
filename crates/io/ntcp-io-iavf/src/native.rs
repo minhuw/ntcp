@@ -150,7 +150,7 @@ fn gather_into(dst: &mut [u8], header: &[u8], parts: &[TxPart<'_>]) {
 
 #[inline]
 fn is_ipv6_tcp(header: &[u8]) -> bool {
-    header.len() >= 54 && header[12..14] == [0x86, 0xdd] && header[20] == 6
+    header.len() >= 74 && header[12..14] == [0x86, 0xdd] && (header[14] >> 4) == 6 && header[20] == 6
 }
 
 #[inline]
@@ -747,7 +747,10 @@ impl<B: BarAccess> PacketIo for Iavf<B> {
             return self.submit_contiguous(packet.header, offload);
         }
         let payload_len = total_len - packet.header.len();
-        if payload_len >= self.tx_copybreak && packet.header.len() <= self.tx.bounce_pool().buf_size() {
+        if !packet.header.is_empty()
+            && payload_len >= self.tx_copybreak
+            && packet.header.len() <= self.tx.bounce_pool().buf_size()
+        {
             match self.submit_zero_copy(packet.header, packet.payload, offload) {
                 Ok(done) => return Self::outcome(Ok(done)),
                 Err(TxSubmitError::InvalidInput | TxSubmitError::TooManySegments) => {}

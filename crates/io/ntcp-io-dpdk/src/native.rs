@@ -612,6 +612,11 @@ impl Dpdk {
         self.tx_ipv4_checksum = true;
         Ok(())
     }
+
+    /// Whether scalar/RPC TX IPv4 header checksum offload is enabled on this queue.
+    pub fn tx_ipv4_checksum_offload(&self) -> bool {
+        self.tx_ipv4_checksum
+    }
     pub fn enable_rx_lro(&mut self) -> io::Result<()> {
         unsafe { offload_check(self.port, self.rx_queue, OffloadKind::RxTcpLro) }?;
         self.rx_lro = true;

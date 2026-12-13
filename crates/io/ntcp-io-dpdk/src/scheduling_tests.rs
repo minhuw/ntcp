@@ -427,7 +427,9 @@ unsafe fn fast_path_burst_io_and_ipv4_offload(mut io: Dpdk) {
         Err(TransmitError::Unsupported)
     ));
 
+    assert!(!io.tx_ipv4_checksum_offload());
     (io.tx_ipv4_checksum, io.tx_checksum) = (true, true);
+    assert!(io.tx_ipv4_checksum_offload());
     let expected_ol = (1u64 << 55) | (1u64 << 54) | (1u64 << 52);
     for fast_free in [false, true] {
         io.fast_free_tx = fast_free;

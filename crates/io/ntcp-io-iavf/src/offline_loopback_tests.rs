@@ -813,6 +813,39 @@ fn transmit_packet_contracts_and_tx_completion_counter() {
     );
     assert!(matches!(res, Err(TransmitError::InvalidInput)));
     assert_eq!((io.tx_ring().bounce_pool().free_count(), io.tx_ring().submissions_posted()), (free_before, 3));
+
+    // Empty header with payload >= tx_copybreak falls back cleanly to gathered copy without WouldBlock or tx_nombuf.
+    let empty_hdr_body = vec![0xCD; io.tx_copybreak() + 128];
+    let mut eh_chunk = src.allocate().unwrap();
+    eh_chunk.append(&empty_hdr_body);
+    let eh_part = TxPart::Chunk(ntcp_io::ChunkSlice::new(&eh_chunk, 0..empty_hdr_body.len()).unwrap());
+    let nombuf_before = io.tx_nombuf();
+    assert_eq!(
+        io.transmit_packet(&TxPacket { header: &[], payload: std::slice::from_ref(&eh_part) }, TransmitRequest::default()).unwrap(),
+        TxOutcome::Submitted
+    );
+    assert_eq!(io.tx_nombuf(), nombuf_before);
+    drop(eh_chunk);
+    io.flush_transmit().unwrap();
+    let eh_frames = sim.drain_tx(&io);
+    assert_eq!((eh_frames.len(), &eh_frames[0][..]), (1, &empty_hdr_body[..]));
+    assert_eq!(io.reclaim_transmit(usize::MAX).unwrap(), 1);
+
+    // Truncated IPv6 TCP (< 74 B) returns InvalidInput; full IPv6 TCP (>= 74 B) returns Unsupported.
+    let mut short_v6 = vec![0u8; 73];
+    short_v6[12..14].copy_from_slice(&[0x86, 0xdd]);
+    (short_v6[14], short_v6[20]) = (0x60, 6);
+    assert!(matches!(
+        io.transmit_packet(&TxPacket { header: &short_v6, payload: &[] }, TransmitRequest { tcp_checksum_offload: true, ..Default::default() }),
+        Err(TransmitError::InvalidInput)
+    ));
+    let mut full_v6 = vec![0u8; 74];
+    full_v6[12..14].copy_from_slice(&[0x86, 0xdd]);
+    (full_v6[14], full_v6[20]) = (0x60, 6);
+    assert!(matches!(
+        io.transmit_packet(&TxPacket { header: &full_v6, payload: &[] }, TransmitRequest { tcp_checksum_offload: true, ..Default::default() }),
+        Err(TransmitError::Unsupported)
+    ));
 }
 
 fn tcp_header(total: usize, flags: u8) -> Vec<u8> {

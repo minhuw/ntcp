@@ -30,6 +30,7 @@ pub use ntcp_io::{
 pub use regs::{BarAccess, MmioBar, VfrState};
 pub use sysfs::{DeviceGeneration, IommuGroup, ResolvedVfDevice, resolve_vf_device};
 pub use vfio::{VfioBar0, VfioDevice, VfioIommuMode};
+pub use virtchnl::PfEvent;
 
 use std::io;
 

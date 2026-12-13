@@ -1004,7 +1004,7 @@ int ntcp_dpdk_packet_transmit_ext(uint16_t port, uint16_t queue, struct ntcp_tx_
 done:
     rte_pktmbuf_free(head);
     for (; consumed < count; ++consumed) {
-        if (parts[consumed].kind == NTCP_EXT_SHARED)
+        if (parts[consumed].kind == NTCP_EXT_SHARED && shared_release)
             shared_release(parts[consumed].handle);
     }
     return result;
