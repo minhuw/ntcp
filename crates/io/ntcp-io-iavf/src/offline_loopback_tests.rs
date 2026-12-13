@@ -1,14 +1,5 @@
-//! Offline end-to-end tests wiring pure-Rust [`Iavf`] queues through a
-//! wire-faithful software E810 / X710 VF simulator and a software PF behind
-//! the Admin Queue, driving real [`ntcp_native::Network`] TCP traffic.
-//!
-//! The simulator reads the sender's real 16 B TX Data / TSO Context
-//! descriptors and DMA buffers, checks the hardware checksum and TSO
-//! preconditions (non-inverted pseudo-header seeds, zeroed IPv4 checksum,
-//! `ICRC`, <= 8 data descriptors), performs the checksum / TSO work the NIC
-//! would, marks `DESC_DONE` on `RS`, and writes real 32 B Flex (RXDID 22) or
-//! Legacy (RXDID 1) writebacks, splitting frames larger than one RX buffer
-//! across `EOF = 0` descriptor chains.
+//! Offline end-to-end tests wiring pure-Rust [`Iavf`] queues through a wire-faithful
+//! software E810/X710 VF simulator and [`MockPf`], driving real [`ntcp_native::Network`] TCP.
 
 use crate::{
     DeviceGeneration, HostedQueue, Iavf, IavfConfig, IavfDevice, Port, PortConfig,
@@ -36,7 +27,10 @@ use crate::{
         mock_pf::{MockPf, MockPfConfig},
     },
 };
-use ntcp_io::{ClockCalibration, ClockDomain, PacketIo, TimestampUnit, TxCompletion};
+use ntcp_io::{
+    ClockCalibration, ClockDomain, PacketIo, TcpSegmentationRequest, TimestampUnit, TxCompletion,
+    TransmitError, TransmitRequest, TxOutcome, TxPacket, TxPart,
+};
 use ntcp_native::{
     CallerTimebase, ConnId, EthernetNextHop, Event, Link, Network, NetworkConfig, ReadOutcome,
     WorkBudget, WriteOptions,
@@ -56,93 +50,48 @@ const SERVER_IP: Ipv4Addr = Ipv4Addr::new(10, 77, 0, 2);
 const CLIENT_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
 const SERVER_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0xE8, 0x10, 0x02];
 const POLICY: HugepagePolicy = HugepagePolicy::RegularOnly;
+const BUDGET: WorkBudget = WorkBudget::new(64, 64, 64, 64);
 
-// ===========================================================================
-// Internet checksum helpers
-// ===========================================================================
-
-fn be16(b: &[u8], off: usize) -> u16 {
-    u16::from_be_bytes([b[off], b[off + 1]])
-}
+fn be16(b: &[u8], off: usize) -> u16 { u16::from_be_bytes([b[off], b[off + 1]]) }
 
 fn ones_sum(data: &[u8], mut sum: u32) -> u32 {
     let (pairs, rest) = data.as_chunks::<2>();
-    for p in pairs {
-        sum += u32::from(u16::from_be_bytes(*p));
-    }
-    if let [last] = rest {
-        sum += u32::from(*last) << 8;
-    }
+    for p in pairs { sum += u32::from(u16::from_be_bytes(*p)); }
+    if let [last] = rest { sum += u32::from(*last) << 8; }
     sum
 }
 
 fn fold(mut sum: u32) -> u16 {
-    while (sum >> 16) != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
+    while (sum >> 16) != 0 { sum = (sum & 0xffff) + (sum >> 16); }
     sum as u16
 }
 
-fn is_ipv4_tcp(f: &[u8]) -> bool {
-    f.len() >= 54 && f[12..14] == [0x08, 0x00] && (f[14] >> 4) == 4 && f[23] == 6
-}
-
-fn ihl(f: &[u8]) -> usize {
-    usize::from(f[14] & 0x0f) * 4
-}
-
-fn ip_total(f: &[u8]) -> usize {
-    usize::from(be16(f, 16))
-}
-
-/// Non-inverted IPv4 TCP pseudo-header sum for `tcp_len` bytes.
-fn pseudo(f: &[u8], tcp_len: usize) -> u16 {
-    fold(ones_sum(&f[26..34], 0) + 6 + tcp_len as u32)
-}
-
-fn ipv4_csum_ok(f: &[u8]) -> bool {
-    fold(ones_sum(&f[14..14 + ihl(f)], 0)) == 0xffff
-}
-
+fn is_ipv4_tcp(f: &[u8]) -> bool { f.len() >= 54 && f[12..14] == [0x08, 0x00] && (f[14] >> 4) == 4 && f[23] == 6 }
+fn ihl(f: &[u8]) -> usize { usize::from(f[14] & 0x0f) * 4 }
+fn ip_total(f: &[u8]) -> usize { usize::from(be16(f, 16)) }
+fn pseudo(f: &[u8], tcp_len: usize) -> u16 { fold(ones_sum(&f[26..34], 0) + 6 + tcp_len as u32) }
+fn ipv4_csum_ok(f: &[u8]) -> bool { fold(ones_sum(&f[14..14 + ihl(f)], 0)) == 0xffff }
 fn tcp_csum_ok(f: &[u8]) -> bool {
-    let tcp_off = 14 + ihl(f);
-    let end = 14 + ip_total(f);
-    let tcp_len = end - tcp_off;
-    fold(ones_sum(&f[tcp_off..end], u32::from(pseudo(f, tcp_len)))) == 0xffff
+    let (tcp_off, end) = (14 + ihl(f), 14 + ip_total(f));
+    fold(ones_sum(&f[tcp_off..end], u32::from(pseudo(f, end - tcp_off)))) == 0xffff
 }
-
 fn fill_ipv4_csum(f: &mut [u8]) {
-    f[24] = 0;
-    f[25] = 0;
+    f[24..26].fill(0);
     let c = !fold(ones_sum(&f[14..14 + ihl(f)], 0));
     f[24..26].copy_from_slice(&c.to_be_bytes());
 }
-
 fn flow_hash(f: &[u8]) -> u32 {
-    f[26..38].iter().fold(0x811c_9dc5u32, |h, &b| {
-        (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
-    })
+    f[26..38].iter().fold(0x811c_9dc5u32, |h, &b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193))
 }
 
 fn e810_pf_cfg() -> MockPfConfig {
     let mut c = MockPfConfig::e810();
     c.vf_cap_flags = DEFAULT_REQUESTED_VF_CAPS | VF_OFFLOAD_ADV_RSS_PF;
-    c.max_queue_pairs = 4;
-    c.max_vectors = 5;
-    c.vsi_id = 9;
-    c.mac = SERVER_MAC;
-    c.phc_step = 1_000_000;
-    c.stats.rx_discards = 17;
-    c.hena_caps = u64::MAX;
+    (c.max_queue_pairs, c.max_vectors, c.vsi_id, c.mac, c.phc_step) = (4, 5, 9, SERVER_MAC, 1_000_000);
+    (c.stats.rx_discards, c.hena_caps) = (17, u64::MAX);
     c.ptp_caps = PtpCaps {
-        phc_regs: PhcRegs::default(),
-        caps: PTP_CAP_RX_TSTAMP | PTP_CAP_READ_PHC,
-        max_adj: 0,
-        tx_tstamp_idx: 0,
-        n_ext_ts: 0,
-        n_per_out: 0,
-        n_pins: 0,
-        tx_tstamp_format: 0,
+        phc_regs: PhcRegs::default(), caps: PTP_CAP_RX_TSTAMP | PTP_CAP_READ_PHC,
+        max_adj: 0, tx_tstamp_idx: 0, n_ext_ts: 0, n_per_out: 0, n_pins: 0, tx_tstamp_format: 0,
     };
     c
 }
@@ -153,21 +102,12 @@ fn x710_pf_cfg() -> MockPfConfig {
     c
 }
 
-/// [`IavfDevice`] over [`MockPf`] with unmapped DMA registered for PF access.
-struct MockDevice {
-    pf: Arc<MockPf>,
-    alloc: IovaAllocator,
-    generation: DeviceGeneration,
-}
+struct MockDevice { pf: Arc<MockPf>, alloc: IovaAllocator, generation: DeviceGeneration }
 
 impl MockDevice {
     fn new(cfg: MockPfConfig) -> Self {
         let generation = cfg.generation;
-        Self {
-            pf: MockPf::new(cfg),
-            alloc: IovaAllocator::new(),
-            generation,
-        }
+        Self { pf: MockPf::new(cfg), alloc: IovaAllocator::new(), generation }
     }
 }
 
@@ -190,38 +130,23 @@ impl IavfDevice for MockDevice {
 
 fn small_port_config(queues: u16, mtu: u16) -> PortConfig {
     let mut cfg = PortConfig::new("0000:00:01.0");
-    cfg.queues = queues;
-    cfg.mtu = mtu;
-    cfg.rx_desc = 512;
-    cfg.tx_desc = 512;
-    cfg.rx_buffers_per_queue = 2048;
-    cfg.tx_chunks_per_queue = 64;
-    cfg.tx_bounce_buffers_per_queue = 256;
-    cfg.tcp_segmentation = true;
+    (cfg.queues, cfg.mtu, cfg.rx_desc, cfg.tx_desc) = (queues, mtu, 512, 512);
+    (cfg.rx_buffers_per_queue, cfg.tx_chunks_per_queue, cfg.tx_bounce_buffers_per_queue, cfg.tcp_segmentation) =
+        (2048, 64, 256, true);
     cfg
 }
-
-// ===========================================================================
-// Wire-faithful VF data-plane simulator
-// ===========================================================================
 
 trait AsIavf {
     type Bar: BarAccess;
     fn as_iavf(&self) -> &Iavf<Self::Bar>;
 }
-
 impl<B: BarAccess> AsIavf for Iavf<B> {
     type Bar = B;
-    fn as_iavf(&self) -> &Iavf<B> {
-        self
-    }
+    fn as_iavf(&self) -> &Iavf<B> { self }
 }
-
 impl AsIavf for HostedQueue<MockDevice> {
     type Bar = Arc<MockPf>;
-    fn as_iavf(&self) -> &Iavf<Arc<MockPf>> {
-        self.iavf()
-    }
+    fn as_iavf(&self) -> &Iavf<Arc<MockPf>> { self.iavf() }
 }
 
 #[derive(Default, Debug)]
@@ -256,64 +181,45 @@ struct SimNic {
 
 impl SimNic {
     fn with_pf(pf: Arc<MockPf>, rx_timestamps: bool) -> Self {
-        Self {
-            pf: Some(pf),
-            rx_timestamps,
-            ..Self::default()
-        }
+        Self { pf: Some(pf), rx_timestamps, ..Self::default() }
     }
 
     fn translate_tx<B: BarAccess>(io: &Iavf<B>, iova: u64, len: usize) -> *const u8 {
-        for dma in [
-            io.tx_ring().bounce_pool().dma(),
-            io.tx_ring().chunk_pool().dma(),
-        ] {
+        for dma in [io.tx_ring().bounce_pool().dma(), io.tx_ring().chunk_pool().dma()] {
             if iova >= dma.iova() && (iova - dma.iova()) as usize + len <= dma.len() {
-                // SAFETY: inside a live TX DMA pool.
                 return unsafe { dma.as_ptr().add((iova - dma.iova()) as usize) };
             }
         }
         panic!("TX descriptor references unmapped IOVA {iova:#x} (+{len})");
     }
 
-    /// Fetch every descriptor up to `QTX_TAIL`, emitting wire frames.
     fn drain_tx<B: BarAccess>(&mut self, io: &Iavf<B>) -> Vec<Vec<u8>> {
-        let ring = io.tx_ring();
-        let mask = ring.ring_size() - 1;
-        let tail = io.bar().read32(qtx_tail(io.queue_id())) as u16;
+        let (ring, mask, tail) = (io.tx_ring(), io.tx_ring().ring_size() - 1, io.bar().read32(qtx_tail(io.queue_id())) as u16);
         let mut out = Vec::new();
         while self.tx_head != tail {
-            let idx = self.tx_head;
-            let d = ring.desc_at(idx);
+            let (idx, d) = (self.tx_head, ring.desc_at(self.tx_head));
             match d.dtype() {
                 TX_DESC_DTYPE_CTX => {
-                    assert_ne!(d.ctx_cmd() & TX_CTX_CMD_TSO, 0, "context desc without TSO");
-                    assert!(self.pkt.is_empty(), "context desc must precede data descs");
+                    assert!(d.ctx_cmd() & TX_CTX_CMD_TSO != 0 && self.pkt.is_empty());
                     self.tso = Some((d.ctx_tlen(), d.ctx_mss()));
                 }
                 TX_DESC_DTYPE_DATA => {
                     let len = usize::from(d.data_buf_size());
                     assert!((1..=16_383).contains(&len));
                     let src = Self::translate_tx(io, d.qw0(), len);
-                    // SAFETY: DMA buffer pinned by the TX ring until DESC_DONE.
-                    self.pkt
-                        .extend_from_slice(unsafe { std::slice::from_raw_parts(src, len) });
+                    self.pkt.extend_from_slice(unsafe { std::slice::from_raw_parts(src, len) });
                     self.pkt_descs += 1;
                     self.stats.tx_data_descs += 1;
                     self.stats.max_data_desc_len = self.stats.max_data_desc_len.max(len);
                     let cmd = d.data_cmd();
                     if cmd & TX_DESC_CMD_EOP != 0 {
-                        assert_ne!(cmd & TX_DESC_CMD_ICRC, 0, "EOP without ICRC");
-                        assert!(self.pkt_descs <= 8, "{} data descs", self.pkt_descs);
-                        self.stats.max_descs_per_packet =
-                            self.stats.max_descs_per_packet.max(self.pkt_descs);
+                        assert!(cmd & TX_DESC_CMD_ICRC != 0 && self.pkt_descs <= 8);
+                        self.stats.max_descs_per_packet = self.stats.max_descs_per_packet.max(self.pkt_descs);
                         let pkt = std::mem::take(&mut self.pkt);
                         self.pkt_descs = 0;
                         out.extend(self.finish_packet(pkt, cmd, d.data_offset_fields()));
                     }
-                    if cmd & TX_DESC_CMD_RS != 0 {
-                        ring.mark_simulated_done(idx);
-                    }
+                    if cmd & TX_DESC_CMD_RS != 0 { ring.mark_simulated_done(idx); }
                 }
                 other => panic!("unexpected TX DTYPE {other:#x} at {idx}"),
             }
@@ -324,34 +230,19 @@ impl SimNic {
     }
 
     fn finish_packet(&mut self, pkt: Vec<u8>, cmd: u64, offs: (u8, u8, u8)) -> Vec<Vec<u8>> {
-        let (l2, l3, l4) = (
-            usize::from(offs.0) * 2,
-            usize::from(offs.1) * 4,
-            usize::from(offs.2) * 4,
-        );
+        let (l2, l3, l4) = (usize::from(offs.0) * 2, usize::from(offs.1) * 4, usize::from(offs.2) * 4);
         let mut out = Vec::new();
         if let Some((tlen, mss)) = self.tso.take() {
-            assert_eq!(cmd & TX_DESC_CMD_IIPT_IPV4_CSUM, TX_DESC_CMD_IIPT_IPV4_CSUM);
-            assert_ne!(cmd & TX_DESC_CMD_L4T_TCP, 0);
-            assert!(is_ipv4_tcp(&pkt));
+            assert!(cmd & TX_DESC_CMD_IIPT_IPV4_CSUM == TX_DESC_CMD_IIPT_IPV4_CSUM && cmd & TX_DESC_CMD_L4T_TCP != 0 && is_ipv4_tcp(&pkt));
             assert_eq!((l2, l3), (14, ihl(&pkt)));
             let tcp = l2 + l3;
             assert_eq!(l4, usize::from(pkt[tcp + 12] >> 4) * 4);
             let hdr_len = tcp + l4;
-            assert_eq!(pkt.len() - hdr_len, tlen as usize, "TSO TLEN mismatch");
-            assert_eq!(be16(&pkt, 24), 0, "TSO needs a zeroed IPv4 checksum");
             let seed = be16(&pkt, tcp + 16);
-            assert_eq!(
-                seed,
-                pseudo(&pkt, 0),
-                "TSO seed must be pseudo-header with len 0"
-            );
-            let hdr = &pkt[..hdr_len];
-            let payload = &pkt[hdr_len..];
-            let n = payload.len().div_ceil(usize::from(mss));
-            let ip_id = be16(hdr, 18);
-            let seq = u32::from_be_bytes(hdr[tcp + 4..tcp + 8].try_into().unwrap());
-            let flags = hdr[tcp + 13];
+            assert_eq!((pkt.len() - hdr_len, be16(&pkt, 24), seed), (tlen as usize, 0, pseudo(&pkt, 0)));
+            let (hdr, payload) = (&pkt[..hdr_len], &pkt[hdr_len..]);
+            let (n, ip_id) = (payload.len().div_ceil(usize::from(mss)), be16(hdr, 18));
+            let (seq, flags) = (u32::from_be_bytes(hdr[tcp + 4..tcp + 8].try_into().unwrap()), hdr[tcp + 13]);
             for (i, chunk) in payload.chunks(usize::from(mss)).enumerate() {
                 let mut seg = Vec::with_capacity(hdr_len + chunk.len());
                 seg.extend_from_slice(hdr);
@@ -359,20 +250,13 @@ impl SimNic {
                 let total = (seg.len() - 14) as u16;
                 seg[16..18].copy_from_slice(&total.to_be_bytes());
                 seg[18..20].copy_from_slice(&ip_id.wrapping_add(i as u16).to_be_bytes());
-                let s = seq.wrapping_add((i * usize::from(mss)) as u32);
-                seg[tcp + 4..tcp + 8].copy_from_slice(&s.to_be_bytes());
+                seg[tcp + 4..tcp + 8].copy_from_slice(&seq.wrapping_add((i * usize::from(mss)) as u32).to_be_bytes());
                 let mut fl = flags;
-                if i + 1 != n {
-                    fl &= !(0x01 | 0x08);
-                }
-                if i != 0 {
-                    fl &= !0x80;
-                }
+                if i + 1 != n { fl &= !(0x01 | 0x08); }
+                if i != 0 { fl &= !0x80; }
                 seg[tcp + 13] = fl;
-                // Hardware adds the segment's TCP length to the seed.
                 let tcp_len = seg.len() - tcp;
-                seg[tcp + 16] = 0;
-                seg[tcp + 17] = 0;
+                seg[tcp + 16..tcp + 18].fill(0);
                 let c = !fold(ones_sum(&seg[tcp..], u32::from(seed) + tcp_len as u32));
                 seg[tcp + 16..tcp + 18].copy_from_slice(&c.to_be_bytes());
                 fill_ipv4_csum(&mut seg);
@@ -383,261 +267,124 @@ impl SimNic {
         } else {
             let mut f = pkt;
             if cmd & TX_DESC_CMD_L4T_TCP != 0 {
-                assert!(is_ipv4_tcp(&f));
-                assert_eq!((l2, l3), (14, ihl(&f)));
-                let tcp = l2 + l3;
-                let end = 14 + ip_total(&f);
-                let seed = be16(&f, tcp + 16);
-                assert_eq!(
-                    seed,
-                    pseudo(&f, end - tcp),
-                    "L4T_TCP seed must be the non-inverted pseudo-header sum with tcp_len"
-                );
+                assert!(is_ipv4_tcp(&f) && (l2, l3) == (14, ihl(&f)));
+                let (tcp, end) = (l2 + l3, 14 + ip_total(&f));
+                assert_eq!(be16(&f, tcp + 16), pseudo(&f, end - tcp));
                 let c = !fold(ones_sum(&f[tcp..end], 0));
                 f[tcp + 16..tcp + 18].copy_from_slice(&c.to_be_bytes());
                 self.stats.l4_offloaded += 1;
             }
             if cmd & TX_DESC_CMD_IIPT_IPV4_CSUM == TX_DESC_CMD_IIPT_IPV4_CSUM {
-                assert_eq!(
-                    be16(&f, 24),
-                    0,
-                    "IIPT_IPV4_CSUM needs a zeroed IPv4 checksum"
-                );
+                assert_eq!(be16(&f, 24), 0);
                 fill_ipv4_csum(&mut f);
                 self.stats.l3_offloaded += 1;
             }
             out.push(f);
         }
         for f in &mut out {
-            if is_ipv4_tcp(f) {
-                assert!(ipv4_csum_ok(f), "bad IPv4 checksum on the wire");
-                assert!(tcp_csum_ok(f), "bad TCP checksum on the wire");
-            }
-            if f.len() < 60 {
-                f.resize(60, 0);
-            }
+            if is_ipv4_tcp(f) { assert!(ipv4_csum_ok(f) && tcp_csum_ok(f)); }
+            if f.len() < 60 { f.resize(60, 0); }
         }
         out
     }
 
-    /// Deliver backlogged frames while the receiver has posted descriptors.
     fn flush_rx<B: BarAccess>(&mut self, io: &Iavf<B>) {
         while let Some(f) = self.backlog.pop_front() {
-            if !self.deliver_one(io, &f) {
-                self.backlog.push_front(f);
-                break;
-            }
+            if !self.deliver_one(io, &f) { self.backlog.push_front(f); break; }
         }
     }
 
     fn deliver_one<B: BarAccess>(&mut self, io: &Iavf<B>, frame: &[u8]) -> bool {
         let rx = io.rx_ring();
-        let mask = rx.ring_size() - 1;
-        let slot_size = usize::from(rx.buf_pool().slot_size());
+        let (mask, slot_size) = (rx.ring_size() - 1, usize::from(rx.buf_pool().slot_size()));
         let tail = io.bar().read32(qrx_tail(io.queue_id())) as u16;
-        let avail = usize::from(tail.wrapping_sub(self.rx_head) & mask);
         let nsegs = frame.len().div_ceil(slot_size);
-        if nsegs > avail {
-            return false;
-        }
+        if nsegs > usize::from(tail.wrapping_sub(self.rx_head) & mask) { return false; }
         let tcp = is_ipv4_tcp(frame);
-        let (ip_ok, l4_ok) = if tcp {
-            (ipv4_csum_ok(frame), tcp_csum_ok(frame))
-        } else {
-            (false, false)
-        };
-        let hash = if tcp { flow_hash(frame) } else { 0 };
-        let mark = self
-            .pf
-            .as_ref()
-            .and_then(|pf| pf.fdir_lookup(frame))
-            .map_or(0, |(_, m)| m);
-        let ts = (self.rx_timestamps)
-            .then(|| self.pf.as_ref().map(|pf| pf.phc_now() as u32))
-            .flatten();
+        let (ip_ok, l4_ok, hash) = if tcp { (ipv4_csum_ok(frame), tcp_csum_ok(frame), flow_hash(frame)) } else { (false, false, 0) };
+        let mark = self.pf.as_ref().and_then(|pf| pf.fdir_lookup(frame)).map_or(0, |(_, m)| m);
+        let ts = self.rx_timestamps.then(|| self.pf.as_ref().map(|pf| pf.phc_now() as u32)).flatten();
         let profile = rx.rx_profile();
         for (i, seg) in frame.chunks(slot_size).enumerate() {
             let idx = self.rx_head;
             let (slot_idx, read) = rx.posted_desc_at(idx);
-            assert_eq!(
-                read.read_hdr_addr(),
-                0,
-                "posted RX descriptor must have DD clear"
-            );
-            assert_eq!(read.read_pkt_addr(), rx.buf_pool().slot_iova(slot_idx));
-            // SAFETY: the slot is posted to "hardware" and owned by the simulator.
-            unsafe {
-                ptr::copy_nonoverlapping(
-                    seg.as_ptr(),
-                    rx.buf_pool().slot_mut_ptr(slot_idx),
-                    seg.len(),
-                );
-            }
+            assert_eq!((read.read_hdr_addr(), read.read_pkt_addr()), (0, rx.buf_pool().slot_iova(slot_idx)));
+            unsafe { ptr::copy_nonoverlapping(seg.as_ptr(), rx.buf_pool().slot_mut_ptr(slot_idx), seg.len()); }
             let eof = i + 1 == nsegs;
             let wb = if profile.is_flex() {
-                let mut stat = RX_FLEX_STAT0_DD | RX_FLEX_STAT0_RSS_VALID;
-                if eof {
-                    stat |= RX_FLEX_STAT0_EOF;
-                }
+                let mut stat = RX_FLEX_STAT0_DD | RX_FLEX_STAT0_RSS_VALID | if eof { RX_FLEX_STAT0_EOF } else { 0 };
                 if tcp {
-                    stat |= RX_FLEX_STAT0_L3L4P;
-                    if !ip_ok {
-                        stat |= RX_FLEX_STAT0_IPE;
-                    }
-                    if !l4_ok {
-                        stat |= RX_FLEX_STAT0_L4E;
-                    }
+                    stat |= RX_FLEX_STAT0_L3L4P | if !ip_ok { RX_FLEX_STAT0_IPE } else { 0 } | if !l4_ok { RX_FLEX_STAT0_L4E } else { 0 };
                 }
-                let flow_id = if mark != 0 {
-                    mark
-                } else {
-                    RX_FLEX_FLOW_ID_INVALID
-                };
-                let (meta0, meta1) = match profile {
+                let flow_id = if mark != 0 { mark } else { RX_FLEX_FLOW_ID_INVALID };
+                let (flex_meta0, flex_meta1) = match profile {
                     RxDescProfile::FlexCommsOvs1 => (flow_id, hash),
                     RxDescProfile::FlexCommsGeneric => (hash, flow_id),
                     _ => (hash, 0),
                 };
                 RxDesc::from_flex_wb(FlexRxWriteback {
-                    rxdid: profile.rxdid(),
-                    ptype: 26,
-                    pkt_len: seg.len() as u16,
-                    status_error0: stat,
-                    flex_meta0: meta0,
-                    ts_low: if ts.is_some() {
-                        RX_FLEX_TS_LOW_VALID
-                    } else {
-                        0
-                    },
-                    flex_meta1: meta1,
-                    ts_high: ts.unwrap_or(0),
+                    rxdid: profile.rxdid(), ptype: 26, pkt_len: seg.len() as u16, status_error0: stat,
+                    flex_meta0, flex_meta1,
+                    ts_low: if ts.is_some() { RX_FLEX_TS_LOW_VALID } else { 0 }, ts_high: ts.unwrap_or(0),
                     ..FlexRxWriteback::default()
                 })
             } else {
-                let mut q1 = RX_LEGACY_STAT_DD
-                    | (RX_LEGACY_FLTSTAT_RSS_HASH << RX_LEGACY_FLTSTAT_SHIFT)
-                    | ((seg.len() as u64) << RX_LEGACY_PKT_LEN_SHIFT);
-                if eof {
-                    q1 |= RX_LEGACY_STAT_EOF;
-                }
+                let mut q1 = RX_LEGACY_STAT_DD | (RX_LEGACY_FLTSTAT_RSS_HASH << RX_LEGACY_FLTSTAT_SHIFT)
+                    | ((seg.len() as u64) << RX_LEGACY_PKT_LEN_SHIFT) | if eof { RX_LEGACY_STAT_EOF } else { 0 }
+                    | if mark != 0 { RX_LEGACY_STAT_FLM } else { 0 };
                 if tcp {
-                    q1 |= RX_LEGACY_STAT_L3L4P;
-                    if !ip_ok {
-                        q1 |= RX_LEGACY_ERR_IPE;
-                    }
-                    if !l4_ok {
-                        q1 |= RX_LEGACY_ERR_L4E;
-                    }
+                    q1 |= RX_LEGACY_STAT_L3L4P | if !ip_ok { RX_LEGACY_ERR_IPE } else { 0 } | if !l4_ok { RX_LEGACY_ERR_L4E } else { 0 };
                 }
-                if mark != 0 {
-                    q1 |= RX_LEGACY_STAT_FLM;
-                }
-                RxDesc::from_legacy_wb(LegacyRxWriteback {
-                    l2tag1: 0,
-                    rss_hash: hash,
-                    status_error_len: q1,
-                    fd_id: mark,
-                })
+                RxDesc::from_legacy_wb(LegacyRxWriteback { l2tag1: 0, rss_hash: hash, status_error_len: q1, fd_id: mark })
             };
             rx.write_simulated_wb(idx, wb);
             self.rx_head = (idx + 1) & mask;
         }
         self.stats.rx_frames += 1;
         self.stats.max_rx_frame = self.stats.max_rx_frame.max(frame.len());
-        if nsegs > 1 {
-            self.stats.rx_multiseg_frames += 1;
-        }
-        if mark != 0 {
-            self.stats.rx_marked_frames += 1;
-        }
-        if ts.is_some() {
-            self.stats.rx_timestamped_frames += 1;
-        }
+        self.stats.rx_multiseg_frames += u64::from(nsegs > 1);
+        self.stats.rx_marked_frames += u64::from(mark != 0);
+        self.stats.rx_timestamped_frames += u64::from(ts.is_some());
         true
     }
 }
 
-/// Move every rung frame between the two endpoints (with link-level
-/// backpressure: frames wait in the switch until RX descriptors are posted).
-fn pump<P, Q>(a: &Network<P>, sa: &mut SimNic, b: &Network<Q>, sb: &mut SimNic) -> usize
-where
-    P: PacketIo + AsIavf,
-    Q: PacketIo + AsIavf,
-{
-    let a2b = sa.drain_tx(a.backend().as_iavf());
-    let b2a = sb.drain_tx(b.backend().as_iavf());
-    let moved = a2b.len() + b2a.len();
+fn pump<P: PacketIo + AsIavf, Q: PacketIo + AsIavf>(a: &Network<P>, sa: &mut SimNic, b: &Network<Q>, sb: &mut SimNic) {
+    let (a2b, b2a) = (sa.drain_tx(a.backend().as_iavf()), sb.drain_tx(b.backend().as_iavf()));
     sb.backlog.extend(a2b);
     sa.backlog.extend(b2a);
     sb.flush_rx(b.backend().as_iavf());
     sa.flush_rx(a.backend().as_iavf());
-    moved
 }
 
-// ===========================================================================
-// Direct `Iavf<Arc<MockBar>>` endpoints
-// ===========================================================================
-
 struct EpSpec {
-    rx_desc: u16,
-    rx_bufs: u32,
-    rx_buf: u16,
-    tx_desc: u16,
-    bounce: usize,
-    chunk_n: u32,
-    profile: RxDescProfile,
-    cfg: IavfConfig,
+    rx_desc: u16, rx_bufs: u32, rx_buf: u16, tx_desc: u16, bounce: usize, chunk_n: u32,
+    profile: RxDescProfile, cfg: IavfConfig,
 }
 
 impl EpSpec {
     fn std() -> Self {
         Self {
-            rx_desc: 512,
-            rx_bufs: 2048,
-            rx_buf: 2048,
-            tx_desc: 512,
-            bounce: 2048,
-            chunk_n: 64,
-            profile: RxDescProfile::FlexCommsOvs1,
-            cfg: IavfConfig::default(),
+            rx_desc: 512, rx_bufs: 2048, rx_buf: 2048, tx_desc: 512, bounce: 2048, chunk_n: 64,
+            profile: RxDescProfile::FlexCommsOvs1, cfg: IavfConfig::default(),
         }
     }
 
     fn jumbo(rx_buf: u16) -> Self {
         Self {
-            rx_desc: 1024,
-            rx_bufs: 2048,
-            rx_buf,
-            tx_desc: 1024,
-            bounce: TxBouncePool::recommended_buf_size(9000),
-            chunk_n: 128,
-            cfg: IavfConfig {
-                local_ip_mtu: 9000,
-                tcp_segmentation: true,
-                ..IavfConfig::default()
-            },
+            rx_desc: 1024, rx_buf, tx_desc: 1024, bounce: TxBouncePool::recommended_buf_size(9000), chunk_n: 128,
+            cfg: IavfConfig { local_ip_mtu: 9000, tcp_segmentation: true, ..IavfConfig::default() },
             ..Self::std()
         }
     }
 }
 
 fn make_iavf(spec: &EpSpec) -> Iavf<Arc<MockBar>> {
-    let alloc = IovaAllocator::new();
-    let bar = Arc::new(MockBar::new_active());
-    let rx_dma = DmaRegion::allocate_ring_unmapped(
-        RxRing::required_ring_bytes(spec.rx_desc).unwrap(),
-        POLICY,
-        &alloc,
-    )
-    .unwrap();
+    let (alloc, bar) = (IovaAllocator::new(), Arc::new(MockBar::new_active()));
+    let rx_dma = DmaRegion::allocate_ring_unmapped(RxRing::required_ring_bytes(spec.rx_desc).unwrap(), POLICY, &alloc).unwrap();
     let pool = RxBufPool::allocate_unmapped(spec.rx_bufs, spec.rx_buf, POLICY, &alloc).unwrap();
     let rx = RxRing::new(rx_dma, spec.rx_desc, spec.profile, Arc::new(pool)).unwrap();
-    let tx_dma = DmaRegion::allocate_ring_unmapped(
-        TxRing::required_ring_bytes(spec.tx_desc).unwrap(),
-        POLICY,
-        &alloc,
-    )
-    .unwrap();
+    let tx_dma = DmaRegion::allocate_ring_unmapped(TxRing::required_ring_bytes(spec.tx_desc).unwrap(), POLICY, &alloc).unwrap();
     let bounce = TxBouncePool::allocate_unmapped(256, spec.bounce, POLICY, &alloc).unwrap();
     let chunks = IavfChunkPool::allocate_unmapped(spec.chunk_n, 64 * 1024, POLICY, &alloc).unwrap();
     let tx = TxRing::new(tx_dma, spec.tx_desc, Arc::new(bounce), Arc::new(chunks)).unwrap();
@@ -646,156 +393,103 @@ fn make_iavf(spec: &EpSpec) -> Iavf<Arc<MockBar>> {
     io
 }
 
-fn net_config(
-    local_ip: Ipv4Addr,
-    local_mac: [u8; 6],
-    peer_mac: [u8; 6],
-    mtu: u32,
-) -> NetworkConfig {
+fn net_config(local_ip: Ipv4Addr, local_mac: [u8; 6], peer_mac: [u8; 6], mtu: u32) -> NetworkConfig {
     let mut cfg = NetworkConfig::new(IpAddr::V4(local_ip), mtu);
     cfg.tcp.connection.mss = (mtu - 40) as u16;
-    cfg.tcp.connection.timebase = CallerTimebase {
-        units_per_second: NANOS,
-        ..CallerTimebase::default()
-    };
-    cfg.link = Link::Ethernet {
-        local_mac,
-        next_hop: EthernetNextHop::Fixed(peer_mac),
-    };
+    cfg.tcp.connection.timebase = CallerTimebase { units_per_second: NANOS, ..CallerTimebase::default() };
+    cfg.link = Link::Ethernet { local_mac, next_hop: EthernetNextHop::Fixed(peer_mac) };
     cfg
 }
 
-const BUDGET: WorkBudget = WorkBudget::new(64, 64, 64, 64);
+fn make_pair<P: PacketIo, Q: PacketIo>(cio: P, sio: Q, mtu: u32, seeds: (u8, u8)) -> (Network<P>, Network<Q>) {
+    (
+        Network::new(net_config(CLIENT_IP, CLIENT_MAC, SERVER_MAC, mtu), cio, [seeds.0; 32], 0).unwrap(),
+        Network::new(net_config(SERVER_IP, SERVER_MAC, CLIENT_MAC, mtu), sio, [seeds.1; 32], 0).unwrap(),
+    )
+}
 
-#[allow(clippy::too_many_arguments)]
-fn establish<P, Q>(
-    client: &mut Network<P>,
-    cs: &mut SimNic,
-    server: &mut Network<Q>,
-    ss: &mut SimNic,
-    port: u16,
-    now: &mut u64,
-    nodelay: bool,
-) -> (ConnId, ConnId)
-where
-    P: PacketIo + AsIavf,
-    Q: PacketIo + AsIavf,
-{
+fn establish<P: PacketIo + AsIavf, Q: PacketIo + AsIavf>(
+    client: &mut Network<P>, cs: &mut SimNic, server: &mut Network<Q>, ss: &mut SimNic,
+    port: u16, now: &mut u64, nodelay: bool,
+) -> (ConnId, ConnId) {
     let listener = server.listen(port, 16).unwrap();
-    let cconn = client
-        .connect(SocketAddr::new(IpAddr::V4(SERVER_IP), port))
-        .unwrap();
-    if nodelay {
-        let _ = client.set_nodelay(cconn, true);
-    }
-    let mut evs = [Event::NetworkStopped; 32];
-    let mut sconn = None;
-    let mut connected = false;
+    let cconn = client.connect(SocketAddr::new(IpAddr::V4(SERVER_IP), port)).unwrap();
+    if nodelay { let _ = client.set_nodelay(cconn, true); }
+    let (mut evs, mut sconn, mut connected) = ([Event::NetworkStopped; 32], None, false);
     for _ in 0..40 {
         *now += 1_000_000;
         client.drive(*now, BUDGET).unwrap();
         server.drive(*now, BUDGET).unwrap();
         pump(client, cs, server, ss);
-        let dc = client.drain_events(&mut evs);
-        connected |= evs[..dc.written].contains(&Event::Connected(cconn));
-        let ds = server.drain_events(&mut evs);
-        if evs[..ds.written].contains(&Event::Acceptable(listener)) {
+        let nc = client.drain_events(&mut evs).written;
+        connected |= evs[..nc].contains(&Event::Connected(cconn));
+        let ns = server.drain_events(&mut evs).written;
+        if evs[..ns].contains(&Event::Acceptable(listener)) {
             let id = server.accept(listener).unwrap();
-            if nodelay {
-                let _ = server.set_nodelay(id, true);
-            }
+            if nodelay { let _ = server.set_nodelay(id, true); }
             sconn = Some(id);
         }
-        if connected && sconn.is_some() {
-            break;
-        }
+        if connected && sconn.is_some() { break; }
     }
-    assert!(connected, "client must complete the 3-way handshake");
-    (cconn, sconn.expect("server must accept the connection"))
+    assert!(connected);
+    (cconn, sconn.expect("accepted"))
 }
 
-/// Stream `payload` client -> server through the plain (cold) path.
-#[allow(clippy::too_many_arguments)]
-fn stream<P, Q>(
-    client: &mut Network<P>,
-    cs: &mut SimNic,
-    server: &mut Network<Q>,
-    ss: &mut SimNic,
-    cconn: ConnId,
-    sconn: ConnId,
-    payload: &[u8],
-    now: &mut u64,
-) -> Vec<u8>
-where
-    P: PacketIo + AsIavf,
-    Q: PacketIo + AsIavf,
-{
-    let mut sent = 0usize;
-    let mut received = Vec::with_capacity(payload.len());
-    let mut buf = vec![0u8; 64 * 1024];
-    let mut evs = [Event::NetworkStopped; 32];
-    for _ in 0..5_000 {
+fn stream_counted<P: PacketIo + AsIavf, Q: PacketIo + AsIavf>(
+    client: &mut Network<P>, cs: &mut SimNic, server: &mut Network<Q>, ss: &mut SimNic,
+    cconn: ConnId, sconn: ConnId, payload: &[u8], now: &mut u64, warm_up_first: usize,
+) -> (Vec<u8>, usize) {
+    let (mut sent, mut received, mut buf, mut evs, mut fast_rx) =
+        (0usize, Vec::with_capacity(payload.len()), vec![0u8; 64 * 1024], [Event::NetworkStopped; 32], 0usize);
+    if warm_up_first > 0 {
+        sent += client.try_write(cconn, &payload[..warm_up_first], WriteOptions::default()).unwrap().accepted;
+    }
+    for iter in 0..5_000 {
         *now += 200_000;
-        while sent < payload.len() {
-            match client.try_write(cconn, &payload[sent..], WriteOptions::default()) {
-                Ok(r) if r.accepted == 0 => break,
-                Ok(r) => sent += r.accepted,
-                Err(e) if e.is_would_block() => break,
-                Err(e) => panic!("client write failed: {e}"),
+        if warm_up_first == 0 || iter >= 4 {
+            while sent < payload.len() {
+                match client.try_write(cconn, &payload[sent..], WriteOptions::default()) {
+                    Ok(r) if r.accepted == 0 => break,
+                    Ok(r) => sent += r.accepted,
+                    Err(e) if e.is_would_block() => break,
+                    Err(e) => panic!("client write failed: {e}"),
+                }
             }
         }
         client.drive(*now, BUDGET).unwrap();
         pump(client, cs, server, ss);
         server.drive(*now, BUDGET).unwrap();
         while let Ok(ReadOutcome::Data { len, .. }) = server.try_read(sconn, &mut buf) {
-            if len == 0 {
-                break;
-            }
+            if len == 0 { break; }
+            if server.fast_path_stats().active_flows > 0 { fast_rx += len; }
             received.extend_from_slice(&buf[..len]);
         }
         pump(client, cs, server, ss);
         let _ = client.drain_events(&mut evs);
         let _ = server.drain_events(&mut evs);
-        if received.len() == payload.len() {
-            break;
-        }
+        if received.len() == payload.len() { break; }
     }
-    // Let the final ACKs flow so every TX submission completes.
     for _ in 0..8 {
         *now += 1_000_000;
         client.drive(*now, BUDGET).unwrap();
         server.drive(*now, BUDGET).unwrap();
         pump(client, cs, server, ss);
     }
-    received
+    (received, fast_rx)
 }
 
 fn pattern(len: usize, seed: usize) -> Vec<u8> {
-    (0..len)
-        .map(|i| ((i.wrapping_mul(31) ^ (i >> 7) ^ seed) & 0xff) as u8)
-        .collect()
+    (0..len).map(|i| ((i.wrapping_mul(31) ^ (i >> 7) ^ seed) & 0xff) as u8).collect()
 }
 
-#[allow(clippy::too_many_arguments)]
-fn echo_rounds<P, Q>(
-    client: &mut Network<P>,
-    cs: &mut SimNic,
-    server: &mut Network<Q>,
-    ss: &mut SimNic,
-    cconn: ConnId,
-    sconn: ConnId,
-    now: &mut u64,
-    lens: &[usize],
-) where
-    P: PacketIo + AsIavf,
-    Q: PacketIo + AsIavf,
-{
-    let mut buf = vec![0u8; 4096];
-    let mut evs = [Event::NetworkStopped; 32];
+fn echo_rounds<P: PacketIo + AsIavf, Q: PacketIo + AsIavf>(
+    client: &mut Network<P>, cs: &mut SimNic, server: &mut Network<Q>, ss: &mut SimNic,
+    cconn: ConnId, sconn: ConnId, now: &mut u64, lens: &[usize],
+) {
+    let (mut buf, mut evs) = (vec![0u8; 4096], [Event::NetworkStopped; 32]);
     for (round, &len) in lens.iter().enumerate() {
         let payload = pattern(len, round);
-        let (accepted, _) = client.write_turn(cconn, &payload, true, || *now).unwrap();
-        assert_eq!(accepted, len);
+        assert_eq!(client.write_turn(cconn, &payload, true, || *now).unwrap().0, len);
         let mut received = Vec::with_capacity(len);
         for _ in 0..30 {
             *now += 500_000;
@@ -804,8 +498,7 @@ fn echo_rounds<P, Q>(
             server.drive(*now, BUDGET).unwrap();
             while let Ok(ReadOutcome::Data { len, .. }) = server.try_read(sconn, &mut buf) {
                 if len == 0 { break; }
-                let (echoed, _) = server.write_turn(sconn, &buf[..len], true, || *now).unwrap();
-                assert_eq!(echoed, len);
+                assert_eq!(server.write_turn(sconn, &buf[..len], true, || *now).unwrap().0, len);
             }
             let _ = server.drain_events(&mut evs);
             pump(client, cs, server, ss);
@@ -823,35 +516,24 @@ fn echo_rounds<P, Q>(
 
 #[test]
 fn e2e_handshake_fast_path_burst_rx_and_in_place_tx() {
-    let client_io = make_iavf(&EpSpec::std());
-    let server_io = make_iavf(&EpSpec::std());
+    let (client_io, server_io) = (make_iavf(&EpSpec::std()), make_iavf(&EpSpec::std()));
     assert!(server_io.fast_path_in_place_tx_supported() && server_io.fast_path_burst_supported());
     assert_eq!(server_io.tx_completion(), TxCompletion::Counter);
     assert!(!server_io.rx_lro_enabled() && server_io.tcp_checksum_offload());
-
-    let mut client = Network::new(net_config(CLIENT_IP, CLIENT_MAC, SERVER_MAC, 1500), client_io, [0x11; 32], 0).unwrap();
-    let mut server = Network::new(net_config(SERVER_IP, SERVER_MAC, CLIENT_MAC, 1500), server_io, [0x22; 32], 0).unwrap();
+    let (mut client, mut server) = make_pair(client_io, server_io, 1500, (0x11, 0x22));
     assert!(client.fast_path_supported() && server.fast_path_supported());
-
-    let (mut cs, mut ss) = (SimNic::default(), SimNic::default());
-    let mut now = 1_000_000u64;
+    let (mut cs, mut ss, mut now) = (SimNic::default(), SimNic::default(), 1_000_000u64);
     let (cconn, sconn) = establish(&mut client, &mut cs, &mut server, &mut ss, 8080, &mut now, true);
     let lens: Vec<usize> = (0..24).map(|r| if r < 18 { 64 } else { 1200 }).collect();
     echo_rounds(&mut client, &mut cs, &mut server, &mut ss, cconn, sconn, &mut now, &lens);
 
     let st = server.fast_path_stats();
-    assert!(st.graduations > 0 && st.tx_fast_wire_packets > 0);
     let sio = server.backend();
+    assert!(st.graduations > 0 && st.tx_fast_wire_packets > 0 && sio.tx_queue_stats().bounce_packets > 0);
     assert!(sio.tx_submissions_completed() > 0 && client.backend().tx_submissions_completed() > 0);
-    assert!(sio.tx_queue_stats().bounce_packets > 0);
     assert!(ss.stats.l4_offloaded > 0 && cs.stats.l4_offloaded > 0);
-    assert_eq!(sio.rx_queue_stats().error_descs, 0);
-    assert_eq!(sio.rx_frames_outstanding(), Some(0));
+    assert_eq!((sio.rx_queue_stats().error_descs, sio.rx_frames_outstanding()), (0, Some(0)));
 }
-
-// ===========================================================================
-// 2. Zero-copy `IavfChunkSource` TSO bulk transfer
-// ===========================================================================
 
 #[test]
 fn e2e_tso_zero_copy_chunk_bulk_transfer() {
@@ -859,221 +541,53 @@ fn e2e_tso_zero_copy_chunk_bulk_transfer() {
     cspec.cfg.tcp_segmentation = true;
     let client_io = make_iavf(&cspec);
     let caps = client_io.tcp_segmentation_capabilities().unwrap();
-    assert_eq!(caps.max_segments, 64);
-    assert_eq!(caps.max_aggregate_len, 65_535);
-    assert!(caps.allow_psh && !caps.allow_cwr);
-    let server_io = make_iavf(&EpSpec::std());
-
-    let mut client = Network::new(
-        net_config(CLIENT_IP, CLIENT_MAC, SERVER_MAC, 1500),
-        client_io,
-        [0x33; 32],
-        0,
-    )
-    .unwrap();
-    let mut server = Network::new(
-        net_config(SERVER_IP, SERVER_MAC, CLIENT_MAC, 1500),
-        server_io,
-        [0x44; 32],
-        0,
-    )
-    .unwrap();
-    let (mut cs, mut ss) = (SimNic::default(), SimNic::default());
-    let mut now = 1_000_000u64;
-    let (cconn, sconn) = establish(
-        &mut client,
-        &mut cs,
-        &mut server,
-        &mut ss,
-        9090,
-        &mut now,
-        false,
-    );
-
+    assert_eq!((caps.max_segments, caps.max_aggregate_len, caps.allow_psh, caps.allow_cwr), (64, 65_535, true, false));
+    let (mut client, mut server) = make_pair(client_io, make_iavf(&EpSpec::std()), 1500, (0x33, 0x44));
+    let (mut cs, mut ss, mut now) = (SimNic::default(), SimNic::default(), 1_000_000u64);
+    let (cconn, sconn) = establish(&mut client, &mut cs, &mut server, &mut ss, 9090, &mut now, false);
     let payload = pattern(512 * 1024, 7);
-    let received = stream(
-        &mut client,
-        &mut cs,
-        &mut server,
-        &mut ss,
-        cconn,
-        sconn,
-        &payload,
-        &mut now,
-    );
-    assert_eq!(received.len(), payload.len());
-    assert!(received == payload, "TSO payload must match byte for byte");
-
-    assert!(
-        client.counters().segmented > 0,
-        "ntcp must hand TSO aggregates to the NIC"
-    );
+    let (received, _) = stream_counted(&mut client, &mut cs, &mut server, &mut ss, cconn, sconn, &payload, &mut now, 0);
+    assert!(received == payload && client.counters().segmented > 0);
     assert!(cs.stats.tso_aggregates > 0 && cs.stats.tso_segments > cs.stats.tso_aggregates);
-    assert!(
-        cs.stats.max_data_desc_len <= 16_320,
-        "data descs auto-split <= 16320 B"
-    );
-    assert!(cs.stats.max_descs_per_packet <= 8);
+    assert!(cs.stats.max_data_desc_len <= 16_320 && cs.stats.max_descs_per_packet <= 8);
     let cio = client.backend();
-    assert!(cio.tx_queue_stats().tso_packets > 0);
-    assert!(
-        cio.tx_queue_stats().sge_packets > 0,
-        "TSO payload must go by reference"
-    );
-    // TxCompletion::Counter: every submission completed and released its chunks.
+    assert!(cio.tx_queue_stats().tso_packets > 0 && cio.tx_queue_stats().sge_packets > 0);
     let ring = cio.tx_ring();
-    assert_eq!(ring.in_flight_submissions(), 0);
-    assert_eq!(cio.tx_submissions_completed(), ring.submissions_posted());
+    assert_eq!((ring.in_flight_submissions(), cio.tx_submissions_completed()), (0, ring.submissions_posted()));
     assert!(cio.tx_chunks().free_count() + 2 >= cio.tx_chunks().chunk_count() as usize);
     assert_eq!(server.backend().rx_frames_outstanding(), Some(0));
 }
 
-// ===========================================================================
-// 3. 9000 MTU: (a) single-slot 9216 B buffers, (b) 2048 B scatter chains
-// ===========================================================================
-
 fn jumbo_transfer(server_rx_buf: u16) -> (SimNic, SimNic, Network<Iavf<Arc<MockBar>>>, usize) {
-    let client_io = make_iavf(&EpSpec::jumbo(9216));
-    let server_io = make_iavf(&EpSpec::jumbo(server_rx_buf));
-    let mut client = Network::new(
-        net_config(CLIENT_IP, CLIENT_MAC, SERVER_MAC, 9000),
-        client_io,
-        [0x55; 32],
-        0,
-    )
-    .unwrap();
-    let mut server = Network::new(
-        net_config(SERVER_IP, SERVER_MAC, CLIENT_MAC, 9000),
-        server_io,
-        [0x66; 32],
-        0,
-    )
-    .unwrap();
-    let (mut cs, mut ss) = (SimNic::default(), SimNic::default());
-    let mut now = 1_000_000u64;
-    let (cconn, sconn) = establish(
-        &mut client,
-        &mut cs,
-        &mut server,
-        &mut ss,
-        7000,
-        &mut now,
-        false,
-    );
-
-    // Send one jumbo scalar (~8948 B) first, then stream 1 MiB to exercise
-    // multi-segment 9000 MTU TSO (up to 7 x 8948 B) and fast-path burst RX.
+    let (mut client, mut server) = make_pair(make_iavf(&EpSpec::jumbo(9216)), make_iavf(&EpSpec::jumbo(server_rx_buf)), 9000, (0x55, 0x66));
+    let (mut cs, mut ss, mut now) = (SimNic::default(), SimNic::default(), 1_000_000u64);
+    let (cconn, sconn) = establish(&mut client, &mut cs, &mut server, &mut ss, 7000, &mut now, false);
     let payload = pattern(1024 * 1024, 3);
-    let mut sent = 0usize;
-    let mut received = Vec::with_capacity(payload.len());
-    let mut buf = vec![0u8; 64 * 1024];
-    let mut evs = [Event::NetworkStopped; 32];
-    let mut fast_rx_bytes = 0usize;
-
-    // Warm up with a single ~8948 B jumbo scalar segment before bulk streaming.
-    let scalar_chunk = 8948usize;
-    sent += client
-        .try_write(cconn, &payload[..scalar_chunk], WriteOptions::default())
-        .unwrap()
-        .accepted;
-
-    for iter in 0..5_000 {
-        now += 200_000;
-        if iter >= 4 {
-            while sent < payload.len() {
-                match client.try_write(cconn, &payload[sent..], WriteOptions::default()) {
-                    Ok(r) if r.accepted == 0 => break,
-                    Ok(r) => sent += r.accepted,
-                    Err(e) if e.is_would_block() => break,
-                    Err(e) => panic!("client write failed: {e}"),
-                }
-            }
-        }
-        client.drive(now, BUDGET).unwrap();
-        pump(&client, &mut cs, &server, &mut ss);
-
-        server.drive(now, BUDGET).unwrap();
-        while let Ok(ReadOutcome::Data { len, .. }) = server.try_read(sconn, &mut buf) {
-            if len == 0 {
-                break;
-            }
-            if server.fast_path_stats().active_flows > 0 {
-                fast_rx_bytes += len;
-            }
-            received.extend_from_slice(&buf[..len]);
-        }
-        pump(&client, &mut cs, &server, &mut ss);
-        let _ = client.drain_events(&mut evs);
-        let _ = server.drain_events(&mut evs);
-        if received.len() == payload.len() {
-            break;
-        }
-    }
-    for _ in 0..8 {
-        now += 1_000_000;
-        client.drive(now, BUDGET).unwrap();
-        server.drive(now, BUDGET).unwrap();
-        pump(&client, &mut cs, &server, &mut ss);
-    }
-
-    assert_eq!(received.len(), payload.len());
-    assert!(
-        received == payload,
-        "jumbo payload must match byte for byte"
-    );
-    assert!(
-        ss.stats.max_rx_frame > 8_900,
-        "server must receive ~9014 B frames"
-    );
-    assert!(
-        cs.stats.tso_aggregates > 0,
-        "jumbo TSO (multi x 8948 B) must be used"
-    );
-    assert!(
-        cs.stats.tso_segments > cs.stats.tso_aggregates,
-        "jumbo TSO must segment into multiple ~8948 B frames"
-    );
-    assert!(
-        cs.stats.l4_offloaded > 0,
-        "scalar jumbo frame must also exercise L4 offload"
-    );
-    assert_eq!(server.backend().rx_queue_stats().error_descs, 0);
-    assert_eq!(server.backend().rx_frames_outstanding(), Some(0));
-    (cs, ss, server, fast_rx_bytes)
+    let (received, fast_rx) = stream_counted(&mut client, &mut cs, &mut server, &mut ss, cconn, sconn, &payload, &mut now, 8948);
+    assert!(received == payload && ss.stats.max_rx_frame > 8_900 && cs.stats.l4_offloaded > 0);
+    assert!(cs.stats.tso_aggregates > 0 && cs.stats.tso_segments > cs.stats.tso_aggregates);
+    assert_eq!((server.backend().rx_queue_stats().error_descs, server.backend().rx_frames_outstanding()), (0, Some(0)));
+    (cs, ss, server, fast_rx)
 }
 
 #[test]
 fn e2e_jumbo_9000_mtu_single_slot_zero_copy() {
-    let (_cs, ss, server, fast_rx_bytes) = jumbo_transfer(9216);
-    assert!(
-        fast_rx_bytes > 0,
-        "9216 B single-slot RX buffers must deliver 9000 MTU frames via zero-copy receive_rx_burst fast path"
-    );
-    assert_eq!(ss.stats.rx_multiseg_frames, 0);
-    assert_eq!(server.backend().rx_queue_stats().multiseg_packets, 0);
+    let (_cs, ss, server, fast_rx) = jumbo_transfer(9216);
+    assert!(fast_rx > 0 && ss.stats.rx_multiseg_frames == 0 && server.backend().rx_queue_stats().multiseg_packets == 0);
 }
 
 #[test]
 fn e2e_jumbo_9000_mtu_scatter_into_2048_buffers() {
-    let (_cs, ss, server, _fast_rx_bytes) = jumbo_transfer(2048);
-    assert!(
-        ss.stats.rx_multiseg_frames > 0,
-        "9014 B frames span 5 x 2048 B descs"
-    );
+    let (_cs, ss, server, _) = jumbo_transfer(2048);
     let rx = server.backend().rx_ring();
-    assert!(rx.stats.multiseg_packets > 0);
-    // Zero slot leaks: every slot is either posted or free.
-    let pool = rx.buf_pool();
-    assert_eq!(
-        pool.free_count() + usize::from(rx.posted_count()),
-        pool.num_slots() as usize
-    );
+    assert!(ss.stats.rx_multiseg_frames > 0 && rx.stats.multiseg_packets > 0);
+    assert_eq!(rx.buf_pool().free_count() + usize::from(rx.posted_count()), rx.buf_pool().num_slots() as usize);
 }
 
 #[test]
 fn e2e_e810_port_boot_flex22_fdir_mark_to_ntcp() {
     let mut pf_cfg = e810_pf_cfg();
-    pf_cfg.max_queue_pairs = 1; // forces REQUEST_QUEUES + VF reset re-init for 2 queues
+    pf_cfg.max_queue_pairs = 1;
     let dev = MockDevice::new(pf_cfg);
     let pf = Arc::clone(&dev.pf);
     pf.regs.set_vfr_state(VfrState::InProgress);
@@ -1081,35 +595,27 @@ fn e2e_e810_port_boot_flex22_fdir_mark_to_ntcp() {
     pf.regs.write_tx_tail(0, 123);
     pf.regs.write_tx_tail(1, 77);
     let mut cfg = small_port_config(2, 1500);
-    cfg.rss = true;
-    cfg.promiscuous = true;
+    (cfg.rss, cfg.promiscuous) = (true, true);
     let port = Port::start_with_device(dev, cfg).unwrap();
 
     assert_eq!((port.rxdid(), port.mac(), port.queues()), (RXDID_COMMS_OVS_1, SERVER_MAC, 2));
-    assert_eq!(pf.st().tx_tails_at_enable, vec![0, 0]);
-    assert!(port.capabilities().supports_fdir() && !port.reset_detected());
+    assert!(pf.st().tx_tails_at_enable == [0, 0] && port.capabilities().supports_fdir() && !port.reset_detected());
     {
         let st = pf.st();
         let pos = |op: u32| st.received_ops.iter().rposition(|(o, _)| *o == op).unwrap();
         assert!(st.received_ops.iter().any(|(o, _)| *o == OP_REQUEST_QUEUES));
-        assert!(pos(OP_GET_VF_RESOURCES) < pos(OP_GET_SUPPORTED_RXDIDS));
-        assert!(pos(OP_GET_SUPPORTED_RXDIDS) < pos(OP_CONFIG_VSI_QUEUES));
-        assert!(pos(OP_CONFIG_VSI_QUEUES) < pos(OP_CONFIG_IRQ_MAP));
-        assert!(pos(OP_CONFIG_IRQ_MAP) < pos(OP_CONFIG_RSS_KEY));
-        assert!(pos(OP_CONFIG_RSS_LUT) < pos(OP_ENABLE_QUEUES));
-        assert!(pos(OP_ADD_ETH_ADDR) < pos(OP_ENABLE_QUEUES));
+        assert!(pos(OP_GET_VF_RESOURCES) < pos(OP_GET_SUPPORTED_RXDIDS) && pos(OP_GET_SUPPORTED_RXDIDS) < pos(OP_CONFIG_VSI_QUEUES));
+        assert!(pos(OP_CONFIG_VSI_QUEUES) < pos(OP_CONFIG_IRQ_MAP) && pos(OP_CONFIG_IRQ_MAP) < pos(OP_CONFIG_RSS_KEY));
+        assert!(pos(OP_CONFIG_RSS_LUT) < pos(OP_ENABLE_QUEUES) && pos(OP_ADD_ETH_ADDR) < pos(OP_ENABLE_QUEUES));
         assert!(st.received_ops.iter().any(|(o, _)| *o == OP_CONFIG_PROMISCUOUS_MODE));
         assert_eq!((st.enabled_rx_mask, st.last_rss_lut.len(), st.last_rss_key.len()), (0b11, 64, 52));
         for q in &st.configured_rxqs {
-            assert_eq!((q.rxdid, q.databuffer_size, q.max_pkt_size), (RXDID_COMMS_OVS_1, 2048, 1526));
-            assert!(!q.crc_disable && !q.rx_timestamp);
+            assert_eq!((q.rxdid, q.databuffer_size, q.max_pkt_size, q.crc_disable, q.rx_timestamp), (RXDID_COMMS_OVS_1, 2048, 1526, false, false));
         }
     }
     let reta: Vec<u16> = (0..64).map(|i| (i % 2) as u16 ^ 1).collect();
     port.set_rss_reta(&reta).unwrap();
-    assert_eq!(port.rss().unwrap().reta, reta);
-    assert_eq!(pf.st().last_rss_lut[0], 1);
-    assert_eq!(port.device_counters().unwrap().rx_missed, 17);
+    assert!(port.rss().unwrap().reta == reta && pf.st().last_rss_lut[0] == 1 && port.device_counters().unwrap().rx_missed == 17);
 
     let flow = port.flow_tcp_4tuple(CLIENT_IP, SERVER_IP, 4000, 9443, 0, Some(77)).unwrap();
     assert_eq!(pf.st().fdir.len(), 1);
@@ -1125,15 +631,11 @@ fn e2e_e810_port_boot_flex22_fdir_mark_to_ntcp() {
     let server_q = port.take_queue(0).unwrap().into_hosted();
     assert_eq!(port.take_queue(0).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
 
-    let mut client = Network::new(net_config(CLIENT_IP, CLIENT_MAC, SERVER_MAC, 1500), make_iavf(&EpSpec::std()), [0x77; 32], 0).unwrap();
-    let mut server = Network::new(net_config(SERVER_IP, SERVER_MAC, CLIENT_MAC, 1500), server_q, [0x88; 32], 0).unwrap();
-    let (mut cs, mut ss) = (SimNic::default(), SimNic::with_pf(Arc::clone(&pf), false));
-    let mut now = 1_000_000u64;
+    let (mut client, mut server) = make_pair(make_iavf(&EpSpec::std()), server_q, 1500, (0x77, 0x88));
+    let (mut cs, mut ss, mut now) = (SimNic::default(), SimNic::with_pf(Arc::clone(&pf), false), 1_000_000u64);
     let (cconn, sconn) = establish(&mut client, &mut cs, &mut server, &mut ss, 9443, &mut now, true);
     echo_rounds(&mut client, &mut cs, &mut server, &mut ss, cconn, sconn, &mut now, &[96; 16]);
-
-    assert!(server.fast_path_stats().flow_marks_installed > 0);
-    assert!(ss.stats.rx_marked_frames > 0);
+    assert!(server.fast_path_stats().flow_marks_installed > 0 && ss.stats.rx_marked_frames > 0);
     assert_eq!(server.backend().fast_path_flow_marks_len(), 1);
 
     drop(server);
@@ -1166,15 +668,12 @@ fn e2e_x710_legacy_rxdid1_fallback_and_fdir_unsupported() {
     let dev = MockDevice::new(x710_pf_cfg());
     let pf = Arc::clone(&dev.pf);
     let mut cfg = small_port_config(1, 1500);
-    cfg.rss = true;
-    cfg.rx_timestamps = true;
+    (cfg.rss, cfg.rx_timestamps) = (true, true);
     let port = Port::start_with_device(dev, cfg).unwrap();
-    assert_eq!(port.rxdid(), RXDID_LEGACY_32B);
-    assert!(!port.capabilities().supports_fdir());
+    assert!(port.rxdid() == RXDID_LEGACY_32B && !port.capabilities().supports_fdir() && port.clock().is_none());
     assert_eq!((port.capabilities().rss_key_size, port.capabilities().rss_lut_size), (0, 0));
-    let x710_rss = port.rss().expect("X710 RSS_REG-only PF configures legacy RSS");
+    let x710_rss = port.rss().expect("legacy RSS");
     assert_eq!((x710_rss.key.len(), x710_rss.reta.len()), (52, 64));
-    assert!(port.clock().is_none());
     assert_eq!(port.read_clock().unwrap_err().kind(), io::ErrorKind::Unsupported);
     assert!(!pf.st().received_ops.iter().any(|(o, _)| *o == OP_GET_SUPPORTED_RXDIDS || *o == OP_CONFIG_RSS_KEY));
     assert_eq!(port.flow_tcp_4tuple(CLIENT_IP, SERVER_IP, 1, 2, 0, Some(5)).unwrap_err().kind(), io::ErrorKind::Unsupported);
@@ -1184,15 +683,12 @@ fn e2e_x710_legacy_rxdid1_fallback_and_fdir_unsupported() {
 
     let server_q = port.take_queue(0).unwrap().into_hosted();
     assert!(!server_q.timestamp_capabilities().rx_hardware);
-    let mut client = Network::new(net_config(CLIENT_IP, CLIENT_MAC, SERVER_MAC, 1500), make_iavf(&EpSpec::std()), [0x99; 32], 0).unwrap();
-    let mut server = Network::new(net_config(SERVER_IP, SERVER_MAC, CLIENT_MAC, 1500), server_q, [0xAA; 32], 0).unwrap();
-    let (mut cs, mut ss) = (SimNic::default(), SimNic::with_pf(Arc::clone(&pf), false));
-    let mut now = 1_000_000u64;
+    let (mut client, mut server) = make_pair(make_iavf(&EpSpec::std()), server_q, 1500, (0x99, 0xAA));
+    let (mut cs, mut ss, mut now) = (SimNic::default(), SimNic::with_pf(Arc::clone(&pf), false), 1_000_000u64);
     let (cconn, sconn) = establish(&mut client, &mut cs, &mut server, &mut ss, 8443, &mut now, false);
     let payload = pattern(256 * 1024, 11);
-    let received = stream(&mut client, &mut cs, &mut server, &mut ss, cconn, sconn, &payload, &mut now);
-    assert_eq!(received, payload);
-    assert_eq!((ss.stats.rx_marked_frames, server.backend().rx_queue_stats().error_descs), (0, 0));
+    let (received, _) = stream_counted(&mut client, &mut cs, &mut server, &mut ss, cconn, sconn, &payload, &mut now, 0);
+    assert!(received == payload && ss.stats.rx_marked_frames == 0 && server.backend().rx_queue_stats().error_descs == 0);
     assert!(server.backend().rx_queue_stats().csum_l4_good > 0);
 }
 
@@ -1204,8 +700,7 @@ fn e810_ptp_rx_timestamps_extend_across_32bit_wrap_and_calibrate() {
     cfg.rx_timestamps = true;
     let port = Port::start_with_device(dev, cfg).unwrap();
     assert!(port.capabilities().supports_rx_timestamps());
-    assert!(pf.st().received_ops.iter().any(|(o, _)| *o == OP_1588_PTP_GET_CAPS));
-    assert!(pf.st().configured_rxqs.iter().all(|q| q.rx_timestamp));
+    assert!(pf.st().received_ops.iter().any(|(o, _)| *o == OP_1588_PTP_GET_CAPS) && pf.st().configured_rxqs.iter().all(|q| q.rx_timestamp));
     let clock = port.clock().expect("PTP clock active");
     assert!(matches!(clock.domain, ClockDomain::Device(_)) && clock.unit == TimestampUnit::Nanoseconds);
 
@@ -1213,9 +708,7 @@ fn e810_ptp_rx_timestamps_extend_across_32bit_wrap_and_calibrate() {
     let caps = q.timestamp_capabilities();
     assert!(caps.rx_hardware && !caps.tx_hardware && !q.fast_path_burst_supported() && q.tx_scheduling_capabilities().is_none());
 
-    let start = Instant::now();
-    let mut cal = ClockCalibration::new(8).unwrap();
-    let mut last = 0;
+    let (start, mut cal, mut last) = (Instant::now(), ClockCalibration::new(8).unwrap(), 0);
     for _ in 0..8 {
         let (caller, phc) = ntcp_io::bracketed_reading(2, || start.elapsed().as_nanos() as u64, || q.read_clock()).unwrap();
         assert!(phc > last);
@@ -1228,197 +721,112 @@ fn e810_ptp_rx_timestamps_extend_across_32bit_wrap_and_calibrate() {
     pf.st().cfg.phc_time_ns = 0x0000_0006_FFFF_FFF0;
     let phc_cache = q.read_clock().unwrap();
     assert_eq!(phc_cache, 0x0000_0006_FFFF_FFF0);
-    let mut sim = SimNic::with_pf(Arc::clone(&pf), true);
-    let mut frame = vec![0u8; 60];
+    let (mut sim, mut frame, mut out) = (SimNic::with_pf(Arc::clone(&pf), true), vec![0u8; 60], vec![0u8; 2048]);
     frame[0..6].copy_from_slice(&SERVER_MAC);
     frame[6..12].copy_from_slice(&CLIENT_MAC);
     frame[12..14].copy_from_slice(&[0x08, 0x06]);
-    let mut out = vec![0u8; 2048];
     for delta in [-1_000_000i64, 300, 400_000_000, 0x1_0000] {
         let hw = phc_cache.wrapping_add_signed(delta);
         pf.st().cfg.phc_time_ns = hw;
         assert!(sim.deliver_one(q.iavf(), &frame));
-        let ts = q.receive_with_metadata(&mut out).unwrap().expect("frame").timestamps.hardware.expect("hw ts");
+        let ts = q.receive_with_metadata(&mut out).unwrap().unwrap().timestamps.hardware.unwrap();
         assert_eq!((ts.value, ts.clock), (hw, clock));
-        if delta > 0x10 {
-            assert_ne!(hw >> 32, phc_cache >> 32);
-        }
+        if delta > 0x10 { assert_ne!(hw >> 32, phc_cache >> 32); }
     }
     assert_eq!(sim.stats.rx_timestamped_frames, 4);
 }
 
 #[test]
 fn pf_reset_impending_event_and_vfgen_rstat_fail_fast() {
-    let dev = MockDevice::new(e810_pf_cfg());
-    let pf = Arc::clone(&dev.pf);
-    let port = Port::start_with_device(dev, small_port_config(1, 1500)).unwrap();
-    let q = port.take_queue(0).unwrap().into_hosted();
-    assert!(port.check_events().unwrap().is_empty() && !port.reset_detected() && !q.reset_detected());
-    pf.inject_event(PfEvent::LinkChange { link_up: true, link_speed_mbps: 100_000, severity: 0 });
-    pf.inject_event(PfEvent::ResetImpending { severity: PF_EVENT_SEVERITY_CERTAIN_DOOM });
-    assert!(port.check_events().unwrap().contains(&PfEvent::ResetImpending { severity: PF_EVENT_SEVERITY_CERTAIN_DOOM }));
-    assert!(port.reset_detected() && q.reset_detected());
-    let ops_before = pf.st().received_ops.len();
-    let t0 = Instant::now();
-    drop((q, port));
-    assert!(t0.elapsed() < Duration::from_secs(1) && pf.st().received_ops.len() == ops_before);
-
-    let dev = MockDevice::new(e810_pf_cfg());
-    let pf = Arc::clone(&dev.pf);
-    let port = Port::start_with_device(dev, small_port_config(1, 1500)).unwrap();
-    let q = port.take_queue(0).unwrap().into_hosted();
-    pf.regs.set_vfr_state(VfrState::InProgress);
-    assert!(q.reset_detected() && port.reset_detected());
-    assert_eq!(port.check_events().unwrap_err().kind(), io::ErrorKind::ConnectionReset);
-    let ops_before = pf.st().received_ops.len();
-    let t0 = Instant::now();
-    drop((q, port));
-    assert!(t0.elapsed() < Duration::from_secs(1) && pf.st().received_ops.len() == ops_before);
+    for via_vfr in [false, true] {
+        let dev = MockDevice::new(e810_pf_cfg());
+        let pf = Arc::clone(&dev.pf);
+        let port = Port::start_with_device(dev, small_port_config(1, 1500)).unwrap();
+        let q = port.take_queue(0).unwrap().into_hosted();
+        if !via_vfr {
+            assert!(port.check_events().unwrap().is_empty() && !port.reset_detected() && !q.reset_detected());
+            pf.inject_event(PfEvent::LinkChange { link_up: true, link_speed_mbps: 100_000, severity: 0 });
+            pf.inject_event(PfEvent::ResetImpending { severity: PF_EVENT_SEVERITY_CERTAIN_DOOM });
+            assert!(port.check_events().unwrap().contains(&PfEvent::ResetImpending { severity: PF_EVENT_SEVERITY_CERTAIN_DOOM }));
+            assert!(port.reset_detected() && q.reset_detected());
+        } else {
+            pf.regs.set_vfr_state(VfrState::InProgress);
+            assert!(q.reset_detected() && port.reset_detected());
+            assert_eq!(port.check_events().unwrap_err().kind(), io::ErrorKind::ConnectionReset);
+        }
+        let (ops_before, t0) = (pf.st().received_ops.len(), Instant::now());
+        drop((q, port));
+        assert!(t0.elapsed() < Duration::from_secs(1) && pf.st().received_ops.len() == ops_before);
+    }
 }
-
-// ===========================================================================
-// Transmit contract checks on a bare queue
-// ===========================================================================
 
 #[test]
 fn transmit_packet_contracts_and_tx_completion_counter() {
-    use ntcp_io::{
-        TcpSegmentationRequest, TransmitError, TransmitRequest, TxOutcome, TxPacket, TxPart,
-    };
     let mut spec = EpSpec::std();
     spec.cfg.tcp_segmentation = true;
-    let mut io = make_iavf(&spec);
-    let mut sim = SimNic::default();
+    let (mut io, mut sim) = (make_iavf(&spec), SimNic::default());
 
-    // IPv4 checksum offload together with TSO is refused before submission.
-    let hdr = tcp_header(54 + 4000, 0x10);
-    let body = vec![0xAB; 4000];
-    let req = TransmitRequest {
-        ipv4_checksum_offload: true,
-        segmentation: Some(TcpSegmentationRequest {
-            segment_payload_len: 1448,
-        }),
-        ..TransmitRequest::default()
-    };
+    let (hdr, body) = (tcp_header(54 + 4000, 0x10), vec![0xAB; 4000]);
     let mut src = io.tx_chunk_source();
     let mut chunk = src.allocate().unwrap();
     chunk.append(&body);
     let part = TxPart::Chunk(ntcp_io::ChunkSlice::new(&chunk, 0..body.len()).unwrap());
-    let pkt = TxPacket {
-        header: &hdr,
-        payload: std::slice::from_ref(&part),
-    };
-    assert!(matches!(
-        io.transmit_packet(&pkt, req),
-        Err(TransmitError::Unsupported)
-    ));
+    let pkt = TxPacket { header: &hdr, payload: std::slice::from_ref(&part) };
+    let tso = Some(TcpSegmentationRequest { segment_payload_len: 1448 });
+    assert!(matches!(io.transmit_packet(&pkt, TransmitRequest { ipv4_checksum_offload: true, segmentation: tso, ..Default::default() }), Err(TransmitError::Unsupported)));
     assert_eq!(io.tx_ring().submissions_posted(), 0);
 
-    // Zero-copy TSO from the chunk source.
-    let req = TransmitRequest {
-        segmentation: Some(TcpSegmentationRequest {
-            segment_payload_len: 1448,
-        }),
-        ..TransmitRequest::default()
-    };
-    assert_eq!(io.transmit_packet(&pkt, req).unwrap(), TxOutcome::Submitted);
+    assert_eq!(io.transmit_packet(&pkt, TransmitRequest { segmentation: tso, ..Default::default() }).unwrap(), TxOutcome::Submitted);
     drop(chunk);
-    // Scalar TCP checksum offload with a caller pseudo-header seed.
     let mut small = tcp_header(54 + 10, 0x18);
     small.extend_from_slice(&[7; 10]);
     let seed = pseudo(&small, small.len() - 34);
     small[50..52].copy_from_slice(&seed.to_be_bytes());
     fill_ipv4_csum(&mut small);
-    assert_eq!(
-        io.transmit_tcp_checksum_offload(&small).unwrap(),
-        TxOutcome::Submitted
-    );
+    assert_eq!(io.transmit_tcp_checksum_offload(&small).unwrap(), TxOutcome::Submitted);
     io.flush_transmit().unwrap();
-    let frames = sim.drain_tx(&io);
-    assert_eq!(
-        frames.len(),
-        3 + 1,
-        "4000 B / 1448 MSS = 3 segments + 1 scalar"
-    );
-    assert_eq!(sim.stats.tso_aggregates, 1);
-    assert_eq!(io.tx_submissions_completed(), 0);
-    assert_eq!(io.reclaim_transmit(usize::MAX).unwrap(), 2);
-    assert_eq!(io.tx_submissions_completed(), 2);
-    assert_eq!(
-        io.tx_chunks().free_count(),
-        io.tx_chunks().chunk_count() as usize
-    );
+    assert_eq!((sim.drain_tx(&io).len(), sim.stats.tso_aggregates, io.tx_submissions_completed()), (4, 1, 0));
+    assert_eq!((io.reclaim_transmit(usize::MAX).unwrap(), io.tx_submissions_completed()), (2, 2));
+    assert_eq!(io.tx_chunks().free_count(), io.tx_chunks().chunk_count() as usize);
 
-    // Fragmented scalar packet exceeding 8 data descriptors falls back cleanly to bounce copy.
+    // >8 data descriptors falls back cleanly to bounce copy.
     let mut frag_chunk = src.allocate().unwrap();
     frag_chunk.append(&[0x5A; 900]);
-    let parts: Vec<_> = (0..9)
-        .map(|i| {
-            TxPart::Chunk(ntcp_io::ChunkSlice::new(&frag_chunk, i * 100..(i + 1) * 100).unwrap())
-        })
-        .collect();
+    let parts: Vec<_> = (0..9).map(|i| TxPart::Chunk(ntcp_io::ChunkSlice::new(&frag_chunk, i * 100..(i + 1) * 100).unwrap())).collect();
     let mut frag_hdr = tcp_header(54 + 900, 0x18);
     let mut full = frag_hdr.clone();
     full.extend_from_slice(&[0x5A; 900]);
-    let frag_seed = pseudo(&full, full.len() - 34);
-    frag_hdr[50..52].copy_from_slice(&frag_seed.to_be_bytes());
+    frag_hdr[50..52].copy_from_slice(&pseudo(&full, full.len() - 34).to_be_bytes());
     fill_ipv4_csum(&mut frag_hdr);
-    let frag_pkt = TxPacket {
-        header: &frag_hdr,
-        payload: &parts,
-    };
-    let frag_req = TransmitRequest {
-        tcp_checksum_offload: true,
-        ..TransmitRequest::default()
-    };
-    assert_eq!(
-        io.transmit_packet(&frag_pkt, frag_req).unwrap(),
-        TxOutcome::Submitted
-    );
+    assert_eq!(io.transmit_packet(&TxPacket { header: &frag_hdr, payload: &parts }, TransmitRequest { tcp_checksum_offload: true, ..Default::default() }).unwrap(), TxOutcome::Submitted);
     drop(parts);
     drop(frag_chunk);
     io.flush_transmit().unwrap();
     let frag_frames = sim.drain_tx(&io);
-    assert_eq!(frag_frames.len(), 1);
-    assert_eq!(frag_frames[0].len(), 54 + 900);
-    assert_eq!(io.reclaim_transmit(usize::MAX).unwrap(), 1);
-    assert_eq!(io.tx_submissions_completed(), 3);
+    assert_eq!((frag_frames.len(), frag_frames[0].len()), (1, 54 + 900));
+    assert_eq!((io.reclaim_transmit(usize::MAX).unwrap(), io.tx_submissions_completed()), (1, 3));
 
-    // Malformed non-IPv4/TCP frame written to `transmit_fast_path_in_place_staged`
-    // with offload flags must fail with InvalidInput and leak zero bounce slots.
+    // Malformed non-IPv4/TCP in-place offload rejects cleanly and leaks zero bounce slots.
     let free_before = io.tx_ring().bounce_pool().free_count();
     let res = io.transmit_fast_path_in_place_staged(
-        64,
-        ntcp_io::FastPathTxFlags {
-            ipv4_checksum_offload: true,
-            tcp_checksum_offload: true,
-        },
-        |buf| buf.fill(0xAA),
+        64, ntcp_io::FastPathTxFlags { ipv4_checksum_offload: true, tcp_checksum_offload: true }, |buf| buf.fill(0xAA),
     );
     assert!(matches!(res, Err(TransmitError::InvalidInput)));
-    assert_eq!(io.tx_ring().bounce_pool().free_count(), free_before);
-    assert_eq!(io.tx_ring().submissions_posted(), 3);
+    assert_eq!((io.tx_ring().bounce_pool().free_count(), io.tx_ring().submissions_posted()), (free_before, 3));
 }
 
-/// Ethernet + IPv4 (no options) + 20 B TCP header for `total` frame bytes,
-/// with zeroed IPv4 and TCP checksums.
 fn tcp_header(total: usize, flags: u8) -> Vec<u8> {
     let mut h = vec![0u8; 54];
     h[0..6].copy_from_slice(&SERVER_MAC);
     h[6..12].copy_from_slice(&CLIENT_MAC);
     h[12..14].copy_from_slice(&[0x08, 0x00]);
-    h[14] = 0x45;
+    (h[14], h[20], h[22], h[23], h[46], h[47]) = (0x45, 0x40, 64, 6, 5 << 4, flags);
     h[16..18].copy_from_slice(&((total - 14) as u16).to_be_bytes());
-    h[20] = 0x40;
-    h[22] = 64;
-    h[23] = 6;
     h[26..30].copy_from_slice(&CLIENT_IP.octets());
     h[30..34].copy_from_slice(&SERVER_IP.octets());
     h[34..36].copy_from_slice(&4000u16.to_be_bytes());
     h[36..38].copy_from_slice(&9000u16.to_be_bytes());
     h[38..42].copy_from_slice(&1u32.to_be_bytes());
-    h[46] = 5 << 4;
-    h[47] = flags;
     h[48..50].copy_from_slice(&65535u16.to_be_bytes());
     h
 }
