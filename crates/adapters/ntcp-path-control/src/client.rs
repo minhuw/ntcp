@@ -28,7 +28,8 @@ impl Client {
     /// Send one request and read its reply; if the server refused at accept
     /// (`Unauthorized`, `Busy`) and closed early, still read the reply.
     pub fn call(&mut self, request: &Request) -> Result<Response, ClientError> {
-        match self.stream.write_all(&protocol::encode_request(request)) {
+        let frame = protocol::encode_request(request).map_err(ClientError::Status)?;
+        match self.stream.write_all(&frame) {
             Ok(()) => self.read_response(),
             Err(e) if matches!(e.kind(), io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset) => {
                 match self.read_response() { Err(ClientError::Io(_)) => Err(ClientError::Io(e)), other => other }

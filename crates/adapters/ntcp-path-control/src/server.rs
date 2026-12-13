@@ -6,7 +6,7 @@
 //! `LD_PRELOAD` interposer never re-enters itself.
 
 use crate::protocol::{
-    self, Aging, LENGTH_PREFIX, MAX_REQUEST_BODY, MAX_REQUEST_FRAME, MAX_RESPONSE_BODY,
+    self, Aging, LENGTH_PREFIX, MAX_OK_BODY, MAX_REQUEST_BODY, MAX_REQUEST_FRAME,
     MAX_RESPONSE_FRAME, Policy, Request, Status,
 };
 use libc::{c_int, c_long, sockaddr, sockaddr_un, socklen_t};
@@ -168,6 +168,9 @@ impl Server {
         let owner = euid();
         validate_private_directory(&config.socket, owner)?;
         if config.allow_uids.len() > MAX_ALLOWED_UIDS { return Err(invalid("invalid uid allow-list")); }
+        if timebase.units_per_second == 0 { return Err(invalid("caller timebase")); }
+        let scale = |secs: u64| secs.checked_mul(timebase.units_per_second).ok_or_else(|| invalid("caller timebase"));
+        let (frame_units, idle_units) = (scale(FRAME_SECONDS)?, scale(IDLE_SECONDS)?);
         let path = CString::new(config.socket.as_os_str().as_bytes()).map_err(|_| invalid("control socket pathname contains NUL"))?;
         let (addr, len) = address(&path)?;
         match lstat(&path) {
@@ -186,15 +189,17 @@ impl Server {
         }
         let listener = unix_socket()?;
         sys(unsafe { libc::syscall(libc::SYS_bind, listener.0, &addr as *const sockaddr_un, len) })?;
-        let st = lstat(&path)?;
-        let scale = |secs: u64| secs.checked_mul(timebase.units_per_second).ok_or_else(|| invalid("caller timebase"));
+        let st = match lstat(&path) {
+            Ok(st) => st,
+            Err(e) => { let _ = unlink(&path); return Err(e); }
+        };
         let server = Self {
             listener, path, bound: (st.st_dev, st.st_ino),
             allow: if config.allow_uids.is_empty() { vec![owner] } else { config.allow_uids.clone() },
             slots: (0..SLOTS).map(|_| None).collect(), capability, key: RandomState::new(),
-            frame_units: scale(FRAME_SECONDS)?, idle_units: scale(IDLE_SECONDS)?,
+            frame_units, idle_units,
         };
-        sys(unsafe { libc::syscall(libc::SYS_fchmodat, libc::AT_FDCWD, server.path.as_ptr(), 0o600, 0) })?;
+        sys(unsafe { libc::syscall(libc::SYS_fchmodat, libc::AT_FDCWD, server.path.as_ptr(), 0o600) })?;
         sys(unsafe { libc::syscall(libc::SYS_listen, server.listener.0, SLOTS as i32) })?;
         Ok(server)
     }
@@ -302,52 +307,82 @@ impl Server {
         self.find(host.admin_paths(&self.capability).map_err(status_of)?.map(|p| (p.snapshot.path(), self.token(p.snapshot.path()))), token)
     }
 
-    fn format_routes(&self, host: &Host) -> Result<String, Status> {
-        let mut out = String::new();
+    fn write_route(&self, out: &mut String, r: path::RouteAdministration) {
+        let d = r.definition;
+        let src = disp(|f| match d.source { Some(s) => write!(f, "{}/{}", s.network(), s.length()), None => f.write_str("-") });
+        let nh = disp(|f| match d.next_hop {
+            path::NextHop::OnLink => f.write_str("on-link"),
+            path::NextHop::Gateway(a) => write!(f, "gateway:{}", a.address()),
+            path::NextHop::Forwarder(id) => write!(f, "forwarder:{}", id.0),
+        });
+        let _ = writeln!(out, "route token={:016x} generation={} destination={}/{} source={src} dscp={} link={:016x} next_hop={nh} metric={} disabled={} estimate={}",
+            self.token(r.route), r.generation, d.destination.network(), d.destination.length(),
+            Opt(d.dscp.map(|d| d.value())), self.token(d.link), d.metric, u8::from(r.policy.discovery_disabled), Opt(r.policy.estimate));
+    }
+
+    fn format_routes(&self, host: &Host, cursor: usize) -> Result<String, Status> {
+        let iter = host.admin_routes(&self.capability).map_err(status_of)?;
+        paginate(iter, cursor, |out, r| self.write_route(out, r))
+    }
+
+    fn format_route(&self, host: &Host, token: u64) -> Result<String, Status> {
+        let mut found = None;
         for r in host.admin_routes(&self.capability).map_err(status_of)? {
-            let d = r.definition;
-            let src = disp(|f| match d.source { Some(s) => write!(f, "{}/{}", s.network(), s.length()), None => f.write_str("-") });
-            let nh = disp(|f| match d.next_hop {
-                path::NextHop::OnLink => f.write_str("on-link"),
-                path::NextHop::Gateway(a) => write!(f, "gateway:{}", a.address()),
-                path::NextHop::Forwarder(id) => write!(f, "forwarder:{}", id.0),
-            });
-            let _ = writeln!(out, "route token={:016x} generation={} destination={}/{} source={src} dscp={} link={:016x} next_hop={nh} metric={} disabled={} estimate={}",
-                self.token(r.route), r.generation, d.destination.network(), d.destination.length(),
-                Opt(d.dscp.map(|d| d.value())), self.token(d.link), d.metric, u8::from(r.policy.discovery_disabled), Opt(r.policy.estimate));
-            if out.len() > MAX_RESPONSE_BODY { return Err(Status::Capacity); }
+            if self.token(r.route) == token {
+                if found.is_some() { return Err(Status::Ambiguous); }
+                found = Some(r);
+            }
         }
+        let r = found.ok_or(Status::Stale)?;
+        let mut out = String::new();
+        self.write_route(&mut out, r);
+        if out.len() > MAX_OK_BODY { return Err(Status::Capacity); }
         Ok(out)
     }
 
-    fn format_paths(&self, host: &Host, endpoint: &Endpoint) -> Result<String, Status> {
-        let mut out = String::new();
+    fn write_path(&self, out: &mut String, host: &Host, endpoint: &Endpoint, a: path::PathAdministration) {
+        let (s, key) = (a.snapshot, a.snapshot.key());
+        let clients = host.admin_clients(&self.capability, endpoint, s.path()).map_or(0, Iterator::count);
+        let nh = disp(|f| match key.next_hop() {
+            path::ResolvedNextHop::Address(a) => write!(f, "{}", a.address()),
+            path::ResolvedNextHop::Forwarder(id) => write!(f, "forwarder:{}", id.0),
+        });
+        let rp = disp(|f| match a.route_policy { Some(p) => write!(f, "{}/{}", u8::from(p.discovery_disabled), Opt(p.estimate)), None => f.write_str("-") });
+        let est = disp(|f| match a.effective.estimate { Some(e) => write!(f, "{}:{}", e.value, source_name(e.source)), None => f.write_str("-") });
+        let acc = disp(|f| match a.accepted { Some(e) => write!(f, "{}:{}", e.value, provenance_name(e.provenance)), None => f.write_str("-") });
+        let _ = writeln!(out,
+            "path token={:016x} generation={} version={} valid={} route={:016x} source={} destination={} forwarding={} next_hop={nh} dscp={} pins={} disabled={} estimate={} route_policy={rp} effective_disabled={} administrative_estimate={est} accepted={acc} first_hop={} learned={} restriction={} budget={} retry_not_before={} negative_revision={} discovery_revision={} clients={}",
+            self.token(s.path()), a.generation, s.version(), u8::from(s.status() == PathStatus::Valid),
+            self.token(key.route()), key.source_address().address(), key.destination().address(), key.forwarding_destination().address(),
+            key.dscp().value(), u32::try_from(a.pins).unwrap_or(u32::MAX), u8::from(a.policy.discovery_disabled), Opt(a.policy.estimate),
+            a.effective.discovery_disabled.map_or("-", source_name), s.first_hop_mtu(), Opt(s.learned_mtu()),
+            Opt(s.administrative_restriction()), Opt(s.ip_packet_budget().ok()), s.retry_not_before(),
+            s.negative_revision(), s.discovery_revision(), u16::try_from(clients).unwrap_or(u16::MAX));
+    }
+
+    fn format_paths(&self, host: &Host, endpoint: &Endpoint, cursor: usize) -> Result<String, Status> {
+        let iter = host.admin_paths(&self.capability).map_err(status_of)?;
+        paginate(iter, cursor, |out, a| self.write_path(out, host, endpoint, a))
+    }
+
+    fn format_path(&self, host: &Host, endpoint: &Endpoint, token: u64) -> Result<String, Status> {
+        let mut found = None;
         for a in host.admin_paths(&self.capability).map_err(status_of)? {
-            let (s, key) = (a.snapshot, a.snapshot.key());
-            let clients = host.admin_clients(&self.capability, endpoint, s.path()).map_or(0, Iterator::count);
-            let nh = disp(|f| match key.next_hop() {
-                path::ResolvedNextHop::Address(a) => write!(f, "{}", a.address()),
-                path::ResolvedNextHop::Forwarder(id) => write!(f, "forwarder:{}", id.0),
-            });
-            let rp = disp(|f| match a.route_policy { Some(p) => write!(f, "{}/{}", u8::from(p.discovery_disabled), Opt(p.estimate)), None => f.write_str("-") });
-            let est = disp(|f| match a.effective.estimate { Some(e) => write!(f, "{}:{}", e.value, source_name(e.source)), None => f.write_str("-") });
-            let acc = disp(|f| match a.accepted { Some(e) => write!(f, "{}:{}", e.value, provenance_name(e.provenance)), None => f.write_str("-") });
-            let _ = writeln!(out,
-                "path token={:016x} generation={} version={} valid={} route={:016x} source={} destination={} forwarding={} next_hop={nh} dscp={} pins={} disabled={} estimate={} route_policy={rp} effective_disabled={} administrative_estimate={est} accepted={acc} first_hop={} learned={} restriction={} budget={} retry_not_before={} negative_revision={} discovery_revision={} clients={}",
-                self.token(s.path()), a.generation, s.version(), u8::from(s.status() == PathStatus::Valid),
-                self.token(key.route()), key.source_address().address(), key.destination().address(), key.forwarding_destination().address(),
-                key.dscp().value(), u32::try_from(a.pins).unwrap_or(u32::MAX), u8::from(a.policy.discovery_disabled), Opt(a.policy.estimate),
-                a.effective.discovery_disabled.map_or("-", source_name), s.first_hop_mtu(), Opt(s.learned_mtu()),
-                Opt(s.administrative_restriction()), Opt(s.ip_packet_budget().ok()), s.retry_not_before(),
-                s.negative_revision(), s.discovery_revision(), u16::try_from(clients).unwrap_or(u16::MAX));
-            if out.len() > MAX_RESPONSE_BODY { return Err(Status::Capacity); }
+            if self.token(a.snapshot.path()) == token {
+                if found.is_some() { return Err(Status::Ambiguous); }
+                found = Some(a);
+            }
         }
+        let a = found.ok_or(Status::Stale)?;
+        let mut out = String::new();
+        self.write_path(&mut out, host, endpoint, a);
+        if out.len() > MAX_OK_BODY { return Err(Status::Capacity); }
         Ok(out)
     }
 
-    fn format_clients(&self, host: &Host, endpoint: &Endpoint, path: path::PathId) -> Result<String, Status> {
-        let mut out = String::new();
-        for r in host.admin_clients(&self.capability, endpoint, path).map_err(status_of)? {
+    fn format_clients(&self, host: &Host, endpoint: &Endpoint, path: path::PathId, cursor: usize) -> Result<String, Status> {
+        let iter = host.admin_clients(&self.capability, endpoint, path).map_err(status_of)?;
+        paginate(iter, cursor, |out, r| {
             let (kind, id) = match r.client {
                 AdminClient::Tcp(c) => ("tcp", self.token(format!("{c:?}"))),
                 AdminClient::Udp(f) => ("udp", self.token(format!("{f:?}"))),
@@ -374,17 +409,20 @@ impl Server {
                 }),
             });
             let _ = writeln!(out, "client kind={kind} id={id:016x} usable={} transport={transport} search={search}", Opt(r.usable_ip_packet));
-            if out.len() > MAX_RESPONSE_BODY { return Err(Status::Capacity); }
-        }
-        Ok(out)
+        })
     }
 
     fn dispatch(&mut self, host: &mut Host, endpoint: &mut Endpoint, now: Instant, req: Request) -> Result<String, Status> {
         let cap = self.capability.clone();
         match req {
-            Request::QueryRoutes => self.format_routes(host),
-            Request::QueryPaths => self.format_paths(host, endpoint),
-            Request::QueryClients { path } => { let id = self.find_path(host, path)?; self.format_clients(host, endpoint, id) }
+            Request::QueryRoutes => self.format_routes(host, 0),
+            Request::QueryRoutesPage { cursor } => self.format_routes(host, cursor),
+            Request::QueryRoute { route } => self.format_route(host, route),
+            Request::QueryPaths => self.format_paths(host, endpoint, 0),
+            Request::QueryPathsPage { cursor } => self.format_paths(host, endpoint, cursor),
+            Request::QueryPath { path } => self.format_path(host, endpoint, path),
+            Request::QueryClients { path } => { let id = self.find_path(host, path)?; self.format_clients(host, endpoint, id, 0) }
+            Request::QueryClientsPage { path, cursor } => { let id = self.find_path(host, path)?; self.format_clients(host, endpoint, id, cursor) }
             Request::SelectRoute { network, length } => {
                 let prefix = path::IpPrefix::new(network, length).map_err(|_| Status::Invalid)?;
                 let route = host.admin_select_route(&cap, prefix).map_err(status_of)?;
@@ -427,6 +465,32 @@ impl Server {
         let generation = host.admin_apply(&self.capability, endpoint, cand).map_err(status_of)?;
         Ok(format!("applied generation={generation} affected_paths={}\n", u32::try_from(affected).unwrap_or(u32::MAX)))
     }
+}
+
+fn paginate<T>(
+    iter: impl Iterator<Item = T>,
+    cursor: usize,
+    mut format: impl FnMut(&mut String, T),
+) -> Result<String, Status> {
+    let mut out = String::new();
+    let mut line = String::new();
+    let mut iter = iter.enumerate().skip(cursor).peekable();
+    while let Some((idx, item)) = iter.next() {
+        line.clear();
+        format(&mut line, item);
+        let next_trailer = if iter.peek().is_some() {
+            6 + (idx + 1).checked_ilog10().unwrap_or(0) as usize + 1
+        } else {
+            0
+        };
+        if out.len() + line.len() + next_trailer > MAX_OK_BODY {
+            if out.is_empty() { return Err(Status::Capacity); }
+            let _ = writeln!(out, "next {idx}");
+            return Ok(out);
+        }
+        out.push_str(&line);
+    }
+    Ok(out)
 }
 
 fn refuse(fd: &Fd, status: Status) {
