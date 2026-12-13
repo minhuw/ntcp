@@ -139,7 +139,7 @@ pub extern "C" fn ntcp_boundary_native_enter() -> i32 {
         Some(guard) => {
             std::mem::forget(guard);
             #[cfg(test)]
-            NATIVE_CLOSE_ENTERED.with(|h| { if let Some(cb) = h.borrow_mut().take() { cb(); } });
+            run_hook(&NATIVE_CLOSE_ENTERED);
             1
         }
         None => 0,
@@ -168,6 +168,10 @@ fn mutation_context() -> Result<()> {
     } else {
         Ok(())
     }
+}
+#[cfg(test)]
+fn run_hook(hook: &'static std::thread::LocalKey<std::cell::RefCell<Option<Box<dyn FnOnce()>>>>) {
+    if let Some(cb) = hook.with(|h| h.borrow_mut().take()) { cb(); }
 }
 #[cfg(test)]
 thread_local! {
@@ -546,7 +550,7 @@ fn read_to(
 ) -> Result<i64> {
     let input = get_input(fd, id)?;
     #[cfg(test)]
-    READ_TO_BEFORE_LOCK.with(|h| { if let Some(cb) = h.borrow_mut().take() { cb(); } });
+    run_hook(&READ_TO_BEFORE_LOCK);
     let deadline = Deadline::socket(id, false, flags & MSG_DONTWAIT != 0)?;
     let mut bytes = lock_input(&input, id, flags, &deadline)?;
     if !bytes.is_empty() {
@@ -786,7 +790,7 @@ pub unsafe extern "C" fn ntcp_managed_close(fd: i32) -> i32 {
     ffi(|| {
         mutation_context()?;
         #[cfg(test)]
-        CLOSE_BEFORE_LOCK.with(|h| { if let Some(cb) = h.borrow_mut().take() { cb(); } });
+        run_hook(&CLOSE_BEFORE_LOCK);
         let (closed, last) = {
             let mut tokens = TOKENS.lock().map_err(|_| EIO)?;
             let _mutation = Mutation::enter();
@@ -1308,12 +1312,12 @@ fn duplicate_registered(fd: i32, new: Option<i32>, cmd: i32, arg: c_ulong) -> Re
     }
     mutation_context()?;
     #[cfg(test)]
-    DUP_BEFORE_LOCK.with(|h| { if let Some(cb) = h.borrow_mut().take() { cb(); } });
+    run_hook(&DUP_BEFORE_LOCK);
     let (result, last, registered) = {
         let mut tokens = TOKENS.lock().map_err(|_| EIO)?;
         let _mutation = Mutation::enter();
         #[cfg(test)]
-        DUP_AFTER_MUTATION.with(|h| { if let Some(cb) = h.borrow_mut().take() { cb(); } });
+        run_hook(&DUP_AFTER_MUTATION);
         if readiness::is_epoll(fd)? { return Err(EOPNOTSUPP); }
         if new == Some(fd) {
             let registered = tokens.get(&fd).is_some_and(|t| t.matches(fd));
@@ -1355,7 +1359,7 @@ fn duplicate_registered(fd: i32, new: Option<i32>, cmd: i32, arg: c_ulong) -> Re
             s => s,
         };
         #[cfg(test)]
-        DUP_AFTER_KERNEL.with(|h| { if let Some(cb) = h.borrow_mut().take() { cb(); } });
+        run_hook(&DUP_AFTER_KERNEL);
         if alias.is_some() && let Some(t) = new.and_then(|n| tokens.get_mut(&n)) { t.slot = None; }
         let last = new.and_then(|n| remove_alias(&mut tokens, n));
         if let Some(mut t) = alias {
